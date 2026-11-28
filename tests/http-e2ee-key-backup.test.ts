@@ -1,6 +1,11 @@
-import { assert, assertEquals } from '@std/assert';
-import { httpSuite } from '#tests/http-app.ts';
+import { assert, assertEquals, assertRejects } from '@std/assert';
+import { httpSuite, startHttp } from '#tests/http-app.ts';
 import { config, setConfigForTests } from '#engine/config.ts';
+import { restoreBackupKeys } from '#engine/client/key-backup.ts';
+import { Turso } from '#engine/store/ffi.ts';
+import { captureBackupOperations } from '#engine/tenant/key-backup.ts';
+import { activateTenantAuthority } from '#engine/tenant/session-authority.ts';
+import { bounded } from '#tests/helpers/server-process.ts';
 
 type Json = Record<string, unknown>;
 const suite = httpSuite('HTTP E5 encrypted key backup');
@@ -20,6 +25,102 @@ const key = (
     ephemeral: 'opaque',
     extension: ['kept'],
   },
+});
+
+Deno.test('a paused paired restore does not hold a tenant checkpoint and preserves its cut', async () => {
+  const http = await startHttp();
+  try {
+    const localpart = 'backup-slow-reader';
+    await http.registerTestUser(localpart, 'pw');
+    const { tenant, store } = http.app;
+    const db = await store.tenant(tenant.serverName);
+    await db.tx((conn) =>
+      activateTenantAuthority(conn, {
+        node: 'home',
+        incarnation: 'restore-home',
+        homeIncarnation: 'restore-home',
+        edgeNode: 'edge',
+        edgeIncarnation: 'restore-edge',
+      })
+    );
+    await tenant.tx((tx) =>
+      tx.keyBackup.version(localpart, 'post', undefined, {
+        algorithm,
+        auth_data: {},
+      })
+    );
+    await db.tx((conn) => captureBackupOperations(conn, localpart, true));
+    const user = `@${localpart}:${tenant.serverName}`;
+    const room = 'room';
+    const original = key('original');
+    const upload = (value: ReturnType<typeof key>) =>
+      tenant.tx((tx) =>
+        tx.keyBackup.keys(localpart, 'put', '1', room, 's', value)
+      );
+    await upload(original);
+    // Observe the HTTP response body's pull boundary without a TCP send buffer.
+    const response = await restoreBackupKeys(
+      user,
+      '1',
+      undefined,
+      new AbortController().signal,
+    );
+    assert(response instanceof Response && response.body);
+    const reader = response.body.getReader();
+    let write: Promise<void> | undefined;
+    const checkpoint = Turso.prototype.checkpoint;
+    let completed = 0;
+    try {
+      const first = await reader.read();
+      const decoder = new TextDecoder();
+      let body = decoder.decode(first.value, { stream: true });
+      assertEquals(body, '{"rooms":{');
+      Turso.prototype.checkpoint = async function (...args) {
+        const rows = await checkpoint.apply(this, args);
+        if (rows.every((row) => Number(row.busy ?? 0) === 0)) completed++;
+        return rows;
+      };
+      // Exceed the native store's 64 KiB gate threshold while the client pauses.
+      write = db.execute('UPDATE users SET display_name=? WHERE localpart=?', [
+        'x'.repeat(256 * 1024),
+        localpart,
+      ]).then(() => undefined);
+      await bounded(write, 5_000);
+      assert(
+        completed > 0,
+        'checkpoint must complete before the next body pull',
+      );
+      await upload(key('replacement', true));
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) break;
+        body += decoder.decode(next.value, { stream: true });
+      }
+      assertEquals(JSON.parse(body + decoder.decode()), {
+        rooms: { [room]: { sessions: { s: original } } },
+      });
+    } finally {
+      try {
+        await reader.cancel();
+        await write;
+      } finally {
+        Turso.prototype.checkpoint = checkpoint;
+      }
+    }
+
+    const abort = new AbortController();
+    const byRoom = await restoreBackupKeys(user, '1', room, abort.signal);
+    assert(byRoom instanceof Response && byRoom.body);
+    const cancelled = byRoom.body.getReader();
+    assertEquals(
+      new TextDecoder().decode((await cancelled.read()).value),
+      '{"sessions":{',
+    );
+    abort.abort(new Error('restore cancelled'));
+    await assertRejects(() => cancelled.read(), Error, 'restore cancelled');
+  } finally {
+    await http.close();
+  }
 });
 async function request(
   token: string,

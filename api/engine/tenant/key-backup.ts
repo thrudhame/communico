@@ -417,10 +417,13 @@ export async function backupKeys(
       if (fact) sessions.push(fact.operation.operationId);
     }
   } else {
-    const rows = await conn.query(
-      'SELECT room_id,session_id,payload FROM backup_sessions WHERE ' + where +
-        ' ORDER BY room_id,session_id' + (paired ? '' : ' LIMIT ?'),
-      paired ? args : [...args, limits.maxbackupsessions + 1],
+    const rows = await backupRows(
+      conn,
+      user,
+      row.version_no,
+      room,
+      session,
+      paired ? undefined : limits.maxbackupsessions + 1,
     );
     if (!paired) limitEntries(rows.length, limits.maxbackupsessions);
     if (session !== undefined) {
@@ -471,50 +474,39 @@ export async function clearBackup(conn: Conn, user: string): Promise<void> {
   );
 }
 
-/** Serialize whole/room restores by primary-key cursor inside the caller's
- * one read transaction. No history-sized materialization or restore cap. */
-export async function* streamBackupKeys(
+function backupRows(
+  conn: Conn,
+  user: string,
+  version: number,
+  room?: string,
+  session?: string,
+  limit?: number,
+) {
+  return conn.query(
+    'SELECT room_id,session_id,payload FROM backup_sessions WHERE localpart=? AND version_no=?' +
+      (room === undefined ? '' : ' AND room_id=?') +
+      (session === undefined ? '' : ' AND session_id=?') +
+      ' ORDER BY room_id,session_id' + (limit === undefined ? '' : ' LIMIT ?'),
+    [user, version, ...[room, session, limit].filter((v) => v !== undefined)],
+  );
+}
+
+export type BackupRestoreRows = Awaited<ReturnType<typeof backupRows>>;
+
+/** Capture the paired whole/room restore in the authorized read transaction.
+ * The caller can encode these detached rows after releasing database admission. */
+export async function captureBackupRestore(
   conn: Conn,
   user: string,
   version: string,
   room?: string,
-): AsyncGenerator<string> {
+): Promise<BackupRestoreRows | undefined> {
+  if (!(await currentPairedBackup(conn, user, versionNumber(version)))) {
+    return undefined;
+  }
   const row = await versionRow(conn, user, version);
   if (row.deleted) throw missing();
-  let after: [string, string] = [room ?? '', ''];
-  let openRoom: string | undefined;
-  let hasSession = false;
-  yield room === undefined ? '{"rooms":{' : '{"sessions":{';
-  for (;;) {
-    const rows = await conn.query(
-      'SELECT room_id,session_id,payload FROM backup_sessions WHERE localpart=? AND version_no=? AND (room_id,session_id) > (?,?)' +
-        (room === undefined ? '' : ' AND room_id=?') +
-        ' ORDER BY room_id,session_id LIMIT 32',
-      [user, row.version_no, ...after, ...(room === undefined ? [] : [room])],
-    );
-    if (!rows.length) break;
-    for (const row of rows) {
-      after = [String(row.room_id), String(row.session_id)];
-      if (room === undefined && after[0] !== openRoom) {
-        yield (openRoom === undefined ? '' : '}},') + JSON.stringify(after[0]) +
-          ':{"sessions":{';
-        openRoom = after[0];
-        hasSession = false;
-      }
-      yield (hasSession ? ',' : '') + JSON.stringify(after[1]) + ':' +
-        String(row.payload);
-      hasSession = true;
-    }
-  }
-  yield (openRoom === undefined ? '' : '}}') + '}}';
-}
-
-export async function hasStreamedBackup(
-  conn: Conn,
-  user: string,
-  version: string,
-) {
-  return await currentPairedBackup(conn, user, versionNumber(version));
+  return await backupRows(conn, user, row.version_no, room);
 }
 
 function semanticKey(user: string, version: string) {
