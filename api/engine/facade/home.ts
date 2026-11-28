@@ -370,7 +370,7 @@ export async function startHomeLinks(
           pollseconds: settings.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
           emit: async (localpart) => {
-            await devices.exportChanges(localpart, id);
+            await devices.exportChanges(localpart, id, client.deviceFallback);
             return await devices.bootstrap(localpart, id);
           },
           changed: () => workers.get(id)?.wake(),

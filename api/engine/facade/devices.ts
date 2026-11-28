@@ -15,6 +15,12 @@ import {
 } from '#engine/tenant/device-source.ts';
 import { importDeviceOperation } from '#engine/tenant/device-operations.ts';
 import {
+  captureFallbackFacts,
+  type FallbackFact,
+  fallbackFactOf,
+  importFallbackFact,
+} from '#engine/tenant/fallback-publications.ts';
+import {
   captureDevicePublications,
   type DevicePublication,
   importDevicePublication,
@@ -80,7 +86,11 @@ type PublicationView = DomainBinding & {
   operation: DevicePublication;
 };
 type KeyView = DeviceView | SigningView | SignatureView | PublicationView;
-type KeyEnvelope = KeyView | KeyBootstrap | KeyHistory;
+type FallbackView = DomainBinding & {
+  kind: 'device-fallback';
+  fact: FallbackFact;
+};
+type KeyEnvelope = KeyView | KeyBootstrap | KeyHistory | FallbackView;
 const keyKinds = {
   'device-operation': { prefix: 'device:', stream: 'devices:@' },
   'signing-operation': { prefix: 'signing:', stream: 'signing:@' },
@@ -98,6 +108,7 @@ function keyKind(value: string): value is KeyView['kind'] {
 export function isKeyStream(stream: Stream): boolean {
   return stream.stream.startsWith('key-bootstrap:@') ||
     stream.stream.startsWith('key-history:@') ||
+    stream.stream.startsWith('device-fallback:@') ||
     Object.values(keyKinds).some(({ stream: prefix }) =>
       stream.stream.startsWith(prefix)
     );
@@ -113,7 +124,7 @@ function viewOf(raw: unknown, version = 2): KeyEnvelope {
   if (
     typeof row.kind !== 'string' ||
     (!keyKind(row.kind) && row.kind !== 'key-bootstrap' &&
-      row.kind !== 'key-history')
+      row.kind !== 'key-history' && row.kind !== 'device-fallback')
   ) {
     mismatch('unknown public key operation');
   }
@@ -168,6 +179,19 @@ function viewOf(raw: unknown, version = 2): KeyEnvelope {
         ? { creation: object(row.creation) as KeyHistory['creation'] }
         : {}),
     };
+  } else if (row.kind === 'device-fallback') {
+    view = {
+      ...binding,
+      kind: 'device-fallback',
+      fact: fallbackFactOf(row.fact, '@' + localpart + ':' + binding.server),
+    };
+    if (
+      (view.fact.kind === 'publication') !== (view.source === 'home') ||
+      (view.fact.kind === 'publication' &&
+        view.fact.homeIncarnation !== view.incarnation)
+    ) {
+      mismatch('invalid fallback fact source');
+    }
   } else {
     view = {
       ...binding,
@@ -178,18 +202,22 @@ function viewOf(raw: unknown, version = 2): KeyEnvelope {
   if (
     checkLocalpart(localpart) !== localpart ||
     canonicalJson(view) !== canonicalJson(raw) ||
-    (view.kind === 'key-bootstrap'
-      ? view.source !== 'home'
-      : view.operation.localpart !== localpart || (view.kind === 'key-history'
+    (view.kind !== 'device-fallback' &&
+      (view.kind === 'key-bootstrap'
         ? view.source !== 'home'
-        : view.operation.source !== view.source ||
-          view.operation.incarnation !== view.incarnation))
+        : view.operation.localpart !== localpart || (view.kind === 'key-history'
+          ? view.source !== 'home'
+          : view.operation.source !== view.source ||
+            view.operation.incarnation !== view.incarnation)))
   ) mismatch('device operation differs from signed source or account');
   return view;
 }
 
 function operationId(view: KeyEnvelope) {
-  if (view.kind === 'key-bootstrap' || view.kind === 'key-history') {
+  if (
+    view.kind === 'key-bootstrap' || view.kind === 'key-history' ||
+    view.kind === 'device-fallback'
+  ) {
     return view.kind + ':' +
       createHash('sha256').update(canonicalJson(view)).digest('hex');
   }
@@ -297,11 +325,16 @@ export class DeviceOperations {
 
   /** Runtime suffix composition, not a semantic completeness declaration. Each
    * type retains its own journal so a pending dependency cannot block its peers. */
-  async exportChanges(localpart: string, pairing?: string) {
+  async exportChanges(
+    localpart: string,
+    pairing?: string,
+    fallback = Boolean(this.node),
+  ) {
     const results = await Promise.allSettled([
       this.export(localpart, pairing),
       this.exportSigning(localpart, pairing),
       this.exportSignatures(localpart, pairing),
+      ...(fallback ? [this.exportFallbacks(localpart, pairing)] : []),
     ]);
     // Capture after source owners settle, including when one is unavailable.
     // Its independent journal still drains the retained publication evidence.
@@ -314,6 +347,26 @@ export class DeviceOperations {
     for (const result of results) {
       if (result.status === 'rejected') throw result.reason;
       records.push(...result.value);
+    }
+    return records;
+  }
+
+  private async exportFallbacks(localpart: string, pairing?: string) {
+    const { grant, binding } = await this.accountBinding(localpart, pairing);
+    const facts = await (await this.store.tenant(binding.server)).tx(
+      async (conn) => {
+        await this.tenantSelected(conn, binding);
+        return await captureFallbackFacts(conn, localpart);
+      },
+    );
+    const records = [];
+    for (const fact of facts) {
+      records.push(
+        await this.publish(
+          viewOf({ ...binding, kind: 'device-fallback', fact }),
+          grant,
+        ),
+      );
     }
     return records;
   }
@@ -484,7 +537,7 @@ export class DeviceOperations {
     if (!record) return false;
     if (
       (!keyKind(record.type) && record.type !== 'key-bootstrap' &&
-        record.type !== 'key-history') ||
+        record.type !== 'key-history' && record.type !== 'device-fallback') ||
       (record.type === 'key-bootstrap' || record.type === 'key-history'
         ? record.version !== 1 && record.version !== 2
         : record.version !== 1)
@@ -589,6 +642,13 @@ export class DeviceOperations {
                 record.sequence,
                 record.hash,
               );
+            } else if (view.kind === 'device-fallback') {
+              await importFallbackFact(
+                conn,
+                view.localpart,
+                view.source,
+                view.fact,
+              );
             } else {
               const kind = view.kind === 'key-history'
                 ? view.keyKind
@@ -629,9 +689,10 @@ export class DeviceOperations {
               }
             }
             const result = {
-              operationId: view.kind === 'key-bootstrap'
-                ? record.operationId
-                : view.operation.operationId,
+              operationId:
+                view.kind === 'key-bootstrap' || view.kind === 'device-fallback'
+                  ? record.operationId
+                  : view.operation.operationId,
             };
             const publicKeysChanged = await publicKeysChangedAfter(
               conn,

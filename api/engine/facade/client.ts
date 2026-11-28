@@ -15,6 +15,7 @@ import {
   type Capability,
   type Cut,
   cutOf,
+  DEVICE_FALLBACK_CAPABILITY,
   DOMAIN_OPERATION_V2_CAPABILITY,
   type DomainReaderVersion,
   integer,
@@ -116,6 +117,11 @@ export async function openJournalClient(
 export class JournalClient {
   private activityRequest?: string;
   #domainReaderVersion?: DomainReaderVersion;
+  #deviceFallback = false;
+
+  get deviceFallback(): boolean {
+    return this.#deviceFallback;
+  }
 
   get domainReaderVersion(): DomainReaderVersion | undefined {
     return this.#domainReaderVersion;
@@ -249,6 +255,7 @@ export class JournalClient {
       readers.some((entry) =>
         entry.type === cap.type && entry.version === cap.version
       );
+    this.#deviceFallback ||= supports(DEVICE_FALLBACK_CAPABILITY);
     if (supports(BACKUP_DELTA_CAPABILITY)) this.#domainReaderVersion = 3;
     else if (
       supports(DOMAIN_OPERATION_V2_CAPABILITY) &&
