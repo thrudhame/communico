@@ -22,6 +22,7 @@ import {
   StoragePressureError,
 } from '#engine/store/pressure.ts';
 import { type Tenant, tenantSchema } from '#engine/tenant/index.ts';
+import { backedMedia } from '#engine/tenant/media.ts';
 import { capabilities } from './capabilities.ts';
 import { FacadeKeys } from './control.ts';
 import {
@@ -34,7 +35,8 @@ import {
 } from './identity.ts';
 import { Journal } from './journal.ts';
 import { linkHandler } from './link.ts';
-import { FacadeMediaExports } from './media-copy.ts';
+import { admitHomeBackedOriginal, FacadeMediaExports } from './media-copy.ts';
+import { FacadeMediaWants } from './media-wants.ts';
 import { ActivityExchange } from './activity.ts';
 import { NoticeHub } from './notices.ts';
 import { Pairings, pairingStatus } from './pairing.ts';
@@ -84,6 +86,24 @@ import {
   type DeviceListService,
   deviceListService,
 } from '#engine/federation/device-lists.ts';
+
+async function restoreMediaOriginals(
+  store: Store,
+  cache: MediaCache,
+  server: string,
+  node: string,
+  pairing: string,
+  running = () => true,
+) {
+  const db = await store.tenant(server);
+  const originals = await db.tx((conn) => backedMedia(conn, pairing, node));
+  if (!running()) return;
+  cache.bindOriginals(pairing);
+  for (const { row, mark } of originals) {
+    if (!running()) return;
+    await admitHomeBackedOriginal(cache, row, server, pairing, mark);
+  }
+}
 
 export async function openFacadeRuntime(
   storeConfig: StoreConfig = config().store,
@@ -137,6 +157,33 @@ export async function openFacadeRuntime(
       prepared = { binding, server, mediaCache, mediaEgress };
       await mediaEgress.load();
       await mediaCache.start({ inventoryOnly: true });
+      if (!caps.service('media') || !binding.initialized) return;
+      const node = await loadNode(server, identity.server, identity.node);
+      const pairings = new Pairings(
+        server,
+        node.signer(),
+        node.publicKey,
+        pin,
+        node,
+      );
+      const grant = await pairings.active().catch((error) => {
+        if (error instanceof LinkError && error.code === 'LINK_UNPAIRED') {
+          return;
+        }
+        throw error;
+      });
+      if (
+        !grant || grant.body.transcript.body.context.url !== settings.url ||
+        !(await store.tenants()).includes(identity.server)
+      ) return;
+      const pairing = grant.body.transcript.body.context.id;
+      await restoreMediaOriginals(
+        store,
+        mediaCache,
+        identity.server,
+        node.node,
+        pairing,
+      );
     },
     capacityOwner: capacity,
   }).catch(async (error: unknown) => {
@@ -163,6 +210,7 @@ export async function openFacadeRuntime(
   const notices = new NoticeHub();
   let node: NodeIdentity | undefined;
   let tenant: Tenant | undefined;
+  let mediaWants: FacadeMediaWants | undefined;
   const devicePublished = async (user: string, id: number) => {
     const { localpart, server } = splitId(user);
     if (!user.startsWith('@') || !localpart || server !== identity.server) {
@@ -194,6 +242,12 @@ export async function openFacadeRuntime(
   let delayedEvents: DelayedEvents | undefined;
   let closed: Promise<void> | undefined;
   let refreshing = Promise.resolve();
+  const pendingOriginals = new Map<string, symbol>();
+  const bindingWork = (work: () => Promise<void>) => {
+    const run = refreshing.then(work);
+    refreshing = run.then(() => undefined, () => undefined);
+    return run;
+  };
   let roomExports: ReturnType<typeof startRoomExports> | undefined;
   let roomBinding: string | undefined;
   const releaseRoomExports = async () => {
@@ -201,7 +255,7 @@ export async function openFacadeRuntime(
     roomExports = undefined;
     roomBinding = undefined;
   };
-  const pairings = () => {
+  function pairings() {
     if (!node) {
       throw new LinkError(
         'LINK_UNPAIRED',
@@ -210,9 +264,52 @@ export async function openFacadeRuntime(
       );
     }
     return Promise.resolve(
-      new Pairings(server, node.signer(), node.publicKey, pin, node),
+      new Pairings(
+        server,
+        node.signer(),
+        node.publicKey,
+        pin,
+        node,
+        LINK_SUPPORTED,
+        (pairing) => {
+          const finish = mediaCache.retireOriginals(pairing);
+          pendingOriginals.delete(pairing);
+          return async (revoked) => {
+            if (
+              !finish(revoked) || closed || !caps.service('media') || !tenant
+            ) return;
+            const token = Symbol();
+            pendingOriginals.set(pairing, token);
+            await bindingWork(() => restoreRolledBackOriginals(pairing, token));
+          };
+        },
+      ),
     );
-  };
+  }
+  async function restoreRolledBackOriginals(pairing: string, token: symbol) {
+    // Serialize scans with rebinding. A newer retirement invalidates this
+    // attempt synchronously and the cache fence detaches in-flight admission.
+    const current = () => !closed && pendingOriginals.get(pairing) === token;
+    if (!current()) return;
+    const grant = await (await pairings()).active().catch((error) => {
+      if (error instanceof LinkError && error.code === 'LINK_UNPAIRED') return;
+      throw error;
+    });
+    if (!current()) return;
+    const context = grant?.body.transcript.body.context;
+    if (context?.id === pairing && context.url === settings.url) {
+      await restoreMediaOriginals(
+        store,
+        mediaCache,
+        identity.server,
+        identity.node,
+        pairing,
+        current,
+      );
+    }
+    // A failed scan keeps its token so the next real binding refresh retries.
+    if (current()) pendingOriginals.delete(pairing);
+  }
   const keyOwner = async () => {
     const owner = await pairings();
     return new FacadeKeys(server, node!.signer(), node!.publicKey, owner);
@@ -253,6 +350,7 @@ export async function openFacadeRuntime(
       grant = await owner.active();
     } catch (error) {
       if (error instanceof LinkError && error.code === 'LINK_UNPAIRED') {
+        mediaCache.bindOriginals(undefined);
         await releaseRoomExports();
         return;
       }
@@ -274,6 +372,26 @@ export async function openFacadeRuntime(
         ? new FacadeAuth(server, owner, node, authHealth, settings)
         : undefined,
     );
+    if (closed) return;
+    if (caps.service('media')) {
+      const pairing = grant.body.transcript.body.context.id;
+      mediaCache.bindOriginals(pairing);
+      const pending = pendingOriginals.get(pairing);
+      if (pending) await restoreRolledBackOriginals(pairing, pending);
+      mediaWants ??= new FacadeMediaWants(
+        tenant,
+        mediaRoot,
+        identity.node,
+        {
+          maxItems: settings.batchmaxitems,
+          maxBytes: settings.batchmaxbytes,
+        },
+        capacity,
+        readiness,
+        config().media.timeoutms,
+        mediaCache,
+      );
+    }
     if (caps.service('deactivation') && !deactivation) {
       deactivation = startDeactivationWork({
         store,
@@ -442,11 +560,7 @@ export async function openFacadeRuntime(
       roomExports?.wake();
     }
   };
-  const refresh = () => {
-    const run = refreshing.then(refreshBinding);
-    refreshing = run.then(() => undefined, () => undefined);
-    return run;
-  };
+  const refresh = () => bindingWork(refreshBinding);
   const acceptConfigured = async () => {
     // A file bootstraps a binding, not a second live registry. Restart never
     // requires its old plaintext secret; later re-enrollment uses local accept.
@@ -599,6 +713,14 @@ export async function openFacadeRuntime(
     notices,
     capabilities: caps,
     localMediaCache: caps.service('media') ? mediaCache : undefined,
+    openLocalMedia: (id: string) => mediaWants!.open(id),
+    async wantMedia(id: string, signal: AbortSignal) {
+      if (!mediaWants) {
+        throw new MatrixError(503, 'M_UNAVAILABLE', 'Media unavailable');
+      }
+      const grant = await (await pairings()).active();
+      await mediaWants.read(id, grant.body.transcript.body.context.id, signal);
+    },
     mediaEgress: mediaEgress.check,
     pairings,
     verificationKeys: async () => (await keyOwner()).verificationKeys(),
@@ -960,11 +1082,12 @@ export async function openFacadeRuntime(
         },
         mediaExports: settings.phase === 'f2'
           ? () =>
-            tenant && new FacadeMediaExports(tenant, mediaRoot, identity.node, {
+            tenant && new FacadeMediaExports(tenant, identity.node, {
               maxItems: settings.batchmaxitems,
               maxBytes: settings.batchmaxbytes,
-            })
+            }, mediaCache)
           : undefined,
+        mediaWants: () => mediaWants,
         notices,
         changed: refresh,
         received: () => {
@@ -1014,6 +1137,7 @@ export async function openFacadeRuntime(
     close: () =>
       closed ??= (async () => {
         readiness.close();
+        mediaCache.bindOriginals(undefined);
         await refreshing;
         await releaseRoomExports();
         await authExports?.close();
