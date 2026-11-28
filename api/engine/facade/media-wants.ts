@@ -319,13 +319,13 @@ export class FacadeMediaWants {
       const part = this.part(id);
       await this.capacity.ensureDirectory(this.root);
       if (offset) {
-        using prefix = await openExisting(part);
-        if (!prefix || (await prefix.stat()).size < offset) {
-          await this.capacity.withMetadata(part, 0, async (space) => {
-            space.track(part);
-            await this.discardPart(part);
-          });
-          await this.resetCut(id);
+        let hasPrefix: boolean;
+        {
+          using prefix = await openExisting(part);
+          hasPrefix = !!prefix && (await prefix.stat()).size >= offset;
+        }
+        if (!hasPrefix) {
+          await this.discardCut(id, part);
           throw new WantedCutReset('wanted stage lost its durable prefix');
         }
       }
@@ -394,17 +394,27 @@ export class FacadeMediaWants {
   }
 
   private async discardPart(part: string) {
-    await Deno.remove(part).catch((error) => {
+    await this.capacity.remove(part).catch((error) => {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     });
     await syncDir(this.root);
   }
 
-  private async resetCut(id: string) {
+  private async discardCut(id: string, part: string) {
+    // The unusable stage can occupy the space that a metadata claim needs.
+    // Unlink and settle its allocation before persisting the new cut.
+    await this.discardPart(part);
     await this.tenant.tx(async (tx) => {
       const want = await tx.media.wanted(id);
       await tx.media.stageWant(id, want!.manifest!, 0);
     });
+  }
+
+  private async completePartMatches(part: string, m: Manifest) {
+    if (!m.size) return m.sha256 === sha256('');
+    using file = await openExisting(part);
+    return !!file && (await file.stat()).size === m.size &&
+      (await hashPrefix(file, m.size)).digest('hex') === m.sha256;
   }
 
   private async apply(pairing: string, m: Manifest) {
@@ -414,47 +424,34 @@ export class FacadeMediaWants {
     const part = this.part(m.id);
     using _pin = this.cache.pinOriginal(m.id);
     await this.capacity.ensureDirectory(this.root);
-    const installed = await this.capacity.withMetadata(
-      final,
-      1,
-      async (space) => {
+    using existing = await openExisting(final);
+    if (existing) {
+      if (
+        (await existing.stat()).size !== m.size ||
+        (await hashPrefix(existing, m.size)).digest('hex') !== m.sha256
+      ) {
+        diverged('wanted publication conflicts with an existing file');
+      }
+      await this.discardPart(part);
+    } else {
+      if (!await this.completePartMatches(part, m)) {
+        await this.discardCut(m.id, part);
+        return 'reset';
+      }
+      await this.capacity.withMetadata(final, 1, async (space) => {
         space.track(part);
-        using existing = await openExisting(final);
-        if (existing) {
-          if (
-            (await existing.stat()).size !== m.size ||
-            (await hashPrefix(existing, m.size)).digest('hex') !== m.sha256
-          ) {
-            diverged('wanted publication conflicts with an existing file');
-          }
-        } else {
-          using file = m.size
-            ? await openExisting(part)
-            : await Deno.open(part, {
-              create: true,
-              truncate: true,
-              write: true,
-              mode: 0o600,
-            });
-          if (
-            !file || (await file.stat()).size !== m.size ||
-            (m.size
-                ? (await hashPrefix(file, m.size)).digest('hex')
-                : sha256('')) !== m.sha256
-          ) {
-            await this.discardPart(part);
-            return false;
-          }
-          if (!m.size) await file.sync();
-          await Deno.link(part, final);
+        if (!m.size) {
+          using file = await Deno.open(part, {
+            create: true,
+            truncate: true,
+            write: true,
+            mode: 0o600,
+          });
+          await file.sync();
         }
+        await Deno.link(part, final);
         await this.discardPart(part);
-        return true;
-      },
-    );
-    if (!installed) {
-      await this.resetCut(m.id);
-      return 'reset';
+      });
     }
     await this.tenant.tx(async (tx) => {
       if (!await tx.media.byId(m.id)) {

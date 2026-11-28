@@ -395,7 +395,7 @@ Deno.test('05-media-wants: home fulfills a legacy MXC and refills an evicted upl
       'facade attempted to initiate an outbound pair link',
     );
     await t.step(
-      'retirement fences originals until outcome and only rollback restores them',
+      'retirement keeps originals protected until rollback restoration succeeds',
       async () => {
         const reclaimable = async () => {
           const response = await adminCall(socket('facade'), 'facade/status');
@@ -407,6 +407,7 @@ Deno.test('05-media-wants: home fulfills a legacy MXC and refills an evicted upl
         const before = await reclaimable();
         assert(before >= edgeBytes.length);
         await Deno.writeTextFile(`${control}.fail-retire`, 'once');
+        await Deno.writeTextFile(`${control}.fail-restore`, 'once');
         const revoked = await adminCall(socket('home'), 'facade/revoke', {
           id: paired.body.result.id,
         });
@@ -419,6 +420,12 @@ Deno.test('05-media-wants: home fulfills a legacy MXC and refills an evicted upl
         }
         await retry.held();
         try {
+          assertEquals(await reclaimable(), 0);
+          assertEquals(await Deno.readTextFile(original), edgeBytes);
+          assertEquals(
+            (await adminCall(socket('facade'), 'facade/initialize')).status,
+            200,
+          );
           assertEquals(await reclaimable(), before);
         } finally {
           await retry.release();

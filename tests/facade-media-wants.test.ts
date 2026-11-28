@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
+import { Buffer } from 'node:buffer';
 import { canonicalJson } from '#engine/canonical.ts';
-import { exported, sha256 } from '#engine/facade/media-copy.ts';
+import { exported, fingerprint, sha256 } from '#engine/facade/media-copy.ts';
 import {
   FacadeMediaWants,
   HomeMediaWants,
@@ -13,8 +14,9 @@ import {
 } from '#engine/facade/readiness.ts';
 import { MediaCache } from '#engine/media/cache.ts';
 import { serverSchema } from '#engine/server/schema.ts';
-import { Capacity } from '#engine/store/capacity.ts';
+import { Capacity, type Reservation } from '#engine/store/capacity.ts';
 import { openStore } from '#engine/store/index.ts';
+import { StoragePressureError } from '#engine/store/pressure.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 
 const server = 'logical.test', pairing = 'pairing', id = 'legacy';
@@ -32,6 +34,28 @@ const row = {
   sha256: sha256(body),
 };
 const manifest = exported(row, server, String);
+
+class MediaCapacity extends Capacity {
+  denyPublication = false;
+
+  override withMetadata<T>(
+    path: string,
+    inodes: number,
+    write: (lease: Reservation) => Promise<T>,
+  ): Promise<T> {
+    if (this.denyPublication && Deno.statSync(this.part).isFile) {
+      return Promise.reject(new StoragePressureError());
+    }
+    return super.withMetadata(path, inodes, write);
+  }
+
+  constructor(
+    root: string,
+    private readonly part = `${root}/${id}.wanted.part`,
+  ) {
+    super([root]);
+  }
+}
 
 class Readiness extends ReplicaReadiness {
   // Hold the current probe after recording demand, outside its media lane.
@@ -80,7 +104,7 @@ async function fixture() {
     await source.tx((tx) => tx.media.insertCopy(row));
     await Deno.mkdir(homeRoot);
     await Deno.writeTextFile(`${homeRoot}/${id}`, body);
-    const capacity = new Capacity([root]);
+    const capacity = new MediaCapacity(root);
     await capacity.ensureDirectory(root);
     const cache = new MediaCache(await edge.server(), root, 32, capacity);
     resources.defer(() => cache.close());
@@ -133,14 +157,14 @@ async function fixture() {
         };
       },
       read: (signal: AbortSignal) => receiver.read(id, pairing, signal),
-      async stageFull() {
-        const demand = 'recover-full-cut';
+      async stageCut(bytes = body.length) {
+        const demand = 'recover-cut';
         await tenant.tx(async (tx) => {
           await tx.media.want(id, demand);
           await tx.media.stageWant(
             id,
             canonicalJson({ pairing, manifest }),
-            body.length,
+            bytes,
           );
         });
         return demand;
@@ -194,8 +218,9 @@ Deno.test('05-media-wants: bound reader renews demand after publication is evict
 
 Deno.test('05-media-wants: wire rejects corrupt full staging and frees it before retry', async () => {
   await using f = await fixture();
-  const demand = await f.stageFull();
+  const demand = await f.stageCut();
   await Deno.writeTextFile(f.part, 'x'.repeat(body.length));
+  f.capacity.denyPublication = true;
   const error = await assertRejects(
     () =>
       f.receiver.exchange('media-reply', pairing, {
@@ -209,13 +234,66 @@ Deno.test('05-media-wants: wire rejects corrupt full staging and frees it before
   assertEquals(error.code, 'LINK_DIVERGED');
   assertEquals((await f.wanted())?.bytes, 0);
   await assertRejects(() => Deno.stat(f.part), Deno.errors.NotFound);
+  f.capacity.denyPublication = false;
+  await f.checkIn();
+  await expectOriginal(f);
+});
+
+Deno.test('05-media-wants: wire can discard a lost prefix without metadata admission', async () => {
+  await using f = await fixture();
+  const offset = 2;
+  const demand = await f.stageCut(offset);
+  await Deno.writeTextFile(f.part, body.slice(0, offset - 1));
+  f.capacity.denyPublication = true;
+  const suffix = body.slice(offset);
+  const error = await assertRejects(
+    () =>
+      f.receiver.exchange('media-push', pairing, {
+        id,
+        demand,
+        fingerprint: fingerprint(manifest),
+        chunk: {
+          offset,
+          base64: Buffer.from(suffix).toString('base64'),
+          sha256: sha256(suffix),
+        },
+      }),
+    LinkError,
+  );
+  assertEquals(error.code, 'LINK_DIVERGED');
+  assertEquals((await f.wanted())?.bytes, 0);
+  await assertRejects(() => Deno.stat(f.part), Deno.errors.NotFound);
+  f.capacity.denyPublication = false;
+  await f.checkIn();
+  await expectOriginal(f);
+});
+
+Deno.test('05-media-wants: a valid complete part waits for final admission', async () => {
+  await using f = await fixture();
+  const demand = await f.stageCut();
+  await Deno.writeTextFile(f.part, body);
+  f.capacity.denyPublication = true;
+  await assertRejects(
+    () =>
+      f.receiver.exchange('media-reply', pairing, {
+        id,
+        demand,
+        state: 'uploaded',
+        manifest,
+      }),
+    StoragePressureError,
+  );
+  assertEquals((await f.wanted())?.bytes, body.length);
+  assertEquals(await Deno.readTextFile(f.part), body);
+  await assertRejects(() => Deno.stat(f.path), Deno.errors.NotFound);
+  f.capacity.denyPublication = false;
   await f.checkIn();
   await expectOriginal(f);
 });
 
 Deno.test('05-media-wants: same reader waits for home after a locally recovered full cut resets', async () => {
   await using f = await fixture();
-  const demand = await f.stageFull();
+  const demand = await f.stageCut();
   const waiting = f.holdReader();
   const stop = new AbortController();
   const read = f.read(stop.signal);
