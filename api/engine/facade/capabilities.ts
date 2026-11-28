@@ -354,13 +354,22 @@ const F2_CLIENT_DATA: readonly Rule[] = [
     'domain',
     'home',
   ),
-  ...['PUT', 'DELETE'].map((method) =>
-    route(
-      method,
-      /^\/_matrix\/client\/v3\/room_keys\/(?:version\/[^/]+|keys(?:\/[^/]+(?:\/[^/]+)?)?)$/,
-      'domain',
-      'home',
-    )
+  route(
+    'PUT',
+    /^\/_matrix\/client\/v3\/room_keys\/keys(?:\/[^/]+(?:\/[^/]+)?)?$/,
+    'domain',
+  ),
+  route(
+    'PUT',
+    /^\/_matrix\/client\/v3\/room_keys\/version\/[^/]+$/,
+    'domain',
+    'home',
+  ),
+  route(
+    'DELETE',
+    /^\/_matrix\/client\/v3\/room_keys\/(?:version\/[^/]+|keys(?:\/[^/]+(?:\/[^/]+)?)?)$/,
+    'domain',
+    'home',
   ),
   route(
     'POST',

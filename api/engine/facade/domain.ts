@@ -22,6 +22,11 @@ import { capturePushRuleOperations } from '#engine/tenant/pushrules.ts';
 import { captureFilterOperations } from '#engine/tenant/filters.ts';
 import { captureOpenIdOperations } from '#engine/tenant/openid.ts';
 import { captureBackupOperations } from '#engine/tenant/key-backup.ts';
+import {
+  BACKUP_DELTA_KIND,
+  enablePairedBackupWriter,
+} from '#engine/tenant/backup-delta.ts';
+import type { DomainReaderVersion } from './protocol.ts';
 import { captureOperations as captureDelayedOperations } from '#engine/tenant/delayed-events.ts';
 import {
   capturePusherOperations,
@@ -56,7 +61,14 @@ import type { NodeIdentity } from './identity.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
-import { integer, LinkError, object, type Stream, text } from './protocol.ts';
+import {
+  integer,
+  LinkError,
+  type LinkRecord,
+  object,
+  type Stream,
+  text,
+} from './protocol.ts';
 import {
   causalRegisterOrder,
   readRegister,
@@ -85,6 +97,7 @@ export type DomainBootstrap = DomainBinding & {
   filters?: Fact[];
   openid?: Fact[];
   backups?: Fact[];
+  backupDeltas?: true;
   reports?: Fact[];
   forget?: Fact[];
   pushers?: Fact[];
@@ -140,6 +153,7 @@ function bootstrapOf(raw: unknown): DomainBootstrap {
     ...(row.filters !== undefined ? { filters: refs(row.filters) } : {}),
     ...(row.openid !== undefined ? { openid: refs(row.openid) } : {}),
     ...(row.backups !== undefined ? { backups: refs(row.backups) } : {}),
+    ...(row.backupDeltas === true ? { backupDeltas: true as const } : {}),
     ...(row.reports !== undefined ? { reports: refs(row.reports) } : {}),
     ...(row.forget !== undefined ? { forget: refs(row.forget) } : {}),
     ...(row.pushers !== undefined ? { pushers: refs(row.pushers) } : {}),
@@ -275,6 +289,11 @@ function operationId(view: DomainOperation | DomainHistory | DomainBootstrap) {
 function recordVersion(
   view: DomainOperation | DomainHistory | DomainBootstrap,
 ) {
+  if (
+    view.kind === 'domain-bootstrap'
+      ? view.backupDeltas !== undefined
+      : view.operation.kind === BACKUP_DELTA_KIND
+  ) return 3;
   return (view.kind === 'domain-bootstrap'
       ? view.presenceStatus !== undefined
       : view.operation.kind === 'presence-status')
@@ -337,6 +356,7 @@ function viewOf(raw: unknown): DomainOperation | DomainHistory {
         'filter',
         'openid',
         'backup',
+        BACKUP_DELTA_KIND,
         'report',
         'report-resolution',
         'forget',
@@ -429,7 +449,8 @@ export class DomainOperations {
   private async publish(
     view: DomainOperation | DomainHistory | DomainBootstrap,
     grant: Grant,
-    reader: 1 | 2,
+    reader: DomainReaderVersion,
+    backupCursor?: { scope: string; position: number },
   ) {
     const version = recordVersion(view);
     if (version > reader) mismatch('domain publication exceeds peer reader');
@@ -443,7 +464,8 @@ export class DomainOperations {
     return await (await this.store.server()).tx(async (conn) => {
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
-      return await appendRecord(conn, this.node ? 'home' : context.node, {
+      const peer = this.node ? 'home' : context.node;
+      const record = await appendRecord(conn, peer, {
         source: view.source,
         incarnation: this.node ? view.incarnation : context.id,
         stream: streamName(view.localpart, context.server),
@@ -452,13 +474,87 @@ export class DomainOperations {
         operationId: operationId(view),
         payload: signed,
       });
+      if (backupCursor) {
+        await this.storeBackupCursor(
+          conn,
+          peer,
+          context.id,
+          backupCursor.scope,
+          backupCursor.position,
+        );
+      }
+      return record;
     });
+  }
+
+  private async storeBackupCursor(
+    conn: Conn,
+    peer: string,
+    pairing: string,
+    scope: string,
+    position: number,
+  ) {
+    await conn.execute(
+      'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=MAX(source_cut,excluded.source_cut)',
+      [peer, pairing, scope, position],
+    );
+  }
+
+  // Server journal append and cursor advancement share one commit. Recovery
+  // never loses an accepted tenant fact between those two files.
+  private async exportBackup(binding: DomainBinding, grant: Grant) {
+    const db = await this.store.server();
+    const peer = this.node ? 'home' : grant.body.transcript.body.context.node;
+    const scope = 'backup-delta:' + binding.localpart;
+    const [cursor] = await db.query(
+      'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+      [peer, binding.pairing, scope],
+    );
+    let after = Number(cursor?.source_cut ?? 0);
+    const records: LinkRecord[] = [];
+    for (;;) {
+      const page = await this.tenant.tx((tx) =>
+        tx.keyBackup.deltaPage(binding.localpart, after)
+      );
+      if (!page.length) return records;
+      for (const { operation, publication } of page) {
+        const own = operation.source === binding.source &&
+          operation.incarnation === binding.incarnation;
+        if (own || !this.node) {
+          records.push(
+            await this.publish(
+              viewOf({
+                ...binding,
+                kind: own ? 'domain-operation' : 'domain-history',
+                operation,
+              }),
+              grant,
+              3,
+              { scope, position: publication },
+            ),
+          );
+        } else {
+          await db.tx(async (conn) => {
+            await this.selected(conn, grant, binding.localpart);
+            await requireDomainControl(conn, binding);
+            await this.storeBackupCursor(
+              conn,
+              peer,
+              binding.pairing,
+              scope,
+              publication,
+            );
+          });
+        }
+        after = publication;
+      }
+    }
   }
 
   async export(
     localpart: string,
     pairing?: string,
-    reader: 1 | 2 = this.node ? 2 : 1,
+    reader: DomainReaderVersion = this.node ? 3 : 1,
   ) {
     const grant = await this.binding(pairing),
       context = grant.body.transcript.body.context;
@@ -492,6 +588,16 @@ export class DomainOperations {
       source: source.node,
       incarnation: source.incarnation,
     };
+    const [backupCursor] = reader >= 3
+      ? await db.query(
+        'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+        [
+          this.node ? 'home' : context.node,
+          context.id,
+          'backup-delta:' + localpart,
+        ],
+      )
+      : [];
     const operations = await this.tenant.tx(async (tx) => {
       await tx.domains.authorize(
         binding,
@@ -505,7 +611,7 @@ export class DomainOperations {
         ...await tx.pushRules.operations(localpart),
         ...await tx.filters.operations(localpart),
         ...await tx.openid.operations(localpart),
-        ...await tx.keyBackup.operations(localpart),
+        ...(backupCursor ? [] : await tx.keyBackup.operations(localpart, true)),
         ...await tx.pushers.operations(localpart),
         ...await tx.pushers.choices(localpart),
         ...await tx.delayedEvents.operations(localpart),
@@ -525,7 +631,7 @@ export class DomainOperations {
         notificationOperations(conn, '@' + localpart + ':' + context.server)
       ),
     );
-    if (reader === 2) {
+    if (reader >= 2) {
       operations.push(
         ...causalRegisterOrder(
           await db.tx((conn) =>
@@ -559,6 +665,11 @@ export class DomainOperations {
         records.push(await this.publish(view, grant, reader));
       }
     }
+    if (reader >= 3) {
+      for (const record of await this.exportBackup(binding, grant)) {
+        records.push(record);
+      }
+    }
     return records;
   }
 
@@ -566,7 +677,11 @@ export class DomainOperations {
    * source operations, then publish a signed completeness declaration. Suffix
    * writes remain source intent and appear on this same independently drained
    * account stream; neither a copied F1 snapshot nor receipt news is a baseline. */
-  async bootstrap(localpart: string, pairing: string, reader: 1 | 2 = 1) {
+  async bootstrap(
+    localpart: string,
+    pairing: string,
+    reader: DomainReaderVersion = 1,
+  ) {
     if (this.node) mismatch('only home may declare domain bootstrap');
     const grant = await this.binding(pairing),
       context = grant.body.transcript.body.context;
@@ -612,7 +727,7 @@ export class DomainOperations {
           ...await capturePushRuleOperations(conn, localpart, context.server),
           ...await captureFilterOperations(conn, localpart),
           ...await captureOpenIdOperations(conn, localpart),
-          ...await captureBackupOperations(conn, localpart),
+          ...await captureBackupOperations(conn, localpart, reader >= 3, true),
           ...await capturePusherOperations(conn, localpart),
           ...await pusherChoiceOperations(conn, localpart),
           ...await captureDelayedOperations(conn, localpart),
@@ -654,7 +769,7 @@ export class DomainOperations {
         '@' + localpart + ':' + context.server,
       );
     });
-    const presenceFacts = reader === 2
+    const presenceFacts = reader >= 2
       ? await server.tx(async (conn) => {
         await this.selected(conn, grant, localpart);
         await requireDomainControl(conn, binding);
@@ -714,6 +829,7 @@ export class DomainOperations {
       filters: facts(tenantFacts.filter((op) => op.kind === 'filter')),
       openid: facts(tenantFacts.filter((op) => op.kind === 'openid')),
       backups: facts(tenantFacts.filter((op) => op.kind === 'backup')),
+      ...(reader >= 3 ? { backupDeltas: true } : {}),
       reports: facts(reportFacts),
       forget: facts(forgetFacts),
       pushers: facts(tenantFacts.filter((op) => op.kind === 'pusher')),
@@ -721,7 +837,7 @@ export class DomainOperations {
         tenantFacts.filter((op) => op.kind === 'pusher-choice'),
       ),
       notifications: facts(notificationFacts),
-      ...(reader === 2 ? { presenceStatus: facts(presenceFacts) } : {}),
+      ...(reader >= 2 ? { presenceStatus: facts(presenceFacts) } : {}),
       schedules: facts(tenantFacts.filter((op) => op.kind === 'delayed-event')),
     });
     records.push(await this.publish(body, grant, reader));
@@ -740,7 +856,7 @@ export class DomainOperations {
     if (!record) return false;
     if (
       record.type !== 'domain-operation' ||
-      (record.version !== 1 && record.version !== 2)
+      (record.version !== 1 && record.version !== 2 && record.version !== 3)
     ) {
       throw new LinkError('LINK_CAPABILITY_MISMATCH', 'not domain operation');
     }
@@ -799,6 +915,9 @@ export class DomainOperations {
         await requireFacts(conn, view, 'filters');
         await requireFacts(conn, view, 'openid');
         await requireFacts(conn, view, 'backups');
+        if (view.backupDeltas !== undefined) {
+          await enablePairedBackupWriter(conn, view.localpart);
+        }
         await requireFacts(conn, view, 'pushers');
         await requireFacts(conn, view, 'pusherChoices');
         await requireFacts(conn, view, 'schedules');
@@ -974,7 +1093,10 @@ export class DomainOperations {
           await tx.filters.import(view.operation, history);
         } else if (view.operation.kind === 'openid') {
           await tx.openid.import(view.operation, history);
-        } else if (view.operation.kind === 'backup') {
+        } else if (
+          view.operation.kind === 'backup' ||
+          view.operation.kind === BACKUP_DELTA_KIND
+        ) {
           await tx.keyBackup.import(view.operation, history);
         } else if (['pusher', 'pusher-choice'].includes(view.operation.kind)) {
           await tx.pushers.import(view.operation, history);
