@@ -14,6 +14,10 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
 import { pathfinder } from '@pathfinder/pathfinder';
 import type { Scope } from '#engine/facade/capabilities.ts';
+import {
+  facadeVersions,
+  type MatrixDiscovery,
+} from '#engine/facade/versions.ts';
 import { federationPolicy } from '#engine/federation/policy.ts';
 import { requestFailure } from '#engine/request-diagnostics.ts';
 
@@ -65,7 +69,15 @@ export async function startFacade(
         });
       }
       appBound = true;
-      const matrix = await pathfinder({ roots: ['api/endpoints/matrix/'] });
+      const discovery: MatrixDiscovery = {};
+      const matrix = await pathfinder({
+        roots: ['api/endpoints/matrix/'],
+        app: discovery,
+      });
+      discovery.facadeVersions = await facadeVersions(
+        runtime.capabilities,
+        (method, path) => matrix.lookup(method, path).kind === 'match',
+      );
       const handle: Deno.ServeHandler = async (request, info) => {
         let required: Scope | undefined;
         const blocked = runtime.capabilities.gate(request, (scope) => {

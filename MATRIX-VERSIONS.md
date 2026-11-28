@@ -1,6 +1,7 @@
 # Matrix version requirement checklist
 
-`/_matrix/client/versions` lists every version from v1.1 through v1.16.
+On standalone home, `/_matrix/client/versions` lists every version from v1.1
+through v1.16. On a facade, it lists a covered prefix of that range.
 Each row inherits every preceding row, including the baseline below. The source
 audit uses Matrix v1.16, commit `81a864545f7d948a881f5227700e5312c64f506e`.
 This is a regression checklist, not exhaustive conformance certification.
@@ -82,3 +83,21 @@ audit. Both state forms and the real pagination/client consumers are exercised.
 Room versions are independent of API version labels. Optional client-side crypto,
 guest/3PID modules and recommended defaults are not newly claimed server features.
 Creation-policy `io.element.e2ee_forced.*` flags keep their configured meaning.
+
+## Facade discovery
+
+The facade checks the checklist's [route requirements](api/engine/facade/version-requirements.ts)
+against both Pathfinder's mounted handlers and the same phase gate that admits
+requests. The first incomplete row stops the list. The v1.1 baseline includes
+legacy media; v1.7 adds async media; v1.11 requires authenticated client and
+signed federation media, so disabling federation caps F2 at v1.10. Disabling
+verifier replication leaves no covered login baseline. Disconnection and
+per-user replica readiness do not change the list.
+
+The architecture's home-owned operations count only with the exact retryable
+`503 M_UNAVAILABLE` / `operation requires home ingress` response. That policy
+does not apply to unstable flags: their routes must be served locally and their
+settings enabled. F1 has no advertised client surface. The facade requirements
+complement, rather than replace, the behavioral suites above: fallback and FIFO
+run through the ordinary key owners, and the single-facade tests exercise
+offline fallback, exact home refusal, media and public discovery.

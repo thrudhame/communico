@@ -2860,6 +2860,7 @@ Deno.test('cold F2 public auth uses held authority offline and refuses strict or
           : '') +
         extra +
         `\n[delayedevents]\nmaxdelayms=${maxDelay}\n` +
+        '\n[encryption]\nallowunencryptedcreation=true\n' +
         '\n[push]\ncacerts=["tests/fixtures/tls/ca.crt"]\nallowlist=["127.0.0.1/32"]\n' +
         (discovery
           ? '\n[turn]\nuris=["turn:ingress.test:3478"]\nusername="ingress-user"\npassword="ingress-test-password"\nttl=600\n[matrixrtc]\nlivekitserviceurl="https://rtc.ingress.test/"\n'
@@ -3088,6 +3089,25 @@ Deno.test('cold F2 public auth uses held authority offline and refuses strict or
         ),
       );
     }
+    const versions = async () => {
+      const response = await fetch(
+        `http://127.0.0.1:${facadePort}/_matrix/client/versions`,
+      );
+      assertEquals(response.status, 200);
+      return await response.json();
+    };
+    const clientOnlyVersions = Array.from(
+      { length: 10 },
+      (_, i) => `v1.${i + 1}`,
+    );
+    const commonFlags = {
+      'org.matrix.simplified_msc3575': true,
+      'uk.tcpip.msc4133.stable': true,
+    };
+    assertEquals(await versions(), {
+      versions: clientOnlyVersions,
+      unstable_features: { ...commonFlags, 'org.matrix.msc4140': true },
+    });
     assertEquals((await api('facade', 'login')).body, {
       flows: [{ type: 'm.login.password' }],
     });
@@ -3569,6 +3589,11 @@ Deno.test('cold F2 public auth uses held authority offline and refuses strict or
     await new Promise((resolve) => setTimeout(resolve, 2100));
     await configure('facade', '', 0, true);
     edge = await process(file('facade'), 'facade: link/local admin ready');
+    await edge.listening(await edge.port('client'));
+    assertEquals(await versions(), {
+      versions: clientOnlyVersions,
+      unstable_features: { ...commonFlags, 'org.matrix.msc4143': true },
+    });
     assertEquals(
       await api(
         'facade',
