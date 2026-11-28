@@ -23,9 +23,8 @@ import {
   resetBackupDigest,
   updateBackupDigest,
 } from './backup-digest.ts';
-import { bounded, type Json, object } from './e2ee.ts';
+import { type Json, object } from './e2ee.ts';
 import { nextCounter } from './accountdata.ts';
-import type { Config } from '#engine/config-schema.ts';
 
 export const BACKUP_DELTA_KIND = 'backup-delta';
 export const BACKUP_DELTA_SQL = `
@@ -56,7 +55,6 @@ export type BackupEntry = {
   session: string;
   data: BackupSession;
 };
-type Limits = Config['e2ee'];
 type Owner = 'home' | 'edge';
 type Cut = { home: number; edge: number };
 type BackupScope = [string?, string?];
@@ -87,7 +85,6 @@ function invalid(): never {
 }
 export function validateBackupSession(
   input: unknown,
-  limits: Limits,
 ): BackupSession {
   const body = object(input, 'session');
   for (const field of ['first_message_index', 'forwarded_count']) {
@@ -106,14 +103,12 @@ export function validateBackupSession(
       'is_verified must be a boolean',
     );
   }
-  const result = {
+  return {
     first_message_index: Number(body.first_message_index),
     forwarded_count: Number(body.forwarded_count),
     is_verified: body.is_verified,
     session_data: object(body.session_data, 'session_data'),
   };
-  bounded(result, limits.maxkeybytes);
-  return result;
 }
 
 // The spec compares each lower-priority field only after a tie above it.
@@ -578,7 +573,6 @@ export async function drainPairedBackup(
   authority: AuthorityIdentity,
   user: string,
   version: number,
-  limits: Limits,
 ) {
   for (;;) {
     let progressed = false;
@@ -637,7 +631,7 @@ export async function drainPairedBackup(
         rows.push({
           room: entry.room,
           session: entry.session,
-          data: validateBackupSession(entry.body.data, limits),
+          data: validateBackupSession(entry.body.data),
         });
       }
       if (rows.length !== delta.sessions.length) continue;
@@ -660,7 +654,6 @@ export async function drainPairedBackup(
 export async function importPairedBackup(
   conn: Conn,
   operation: RegisterOperation,
-  limits: Limits,
   history?: DomainHistoryProof,
 ) {
   const authority = await tenantAuthority(conn);
@@ -673,7 +666,7 @@ export async function importPairedBackup(
       typeof pos.body.identity !== 'string' ||
       !digestPattern.test(pos.body.identity)
     ) invalid();
-    validateBackupSession(pos.body.data, limits);
+    validateBackupSession(pos.body.data);
   }
   const [account] = await conn.query(
     'SELECT deactivated FROM users WHERE localpart=?',
@@ -684,6 +677,6 @@ export async function importPairedBackup(
     await retainPublication(conn, pos.user, operation.operationId);
   }
   if (account.deactivated !== 1) {
-    await drainPairedBackup(conn, authority, pos.user, pos.version, limits);
+    await drainPairedBackup(conn, authority, pos.user, pos.version);
   }
 }

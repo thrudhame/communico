@@ -246,7 +246,12 @@ function entries(
     }
     bounded([r, s], limits.maxkeybytes);
     limitEntries(result.length + 1, limits.maxkeys);
-    result.push({ room: r, session: s, data: sessionData(value, limits) });
+    const data = sessionData(value);
+    // Apply the existing per-key budget at authorship. Both legacy and paired
+    // replication replay the authenticated, already-admitted fact, not a new
+    // upload subject to the receiving server's current policy.
+    bounded(data, limits.maxkeybytes);
+    result.push({ room: r, session: s, data });
   };
   if (room !== undefined && session !== undefined) add(room, session, input);
   else {
@@ -716,7 +721,6 @@ export async function captureBackupOperations(
 
 function revisionOf(
   operation: RegisterOperation,
-  limits: Limits,
 ): {
   user: string;
   version: number;
@@ -750,7 +754,7 @@ function revisionOf(
       !key[4] ||
       Object.keys(body).join(',') !== 'data' ||
       (body.data !== null &&
-        registerJson(JSON.stringify(sessionData(body.data, limits))) !==
+        registerJson(JSON.stringify(sessionData(body.data))) !==
           registerJson(JSON.stringify(body.data)))
     ) {
       throw new Error('invalid backup session');
@@ -790,13 +794,12 @@ function revisionOf(
 export async function importBackup(
   conn: Conn,
   operation: RegisterOperation,
-  limits: Limits,
   history?: DomainHistoryProof,
 ) {
   if (operation.kind === BACKUP_DELTA_KIND) {
-    return await importPairedBackup(conn, operation, limits, history);
+    return await importPairedBackup(conn, operation, history);
   }
-  const { user, version } = revisionOf(operation, limits);
+  const { user, version } = revisionOf(operation);
   const authority = await requireTenantDomainSource(
     conn,
     operation,
@@ -811,16 +814,15 @@ export async function importBackup(
   if (!account) throw new Error('backup account unavailable');
   if (account.deactivated === 1) return;
   if (!(await currentPairedBackup(conn, user, version))) {
-    await publishBackupRevisions(conn, user, version, limits);
+    await publishBackupRevisions(conn, user, version);
   }
-  await drainPairedBackup(conn, authority, user, version, limits);
+  await drainPairedBackup(conn, authority, user, version);
 }
 
 async function publishBackupRevisions(
   conn: Conn,
   user: string,
   version: number,
-  limits: Limits,
 ) {
   const key = semanticKey(user, String(version));
   const held = await readRegister(conn, key);
@@ -853,7 +855,7 @@ async function publishBackupRevisions(
   }
   visit(held.winner);
   for (const op of revisions) {
-    const revision = revisionOf(op, limits).revision!;
+    const revision = revisionOf(op).revision!;
     const delta: ReturnType<typeof revisionOf>[] = [];
     for (const id of revision.sessions) {
       const [row] = await conn.query(
@@ -866,7 +868,7 @@ async function publishBackupRevisions(
         fact?.operationId === id
       );
       if (!session) return;
-      const fact = revisionOf(session, limits);
+      const fact = revisionOf(session);
       if (
         fact.user !== user || fact.version !== version ||
         fact.data === undefined
