@@ -203,14 +203,27 @@ export async function withRestrictedAdmission<T>(
   nominated?: string,
   before?: (resident: boolean) => Promise<void>,
   absent?: (tx: RoomTx) => T | Promise<T>,
-  options?: { signal?: AbortSignal; check?: (tx: RoomTx) => Promise<void> },
+  options?: {
+    signal?: AbortSignal;
+    check?: (tx: RoomTx) => Promise<void>;
+    // A caller-authenticated, exact receipt bypasses new-work admission.
+    replay?: (tx: RoomTx) => Promise<NonNullable<T> | null>;
+  },
 ): Promise<T> {
   const signal = options?.signal;
   for (let attempt = 0; attempt < 3;) {
     signal?.throwIfAborted();
-    const captured = await room.tx((tx) =>
-      target(tx, user, nominated !== undefined, absent !== undefined)
-    );
+    const captured = await room.tx(async (tx) => {
+      const retained = await options?.replay?.(tx) ?? null;
+      if (retained !== null) return { retained };
+      return await target(
+        tx,
+        user,
+        nominated !== undefined,
+        absent !== undefined,
+      );
+    });
+    if (captured !== null && 'retained' in captured) return captured.retained;
     let proof: Extract<Evidence, { kind: 'joined' }> | null = null;
     let unknown = captured?.unknown ?? false;
     const pending: NonNullable<PreparedRestrictedKnowledge['waitForReady']>[] =
@@ -236,7 +249,12 @@ export async function withRestrictedAdmission<T>(
     const result = await withRoomLock(room.id, async () => {
       let allowedScope: PreparedRestrictedKnowledge | undefined;
       if (before) {
-        const { stay, group } = await room.tx(current);
+        const check = await room.tx(async (tx) => {
+          const retained = await options?.replay?.(tx) ?? null;
+          return retained !== null ? { retained } : await current(tx);
+        });
+        if ('retained' in check) return check.retained;
+        const { stay, group } = check;
         await before(stay !== null && group !== null);
       }
       if (proof !== null) {
@@ -253,6 +271,8 @@ export async function withRestrictedAdmission<T>(
         allowedScope = now.scope;
       }
       return await room.tx(async (tx) => {
+        const retained = await options?.replay?.(tx) ?? null;
+        if (retained !== null) return retained;
         await options?.check?.(tx);
         const now = await target(
           tx,

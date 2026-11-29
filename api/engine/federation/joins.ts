@@ -405,9 +405,9 @@ async function sendMembershipAttempt(
   };
   // A completed protocol operation survives later ACL/membership/key changes.
   // Current request origin/signature checks above still precede the receipt.
-  const retained = await room.tx((tx) =>
-    tx.membershipReceipts.get(operation, inputHash)
-  );
+  const replay = (tx: Parameters<Parameters<typeof room.tx>[0]>[0]) =>
+    tx.membershipReceipts.get(operation, inputHash);
+  const retained = await room.tx(replay);
   if (retained !== null) return () => finish(retained);
   // If an observed receipt disappeared, its existence is not an admission for
   // a second mutation. The normal retained-material collision check ran above.
@@ -431,9 +431,10 @@ async function sendMembershipAttempt(
         throw new MatrixError(403, 'M_FORBIDDEN', String(error));
       });
   const nominated = prepared.pdu.content?.join_authorised_via_users_server;
-  admission?.checkCurrent();
   if (membership === 'join') {
-    await withRestrictedAdmission(
+    const replayed = await withRestrictedAdmission<
+      Record<string, unknown> | undefined
+    >(
       room,
       pdu.sender,
       deps.self,
@@ -449,9 +450,10 @@ async function sendMembershipAttempt(
       typeof nominated === 'string' ? nominated : undefined,
       recheck,
       undefined,
-      { signal: deps.admissionSignal, check: checkJoin },
+      { signal: deps.admissionSignal, check: checkJoin, replay },
     );
-  }
+    if (replayed !== undefined) return () => finish(replayed);
+  } else admission?.checkCurrent();
   admission?.checkCurrent();
   await countersign(prepared.pdu, version, deps.signer);
   // Keys/network stay outside the publication lock. Our freshly added
@@ -463,8 +465,10 @@ async function sendMembershipAttempt(
         : deps.keys.verifyEventSignature(args),
   }, { roomId });
   const publish = async (tx: Parameters<Parameters<typeof room.tx>[0]>[0]) => {
-    const retained = await tx.membershipReceipts.get(operation, inputHash);
-    if (retained !== null) return retained;
+    if (membership !== 'join') {
+      const retained = await replay(tx);
+      if (retained !== null) return retained;
+    }
     if (admission) tx.admit(admission.checkCurrent);
     admission?.checkCurrent();
     const save = async (response: Record<string, unknown>) => {
@@ -561,7 +565,7 @@ async function sendMembershipAttempt(
       typeof nominated === 'string' ? nominated : undefined,
       recheck,
       undefined,
-      { signal: deps.admissionSignal, check: checkJoin },
+      { signal: deps.admissionSignal, check: checkJoin, replay },
     )
     : await withRoomLock(roomId, async () => {
       await recheck();

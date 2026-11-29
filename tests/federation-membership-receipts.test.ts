@@ -869,6 +869,72 @@ Deno.test('completed membership replays survive later ACL changes while new oper
   }
 });
 
+Deno.test('in-flight duplicate send_join replays the receipt committed before an ACL change', async () => {
+  const f = await fixture();
+  const signing = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let duplicate: Promise<unknown> | undefined;
+  try {
+    const deps = await f.deps();
+    const make = async (user: string) => {
+      const template = await makeJoin(
+        f.roomId,
+        user,
+        f.remote.name,
+        ['11'],
+        deps,
+      );
+      return await signTemplate(template.event, f.remote);
+    };
+    const pdu = await make(guest);
+    const fresh = await make('@fresh:' + f.remote.name);
+    const send = (event: typeof pdu, via: InviteDeps) =>
+      sendJoin(
+        f.roomId,
+        String(event.event_id),
+        toWire(event, '11'),
+        f.remote.name,
+        'v2',
+        via,
+      );
+    duplicate = send(pdu, {
+      ...deps,
+      signer: {
+        ...deps.signer,
+        sign: async (bytes) => {
+          signing.resolve();
+          await resume.promise;
+          return await deps.signer.sign(bytes);
+        },
+      },
+    });
+    await Promise.race([signing.promise, duplicate]);
+    const retained = await send(pdu, deps);
+    const acl = await sendLocal(await f.room(), {
+      type: 'm.room.server_acl',
+      state_key: '',
+      sender: creator,
+      content: { allow: ['*'], deny: [f.remote.name] },
+      origin_server_ts: Date.now(),
+    }, deps.signer);
+    assertEquals(acl.standing, 'accepted');
+    const head = await f.changes();
+    resume.resolve();
+    assertEquals(await duplicate, retained);
+    const denied = await assertRejects(
+      () => send(fresh, deps),
+      MatrixError,
+      'server denied by room ACL',
+    );
+    assertEquals(denied.status, 403);
+    assertEquals(await f.changes(), head);
+  } finally {
+    resume.resolve();
+    await duplicate?.catch(() => {});
+    await f.close();
+  }
+});
+
 Deno.test('membership receipts reject changed full material under a retained event identity', async () => {
   const f = await fixture();
   try {
