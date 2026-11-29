@@ -567,19 +567,22 @@ export class DeviceOperations {
           : 0,
       };
     });
-    if (prior) {
-      const { publicKeysChanged, ...result } = object(prior.result);
+    // Both fresh commits and exact receipt replays publish the local effects;
+    // these hints are not part of the journal result sent to the peer.
+    const complete = async (receipt: unknown, projectionRevision: number) => {
+      const { keyPoolChanged, publicKeysChanged, ...result } = object(receipt);
       await tenantChangesCommitted(
         this.store,
         this.tenant.serverName,
         projectionRevision,
-        false,
+        keyPoolChanged === true,
         'replica',
         publicKeysChanged === true,
       );
       await journal.complete(peer, stream, record, result);
       return true;
-    }
+    };
+    if (prior) return await complete(prior.result, projectionRevision);
     const server = await this.store.server();
     const unchanged = signingFence(server);
     const grant = await this.binding(pairing),
@@ -638,6 +641,7 @@ export class DeviceOperations {
           record,
           async () => {
             const keyCut = await keyChangesCut(conn);
+            let keyPoolChanged = false;
             if (view.kind === 'key-bootstrap') {
               await retainKeyBootstrap(
                 conn,
@@ -646,7 +650,7 @@ export class DeviceOperations {
                 record.hash,
               );
             } else if (view.kind === 'device-fallback') {
-              await importFallbackFact(
+              keyPoolChanged = await importFallbackFact(
                 conn,
                 view.localpart,
                 view.source,
@@ -702,25 +706,15 @@ export class DeviceOperations {
               conn,
               keyCut,
             );
-            return { result: { ...result, publicKeysChanged } };
+            return { result: { ...result, publicKeysChanged, keyPoolChanged } };
           },
         );
         // The connection retains authority through native COMMIT.
         return applied;
       },
     );
-    const { publicKeysChanged, ...result } = application.result;
-    await tenantChangesCommitted(
-      this.store,
-      this.tenant.serverName,
-      application.projectionRevision,
-      false,
-      'replica',
-      publicKeysChanged,
-    );
     // Completion cannot retroactively revoke admitted work. After ACK loss,
     // only the exact durable receipt can take this path, including cold replay.
-    await journal.complete(peer, stream, record, result);
-    return true;
+    return await complete(application.result, application.projectionRevision);
   }
 }

@@ -309,14 +309,15 @@ export async function claimPublishedFallback(
   return { [algorithm + ':' + spare.id]: spare.key };
 }
 
-/** Authenticated link application. A use never inserts into the owner's pool. */
+/** Authenticated link application. Returns whether the owner's pool changed.
+ * A use never inserts into that pool. */
 export async function importFallbackFact(
   conn: Conn,
   localpart: string,
   source: string,
   fact: FallbackFact,
   confirmed: boolean,
-) {
+): Promise<boolean> {
   const owner = await tenantAuthority(conn);
   if (!owner) {
     throw new MatrixError(
@@ -331,18 +332,18 @@ export async function importFallbackFact(
       fact.homeIncarnation !== owner.homeIncarnation
     ) invalid();
     await retain(conn, localpart, fact, confirmed);
-    return;
+    return false;
   }
   if (owner.node !== 'home' || source !== owner.edgeNode) invalid();
-  if (fact.homeIncarnation !== owner.incarnation) return;
+  if (fact.homeIncarnation !== owner.incarnation) return false;
   const creation = await registryDevice(conn, localpart, fact.deviceId);
   if (
     creation?.id !== fact.deviceIncarnation || creation.node !== 'home' ||
     creation.incarnation !== owner.incarnation ||
     !await deviceExists(conn, fact.deviceId, localpart)
-  ) return;
+  ) return false;
   const device = await deviceById(conn, fact.deviceId, localpart);
-  if (!device) return;
+  if (!device) return false;
   const identity = {
     localpart,
     deviceId: fact.deviceId,
@@ -353,13 +354,13 @@ export async function importFallbackFact(
     publication?.revision !== fact.revision ||
     publication.spare?.id !== fact.id ||
     digest(publication.spare) !== fact.hash
-  ) return;
+  ) return false;
   const spare = await activeSpare(conn, identity);
-  if (!spare || digest(spare) !== fact.hash) return;
-  if (
-    await conn.execute(
-      'UPDATE fallback_keys SET used=1 WHERE localpart=? AND device_id=? AND generation=? AND algorithm=? AND used=0',
-      [localpart, fact.deviceId, device.generation, algorithm],
-    )
-  ) await poolChanged(conn, identity);
+  if (!spare || digest(spare) !== fact.hash) return false;
+  const changed = await conn.execute(
+    'UPDATE fallback_keys SET used=1 WHERE localpart=? AND device_id=? AND generation=? AND algorithm=? AND used=0',
+    [localpart, fact.deviceId, device.generation, algorithm],
+  ) > 0;
+  if (changed) await poolChanged(conn, identity);
+  return changed;
 }
