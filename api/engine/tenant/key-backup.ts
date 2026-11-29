@@ -246,7 +246,12 @@ function entries(
     }
     bounded([r, s], limits.maxkeybytes);
     limitEntries(result.length + 1, limits.maxkeys);
-    result.push({ room: r, session: s, data: sessionData(value, limits) });
+    const data = sessionData(value);
+    // Apply the existing per-key budget at authorship. Both legacy and paired
+    // replication replay the authenticated, already-admitted fact, not a new
+    // upload subject to the receiving server's current policy.
+    bounded(data, limits.maxkeybytes);
+    result.push({ room: r, session: s, data });
   };
   if (room !== undefined && session !== undefined) add(room, session, input);
   else {
@@ -412,10 +417,13 @@ export async function backupKeys(
       if (fact) sessions.push(fact.operation.operationId);
     }
   } else {
-    const rows = await conn.query(
-      'SELECT room_id,session_id,payload FROM backup_sessions WHERE ' + where +
-        ' ORDER BY room_id,session_id' + (paired ? '' : ' LIMIT ?'),
-      paired ? args : [...args, limits.maxbackupsessions + 1],
+    const rows = await backupRows(
+      conn,
+      user,
+      row.version_no,
+      room,
+      session,
+      paired ? undefined : limits.maxbackupsessions + 1,
     );
     if (!paired) limitEntries(rows.length, limits.maxbackupsessions);
     if (session !== undefined) {
@@ -466,50 +474,39 @@ export async function clearBackup(conn: Conn, user: string): Promise<void> {
   );
 }
 
-/** Serialize whole/room restores by primary-key cursor inside the caller's
- * one read transaction. No history-sized materialization or restore cap. */
-export async function* streamBackupKeys(
+function backupRows(
+  conn: Conn,
+  user: string,
+  version: number,
+  room?: string,
+  session?: string,
+  limit?: number,
+) {
+  return conn.query(
+    'SELECT room_id,session_id,payload FROM backup_sessions WHERE localpart=? AND version_no=?' +
+      (room === undefined ? '' : ' AND room_id=?') +
+      (session === undefined ? '' : ' AND session_id=?') +
+      ' ORDER BY room_id,session_id' + (limit === undefined ? '' : ' LIMIT ?'),
+    [user, version, ...[room, session, limit].filter((v) => v !== undefined)],
+  );
+}
+
+export type BackupRestoreRows = Awaited<ReturnType<typeof backupRows>>;
+
+/** Capture the paired whole/room restore in the authorized read transaction.
+ * The caller can encode these detached rows after releasing database admission. */
+export async function captureBackupRestore(
   conn: Conn,
   user: string,
   version: string,
   room?: string,
-): AsyncGenerator<string> {
+): Promise<BackupRestoreRows | undefined> {
+  if (!(await currentPairedBackup(conn, user, versionNumber(version)))) {
+    return undefined;
+  }
   const row = await versionRow(conn, user, version);
   if (row.deleted) throw missing();
-  let after: [string, string] = [room ?? '', ''];
-  let openRoom: string | undefined;
-  let hasSession = false;
-  yield room === undefined ? '{"rooms":{' : '{"sessions":{';
-  for (;;) {
-    const rows = await conn.query(
-      'SELECT room_id,session_id,payload FROM backup_sessions WHERE localpart=? AND version_no=? AND (room_id,session_id) > (?,?)' +
-        (room === undefined ? '' : ' AND room_id=?') +
-        ' ORDER BY room_id,session_id LIMIT 32',
-      [user, row.version_no, ...after, ...(room === undefined ? [] : [room])],
-    );
-    if (!rows.length) break;
-    for (const row of rows) {
-      after = [String(row.room_id), String(row.session_id)];
-      if (room === undefined && after[0] !== openRoom) {
-        yield (openRoom === undefined ? '' : '}},') + JSON.stringify(after[0]) +
-          ':{"sessions":{';
-        openRoom = after[0];
-        hasSession = false;
-      }
-      yield (hasSession ? ',' : '') + JSON.stringify(after[1]) + ':' +
-        String(row.payload);
-      hasSession = true;
-    }
-  }
-  yield (openRoom === undefined ? '' : '}}') + '}}';
-}
-
-export async function hasStreamedBackup(
-  conn: Conn,
-  user: string,
-  version: string,
-) {
-  return await currentPairedBackup(conn, user, versionNumber(version));
+  return await backupRows(conn, user, row.version_no, room);
 }
 
 function semanticKey(user: string, version: string) {
@@ -716,7 +713,6 @@ export async function captureBackupOperations(
 
 function revisionOf(
   operation: RegisterOperation,
-  limits: Limits,
 ): {
   user: string;
   version: number;
@@ -750,7 +746,7 @@ function revisionOf(
       !key[4] ||
       Object.keys(body).join(',') !== 'data' ||
       (body.data !== null &&
-        registerJson(JSON.stringify(sessionData(body.data, limits))) !==
+        registerJson(JSON.stringify(sessionData(body.data))) !==
           registerJson(JSON.stringify(body.data)))
     ) {
       throw new Error('invalid backup session');
@@ -790,13 +786,12 @@ function revisionOf(
 export async function importBackup(
   conn: Conn,
   operation: RegisterOperation,
-  limits: Limits,
   history?: DomainHistoryProof,
 ) {
   if (operation.kind === BACKUP_DELTA_KIND) {
-    return await importPairedBackup(conn, operation, limits, history);
+    return await importPairedBackup(conn, operation, history);
   }
-  const { user, version } = revisionOf(operation, limits);
+  const { user, version } = revisionOf(operation);
   const authority = await requireTenantDomainSource(
     conn,
     operation,
@@ -811,16 +806,15 @@ export async function importBackup(
   if (!account) throw new Error('backup account unavailable');
   if (account.deactivated === 1) return;
   if (!(await currentPairedBackup(conn, user, version))) {
-    await publishBackupRevisions(conn, user, version, limits);
+    await publishBackupRevisions(conn, user, version);
   }
-  await drainPairedBackup(conn, authority, user, version, limits);
+  await drainPairedBackup(conn, authority, user, version);
 }
 
 async function publishBackupRevisions(
   conn: Conn,
   user: string,
   version: number,
-  limits: Limits,
 ) {
   const key = semanticKey(user, String(version));
   const held = await readRegister(conn, key);
@@ -853,7 +847,7 @@ async function publishBackupRevisions(
   }
   visit(held.winner);
   for (const op of revisions) {
-    const revision = revisionOf(op, limits).revision!;
+    const revision = revisionOf(op).revision!;
     const delta: ReturnType<typeof revisionOf>[] = [];
     for (const id of revision.sessions) {
       const [row] = await conn.query(
@@ -866,7 +860,7 @@ async function publishBackupRevisions(
         fact?.operationId === id
       );
       if (!session) return;
-      const fact = revisionOf(session, limits);
+      const fact = revisionOf(session);
       if (
         fact.user !== user || fact.version !== version ||
         fact.data === undefined

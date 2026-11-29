@@ -204,12 +204,15 @@ function bind(
       import: (
         operation: import('#engine/facade/registers.ts').RegisterOperation,
         history?: import('#engine/facade/domain-control.ts').DomainHistoryProof,
-      ) => keyBackup.importBackup(conn, operation, config().e2ee, history),
+      ) => keyBackup.importBackup(conn, operation, history),
       restore: async (localpart: string, version: string, room?: string) => {
         await authorize({ kind: 'domain-read', localpart, feature: 'backups' });
-        return await keyBackup.hasStreamedBackup(conn, localpart, version)
-          ? keyBackup.streamBackupKeys(conn, localpart, version, room)
-          : undefined;
+        return await keyBackup.captureBackupRestore(
+          conn,
+          localpart,
+          version,
+          room,
+        );
       },
       version: async (
         localpart: string,

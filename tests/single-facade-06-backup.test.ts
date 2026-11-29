@@ -44,6 +44,11 @@ Deno.test('06-backup: the facade accepts and restores a session with home stoppe
       JSON.stringify({ session_key: exported.export_session(0) }),
     ),
   };
+  // Home initially allows entries larger than the facade's upload limit.
+  const homeKey = {
+    ...key,
+    session_data: { ...key.session_data, extension: 'x'.repeat(2048) },
+  };
   const credentials = { username: 'owner', password: 'backup-password' };
   async function request(
     port: number,
@@ -68,6 +73,8 @@ Deno.test('06-backup: the facade accepts and restores a session with home stoppe
   }
   let home: Awaited<ReturnType<typeof facadeProcess>> | undefined;
   let edge: Awaited<ReturnType<typeof facadeProcess>> | undefined;
+  let failure: { error: unknown } | undefined;
+  let cleanup: AggregateError | undefined;
   try {
     for (const side of ['home', 'facade']) {
       await Deno.writeTextFile(
@@ -75,7 +82,10 @@ Deno.test('06-backup: the facade accepts and restores a session with home stoppe
         `[server]\nname="${server}"\nrole="${side}"\nport=0\n` +
           `[store]\ndir="${tls.dir}/${side}-store"\n` +
           `[admin]\nsocket="${socket(side)}"\n` +
-          `[e2ee]\nmaxbackupsessions=2\nmaxbackupbytes=1024\n` +
+          `[e2ee]\nmaxbackupsessions=2\nmaxbackupbytes=${
+            side === 'home' ? 8192 : 1024
+          }\n` +
+          `maxkeybytes=${side === 'home' ? 65536 : 2048}\n` +
           `[media]\nroot="${tls.dir}/${side}-media"\n` +
           `[federation]\nenabled=true\nport=0\ncert="${tls.dir}/${side}.crt"\nkey="${tls.dir}/${side}.key"\n` +
           `[facade]\nphase="f2"\nnodeid="${node}"\nurl="https://127.0.0.1:0"\nlinkport=0\nlinkcert="${tls.dir}/${side}.crt"\nlinkkey="${tls.dir}/${side}.key"\nlinkcacerts=["${tls.dir}/ca.crt"]\npollseconds=1\nreconnectmaxseconds=1\n` +
@@ -122,7 +132,7 @@ Deno.test('06-backup: the facade accepts and restores a session with home stoppe
         homePort,
         `room_keys/keys/${roomPath}/home-session?version=${version}`,
         'PUT',
-        key,
+        homeKey,
         enrolled.body.access_token,
       )).status,
       200,
@@ -186,6 +196,17 @@ Deno.test('06-backup: the facade accepts and restores a session with home stoppe
     const path = `room_keys/keys/${roomPath}/${
       encodeURIComponent(roomKey.session_id())
     }?version=${version}`;
+    assertEquals(
+      (await request(edgePort, path, 'PUT', homeKey, token)).status,
+      413,
+    );
+    assertEquals(
+      (await request(edgePort, path, 'PUT', {
+        ...key,
+        is_verified: 'not a boolean',
+      }, token)).status,
+      400,
+    );
     const upload = await request(edgePort, path, 'PUT', key, token);
     assertEquals(
       upload.status,
@@ -228,10 +249,25 @@ Deno.test('06-backup: the facade accepts and restores a session with home stoppe
       Object.keys(edgeRestore.body.rooms[room].sessions).sort(),
       [roomKey.session_id(), 'home-session', 'second', 'third'].sort(),
     );
+    assertEquals(
+      edgeRestore.body.rooms[room].sessions['home-session'],
+      homeKey,
+    );
 
+    // Reopen the receiving home with a tighter local client upload policy.
+    await Deno.writeTextFile(
+      file('home'),
+      (await Deno.readTextFile(file('home')))
+        .replace('maxbackupbytes=8192', 'maxbackupbytes=1024')
+        .replace('maxkeybytes=65536', 'maxkeybytes=256'),
+    );
     home = await facadeProcess(file('home'), 'federation: enabled');
     const newHomePort = await home.port('client');
     const homeToken = enrolled.body.access_token;
+    assertEquals(
+      (await request(newHomePort, path, 'PUT', key, homeToken)).status,
+      413,
+    );
     const deadline = Date.now() + 30_000;
     for (;;) {
       const current = await request(
@@ -260,16 +296,16 @@ Deno.test('06-backup: the facade accepts and restores a session with home stoppe
       }, homeToken)).status,
       200,
     );
-    assertEquals(
-      (await request(
-        newHomePort,
-        'room_keys/version',
-        'GET',
-        undefined,
-        homeToken,
-      )).body.etag,
-      third.body.etag,
+    const revised = await request(
+      newHomePort,
+      'room_keys/version',
+      'GET',
+      undefined,
+      homeToken,
     );
+    assertEquals(revised.status, 200);
+    assertEquals(revised.body.auth_data.public_key, replacementPublicKey);
+    assertEquals(revised.body.etag, third.body.etag);
     const homeRestore = await request(
       newHomePort,
       all,
@@ -286,19 +322,31 @@ Deno.test('06-backup: the facade accepts and restores a session with home stoppe
       ).session_key,
     );
     assertEquals(restoredGroup.decrypt(roomCiphertext).plaintext, content);
+  } catch (error) {
+    failure = { error };
   } finally {
-    await edge?.stop();
-    await home?.stop();
-    await Deno.remove(tls.dir, { recursive: true });
-    for (
-      const olm of [
-        roomKey,
-        exported,
-        recovery,
-        replacement,
-        encryption,
-        restoredGroup,
-      ]
-    ) olm.free();
+    const stops = await Promise.allSettled([
+      Promise.resolve().then(() => edge?.stop()),
+      Promise.resolve().then(() => home?.stop()),
+    ]);
+    const resources = await Promise.allSettled([
+      Deno.remove(tls.dir, { recursive: true }),
+      ...[roomKey, exported, recovery, replacement, encryption, restoredGroup]
+        .map((olm) => Promise.resolve().then(() => olm.free())),
+    ]);
+    const errors = [...stops, ...resources].flatMap((result) =>
+      result.status === 'rejected' ? [result.reason] : []
+    );
+    if (errors.length) {
+      cleanup = new AggregateError(
+        errors,
+        'backup fixture cleanup failed',
+      );
+    }
   }
+  if (failure) {
+    if (cleanup) console.error(cleanup);
+    throw failure.error;
+  }
+  if (cleanup) throw cleanup;
 });
