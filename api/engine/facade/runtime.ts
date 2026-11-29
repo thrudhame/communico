@@ -55,11 +55,7 @@ import { acceptIngressEdu } from './ingress-edus.ts';
 import type { TransactionDeps } from '#engine/federation/transactions.ts';
 import type { Stream } from './protocol.ts';
 import { EgressOwner } from './egress.ts';
-import {
-  dispatchBatch,
-  type Sender,
-  startSender,
-} from '#engine/federation/sender.ts';
+import { dispatchBatch, startSender } from '#engine/federation/sender.ts';
 import { projectTenant } from '#engine/server/project-tenant.ts';
 import { startNotificationHistory } from '#engine/server/notification-history.ts';
 import { type PushSender, startPushSender } from '#engine/push/sender.ts';
@@ -211,17 +207,28 @@ export async function openFacadeRuntime(
   let node: NodeIdentity | undefined;
   let tenant: Tenant | undefined;
   let mediaWants: FacadeMediaWants | undefined;
+  const requireReadScope = async (scope: string, allowAbsent?: boolean) =>
+    await new DirectoryReplicas(
+      server,
+      await pairings(),
+      identity.server,
+    ).requireReadScope(scope, allowAbsent);
   const devicePublished = async (user: string, id: number) => {
     const { localpart, server } = splitId(user);
     if (!user.startsWith('@') || !localpart || server !== identity.server) {
       return false;
     }
     try {
+      // The wire receipt has to be backed by the same applied scope that
+      // /user/devices can serve, not a received-but-unpublished suffix.
+      await requireReadScope('public:' + user);
       return await tenant?.tx((tx) =>
         tx.e2ee.coversDevicePublication(localpart, user, id)
       ) ?? false;
     } catch (error) {
-      if (error instanceof MatrixError && error.status === 503) return false;
+      if (error instanceof MatrixError && [404, 503].includes(error.status)) {
+        return false;
+      }
       throw error;
     }
   };
@@ -237,7 +244,17 @@ export async function openFacadeRuntime(
   let profileFanout: ReturnType<typeof startProfileFanout> | undefined;
   let deviceLists: DeviceListService | undefined;
   let deviceEdus: EduState | undefined;
-  let sender: Sender | undefined;
+  let sender: ReturnType<typeof startSender> | undefined;
+  let egressLoss: { pairing: string; dispose(): void } | undefined;
+  const watchEgressLoss = (pairing: string) => {
+    if (!sender || egressLoss?.pairing === pairing) return;
+    egressLoss?.dispose();
+    egressLoss = {
+      pairing,
+      dispose: authHealth.onDeliveryLoss(pairing, () => sender?.wakePending()),
+    };
+    sender.wakePending();
+  };
   let pushSender: Promise<PushSender> | undefined;
   let delayedEvents: DelayedEvents | undefined;
   let closed: Promise<void> | undefined;
@@ -350,6 +367,8 @@ export async function openFacadeRuntime(
       grant = await owner.active();
     } catch (error) {
       if (error instanceof LinkError && error.code === 'LINK_UNPAIRED') {
+        egressLoss?.dispose();
+        egressLoss = undefined;
         mediaCache.bindOriginals(undefined);
         await releaseRoomExports();
         return;
@@ -373,6 +392,7 @@ export async function openFacadeRuntime(
         : undefined,
     );
     if (closed) return;
+    watchEgressLoss(grant.body.transcript.body.context.id);
     if (caps.service('media')) {
       const pairing = grant.body.transcript.body.context.id;
       mediaCache.bindOriginals(pairing);
@@ -656,6 +676,13 @@ export async function openFacadeRuntime(
       changed: (stream) => {
         readiness.applied(stream.incarnation, stream.stream);
         notices.changed();
+        if (stream.stream.startsWith('egress:')) {
+          sender?.wake(stream.stream.slice('egress:'.length));
+        } else if (
+          stream.stream === 'directory' ||
+          stream.stream.startsWith('public:') ||
+          stream.stream.startsWith('auth:') || isKeyStream(stream)
+        ) sender?.wakePending();
       },
       failed: (error, stream, after) => {
         if (
@@ -695,6 +722,8 @@ export async function openFacadeRuntime(
       async () => {
         const service = sender;
         sender = undefined;
+        egressLoss?.dispose();
+        egressLoss = undefined;
         await service?.stop();
       },
       async () => {
@@ -783,6 +812,7 @@ export async function openFacadeRuntime(
       const authority = await keyOwner();
       const signer = authority.requestSigner();
       const binding = await pairings();
+      const grant = await binding.active();
       if (closed || !tenant) {
         throw new MatrixError(
           503,
@@ -796,14 +826,16 @@ export async function openFacadeRuntime(
         binding,
         (envelope) => dispatchBatch(server, signer, envelope),
         devicePublished,
+        (pairing) => !authHealth.canDeliver(pairing),
       );
       sender = startSender({
         store,
         signer,
-        dispatch: (envelope) => owner.dispatchLocal(envelope),
+        ...owner.localDelivery(),
         onDelivered: () => projectTenant(store, identity.server),
       });
       const performingSender = sender;
+      watchEgressLoss(grant.body.transcript.body.context.id);
       const inviteDeps: InviteDeps = {
         store,
         server,
@@ -925,13 +957,7 @@ export async function openFacadeRuntime(
       );
       return rows.length !== 0;
     },
-    async requireReadScope(scope: string, allowAbsent?: boolean) {
-      return await new DirectoryReplicas(
-        server,
-        await pairings(),
-        identity.server,
-      ).requireReadScope(scope, allowAbsent);
-    },
+    requireReadScope,
     async rankedDirectoryPage(
       offset: number,
       limit: number,

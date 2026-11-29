@@ -18,6 +18,17 @@ export type DispatchEnvelope = Pick<FrozenBatch, 'txnId' | 'body'> & {
 };
 export type Dispatch = (envelope: DispatchEnvelope) => Promise<unknown>;
 
+/** A local prerequisite can suspend an ordered stream without occupying a
+ * transaction slot. The queue retains the source until successful delivery. */
+export type EduAdmission = (edu: ReliableEdu) => {
+  stream: string;
+  ready(): Promise<boolean>;
+} | null;
+
+/** Only a dispatch owner that atomically retired an ungranted frozen batch
+ * may signal that it is safe to select a new envelope. */
+export class UnattemptedBatch extends Error {}
+
 export async function enqueueEdu(
   tx: Conn,
   source: string,
@@ -47,15 +58,47 @@ export async function pendingEdus(
   server: Database,
   destination: string,
   limit: number,
+  admission?: EduAdmission,
 ): Promise<ReliableEdu[]> {
-  return (await server.query(
-    "SELECT source,edu_type,payload FROM edu_outbox WHERE destination=? AND state='pending' ORDER BY enqueue_pos LIMIT ?",
-    [destination, limit],
-  )).map((row) => ({
-    source: String(row.source),
-    edu_type: String(row.edu_type),
-    content: JSON.parse(String(row.payload)),
-  }));
+  const ready: ReliableEdu[] = [];
+  const deferred = new Set<string>();
+  // Bound one scan to the work already visible here. Wakes latch concurrent
+  // appends, even when every row in this scan was deferred.
+  const through = admission
+    ? Number(
+      (await server.query(
+        "SELECT MAX(enqueue_pos) AS pos FROM edu_outbox WHERE destination=? AND state='pending'",
+        [destination],
+      ))[0].pos ?? 0,
+    )
+    : Number.MAX_SAFE_INTEGER;
+  let after = 0;
+  while (ready.length < limit) {
+    const page = await server.query(
+      "SELECT source,edu_type,payload,enqueue_pos FROM edu_outbox WHERE destination=? AND state='pending' AND enqueue_pos>? AND enqueue_pos<=? ORDER BY enqueue_pos LIMIT ?",
+      [destination, after, through, limit],
+    );
+    for (const row of page) {
+      const edu = {
+        source: String(row.source),
+        edu_type: String(row.edu_type),
+        content: JSON.parse(String(row.payload)),
+      };
+      const dependency = admission?.(edu);
+      if (dependency) {
+        if (deferred.has(dependency.stream)) continue;
+        if (!await dependency.ready()) {
+          deferred.add(dependency.stream);
+          continue;
+        }
+      }
+      ready.push(edu);
+      if (ready.length === limit) return ready;
+    }
+    if (page.length < limit) break;
+    after = Number(page[page.length - 1].enqueue_pos);
+  }
+  return ready;
 }
 
 async function current(
@@ -131,6 +174,18 @@ export async function freezeBatch(
     );
     return true;
   });
+}
+
+/** Caller owns the proof this envelope never got a dispatch grant. Retire its
+ * derived selection, not the underlying room or durable EDU obligations. */
+export async function retireUngrantableBatch(
+  tx: Conn,
+  envelope: DispatchEnvelope,
+): Promise<boolean> {
+  return await tx.execute(
+    'DELETE FROM federation_batches WHERE destination=? AND txn_id=? AND body=?',
+    [envelope.destination, envelope.txnId, envelope.body],
+  ) === 1;
 }
 
 export async function deliveryTurn(
