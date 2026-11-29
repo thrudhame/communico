@@ -12,7 +12,7 @@ import { projectAfterWrite } from '#engine/room/hooks.ts';
 import { withRoomLock } from '#engine/room/lock.ts';
 import { assertAcl } from '#engine/room/acl.ts';
 import { getRulebook } from '#engine/rulebook/index.ts';
-import type { InviteDeps } from './invites.ts';
+import type { InviteDeps, MembershipAdmissionDeps } from './invites.ts';
 import { countersign } from './invites.ts';
 import { domainOf, toWire } from './pdu.ts';
 import {
@@ -58,8 +58,6 @@ async function membershipRoom(
     throw error;
   }
 }
-
-type MembershipAdmissionDeps = InviteDeps & { admissionSignal?: AbortSignal };
 
 function template(
   roomId: string,
