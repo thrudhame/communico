@@ -1603,6 +1603,99 @@ for (const phase of ['new application', 'cold replay']) {
   });
 }
 
+Deno.test('fallback use: home publishes a private pool wake on commit and ACK retry', async () => {
+  const f = await fixture();
+  const notices: [string, boolean][] = [];
+  const stop = onTenantStream((store, tenant, source, publicKeysChanged) => {
+    if (store === f.home && tenant === f.ht.serverName) {
+      notices.push([source, publicKeysChanged]);
+    }
+  });
+  try {
+    const user = '@alice:logical.test', algorithm = 'signed_curve25519';
+    const pair = await generateSigningKeypair() as CryptoKeyPair;
+    const signingId = 'ed25519:LAN';
+    const keys = {
+      user_id: user,
+      device_id: 'LAN',
+      algorithms: [],
+      keys: {
+        [signingId]: b64encodeStd(await exportPublicKeyRaw(pair.publicKey)),
+      },
+    };
+    const spare = {
+      key: b64encodeStd(crypto.getRandomValues(new Uint8Array(32))),
+      fallback: true,
+    };
+    await signJson(keys, user, signingId, pair.privateKey);
+    await signJson(spare, user, signingId, pair.privateKey);
+    const device = await deviceIdentity(f.ht, 'alice', 'LAN');
+    await f.ht.tx((tx) =>
+      tx.e2ee.upload(
+        device,
+        validateUpload(
+          {
+            device_keys: keys,
+            fallback_keys: { [algorithm + ':spare']: spare },
+          },
+          user,
+          'LAN',
+          config().e2ee,
+        ),
+      )
+    );
+    const publications = await f.hs.exportChanges('alice', f.bundle.id, true);
+    for (
+      const record of publications.filter((r) => r.type === 'device-fallback')
+    ) {
+      await f.ej.receive('home', [record]);
+      await f.es.apply(f.ej, record);
+    }
+    const claimed = await f.et.tx((tx) =>
+      tx.e2ee.claim('alice', 'LAN', algorithm)
+    );
+    assertEquals(claimed, { [algorithm + ':spare']: spare });
+    const use = (await f.es.exportChanges('alice')).find((r) =>
+      r.type === 'device-fallback'
+    );
+    assert(use);
+    await f.hj.receive('edge_a', [use]);
+    const status = () => f.ht.tx((tx) => tx.e2ee.status(device));
+    const before = await status();
+    assertEquals(before.unused, [algorithm]);
+    notices.length = 0;
+    const complete = f.hj.complete.bind(f.hj);
+    f.hj.complete = () => Promise.reject(new Error('fallback ACK loss'));
+    const apply = () => f.hs.apply(f.hj, use, f.bundle.id);
+    await assertRejects(apply, Error, 'fallback ACK loss');
+    const after = await status();
+    assertEquals(after.unused, []);
+    assertEquals(after.seq, before.seq + 1);
+    assertEquals(
+      notices,
+      [['replica', false]],
+      'pool change must wake sync without public key news',
+    );
+
+    f.hj.complete = complete;
+    assertEquals(await apply(), true);
+    assertEquals(notices, [['replica', false], ['replica', false]]);
+    assertEquals(await status(), after);
+    const [completion] = await (await f.home.server()).query(
+      "SELECT result_json FROM facade_records WHERE direction='in' AND operation_id=?",
+      [use.operationId],
+    );
+    assertEquals(JSON.parse(String(completion.result_json)), {
+      operationId: use.operationId,
+    });
+    assertEquals(await apply(), false);
+    assertEquals(notices.length, 2);
+  } finally {
+    stop();
+    await f.close();
+  }
+});
+
 Deno.test('imported key news: rollback has no intent or wake; committed ACK loss cold-replays one consumer publication', async () => {
   const f = await fixture();
   let watched = f.edge;

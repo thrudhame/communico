@@ -22,6 +22,15 @@ import {
 
 type Direction = 'in' | 'out';
 export type Heads = Stream & { received: Cut; applied: Cut };
+export const FALLBACK_RESTORE_CUT_SQL =
+  'ALTER TABLE facade_streams ADD COLUMN fallback_restore_received INTEGER NOT NULL DEFAULT 0';
+
+/** Applying an unfinished archived record is not a fresh home delivery. */
+export async function fenceRestoredFallbackReceipts(conn: Conn): Promise<void> {
+  await conn.execute(
+    "UPDATE facade_streams SET fallback_restore_received=received WHERE peer='home' AND direction='in' AND source='home' AND stream LIKE 'device-fallback:@%' AND received<>fallback_restore_received",
+  );
+}
 type ReceiveFence = Map<string, { revision: number; writing: number }>;
 const receiveFences = new Map<string, WeakRef<ReceiveFence>>();
 const collectedFences = new FinalizationRegistry<string>((path) => {
@@ -217,6 +226,14 @@ export class Journal {
 
   heads(peer: string, direction: Direction, stream: Stream): Promise<Heads> {
     return this.db.tx((conn) => headsInTx(conn, peer, direction, stream));
+  }
+
+  async isArchivedFallbackReceipt(peer: string, record: LinkRecord) {
+    const [row] = await this.db.query(
+      'SELECT fallback_restore_received FROM facade_streams WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=?',
+      key(peer, 'in', record),
+    );
+    return record.sequence <= Number(row?.fallback_restore_received ?? 0);
   }
 
   async streams(peer: string, direction: Direction): Promise<Heads[]> {

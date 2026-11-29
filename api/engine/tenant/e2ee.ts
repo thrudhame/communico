@@ -16,7 +16,15 @@ import {
 import { signatureView } from '#engine/tenant/signature-view.ts';
 import { readPublicReplica } from './public-replica.ts';
 import { createHash } from 'node:crypto';
-import { assertDeviceOwner } from '#engine/tenant/session-authority.ts';
+import {
+  assertDeviceOwner,
+  registryDevice,
+  tenantAuthority,
+} from '#engine/tenant/session-authority.ts';
+import {
+  claimPublishedFallback,
+  refreshFallbackPublication,
+} from './fallback-publications.ts';
 import { publicDeviceKeys } from '#engine/tenant/device-operations.ts';
 import { checkpointDeviceSnapshot } from '#engine/tenant/device-stream.ts';
 
@@ -274,6 +282,9 @@ export async function uploadKeys(
     input.limits.maxonetimekeys,
   );
   bounded(status, input.limits.maxrequestbytes);
+  if (input.device !== null || input.fallbacks.length) {
+    await refreshFallbackPublication(conn, device);
+  }
   if (changed) await poolChanged(conn, device);
   return status.counts;
 }
@@ -506,6 +517,25 @@ export async function claimKey(
   algorithm: string,
 ): Promise<Json | null> {
   if (!await deviceExists(conn, deviceId, localpart)) return null;
+  const owner = await tenantAuthority(conn);
+  const creation = owner && await registryDevice(conn, localpart, deviceId);
+  if (
+    owner && owner.node !== 'home' && creation?.node === 'home' &&
+    creation.incarnation === owner.homeIncarnation
+  ) {
+    const spare = await claimPublishedFallback(
+      conn,
+      localpart,
+      {
+        deviceId,
+        deviceIncarnation: creation.id,
+        homeIncarnation: owner.homeIncarnation,
+      },
+      algorithm,
+      owner.incarnation,
+    );
+    if (spare) return spare;
+  }
   await assertDeviceOwner(conn, localpart, deviceId);
   const row = await deviceById(conn, deviceId, localpart);
   if (row === null) return null;

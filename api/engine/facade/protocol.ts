@@ -118,6 +118,10 @@ export const DEVICE_PUBLICATION_CAPABILITY: Capability = {
   type: 'device-publication',
   version: 1,
 };
+export const DEVICE_FALLBACK_CAPABILITY: Capability = {
+  type: 'device-fallback',
+  version: 1,
+};
 export const KEY_BOOTSTRAP_V2_CAPABILITY: Capability = {
   type: 'key-bootstrap',
   version: 2,
@@ -172,6 +176,7 @@ export const LINK_SUPPORTED: readonly Capability[] = [
   KEY_BOOTSTRAP_CAPABILITY,
   KEY_HISTORY_CAPABILITY,
   DEVICE_PUBLICATION_CAPABILITY,
+  DEVICE_FALLBACK_CAPABILITY,
   KEY_BOOTSTRAP_V2_CAPABILITY,
   KEY_HISTORY_V2_CAPABILITY,
   TO_DEVICE_CAPABILITY,

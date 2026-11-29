@@ -50,6 +50,10 @@ import {
 } from '#engine/tenant/backup-accounting.ts';
 import { BACKUP_PUBLICATION_SQL } from '#engine/tenant/key-backup.ts';
 import { BACKUP_DELTA_SQL } from '#engine/tenant/backup-delta.ts';
+import {
+  FALLBACK_CONFIRMATION_SQL,
+  FALLBACK_PUBLICATIONS_SQL,
+} from '#engine/tenant/fallback-publications.ts';
 import { BACKUP_DIGEST_SQL } from '#engine/tenant/backup-digest.ts';
 
 const E2EE_SQL = `
@@ -317,7 +321,7 @@ INSERT INTO deactivation_work SELECT localpart,EXISTS(SELECT 1 FROM erased_users
 `;
 
 export const tenantSchema: SchemaProvider = {
-  version: 49,
+  version: 51,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -365,8 +369,12 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(TO_DEVICE_ADMISSION_POLICY_SQL);
     await db.exec(TO_DEVICE_ROUTE_LOOKUPS_SQL);
     await db.exec(BACKUP_DELTA_SQL + BACKUP_DIGEST_SQL);
+    await db.exec(FALLBACK_PUBLICATIONS_SQL);
+    await db.exec(FALLBACK_CONFIRMATION_SQL);
   },
   migrations: {
+    50: (conn) => conn.exec(FALLBACK_CONFIRMATION_SQL),
+    49: (conn) => conn.exec(FALLBACK_PUBLICATIONS_SQL),
     48: (conn) => conn.exec(BACKUP_DELTA_SQL + BACKUP_DIGEST_SQL),
     47: (conn) => conn.exec(MEDIA_WANTS_SQL),
     46: (conn) => conn.exec(MEDIA_COPIES_SQL),
