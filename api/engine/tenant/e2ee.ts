@@ -498,11 +498,17 @@ export async function coversDevicePublication(
   owner: string,
   streamId: number,
 ): Promise<boolean> {
+  const [user] = await conn.query('SELECT 1 FROM users WHERE localpart=?', [
+    localpart,
+  ]);
+  if (!user) return false;
   const replica = await readPublicReplica(conn, localpart);
   if (replica) return Number(replica.devices.stream_id) >= streamId;
   const snapshot = await deviceSnapshot(conn, localpart, owner, config().e2ee);
   const stream = Number(snapshot.stream_id);
-  if (stream === streamId) return true;
+  // Zero is the initial invalidation-only reset, not a publication in an
+  // F2 author's DAG. Any complete, servable snapshot answers that reset.
+  if (streamId === 0 || stream === streamId) return true;
   return (await conn.query(
     'WITH RECURSIVE ancestors(id) AS (SELECT ? UNION SELECT p.previous_id FROM device_stream_predecessors p JOIN ancestors a ON p.stream_id=a.id WHERE p.localpart=?) SELECT 1 FROM ancestors WHERE id=? LIMIT 1',
     [stream, localpart, streamId],

@@ -17,9 +17,12 @@ import {
   deliveryTurn,
   type Dispatch,
   type DispatchEnvelope,
+  type EduAdmission,
   freezeBatch,
   frozenBatch,
   pendingEdus,
+  recordSuccess,
+  UnattemptedBatch,
 } from '#engine/server/delivery.ts';
 import { FederationHttpError, federationRequest } from './client.ts';
 import { sendVerdicts } from './responses.ts';
@@ -148,22 +151,6 @@ export async function listPeerStatus(server: Db): Promise<PeerStatus[]> {
     [],
   );
   return rows.map(peerStatusOf);
-}
-
-export async function recordSuccess(
-  server: Pick<Db, 'execute'>,
-  destination: string,
-): Promise<void> {
-  const now = Date.now();
-  await server.execute(
-    `INSERT INTO peer_status(destination, failures, attempts_total, last_attempt_ms, last_success_ms)
-     VALUES(?, 0, 1, ?, ?)
-     ON CONFLICT(destination) DO UPDATE SET failures = 0,
-       unreachable_since_ms = NULL, attempts_total = peer_status.attempts_total + 1,
-       last_attempt_ms = excluded.last_attempt_ms,
-       last_success_ms = excluded.last_success_ms, last_error = NULL`,
-    [destination, now, now],
-  );
 }
 
 // Any non-2xx (ruling E): the ladder advances; rows are KEPT (the batch
@@ -307,6 +294,12 @@ export type SenderDeps = {
   // Enrolled homes must coordinate the same frozen owner, not run a second
   // sender. The callback returns only after durable destination completion.
   dispatch?: Dispatch;
+  eduAdmission?: EduAdmission;
+  // An already granted transaction precedes any new work for its destination.
+  recovery?: {
+    destinations(): Promise<string[]>;
+    select(destination: string): Promise<IntentJob | null>;
+  };
 };
 
 export async function dispatchBatch(
@@ -346,7 +339,9 @@ function backoffMs(failures: number): number {
   return mh * 3_600; // millihours → ms
 }
 
-export function startSender(deps: SenderDeps): Sender {
+export function startSender(
+  deps: SenderDeps,
+): Sender & { wakePending(): void } {
   const serverP = deps.store.server();
   const running = new Set<string>();
   const rerun = new Set<string>();
@@ -485,6 +480,13 @@ export function startSender(deps: SenderDeps): Sender {
         await sleep(wait, destination);
         continue;
       }
+      const recovery = deps.recovery && !await isBlocked(server, destination)
+        ? await deps.recovery.select(destination)
+        : null;
+      if (recovery) {
+        await attemptIntent(destination, recovery);
+        continue;
+      }
       // Every delivery path uses the peer ladder, including retained intents.
       if (intentProvider !== null) {
         const job = await intentProvider(server, destination);
@@ -505,7 +507,12 @@ export function startSender(deps: SenderDeps): Sender {
       );
       if (frozen === null) {
         const candidates = await outboxDue(server, destination, Date.now(), 50);
-        const pending = await pendingEdus(server, destination, 100);
+        const pending = await pendingEdus(
+          server,
+          destination,
+          100,
+          deps.eduAdmission,
+        );
         const rows: OutboxDueRow[] = [];
         const reliable: typeof pending = [];
         const edus: Edu[] = [];
@@ -591,6 +598,7 @@ export function startSender(deps: SenderDeps): Sender {
           : await dispatchBatch(server, deps.signer, envelope);
         verdicts = sendVerdicts(response);
       } catch (e) {
+        if (e instanceof UnattemptedBatch) continue;
         const category = upstreamCategory(e);
         // A local signer/store/programming fault is not a peer outage. Abort is
         // control flow, not evidence for backoff. Completed HTTP keeps status.
@@ -691,26 +699,29 @@ export function startSender(deps: SenderDeps): Sender {
 
   // the projection wake: new outbox rows for any destination wake its
   // loop (this sender's store only — instances share the process)
-  function rescan(store: Store): void {
-    if (store !== deps.store || stopped) return;
+  function wakePending(): void {
+    if (stopped) return;
     void serverP.then((server) =>
       destinationsWithPending(server).then((ds) => {
         for (const d of ds) wake(d);
       })
     ).catch(() => {});
+    void deps.recovery?.destinations().then((ds) => {
+      for (const d of ds) wake(d);
+    }).catch((error) => console.error('sender recovery scan:', error));
   }
+  const rescan = (store: Store) => {
+    if (store === deps.store) wakePending();
+  };
   const unproject = onProjected(rescan);
   const untenant = onTenantStream(rescan);
 
   // a restart picks up pending rows
-  void serverP.then((server) =>
-    destinationsWithPending(server).then((ds) => {
-      for (const d of ds) wake(d);
-    })
-  ).catch(() => {});
+  wakePending();
 
   return {
     wake,
+    wakePending,
     snapshot: () =>
       [...inFlight].map(([destination, value]) => ({
         destination,

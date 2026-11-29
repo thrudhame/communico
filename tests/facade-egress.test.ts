@@ -21,13 +21,24 @@ import { LINK_CAPABILITIES } from '#engine/facade/protocol.ts';
 import type { Database } from '#engine/store/db.ts';
 import { HomeEgress } from '#engine/facade/home-egress.ts';
 import type { Dispatch } from '#engine/server/delivery.ts';
-import { startSender } from '#engine/federation/sender.ts';
+import {
+  dispatchBatch,
+  peerStatus,
+  recordFailure,
+  startSender,
+} from '#engine/federation/sender.ts';
+import { resetCaCertsForTests } from '#engine/federation/client.ts';
 import { bounded } from './helpers/server-process.ts';
-import { config } from '#engine/config.ts';
+import { config, setConfigForTests } from '#engine/config.ts';
 import { updateDeviceName, upsertDevice } from '#engine/tenant/devices.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
 import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { projectTenant } from '#engine/server/project-tenant.ts';
+import { project } from '#engine/server/project.ts';
+import { roomSchema } from '#engine/room/index.ts';
+import { sendLocal } from '#engine/room/ingest.ts';
+import { genesis } from './fixtures/genesis.ts';
+import { startFakeServer } from './federation/fake-server.ts';
 
 function localDispatch(owner: EgressOwner): Dispatch {
   const dispatch = Reflect.get(owner, 'dispatchLocal');
@@ -51,7 +62,7 @@ async function fixture(seedServer = serverSchema) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-egress-owner-' });
   const open = (name: string, schema = serverSchema) =>
     openStore(settings(dir + '/' + name), {
-      schemas: { server: schema, tenant: tenantSchema },
+      schemas: { server: schema, tenant: tenantSchema, room: roomSchema },
     });
   const home = await open('home', seedServer);
   let edge = await open('edge', seedServer);
@@ -118,11 +129,12 @@ async function fixture(seedServer = serverSchema) {
     payload: unknown,
     operationId = crypto.randomUUID(),
     incarnation = bundle.id,
+    destination = 'remote.test',
   ) => {
     const record = await hj.append(node.node, {
       source: 'home',
       incarnation,
-      stream: 'egress:remote.test',
+      stream: 'egress:' + destination,
       type: 'egress',
       version: 1,
       operationId,
@@ -403,6 +415,208 @@ Deno.test('facade local egress publishes an ordinary sender device EDU only afte
   }
 });
 
+for (const legacy of [false, true]) {
+  Deno.test(`facade egress delivers past an unavailable home device view (${legacy ? 'upgrade' : 'live'})`, async () => {
+    const f = await fixture();
+    let sender: ReturnType<typeof startSender> | undefined;
+    let peer: Awaited<ReturnType<typeof startFakeServer>> | undefined;
+    const cacerts = config().federation.cacerts;
+    try {
+      setConfigForTests({
+        federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
+      });
+      resetCaCertsForTests();
+      const signer = f.node.signer();
+      const calls: {
+        id: string;
+        body: { pdus: unknown[]; edus: unknown[] };
+      }[] = [];
+      peer = await startFakeServer({
+        ourKeyDoc: () =>
+          Promise.resolve({
+            server_name: signer.serverName,
+            verify_keys: { [signer.keyId]: { key: f.node.publicKey } },
+          }),
+        handlers: (req) => {
+          const id = req.path.split('/send/')[1];
+          if (!id) return null;
+          assert(req.verified);
+          calls.push({ id, body: req.json() as typeof calls[number]['body'] });
+          return Response.json({ pdus: {} });
+        },
+      });
+      const destination = peer.name;
+      const user = '@alice:logical.test';
+      const blocked = {
+        edu_type: 'm.device_list_update',
+        content: {
+          user_id: user,
+          device_id: '',
+          deleted: true,
+          stream_id: 0,
+          prev_id: [],
+        },
+      };
+      await f.tenant.tx((tx) => tx.users.insert('alice', 'Alice'));
+      const snapshot = await exportPublicReplica(
+        f.home,
+        f.tenant,
+        'alice',
+        f.node.node,
+        f.bundle.id,
+      );
+      assert(snapshot);
+      // The record exists on home but has not reached the facade at the cut.
+      await (await f.db()).tx((tx) =>
+        enqueueEdu(
+          tx,
+          'blocked',
+          destination,
+          blocked.edu_type,
+          blocked.content,
+        )
+      );
+      if (legacy) {
+        assert(
+          await freezeBatch(await f.db(), destination, {
+            txnId: 'installed-version-batch',
+            body: JSON.stringify({
+              origin: signer.serverName,
+              origin_server_ts: 1,
+              pdus: [],
+              edus: [blocked],
+            }),
+            rows: [],
+            sources: ['blocked'],
+          }),
+        );
+        await f.reopen();
+      }
+      const db = await f.db();
+      const serving = await enrolledTenant(
+        f.store(),
+        await f.edgePairings(),
+        signer.serverName,
+        f.node.node,
+      );
+      const checked = Promise.withResolvers<void>();
+      const firstAck = Promise.withResolvers<void>();
+      const secondAck = Promise.withResolvers<void>();
+      const owner = new EgressOwner(
+        db,
+        await f.edgePairings(),
+        (envelope) => dispatchBatch(db, signer, envelope),
+        async (user, id) => {
+          let ready = false;
+          try {
+            ready = await serving.tx(async (tx) =>
+              await tx.users.exists('alice') &&
+              await tx.e2ee.coversDevicePublication('alice', user, id)
+            );
+          } finally {
+            checked.resolve();
+          }
+          return ready;
+        },
+      );
+      sender = startSender({
+        store: f.store(),
+        signer,
+        ...owner.localDelivery(),
+        onDelivered: () => {
+          if (
+            calls.some(({ body }) => body.pdus.length) &&
+            calls.some(({ body }) =>
+              body.edus.some((edu) =>
+                (edu as { edu_type: string }).edu_type === 'm.direct_to_device'
+              )
+            )
+          ) firstAck.resolve();
+          if (
+            calls.some(({ body }) =>
+              body.edus.some((edu) =>
+                (edu as { edu_type: string }).edu_type === blocked.edu_type
+              )
+            )
+          ) secondAck.resolve();
+          return Promise.resolve();
+        },
+      });
+      await bounded(checked.promise);
+      assertEquals(calls, []);
+
+      const g = await genesis(f.store(), {
+        signer,
+        roomId: '!egress:logical.test',
+      });
+      const message = { body: 'after the device reset', msgtype: 'm.text' };
+      const { eventId } = await sendLocal(g.room, {
+        type: 'm.room.message',
+        sender: g.creator,
+        content: message,
+      }, signer);
+      await project(f.store(), g.roomId);
+      const independent = {
+        edu_type: 'm.direct_to_device',
+        content: { message_id: 'independent' },
+      };
+      await db.tx(async (tx) => {
+        await tx.execute(
+          "INSERT INTO outbox(room,pos,destination,event,state,added_ms) VALUES(?,1,?,?,'pending',?)",
+          [g.roomId, destination, eventId, Date.now()],
+        );
+        await enqueueEdu(
+          tx,
+          'independent',
+          destination,
+          independent.edu_type,
+          independent.content,
+        );
+      });
+      sender.wake(destination);
+      await bounded(firstAck.promise, 5000);
+      assert(calls.every(({ id }) => id !== 'installed-version-batch'));
+      assertEquals(
+        calls.flatMap(({ body }) =>
+          body.pdus.map((p) => (p as { content: unknown }).content)
+        ),
+        [message],
+      );
+      assertEquals(calls.flatMap(({ body }) => body.edus), [independent]);
+      assertEquals(
+        await db.query("SELECT source FROM edu_outbox WHERE state='pending'"),
+        [{ source: 'blocked' }],
+      );
+      assertEquals(
+        await db.query('SELECT state FROM outbox WHERE event=?', [eventId]),
+        [{ state: 'sent' }],
+      );
+
+      const journal = await f.journal();
+      const beforeSnapshot = calls.length;
+      await journal.receive('home', [snapshot]);
+      assert(
+        await new PublicReplicas(f.store(), serving, await f.edgePairings())
+          .apply(journal, snapshot),
+      );
+      sender.wake(destination);
+      await bounded(secondAck.promise);
+      assertEquals(calls.length, beforeSnapshot + 1);
+      assertEquals(calls.at(-1)!.body.edus, [blocked]);
+      assertEquals(
+        await db.query("SELECT source FROM edu_outbox WHERE state='pending'"),
+        [],
+      );
+    } finally {
+      await sender?.stop();
+      await peer?.close();
+      setConfigForTests({ federation: { cacerts } });
+      resetCaCertsForTests();
+      await f.close();
+    }
+  });
+}
+
 Deno.test('to-device tenant intent follows the shared egress lease, uncertain bytes and durable result through cold restart', async () => {
   const f = await fixture();
   let sender: ReturnType<typeof startSender> | undefined;
@@ -573,6 +787,151 @@ Deno.test('to-device tenant intent follows the shared egress lease, uncertain by
     assertEquals(await (await f.db()).query('SELECT * FROM edu_outbox'), []);
   } finally {
     await sender?.stop();
+    await f.close();
+  }
+});
+
+Deno.test('facade retries a retained home direct grant on the wire while home is offline', async () => {
+  const f = await fixture();
+  let sender: ReturnType<typeof startSender> | undefined;
+  let peer: Awaited<ReturnType<typeof startFakeServer>> | undefined;
+  const cacerts = config().federation.cacerts;
+  try {
+    setConfigForTests({
+      federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
+    });
+    resetCaCertsForTests();
+    const homeSigner = f.tenant.signer(), edgeSigner = f.node.signer();
+    const wire: { origin: string; id: string; body: string }[] = [];
+    const processed = new Map<string, unknown>();
+    const retry = Promise.withResolvers<void>();
+    const response = { pdus: { '$home-event': {} } };
+    peer = await startFakeServer({
+      ourKeyDoc: () =>
+        Promise.resolve({
+          server_name: homeSigner.serverName,
+          verify_keys: {
+            [homeSigner.keyId]: { key: f.tenant.publicB64 },
+            [edgeSigner.keyId]: { key: f.node.publicKey },
+          },
+        }),
+      handlers: (req) => {
+        const id = req.path.split('/send/')[1];
+        if (!id) return null;
+        assert(req.verified && req.origin && req.body);
+        wire.push({
+          origin: req.origin,
+          id,
+          body: new TextDecoder().decode(req.body),
+        });
+        if (wire.length === 2) retry.resolve();
+        const key = `${req.origin}/${id}`;
+        if (!processed.has(key)) {
+          processed.set(
+            key,
+            id === 'outstanding-home-grant' ? response : { pdus: {} },
+          );
+        }
+        return Response.json(processed.get(key));
+      },
+    });
+    const destination = peer.name;
+    const envelope = {
+      ...f.envelope,
+      destination,
+      txnId: 'outstanding-home-grant',
+      // Whitespace is intentional: retry the stored body, not a reconstruction.
+      body:
+        '{ "origin": "logical.test", "origin_server_ts": 1, "pdus": [{"test":"original"}] }',
+    };
+    const append = (payload: unknown) =>
+      f.append(payload, undefined, undefined, destination);
+    const proposal = await append({ kind: 'propose', ...envelope });
+    const originalJournal = await f.journal();
+    assert(await (await f.owner()).apply(originalJournal, proposal));
+    const grant =
+      (await originalJournal.result('home', 'in', proposal, proposal))!
+        .result as { fence: string; response: null };
+    assertEquals(grant.response, null);
+    assertEquals(
+      await dispatchBatch(await f.home.server(), homeSigner, envelope),
+      response,
+    );
+    assertEquals(wire.length, 1);
+    // Home reached the peer, then disappeared before reporting the result.
+    await f.reopen();
+    const db = await f.db();
+    // A past failed attempt is due to retry now. Recovery is the only work
+    // queued for this destination, so no later ordinary send can reset it.
+    await recordFailure(db, destination, 'previous attempt failed', 0, 1);
+    const owner = new EgressOwner(
+      db,
+      await f.edgePairings(),
+      (envelope) => dispatchBatch(db, edgeSigner, envelope),
+      () => Promise.resolve(true),
+      () => true,
+    );
+    sender = startSender({
+      store: f.store(),
+      signer: edgeSigner,
+      ...owner.localDelivery(),
+    });
+    const replayed = async () =>
+      (await db.query('SELECT result_json FROM facade_egress WHERE txn_id=?', [
+        envelope.txnId,
+      ]))[0].result_json;
+    await bounded(retry.promise, 5000);
+    await sender.stop();
+    assertEquals(
+      wire.length,
+      2,
+      'startup must retry the outstanding grant without new work',
+    );
+    assertEquals(wire[1], wire[0]);
+    assertEquals(processed.size, 1);
+    assertEquals(await replayed(), JSON.stringify(response));
+    const status = await peerStatus(db, destination);
+    assertEquals(status.failures, 0);
+    assertEquals(status.attemptsTotal, 2);
+    assertEquals(status.failuresTotal, 1);
+    assertEquals(status.unreachableSinceMs, null);
+    assertEquals(status.lastError, null);
+    assert(status.lastSuccessMs !== null);
+
+    // Subsequent local work can go out before home has reconnected.
+    const result = await owner.dispatchLocal({
+      ...envelope,
+      txnId: 'later-local',
+    });
+    assertEquals(result, { pdus: {} });
+    assertEquals(wire.map((call) => call.id), [
+      envelope.txnId,
+      envelope.txnId,
+      'later-local',
+    ]);
+
+    const completion = await append({
+      kind: 'complete',
+      ...envelope,
+      fence: grant.fence,
+      response,
+    });
+    const journal = await f.journal();
+    assert(await owner.apply(journal, completion));
+    assertEquals(
+      (await journal.result('home', 'in', completion, completion))!.result,
+      {
+        fence: grant.fence,
+        response,
+      },
+    );
+    assertEquals(await replayed(), JSON.stringify(response));
+    assertEquals(wire.length, 3);
+  } finally {
+    await sender?.stop();
+    await peer?.close();
+    setConfigForTests({ federation: { cacerts } });
+    resetCaCertsForTests();
     await f.close();
   }
 });

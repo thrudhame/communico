@@ -1,9 +1,15 @@
 // One immutable transaction owns each logical destination until a validated
-// response commits. A dispatch grant never expires into a different sender.
+// response commits. Offline retries change transport, never the fenced ID/body.
 import { canonicalJson } from '#engine/canonical.ts';
 import { sendVerdicts } from '#engine/federation/responses.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
-import type { Dispatch } from '#engine/server/delivery.ts';
+import {
+  type Dispatch,
+  type EduAdmission,
+  recordSuccess,
+  retireUngrantableBatch,
+  UnattemptedBatch,
+} from '#engine/server/delivery.ts';
 import { type Journal } from './journal.ts';
 import type { Pairings } from './pairing.ts';
 import {
@@ -65,7 +71,79 @@ export class EgressOwner {
     private readonly pairings: Pairings,
     private readonly dispatch: Dispatch,
     private readonly devicePublished: DevicePublicationCheck,
+    private readonly homeOffline: (pairing: string) => boolean = () => false,
   ) {}
+
+  private deviceDependency(edu: Record<string, unknown>) {
+    if (edu.edu_type !== 'm.device_list_update') return null;
+    const content = object(edu.content);
+    const user = text(content.user_id), id = content.stream_id;
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0) {
+      diverged('invalid local device publication');
+    }
+    return {
+      stream: user,
+      ready: () => this.devicePublished(user, id),
+    };
+  }
+
+  localDelivery() {
+    return {
+      dispatch: (candidate: Parameters<Dispatch>[0]) =>
+        this.dispatchLocal(candidate),
+      eduAdmission:
+        ((edu) => this.deviceDependency(edu)) satisfies EduAdmission,
+      recovery: {
+        destinations: () => this.outstandingDirect(),
+        select: (destination: string) => this.directRetry(destination),
+      },
+    };
+  }
+
+  private async outstandingDirect(): Promise<string[]> {
+    return (await this.db.query(
+      "SELECT destination,pairing FROM facade_egress WHERE result_json IS NULL AND mode='direct'",
+    )).filter((row) => this.homeOffline(String(row.pairing)))
+      .map((row) => String(row.destination));
+  }
+
+  private async directRetry(destination: string) {
+    const [row] = await this.db.query(
+      "SELECT txn_id,body,pairing,fence FROM facade_egress WHERE destination=? AND result_json IS NULL AND mode='direct'",
+      [destination],
+    );
+    // No exact body means no attempt, not authority to clear the lane.
+    if (!row || typeof row.body !== 'string' || !row.body) return null;
+    const pairing = text(row.pairing);
+    if (!this.homeOffline(pairing)) return null;
+    const grant = await this.pairings.active();
+    if (grant.body.transcript.body.context.id !== pairing) return null;
+    const auth = { pairing, revision: grant.body.revision };
+    const envelope: EgressEnvelope = {
+      destination,
+      txnId: text(row.txn_id),
+      body: row.body,
+      mode: 'direct',
+    };
+    const fence = text(row.fence);
+    return {
+      id: envelope.txnId,
+      run: async () => {
+        const pending = await this.db.tx(async (conn) => {
+          await this.check(conn, auth);
+          return (await held(conn, destination, envelope.txnId))
+            ?.result_json ===
+            null;
+        });
+        if (pending && this.homeOffline(pairing)) {
+          await this.dispatchAndFinish(envelope, auth, fence);
+        }
+      },
+      // Network failures leave the existing journal fence intact; the
+      // destination sender owns retry timing for this and all later work.
+      failed: () => Promise.resolve(),
+    };
+  }
 
   private async authorize(record: LinkRecord) {
     const grant = await this.pairings.active();
@@ -99,6 +177,7 @@ export class EgressOwner {
   private async reserve(
     envelope: EgressEnvelope,
     auth: { pairing: string; revision: number },
+    local = false,
   ) {
     const body = object(JSON.parse(envelope.body));
     if (
@@ -111,26 +190,18 @@ export class EgressOwner {
     // dispatch from home) must not advertise beyond the facade's served view.
     // Check outside the server transaction: the public snapshot is tenant-owned.
     const prior = await held(this.db, envelope.destination, envelope.txnId);
+    let ready = true;
     if (prior?.result_json == null && Array.isArray(body.edus)) {
       for (const raw of body.edus) {
-        const edu = object(raw);
-        if (edu.edu_type !== 'm.device_list_update') continue;
-        const content = object(edu.content);
-        const user = text(content.user_id), id = content.stream_id;
-        if (
-          typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0
-        ) diverged('invalid local device publication');
-        if (!await this.devicePublished(user, id)) {
-          throw new LinkError(
-            'LINK_UNAVAILABLE',
-            'egress awaits its public device snapshot',
-            503,
-          );
+        const dependency = this.deviceDependency(object(raw));
+        if (dependency && !await dependency.ready()) {
+          ready = false;
+          break;
         }
       }
     }
     const fence = crypto.randomUUID();
-    return await this.db.tx(async (conn) => {
+    const grant = await this.db.tx(async (conn) => {
       await this.check(conn, auth);
       const prior = await held(conn, envelope.destination, envelope.txnId);
       if (prior) {
@@ -140,12 +211,27 @@ export class EgressOwner {
         ) {
           diverged('changed egress proposal');
         }
-        return {
-          fence: String(prior.fence),
-          response: prior.result_json === null
-            ? null
-            : JSON.parse(String(prior.result_json)),
-        };
+        if (ready || prior.result_json !== null) {
+          return {
+            fence: String(prior.fence),
+            response: prior.result_json === null
+              ? null
+              : JSON.parse(String(prior.result_json)),
+          };
+        }
+      }
+      if (!ready) {
+        // The sender may have frozen an inadmissible envelope before an
+        // upgrade (or while its admission view changed). Only this owner can
+        // establish that the exact ID was never granted. Keep all queue rows.
+        if (local && !prior && await retireUngrantableBatch(conn, envelope)) {
+          return null;
+        }
+        throw new LinkError(
+          'LINK_UNAVAILABLE',
+          'egress awaits its public device snapshot',
+          503,
+        );
       }
       if (
         (await conn.query(
@@ -172,6 +258,8 @@ export class EgressOwner {
       );
       return { fence, response: null };
     });
+    if (!grant) throw new UnattemptedBatch('egress requires a new selection');
+    return grant;
   }
 
   private async deliver(
@@ -182,10 +270,22 @@ export class EgressOwner {
     if (grant.response !== null || envelope.mode !== 'facade') {
       return grant.response;
     }
+    return await this.dispatchAndFinish(envelope, auth, grant.fence);
+  }
+
+  private async dispatchAndFinish(
+    envelope: EgressEnvelope,
+    auth: { pairing: string; revision: number },
+    fence: string,
+  ) {
     const response = responseOf(await this.dispatch(envelope));
     await this.db.tx(async (conn) => {
       await this.check(conn, auth);
-      await this.finish(conn, envelope, auth.pairing, grant.fence, response);
+      await this.finish(conn, envelope, auth.pairing, fence, response);
+      // A direct retry has no local outbox ACK to record its wire verdict.
+      if (envelope.mode === 'direct') {
+        await recordSuccess(conn, envelope.destination);
+      }
     });
     return response;
   }
@@ -202,7 +302,7 @@ export class EgressOwner {
     return await this.deliver(
       envelope,
       auth,
-      await this.reserve(envelope, auth),
+      await this.reserve(envelope, auth, true),
     );
   }
 
@@ -251,8 +351,9 @@ export class EgressOwner {
       prior.body !== envelope.body || prior.mode !== envelope.mode
     ) diverged('egress completion has no matching dispatch fence');
     const encoded = canonicalJson(response);
-    if (prior.result_json !== null && prior.result_json !== encoded) {
-      diverged('changed egress result');
+    if (prior.result_json !== null) {
+      if (prior.result_json !== encoded) diverged('changed egress result');
+      return;
     }
     await conn.execute(
       'UPDATE facade_egress SET result_json=? WHERE destination=? AND txn_id=?',
