@@ -15,12 +15,26 @@ import {
   readRegister,
   registerJson,
   type RegisterOperation,
-  registerOperations,
+  registerOperationFromRow,
   writeRegister,
 } from '#engine/facade/registers.ts';
 import type { DomainHistoryProof } from '#engine/facade/domain-control.ts';
 import { requireTenantDomainSource } from './domain-source.ts';
 import { tenantAuthority } from './session-authority.ts';
+import {
+  activatePairedBackup,
+  BACKUP_DELTA_KIND,
+  type BackupEntry as Entry,
+  backupQuality,
+  type BackupSession as Session,
+  clearPairedKeys,
+  currentPairedBackup,
+  drainPairedBackup,
+  importPairedBackup,
+  pairedBackupEnabled,
+  publishPairedBackup,
+  validateBackupSession as sessionData,
+} from './backup-delta.ts';
 
 type Limits = Config['e2ee'];
 export type Action = 'get' | 'put' | 'delete' | 'post';
@@ -31,13 +45,6 @@ type VersionRow = {
   etag: number;
   deleted: number;
 };
-type Session = {
-  first_message_index: number;
-  forwarded_count: number;
-  is_verified: boolean;
-  session_data: Json;
-};
-type Entry = { room: string; session: string; data: Session };
 export const BACKUP_PUBLICATION_SQL = `
 ALTER TABLE backup_versions ADD COLUMN publication_id TEXT;
 `;
@@ -95,10 +102,13 @@ async function versionRow(
 }
 async function stats(conn: Conn, user: string, row: VersionRow) {
   const result = await conn.query(
-    'SELECT session_count AS n FROM backup_versions WHERE localpart=? AND version_no=?',
+    'SELECT session_count AS n,key_digest FROM backup_versions WHERE localpart=? AND version_no=?',
     [user, row.version_no],
   );
-  return { count: Number(result[0].n), etag: String(row.etag) };
+  return {
+    count: Number(result[0].n),
+    etag: String(result[0].key_digest ?? row.etag),
+  };
 }
 
 function backupOverflow(): never {
@@ -132,7 +142,14 @@ export async function backupVersion(
   input: unknown,
   limits: Limits,
 ): Promise<Json> {
-  if (action !== 'get') await requireBackupWriter(conn, user);
+  const authority = action === 'get'
+    ? undefined
+    : await requireBackupWriter(conn, user);
+  const paired = authority && await pairedBackupEnabled(conn, user);
+  const record = (version: number) =>
+    paired
+      ? publishPairedBackup(conn, authority, user, version)
+      : recordBackupVersion(conn, user, version);
   if (action === 'post') {
     const body = metadata(input, limits);
     const active = await conn.query(
@@ -152,7 +169,7 @@ export async function backupVersion(
       'INSERT INTO backup_versions(localpart,version_no,algorithm,auth_data,etag,deleted) VALUES(?,?,?,?,0,0)',
       [user, next, body.algorithm, JSON.stringify(body.auth_data)],
     );
-    await recordBackupVersion(conn, user, next);
+    await record(next);
     return { version: String(next) };
   }
   const row = await versionRow(conn, user, version);
@@ -162,7 +179,7 @@ export async function backupVersion(
       "UPDATE backup_versions SET deleted=1,auth_data='{}' WHERE localpart=? AND version_no=?",
       [user, row.version_no],
     );
-    if (!row.deleted) await recordBackupVersion(conn, user, row.version_no);
+    if (!row.deleted) await record(row.version_no);
     return {};
   }
   if (row.deleted) throw missing();
@@ -180,7 +197,7 @@ export async function backupVersion(
       registerJson(row.auth_data) !==
         registerJson(JSON.stringify(body.auth_data))
     ) {
-      await recordBackupVersion(conn, user, row.version_no);
+      await record(row.version_no);
     }
     return {};
   }
@@ -190,7 +207,9 @@ export async function backupVersion(
     auth_data: JSON.parse(row.auth_data),
     ...await stats(conn, user, row),
   };
-  bounded(result, limits.maxbackupbytes);
+  if (!(await currentPairedBackup(conn, user, row.version_no))) {
+    bounded(result, limits.maxbackupbytes);
+  }
   return result;
 }
 function metadata(
@@ -213,25 +232,6 @@ function metadata(
   }, limits.maxbackupbytes);
   return { ...body, algorithm: body.algorithm, auth_data: auth };
 }
-function sessionData(input: unknown, limits: Limits): Session {
-  const body = object(input, 'session');
-  for (const field of ['first_message_index', 'forwarded_count']) {
-    if (!Number.isSafeInteger(body[field]) || Number(body[field]) < 0) {
-      invalid(field + ' must be a nonnegative integer');
-    }
-  }
-  if (typeof body.is_verified !== 'boolean') {
-    invalid('is_verified must be a boolean');
-  }
-  const result = {
-    first_message_index: Number(body.first_message_index),
-    forwarded_count: Number(body.forwarded_count),
-    is_verified: body.is_verified,
-    session_data: object(body.session_data, 'session_data'),
-  };
-  bounded(result, limits.maxkeybytes);
-  return result;
-}
 function entries(
   input: unknown,
   room: string | undefined,
@@ -246,7 +246,12 @@ function entries(
     }
     bounded([r, s], limits.maxkeybytes);
     limitEntries(result.length + 1, limits.maxkeys);
-    result.push({ room: r, session: s, data: sessionData(value, limits) });
+    const data = sessionData(value);
+    // Apply the existing per-key budget at authorship. Both legacy and paired
+    // replication replay the authenticated, already-admitted fact, not a new
+    // upload subject to the receiving server's current policy.
+    bounded(data, limits.maxkeybytes);
+    result.push({ room: r, session: s, data });
   };
   if (room !== undefined && session !== undefined) add(room, session, input);
   else {
@@ -264,11 +269,7 @@ function entries(
   return result;
 }
 function better(next: Session, old: Session): boolean {
-  if (next.is_verified !== old.is_verified) return next.is_verified;
-  if (next.first_message_index !== old.first_message_index) {
-    return next.first_message_index < old.first_message_index;
-  }
-  return next.forwarded_count < old.forwarded_count;
+  return backupQuality(next, old) > 0;
 }
 export async function backupKeys(
   conn: Conn,
@@ -280,13 +281,19 @@ export async function backupKeys(
   input: unknown,
   limits: Limits,
 ): Promise<Json> {
-  if (action !== 'get') await requireBackupWriter(conn, user);
+  const authority = action === 'get'
+    ? undefined
+    : await requireBackupWriter(conn, user, action === 'put');
   if (version === null) {
     throw new MatrixError(400, 'M_MISSING_PARAM', 'version is required');
   }
   const updates = action === 'put' ? entries(input, room, session, limits) : [];
   const row = await versionRow(conn, user, version);
   if (row.deleted) throw missing();
+  const paired = await currentPairedBackup(conn, user, row.version_no);
+  if (action === 'put' && authority && authority.node !== 'home' && !paired) {
+    backupUnavailable();
+  }
   const args = [
     user,
     row.version_no,
@@ -311,6 +318,17 @@ export async function backupKeys(
           current_version: String(current.version_no),
         },
       );
+    }
+    if (paired && authority) {
+      return updates.length
+        ? await publishPairedBackup(
+          conn,
+          authority,
+          user,
+          row.version_no,
+          updates,
+        )
+        : await stats(conn, user, row);
     }
     for (const entry of updates) {
       const previous = await conn.query(
@@ -360,6 +378,20 @@ export async function backupKeys(
     limitEntries(Number(total[0].n), limits.maxbackupsessions);
     await assertRestoreCapacity(conn, user, row.version_no, limits);
   } else if (action === 'delete') {
+    if (paired && authority) {
+      return await publishPairedBackup(
+        conn,
+        authority,
+        user,
+        row.version_no,
+        [],
+        room === undefined
+          ? []
+          : session === undefined
+          ? [room]
+          : [room, session],
+      );
+    }
     const removed = await tenantAuthority(conn)
       ? await conn.query(
         'SELECT room_id,session_id FROM backup_sessions WHERE ' + where,
@@ -385,16 +417,19 @@ export async function backupKeys(
       if (fact) sessions.push(fact.operation.operationId);
     }
   } else {
-    const rows = await conn.query(
-      'SELECT room_id,session_id,payload FROM backup_sessions WHERE ' + where +
-        ' ORDER BY room_id,session_id LIMIT ?',
-      [...args, limits.maxbackupsessions + 1],
+    const rows = await backupRows(
+      conn,
+      user,
+      row.version_no,
+      room,
+      session,
+      paired ? undefined : limits.maxbackupsessions + 1,
     );
-    limitEntries(rows.length, limits.maxbackupsessions);
+    if (!paired) limitEntries(rows.length, limits.maxbackupsessions);
     if (session !== undefined) {
       if (!rows.length) throw missing();
       const result = JSON.parse(String(rows[0].payload));
-      bounded(result, limits.maxbackupbytes);
+      if (!paired) bounded(result, limits.maxbackupbytes);
       return result;
     }
     const rooms: Record<string, { sessions: Json }> = Object.create(null);
@@ -408,7 +443,7 @@ export async function backupKeys(
     const result = room === undefined
       ? { rooms }
       : rooms[room] ?? { sessions: {} };
-    bounded(result, limits.maxbackupbytes);
+    if (!paired) bounded(result, limits.maxbackupbytes);
     return result;
   }
   if (changed) {
@@ -430,6 +465,7 @@ export async function backupKeys(
 }
 
 export async function clearBackup(conn: Conn, user: string): Promise<void> {
+  await clearPairedKeys(conn, user);
   await conn.execute('DELETE FROM backup_sessions WHERE localpart=?', [user]);
   await conn.execute('DELETE FROM backup_rooms WHERE localpart=?', [user]);
   await conn.execute(
@@ -438,19 +474,59 @@ export async function clearBackup(conn: Conn, user: string): Promise<void> {
   );
 }
 
+function backupRows(
+  conn: Conn,
+  user: string,
+  version: number,
+  room?: string,
+  session?: string,
+  limit?: number,
+) {
+  return conn.query(
+    'SELECT room_id,session_id,payload FROM backup_sessions WHERE localpart=? AND version_no=?' +
+      (room === undefined ? '' : ' AND room_id=?') +
+      (session === undefined ? '' : ' AND session_id=?') +
+      ' ORDER BY room_id,session_id' + (limit === undefined ? '' : ' LIMIT ?'),
+    [user, version, ...[room, session, limit].filter((v) => v !== undefined)],
+  );
+}
+
+export type BackupRestoreRows = Awaited<ReturnType<typeof backupRows>>;
+
+/** Capture the paired whole/room restore in the authorized read transaction.
+ * The caller can encode these detached rows after releasing database admission. */
+export async function captureBackupRestore(
+  conn: Conn,
+  user: string,
+  version: string,
+  room?: string,
+): Promise<BackupRestoreRows | undefined> {
+  if (!(await currentPairedBackup(conn, user, versionNumber(version)))) {
+    return undefined;
+  }
+  const row = await versionRow(conn, user, version);
+  if (row.deleted) throw missing();
+  return await backupRows(conn, user, row.version_no, room);
+}
+
 function semanticKey(user: string, version: string) {
   return JSON.stringify(['backup', user, version]);
 }
 
-async function requireBackupWriter(conn: Conn, user: string) {
+function backupUnavailable(): never {
+  throw new MatrixError(
+    503,
+    'M_UNAVAILABLE',
+    'operation requires home ingress',
+  );
+}
+
+async function requireBackupWriter(conn: Conn, user: string, upload = false) {
   const authority = await tenantAuthority(conn);
-  if (authority && authority.node !== 'home') {
-    throw new MatrixError(
-      503,
-      'M_UNAVAILABLE',
-      'operation requires home ingress',
-    );
-  }
+  if (
+    authority && authority.node !== 'home' &&
+    !(upload && await pairedBackupEnabled(conn, user))
+  ) backupUnavailable();
   // Standalone conn-level accounting callers need not create a user row. A held
   // terminal account, however, must never recreate its cleared private data.
   const [account] = await conn.query(
@@ -460,6 +536,7 @@ async function requireBackupWriter(conn: Conn, user: string) {
   if (account?.deactivated === 1) {
     throw new MatrixError(403, 'M_USER_DEACTIVATED', 'account is deactivated');
   }
+  return authority;
 }
 
 type BackupRevision = {
@@ -527,30 +604,48 @@ async function recordBackupVersion(
   const authority = await tenantAuthority(conn);
   if (!authority) return;
   if (authority.node !== 'home') throw new Error('backup source is not home');
-  await writeRegister(
+  const written = await writeRegister(
     conn,
     { source: authority.node, incarnation: authority.incarnation },
     semanticKey(user, String(version)),
     'backup',
     JSON.stringify({ ...await heldRevision(conn, user, version), sessions }),
   );
-}
-
-export async function backupOperations(conn: Conn, user: string) {
-  const keys = await conn.query(
-    "SELECT DISTINCT semantic_key FROM domain_operations WHERE kind='backup' AND json_extract(semantic_key,'$[1]')=? ORDER BY semantic_key",
-    [user],
+  await conn.execute(
+    'UPDATE backup_versions SET publication_id=? WHERE localpart=? AND version_no=?',
+    [written.operation.operationId, user, version],
   );
-  const operations: RegisterOperation[] = [];
-  for (const key of keys) {
-    operations.push(
-      ...await registerOperations(conn, String(key.semantic_key)),
-    );
-  }
-  return operations;
 }
 
-export async function captureBackupOperations(conn: Conn, user: string) {
+export async function backupOperations(
+  conn: Conn,
+  user: string,
+  legacyOnly = false,
+) {
+  return (await conn.query(
+    `SELECT * FROM domain_operations WHERE kind ${
+      legacyOnly ? "='backup'" : "IN ('backup','backup-delta')"
+    } AND json_extract(semantic_key,'$[1]')=? ORDER BY rowid`,
+    [user],
+  )).map(registerOperationFromRow);
+}
+
+export async function backupDeltaPage(conn: Conn, user: string, after: number) {
+  return (await conn.query(
+    'SELECT e.position AS publication,o.* FROM backup_delta_exports e JOIN domain_operations o ON o.operation_id=e.operation_id WHERE e.localpart=? AND e.position>? ORDER BY e.position LIMIT 32',
+    [user, after],
+  )).map((row) => ({
+    publication: Number(row.publication),
+    operation: registerOperationFromRow(row),
+  }));
+}
+
+export async function captureBackupOperations(
+  conn: Conn,
+  user: string,
+  pairCapable = false,
+  legacyOnly = false,
+) {
   if ((await tenantAuthority(conn))?.node !== 'home') {
     throw new Error('backup bootstrap requires home authority');
   }
@@ -559,53 +654,65 @@ export async function captureBackupOperations(conn: Conn, user: string) {
     [user],
   );
   if (!account || account.deactivated === 1) return [];
-  for (
-    const row of await conn.query(
-      'SELECT version_no FROM backup_versions WHERE localpart=? ORDER BY version_no',
-      [user],
-    )
-  ) {
-    const version = Number(row.version_no);
-    if (
-      (await registerOperations(conn, semanticKey(user, String(version))))
-        .length
-    ) continue;
-    const sessions: string[] = [];
+  if (!(await pairedBackupEnabled(conn, user))) {
     for (
-      const entry of await conn.query(
-        'SELECT room_id,session_id,payload FROM backup_sessions WHERE localpart=? AND version_no=? ORDER BY room_id,session_id',
-        [user, version],
+      const row of await conn.query(
+        'SELECT version_no FROM backup_versions WHERE localpart=? ORDER BY version_no',
+        [user],
       )
     ) {
-      const room = String(entry.room_id), session = String(entry.session_id);
-      let held = await readRegister(
+      const version = Number(row.version_no);
+      const existing = await readRegister(
         conn,
-        sessionKey(user, version, room, session),
+        semanticKey(user, String(version)),
       );
-      if (!held.winner) {
-        await recordBackupSession(
-          conn,
-          user,
-          version,
-          room,
-          session,
-          JSON.parse(String(entry.payload)),
+      if (existing.winner) {
+        await conn.execute(
+          'UPDATE backup_versions SET publication_id=? WHERE localpart=? AND version_no=? AND publication_id IS NULL',
+          [existing.winner.operationId, user, version],
         );
-        held = await readRegister(
+        continue;
+      }
+      const sessions: string[] = [];
+      for (
+        const entry of await conn.query(
+          'SELECT room_id,session_id,payload FROM backup_sessions WHERE localpart=? AND version_no=? ORDER BY room_id,session_id',
+          [user, version],
+        )
+      ) {
+        const room = String(entry.room_id), session = String(entry.session_id);
+        let held = await readRegister(
           conn,
           sessionKey(user, version, room, session),
         );
+        if (!held.winner) {
+          await recordBackupSession(
+            conn,
+            user,
+            version,
+            room,
+            session,
+            JSON.parse(String(entry.payload)),
+          );
+          held = await readRegister(
+            conn,
+            sessionKey(user, version, room, session),
+          );
+        }
+        sessions.push(held.winner!.operationId);
       }
-      sessions.push(held.winner!.operationId);
+      await recordBackupVersion(conn, user, version, sessions);
     }
-    await recordBackupVersion(conn, user, version, sessions);
   }
-  return await backupOperations(conn, user);
+  if (pairCapable) await activatePairedBackup(conn, user);
+  // Modern bootstrap seals an ordered journal prefix instead of carrying the
+  // whole legacy inventory on every suffix. Legacy readers still get B8.
+  if (pairCapable && legacyOnly) return [];
+  return await backupOperations(conn, user, legacyOnly);
 }
 
 function revisionOf(
   operation: RegisterOperation,
-  limits: Limits,
 ): {
   user: string;
   version: number;
@@ -639,7 +746,7 @@ function revisionOf(
       !key[4] ||
       Object.keys(body).join(',') !== 'data' ||
       (body.data !== null &&
-        registerJson(JSON.stringify(sessionData(body.data, limits))) !==
+        registerJson(JSON.stringify(sessionData(body.data))) !==
           registerJson(JSON.stringify(body.data)))
     ) {
       throw new Error('invalid backup session');
@@ -679,11 +786,18 @@ function revisionOf(
 export async function importBackup(
   conn: Conn,
   operation: RegisterOperation,
-  limits: Limits,
   history?: DomainHistoryProof,
 ) {
-  const { user, version } = revisionOf(operation, limits);
-  await requireTenantDomainSource(conn, operation, user, history);
+  if (operation.kind === BACKUP_DELTA_KIND) {
+    return await importPairedBackup(conn, operation, history);
+  }
+  const { user, version } = revisionOf(operation);
+  const authority = await requireTenantDomainSource(
+    conn,
+    operation,
+    user,
+    history,
+  );
   await importRegisterOperation(conn, operation);
   const [account] = await conn.query(
     'SELECT deactivated FROM users WHERE localpart=?',
@@ -691,14 +805,16 @@ export async function importBackup(
   );
   if (!account) throw new Error('backup account unavailable');
   if (account.deactivated === 1) return;
-  await publishBackupRevisions(conn, user, version, limits);
+  if (!(await currentPairedBackup(conn, user, version))) {
+    await publishBackupRevisions(conn, user, version);
+  }
+  await drainPairedBackup(conn, authority, user, version);
 }
 
 async function publishBackupRevisions(
   conn: Conn,
   user: string,
   version: number,
-  limits: Limits,
 ) {
   const key = semanticKey(user, String(version));
   const held = await readRegister(conn, key);
@@ -731,7 +847,7 @@ async function publishBackupRevisions(
   }
   visit(held.winner);
   for (const op of revisions) {
-    const revision = revisionOf(op, limits).revision!;
+    const revision = revisionOf(op).revision!;
     const delta: ReturnType<typeof revisionOf>[] = [];
     for (const id of revision.sessions) {
       const [row] = await conn.query(
@@ -744,7 +860,7 @@ async function publishBackupRevisions(
         fact?.operationId === id
       );
       if (!session) return;
-      const fact = revisionOf(session, limits);
+      const fact = revisionOf(session);
       if (
         fact.user !== user || fact.version !== version ||
         fact.data === undefined

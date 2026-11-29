@@ -197,12 +197,23 @@ function bind(
     },
     keyBackup: {
       clear: (localpart: string) => keyBackup.clearBackup(conn, localpart),
-      operations: (localpart: string) =>
-        keyBackup.backupOperations(conn, localpart),
+      operations: (localpart: string, legacyOnly = false) =>
+        keyBackup.backupOperations(conn, localpart, legacyOnly),
+      deltaPage: (localpart: string, after: number) =>
+        keyBackup.backupDeltaPage(conn, localpart, after),
       import: (
         operation: import('#engine/facade/registers.ts').RegisterOperation,
         history?: import('#engine/facade/domain-control.ts').DomainHistoryProof,
-      ) => keyBackup.importBackup(conn, operation, config().e2ee, history),
+      ) => keyBackup.importBackup(conn, operation, history),
+      restore: async (localpart: string, version: string, room?: string) => {
+        await authorize({ kind: 'domain-read', localpart, feature: 'backups' });
+        return await keyBackup.captureBackupRestore(
+          conn,
+          localpart,
+          version,
+          room,
+        );
+      },
       version: async (
         localpart: string,
         action: keyBackup.Action,
@@ -233,9 +244,9 @@ function bind(
         session?: string,
         input?: unknown,
       ) => {
-        if (action === 'get') {
+        if (action === 'get' || action === 'put') {
           await authorize({
-            kind: 'domain-read',
+            kind: action === 'put' ? 'domain' : 'domain-read',
             localpart,
             feature: 'backups',
           });

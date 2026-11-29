@@ -11,9 +11,12 @@ import type {
 import { type NoticeHead, noticeHeads, sseMessages } from './notices.ts';
 import type { Pairings } from './pairing.ts';
 import {
+  BACKUP_DELTA_CAPABILITY,
+  type Capability,
   type Cut,
   cutOf,
   DOMAIN_OPERATION_V2_CAPABILITY,
+  type DomainReaderVersion,
   integer,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
@@ -112,9 +115,9 @@ export async function openJournalClient(
 
 export class JournalClient {
   private activityRequest?: string;
-  #domainReaderVersion?: 1 | 2;
+  #domainReaderVersion?: DomainReaderVersion;
 
-  get domainReaderVersion(): 1 | 2 | undefined {
+  get domainReaderVersion(): DomainReaderVersion | undefined {
     return this.#domainReaderVersion;
   }
 
@@ -241,16 +244,17 @@ export class JournalClient {
       const entry = object(raw);
       return { type: text(entry.type), version: integer(entry.version, 1) };
     });
-    const v2 = DOMAIN_OPERATION_V2_CAPABILITY;
     // A concurrent hello started before the reader upgraded may arrive late.
-    // The supported rolling direction for this enrollment is v1 to v2.
-    if (
+    const supports = (cap: Capability) =>
       readers.some((entry) =>
-        entry.type === v2.type && entry.version === v2.version
-      )
-    ) {
-      this.#domainReaderVersion = 2;
-    } else this.#domainReaderVersion ??= 1;
+        entry.type === cap.type && entry.version === cap.version
+      );
+    if (supports(BACKUP_DELTA_CAPABILITY)) this.#domainReaderVersion = 3;
+    else if (
+      supports(DOMAIN_OPERATION_V2_CAPABILITY) &&
+      this.#domainReaderVersion !== 3
+    ) this.#domainReaderVersion = 2;
+    else this.#domainReaderVersion ??= 1;
     const mediaCopy = readers.some((entry) =>
       entry.type === MEDIA_COPY_CAPABILITY.type &&
       entry.version === MEDIA_COPY_CAPABILITY.version

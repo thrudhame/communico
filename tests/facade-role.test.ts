@@ -417,7 +417,7 @@ Deno.test('F2 manifest enables delivered auth, registers and device keys without
   assertEquals(facade.service('media'), true);
 });
 
-Deno.test('F2 backup manifest enables all replica reads while every write stays home-only', async () => {
+Deno.test('F2 backup manifest serves local reads and uploads but keeps administration home-only', async () => {
   const facade = capabilities('facade', 'f2');
   for (
     const path of [
@@ -438,7 +438,7 @@ Deno.test('F2 backup manifest enables all replica reads while every write stays 
     for (
       const method of path.startsWith('version')
         ? (path === 'version' ? ['POST'] : ['PUT', 'DELETE'])
-        : ['PUT', 'DELETE']
+        : ['DELETE']
     ) {
       const refusal = facade.gate(new Request(url, { method }), () => true)!;
       assertEquals(refusal.status, 503);
@@ -446,6 +446,12 @@ Deno.test('F2 backup manifest enables all replica reads while every write stays 
         errcode: 'M_UNAVAILABLE',
         error: 'operation requires home ingress',
       });
+    }
+    if (path.startsWith('keys')) {
+      assertEquals(
+        facade.gate(new Request(url, { method: 'PUT' }), () => true),
+        null,
+      );
     }
   }
 });

@@ -74,6 +74,11 @@ export const DOMAIN_OPERATION_V2_CAPABILITY: Capability = {
   type: 'domain-operation',
   version: 2,
 };
+export const BACKUP_DELTA_CAPABILITY: Capability = {
+  type: 'domain-operation',
+  version: 3,
+};
+export type DomainReaderVersion = 1 | 2 | 3;
 export const LIVE_ACTIVITY_CAPABILITY: Capability = {
   type: 'live-activity',
   version: 1,
@@ -159,6 +164,7 @@ export const LINK_SUPPORTED: readonly Capability[] = [
   ACCOUNT_AUTH_CAPABILITY,
   DOMAIN_OPERATION_CAPABILITY,
   DOMAIN_OPERATION_V2_CAPABILITY,
+  BACKUP_DELTA_CAPABILITY,
   LIVE_ACTIVITY_CAPABILITY,
   DEVICE_OPERATION_CAPABILITY,
   SIGNING_OPERATION_CAPABILITY,

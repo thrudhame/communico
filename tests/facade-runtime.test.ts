@@ -1,5 +1,5 @@
 import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
-import { assert, assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertMatch, assertRejects } from '@std/assert';
 import metadata from '#root/deno.json' with { type: 'json' };
 import { adminCall } from './admin-client.ts';
 import {
@@ -1239,11 +1239,13 @@ Deno.test('cold F2 link workers export account cuts and recover facade authority
     });
     assertEquals((await openIdInfo()).body.errcode, 'M_MISSING_TOKEN');
     assertEquals((await openIdInfo('invalid')).body.errcode, 'M_UNKNOWN_TOKEN');
+    const heldBackup = await edgeApi('room_keys/version');
+    assertMatch(heldBackup.body.etag, /^[a-f0-9]{64}$/);
     const expectedBackup = {
       ...backupMetadata,
       version: backupVersion,
       count: 1,
-      etag: '1',
+      etag: heldBackup.body.etag,
     };
     assertEquals(await edgeApi('room_keys/version'), {
       status: 200,
@@ -1284,11 +1286,7 @@ Deno.test('cold F2 link workers export account cuts and recover facade authority
           'room_keys/keys',
           'room_keys/keys/!backup%3Alogical.test',
           'room_keys/keys/!backup%3Alogical.test/session',
-        ].flatMap((path) =>
-          ['PUT', 'DELETE'].map((
-            method,
-          ) => [path + '?version=' + backupVersion, method])
-        ),
+        ].map((path) => [path + '?version=' + backupVersion, 'DELETE']),
       ]
     ) {
       assertEquals(
@@ -2587,7 +2585,7 @@ Deno.test('cold F2 link workers export account cuts and recover facade authority
       const body = object(object(record.payload).body);
       if (body.kind !== 'domain-operation') return false;
       const operation = object(body.operation);
-      return operation.kind === 'backup' &&
+      return operation.kind === 'backup-delta' &&
         String(operation.payload).includes('retained-home-ciphertext-suffix');
     });
     await home.stop();
@@ -2649,9 +2647,12 @@ Deno.test('cold F2 link workers export account cuts and recover facade authority
       status: 200,
       body: { sub: user },
     });
-    assertEquals(await edgeApi('room_keys/version'), {
+    const suffixVersion = await edgeApi('room_keys/version');
+    assertMatch(suffixVersion.body.etag, /^[a-f0-9]{64}$/);
+    assert(suffixVersion.body.etag !== expectedBackup.etag);
+    assertEquals(suffixVersion, {
       status: 200,
-      body: { ...expectedBackup, etag: '2' },
+      body: { ...expectedBackup, etag: suffixVersion.body.etag },
     });
     assertEquals(
       await edgeApi(

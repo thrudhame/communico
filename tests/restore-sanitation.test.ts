@@ -100,13 +100,16 @@ async function fixture() {
       ['alice', 1, 'm.megolm_backup.v1.curve25519-aes-sha2', '{}', 1, 0],
     );
     const payload = '{"ciphertext":"retained encrypted backup"}';
-    await conn.execute('INSERT INTO backup_sessions VALUES(?,?,?,?,?)', [
-      'alice',
-      1,
-      '!r:restore.test',
-      'session',
-      payload,
-    ]);
+    await conn.execute(
+      'INSERT INTO backup_sessions(localpart,version_no,room_id,session_id,payload) VALUES(?,?,?,?,?)',
+      [
+        'alice',
+        1,
+        '!r:restore.test',
+        'session',
+        payload,
+      ],
+    );
     await accountSession(
       conn,
       'alice',

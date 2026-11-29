@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects } from '@std/assert';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { activateTenantAuthority } from '#engine/tenant/session-authority.ts';
@@ -6,6 +6,200 @@ import { registerUser } from '#engine/tenant/users.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { Turso } from '#engine/store/ffi.ts';
 import { captureBackupOperations } from '#engine/tenant/key-backup.ts';
+import { type RegisterOperation } from '#engine/facade/registers.ts';
+import { enablePairedBackupWriter } from '#engine/tenant/backup-delta.ts';
+
+Deno.test('paired backup: one changed session publishes the same two facts at two backup sizes', async () => {
+  const f = await fixture();
+  try {
+    const db = await f.stores[0].tenant('logical.test');
+    await f.home.tx((tx) =>
+      tx.keyBackup.version('alice', 'post', undefined, metadata)
+    );
+    await db.tx((conn) => captureBackupOperations(conn, 'alice', true));
+    let previousTag = '';
+    for (const total of [3, 130]) {
+      const room = `!size${total}:logical.test`;
+      await f.home.tx((tx) =>
+        tx.keyBackup.keys('alice', 'put', '1', room, undefined, {
+          sessions: Object.fromEntries(
+            Array.from(
+              { length: total },
+              (_, n) => [String(n), { ...session, first_message_index: 1 }],
+            ),
+          ),
+        })
+      );
+      const [before] = await db.query(
+        'SELECT MAX(position) AS n FROM backup_delta_exports',
+      );
+      const update = await f.home.tx((tx) =>
+        tx.keyBackup.keys('alice', 'put', '1', room, '0', {
+          ...session,
+          first_message_index: 0,
+        })
+      );
+      const after = await f.home.tx((tx) =>
+        tx.keyBackup.deltaPage('alice', Number(before.n))
+      );
+      assertEquals(after.length, 2);
+      assertEquals(JSON.parse(after.at(-1)!.operation.payload).sessions, [
+        after[0].operation.operationId,
+      ]);
+      assert(update.etag !== previousTag);
+      previousTag = String(update.etag);
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('paired backup: complete bidirectional cuts, stable concurrent ties, tombstones and late identity-bound keys', async () => {
+  const f = await fixture();
+  const room = '!paired:logical.test';
+  const user = 'alice';
+  const put = (
+    node: typeof f.home,
+    id: string,
+    data = session,
+    version = '1',
+  ) => node.tx((tx) => tx.keyBackup.keys(user, 'put', version, room, id, data));
+  const restore = (node: typeof f.home, version = '1') =>
+    node.tx((tx) => tx.keyBackup.keys(user, 'get', version, room));
+  const meta = (node: typeof f.home, version = '1') =>
+    node.tx((tx) => tx.keyBackup.version(user, 'get', version));
+  const transfer = async (to: typeof f.home, ops: RegisterOperation[]) => {
+    for (const op of ops) await to.tx((tx) => tx.keyBackup.import(op));
+  };
+  const owner = await f.stores[0].tenant('logical.test');
+  const mirror = await f.stores[1].tenant('logical.test');
+  const authored = async (from: number, version = '1') =>
+    (await f.operations(from, version)).filter((op) =>
+      op.kind === 'backup-delta' && op.source === (from ? 'edge' : 'home')
+    );
+  const homeKey = {
+    ...session,
+    first_message_index: 1,
+    session_data: {
+      ...session.session_data,
+      ciphertext: 'higher stable identity',
+    },
+  };
+  const edgeKey = {
+    ...session,
+    first_message_index: 1,
+    session_data: {
+      ...session.session_data,
+      ciphertext: 'lower stable identity',
+    },
+  };
+  try {
+    await f.home.tx((tx) =>
+      tx.keyBackup.version(user, 'post', undefined, metadata)
+    );
+    await transfer(
+      f.edge,
+      await owner.tx((conn) => captureBackupOperations(conn, user)),
+    );
+    assertEquals(
+      (await assertRejects(() => put(f.edge, 'mixed'), MatrixError)).status,
+      503,
+    );
+    await transfer(
+      f.edge,
+      await owner.tx((conn) => captureBackupOperations(conn, user, true)),
+    );
+    // Normally installed by the complete domain-bootstrap envelope.
+    await mirror.tx((conn) => enablePairedBackupWriter(conn, user));
+    const homeView = await put(f.home, 'tie', homeKey);
+    const edgeView = await put(f.edge, 'tie', edgeKey);
+    assertEquals(homeView.count, 1);
+    assertEquals(edgeView.count, 1);
+    assert(homeView.etag !== edgeView.etag);
+    const homeFacts = await authored(0), facadeFacts = await authored(1);
+    await transfer(
+      f.home,
+      facadeFacts.filter((op) => JSON.parse(op.semanticKey).length === 5),
+    );
+    assertEquals(await meta(f.home), {
+      ...metadata,
+      version: '1',
+      ...homeView,
+    });
+    await transfer(f.edge, homeFacts.toReversed());
+    await transfer(f.home, facadeFacts.toReversed());
+    assertEquals(await meta(f.home), await meta(f.edge));
+    assertEquals(await restore(f.edge), { sessions: { tie: homeKey } });
+    assertEquals(await put(f.edge, 'tie', edgeKey), homeView);
+    const improved = { ...edgeKey, first_message_index: 0 };
+    const improvement = await put(f.edge, 'tie', improved);
+    assertEquals(improvement.count, 1);
+    assert(improvement.etag !== homeView.etag);
+    await transfer(f.home, await authored(1));
+    assertEquals(await restore(f.home), { sessions: { tie: improved } });
+
+    // Home had not seen this ID when the room tombstone was recorded.
+    await put(f.edge, 'unseen');
+    await f.home.tx((tx) => tx.keyBackup.keys(user, 'delete', '1', room));
+    await transfer(f.home, await authored(1));
+    await transfer(f.edge, await authored(0));
+    assertEquals(await restore(f.home), { sessions: {} });
+    assertEquals(await restore(f.edge), { sessions: {} });
+    await put(f.edge, 'unseen'); // causally after the delete: permitted
+    await put(f.edge, 'old-identity');
+    await f.home.tx((tx) =>
+      tx.keyBackup.version(user, 'put', '1', {
+        ...metadata,
+        auth_data: { public_key: 'replacement' },
+      })
+    );
+    await f.home.tx((tx) =>
+      tx.keyBackup.version(user, 'post', undefined, metadata)
+    );
+    await transfer(f.edge, await authored(0, '2'));
+    const wrong = await assertRejects(
+      () => put(f.edge, 'not-current'),
+      MatrixError,
+    );
+    assertEquals(wrong.status, 403);
+    assertEquals(wrong.responseBody().current_version, '2');
+    await transfer(f.home, (await authored(1)).toReversed());
+    await transfer(f.edge, (await authored(0)).toReversed());
+    assertEquals(await restore(f.home), {
+      sessions: { unseen: session, 'old-identity': session },
+    });
+    assertEquals(await meta(f.home), await meta(f.edge));
+    assertEquals(await restore(f.home, '2'), { sessions: {} });
+
+    await put(f.edge, 'late-deleted', session, '2');
+    await f.home.tx((tx) => tx.keyBackup.version(user, 'delete', '2'));
+    await transfer(f.home, await authored(1, '2'));
+    await transfer(f.edge, await authored(0, '2'));
+    assertEquals(
+      (await assertRejects(() => restore(f.home, '2'), MatrixError)).status,
+      404,
+    );
+    assertEquals(
+      (await assertRejects(
+        () => put(f.edge, 'deleted', session, '2'),
+        MatrixError,
+      )).status,
+      404,
+    );
+    await f.edge.tx(async (tx) => {
+      await tx.users.markDeactivated(user);
+      await tx.keyBackup.clear(user);
+    });
+    await transfer(f.edge, await authored(0));
+    assertEquals(await mirror.query('SELECT payload FROM backup_sessions'), []);
+    assertEquals(
+      await mirror.query('SELECT digest FROM backup_digest_nodes'),
+      [],
+    );
+  } finally {
+    await f.close();
+  }
+});
 
 async function fixture(enrolled = true) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-backup-' });

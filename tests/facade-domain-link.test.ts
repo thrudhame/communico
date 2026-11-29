@@ -168,7 +168,8 @@ import {
 
 async function fixture(
   option: boolean | string = true,
-  reader: () => 1 | 2 = () => 2,
+  reader: () => import('#engine/facade/protocol.ts').DomainReaderVersion = () =>
+    2,
 ) {
   const applyAuth = option !== false;
   const token = typeof option === 'string' ? option : undefined;
@@ -882,10 +883,18 @@ Deno.test('domain rolling upgrade preserves account data and continues after the
       (await f.hj.page('edge_a', 'out', stream, 0, limits)).records;
     assert(prefix.every((record) => record.version === 1));
 
-    handle = endpoint(f.ej);
-    journal = f.ej;
+    // This test covers the existing v1 -> v2 transition specifically, not
+    // the later backup-delta reader upgrade.
+    journal = new Journal(
+      await f.edge.server(),
+      LINK_SUPPORTED.filter((cap) =>
+        cap.type !== 'domain-operation' || cap.version <= 2
+      ),
+    );
+    handle = endpoint(journal);
     await f.hs.bootstrap('alice', f.bundle.id);
     assertEquals(await drain(stream), []);
+
     const hello = await client.hello();
     assertEquals(
       hello.incoming.find((entry) => entry.stream === stream.stream)?.applied,
@@ -918,6 +927,56 @@ Deno.test('domain rolling upgrade preserves account data and continues after the
     );
     await f.hs.bootstrap('alice', f.bundle.id);
     assertEquals(await drain(stream), []);
+
+    const metadata = {
+      algorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+      auth_data: { public_key: 'test' },
+    };
+    const data = {
+      first_message_index: 0,
+      forwarded_count: 0,
+      is_verified: true,
+      session_data: { ciphertext: 'legacy' },
+    };
+    await f.ht.tx(async (tx) => {
+      await tx.keyBackup.version('alice', 'post', undefined, metadata);
+      await tx.keyBackup.keys('alice', 'put', '1', 'room', 'legacy', data);
+    });
+    await f.hs.bootstrap('alice', f.bundle.id);
+    assert((await drain(stream)).every((record) => record.version <= 2));
+    const cutV2 = (await journal.heads('home', 'in', stream)).applied;
+    assertEquals(
+      await f.et.tx((tx) =>
+        tx.keyBackup.keys('alice', 'get', '1', 'room', 'legacy')
+      ),
+      data,
+    );
+    await assertRejects(
+      () =>
+        f.et.tx((tx) =>
+          tx.keyBackup.keys('alice', 'put', '1', 'room', 'new', data)
+        ),
+      Error,
+      'operation requires home ingress',
+    );
+
+    journal = f.ej;
+    handle = endpoint(journal);
+    await client.hello();
+    assertEquals(client.domainReaderVersion, 3);
+    await f.hs.bootstrap('alice', f.bundle.id);
+    const backupUpgrade = await drain(stream);
+    assertEquals(backupUpgrade[0].previous, cutV2.hash);
+    assertEquals(backupUpgrade[0].sequence, cutV2.sequence + 1);
+    assert(backupUpgrade.every((record) => record.version === 3));
+    assertEquals(
+      await f.ht.tx((tx) => tx.keyBackup.version('alice', 'get', '1')),
+      await f.et.tx((tx) => tx.keyBackup.version('alice', 'get', '1')),
+    );
+    const facadeUpload = await f.et.tx((tx) =>
+      tx.keyBackup.keys('alice', 'put', '1', 'room', 'new', data)
+    );
+    assertEquals(facadeUpload.count, 2);
   } finally {
     await f.close();
   }
