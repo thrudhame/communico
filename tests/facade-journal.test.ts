@@ -1,5 +1,9 @@
 import { assertEquals, assertRejects, assertThrows } from '@std/assert';
-import { Journal, receivedFence } from '#engine/facade/journal.ts';
+import {
+  fenceRestoredFallbackReceipts,
+  Journal,
+  receivedFence,
+} from '#engine/facade/journal.ts';
 import {
   EMPTY_CUT,
   LinkError,
@@ -46,6 +50,44 @@ function rewrite(record: LinkRecord, patch: Partial<LinkRecord>) {
   const { hash: _hash, ...body } = { ...record, ...patch };
   return { ...body, hash: recordHash(body) };
 }
+
+Deno.test('journal restore distinguishes archived fallback receipts from a new home suffix', async () => {
+  await fixture(async (store, journal) => {
+    const fallback = { ...stream, stream: 'device-fallback:@alice:home.test' };
+    const archived = await journal.append('edge', {
+      ...input('old'),
+      ...fallback,
+    });
+    const fresh = await journal.append('edge', {
+      ...input('new'),
+      ...fallback,
+    });
+    await journal.receive('home', [archived]);
+    assertEquals(
+      await journal.isArchivedFallbackReceipt('home', archived),
+      false,
+    );
+    await (await store.server()).tx(fenceRestoredFallbackReceipts);
+    assertEquals(
+      await journal.isArchivedFallbackReceipt('home', archived),
+      true,
+    );
+    assertEquals(
+      (await journal.heads('home', 'in', fallback)).applied,
+      EMPTY_CUT,
+    );
+    await journal.receive('home', [archived, fresh]);
+    assertEquals(
+      await journal.isArchivedFallbackReceipt('home', archived),
+      true,
+    );
+    assertEquals(await journal.isArchivedFallbackReceipt('home', fresh), false);
+    assertEquals(
+      (await journal.heads('home', 'in', fallback)).received,
+      cut(fresh),
+    );
+  });
+});
 
 Deno.test('journal repeated terminal ACK validates retained truth without rewriting it', async () => {
   await fixture(async (_store, journal) => {

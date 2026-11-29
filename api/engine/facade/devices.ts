@@ -625,6 +625,9 @@ export class DeviceOperations {
       await requireDomainControl(conn, view);
     };
     await server.tx(check);
+    const archived = view.kind === 'device-fallback' &&
+      view.fact.kind === 'publication' &&
+      await journal.isArchivedFallbackReceipt(peer, record);
     const application = await tenant.tx(
       async (conn) => {
         conn.admit(unchanged);
@@ -648,6 +651,7 @@ export class DeviceOperations {
                 view.localpart,
                 view.source,
                 view.fact,
+                !archived,
               );
             } else {
               const kind = view.kind === 'key-history'

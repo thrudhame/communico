@@ -14,6 +14,7 @@ import {
 import {
   captureFallbackFacts,
   importFallbackFact,
+  withholdRestoredFallbacks,
 } from '#engine/tenant/fallback-publications.ts';
 import {
   b64encodeStd,
@@ -123,13 +124,20 @@ Deno.test('paired spare status: replay and reordering are scoped to exact revisi
       assert(pub?.kind === 'publication');
       return pub;
     };
-    const receive = (pub: Awaited<ReturnType<typeof publication>>) =>
-      ed.tx((conn) => importFallbackFact(conn, localpart, 'home', pub));
+    const receive = (
+      pub: Awaited<ReturnType<typeof publication>>,
+      confirmed = true,
+    ) =>
+      ed.tx((conn) =>
+        importFallbackFact(conn, localpart, 'home', pub, confirmed)
+      );
     const claim = () =>
       et.tx((tx) => tx.e2ee.claim(localpart, deviceId, algorithm));
     const notes = () => ed.tx((conn) => captureFallbackFacts(conn, localpart));
     const mark = (note: Awaited<ReturnType<typeof notes>>[number]) =>
-      hd.tx((conn) => importFallbackFact(conn, localpart, edgeNode, note));
+      hd.tx((conn) =>
+        importFallbackFact(conn, localpart, edgeNode, note, true)
+      );
     const status = () => ht.tx((tx) => tx.e2ee.status(device));
     // Invalid material can stay in a legacy local pool but never goes public.
     await upload({ ...a, key: pubKey() });
@@ -143,14 +151,26 @@ Deno.test('paired spare status: replay and reordering are scoped to exact revisi
     await receive(first);
     assertEquals(await claim(), { [algorithm + ':same-id']: a });
     const [oldUse] = await notes();
+    await ed.tx(withholdRestoredFallbacks);
+    await receive(first);
+    await assertRejects(claim, MatrixError, 'operation owner unavailable');
+    assertEquals(await notes(), [oldUse]);
     await upload(b);
     const second = await publication();
     assert(second.revision > first.revision);
-    await receive(second);
+    await receive(second, false); // A newer revision received in the archive.
+    await receive(second); // Duplicate transport never confirms archived data.
+    await assertRejects(claim, MatrixError, 'operation owner unavailable');
+    await upload(a);
+    const third = await publication();
+    await upload(b);
+    const fourth = await publication();
+    await receive(fourth);
+    await receive(third, false);
     await receive(first);
     assertEquals(await claim(), { [algorithm + ':same-id']: b });
     const currentUse = (await notes()).find((note) =>
-      note.revision === second.revision
+      note.revision === fourth.revision
     )!;
     await mark(oldUse);
     assertEquals((await status()).unused, [algorithm]);
@@ -161,7 +181,7 @@ Deno.test('paired spare status: replay and reordering are scoped to exact revisi
     await mark(currentUse);
     await upload(b);
     assertEquals(await status(), used);
-    assertEquals((await publication()).revision, second.revision);
+    assertEquals((await publication()).revision, fourth.revision);
     await upload(a); // Even a return to exactly the old key gets a new revision.
     await mark(oldUse);
     assertEquals((await status()).unused, [algorithm]);

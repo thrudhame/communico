@@ -11,6 +11,7 @@ import { sanitizeRestoredTenant } from '#engine/tenant/restore.ts';
 import { rebaseRestoredDeviceStreams } from '#engine/tenant/changes.ts';
 import { invalidateRestoredDeviceCaches } from '#engine/server/remote-devices.ts';
 import { beginRecovery } from '#engine/server/recovery.ts';
+import { fenceRestoredFallbackReceipts } from '#engine/facade/journal.ts';
 import { auditSnapshot } from './audit.ts';
 import {
   assertCompatible,
@@ -170,10 +171,13 @@ export async function restoreBackup(
           const server = candidate.files.find((f) => f.kind === 'server')!;
           const recovery = await candidate.tx(
             server,
-            async (conn) => ({
-              state: await beginRecovery(conn),
-              remoteDeviceCaches: await invalidateRestoredDeviceCaches(conn),
-            }),
+            async (conn) => {
+              await fenceRestoredFallbackReceipts(conn);
+              return {
+                state: await beginRecovery(conn),
+                remoteDeviceCaches: await invalidateRestoredDeviceCaches(conn),
+              };
+            },
           );
           const verified = await auditSnapshot(
             settings.config.store,

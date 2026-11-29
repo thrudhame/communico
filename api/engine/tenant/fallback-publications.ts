@@ -20,6 +20,8 @@ export const FALLBACK_PUBLICATIONS_SQL = `
 CREATE TABLE fallback_publications(localpart TEXT NOT NULL,device_id TEXT NOT NULL,device_incarnation TEXT NOT NULL,home_incarnation TEXT NOT NULL,revision INTEGER NOT NULL,spare_json TEXT,PRIMARY KEY(localpart,device_id,device_incarnation));
 CREATE TABLE fallback_use_intents(localpart TEXT NOT NULL,edge_incarnation TEXT NOT NULL,identity TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(localpart,edge_incarnation,identity));
 `;
+export const FALLBACK_CONFIRMATION_SQL =
+  'ALTER TABLE fallback_publications ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 1 CHECK(confirmed IN (0,1))';
 
 // Matrix defines signed_curve25519 as its signed Olm starter key format.
 const algorithm = 'signed_curve25519';
@@ -137,10 +139,11 @@ async function held(
   conn: Conn,
   localpart: string,
   ref: Omit<Reference, 'revision'>,
+  confirmedOnly = false,
 ) {
   const [row] = await conn.query(
-    'SELECT home_incarnation,revision,spare_json FROM fallback_publications WHERE localpart=? AND device_id=? AND device_incarnation=?',
-    [localpart, ref.deviceId, ref.deviceIncarnation],
+    'SELECT home_incarnation,revision,spare_json FROM fallback_publications WHERE localpart=? AND device_id=? AND device_incarnation=? AND (?=0 OR confirmed=1)',
+    [localpart, ref.deviceId, ref.deviceIncarnation, Number(confirmedOnly)],
   );
   if (!row || row.home_incarnation !== ref.homeIncarnation) return;
   return {
@@ -153,7 +156,12 @@ async function held(
   } as Publication;
 }
 
-async function retain(conn: Conn, localpart: string, publication: Publication) {
+async function retain(
+  conn: Conn,
+  localpart: string,
+  publication: Publication,
+  confirmed = true,
+) {
   const old = await held(conn, localpart, publication);
   if (old && old.revision >= publication.revision) {
     if (
@@ -163,9 +171,9 @@ async function retain(conn: Conn, localpart: string, publication: Publication) {
     return;
   }
   await conn.execute(
-    `INSERT INTO fallback_publications VALUES(?,?,?,?,?,?)
+    `INSERT INTO fallback_publications(localpart,device_id,device_incarnation,home_incarnation,revision,spare_json,confirmed) VALUES(?,?,?,?,?,?,?)
       ON CONFLICT(localpart,device_id,device_incarnation) DO UPDATE SET
-      home_incarnation=excluded.home_incarnation,revision=excluded.revision,spare_json=excluded.spare_json`,
+      home_incarnation=excluded.home_incarnation,revision=excluded.revision,spare_json=excluded.spare_json,confirmed=excluded.confirmed`,
     [
       localpart,
       publication.deviceId,
@@ -173,8 +181,19 @@ async function retain(conn: Conn, localpart: string, publication: Publication) {
       publication.homeIncarnation,
       publication.revision,
       publication.spare === null ? null : canonicalJson(publication.spare),
+      Number(confirmed),
     ],
   );
+}
+
+/** Retain the revision fence and use intents but do not serve an archived spare. */
+export async function withholdRestoredFallbacks(conn: Conn): Promise<void> {
+  const owner = await tenantAuthority(conn);
+  if (owner && owner.node !== 'home') {
+    await conn.execute(
+      'UPDATE fallback_publications SET confirmed=0 WHERE confirmed=1 AND spare_json IS NOT NULL',
+    );
+  }
 }
 
 /** Captured with the owner's upload; also called when exporting a pre-F2 or
@@ -272,7 +291,7 @@ export async function claimPublishedFallback(
   edgeIncarnation: string,
 ): Promise<Json | null> {
   if (requestedAlgorithm !== algorithm) return null;
-  const publication = await held(conn, localpart, ref);
+  const publication = await held(conn, localpart, ref, true);
   if (!publication?.spare) return null;
   const { spare, ...revision } = publication;
   const use = {
@@ -296,6 +315,7 @@ export async function importFallbackFact(
   localpart: string,
   source: string,
   fact: FallbackFact,
+  confirmed: boolean,
 ) {
   const owner = await tenantAuthority(conn);
   if (!owner) {
@@ -310,7 +330,7 @@ export async function importFallbackFact(
       source !== 'home' || owner.node === 'home' ||
       fact.homeIncarnation !== owner.homeIncarnation
     ) invalid();
-    await retain(conn, localpart, fact);
+    await retain(conn, localpart, fact, confirmed);
     return;
   }
   if (owner.node !== 'home' || source !== owner.edgeNode) invalid();
