@@ -383,6 +383,27 @@ Deno.test('single facade media: offline wire upload and signed cold read', async
     const media = '/_matrix/media/v3';
     const reserve = '/_matrix/media/v1/create';
     const origin = '/_matrix/federation/v1/media/download/';
+    const versions = await request(
+      '/_matrix/client/versions',
+      'GET',
+      undefined,
+      false,
+    );
+    assertEquals(versions.status, 200);
+    assertEquals(
+      (await versions.json()).versions,
+      Array.from({ length: 16 }, (_, i) => `v1.${i + 1}`),
+      'offline F2 with legacy, async and signed media must advertise the covered prefix',
+    );
+    const homeOnly = await request(
+      '/_matrix/client/v3/room_keys/version',
+      'POST',
+    );
+    assertEquals(homeOnly.status, 503);
+    assertEquals(await homeOnly.json(), {
+      errcode: 'M_UNAVAILABLE',
+      error: 'operation requires home ingress',
+    });
     // Observe all four endpoints, even on the pre-feature tree.
     const [direct, pending, fillProbe, signedProbe] = await Promise.all([
       request(media + '/upload?filename=direct.txt', 'POST', 'direct bytes'),

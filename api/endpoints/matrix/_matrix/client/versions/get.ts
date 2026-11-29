@@ -5,11 +5,19 @@
 import { config } from '#engine/config.ts';
 import { rtcTransports } from '#engine/matrixrtc.ts';
 import { delayedEventsEnabled } from '#engine/delayed-events.ts';
+import type {
+  ClientVersions,
+  MatrixDiscovery,
+} from '#engine/facade/versions.ts';
+import type { Context, PathfinderRequest } from '@pathfinder/pathfinder';
 // deno-lint-ignore require-await
-export default async function () {
-  if (config().server.role === 'facade') {
-    return { versions: [], unstable_features: {} };
-  }
+export default async function (
+  _request?: PathfinderRequest,
+  context?: Context,
+): Promise<ClientVersions> {
+  const app = context?.app as (Context['app'] & MatrixDiscovery) | undefined;
+  const supplied = app?.facadeVersions;
+  if (supplied) return supplied;
   return {
     versions: [
       'v1.1',
