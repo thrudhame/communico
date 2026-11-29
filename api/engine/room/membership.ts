@@ -110,8 +110,17 @@ export async function joinResident(
   userId: string,
   signer: Signer,
   extraContent?: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<MembershipOpResult | null> {
-  return await admitJoin(room, userId, signer, extraContent, () => null, false);
+  return await admitJoin(
+    room,
+    userId,
+    signer,
+    extraContent,
+    () => null,
+    false,
+    signal,
+  );
 }
 
 async function admitJoin(
@@ -124,6 +133,7 @@ async function admitJoin(
     signer: Signer,
   ) => Promise<MembershipOpResult | null> | null,
   prepareAbsent = true,
+  signal?: AbortSignal,
 ): Promise<MembershipOpResult | null> {
   let prepared = signer;
   let admission: MembershipAdmission | undefined;
@@ -192,6 +202,7 @@ async function admitJoin(
           return result;
         })
       : undefined,
+    { signal },
   );
   if (result !== null) {
     await afterLocalCommit(room, result.eventId, signer.serverName);

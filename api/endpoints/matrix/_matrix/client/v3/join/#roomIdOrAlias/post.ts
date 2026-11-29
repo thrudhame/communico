@@ -13,6 +13,8 @@ export default async function (
     context.state.user as string,
     body,
     via.length > 0 ? via : legacy,
+    undefined,
+    request._raw.signal,
   );
   return { room_id: res.roomId };
 }

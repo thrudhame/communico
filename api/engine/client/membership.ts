@@ -62,7 +62,7 @@ export async function join(
   roomId: string,
   userId: string,
   extra: Record<string, unknown> = {},
-  opts: { via?: string[] } = {},
+  opts: { via?: string[]; signal?: AbortSignal } = {},
 ) {
   const app = theApp();
   const signer = app.tenant.signer();
@@ -75,8 +75,9 @@ export async function join(
   let result;
   if (room !== null) {
     try {
-      result = await local.joinResident(room, userId, signer, content) ??
-        undefined;
+      result =
+        await local.joinResident(room, userId, signer, content, opts.signal) ??
+          undefined;
     } catch (error) {
       const code = (error as { errcode?: string }).errcode;
       if (
@@ -135,6 +136,7 @@ export async function joinByIdOrAlias(
   content: Record<string, unknown>,
   via: string[],
   operation: typeof join = join,
+  signal?: AbortSignal,
 ) {
   const app = theApp();
   let roomId = id;
@@ -168,6 +170,7 @@ export async function joinByIdOrAlias(
   }
   return await operation(roomId, userId, content, {
     via: [...new Set(candidates)].filter((s) => s !== serverName()),
+    signal,
   });
 }
 

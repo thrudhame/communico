@@ -12,6 +12,7 @@ import { config, serverName } from '#engine/config.ts';
 import { assertRestoreReport } from '#engine/backup/report.ts';
 import { bindRole } from '#engine/facade/role.ts';
 import { homeVerificationKeys } from '#engine/facade/control.ts';
+import { ReplicaCutPending } from '#engine/facade/readiness.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { DelayedEvents } from '#engine/delayed-events.ts';
 import { startDeactivationWork } from '#engine/deactivation.ts';
@@ -309,6 +310,14 @@ export async function openReplicaApp(
         checkCurrent: scope.checkCurrent,
       };
     } catch (error) {
+      if (error instanceof ReplicaCutPending) {
+        return {
+          knowledge: 'unavailable' as const,
+          waitForReady: async (signal: AbortSignal) => {
+            await replica.prepareRoomScope(roomId, false, undefined, signal);
+          },
+        };
+      }
       if (
         error instanceof MatrixError &&
         (error.status === 404 || error.status === 503)

@@ -93,7 +93,7 @@ async function templateAttempt(
     authorizer: string | null = null,
   ) => {
     admission?.checkCurrent();
-    await assertAcl(tx, origin);
+    if (membership !== 'join') await assertAcl(tx, origin);
     const snapshot = await currentSnapshot(tx);
     const { version, stay } = snapshot;
     if (versions.length > 0 && !versions.includes(version)) {
@@ -228,6 +228,14 @@ async function templateAttempt(
       build,
       undefined,
       recheck,
+      undefined,
+      {
+        signal: deps.admissionSignal,
+        check: async (tx) => {
+          admission?.checkCurrent();
+          await assertAcl(tx, origin);
+        },
+      },
     );
   }
   await recheck();
@@ -409,6 +417,12 @@ async function sendMembershipAttempt(
   const recheck = async () => {
     if (admission) await deps.server.tx(admission.check);
   };
+  const checkJoin = async (
+    tx: Parameters<Parameters<typeof room.tx>[0]>[0],
+  ) => {
+    admission?.checkCurrent();
+    await assertAcl(tx, origin);
+  };
   const prepared =
     await (membership === 'join'
       ? verifyJoinForCountersign(pdu, version, deps.keys, deps.self, roomId)
@@ -434,6 +448,8 @@ async function sendMembershipAttempt(
       },
       typeof nominated === 'string' ? nominated : undefined,
       recheck,
+      undefined,
+      { signal: deps.admissionSignal, check: checkJoin },
     );
   }
   admission?.checkCurrent();
@@ -460,7 +476,7 @@ async function sendMembershipAttempt(
       admission?.checkCurrent();
       return saved;
     };
-    await assertAcl(tx, origin);
+    if (membership !== 'join') await assertAcl(tx, origin);
     const snapshot = await currentSnapshot(tx);
     if (
       membership === 'knock' &&
@@ -544,6 +560,8 @@ async function sendMembershipAttempt(
       publish,
       typeof nominated === 'string' ? nominated : undefined,
       recheck,
+      undefined,
+      { signal: deps.admissionSignal, check: checkJoin },
     )
     : await withRoomLock(roomId, async () => {
       await recheck();

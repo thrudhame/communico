@@ -365,6 +365,20 @@ test('federation restricted make/send: fresh eligibility, countersignature, fore
     )).status,
     403,
   );
+  try {
+    setRestrictedKnowledge(theApp().store, () => Promise.resolve('partial'));
+    const pending = await fed(
+      'PUT',
+      path('send_join', target, String(stale.event_id)),
+      toWire(stale, '11'),
+    );
+    assertEquals([pending.status, pending.body.errcode], [
+      400,
+      'M_UNABLE_TO_AUTHORISE_JOIN',
+    ]);
+  } finally {
+    setRestrictedKnowledge(theApp().store, () => Promise.resolve('complete'));
+  }
   const again = await fed('GET', path('make_join', allowed, user) + '?ver=11');
   const rejoin = await signTemplate(again.body.event as Json, remote);
   assertEquals(

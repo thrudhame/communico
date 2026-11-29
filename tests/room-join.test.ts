@@ -15,7 +15,17 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import { UpstreamError } from '#engine/net/upstream-error.ts';
 import { assertRoomAcl } from '#engine/federation/acl.ts';
 import { joinRemote } from '#engine/room/join.ts';
-import { setMembershipAdmission } from '#engine/room/hooks.ts';
+import { createRoom } from '#engine/room/create.ts';
+import { SendJoinRefused } from '#engine/room/deps.ts';
+import { makeJoin, sendJoin } from '#engine/federation/joins.ts';
+import {
+  membershipTemplate,
+  sendJoinResponse,
+} from '#engine/federation/responses.ts';
+import {
+  setMembershipAdmission,
+  setRestrictedKnowledge,
+} from '#engine/room/hooks.ts';
 import { ingestRemote } from '#engine/room/remote.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { finalizeBuilt } from '#engine/room/build.ts';
@@ -61,6 +71,199 @@ async function withStore(
 }
 
 const ANNA = '@anna:test';
+
+Deno.test('restricted remote join fails over when the first resident has not received allowed-room membership', async (t) => {
+  for (
+    const [version, join_rule] of [['8', 'restricted'], [
+      '10',
+      'knock_restricted',
+    ]]
+  ) {
+    await t.step(
+      join_rule,
+      () =>
+        withStore((first) =>
+          withStore((second) =>
+            withStore(async (joining) => {
+              const names = ['authorizer.test', 'lagging.test', 'joining.test'];
+              const [authorizer, lagging, guest] = await Promise.all(
+                names.map(testSigner),
+              );
+              const keys = fakeKeyResolver(
+                ...await Promise.all(names.map(testRemoteServer)),
+              );
+              const owner = '@owner:' + authorizer.serverName;
+              const other = '@other:' + lagging.serverName;
+              const user = '@guest:' + guest.serverName;
+              const allowed = (await createRoom(first, {
+                creator: owner,
+                version,
+                preset: 'public_chat',
+              }, authorizer)).roomId;
+              const target = (await createRoom(first, {
+                creator: owner,
+                version,
+                power_level_content_override: {
+                  users: { [owner]: 100, [other]: 50 },
+                },
+                initial_state: [{
+                  type: 'm.room.join_rules',
+                  state_key: '',
+                  content: {
+                    join_rule,
+                    allow: [{ type: 'm.room_membership', room_id: allowed }],
+                  },
+                }],
+              }, authorizer)).roomId;
+              const residents = new Map([
+                [authorizer.serverName, {
+                  store: first,
+                  server: await first.server(),
+                  signer: authorizer,
+                  self: authorizer.serverName,
+                  keys,
+                  wake: () => {},
+                }],
+                [lagging.serverName, {
+                  store: second,
+                  server: await second.server(),
+                  signer: lagging,
+                  self: lagging.serverName,
+                  keys,
+                  wake: () => {},
+                }],
+              ]);
+              const fetcher = fakeFetcher({}).fetcher;
+              const made: string[] = [], sent: string[] = [];
+              fetcher.makeJoin = async (room, member, versions, via) => {
+                made.push(via);
+                return membershipTemplate(
+                  await makeJoin(
+                    room,
+                    member,
+                    member.split(':')[1],
+                    versions,
+                    residents.get(via)!,
+                  ),
+                  'make-join',
+                  versions,
+                );
+              };
+              fetcher.sendJoin = async (room, event, via) => {
+                sent.push(via);
+                try {
+                  return sendJoinResponse(
+                    await sendJoin(
+                      room,
+                      String(event.event_id),
+                      event,
+                      event.sender.split(':')[1],
+                      'v2',
+                      residents.get(via)!,
+                    ),
+                  );
+                } catch (error) {
+                  if (error instanceof MatrixError && error.status < 500) {
+                    throw new SendJoinRefused(
+                      error.status,
+                      error.errcode,
+                      error.message,
+                    );
+                  }
+                  throw error;
+                }
+              };
+              const joinThrough = (
+                store: Store,
+                roomId: string,
+                user: string,
+                signer: typeof guest,
+                via: string[],
+              ) =>
+                joinRemote(store, {
+                  roomId,
+                  user,
+                  via,
+                  signer,
+                  deps: { keys, fetcher, self: signer.serverName },
+                });
+              await joinThrough(second, allowed, other, lagging, [
+                authorizer.serverName,
+              ]);
+              await joinThrough(second, target, other, lagging, [
+                authorizer.serverName,
+              ]);
+              setRestrictedKnowledge(second, () => Promise.resolve('partial'));
+
+              const evidence = await joinThrough(
+                joining,
+                allowed,
+                user,
+                guest,
+                [authorizer.serverName],
+              );
+              made.length = sent.length = 0;
+              const admitted = await joinThrough(joining, target, user, guest, [
+                lagging.serverName,
+                authorizer.serverName,
+              ]);
+              assertEquals(made, [lagging.serverName, authorizer.serverName]);
+              assertEquals(sent, [authorizer.serverName]);
+              assert(
+                await assertAuthoredEvent(
+                  joining,
+                  target,
+                  admitted.eventId,
+                  owner,
+                ),
+              );
+              // Deliver the withheld allowed-room membership and recheck the lagging resident.
+              const source = await openRoom(first, allowed);
+              const pdu = await source.tx(async (tx) =>
+                JSON.parse((await tx.events.get(evidence.eventId))!.pdu)
+              );
+              await ingestRemote(
+                await openRoom(second, allowed),
+                [pdu],
+                guest.serverName,
+                {
+                  keys,
+                  fetcher,
+                  self: lagging.serverName,
+                  limits: { waitMs: 0, limit: 100, budgetMs: 8000 },
+                  ungroundedMs: 0,
+                },
+              );
+              const answer = await fetcher.makeJoin(
+                target,
+                user,
+                [version],
+                lagging.serverName,
+              );
+              assertEquals(
+                answer.event.content.join_authorised_via_users_server,
+                other,
+              );
+            })
+          )
+        ),
+    );
+  }
+});
+
+async function assertAuthoredEvent(
+  store: Store,
+  roomId: string,
+  id: string,
+  authorizer: string,
+) {
+  const room = await openRoom(store, roomId);
+  return await room.tx(async (tx) => {
+    const event = JSON.parse((await tx.events.get(id))!.pdu);
+    return event.content.membership === 'join' &&
+      event.content.join_authorised_via_users_server === authorizer;
+  });
+}
 
 Deno.test('join remote: selected scope fences network intent and final room commits', async (t) => {
   for (

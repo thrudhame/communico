@@ -1,5 +1,9 @@
 import { assertEquals, assertRejects } from '@std/assert';
 import { MatrixError } from '#engine/matrix-error.ts';
+import {
+  ReplicaCutPending,
+  ReplicaReadiness,
+} from '#engine/facade/readiness.ts';
 import { createRoom } from '#engine/room/create.ts';
 import { setRestrictedKnowledge } from '#engine/room/hooks.ts';
 import { openRoom, roomSchema } from '#engine/room/index.ts';
@@ -239,7 +243,7 @@ Deno.test('restricted allowed-room knowledge distinguishes partial local absence
       },
     );
     await t.step(
-      'complete held state still proves nonmembership on a partial store',
+      'an open stay does not prove absence on a partial store',
       async () => {
         const error = await assertRejects(() =>
           withRestrictedAdmission(
@@ -248,7 +252,67 @@ Deno.test('restricted allowed-room knowledge distinguishes partial local absence
             signer.serverName,
             () => mutations++,
           ), MatrixError);
-        assertEquals([error.status, error.errcode], [403, 'M_FORBIDDEN']);
+        assertEquals([error.status, error.errcode], [
+          400,
+          'M_UNABLE_TO_AUTHORISE_JOIN',
+        ]);
+      },
+    );
+    await t.step(
+      'a concrete pending cut waits outside the target lock and rechecks on apply',
+      async () => {
+        const readiness = new ReplicaReadiness({
+          canDeliver: () => true,
+          onDeliveryLoss: () => () => {},
+        });
+        const entered = Promise.withResolvers<void>();
+        const request = new AbortController();
+        const stream = 'room:' + activeId;
+        let ready = false;
+        setRestrictedKnowledge(
+          store,
+          () =>
+            Promise.resolve(
+              ready ? 'partial' : {
+                knowledge: 'unavailable',
+                waitForReady: (signal) =>
+                  readiness.wait((observe) => {
+                    observe('pair', stream);
+                    entered.resolve();
+                    return ready ? Promise.resolve() : Promise.reject(
+                      new ReplicaCutPending('pair', stream, true),
+                    );
+                  }, signal),
+              },
+            ),
+        );
+        const admitting = withRestrictedAdmission(
+          targets[2],
+          user,
+          signer.serverName,
+          (_tx, authorizer) => authorizer,
+          undefined,
+          undefined,
+          undefined,
+          { signal: request.signal },
+        );
+        try {
+          await Promise.race([entered.promise, admitting]);
+          // Another admission to this target can use the authoring lane while
+          // the first request is subscribed to readiness.
+          await assertRejects(
+            () => admit(2),
+            MatrixError,
+            'M_UNABLE_TO_AUTHORISE_JOIN',
+          );
+          ready = true;
+          readiness.applied('pair', stream);
+          assertEquals(await admitting, creator);
+        } finally {
+          request.abort();
+          readiness.close();
+          await admitting.catch(() => {});
+        }
       },
     );
     await t.step(
