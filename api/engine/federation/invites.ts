@@ -27,6 +27,7 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { createHash } from 'node:crypto';
 import { config } from '#engine/config.ts';
 import { eventIdFor, redact } from '#engine/eventid.ts';
+import { retryReplicaAdmission } from '#engine/facade/readiness.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { eventMaterial, verify } from '#engine/room/verify.ts';
 import type { Pdu } from '#engine/pdu.ts';
@@ -124,6 +125,10 @@ export type InviteDeps = {
     check(conn: Conn): Promise<void>;
     checkCurrent(): void;
   }>;
+};
+
+export type MembershipAdmissionDeps = InviteDeps & {
+  admissionSignal?: AbortSignal;
 };
 
 // OOB invite transitions share projection's lifecycle lane. A removal captures
@@ -631,7 +636,20 @@ async function participating(
 }
 
 // PUT /v2/invite/#roomId/#eventId (invites-v2.yaml:21-192)
-export async function receiveInvite(
+export function receiveInvite(
+  roomId: string,
+  eventId: string,
+  raw: unknown,
+  origin: string,
+  deps: MembershipAdmissionDeps,
+): Promise<Record<string, unknown>> {
+  return retryReplicaAdmission(
+    deps.admissionSignal,
+    () => receiveInviteAttempt(roomId, eventId, raw, origin, deps),
+  );
+}
+
+async function receiveInviteAttempt(
   roomId: string,
   eventId: string,
   raw: unknown,
@@ -669,10 +687,12 @@ export async function receiveInvite(
       },
     );
   }
-  const pdu = body.event as Pdu | undefined;
-  if (pdu === undefined) {
+  if (body.event === undefined) {
     throw new MatrixError(400, 'M_BAD_JSON', 'event is required');
   }
+  // Verification can redact in place and countersigning mutates signatures.
+  // Every attempt must authenticate and bind its receipt to the same wire event.
+  const pdu = structuredClone(body.event) as Pdu;
   // validation (invites-v2.yaml:157-169)
   if (
     pdu.type !== 'm.room.member' ||

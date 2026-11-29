@@ -49,7 +49,10 @@ import { makeJoin, sendJoin } from '#engine/federation/joins.ts';
 import { toWire } from '#engine/federation/pdu.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import { exportKeyRoster, FacadeKeys } from '#engine/facade/control.ts';
-import { exportAccountAuth } from '#engine/facade/accounts.ts';
+import {
+  AccountSnapshots,
+  exportAccountAuth,
+} from '#engine/facade/accounts.ts';
 import { MembershipOperations } from '#engine/facade/membership.ts';
 import { exportOwnerControl, OwnerControls } from '#engine/facade/ownership.ts';
 import { startInboxWorker } from '#engine/facade/worker.ts';
@@ -1937,6 +1940,231 @@ Deno.test('PAIR503: send_join reprepares when a receive supersedes admission', a
     await f.close();
   }
 });
+
+function inviteAdmissionTests() {
+  for (const cut of ['locked check', 'commit'] as const) {
+    Deno.test(`PAIR503: invite reprepares after a receive at ${cut}`, async () => {
+      setConfigForTests({
+        server: { name: 'logical.test', role: 'facade' },
+        federation: { enabled: true, mode: 'open' },
+        facade: { phase: 'f2' },
+      });
+      const f = await fixture();
+      const readiness = new ReplicaReadiness({
+        canDeliver: () => false,
+        onDeliveryLoss: () => {
+          throw new Error('the newer cut is already durable');
+        },
+      });
+      let http: Deno.HttpServer<Deno.NetAddr> | undefined;
+      try {
+        const server = await f.edgeServer(), pairings = await f.edgePairings();
+        const directory = new DirectoryReplicas(
+          server,
+          pairings,
+          f.signing.name,
+          'f2',
+          readiness,
+        );
+        const journal = new Journal(
+          server,
+          LINK_SUPPORTED,
+          (_peer, stream) =>
+            readiness.receiving(stream.incarnation, stream.stream),
+        );
+        await f.tenant.tx((tx) => tx.users.insert('alice', 'Alice'));
+        const tenant = await f.edgeTenant();
+        const control = await exportOwnerControl(
+          f.home,
+          f.tenant,
+          f.homePairings,
+          f.bundle.id,
+        );
+        await journal.receive('home', [control]);
+        const owners = new OwnerControls(
+          server,
+          await f.edgeStore().tenant(f.signing.name),
+          pairings,
+          f.node,
+        );
+        assert(await owners.apply(journal, control));
+        const account = await exportAccountAuth(
+          f.home,
+          f.tenant,
+          f.homePairings,
+          f.bundle.id,
+          'alice',
+          false,
+        );
+        assertEquals(
+          await new MembershipOperations(f.home, f.tenant, f.homePairings)
+            .bootstrap('alice', f.bundle.id),
+          [],
+        );
+        await journal.receive('home', [account]);
+        assert(
+          await new AccountSnapshots(f.edgeStore(), tenant, pairings, owners)
+            .apply(journal, account),
+        );
+        const inventory = async () => {
+          await recoverServer(f.home);
+          return await exportDirectoryReplica(
+            f.home,
+            f.tenant,
+            f.node.node,
+            f.bundle.id,
+            2,
+          );
+        };
+        const initial = await inventory();
+        assert(initial);
+        await journal.receive('home', [initial]);
+        assert(await directory.apply(journal, initial));
+        await setVisibility(await f.home.server(), f.source.roomId, 'public');
+        const newer = await inventory();
+        assert(newer);
+
+        const guest = await makeRemoteServer('guest.test');
+        await seedServer(server, guest);
+        const retrying = Promise.withResolvers<void>();
+        let preparations = 0, checks = 0, fences = 0;
+        let receiving: ReturnType<Journal['receive']> | undefined;
+        const receive = () => {
+          // Receiving changes the in-memory fence before acquiring the server
+          // write transaction. Do not await it inside the invite transaction.
+          receiving = journal.receive('home', [newer]);
+        };
+        await openReplicaApp(f.edgeStore(), tenant, {
+          requireScope: (scope, allowAbsent, signal) =>
+            directory.requireScope(scope, allowAbsent, signal),
+          requireReadScope: (scope, absent) =>
+            directory.requireReadScope(scope, absent),
+          prepareReadRoomScope: (id, absent) =>
+            directory.prepareReadRoomScope(id, absent),
+          async prepareRoomScope(id, absent, user, signal) {
+            // The participation check probes for a held room, not admission
+            // for a new out-of-band invite.
+            if (!absent) {
+              return directory.prepareRoomScope(id, absent, user, signal);
+            }
+            const attempt = ++preparations;
+            if (attempt === 3) retrying.resolve();
+            const scope = await directory.prepareRoomScope(
+              id,
+              absent,
+              user,
+              signal,
+            );
+            if (attempt !== 2) return scope;
+            return {
+              check(conn) {
+                if (cut === 'locked check' && ++checks === 2) receive();
+                return scope.check(conn);
+              },
+              checkCurrent() {
+                if (cut === 'commit' && ++fences === 2) receive();
+                scope.checkCurrent();
+              },
+            };
+          },
+          keyDocument: () => Promise.reject(new Error('unused key document')),
+          keys: keyStore(server, { signer: f.node.signer() }),
+          signer: f.node.signer(),
+          publicRooms: () => Promise.resolve(false),
+        });
+        http = Deno.serve(
+          { hostname: '127.0.0.1', port: 0, onListen: () => {} },
+          await pathfinder({ roots: ['api/endpoints/matrix/'] }),
+        );
+        const base = `http://127.0.0.1:${http.addr.port}`;
+        const abort = new AbortController();
+        const call = fedCaller((request) => {
+          const url = new URL(request.url);
+          return fetch(new Request(base + url.pathname, request), {
+            signal: abort.signal,
+          });
+        }, guest);
+        // The inviting server just created a room the facade does not hold.
+        const roomId = '!new:guest.test';
+        const invite = await signTemplate({
+          room_id: roomId,
+          type: 'm.room.member',
+          sender: '@guest:guest.test',
+          state_key: '@alice:logical.test',
+          content: { membership: 'invite' },
+          depth: 5,
+          prev_events: [],
+          auth_events: [],
+        }, guest);
+        const path = '/_matrix/federation/v2/invite/' +
+          encodeURIComponent(roomId) + '/' +
+          encodeURIComponent(String(invite.event_id));
+        // Verification redacts a content-hash mismatch in place. A commit retry
+        // must still bind the receipt to the original input, not that redaction.
+        const event = {
+          ...toWire(invite, '11'),
+          display_hint: 'redact on receipt',
+        };
+        const body = { room_version: '11', event, invite_room_state: [] };
+        const send = () => call('PUT', path, body);
+        const pending = send();
+        try {
+          const early = await bounded(
+            Promise.race([retrying.promise, pending]),
+            5000,
+          );
+          assert(
+            receiving,
+            `invite did not reach ${cut}: ${JSON.stringify(early)}`,
+          );
+          assertEquals(
+            early,
+            undefined,
+            `invite answered before re-preparing: ${JSON.stringify(early)}`,
+          );
+          await receiving;
+          assertEquals(
+            await server.query('SELECT * FROM membership_operations'),
+            [],
+          );
+          assertEquals(
+            await server.query('SELECT * FROM prejoin_memberships'),
+            [],
+          );
+          assert(await directory.apply(journal, newer));
+          readiness.applied(newer.incarnation, newer.stream);
+          const response = await bounded(pending, 5000);
+          assertEquals(response.status, 200);
+          assert((response.body.event as Pdu).signatures[f.signing.name]);
+          assertEquals(
+            (await server.query('SELECT * FROM membership_operations')).length,
+            1,
+          );
+          assertEquals(
+            await server.query('SELECT event_id FROM prejoin_memberships'),
+            [{ event_id: String(invite.event_id) }],
+          );
+          assertEquals(await bounded(send(), 5000), response);
+          assertEquals(
+            preparations,
+            4,
+            'exact replay must not prepare new work',
+          );
+        } finally {
+          abort.abort();
+          await pending.catch(() => undefined);
+          await receiving;
+        }
+      } finally {
+        readiness.close();
+        await http?.shutdown();
+        await closeApp();
+        await f.close();
+        setConfigForTests({});
+      }
+    });
+  }
+}
 
 for (const dependency of ['directory', 'account'] as const) {
   Deno.test(`PAIR503: federation admission waits for held ${dependency} publication`, async () => {
@@ -6084,4 +6312,5 @@ Deno.test('CHECKLISTSLOW: production facade serves the applied ranked page', asy
   }
 });
 
+inviteAdmissionTests();
 appliedReadTests();
