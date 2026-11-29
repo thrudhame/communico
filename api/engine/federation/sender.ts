@@ -21,6 +21,7 @@ import {
   freezeBatch,
   frozenBatch,
   pendingEdus,
+  recordSuccess,
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
 import { FederationHttpError, federationRequest } from './client.ts';
@@ -150,22 +151,6 @@ export async function listPeerStatus(server: Db): Promise<PeerStatus[]> {
     [],
   );
   return rows.map(peerStatusOf);
-}
-
-export async function recordSuccess(
-  server: Pick<Db, 'execute'>,
-  destination: string,
-): Promise<void> {
-  const now = Date.now();
-  await server.execute(
-    `INSERT INTO peer_status(destination, failures, attempts_total, last_attempt_ms, last_success_ms)
-     VALUES(?, 0, 1, ?, ?)
-     ON CONFLICT(destination) DO UPDATE SET failures = 0,
-       unreachable_since_ms = NULL, attempts_total = peer_status.attempts_total + 1,
-       last_attempt_ms = excluded.last_attempt_ms,
-       last_success_ms = excluded.last_success_ms, last_error = NULL`,
-    [destination, now, now],
-  );
 }
 
 // Any non-2xx (ruling E): the ladder advances; rows are KEPT (the batch

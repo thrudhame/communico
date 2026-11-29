@@ -21,7 +21,12 @@ import { LINK_CAPABILITIES } from '#engine/facade/protocol.ts';
 import type { Database } from '#engine/store/db.ts';
 import { HomeEgress } from '#engine/facade/home-egress.ts';
 import type { Dispatch } from '#engine/server/delivery.ts';
-import { dispatchBatch, startSender } from '#engine/federation/sender.ts';
+import {
+  dispatchBatch,
+  peerStatus,
+  recordFailure,
+  startSender,
+} from '#engine/federation/sender.ts';
 import { resetCaCertsForTests } from '#engine/federation/client.ts';
 import { bounded } from './helpers/server-process.ts';
 import { config, setConfigForTests } from '#engine/config.ts';
@@ -856,6 +861,9 @@ Deno.test('facade retries a retained home direct grant on the wire while home is
     // Home reached the peer, then disappeared before reporting the result.
     await f.reopen();
     const db = await f.db();
+    // A past failed attempt is due to retry now. Recovery is the only work
+    // queued for this destination, so no later ordinary send can reset it.
+    await recordFailure(db, destination, 'previous attempt failed', 0, 1);
     const owner = new EgressOwner(
       db,
       await f.edgePairings(),
@@ -882,6 +890,13 @@ Deno.test('facade retries a retained home direct grant on the wire while home is
     assertEquals(wire[1], wire[0]);
     assertEquals(processed.size, 1);
     assertEquals(await replayed(), JSON.stringify(response));
+    const status = await peerStatus(db, destination);
+    assertEquals(status.failures, 0);
+    assertEquals(status.attemptsTotal, 2);
+    assertEquals(status.failuresTotal, 1);
+    assertEquals(status.unreachableSinceMs, null);
+    assertEquals(status.lastError, null);
+    assert(status.lastSuccessMs !== null);
 
     // Subsequent local work can go out before home has reconnected.
     const result = await owner.dispatchLocal({

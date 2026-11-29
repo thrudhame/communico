@@ -198,6 +198,23 @@ export async function deliveryTurn(
   return Number(row?.value ?? 0);
 }
 
+/** Commit the peer verdict with the durable completion of the delivered work. */
+export async function recordSuccess(
+  tx: Conn,
+  destination: string,
+): Promise<void> {
+  const now = Date.now();
+  await tx.execute(
+    `INSERT INTO peer_status(destination, failures, attempts_total, last_attempt_ms, last_success_ms)
+     VALUES(?, 0, 1, ?, ?)
+     ON CONFLICT(destination) DO UPDATE SET failures = 0,
+       unreachable_since_ms = NULL, attempts_total = peer_status.attempts_total + 1,
+       last_attempt_ms = excluded.last_attempt_ms,
+       last_success_ms = excluded.last_success_ms, last_error = NULL`,
+    [destination, now, now],
+  );
+}
+
 export async function completeBatch(
   tx: Conn,
   destination: string,

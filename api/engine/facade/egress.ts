@@ -6,6 +6,7 @@ import type { Conn, Database } from '#engine/store/db.ts';
 import {
   type Dispatch,
   type EduAdmission,
+  recordSuccess,
   retireUngrantableBatch,
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
@@ -281,6 +282,10 @@ export class EgressOwner {
     await this.db.tx(async (conn) => {
       await this.check(conn, auth);
       await this.finish(conn, envelope, auth.pairing, fence, response);
+      // A direct retry has no local outbox ACK to record its wire verdict.
+      if (envelope.mode === 'direct') {
+        await recordSuccess(conn, envelope.destination);
+      }
     });
     return response;
   }
