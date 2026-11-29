@@ -16,6 +16,7 @@ import {
 import { FEDERATION_POLICY_SQL } from '#engine/federation/policy.ts';
 import { KEY_DECISIONS_SQL } from '#engine/federation/key-decisions.ts';
 import { FACADE_EGRESS_SQL } from '#engine/facade/egress.ts';
+import { FALLBACK_RESTORE_CUT_SQL } from '#engine/facade/journal.ts';
 import {
   OWNER_CONTROL_SQL,
   PUBLICATION_DOMAIN_SQL,
@@ -499,7 +500,7 @@ CREATE TABLE facade_home_addresses(address TEXT PRIMARY KEY NOT NULL);
 `;
 
 export const serverSchema: SchemaProvider = {
-  version: 62,
+  version: 63,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -527,6 +528,7 @@ export const serverSchema: SchemaProvider = {
     );
     await db.exec(RECEIPT_EXTREMITIES_SQL);
     await db.exec(FACADE_JOURNAL_SQL);
+    await db.exec(FALLBACK_RESTORE_CUT_SQL);
     await db.exec(FACADE_PAIRING_SQL);
     await db.exec(RUNTIME_IDENTITY_SQL);
     await db.exec(RECOVERY_SQL);
@@ -672,5 +674,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
       );
     },
     61: (conn) => conn.exec(FACADE_HOME_ADDRESSES_SQL),
+    62: (conn) => conn.exec(FALLBACK_RESTORE_CUT_SQL),
   },
 };

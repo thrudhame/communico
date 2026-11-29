@@ -1,6 +1,6 @@
 import { theApp } from '#engine/app.ts';
 import { localpartOf } from '#engine/ids.ts';
-import type { Action } from '#engine/tenant/key-backup.ts';
+import type { Action, BackupRestoreRows } from '#engine/tenant/key-backup.ts';
 
 export function backupVersion(
   user: string,
@@ -34,43 +34,81 @@ export async function restoreBackupKeys(
   if (version === null) return await backupKeys(user, 'get', version, room);
   const tenant = theApp().tenant;
   const account = localpartOf(user);
-  const pipe = new TransformStream<Uint8Array>();
-  const writer = pipe.writable.getWriter();
-  const response = Promise.withResolvers<
-    Response | Awaited<ReturnType<typeof backupKeys>>
-  >();
-  let published = false;
-  const abort = () => void writer.abort(signal.reason).catch(() => undefined);
-  signal.addEventListener('abort', abort, { once: true });
-  if (signal.aborted) abort();
-  void tenant.tx(async (tx) => {
-    // The transaction runner may retry a failed native attempt, but never
-    // replay bytes into a response already accepted by the HTTP consumer.
-    if (published) throw new Error('backup restore cut interrupted');
+  const cut = await tenant.tx(async (tx) => {
     signal.throwIfAborted();
-    const restore = await tx.keyBackup.restore(account, version, room);
-    if (!restore) return await tx.keyBackup.keys(account, 'get', version, room);
-    const encoder = new TextEncoder();
-    for await (const part of restore) {
-      if (!published) {
-        published = true;
-        response.resolve(
-          new Response(pipe.readable, {
-            headers: {
-              'content-type': 'application/json',
-              'cache-control': 'no-store',
-            },
-          }),
-        );
+    const rows = await tx.keyBackup.restore(account, version, room);
+    return rows === undefined
+      ? {
+        kind: 'json' as const,
+        value: await tx.keyBackup.keys(account, 'get', version, room),
       }
-      await writer.write(encoder.encode(part));
+      : { kind: 'rows' as const, value: rows };
+  });
+  signal.throwIfAborted();
+  return cut.kind === 'json'
+    ? cut.value
+    : backupResponse(cut.value, room === undefined, signal);
+}
+
+function* encodeRestore(
+  rows: BackupRestoreRows,
+  whole: boolean,
+): Generator<string, void> {
+  let openRoom: string | undefined;
+  let hasSession = false;
+  yield whole ? '{"rooms":{' : '{"sessions":{';
+  for (const row of rows) {
+    const room = String(row.room_id);
+    if (whole && room !== openRoom) {
+      yield (openRoom === undefined ? '' : '}},') + JSON.stringify(room) +
+        ':{"sessions":{';
+      openRoom = room;
+      hasSession = false;
     }
-  }).then(async (value) => {
-    if (published) await writer.close();
-    else response.resolve(value!);
-  }).catch((error) => {
-    response.reject(error);
-    void writer.abort(error).catch(() => undefined);
-  }).finally(() => signal.removeEventListener('abort', abort));
-  return await response.promise;
+    yield (hasSession ? ',' : '') + JSON.stringify(String(row.session_id)) +
+      ':' + String(row.payload);
+    hasSession = true;
+  }
+  yield (openRoom === undefined ? '' : '}}') + '}}';
+}
+
+function backupResponse(
+  rows: BackupRestoreRows,
+  whole: boolean,
+  signal: AbortSignal,
+): Response {
+  // Only the detached cut survives here, never a tenant capability. Encode
+  // one chunk per pull instead of constructing a second full copy as bytes.
+  let parts: Generator<string, void> | undefined = encodeRestore(rows, whole);
+  const encoder = new TextEncoder();
+  let abort: () => void;
+  const release = () => {
+    signal.removeEventListener('abort', abort);
+    parts?.return();
+    parts = undefined;
+  };
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      abort = () => {
+        release();
+        controller.error(signal.reason);
+      };
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    },
+    pull(controller) {
+      const next = parts?.next();
+      if (!next || next.done) {
+        release();
+        controller.close();
+      } else controller.enqueue(encoder.encode(next.value));
+    },
+    cancel: release,
+  }, { highWaterMark: 0 });
+  return new Response(body, {
+    headers: {
+      'content-type': 'application/json',
+      'cache-control': 'no-store',
+    },
+  });
 }

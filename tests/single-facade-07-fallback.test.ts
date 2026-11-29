@@ -13,9 +13,28 @@ import { startFakeServer } from './federation/fake-server.ts';
 import { openStore } from '#engine/store/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { serverSchema } from '#engine/server/schema.ts';
+import { roomSchema } from '#engine/room/schema.ts';
+import { createBackup } from '#engine/backup/bundle.ts';
+import { restoreBackup } from '#engine/backup/restore.ts';
+import { loadConfig } from '#engine/config.ts';
+import type { FallbackFact } from '#engine/tenant/fallback-publications.ts';
+import type { LinkRecord } from '#engine/facade/protocol.ts';
+
+function homeSpare(id: string) {
+  return (record: LinkRecord) => {
+    if (record.type !== 'device-fallback') return false;
+    const { fact } = (record.payload as { body: { fact: FallbackFact } }).body;
+    // The observation scope checks the link incarnation. The body carries
+    // the distinct home device authority incarnation.
+    return fact.kind === 'publication' && fact.deviceId === 'HOME' &&
+      fact.spare?.id === id;
+  };
+}
 
 Deno.test('07-fallback: facade claims a home spare while home is stopped', async () => {
+  await using fixture = new AsyncDisposableStack();
   const tls = await facadeTls();
+  fixture.defer(tls.close);
   const file = (side: string) => `${tls.dir}/${side}.toml`;
   const socket = (side: string) => `${tls.dir}/${side}.sock`;
   const bundlefile = `${tls.dir}/bundle.json`;
@@ -66,6 +85,7 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
   let edge: Awaited<ReturnType<typeof facadeProcess>> | undefined;
   let remote: Awaited<ReturnType<typeof startFakeServer>> | undefined;
   const tlsClient = Deno.createHttpClient({ caCerts: tls.facade.ca });
+  fixture.defer(() => tlsClient.close());
   const post = client;
   try {
     for (const side of ['home', 'facade']) {
@@ -133,6 +153,13 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
         stream: `${stream}:${user}`,
       }, () => true);
     }
+    const spareScope = {
+      peer: 'home',
+      source: 'home',
+      incarnation: paired.body.result.id,
+      stream: `device-fallback:${user}`,
+    };
+    await edge.observations.fact(spareScope, homeSpare('home-spare'));
     let edgePort = await edge.port('client');
     const login = await post(edgePort, 'login', {
       type: 'm.login.password',
@@ -344,11 +371,87 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
     });
     assertEquals(atEdge, expected);
     assertEquals(atPeer, peerResult);
+
+    // Take an archive with the old spare and its pending-use evidence. First
+    // prove the live facade actually sees the replacement, then roll it back.
+    await edge.stop();
+    const configPath = file('facade');
+    const defaultsPath = 'defaults/communico.toml';
+    const settings = {
+      ...loadConfig({ defaultsPath, configPath, env: {} }),
+      configPath,
+      defaultsPath,
+    };
+    const archive = `${tls.dir}/archive`;
+    const source = await openStore(settings.config.store, {
+      schemas: { tenant: tenantSchema, server: serverSchema, room: roomSchema },
+    });
+    try {
+      await createBackup(source, archive, settings);
+    } finally {
+      await source.close();
+    }
+    edge = await facadeProcess(configPath, 'facade: link/local admin ready');
+    await fixtureLink(file('home'), await edge.port('link'));
+    const replacementId = 'signed_curve25519:replacement';
+    const replacement = { key: publicKey(), fallback: true };
+    await signJson(replacement, user, signing, pair.privateKey);
+    assertEquals(
+      (await post(restarted, 'keys/upload', {
+        fallback_keys: { [replacementId]: replacement },
+      }, homeToken)).status,
+      200,
+    );
+    await edge.observations.fact(spareScope, homeSpare('replacement'));
+    const current = {
+      status: 200,
+      body: {
+        failures: {},
+        one_time_keys: { [user]: { HOME: { [replacementId]: replacement } } },
+      },
+    };
+    assertEquals(
+      await post(await edge.port('client'), 'keys/claim', req, token),
+      current,
+    );
+    await home.stop();
+    await edge.stop();
+    const restored = await restoreBackup(archive, {}, {
+      ...settings,
+      config: {
+        ...settings.config,
+        store: { ...settings.config.store, dir: `${tls.dir}/restored` },
+        media: { ...settings.config.media, root: `${tls.dir}/restored-media` },
+      },
+    });
+    edge = await facadeProcess(
+      restored.configPath,
+      'facade: link/local admin ready',
+    );
+    edgePort = await edge.port('client');
+    const unavailable = await post(edgePort, 'keys/claim', req, token);
+    assertEquals(unavailable.status, 200);
+    assertEquals(
+      unavailable.body.one_time_keys,
+      {},
+      'restored spare must not be served',
+    );
+    assertEquals(unavailable.body.failures[server].errcode, 'M_UNAVAILABLE');
+    assertEquals((await federationClaim(req.one_time_keys)).status, 503);
+    // Generic paired-link cursor recovery after rollback is not implemented.
+    // Restarting the already restored facade must not re-confirm the spare.
+    await edge.stop();
+    edge = await facadeProcess(
+      restored.configPath,
+      'facade: link/local admin ready',
+    );
+    assertEquals(
+      await post(await edge.port('client'), 'keys/claim', req, token),
+      unavailable,
+    );
   } finally {
     await edge?.stop();
     await home?.stop();
     await remote?.close();
-    tlsClient.close();
-    await tls.close();
   }
 });
