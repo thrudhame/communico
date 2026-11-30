@@ -20,6 +20,7 @@ import { Journal } from '#engine/facade/journal.ts';
 import { NoticeHub, sseMessages } from '#engine/facade/notices.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import {
+  EGRESS_NEVER_GRANTED_CAPABILITY,
   EMPTY_CUT,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
@@ -1399,6 +1400,27 @@ Deno.test('durable outgoing ACK progress wakes its consumer without waiting for 
   } finally {
     await reconciler?.drain();
     await f.close();
+  }
+});
+
+Deno.test('egress refusal is optional in an authenticated hello', async () => {
+  for (const capable of [false, true]) {
+    const f = await fixture(
+      capable
+        ? [...LINK_CAPABILITIES, EGRESS_NEVER_GRANTED_CAPABILITY]
+        : LINK_CAPABILITIES,
+    );
+    try {
+      const bundle = await f.create();
+      await f.fp.accept(bundle);
+      await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+      const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+      assertEquals(client.egressNeverGranted, false);
+      await client.hello();
+      assertEquals(client.egressNeverGranted, capable);
+    } finally {
+      await f.close();
+    }
   }
 });
 

@@ -52,7 +52,11 @@ import {
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import { joinCleanupProvider } from '#engine/federation/join-cleanup.ts';
 import { type KeyDoc, type KeyStore } from '#engine/federation/keys.ts';
-import { type Sender, startSender } from '#engine/federation/sender.ts';
+import {
+  type Sender,
+  type SenderDeps,
+  startSender,
+} from '#engine/federation/sender.ts';
 import { PendingContacts } from '#engine/federation/pending-contacts.ts';
 import type { Dispatch } from '#engine/server/delivery.ts';
 import type { ReplicaRoomAdmission } from '#engine/facade/directory.ts';
@@ -413,7 +417,11 @@ export async function openReplicaApp(
  * the per-destination delivery worker on the outbox, fed by the EDU
  * queues and the reject-invite intent provider. Endpoints (5b) are not
  * part of this — no federation routes exist yet. */
-export function startFederationServices(app: App, dispatch?: Dispatch): void {
+export function startFederationServices(
+  app: App,
+  dispatch?: Dispatch,
+  selectEdus?: SenderDeps['selectEdus'],
+): void {
   if (app.replica) {
     throw new MatrixError(
       503,
@@ -440,6 +448,7 @@ export function startFederationServices(app: App, dispatch?: Dispatch): void {
     drainEdus: queues.drain,
     onDelivered: () => projectTenant(app.store, app.tenant.serverName),
     dispatch,
+    selectEdus,
   });
   senderRef = sender;
   const inviteDeps: InviteDeps = {

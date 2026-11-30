@@ -3,11 +3,25 @@
 import { canonicalJson } from '#engine/canonical.ts';
 import { sendVerdicts } from '#engine/federation/responses.ts';
 import type { Database } from '#engine/store/db.ts';
-import type { EgressEnvelope } from './egress.ts';
-import type { Dispatch } from '#engine/server/delivery.ts';
+import {
+  devicePublication,
+  type EgressEnvelope,
+  neverGrantedId,
+} from './egress.ts';
+import {
+  type Dispatch,
+  type EduAdmission,
+  retireUngrantableBatch,
+  UnattemptedBatch,
+} from '#engine/server/delivery.ts';
 import type { Journal } from './journal.ts';
 import type { Pairings } from './pairing.ts';
-import { LinkError, object, text } from './protocol.ts';
+import {
+  EGRESS_NEVER_GRANTED_CAPABILITY,
+  LinkError,
+  object,
+  text,
+} from './protocol.ts';
 
 function pending(): never {
   throw new LinkError(
@@ -29,7 +43,72 @@ export class HomeEgress {
     private readonly mode: EgressEnvelope['mode'],
     private readonly direct: Dispatch,
     private readonly changed: (peer: string) => void,
+    private readonly supportsRefusal: (pairing: string) => boolean = () =>
+      false,
   ) {}
+
+  async selectEdus(destination: string) {
+    const now = Date.now();
+    const rows = await this.db.query(
+      'SELECT subject,retry_ms FROM facade_egress_device_deferrals WHERE destination=? AND retry_ms>? ORDER BY retry_ms',
+      [destination, now],
+    );
+    if (!rows.length) return {};
+    const deferred = new Set(rows.map((row) => String(row.subject)));
+    const admission: EduAdmission = (edu) => {
+      const publication = devicePublication(edu);
+      return publication && deferred.has(publication.user)
+        ? { stream: publication.user, ready: () => Promise.resolve(false) }
+        : null;
+    };
+    return { admission, retryAt: Number(rows[0].retry_ms) };
+  }
+
+  private async retire(
+    envelope: EgressEnvelope,
+    raw: unknown,
+    offered: ReadonlySet<string>,
+  ): Promise<never> {
+    if (!Array.isArray(raw) || !raw.length) {
+      throw new LinkError(
+        'LINK_DIVERGED',
+        'empty never-granted egress outcome',
+      );
+    }
+    const subjects = new Set(raw.map(text));
+    if (
+      subjects.size !== raw.length ||
+      [...subjects].some((user) => !offered.has(user))
+    ) {
+      throw new LinkError(
+        'LINK_DIVERGED',
+        'never-granted outcome names a different device stream',
+      );
+    }
+    await this.db.tx(async (conn) => {
+      // The exact batch and the per-subject deferral move together. A crash
+      // before this transaction merely replays the same retained result.
+      if (!await retireUngrantableBatch(conn, envelope)) return;
+      const now = Date.now();
+      for (const subject of subjects) {
+        const [prior] = await conn.query(
+          'SELECT delay_ms FROM facade_egress_device_deferrals WHERE destination=? AND subject=?',
+          [envelope.destination, subject],
+        );
+        // Re-propose only at a bounded cadence when publication is stalled.
+        // This is dependency scheduling, not a federation peer failure.
+        const delay = Math.min(
+          prior ? Number(prior.delay_ms) * 2 : 1000,
+          300_000,
+        );
+        await conn.execute(
+          'INSERT INTO facade_egress_device_deferrals VALUES(?,?,?,?) ON CONFLICT(destination,subject) DO UPDATE SET retry_ms=excluded.retry_ms,delay_ms=excluded.delay_ms',
+          [envelope.destination, subject, now + delay, delay],
+        );
+      }
+    });
+    throw new UnattemptedBatch('egress requires a new selection');
+  }
 
   private async route(destination: string) {
     let held = (await this.db.query(
@@ -95,11 +174,48 @@ export class HomeEgress {
       operationId: proposalId,
       payload: { kind: 'propose', ...envelope },
     });
-    this.changed(peer);
     const accepted = await this.journal.result(peer, 'out', proposal, proposal);
+    const body = object(JSON.parse(envelope.body));
+    const subjects = new Set<string>();
+    if (Array.isArray(body.edus)) {
+      for (const raw of body.edus) {
+        const publication = devicePublication(object(raw));
+        if (publication) subjects.add(publication.user);
+      }
+    }
+    const optIn = neverGrantedId(proposal);
+    if (!accepted && subjects.size && this.supportsRefusal(pairing)) {
+      await this.journal.append(peer, {
+        ...stream,
+        ...EGRESS_NEVER_GRANTED_CAPABILITY,
+        operationId: optIn,
+        payload: {},
+      });
+    }
+    this.changed(peer);
     if (!accepted) pending();
     const grant = object(accepted.result);
+    if (grant.kind === 'never-granted') {
+      const marker = await this.journal.outgoing(peer, stream, optIn);
+      if (marker?.record.previous !== proposal.hash) {
+        throw new LinkError(
+          'LINK_DIVERGED',
+          'never-granted egress outcome without opt-in',
+        );
+      }
+      await this.retire(envelope, grant.subjects, subjects);
+    }
     const fence = text(grant.fence);
+    if (subjects.size) {
+      await this.db.tx(async (conn) => {
+        for (const subject of subjects) {
+          await conn.execute(
+            'DELETE FROM facade_egress_device_deferrals WHERE destination=? AND subject=?',
+            [envelope.destination, subject],
+          );
+        }
+      });
+    }
     if (grant.response !== null) return responseOf(grant.response);
     if (envelope.mode !== 'direct') {
       throw new LinkError(

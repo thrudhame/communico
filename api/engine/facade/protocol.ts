@@ -162,8 +162,13 @@ export const MEDIA_WANTS_CAPABILITY: Capability = {
   type: 'media-wants',
   version: 1,
 };
+export const EGRESS_NEVER_GRANTED_CAPABILITY: Capability = {
+  type: 'egress-never-granted',
+  version: 1,
+};
 export const LINK_SUPPORTED: readonly Capability[] = [
   ...LINK_CAPABILITIES,
+  EGRESS_NEVER_GRANTED_CAPABILITY,
   OWNER_CONTROL_CAPABILITY,
   ACCOUNT_AUTH_CAPABILITY,
   DOMAIN_OPERATION_CAPABILITY,
