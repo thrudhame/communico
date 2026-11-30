@@ -10,6 +10,7 @@ export default async function (
   const roomId = request.params.roomId as string;
   const body = joinContent(await parseJson(request));
   const res = await join(roomId, context.state.user as string, body, {
+    signal: request._raw.signal,
     via: roomId.includes(':')
       ? [domainOf(roomId)].filter((s) => s !== serverName())
       : [],

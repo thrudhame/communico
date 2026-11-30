@@ -101,6 +101,8 @@ export type RestrictedKnowledge = 'complete' | 'partial' | 'unavailable';
 export type PreparedRestrictedKnowledge = {
   knowledge: RestrictedKnowledge;
   checkCurrent?: CommitCheck;
+  // Only for a concrete pending cut. Reject if it cannot be delivered.
+  waitForReady?: (signal: AbortSignal) => Promise<void>;
 };
 const restrictedViews = new WeakMap<
   Store,

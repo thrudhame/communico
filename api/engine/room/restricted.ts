@@ -19,7 +19,6 @@ import { withRoomLock } from './lock.ts';
 import {
   type PreparedRestrictedKnowledge,
   prepareRestrictedKnowledge,
-  restrictedKnowledge,
 } from './hooks.ts';
 
 async function current(tx: RoomTx) {
@@ -88,7 +87,60 @@ async function target(
   };
 }
 
-type Witness = { room: Room; stay: number; group: number };
+type Witness = { stay: number; group: number };
+type Evidence =
+  | {
+    kind: 'joined';
+    id: string;
+    witness: Witness;
+    scope: PreparedRestrictedKnowledge;
+  }
+  | { kind: 'not-joined' }
+  | { kind: 'unknown'; wait?: PreparedRestrictedKnowledge['waitForReady'] };
+
+async function allowedEvidence(
+  store: Room['store'],
+  id: string,
+  user: string,
+  local: boolean,
+): Promise<Evidence> {
+  const scope = await prepareRestrictedKnowledge(store, id);
+  if (scope.knowledge === 'unavailable') {
+    return { kind: 'unknown', wait: scope.waitForReady };
+  }
+  let room;
+  try {
+    room = await openRoom(store, id);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+    return {
+      kind: scope.knowledge === 'complete' && local ? 'not-joined' : 'unknown',
+    };
+  }
+  return await room.tx(async (tx) => {
+    const { stay, group } = await current(tx);
+    if (stay === null || group === null) {
+      return {
+        kind: scope.knowledge === 'complete' && local && stay === null
+          ? 'not-joined'
+          : 'unknown',
+      };
+    }
+    const eventId = await tx.state.groupKey(group, 'm.room.member', user);
+    const row = eventId === null ? null : await tx.events.get(eventId);
+    if (row !== null && JSON.parse(row.pdu).content?.membership === 'join') {
+      return { kind: 'joined', id, witness: { stay: stay.id, group }, scope };
+    }
+    // An open stay does not make a partial room view authoritative. In
+    // particular a remote membership may have reached another resident first.
+    return {
+      kind: scope.knowledge === 'complete' && (eventId === null || row !== null)
+        ? 'not-joined'
+        : 'unknown',
+    };
+  });
+}
+
 /** Read-only discovery eligibility shares the authoritative allowed-room
  * membership witness, without vouching, creating a stay or authoring a join. */
 export async function joinedAllowedRoom(
@@ -97,33 +149,49 @@ export async function joinedAllowedRoom(
   roomIds: readonly string[],
 ): Promise<boolean> {
   for (const id of roomIds) {
-    if (await restrictedKnowledge(store, id) === 'unavailable') continue;
-    let room;
-    try {
-      room = await openRoom(store, id);
-    } catch (error) {
-      if (error instanceof Deno.errors.NotFound) continue;
-      throw error;
+    if ((await allowedEvidence(store, id, user, false)).kind === 'joined') {
+      return true;
     }
-    if (await witness(room, user) !== null) return true;
   }
   return false;
 }
 
-async function witness(room: Room, user: string): Promise<Witness | null> {
-  return await room.tx(async (tx) => {
-    const { stay, group } = await current(tx);
-    if (stay === null || group === null) return null;
-    const id = await tx.state.groupKey(group, 'm.room.member', user);
-    const row = id === null ? null : await tx.events.get(id);
-    if (row === null || JSON.parse(row.pdu).content?.membership !== 'join') {
+const changed = Symbol('restricted snapshot changed');
+const waitForEvidence = Symbol('restricted evidence pending');
+
+// Try all known cuts, but never make a good witness wait for an alternative.
+// A request owns these subscriptions, not the room authoring lane.
+async function awaitEvidence(
+  pending: NonNullable<PreparedRestrictedKnowledge['waitForReady']>[],
+  request: AbortSignal,
+): Promise<boolean> {
+  const cancel = new AbortController();
+  const signal = AbortSignal.any([request, cancel.signal]);
+  const exhausted = Symbol('restricted evidence exhausted');
+  try {
+    const result = await Promise.any(pending.map(async (wait) => {
+      try {
+        await wait(signal);
+      } catch (error) {
+        if (
+          signal.aborted ||
+          (error instanceof MatrixError &&
+            (error.status === 404 || error.status === 503))
+        ) throw error;
+        // Do not turn an unexpected local failure into a federation refusal.
+        return { error };
+      }
       return null;
-    }
-    return { room, stay: stay.id, group };
-  });
+    })).catch((): typeof exhausted => exhausted);
+    request.throwIfAborted();
+    if (result === exhausted) return false;
+    if (result !== null) throw result.error;
+    return true;
+  } finally {
+    cancel.abort();
+  }
 }
 
-const changed = Symbol('restricted snapshot changed');
 export async function withRestrictedAdmission<T>(
   room: Room,
   user: string,
@@ -132,59 +200,77 @@ export async function withRestrictedAdmission<T>(
   nominated?: string,
   before?: (resident: boolean) => Promise<void>,
   absent?: (tx: RoomTx) => T | Promise<T>,
+  options?: {
+    signal?: AbortSignal;
+    check?: (tx: RoomTx) => Promise<void>;
+    // A caller-authenticated, exact receipt bypasses new-work admission.
+    replay?: (tx: RoomTx) => Promise<NonNullable<T> | null>;
+  },
 ): Promise<T> {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const captured = await room.tx((tx) =>
-      target(tx, user, nominated !== undefined, absent !== undefined)
-    );
-    let proof: Witness | null = null;
+  const signal = options?.signal;
+  for (let attempt = 0; attempt < 3;) {
+    signal?.throwIfAborted();
+    const captured = await room.tx(async (tx) => {
+      const retained = await options?.replay?.(tx) ?? null;
+      if (retained !== null) return { retained };
+      return await target(
+        tx,
+        user,
+        nominated !== undefined,
+        absent !== undefined,
+      );
+    });
+    if (captured !== null && 'retained' in captured) return captured.retained;
+    let proof: Extract<Evidence, { kind: 'joined' }> | null = null;
     let unknown = captured?.unknown ?? false;
+    const pending: NonNullable<PreparedRestrictedKnowledge['waitForReady']>[] =
+      [];
     if (captured?.required) {
       for (const id of captured.rooms) {
-        const knowledge = await restrictedKnowledge(room.store, id);
-        if (knowledge === 'unavailable') {
+        const evidence = await allowedEvidence(
+          room.store,
+          id,
+          user,
+          domainOf(user) === self,
+        );
+        if (evidence.kind === 'joined') {
+          proof = evidence;
+          break;
+        }
+        if (evidence.kind === 'unknown') {
           unknown = true;
-          continue;
+          if (evidence.wait) pending.push(evidence.wait);
         }
-        let allowed;
-        try {
-          allowed = await openRoom(room.store, id);
-        } catch (error) {
-          if (!(error instanceof Deno.errors.NotFound)) throw error;
-          if (domainOf(user) !== self || knowledge === 'partial') {
-            unknown = true;
-          }
-          continue;
-        }
-        proof = await witness(allowed, user);
-        if (proof !== null) break;
-        if (
-          (domainOf(user) !== self || knowledge === 'partial') &&
-          await allowed.tx(async (tx) => {
-            const snapshot = await current(tx);
-            return snapshot.stay === null || snapshot.group === null;
-          })
-        ) unknown = true;
       }
     }
     const result = await withRoomLock(room.id, async () => {
       let allowedScope: PreparedRestrictedKnowledge | undefined;
       if (before) {
-        const { stay, group } = await room.tx(current);
+        const check = await room.tx(async (tx) => {
+          const retained = await options?.replay?.(tx) ?? null;
+          return retained !== null ? { retained } : await current(tx);
+        });
+        if ('retained' in check) return check.retained;
+        const { stay, group } = check;
         await before(stay !== null && group !== null);
       }
       if (proof !== null) {
-        allowedScope = await prepareRestrictedKnowledge(
+        const now = await allowedEvidence(
           room.store,
-          proof.room.id,
+          proof.id,
+          user,
+          domainOf(user) === self,
         );
-        if (allowedScope.knowledge === 'unavailable') return changed;
-        const now = await witness(proof.room, user);
         if (
-          now === null || now.stay !== proof.stay || now.group !== proof.group
+          now.kind !== 'joined' || now.witness.stay !== proof.witness.stay ||
+          now.witness.group !== proof.witness.group
         ) return changed;
+        allowedScope = now.scope;
       }
       return await room.tx(async (tx) => {
+        const retained = await options?.replay?.(tx) ?? null;
+        if (retained !== null) return retained;
+        await options?.check?.(tx);
         const now = await target(
           tx,
           user,
@@ -201,6 +287,7 @@ export async function withRestrictedAdmission<T>(
         let authorizer: string | null = null;
         if (now.required) {
           if (proof === null) {
+            if (signal && pending.length > 0) return waitForEvidence;
             throw new MatrixError(
               unknown ? 400 : 403,
               unknown ? 'M_UNABLE_TO_AUTHORISE_JOIN' : 'M_FORBIDDEN',
@@ -250,7 +337,19 @@ export async function withRestrictedAdmission<T>(
         return await operation(tx, authorizer);
       });
     });
-    if (result !== changed) return result;
+    if (result === changed) {
+      attempt++;
+      continue;
+    }
+    if (result === waitForEvidence) {
+      if (await awaitEvidence(pending, signal!)) continue;
+      throw new MatrixError(
+        400,
+        'M_UNABLE_TO_AUTHORISE_JOIN',
+        'restricted join evidence unavailable',
+      );
+    }
+    return result;
   }
   throw new MatrixError(
     400,
