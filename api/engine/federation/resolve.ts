@@ -7,8 +7,8 @@
 // (2) hostname:port → A/AAAA. (3) bare hostname → .well-known with
 // cache-by-Cache-Control (errors remembered for wellknownerrorhours),
 // its m.server going through sub-ladder 3.1–3.5. (4) no .well-known →
-// SRV _matrix-fed._tcp, legacy _matrix._tcp, then <host>:8448. No policy
-// inside — the admission gate runs in the callers. Deps are injected so
+// SRV _matrix-fed._tcp, legacy _matrix._tcp, then <host>:8448. Address
+// policy is supplied by the client for discovery. Deps are injected so
 // the ladder is unit-tested without network or DB; the production
 // resolve() takes the server file's Db for the roster lookup.
 // Ported from doltgres; one repair: the well-known fetch reads the
@@ -19,6 +19,7 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import { lookupPeer, type PeerRow } from './peers.ts';
 import type { Database as Db } from '#engine/store/db.ts';
 import { abortable } from '#engine/net/abort.ts';
+import { OutboundAddressRefusal } from '#engine/net/outbound-policy.ts';
 import {
   protocol,
   recoverableUpstream,
@@ -301,6 +302,7 @@ async function endpoint(
 function discoveryFallback(error: unknown, signal?: AbortSignal): void {
   signal?.throwIfAborted();
   if (
+    error instanceof OutboundAddressRefusal ||
     upstreamCategory(error, signal) === 'cancellation' ||
     !recoverableUpstream(error, signal)
   ) throw error;

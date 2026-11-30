@@ -68,6 +68,13 @@ try {
     );
   }
   const fed = loaded.config.federation;
+  for (const alias of ['media', 'push'] as const) {
+    if (loaded.config[alias].allowlist.length > 0) {
+      console.warn(
+        `config: ${alias}.allowlist is a legacy alias for egress.allowlist and applies to ALL server-to-server traffic`,
+      );
+    }
+  }
   if (fed.enabled && loaded.config.server.role === 'home') {
     // existence checked here, not at config load (tests and the demo load
     // config without a certificate)

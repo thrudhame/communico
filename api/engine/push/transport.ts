@@ -6,48 +6,41 @@ import {
 } from '#engine/federation/dial-node-tls.ts';
 import { abortable } from '#engine/net/abort.ts';
 import { config } from '#engine/config.ts';
-import { cidrContains, parseCidr, parseIp } from '#engine/preview/cidr.ts';
+import { parseIp } from '#engine/preview/cidr.ts';
+import {
+  checkedAddresses,
+  type ResolveAddresses,
+} from '#engine/net/checked-addresses.ts';
+import {
+  type AddressCheck,
+  outboundCheck,
+} from '#engine/net/outbound-policy.ts';
+import type { Database } from '#engine/store/db.ts';
 import { gatewayUrl } from './registration.ts';
 import { arrayOf, decodeJson, objectOf, stringOf } from '#engine/net/json.ts';
 import {
   limit,
   upstreamDeadline,
-  UpstreamError,
   UpstreamHttpError,
 } from '#engine/net/upstream-error.ts';
 
 export type GatewayPolicy = {
-  blocklist: string[];
-  allowlist: string[];
+  checkAddress: AddressCheck;
   caCerts: string[];
   timeoutMs: number;
 };
 type Deps = {
-  resolve?: (host: string, signal: AbortSignal) => Promise<string[]>;
+  resolve?: ResolveAddresses;
   dial?: typeof dialNodeTls;
 };
 
-export function gatewayPolicy(): GatewayPolicy {
+export function gatewayPolicy(server: Database): GatewayPolicy {
   const p = config().push;
   return {
-    blocklist: p.blocklist,
-    allowlist: p.allowlist,
+    checkAddress: outboundCheck(server, 'push'),
     caCerts: p.cacerts.map((path) => Deno.readTextFileSync(path)),
     timeoutMs: 10000,
   };
-}
-
-async function resolve(host: string, signal: AbortSignal): Promise<string[]> {
-  if (parseIp(host)) return [host];
-  const out = await Promise.all(['A', 'AAAA'].map(async (rr) => {
-    try {
-      return await Deno.resolveDns(host, rr as 'A' | 'AAAA', { signal });
-    } catch {
-      signal.throwIfAborted();
-      return [];
-    }
-  }));
-  return out.flat();
 }
 
 /** A verdict is only a bounded, valid HTTP200 rejected array. Transport errors
@@ -56,7 +49,7 @@ export async function sendGateway(
   rawUrl: string,
   payload: unknown,
   signal: AbortSignal,
-  policy: GatewayPolicy = gatewayPolicy(),
+  policy: GatewayPolicy,
   deps: Deps = {},
 ): Promise<string[]> {
   const url = gatewayUrl(rawUrl);
@@ -65,32 +58,15 @@ export async function sendGateway(
   const bounded = upstreamDeadline(signal, policy.timeoutMs);
   bounded.throwIfAborted();
   const host = url.hostname.replace(/^\[|\]$/g, '');
-  const ips = await abortable(
+  const ips = await checkedAddresses(
+    host,
     bounded,
-    () => (deps.resolve ?? resolve)(host, bounded),
+    policy.checkAddress,
+    deps.resolve,
   );
-  if (!ips.length) {
-    throw new UpstreamError('transport', {
-      phase: 'dns',
-      reason: 'gateway has no address',
-    });
-  }
-  const allowed = policy.allowlist.map((s) => parseCidr(s)!);
-  const blocked = policy.blocklist.map((s) => parseCidr(s)!);
-  for (const ip of ips) {
-    if (
-      !parseIp(ip) ||
-      (!allowed.some((c) => cidrContains(c, ip)) &&
-        blocked.some((c) => cidrContains(c, ip)))
-    ) {
-      throw new UpstreamError('validation', {
-        phase: 'push-policy',
-        reason: 'gateway address blocked by push policy',
-      });
-    }
-  }
   const opts: DialOpts = {
     connectIp: ips[0],
+    checkAddress: policy.checkAddress,
     port: url.port ? Number(url.port) : 443,
     sni: parseIp(host) ? null : host,
     hostHeader: url.host,

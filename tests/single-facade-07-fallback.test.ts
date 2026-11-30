@@ -95,7 +95,7 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
           `[store]\ndir="${tls.dir}/${side}-store"\n` +
           `[admin]\nsocket="${socket(side)}"\n` +
           `[media]\nroot="${tls.dir}/${side}-media"\n` +
-          `[federation]\nenabled=true\nport=0\ncert="${tls.dir}/${side}.crt"\nkey="${tls.dir}/${side}.key"\ncacerts=["tests/fixtures/tls/ca.crt"]\n` +
+          `[federation]\nenabled=true\nport=0\ncert="${tls.dir}/${side}.crt"\nkey="${tls.dir}/${side}.key"\ncacerts=["${tls.dir}/ca.crt"]\n` +
           `[facade]\nphase="f2"\nnodeid="${node}"\nurl="https://127.0.0.1:0"\nlinkport=0\nlinkcert="${tls.dir}/${side}.crt"\nlinkkey="${tls.dir}/${side}.key"\nlinkcacerts=["${tls.dir}/ca.crt"]\npollseconds=1\nreconnectmaxseconds=1\n` +
           (side === 'home'
             ? `nodes=["${node}"]\npairfile="${bundlefile}"\n`
@@ -212,6 +212,8 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
       await (await fetch(`http://127.0.0.1:${edgePort}/_matrix/key/v2/server`))
         .json();
     const peer = remote = await startFakeServer({
+      // Home is learned at 127.0.0.1; the facade fetches this peer's key over TLS.
+      endpoint: { ip: '127.0.0.2', cert: tls.facade.cert, key: tls.facade.key },
       ourKeyDoc: () => Promise.resolve(keyDocument),
     });
     const federationClaim = async (

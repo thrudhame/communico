@@ -170,8 +170,9 @@ export async function dialNodeTls(opts: DialOpts): Promise<Http1Response> {
     // this loop: an uncertain or consuming request can never be replayed here.
     for await (const address of addresses()) {
       ac.signal.throwIfAborted();
+      // Refusal is final; do not turn it into a wait for lazily resolved DNS.
+      opts.checkAddress?.(address.connectIp);
       try {
-        opts.checkAddress?.(address.connectIp);
         const connection = await networkOperation(
           'tls',
           ac.signal,

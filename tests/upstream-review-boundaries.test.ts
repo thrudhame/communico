@@ -3,6 +3,7 @@ import { config } from '#engine/config.ts';
 import { claimedKey } from '#engine/e2ee-wire.ts';
 import { keyDocument } from '#engine/federation/key-document.ts';
 import { UpstreamError } from '#engine/net/upstream-error.ts';
+import { addressRules } from '#engine/net/outbound-policy.ts';
 import { cidrContains, parseCidr } from '#engine/preview/cidr.ts';
 import { guardedGet } from '#engine/preview/guard.ts';
 
@@ -64,12 +65,11 @@ Deno.test('review boundary: IPv4 preview policy covers mapped IPv6 identities', 
     () =>
       guardedGet('http://[::ffff:7f00:1]:1/', {
         maxBytes: 1024,
-        blocklist: ['127.0.0.0/8'],
-        allowlist: [],
+        checkAddress: addressRules(['127.0.0.0/8'], []),
         acceptLanguage: null,
       }),
     UpstreamError,
   );
   assertEquals(error.category, 'validation');
-  assertEquals(error.context.phase, 'preview-policy');
+  assertEquals(error.context.phase, 'egress-policy');
 });

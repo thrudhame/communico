@@ -15,6 +15,7 @@ import { dialNodeTls } from './dial-node-tls.ts';
 import { caCertsPem, resolve } from './resolve.ts';
 import { buildXMatrixHeader } from './xmatrix.ts';
 import { abortable } from '#engine/net/abort.ts';
+import { outboundCheck } from '#engine/net/outbound-policy.ts';
 import { assertRoomAcl } from './acl.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Http1Response, Http1WireOpts } from '#engine/net/http1.ts';
@@ -42,7 +43,6 @@ export type FederationRequest = {
   // The side-effect owner can durably record uncertainty before any request
   // bytes can leave. Discovery, signing and ACL refusal precede this boundary.
   beforeDispatch?: () => void | Promise<void>;
-  checkAddress?: (ip: string) => void;
   // Typed scope from the owner, never inferred from paths or mixed /send bodies.
   room?: { store: Store; id: string; participation?: boolean };
 };
@@ -124,12 +124,14 @@ export async function federationRequestRaw(
     }
     await assertRoomAcl(req.room.store, req.room.id, req.destination);
   }
+  const checkAddress = outboundCheck(server);
   const endpoint = await resolve(
     server,
     req.destination,
     req.signal,
-    req.checkAddress,
+    checkAddress,
   );
+  checkAddress(endpoint.connectIp);
   const origin = signer.serverName;
   const obj: Record<string, unknown> = {
     method: req.method,
@@ -184,12 +186,13 @@ export async function federationRequestRaw(
     timeoutMs: config().federation.timeoutms,
     maxBytes,
     signal: req.signal,
-    checkAddress: req.checkAddress,
+    checkAddress,
     sink: (status, headers) =>
       status >= 200 && status < 300 && req.sink !== undefined
         ? req.sink(status, headers)
         : null,
   };
+  checkAddress(endpoint.connectIp);
   await req.beforeDispatch?.();
   const res = await dialNodeTls(dial);
   if (res.status >= 200 && res.status < 300) {

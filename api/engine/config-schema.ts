@@ -148,6 +148,10 @@ export const SCHEMA = {
     blocklist: 'list',
     allowlist: 'list',
   },
+  egress: {
+    blocklist: 'list',
+    allowlist: 'list',
+  },
   federation: {
     enabled: 'bool',
     port: 'int',

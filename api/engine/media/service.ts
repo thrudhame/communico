@@ -16,6 +16,7 @@ import type { Tenant } from '#engine/tenant/index.ts';
 import { contentDisposition, serveMedia } from '#engine/media.ts';
 import { type ByteMetadata, type CacheIdentity, MediaCache } from './cache.ts';
 import { fetchLocation } from './location.ts';
+import { outboundCheck } from '#engine/net/outbound-policy.ts';
 import {
   MEDIA_ENVELOPE_LIMIT,
   mediaMultipart,
@@ -97,10 +98,6 @@ function responseHeaders(
       "sandbox; default-src 'none'; script-src 'none'; object-src 'none';",
   });
 }
-export type MediaEgressChecks = {
-  check(ip: string): void;
-  checkSignedMedia(ip: string): void;
-};
 
 export class MediaService {
   private cache: Promise<MediaCache> | null = null;
@@ -111,7 +108,6 @@ export class MediaService {
     private tenant: Tenant,
     private capacity?: Capacity,
     private localCache?: MediaCache,
-    private egress?: MediaEgressChecks,
   ) {}
   private cacheOwner(): Promise<MediaCache> {
     if (this.cache === null) {
@@ -351,7 +347,7 @@ export class MediaService {
     parentSignal: AbortSignal,
     thumbnail?: Thumbnail,
   ): Promise<ByteMetadata> {
-    if (this.egress) {
+    if (config().server.role === 'facade') {
       const local = splitServerName(serverName());
       const foreign = splitServerName(origin);
       const host = (value: string) => value.toLowerCase().replace(/\.$/, '');
@@ -384,7 +380,6 @@ export class MediaService {
         animated: String(thumbnail.animated),
       });
     const kind = thumbnail === undefined ? 'download' : 'thumbnail';
-    const checkAddress = this.egress?.checkSignedMedia;
     try {
       try {
         await federationRequestRaw(this.db, this.tenant.signer(), {
@@ -394,7 +389,6 @@ export class MediaService {
             encodeURIComponent(mediaId) + query,
           body: null,
           maxBytes: policy.maxbytes + MEDIA_ENVELOPE_LIMIT,
-          checkAddress,
           signal,
           sink: (status, headers) => {
             if (status !== 200) {
@@ -429,7 +423,6 @@ export class MediaService {
               'allow_remote=false',
             body: null,
             maxBytes: policy.maxbytes,
-            checkAddress,
             signal,
             sink: (status, headers) => {
               if (status !== 200) {
@@ -458,9 +451,7 @@ export class MediaService {
           maxBytes: policy.maxbytes,
           timeoutMs: policy.timeoutms,
           maxRedirects: policy.maxredirects,
-          blocklist: policy.blocklist,
-          allowlist: policy.allowlist,
-          checkAddress: this.egress?.check,
+          checkAddress: outboundCheck(this.db, 'location'),
           caCerts: caCertsPem(),
         });
       }

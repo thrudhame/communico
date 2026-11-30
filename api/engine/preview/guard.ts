@@ -11,14 +11,14 @@ import {
   UpstreamError,
   UpstreamHttpError,
 } from '#engine/net/upstream-error.ts';
-import { type Cidr, cidrContains, parseCidr, parseIp } from './cidr.ts';
+import { checkedAddresses } from '#engine/net/checked-addresses.ts';
+import type { AddressCheck } from '#engine/net/outbound-policy.ts';
+import { upstreamDeadline } from '#engine/net/upstream-error.ts';
 
 export type GuardOpts = {
   maxBytes: number;
-  blocklist: string[];
-  allowlist: string[];
   acceptLanguage: string | null;
-  checkAddress?: (ip: string) => void;
+  checkAddress: AddressCheck;
 };
 
 export type GuardedBody = {
@@ -31,29 +31,6 @@ export type GuardedBody = {
 
 const MAX_REDIRECTS = 5;
 const HOP_MS = 10_000;
-
-function blocked(ip: string, block: Cidr[], allow: Cidr[]): boolean {
-  for (const c of allow) {
-    if (cidrContains(c, ip)) return false;
-  }
-  for (const c of block) {
-    if (cidrContains(c, ip)) return true;
-  }
-  return false;
-}
-
-async function resolveAll(host: string): Promise<string[]> {
-  const literal = parseIp(host);
-  if (literal !== null) return [host];
-  const out: string[] = [];
-  try {
-    out.push(...await Deno.resolveDns(host, 'A'));
-  } catch { /* no A */ }
-  try {
-    out.push(...await Deno.resolveDns(host, 'AAAA'));
-  } catch { /* no AAAA */ }
-  return out;
-}
 
 function defaultPort(https: boolean): number {
   return https ? 443 : 80;
@@ -74,8 +51,6 @@ async function hopGet(
   rawUrl: string,
   hop: number,
   opts: GuardOpts,
-  block: Cidr[],
-  allow: Cidr[],
 ): Promise<GuardedBody> {
   if (hop > MAX_REDIRECTS) {
     throw new UpstreamError('validation', {
@@ -96,22 +71,12 @@ async function hopGet(
     });
   }
   const https = parsed.protocol === 'https:';
-  const addrs = await resolveAll(parsed.hostname.replace(/^\[|\]$/g, ''));
-  if (addrs.length === 0) {
-    throw new UpstreamError('transport', {
-      phase: 'dns',
-      reason: 'could not resolve hostname',
-    });
-  }
-  for (const ip of addrs) {
-    opts.checkAddress?.(ip);
-    if (blocked(ip, block, allow)) {
-      throw new UpstreamError('validation', {
-        phase: 'preview-policy',
-        reason: 'URL blocked by preview policy',
-      });
-    }
-  }
+  const signal = upstreamDeadline(new AbortController().signal, HOP_MS);
+  const addrs = await checkedAddresses(
+    parsed.hostname.replace(/^\[|\]$/g, ''),
+    signal,
+    opts.checkAddress,
+  );
   const ip = addrs[0];
   const port = parsed.port === '' ? defaultPort(https) : Number(parsed.port);
   const lang = opts.acceptLanguage;
@@ -132,6 +97,7 @@ async function hopGet(
     connectMs: HOP_MS,
     timeoutMs: HOP_MS,
     maxBytes: opts.maxBytes,
+    signal,
   });
   if ([301, 302, 303, 307, 308].includes(res.status)) {
     const loc = res.headers.get('location');
@@ -144,7 +110,7 @@ async function hopGet(
     } catch {
       protocol('preview', 'invalid redirect Location');
     }
-    return await hopGet(next, hop + 1, opts, block, allow);
+    return await hopGet(next, hop + 1, opts);
   }
   if (res.status < 200 || res.status >= 300) {
     throw new UpstreamHttpError(res.status, 'preview');
@@ -163,15 +129,5 @@ export async function guardedGet(
   url: string,
   opts: GuardOpts,
 ): Promise<GuardedBody> {
-  const block: Cidr[] = [];
-  for (const s of opts.blocklist) {
-    const c = parseCidr(s);
-    if (c !== null) block.push(c);
-  }
-  const allow: Cidr[] = [];
-  for (const s of opts.allowlist) {
-    const c = parseCidr(s);
-    if (c !== null) allow.push(c);
-  }
-  return await hopGet(url, 0, opts, block, allow);
+  return await hopGet(url, 0, opts);
 }

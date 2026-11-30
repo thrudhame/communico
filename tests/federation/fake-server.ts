@@ -29,7 +29,7 @@ export type FakeRequest = {
 
 export type FakeServer = {
   port: number;
-  name: string; // 'localhost' or 'localhost:port'
+  name: string;
   keyId: string;
   publicB64: string;
   // the fake's own keypair — for redact-then-signing events as this server
@@ -43,6 +43,8 @@ export type FakeServer = {
 };
 
 export async function startFakeServer(opts: {
+  // An independent address and TLS identity when localhost is reserved for home.
+  endpoint?: { ip: string; cert: string; key: string };
   // witness role: documents to notarize, by server name
   keyDocs?: Record<string, unknown>;
   // our app's key doc getter — the test hands an in-process app call
@@ -59,9 +61,10 @@ export async function startFakeServer(opts: {
   const keyId = 'ed25519:test';
   const requests: FakeRequest[] = [];
   // the fake's own names, bare and with-port (destination accepted for either)
-  const ownNames = ['localhost'];
+  const host = opts.endpoint?.ip ?? 'localhost';
+  const ownNames = [host];
   // server_name as presented by this fake: the ephemeral port is part of it
-  let selfName = 'localhost';
+  let selfName = host;
 
   const ourRaw = (await opts.ourKeyDoc()) as Record<string, unknown>;
   const ourName = String(ourRaw.server_name);
@@ -132,9 +135,12 @@ export async function startFakeServer(opts: {
   }
 
   const server = Deno.serve({
+    hostname: opts.endpoint?.ip,
     port: 0,
-    cert: await Deno.readTextFile(`${FIXTURE}/localhost.crt`),
-    key: await Deno.readTextFile(`${FIXTURE}/localhost.key`),
+    cert: opts.endpoint?.cert ??
+      await Deno.readTextFile(`${FIXTURE}/localhost.crt`),
+    key: opts.endpoint?.key ??
+      await Deno.readTextFile(`${FIXTURE}/localhost.key`),
   }, async (request: Request) => {
     const url = new URL(request.url);
     const bodyBytes = request.method === 'GET'
@@ -182,8 +188,8 @@ export async function startFakeServer(opts: {
     );
   });
   const port = (server.addr as Deno.NetAddr).port;
-  ownNames.push(`localhost:${port}`);
-  selfName = `localhost:${port}`;
+  selfName = `${host}:${port}`;
+  ownNames.push(selfName);
   return {
     port,
     name: selfName,

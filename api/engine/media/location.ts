@@ -3,7 +3,12 @@ import {
   type DialOpts,
 } from '#engine/federation/dial-node-tls.ts';
 import { abortable } from '#engine/net/abort.ts';
-import { cidrContains, parseCidr, parseIp } from '#engine/preview/cidr.ts';
+import { parseIp } from '#engine/preview/cidr.ts';
+import {
+  checkedAddresses,
+  type ResolveAddresses,
+} from '#engine/net/checked-addresses.ts';
+import type { AddressCheck } from '#engine/net/outbound-policy.ts';
 import type { MediaPart } from './multipart.ts';
 import {
   limit,
@@ -17,27 +22,13 @@ export type LocationPolicy = {
   maxBytes: number;
   timeoutMs: number;
   maxRedirects: number;
-  blocklist: string[];
-  checkAddress?: (ip: string) => void;
-  allowlist: string[];
+  checkAddress: AddressCheck;
   caCerts: string[];
 };
 type Deps = {
-  resolve?: (host: string, signal: AbortSignal) => Promise<string[]>;
+  resolve?: ResolveAddresses;
   dial?: typeof dialNodeTls;
 };
-async function resolve(host: string, signal: AbortSignal): Promise<string[]> {
-  if (parseIp(host)) return [host];
-  const addresses = await Promise.all(['A', 'AAAA'].map(async (rr) => {
-    try {
-      return await Deno.resolveDns(host, rr as 'A' | 'AAAA', { signal });
-    } catch {
-      signal.throwIfAborted();
-      return [];
-    }
-  }));
-  return addresses.flat();
-}
 
 /** External CDN URLs use CA-only TLS, not federation roster trust. The caller
  * supplies only a byte destination, never headers, credentials or cookies. */
@@ -49,8 +40,6 @@ export async function fetchLocation(
   deps: Deps = {},
 ): Promise<MediaPart> {
   const bounded = upstreamDeadline(signal, policy.timeoutMs);
-  const allowed = policy.allowlist.map((c) => parseCidr(c)!);
-  const blocked = policy.blocklist.map((c) => parseCidr(c)!);
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -70,29 +59,12 @@ export async function fetchLocation(
       });
     }
     const host = url.hostname.replace(/^\[|\]$/g, '');
-    const ips = await abortable(
+    const ips = await checkedAddresses(
+      host,
       bounded,
-      () => (deps.resolve ?? resolve)(host, bounded),
+      policy.checkAddress,
+      deps.resolve,
     );
-    if (!ips.length) {
-      throw new UpstreamError('transport', {
-        phase: 'dns',
-        reason: 'media Location has no address',
-      });
-    }
-    for (const ip of ips) {
-      policy.checkAddress?.(ip);
-      if (
-        !parseIp(ip) ||
-        (!allowed.some((c) => cidrContains(c, ip)) &&
-          blocked.some((c) => cidrContains(c, ip)))
-      ) {
-        throw new UpstreamError('validation', {
-          phase: 'media-location',
-          reason: 'media Location address blocked',
-        });
-      }
-    }
     let size = 0;
     const opts: DialOpts = {
       connectIp: ips[0],

@@ -331,17 +331,29 @@ requests require a signature and serve only this server's uploads.
 | - | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1 | `media.maxbytes`                                                                    | Per upload/download bound, 50 MiB by default. Downloads stream to unpublished disk files.                                                                                                                                          |
 | 2 | `media.maxfetches`, `timeoutms`, `maxredirects`                                     | Four active cache fills, a 30-second remote deadline, at most five CDN redirects.                                                                                                                                                  |
-| 3 | `media.blocklist`, `allowlist`                                                      | CDN URLs require CA-verified HTTPS. Every resolved address is checked at every hop. No client/federation credentials go to the CDN. `allowlist` overrides the CDN blocklist.                                                       |
+| 3 | `egress.allowlist`, `media.blocklist`                                               | CDN URLs require CA-verified HTTPS. The outbound policy checks every hop, including the legacy CDN-specific `media.blocklist`. No client/federation credentials go to the CDN.                                                     |
 | 4 | `media.cache.maxbytes`                                                              | Optional total cache cap; 0 means unlimited. Never removes local uploads or room data.                                                                                                                                             |
 | 5 | `media.cache.remote` / `media.cache.thumbnail`                                      | Independent `maxagedays`, `unopenedday` and `maxbytes`; each defaults to 0 (off). Enabled conditions combine with OR; size caps evict least-recently-opened entries. Active serving leases are retained.                           |
 | 6 | `media.cleanupseconds`                                                              | Cache maintenance interval, 3600 seconds. Cache partials/orphans and missing bytes are reconciled before cache use after restart.                                                                                                  |
 | 7 | `media.maxpixels`, `maxdimension`, `thumbnailms`, `thumbnailworkers`, `maxvariants` | 32 million decoded pixels, 10000 pixels per side, five seconds per decoder worker, two active workers, 32 cached/in-progress thumbnail variants per media ID. New variants at the cap return 429; existing variants remain usable. |
 
-On a facade, `media.allowlist` also permits signed media fetches to trusted
-peer CIDRs that would otherwise be refused by the facade's default blocked
-ranges or `facade.homecidrs`. It never permits a learned home address, and it
-does not change non-media federation egress. Use narrow CIDRs for trusted
-destinations only.
+### Outbound address policy
+
+Federation, including discovery, key queries and media, and HTTP push use
+`[egress] blocklist` and `allowlist`. Private and special-use addresses are
+blocked by default. If your deployment federates or pushes over private
+addresses, add only the trusted CIDRs to `egress.allowlist`. Matrix identity
+server discovery currently only advertises a URL; it does not make requests.
+
+Existing `media.allowlist` and `push.allowlist` values still work: they are
+aliases added to the shared allowlist, so those exceptions now apply to all
+server-to-server traffic. Startup warns when either alias is used. Legacy
+`media.blocklist` and `push.blocklist` remain additional exclusions for CDN
+Locations and push notifications respectively. The shared allowlist can
+override those exclusions and `facade.homecidrs`, but never unspecified or
+learned home addresses. The authenticated, home-initiated link uses its own
+transport and is not subject to this policy. URL previews use separate CIDR
+lists and also refuse learned home addresses.
 
 PNG/JPEG thumbnails use crop/scale without upscaling and always return static
 PNG, including an APNG's default image. Animated generation, video and other
@@ -405,8 +417,8 @@ HTTPS does not hide the payload from the gateway.
 
 Only HTTP pushers are supported; email registrations return a clear unsupported
 error. Registration validates but never probes the gateway. Notify URLs require
-HTTPS and `/_matrix/push/v1/notify`. `[push] blocklist` and `allowlist` check every
-resolved address; private gateways need an explicit allowed CIDR. `cacerts`
+HTTPS and `/_matrix/push/v1/notify`. The outbound policy checks every resolved
+address; private gateways need an explicit allowed CIDR. `[push] cacerts`
 adds PEM roots without disabling certificate/name verification. Redirects are
 not followed. Requests are limited to 256 KiB, responses to 64 KiB, with a
 10-second total request deadline.

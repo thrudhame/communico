@@ -50,7 +50,7 @@ export async function facadeTls() {
         join(dir, name + '.ext'),
         'subjectAltName=' + (name === 'wrong'
           ? 'DNS:unrelated.test'
-          : 'DNS:localhost,IP:127.0.0.1') +
+          : 'DNS:localhost,IP:127.0.0.1,IP:127.0.0.2') +
           '\nextendedKeyUsage=serverAuth,clientAuth\n',
       );
       await openssl(

@@ -5,7 +5,7 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import { splitId } from '#engine/ids.ts';
 import { drainResources } from '#engine/lifetime.ts';
 import { MediaCache } from '#engine/media/cache.ts';
-import { MediaEgress } from './media-egress.ts';
+import { HomeAddresses } from './home-addresses.ts';
 import { ContactObservations } from '#engine/federation/pending-contacts.ts';
 import { inboxFailure, workerFailure } from '#engine/request-diagnostics.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
@@ -136,7 +136,7 @@ export async function openFacadeRuntime(
     binding: Awaited<ReturnType<typeof bindRole>>;
     server: Awaited<ReturnType<Store['server']>>;
     mediaCache: MediaCache;
-    mediaEgress: MediaEgress;
+    homeAddresses: HomeAddresses;
   };
   const store = await openStore(storeConfig, {
     schemas: { server: serverSchema, tenant: tenantSchema, room: roomSchema },
@@ -149,13 +149,9 @@ export async function openFacadeRuntime(
         config().media.maxvariants,
         capacity,
       );
-      const mediaEgress = new MediaEgress(
-        server,
-        settings.homecidrs,
-        config().media.allowlist,
-      );
-      prepared = { binding, server, mediaCache, mediaEgress };
-      await mediaEgress.load();
+      const homeAddresses = new HomeAddresses(server);
+      prepared = { binding, server, mediaCache, homeAddresses };
+      await homeAddresses.load();
       await mediaCache.start({ inventoryOnly: true });
       if (!caps.service('media') || !binding.initialized) return;
       const node = await loadNode(server, identity.server, identity.node);
@@ -198,7 +194,7 @@ export async function openFacadeRuntime(
     }
     throw error;
   });
-  const { binding, server, mediaCache, mediaEgress } = prepared;
+  const { binding, server, mediaCache, homeAddresses } = prepared;
   const journal = new Journal(
     server,
     LINK_SUPPORTED,
@@ -754,7 +750,6 @@ export async function openFacadeRuntime(
       const grant = await (await pairings()).active();
       await mediaWants.read(id, grant.body.transcript.body.context.id, signal);
     },
-    mediaEgress,
     pairings,
     verificationKeys: async () => (await keyOwner()).verificationKeys(),
     requestSigner: async () => (await keyOwner()).requestSigner(),
@@ -1088,7 +1083,7 @@ export async function openFacadeRuntime(
       ) {
         return false;
       }
-      await mediaEgress.observe(address);
+      await homeAddresses.observe(address);
       return true;
     },
     async handle(request: Request, peerPin: string): Promise<Response> {

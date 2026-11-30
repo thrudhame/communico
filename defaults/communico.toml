@@ -217,7 +217,7 @@ thumbnailworkers = 2
 maxvariants = 32
 # Cache maintenance interval, seconds. No retention/quota policy is on by default.
 cleanupseconds = 3600
-# CA-only HTTPS CDN Location blocklist. All addresses are checked at each hop.
+# Additional legacy CDN Location exclusions; checked by the shared egress policy.
 # COMMUNICO_MEDIA_BLOCKLIST
 blocklist = [
   "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
@@ -227,9 +227,8 @@ blocklist = [
   "::ffff:0:0/96", "64:ff9b::/96", "100::/64", "2001::/32", "2001:db8::/32",
   "2002::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
 ]
-# Trusted CIDRs override the CDN blocklist. For signed federation media on a
-# facade, they override the default blocked ranges and [facade].homecidrs.
-# Learned home addresses cannot be allowed. COMMUNICO_MEDIA_ALLOWLIST
+# Legacy alias added to [egress].allowlist for ALL server-to-server traffic.
+# COMMUNICO_MEDIA_ALLOWLIST
 allowlist = []
 
 [media.cache]
@@ -344,8 +343,28 @@ blocklist = [
   "ff00::/8",
   "fec0::/10",
   "::/128",
+  "240.0.0.0/4",
+  "64:ff9b::/96",
+  "64:ff9b:1::/48",
 ]
 # Wins over blocklist per CIDR match. COMMUNICO_PREVIEW_ALLOWLIST
+allowlist = []
+
+[egress]
+# Synapse's default outbound private/special ranges, plus this project's
+# existing facade exclusions for reserved IPv4 and standard NAT64 prefixes.
+# Applies to federation (including media and discovery), push, and identity
+# server requests. URL previews have separate lists. COMMUNICO_EGRESS_BLOCKLIST
+blocklist = [
+  "0.0.0.0/8", "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
+  "192.168.0.0/16", "100.64.0.0/10", "192.0.0.0/24", "169.254.0.0/16",
+  "192.88.99.0/24", "198.18.0.0/15", "192.0.2.0/24", "198.51.100.0/24",
+  "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", "::/128", "::1/128",
+  "64:ff9b::/96", "64:ff9b:1::/48", "fe80::/10", "fc00::/7", "fec0::/10",
+  "2001:db8::/32", "ff00::/8",
+]
+# CIDR exceptions to the blocklists. Does not allow learned home addresses or
+# the unspecified addresses 0.0.0.0 and ::. COMMUNICO_EGRESS_ALLOWLIST
 allowlist = []
 
 [federation]
@@ -485,9 +504,8 @@ readretentiondays = 30
 # Gateway retry lifetime in hours. 0 expires immediately, without clearing counts.
 # COMMUNICO_PUSH_DELIVERYGIVEUPHOURS
 deliverygiveuphours = 24
-# Gateway SSRF policy, checked against every resolved address before connecting.
-# Explicit self-hosted gateways can override a blocked CIDR in the allowlist.
-# COMMUNICO_PUSH_BLOCKLIST / COMMUNICO_PUSH_ALLOWLIST
+# Additional legacy push exclusions, checked by the shared egress policy.
+# COMMUNICO_PUSH_BLOCKLIST
 blocklist = [
   "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
   "100.64.0.0/10", "192.0.0.0/24", "169.254.0.0/16", "192.88.99.0/24",
@@ -495,6 +513,8 @@ blocklist = [
   "224.0.0.0/4", "0.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7",
   "2001:db8::/32", "ff00::/8", "fec0::/10", "::/128", "::ffff:0:0/96",
 ]
+# Legacy alias added to [egress].allowlist for ALL server-to-server traffic.
+# COMMUNICO_PUSH_ALLOWLIST
 allowlist = []
 # Extra PEM root files, extending system/bundled CA trust. No pins or TLS bypass.
 # COMMUNICO_PUSH_CACERTS
