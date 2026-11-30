@@ -1812,6 +1812,169 @@ Deno.test('PAIR503: signed membership validation precedes pending facade cuts', 
   }
 });
 
+for (const allow of [[1, true, null, 'invalid'], { invalid: true }]) {
+  Deno.test(`PAIR503: join rules required cut rejects stale admission with ${Array.isArray(allow) ? 'non-object entries' : 'non-array allow'}`, async (t) => {
+    const f = await fixture();
+    const request = new AbortController();
+    let pendingCut = Promise.withResolvers<void>();
+    const readiness = new class extends ReplicaReadiness {
+      override wait<T>(
+        read: (observe: ObserveCut) => Promise<T>,
+        signal: AbortSignal,
+      ): Promise<T> {
+        return super.wait(async (observe) => {
+          try {
+            return await read(observe);
+          } catch (error) {
+            if (error instanceof ReplicaCutPending && !error.needsHome) {
+              pendingCut.resolve();
+            }
+            throw error;
+          }
+        }, signal);
+      }
+    }({
+      canDeliver: () => false,
+      onDeliveryLoss: () => {
+        throw new Error('offline link must not arm a remote wait');
+      },
+    });
+    try {
+      const server = await f.edgeServer();
+      const directory = new DirectoryReplicas(
+        server,
+        await f.edgePairings(),
+        f.signing.name,
+        'f2',
+        readiness,
+      );
+      const journal = new Journal(
+        server,
+        LINK_SUPPORTED,
+        (_peer, stream) =>
+          readiness.receiving(stream.incarnation, stream.stream),
+      );
+      const replicas = await f.replicas();
+      const initial = await f.exports(), inventory = await f.directoryExport();
+      assert(initial && inventory);
+      await journal.receive('home', [initial]);
+      await journal.receive('home', [inventory]);
+      assert(await replicas.apply(journal, initial));
+      assert(await directory.apply(journal, inventory));
+      const guest = await makeRemoteServer('guest.test');
+      const roomId = f.source.roomId, user = '@guest:guest.test';
+      const deps = {
+        server,
+        store: f.edgeStore(),
+        self: f.signing.name,
+        signer: signerFor(f.signing),
+        keys: fakeKeyResolver(f.signing, guest),
+        wake() {},
+        admissionSignal: request.signal,
+        prepareRoomScope: (id: string) =>
+          directory.prepareRoomScope(id, false, undefined, request.signal),
+      };
+      // The old public state really permits this guest. Retain a valid signed
+      // send_join too, but never commit it or give this guest prior membership.
+      const { event } = await makeJoin(roomId, user, guest.name, ['11'], deps);
+      const join = await signTemplate(event, guest);
+      const calls = {
+        make_join: () => makeJoin(roomId, user, guest.name, ['11'], deps),
+        send_join: () =>
+          sendJoin(
+            roomId,
+            String(join.event_id),
+            toWire(join, '11'),
+            guest.name,
+            'v2',
+            deps,
+          ),
+      };
+      const rules = await f.source.addEvent({
+        type: 'm.room.join_rules',
+        state_key: '',
+        content: { join_rule: 'restricted', allow },
+      });
+      await f.ingest([rules]);
+      const cut = await f.room.tx((tx) => tx.changes.head());
+      const suffix = await f.exports(), required = await f.directoryExport();
+      assert(suffix && required);
+      const scope = 'room:' + roomId;
+      // This is the real home dependency manifest consumed by request
+      // preparation, not an invented client header or a mocked readiness cut.
+      assertEquals(
+        object(object(object(required.payload).view).cuts)[scope],
+        cut,
+      );
+      await journal.receive('home', [required]);
+      assert(await directory.apply(journal, required));
+      const applied = async () =>
+        (await replicationProgress(f.edgeStore(), f.signing.name, 'facade', [
+          scope,
+        ]))
+          .streams[0].applied;
+      const before = await applied();
+      assert(before.sourceCut !== null && before.sourceCut < cut);
+      const replica = await f.replica();
+      assertEquals(
+        await replica.tx((tx) => tx.events.get(String(rules.event_id))),
+        null,
+      );
+      for (const [endpoint, call] of Object.entries(calls)) {
+        await t.step(endpoint + ' unavailable delivery', async () => {
+          const error = await assertRejects(call, MatrixError);
+          assertEquals([error.status, error.errcode], [503, 'M_UNAVAILABLE']);
+        });
+      }
+      await journal.receive('home', [suffix]);
+      assertEquals(await applied(), before);
+      // Hold actual native application. Each endpoint must reach the existing
+      // readiness signal rather than returning either stale success or denial.
+      const pending: Promise<MatrixError>[] = [];
+      try {
+        for (const [endpoint, call] of Object.entries(calls)) {
+          pendingCut = Promise.withResolvers<void>();
+          const result = assertRejects(call, MatrixError);
+          pending.push(result);
+          await bounded(Promise.race([
+            pendingCut.promise,
+            result.then((error) => {
+              throw new Error(
+                `${endpoint} answered before apply: ${error.status}`,
+              );
+            }),
+          ]));
+        }
+        assert(await replicas.apply(journal, suffix));
+        readiness.applied(suffix.incarnation, suffix.stream);
+        for (const result of pending) {
+          const error = await bounded(result);
+          assertEquals([error.status, error.errcode], [403, 'M_FORBIDDEN']);
+        }
+        assertEquals((await applied()).sourceCut, cut);
+        assertEquals(
+          JSON.parse(
+            (await replica.tx((tx) => tx.events.get(String(rules.event_id))))!
+              .pdu,
+          ).content,
+          rules.content,
+        );
+        assertEquals(
+          await replica.tx((tx) => tx.events.get(String(join.event_id))),
+          null,
+        );
+      } finally {
+        request.abort();
+        await Promise.allSettled(pending);
+      }
+    } finally {
+      request.abort();
+      readiness.close();
+      await f.close();
+    }
+  });
+}
+
 Deno.test('PAIR503: send_join reprepares when a receive supersedes admission', async () => {
   const f = await fixture();
   const request = new AbortController();
