@@ -15,6 +15,7 @@ import {
   claimRequest,
   localClaim,
   localQuery,
+  publicKeyRead,
   queryRequest,
 } from '#engine/e2ee.ts';
 import { federationRequest } from '#engine/federation/client.ts';
@@ -155,6 +156,7 @@ async function composed(
   requester: string,
   body: unknown,
   claim: boolean,
+  signal?: AbortSignal,
 ): Promise<Json> {
   const app = theApp(), limits = config().e2ee;
   const parsed = claim
@@ -193,12 +195,17 @@ async function composed(
       limits,
       failures,
     )
-    : await localQuery(
-      app.tenant,
-      local as Parameters<typeof localQuery>[1],
-      requester,
-      limits,
-      failures,
+    : await publicKeyRead(
+      app.replica?.withPublicKeyRead,
+      signal,
+      () =>
+        localQuery(
+          app.tenant,
+          local as Parameters<typeof localQuery>[1],
+          requester,
+          limits,
+          failures,
+        ),
     );
   // localClaim may have an owner-specific partial failure. Continue remote
   // composition on that committed response map, not its pre-transaction input.
@@ -381,8 +388,9 @@ async function composed(
 export async function queryKeys(
   requester: string,
   body: unknown,
+  signal?: AbortSignal,
 ): Promise<Json> {
-  return await composed(requester, body, false);
+  return await composed(requester, body, false, signal);
 }
 export async function claimKeys(
   requester: string,

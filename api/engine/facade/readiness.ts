@@ -32,6 +32,9 @@ export class ReplicaCutPending extends MatrixError {
     readonly stream: string,
     readonly needsHome: boolean,
     readonly after?: number,
+    // Each prerequisite may be supplied by any of its exact received cuts.
+    readonly prerequisites:
+      readonly (readonly { stream: string; after: number }[])[] = [],
   ) {
     super(503, 'M_UNAVAILABLE', 'replica unavailable');
   }
@@ -151,11 +154,16 @@ export class ReplicaReadiness {
           const { error } = outcome;
           if (error instanceof ReplicaAdmissionSuperseded) continue;
           if (!(error instanceof ReplicaCutPending)) throw error;
-          const { pairing, stream, needsHome, after } = error;
+          const { pairing, stream, needsHome, after, prerequisites } = error;
           observe(pairing, stream);
           if (
-            after !== undefined &&
-            this.#refused.get(key(pairing, stream)) === after
+            (after !== undefined &&
+              this.#refused.get(key(pairing, stream)) === after) ||
+            prerequisites.some((sources) =>
+              sources.every(({ stream, after }) =>
+                this.#refused.get(key(pairing, stream)) === after
+              )
+            )
           ) {
             throw error;
           }

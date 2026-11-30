@@ -44,7 +44,8 @@ import { RoomReplicas, startRoomExports } from './replication.ts';
 import { replicationProgress } from './progress.ts';
 import { PublicReplicas } from './public.ts';
 import { DirectoryReplicas } from './directory.ts';
-import { ReplicaReadiness } from './readiness.ts';
+import { ReplicaCutPending, ReplicaReadiness } from './readiness.ts';
+import { KeyBootstrapPending } from '#engine/tenant/key-bootstrap.ts';
 import { LINK_SUPPORTED, LinkError } from './protocol.ts';
 import { OwnerControls } from './ownership.ts';
 import { bindRole } from './role.ts';
@@ -691,7 +692,11 @@ export async function openFacadeRuntime(
       failed: (error, stream, after) => {
         if (
           stream && after !== undefined && error instanceof LinkError &&
-          ['LINK_BAD_RECORD', 'LINK_CAPABILITY_MISMATCH'].includes(error.code)
+          (['LINK_BAD_RECORD', 'LINK_CAPABILITY_MISMATCH'].includes(
+            error.code,
+          ) ||
+            ((isKeyStream(stream) || stream.stream === 'owner-control') &&
+              ['LINK_DIVERGED', 'LINK_IDENTITY_MISMATCH'].includes(error.code)))
         ) {
           readiness.refused(stream.incarnation, stream.stream, after);
         }
@@ -962,6 +967,61 @@ export async function openFacadeRuntime(
       return rows.length !== 0;
     },
     requireReadScope,
+    async withPublicKeyRead<T>(
+      read: () => Promise<T>,
+      signal: AbortSignal,
+    ): Promise<T> {
+      const asPending = async (
+        error: unknown,
+        observe: (pairing: string, stream: string) => void,
+      ): Promise<ReplicaCutPending> => {
+        if (error instanceof ReplicaCutPending) return error;
+        if (
+          !(error instanceof KeyBootstrapPending) || settings.phase !== 'f2'
+        ) {
+          throw error;
+        }
+        try {
+          return await new DeviceOperations(
+            store,
+            tenant!,
+            await pairings(),
+            node!,
+          )
+            .bootstrapCut(journal, error.localpart, error.pairing, observe);
+        } catch (dependency) {
+          // An invalid or superseded declaration cannot authorize a wait.
+          if (dependency instanceof LinkError) throw error;
+          throw dependency;
+        }
+      };
+      signal.throwIfAborted();
+      try {
+        // A complete applied view need not wait for a newer journal suffix.
+        return await read();
+      } catch (first) {
+        if (
+          !(first instanceof ReplicaCutPending ||
+            first instanceof KeyBootstrapPending)
+        ) throw first;
+        return await readiness.wait(async (observe) => {
+          let failure: unknown = first;
+          const watched = new Set<string>();
+          for (;;) {
+            const pending = await asPending(failure, observe);
+            const name = JSON.stringify([pending.pairing, pending.stream]);
+            if (watched.has(name)) throw pending;
+            watched.add(name);
+            observe(pending.pairing, pending.stream);
+            try {
+              return await read();
+            } catch (error) {
+              failure = error;
+            }
+          }
+        }, signal);
+      }
+    },
     async rankedDirectoryPage(
       offset: number,
       limit: number,
