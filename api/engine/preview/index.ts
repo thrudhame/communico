@@ -56,7 +56,7 @@ export async function previewUrl(
   }
   let page;
   const { tenant, store, replica } = theApp();
-  const checkAddress = replica?.mediaEgress;
+  const checkAddress = replica?.mediaEgress?.check;
   try {
     page = await guardedGet(url, {
       maxBytes: cfg.maxbytes,

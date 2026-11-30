@@ -7,8 +7,8 @@ import {
 } from '#engine/preview/cidr.ts';
 import { UpstreamError } from '#engine/net/upstream-error.ts';
 
-// Synapse's URL-preview exclusions plus facade-specific exclusions,
-// independent of configurable preview and Location policy.
+// Synapse's URL-preview exclusions, independent of the configurable preview
+// and Location blocklists.
 const defaults = [
   '0.0.0.0/8',
   '127.0.0.0/8',
@@ -53,11 +53,16 @@ function addressOf(raw: string): string {
 
 export class MediaEgress {
   private readonly excluded: Cidr[];
+  private readonly signedMediaAllowlist: Cidr[];
   private readonly home = new Set<string>();
   private readonly recorded = new Set<string>();
   private readonly pending = new Map<string, Promise<void>>();
 
-  constructor(private readonly db: Database, extra: string[]) {
+  constructor(
+    private readonly db: Database,
+    extra: string[],
+    signedMediaAllowlist: string[] = [],
+  ) {
     this.excluded = [
       ...defaults,
       ...extra.map((cidr) => {
@@ -66,6 +71,9 @@ export class MediaEgress {
         return parsed;
       }),
     ];
+    this.signedMediaAllowlist = signedMediaAllowlist.map((cidr) =>
+      parseCidr(cidr)!
+    );
   }
 
   async load(): Promise<void> {
@@ -99,15 +107,20 @@ export class MediaEgress {
     return work;
   }
 
-  readonly check = (ip: string): void => {
+  private checkAddress(ip: string, allowlist: readonly Cidr[]): void {
     if (
       !parseIp(ip) || this.home.has(addressOf(ip)) ||
-      this.excluded.some((range) => cidrContains(range, ip))
+      (!allowlist.some((range) => cidrContains(range, ip)) &&
+        this.excluded.some((range) => cidrContains(range, ip)))
     ) {
       throw new UpstreamError('validation', {
         phase: 'egress-policy',
         reason: 'address blocked by facade outbound policy',
       });
     }
-  };
+  }
+
+  readonly check = (ip: string): void => this.checkAddress(ip, []);
+  readonly checkSignedMedia = (ip: string): void =>
+    this.checkAddress(ip, this.signedMediaAllowlist);
 }

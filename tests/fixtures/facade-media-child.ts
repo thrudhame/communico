@@ -11,7 +11,8 @@ import {
   peerIp,
 } from '#tests/support/facade-media-wire.ts';
 
-const ledger = Deno.env.get('COMMUNICO_CONFIG')! + '.connects';
+const configFile = Deno.env.get('COMMUNICO_CONFIG')!;
+const ledger = configFile + '.connects';
 const testAddress = (host: string) =>
   [peerIp, homeIp, mappedHome, '10.0.0.1', '11.0.0.1'].includes(host);
 const route = (host: string) => {
@@ -21,7 +22,12 @@ const route = (host: string) => {
 Deno.resolveDns = new Proxy(Deno.resolveDns, {
   apply(resolve, receiver, args) {
     const [host, type] = args;
-    if (host === 'localhost' || host === 'logical.test') {
+    if (host === 'localhost') {
+      return type === 'A'
+        ? Deno.readTextFile(configFile + '.peer-ip').then((ip) => [ip])
+        : Promise.resolve([]);
+    }
+    if (host === 'logical.test') {
       return Promise.resolve(type === 'A' ? [peerIp] : []);
     }
     if (host === 'mixed.test') {

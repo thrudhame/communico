@@ -149,7 +149,11 @@ export async function openFacadeRuntime(
         config().media.maxvariants,
         capacity,
       );
-      const mediaEgress = new MediaEgress(server, settings.homecidrs);
+      const mediaEgress = new MediaEgress(
+        server,
+        settings.homecidrs,
+        config().media.allowlist,
+      );
       prepared = { binding, server, mediaCache, mediaEgress };
       await mediaEgress.load();
       await mediaCache.start({ inventoryOnly: true });
@@ -750,7 +754,7 @@ export async function openFacadeRuntime(
       const grant = await (await pairings()).active();
       await mediaWants.read(id, grant.body.transcript.body.context.id, signal);
     },
-    mediaEgress: mediaEgress.check,
+    mediaEgress,
     pairings,
     verificationKeys: async () => (await keyOwner()).verificationKeys(),
     requestSigner: async () => (await keyOwner()).requestSigner(),
