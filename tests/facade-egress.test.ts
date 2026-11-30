@@ -3,6 +3,7 @@ import {
   enqueueEdu,
   freezeBatch,
   frozenBatch,
+  UnattemptedBatch,
 } from '#engine/server/delivery.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
@@ -17,7 +18,7 @@ import {
   type EgressEnvelope,
   EgressOwner,
 } from '#engine/facade/egress.ts';
-import { LINK_CAPABILITIES } from '#engine/facade/protocol.ts';
+import { LINK_CAPABILITIES, LINK_SUPPORTED } from '#engine/facade/protocol.ts';
 import type { Database } from '#engine/store/db.ts';
 import { HomeEgress } from '#engine/facade/home-egress.ts';
 import type { Dispatch } from '#engine/server/delivery.ts';
@@ -64,7 +65,7 @@ async function fixture(seedServer = serverSchema) {
     openStore(settings(dir + '/' + name), {
       schemas: { server: schema, tenant: tenantSchema, room: roomSchema },
     });
-  const home = await open('home', seedServer);
+  let home = await open('home', seedServer);
   let edge = await open('edge', seedServer);
   const tenant = await openTenant(home, 'logical.test', { create: true });
   const node = await initializeNode(
@@ -145,7 +146,9 @@ async function fixture(seedServer = serverSchema) {
   };
   return {
     dir,
-    home,
+    get home() {
+      return home;
+    },
     tenant,
     edgePairings: fp,
     node,
@@ -164,6 +167,16 @@ async function fixture(seedServer = serverSchema) {
     async reopen() {
       await edge.close();
       edge = await open('edge');
+    },
+    async reopenHome() {
+      await home.close();
+      home = await open('home');
+      return new Pairings(
+        await home.server(),
+        tenant.signer(),
+        tenant.publicB64,
+        'a'.repeat(64),
+      );
     },
     async close() {
       await home.close();
@@ -1290,6 +1303,351 @@ Deno.test('home egress persists completion before ACK, resumes original mode, an
       (await journal.streams(f.node.node, 'out'))[0].received.sequence,
       2,
     );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('home egress puts a mixed batch PDU on the wire before the blocked device view exists', async () => {
+  const f = await fixture();
+  let sender: ReturnType<typeof startSender> | undefined;
+  let peer: Awaited<ReturnType<typeof startFakeServer>> | undefined;
+  const cacerts = config().federation.cacerts;
+  try {
+    setConfigForTests({
+      federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
+    });
+    resetCaCertsForTests();
+    const signer = f.node.signer();
+    const calls: { id: string; body: { pdus: unknown[]; edus: unknown[] } }[] =
+      [];
+    peer = await startFakeServer({
+      ourKeyDoc: () =>
+        Promise.resolve({
+          server_name: signer.serverName,
+          verify_keys: { [signer.keyId]: { key: f.node.publicKey } },
+        }),
+      handlers: (req) => {
+        const id = req.path.split('/send/')[1];
+        if (!id) return null;
+        assert(req.verified);
+        calls.push({ id, body: req.json() as typeof calls[number]['body'] });
+        return Response.json({ pdus: {} });
+      },
+    });
+    const destination = peer.name;
+    const user = '@alice:logical.test';
+    const device = {
+      edu_type: 'm.device_list_update',
+      content: {
+        user_id: user,
+        device_id: '',
+        deleted: true,
+        stream_id: 0,
+        prev_id: [],
+      },
+    };
+    await f.tenant.tx((tx) => tx.users.insert('alice', 'Alice'));
+    const snapshot = await exportPublicReplica(
+      f.home,
+      f.tenant,
+      'alice',
+      f.node.node,
+      f.bundle.id,
+    );
+    assert(snapshot);
+    const g = await genesis(f.home, {
+      signer: f.tenant.signer(),
+      roomId: '!home-egress:logical.test',
+    });
+    const message = {
+      body: 'does not need the device view',
+      msgtype: 'm.text',
+    };
+    const { eventId } = await sendLocal(g.room, {
+      type: 'm.room.message',
+      sender: g.creator,
+      content: message,
+    }, f.tenant.signer());
+    await project(f.home, g.roomId);
+    const db = await f.home.server();
+    await db.tx(async (tx) => {
+      await tx.execute(
+        "INSERT INTO outbox(room,pos,destination,event,state,added_ms) VALUES(?,1,?,?,'pending',?)",
+        [g.roomId, destination, eventId, Date.now()],
+      );
+      await enqueueEdu(
+        tx,
+        'blocked',
+        destination,
+        device.edu_type,
+        device.content,
+      );
+    });
+    const journal = new Journal(db, LINK_SUPPORTED);
+    const stream = {
+      source: 'home',
+      incarnation: f.bundle.id,
+      stream: 'egress:' + destination,
+    };
+    const limits = { maxItems: 100, maxBytes: 1000000 };
+    const edge = new Journal(await f.db(), LINK_SUPPORTED);
+    const serving = await enrolledTenant(
+      f.store(),
+      await f.edgePairings(),
+      signer.serverName,
+      f.node.node,
+    );
+    const edgeDb = await f.db();
+    const owner = new EgressOwner(
+      edgeDb,
+      await f.edgePairings(),
+      (envelope) => dispatchBatch(edgeDb, signer, envelope),
+      (user, id) =>
+        serving.tx(async (tx) =>
+          await tx.users.exists('alice') &&
+          await tx.e2ee.coversDevicePublication('alice', user, id)
+        ),
+    );
+    const home = new HomeEgress(
+      db,
+      f.hp,
+      journal,
+      [f.node.node],
+      'facade',
+      () => {
+        throw new Error('unexpected home dispatch');
+      },
+      () => {},
+      () => true,
+    );
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    let initial: string | undefined;
+    sender = startSender({
+      store: f.home,
+      signer: f.tenant.signer(),
+      selectEdus: (destination) => home.selectEdus(destination),
+      dispatch: async (envelope) => {
+        const attempt = () => home.dispatch(envelope);
+        try {
+          return await attempt();
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            !error.message.includes('awaits its destination owner')
+          ) throw error;
+        }
+        if (!initial) {
+          initial = envelope.txnId;
+          const body = JSON.parse(envelope.body);
+          assertEquals(body.pdus.length, 1);
+          assertEquals(body.edus, [device]);
+        }
+        const head = await edge.heads('home', 'in', stream);
+        const page = await journal.page(
+          f.node.node,
+          'out',
+          stream,
+          head.received.sequence,
+          limits,
+        );
+        await edge.receive('home', page.records);
+        while (await owner.apply(edge, stream)) { /* drain */ }
+        const after = await journal.acknowledged(f.node.node, stream);
+        const ack = await edge.acknowledgement(
+          'home',
+          stream,
+          after.applied,
+          limits,
+        );
+        await journal.ack(
+          f.node.node,
+          stream,
+          ack.received,
+          ack.applied,
+          ack.results,
+        );
+        return await attempt();
+      },
+      onDelivered: () => {
+        if (calls.length === 1) first.resolve();
+        if (calls.length === 2) second.resolve();
+        return Promise.resolve();
+      },
+    });
+    await bounded(first.promise, 5000);
+    assertEquals(calls.length, 1);
+    assert(calls[0].id !== initial);
+    assertEquals(
+      calls[0].body.pdus.map((p) => (p as { content: unknown }).content),
+      [message],
+    );
+    assertEquals(calls[0].body.edus ?? [], []);
+    assertEquals(
+      await db.query("SELECT source FROM edu_outbox WHERE state='pending'"),
+      [{ source: 'blocked' }],
+    );
+    await edge.receive('home', [snapshot]);
+    assert(
+      await new PublicReplicas(f.store(), serving, await f.edgePairings())
+        .apply(edge, snapshot),
+    );
+    sender.wake(destination);
+    await bounded(second.promise);
+    assertEquals(calls[1].body.pdus, []);
+    assertEquals(calls[1].body.edus, [device]);
+    assertEquals((await peerStatus(db, destination)).failuresTotal, 0);
+  } finally {
+    await sender?.stop();
+    await peer?.close();
+    setConfigForTests({ federation: { cacerts } });
+    resetCaCertsForTests();
+    await f.close();
+  }
+});
+
+Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost ACK cannot turn a never-granted ID into a grant', async () => {
+  const f = await fixture(historicalServerSchema(63));
+  try {
+    let db = await f.home.server();
+    const user = '@alice:logical.test';
+    const content = { user_id: user, device_id: 'DEVICE', stream_id: 42 };
+    const envelope = {
+      ...f.envelope,
+      body: JSON.stringify({
+        ...JSON.parse(f.envelope.body),
+        edus: [{ edu_type: 'm.device_list_update', content }],
+      }),
+    };
+    const stream = {
+      source: 'home',
+      incarnation: f.bundle.id,
+      stream: 'egress:' + envelope.destination,
+    };
+    const limits = { maxItems: 100, maxBytes: 1000000 };
+    let direct = 0;
+    let hp = f.hp;
+    let journal = new Journal(db, LINK_CAPABILITIES);
+    const home = (supportsRefusal = false) =>
+      new HomeEgress(
+        db,
+        hp,
+        journal,
+        [f.node.node],
+        'direct',
+        () => {
+          direct++;
+          return Promise.resolve({ pdus: {} });
+        },
+        () => {},
+        () => supportsRefusal,
+      );
+    await db.tx((tx) =>
+      enqueueEdu(
+        tx,
+        'held',
+        envelope.destination,
+        'm.device_list_update',
+        content,
+      )
+    );
+    const batch = { ...envelope, rows: [], sources: ['held'] };
+    assert(await freezeBatch(db, envelope.destination, batch));
+    await assertRejects(() => home().dispatch(envelope), Error, 'awaits');
+    const v1 = await journal.page(f.node.node, 'out', stream, 0, limits);
+    assertEquals(v1.records.length, 1);
+    const proposal = v1.records[0];
+    await (await f.journal()).receive('home', [proposal]);
+    // Both sides upgrade from server schema v63; the v1 proposal and frozen
+    // bytes were already durable and the facade has not granted them.
+    await f.reopen();
+    hp = await f.reopenHome();
+    db = await f.home.server();
+    journal = new Journal(db, LINK_SUPPORTED);
+    let edge = new Journal(await f.db(), LINK_SUPPORTED);
+    const unready = () => Promise.resolve(false);
+    await assertRejects(
+      async () => await (await f.owner(unready)).apply(edge, stream),
+      Error,
+      'awaits its public device snapshot',
+    );
+    await assertRejects(() => home().dispatch(envelope), Error, 'awaits');
+    assertEquals(
+      (await journal.page(f.node.node, 'out', stream, 0, limits)).records,
+      [proposal],
+    );
+    assertEquals((await edge.heads('home', 'in', stream)).applied.sequence, 0);
+    assertEquals(
+      (await frozenBatch(db, envelope.destination, true))?.body,
+      envelope.body,
+    );
+    assertEquals(
+      await (await f.db()).query('SELECT * FROM facade_egress_never_granted'),
+      [],
+    );
+
+    await assertRejects(() => home(true).dispatch(envelope), Error, 'awaits');
+    const page = await journal.page(f.node.node, 'out', stream, 0, limits);
+    assertEquals(page.records.length, 2);
+    assertEquals(page.records[0], proposal);
+    await edge.receive('home', page.records);
+    assert(await (await f.owner(unready)).apply(edge, stream));
+    assert(await (await f.owner(unready)).apply(edge, stream));
+
+    // Lose the response and restart both stores. Even now that the snapshot
+    // could be served, the original ID can never be granted.
+    await f.reopen();
+    hp = await f.reopenHome();
+    db = await f.home.server();
+    edge = new Journal(await f.db(), LINK_SUPPORTED);
+    journal = new Journal(db, LINK_SUPPORTED);
+    await edge.receive('home', page.records);
+    assertEquals(await (await f.owner()).apply(edge, stream), false);
+    await assertRejects(() => home().dispatch(envelope), Error, 'awaits');
+    const ack = await edge.acknowledgement('home', stream, {
+      sequence: 0,
+      hash: '',
+    }, limits);
+    assertEquals(ack.results[0].result, {
+      kind: 'never-granted',
+      subjects: [user],
+    });
+    await journal.ack(
+      f.node.node,
+      stream,
+      ack.received,
+      ack.applied,
+      ack.results,
+    );
+    await assertRejects(
+      () => home().dispatch({ ...envelope, body: envelope.body + ' ' }),
+      Error,
+      'changed home egress candidate',
+    );
+    assertEquals(
+      (await frozenBatch(db, envelope.destination, true))?.body,
+      envelope.body,
+    );
+    await assertRejects(() => home().dispatch(envelope), UnattemptedBatch);
+    assertEquals(await frozenBatch(db, envelope.destination, true), null);
+    assertEquals(
+      await db.query("SELECT source FROM edu_outbox WHERE state='pending'"),
+      [{ source: 'held' }],
+    );
+    const deferrals = 'SELECT * FROM facade_egress_device_deferrals';
+    const deferred = await db.query(deferrals);
+    assertEquals(deferred.length, 1);
+    await assertRejects(() => home().dispatch(envelope), UnattemptedBatch);
+    assertEquals(await db.query(deferrals), deferred);
+    await assertRejects(
+      async () => await (await f.owner()).dispatchLocal(envelope),
+      Error,
+      'belongs to a never-granted',
+    );
+    assertEquals(await (await f.db()).query('SELECT * FROM facade_egress'), []);
+    assertEquals(direct, 0);
+    assertEquals(f.sent, []);
   } finally {
     await f.close();
   }

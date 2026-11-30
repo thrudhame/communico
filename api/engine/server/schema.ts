@@ -15,7 +15,10 @@ import {
 } from './directory-rank.ts';
 import { FEDERATION_POLICY_SQL } from '#engine/federation/policy.ts';
 import { KEY_DECISIONS_SQL } from '#engine/federation/key-decisions.ts';
-import { FACADE_EGRESS_SQL } from '#engine/facade/egress.ts';
+import {
+  EGRESS_NEVER_GRANTED_SQL,
+  FACADE_EGRESS_SQL,
+} from '#engine/facade/egress.ts';
 import { FALLBACK_RESTORE_CUT_SQL } from '#engine/facade/journal.ts';
 import {
   OWNER_CONTROL_SQL,
@@ -500,7 +503,7 @@ CREATE TABLE facade_home_addresses(address TEXT PRIMARY KEY NOT NULL);
 `;
 
 export const serverSchema: SchemaProvider = {
-  version: 63,
+  version: 64,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -539,6 +542,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(KEY_DECISIONS_SQL);
     await db.exec(FACADE_INGRESS_SQL);
     await db.exec(FACADE_EGRESS_SQL);
+    await db.exec(EGRESS_NEVER_GRANTED_SQL);
     await db.exec(NOTIFICATIONS_UNREAD_SQL);
     await db.exec(OWNER_CONTROL_SQL);
     await db.exec(PUBLICATION_DOMAIN_SQL);
@@ -675,5 +679,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     },
     61: (conn) => conn.exec(FACADE_HOME_ADDRESSES_SQL),
     62: (conn) => conn.exec(FALLBACK_RESTORE_CUT_SQL),
+    63: (conn) => conn.exec(EGRESS_NEVER_GRANTED_SQL),
   },
 };

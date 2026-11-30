@@ -13,6 +13,7 @@ import {
 import { type Journal } from './journal.ts';
 import type { Pairings } from './pairing.ts';
 import {
+  EGRESS_NEVER_GRANTED_CAPABILITY,
   LinkError,
   type LinkRecord,
   object,
@@ -25,6 +26,23 @@ CREATE TABLE facade_egress(destination TEXT NOT NULL,txn_id TEXT NOT NULL,body T
 CREATE UNIQUE INDEX facade_egress_active ON facade_egress(destination) WHERE result_json IS NULL;
 CREATE TABLE facade_egress_routes(destination TEXT PRIMARY KEY NOT NULL,peer TEXT NOT NULL,pairing TEXT NOT NULL);
 `;
+
+export const EGRESS_NEVER_GRANTED_SQL = `
+CREATE TABLE facade_egress_never_granted(destination TEXT NOT NULL,txn_id TEXT NOT NULL,proposal_hash TEXT NOT NULL,subjects_json TEXT NOT NULL,PRIMARY KEY(destination,txn_id));
+CREATE TABLE facade_egress_device_deferrals(destination TEXT NOT NULL,subject TEXT NOT NULL,retry_ms INTEGER NOT NULL,delay_ms INTEGER NOT NULL,PRIMARY KEY(destination,subject));
+`;
+
+export const neverGrantedId = (proposal: LinkRecord) =>
+  refusalOperation(proposal.hash);
+
+const refusalOperation = (hash: string) => 'egress:allow-never-granted:' + hash;
+
+function permitsRefusal(record: LinkRecord, proposalHash: string): boolean {
+  return record.type === EGRESS_NEVER_GRANTED_CAPABILITY.type &&
+    record.version === EGRESS_NEVER_GRANTED_CAPABILITY.version &&
+    record.previous === proposalHash &&
+    record.operationId === refusalOperation(proposalHash);
+}
 
 export type EgressEnvelope = {
   destination: string;
@@ -54,6 +72,16 @@ function envelopeOf(raw: unknown): EgressEnvelope {
 function responseOf(raw: unknown) {
   return { pdus: sendVerdicts(raw) };
 }
+
+export function devicePublication(edu: Record<string, unknown>) {
+  if (edu.edu_type !== 'm.device_list_update') return null;
+  const content = object(edu.content);
+  const user = text(content.user_id), id = content.stream_id;
+  if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0) {
+    diverged('invalid local device publication');
+  }
+  return { user, id };
+}
 async function held(
   conn: Pick<Conn, 'query'>,
   destination: string,
@@ -61,6 +89,16 @@ async function held(
 ) {
   return (await conn.query(
     'SELECT * FROM facade_egress WHERE destination=? AND txn_id=?',
+    [destination, txnId],
+  ))[0];
+}
+
+async function rejected(
+  conn: Pick<Conn, 'query'>,
+  { destination, txnId }: EgressEnvelope,
+) {
+  return (await conn.query(
+    'SELECT proposal_hash,subjects_json FROM facade_egress_never_granted WHERE destination=? AND txn_id=?',
     [destination, txnId],
   ))[0];
 }
@@ -75,12 +113,9 @@ export class EgressOwner {
   ) {}
 
   private deviceDependency(edu: Record<string, unknown>) {
-    if (edu.edu_type !== 'm.device_list_update') return null;
-    const content = object(edu.content);
-    const user = text(content.user_id), id = content.stream_id;
-    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0) {
-      diverged('invalid local device publication');
-    }
+    const dependency = devicePublication(edu);
+    if (!dependency) return null;
+    const { user, id } = dependency;
     return {
       stream: user,
       ready: () => this.devicePublished(user, id),
@@ -91,8 +126,11 @@ export class EgressOwner {
     return {
       dispatch: (candidate: Parameters<Dispatch>[0]) =>
         this.dispatchLocal(candidate),
-      eduAdmission:
-        ((edu) => this.deviceDependency(edu)) satisfies EduAdmission,
+      selectEdus: () =>
+        Promise.resolve({
+          admission: ((edu) =>
+            this.deviceDependency(edu)) satisfies EduAdmission,
+        }),
       recovery: {
         destinations: () => this.outstandingDirect(),
         select: (destination: string) => this.directRetry(destination),
@@ -150,7 +188,8 @@ export class EgressOwner {
     const pairing = grant.body.transcript.body.context.id;
     if (
       record.source !== 'home' || record.incarnation !== pairing ||
-      record.type !== 'egress' || record.version !== 1
+      !((record.type === 'egress' && record.version === 1) ||
+        permitsRefusal(record, record.previous))
     ) {
       throw new LinkError(
         'LINK_UNPAIRED',
@@ -178,6 +217,7 @@ export class EgressOwner {
     envelope: EgressEnvelope,
     auth: { pairing: string; revision: number },
     local = false,
+    proposal?: { hash: string; optedIn: () => Promise<boolean> },
   ) {
     const body = object(JSON.parse(envelope.body));
     if (
@@ -190,19 +230,39 @@ export class EgressOwner {
     // dispatch from home) must not advertise beyond the facade's served view.
     // Check outside the server transaction: the public snapshot is tenant-owned.
     const prior = await held(this.db, envelope.destination, envelope.txnId);
-    let ready = true;
-    if (prior?.result_json == null && Array.isArray(body.edus)) {
+    const blocked = new Set<string>();
+    let allowRefusal = false;
+    if (
+      prior?.result_json == null && Array.isArray(body.edus) &&
+      !await rejected(this.db, envelope)
+    ) {
       for (const raw of body.edus) {
         const dependency = this.deviceDependency(object(raw));
-        if (dependency && !await dependency.ready()) {
-          ready = false;
-          break;
+        if (
+          dependency && !blocked.has(dependency.stream) &&
+          !await dependency.ready()
+        ) {
+          if (!blocked.size && !prior) {
+            allowRefusal = await proposal?.optedIn() ?? false;
+          }
+          blocked.add(dependency.stream);
+          if (!allowRefusal) break;
         }
       }
     }
     const fence = crypto.randomUUID();
     const grant = await this.db.tx(async (conn) => {
       await this.check(conn, auth);
+      const refusal = await rejected(conn, envelope);
+      if (refusal) {
+        if (!proposal || proposal.hash !== refusal.proposal_hash) {
+          diverged('ID belongs to a never-granted egress proposal');
+        }
+        return {
+          kind: 'never-granted',
+          subjects: JSON.parse(String(refusal.subjects_json)),
+        } as const;
+      }
       const prior = await held(conn, envelope.destination, envelope.txnId);
       if (prior) {
         if (
@@ -211,7 +271,7 @@ export class EgressOwner {
         ) {
           diverged('changed egress proposal');
         }
-        if (ready || prior.result_json !== null) {
+        if (!blocked.size || prior.result_json !== null) {
           return {
             fence: String(prior.fence),
             response: prior.result_json === null
@@ -220,12 +280,25 @@ export class EgressOwner {
           };
         }
       }
-      if (!ready) {
+      if (blocked.size) {
         // The sender may have frozen an inadmissible envelope before an
         // upgrade (or while its admission view changed). Only this owner can
         // establish that the exact ID was never granted. Keep all queue rows.
         if (local && !prior && await retireUngrantableBatch(conn, envelope)) {
           return null;
+        }
+        if (proposal && allowRefusal && !prior) {
+          const subjects = [...blocked].sort();
+          await conn.execute(
+            'INSERT INTO facade_egress_never_granted VALUES(?,?,?,?)',
+            [
+              envelope.destination,
+              envelope.txnId,
+              proposal.hash,
+              JSON.stringify(subjects),
+            ],
+          );
+          return { kind: 'never-granted', subjects } as const;
         }
         throw new LinkError(
           'LINK_UNAVAILABLE',
@@ -299,31 +372,59 @@ export class EgressOwner {
       revision: grant.body.revision,
     };
     const envelope: EgressEnvelope = { ...candidate, mode: 'facade' };
-    return await this.deliver(
-      envelope,
-      auth,
-      await this.reserve(envelope, auth, true),
-    );
+    const reservation = await this.reserve(envelope, auth, true);
+    if ('kind' in reservation) diverged('local egress received a home outcome');
+    return await this.deliver(envelope, auth, reservation);
   }
 
   async apply(journal: Journal, stream: Stream): Promise<boolean> {
     const record = await journal.next('home', stream);
     if (!record) return false;
     const auth = await this.authorize(record);
+    const check = (conn: Conn) => this.check(conn, auth);
+    if (permitsRefusal(record, record.previous)) {
+      if (record.sequence < 2 || !stream.stream.startsWith('egress:')) {
+        diverged('never-granted opt-in has no predecessor');
+      }
+      // The preceding proposal was already granted or durably rejected.
+      // This authorization record itself never reserves or dispatches an ID.
+      return journal.apply('home', stream, async (conn) => {
+        await check(conn);
+        return {};
+      }, record);
+    }
     const payload = object(record.payload);
     const envelope = envelopeOf(payload);
     if (record.stream !== 'egress:' + envelope.destination) {
       diverged('wrong egress stream');
     }
-    const check = (conn: Conn) => this.check(conn, auth);
     if (payload.kind === 'propose') {
-      const grant = await this.reserve(envelope, auth);
-      const response = await this.deliver(envelope, auth, grant);
+      // The optional successor opts this exact proposal in, including a v1
+      // proposal already retained before upgrade. Without it, the v1 result
+      // contract is unchanged. The owner's tombstone wins even if readiness
+      // changes before the journal outcome is written or acknowledged.
+      const grant = await this.reserve(envelope, auth, false, {
+        hash: record.hash,
+        optedIn: async () => {
+          const [successor] = (await journal.page(
+            'home',
+            'in',
+            stream,
+            record.sequence,
+            { maxItems: 1, maxBytes: 1 },
+          )).records;
+          return !!successor && permitsRefusal(successor, record.hash);
+        },
+      });
+      const result = 'kind' in grant ? grant : {
+        fence: grant.fence,
+        response: await this.deliver(envelope, auth, grant),
+      };
       return journal.apply('home', stream, async (conn, next) => {
         if (next.hash !== record.hash) diverged('egress apply changed');
         await check(conn);
-        return { fence: grant.fence, response };
-      });
+        return result;
+      }, record);
     }
     if (payload.kind !== 'complete' || envelope.mode !== 'direct') {
       diverged('invalid egress completion');

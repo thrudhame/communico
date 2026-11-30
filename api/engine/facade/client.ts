@@ -18,6 +18,7 @@ import {
   DEVICE_FALLBACK_CAPABILITY,
   DOMAIN_OPERATION_V2_CAPABILITY,
   type DomainReaderVersion,
+  EGRESS_NEVER_GRANTED_CAPABILITY,
   integer,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
@@ -118,6 +119,11 @@ export class JournalClient {
   private activityRequest?: string;
   #domainReaderVersion?: DomainReaderVersion;
   #deviceFallback = false;
+  #egressNeverGranted = false;
+
+  get egressNeverGranted(): boolean {
+    return this.#egressNeverGranted;
+  }
 
   get deviceFallback(): boolean {
     return this.#deviceFallback;
@@ -256,6 +262,7 @@ export class JournalClient {
         entry.type === cap.type && entry.version === cap.version
       );
     this.#deviceFallback ||= supports(DEVICE_FALLBACK_CAPABILITY);
+    this.#egressNeverGranted ||= supports(EGRESS_NEVER_GRANTED_CAPABILITY);
     if (supports(BACKUP_DELTA_CAPABILITY)) this.#domainReaderVersion = 3;
     else if (
       supports(DOMAIN_OPERATION_V2_CAPABILITY) &&

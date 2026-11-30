@@ -294,7 +294,10 @@ export type SenderDeps = {
   // Enrolled homes must coordinate the same frozen owner, not run a second
   // sender. The callback returns only after durable destination completion.
   dispatch?: Dispatch;
-  eduAdmission?: EduAdmission;
+  selectEdus?: (destination: string) => Promise<{
+    admission?: EduAdmission;
+    retryAt?: number;
+  }>;
   // An already granted transaction precedes any new work for its destination.
   recovery?: {
     destinations(): Promise<string[]>;
@@ -506,12 +509,13 @@ export function startSender(
         deps.dispatch !== undefined,
       );
       if (frozen === null) {
+        const selection = await deps.selectEdus?.(destination);
         const candidates = await outboxDue(server, destination, Date.now(), 50);
         const pending = await pendingEdus(
           server,
           destination,
           100,
-          deps.eduAdmission,
+          selection?.admission,
         );
         const rows: OutboxDueRow[] = [];
         const reliable: typeof pending = [];
@@ -566,7 +570,18 @@ export function startSender(
             edus.pop();
           }
         }
-        if (rows.length === 0 && edus.length === 0) return;
+        if (rows.length === 0 && edus.length === 0) {
+          if (selection?.retryAt === undefined) return;
+          // A producer wake during selection must not park fresh room work
+          // behind a deferred EDU's deadline. Later wakes interrupt the wait.
+          if (!rerun.delete(destination)) {
+            await sleep(
+              Math.max(0, selection.retryAt - Date.now()),
+              destination,
+            );
+          }
+          continue;
+        }
         const body = encode();
         if (new TextEncoder().encode(body).length > maxBytes) {
           throw new Error('federation envelope exceeds byte budget');

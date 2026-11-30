@@ -104,12 +104,9 @@ if (config().server.role === 'facade') {
 } else {
   await Deno.mkdir(mediaRoot(), { recursive: true });
   const app = await openApp();
-  let federationDispatch: Awaited<
-    ReturnType<typeof startHomeLinks>
-  >['dispatch'];
+  let links: Awaited<ReturnType<typeof startHomeLinks>>;
   try {
-    const links = await startHomeLinks(app);
-    federationDispatch = links.dispatch;
+    links = await startHomeLinks(app);
     stopRuntime = async () => {
       await links.close();
       await closeApp();
@@ -132,7 +129,7 @@ if (config().server.role === 'facade') {
     console.log(
       `federation: enabled port=${fed.port} mode=${fed.mode} cert=${absCert} cacerts=${fed.cacerts.length} peers=${peers} blocks=${blocks} pending=${pending}`,
     );
-    startFederationServices(app, federationDispatch);
+    startFederationServices(app, links.dispatch, links.selectEdus);
   } else {
     console.log('federation: disabled');
   }

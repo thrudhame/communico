@@ -6,7 +6,7 @@ import { workerFailure } from '#engine/request-diagnostics.ts';
 import { capabilities } from './capabilities.ts';
 import { exportKeyRoster, refreshRetiredKeyDocument } from './control.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
-import { openJournalClient } from './client.ts';
+import { type JournalClient, openJournalClient } from './client.ts';
 import { certificatePin, readProtectedFile } from './identity.ts';
 import { Journal } from './journal.ts';
 import { enrollLink } from './link.ts';
@@ -76,7 +76,11 @@ export async function startHomeLinks(
         503,
       );
     }
-    return { dispatch: undefined, close: () => Promise.resolve() };
+    return {
+      dispatch: undefined,
+      selectEdus: undefined,
+      close: () => Promise.resolve(),
+    };
   }
   const tls = await loadLinkTls(settings);
   const pairings = new Pairings(
@@ -136,6 +140,7 @@ export async function startHomeLinks(
     string,
     ReturnType<typeof startDirectoryExports>
   >();
+  const clients = new Map<string, JournalClient>();
   const egress = new HomeEgress(
     app.server,
     pairings,
@@ -146,6 +151,7 @@ export async function startHomeLinks(
     () => {
       for (const worker of workers.values()) worker.wake();
     },
+    (pairing) => clients.get(pairing)?.egressNeverGranted === true,
   );
   const failed = (node: string, error: unknown) => {
     if (!controller.signal.aborted) {
@@ -193,6 +199,7 @@ export async function startHomeLinks(
     membershipExports.delete(id);
     await workers.get(id)?.close();
     workers.delete(id);
+    clients.delete(id);
     let secret: string | undefined;
     if (peer.state !== 'revoked' && !peer.grant && !peer.transcript) {
       if (!settings.pairfile) {
@@ -238,6 +245,7 @@ export async function startHomeLinks(
       toDevice: (origin, raw, receipt) =>
         toDevice.ingress(origin, raw, receipt, id),
     });
+    clients.set(id, client);
     workers.set(
       id,
       startHomeLinkWorker({
@@ -440,6 +448,7 @@ export async function startHomeLinks(
   let closed: Promise<void> | undefined;
   return {
     dispatch: egress.dispatch.bind(egress),
+    selectEdus: egress.selectEdus.bind(egress),
     close() {
       return closed ??= (async () => {
         clearInterval(timer);
