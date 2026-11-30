@@ -311,7 +311,7 @@ export async function registerUser(
       ...(accessHash === null ? {} : { device_id: deviceId }),
       home_server: tenant.serverName,
     };
-  });
+  }, accessHash === null ? undefined : { deviceIssuance: true });
 }
 
 export async function verifyUserPassword(
@@ -387,7 +387,7 @@ export async function loginUser(
       refreshToken,
       expiresInMs: params.refresh ? REFRESH_LIFETIME_MS : undefined,
     };
-  });
+  }, { deviceIssuance: true });
 }
 
 /** The user's profile fields; null = no such user. Keys omitted when unset. */

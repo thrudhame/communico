@@ -1092,6 +1092,11 @@ only to a new device, not an existing device rename. Operation-specific session,
 password and ephemeral decoders validate known scalar types before UIA or effects;
 malformed typing cannot become a stop or advance the typing stream. Room creation
 distinguishes missing fields from explicit null values before applying defaults.
+Local device issuance is ordered per tenant file before capturing ingress
+authority or opening the write transaction. Login contenders do not hold the
+same auth-clock or device allocator rows against each other while verifying a
+password. Issuance releases its turn before running post-commit projection;
+remaining native contention is a temporary 503, not a generic 500.
 (`tenant/session-request.ts`, `client/ephemeral-request.ts`, `room/create.ts`)
 (`api/engine/tenant/index.ts:337-401`, `api/engine/tenant/index.ts:51-62`,
 `api/engine/tenant/users.ts:1-3`, `api/engine/tenant/users.ts:39-55`,

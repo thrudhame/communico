@@ -203,6 +203,16 @@ Deno.test('Matrix shared 500 renderer retains unexpected cause and route', async
   }
 });
 
+Deno.test('Matrix exhausted write contention is temporarily unavailable without disclosing the store path', async () => {
+  const app = await pathfinder({ roots: ['tests/fixtures/http-contract/'] });
+  const response = await app(new Request('http://test/contention'));
+  assertEquals(response.status, 503);
+  assertEquals(await response.json(), {
+    errcode: 'M_UNAVAILABLE',
+    error: 'Storage temporarily busy',
+  });
+});
+
 Deno.test('safe diagnostic retains nested Error causes, aggregates and cycles without arbitrary objects', () => {
   const lines: string[] = [];
   const original = console.error;
