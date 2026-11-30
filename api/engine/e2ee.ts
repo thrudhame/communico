@@ -13,6 +13,19 @@ import {
 
 export type Query = [string, string[]][];
 export type Claim = [string, Record<string, string>][];
+export type PublicKeyRead = <T>(
+  read: () => Promise<T>,
+  signal: AbortSignal,
+) => Promise<T>;
+
+/** Retrying an answer is safe; consuming claims must never use this boundary. */
+export function publicKeyRead<T>(
+  wait: PublicKeyRead | undefined,
+  signal: AbortSignal | undefined,
+  read: () => Promise<T>,
+): Promise<T> {
+  return signal && wait ? wait(read, signal) : read();
+}
 export function keyRequests(
   body: unknown,
   field: string,

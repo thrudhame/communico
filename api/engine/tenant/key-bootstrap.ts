@@ -47,6 +47,11 @@ export type KeyKind =
   | 'signature-operation'
   | 'device-publication';
 export type KeyFact = { operationId: string; payloadHash: string };
+export class KeyBootstrapPending extends MatrixError {
+  constructor(readonly localpart: string, readonly pairing: string) {
+    super(503, 'M_UNAVAILABLE', 'key bootstrap unavailable');
+  }
+}
 export type KeyManifest =
   & Record<Exclude<KeyKind, 'device-publication'>, KeyFact[]>
   & { 'device-publication'?: KeyFact[] };
@@ -230,28 +235,31 @@ export async function captureKeyHistory(conn: Conn, localpart: string) {
   };
 }
 
-export async function retainKeyBootstrap(
+/** Check the same cut the reader will publish, without installing it. Receipt
+ * of the declaration alone cannot prove that the link is no longer needed. */
+export async function missingBootstrapFacts(
   conn: Conn,
   view: KeyBootstrap,
-  sequence: number,
-  hash: string,
 ) {
+  const missing: { kind: KeyKind; fact: KeyFact }[] = [];
   const publications = new Map(
     (view.manifest['device-publication']
       ? await captureDevicePublications(conn, view.localpart)
       : [])
       .map((operation) => [operation.operationId, operation]),
   );
-  for (const [kind, facts] of Object.entries(view.manifest)) {
+  for (
+    const [kind, facts] of Object.entries(view.manifest) as [
+      KeyKind,
+      KeyFact[],
+    ][]
+  ) {
     for (const fact of facts) {
       if (kind === 'device-publication') {
         const publication = publications.get(fact.operationId);
         if (!publication) {
-          throw new LinkError(
-            'LINK_UNAVAILABLE',
-            'bootstrap awaits retained publications',
-            503,
-          );
+          missing.push({ kind, fact });
+          continue;
         }
         if (publication.payloadHash !== fact.payloadHash) {
           throw new LinkError('LINK_DIVERGED', 'bootstrap publication changed');
@@ -271,11 +279,7 @@ export async function retainKeyBootstrap(
           [view.localpart, fact.operationId],
         );
       if (!rows.length) {
-        throw new LinkError(
-          'LINK_UNAVAILABLE',
-          'bootstrap awaits retained key facts',
-          503,
-        );
+        missing.push({ kind, fact });
       }
       for (const row of rows) {
         const operation = JSON.parse(String(row.payload_json)) as KeyOperation;
@@ -287,6 +291,25 @@ export async function retainKeyBootstrap(
         }
       }
     }
+  }
+  return missing;
+}
+
+export async function retainKeyBootstrap(
+  conn: Conn,
+  view: KeyBootstrap,
+  sequence: number,
+  hash: string,
+) {
+  const [pending] = await missingBootstrapFacts(conn, view);
+  if (pending) {
+    throw new LinkError(
+      'LINK_UNAVAILABLE',
+      pending.kind === 'device-publication'
+        ? 'bootstrap awaits retained publications'
+        : 'bootstrap awaits retained key facts',
+      503,
+    );
   }
   const [old] = await conn.query(
     'SELECT * FROM key_bootstrap_publications WHERE localpart=?',
@@ -347,9 +370,10 @@ export async function semanticKeyReader(
     'SELECT declaration_json FROM key_bootstrap_publications WHERE localpart=? AND pairing=? AND grant_revision=?',
     [localpart, selected.pairing, selected.grant_revision],
   );
-  if (!authority || !row) {
+  if (!authority) {
     throw new MatrixError(503, 'M_UNAVAILABLE', 'key bootstrap unavailable');
   }
+  if (!row) throw new KeyBootstrapPending(localpart, String(selected.pairing));
   const view: KeyBootstrap = JSON.parse(String(row.declaration_json));
   if (
     view.source !== 'home' || view.incarnation !== authority.homeIncarnation ||

@@ -102,6 +102,7 @@ export type App = {
 /** Granted read dependencies are supplied by the node composition root. The
  * endpoint tree never reconstructs a home identity or reaches into a link owner. */
 export type ReplicaAccess = {
+  withPublicKeyRead?: import('./e2ee.ts').PublicKeyRead;
   rankedDirectoryPage?(
     offset: number,
     limit: number,

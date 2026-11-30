@@ -54,6 +54,7 @@ import {
   type KeyKind,
   type KeyManifest,
   type KeyOperation,
+  missingBootstrapFacts,
   retainKeyBootstrap,
 } from '#engine/tenant/key-bootstrap.ts';
 import {
@@ -66,7 +67,15 @@ import type { NodeIdentity } from './identity.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
-import { integer, LinkError, object, type Stream, text } from './protocol.ts';
+import {
+  integer,
+  LinkError,
+  type LinkRecord,
+  object,
+  type Stream,
+  text,
+} from './protocol.ts';
+import { type ObserveCut, ReplicaCutPending } from './readiness.ts';
 import { signingFence } from './signing-authority.ts';
 
 export type DeviceView = DomainBinding & {
@@ -239,6 +248,28 @@ function streamName(
     ':' + server;
 }
 
+function decodeKeyRecord(record: LinkRecord) {
+  if (
+    (!keyKind(record.type) && record.type !== 'key-bootstrap' &&
+      record.type !== 'key-history' && record.type !== 'device-fallback') ||
+    (record.type === 'key-bootstrap' || record.type === 'key-history'
+      ? record.version !== 1 && record.version !== 2
+      : record.version !== 1)
+  ) {
+    throw new LinkError('LINK_CAPABILITY_MISMATCH', 'not device operation');
+  }
+  const signed = object(record.payload);
+  return {
+    view: viewOf(
+      signed.body,
+      record.type === 'key-bootstrap' || record.type === 'key-history'
+        ? record.version
+        : 2,
+    ),
+    signature: signed.signature,
+  };
+}
+
 export class DeviceOperations {
   constructor(
     private readonly store: Store,
@@ -300,6 +331,157 @@ export class DeviceOperations {
     await requireDomainControl(conn, view);
     if (!this.node) return;
     await requireAccountSelection(conn, view);
+  }
+
+  private async verifyRecord(
+    record: LinkRecord,
+    view: KeyEnvelope,
+    signature: unknown,
+    grant: Grant,
+    peer: string,
+  ) {
+    const { context, incarnation, key } = grant.body.transcript.body;
+    if (
+      view.kind !== record.type || view.server !== context.server ||
+      view.pairing !== context.id ||
+      view.grantRevision !== grant.body.revision ||
+      view.source !== peer || peer !== (this.node ? 'home' : context.node) ||
+      record.source !== peer ||
+      record.incarnation !== (this.node ? context.id : incarnation) ||
+      record.stream !== streamName(view.kind, view.localpart, view.server) ||
+      record.operationId !== operationId(view)
+    ) mismatch('device record differs from enrolled source or scope');
+    let valid = false;
+    try {
+      valid = await crypto.subtle.verify(
+        'Ed25519',
+        await importPublicKeyFromRaw(matrixBase64(
+          this.node ? context.home.publicKey : key.publicKey,
+          32,
+        )),
+        matrixBase64(text(signature), 64),
+        new TextEncoder().encode(canonicalJson(view)),
+      );
+    } catch { /* Malformed signatures carry no public device authority. */ }
+    if (!valid) mismatch('invalid device operation signature');
+    if (
+      (view.kind === 'key-bootstrap' || view.kind === 'key-history') &&
+      !this.node
+    ) mismatch('only home may attest key history or completeness');
+  }
+
+  /** A received declaration is a manifest, not proof of durable receipt of
+   * its facts. Only the semantic owner can classify this cut. */
+  async bootstrapCut(
+    journal: Journal,
+    localpart: string,
+    pairing: string,
+    observe: ObserveCut,
+  ): Promise<ReplicaCutPending> {
+    const grant = await this.binding(pairing);
+    const name = (kind: KeyEnvelope['kind']) =>
+      streamName(kind, localpart, this.tenant.serverName);
+    const inbox = (stream: string): Stream => ({
+      source: 'home',
+      incarnation: pairing,
+      stream,
+    });
+    const stream = name('key-bootstrap');
+    observe(pairing, stream);
+    const declaration = await journal.next('home', inbox(stream));
+    if (!declaration) return new ReplicaCutPending(pairing, stream, true);
+    const { view, signature } = decodeKeyRecord(declaration);
+    if (view.kind !== 'key-bootstrap') mismatch('not a key declaration');
+    await this.verifyRecord(declaration, view, signature, grant, 'home');
+
+    const ownerStream = 'owner-control';
+    const factStreams = [
+      name('key-history'),
+      ...Object.entries(view.manifest)
+        .filter(([, facts]) => facts.length)
+        .map(([kind]) => name(kind as KeyKind)),
+    ];
+    for (const dependency of [ownerStream, ...factStreams]) {
+      observe(pairing, dependency);
+    }
+    // Capture received prefixes before reading applied facts. A fact completing
+    // between the two observations must be visible in at least one of them.
+    const owner = await journal.heads('home', 'in', inbox(ownerStream));
+    const prefixes = await Promise.all(
+      factStreams.map(async (dependency) =>
+        [dependency, await journal.pending('home', inbox(dependency))] as const
+      ),
+    );
+    const tenant = await this.store.tenant(this.tenant.serverName);
+    const controlReady = async (conn: Conn) => {
+      try {
+        await requireDomainControl(conn, view);
+        return true;
+      } catch (error) {
+        if (error instanceof LinkError && error.code === 'LINK_UNAVAILABLE') {
+          return false;
+        }
+        throw error;
+      }
+    };
+    const serverReady = await (await this.store.server()).tx(async (conn) => {
+      await this.selected(conn, grant, localpart);
+      return await controlReady(conn);
+    });
+    const { missing, tenantReady } = await tenant.tx(async (conn) => {
+      await requireAccountSelection(conn, view);
+      return {
+        missing: await missingBootstrapFacts(conn, view),
+        tenantReady: await controlReady(conn),
+      };
+    });
+    const prerequisites: { stream: string; after: number }[][] = [];
+    let needsHome = false;
+    if (!serverReady || !tenantReady) {
+      if (owner.received.sequence > owner.applied.sequence) {
+        prerequisites.push([{
+          stream: ownerStream,
+          after: owner.applied.sequence,
+        }]);
+      } else needsHome = true;
+    }
+    const factId = (kind: KeyKind, operationId: string, hash: string) =>
+      JSON.stringify([kind, operationId, hash]);
+    const sources = new Map(
+      missing.map((
+        { kind, fact },
+      ) => [
+        factId(kind, fact.operationId, fact.payloadHash),
+        new Map<string, number>(),
+      ]),
+    );
+    for (const [dependency, records] of prefixes) {
+      for (const record of records) {
+        const { view: candidate, signature } = decodeKeyRecord(record);
+        const kind = candidate.kind === 'key-history'
+          ? candidate.keyKind
+          : candidate.kind;
+        if (!('operation' in candidate) || !keyKind(kind)) break;
+        const { operationId, payloadHash } = candidate.operation;
+        const cuts = sources.get(factId(kind, operationId, payloadHash));
+        if (!cuts || cuts.has(dependency)) continue;
+        await this.verifyRecord(record, candidate, signature, grant, 'home');
+        cuts.set(dependency, records[0].sequence - 1);
+      }
+    }
+    for (const cuts of sources.values()) {
+      if (!cuts.size) needsHome = true;
+      else {prerequisites.push(
+          [...cuts].map(([stream, after]) => ({ stream, after })),
+        );}
+    }
+    return new ReplicaCutPending(
+      pairing,
+      stream,
+      needsHome,
+      declaration.sequence - 1,
+      prerequisites,
+    );
   }
 
   /** Export original local owner intent only. Full bootstrap/history and public
@@ -535,22 +717,7 @@ export class DeviceOperations {
     const peer = this.node ? 'home' : stream.source;
     const record = await journal.next(peer, stream);
     if (!record) return false;
-    if (
-      (!keyKind(record.type) && record.type !== 'key-bootstrap' &&
-        record.type !== 'key-history' && record.type !== 'device-fallback') ||
-      (record.type === 'key-bootstrap' || record.type === 'key-history'
-        ? record.version !== 1 && record.version !== 2
-        : record.version !== 1)
-    ) {
-      throw new LinkError('LINK_CAPABILITY_MISMATCH', 'not device operation');
-    }
-    const signed = object(record.payload),
-      view = viewOf(
-        signed.body,
-        record.type === 'key-bootstrap' || record.type === 'key-history'
-          ? record.version
-          : 2,
-      );
+    const { view, signature } = decodeKeyRecord(record);
     if (
       view.kind !== record.type || view.server !== this.tenant.serverName ||
       (!this.node && view.pairing !== pairing)
@@ -587,39 +754,11 @@ export class DeviceOperations {
     const unchanged = signingFence(server);
     const grant = await this.binding(pairing),
       context = grant.body.transcript.body.context;
-    if (
-      view.server !== context.server || view.pairing !== context.id ||
-      view.grantRevision !== grant.body.revision || view.source !== peer ||
-      peer !== (this.node ? 'home' : context.node) ||
-      record.source !== peer ||
-      record.incarnation !==
-        (this.node ? context.id : grant.body.transcript.body.incarnation) ||
-      record.stream !== streamName(view.kind, view.localpart, view.server) ||
-      record.operationId !== operationId(view)
-    ) mismatch('device record differs from enrolled source or scope');
-    let valid = false;
-    try {
-      valid = await crypto.subtle.verify(
-        'Ed25519',
-        await importPublicKeyFromRaw(matrixBase64(
-          this.node
-            ? context.home.publicKey
-            : grant.body.transcript.body.key.publicKey,
-          32,
-        )),
-        matrixBase64(text(signed.signature), 64),
-        new TextEncoder().encode(canonicalJson(view)),
-      );
-    } catch { /* Malformed signatures carry no public device authority. */ }
-    if (!valid) mismatch('invalid device operation signature');
-    if (
-      (view.kind === 'key-bootstrap' || view.kind === 'key-history') &&
-      !this.node
-    ) mismatch('only home may attest key history or completeness');
+    await this.verifyRecord(record, view, signature, grant, peer);
     const history = view.kind === 'key-history'
       ? await KeyHistoryProof.verify(
         view,
-        text(signed.signature),
+        text(signature),
         context.home.publicKey,
       )
       : undefined;
