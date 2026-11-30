@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from '@std/assert';
+import { assertEquals, assertRejects, assertStrictEquals } from '@std/assert';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
   ReplicaCutPending,
@@ -313,6 +313,67 @@ Deno.test('restricted allowed-room knowledge distinguishes partial local absence
           readiness.close();
           await admitting.catch(() => {});
         }
+      },
+    );
+    await t.step(
+      'expected readiness failures exhaust the candidates',
+      async () => {
+        const before = mutations;
+        for (const status of [404, 503]) {
+          setRestrictedKnowledge(store, () =>
+            Promise.resolve({
+              knowledge: 'unavailable',
+              waitForReady: () =>
+                Promise.reject(
+                  new MatrixError(status, 'M_UNKNOWN', 'not ready'),
+                ),
+            }));
+          const error = await assertRejects(() =>
+            withRestrictedAdmission(
+              targets[2],
+              user,
+              signer.serverName,
+              () => mutations++,
+              undefined,
+              undefined,
+              undefined,
+              { signal: new AbortController().signal },
+            ), MatrixError);
+          assertEquals([error.status, error.errcode], [
+            400,
+            'M_UNABLE_TO_AUTHORISE_JOIN',
+          ]);
+        }
+        assertEquals(mutations, before);
+      },
+    );
+    await t.step(
+      'unexpected aggregate readiness failure propagates unchanged',
+      async () => {
+        const before = mutations;
+        const failure = new AggregateError(
+          [new Error('body failed'), new Error('rollback failed')],
+          'local evidence read and rollback failed',
+        );
+        setRestrictedKnowledge(store, () =>
+          Promise.resolve({
+            knowledge: 'unavailable',
+            waitForReady: () => Promise.reject(failure),
+          }));
+        const error = await assertRejects(() =>
+          withRestrictedAdmission(
+            targets[2],
+            user,
+            signer.serverName,
+            () => mutations++,
+            undefined,
+            undefined,
+            undefined,
+            { signal: new AbortController().signal },
+          )
+        );
+        assertStrictEquals(error, failure);
+        assertEquals(mutations, before);
       },
     );
     await t.step(

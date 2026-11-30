@@ -167,8 +167,9 @@ async function awaitEvidence(
 ): Promise<boolean> {
   const cancel = new AbortController();
   const signal = AbortSignal.any([request, cancel.signal]);
+  const exhausted = Symbol('restricted evidence exhausted');
   try {
-    await Promise.any(pending.map(async (wait) => {
+    const result = await Promise.any(pending.map(async (wait) => {
       try {
         await wait(signal);
       } catch (error) {
@@ -181,15 +182,11 @@ async function awaitEvidence(
         return { error };
       }
       return null;
-    })).then((result) => {
-      if (result !== null) throw result.error;
-    });
+    })).catch((): typeof exhausted => exhausted);
     request.throwIfAborted();
+    if (result === exhausted) return false;
+    if (result !== null) throw result.error;
     return true;
-  } catch (error) {
-    request.throwIfAborted();
-    if (error instanceof AggregateError) return false;
-    throw error;
   } finally {
     cancel.abort();
   }
