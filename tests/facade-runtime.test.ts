@@ -2812,6 +2812,142 @@ Deno.test('cold F2 link workers export account cuts and recover facade authority
   }
 });
 
+Deno.test('cold F2 concurrent password login uses held authority for independent devices', async () => {
+  const tls = await facadeTls();
+  const path = (side: string, suffix: string) => `${tls.dir}/${side}.${suffix}`;
+  const bundlefile = `${tls.dir}/login-pair.json`;
+  const configure = (side: string, linkPort = 0) =>
+    Deno.writeTextFile(
+      path(side, 'toml'),
+      `[server]\nname="logical.test"\nrole="${side}"\nport=0\n` +
+        `[store]\ndir="${path(side, 'store')}"\n` +
+        `[media]\nroot="${path(side, 'media')}"\n` +
+        `[admin]\nsocket="${path(side, 'sock')}"\n` +
+        '[federation]\nenabled=false\n' +
+        `[facade]\nphase="f2"\nnodeid="edge_a"\nurl="https://127.0.0.1:${linkPort}"\nlinkport=${linkPort}\n` +
+        `linkcert="${path(side, 'crt')}"\nlinkkey="${
+          path(side, 'key')
+        }"\nlinkcacerts=["${tls.dir}/ca.crt"]\npollseconds=1\nreconnectmaxseconds=1\n` +
+        (side === 'home' ? `nodes=["edge_a"]\npairfile="${bundlefile}"\n` : ''),
+    );
+  let home: Awaited<ReturnType<typeof process>> | undefined;
+  let edge: Awaited<ReturnType<typeof process>> | undefined;
+  const api = async (
+    port: number,
+    endpoint: string,
+    data?: unknown,
+    token?: string,
+  ) => {
+    const response = await fetch(
+      `http://127.0.0.1:${port}/_matrix/client/v3/${endpoint}`,
+      {
+        method: data === undefined ? 'GET' : 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(token ? { authorization: 'Bearer ' + token } : {}),
+        },
+        body: data === undefined ? undefined : JSON.stringify(data),
+        signal: AbortSignal.timeout(30000),
+      },
+    );
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    await configure('facade');
+    edge = await process(
+      path('facade', 'toml'),
+      'facade: link/local admin ready',
+    );
+    const linkPort = await edge.port('link');
+    await configure('home', linkPort);
+    await fixtureLink(path('home', 'toml'), linkPort);
+    assertEquals(
+      (await adminCall(path('facade', 'sock'), 'facade/initialize')).status,
+      200,
+    );
+    home = await process(path('home', 'toml'), 'federation: disabled');
+    const homePort = await home.port('client');
+    await home.listening(homePort);
+    const registration = { username: 'parallel', password: 'offline-password' };
+    const challenge = await api(homePort, 'register', registration);
+    const registered = await api(homePort, 'register', {
+      ...registration,
+      auth: { type: 'm.login.dummy', session: challenge.body.session },
+    });
+    assertEquals(registered.status, 200);
+    const paired = await adminCall(path('home', 'sock'), 'facade/pair', {
+      node: 'edge_a',
+      url: `https://127.0.0.1:${linkPort}`,
+      facadePin: tls.facadePin,
+      expires: Date.now() + 60000,
+      bundlefile,
+    });
+    assertEquals(paired.status, 200);
+    assertEquals(
+      (await adminCall(path('facade', 'sock'), 'facade/accept', { bundlefile }))
+        .status,
+      200,
+    );
+    const scope = 'auth:@parallel:logical.test';
+    await homeFact(edge, paired.body.result.id, scope, (record) => {
+      const view = authView(record);
+      return view.credentials && view.phc !== null && !view.deactivated;
+    });
+    await home.stop();
+    home = undefined;
+    await edge.stop();
+    edge = await process(
+      path('facade', 'toml'),
+      'facade: link/local admin ready',
+    );
+    await finiteTail(edge, path('facade', 'sock'), [scope]);
+    const edgePort = await edge.port('client');
+    await edge.listening(edgePort);
+    const statuses: number[][] = [];
+    const allTokens = new Set<string>();
+    for (let round = 0; round < 4; round++) {
+      const devices = Array.from({ length: 8 }, (_, i) => `edge-${round}-${i}`);
+      const results = await Promise.all(
+        devices.map((deviceId) =>
+          api(edgePort, 'login', {
+            type: 'm.login.password',
+            identifier: { type: 'm.id.user', user: registration.username },
+            password: registration.password,
+            device_id: deviceId,
+          })
+        ),
+      );
+      statuses.push(results.map(({ status }) => status));
+      for (const [i, result] of results.entries()) {
+        if (result.status !== 200) continue;
+        assertEquals(result.body.device_id, devices[i]);
+        const token = result.body.access_token;
+        assert(typeof token === 'string' && token.length > 0);
+        assert(!allTokens.has(token));
+        allTokens.add(token);
+        assertEquals(await api(edgePort, 'account/whoami', undefined, token), {
+          status: 200,
+          body: {
+            user_id: '@parallel:logical.test',
+            device_id: devices[i],
+          },
+        });
+      }
+    }
+    assertEquals(statuses, Array.from({ length: 4 }, () => Array(8).fill(200)));
+  } catch (error) {
+    if (edge) {
+      await edge.stop();
+      console.error((await edge.result()).stderr);
+    }
+    throw error;
+  } finally {
+    await home?.dispose();
+    await edge?.dispose();
+    await tls.close();
+  }
+});
+
 Deno.test('cold F2 public auth uses held authority offline and refuses strict or verifier-off work before effects', async () => {
   const timings = new ColdAuthTimings();
   timings.phase('configure and enroll');

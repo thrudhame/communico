@@ -103,6 +103,31 @@ export async function signingKeyVersionFor(
     .join('');
 }
 
+type TenantTransactionOptions = { deviceIssuance?: true };
+
+// New local devices and their sessions share tenant-wide generation,
+// authority and publication counters. Order these transactions before they
+// capture authority or take a database snapshot. Views of the same store
+// and tenant must not get independent writer queues.
+const deviceIssuance = new WeakMap<Store, Map<string, Promise<unknown>>>();
+
+async function orderDeviceIssuance<T>(
+  store: Store,
+  tenant: string,
+  issue: () => Promise<T>,
+): Promise<T> {
+  let lanes = deviceIssuance.get(store);
+  if (!lanes) deviceIssuance.set(store, lanes = new Map());
+  const result = (lanes.get(tenant) ?? Promise.resolve()).then(issue);
+  const tail = result.catch(() => undefined);
+  lanes.set(tenant, tail);
+  try {
+    return await result;
+  } finally {
+    if (lanes.get(tenant) === tail) lanes.delete(tenant);
+  }
+}
+
 export type Tenant = {
   readonly ingress?: IngressAuthority;
   // The server name the tenant file was opened with.
@@ -119,7 +144,10 @@ export type Tenant = {
     certPath: string,
     keyPath: string,
   ): ReturnType<typeof writeCertificate>;
-  tx<T>(fn: (tenant: TenantTx) => Promise<T>): Promise<T>;
+  tx<T>(
+    fn: (tenant: TenantTx) => Promise<T>,
+    options?: TenantTransactionOptions,
+  ): Promise<T>;
 };
 
 type IdentityRow = {
@@ -1268,13 +1296,13 @@ export async function openTenant(
         return b64encodeStd(new Uint8Array(signature));
       },
     }),
-    tx: async (fn) => {
-      const ingress = options.ingress &&
-        ('prepare' in options.ingress
-          ? await options.ingress.prepare()
-          : options.ingress);
-      const { result, changed, projectionRevision } = await db.tx(
-        async (conn) => {
+    tx: async (fn, transaction) => {
+      const perform = async () => {
+        const ingress = options.ingress &&
+          ('prepare' in options.ingress
+            ? await options.ingress.prepare()
+            : options.ingress);
+        return await db.tx(async (conn) => {
           let changed = false;
           let projectionChanged = false;
           const result = await fn(bind(conn, serverName, () => {
@@ -1286,8 +1314,12 @@ export async function openTenant(
             ? await recordTenantProjection(conn)
             : 0;
           return { result, changed, projectionRevision };
-        },
-      );
+        });
+      };
+      const { result, changed, projectionRevision } =
+        await (transaction?.deviceIssuance
+          ? orderDeviceIssuance(store, serverName, perform)
+          : perform());
       await tenantChangesCommitted(
         store,
         serverName,

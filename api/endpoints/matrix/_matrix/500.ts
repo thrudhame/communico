@@ -7,12 +7,19 @@ import {
 import { matrixFailure } from '#engine/request-diagnostics.ts';
 import { config } from '#engine/config.ts';
 import { isStoragePressure } from '#engine/store/pressure.ts';
+import { StoreConflictError } from '#engine/store/db.ts';
 
 // Matrix-shaped 500 (uncaught errors). context.error holds the thrown
 // value. Retain safe request correlation even when the framework also logs it.
 // deno-lint-ignore require-await
 export default async function (request: PathfinderRequest, context: Context) {
   matrixFailure(request, context);
+  if (context.error instanceof StoreConflictError) {
+    return json({
+      errcode: 'M_UNAVAILABLE',
+      error: 'Storage temporarily busy',
+    }, { status: 503 });
+  }
   if (isStoragePressure(context.error)) {
     const path = new URL(request._raw.url).pathname;
     const client = path.startsWith('/_matrix/client/') ||
