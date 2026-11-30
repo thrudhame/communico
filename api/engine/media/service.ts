@@ -97,6 +97,11 @@ function responseHeaders(
       "sandbox; default-src 'none'; script-src 'none'; object-src 'none';",
   });
 }
+export type MediaEgressChecks = {
+  check(ip: string): void;
+  checkSignedMedia(ip: string): void;
+};
+
 export class MediaService {
   private cache: Promise<MediaCache> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -106,7 +111,7 @@ export class MediaService {
     private tenant: Tenant,
     private capacity?: Capacity,
     private localCache?: MediaCache,
-    private checkAddress?: (ip: string) => void,
+    private egress?: MediaEgressChecks,
   ) {}
   private cacheOwner(): Promise<MediaCache> {
     if (this.cache === null) {
@@ -346,7 +351,7 @@ export class MediaService {
     parentSignal: AbortSignal,
     thumbnail?: Thumbnail,
   ): Promise<ByteMetadata> {
-    if (this.checkAddress) {
+    if (this.egress) {
       const local = splitServerName(serverName());
       const foreign = splitServerName(origin);
       const host = (value: string) => value.toLowerCase().replace(/\.$/, '');
@@ -379,6 +384,7 @@ export class MediaService {
         animated: String(thumbnail.animated),
       });
     const kind = thumbnail === undefined ? 'download' : 'thumbnail';
+    const checkAddress = this.egress?.checkSignedMedia;
     try {
       try {
         await federationRequestRaw(this.db, this.tenant.signer(), {
@@ -388,7 +394,7 @@ export class MediaService {
             encodeURIComponent(mediaId) + query,
           body: null,
           maxBytes: policy.maxbytes + MEDIA_ENVELOPE_LIMIT,
-          checkAddress: this.checkAddress,
+          checkAddress,
           signal,
           sink: (status, headers) => {
             if (status !== 200) {
@@ -423,7 +429,7 @@ export class MediaService {
               'allow_remote=false',
             body: null,
             maxBytes: policy.maxbytes,
-            checkAddress: this.checkAddress,
+            checkAddress,
             signal,
             sink: (status, headers) => {
               if (status !== 200) {
@@ -454,7 +460,7 @@ export class MediaService {
           maxRedirects: policy.maxredirects,
           blocklist: policy.blocklist,
           allowlist: policy.allowlist,
-          checkAddress: this.checkAddress,
+          checkAddress: this.egress?.check,
           caCerts: caCertsPem(),
         });
       }

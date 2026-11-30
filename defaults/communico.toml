@@ -217,9 +217,8 @@ thumbnailworkers = 2
 maxvariants = 32
 # Cache maintenance interval, seconds. No retention/quota policy is on by default.
 cleanupseconds = 3600
-# CA-only HTTPS CDN Location policy. All resolved addresses are checked at each
-# redirect; explicit private deployments can allow their trusted CIDRs.
-# COMMUNICO_MEDIA_BLOCKLIST / ALLOWLIST
+# CA-only HTTPS CDN Location blocklist. All addresses are checked at each hop.
+# COMMUNICO_MEDIA_BLOCKLIST
 blocklist = [
   "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
   "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
@@ -228,6 +227,9 @@ blocklist = [
   "::ffff:0:0/96", "64:ff9b::/96", "100::/64", "2001::/32", "2001:db8::/32",
   "2002::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
 ]
+# Trusted CIDRs override the CDN blocklist. For signed federation media on a
+# facade, they override the default blocked ranges and [facade].homecidrs.
+# Learned home addresses cannot be allowed. COMMUNICO_MEDIA_ALLOWLIST
 allowlist = []
 
 [media.cache]

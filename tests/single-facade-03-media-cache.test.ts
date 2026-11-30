@@ -29,6 +29,8 @@ Deno.test('single facade media cache: offline foreign and derived reads never di
   const connects = async () =>
     (await Deno.readTextFile(file('facade') + '.connects')).trim().split('\n')
       .filter(Boolean);
+  const setPeerIp = (ip: string) =>
+    Deno.writeTextFile(file('facade') + '.peer-ip', ip);
   const encoded = async (r: Response) => new Uint8Array(await r.arrayBuffer());
   let edge: Awaited<ReturnType<typeof start>> | undefined;
   let home: Awaited<ReturnType<typeof process>> | undefined;
@@ -61,6 +63,7 @@ Deno.test('single facade media cache: offline foreign and derived reads never di
       );
     }
     await Deno.writeTextFile(file('facade') + '.connects', '');
+    await setPeerIp(peerIp);
     edge = await start();
     const linkPort = await edge.port('link');
     await fixtureLink(file('home'), linkPort);
@@ -210,9 +213,13 @@ Deno.test('single facade media cache: offline foreign and derived reads never di
           }
           return fill();
         }
-        if (id === 'old' || id === 'missing' || id === 'forbidden') {
+        if (
+          id === 'old' || id === 'old-private' || id === 'missing' ||
+          id === 'forbidden'
+        ) {
           const errcode = {
             old: 'M_UNRECOGNIZED',
+            'old-private': 'M_UNRECOGNIZED',
             missing: 'M_NOT_FOUND',
             forbidden: 'M_FORBIDDEN',
           }[id];
@@ -330,17 +337,28 @@ Deno.test('single facade media cache: offline foreign and derived reads never di
       }),
     );
 
-    await test.step('allowlists cannot override learned home, another answer or a redirect', async () => {
+    await test.step('media allowlist admits a private signed peer but never learned home', async () => {
+      const privateIp = '10.0.0.1';
+      const privateDownload = download + foreign + 'private-peer';
+      const beforePrivate = (await connects()).length;
+      await setPeerIp(privateIp);
+      await reject(await request(privateDownload), 502);
+      assertEquals((await connects()).length, beforePrivate);
+      await setPeerIp(peerIp);
+
       await edge!.stop();
       let config = await Deno.readTextFile(file('facade'));
       config = config.replace(
         '[preview]\n',
         `[preview]\nallowlist=["${homeIp}/32","10.0.0.0/8"]\n`,
       )
-        .replace('[media]\n', `[media]\nallowlist=["${homeIp}/32"]\n`);
+        .replace(
+          '[media]\n',
+          `[media]\nallowlist=["${homeIp}/32","${privateIp}/32"]\n`,
+        );
       await Deno.writeTextFile(
         file('facade'),
-        config + 'homecidrs=["11.0.0.0/8"]\n',
+        config + 'homecidrs=["10.0.0.0/8","11.0.0.0/8"]\n',
       );
       edge = await start();
       port = await edge.port('client');
@@ -386,6 +404,34 @@ Deno.test('single facade media cache: offline foreign and derived reads never di
         '/blocked-image',
       ]);
       assertEquals(cdn.at(-1), { path: '/cdn/go-home', signed: false });
+
+      const allowed = (await connects()).length;
+      await setPeerIp(privateIp);
+      try {
+        await assertBytes(
+          await request(privateDownload),
+          ciphertext,
+          'allowlisted private signed read',
+        );
+        const signed = peer!.requests.at(-1)!;
+        assertEquals(
+          signed.path,
+          '/_matrix/federation/v1/media/download/private-peer',
+        );
+        assertEquals(signed.verified, true);
+        assertEquals((await connects()).slice(allowed), [privateIp]);
+        await assertBytes(
+          await request(download + foreign + 'old-private'),
+          ciphertext,
+          'allowlisted private legacy fallback',
+        );
+        assertEquals(
+          (await connects()).slice(allowed),
+          Array(3).fill(privateIp),
+        );
+      } finally {
+        await setPeerIp(peerIp);
+      }
     });
 
     await test.step('one canceled waiter leaves the signed fill and live lease safe under storage pressure', async () => {
