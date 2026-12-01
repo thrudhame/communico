@@ -56,5 +56,5 @@ export async function publishSlidingResponse(input: {
     // successor, acknowledgment and delivery proof before returning any body.
     signal?.throwIfAborted();
     return { ...response, pos, extensions };
-  });
+  }, { signal });
 }

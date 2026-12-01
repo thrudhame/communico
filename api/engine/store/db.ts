@@ -9,6 +9,7 @@ import {
   type Value,
 } from '#engine/store/ffi.ts';
 import { Gate } from '#engine/store/gate.ts';
+import { Writers } from '#engine/store/writers.ts';
 import { isReadQuery } from '#engine/store/read-sql.ts';
 import {
   isStoragePressure,
@@ -59,6 +60,7 @@ export type ConflictStats = {
   retries: number;
   exhausted: number;
   backoffMs: number;
+  fallback?: ReturnType<Writers['stats']>;
 };
 
 const TRANSACTION_ATTEMPTS = 20;
@@ -202,18 +204,29 @@ export interface Database {
   readonly path: string;
   tx<T>(
     fn: (connection: Conn) => Promise<T>,
-    options?: { mode?: BeginMode; admit?: CommitCheck },
+    options?: TxOptions,
   ): Promise<T>;
   query(sql: string, values?: readonly Value[]): Promise<Row[]>;
   execute(sql: string, values?: readonly Value[]): Promise<number>;
   exec(sql: string): Promise<void>;
 }
 
+type TxOptions = {
+  mode?: BeginMode;
+  admit?: CommitCheck;
+  readOnly?: true;
+  signal?: AbortSignal;
+};
+
 export function operations(tx: Database['tx'], path: string): Database {
   return {
     path,
     tx,
-    query: (sql, values = []) => tx((conn) => conn.query(sql, values)),
+    query: (sql, values = []) =>
+      tx(
+        (conn) => conn.query(sql, values),
+        isReadQuery(sql) ? { readOnly: true } : undefined,
+      ),
     execute: (sql, values = []) => tx((conn) => conn.execute(sql, values)),
     exec: (sql) => tx((conn) => conn.exec(sql), { mode: 'deferred' }),
   };
@@ -224,6 +237,7 @@ export class Db {
   private readonly lifetime = crypto.randomUUID();
   private revision = 0n;
   private writers = 0;
+  private readonly writeAdmission?: Writers;
 
   /** A process/open-file lifetime and commit revision, not a durable cursor. */
   get stableRevision(): string | undefined {
@@ -255,6 +269,11 @@ export class Db {
     private readonly capacity?: Capacity,
     private readonly privateDatabase = false,
   ) {
+    // Identify the live tenant layout after realPath, not by which logical
+    // adapter opened the file. The store-root flock excludes another runtime.
+    if (basename(dirname(dirname(path))) === 'tenants') {
+      this.writeAdmission = new Writers();
+    }
     this.gate = new Gate(path, checkpointlogbytes, async (started) => {
       if (this.capacity && this.privateDatabase) {
         // A staging database has no owned-checkpoint exception. Its journal
@@ -429,7 +448,10 @@ export class Db {
   }
 
   conflictStats(): ConflictStats {
-    return { ...this.conflictCounters };
+    return {
+      ...this.conflictCounters,
+      ...(this.writeAdmission && { fallback: this.writeAdmission.stats() }),
+    };
   }
 
   // A body may run more than once. Use only its Conn and attempt-local
@@ -439,13 +461,54 @@ export class Db {
   // managed transaction waiting for a grant owns neither slot nor file gate.
   async tx<T>(
     fn: (connection: Conn) => Promise<T>,
-    options: { mode?: BeginMode; admit?: CommitCheck } = {},
+    options: TxOptions = {},
   ): Promise<T> {
     if (this.closing || this.closed) {
       throw new Error('database is closing or closed');
     }
     this.users++;
     const held = this.capacity !== undefined && storageHeld();
+    const writers = options.readOnly ? undefined : this.writeAdmission;
+    const signal = options.signal;
+    let queued: ReturnType<Writers['enqueue']> | undefined;
+    let serialized = false;
+    let optimisticConflict = false;
+    // Prepared authority and other external prerequisites belong to the
+    // caller, outside tx. Order: capacity grant (when needed), writer turn,
+    // checkpoint gate, native slot/snapshot, and existing commit admission.
+    // No commit/checkpoint fence takes a writer turn. The body uses only Conn.
+    const run = async (grant?: NativeReservation) => {
+      const turn = await (queued ??
+        (serialized ? writers?.enqueue(signal) : writers?.enter(signal)));
+      queued = undefined;
+      serialized = turn?.exclusive ?? false;
+      try {
+        signal?.throwIfAborted();
+        const result = await this.attempt(fn, options, grant, !held);
+        if (
+          turn && result.kind === 'retry' &&
+          result.error instanceof StoreError && result.error.conflict
+        ) {
+          this.conflictCounters.conflicts++;
+          if (turn.exclusive) {
+            this.conflictCounters.exhausted++;
+            throw new StoreConflictError(
+              this.path,
+              optimisticConflict ? 2 : 1,
+              result.error,
+            );
+          }
+          queued = writers!.enqueue(signal);
+          // The ticket can be cancelled while the attempt wrapper unwinds.
+          void queued.catch(() => {});
+          optimisticConflict = true;
+          this.conflictCounters.retries++;
+        }
+        return result;
+      } finally {
+        turn?.leave();
+      }
+    };
     try {
       let requested: number | undefined;
       for (let attempt = 1;;) {
@@ -455,17 +518,20 @@ export class Db {
               ? await this.capacity!.reserveNative(this.path, 2, requested)
               : undefined;
             try {
-              return await withStorageHold(() =>
-                this.attempt(fn, options, grant, !held)
-              );
+              return await withStorageHold(() => run(grant));
             } finally {
               // The attempt normally releases before leaving its file gate;
               // also cover failure before the attempt could enter the gate.
               grant?.release();
             }
           })
-          : this.attempt(fn, options));
+          : run());
         if (result.kind === 'committed') return result.value;
+        if (queued) {
+          // The first attempt has released its native grant, slot and gate.
+          requested = undefined;
+          continue;
+        }
         if (result.kind === 'deferred') {
           requested = result.bytes;
           continue;
@@ -511,7 +577,7 @@ export class Db {
 
   private async attempt<T>(
     fn: (connection: Conn) => Promise<T>,
-    options: { mode?: BeginMode; admit?: CommitCheck },
+    options: TxOptions,
     grant?: NativeReservation,
     canDefer = false,
   ): Promise<Attempt<T>> {
@@ -532,6 +598,11 @@ export class Db {
         handle,
         checks,
         (sql, values) => {
+          if (options.readOnly) {
+            return Promise.reject(
+              new TypeError('read-only transaction cannot write'),
+            );
+          }
           if (!writing) {
             writing = true;
             this.writers++;
@@ -565,7 +636,11 @@ export class Db {
         },
       );
       try {
+        options.signal?.throwIfAborted();
         await this.ffi.begin(handle, options.mode ?? 'concurrent');
+        if (options.signal) {
+          connection.admit(() => options.signal!.throwIfAborted());
+        }
         if (options.admit) connection.admit(options.admit);
         const result = await fn(connection);
         const failed = await connection.drain();
@@ -651,7 +726,10 @@ export class Db {
   }
 
   query(sql: string, values: readonly Value[] = []): Promise<Row[]> {
-    return this.tx((connection) => connection.query(sql, values));
+    return this.tx(
+      (connection) => connection.query(sql, values),
+      isReadQuery(sql) ? { readOnly: true } : undefined,
+    );
   }
 
   execute(sql: string, values: readonly Value[] = []): Promise<number> {
