@@ -5,6 +5,7 @@ import { config } from '#engine/config.ts';
 import { decodeJson, objectOf, stringOf } from '#engine/net/json.ts';
 import { fieldList, parameterized, TOKEN } from '#engine/net/fields.ts';
 import { http1Request, type Http1Response } from '#engine/net/http1.ts';
+import { OutboundAddressRefusal } from '#engine/net/outbound-policy.ts';
 import {
   limit,
   protocol,
@@ -130,6 +131,7 @@ export async function wellKnownGet(
       const ips = addresses(name.host)[Symbol.asyncIterator]();
       const first = await ips.next();
       if (first.done) protocol('well-known', 'no discovery address');
+      checkAddress?.(first.value);
       started = Date.now();
       const request = {
         port: name.port === null
@@ -176,9 +178,8 @@ export async function wellKnownGet(
             signal?.throwIfAborted();
             if (
               !(error instanceof UpstreamError) ||
-              (error.context.phase !== 'egress-policy' &&
-                (error.category !== 'transport' ||
-                  error.context.phase !== 'connect'))
+              error.category !== 'transport' ||
+              error.context.phase !== 'connect'
             ) throw error;
             failure = error;
             next = await ips.next();
@@ -224,7 +225,10 @@ export async function wellKnownGet(
     }
   } catch (error) {
     signal?.throwIfAborted();
-    if (!recoverableUpstream(error, signal)) throw error;
+    if (
+      error instanceof OutboundAddressRefusal ||
+      !recoverableUpstream(error, signal)
+    ) throw error;
     failure = error;
     answer = { mServer: null, maxAgeMs: null };
   }

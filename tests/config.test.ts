@@ -164,6 +164,10 @@ maxbytes = 10485760
 blocklist = []
 allowlist = []
 
+[egress]
+blocklist = []
+allowlist = []
+
 [federation]
 enabled = true
 port = 8448
@@ -969,7 +973,7 @@ Deno.test('public directory settings use complete defaults and strict leaf-wise 
   }
 });
 
-Deno.test('149 leaves total across the sections (the surface tripwire)', async () => {
+Deno.test('151 leaves total across the sections (the surface tripwire)', async () => {
   const dir = await writeTree({ 'defaults/communico.toml': FULL });
   const loaded = loadConfig({
     defaultsPath: `${dir}/defaults/communico.toml`,
@@ -1008,11 +1012,12 @@ Deno.test('149 leaves total across the sections (the surface tripwire)', async (
     ['push', 5],
     ['store', 5],
     ['preview', 4],
+    ['egress', 2],
     ['federation', 35],
   ]);
   assertEquals(
     counts.reduce((total, [, n]) => total + n, 0),
-    149,
+    151,
     'the whole config surface includes discovery, TURN, HTTP administrators, backup and facade role',
   );
 });

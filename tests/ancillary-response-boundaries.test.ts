@@ -12,7 +12,7 @@ import {
 } from '#engine/net/upstream-error.ts';
 
 const bytes = (s: string) => new TextEncoder().encode(s);
-const policy = { blocklist: [], allowlist: [], caCerts: [], timeoutMs: 1000 };
+const policy = { checkAddress: () => {}, caCerts: [], timeoutMs: 1000 };
 
 Deno.test('ancillary: push JSON media/UTF8/schema errors retain protocol provenance, no retry', async (t) => {
   for (
@@ -231,8 +231,7 @@ Deno.test('ancillary: preview redirects only defined redirect statuses and retai
   );
   const opts = {
     maxBytes: 1000,
-    blocklist: [],
-    allowlist: [],
+    checkAddress: () => {},
     acceptLanguage: null,
   };
   const base = `http://127.0.0.1:${peer.addr.port}`;

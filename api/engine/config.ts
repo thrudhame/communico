@@ -353,7 +353,7 @@ export function loadConfig(opts: {
     );
   }
 
-  for (const section of ['preview', 'push', 'media', 'facade']) {
+  for (const section of ['egress', 'preview', 'push', 'media', 'facade']) {
     const p = built[section] as Record<string, unknown> | undefined;
     if (!p) continue;
     for (
@@ -551,6 +551,7 @@ export function loadedConfig(): LoadedConfig {
 }
 
 export type ConfigPatch = {
+  egress?: Partial<Config['egress']>;
   facade?: Partial<Config['facade']>;
   wellknown?: Partial<Omit<Config['wellknown'], 'support'>> & {
     support?: {

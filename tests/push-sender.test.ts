@@ -640,8 +640,7 @@ Deno.test('push sender: invalid UTF8 rejected target cannot remove a pusher or a
     automatic: false,
     send: (url, payload, signal) =>
       sendGateway(url, payload, signal, {
-        blocklist: [],
-        allowlist: [],
+        checkAddress: () => {},
         caCerts: [],
         timeoutMs: 1000,
       }, {

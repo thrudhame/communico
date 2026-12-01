@@ -115,7 +115,7 @@ export async function startPushSender(deps: Deps): Promise<PushSender> {
   const server = await store.server();
   const now = deps.now ?? Date.now, random = deps.random ?? Math.random;
   const giveUpMs = deps.giveUpMs ?? config().push.deliverygiveuphours * 3600000;
-  const policy = deps.send ? null : gatewayPolicy();
+  const policy = deps.send ? null : gatewayPolicy(server);
   const send = deps.send ??
     ((url, payload, signal) => sendGateway(url, payload, signal, policy!));
   const abort = new AbortController();

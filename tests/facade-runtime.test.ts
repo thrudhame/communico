@@ -55,6 +55,9 @@ import { sendLocal } from '#engine/room/ingest.ts';
 import { completeAccepted } from './complete-accepted.ts';
 import { fixtureLink } from './helpers/fixture-listeners.ts';
 
+// The authenticated home link comes from 127.0.0.1. Downstream peers must be distinct.
+const fixturePeerIp = '127.0.0.2';
+
 Deno.test('cold roles expose only granted phase-honest Matrix replica routes without facade tenant genesis or home workers', async () => {
   setConfigForTests({ server: { name: 'logical.test' } });
   const tls = await facadeTls();
@@ -68,7 +71,7 @@ Deno.test('cold roles expose only granted phase-honest Matrix replica routes wit
     );
   };
   const receiver = Deno.serve({
-    hostname: '127.0.0.1',
+    hostname: fixturePeerIp,
     port: 0,
     cert: tls.facade.cert,
     key: tls.facade.key,
@@ -80,7 +83,7 @@ Deno.test('cold roles expose only granted phase-honest Matrix replica routes wit
     });
     return Response.json({ pdus: {} });
   });
-  const destination = `127.0.0.1:${receiver.addr.port}`;
+  const destination = `${fixturePeerIp}:${receiver.addr.port}`;
   let facadePort = 0, homePort = 0, linkPort = 0, federationPort = 0;
   const homeFederationPort = 0;
   const facadeConfig = `${tls.dir}/facade.toml`;
@@ -2955,10 +2958,10 @@ Deno.test('cold F2 public auth uses held authority offline and refuses strict or
   const deliveries: Record<string, unknown>[] = [];
   let gatewayChanged = Promise.withResolvers<void>();
   const gateway = Deno.serve({
-    hostname: '127.0.0.1',
+    hostname: fixturePeerIp,
     port: 0,
-    cert: await Deno.readTextFile('tests/fixtures/tls/localhost.crt'),
-    key: await Deno.readTextFile('tests/fixtures/tls/localhost.key'),
+    cert: tls.facade.cert,
+    key: tls.facade.key,
     onListen() {},
   }, async (request) => {
     assertEquals(new URL(request.url).pathname, '/_matrix/push/v1/notify');
@@ -2997,7 +3000,7 @@ Deno.test('cold F2 public auth uses held authority offline and refuses strict or
         extra +
         `\n[delayedevents]\nmaxdelayms=${maxDelay}\n` +
         '\n[encryption]\nallowunencryptedcreation=true\n' +
-        '\n[push]\ncacerts=["tests/fixtures/tls/ca.crt"]\nallowlist=["127.0.0.1/32"]\n' +
+        `\n[push]\ncacerts=["${tls.dir}/ca.crt"]\n` +
         (discovery
           ? '\n[turn]\nuris=["turn:ingress.test:3478"]\nusername="ingress-user"\npassword="ingress-test-password"\nttl=600\n[matrixrtc]\nlivekitserviceurl="https://rtc.ingress.test/"\n'
           : ''),
@@ -3531,7 +3534,8 @@ Deno.test('cold F2 public auth uses held authority offline and refuses strict or
       device_display_name: 'Outside',
       lang: 'en',
       data: {
-        url: `https://127.0.0.1:${gateway.addr.port}/_matrix/push/v1/notify`,
+        url:
+          `https://${fixturePeerIp}:${gateway.addr.port}/_matrix/push/v1/notify`,
       },
     };
     assertEquals(

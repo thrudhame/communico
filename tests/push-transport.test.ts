@@ -1,12 +1,17 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { type GatewayPolicy, sendGateway } from '#engine/push/transport.ts';
 import { UpstreamError } from '#engine/net/upstream-error.ts';
+import { addressRules } from '#engine/net/outbound-policy.ts';
 import { latch, watchdog } from '#tests/support/ordering.ts';
 import { controlledDeadline } from '#tests/support/timers.ts';
 
-const policy = (): GatewayPolicy => ({
-  blocklist: ['127.0.0.0/8', '10.0.0.0/8', '::1/128', '::ffff:0:0/96'],
-  allowlist: [],
+const policy = (allowlist: string[] = []): GatewayPolicy => ({
+  checkAddress: addressRules([
+    '127.0.0.0/8',
+    '10.0.0.0/8',
+    '::1/128',
+    '::ffff:0:0/96',
+  ], allowlist),
   caCerts: [],
   timeoutMs: 1000,
 });
@@ -141,7 +146,7 @@ Deno.test('push transport: real strict TLS accepts trusted peer and rejects CA/n
     });
   });
   const port = (peer.addr as Deno.NetAddr).port;
-  const p = { ...policy(), allowlist: ['127.0.0.1/32'], caCerts: [ca] };
+  const p = { ...policy(['127.0.0.1/32']), caCerts: [ca] };
   const payload = { notification: { counts: { unread: 0 } } };
   const url = `https://localhost:${port}/_matrix/push/v1/notify`;
   const deps = { resolve: () => Promise.resolve(['127.0.0.1']) };
@@ -218,7 +223,7 @@ Deno.test('push transport: abort closes the actual TLS socket while awaiting a g
     `https://localhost:${port}/_matrix/push/v1/notify`,
     {},
     controller.signal,
-    { ...policy(), caCerts: [ca], allowlist: ['127.0.0.1/32'] },
+    { ...policy(['127.0.0.1/32']), caCerts: [ca] },
     { resolve: () => Promise.resolve(['127.0.0.1']) },
   );
   try {

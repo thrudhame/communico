@@ -6,6 +6,7 @@ import { mediaMaxBytes, uploadMedia } from '#engine/media.ts';
 import { imageDimensions } from './dimensions.ts';
 import { guardedGet } from './guard.ts';
 import { openGraphFor } from './og.ts';
+import { outboundCheck } from '#engine/net/outbound-policy.ts';
 import {
   recoverableUpstream,
   UpstreamError,
@@ -55,20 +56,18 @@ export async function previewUrl(
     );
   }
   let page;
-  const { tenant, store, replica } = theApp();
-  const checkAddress = replica?.mediaEgress?.check;
+  const { tenant, store, server } = theApp();
+  const checkAddress = outboundCheck(server, 'preview');
   try {
     page = await guardedGet(url, {
       maxBytes: cfg.maxbytes,
-      blocklist: cfg.blocklist,
-      allowlist: cfg.allowlist,
       acceptLanguage,
       checkAddress,
     });
   } catch (error) {
     if (
       error instanceof UpstreamError &&
-      ['preview-policy', 'egress-policy'].includes(error.context.phase)
+      error.context.phase === 'egress-policy'
     ) throw new MatrixError(403, 'M_FORBIDDEN', error.context.reason);
     throw error;
   }
@@ -93,8 +92,6 @@ export async function previewUrl(
   try {
     img = await guardedGet(absolute, {
       maxBytes: imageCap,
-      blocklist: cfg.blocklist,
-      allowlist: cfg.allowlist,
       acceptLanguage,
       checkAddress,
     });

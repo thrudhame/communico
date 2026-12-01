@@ -61,7 +61,6 @@ export async function startFacade(
           localMediaCache: runtime.localMediaCache,
           openLocalMedia: runtime.openLocalMedia,
           wantMedia: runtime.wantMedia,
-          mediaEgress: runtime.mediaEgress,
           sender: runtime.sender,
           releaseServices: runtime.releaseServices,
           ingress: runtime.ingress,

@@ -18,6 +18,7 @@ import { createHash, X509Certificate } from 'node:crypto';
 import tls from 'node:tls';
 import { config, setConfigForTests } from '#engine/config.ts';
 import { UpstreamError } from '#engine/net/upstream-error.ts';
+import { HomeAddresses } from '#engine/facade/home-addresses.ts';
 import { addPeer, removePeer } from '#engine/federation/peers.ts';
 import { resetWellKnownCache, resolve } from '#engine/federation/resolve.ts';
 import {
@@ -230,6 +231,111 @@ async function withFake<T>(
     resetCaCertsForTests();
   }
 }
+
+Deno.test('egress policy: private federation send requires an allowlist', async () => {
+  await withStore(async (store) => {
+    const server = await store.server();
+    const identity = await makeIdentity('egress-origin.test');
+    let received = 0;
+    await withFake(identity, async (fake) => {
+      await addPeer(server, {
+        name: fake.name,
+        host: '127.0.0.1',
+        port: fake.port,
+        trust: 'ca',
+        addedBy: 'operator',
+      });
+      const send = () =>
+        federationRequest(server, identity.signer, {
+          destination: fake.name,
+          method: 'PUT',
+          path: '/_matrix/federation/v1/send/egress',
+          body: new TextEncoder().encode('{}'),
+        });
+      const federation = { cacerts: ['tests/fixtures/tls/ca.crt'] };
+      try {
+        setConfigForTests({ federation, egress: { allowlist: [] } });
+        assertEquals(
+          (await assertRejects(send, UpstreamError)).context.phase,
+          'egress-policy',
+        );
+        assertEquals(received, 0);
+        setConfigForTests({
+          federation,
+          egress: { allowlist: ['127.0.0.1/32'] },
+        });
+        assertEquals((await send()).status, 200);
+        assertEquals(received, 1);
+        setConfigForTests({
+          federation,
+          egress: { allowlist: [] },
+          media: { allowlist: ['127.0.0.1/32'] },
+        });
+        assertEquals((await send()).status, 200);
+        assertEquals(received, 2);
+        const policy = new HomeAddresses(server);
+        await policy.observe('::ffff:127.0.0.1');
+        assertEquals(
+          (await assertRejects(send, UpstreamError)).context.phase,
+          'egress-policy',
+        );
+        assertEquals(received, 2);
+      } finally {
+        setConfigForTests({});
+      }
+    }, (req) => {
+      if (req.path !== '/_matrix/federation/v1/send/egress') return null;
+      received++;
+      return Response.json({ pdus: {} });
+    });
+  });
+});
+
+Deno.test('egress policy: decided refusal does not wait for another DNS family', async () => {
+  await withStore(async (store) => {
+    const server = await store.server();
+    const policy = new HomeAddresses(server);
+    await policy.observe('127.0.0.1');
+    const { signer } = await randomSigner('egress-origin.test');
+    const oldDns = Deno.resolveDns;
+    const late = latch();
+    const queries: string[] = [];
+    Deno.resolveDns = ((_: string, type: string) => {
+      queries.push(type);
+      return type === 'A'
+        ? Promise.resolve(['127.0.0.1'])
+        : late.wait.then(() => []);
+    }) as typeof oldDns;
+    const refused = (destination: string) =>
+      federationRequest(server, signer, {
+        destination,
+        method: 'PUT',
+        path: '/_matrix/federation/v1/send/egress',
+        body: new TextEncoder().encode('{}'),
+      }).catch((e: unknown) => e);
+    const pending = [refused('target.example:8448'), refused('target.example')];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const results = await Promise.race([
+        Promise.all(pending),
+        new Promise<null>((ok) => {
+          timer = setTimeout(() => ok(null), 750);
+        }),
+      ]);
+      assert(results !== null, 'waited for alternate DNS despite refusal');
+      for (const result of results) {
+        assert(result instanceof UpstreamError, String(result));
+        assertEquals(result.context.phase, 'egress-policy');
+      }
+      assert(!queries.includes('SRV'), 'a refusal must not fall back to SRV');
+    } finally {
+      clearTimeout(timer);
+      late.release();
+      await Promise.all(pending);
+      Deno.resolveDns = oldDns;
+    }
+  });
+});
 
 Deno.test('client: certificate material is acquired only for leaf-key trust', async () => {
   const identity = await makeIdentity('certificate-material.test');
@@ -564,21 +670,32 @@ Deno.test('client: a Matrix error body passes through with its own status and er
 
 Deno.test('client: connect timeout → 502 within connectms + margin', async () => {
   const identity = await makeIdentity('client4.test');
-  setConfigForTests({ federation: { connectms: 300 } });
-  await withStore(async (store) => {
-    const t0 = Date.now();
-    const err = await federationRequest(await store.server(), identity.signer, {
-      destination: '10.255.255.1:8448',
-      method: 'GET',
-      path: '/x',
-      body: null,
-    }).then(() => 'ok', (e: unknown) => e);
-    const ms = Date.now() - t0;
-    assert(err instanceof UpstreamError);
-    assertEquals(err.category, 'transport');
-    assert(ms < 3000, `took ${ms}ms`);
+  const fixtureIp = '10.255.255.1';
+  setConfigForTests({
+    federation: { connectms: 300 },
+    egress: { allowlist: [`${fixtureIp}/32`] },
   });
-  setConfigForTests({ federation: { connectms: 5000 } });
+  try {
+    await withStore(async (store) => {
+      const t0 = Date.now();
+      const err = await federationRequest(
+        await store.server(),
+        identity.signer,
+        {
+          destination: `${fixtureIp}:8448`,
+          method: 'GET',
+          path: '/x',
+          body: null,
+        },
+      ).then(() => 'ok', (e: unknown) => e);
+      const ms = Date.now() - t0;
+      assert(err instanceof UpstreamError);
+      assertEquals(err.category, 'transport');
+      assert(ms < 3000, `took ${ms}ms`);
+    });
+  } finally {
+    setConfigForTests({});
+  }
 });
 
 Deno.test('resolver round trip: explicit port against the fake', async () => {

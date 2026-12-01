@@ -145,7 +145,6 @@ export type ReplicaAccess = {
     id: string,
   ): Promise<import('./media/cache.ts').OriginalLease | null>;
   wantMedia?(id: string, signal: AbortSignal): Promise<void>;
-  mediaEgress?: import('./media/service.ts').MediaEgressChecks;
   sender?(): Promise<Sender | undefined>;
   releaseServices?(): Promise<void>;
   ingress?(deps: TransactionDeps): Promise<TransactionIngress>;
@@ -354,7 +353,6 @@ export async function openReplicaApp(
         grantedTenant,
         store.capacity,
         replica.localMediaCache,
-        replica.mediaEgress,
       );
     }
     stopRuleMigration = await installRuleMigration(store, grantedTenant);

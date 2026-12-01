@@ -1139,6 +1139,12 @@ cache hits. A fill's serving lease is acquired before cleanup can evict bytes.
 (`api/engine/server/media.ts`, `api/engine/media/cache.ts`)
 
 Raw federation and JSON requests share signing, discovery, TLS and cancellation.
+The outbound address policy owns CIDR checks for federation, discovery, CDN
+Locations and push. Previews supply their own lists to the same checker. The
+facade loads authenticated home addresses before serving and publishes new
+observations to the checker before persisting them. The dedicated link transport
+does not use the outbound checker. A refusal cannot become alternate-address
+failover or a discovery miss; the checked address is rechecked at the dial.
 The HTTP/1 reader streams bounded chunks with sink backpressure; node TLS pauses
 between reader requests. Media consumes exactly two multipart parts, validating
 the final envelope before publishing bytes. Only a completed 404

@@ -2,18 +2,19 @@ import { assert, assertEquals, assertRejects } from '@std/assert';
 import { fetchLocation, type LocationPolicy } from '#engine/media/location.ts';
 import type { DialOpts } from '#engine/federation/dial-node-tls.ts';
 import { UpstreamError } from '#engine/net/upstream-error.ts';
+import { addressRules } from '#engine/net/outbound-policy.ts';
 import { latch, watchdog } from '#tests/support/ordering.ts';
 import {
   controlledDeadline,
   controlledTimeouts,
 } from '#tests/support/timers.ts';
 
+const blocks = ['127.0.0.0/8', '10.0.0.0/8', '::/128'];
 const policy: LocationPolicy = {
   maxBytes: 100,
   timeoutMs: 300,
   maxRedirects: 2,
-  blocklist: ['127.0.0.0/8', '10.0.0.0/8', '::/128'],
-  allowlist: [],
+  checkAddress: addressRules(blocks, []),
   caCerts: ['test-root'],
 };
 const signal = () => new AbortController().signal;
@@ -81,7 +82,7 @@ Deno.test('media Location: all resolved addresses screened before any dial; expl
   assertEquals(calls.length, 0);
   await fetchLocation('https://cdn.example/x', sink(), signal(), {
     ...policy,
-    allowlist: ['127.0.0.1/32'],
+    checkAddress: addressRules(blocks, ['127.0.0.1/32']),
   }, deps);
   assertEquals(calls.length, 1);
 });
@@ -225,7 +226,7 @@ Deno.test('media Location: real TLS streams CDN bytes, checks CA/name, rejects r
     ...policy,
     maxBytes: 100000,
     timeoutMs: 1000,
-    allowlist: ['127.0.0.1/32'],
+    checkAddress: addressRules(blocks, ['127.0.0.1/32']),
     caCerts: [await Deno.readTextFile('tests/fixtures/tls/ca.crt')],
   };
   try {
@@ -271,7 +272,7 @@ Deno.test('media Location: real TLS streams CDN bytes, checks CA/name, rejects r
     await assertRejects(() =>
       fetchLocation(root + '/redirect', sink(), signal(), {
         ...tls,
-        allowlist: [],
+        checkAddress: addressRules(blocks, []),
       }, { resolve: () => Promise.resolve(['127.0.0.1']) })
     );
     assertEquals(seen.length, before);
