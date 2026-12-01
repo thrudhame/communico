@@ -248,6 +248,7 @@ export async function startHomeLinks(
           for (const archive of archives) await archive.retain(conn);
         });
         if (installedEpoch !== proof.signed.body.epoch) {
+          await egress.recover(id, node);
           if (settings.phase === 'f2') {
             await exportOwnerControl(app.store, app.tenant, pairings, id);
           }

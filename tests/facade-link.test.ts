@@ -42,6 +42,181 @@ import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { facadeTls } from './support/facade-tls.ts';
+import { EgressOwner } from '#engine/facade/egress.ts';
+import { HomeEgress } from '#engine/facade/home-egress.ts';
+import { dispatchBatch } from '#engine/federation/sender.ts';
+import { resetCaCertsForTests } from '#engine/federation/client.ts';
+import { config, setConfigForTests } from '#engine/config.ts';
+import { startFakeServer } from './federation/fake-server.ts';
+
+Deno.test('restore retries the exact uncertain egress transaction before the next send', async () => {
+  const f = await fixture(LINK_SUPPORTED);
+  let peer: Awaited<ReturnType<typeof startFakeServer>> | undefined;
+  const { cacerts } = config().federation;
+  try {
+    setConfigForTests({
+      federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
+    });
+    resetCaCertsForTests();
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const signer = f.tenant().signer();
+    const wire: { id: string; body: string }[] = [];
+    const processed = new Map<string, { pdus: Record<string, never> }>();
+    peer = await startFakeServer({
+      ourKeyDoc: () =>
+        Promise.resolve({
+          server_name: signer.serverName,
+          verify_keys: { [signer.keyId]: { key: f.tenant().publicB64 } },
+        }),
+      handlers: (req) => {
+        const id = req.path.split('/send/')[1];
+        if (!id) return null;
+        assert(req.verified && req.origin && req.body);
+        wire.push({ id, body: new TextDecoder().decode(req.body) });
+        const key = `${req.origin}/${id}`;
+        if (!processed.has(key)) processed.set(key, { pdus: {} });
+        return wire.length === 1
+          ? new Response(null, { status: 503 })
+          : Response.json(processed.get(key));
+      },
+    });
+    const first = {
+      destination: peer.name,
+      txnId: 'one',
+      body: '{ "origin": "logical.test", "pdus": [], "origin_server_ts": 1 }',
+    };
+    const second = {
+      ...first,
+      txnId: 'two',
+      body: first.body.replace('1', '2'),
+    };
+    const absent = { ...first, destination: 'never-archived.test' };
+    const home = async () =>
+      new HomeEgress(
+        await f.home().server(),
+        f.hp,
+        f.hj,
+        ['edge_a'],
+        'facade',
+        () => Promise.reject(new Error('unexpected direct send')),
+        () => {},
+      );
+    const db = await f.facadeServer();
+    const owner = () =>
+      new EgressOwner(
+        db,
+        f.fp,
+        (candidate) => dispatchBatch(db, signer, candidate),
+        () => Promise.resolve(true),
+      );
+    let current = await home();
+    await assertRejects(() => current.dispatch(first), LinkError, 'awaits');
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const [archived] = await f.hj.streams(client.peer.node, 'out');
+    const page = await f.hj.page(client.peer.node, 'out', archived, 0, {
+      maxItems: 100,
+      maxBytes: 10000,
+    });
+    await client.push(archived, page.records, EMPTY_CUT);
+    await assertRejects(() => owner().apply(f.fj, archived));
+    assertEquals(wire, [{ id: first.txnId, body: first.body }]);
+    await assertRejects(() => current.dispatch(absent), LinkError, 'awaits');
+
+    await f.restoreAuthor('c'.repeat(32));
+    await f.reopen();
+    const failures: unknown[] = [];
+    const session = async () => {
+      const restored = await f.facadeServer();
+      const restoredOwner = new EgressOwner(
+        restored,
+        f.fp,
+        (candidate) => dispatchBatch(restored, signer, candidate),
+        () => Promise.resolve(true),
+      );
+      current = await home();
+      const restoredClient = await openJournalClient(
+        f.hp,
+        bundle.id,
+        f.tls.home,
+        () => current.recover(bundle.id, 'edge_a'),
+      );
+      const hello = await restoredClient.hello();
+      const link = new JournalReconciler({
+        client: restoredClient,
+        journal: f.hj,
+        limits: { maxItems: 100, maxBytes: 10000 },
+        apply: () => Promise.resolve(false),
+        failed: (error) => failures.push(error),
+      });
+      const round = async () => {
+        await link.reconcile();
+        await link.drain();
+        assertEquals(failures, []);
+      };
+      const apply = (destination: string) =>
+        restoredOwner.apply(f.fj, {
+          source: 'home',
+          incarnation: hello.restore!.incarnation,
+          stream: 'egress:' + destination,
+        });
+      return { round, apply, restoredOwner };
+    };
+    let restored = await session();
+    const finish = async (candidate: typeof first) => {
+      await assertRejects(
+        () => current.dispatch(candidate),
+        LinkError,
+        'awaits',
+      );
+      await restored.round();
+      assert(
+        await restored.apply(candidate.destination),
+        'restored egress must arrive',
+      );
+      await restored.round();
+      assertEquals(await current.dispatch(candidate), { pdus: {} });
+    };
+    await restored.round();
+    await assertRejects(
+      () => restored.apply(absent.destination),
+      LinkError,
+      'exact pre-restore egress envelope absent',
+    );
+    await assertRejects(
+      () =>
+        restored.restoredOwner.dispatchLocal({
+          ...absent,
+          txnId: 'superseding',
+        }),
+      LinkError,
+      'unresolved transaction',
+    );
+    await assertRejects(() => current.dispatch(second), LinkError, 'awaits');
+    await finish(first);
+    await finish(second);
+    // A new epoch transfers the durable outcome, not another wire attempt.
+    await f.restoreAuthor('d'.repeat(32));
+    await f.reopen();
+    restored = await session();
+    await finish(first);
+    await finish(second);
+    assertEquals(
+      wire,
+      [first, first, second].map(({ txnId, body }) => ({
+        id: txnId,
+        body,
+      })),
+    );
+    assertEquals(processed.size, 2);
+  } finally {
+    await peer?.close();
+    setConfigForTests({ federation: { cacerts } });
+    resetCaCertsForTests();
+    await f.close();
+  }
+});
 
 Deno.test('restore reconciles sealed facade prefixes without replaying applied effects', async () => {
   const f = await fixture();

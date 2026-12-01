@@ -13,6 +13,10 @@ import {
 import { type Journal } from './journal.ts';
 import type { Pairings } from './pairing.ts';
 import {
+  activeRestoreAuthor,
+  homeJournalSourceMatches,
+} from './restore-author.ts';
+import {
   EGRESS_NEVER_GRANTED_CAPABILITY,
   LinkError,
   type LinkRecord,
@@ -186,8 +190,14 @@ export class EgressOwner {
   private async authorize(record: LinkRecord) {
     const grant = await this.pairings.active();
     const pairing = grant.body.transcript.body.context.id;
+    const restored = await activeRestoreAuthor(this.db, pairing);
+    // The archive is evidence for recovery, not another runnable effect lane.
     if (
-      record.source !== 'home' || record.incarnation !== pairing ||
+      restored && record.source === 'home' &&
+      record.incarnation !== restored.body.incarnation
+    ) return null;
+    if (
+      !await homeJournalSourceMatches(this.db, pairing, record) ||
       !((record.type === 'egress' && record.version === 1) ||
         permitsRefusal(record, record.previous))
     ) {
@@ -197,10 +207,18 @@ export class EgressOwner {
         403,
       );
     }
-    return { pairing, revision: grant.body.revision };
+    return {
+      pairing,
+      revision: grant.body.revision,
+      generation: record.incarnation,
+    };
   }
 
-  private async check(conn: Conn, auth: { pairing: string; revision: number }) {
+  private async check(conn: Conn, auth: {
+    pairing: string;
+    revision: number;
+    generation?: string;
+  }) {
     if (
       !(await conn.query(
         "SELECT 1 FROM facade_pairings WHERE id=? AND state='paired' AND revision=?",
@@ -209,15 +227,25 @@ export class EgressOwner {
     ) {
       throw new LinkError('LINK_UNPAIRED', 'egress grant changed', 403);
     }
+    if (
+      auth.generation && !await homeJournalSourceMatches(conn, auth.pairing, {
+        source: 'home',
+        incarnation: auth.generation,
+      })
+    ) diverged('egress restore generation changed');
   }
 
   /** Both home leases and local batches reserve the same durable destination.
    * A local sender is not another egress owner and cannot pass a pending lease. */
   private async reserve(
     envelope: EgressEnvelope,
-    auth: { pairing: string; revision: number },
+    auth: { pairing: string; revision: number; generation?: string },
     local = false,
-    proposal?: { hash: string; optedIn: () => Promise<boolean> },
+    proposal?: {
+      hash: string;
+      restoreRetry?: string;
+      optedIn: () => Promise<boolean>;
+    },
   ) {
     const body = object(JSON.parse(envelope.body));
     if (
@@ -233,7 +261,8 @@ export class EgressOwner {
     const blocked = new Set<string>();
     let allowRefusal = false;
     if (
-      prior?.result_json == null && Array.isArray(body.edus) &&
+      prior?.result_json == null && !(prior && proposal?.restoreRetry) &&
+      Array.isArray(body.edus) &&
       !await rejected(this.db, envelope)
     ) {
       for (const raw of body.edus) {
@@ -255,7 +284,10 @@ export class EgressOwner {
       await this.check(conn, auth);
       const refusal = await rejected(conn, envelope);
       if (refusal) {
-        if (!proposal || proposal.hash !== refusal.proposal_hash) {
+        if (
+          !proposal || (proposal.hash !== refusal.proposal_hash &&
+            proposal.restoreRetry !== refusal.proposal_hash)
+        ) {
           diverged('ID belongs to a never-granted egress proposal');
         }
         return {
@@ -264,6 +296,9 @@ export class EgressOwner {
         } as const;
       }
       const prior = await held(conn, envelope.destination, envelope.txnId);
+      if (prior?.body === '' && proposal?.restoreRetry) {
+        return { kind: 'missing-archive-envelope' } as const;
+      }
       if (prior) {
         if (
           prior.body !== envelope.body || prior.mode !== envelope.mode ||
@@ -278,6 +313,34 @@ export class EgressOwner {
               ? null
               : JSON.parse(String(prior.result_json)),
           };
+        }
+      }
+      if (!prior && proposal?.restoreRetry) {
+        const [archive] = await conn.query(
+          "SELECT record_json FROM facade_records WHERE peer='home' AND direction='in' AND source='home' AND stream=? AND hash=?",
+          ['egress:' + envelope.destination, proposal.restoreRetry],
+        );
+        const retained = archive
+          ? object(object(JSON.parse(String(archive.record_json))).payload)
+          : null;
+        if (
+          !retained || retained.kind !== 'propose' ||
+          canonicalJson(envelopeOf(retained)) !== canonicalJson(envelope)
+        ) {
+          // The archive cannot prove the bytes. Persist the open lane without
+          // copying a proposed body over that gap. Neither sender may pass it.
+          await conn.execute(
+            'INSERT INTO facade_egress VALUES(?,?,?,?,?,?,NULL) ON CONFLICT DO NOTHING',
+            [
+              envelope.destination,
+              envelope.txnId,
+              '',
+              envelope.mode,
+              auth.pairing,
+              fence,
+            ],
+          );
+          return { kind: 'missing-archive-envelope' } as const;
         }
       }
       if (blocked.size) {
@@ -332,6 +395,13 @@ export class EgressOwner {
       return { fence, response: null };
     });
     if (!grant) throw new UnattemptedBatch('egress requires a new selection');
+    if ('kind' in grant && grant.kind === 'missing-archive-envelope') {
+      throw new LinkError(
+        'LINK_UNAVAILABLE',
+        'destination fenced: exact pre-restore egress envelope absent',
+        503,
+      );
+    }
     return grant;
   }
 
@@ -381,6 +451,7 @@ export class EgressOwner {
     const record = await journal.next('home', stream);
     if (!record) return false;
     const auth = await this.authorize(record);
+    if (!auth) return false;
     const check = (conn: Conn) => this.check(conn, auth);
     if (permitsRefusal(record, record.previous)) {
       if (record.sequence < 2 || !stream.stream.startsWith('egress:')) {
@@ -398,6 +469,70 @@ export class EgressOwner {
     if (record.stream !== 'egress:' + envelope.destination) {
       diverged('wrong egress stream');
     }
+    if (
+      payload.kind === 'restore-refusal' && auth.generation !== auth.pairing
+    ) {
+      const proposal = text(payload.proposal);
+      if (!Array.isArray(payload.subjects)) diverged('invalid egress refusal');
+      const subjects = payload.subjects.map(text);
+      return await journal.apply('home', stream, async (conn, next) => {
+        if (next.hash !== record.hash) diverged('egress apply changed');
+        await check(conn);
+        const prior = await rejected(conn, envelope);
+        if (
+          prior && (prior.proposal_hash !== proposal ||
+            prior.subjects_json !== canonicalJson(subjects))
+        ) {
+          diverged('changed archived egress refusal');
+        }
+        if (await held(conn, envelope.destination, envelope.txnId)) {
+          diverged('archived refusal conflicts with an egress grant');
+        }
+        if (!prior) {
+          await conn.execute(
+            'INSERT INTO facade_egress_never_granted VALUES(?,?,?,?)',
+            [
+              envelope.destination,
+              envelope.txnId,
+              proposal,
+              canonicalJson(subjects),
+            ],
+          );
+        }
+        return { subjects };
+      }, record);
+    }
+    if (payload.kind === 'restore-result' && auth.generation !== auth.pairing) {
+      const response = responseOf(payload.response);
+      return await journal.apply('home', stream, async (conn, next) => {
+        if (next.hash !== record.hash) diverged('egress apply changed');
+        await check(conn);
+        const prior = await held(conn, envelope.destination, envelope.txnId);
+        if (prior) {
+          await this.finish(
+            conn,
+            envelope,
+            auth.pairing,
+            text(prior.fence),
+            response,
+          );
+        } else {
+          await conn.execute(
+            'INSERT INTO facade_egress VALUES(?,?,?,?,?,?,?)',
+            [
+              envelope.destination,
+              envelope.txnId,
+              envelope.body,
+              envelope.mode,
+              auth.pairing,
+              crypto.randomUUID(),
+              canonicalJson(response),
+            ],
+          );
+        }
+        return { response };
+      }, record);
+    }
     if (payload.kind === 'propose') {
       // The optional successor opts this exact proposal in, including a v1
       // proposal already retained before upgrade. Without it, the v1 result
@@ -405,6 +540,10 @@ export class EgressOwner {
       // changes before the journal outcome is written or acknowledged.
       const grant = await this.reserve(envelope, auth, false, {
         hash: record.hash,
+        restoreRetry:
+          payload.restoreRetry === undefined || auth.generation === auth.pairing
+            ? undefined
+            : text(payload.restoreRetry),
         optedIn: async () => {
           const [successor] = (await journal.page(
             'home',

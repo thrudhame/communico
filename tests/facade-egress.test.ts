@@ -1554,7 +1554,18 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
     );
     const batch = { ...envelope, rows: [], sources: ['held'] };
     assert(await freezeBatch(db, envelope.destination, batch));
-    await assertRejects(() => home().dispatch(envelope), Error, 'awaits');
+    // Seed the v63 writer's exact v1 record: the current owner runs only
+    // after migration has installed the restore generation registry.
+    await journal.append(f.node.node, {
+      ...stream,
+      type: 'egress',
+      version: 1,
+      operationId: 'egress:propose:' + JSON.stringify([
+        envelope.destination,
+        envelope.txnId,
+      ]),
+      payload: { kind: 'propose', ...envelope },
+    });
     const v1 = await journal.page(f.node.node, 'out', stream, 0, limits);
     assertEquals(v1.records.length, 1);
     const proposal = v1.records[0];
