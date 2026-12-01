@@ -11,6 +11,12 @@ import {
   matrixBase64,
 } from '#engine/signing-primitives.js';
 import { nodeId, type NodeIdentity } from './identity.ts';
+import {
+  activateRestoreAuthor,
+  activeRestoreAuthor,
+  assertRestoreEpoch,
+  RestoreAuthorProof,
+} from './restore-author.ts';
 import { changeSigningAuthority } from './signing-authority.ts';
 import {
   type Capability,
@@ -735,6 +741,29 @@ export class Pairings {
       refused('wrong active pairing');
     }
     return grant;
+  }
+
+  restoreAuthor(id: string) {
+    return activeRestoreAuthor(this.db, id);
+  }
+
+  async admitRestore(id: string, grant: Grant, raw: unknown) {
+    const proof = await RestoreAuthorProof.verify(grant, raw);
+    await this.db.tx(async (conn) => {
+      const held = await entry(conn, id);
+      if (
+        held.side !== 'home' || held.state !== 'paired' ||
+        !equal(held.grant, grant)
+      ) {
+        refused('home link grant is no longer active');
+      }
+      await activateRestoreAuthor(conn, proof);
+    });
+    return proof;
+  }
+
+  assertRestore(id: string, epoch: string | undefined) {
+    return assertRestoreEpoch(this.db, id, epoch);
   }
 }
 

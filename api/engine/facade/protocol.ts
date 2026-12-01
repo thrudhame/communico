@@ -166,8 +166,13 @@ export const EGRESS_NEVER_GRANTED_CAPABILITY: Capability = {
   type: 'egress-never-granted',
   version: 1,
 };
+export const FACADE_RESTORE_CAPABILITY: Capability = {
+  type: 'facade-restore',
+  version: 1,
+};
 export const LINK_SUPPORTED: readonly Capability[] = [
   ...LINK_CAPABILITIES,
+  FACADE_RESTORE_CAPABILITY,
   EGRESS_NEVER_GRANTED_CAPABILITY,
   OWNER_CONTROL_CAPABILITY,
   ACCOUNT_AUTH_CAPABILITY,
@@ -193,6 +198,14 @@ export const LINK_SUPPORTED: readonly Capability[] = [
   MEDIA_COPY_CAPABILITY,
   MEDIA_WANTS_CAPABILITY,
 ];
+
+export function hasCapability(raw: unknown, capability: Capability): boolean {
+  return Array.isArray(raw) && raw.some((entry) => {
+    const item = entry as Partial<Capability> | null;
+    return item?.type === capability.type &&
+      item.version === capability.version;
+  });
+}
 
 function bad(message: string): never {
   throw new LinkError('LINK_BAD_RECORD', message, 400);

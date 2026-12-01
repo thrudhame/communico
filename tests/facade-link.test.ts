@@ -20,6 +20,11 @@ import { Journal } from '#engine/facade/journal.ts';
 import { NoticeHub, sseMessages } from '#engine/facade/notices.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import {
+  activateRestoreAuthor,
+  activeRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
+import {
   EGRESS_NEVER_GRANTED_CAPABILITY,
   EMPTY_CUT,
   LINK_CAPABILITIES,
@@ -33,6 +38,105 @@ import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { facadeTls } from './support/facade-tls.ts';
+
+Deno.test('restored facade negotiates a durable journal generation without changing enrollment', async () => {
+  const f = await fixture();
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const original = await client.hello();
+    const proof = await f.restoreAuthor('1'.repeat(32));
+    const restored = await client.hello();
+    assertEquals(restored.restore, {
+      epoch: proof.body.epoch,
+      incarnation: proof.body.incarnation,
+    });
+    assertEquals(restored.revision, original.revision);
+    assertEquals(
+      await activeRestoreAuthor(await f.home().server(), bundle.id),
+      proof,
+    );
+    const stream = {
+      source: 'home',
+      incarnation: proof.body.incarnation,
+      stream: 'test',
+    };
+    const record = await f.hj.append(client.peer.node, {
+      ...stream,
+      type: LINK_CAPABILITIES[0].type,
+      version: LINK_CAPABILITIES[0].version,
+      operationId: 'test:1',
+      payload: {},
+    });
+    const ack = await client.push(
+      stream,
+      [record],
+      EMPTY_CUT,
+      undefined,
+      undefined,
+      restored.restore,
+    );
+    assertEquals(ack.received.sequence, 1);
+    // A base-only home never gets recovery fields or a replication view.
+    const response = await f.client().fetch('/_communico/link/v1/hello', {
+      headers: {
+        'x-communico-link': JSON.stringify({
+          protocol: LINK_VERSION,
+          server: bundle.server,
+          required: LINK_CAPABILITIES,
+          source: 'home',
+          incarnation: bundle.id,
+          pairing: bundle.id,
+        }),
+      },
+    });
+    assert(!response.ok);
+    assertEquals((await response.json()).code, 'LINK_CAPABILITY_MISMATCH');
+    await f.reopen();
+    const resumed = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    assertEquals((await resumed.hello()).incoming[0]?.received, ack.received);
+    assertEquals(
+      await activeRestoreAuthor(await f.home().server(), bundle.id),
+      proof,
+    );
+    const next = await f.restoreAuthor('2'.repeat(32));
+    assertEquals((await resumed.hello()).incoming, []);
+    await assertRejects(
+      () =>
+        resumed.push(
+          stream,
+          [],
+          EMPTY_CUT,
+          undefined,
+          undefined,
+          restored.restore,
+        ),
+      LinkError,
+    );
+    await assertRejects(
+      async () =>
+        await f.hp.admitRestore(
+          bundle.id,
+          (await f.hp.connection(bundle.id)).grant!,
+          proof,
+        ),
+      LinkError,
+      'superseded',
+    );
+    assertEquals(
+      await activeRestoreAuthor(await f.home().server(), bundle.id),
+      next,
+    );
+    assertEquals(
+      (await f.fj.heads('home', 'in', stream)).received,
+      ack.received,
+    );
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('polling notices expose only authenticated stream heads', async () => {
   const f = await fixture();
@@ -368,6 +472,17 @@ async function fixture(
     notices,
     home: () => home,
     tenant: () => tenant,
+    async restoreAuthor(epoch: string) {
+      const proof = await RestoreAuthorProof.sign(
+        await fp.active(),
+        epoch,
+        node,
+      );
+      await (await facade.server()).tx((conn) =>
+        activateRestoreAuthor(conn, proof)
+      );
+      return proof.signed;
+    },
     ownership: async () => {
       await enrolledTenant(facade, fp, 'logical.test', 'edge_a');
       return new OwnerControls(

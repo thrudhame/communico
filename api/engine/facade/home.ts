@@ -11,6 +11,7 @@ import { certificatePin, readProtectedFile } from './identity.ts';
 import { Journal } from './journal.ts';
 import { enrollLink } from './link.ts';
 import { Pairings } from './pairing.ts';
+import { activateRestoreAuthor } from './restore-author.ts';
 import { RoomReplicas, startRoomExports } from './replication.ts';
 import { startPublicExports } from './public.ts';
 import { startDirectoryExports } from './directory.ts';
@@ -232,7 +233,10 @@ export async function startHomeLinks(
       undefined,
       (error) => failed(node, error),
     );
-    const client = await openJournalClient(pairings, id, tls);
+    const client = await openJournalClient(pairings, id, tls, async (proof) => {
+      const db = await app.store.tenant(app.tenant.serverName);
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    });
     if (controller.signal.aborted) return;
     if (settings.phase === 'f2') {
       await exportOwnerControl(app.store, app.tenant, pairings, id);

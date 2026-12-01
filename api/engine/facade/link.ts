@@ -2,10 +2,13 @@
 // signatures to their owner, never reads registry tables or provisions a tenant.
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Pairings } from './pairing.ts';
+import { assertRestoreEpoch } from './restore-author.ts';
 import type { Journal, PageLimits } from './journal.ts';
 import { NoticeHub } from './notices.ts';
 import {
   cutOf,
+  FACADE_RESTORE_CAPABILITY,
+  hasCapability,
   integer,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
@@ -253,7 +256,8 @@ export function linkHandler(options: {
     if (body.source !== 'home' || body.incarnation !== id) {
       throw new LinkError('LINK_IDENTITY_MISMATCH', 'wrong link source', 403);
     }
-    const grant = await (await options.pairings()).authorizedHome(id, pin);
+    const pairings = await options.pairings();
+    const grant = await pairings.authorizedHome(id, pin);
     if (
       grant.body.transcript.body.context.node !== options.node ||
       grant.body.transcript.body.incarnation !== options.incarnation
@@ -265,14 +269,42 @@ export function linkHandler(options: {
       );
     }
     options.contacted?.();
+    const journalRoute = ['hello', 'notices', 'records', 'ack'].includes(route);
+    const author = journalRoute ? await pairings.restoreAuthor(id) : null;
+    const generation = author?.body;
+    const epoch = generation?.epoch;
+    if (generation) {
+      if (
+        !hasCapability(
+          route === 'hello' ? body.offered : required,
+          FACADE_RESTORE_CAPABILITY,
+        )
+      ) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'restore not negotiated',
+        );
+      }
+    }
+    if (journalRoute && route !== 'hello' && body.restoreEpoch !== epoch) {
+      throw new LinkError('LINK_DIVERGED', 'wrong active restore epoch');
+    }
+    const journalEnvelope = generation
+      ? {
+        required: [...LINK_CAPABILITIES, FACADE_RESTORE_CAPABILITY],
+        restoreEpoch: epoch,
+      }
+      : { required: LINK_CAPABILITIES };
+    const homeIncarnation = generation?.incarnation ?? id;
+    const facadeIncarnation = generation?.incarnation ?? options.incarnation;
     const response = (value: Record<string, unknown>) =>
       Response.json({
         protocol: LINK_VERSION,
         server: options.server,
-        required: LINK_CAPABILITIES,
         source: options.node,
         incarnation: options.incarnation,
         pairing: id,
+        ...journalEnvelope,
         ...value,
       });
     if (isMediaWantRoute(route)) {
@@ -396,13 +428,14 @@ export function linkHandler(options: {
     const activeStreams = async (direction: 'in' | 'out') =>
       (await journal.streams('home', direction)).filter((stream) =>
         direction === 'in'
-          ? stream.source === 'home' && stream.incarnation === id
+          ? stream.source === 'home' && stream.incarnation === homeIncarnation
           : stream.source === options.node &&
-            stream.incarnation === options.incarnation
+            stream.incarnation === facadeIncarnation
       );
     if (route === 'notices') {
       const read = async () => {
         await (await options.pairings()).authorizedHome(id, pin);
+        await pairings.assertRestore(id, epoch);
         const streams = [
           ...await activeStreams('out'),
           ...await activeStreams('in'),
@@ -410,7 +443,7 @@ export function linkHandler(options: {
         return {
           protocol: LINK_VERSION,
           server: options.server,
-          required: LINK_CAPABILITIES,
+          ...journalEnvelope,
           source: options.node,
           incarnation: options.incarnation,
           pairing: id,
@@ -436,6 +469,7 @@ export function linkHandler(options: {
       const outgoing = await activeStreams('out');
       return response({
         revision: grant.body.revision,
+        ...(author ? { restoreAuthor: author } : {}),
         supported: journal.supported.filter((entry) =>
           (entry.type !== MEDIA_COPY_CAPABILITY.type ||
             options.mediaExports?.() !== undefined) &&
@@ -455,7 +489,7 @@ export function linkHandler(options: {
       const stream = checkedStream(
         json(url.searchParams.get('stream')),
         options.node,
-        options.incarnation,
+        facadeIncarnation,
       );
       const after = integer(Number(text(url.searchParams.get('after'))));
       return response({
@@ -466,7 +500,7 @@ export function linkHandler(options: {
       const stream = checkedStream(
         body.stream,
         options.node,
-        options.incarnation,
+        facadeIncarnation,
       );
       if (!Array.isArray(body.results)) {
         throw new LinkError(
@@ -482,16 +516,17 @@ export function linkHandler(options: {
           cutOf(body.received),
           cutOf(body.applied),
           body.results,
+          (conn) => assertRestoreEpoch(conn, id, epoch),
         ),
       });
     }
-    const stream = checkedStream(body.stream, 'home', id);
+    const stream = checkedStream(body.stream, 'home', homeIncarnation);
     if (!Array.isArray(body.records)) {
       throw new LinkError('LINK_BAD_RECORD', 'records must be an array', 400);
     }
     const records = body.records.map((raw) => {
       const record = recordOf(raw);
-      const source = checkedStream(record, 'home', id);
+      const source = checkedStream(record, 'home', homeIncarnation);
       if (source.stream !== stream.stream) {
         throw new LinkError(
           'LINK_BAD_RECORD',
@@ -512,7 +547,11 @@ export function linkHandler(options: {
       }
       reconciling?.(id, [{ ...stream, head }]);
     }
-    await journal.receive('home', records);
+    await journal.receive(
+      'home',
+      records,
+      (conn) => assertRestoreEpoch(conn, id, epoch),
+    );
     options.reconciled?.(id);
     // An empty page polls durable results, not a source mutation. Echoing it as
     // a notice makes every reconciler pass schedule another identical pass.

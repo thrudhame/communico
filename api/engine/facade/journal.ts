@@ -259,7 +259,11 @@ export class Journal {
   }
 
   /** Validate the entire page before committing any received record/cursor. */
-  async receive(peer: string, raw: readonly unknown[]): Promise<Heads | null> {
+  async receive(
+    peer: string,
+    raw: readonly unknown[],
+    check?: (conn: Conn) => Promise<void>,
+  ): Promise<Heads | null> {
     text(peer);
     const records = raw.map((value) => {
       const record = recordOf(value);
@@ -286,6 +290,7 @@ export class Journal {
     const finished = this.receiving?.(peer, stream);
     try {
       return await this.db.tx(async (conn) => {
+        await check?.(conn);
         let head = (await headsInTx(conn, peer, 'in', stream)).received;
         await ensureStream(conn, peer, 'in', stream);
         for (const record of records) {
@@ -501,6 +506,7 @@ export class Journal {
     rawReceived: Cut,
     rawApplied: Cut,
     rawResults: readonly unknown[] = [],
+    check?: (conn: Conn) => Promise<void>,
   ): Promise<{ received: Cut; applied: Cut }> {
     const received = cutOf(rawReceived);
     const applied = cutOf(rawApplied);
@@ -524,6 +530,7 @@ export class Journal {
       diverged('duplicate terminal result');
     }
     return await this.db.tx(async (conn) => {
+      await check?.(conn);
       for (const cut of [received, applied]) {
         if (cut.sequence === 0) continue;
         const record = await recordInTx(

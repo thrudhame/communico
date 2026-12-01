@@ -34,6 +34,9 @@ export type RestoreAuthor = {
   incarnation: string;
 };
 
+/** The same generation key selects separate home and facade stream families. */
+export type RestoreGeneration = Pick<RestoreAuthor, 'epoch' | 'incarnation'>;
+
 type Query = Pick<Conn, 'query'>;
 
 function mismatch(): never {
@@ -131,6 +134,20 @@ export async function activeRestoreAuthor(conn: Query, pairing: string) {
     : null;
 }
 
+export async function assertRestoreEpoch(
+  conn: Query,
+  pairing: string,
+  epoch: string | undefined,
+) {
+  const [active] = await conn.query(
+    'SELECT epoch FROM facade_restore_active WHERE pairing=?',
+    [pairing],
+  );
+  if (active?.epoch !== epoch) {
+    throw new LinkError('LINK_DIVERGED', 'wrong active restore epoch');
+  }
+}
+
 /** Idempotent for the active epoch. A previously seen inactive epoch can carry
  * archived facts, but may never take over the current link. Activate the live
  * epoch before retaining the separately supplied archived proofs. */
@@ -148,6 +165,7 @@ export async function activateRestoreAuthor(
     if (seen) throw new LinkError('LINK_DIVERGED', 'restore epoch superseded');
   }
   await proof.retain(conn);
+  if (active?.body.epoch === body.epoch) return;
   await conn.execute(
     'INSERT INTO facade_restore_active VALUES(?,?) ON CONFLICT(pairing) DO UPDATE SET epoch=excluded.epoch',
     [body.pairing, body.epoch],
