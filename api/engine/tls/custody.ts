@@ -402,6 +402,35 @@ export class ManagedTls {
   }
 
   /** The facade can renew or issue from its protected copy without home. */
+  async installed(grant: Grant, signal?: AbortSignal) {
+    const scope = this.#scope(grant);
+    return await this.#serial(async () => {
+      const receipt = await this.options.pairings.withTlsGrant(
+        grant,
+        async (conn) => {
+          const held = await state(conn, scope);
+          if (!held?.installed) return;
+          const receipt = await issueFor(conn, scope, held.installed);
+          if (!receipt) throw tlsError('storage');
+          return receipt;
+        },
+        signal,
+      );
+      if (!receipt) return;
+      const chain = await this.#files.chain(receipt.chainDigest);
+      await this.options.pairings.withTlsGrant(
+        grant,
+        () => Promise.resolve(),
+        signal,
+      );
+      return { ...chain, receipt };
+    });
+  }
+
+  assertFacade(): void {
+    if (this.options.role !== 'facade') throw tlsError('authority');
+  }
+
   async issuance(grant: Grant, generation?: number) {
     if (this.options.role !== 'facade') throw tlsError('authority');
     const scope = this.#scope(grant);

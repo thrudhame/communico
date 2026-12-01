@@ -1,0 +1,880 @@
+import type { Grant, Pairings } from '#engine/facade/pairing.ts';
+import type { Conn, Database } from '#engine/store/db.ts';
+import { type IssuanceCut, ManagedTls, tlsBinding } from './custody.ts';
+import { TlsFiles } from './files.ts';
+import { type Chain, sameTls, tlsError } from './wire.ts';
+import {
+  accountSigner,
+  AcmeProblem,
+  AcmeWire,
+  isToken,
+  json,
+  problemType,
+  record,
+  retryHeader,
+} from './acme-wire.ts';
+import { failureDelay, retryAt, rfc3339 } from './acme-policy.ts';
+import { csrFor, lifetime, pemChain, renewalId } from './certificates.ts';
+export { managedTlsPolicy } from './certificates.ts';
+
+const endpoints = {
+  production: 'https://acme-v02.api.letsencrypt.org/directory',
+  staging: 'https://acme-staging-v02.api.letsencrypt.org/directory',
+};
+const route = '/.well-known/acme-challenge/';
+const owners = new WeakSet<Database>();
+const terminalAuth = new Set(['invalid', 'deactivated', 'expired', 'revoked']);
+const terminalProblem = new Set([
+  'dns',
+  'caa',
+  'connection',
+  'incorrectResponse',
+  'unauthorized',
+  'rejectedIdentifier',
+  'badCSR',
+]);
+const pollDefault = 1000;
+
+type Testing = {
+  directory: string;
+  apiRoots: string[];
+  bind: Deno.NetAddr;
+  now(): number;
+  random(): number;
+};
+type Options = {
+  db: Database;
+  storeDir: string;
+  custody: ManagedTls;
+  pairings: Pairings;
+  /** Internal fixture composition only. Not read from operator configuration. */
+  testing?: Testing;
+};
+type Account = {
+  signer: Awaited<ReturnType<typeof accountSigner>>;
+  kid: string;
+  orders?: string;
+};
+type Proof = {
+  token: string;
+  challenge: string;
+  auth: string;
+  expires?: number;
+};
+type Attempt = IssuanceCut & {
+  csr: string;
+  replaces?: string;
+  before: string[] | null;
+  order?: string;
+  proof?: Proof;
+  poll?: number;
+  chain?: Chain;
+  deferred?: boolean;
+};
+type Binding = {
+  attempt?: Attempt;
+  issued?: { issue: number; account: string; id?: string };
+  ari?: {
+    issue: number;
+    poll: number;
+    due?: number;
+    start?: number;
+    end?: number;
+  };
+  problem?: string;
+};
+type Session = {
+  grant: Grant;
+  signal: AbortSignal;
+  binding: Binding;
+  save(): Promise<void>;
+  ca: Ca;
+};
+type Ca = {
+  account: Account;
+  order: string;
+  ari?: string;
+  post(url: string, payload?: object): ReturnType<AcmeWire['post']>;
+};
+type Status = {
+  state: 'idle' | 'waiting' | 'published' | 'paused' | 'retry';
+  retryAt?: number;
+  problem?: string;
+};
+
+/** Facade-only issuance owner. A step keeps no transaction open across CA I/O.
+ * Persisted cuts name the exact serving key and the exact CSR, even when the
+ * caller reopens the role or offers a different generation in the meantime. */
+export class FacadeAcme {
+  readonly #wire: AcmeWire;
+  readonly #files: TlsFiles;
+  readonly #lifetime = new AbortController();
+  readonly #http: Deno.HttpServer<Deno.NetAddr>;
+  #active?: Promise<Status>;
+  #running?: Promise<void>;
+  #closing?: Promise<void>;
+  #proof?: {
+    path: string;
+    authorization: string;
+    expires?: number;
+    parent: string;
+    stop: AbortController;
+    signal: AbortSignal;
+  };
+  readonly #name: string;
+  readonly #environment: 'production' | 'staging';
+  readonly #now: () => number;
+
+  private constructor(private readonly options: Options) {
+    options.custody.assertFacade();
+    const { name, environment } = options.custody.profile;
+    const test = options.testing;
+    if (test) {
+      const url = new URL(test.directory);
+      if (
+        !['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname) ||
+        !test.apiRoots.length
+      ) {
+        throw new AcmeProblem('invalidFixture');
+      }
+    }
+    this.#name = name;
+    this.#environment = environment;
+    this.#now = test?.now ?? Date.now;
+    this.#files = new TlsFiles(options.storeDir);
+    this.#wire = new AcmeWire(
+      test?.directory ?? endpoints[environment],
+      test?.apiRoots,
+    );
+    try {
+      const { hostname, port } = test?.bind ?? { hostname: '::', port: 80 };
+      this.#http = Deno.serve({
+        hostname,
+        port,
+        onListen() {},
+        signal: this.#lifetime.signal,
+      }, (request) => {
+        const proof = this.#proof;
+        // Match the origin-form suffix verbatim. URL.pathname normalizes dot
+        // segments, and does not distinguish a bare '?' from no query.
+        const origin = request.url.indexOf('/', 'http://'.length);
+        if (
+          proof && !proof.signal.aborted &&
+          (proof.expires === undefined || this.#now() < proof.expires) &&
+          request.method === 'GET' && request.headers.get('host') === name &&
+          origin !== -1 && request.url.slice(origin) === proof.path
+        ) {
+          return new Response(proof.authorization, {
+            headers: {
+              'content-type': 'application/octet-stream',
+              'cache-control': 'no-store',
+            },
+          });
+        }
+        return new Response(null, {
+          status: 404,
+          headers: { 'cache-control': 'no-store' },
+        });
+      });
+    } catch (e) {
+      this.#wire.close();
+      throw e;
+    }
+  }
+
+  static open(options: Options): Promise<FacadeAcme> {
+    if (owners.has(options.db)) return Promise.reject(tlsError('conflict'));
+    const owner = new FacadeAcme(options);
+    owners.add(options.db);
+    return Promise.resolve(owner);
+  }
+
+  get challengePort() {
+    return this.#http.addr.port;
+  }
+
+  step(grant: Grant): Promise<Status> {
+    this.#lifetime.signal.throwIfAborted();
+    if (this.#active) return this.#active;
+    const current = this.options.pairings.tlsTransfer(
+      grant,
+      (signal) => this.#step(grant, signal),
+      this.#lifetime.signal,
+    );
+    const active = current.finally(() => {
+      this.#active = undefined;
+    });
+    this.#active = active;
+    return active;
+  }
+
+  /** Runtime composition supplies the current grant; no home dial is needed.
+   * A bounded recheck also sees newly imported or rotated keys. */
+  start(
+    current: () => Promise<Grant | undefined>,
+    report: (status: Status) => void,
+  ) {
+    if (this.#running) throw tlsError('conflict');
+    const { signal } = this.#lifetime;
+    this.#running = (async () => {
+      while (!signal.aborted) {
+        let status: Status;
+        try {
+          const grant = await current();
+          status = grant ? await this.step(grant) : { state: 'idle' };
+          if (!grant) this.#hide();
+        } catch {
+          if (signal.aborted) return;
+          this.#hide();
+          status = { state: 'retry', problem: 'bindingOrStorage' };
+        }
+        if (!signal.aborted) report(status);
+        const wait = Math.max(
+          pollDefault,
+          Math.min(30000, (status.retryAt ?? Infinity) - this.#now()),
+        );
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve();
+          const done = () => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', done);
+            resolve();
+          };
+          const timer = setTimeout(done, wait);
+          signal.addEventListener('abort', done, { once: true });
+        });
+      }
+    })();
+  }
+
+  close(): Promise<void> {
+    return this.#closing ??= (async () => {
+      this.#lifetime.abort();
+      this.#hide();
+      await Promise.allSettled([this.#active, this.#running]);
+      try {
+        await this.#http.finished;
+      } finally {
+        this.#wire.close();
+        owners.delete(this.options.db);
+      }
+    })();
+  }
+
+  #hide() {
+    this.#proof?.stop.abort();
+    this.#proof = undefined;
+  }
+
+  async #show(grant: Grant, proof: Proof, thumbprint: string) {
+    const parent = tlsBinding(grant).grant;
+    const path = route + proof.token;
+    if (
+      this.#proof?.parent === parent && this.#proof.path === path &&
+      this.#proof.expires === proof.expires && !this.#proof.signal.aborted
+    ) return;
+    this.#hide();
+    if (!isToken(proof.token)) throw new AcmeProblem('invalidResponse');
+    const stop = new AbortController();
+    const ready = Promise.withResolvers<void>();
+    const hold = (signal: AbortSignal) => {
+      this.#proof = {
+        path,
+        authorization: `${proof.token}.${thumbprint}`,
+        expires: proof.expires,
+        parent,
+        stop,
+        signal,
+      };
+      ready.resolve();
+      return new Promise<void>((resolve) =>
+        signal.addEventListener('abort', () => resolve(), { once: true })
+      );
+    };
+    this.options.pairings.tlsTransfer(
+      grant,
+      hold,
+      AbortSignal.any([this.#lifetime.signal, stop.signal]),
+    ).catch(ready.reject);
+    await ready.promise;
+  }
+
+  async #step(grant: Grant, signal: AbortSignal): Promise<Status> {
+    const { custody, pairings } = this.options;
+    const admitted = <T>(fn: (conn: Conn) => Promise<T>) =>
+      pairings.withTlsGrant(grant, fn, signal);
+    const cut = await custody.issuance(grant);
+    if (!cut) {
+      this.#hide();
+      return { state: 'idle' };
+    }
+    const installed = await custody.installed(grant, signal);
+    const pairing = grant.body.transcript.body.context.id;
+    const env = this.#environment;
+    const hash = tlsBinding(grant).grant;
+    const [held, registered] = await admitted(async (conn) => {
+      const [held] = await conn.query(
+        'SELECT grant_hash,work_json FROM facade_acme_bindings WHERE pairing=? AND environment=?',
+        [pairing, env],
+      );
+      const [registered] = await conn.query(
+        'SELECT * FROM facade_acme_accounts WHERE environment=?',
+        [env],
+      );
+      return [held, registered];
+    });
+    if (held && held.grant_hash !== hash) throw tlsError('storage');
+    if (registered && registered.directory !== this.#wire.endpoint) {
+      throw tlsError('storage');
+    }
+    const binding: Binding = held ? JSON.parse(String(held.work_json)) : {};
+    const writeBinding = (conn: Conn) =>
+      conn.execute(
+        `INSERT INTO facade_acme_bindings(pairing,environment,grant_hash,work_json) VALUES(?,?,?,?)
+        ON CONFLICT(pairing,environment) DO UPDATE SET work_json=excluded.work_json`,
+        [pairing, env, hash, JSON.stringify(binding)],
+      );
+    const save = async () => {
+      await admitted(writeBinding);
+    };
+    const paused = Boolean(registered?.paused);
+    const delayed = Number(registered?.retry_ms ?? 0);
+    const now = this.#now();
+    const proof = binding.attempt?.proof;
+    const material = await this.#files.account(
+      env,
+      registered ? String(registered.key_digest) : undefined,
+    );
+    const signer = await accountSigner(material.bytes);
+    if (
+      proof && !paused && (proof.expires === undefined || proof.expires > now)
+    ) {
+      await this.#show(grant, proof, signer.thumbprint);
+    } else this.#hide();
+    if (paused) return { state: 'paused', problem: 'userActionRequired' };
+    if (delayed > now) {
+      return {
+        state: 'waiting',
+        retryAt: delayed,
+        problem: String(registered.problem),
+      };
+    }
+    if (binding.problem) return { state: 'paused', problem: binding.problem };
+
+    if (!registered) {
+      await admitted((conn) =>
+        conn.execute(
+          'INSERT INTO facade_acme_accounts(environment,directory,key_digest) VALUES(?,?,?)',
+          [env, this.#wire.endpoint, material.digest],
+        )
+      );
+    }
+    try {
+      const dir = await this.#wire.directory(signal);
+      const account = registered?.account_url
+        ? {
+          signer,
+          kid: this.#wire.resource(registered.account_url),
+          orders: registered.orders_url
+            ? this.#wire.resource(registered.orders_url)
+            : undefined,
+        }
+        : await this.#register(dir.account, signer, signal, admitted);
+      const ca: Ca = {
+        account,
+        order: dir.order,
+        ari: dir.ari,
+        post: (url, data) =>
+          this.#wire.post(url, signer, account.kid, data, signal),
+      };
+      const session = { grant, signal, binding, save, ca };
+      if (binding.attempt) {
+        const current = binding.attempt;
+        const owned = installed &&
+          installed.receipt.issue !== current.predecessor;
+        // If publication already committed, only the exact staged chain may
+        // reconcile it. Otherwise abandon superseded, no-longer-eligible work.
+        if (
+          owned && current.chain &&
+          sameTls(current.chain, {
+            leaf: installed.leaf,
+            intermediates: installed.intermediates,
+          }) &&
+          current.key.generation === installed.receipt.generation
+        ) {
+          return await this.#recordPublication(
+            session,
+            installed.receipt.issue,
+            installed.leaf,
+          );
+        }
+        if (
+          owned || (cut.key.generation !== current.key.generation &&
+            installed?.receipt.generation !== current.key.generation)
+        ) {
+          this.#hide();
+          delete binding.attempt;
+          await save();
+        }
+      }
+      if (binding.attempt && !binding.attempt.order) {
+        if (!await this.#recover(session, binding.attempt)) {
+          if (!binding.attempt.deferred) {
+            throw new AcmeProblem('ambiguousOrder');
+          }
+          delete binding.attempt;
+          await save();
+        }
+      }
+      if (!binding.attempt) {
+        if (installed && installed.receipt.generation === cut.key.generation) {
+          const timing = await this.#renewal(session, installed);
+          if (timing.due > this.#now()) {
+            return {
+              state: 'waiting',
+              retryAt: Math.min(timing.due, timing.poll),
+            };
+          }
+        }
+        const current = binding.issued;
+        const replaces =
+          ca.ari && current?.issue === installed?.receipt.issue &&
+            current?.account === account.kid
+            ? current.id
+            : undefined;
+        const csr = await csrFor(cut.pkcs8, this.#name, signal);
+        const before = await this.#list(ca);
+        const attempt: Attempt = {
+          key: cut.key,
+          predecessor: cut.predecessor,
+          csr,
+          replaces,
+          before,
+        };
+        binding.attempt = attempt;
+        await save(); // Durable before the possibly ambiguous POST.
+        await this.#newOrder(session, attempt);
+      }
+      const status = await this.#advance(session, binding.attempt);
+      if (registered?.failures || registered?.problem) {
+        await admitted((conn) =>
+          conn.execute(
+            'UPDATE facade_acme_accounts SET retry_ms=0,failures=0,problem=NULL WHERE environment=?',
+            [env],
+          )
+        );
+      }
+      return status;
+    } catch (error) {
+      signal.throwIfAborted();
+      const problem = error instanceof AcmeProblem
+        ? error
+        : new AcmeProblem('transport');
+      if (
+        problem.code === 'invalidChain' || terminalProblem.has(problem.code)
+      ) {
+        this.#hide();
+        binding.problem = problem.code;
+        if (binding.attempt) delete binding.attempt.proof;
+        await save();
+        return { state: 'paused', problem: problem.code };
+      }
+      if (problem.code === 'userActionRequired') this.#hide();
+      const paused = problem.code === 'userActionRequired';
+      const previous = Number(registered?.failures ?? 0);
+      const at = retryAt(problem.retry, this.#now());
+      const deadline = at ?? (this.#now() + failureDelay(previous));
+      if (binding.attempt && !binding.attempt.order) {
+        binding.attempt.deferred = true;
+      }
+      await admitted(async (conn) => {
+        await writeBinding(conn);
+        await conn.execute(
+          'UPDATE facade_acme_accounts SET retry_ms=?,failures=?,paused=?,problem=? WHERE environment=?',
+          [
+            deadline,
+            at === undefined ? Math.min(previous + 1, 3) : 0,
+            Number(paused),
+            problem.code,
+            env,
+          ],
+        );
+      });
+      return {
+        state: paused ? 'paused' : 'retry',
+        retryAt: paused ? undefined : deadline,
+        problem: problem.code,
+      };
+    }
+  }
+
+  async #register(
+    url: string,
+    signer: Account['signer'],
+    signal: AbortSignal,
+    admitted: <T>(fn: (conn: Conn) => Promise<T>) => Promise<T>,
+  ): Promise<Account> {
+    await this.#wire.freshNonce(signal);
+    const post = (data: object) =>
+      this.#wire.post(url, signer, undefined, data, signal);
+    let reply;
+    try {
+      reply = await post({ onlyReturnExisting: true });
+    } catch (error) {
+      if (
+        !(error instanceof AcmeProblem && error.code === 'accountDoesNotExist')
+      ) throw error;
+      reply = await post({ termsOfServiceAgreed: true });
+    }
+    const body = json(reply);
+    if (body.status !== 'valid') throw new AcmeProblem('accountNotValid');
+    const kid = this.#wire.resource(reply.headers.get('location'));
+    const orders = body.orders === undefined
+      ? undefined
+      : this.#wire.resource(body.orders);
+    await admitted((conn) =>
+      conn.execute(
+        'UPDATE facade_acme_accounts SET account_url=?,orders_url=? WHERE environment=?',
+        [kid, orders ?? null, this.#environment],
+      )
+    );
+    return { signer, kid, orders };
+  }
+
+  async #list(ca: Ca): Promise<string[] | null> {
+    let next = ca.account.orders;
+    if (!next) return null;
+    const found = new Set<string>();
+    const pages = new Set<string>();
+    while (next) {
+      if (pages.has(next) || pages.size === 16) return null; // Cannot prove a complete snapshot.
+      pages.add(next);
+      let reply;
+      try {
+        reply = await ca.post(next);
+      } catch (error) {
+        if (
+          error instanceof AcmeProblem &&
+          [404, 405, 501].includes(error.status) &&
+          error.retry === undefined
+        ) return null; // Account order list is optional.
+        throw error;
+      }
+      const { orders } = json(reply);
+      if (!Array.isArray(orders)) throw new AcmeProblem('invalidResponse');
+      for (const item of orders) {
+        if (found.size === 1000) return null;
+        found.add(this.#wire.resource(item));
+      }
+      const link = reply.headers.get('link') ?? '';
+      const more = /<([^>]+)>\s*;\s*rel\s*=\s*(?:"next"|next)(?:\s*(?:[,;]|$))/i
+        .exec(link);
+      next = more ? this.#wire.resource(more[1]) : undefined;
+    }
+    return [...found];
+  }
+
+  #matches(order: Record<string, unknown>) {
+    return sameTls(order.identifiers, [{ type: 'dns', value: this.#name }]);
+  }
+
+  async #recover(session: Session, attempt: Attempt) {
+    if (!attempt.before) return false;
+    const listed = await this.#list(session.ca);
+    const candidates = listed?.filter((url) => !attempt.before!.includes(url));
+    if (candidates?.length !== 1) return false;
+    const order = json(await session.ca.post(candidates[0]));
+    if (
+      ['pending', 'ready'].includes(String(order.status)) &&
+      this.#matches(order) &&
+      (order.replaces === undefined || order.replaces === attempt.replaces)
+    ) {
+      attempt.order = candidates[0];
+      await session.save();
+      return true;
+    }
+    return false;
+  }
+
+  async #newOrder(session: Session, attempt: Attempt) {
+    try {
+      const reply = await session.ca.post(session.ca.order, {
+        identifiers: [{ type: 'dns', value: this.#name }],
+        ...(attempt.replaces && { replaces: attempt.replaces }),
+      });
+      if (!this.#matches(json(reply))) throw new AcmeProblem('invalidResponse');
+      attempt.order = this.#wire.resource(reply.headers.get('location'));
+      const when = retryAt(retryHeader(reply.headers), this.#now());
+      if (when !== undefined) attempt.poll = when;
+      await session.save();
+    } catch (error) {
+      session.signal.throwIfAborted();
+      if (
+        error instanceof AcmeProblem &&
+        (error.status === 503 || error.status === 429 ||
+          error.code === 'rateLimited' ||
+          error.code === 'userActionRequired' ||
+          terminalProblem.has(error.code))
+      ) {
+        // A 503 may be a proxy response. Reconcile before the next try.
+        if (error.status !== 503) {
+          delete session.binding.attempt;
+        }
+        throw error;
+      }
+      if (error instanceof AcmeProblem && error.retry !== undefined) {
+        throw error;
+      }
+      if (!await this.#recover(session, attempt)) {
+        throw new AcmeProblem('ambiguousOrder');
+      }
+    }
+  }
+
+  async #advance(session: Session, attempt: Attempt): Promise<Status> {
+    const { chain, poll } = attempt;
+    if (chain) return await this.#publish(session, attempt, chain);
+    if (poll !== undefined && poll > this.#now()) {
+      return { state: 'waiting', retryAt: poll };
+    }
+    const { ca } = session;
+    const orderUrl = attempt.order!;
+    const response = await ca.post(orderUrl);
+    const order = json(response);
+    if (!this.#matches(order)) throw new AcmeProblem('invalidResponse');
+    const clearProof = async () => {
+      this.#hide();
+      if (attempt.proof) {
+        delete attempt.proof;
+        await session.save();
+      }
+    };
+    const orderDelay = retryAt(retryHeader(response.headers), this.#now());
+    switch (order.status) {
+      case 'pending': {
+        if (
+          !Array.isArray(order.authorizations) ||
+          order.authorizations.length !== 1
+        ) throw new AcmeProblem('invalidResponse');
+        const auth = this.#wire.resource(order.authorizations[0]);
+        const response = await ca.post(auth);
+        const authorization = json(response);
+        if (
+          authorization.wildcard ||
+          !sameTls(authorization.identifier, { type: 'dns', value: this.#name })
+        ) throw new AcmeProblem('invalidResponse');
+        if (authorization.status === 'valid') {
+          await clearProof();
+          return await this.#poll(
+            session,
+            attempt,
+            orderDelay,
+            retryAt(retryHeader(response.headers), this.#now()),
+          );
+        }
+        if (terminalAuth.has(String(authorization.status))) {
+          await clearProof();
+          const challenges = Array.isArray(authorization.challenges)
+            ? authorization.challenges
+            : [];
+          for (const candidate of challenges) {
+            if (candidate?.type !== 'http-01' || !candidate.error) continue;
+            const code = problemType(record(candidate.error).type);
+            if (
+              code === 'userActionRequired' || code === 'rateLimited' ||
+              terminalProblem.has(code)
+            ) {
+              throw new AcmeProblem(code, 0, retryHeader(response.headers));
+            }
+          }
+          throw new AcmeProblem('incorrectResponse');
+        }
+        if (
+          authorization.status !== 'pending' ||
+          !Array.isArray(authorization.challenges)
+        ) throw new AcmeProblem('invalidResponse');
+        const candidates = authorization.challenges.map(record).filter((item) =>
+          item.type === 'http-01'
+        );
+        if (candidates.length !== 1 || !isToken(candidates[0].token)) {
+          throw new AcmeProblem('invalidResponse');
+        }
+        const { token, url, status } = candidates[0];
+        const challenge = this.#wire.resource(url);
+        const expires = Math.min(
+          rfc3339(authorization.expires) ?? Infinity,
+          rfc3339(order.expires) ?? Infinity,
+        );
+        if (expires <= this.#now()) throw new AcmeProblem('incorrectResponse');
+        const notify = status === 'pending';
+        if (
+          attempt.proof &&
+          (attempt.proof.auth !== auth || attempt.proof.token !== token ||
+            attempt.proof.challenge !== challenge)
+        ) {
+          throw new AcmeProblem('invalidResponse');
+        }
+        attempt.proof = {
+          token,
+          challenge,
+          auth,
+          expires: Number.isFinite(expires) ? expires : undefined,
+        };
+        await session.save();
+        await this.#show(
+          session.grant,
+          attempt.proof,
+          ca.account.signer.thumbprint,
+        );
+        const authDelay = retryAt(retryHeader(response.headers), this.#now());
+        if (notify) {
+          const reply = await ca.post(challenge, {});
+          return await this.#poll(
+            session,
+            attempt,
+            orderDelay,
+            authDelay,
+            retryAt(retryHeader(reply.headers), this.#now()),
+          );
+        }
+        return await this.#poll(session, attempt, orderDelay, authDelay);
+      }
+      case 'ready': {
+        await clearProof();
+        const reply = await ca.post(this.#wire.resource(order.finalize), {
+          csr: attempt.csr,
+        });
+        return await this.#poll(
+          session,
+          attempt,
+          retryAt(retryHeader(reply.headers), this.#now()),
+        );
+      }
+      case 'processing':
+        await clearProof();
+        return await this.#poll(session, attempt, orderDelay);
+      case 'valid': {
+        await clearProof();
+        const response = await ca.post(this.#wire.resource(order.certificate));
+        attempt.chain = pemChain(response.text);
+        await session.save(); // Durable bytes before moving the serving pointer.
+        return await this.#publish(session, attempt, attempt.chain);
+      }
+      case 'invalid': {
+        await clearProof();
+        const code = order.error
+          ? problemType(record(order.error).type)
+          : 'incorrectResponse';
+        if (code === 'userActionRequired' || terminalProblem.has(code)) {
+          throw new AcmeProblem(code, 0, retryHeader(response.headers));
+        }
+        delete session.binding.attempt;
+        await session.save();
+        throw new AcmeProblem(code, 0, retryHeader(response.headers));
+      }
+      default:
+        throw new AcmeProblem('invalidResponse');
+    }
+  }
+
+  async #publish(session: Session, attempt: Attempt, chain: Chain) {
+    const receipt = await this.options.custody.publish(
+      session.grant,
+      attempt,
+      chain,
+      session.signal,
+    ).catch((error) => {
+      if (error?.code === 'TLS_BAD_MATERIAL') {
+        throw new AcmeProblem('invalidChain');
+      }
+      throw error;
+    });
+    return await this.#recordPublication(session, receipt.issue, chain.leaf);
+  }
+
+  async #recordPublication(
+    session: Session,
+    issue: number,
+    leaf: string,
+  ): Promise<Status> {
+    const id = await renewalId(leaf, session.signal);
+    session.binding.issued = { issue, account: session.ca.account.kid, id };
+    delete session.binding.attempt;
+    delete session.binding.ari;
+    await session.save();
+    return { state: 'published', retryAt: this.#now() };
+  }
+
+  async #poll(
+    session: Session,
+    attempt: Attempt,
+    ...retry: (number | undefined)[]
+  ): Promise<Status> {
+    attempt.poll = Math.max(
+      this.#now() + pollDefault,
+      ...retry.map((at) => at ?? 0),
+    );
+    await session.save();
+    return { state: 'waiting', retryAt: attempt.poll };
+  }
+
+  async #renewal(
+    session: Session,
+    installed: Chain & { receipt: { issue: number } },
+  ) {
+    const { binding, ca } = session;
+    const issue = installed.receipt.issue;
+    const { expires, fallback } = lifetime(installed.leaf);
+    const now = this.#now();
+    const id = binding.issued?.issue === issue &&
+        binding.issued.account === ca.account.kid
+      ? binding.issued.id
+      : undefined;
+    if (!ca.ari || !id || now >= expires) {
+      return { due: fallback, poll: Infinity };
+    }
+    const previous = binding.ari?.issue === issue ? binding.ari : undefined;
+    if (
+      previous &&
+      (previous.poll > now ||
+        (previous.due !== undefined && previous.due <= now))
+    ) {
+      return { due: previous.due ?? fallback, poll: previous.poll };
+    }
+    const url = new URL(ca.ari);
+    url.pathname = url.pathname.replace(/\/$/, '') + '/' + id;
+    try {
+      const response = await this.#wire.ari(url.href, session.signal);
+      const window = record(json(response).suggestedWindow);
+      const start = rfc3339(window.start);
+      const end = Math.min(rfc3339(window.end) ?? 0, expires);
+      const poll = retryAt(retryHeader(response.headers), now) ?? now + 3600000;
+      if (start !== undefined && start < end) {
+        const due = previous?.start === start && previous?.end === end
+          ? previous.due
+          : start +
+            Math.floor(
+              (end - start) * (this.options.testing?.random ?? Math.random)(),
+            );
+        binding.ari = { issue, poll, due, start, end };
+      } else binding.ari = { ...(previous ?? { issue }), poll };
+    } catch (error) {
+      session.signal.throwIfAborted();
+      if (
+        error instanceof AcmeProblem &&
+        (error.status === 503 || error.status === 429 ||
+          error.code === 'rateLimited' ||
+          error.code === 'userActionRequired')
+      ) throw error;
+      const retry = error instanceof AcmeProblem
+        ? retryAt(error.retry, now)
+        : undefined;
+      binding.ari = {
+        ...(previous ?? { issue }),
+        poll: retry ?? now + 3600000,
+      };
+    }
+    await session.save();
+    return { due: binding.ari.due ?? fallback, poll: binding.ari.poll };
+  }
+}

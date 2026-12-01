@@ -1,0 +1,562 @@
+import { assert, assertEquals, assertNotEquals } from '@std/assert';
+import { Buffer } from 'node:buffer';
+import { X509Certificate } from 'node:crypto';
+import { openJournalClient } from '#engine/facade/client.ts';
+import { initializeNode } from '#engine/facade/identity.ts';
+import { Journal } from '#engine/facade/journal.ts';
+import { enrollLink, linkHandler } from '#engine/facade/link.ts';
+import { type Grant, Pairings } from '#engine/facade/pairing.ts';
+import {
+  LINK_CAPABILITIES,
+  LINK_SUPPORTED,
+  LINK_VERSION,
+} from '#engine/facade/protocol.ts';
+import { startLinkTransport } from '#engine/facade/transport.ts';
+import { serverSchema } from '#engine/server/schema.ts';
+import type { Database } from '#engine/store/db.ts';
+import { openStore } from '#engine/store/index.ts';
+import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
+import { ManagedTls } from '#engine/tls/custody.ts';
+import type { Chain, TlsProfile } from '#engine/tls/wire.ts';
+import { challengePath, scriptedAcme, sha } from './support/acme-ca.ts';
+import { facadeTls } from './support/facade-tls.ts';
+
+const name = 'logical.test';
+const nodeId = 'edge_a';
+type Ca = Awaited<ReturnType<typeof scriptedAcme>>;
+type Owner = {
+  step(grant: Grant): Promise<unknown>;
+  close(): Promise<void>;
+  challengePort: number;
+};
+type OpenOptions = {
+  db: Database;
+  storeDir: string;
+  custody: ManagedTls;
+  pairings: Pairings;
+  testing: {
+    directory: string;
+    apiRoots: string[];
+    bind: Deno.NetAddr;
+    now(): number;
+    random(): number;
+  };
+};
+type Feature = {
+  FacadeAcme: { open(options: OpenOptions): Promise<Owner> };
+  managedTlsPolicy(profile: TlsProfile, testing: { issuedRoots: string[] }): {
+    profile: TlsProfile;
+    validate(
+      chain: Chain,
+      profile: TlsProfile,
+      signal?: AbortSignal,
+    ): Promise<void>;
+  };
+};
+
+async function feature(): Promise<Feature | undefined> {
+  // RED runs real pairing and asserts the missing consumer outcome, not a
+  // missing import. Do not swallow errors loading an implemented module.
+  try {
+    await Deno.stat(new URL('../api/engine/tls/acme.ts', import.meta.url));
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return;
+    throw error;
+  }
+  const module = '../api/engine/tls/acme.ts';
+  return await import(module) as Feature;
+}
+
+async function withFixture(
+  configure: Omit<
+    Parameters<typeof scriptedAcme>[0],
+    'name' | 'initialKey' | 'probe'
+  >,
+  work: (fixture: {
+    ca: Ca;
+    initialKey: string;
+    step: () => Promise<unknown>;
+    installed: () => Promise<Chain | undefined>;
+    restart: (environment?: TlsProfile['environment']) => Promise<void>;
+    now: number;
+    port: number;
+  }) => Promise<void>,
+  probe?: (port: number, authorization: string) => Promise<void>,
+) {
+  const acme = await feature();
+  const tls = await facadeTls();
+  const open = (side: string) =>
+    openStore({
+      dir: `${tls.dir}/${side}`,
+      library: './.native/libturso_ffi.so',
+      checkpointlogbytes: 65536,
+      maxopenfiles: 8,
+      idleseconds: 300,
+    }, { schemas: { server: serverSchema, tenant: tenantSchema } });
+  let home: Awaited<ReturnType<typeof open>> | undefined;
+  let facade: Awaited<ReturnType<typeof open>> | undefined;
+  let ca: Ca | undefined;
+  let daemon: Owner | undefined;
+  let now = Math.floor(Date.now() / 1000) * 1000;
+  try {
+    home = await open('home');
+    const tenant = await openTenant(home, name, { create: true });
+    const hp = new Pairings(
+      await home.server(),
+      tenant.signer(),
+      tenant.publicB64,
+      tls.homePin,
+    );
+    facade = await open('facade');
+    const db = await facade.server();
+    const node = await initializeNode(db, name, nodeId);
+    let fp = new Pairings(
+      db,
+      node.signer(),
+      node.publicKey,
+      tls.facadePin,
+      node,
+    );
+    const profile = { name, environment: 'production' } as TlsProfile;
+    const unexpected = () =>
+      Promise.reject(new Error('no certificate expected in initial exchange'));
+    let custody = await ManagedTls.open({
+      role: 'facade',
+      db,
+      storeDir: `${tls.dir}/facade`,
+      pairings: fp,
+      profile,
+      validate: unexpected,
+    });
+    const homeOwner = await ManagedTls.open({
+      role: 'home',
+      db: await home.server(),
+      storeDir: `${tls.dir}/home`,
+      pairings: hp,
+      profile,
+      configuredNodes: [nodeId],
+      validate: unexpected,
+    });
+    const handle = linkHandler({
+      server: name,
+      node: nodeId,
+      incarnation: node.incarnation,
+      pairings: () => Promise.resolve(fp),
+      journal: new Journal(db, LINK_SUPPORTED),
+      limits: { maxItems: 100, maxBytes: 10000 },
+      managedTlsProfile: profile,
+      managedTls: () => Promise.resolve(custody),
+    });
+    const listener = await startLinkTransport({
+      hostname: '127.0.0.1',
+      port: 0,
+      tls: tls.facade,
+      authorize: (pin) => fp.allowsHome(pin),
+      handle,
+    });
+    try {
+      const bundle = await hp.create({
+        node: nodeId,
+        url: listener.url,
+        facadePin: tls.facadePin,
+        expires: Date.now() + 60000,
+        required: [...LINK_CAPABILITIES],
+      });
+      await fp.accept(bundle);
+      await enrollLink(hp, bundle.id, tls.home, bundle.secret);
+      const client = await openJournalClient(hp, bundle.id, tls.home);
+      assert(client);
+      const hello = await client.hello();
+      assertEquals(hello.managedTls, profile);
+      await homeOwner.reconcile(client, profile);
+    } finally {
+      await listener.close();
+    }
+    await home.close();
+    home = undefined;
+    const grant = await fp.active();
+    const imported = await custody.issuance(grant);
+    assert(imported, 'home serving key present before link cut');
+    const activeCa = ca = await scriptedAcme({
+      ...configure,
+      name,
+      initialKey: imported.key.keyId,
+      probe: (auth) =>
+        probe?.(daemon!.challengePort, auth) ?? Promise.resolve(),
+    });
+    const reopen = async (environment = profile.environment) => {
+      const current = await facade!.server();
+      const identity = await initializeNode(current, name, nodeId);
+      fp = new Pairings(
+        current,
+        identity.signer(),
+        identity.publicKey,
+        tls.facadePin,
+        identity,
+      );
+      const selected = { name, environment };
+      custody = await ManagedTls.open({
+        role: 'facade',
+        db: current,
+        storeDir: `${tls.dir}/facade`,
+        pairings: fp,
+        ...(acme?.managedTlsPolicy(selected, {
+          issuedRoots: [activeCa.issuedRoot],
+        }) ?? {
+          profile: selected,
+          validate: unexpected,
+        }),
+      });
+      if (environment !== profile.environment) {
+        const { tlsBinding } = await import('#engine/tls/custody.ts');
+        const binding = tlsBinding(grant);
+        await custody.exchange(grant, {
+          protocol: LINK_VERSION,
+          server: name,
+          required: [...LINK_CAPABILITIES, { type: 'managed-tls', version: 1 }],
+          source: 'home',
+          incarnation: binding.incarnation,
+          pairing: grant.body.transcript.body.context.id,
+          binding,
+          profile: selected,
+          offer: {
+            ...imported.key,
+            generation: imported.key.generation + 1,
+            pkcs8: imported.pkcs8,
+          },
+        });
+      }
+      daemon = await acme?.FacadeAcme.open({
+        db: current,
+        storeDir: `${tls.dir}/facade`,
+        custody,
+        pairings: fp,
+        testing: {
+          directory: activeCa.directory,
+          apiRoots: activeCa.apiRoots,
+          bind: { transport: 'tcp', hostname: '127.0.0.1', port: 0 },
+          now: () => now,
+          random: () => 0.5,
+        },
+      });
+    };
+    await reopen();
+    await work({
+      ca: activeCa,
+      initialKey: imported.key.keyId,
+      step: () =>
+        daemon
+          ? daemon.step(grant)
+          : activeCa.faults.rate
+          ? activeCa.legacyOrder()
+          : Promise.resolve(),
+      installed: () =>
+        (custody as ManagedTls & {
+          installed?(
+            grant: Grant,
+          ): Promise<Chain | undefined>;
+        }).installed?.(grant) ?? Promise.resolve(undefined),
+      restart: async (environment) => {
+        await daemon?.close();
+        daemon = undefined;
+        await facade!.close();
+        facade = await open('facade');
+        await reopen(environment);
+      },
+      get now() {
+        return now;
+      },
+      set now(value) {
+        now = value;
+      },
+      get port() {
+        return daemon!.challengePort;
+      },
+    });
+  } finally {
+    try {
+      await daemon?.close();
+      await ca?.close();
+    } finally {
+      await facade?.close();
+      await home?.close();
+      await tls.close();
+    }
+  }
+}
+
+// Plain socket so an HTTP client cannot normalize the raw request target.
+async function challenge(
+  port: number,
+  path: string,
+  host = name,
+  method = 'GET',
+) {
+  const conn = await Deno.connect({ hostname: '127.0.0.1', port });
+  try {
+    const request = new TextEncoder().encode(
+      `${method} ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
+    );
+    for (let sent = 0; sent < request.length;) {
+      sent += await conn.write(request.subarray(sent));
+    }
+    const chunks: Uint8Array[] = [];
+    for (;;) {
+      const bytes = new Uint8Array(1024);
+      const size = await conn.read(bytes);
+      if (size === null) break;
+      chunks.push(bytes.subarray(0, size));
+    }
+    return Buffer.concat(chunks).toString();
+  } finally {
+    conn.close();
+  }
+}
+
+function assertServingKey(chain: Chain, key: string) {
+  const leaf = new X509Certificate(chain.leaf);
+  assertEquals(leaf.subjectAltName, `DNS:${name}`);
+  assertEquals(
+    sha(leaf.publicKey.export({ type: 'spki', format: 'der' })),
+    key,
+  );
+  assert(
+    Date.parse(leaf.validFrom) <= Date.now() &&
+      Date.parse(leaf.validTo) > Date.now(),
+  );
+  return leaf;
+}
+
+Deno.test('facade installs and renews the supplied key with home offline across restart', async () => {
+  const minute = 60000;
+  let start = 0;
+  await withFixture({
+    ari: true,
+    windows: () => ({
+      start: new Date(start).toISOString(),
+      end: new Date(start + 2 * minute).toISOString(),
+    }),
+  }, async (f) => {
+    const first = f.now;
+    start = first + 60 * minute;
+    f.ca.faults.badNonce = true;
+    f.ca.faults.loseOrder = true;
+    f.ca.faults.poll = '60';
+    f.ca.faults.download = '30';
+    // Allow either work-to-quiescence or a few explicit scheduled transitions.
+    for (let i = 0; i < 8 && f.ca.faults.poll; i++) {
+      await f.step();
+      if (f.ca.faults.poll) f.now += 1000;
+    }
+    const polls = f.ca.polls.authorization;
+    await f.restart();
+    await f.step();
+    assertEquals(f.ca.polls.authorization, polls, 'poll delay is durable');
+    f.now += minute;
+    for (let i = 0; i < 8 && f.ca.faults.download; i++) {
+      await f.step();
+      if (f.ca.faults.download) f.now += 1000;
+    }
+    const downloads = f.ca.polls.download;
+    await f.restart();
+    await f.step();
+    assertEquals(f.ca.polls.download, downloads, 'download delay is durable');
+    f.now += minute;
+    for (let i = 0; i < 4 && !await f.installed(); i++) await f.step();
+    const installed = await f.installed();
+    assert(
+      installed,
+      'offline facade must install the CA-issued chain for the imported key',
+    );
+    const leaf = assertServingKey(installed, f.initialKey);
+    assert(leaf.verify(new X509Certificate(f.ca.issuedRoot).publicKey));
+    assertEquals(
+      f.ca.orders.length,
+      1,
+      'resume the same order after ambiguous creation and restart',
+    );
+    assert(f.ca.stats().recovered >= 1);
+    assertEquals(f.ca.stats().validations, 1);
+    assertEquals(
+      f.ca.stats().nonceHeads,
+      1,
+      'badNonce must reuse the response nonce',
+    );
+    assert((await challenge(f.port, challengePath)).startsWith('HTTP/1.1 404'));
+
+    await f.step();
+    assert(f.ca.polls.ari > 0);
+    const predecessor = f.ca.ariId;
+    const ariPolls = f.ca.polls.ari;
+    await f.restart();
+    await f.step();
+    assertEquals(f.ca.polls.ari, ariPolls, 'ARI poll clock survives restart');
+    f.now = start + minute - 1;
+    await f.step();
+    assertEquals(
+      f.ca.orders.length,
+      1,
+      'renewal has not reached the chosen time',
+    );
+    f.now++;
+    for (
+      let i = 0;
+      i < 8 && (await f.installed())?.leaf === installed.leaf;
+      i++
+    ) {
+      await f.step();
+      f.now += 1000;
+    }
+    const renewed = await f.installed();
+    assert(renewed);
+    assertNotEquals(
+      assertServingKey(renewed, f.initialKey).fingerprint256,
+      leaf.fingerprint256,
+    );
+    assertEquals(f.ca.orders.length, 2);
+    assertEquals(f.ca.orders[1].replaces, predecessor);
+    assertEquals(f.ca.orders[1].account, f.ca.orders[0].account);
+    assertEquals(
+      f.ca.stats().validations,
+      1,
+      'already-valid authorization is reused',
+    );
+  }, async (port, auth) => {
+    for (let i = 0; i < 2; i++) {
+      const response = await challenge(port, challengePath);
+      assert(response.startsWith('HTTP/1.1 200'));
+      assert(
+        response.toLowerCase().includes(
+          'content-type: application/octet-stream',
+        ),
+      );
+      assertEquals(response.split('\r\n\r\n')[1], auth);
+    }
+    for (
+      const [path, host, method] of [
+        [challengePath, 'wrong.test'],
+        [challengePath, name, 'HEAD'],
+        [challengePath + '?'],
+        [challengePath + '/'],
+        [challengePath + 'B'],
+        [challengePath.replace('/A_', '/%41_')],
+        [challengePath.replace('/A_', '/%2e%2e/acme-challenge/A_')],
+        ['/_matrix/client/versions'],
+        ['/.well-known/matrix/server'],
+      ]
+    ) {
+      assert(
+        (await challenge(port, path, host, method)).startsWith('HTTP/1.1 404'),
+      );
+    }
+  });
+});
+
+for (
+  const scenario of ['seconds', 'date', 'invalid', 'missing', 'pause'] as const
+) {
+  Deno.test(`throttled restart blocks an early new order (${scenario})`, async () => {
+    await withFixture({}, async (f) => {
+      const start = f.now;
+      const delays = scenario === 'invalid' || scenario === 'missing'
+        ? [60000, 600000, 6000000, 86400000]
+        : [93000];
+      f.ca.faults.rate = {
+        type: scenario === 'pause' ? 'userActionRequired' : 'rateLimited',
+        status: scenario === 'date' ? 503 : scenario === 'pause' ? 403 : 429,
+        retry: scenario === 'seconds'
+          ? '93'
+          : scenario === 'date'
+          ? new Date(start + delays[0]).toUTCString()
+          : scenario === 'invalid'
+          ? '1e9'
+          : undefined,
+      };
+      await f.step();
+      assertEquals(f.ca.stats().attempts, 1);
+      await f.restart();
+      if (scenario === 'pause') {
+        f.now += 90 * 86400000;
+        await f.step();
+        assertEquals(
+          f.ca.stats().attempts,
+          1,
+          'CA action pause must not reset on restart',
+        );
+        return;
+      }
+      for (const [i, delay] of delays.entries()) {
+        f.now += delay - 1;
+        await f.step();
+        assertEquals(
+          f.ca.stats().attempts,
+          i + 1,
+          'restarted facade issued before its durable CA delay',
+        );
+        f.now++;
+        await f.step();
+        assertEquals(
+          f.ca.stats().attempts,
+          i + 2,
+          'dispatch resumes at the deadline',
+        );
+      }
+    });
+  });
+}
+
+Deno.test('fallback uses actual short lifetime and staging has an independent account', async () => {
+  await withFixture({}, async (f) => {
+    for (let i = 0; i < 8 && !await f.installed(); i++) {
+      await f.step();
+      f.now += 1000;
+    }
+    const installed = await f.installed();
+    assert(installed);
+    const leaf = assertServingKey(installed, f.initialKey);
+    const due = (Date.parse(leaf.validFrom) + Date.parse(leaf.validTo)) / 2;
+    f.now = due - 1;
+    await f.restart();
+    await f.step();
+    assertEquals(f.ca.orders.length, 1);
+    f.now++;
+    for (
+      let i = 0;
+      i < 8 && (await f.installed())?.leaf === installed.leaf;
+      i++
+    ) {
+      await f.step();
+      f.now += 1000;
+    }
+    assertNotEquals((await f.installed())?.leaf, installed.leaf);
+    assertEquals(f.ca.orders.length, 2);
+    assertEquals(f.ca.orders[1].replaces, undefined);
+    await f.restart('staging');
+    for (let i = 0; i < 8 && !await f.installed(); i++) {
+      await f.step();
+      f.now += 1000;
+    }
+    assert(await f.installed());
+    assertEquals(f.ca.accounts.size, 2);
+    assertEquals(f.ca.orders.length, 3);
+    assertNotEquals(f.ca.orders[0].account, f.ca.orders[2].account);
+  });
+});
+
+for (const chain of ['malformed', 'untrusted'] as const) {
+  Deno.test(`valid ACME order with ${chain} chain cannot publish`, async () => {
+    await withFixture({}, async (f) => {
+      f.ca.faults.badChain = chain;
+      for (let i = 0; i < 8 && f.ca.polls.download === 0; i++) {
+        await f.step();
+        f.now += 1000;
+      }
+      assertEquals(f.ca.polls.download, 1);
+      assertEquals(await f.installed(), undefined);
+      await f.restart();
+      await f.step();
+      assertEquals(await f.installed(), undefined);
+      assertEquals(f.ca.orders.length, 1);
+    });
+  });
+}
