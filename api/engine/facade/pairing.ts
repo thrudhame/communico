@@ -747,7 +747,23 @@ export class Pairings {
     return activeRestoreAuthor(this.db, id);
   }
 
-  async admitRestore(id: string, grant: Grant, raw: unknown) {
+  async restoreHistory(id: string, epoch: string) {
+    return await this.db.tx(async (conn) => {
+      await assertRestoreEpoch(conn, id, epoch);
+      const rows = await conn.query(
+        'SELECT proof_json FROM facade_restore_authors WHERE pairing=? AND epoch<>? ORDER BY epoch',
+        [id, epoch],
+      );
+      return rows.map((row) => JSON.parse(String(row.proof_json)));
+    });
+  }
+
+  async admitRestore(
+    id: string,
+    grant: Grant,
+    raw: unknown,
+    archives: readonly RestoreAuthorProof[] = [],
+  ) {
     const proof = await RestoreAuthorProof.verify(grant, raw);
     await this.db.tx(async (conn) => {
       const held = await entry(conn, id);
@@ -758,6 +774,7 @@ export class Pairings {
         refused('home link grant is no longer active');
       }
       await activateRestoreAuthor(conn, proof);
+      for (const archive of archives) await archive.retain(conn);
     });
     return proof;
   }

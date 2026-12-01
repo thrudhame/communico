@@ -19,7 +19,10 @@ import {
   EGRESS_NEVER_GRANTED_SQL,
   FACADE_EGRESS_SQL,
 } from '#engine/facade/egress.ts';
-import { FALLBACK_RESTORE_CUT_SQL } from '#engine/facade/journal.ts';
+import {
+  FALLBACK_RESTORE_CUT_SQL,
+  RESTORE_JOURNAL_SQL,
+} from '#engine/facade/journal.ts';
 import {
   OWNER_CONTROL_SQL,
   PUBLICATION_DOMAIN_SQL,
@@ -504,7 +507,7 @@ CREATE TABLE facade_home_addresses(address TEXT PRIMARY KEY NOT NULL);
 `;
 
 export const serverSchema: SchemaProvider = {
-  version: 65,
+  version: 66,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -576,6 +579,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(DIRECTORY_RANK_SQL);
     await db.exec(FACADE_HOME_ADDRESSES_SQL);
     await db.exec(RESTORE_AUTHORS_SQL);
+    await db.exec(RESTORE_JOURNAL_SQL);
     await initDirectoryRankState(db, true);
   },
   migrations: {
@@ -683,5 +687,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     62: (conn) => conn.exec(FALLBACK_RESTORE_CUT_SQL),
     63: (conn) => conn.exec(EGRESS_NEVER_GRANTED_SQL),
     64: (conn) => conn.exec(RESTORE_AUTHORS_SQL),
+    65: (conn) => conn.exec(RESTORE_JOURNAL_SQL),
   },
 };

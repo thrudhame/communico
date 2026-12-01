@@ -233,10 +233,18 @@ export async function startHomeLinks(
       undefined,
       (error) => failed(node, error),
     );
-    const client = await openJournalClient(pairings, id, tls, async (proof) => {
-      const db = await app.store.tenant(app.tenant.serverName);
-      await db.tx((conn) => activateRestoreAuthor(conn, proof));
-    });
+    const client = await openJournalClient(
+      pairings,
+      id,
+      tls,
+      async (proof, archives) => {
+        const db = await app.store.tenant(app.tenant.serverName);
+        await db.tx(async (conn) => {
+          await activateRestoreAuthor(conn, proof);
+          for (const archive of archives) await archive.retain(conn);
+        });
+      },
+    );
     if (controller.signal.aborted) return;
     if (settings.phase === 'f2') {
       await exportOwnerControl(app.store, app.tenant, pairings, id);

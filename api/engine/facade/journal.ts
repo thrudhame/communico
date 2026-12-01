@@ -3,6 +3,7 @@
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
+import type { RestoreAuthorProof } from './restore-author.ts';
 import {
   assertCapability,
   type Capability,
@@ -22,8 +23,29 @@ import {
 
 type Direction = 'in' | 'out';
 export type Heads = Stream & { received: Cut; applied: Cut };
+export type SealedStream = Stream & { head: Cut };
 export const FALLBACK_RESTORE_CUT_SQL =
   'ALTER TABLE facade_streams ADD COLUMN fallback_restore_received INTEGER NOT NULL DEFAULT 0';
+
+export const RESTORE_JOURNAL_SQL = `
+CREATE TABLE facade_journal_seals(
+  pairing TEXT NOT NULL, source TEXT NOT NULL, incarnation TEXT NOT NULL,
+  stream TEXT NOT NULL, sequence INTEGER NOT NULL, hash TEXT NOT NULL,
+  PRIMARY KEY(pairing,source,incarnation,stream)
+);`;
+
+/** Capture immutable source cuts on the offline candidate, not at reconnect. */
+export async function sealFacadeJournal(conn: Conn, proof: RestoreAuthorProof) {
+  const { pairing, node, enrolledIncarnation, incarnation } = proof.signed.body;
+  await conn.execute(
+    `INSERT INTO facade_journal_seals
+     SELECT ?,source,incarnation,stream,received,received_hash FROM facade_streams
+     WHERE peer='home' AND direction='out' AND source=? AND incarnation<>? AND received>0
+       AND (incarnation=? OR incarnation IN (SELECT incarnation FROM facade_restore_authors WHERE pairing=?))
+     ON CONFLICT(pairing,source,incarnation,stream) DO NOTHING`,
+    [pairing, node, incarnation, enrolledIncarnation, pairing],
+  );
+}
 
 /** Applying an unfinished archived record is not a fresh home delivery. */
 export async function fenceRestoredFallbackReceipts(conn: Conn): Promise<void> {
@@ -186,6 +208,17 @@ export async function appendRecord(
     }
     return record;
   }
+  if (peer === 'home' && stream.source !== 'home') {
+    const [active] = await conn.query(
+      `SELECT a.incarnation FROM facade_restore_active s JOIN facade_restore_authors a
+       ON a.pairing=s.pairing AND a.epoch=s.epoch JOIN facade_pairings p ON p.id=s.pairing
+       WHERE p.side='facade' AND p.state='paired' AND a.node=?`,
+      [stream.source],
+    );
+    if (active && active.incarnation !== stream.incarnation) {
+      diverged('facade journal incarnation is sealed');
+    }
+  }
   const heads = await headsInTx(conn, peer, 'out', stream);
   const next = {
     ...stream,
@@ -258,11 +291,31 @@ export class Journal {
     });
   }
 
+  async seals(pairing: string): Promise<SealedStream[]> {
+    const rows = await this.db.query(
+      'SELECT source,incarnation,stream,sequence,hash FROM facade_journal_seals WHERE pairing=? ORDER BY source,incarnation,stream',
+      [pairing],
+    );
+    return rows.map((row) => ({
+      ...streamOf(row),
+      head: cutOf({ sequence: Number(row.sequence), hash: row.hash }),
+    }));
+  }
+
+  async seal(pairing: string, stream: Stream): Promise<Cut | undefined> {
+    const [row] = await this.db.query(
+      'SELECT sequence,hash FROM facade_journal_seals WHERE pairing=? AND source=? AND incarnation=? AND stream=?',
+      [pairing, stream.source, stream.incarnation, stream.stream],
+    );
+    return row && cutOf({ sequence: Number(row.sequence), hash: row.hash });
+  }
+
   /** Validate the entire page before committing any received record/cursor. */
   async receive(
     peer: string,
     raw: readonly unknown[],
     check?: (conn: Conn) => Promise<void>,
+    sealed?: Cut,
   ): Promise<Heads | null> {
     text(peer);
     const records = raw.map((value) => {
@@ -294,6 +347,13 @@ export class Journal {
         let head = (await headsInTx(conn, peer, 'in', stream)).received;
         await ensureStream(conn, peer, 'in', stream);
         for (const record of records) {
+          if (
+            sealed && (record.sequence > sealed.sequence ||
+              (record.sequence === sealed.sequence &&
+                record.hash !== sealed.hash))
+          ) {
+            diverged('record differs from sealed source cut');
+          }
           const prior = await recordInTx(
             conn,
             peer,
@@ -615,13 +675,26 @@ export class Journal {
     stream: Stream,
     rawAfter: Cut,
     limits: PageLimits,
+    rawSeal?: Cut,
   ): Promise<Acknowledgement> {
     const after = cutOf(rawAfter);
     integer(limits.maxBytes, 1);
     integer(limits.maxItems, 1);
     return await this.db.tx(async (conn) => {
       const heads = await headsInTx(conn, peer, 'in', stream);
-      if (after.sequence > heads.applied.sequence) {
+      const seal = rawSeal && cutOf(rawSeal);
+      let received = heads.received;
+      if (seal && seal.sequence <= received.sequence) {
+        const held = await recordInTx(conn, peer, 'in', stream, seal.sequence);
+        if (!held || held.record.hash !== seal.hash) {
+          diverged('receiver has a different sealed source cut');
+        }
+        // Report only what this source archive contains. Never move the real
+        // receiver head or hide a fork at the requested archive cut.
+        received = seal;
+      }
+      const end = Math.min(heads.applied.sequence, received.sequence);
+      if (after.sequence > end) {
         diverged('result cursor exceeds applied cut');
       }
       if (after.sequence) {
@@ -635,7 +708,7 @@ export class Journal {
         [
           ...key(peer, 'in', stream),
           after.sequence,
-          heads.applied.sequence,
+          end,
           limits.maxItems,
         ],
       );
@@ -661,7 +734,7 @@ export class Journal {
         applied = cut;
         bytes += size;
       }
-      return { received: heads.received, applied, results };
+      return { received, applied, results };
     });
   }
 

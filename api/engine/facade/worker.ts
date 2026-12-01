@@ -117,8 +117,20 @@ export class JournalReconciler {
     for (const stream of outgoing) {
       this.start('out', stream, signal, hello.restore);
     }
-    for (const stream of hello.outgoing) {
-      this.start('in', stream, signal, hello.restore);
+    const replayed = await Promise.all(
+      (hello.sealed ?? []).map(async (stream) => {
+        try {
+          return await this.pullSealed(stream, hello.restore!, signal);
+        } catch (error) {
+          if (!signal?.aborted) this.options.failed(error, stream);
+          return false;
+        }
+      }),
+    );
+    if (replayed.every(Boolean)) {
+      for (const stream of hello.outgoing) {
+        this.start('in', stream, signal, hello.restore);
+      }
     }
     return hello;
   }
@@ -306,6 +318,75 @@ export class JournalReconciler {
     }
     signal?.throwIfAborted();
     await acknowledge();
+  }
+
+  private async pullSealed(
+    stream: Heads & { head: Cut },
+    generation: RestoreGeneration,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const { client, journal, limits } = this.options;
+    const peer = client.peer.node;
+    const seal = stream.head;
+    let held = await journal.heads(peer, 'in', stream);
+    while (held.received.sequence < seal.sequence) {
+      signal?.throwIfAborted();
+      const page = await client.pull(
+        stream,
+        held.received.sequence,
+        signal,
+        generation,
+        seal,
+      );
+      if (!page.records.length) {
+        throw new LinkError('LINK_DIVERGED', 'sealed source omitted records');
+      }
+      held = (await journal.receive(
+        peer,
+        page.records,
+        (conn) =>
+          assertRestoreEpoch(conn, client.peer.pairing, generation.epoch),
+        seal,
+      ))!;
+    }
+    let after = stream.applied;
+    let received = stream.received;
+    const acknowledge = async () => {
+      for (;;) {
+        const ack = await journal.acknowledgement(
+          peer,
+          stream,
+          after,
+          limits,
+          seal,
+        );
+        advance(received, ack.received);
+        if (sameCut(after, ack.applied) && sameCut(received, ack.received)) {
+          break;
+        }
+        await client.ack(stream, ack, signal, generation, seal);
+        received = ack.received;
+        after = ack.applied;
+      }
+    };
+    // Prove the exact cut (even if the receiver already passed it) before
+    // any domain effect. Never replace a receiver head with the archived cut.
+    await acknowledge();
+    while (
+      !signal?.aborted && held.applied.sequence < held.received.sequence &&
+      await this.options.apply(stream)
+    ) {
+      const next = await journal.heads(peer, 'in', stream);
+      if (next.applied.sequence <= held.applied.sequence) {
+        throw new LinkError(
+          'LINK_DIVERGED',
+          'domain reported application without a durable completion',
+        );
+      }
+      held = next;
+      await acknowledge();
+    }
+    return sameCut(after, seal);
   }
 }
 

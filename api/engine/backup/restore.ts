@@ -11,7 +11,10 @@ import { sanitizeRestoredTenant } from '#engine/tenant/restore.ts';
 import { rebaseRestoredDeviceStreams } from '#engine/tenant/changes.ts';
 import { invalidateRestoredDeviceCaches } from '#engine/server/remote-devices.ts';
 import { beginRecovery } from '#engine/server/recovery.ts';
-import { fenceRestoredFallbackReceipts } from '#engine/facade/journal.ts';
+import {
+  fenceRestoredFallbackReceipts,
+  sealFacadeJournal,
+} from '#engine/facade/journal.ts';
 import { loadNode } from '#engine/facade/identity.ts';
 import { activeFacadeGrant } from '#engine/facade/pairing.ts';
 import {
@@ -196,6 +199,7 @@ export async function restoreBackup(
                   node,
                 );
                 await activateRestoreAuthor(conn, author);
+                await sealFacadeJournal(conn, author);
               }
               return {
                 state,

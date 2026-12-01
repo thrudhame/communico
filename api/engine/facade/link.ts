@@ -424,6 +424,18 @@ export function linkHandler(options: {
       return stream;
     };
     const journal = options.journal;
+    const facadeStream = async (raw: unknown, rawSeal?: unknown) => {
+      if (rawSeal === undefined || epoch === undefined) {
+        return { stream: checkedStream(raw, options.node, facadeIncarnation) };
+      }
+      const stream = streamOf(raw);
+      const seal = cutOf(rawSeal);
+      const held = await journal.seal(id, stream);
+      if (held?.sequence !== seal.sequence || held.hash !== seal.hash) {
+        throw new LinkError('LINK_DIVERGED', 'wrong sealed archive cut');
+      }
+      return { stream, seal };
+    };
     // Retention spans enrollment lifetimes; the active wire view does not.
     const activeStreams = async (direction: 'in' | 'out') =>
       (await journal.streams('home', direction)).filter((stream) =>
@@ -469,7 +481,21 @@ export function linkHandler(options: {
       const outgoing = await activeStreams('out');
       return response({
         revision: grant.body.revision,
-        ...(author ? { restoreAuthor: author } : {}),
+        ...(author
+          ? {
+            restoreAuthor: author,
+            archivedAuthors: await pairings.restoreHistory(
+              id,
+              author.body.epoch,
+            ),
+            sealed: await Promise.all(
+              (await journal.seals(id)).map(async (entry) => ({
+                ...entry,
+                ...await journal.acknowledged('home', entry),
+              })),
+            ),
+          }
+          : {}),
         supported: journal.supported.filter((entry) =>
           (entry.type !== MEDIA_COPY_CAPABILITY.type ||
             options.mediaExports?.() !== undefined) &&
@@ -486,22 +512,26 @@ export function linkHandler(options: {
       });
     }
     if (request.method === 'GET') {
-      const stream = checkedStream(
+      const rawSeal = url.searchParams.get('seal');
+      const { stream, seal } = await facadeStream(
         json(url.searchParams.get('stream')),
-        options.node,
-        facadeIncarnation,
+        rawSeal === null ? undefined : json(rawSeal),
       );
       const after = integer(Number(text(url.searchParams.get('after'))));
-      return response({
-        page: await journal.page('home', 'out', stream, after, options.limits),
-      });
+      const page = await journal.page(
+        'home',
+        'out',
+        stream,
+        after,
+        options.limits,
+      );
+      if (seal && canonicalJson(page.head) !== canonicalJson(seal)) {
+        throw new LinkError('LINK_DIVERGED', 'sealed archive head changed');
+      }
+      return response({ page });
     }
     if (route === 'ack') {
-      const stream = checkedStream(
-        body.stream,
-        options.node,
-        facadeIncarnation,
-      );
+      const { stream } = await facadeStream(body.stream, body.seal);
       if (!Array.isArray(body.results)) {
         throw new LinkError(
           'LINK_BAD_RECORD',

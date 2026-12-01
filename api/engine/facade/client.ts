@@ -10,9 +10,9 @@ import type {
 } from './journal.ts';
 import { type NoticeHead, noticeHeads, sseMessages } from './notices.ts';
 import type { Pairings } from './pairing.ts';
-import type {
+import {
   RestoreAuthorProof,
-  RestoreGeneration,
+  type RestoreGeneration,
 } from './restore-author.ts';
 import {
   BACKUP_DELTA_CAPABILITY,
@@ -51,6 +51,7 @@ export type Hello = {
   outgoing: Heads[];
   exportAcks: Heads[];
   restore?: RestoreGeneration;
+  sealed?: (Heads & { head: Cut })[];
   mediaCopy?: true;
   mediaWants?: true;
 };
@@ -87,7 +88,10 @@ export async function openJournalClient(
   pairings: Pairings,
   id: string,
   tls: LinkTls,
-  installRestore?: (proof: RestoreAuthorProof) => Promise<void>,
+  installRestore?: (
+    proof: RestoreAuthorProof,
+    archives: readonly RestoreAuthorProof[],
+  ) => Promise<void>,
 ): Promise<JournalClient> {
   const peer = await pairings.connection(id);
   if (peer.state !== 'paired' || !peer.grant) {
@@ -120,13 +124,36 @@ export async function openJournalClient(
         );
       }
     },
-    async (raw) => {
+    async (raw, archived, sealed) => {
       if (raw === undefined) {
         await pairings.assertRestore(id, undefined);
         return;
       }
-      const proof = await pairings.admitRestore(id, peer.grant!, raw);
-      await installRestore?.(proof);
+      const archives = await Promise.all(
+        list(archived).map((entry) =>
+          RestoreAuthorProof.verify(peer.grant!, entry)
+        ),
+      );
+      const live = object(object(raw).body).incarnation;
+      const allowed = new Set([transcript.incarnation]);
+      for (const archive of archives) {
+        const alias = archive.signed.body.incarnation;
+        if (alias === live || allowed.has(alias)) {
+          throw new LinkError('LINK_DIVERGED', 'duplicate restore author');
+        }
+        allowed.add(alias);
+      }
+      for (const entry of noticeHeads(sealed)) {
+        if (
+          entry.source !== peer.context.node ||
+          !allowed.has(entry.incarnation) ||
+          entry.head.sequence === 0
+        ) {
+          throw new LinkError('LINK_DIVERGED', 'invalid sealed facade stream');
+        }
+      }
+      const proof = await pairings.admitRestore(id, peer.grant!, raw, archives);
+      await installRestore?.(proof, archives);
       const { epoch, incarnation } = proof.signed.body;
       return { epoch, incarnation };
     },
@@ -167,6 +194,8 @@ export class JournalClient {
     private readonly authorized: () => Promise<void>,
     private readonly admitRestore?: (
       raw?: unknown,
+      archived?: unknown,
+      sealed?: unknown,
     ) => Promise<RestoreGeneration | void>,
   ) {}
 
@@ -202,12 +231,14 @@ export class JournalClient {
     raw: unknown,
     home: boolean,
     generation?: RestoreGeneration,
+    seal?: Cut,
   ): Stream {
     const stream = streamOf(raw);
     if (
       stream.source !== (home ? 'home' : this.peer.node) ||
-      stream.incarnation !== (generation?.incarnation ??
-          (home ? this.peer.pairing : this.peer.incarnation))
+      ((!seal || !generation || home) &&
+        stream.incarnation !== (generation?.incarnation ??
+            (home ? this.peer.pairing : this.peer.incarnation)))
     ) {
       throw new LinkError(
         'LINK_IDENTITY_MISMATCH',
@@ -305,7 +336,11 @@ export class JournalClient {
         )
       ) throw new LinkError('LINK_DIVERGED', 'invalid restore offer');
       if (raw === undefined) this.checkGeneration(value);
-      const result = await this.admitRestore?.(raw) || undefined;
+      const result = await this.admitRestore?.(
+        raw,
+        value.archivedAuthors,
+        value.sealed,
+      ) || undefined;
       this.#lastHello = request;
       return this.#generation = result;
     });
@@ -326,7 +361,16 @@ export class JournalClient {
     };
     const hello = {
       revision,
-      ...(restore ? { restore } : {}),
+      ...(restore
+        ? {
+          restore,
+          sealed: list(value.sealed).map((entry) => ({
+            ...streamOf(entry),
+            ...cuts(entry),
+            head: cutOf(object(entry).head),
+          })),
+        }
+        : {}),
       scopes: list(value.scopes).map(text),
       incoming: heads(value.incoming, true),
       outgoing: heads(value.outgoing, false),
@@ -498,11 +542,13 @@ export class JournalClient {
     after: number,
     signal?: AbortSignal,
     generation?: RestoreGeneration,
+    seal?: Cut,
   ): Promise<Page> {
-    this.stream(stream, false, generation);
+    this.stream(stream, false, generation, seal);
     const value = await this.call(
       'records?stream=' + encodeURIComponent(canonicalJson(streamOf(stream))) +
-        '&after=' + integer(after),
+        '&after=' + integer(after) +
+        (seal ? '&seal=' + encodeURIComponent(canonicalJson(cutOf(seal))) : ''),
       undefined,
       signal,
       generation,
@@ -511,7 +557,7 @@ export class JournalClient {
     const records = list(page.records).map((raw) => {
       const record = recordOf(raw);
       if (
-        canonicalJson(this.stream(record, false, generation)) !==
+        canonicalJson(this.stream(record, false, generation, seal)) !==
           canonicalJson(streamOf(stream))
       ) {
         throw new LinkError(
@@ -525,6 +571,7 @@ export class JournalClient {
     const head = cutOf(page.head);
     if (
       head.sequence < after ||
+      (seal && canonicalJson(head) !== canonicalJson(seal)) ||
       records.some((record) => record.sequence > head.sequence)
     ) {
       throw new LinkError('LINK_DIVERGED', 'page exceeds source head');
@@ -567,11 +614,12 @@ export class JournalClient {
     ack: Acknowledgement,
     signal?: AbortSignal,
     generation?: RestoreGeneration,
+    seal?: Cut,
   ): Promise<Cuts> {
-    this.stream(stream, false, generation);
+    this.stream(stream, false, generation, seal);
     const value = await this.call(
       'ack',
-      { stream: streamOf(stream), ...ack },
+      { stream: streamOf(stream), ...ack, ...(seal ? { seal } : {}) },
       signal,
       generation,
     );

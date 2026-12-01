@@ -257,6 +257,7 @@ export const tableContracts = {
       'facade_restore_active',
       'facade_streams',
       'facade_records',
+      'facade_journal_seals',
       'facade_export_acks',
       'facade_control',
       'facade_pairings',

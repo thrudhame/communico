@@ -16,7 +16,7 @@ import {
   startInboxWorker,
 } from '#engine/facade/worker.ts';
 import { enrollLink, linkHandler } from '#engine/facade/link.ts';
-import { Journal } from '#engine/facade/journal.ts';
+import { Journal, sealFacadeJournal } from '#engine/facade/journal.ts';
 import { NoticeHub, sseMessages } from '#engine/facade/notices.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import {
@@ -38,6 +38,122 @@ import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { facadeTls } from './support/facade-tls.ts';
+
+Deno.test('restore reconciles sealed facade prefixes without replaying applied effects', async () => {
+  const f = await fixture();
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const stream = {
+      source: client.peer.node,
+      incarnation: client.peer.incarnation,
+      stream: 'ahead',
+    };
+    const append = (target: typeof stream, operationId: string) =>
+      f.fj.append('home', {
+        ...target,
+        ...LINK_CAPABILITIES[0],
+        operationId,
+        payload: {},
+      });
+    const { hash: appliedHash, ...appliedBody } = await append(
+      stream,
+      'already-applied',
+    );
+    const applied = { ...appliedBody, hash: appliedHash };
+    const divergent = { ...stream, stream: 'divergent' };
+    const { hash: _archivedHash, ...archivedBody } = await append(
+      divergent,
+      'archive-side',
+    );
+    await f.hj.receive(client.peer.node, [applied]);
+    const laterBody = {
+      ...appliedBody,
+      sequence: 2,
+      previous: applied.hash,
+      operationId: 'after-cut',
+    };
+    const later = { ...laterBody, hash: recordHash(laterBody) };
+    await f.hj.receive(client.peer.node, [later]);
+    const effects: string[] = [];
+    const apply = (target: typeof stream) =>
+      f.hj.apply(client.peer.node, target, (_conn, record) => {
+        effects.push(record.operationId);
+        return Promise.resolve(record.operationId);
+      });
+    await apply(stream);
+    await apply(stream);
+    const wrongBody = { ...archivedBody, operationId: 'home-side' };
+    await f.hj.receive(client.peer.node, [{
+      ...wrongBody,
+      hash: recordHash(wrongBody),
+    }]);
+
+    const prior = await f.restoreAuthor('a'.repeat(32));
+    const missing = {
+      ...stream,
+      incarnation: prior.body.incarnation,
+      stream: 'missing',
+    };
+    const first = await append(missing, 'first');
+    const second = await append(missing, 'second');
+    await f.hj.receive(client.peer.node, [first]);
+    await apply(missing);
+    await f.restoreAuthor('b'.repeat(32));
+    const failures: string[] = [];
+    const reconcile = async (interrupted = false) => {
+      const resumed = await openJournalClient(f.hp, bundle.id, f.tls.home);
+      const worker = new JournalReconciler({
+        journal: f.hj,
+        client: resumed,
+        apply: (target) =>
+          interrupted && target.stream === 'missing'
+            ? Promise.resolve(false)
+            : apply(target),
+        limits: { maxItems: 1, maxBytes: 10000 },
+        failed: (_, stream) => failures.push(stream?.stream ?? '<hello>'),
+      });
+      await worker.reconcile();
+      await worker.drain();
+    };
+    await reconcile(true);
+    assertEquals((await f.hj.heads(client.peer.node, 'in', missing)).received, {
+      sequence: 2,
+      hash: second.hash,
+    });
+    assertEquals((await f.fj.acknowledged('home', missing)).applied, {
+      sequence: 1,
+      hash: first.hash,
+    });
+    await f.reopen();
+    await reconcile();
+    assertEquals((await f.fj.acknowledged('home', stream)).applied, {
+      sequence: 1,
+      hash: applied.hash,
+    });
+    assertEquals((await f.hj.heads(client.peer.node, 'in', stream)).applied, {
+      sequence: 2,
+      hash: later.hash,
+    });
+    assertEquals((await f.fj.acknowledged('home', missing)).applied, {
+      sequence: 2,
+      hash: second.hash,
+    });
+    assertEquals(
+      (await f.fj.acknowledged('home', divergent)).applied,
+      EMPTY_CUT,
+    );
+    await assertRejects(() => append(missing, 'unsealed'), LinkError);
+    await f.reopen();
+    await reconcile();
+    assertEquals(failures, ['divergent', 'divergent', 'divergent']);
+    assertEquals(effects, ['already-applied', 'after-cut', 'first', 'second']);
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('restored facade negotiates a durable journal generation without changing enrollment', async () => {
   const f = await fixture();
@@ -478,9 +594,10 @@ async function fixture(
         epoch,
         node,
       );
-      await (await facade.server()).tx((conn) =>
-        activateRestoreAuthor(conn, proof)
-      );
+      await (await facade.server()).tx(async (conn) => {
+        await activateRestoreAuthor(conn, proof);
+        await sealFacadeJournal(conn, proof);
+      });
       return proof.signed;
     },
     ownership: async () => {
