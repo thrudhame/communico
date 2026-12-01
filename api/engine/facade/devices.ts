@@ -399,11 +399,13 @@ export class DeviceOperations {
     observe: ObserveCut,
   ): Promise<ReplicaCutPending> {
     const grant = await this.binding(pairing);
+    const server = await this.store.server();
+    const generation = await homeGeneration(server, pairing);
     const name = (kind: KeyEnvelope['kind']) =>
       streamName(kind, localpart, this.tenant.serverName);
     const inbox = (stream: string): Stream => ({
       source: 'home',
-      incarnation: pairing,
+      incarnation: generation,
       stream,
     });
     const stream = name('key-bootstrap');
@@ -444,8 +446,11 @@ export class DeviceOperations {
         throw error;
       }
     };
-    const serverReady = await (await this.store.server()).tx(async (conn) => {
+    const serverReady = await server.tx(async (conn) => {
       await this.selected(conn, grant, localpart);
+      if (generation !== await homeGeneration(conn, pairing)) {
+        mismatch('superseded key bootstrap inbox');
+      }
       return await controlReady(conn);
     });
     const { missing, tenantReady } = await tenant.tx(async (conn) => {

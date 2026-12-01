@@ -123,6 +123,17 @@ Deno.test('restore retries the exact uncertain egress transaction before the nex
     await assertRejects(() => owner().apply(f.fj, archived));
     assertEquals(wire, [{ id: first.txnId, body: first.body }]);
     await assertRejects(() => current.dispatch(absent), LinkError, 'awaits');
+    const absentStream = {
+      ...archived,
+      stream: 'egress:' + absent.destination,
+    };
+    const absentArchive = await f.hj.page(
+      client.peer.node,
+      'out',
+      absentStream,
+      0,
+      { maxItems: 100, maxBytes: 10000 },
+    );
 
     await f.restoreAuthor('c'.repeat(32));
     await f.reopen();
@@ -132,7 +143,14 @@ Deno.test('restore retries the exact uncertain egress transaction before the nex
       const restoredOwner = new EgressOwner(
         restored,
         f.fp,
-        (candidate) => dispatchBatch(restored, signer, candidate),
+        (candidate) => {
+          if (candidate.destination !== absent.destination) {
+            return dispatchBatch(restored, signer, candidate);
+          }
+          assertEquals(candidate.body, absent.body);
+          assertEquals(candidate.txnId, absent.txnId);
+          return Promise.resolve({ pdus: {} });
+        },
         () => Promise.resolve(true),
       );
       current = await home();
@@ -193,6 +211,8 @@ Deno.test('restore retries the exact uncertain egress transaction before the nex
       LinkError,
       'unresolved transaction',
     );
+    await f.fj.receive('home', absentArchive.records);
+    assert(await restored.apply(absent.destination));
     await assertRejects(() => current.dispatch(second), LinkError, 'awaits');
     await finish(first);
     await finish(second);
@@ -214,6 +234,62 @@ Deno.test('restore retries the exact uncertain egress transaction before the nex
     await peer?.close();
     setConfigForTests({ federation: { cacerts } });
     resetCaCertsForTests();
+    await f.close();
+  }
+});
+
+Deno.test('restore review: progress does not retry dependencies from a replaced generation', async () => {
+  const f = await fixture();
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const hello = client.hello.bind(client);
+    let calls = 0;
+    client.hello = (signal) => {
+      calls++;
+      return hello(signal);
+    };
+    const append = (incarnation: string, stream: string) =>
+      f.fj.append('home', {
+        source: client.peer.node,
+        incarnation,
+        stream,
+        ...LINK_CAPABILITIES[0],
+        operationId: stream,
+        payload: {},
+      });
+    await append(client.peer.incarnation, 'blocked');
+    const worker = new JournalReconciler({
+      client,
+      journal: f.hj,
+      limits: { maxItems: 10, maxBytes: 10000 },
+      apply: (stream) =>
+        stream.stream === 'blocked'
+          ? Promise.resolve(false)
+          : f.hj.apply(client.peer.node, stream, () => Promise.resolve({})),
+      failed: (error) => {
+        throw error;
+      },
+    });
+    await worker.reconcile();
+    await worker.drain();
+    assertEquals(calls, 2);
+    const proof = await f.restoreAuthor('a'.repeat(32));
+    await append(proof.body.incarnation, 'live');
+    // This test isolates dependency retirement; another fixture exercises the
+    // sealed replay gate. The converged seal must not block live progress.
+    const [blocked] = await f.hj.streams(client.peer.node, 'in');
+    await f.hj.apply(client.peer.node, blocked, () => Promise.resolve({}));
+    await worker.reconcile();
+    await worker.drain();
+    const [live] = (await f.hj.streams(client.peer.node, 'in')).filter((s) =>
+      s.stream === 'live'
+    );
+    assertEquals(live.applied.sequence, 1);
+    assertEquals(calls, 4);
+  } finally {
     await f.close();
   }
 });
@@ -264,6 +340,18 @@ Deno.test('restore reconciles sealed facade prefixes without replaying applied e
       });
     await apply(stream);
     await apply(stream);
+    const pending = { ...stream, stream: 'pending-suffix' };
+    const prefix = await append(pending, 'within-seal');
+    const suffixBody = {
+      ...laterBody,
+      stream: pending.stream,
+      previous: prefix.hash,
+      operationId: 'outside-seal',
+    };
+    await f.hj.receive(client.peer.node, [
+      prefix,
+      { ...suffixBody, hash: recordHash(suffixBody) },
+    ]);
     const wrongBody = { ...archivedBody, operationId: 'home-side' };
     await f.hj.receive(client.peer.node, [{
       ...wrongBody,
@@ -298,6 +386,10 @@ Deno.test('restore reconciles sealed facade prefixes without replaying applied e
       await worker.drain();
     };
     await reconcile(true);
+    assertEquals((await f.hj.heads(client.peer.node, 'in', pending)).applied, {
+      sequence: prefix.sequence,
+      hash: prefix.hash,
+    });
     assertEquals((await f.hj.heads(client.peer.node, 'in', missing)).received, {
       sequence: 2,
       hash: second.hash,
@@ -355,7 +447,14 @@ Deno.test('restore reconciles sealed facade prefixes without replaying applied e
     await reconcile();
     assertEquals(failures, ['divergent', 'divergent', 'divergent']);
     // The intentional fork still blocks all live semantic work.
-    assertEquals(effects, ['already-applied', 'after-cut', 'first', 'second']);
+    assertEquals(effects.includes('outside-seal'), false);
+    assertEquals(effects.sort(), [
+      'after-cut',
+      'already-applied',
+      'first',
+      'second',
+      'within-seal',
+    ]);
   } finally {
     await f.close();
   }

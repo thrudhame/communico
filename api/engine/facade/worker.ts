@@ -79,14 +79,28 @@ class ApplicationDependencies {
 export class JournalReconciler {
   private readonly running = new Map<string, Promise<void>>();
   private readonly rerun = new Set<string>();
-  private readonly dependencies = new ApplicationDependencies();
+  private generation = {
+    epoch: undefined as string | undefined,
+    dependencies: new ApplicationDependencies(),
+  };
   constructor(
     private readonly options: Options,
     private readonly changed: () => void = () => {},
   ) {}
 
-  async reconcile(signal?: AbortSignal): Promise<Hello> {
+  private async hello(signal?: AbortSignal): Promise<Hello> {
     const hello = await this.options.client.hello(signal);
+    if (this.generation.epoch !== hello.restore?.epoch) {
+      this.generation = {
+        epoch: hello.restore?.epoch,
+        dependencies: new ApplicationDependencies(),
+      };
+    }
+    return hello;
+  }
+
+  async reconcile(signal?: AbortSignal): Promise<Hello> {
+    const hello = await this.hello(signal);
     const { client, journal } = this.options;
     const outgoing = (await journal.streams(client.peer.node, 'out')).filter((
       stream,
@@ -141,6 +155,7 @@ export class JournalReconciler {
     signal?: AbortSignal,
     generation?: RestoreGeneration,
   ) {
+    if (generation?.epoch !== this.generation.epoch) return;
     const id = direction + ':' + (generation?.epoch ?? '') + ':' + key(stream);
     if (this.running.has(id)) {
       this.rerun.add(id);
@@ -153,7 +168,7 @@ export class JournalReconciler {
           try {
             // A wake received during an admitted pass is retained. Its next pass
             // obtains fresh cuts, never the hello preceding the previous ACK.
-            const current = await this.options.client.hello(signal);
+            const current = await this.hello(signal);
             if (current.restore?.epoch !== generation?.epoch) return;
             if (direction === 'out') await this.push(stream, current, signal);
             else {
@@ -242,6 +257,7 @@ export class JournalReconciler {
 
   private async pull(stream: Heads, hello: Hello, signal?: AbortSignal) {
     const { client, journal, limits } = this.options;
+    const generation = this.generation;
     const peer = client.peer.node;
     let held = await journal.heads(peer, 'in', stream);
     advance(held.received, stream.received);
@@ -275,7 +291,7 @@ export class JournalReconciler {
     advance(remote?.received ?? EMPTY_CUT, held.received);
     advance(remoteApplied, held.applied);
     const track = () =>
-      this.dependencies.track(
+      generation.dependencies.track(
         stream,
         held,
         () => this.start('in', stream, signal, hello.restore),
@@ -301,7 +317,10 @@ export class JournalReconciler {
     };
     // Receipt survives even if the next domain operation blocks or refuses.
     await acknowledge();
-    while (!signal?.aborted && await this.options.apply(stream)) {
+    while (
+      !signal?.aborted && this.generation === generation &&
+      await this.options.apply(stream)
+    ) {
       // A callback cannot report success without completing a contiguous record.
       const next = await journal.heads(peer, 'in', stream);
       if (next.applied.sequence <= held.applied.sequence) {
@@ -312,7 +331,7 @@ export class JournalReconciler {
       }
       held = next;
       track();
-      this.dependencies.progressed(stream);
+      generation.dependencies.progressed(stream);
       this.changed();
       await acknowledge();
     }
@@ -373,7 +392,7 @@ export class JournalReconciler {
     // any domain effect. Never replace a receiver head with the archived cut.
     await acknowledge();
     while (
-      !signal?.aborted && held.applied.sequence < held.received.sequence &&
+      !signal?.aborted && held.applied.sequence < seal.sequence &&
       await this.options.apply(stream)
     ) {
       const next = await journal.heads(peer, 'in', stream);

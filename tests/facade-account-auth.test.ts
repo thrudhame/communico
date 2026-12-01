@@ -34,6 +34,7 @@ import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import {
   type AccountAuth,
   installAccountAuth,
+  publishAccountAuth,
   requireAccountAuth,
 } from '#engine/tenant/account-auth.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
@@ -2282,6 +2283,39 @@ Deno.test('facade restore reactivates only the original issuer digests for a mis
       (await lookupToken(f.et, refreshed.accessToken))?.device_id,
       options.deviceId,
     );
+    assertEquals(
+      await edge.query(
+        "SELECT 1 AS revoked FROM authority_facts WHERE kind='revoke' AND json_extract(payload,'$.target')=?",
+        [liveHash],
+      ),
+      [{ revoked: 1 }],
+    );
+    const fresh = await f.emit();
+    await f.journal.receive('home', [fresh]);
+    await f.receiver.apply(f.journal, fresh);
+    await assertRejects(
+      () => lookupToken(f.et, live.accessToken),
+      MatrixError,
+      'revoked',
+    );
+    const declaration =
+      (fresh.payload as { signed: { body: AccountAuth } }).signed.body;
+    let recovery = 0;
+    await edge.tx(async (conn) => {
+      const query = conn.query.bind(conn);
+      conn.query = (sql, values) => {
+        if (
+          sql.includes('AND node=? AND incarnation=? ORDER BY refresh,hash')
+        ) recovery++;
+        return query(sql, values);
+      };
+      await publishAccountAuth(conn, {
+        ...declaration,
+        sourceCut: declaration.sourceCut + 1,
+        capturedMs: declaration.capturedMs + 1,
+      }, { ...fresh, sequence: fresh.sequence + 1 });
+    });
+    assertEquals(recovery, 0);
   } finally {
     await f.close();
   }

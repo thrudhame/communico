@@ -12,6 +12,10 @@ import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { exportPublicReplica, PublicReplicas } from '#engine/facade/public.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
+import {
+  activateRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import {
   type DevicePublicationCheck,
@@ -128,7 +132,7 @@ async function fixture(seedServer = serverSchema) {
   };
   const append = async (
     payload: unknown,
-    operationId = crypto.randomUUID(),
+    operationId: string = crypto.randomUUID(),
     incarnation = bundle.id,
     destination = 'remote.test',
   ) => {
@@ -185,6 +189,48 @@ async function fixture(seedServer = serverSchema) {
     },
   };
 }
+
+Deno.test('restore review: a never-granted egress ID cannot acquire a result', async () => {
+  const f = await fixture();
+  try {
+    const proof = await RestoreAuthorProof.sign(
+      await (await f.edgePairings()).active(),
+      'a'.repeat(32),
+      f.node,
+    );
+    await (await f.db()).tx((conn) => activateRestoreAuthor(conn, proof));
+    const generation = proof.signed.body.incarnation;
+    const stream = await f.append(
+      {
+        kind: 'restore-refusal',
+        ...f.envelope,
+        proposal: 'never-granted',
+        subjects: [],
+      },
+      'refusal',
+      generation,
+    );
+    const owner = await f.owner(), journal = await f.journal();
+    assert(await owner.apply(journal, stream));
+    await f.append(
+      {
+        kind: 'restore-result',
+        ...f.envelope,
+        response: { pdus: {} },
+      },
+      'result',
+      generation,
+    );
+    await assertRejects(
+      () => owner.apply(journal, stream),
+      Error,
+      'never-granted',
+    );
+    assertEquals(await (await f.db()).query('SELECT * FROM facade_egress'), []);
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('PAIR503: a home device update cannot egress before the public replica covers it', async (t) => {
   for (const mode of ['direct', 'facade'] as const) {

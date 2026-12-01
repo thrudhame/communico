@@ -309,7 +309,7 @@ export async function publishAccountAuth(
   erasureCuts?: Record<string, ErasureCut>,
 ): Promise<number> {
   const [held] = await conn.query(
-    'SELECT pairing,source_cut,sequence,hash FROM account_auth_publications WHERE localpart=?',
+    'SELECT pairing,source_cut,sequence,hash,incarnation FROM account_auth_publications WHERE localpart=?',
     [view.localpart],
   );
   if (
@@ -325,7 +325,8 @@ export async function publishAccountAuth(
     conn,
     view,
     erasureCuts,
-    generation !== view.pairing && cut.incarnation === generation,
+    generation !== view.pairing && cut.incarnation === generation &&
+      (held?.pairing !== view.pairing || held.incarnation !== generation),
   );
   await conn.execute(
     'INSERT INTO account_auth_publications(localpart,pairing,grant_revision,owner_revision,source_cut,sequence,hash,incarnation) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET pairing=excluded.pairing,grant_revision=excluded.grant_revision,owner_revision=excluded.owner_revision,source_cut=excluded.source_cut,sequence=excluded.sequence,hash=excluded.hash,incarnation=excluded.incarnation',

@@ -1020,6 +1020,44 @@ Deno.test('domain presence status: bootstrap and causal suffix preserve status w
   }
 });
 
+Deno.test('restore review: backup delta cursor advances in the replacement generation', async () => {
+  const f = await fixture();
+  try {
+    await f.ht.tx((tx) =>
+      tx.keyBackup.version('alice', 'post', undefined, {
+        algorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+        auth_data: { public_key: 'restore-cursor' },
+      })
+    );
+    const domains = new DomainOperations(f.home, f.ht, f.hp);
+    await domains.bootstrap('alice', f.bundle.id, 3);
+    const home = await f.home.server();
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'f'.repeat(32),
+      f.node,
+    );
+    await home.tx((conn) => activateRestoreAuthor(conn, proof));
+    await exportAccountAuth(f.home, f.ht, f.hp, f.bundle.id, 'alice', false);
+    await f.ht.tx((tx) =>
+      tx.keyBackup.version('alice', 'post', undefined, {
+        algorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+        auth_data: { public_key: 'restore-cursor-next' },
+      })
+    );
+    const backups = async () =>
+      (await domains.export('alice', f.bundle.id, 3)).filter((record) =>
+        object(object(record.payload).body).operation &&
+        object(object(object(record.payload).body).operation).kind ===
+          'backup-delta'
+      );
+    assert((await backups()).length > 0);
+    assertEquals((await backups()).length, 0);
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('restored domain readiness follows the replacement inbox', async () => {
   const f = await fixture();
   try {

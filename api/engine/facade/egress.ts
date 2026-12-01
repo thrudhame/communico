@@ -296,10 +296,8 @@ export class EgressOwner {
         } as const;
       }
       const prior = await held(conn, envelope.destination, envelope.txnId);
-      if (prior?.body === '' && proposal?.restoreRetry) {
-        return { kind: 'missing-archive-envelope' } as const;
-      }
-      if (prior) {
+      const awaitingArchive = prior?.body === '';
+      if (prior && !awaitingArchive) {
         if (
           prior.body !== envelope.body || prior.mode !== envelope.mode ||
           prior.pairing !== auth.pairing
@@ -315,7 +313,13 @@ export class EgressOwner {
           };
         }
       }
-      if (!prior && proposal?.restoreRetry) {
+      if (
+        awaitingArchive && (!proposal?.restoreRetry ||
+          prior.mode !== envelope.mode || prior.pairing !== auth.pairing)
+      ) {
+        diverged('changed egress proposal');
+      }
+      if ((!prior || awaitingArchive) && proposal?.restoreRetry) {
         const [archive] = await conn.query(
           "SELECT record_json FROM facade_records WHERE peer='home' AND direction='in' AND source='home' AND stream=? AND hash=?",
           ['egress:' + envelope.destination, proposal.restoreRetry],
@@ -341,6 +345,15 @@ export class EgressOwner {
             ],
           );
           return { kind: 'missing-archive-envelope' } as const;
+        }
+        if (prior) {
+          // Promote the unresolved slot only on exact archived evidence. The
+          // destination never opens a second lane or changes its fence.
+          await conn.execute(
+            'UPDATE facade_egress SET body=? WHERE destination=? AND txn_id=?',
+            [envelope.body, envelope.destination, envelope.txnId],
+          );
+          return { fence: String(prior.fence), response: null };
         }
       }
       if (blocked.size) {
@@ -507,6 +520,9 @@ export class EgressOwner {
       return await journal.apply('home', stream, async (conn, next) => {
         if (next.hash !== record.hash) diverged('egress apply changed');
         await check(conn);
+        if (await rejected(conn, envelope)) {
+          diverged('archived result conflicts with a never-granted proposal');
+        }
         const prior = await held(conn, envelope.destination, envelope.txnId);
         if (prior) {
           await this.finish(

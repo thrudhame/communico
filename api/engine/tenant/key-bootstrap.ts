@@ -6,6 +6,7 @@ import {
   requireDomainControl,
 } from '#engine/facade/domain-control.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
+import { homeGeneration } from '#engine/facade/restore-author.ts';
 import {
   importPublicKeyFromRaw,
   matrixBase64,
@@ -311,6 +312,9 @@ export async function retainKeyBootstrap(
   hash: string,
   generation = view.pairing,
 ) {
+  if (generation !== await homeGeneration(conn, view.pairing)) {
+    throw new LinkError('LINK_DIVERGED', 'superseded key bootstrap generation');
+  }
   const [pending] = await missingBootstrapFacts(conn, view);
   if (pending) {
     throw new LinkError(

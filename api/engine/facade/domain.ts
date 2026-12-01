@@ -460,7 +460,7 @@ export class DomainOperations {
     view: DomainOperation | DomainHistory | DomainBootstrap,
     grant: Grant,
     reader: DomainReaderVersion,
-    backupCursor?: { scope: string; position: number },
+    backupCursor?: { scope: string; generation: string; position: number },
   ) {
     const version = recordVersion(view);
     if (version > reader) mismatch('domain publication exceeds peer reader');
@@ -475,6 +475,13 @@ export class DomainOperations {
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
       const peer = this.node ? 'home' : context.node;
+      if (backupCursor) {
+        await this.checkBackupGeneration(
+          conn,
+          context.id,
+          backupCursor.generation,
+        );
+      }
       const append = this.node ? appendPairedRecord : appendHomeRecord;
       const record = await append(conn, peer, context.id, {
         source: view.source,
@@ -489,13 +496,29 @@ export class DomainOperations {
         await this.storeBackupCursor(
           conn,
           peer,
-          this.node ? context.id : record.incarnation,
+          backupCursor.generation,
           backupCursor.scope,
           backupCursor.position,
         );
       }
       return record;
     });
+  }
+
+  private async checkBackupGeneration(
+    conn: Conn,
+    pairing: string,
+    generation: string,
+  ) {
+    if (
+      (this.node ? pairing : await homeGeneration(conn, pairing)) !== generation
+    ) {
+      throw new LinkError(
+        'LINK_UNAVAILABLE',
+        'backup export generation changed',
+        503,
+      );
+    }
   }
 
   private async storeBackupCursor(
@@ -513,15 +536,14 @@ export class DomainOperations {
 
   // Server journal append and cursor advancement share one commit. Recovery
   // never loses an accepted tenant fact between those two files.
-  private async exportBackup(binding: DomainBinding, grant: Grant) {
+  private async exportBackup(
+    binding: DomainBinding,
+    grant: Grant,
+    target: { peer: string; generation: string; scope: string },
+    after: number,
+  ) {
     const db = await this.store.server();
-    const peer = this.node ? 'home' : grant.body.transcript.body.context.node;
-    const scope = 'backup-delta:' + binding.localpart;
-    const [cursor] = await db.query(
-      'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-      [peer, binding.pairing, scope],
-    );
-    let after = Number(cursor?.source_cut ?? 0);
+    const { peer, generation, scope } = target;
     const records: LinkRecord[] = [];
     for (;;) {
       const page = await this.tenant.tx((tx) =>
@@ -541,17 +563,18 @@ export class DomainOperations {
               }),
               grant,
               3,
-              { scope, position: publication },
+              { scope, generation, position: publication },
             ),
           );
         } else {
           await db.tx(async (conn) => {
             await this.selected(conn, grant, binding.localpart);
             await requireDomainControl(conn, binding);
+            await this.checkBackupGeneration(conn, binding.pairing, generation);
             await this.storeBackupCursor(
               conn,
               peer,
-              binding.pairing,
+              generation,
               scope,
               publication,
             );
@@ -599,14 +622,19 @@ export class DomainOperations {
       source: source.node,
       incarnation: source.incarnation,
     };
-    const [backupCursor] = reader >= 3
+    const backupTarget = reader >= 3
+      ? {
+        peer: this.node ? 'home' : context.node,
+        generation: this.node
+          ? context.id
+          : await homeGeneration(db, context.id),
+        scope: 'backup-delta:' + localpart,
+      }
+      : undefined;
+    const [backupCursor] = backupTarget
       ? await db.query(
         'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-        [
-          this.node ? 'home' : context.node,
-          this.node ? context.id : await homeGeneration(db, context.id),
-          'backup-delta:' + localpart,
-        ],
+        [backupTarget.peer, backupTarget.generation, backupTarget.scope],
       )
       : [];
     const operations = await this.tenant.tx(async (tx) => {
@@ -675,8 +703,15 @@ export class DomainOperations {
         records.push(await this.publish(view, grant, reader));
       }
     }
-    if (reader >= 3) {
-      for (const record of await this.exportBackup(binding, grant)) {
+    if (backupTarget) {
+      for (
+        const record of await this.exportBackup(
+          binding,
+          grant,
+          backupTarget,
+          Number(backupCursor?.source_cut ?? 0),
+        )
+      ) {
         records.push(record);
       }
     }
