@@ -34,6 +34,7 @@ import {
   RECEIPT_ADMISSION_SQL,
   RECEIPT_GRAPH_SQL,
 } from '#engine/server/receipt-frontier.ts';
+import { RESTORE_AUTHORS_SQL } from '#engine/facade/restore-author.ts';
 import {
   FACADE_INGRESS_PHASE_SQL,
   FACADE_INGRESS_POLICY_SQL,
@@ -503,7 +504,7 @@ CREATE TABLE facade_home_addresses(address TEXT PRIMARY KEY NOT NULL);
 `;
 
 export const serverSchema: SchemaProvider = {
-  version: 64,
+  version: 65,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -574,6 +575,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(PRESENCE_OBSERVATIONS_SQL);
     await db.exec(DIRECTORY_RANK_SQL);
     await db.exec(FACADE_HOME_ADDRESSES_SQL);
+    await db.exec(RESTORE_AUTHORS_SQL);
     await initDirectoryRankState(db, true);
   },
   migrations: {
@@ -680,5 +682,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     61: (conn) => conn.exec(FACADE_HOME_ADDRESSES_SQL),
     62: (conn) => conn.exec(FALLBACK_RESTORE_CUT_SQL),
     63: (conn) => conn.exec(EGRESS_NEVER_GRANTED_SQL),
+    64: (conn) => conn.exec(RESTORE_AUTHORS_SQL),
   },
 };
