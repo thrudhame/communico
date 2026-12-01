@@ -124,7 +124,7 @@ export async function openJournalClient(
         );
       }
     },
-    async (raw, archived, sealed) => {
+    async (confirm, signal, raw, archived, sealed) => {
       if (raw === undefined) {
         await pairings.assertRestore(id, undefined);
         return;
@@ -152,7 +152,14 @@ export async function openJournalClient(
           throw new LinkError('LINK_DIVERGED', 'invalid sealed facade stream');
         }
       }
-      const proof = await pairings.admitRestore(id, peer.grant!, raw, archives);
+      const proof = await pairings.admitRestore(
+        id,
+        peer.grant!,
+        raw,
+        confirm,
+        archives,
+        signal,
+      );
       await installRestore?.(proof, archives);
       const { epoch, incarnation } = proof.signed.body;
       return { epoch, incarnation };
@@ -166,8 +173,6 @@ export class JournalClient {
   #deviceFallback = false;
   #egressNeverGranted = false;
   #generation?: RestoreGeneration;
-  #helloRequest = 0;
-  #lastHello = 0;
   #admitting: Promise<unknown> = Promise.resolve();
 
   get egressNeverGranted(): boolean {
@@ -193,6 +198,8 @@ export class JournalClient {
     },
     private readonly authorized: () => Promise<void>,
     private readonly admitRestore?: (
+      confirm: (generation: RestoreGeneration) => Promise<string>,
+      signal?: AbortSignal,
       raw?: unknown,
       archived?: unknown,
       sealed?: unknown,
@@ -315,17 +322,12 @@ export class JournalClient {
   }
 
   async hello(signal?: AbortSignal): Promise<Hello> {
-    const request = ++this.#helloRequest;
     const value = await this.call('hello', undefined, signal);
     const revision = integer(value.revision, 1);
     if (revision < this.peer.revision) {
       throw new LinkError('LINK_DIVERGED', 'regressing control revision');
     }
     const install = this.#admitting.then(async () => {
-      if (request < this.#lastHello) {
-        this.checkGeneration(value, this.#generation);
-        return this.#generation;
-      }
       signal?.throwIfAborted();
       const raw = value.restoreAuthor;
       if (
@@ -337,11 +339,16 @@ export class JournalClient {
       ) throw new LinkError('LINK_DIVERGED', 'invalid restore offer');
       if (raw === undefined) this.checkGeneration(value);
       const result = await this.admitRestore?.(
+        async (generation) =>
+          text(
+            (await this.call('notices', undefined, signal, generation))
+              .restoreEpoch,
+          ),
+        signal,
         raw,
         value.archivedAuthors,
         value.sealed,
       ) || undefined;
-      this.#lastHello = request;
       return this.#generation = result;
     });
     this.#admitting = install.catch(() => {});

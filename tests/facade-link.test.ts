@@ -443,6 +443,7 @@ Deno.test('restored facade negotiates a durable journal generation without chang
           bundle.id,
           (await f.hp.connection(bundle.id)).grant!,
           proof,
+          ({ epoch }) => Promise.resolve(epoch),
         ),
       LinkError,
       'superseded',
@@ -456,6 +457,38 @@ Deno.test('restored facade negotiates a durable journal generation without chang
       ack.received,
     );
   } finally {
+    await f.close();
+  }
+});
+
+Deno.test('a delayed restore offer must still be serving at admission', async () => {
+  const captured = Promise.withResolvers<void>();
+  const deliver = Promise.withResolvers<void>();
+  const f = await fixture(LINK_CAPABILITIES, {
+    async afterHello() {
+      captured.resolve();
+      await deliver.promise;
+    },
+  });
+  let pending: Promise<unknown> | undefined;
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    await f.restoreAuthor('1'.repeat(32));
+    const hello = client.hello();
+    pending = hello.catch(() => {});
+    await Promise.race([captured.promise, hello]);
+    const current = await f.restoreAuthor('2'.repeat(32));
+    deliver.resolve();
+    await assertRejects(() => hello, LinkError);
+    assertEquals(await f.hp.restoreAuthor(bundle.id), null);
+    assertEquals((await client.hello()).restore?.epoch, current.body.epoch);
+    assertEquals(await f.hp.restoreAuthor(bundle.id), current);
+  } finally {
+    deliver.resolve();
+    await pending;
     await f.close();
   }
 });
@@ -706,6 +739,7 @@ Deno.test('journal result polling is read-only and does not echo another reconci
 async function fixture(
   supported = LINK_CAPABILITIES,
   activityOptions: {
+    afterHello?: () => Promise<void>;
     activity?: {
       capture(pairing: string): Promise<unknown>;
       apply(
@@ -782,6 +816,7 @@ async function fixture(
     authorize: (pin) => fp.allowsHome(pin),
     handle: async (request, pin) => {
       const response = await handle(request, pin);
+      if (request.url.endsWith('/hello')) await activityOptions.afterHello?.();
       if (dropReceipt && request.url.endsWith('/complete')) {
         dropReceipt = false;
         throw new Error('receipt response lost after durable completion');

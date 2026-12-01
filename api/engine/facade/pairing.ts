@@ -16,6 +16,7 @@ import {
   activeRestoreAuthor,
   assertRestoreEpoch,
   RestoreAuthorProof,
+  type RestoreGeneration,
 } from './restore-author.ts';
 import { changeSigningAuthority } from './signing-authority.ts';
 import {
@@ -762,9 +763,18 @@ export class Pairings {
     id: string,
     grant: Grant,
     raw: unknown,
+    confirm: (generation: RestoreGeneration) => Promise<string>,
     archives: readonly RestoreAuthorProof[] = [],
+    signal?: AbortSignal,
   ) {
     const proof = await RestoreAuthorProof.verify(grant, raw);
+    const { epoch, incarnation } = proof.signed.body;
+    const prior = (await activeRestoreAuthor(this.db, id))?.body.epoch;
+    // Prepare the live witness outside the retryable store transaction.
+    // It can be committed only against the local epoch it was obtained for.
+    const witnessed = prior === epoch
+      ? prior
+      : await confirm({ epoch, incarnation });
     await this.db.tx(async (conn) => {
       const held = await entry(conn, id);
       if (
@@ -773,9 +783,13 @@ export class Pairings {
       ) {
         refused('home link grant is no longer active');
       }
+      await assertRestoreEpoch(conn, id, prior);
+      if (witnessed !== epoch) {
+        throw new LinkError('LINK_DIVERGED', 'wrong live restore epoch');
+      }
       await activateRestoreAuthor(conn, proof);
       for (const archive of archives) await archive.retain(conn);
-    });
+    }, { signal });
     return proof;
   }
 
