@@ -139,62 +139,66 @@ export async function openFacadeRuntime(
     mediaCache: MediaCache;
     homeAddresses: HomeAddresses;
   };
-  const store = await openStore(storeConfig, {
-    schemas: { server: serverSchema, tenant: tenantSchema, room: roomSchema },
-    beforeStartup: async (store) => {
-      const binding = await bindRole(store, identity);
-      const server = await store.server();
-      const mediaCache = new MediaCache(
-        server,
-        mediaRoot,
-        config().media.maxvariants,
-        capacity,
-      );
-      const homeAddresses = new HomeAddresses(server);
-      prepared = { binding, server, mediaCache, homeAddresses };
-      await homeAddresses.load();
-      await mediaCache.start({ inventoryOnly: true });
-      if (!caps.service('media') || !binding.initialized) return;
-      const node = await loadNode(server, identity.server, identity.node);
-      const pairings = new Pairings(
-        server,
-        node.signer(),
-        node.publicKey,
-        pin,
-        node,
-      );
-      const grant = await pairings.active().catch((error) => {
-        if (error instanceof LinkError && error.code === 'LINK_UNPAIRED') {
-          return;
-        }
-        throw error;
-      });
-      if (
-        !grant || grant.body.transcript.body.context.url !== settings.url ||
-        !(await store.tenants()).includes(identity.server)
-      ) return;
-      const pairing = grant.body.transcript.body.context.id;
-      await restoreMediaOriginals(
-        store,
-        mediaCache,
-        identity.server,
-        node.node,
-        pairing,
-      );
+  const open = () =>
+    openStore(storeConfig, {
+      schemas: { server: serverSchema, tenant: tenantSchema, room: roomSchema },
+      beforeStartup: async (store) => {
+        const binding = await bindRole(store, identity);
+        const server = await store.server();
+        const mediaCache = new MediaCache(
+          server,
+          mediaRoot,
+          config().media.maxvariants,
+          capacity,
+        );
+        const homeAddresses = new HomeAddresses(server);
+        prepared = { binding, server, mediaCache, homeAddresses };
+        await homeAddresses.load();
+        await mediaCache.start({ inventoryOnly: true });
+        if (!caps.service('media') || !binding.initialized) return;
+        const node = await loadNode(server, identity.server, identity.node);
+        const pairings = new Pairings(
+          server,
+          node.signer(),
+          node.publicKey,
+          pin,
+          node,
+        );
+        const grant = await pairings.active().catch((error) => {
+          if (error instanceof LinkError && error.code === 'LINK_UNPAIRED') {
+            return;
+          }
+          throw error;
+        });
+        if (
+          !grant || grant.body.transcript.body.context.url !== settings.url ||
+          !(await store.tenants()).includes(identity.server)
+        ) return;
+        const pairing = grant.body.transcript.body.context.id;
+        await restoreMediaOriginals(
+          store,
+          mediaCache,
+          identity.server,
+          node.node,
+          pairing,
+        );
+      },
+      capacityOwner: capacity,
+    });
+  const store = await capacity.duringStartup(open).catch(
+    async (error: unknown) => {
+      // Inventory-only cache teardown unregisters entries without using the DB,
+      // which openStore has already closed if a recovery hook failed.
+      await prepared?.mediaCache.close();
+      if (isStoragePressure(error)) {
+        throw new StoragePressureError(
+          error,
+          'Facade startup blocked by storage pressure. Cache reclamation requires a readable database and verified identity and cache index. Free filesystem space or increase the configured storage budget as appropriate, then retry.',
+        );
+      }
+      throw error;
     },
-    capacityOwner: capacity,
-  }).catch(async (error: unknown) => {
-    // Inventory-only cache teardown unregisters entries without using the DB,
-    // which openStore has already closed if a recovery hook failed.
-    await prepared?.mediaCache.close();
-    if (isStoragePressure(error)) {
-      throw new StoragePressureError(
-        error,
-        'Facade startup blocked by storage pressure. Cache reclamation requires a readable database and verified identity and cache index. Free filesystem space or increase the configured storage budget as appropriate, then retry.',
-      );
-    }
-    throw error;
-  });
+  );
   const { binding, server, mediaCache, homeAddresses } = prepared;
   const journal = new Journal(
     server,
@@ -356,7 +360,7 @@ export async function openFacadeRuntime(
       await pairings(),
       node!,
     );
-  const refreshBinding = async () => {
+  const refreshBinding = async (startup = false) => {
     if (closed) return;
     readiness.bindingChanged();
     notices.changed();
@@ -383,15 +387,20 @@ export async function openFacadeRuntime(
         403,
       );
     }
-    tenant = await enrolledTenant(
-      store,
-      owner,
-      identity.server,
-      identity.node,
-      settings.phase === 'f2'
-        ? new FacadeAuth(server, owner, node, authHealth, settings)
-        : undefined,
-    );
+    const ingress = settings.phase === 'f2'
+      ? new FacadeAuth(server, owner, node, authHealth, settings)
+      : undefined;
+    const recoverTenant = () =>
+      enrolledTenant(
+        store,
+        owner,
+        identity.server,
+        identity.node,
+        ingress,
+      );
+    tenant = startup
+      ? await capacity.duringStartup(recoverTenant)
+      : await recoverTenant();
     if (closed) return;
     watchEgressLoss(grant.body.transcript.body.context.id);
     if (caps.service('media')) {
@@ -598,7 +607,7 @@ export async function openFacadeRuntime(
       node = await loadNode(server, identity.server, identity.node);
     }
     await acceptConfigured();
-    await refresh();
+    await bindingWork(() => refreshBinding(true));
   } catch (error) {
     await drainResources([() => mediaCache.close(), () => store.close()]);
     throw error;
@@ -777,7 +786,7 @@ export async function openFacadeRuntime(
         },
       });
     },
-    async pushSender() {
+    async pushSender(recovery?: (work: () => Promise<void>) => Promise<void>) {
       if (!caps.service('push')) return undefined;
       if (closed || !tenant) {
         throw new MatrixError(
@@ -789,7 +798,7 @@ export async function openFacadeRuntime(
       if (pushSender) return await pushSender;
       const granted = tenant;
       const starting = (async () => {
-        const stopHistory = await startNotificationHistory(server);
+        const stopHistory = await startNotificationHistory(server, recovery);
         try {
           const service = await startPushSender({ store, tenant: granted });
           return {

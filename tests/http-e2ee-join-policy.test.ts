@@ -267,7 +267,7 @@ Deno.test('HTTP E6 unknown joins, aliases, invite acceptance and authoritative e
       const body = await response.json();
       assertEquals(
         response.status,
-        mode === 'encrypted' ? 200 : 400,
+        mode === 'encrypted' ? 200 : 403,
         JSON.stringify(body),
       );
       assertEquals(remoteMembership, mode === 'encrypted' ? 'join' : 'leave');

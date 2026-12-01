@@ -19,7 +19,11 @@ export function usableEncryption(content: unknown): boolean {
 }
 
 export function encryptionError(message: string): MatrixError {
-  return new MatrixError(400, 'M_FORBIDDEN', message);
+  return new MatrixError(403, 'M_FORBIDDEN', message);
+}
+
+function invalidEncryption(message: string): MatrixError {
+  return new MatrixError(400, 'M_INVALID_PARAM', message);
 }
 
 export function assertJoinEncryption(content: unknown): void {
@@ -57,14 +61,16 @@ export async function assertKnownJoinEncryption(
 
 function validateEncryption(content: unknown): void {
   if (!usableEncryption(content)) {
-    throw encryptionError('Only m.megolm.v1.aes-sha2 encryption is supported');
+    throw invalidEncryption(
+      'Only m.megolm.v1.aes-sha2 encryption is supported',
+    );
   }
   for (const key of ['rotation_period_ms', 'rotation_period_msgs']) {
     const value = (content as Record<string, unknown>)[key];
     if (
       value !== undefined && (!Number.isSafeInteger(value) || Number(value) < 0)
     ) {
-      throw encryptionError('Invalid encryption ' + key);
+      throw invalidEncryption('Invalid encryption ' + key);
     }
   }
 }
@@ -88,7 +94,7 @@ export function encryptedInitialState(
 ): InitialState[] {
   const entries = initial.filter((e) => e.type === 'm.room.encryption');
   if (entries.length > 1 || entries.some((e) => (e.state_key ?? '') !== '')) {
-    throw encryptionError('One empty-key encryption state event is required');
+    throw invalidEncryption('One empty-key encryption state event is required');
   }
   if (entries.length) assertEncryptionState(entries[0].content);
   const result = [...initial];
@@ -168,7 +174,7 @@ export async function assertLocalEncryption(
   const encrypted = usableEncryption(encryption?.content);
   if (event.type === 'm.room.encryption') {
     if (event.state_key !== '') {
-      throw encryptionError('Encryption state key must be empty');
+      throw invalidEncryption('Encryption state key must be empty');
     }
     assertEncryptionState(event.content);
   }

@@ -1,4 +1,4 @@
-import { assertEquals } from '@std/assert';
+import { assert, assertEquals } from '@std/assert';
 import { httpSuite } from '#tests/http-app.ts';
 import { config, setConfigForTests } from '#engine/config.ts';
 import { theApp } from '#engine/app.ts';
@@ -53,12 +53,15 @@ suite.test('default creation publishes encryption and refuses plaintext messages
     msgtype: 'm.text',
     body: 'must not leave this server',
   }, 'PUT');
-  assertEquals(plain.status, 400, await plain.clone().text());
+  assertEquals(plain.status, 403, await plain.clone().text());
+  assertEquals((await plain.json()).errcode, 'M_FORBIDDEN');
   const cipher = await call('rooms/' + room + '/send/m.room.encrypted/cipher', {
     algorithm: 'm.megolm.v1.aes-sha2',
     ciphertext: 'opaque',
   }, 'PUT');
   assertEquals(cipher.status, 200, await cipher.clone().text());
+  const { event_id } = await cipher.json();
+  assert(typeof event_id === 'string' && event_id.startsWith('$'));
 });
 
 suite.test('permissive encryption state has the same contract at creation, ordinary writes and upgrade', async () => {
@@ -144,7 +147,7 @@ suite.test('creation preserves supported settings, rejects contradictory plans a
       },
     },
     'POST',
-    400,
+    403,
   );
   await call(
     t,
@@ -159,7 +162,7 @@ suite.test('creation preserves supported settings, rejects contradictory plans a
       }],
     },
     'POST',
-    400,
+    403,
   );
   assertEquals(await call(t, 'joined_rooms'), before);
   const content = {
@@ -211,13 +214,16 @@ suite.test('locked authoring protects lifecycle, finite verification exceptions 
   const encryption = (await call(t, room + '/state')).find((
     e: { type: string },
   ) => e.type === 'm.room.encryption');
-  await call(t, room + '/state/m.room.encryption/', {}, 'PUT', 400);
+  assertEquals(
+    (await call(t, room + '/state/m.room.encryption/', {}, 'PUT', 400)).errcode,
+    'M_INVALID_PARAM',
+  );
   await call(
     t,
     room + '/redact/' + encodeURIComponent(encryption.event_id) + '/downgrade',
     {},
     'PUT',
-    400,
+    403,
   );
   await call(t, room + '/state/m.room.topic/', {
     topic: 'state stays plaintext',
@@ -250,14 +256,14 @@ suite.test('locked authoring protects lifecycle, finite verification exceptions 
     room + '/send/m.key.verification.custom/custom',
     {},
     'PUT',
-    400,
+    403,
   );
   await call(
     t,
     room + '/send/m.room.message/retry',
     { msgtype: 'm.text', body: 'rejected original' },
     'PUT',
-    400,
+    403,
   );
   setConfigForTests({ encryption: { allowunencryptedmessages: true } });
   const allowed = await call(t, room + '/send/m.room.message/retry', {
@@ -313,7 +319,7 @@ suite.test('all create/join/message combinations and Element flags match the ind
           'join/' + id,
           {},
           'POST',
-          creation && !joining ? 400 : 200,
+          creation && !joining ? 403 : 200,
         );
         await call(
           a.access_token!,
@@ -323,7 +329,7 @@ suite.test('all create/join/message combinations and Element flags match the ind
             body: 'policy probe',
           },
           'PUT',
-          !creation && !messages ? 400 : 200,
+          !creation && !messages ? 403 : 200,
         );
         if (creation && !joining) {
           await call(
@@ -393,7 +399,7 @@ suite.test('persisted prepared plaintext is rechecked after encryption; complete
     'rooms/' + encodeURIComponent(room.id) + '/send/m.room.message/prepared',
     { body: 'retry cannot bypass current policy' },
     'PUT',
-    400,
+    403,
   );
   assertEquals(
     await room.tx((tx) => tx.events.get(String(pdu.event_id))),

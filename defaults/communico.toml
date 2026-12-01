@@ -74,6 +74,8 @@ outbound = "direct"
 replicaterooms = "local"
 # COMMUNICO_FACADE_STORAGEBUDGETBYTES: -1 = 99% per filesystem,
 # 0 = no software cap, positive = aggregate cap in bytes.
+# Cold startup may exceed an explicit cap to open and recover the store if
+# the filesystem has room. See overBudgetBytes in local facade status.
 storagebudgetbytes = -1
 # Zero is unlimited. Age flags work, never evicts acknowledged undrained work.
 # COMMUNICO_FACADE_MAILBOXMAXBYTES / MAILBOXMAXAGEDAYS / MAXOFFLINEDAYS
