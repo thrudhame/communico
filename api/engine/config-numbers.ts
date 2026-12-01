@@ -28,6 +28,7 @@ export const INTEGER_DOMAINS = {
   'facade.authmaxstalehours': hours,
   'facade.batchmaxbytes': positive,
   'facade.batchmaxitems': positive,
+  'wellknown.clientmaxage': nonnegative,
   'turn.ttl': { min: 0, scale: 1000 },
   'hierarchy.pagesize': positive,
   'hierarchy.maxpagesize': positive,
