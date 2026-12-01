@@ -81,8 +81,9 @@ export async function slidingSync(input: {
     signal,
     async () => {
       const completion = await clientCompletion(app, device, signal);
-      const lease = await app.tenant.tx((tx) =>
-        tx.slidingSync.begin(device, request.connId, request.pos)
+      const lease = await app.tenant.tx(
+        (tx) => tx.slidingSync.begin(device, request.connId, request.pos),
+        { signal },
       );
       const previous = lease.state as ConnectionState | null;
       return await withPresenceSync(
@@ -149,7 +150,7 @@ export async function slidingSync(input: {
                   request.extensions.to_device.limit,
                 )
                 : false,
-            }));
+            }), { readOnly: true, signal });
             const selection = await selectLists(input.userId, request, {
               snapshot: { ...server, ...tenant, userId: input.userId },
               since: previous?.eventCut,

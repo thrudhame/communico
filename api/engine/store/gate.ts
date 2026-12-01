@@ -3,6 +3,7 @@
 import { type Row, StoreError } from '#engine/store/ffi.ts';
 import { dirname } from '@std/path';
 import { databaseFiles } from '#engine/store/layout.ts';
+import { waitForAvailability } from '#engine/store/availability.ts';
 
 export type GateStats = {
   active: number;
@@ -60,10 +61,11 @@ export class Gate extends EventTarget {
     };
   }
 
-  async enter(): Promise<void> {
+  async enter(signal?: AbortSignal): Promise<void> {
     while (this.paused) {
-      await new Promise<void>((wake) => this.waiters.push(wake));
+      await waitForAvailability(this.waiters, signal);
     }
+    signal?.throwIfAborted();
     this.active++;
     this.counters.transactions++;
   }

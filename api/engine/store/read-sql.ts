@@ -69,6 +69,9 @@ export function isReadQuery(sql: string): boolean {
       if (take('NOT')) {
         if (!take('MATERIALIZED')) return false;
       } else take('MATERIALIZED');
+      // Treat unknown CTE bodies as write-capable too. Turso still validates
+      // the grammar of the selected (single) read statement.
+      if (!['SELECT', 'VALUES', 'WITH'].includes(tokens[i + 1])) return false;
       if (!group()) return false;
     } while (take(','));
     return read();

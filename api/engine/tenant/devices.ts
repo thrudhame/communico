@@ -256,7 +256,6 @@ export async function upsertDevice(
 ): Promise<void> {
   await tenant.tx(
     (tx) => tx.devices.upsert(deviceId, localpart, displayName ?? null),
-    { deviceIssuance: true },
   );
 }
 

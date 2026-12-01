@@ -304,7 +304,7 @@ export async function issueToken(
   await tenant.tx(async (tx) => {
     await tx.devices.upsert(deviceId, localpart, null);
     await tx.tokens.insert(hash, localpart, deviceId, expiresMs ?? null);
-  }, { deviceIssuance: true });
+  });
   return token;
 }
 

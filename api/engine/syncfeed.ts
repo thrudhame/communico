@@ -263,8 +263,10 @@ async function relevantChanged(
     device !== null &&
     await app.tenant.tx(async (tx) =>
       await tx.toDevice.pending(device) ||
-      (await tx.e2ee.status(device)).seq > i.since!.kSeq
-    )
+      (await tx.e2ee.status(device)).seq > i.since!.kSeq, {
+      readOnly: true,
+      signal: i.signal,
+    })
   ) return true;
   if (
     await relevantFeedChanged(app.server, i.userId, i.since.eSeq) ||
@@ -341,7 +343,10 @@ async function assembleSync(
   const issuedSince = i.since?.domain === domain ? i.since : null;
   if (i.since !== null) {
     const serverHeads = await syncStreamHeads(app.server);
-    const tenantHeads = await app.tenant.tx((tx) => tx.streams.heads());
+    const tenantHeads = await app.tenant.tx((tx) => tx.streams.heads(), {
+      readOnly: true,
+      signal: i.signal,
+    });
     i = {
       ...i,
       since: boundFutureToken(i.since, {
@@ -363,8 +368,7 @@ async function assembleSync(
       tx.toDevice.acknowledge(
         device,
         i.since === issuedSince ? issuedSince : null,
-      )
-    );
+      ), { signal: i.signal });
   }
   return await withPresenceSync(
     app.server,
@@ -452,8 +456,10 @@ async function assembleSyncView(
     };
   });
   publishPresence(app.server, snapshot.presence);
-  const accountSnapshot = await app.tenant.tx((tx) =>
-    captureAccountData(tx, lp, app.tenant.serverName, i.since?.aSeq ?? null)
+  const accountSnapshot = await app.tenant.tx(
+    (tx) =>
+      captureAccountData(tx, lp, app.tenant.serverName, i.since?.aSeq ?? null),
+    { readOnly: true, signal: i.signal },
   );
   const typingSnapshot = captureTyping(
     snapshot.memberships.map((m) => m.roomId),
@@ -480,7 +486,7 @@ async function assembleSyncView(
         kSeq: pools.seq,
       }, config().e2ee);
       return { ...delivered, pools };
-    });
+    }, { signal: i.signal });
   const nextBatch = encodeStreamToken(delivery.token);
   const roomAccountData = accountSnapshot.rooms;
   const memberships = snapshot.memberships;

@@ -2815,7 +2815,7 @@ Deno.test('cold F2 link workers export account cuts and recover facade authority
   }
 });
 
-Deno.test('cold F2 concurrent password login uses held authority for independent devices', async () => {
+Deno.test('cold F2 mixed writes use held authority for eight independent devices', async () => {
   const tls = await facadeTls();
   const path = (side: string, suffix: string) => `${tls.dir}/${side}.${suffix}`;
   const bundlefile = `${tls.dir}/login-pair.json`;
@@ -2827,6 +2827,7 @@ Deno.test('cold F2 concurrent password login uses held authority for independent
         `[media]\nroot="${path(side, 'media')}"\n` +
         `[admin]\nsocket="${path(side, 'sock')}"\n` +
         '[federation]\nenabled=false\n' +
+        '[encryption]\nallowunencryptedcreation=true\nallowunencryptedjoining=true\nallowunencryptedmessages=true\n' +
         `[facade]\nphase="f2"\nnodeid="edge_a"\nurl="https://127.0.0.1:${linkPort}"\nlinkport=${linkPort}\n` +
         `linkcert="${path(side, 'crt')}"\nlinkkey="${
           path(side, 'key')
@@ -2840,11 +2841,12 @@ Deno.test('cold F2 concurrent password login uses held authority for independent
     endpoint: string,
     data?: unknown,
     token?: string,
+    method?: string,
   ) => {
     const response = await fetch(
       `http://127.0.0.1:${port}/_matrix/client/v3/${endpoint}`,
       {
-        method: data === undefined ? 'GET' : 'POST',
+        method: method ?? (data === undefined ? 'GET' : 'POST'),
         headers: {
           'content-type': 'application/json',
           ...(token ? { authorization: 'Bearer ' + token } : {}),
@@ -2878,6 +2880,17 @@ Deno.test('cold F2 concurrent password login uses held authority for independent
       auth: { type: 'm.login.dummy', session: challenge.body.session },
     });
     assertEquals(registered.status, 200);
+    const created = await api(homePort, 'createRoom', {
+      preset: 'private_chat',
+      initial_state: [{
+        type: 'm.room.encryption',
+        state_key: '',
+        content: { algorithm: 'm.megolm.v1.aes-sha2' },
+      }],
+    }, registered.body.access_token);
+    assertEquals(created.status, 200);
+    const roomId: string = created.body.room_id;
+    const room = encodeURIComponent(roomId);
     const paired = await adminCall(path('home', 'sock'), 'facade/pair', {
       node: 'edge_a',
       url: `https://127.0.0.1:${linkPort}`,
@@ -2891,11 +2904,19 @@ Deno.test('cold F2 concurrent password login uses held authority for independent
         .status,
       200,
     );
-    const scope = 'auth:@parallel:logical.test';
+    const user = '@parallel:logical.test';
+    const scope = `auth:${user}`;
     await homeFact(edge, paired.body.result.id, scope, (record) => {
       const view = authView(record);
       return view.credentials && view.phc !== null && !view.deactivated;
     });
+    await homeFact(
+      edge,
+      paired.body.result.id,
+      `room:${roomId}`,
+      (record) => roomView(record).roomId === roomId,
+    );
+    await homeFact(edge, paired.body.result.id, 'directory', () => true);
     await home.stop();
     home = undefined;
     await edge.stop();
@@ -2903,41 +2924,122 @@ Deno.test('cold F2 concurrent password login uses held authority for independent
       path('facade', 'toml'),
       'facade: link/local admin ready',
     );
-    await finiteTail(edge, path('facade', 'sock'), [scope]);
+    await finiteTail(edge, path('facade', 'sock'), [
+      scope,
+      'directory',
+      `room:${roomId}`,
+    ]);
     const edgePort = await edge.port('client');
     await edge.listening(edgePort);
-    const statuses: number[][] = [];
+    const devices = Array.from({ length: 8 }, (_, i) => `mixed-${i}`);
+    const login = (device: string) =>
+      api(edgePort, 'login', {
+        type: 'm.login.password',
+        identifier: { type: 'm.id.user', user: registration.username },
+        password: registration.password,
+        device_id: device,
+      });
     const allTokens = new Set<string>();
-    for (let round = 0; round < 4; round++) {
-      const devices = Array.from({ length: 8 }, (_, i) => `edge-${round}-${i}`);
-      const results = await Promise.all(
-        devices.map((deviceId) =>
-          api(edgePort, 'login', {
-            type: 'm.login.password',
-            identifier: { type: 'm.id.user', user: registration.username },
-            password: registration.password,
-            device_id: deviceId,
-          })
-        ),
+    const checkLogin = async (
+      result: Awaited<ReturnType<typeof login>>,
+      device: string,
+    ) => {
+      assertEquals(result.status, 200, JSON.stringify(result.body));
+      assertEquals(result.body.device_id, device);
+      const token: string = result.body.access_token;
+      assert(
+        typeof token === 'string' && token.length > 0 && !allTokens.has(token),
       );
-      statuses.push(results.map(({ status }) => status));
-      for (const [i, result] of results.entries()) {
-        if (result.status !== 200) continue;
-        assertEquals(result.body.device_id, devices[i]);
-        const token = result.body.access_token;
-        assert(typeof token === 'string' && token.length > 0);
-        assert(!allTokens.has(token));
-        allTokens.add(token);
-        assertEquals(await api(edgePort, 'account/whoami', undefined, token), {
-          status: 200,
-          body: {
-            user_id: '@parallel:logical.test',
-            device_id: devices[i],
-          },
-        });
-      }
+      allTokens.add(token);
+      assertEquals(await api(edgePort, 'account/whoami', undefined, token), {
+        status: 200,
+        body: { user_id: user, device_id: device },
+      });
+      return token;
+    };
+    const tokens: string[] = [];
+    for (const device of devices) {
+      const token = await checkLogin(await login(device), device);
+      tokens.push(token);
+      assertEquals(
+        (await api(edgePort, 'keys/upload', {
+          one_time_keys: { [`curve25519:initial-${device}`]: `key-${device}` },
+        }, token)).status,
+        200,
+      );
     }
-    assertEquals(statuses, Array.from({ length: 4 }, () => Array(8).fill(200)));
+    const claimed = new Set<string>();
+    const sent = new Set<string>();
+    const failures: string[] = [];
+    for (let wave = 0; wave < 4; wave++) {
+      await Promise.all(tokens.flatMap((token, i) => {
+        const device = devices[i];
+        const recipient = devices[(i + 1) % devices.length];
+        const txn = `${wave}-${i}`;
+        const check = async (
+          endpoint: string,
+          data: unknown,
+          method?: string,
+        ) => {
+          const result = await api(edgePort, endpoint, data, token, method);
+          if (result.status !== 200) {
+            failures.push(
+              `${endpoint}: ${result.status} ${JSON.stringify(result.body)}`,
+            );
+          }
+          return result.body;
+        };
+        return [
+          check(`sendToDevice/m.room.encrypted/${txn}`, {
+            messages: {
+              [user]: {
+                [recipient]: { probe: txn },
+                [devices[(i + 2) % devices.length]]: { probe: txn },
+              },
+            },
+          }, 'PUT'),
+          check('keys/upload', {
+            one_time_keys: Object.fromEntries(
+              Array.from(
+                { length: 5 },
+                (_, j) => [`curve25519:${txn}-${j}`, `key-${txn}-${j}`],
+              ),
+            ),
+          }),
+          check('keys/claim', {
+            one_time_keys: { [user]: { [recipient]: 'curve25519' } },
+          }).then((body) => {
+            for (
+              const id of Object.keys(
+                body.one_time_keys?.[user]?.[recipient] ?? {},
+              )
+            ) {
+              assert(!claimed.has(id), `key reused: ${id}`);
+              claimed.add(id);
+            }
+          }),
+          check(`rooms/${room}/send/m.room.encrypted/${txn}`, {
+            algorithm: 'm.megolm.v1.aes-sha2',
+            ciphertext: `probe-${txn}`,
+          }, 'PUT').then((body) => {
+            if (!body.event_id) return;
+            assert(!sent.has(body.event_id));
+            sent.add(body.event_id);
+          }),
+          login(`${device}-${wave}`).then(async (result) => {
+            if (result.status !== 200) {
+              failures.push(
+                `login: ${result.status} ${JSON.stringify(result.body)}`,
+              );
+            } else await checkLogin(result, `${device}-${wave}`);
+          }),
+        ];
+      }));
+    }
+    assertEquals(failures, []);
+    assertEquals(claimed.size, 32);
+    assertEquals(sent.size, 32);
+    assertEquals(allTokens.size, 40);
   } catch (error) {
     if (edge) {
       await edge.stop();
