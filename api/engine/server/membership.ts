@@ -32,6 +32,7 @@ async function authority(conn: Pick<Conn, 'query'>) {
       server: String(home.server_name),
       source: String(home.node),
       incarnation: String(home.incarnation),
+      grant: undefined,
       nodes: [{
         node: String(home.node),
         incarnation: String(home.incarnation),
@@ -46,6 +47,10 @@ async function authority(conn: Pick<Conn, 'query'>) {
     server: String(body.server),
     source: node.node,
     incarnation: node.incarnation,
+    grant: {
+      pairing: String(body.pairing),
+      grantRevision: Number(body.grantRevision),
+    },
     nodes,
   };
 }
@@ -343,6 +348,7 @@ export async function importForgetOperation(
       })),
       name,
       history,
+      source.grant,
     );
     if (
       source.source === 'home' &&

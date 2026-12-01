@@ -166,6 +166,10 @@ async function control(conn: Conn) {
     server: String(body.server),
     nodes: body.nodes as { node: string; incarnation: string }[],
     node: String(row.node),
+    grant: {
+      pairing: String(body.pairing),
+      grantRevision: Number(body.grantRevision),
+    },
   };
 }
 
@@ -195,6 +199,7 @@ export async function acceptReceiptOperation(
       })),
       mark.userId.slice(1, mark.userId.indexOf(':')),
       history,
+      held.grant,
     );
   } catch {
     throw new Error('receipt source unavailable');

@@ -32,6 +32,10 @@ async function authority(conn: Pick<Conn, 'query'>, pairing?: string) {
     server: String(body.server),
     source: own.node,
     incarnation: own.incarnation,
+    grant: {
+      pairing: String(body.pairing),
+      grantRevision: Number(body.grantRevision),
+    },
     nodes,
   };
 }
@@ -143,6 +147,7 @@ export async function acceptPresenceStatus(
     })),
     value.user.slice(1, value.user.indexOf(':')),
     history,
+    source.grant,
   );
   if (
     source.source === 'home' &&

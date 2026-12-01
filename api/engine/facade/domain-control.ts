@@ -8,6 +8,29 @@ import {
 import type { RegisterOperation, RegisterSource } from './registers.ts';
 import type { OwnerControl } from './ownership.ts';
 import { LinkError } from './protocol.ts';
+import { restoreAuthorMatches } from './restore-author.ts';
+
+type GrantScope = Pick<OwnerControl, 'pairing' | 'grantRevision'>;
+
+/** An author namespace is not an owner. Match it only within the selected
+ * grant, using the enrolled identity supplied by the owner. */
+export async function domainAuthorMatches(
+  conn: Pick<Conn, 'query'>,
+  grant: GrantScope | undefined,
+  enrolled: RegisterSource,
+  author: RegisterSource,
+) {
+  return enrolled.source === author.source &&
+    (enrolled.incarnation === author.incarnation || !!grant &&
+        await restoreAuthorMatches(
+          conn,
+          grant.pairing,
+          grant.grantRevision,
+          enrolled.source,
+          enrolled.incarnation,
+          author.incarnation,
+        ));
+}
 
 /** Absence is not conflicting authority. All selection owners use this rule
  * before committing semantic effects or their application/export cursors. */
@@ -107,11 +130,8 @@ export async function requireDomainSources(
   current: RegisterSource[],
   localpart: string,
   history?: DomainHistoryProof,
+  grant?: GrantScope,
 ) {
-  const allowed = (dot: RegisterSource) =>
-    current.some((source) =>
-      source.source === dot.source && source.incarnation === dot.incarnation
-    );
   if (history) {
     if (!(history instanceof DomainHistoryProof)) {
       throw new LinkError(
@@ -122,9 +142,12 @@ export async function requireDomainSources(
     await history.require(conn, operation, localpart);
     return;
   }
-  if (!allowed(operation) || !Array.isArray(operation.context)) {
-    throw new Error('domain source unavailable');
+  if (Array.isArray(operation.context)) {
+    for (const enrolled of current) {
+      if (await domainAuthorMatches(conn, grant, enrolled, operation)) return;
+    }
   }
+  throw new Error('domain source unavailable');
 }
 
 /** Auth and semantic streams drain independently. Absence is a dependency,
@@ -165,11 +188,16 @@ export async function requireDomainControl(conn: Conn, view: DomainBinding) {
     );
   }
   const control: OwnerControl = JSON.parse(String(row.signed_json)).body;
+  const node = control.nodes.find((node) => node.node === view.source);
   if (
     control.server !== view.server ||
+    control.pairing !== view.pairing ||
     control.grantRevision !== view.grantRevision ||
-    !control.nodes.some((node) =>
-      node.node === view.source && node.incarnation === view.incarnation
+    !node || !await domainAuthorMatches(
+      conn,
+      control,
+      { source: node.node, incarnation: node.incarnation },
+      view,
     )
   ) {
     throw new LinkError(

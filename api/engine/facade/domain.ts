@@ -76,6 +76,7 @@ import {
   type RegisterOperation,
 } from './registers.ts';
 import {
+  domainAuthorMatches,
   type DomainBinding,
   type DomainHistory,
   DomainHistoryProof,
@@ -519,13 +520,13 @@ export class DomainOperations {
       );
       if (!page.length) return records;
       for (const { operation, publication } of page) {
-        const own = operation.source === binding.source &&
-          operation.incarnation === binding.incarnation;
+        const own = await domainAuthorMatches(db, binding, binding, operation);
         if (own || !this.node) {
           records.push(
             await this.publish(
               viewOf({
                 ...binding,
+                incarnation: own ? operation.incarnation : binding.incarnation,
                 kind: own ? 'domain-operation' : 'domain-history',
                 operation,
               }),
@@ -646,8 +647,7 @@ export class DomainOperations {
     }
     const records = [];
     for (const operation of operations) {
-      const own = operation.source === source.node &&
-        operation.incarnation === source.incarnation;
+      const own = await domainAuthorMatches(db, binding, binding, operation);
       // Only home attests retained foreign facts. Status dependencies must
       // travel in causal order even after the receiver's first bootstrap.
       if (!own && (this.node || operation.kind !== 'presence-status')) continue;
@@ -659,7 +659,7 @@ export class DomainOperations {
         ownerRevision: control.revision,
         localpart,
         source: source.node,
-        incarnation: source.incarnation,
+        incarnation: own ? operation.incarnation : source.incarnation,
         operation,
       });
       if (recordVersion(view) <= reader) {

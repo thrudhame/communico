@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
+import { requireDomainControl } from '#engine/facade/domain-control.ts';
 import {
   initializeNode,
   loadNode,
@@ -176,6 +177,39 @@ Deno.test('restore author proof stays in its grant and a superseded epoch cannot
       'superseded',
     );
     const body = old.signed.body;
+    const selection = {
+      server: body.server,
+      pairing: body.pairing,
+      grantRevision: 1,
+      ownerRevision: 1,
+      localpart: 'alice',
+      source: body.node,
+      incarnation: body.incarnation,
+    };
+    await reopened.tx(async (conn) => {
+      await conn.execute('INSERT INTO facade_owner_controls VALUES(?,1,?,?)', [
+        body.pairing,
+        'test-control-hash',
+        JSON.stringify({
+          body: {
+            server: body.server,
+            pairing: body.pairing,
+            grantRevision: 1,
+            nodes: [{ node: body.node, incarnation: body.enrolledIncarnation }],
+          },
+        }),
+      ]);
+      await conn.execute('INSERT INTO facade_owner_activation VALUES(?,1,?)', [
+        body.pairing,
+        'test-control-hash',
+      ]);
+      await requireDomainControl(conn, selection);
+      await assertRejects(
+        () => requireDomainControl(conn, { ...selection, source: 'other' }),
+        LinkError,
+        'differs from active control',
+      );
+    });
     for (
       const [pairing, revision, owner, admitted] of [
         [body.pairing, 1, body.enrolledIncarnation, true],

@@ -3,6 +3,7 @@
 // No row cloning, foreign stream positions, wall clocks or owner side effects.
 import { createHash } from 'node:crypto';
 import type { Conn } from '#engine/store/db.ts';
+import { localAuthorIncarnation } from './restore-author.ts';
 
 export type RegisterSource = { source: string; incarnation: string };
 export type RegisterDot = RegisterSource & { sequence: number };
@@ -396,6 +397,14 @@ export async function writeRegister(
   kind: string,
   rawPayload: string,
 ) {
+  source = {
+    ...source,
+    incarnation: await localAuthorIncarnation(
+      conn,
+      source.source,
+      source.incarnation,
+    ),
+  };
   sourceOf(source);
   const all = await registerOperations(conn, semanticKey), rows = resolved(all);
   const ready = new Set(rows.map((row) => row.operationId));
