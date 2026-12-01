@@ -10,8 +10,42 @@ import { verificationFence } from './signing-authority.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
 import {
   facadeJournalSourceMatches,
+  homeGeneration,
   homeJournalSourceMatches,
 } from './restore-author.ts';
+
+/** A domain's subordinate declarations use the same cut as its inbox. The
+ * archived cut remains available offline until replacement receipt begins. */
+export async function homeDomainScope(
+  conn: Pick<Conn, 'query'>,
+  pairing: string,
+  user: string,
+  name: 'forget' | 'presence-status',
+) {
+  const generation = await homeGeneration(conn, pairing);
+  const stream = 'domain:' + user;
+  const [cut] = await conn.query(
+    `WITH latest AS (
+       SELECT incarnation,received,received_hash,applied,applied_hash FROM facade_streams
+       WHERE peer='home' AND direction='in' AND source='home' AND stream=? AND received>0 AND incarnation IN (?,?)
+       ORDER BY incarnation=? DESC LIMIT 1
+     )
+     SELECT l.*,f.ready,f.pending_hash FROM latest l JOIN facade_scopes f ON f.incarnation=l.incarnation AND f.scope=?`,
+    [stream, generation, pairing, generation, name + ':' + user],
+  );
+  return {
+    cut,
+    current(fence: (peer: string, stream: Stream) => boolean) {
+      return !!cut &&
+        fence('home', { source: 'home', incarnation: generation, stream }) &&
+        (cut.incarnation === generation || fence('home', {
+          source: 'home',
+          incarnation: String(cut.incarnation),
+          stream,
+        }));
+    },
+  };
+}
 
 export async function applyReplicaScope(options: {
   db: Database;

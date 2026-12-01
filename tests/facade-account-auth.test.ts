@@ -2227,6 +2227,39 @@ Deno.test('facade restore reactivates only the original issuer digests for a mis
       options.deviceId,
       'same bearer works after restore',
     );
+    for (const notify of ['poll', 'websocket']) {
+      const health = new AuthLinkHealth({ notify, pollseconds: 60 });
+      const connection = new AbortController();
+      try {
+        if (notify === 'websocket') {
+          health.connected(f.bundle.id, connection.signal);
+        }
+        const guarded = await f.guarded({
+          replicatecredentials: true,
+          allowstaleauth: false,
+          authmaxstalehours: 1,
+        }, health);
+        const { source, incarnation, stream, sequence, hash } = auth;
+        health.reconciliation()(
+          f.bundle.id,
+          [{
+            source,
+            incarnation,
+            stream,
+            head: { sequence, hash },
+          }],
+          Date.now(),
+          incarnation,
+        );
+        assertEquals(
+          (await lookupToken(guarded.tenant, live.accessToken))?.device_id,
+          options.deviceId,
+          `${notify} must admit the current restored auth cut`,
+        );
+      } finally {
+        connection.abort();
+      }
+    }
     assertEquals(
       await edge.query(
         'SELECT incarnation FROM authority_devices WHERE localpart=? AND device_id=?',

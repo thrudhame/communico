@@ -1134,7 +1134,7 @@ export async function openFacadeRuntime(
           ...await store.capacityStatus(),
           coldStartReclamation: 'after-identity-and-cache-index' as const,
         },
-        scopes: active ? await (await roomOwner()).scopes(active.id) : [],
+        scopes: generation ? await (await roomOwner()).scopes(generation) : [],
         streams: active ? await journal.streams('home', 'in') : [],
         toDeviceRestore: generation && generation !== active?.id
           ? await (await store.tenant(identity.server)).tx((conn) =>

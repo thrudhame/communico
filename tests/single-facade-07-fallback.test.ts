@@ -548,12 +548,14 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
       { ...settings.config.store, dir: `${tls.dir}/restored` },
       { schemas },
     );
+    let offlineFact;
     try {
       const [fact] = await (await restoredDisk.tenant(server)).query(
         'SELECT incarnation,operation_id FROM domain_operations WHERE kind=? AND payload_json=?',
         ['account-data', JSON.stringify({ value: 'restored-offline' })],
       );
       assertEquals(typeof fact?.operation_id, 'string');
+      offlineFact = fact;
       assertEquals(
         fact.incarnation === oldAuthor.incarnation,
         false,
@@ -668,7 +670,7 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
         });
         try {
           const facts = await (await homeDisk.tenant(server)).query(
-            'SELECT incarnation,payload_json FROM domain_operations WHERE kind=? AND source=? ORDER BY payload_json',
+            'SELECT incarnation,operation_id,payload_json FROM domain_operations WHERE kind=? AND source=? ORDER BY payload_json',
             ['account-data', node],
           );
           assertEquals(
@@ -677,6 +679,8 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
           );
           assertEquals(facts[0]?.incarnation, oldAuthor.incarnation);
           assertEquals(facts[1]?.incarnation, oldAuthor.incarnation);
+          assertEquals(facts[2]?.incarnation, offlineFact.incarnation);
+          assertEquals(facts[2]?.operation_id, offlineFact.operation_id);
         } finally {
           await homeDisk.close();
         }

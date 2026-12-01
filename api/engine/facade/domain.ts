@@ -960,7 +960,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'presence-status:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.presenceStatus !== undefined ? 1 : 0,
@@ -969,7 +969,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'notifications:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.notifications !== undefined ? 1 : 0,
@@ -985,7 +985,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'forget:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.forget !== undefined ? 1 : 0,
@@ -993,12 +993,12 @@ export class DomainOperations {
         );
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,1,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=1,pending_hash=NULL',
-          [view.pairing, record.stream, record.sequence],
+          [stream.incarnation, record.stream, record.sequence],
         );
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'filters:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.filters !== undefined ? 1 : 0,
@@ -1007,7 +1007,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'openid:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.openid !== undefined ? 1 : 0,
@@ -1016,7 +1016,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'backups:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.backups !== undefined ? 1 : 0,
@@ -1025,7 +1025,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'pushers:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.pushers !== undefined && view.pusherChoices !== undefined
@@ -1036,7 +1036,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'schedules:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.schedules !== undefined ? 1 : 0,
