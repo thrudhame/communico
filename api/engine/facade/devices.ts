@@ -838,10 +838,9 @@ export class DeviceOperations {
                 record.incarnation,
               );
             } else if (view.kind === 'device-fallback') {
-              if (
-                view.fact.kind === 'publication' &&
-                record.incarnation !== view.pairing
-              ) {
+              const replacement = view.fact.kind === 'publication' &&
+                record.incarnation !== view.pairing;
+              if (replacement) {
                 const [current] = await conn.query(
                   'SELECT 1 FROM key_bootstrap_publications WHERE localpart=? AND pairing=? AND transport_incarnation=?',
                   [view.localpart, view.pairing, record.incarnation],
@@ -859,7 +858,7 @@ export class DeviceOperations {
                 view.localpart,
                 view.source,
                 view.fact,
-                !archived,
+                archived ? 'archive' : replacement ? 'restored-live' : 'live',
               );
             } else {
               const kind = view.kind === 'key-history'

@@ -156,17 +156,21 @@ async function held(
   } as Publication;
 }
 
+export type FallbackProvenance = 'archive' | 'live' | 'restored-live';
+
 async function retain(
   conn: Conn,
   localpart: string,
   publication: Publication,
-  confirmed = true,
+  provenance: FallbackProvenance = 'live',
 ) {
   const old = await held(conn, localpart, publication);
   if (old && old.revision >= publication.revision) {
     if (old.revision === publication.revision) {
       if (canonicalJson(old) !== canonicalJson(publication)) invalid();
-      if (confirmed) {
+      // A legacy duplicate cannot vouch for a withheld spare. Only an
+      // unarchived publication in the verified replacement generation can.
+      if (provenance === 'restored-live') {
         await conn.execute(
           'UPDATE fallback_publications SET confirmed=1 WHERE localpart=? AND device_id=? AND device_incarnation=? AND confirmed=0',
           [localpart, publication.deviceId, publication.deviceIncarnation],
@@ -186,7 +190,7 @@ async function retain(
       publication.homeIncarnation,
       publication.revision,
       publication.spare === null ? null : canonicalJson(publication.spare),
-      Number(confirmed),
+      Number(provenance !== 'archive'),
     ],
   );
 }
@@ -326,7 +330,7 @@ export async function importFallbackFact(
   localpart: string,
   source: string,
   fact: FallbackFact,
-  confirmed: boolean,
+  provenance: FallbackProvenance,
 ): Promise<boolean> {
   const owner = await tenantAuthority(conn);
   if (!owner) {
@@ -341,7 +345,7 @@ export async function importFallbackFact(
       source !== 'home' || owner.node === 'home' ||
       fact.homeIncarnation !== owner.homeIncarnation
     ) invalid();
-    await retain(conn, localpart, fact, confirmed);
+    await retain(conn, localpart, fact, provenance);
     return false;
   }
   if (owner.node !== 'home' || source !== owner.edgeNode) invalid();

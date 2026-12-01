@@ -13,6 +13,7 @@ import {
 } from '#engine/tenant/session-authority.ts';
 import {
   captureFallbackFacts,
+  type FallbackProvenance,
   importFallbackFact,
   withholdRestoredFallbacks,
 } from '#engine/tenant/fallback-publications.ts';
@@ -126,17 +127,17 @@ Deno.test('paired spare status: replay and reordering are scoped to exact revisi
     };
     const receive = (
       pub: Awaited<ReturnType<typeof publication>>,
-      confirmed = true,
+      provenance: FallbackProvenance = 'live',
     ) =>
       ed.tx((conn) =>
-        importFallbackFact(conn, localpart, 'home', pub, confirmed)
+        importFallbackFact(conn, localpart, 'home', pub, provenance)
       );
     const claim = () =>
       et.tx((tx) => tx.e2ee.claim(localpart, deviceId, algorithm));
     const notes = () => ed.tx((conn) => captureFallbackFacts(conn, localpart));
     const mark = (note: Awaited<ReturnType<typeof notes>>[number]) =>
       hd.tx((conn) =>
-        importFallbackFact(conn, localpart, edgeNode, note, true)
+        importFallbackFact(conn, localpart, edgeNode, note, 'live')
       );
     const status = () => ht.tx((tx) => tx.e2ee.status(device));
     // Invalid material can stay in a legacy local pool but never goes public.
@@ -158,15 +159,19 @@ Deno.test('paired spare status: replay and reordering are scoped to exact revisi
     await upload(b);
     const second = await publication();
     assert(second.revision > first.revision);
-    await receive(second, false); // A newer revision received in the archive.
+    await receive(second, 'archive'); // A newer revision from the archive.
     await receive(second); // Duplicate transport never confirms archived data.
     await assertRejects(claim, MatrixError, 'operation owner unavailable');
+    await receive(first, 'restored-live'); // Stale even in a new generation.
+    await assertRejects(claim, MatrixError, 'operation owner unavailable');
+    await receive(second, 'restored-live');
+    assertEquals(await claim(), { [algorithm + ':same-id']: b });
     await upload(a);
     const third = await publication();
     await upload(b);
     const fourth = await publication();
     await receive(fourth);
-    await receive(third, false);
+    await receive(third, 'archive');
     await receive(first);
     assertEquals(await claim(), { [algorithm + ':same-id']: b });
     const currentUse = (await notes()).find((note) =>
