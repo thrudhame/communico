@@ -224,8 +224,9 @@ export async function facadeJournalSourceMatches(
   );
 }
 
-/** Allocate in the live author namespace but leave device, account and grant
- * routing on the given enrolled owner. Home never changes its own authorship. */
+/** The owner transaction selects the grant through its active ownership
+ * control. A retained restore activation cannot select a grant by itself.
+ * Device, account, and grant routing still use the enrolled identity. */
 export async function localAuthorIncarnation(
   conn: Query,
   node: string,
@@ -233,9 +234,18 @@ export async function localAuthorIncarnation(
 ): Promise<string> {
   if (node === 'home') return enrolled;
   const rows = await conn.query(
-    'SELECT a.incarnation FROM facade_restore_active s JOIN facade_restore_authors a ON a.pairing=s.pairing AND a.epoch=s.epoch WHERE a.node=? AND a.enrolled_incarnation=?',
-    [node, enrolled],
+    `SELECT author.incarnation FROM facade_owner_activation selected
+     JOIN facade_owner_controls control ON control.pairing=selected.pairing
+       AND control.revision=selected.revision AND control.body_hash=selected.body_hash
+     LEFT JOIN facade_restore_active active ON active.pairing=selected.pairing
+     LEFT JOIN facade_restore_authors author ON author.pairing=active.pairing
+       AND author.epoch=active.epoch
+       AND author.grant_revision=json_extract(control.signed_json,'$.body.grantRevision')
+       AND author.node=? AND author.enrolled_incarnation=?
+     WHERE EXISTS (SELECT 1 FROM json_each(control.signed_json,'$.body.nodes') owner
+       WHERE json_extract(owner.value,'$.node')=? AND json_extract(owner.value,'$.incarnation')=?)`,
+    [node, enrolled, node, enrolled],
   );
   if (rows.length > 1) mismatch();
-  return rows.length ? String(rows[0].incarnation) : enrolled;
+  return rows[0]?.incarnation == null ? enrolled : String(rows[0].incarnation);
 }

@@ -162,14 +162,6 @@ Deno.test('restore author proof stays in its grant and a superseded epoch cannot
     const reopened = await store.server();
     const held = await activeRestoreAuthor(reopened, 'test-pairing');
     assertEquals(held, current.signed);
-    assertEquals(
-      await localAuthorIncarnation(reopened, node.node, node.incarnation),
-      current.signed.body.incarnation,
-    );
-    assertEquals(
-      await localAuthorIncarnation(reopened, node.node, 'other-owner'),
-      'other-owner',
-    );
     await reopened.tx((conn) => activateRestoreAuthor(conn, current));
     await assertRejects(
       () => reopened.tx((conn) => activateRestoreAuthor(conn, old)),
@@ -203,11 +195,48 @@ Deno.test('restore author proof stays in its grant and a superseded epoch cannot
         body.pairing,
         'test-control-hash',
       ]);
+      const unselectedGrant = structuredClone(grant);
+      unselectedGrant.body.transcript.body.context.id = 'unselected-pairing';
+      await activateRestoreAuthor(
+        conn,
+        await RestoreAuthorProof.sign(unselectedGrant, 'c'.repeat(32), node),
+      );
+      assertEquals(
+        await localAuthorIncarnation(conn, node.node, node.incarnation),
+        current.signed.body.incarnation,
+        'local authorship must use the selected grant even when another pairing has an active alias',
+      );
+      assertEquals(
+        await localAuthorIncarnation(conn, node.node, 'other-owner'),
+        'other-owner',
+      );
       await requireDomainControl(conn, selection);
       await assertRejects(
         () => requireDomainControl(conn, { ...selection, source: 'other' }),
         LinkError,
         'differs from active control',
+      );
+      const revised = {
+        body: {
+          server: body.server,
+          pairing: body.pairing,
+          grantRevision: 2,
+          nodes: [{ node: body.node, incarnation: body.enrolledIncarnation }],
+        },
+      };
+      await conn.execute('INSERT INTO facade_owner_controls VALUES(?,2,?,?)', [
+        body.pairing,
+        'revised-test-control-hash',
+        JSON.stringify(revised),
+      ]);
+      await conn.execute(
+        'UPDATE facade_owner_activation SET revision=2,body_hash=? WHERE pairing=?',
+        ['revised-test-control-hash', body.pairing],
+      );
+      assertEquals(
+        await localAuthorIncarnation(conn, node.node, node.incarnation),
+        node.incarnation,
+        'an alias from an earlier revision of the selected grant is not current',
       );
     });
     for (
