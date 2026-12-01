@@ -742,9 +742,7 @@ export class DeviceOperations {
         ...binding,
         kind,
         operation,
-        ...(kind === 'device-publication'
-          ? { incarnation: operation.incarnation }
-          : {}),
+        incarnation: operation.incarnation,
       });
       records.push(await this.publish(view, grant));
     }

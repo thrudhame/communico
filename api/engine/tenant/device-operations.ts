@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { config } from '#engine/config.ts';
+import { selectedAuthorMatches } from '#engine/facade/restore-author.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
 import {
@@ -127,15 +128,22 @@ export async function importDeviceOperation(
     if (!(history instanceof KeyHistoryProof)) collision();
     await history.require(conn, 'device-operation', operation);
   }
+  const enrolled = operation.source === 'home'
+    ? identity.homeIncarnation
+    : operation.source === identity.edgeNode
+    ? identity.edgeIncarnation
+    : undefined;
   if (
     operation.source !== expected.source ||
     operation.incarnation !== expected.incarnation ||
-    operation.localpart !== expected.localpart || (!history && !(
-      (operation.source === 'home' &&
-        operation.incarnation === identity.homeIncarnation) ||
-      (operation.source === identity.edgeNode &&
-        operation.incarnation === identity.edgeIncarnation)
-    ))
+    operation.localpart !== expected.localpart || (!history &&
+      (!enrolled ||
+        !await selectedAuthorMatches(
+          conn,
+          operation.source,
+          enrolled,
+          operation.incarnation,
+        )))
   ) collision();
   const [activeCreation] = await conn.query(
     "SELECT node,incarnation,payload FROM authority_facts WHERE id=? AND localpart=? AND kind='device'",
@@ -159,15 +167,19 @@ export async function importDeviceOperation(
     );
   }
   if (
-    !await authorityFactOwnerMatches(
+    creation.node !== operation.source ||
+    (history && creation.incarnation !== operation.incarnation &&
+      !String(creation.incarnation).startsWith('restore-') &&
+      !operation.incarnation.startsWith('restore-')) ||
+    (!history && !await authorityFactOwnerMatches(
       conn,
       {
         node: String(creation.node),
         incarnation: String(creation.incarnation),
       },
       operation.source,
-      operation.incarnation,
-    ) ||
+      enrolled!,
+    )) ||
     JSON.parse(String(creation.payload)).deviceId !== operation.deviceId
   ) collision();
   const encoded = canonicalJson(operation);

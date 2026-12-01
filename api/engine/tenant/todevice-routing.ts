@@ -4,6 +4,11 @@ import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { config } from '#engine/config.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
+import {
+  localAuthorIncarnation,
+  localAuthorIncarnations,
+  selectedAuthorMatches,
+} from '#engine/facade/restore-author.ts';
 import { domainOf, localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
@@ -19,6 +24,7 @@ import {
 } from './e2ee.ts';
 import {
   type AuthorityFact,
+  authorityFactOwnerMatches,
   type AuthorityIdentity,
   registryDevice,
   routingDeviceCreations,
@@ -385,9 +391,14 @@ async function appendOperation(
   localpart: string,
   operation: OperationValue,
 ): Promise<ToDeviceOperation> {
+  const incarnation = await localAuthorIncarnation(
+    conn,
+    identity.node,
+    identity.incarnation,
+  );
   const sequence = await nextCounter(
     conn,
-    canonicalJson(['to-device', identity.node, identity.incarnation]),
+    canonicalJson(['to-device', identity.node, incarnation]),
   );
   const version = operation.kind === 'route' && operation.value.recipients
     ? 2
@@ -396,12 +407,12 @@ async function appendOperation(
     version: version as ToDeviceOperation['version'],
     operationId: canonicalJson([
       identity.node,
-      identity.incarnation,
+      incarnation,
       'to-device',
       sequence,
     ]),
     source: identity.node,
-    incarnation: identity.incarnation,
+    incarnation,
     sequence,
     localpart,
     ...operation,
@@ -484,14 +495,16 @@ async function expandRoute(
   );
   if (!held || Number(held.expanded) === 1 || held.restore_pending) return;
   if (!fresh && identity.node !== 'home') {
-    const [restoring] = await conn.query(
-      'SELECT a.incarnation FROM facade_restore_active s JOIN facade_restore_authors a ON a.pairing=s.pairing AND a.epoch=s.epoch WHERE a.node=?',
-      [identity.node],
+    const author = await localAuthorIncarnation(
+      conn,
+      identity.node,
+      identity.incarnation,
     );
     if (
-      restoring && (!route.recipients || !(await conn.query(
+      author !== identity.incarnation &&
+      (!route.recipients || !(await conn.query(
         'SELECT 1 FROM to_device_restore_accounts WHERE incarnation=? AND localpart=?',
-        [restoring.incarnation, localpartOf(route.recipient)],
+        [author, localpartOf(route.recipient)],
       )).length)
     ) return;
   }
@@ -555,8 +568,13 @@ async function expandRoute(
           device.device_id,
         );
         if (
-          !creation || creation.node !== identity.node ||
-          creation.incarnation !== identity.incarnation
+          !creation ||
+          !await authorityFactOwnerMatches(
+            conn,
+            creation,
+            identity.node,
+            identity.incarnation,
+          )
         ) continue;
         if (
           (await conn.query(
@@ -684,10 +702,20 @@ export async function routeToDeviceMessages(
         selectors: selected.map(({ id, content }) => ({ id, content }))
           .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
       };
-      route.recipients = candidates.filter((fact) =>
-        fact.node === owner.node && fact.incarnation === owner.incarnation &&
-        targetFor(route, fact) !== undefined
-      );
+      route.recipients = [];
+      for (const fact of candidates) {
+        if (
+          targetFor(route, fact) &&
+          await authorityFactOwnerMatches(
+            conn,
+            fact,
+            owner.node,
+            owner.incarnation,
+          )
+        ) {
+          route.recipients.push(fact);
+        }
+      }
       const encoded = canonicalJson(route);
       const [held] = await conn.query(
         'SELECT payload_json FROM to_device_routes WHERE route_id=?',
@@ -718,11 +746,8 @@ export async function routeToDeviceMessages(
 export async function captureToDeviceOperations(
   conn: Conn,
   localpart: string,
-  after = 0,
+  cuts: ReadonlyMap<string, number> = new Map(),
 ): Promise<ToDeviceOperation[]> {
-  if (!Number.isSafeInteger(after) || after < 0) {
-    throw new TypeError('invalid to-device source cut');
-  }
   const identity = await tenantAuthority(conn);
   if (!identity) return [];
   for (
@@ -737,10 +762,30 @@ export async function captureToDeviceOperations(
       JSON.parse(String(row.payload_json)),
     );
   }
-  return (await conn.query(
-    'SELECT payload_json FROM to_device_operations WHERE localpart=? AND source=? AND incarnation=? AND sequence>? ORDER BY sequence',
-    [localpart, identity.node, identity.incarnation, after],
-  )).map((row) => JSON.parse(String(row.payload_json)) as ToDeviceOperation);
+  const rows = [];
+  for (
+    const author of await localAuthorIncarnations(
+      conn,
+      identity.node,
+      identity.incarnation,
+    )
+  ) {
+    const after = cuts.get(author) ?? 0;
+    if (!Number.isSafeInteger(after) || after < 0) {
+      throw new TypeError('invalid to-device source cut');
+    }
+    rows.push(
+      ...await conn.query(
+        'SELECT rowid AS admitted,payload_json FROM to_device_operations WHERE localpart=? AND source=? AND incarnation=? AND sequence>? ORDER BY sequence',
+        [localpart, identity.node, author, after],
+      ),
+    );
+  }
+  // A disposition can follow an expansion in a different author namespace.
+  rows.sort((a, b) => Number(a.admitted) - Number(b.admitted));
+  return rows.map((row) =>
+    JSON.parse(String(row.payload_json)) as ToDeviceOperation
+  );
 }
 
 /** Auth readiness discharges the recipient's dependency, regardless of which
@@ -927,7 +972,6 @@ function operationOf(raw: unknown, server: string): ToDeviceOperation {
           value.recipients.length ||
         value.recipients.some((fact) =>
           fact.node !== value.owner ||
-          fact.incarnation !== value.ownerIncarnation ||
           fact.localpart !== localpartOf(value.recipient) ||
           !targetFor(value, fact)
         )
@@ -1025,12 +1069,17 @@ export async function importToDeviceOperation(
     node: identity.edgeNode,
     incarnation: identity.edgeIncarnation,
   }];
+  const authorOwner = owners.find(({ node }) => node === fact.source);
   if (
     fact.source !== expected.source ||
     fact.incarnation !== expected.incarnation ||
     fact.localpart !== expected.localpart ||
-    !owners.some((owner) =>
-      owner.node === fact.source && owner.incarnation === fact.incarnation
+    !authorOwner ||
+    !await selectedAuthorMatches(
+      conn,
+      authorOwner.node,
+      authorOwner.incarnation,
+      fact.incarnation,
     )
   ) collision();
   if (fact.kind === 'route') {
@@ -1063,6 +1112,16 @@ export async function importToDeviceOperation(
         owner.incarnation === route.ownerIncarnation
       )
     ) collision();
+    for (const creation of route.recipients ?? []) {
+      if (
+        !await authorityFactOwnerMatches(
+          conn,
+          creation,
+          route.owner,
+          route.ownerIncarnation,
+        )
+      ) collision();
+    }
     const [prior] = await conn.query(
       'SELECT payload_json FROM to_device_routes WHERE route_id=?',
       [route.routeId],
@@ -1099,7 +1158,7 @@ export async function importToDeviceOperation(
     ) collision();
     if (
       route.localpart !== fact.localpart || route.owner !== fact.source ||
-      route.ownerIncarnation !== fact.incarnation
+      route.ownerIncarnation !== authorOwner.incarnation
     ) {
       throw new MatrixError(
         400,
@@ -1166,8 +1225,12 @@ export async function importToDeviceOperation(
         if (
           creation.id !== target.deviceIncarnation ||
           creation.localpart !== localpartOf(route.recipient) ||
-          creation.node !== fact.source ||
-          creation.incarnation !== fact.incarnation ||
+          !await authorityFactOwnerMatches(
+            conn,
+            creation,
+            route.owner,
+            route.ownerIncarnation,
+          ) ||
           creation.deviceId !== target.deviceId ||
           (heldCreation &&
             canonicalJson(creation) !==

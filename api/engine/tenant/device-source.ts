@@ -3,6 +3,10 @@
 // incarnation across nodes. No consuming key inventory enters this record.
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
+import {
+  localAuthorIncarnation,
+  localAuthorIncarnations,
+} from '#engine/facade/restore-author.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import type { Json } from '#engine/tenant/e2ee.ts';
@@ -11,6 +15,7 @@ import {
   tenantAuthority,
 } from '#engine/tenant/session-authority.ts';
 import { appendDeviceChange } from '#engine/tenant/changes.ts';
+import { nextCounter } from '#engine/tenant/accountdata.ts';
 import type { DeviceWire } from '#engine/tenant/device-stream.ts';
 import { mergeDeviceFacts } from './device-fact-merge.ts';
 
@@ -69,7 +74,7 @@ export function mergeDeviceValues(operations: readonly DeviceOperation[]) {
 export async function deviceChangeOperation(
   conn: Conn,
   device: DeviceIdentity,
-  sequence: number,
+  pos: number,
   value: DeviceOperation['value'],
   wire?: DeviceWire,
 ): Promise<DeviceOperation | null> {
@@ -92,16 +97,27 @@ export async function deviceChangeOperation(
   ) {
     throw new Error('public device intent lacks its owning incarnation');
   }
+  const incarnation = await localAuthorIncarnation(
+    conn,
+    identity.node,
+    identity.incarnation,
+  );
+  const sequence = incarnation === identity.incarnation
+    ? pos
+    : await nextCounter(
+      conn,
+      canonicalJson(['device', identity.node, incarnation]),
+    );
   const body = {
     version: 1 as const,
     operationId: canonicalJson([
       identity.node,
-      identity.incarnation,
+      incarnation,
       'device',
       sequence,
     ]),
     source: identity.node,
-    incarnation: identity.incarnation,
+    incarnation,
     sequence,
     localpart: device.localpart,
     deviceId: device.deviceId,
@@ -144,8 +160,13 @@ export async function captureDeviceOperations(
       generation: Number(row.generation),
     });
   }
+  const authors = await localAuthorIncarnations(
+    conn,
+    identity.node,
+    identity.incarnation,
+  );
   return (await conn.query(
-    "SELECT payload FROM e2ee_changes WHERE localpart=? AND json_extract(payload,'$.operation.source')=? AND json_extract(payload,'$.operation.incarnation')=? ORDER BY pos",
-    [localpart, identity.node, identity.incarnation],
+    "SELECT payload FROM e2ee_changes WHERE localpart=? AND json_extract(payload,'$.operation.source')=? AND json_extract(payload,'$.operation.incarnation') IN (SELECT value FROM json_each(?)) ORDER BY pos",
+    [localpart, identity.node, canonicalJson(authors)],
   )).map((row) => JSON.parse(String(row.payload)).operation as DeviceOperation);
 }

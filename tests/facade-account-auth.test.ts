@@ -55,6 +55,19 @@ import { checkpointDeviceSnapshot } from '#engine/tenant/device-stream.ts';
 import { deleteDevices } from '#engine/tenant/devices.ts';
 import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { insertMessage } from '#engine/tenant/todevice.ts';
+import { captureToDeviceOperations } from '#engine/tenant/todevice-routing.ts';
+import { MembershipOperations } from '#engine/facade/membership.ts';
+import { DeviceOperations } from '#engine/facade/devices.ts';
+import { ToDeviceOperations } from '#engine/facade/todevice.ts';
+import {
+  membershipOperations,
+  recordMembershipOperation,
+} from '#engine/server/membership-operations.ts';
+import { captureDeviceOperations } from '#engine/tenant/device-source.ts';
+import {
+  appendSignatureOperation,
+  captureSignatureOperations,
+} from '#engine/tenant/signature-operations.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
 import { bounded } from './helpers/server-process.ts';
 import { AuthLinkHealth, FacadeAuth } from '#engine/facade/auth.ts';
@@ -2334,6 +2347,203 @@ Deno.test('restored offline facade isolates new session facts without changing t
       (await lookupToken(f.et, refreshed.accessToken))?.device_id,
       'OFFLINE',
     );
+  } finally {
+    await f.close();
+  }
+});
+
+async function activateFactAuthor(
+  f: Awaited<ReturnType<typeof reverseFixture>>,
+) {
+  const proof = await RestoreAuthorProof.sign(
+    await f.fp.active(),
+    'f'.repeat(32),
+    f.node,
+  );
+  for (const store of [f.edge, f.home]) {
+    for (
+      const db of [await store.server(), await store.tenant('logical.test')]
+    ) {
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    }
+  }
+  const control = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
+  await f.journal.receive('home', [control]);
+  await f.owners.apply(f.journal, control);
+  const auth = await f.emit();
+  await f.journal.receive('home', [auth]);
+  await f.receiver.apply(f.journal, auth);
+  return proof.signed.body.incarnation;
+}
+
+Deno.test('restored author isolation: to-device uses fresh fact IDs but the enrolled route owner', async () => {
+  const f = await reverseFixture();
+  try {
+    const edge = await f.edge.tenant('logical.test');
+    const login = (deviceId: string) =>
+      loginUser(f.et, {
+        localpart: 'alice',
+        password: 'pw',
+        deviceId,
+        refresh: false,
+      });
+    const send = async (txn: string, deviceId: string) => {
+      const device = await deviceIdentity(f.et, 'alice', deviceId);
+      await f.et.tx((tx) =>
+        tx.toDevice.send(
+          device,
+          'logical.test',
+          'm.room_key',
+          txn,
+          txn,
+          [{ user: '@alice:logical.test', id: deviceId, content: { txn } }],
+          config().e2ee,
+          { enabled: true, maxBytes: 65536 },
+        )
+      );
+    };
+    const capture = () =>
+      edge.tx((conn) => captureToDeviceOperations(conn, 'alice'));
+    await login('ARCHIVED');
+    await send('before', 'ARCHIVED');
+    const before = await capture();
+    const author = await activateFactAuthor(f);
+    await login('FRESH');
+    await send('after', 'FRESH');
+    const after = await capture();
+    assertEquals(
+      after.filter((fact) => fact.incarnation === f.node.incarnation),
+      before,
+    );
+    const fresh = after.filter((fact) => fact.incarnation === author);
+    assertEquals(fresh.map((fact) => fact.sequence), [1, 2, 3]);
+    const exporter = new ToDeviceOperations(f.edge, f.et, f.fp, f.node);
+    const records = await exporter.export('alice');
+    assertEquals(
+      records.map((r) =>
+        (r.payload as { body: { operation: unknown } }).body.operation
+      ),
+      [...before, ...fresh],
+    );
+    assertEquals(await exporter.export('alice'), []);
+    assertEquals(
+      await edge.query(
+        "SELECT COUNT(*) AS count FROM to_device_inbox WHERE device_id='FRESH'",
+      ),
+      [{ count: 1 }],
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restored author isolation: membership prepared work observes but never reuses its archived author', async () => {
+  const f = await reverseFixture();
+  try {
+    const server = await f.edge.server();
+    await publicationIdentity(server, f.node.node);
+    const userId = '@alice:logical.test', roomId = '!a:logical.test';
+    await server.execute(
+      `INSERT INTO prejoin_memberships(room_id,user_id,event_id,room_version,event_json,invite_room_state,origin,received_ms,status,seq,kind)
+       VALUES(?,?,'$before','10','{}','[]','remote.test',1,'pending',1,'invite')`,
+      [roomId, userId],
+    );
+    const observe = () =>
+      server.tx((conn) => recordMembershipOperation(conn, roomId, userId));
+    const capture = () =>
+      server.tx((conn) => membershipOperations(conn, userId));
+    await observe();
+    const [before] = await capture();
+    const author = await activateFactAuthor(f);
+    await server.execute(
+      "UPDATE prejoin_memberships SET status='rejected' WHERE room_id=? AND user_id=?",
+      [roomId, userId],
+    );
+    await observe();
+    const facts = await capture();
+    assertEquals(
+      facts.find((fact) => fact.operationId === before.operationId),
+      before,
+    );
+    const fresh = facts.find((fact) =>
+      fact.operationId !== before.operationId
+    )!;
+    assertEquals([fresh.incarnation, fresh.sequence], [author, 1]);
+    assertEquals(fresh.context, [{
+      source: before.source,
+      incarnation: before.incarnation,
+      sequence: before.sequence,
+    }]);
+    const exporter = new MembershipOperations(f.edge, f.et, f.fp, f.node);
+    const records = await exporter.export('alice');
+    assertEquals(
+      records.map((r) =>
+        (r.payload as { body: { operation: unknown } }).body.operation
+      ),
+      [before, fresh],
+    );
+    assertEquals(await exporter.export('alice'), []);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restored author isolation: device and signature facts keep their exact old basis and export both authors', async () => {
+  const f = await reverseFixture();
+  try {
+    const edge = await f.edge.tenant('logical.test');
+    const login = (deviceId: string) =>
+      loginUser(f.et, {
+        localpart: 'alice',
+        password: 'pw',
+        deviceId,
+        refresh: false,
+      });
+    const capture = () =>
+      edge.tx(async (conn) => ({
+        devices: await captureDeviceOperations(conn, 'alice'),
+        signatures: await captureSignatureOperations(conn, 'alice'),
+      }));
+    const signature = (value: string) =>
+      edge.tx((conn) =>
+        appendSignatureOperation(conn, 'alice', {
+          user: '@alice:logical.test',
+          id: 'ed25519:ARCHIVED',
+          json: { device_id: 'ARCHIVED' },
+          material: value,
+        }, [])
+      );
+    await login('ARCHIVED');
+    await signature('before');
+    const before = await capture();
+    const author = await activateFactAuthor(f);
+    await login('FRESH');
+    await signature('after');
+    const after = await capture();
+    for (const kind of ['devices', 'signatures'] as const) {
+      assertEquals(
+        after[kind].filter((fact) => fact.incarnation === f.node.incarnation),
+        before[kind],
+      );
+      assertEquals(
+        after[kind].some((fact) => fact.incarnation === author),
+        true,
+      );
+    }
+    const exporter = new DeviceOperations(f.edge, f.et, f.fp, f.node);
+    for (
+      const [records, facts] of [[
+        await exporter.export('alice'),
+        after.devices,
+      ], [await exporter.exportSignatures('alice'), after.signatures]] as const
+    ) {
+      assertEquals(
+        records.map((r) =>
+          (r.payload as { body: { operation: unknown } }).body.operation
+        ),
+        facts,
+      );
+    }
   } finally {
     await f.close();
   }

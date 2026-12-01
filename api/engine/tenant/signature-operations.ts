@@ -3,6 +3,11 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { config } from '#engine/config.ts';
+import {
+  localAuthorIncarnation,
+  localAuthorIncarnations,
+  selectedAuthorMatches,
+} from '#engine/facade/restore-author.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
   importPublicKeyFromRaw,
@@ -82,17 +87,27 @@ export async function appendSignatureOperation(
 ): Promise<SignatureOperation | undefined> {
   const identity = await tenantAuthority(conn);
   if (!identity) return;
-  const sequence = await nextCounter(conn, 'signature_operation');
+  const incarnation = await localAuthorIncarnation(
+    conn,
+    identity.node,
+    identity.incarnation,
+  );
+  const sequence = await nextCounter(
+    conn,
+    incarnation === identity.incarnation
+      ? 'signature_operation'
+      : canonicalJson(['signature', identity.node, incarnation]),
+  );
   const operation = hash({
     version: 1,
     operationId: canonicalJson([
       identity.node,
-      identity.incarnation,
+      incarnation,
       'signature',
       sequence,
     ]),
     source: identity.node,
-    incarnation: identity.incarnation,
+    incarnation,
     sequence,
     localpart,
     target: { ...target, json: JSON.parse(keyMaterial(target.json)) },
@@ -166,9 +181,14 @@ export async function captureSignatureOperations(
 ): Promise<SignatureOperation[]> {
   const identity = await tenantAuthority(conn);
   if (!identity) return [];
+  const authors = await localAuthorIncarnations(
+    conn,
+    identity.node,
+    identity.incarnation,
+  );
   return (await conn.query(
-    'SELECT payload_json FROM signature_operations WHERE localpart=? AND source=? AND incarnation=? ORDER BY sequence',
-    [localpart, identity.node, identity.incarnation],
+    'SELECT payload_json FROM signature_operations WHERE localpart=? AND source=? AND incarnation IN (SELECT value FROM json_each(?)) ORDER BY rowid',
+    [localpart, identity.node, canonicalJson(authors)],
   ))
     .map((row) => JSON.parse(String(row.payload_json)) as SignatureOperation);
 }
@@ -202,7 +222,12 @@ export async function importSignatureOperation(
       !((row.source === 'home' &&
         row.incarnation === identity.homeIncarnation) ||
         (row.source === identity.edgeNode &&
-          row.incarnation === identity.edgeIncarnation))) ||
+          await selectedAuthorMatches(
+            conn,
+            identity.edgeNode,
+            identity.edgeIncarnation,
+            expected.incarnation,
+          )))) ||
     !Array.isArray(row.signers) || !row.signers.length
   ) collision();
   const target = object(row.target, 'signature target');

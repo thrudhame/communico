@@ -42,6 +42,7 @@ import {
   recordMembershipOperation,
 } from '#engine/server/membership-operations.ts';
 import {
+  domainAuthorMatches,
   type DomainBinding,
   requireAccountExport,
   requireAccountSelection,
@@ -58,6 +59,7 @@ import {
   facadeJournalSourceMatches,
   homeGeneration,
   homeJournalSourceMatches,
+  localAuthorIncarnations,
 } from './restore-author.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
@@ -220,19 +222,21 @@ export async function membershipExportPrefix(
 
 /** A contiguous journal must never put a successor ahead of evidence needed to
  * apply that same head. Source counters retain their order across rooms too. */
-function bootstrapOrder(operations: MembershipOperation[]) {
+function bootstrapOrder(operations: MembershipOperation[], suffix = false) {
   const remaining = [...operations], ordered: MembershipOperation[] = [];
+  const candidates = new Set(operations.map(({ operationId }) => operationId));
   const admitted = new Map<string, MembershipOperation>();
   while (remaining.length) {
     const at = remaining.findIndex((operation) =>
       operation.context.every((dot) => {
-        const predecessor = admitted.get(canonicalJson([
+        const id = canonicalJson([
           dot.source,
           dot.incarnation,
           operation.stream,
           dot.sequence,
-        ]));
-        return predecessor?.semanticKey === operation.semanticKey;
+        ]);
+        return admitted.get(id)?.semanticKey === operation.semanticKey ||
+          suffix && !candidates.has(id);
       }) && !remaining.some((prior) =>
         prior.source === operation.source &&
         prior.incarnation === operation.incarnation &&
@@ -847,14 +851,22 @@ export class MembershipOperations {
         // The current receiver authored its own durable facts. Every other
         // dependency must precede this append, including ordinary export calls
         // racing bootstrap. Never queue a blocked head and its evidence later.
-        const owned = receiver?.node === dot.source &&
-          receiver.incarnation === dot.incarnation;
+        const keep = (owner: NonNullable<typeof receiver>) =>
+          domainAuthorMatches(
+            conn,
+            view,
+            { source: owner.node, incarnation: owner.incarnation },
+            dot,
+          );
+        const owned = receiver && await keep(receiver);
+        const sender =
+          (JSON.parse(String(control.signed_json)).body as OwnerControl)
+            .nodes.find((node) => node.node === view.source);
         const prior = operationId({
           ...view,
-          kind:
-            dot.source === view.source && dot.incarnation === view.incarnation
-              ? 'membership-operation'
-              : 'membership-history',
+          kind: sender && await keep(sender)
+            ? 'membership-operation'
+            : 'membership-history',
           operation: { ...view.operation, operationId: predecessor },
         });
         let sent = owned ? true : (await conn.query(
@@ -868,6 +880,14 @@ export class MembershipOperations {
             prior,
           ],
         )).length > 0;
+        if (!sent && this.node) {
+          sent = (await conn.query(
+            `SELECT 1 FROM facade_records r JOIN facade_journal_seals s
+            ON s.pairing=? AND s.source=r.source AND s.incarnation=r.incarnation AND s.stream=r.stream
+            WHERE r.peer=? AND r.direction='out' AND r.source=? AND r.operation_id=? AND r.sequence<=s.sequence`,
+            [context.id, peer, view.source, prior],
+          )).length > 0;
+        }
         if (!sent && this.node && retained.length) {
           // Home may attest a retired source's exact dot. Its authenticated
           // application receipt proves that home already knows that predecessor;
@@ -933,34 +953,46 @@ export class MembershipOperations {
     const context = grant.body.transcript.body.context;
     const server = await this.store.server(), unchanged = signingFence(server);
     const peer = this.node ? 'home' : context.node;
-    const scope = 'membership-export:' + canonicalJson(binding);
     const operations = await server.tx(async (conn) => {
       conn.admit(unchanged);
       await this.selected(conn, grant, localpart);
       await requireDomainControl(conn, binding);
-      const [exported] = await conn.query(
-        'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-        [
-          peer,
-          this.node ? context.id : await homeGeneration(conn, context.id),
-          scope,
-        ],
-      );
-      const after = Number(exported?.source_cut ?? 0);
-      return await membershipOperations(
-        conn,
-        '@' + localpart + ':' + context.server,
-        {
-          source: source.node,
-          incarnation: source.incarnation,
-          sequence: after,
-        },
-      );
+      const generation = this.node
+        ? context.id
+        : await homeGeneration(conn, context.id);
+      const operations = [];
+      for (
+        const incarnation of await localAuthorIncarnations(
+          conn,
+          source.node,
+          source.incarnation,
+        )
+      ) {
+        const scope = 'membership-export:' +
+          canonicalJson({ ...binding, incarnation });
+        const [exported] = await conn.query(
+          'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+          [peer, generation, scope],
+        );
+        operations.push(
+          ...await membershipOperations(
+            conn,
+            '@' + localpart + ':' + context.server,
+            {
+              source: source.node,
+              incarnation,
+              sequence: Number(exported?.source_cut ?? 0),
+            },
+          ),
+        );
+      }
+      return operations;
     });
     const records: LinkRecord[] = [];
-    for (const operation of operations) {
+    for (const operation of bootstrapOrder(operations, true)) {
       const view: MembershipView = {
         ...binding,
+        incarnation: operation.incarnation,
         kind: 'membership-operation',
         operation,
       };

@@ -46,6 +46,7 @@ import {
   facadeJournalSourceMatches,
   homeGeneration,
   homeJournalSourceMatches,
+  localAuthorIncarnations,
 } from './restore-author.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
@@ -430,12 +431,26 @@ export class ToDeviceOperations {
     const peer = this.node ? 'home' : context.node;
     // This is a source-operation cut, not an inbox or journal position. A
     // different grant/control/account/source gets an independent replay scope.
-    const scope = 'to-device-export:' + canonicalJson(binding);
-    const [exported] = await server.query(
-      'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-      [peer, generation, scope],
-    );
-    const after = exported ? Number(exported.source_cut) : 0;
+    const scopeOf = (incarnation: string) =>
+      'to-device-export:' + canonicalJson({ ...binding, incarnation });
+    const cuts = await server.tx(async (conn) => {
+      await requireDomainControl(conn, binding);
+      const entries: [string, number][] = [];
+      for (
+        const author of await localAuthorIncarnations(
+          conn,
+          binding.source,
+          binding.incarnation,
+        )
+      ) {
+        const [exported] = await conn.query(
+          'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+          [peer, generation, scopeOf(author)],
+        );
+        entries.push([author, Number(exported?.source_cut ?? 0)]);
+      }
+      return entries;
+    });
     const tenant = await this.store.tenant(binding.server);
     const records = generation === context.id ? [] : await this.exportRestore(
       grant,
@@ -453,15 +468,22 @@ export class ToDeviceOperations {
           captureIdentity(
             binding.source,
             binding.incarnation,
-            'to-device-capture:' + generation + ':' + scope,
-            after,
-            { binding, after },
+            'to-device-capture:' + generation + ':' +
+              scopeOf(binding.incarnation) +
+              (cuts.length > 1
+                ? ':' +
+                  createHash('sha256').update(canonicalJson(cuts)).digest('hex')
+                : ''),
+            cuts.length === 1 ? cuts[0][1] : 0,
+            cuts.length === 1
+              ? { binding, after: cuts[0][1] }
+              : { binding, cuts },
           ),
           async () => {
             const operations = await captureToDeviceOperations(
               conn,
               localpart,
-              after,
+              new Map(cuts),
             );
             const inboxChanged =
               (await syncStreamHeads(conn)).inbox !== before.inbox;
@@ -486,7 +508,13 @@ export class ToDeviceOperations {
       'replica',
     );
     for (const operation of application.result.operations) {
-      const view = viewOf({ ...binding, kind: 'to-device', operation });
+      const scope = scopeOf(operation.incarnation);
+      const view = viewOf({
+        ...binding,
+        incarnation: operation.incarnation,
+        kind: 'to-device',
+        operation,
+      });
       const signed = {
         body: view,
         signature: await (this.node?.signer() ?? this.tenant.signer()).sign(

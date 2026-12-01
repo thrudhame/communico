@@ -260,7 +260,19 @@ export async function selectedAuthorMatches(
 ) {
   if (author === enrolled) return true;
   if (node === 'home' || !author.startsWith('restore-')) return false;
-  const rows = await conn.query(
+  const [selected, other] = await selectedGrants(conn, node, enrolled);
+  return !!selected && !other && await restoreAuthorMatches(
+    conn,
+    String(selected.pairing),
+    Number(selected.grant_revision),
+    node,
+    enrolled,
+    author,
+  );
+}
+
+function selectedGrants(conn: Query, node: string, enrolled: string) {
+  return conn.query(
     `SELECT selected.pairing, json_extract(control.signed_json,'$.body.grantRevision') AS grant_revision
      FROM facade_owner_activation selected JOIN facade_owner_controls control
        ON control.pairing=selected.pairing AND control.revision=selected.revision
@@ -269,12 +281,22 @@ export async function selectedAuthorMatches(
        WHERE json_extract(owner.value,'$.node')=? AND json_extract(owner.value,'$.incarnation')=?)`,
     [node, enrolled],
   );
-  return rows.length === 1 && await restoreAuthorMatches(
-    conn,
-    String(rows[0].pairing),
-    Number(rows[0].grant_revision),
-    node,
-    enrolled,
-    author,
+}
+
+/** Export original and historical facts belonging to the selected owner, not
+ * every retained alias. An alias is only a source counter namespace. */
+export async function localAuthorIncarnations(
+  conn: Query,
+  node: string,
+  enrolled: string,
+): Promise<string[]> {
+  if (node === 'home') return [enrolled];
+  const rows = await selectedGrants(conn, node, enrolled);
+  if (rows.length > 1) mismatch();
+  if (!rows.length) return [enrolled];
+  const authors = await conn.query(
+    'SELECT incarnation FROM facade_restore_authors WHERE pairing=? AND grant_revision=? AND node=? AND enrolled_incarnation=? ORDER BY incarnation',
+    [String(rows[0].pairing), Number(rows[0].grant_revision), node, enrolled],
   );
+  return [enrolled, ...authors.map((row) => String(row.incarnation))];
 }
