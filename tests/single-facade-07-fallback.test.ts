@@ -99,6 +99,7 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
           `[store]\ndir="${tls.dir}/${side}-store"\n` +
           `[admin]\nsocket="${socket(side)}"\n` +
           `[media]\nroot="${tls.dir}/${side}-media"\n` +
+          `[encryption]\nallowunencryptedcreation=true\n` +
           `[federation]\nenabled=true\nport=0\ncert="${tls.dir}/${side}.crt"\nkey="${tls.dir}/${side}.key"\ncacerts=["${tls.dir}/ca.crt"]\n` +
           `[facade]\nphase="f2"\nnodeid="${node}"\nurl="https://127.0.0.1:0"\nlinkport=0\nlinkcert="${tls.dir}/${side}.crt"\nlinkkey="${tls.dir}/${side}.key"\nlinkcacerts=["${tls.dir}/ca.crt"]\npollseconds=1\nreconnectmaxseconds=1\n` +
           (side === 'home'
@@ -136,6 +137,13 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
       one_time_keys: { [onceId]: once },
     }, enrolled.body.access_token);
     assertEquals(upload.status, 200, JSON.stringify(upload));
+    const room = await post(
+      homePort,
+      'createRoom',
+      { name: 'Restore' },
+      enrolled.body.access_token,
+    );
+    assertEquals(room.status, 200, JSON.stringify(room));
     const paired = await adminCall(socket('home'), 'facade/pair', {
       node,
       url: `https://127.0.0.1:${linkPort}`,
@@ -149,13 +157,24 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
         .status,
       200,
     );
-    const homeScopes = ['auth', 'key-bootstrap', 'devices', 'domain'];
+    const homeScopes = [
+      'auth',
+      'key-bootstrap',
+      'devices',
+      'domain',
+      'public',
+    ].map((kind) => `${kind}:${user}`).concat(
+      'control',
+      'owner-control',
+      'directory',
+      `room:${room.body.room_id}`,
+    );
     for (const stream of homeScopes) {
       await edge.observations.fact({
         peer: 'home',
         source: 'home',
         incarnation: paired.body.result.id,
-        stream: `${stream}:${user}`,
+        stream,
       }, () => true);
     }
     const spareScope = {
@@ -429,6 +448,30 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
       domainScope,
       domainValue('after-cut'),
     );
+    const roomNamePath = `rooms/${room.body.room_id}/state/m.room.name`;
+    const profilePath = `profile/${user}/displayname`;
+    assertEquals(
+      (await client(
+        liveHome,
+        roomNamePath,
+        { name: 'After archive' },
+        homeToken,
+        'v3',
+        'PUT',
+      )).status,
+      200,
+    );
+    assertEquals(
+      (await client(
+        liveHome,
+        profilePath,
+        { displayname: 'After archive' },
+        homeToken,
+        'v3',
+        'PUT',
+      )).status,
+      200,
+    );
     const replacementId = 'signed_curve25519:replacement';
     const replacement = { key: publicKey(), fallback: true };
     await signJson(replacement, user, signing, pair.privateKey);
@@ -552,24 +595,26 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
       'current home-owned scopes are applied in the new generation',
       async () => {
         const signal = AbortSignal.timeout(15_000);
-        const scopes = await Promise.allSettled(homeScopes.map(async (kind) => {
-          const stream = `${kind}:${user}`;
-          await restoredEdge.observations.wait(
-            (event) =>
-              homeApplied(stream)(event) &&
-              (kind !== 'domain' || (event.kind === 'applied' &&
-                (event.record.payload as { body: { kind: string } }).body
-                    .kind ===
-                  'domain-bootstrap')),
-            0,
-            (scope) =>
-              scope.peer === 'home' && scope.stream === stream &&
-              scope.incarnation !== spareScope.incarnation,
-            signal,
-          ).catch((cause) => {
-            throw new Error(`no current ${stream} application`, { cause });
-          });
-        }));
+        // The directory cut also depends on the empty membership baseline.
+        const scopes = await Promise.allSettled(
+          [...homeScopes, `to-device:${user}`].map(async (stream) => {
+            await restoredEdge.observations.wait(
+              (event) =>
+                homeApplied(stream)(event) &&
+                (!stream.startsWith('domain:') || (event.kind === 'applied' &&
+                  (event.record.payload as { body: { kind: string } }).body
+                      .kind ===
+                    'domain-bootstrap')),
+              0,
+              (scope) =>
+                scope.peer === 'home' && scope.stream === stream &&
+                scope.incarnation !== spareScope.incarnation,
+              signal,
+            ).catch((cause) => {
+              throw new Error(`no current ${stream} application`, { cause });
+            });
+          }),
+        );
         const missing = scopes.flatMap((scope) =>
           scope.status === 'rejected' ? [scope.reason] : []
         );
@@ -579,6 +624,15 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
             'current home-owned scopes missing',
           );
         }
+        const port = await restoredEdge.port('client');
+        assertEquals(await client(port, profilePath, undefined, token), {
+          status: 200,
+          body: { displayname: 'After archive' },
+        });
+        assertEquals(await client(port, roomNamePath, undefined, token), {
+          status: 200,
+          body: { name: 'After archive' },
+        });
       },
     );
     await t.step(

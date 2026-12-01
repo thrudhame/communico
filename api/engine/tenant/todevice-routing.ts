@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { config } from '#engine/config.ts';
+import { LinkError } from '#engine/facade/protocol.ts';
 import { domainOf, localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
@@ -1264,7 +1265,13 @@ export async function reconcileToDeviceRestore(
     'SELECT incarnation FROM account_auth_publications WHERE localpart=? AND pairing=?',
     [localpart, pairing],
   );
-  if (auth?.incarnation !== incarnation) pending('issuer recovery');
+  if (auth?.incarnation !== incarnation) {
+    throw new LinkError(
+      'LINK_UNAVAILABLE',
+      'to-device restore awaits issuer recovery',
+      503,
+    );
+  }
   const active = new Set(
     (await routingDeviceCreations(conn, localpart)).map(({ id }) => id),
   );

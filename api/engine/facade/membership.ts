@@ -49,8 +49,16 @@ import {
   requireSelectionReady,
 } from './domain-control.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendPairedRecord, type Journal } from './journal.ts';
-import { facadeJournalSourceMatches } from './restore-author.ts';
+import {
+  appendHomeRecord,
+  appendPairedRecord,
+  type Journal,
+} from './journal.ts';
+import {
+  facadeJournalSourceMatches,
+  homeGeneration,
+  homeJournalSourceMatches,
+} from './restore-author.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import {
@@ -186,16 +194,17 @@ export async function membershipExportPrefix(
     incarnation: source.incarnation,
   };
   await requireDomainControl(conn, binding);
+  const generation = await homeGeneration(conn, context.id);
   const [declared] = await conn.query(
     'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-    [context.node, context.id, bootstrapScope(binding)],
+    [context.node, generation, bootstrapScope(binding)],
   );
   if (!declared) return unavailable();
   const [head] = await conn.query(
     "SELECT received FROM facade_streams WHERE peer=? AND direction='out' AND source='home' AND incarnation=? AND stream=?",
     [
       context.node,
-      context.id,
+      generation,
       'membership:@' + localpart + ':' + context.server,
     ],
   );
@@ -362,7 +371,10 @@ export class MembershipOperations {
     if (this.node) {
       const [selected] = await conn.query(
         'SELECT ready,pending_hash FROM facade_scopes WHERE incarnation=? AND scope=?',
-        [context.id, 'auth:@' + localpart + ':' + context.server],
+        [
+          await homeGeneration(conn, context.id),
+          'auth:@' + localpart + ':' + context.server,
+        ],
       );
       requireSelectionReady(
         selected?.ready === 1 && selected.pending_hash === null,
@@ -414,7 +426,7 @@ export class MembershipOperations {
       view.grantRevision !== grant.body.revision ||
       view.source !== peer || record.source !== peer ||
       !(this.node
-        ? record.incarnation === context.id
+        ? await homeJournalSourceMatches(server, context.id, record)
         : await facadeJournalSourceMatches(server, grant, record)) ||
       record.stream !== view.operation.stream ||
       record.operationId !== operationId(view)
@@ -703,15 +715,16 @@ export class MembershipOperations {
       pairing,
     );
     const server = await this.store.server(), unchanged = signingFence(server);
-    const operations = await server.tx(async (conn) => {
+    const { generation, operations } = await server.tx(async (conn) => {
       conn.admit(unchanged);
       await this.selected(conn, grant, localpart);
       await requireDomainControl(conn, binding);
+      const generation = await homeGeneration(conn, pairing);
       await conn.execute(
         'DELETE FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
         [
           grant.body.transcript.body.context.node,
-          pairing,
+          generation,
           bootstrapScope(binding),
         ],
       );
@@ -724,7 +737,10 @@ export class MembershipOperations {
       ) {
         await recordMembershipOperation(conn, String(row.room_id), userId);
       }
-      return await membershipOperations(conn, userId);
+      return {
+        generation,
+        operations: await membershipOperations(conn, userId),
+      };
     });
     // Compute the complete schedule before any append/cut. Historical evidence
     // and current authorship share this journal, so two separate export passes
@@ -740,7 +756,7 @@ export class MembershipOperations {
           : 'membership-history',
         operation,
       });
-      const record = await this.append(view, grant, unchanged, true);
+      const record = await this.append(view, grant, unchanged, generation);
       if (record) records.push(record);
     }
     // Only the completed ordered schedule may declare inventory completeness.
@@ -750,11 +766,12 @@ export class MembershipOperations {
       conn.admit(unchanged);
       await this.selected(conn, grant, localpart);
       await requireDomainControl(conn, binding);
+      if (await homeGeneration(conn, pairing) !== generation) return;
       const [head] = await conn.query(
         "SELECT received FROM facade_streams WHERE peer=? AND direction='out' AND source='home' AND incarnation=? AND stream=?",
         [
           grant.body.transcript.body.context.node,
-          pairing,
+          generation,
           'membership:@' + localpart + ':' + binding.server,
         ],
       );
@@ -762,7 +779,7 @@ export class MembershipOperations {
         'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
         [
           grant.body.transcript.body.context.node,
-          pairing,
+          generation,
           bootstrapScope(binding),
           Number(head?.received ?? 0),
         ],
@@ -775,7 +792,7 @@ export class MembershipOperations {
     view: MembershipView,
     grant: Grant,
     unchanged: CommitCheck,
-    replay = false,
+    bootstrapGeneration?: string,
   ) {
     const server = await this.store.server();
     const context = grant.body.transcript.body.context;
@@ -790,12 +807,20 @@ export class MembershipOperations {
       conn.admit(unchanged);
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
+      const home = await homeGeneration(conn, context.id);
+      if (bootstrapGeneration !== undefined && home !== bootstrapGeneration) {
+        return null;
+      }
+      const generation = this.node ? context.id : home;
       const { kind: _kind, operation: _operation, ...binding } = view;
       const scope = 'membership-export:' + canonicalJson(binding);
-      if (view.kind === 'membership-operation' && !replay) {
+      if (
+        view.kind === 'membership-operation' &&
+        bootstrapGeneration === undefined
+      ) {
         const [current] = await conn.query(
           'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-          [peer, context.id, scope],
+          [peer, generation, scope],
         );
         if (Number(current?.source_cut ?? 0) >= view.operation.sequence) {
           return null;
@@ -834,7 +859,14 @@ export class MembershipOperations {
         });
         let sent = owned ? true : (await conn.query(
           "SELECT 1 FROM facade_records WHERE peer=? AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
-          [peer, view.source, this.node ? view.incarnation : context.id, prior],
+          [
+            peer,
+            view.source,
+            this.node
+              ? home === context.id ? this.node.incarnation : home
+              : home,
+            prior,
+          ],
         )).length > 0;
         if (!sent && this.node && retained.length) {
           // Home may attest a retired source's exact dot. Its authenticated
@@ -844,7 +876,7 @@ export class MembershipOperations {
           const inbound = await conn.query(
             "SELECT record_json FROM facade_records WHERE peer='home' AND direction='in' AND source='home' AND incarnation=? AND stream=? AND json_extract(record_json,'$.payload.body.operation.operationId')=? AND json_extract(record_json,'$.payload.body.operation.semanticKey')=?",
             [
-              context.id,
+              home,
               view.operation.stream,
               predecessor,
               view.operation.semanticKey,
@@ -871,7 +903,8 @@ export class MembershipOperations {
           );
         }
       }
-      const record = await appendPairedRecord(conn, peer, context.id, {
+      const append = this.node ? appendPairedRecord : appendHomeRecord;
+      const record = await append(conn, peer, context.id, {
         source: view.source,
         incarnation: this.node ? this.node.incarnation : context.id,
         stream: view.operation.stream,
@@ -883,7 +916,7 @@ export class MembershipOperations {
       if (view.kind === 'membership-operation') {
         await conn.execute(
           'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=MAX(source_cut,excluded.source_cut)',
-          [peer, context.id, scope, view.operation.sequence],
+          [peer, generation, scope, view.operation.sequence],
         );
       }
       return record;
@@ -907,7 +940,11 @@ export class MembershipOperations {
       await requireDomainControl(conn, binding);
       const [exported] = await conn.query(
         'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-        [peer, context.id, scope],
+        [
+          peer,
+          this.node ? context.id : await homeGeneration(conn, context.id),
+          scope,
+        ],
       );
       const after = Number(exported?.source_cut ?? 0);
       return await membershipOperations(

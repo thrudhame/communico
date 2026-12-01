@@ -8,7 +8,7 @@ import {
 import type { RegisterOperation, RegisterSource } from './registers.ts';
 import type { OwnerControl } from './ownership.ts';
 import { LinkError } from './protocol.ts';
-import { restoreAuthorMatches } from './restore-author.ts';
+import { homeGeneration, restoreAuthorMatches } from './restore-author.ts';
 
 type GrantScope = Pick<OwnerControl, 'pairing' | 'grantRevision'>;
 
@@ -53,7 +53,7 @@ export async function requireAccountExport(
     'SELECT 1 FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
     [
       selection.peer,
-      selection.pairing,
+      await homeGeneration(conn, selection.pairing),
       'auth:@' + selection.localpart + ':' + selection.server,
     ],
   );

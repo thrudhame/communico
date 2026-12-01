@@ -26,7 +26,8 @@ import type { Store } from '#engine/store/index.ts';
 import { onProjected } from '#engine/server/project.ts';
 import { onTenantStream } from '#engine/tenant/streams.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
-import { appendRecord, type Journal, receivedFence } from './journal.ts';
+import { appendHomeRecord, type Journal, receivedFence } from './journal.ts';
+import { homeGeneration, homeJournalSourceMatches } from './restore-author.ts';
 import type { Pairings } from './pairing.ts';
 import { membershipExportPrefix } from './membership.ts';
 import {
@@ -124,6 +125,7 @@ export async function exportDirectoryReplica(
   );
   const db = await store.server();
   return await db.tx(async (conn) => {
+    const generation = await homeGeneration(conn, pairing);
     const rooms = await publishedRoomScopes(conn);
     const [binding] = await conn.query(
       "SELECT node,state,grant_json FROM facade_pairings WHERE id=? AND side='home'",
@@ -168,7 +170,7 @@ export async function exportDirectoryReplica(
     };
     const [prior] = await conn.query(
       "SELECT record_json FROM facade_records WHERE peer=? AND direction='out' AND source='home' AND incarnation=? AND stream='directory' ORDER BY sequence DESC LIMIT 1",
-      [peer, pairing],
+      [peer, generation],
     );
     const previousRecord = prior ? JSON.parse(String(prior.record_json)) : null;
     const previous = previousRecord?.payload;
@@ -180,9 +182,8 @@ export async function exportDirectoryReplica(
     }
     const after = previous ? integer(previous.cut) : 0;
     const cut = after + 1;
-    const record = await appendRecord(conn, peer, {
+    const record = await appendHomeRecord(conn, peer, pairing, {
       source: 'home',
-      incarnation: pairing,
       stream: 'directory',
       type: 'directory-replica',
       version,
@@ -191,7 +192,7 @@ export async function exportDirectoryReplica(
     });
     await conn.execute(
       'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
-      [peer, pairing, 'directory', cut],
+      [peer, generation, 'directory', cut],
     );
     return record;
   });
@@ -347,9 +348,13 @@ export class DirectoryReplicas {
   async appliedPublicRooms() {
     const pairing =
       (await this.pairings.active()).body.transcript.body.context.id;
-    return await this.db.tx((conn) => this.appliedDirectoryAt(conn, pairing), {
-      mode: 'deferred',
-    });
+    return await this.db.tx(
+      async (conn) =>
+        this.appliedDirectoryAt(conn, await homeGeneration(conn, pairing)),
+      {
+        mode: 'deferred',
+      },
+    );
   }
 
   async rankedDirectoryPage(
@@ -361,19 +366,21 @@ export class DirectoryReplicas {
       const grant = await this.pairings.active();
       const pairing = grant.body.transcript.body.context.id;
       return await this.db.tx(async (conn) => {
-        await this.appliedDirectoryAt(conn, pairing);
+        const generation = await homeGeneration(conn, pairing);
+        await this.appliedDirectoryAt(conn, generation);
         const page = await rankedDirectoryPageAt(conn, offset, limit);
         for (const room of page.rooms) {
           const scope = 'room:' + room.id;
-          const held = await this.heldScopeAt(conn, pairing, scope);
+          const held = await this.heldScopeAt(conn, generation, scope);
           if (appliedRoomReady(held)) continue;
           // Only a returned row without a completed room cut needs the
           // inventory's required cut or the locally owned scope fallback.
-          const { view } = await this.snapshotAt(pairing, 'applied', conn);
+          const { view } = await this.snapshotAt(generation, 'applied', conn);
           await this.scopeStateAt(
             conn,
             scope,
             pairing,
+            generation,
             grant.body.revision,
             view.cuts[scope],
             'applied',
@@ -446,7 +453,10 @@ export class DirectoryReplicas {
     const pairing =
       (await this.pairings.active()).body.transcript.body.context.id;
     try {
-      return (await this.snapshotAt(pairing, access)).view;
+      return (await this.snapshotAt(
+        await homeGeneration(this.db, pairing),
+        access,
+      )).view;
     } catch (error) {
       if (error instanceof MatrixError && error.status === 503) return null;
       throw error;
@@ -512,8 +522,9 @@ export class DirectoryReplicas {
   ): Promise<'ready' | 'absent'> {
     const grant = await this.pairings.active();
     const pairing = grant.body.transcript.body.context.id;
-    observe?.(pairing, 'directory');
-    const snapshot = await this.snapshotAt(pairing, access);
+    const generation = await homeGeneration(this.db, pairing);
+    observe?.(generation, 'directory');
+    const snapshot = await this.snapshotAt(generation, access);
     const view = snapshot.view;
     const unavailable = () => {
       throw new MatrixError(503, 'M_UNAVAILABLE', 'replica unavailable');
@@ -524,13 +535,13 @@ export class DirectoryReplicas {
       // An ordinary inventory read does not depend on every received room.
       // Its selected audience prepares each actual room dependency separately.
       if (access === 'applied') return 'ready';
-      observe?.(pairing, 'rooms');
+      observe?.(generation, 'rooms');
       const incoming = await this.db.query(
         "SELECT DISTINCT stream FROM facade_streams WHERE peer='home' AND direction='in' AND source='home' AND incarnation=? AND (stream LIKE 'room:%' OR stream LIKE 'membership:%')",
-        [pairing],
+        [generation],
       );
       const local = await this.db.tx((conn) =>
-        this.localScopesAt(conn, pairing)
+        this.localScopesAt(conn, pairing, generation)
       );
       for (
         const room of new Set([
@@ -550,6 +561,7 @@ export class DirectoryReplicas {
               conn,
               room,
               pairing,
+              generation,
               grant.body.revision,
               view.cuts[room],
               access,
@@ -568,6 +580,7 @@ export class DirectoryReplicas {
         conn,
         scope,
         pairing,
+        generation,
         grant.body.revision,
         view.cuts[scope],
         access,
@@ -610,8 +623,9 @@ export class DirectoryReplicas {
     const received = receivedFence(this.db), authority = signingFence(this.db);
     const grant = await this.pairings.active();
     const pairing = grant.body.transcript.body.context.id;
-    observe?.(pairing, 'directory');
-    const snapshot = await this.snapshotAt(pairing, access);
+    const generation = await homeGeneration(this.db, pairing);
+    observe?.(generation, 'directory');
+    const snapshot = await this.snapshotAt(generation, access);
     const view = snapshot.view;
     const unavailable = (): never => {
       throw new MatrixError(503, 'M_UNAVAILABLE', 'replica unavailable');
@@ -628,7 +642,7 @@ export class DirectoryReplicas {
         ]
       ) {
         localAuth.add(stream);
-        observe?.(pairing, stream);
+        observe?.(generation, stream);
       }
     }
     const checkCurrent = commitCheck(() => {
@@ -638,7 +652,7 @@ export class DirectoryReplicas {
         : ['directory', scope, ...localAuth];
       for (const stream of streams) {
         if (
-          !received('home', { source: 'home', incarnation: pairing, stream })
+          !received('home', { source: 'home', incarnation: generation, stream })
         ) throw new ReplicaAdmissionSuperseded();
       }
     }, authority);
@@ -651,10 +665,13 @@ export class DirectoryReplicas {
         binding?.state !== 'paired' ||
         binding.grant_json !== canonicalJson(grant)
       ) unavailable();
+      if (await homeGeneration(conn, pairing) !== generation) {
+        throw new ReplicaAdmissionSuperseded();
+      }
       if (localUser !== undefined) {
         const [account] = await conn.query(
-          "SELECT ? AS local_join_user,s.stream,s.received,s.received_hash,s.applied,s.applied_hash,v.source_cut,v.ready,v.pending_hash,r.record_json,a.revision AS owner_revision,c.received AS owner_received,c.applied AS owner_applied,c.received_hash AS owner_received_hash,c.applied_hash AS owner_applied_hash FROM facade_streams s LEFT JOIN facade_scopes v ON v.incarnation=s.incarnation AND v.scope=s.stream LEFT JOIN facade_records r ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied LEFT JOIN facade_owner_activation a ON a.pairing=s.incarnation LEFT JOIN facade_streams c ON c.peer=s.peer AND c.direction=s.direction AND c.source=s.source AND c.incarnation=s.incarnation AND c.stream='owner-control' WHERE s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? AND s.stream=?",
-          [localUser, pairing, 'auth:' + localUser],
+          "SELECT ? AS local_join_user,s.stream,s.received,s.received_hash,s.applied,s.applied_hash,v.source_cut,v.ready,v.pending_hash,r.record_json,a.revision AS owner_revision,c.received AS owner_received,c.applied AS owner_applied,c.received_hash AS owner_received_hash,c.applied_hash AS owner_applied_hash FROM facade_streams s LEFT JOIN facade_scopes v ON v.incarnation=s.incarnation AND v.scope=s.stream LEFT JOIN facade_records r ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied LEFT JOIN facade_owner_activation a ON a.pairing=? LEFT JOIN facade_streams c ON c.peer=s.peer AND c.direction=s.direction AND c.source=s.source AND c.incarnation=s.incarnation AND c.stream='owner-control' WHERE s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? AND s.stream=?",
+          [localUser, pairing, generation, 'auth:' + localUser],
         );
         if (
           !account ||
@@ -665,7 +682,11 @@ export class DirectoryReplicas {
             this.self,
           )
         ) {
-          const pending = pendingAccount(account, pairing, 'auth:' + localUser);
+          const pending = pendingAccount(
+            account,
+            generation,
+            'auth:' + localUser,
+          );
           if (pending) throw pending;
           unavailable();
         }
@@ -675,6 +696,7 @@ export class DirectoryReplicas {
           conn,
           membership,
           pairing,
+          generation,
           grant.body.revision,
           view.cuts[membership],
         );
@@ -683,6 +705,7 @@ export class DirectoryReplicas {
         conn,
         scope,
         pairing,
+        generation,
         grant.body.revision,
         view.cuts[scope],
         access,
@@ -716,12 +739,19 @@ export class DirectoryReplicas {
   /** Selection comes from the authenticated account stream, initiation from
    * the room-first projection. A received replica or an arbitrary room file
    * supplies neither a local initiation nor a selected-account grant. */
-  private async localScopesAt(conn: Conn, pairing: string, roomId?: string) {
+  private async localScopesAt(
+    conn: Conn,
+    pairing: string,
+    generation: string,
+    roomId?: string,
+  ) {
     if (config().facade.phase !== 'f2') return [];
     return await conn.query(
-      "SELECT DISTINCT e.room,e.local_join_user,s.stream,s.received,s.received_hash,s.applied,s.applied_hash,v.source_cut,v.ready,v.pending_hash,r.record_json,a.revision AS owner_revision,c.received AS owner_received,c.applied AS owner_applied,c.received_hash AS owner_received_hash,c.applied_hash AS owner_applied_hash FROM event_index e JOIN facade_streams s ON s.stream='auth:'||e.local_join_user AND s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? LEFT JOIN facade_scopes v ON v.incarnation=s.incarnation AND v.scope=s.stream LEFT JOIN facade_records r ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied LEFT JOIN facade_owner_activation a ON a.pairing=s.incarnation LEFT JOIN facade_streams c ON c.peer=s.peer AND c.direction=s.direction AND c.source=s.source AND c.incarnation=s.incarnation AND c.stream='owner-control' WHERE e.local_join_user IS NOT NULL AND e.standing='accepted' AND e.grounding='grounded'" +
+      "SELECT DISTINCT e.room,e.local_join_user,s.stream,s.received,s.received_hash,s.applied,s.applied_hash,v.source_cut,v.ready,v.pending_hash,r.record_json,a.revision AS owner_revision,c.received AS owner_received,c.applied AS owner_applied,c.received_hash AS owner_received_hash,c.applied_hash AS owner_applied_hash FROM event_index e JOIN facade_streams s ON s.stream='auth:'||e.local_join_user AND s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? LEFT JOIN facade_scopes v ON v.incarnation=s.incarnation AND v.scope=s.stream LEFT JOIN facade_records r ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied LEFT JOIN facade_owner_activation a ON a.pairing=? LEFT JOIN facade_streams c ON c.peer=s.peer AND c.direction=s.direction AND c.source=s.source AND c.incarnation=s.incarnation AND c.stream='owner-control' WHERE e.local_join_user IS NOT NULL AND e.standing='accepted' AND e.grounding='grounded'" +
         (roomId === undefined ? '' : ' AND e.room=?'),
-      roomId === undefined ? [pairing] : [pairing, roomId],
+      roomId === undefined
+        ? [generation, pairing]
+        : [generation, pairing, roomId],
     );
   }
 
@@ -737,14 +767,15 @@ export class DirectoryReplicas {
     conn: Conn,
     scope: string,
     pairing: string,
+    generation: string,
     grantRevision: number,
     required?: number,
     access: ScopeAccess = 'current',
     localAuth?: Set<string>,
     observe?: ObserveCut,
   ): Promise<'ready' | 'absent'> {
-    observe?.(pairing, scope);
-    const held = await this.heldScopeAt(conn, pairing, scope);
+    observe?.(generation, scope);
+    const held = await this.heldScopeAt(conn, generation, scope);
     if (scope.startsWith('membership:')) {
       // Membership's exact application receipt precedes journal completion; it
       // has no facade_scopes row. An absent stream proves only declared zero.
@@ -761,7 +792,7 @@ export class DirectoryReplicas {
           pendingSuffix(held) || Number(held?.applied ?? 0) < (required ?? 0)
         ) {
           throw new ReplicaCutPending(
-            pairing,
+            generation,
             scope,
             !pendingSuffix(held),
             Number(held?.applied ?? 0),
@@ -786,7 +817,7 @@ export class DirectoryReplicas {
         pendingSuffix(held) || Number(held?.source_cut ?? 0) < (required ?? 0)
       ) {
         throw new ReplicaCutPending(
-          pairing,
+          generation,
           scope,
           !pendingSuffix(held),
           Number(held?.applied ?? 0),
@@ -795,9 +826,14 @@ export class DirectoryReplicas {
       throw new MatrixError(503, 'M_UNAVAILABLE', 'replica unavailable');
     }
     if (scope.startsWith('room:')) {
-      const local = await this.localScopesAt(conn, pairing, scope.slice(5));
-      if (local.length) observe?.(pairing, 'owner-control');
-      for (const row of local) observe?.(pairing, String(row.stream));
+      const local = await this.localScopesAt(
+        conn,
+        pairing,
+        generation,
+        scope.slice(5),
+      );
+      if (local.length) observe?.(generation, 'owner-control');
+      for (const row of local) observe?.(generation, String(row.stream));
       for (const row of local) {
         if (!selectedAccountScope(row, pairing, grantRevision, this.self)) {
           continue;
@@ -808,7 +844,7 @@ export class DirectoryReplicas {
       }
       if (local.length) {
         const pending = local.map((row) =>
-          pendingAccount(row, pairing, String(row.stream))
+          pendingAccount(row, generation, String(row.stream))
         );
         const next = pending.find((cut) => cut && !cut.needsHome) ??
           pending.find((cut) => cut);
@@ -846,7 +882,7 @@ export class DirectoryReplicas {
     const grant = await this.pairings.active();
     const context = grant.body.transcript.body.context;
     if (
-      record.source !== 'home' || record.incarnation !== context.id ||
+      !await homeJournalSourceMatches(this.db, context.id, record) ||
       context.server !== this.self || stream.stream !== 'directory'
     ) {
       throw new LinkError(
@@ -866,7 +902,8 @@ export class DirectoryReplicas {
           );
           if (
             binding?.state !== 'paired' ||
-            Number(binding.revision) !== grant.body.revision
+            Number(binding.revision) !== grant.body.revision ||
+            !await homeJournalSourceMatches(conn, context.id, current)
           ) {
             throw new LinkError(
               'LINK_UNPAIRED',
@@ -876,7 +913,7 @@ export class DirectoryReplicas {
           }
           const [prior] = await conn.query(
             "SELECT source_cut FROM facade_scopes WHERE incarnation=? AND scope='directory'",
-            [context.id],
+            [stream.incarnation],
           );
           if (
             (prior ? Number(prior.source_cut) : 0) !== after ||
@@ -892,11 +929,11 @@ export class DirectoryReplicas {
           await installKeys(conn);
           await conn.execute(
             'INSERT INTO directory_rank_replica(pairing,source_cut,public_rooms) VALUES(?,?,?) ON CONFLICT(pairing) DO UPDATE SET source_cut=excluded.source_cut,public_rooms=excluded.public_rooms',
-            [context.id, cut, view.publicRooms ? 1 : 0],
+            [stream.incarnation, cut, view.publicRooms ? 1 : 0],
           );
           await conn.execute(
             "INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,'directory',?,1,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=1,pending_hash=NULL",
-            [context.id, cut],
+            [stream.incarnation, cut],
           );
           return { cut };
         }),
