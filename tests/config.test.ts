@@ -99,6 +99,8 @@ batchmaxitems = 1000
 
 [wellknown]
 client = ""
+clientextra = "{}"
+clientmaxage = 3600
 identity = ""
 [wellknown.support]
 page = ""
@@ -177,6 +179,7 @@ cacerts = []
 keyvalidityhours = 168
 keychange = "warn"
 mode = "open"
+serveserverwellknown = false
 wellknown = ""
 wellknownmaxage = 86400
 connectms = 5000
@@ -349,6 +352,44 @@ Deno.test('discovery, TURN and whois settings layer by leaf and reject invalid e
           .some((p) =>
             p.includes('turn.ttl') && p.includes('COMMUNICO_TURN_TTL')
           ),
+      );
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('well-known extra content is a JSON object and layers as one leaf', async () => {
+  const dir = await writeTree({
+    'defaults/communico.toml': FULL,
+    'config/communico.toml':
+      `[wellknown]\nclientextra='{"org.example.local":true}'\n`,
+  });
+  const paths = {
+    defaultsPath: dir + '/defaults/communico.toml',
+    configPath: dir + '/config/communico.toml',
+  };
+  try {
+    assertEquals(
+      loadConfig({ ...paths, env: {} }).config.wellknown.clientextra,
+      '{"org.example.local":true}',
+    );
+    const result = loadConfig({
+      ...paths,
+      env: {
+        COMMUNICO_WELLKNOWN_CLIENTEXTRA: '{"org.example.env":[0]}',
+        COMMUNICO_FEDERATION_SERVESERVERWELLKNOWN: 'true',
+      },
+    });
+    assertEquals(
+      result.config.wellknown.clientextra,
+      '{"org.example.env":[0]}',
+    );
+    assertEquals(result.config.federation.serveserverwellknown, true);
+    for (const value of ['{', 'null', '[]', 'true', '']) {
+      assert(
+        loadFail({ ...paths, env: { COMMUNICO_WELLKNOWN_CLIENTEXTRA: value } })
+          .some((p) => p.includes('COMMUNICO_WELLKNOWN_CLIENTEXTRA')),
       );
     }
   } finally {
@@ -973,7 +1014,7 @@ Deno.test('public directory settings use complete defaults and strict leaf-wise 
   }
 });
 
-Deno.test('151 leaves total across the sections (the surface tripwire)', async () => {
+Deno.test('154 leaves total across the sections (the surface tripwire)', async () => {
   const dir = await writeTree({ 'defaults/communico.toml': FULL });
   const loaded = loadConfig({
     defaultsPath: `${dir}/defaults/communico.toml`,
@@ -996,7 +1037,7 @@ Deno.test('151 leaves total across the sections (the surface tripwire)', async (
     ['admin', 2],
     ['backup', 2],
     ['facade', 24],
-    ['wellknown', 7],
+    ['wellknown', 9],
     ['turn', 5],
     ['matrixrtc', 1],
     ['directory', 1],
@@ -1013,11 +1054,11 @@ Deno.test('151 leaves total across the sections (the surface tripwire)', async (
     ['store', 5],
     ['preview', 4],
     ['egress', 2],
-    ['federation', 35],
+    ['federation', 36],
   ]);
   assertEquals(
     counts.reduce((total, [, n]) => total + n, 0),
-    151,
+    154,
     'the whole config surface includes discovery, TURN, HTTP administrators, backup and facade role',
   );
 });

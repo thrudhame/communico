@@ -101,6 +101,11 @@ batchmaxitems = 1000
 # Public client API base URL; empty disables /.well-known/matrix/client (404).
 # Explicit URL, independent of federation.enabled. COMMUNICO_WELLKNOWN_CLIENT
 client = ""
+# Extra public client discovery properties as a JSON object (one config leaf).
+# COMMUNICO_WELLKNOWN_CLIENTEXTRA
+clientextra = "{}"
+# Cache-Control max-age (seconds). COMMUNICO_WELLKNOWN_CLIENTMAXAGE
+clientmaxage = 3600
 # Optional identity-server base URL, discovery only. COMMUNICO_WELLKNOWN_IDENTITY
 identity = ""
 
@@ -399,8 +404,11 @@ keychange = "warn"
 # only servers in federation_peers; strangers get 403 and a pending row.
 # COMMUNICO_FEDERATION_MODE
 mode = "open"
-# Value served at /.well-known/matrix/server as m.server; empty = not
-# served (404). COMMUNICO_FEDERATION_WELLKNOWN
+# Serve /.well-known/matrix/server, defaulting to server.name on port 443
+# when no port is given. COMMUNICO_FEDERATION_SERVESERVERWELLKNOWN
+serveserverwellknown = false
+# Explicit m.server target (host:port). For compatibility, an explicit
+# target also opts in when federation.enabled=true. COMMUNICO_FEDERATION_WELLKNOWN
 wellknown = ""
 # Cache-Control max-age (seconds) on our own /.well-known answer.
 # COMMUNICO_FEDERATION_WELLKNOWNMAXAGE
