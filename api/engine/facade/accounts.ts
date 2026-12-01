@@ -30,7 +30,8 @@ import {
 import { captureErasureCuts } from '#engine/tenant/erasure.ts';
 import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
 import { applyLinkApplication } from '#engine/tenant/link-applications.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import { appendFacadeRecord, appendRecord, type Journal } from './journal.ts';
+import { facadeJournalSourceMatches } from './restore-author.ts';
 import type { OwnerControls } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import type { NodeIdentity } from './identity.ts';
@@ -246,7 +247,7 @@ export async function exportSessionAuthority(
   return await (await store.server()).tx(async (conn) => {
     await assertBinding(conn, grant, 'facade');
     await requireControl(conn, body);
-    return await appendRecord(conn, 'home', {
+    return await appendFacadeRecord(conn, context.id, {
       source: node.node,
       incarnation: node.incarnation,
       stream: 'authority:@' + localpart + ':' + tenant.serverName,
@@ -431,7 +432,11 @@ export class AccountSnapshots {
       view.source !== context.node ||
       view.incarnation !== transcript.incarnation ||
       record.source !== view.source ||
-      record.incarnation !== view.incarnation ||
+      !await facadeJournalSourceMatches(
+        await this.store.server(),
+        grant,
+        record,
+      ) ||
       record.stream !== 'authority:@' + view.localpart + ':' + view.server
     ) {
       mismatch('session authority differs from enrolled source or scope');

@@ -11,7 +11,8 @@ import type { Store } from '#engine/store/index.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { domainOf } from '#engine/ids.ts';
 import { onProjected } from '#engine/server/project.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import { appendPairedRecord, type Journal } from './journal.ts';
+import { activeRestoreAuthor } from './restore-author.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import { applyReplicaScope } from './scopes.ts';
 import { requireSelectionReady } from './domain-control.ts';
@@ -88,9 +89,11 @@ export async function exportRoomReplica(
     const incarnation = reverse
       ? grant.body.transcript.body.incarnation
       : pairing;
+    const restore = reverse ? await activeRestoreAuthor(db, pairing) : null;
+    const generation = restore?.body.incarnation ?? pairing;
     const [prior] = await db.query(
       'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-      [peer, pairing, scope],
+      [peer, generation, scope],
     );
     const after = prior ? Number(prior.source_cut) : 0;
     const manifest = await exportReplicaRoom(
@@ -116,12 +119,19 @@ export async function exportRoomReplica(
           403,
         );
       }
+      if (
+        reverse &&
+        (await activeRestoreAuthor(conn, pairing))?.body.epoch !==
+          restore?.body.epoch
+      ) {
+        return null;
+      }
       const [current] = await conn.query(
         'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-        [peer, pairing, scope],
+        [peer, generation, scope],
       );
       if ((current ? Number(current.source_cut) : 0) !== after) return null;
-      const record = await appendRecord(conn, peer, {
+      const record = await appendPairedRecord(conn, peer, pairing, {
         source,
         incarnation,
         stream: scope,
@@ -129,12 +139,12 @@ export async function exportRoomReplica(
         version: wireVersion,
         operationId: wireVersion === 1
           ? `room:${pairing}:${room.id}:${manifest.cut}`
-          : `room:${pairing}:${source}:${room.id}:${manifest.cut}`,
+          : `room:${generation}:${source}:${room.id}:${manifest.cut}`,
         payload: { kind: 'room-replica', manifest },
       });
       await conn.execute(
         'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
-        [peer, pairing, scope, manifest.cut],
+        [peer, generation, scope, manifest.cut],
       );
       return record;
     });

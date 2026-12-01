@@ -8,6 +8,7 @@ import type { Pairings } from './pairing.ts';
 import { LinkError, type LinkRecord, type Stream } from './protocol.ts';
 import { verificationFence } from './signing-authority.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
+import { facadeJournalSourceMatches } from './restore-author.ts';
 
 export async function applyReplicaScope(options: {
   db: Database;
@@ -47,11 +48,14 @@ export async function applyReplicaScope(options: {
   const context = grant.body.transcript.body.context;
   const peer = connection ? context.node : 'home';
   const source = peer;
-  const incarnation = connection
-    ? grant.body.transcript.body.incarnation
+  const incarnation = stream.incarnation;
+  const enrolled = grant.body.transcript.body.incarnation;
+  const scopeGeneration = connection && incarnation !== enrolled
+    ? incarnation
     : context.id;
   if (
     (connection && context.id !== options.pairing) ||
+    (!connection && incarnation !== context.id) ||
     prefix.some((entry, index) =>
       entry.record.source !== source ||
       entry.record.incarnation !== incarnation ||
@@ -77,6 +81,13 @@ export async function applyReplicaScope(options: {
       Number(binding.revision) !== grant.body.revision ||
       binding.grant_json !== canonicalJson(grant)
     ) throw new LinkError('LINK_UNPAIRED', 'replica grant changed', 403);
+    if (connection && !await facadeJournalSourceMatches(conn, grant, record)) {
+      throw new LinkError(
+        'LINK_IDENTITY_MISMATCH',
+        'replica source differs',
+        403,
+      );
+    }
     await options.authorize?.(conn);
   };
   const admit = verificationFence(db);
@@ -85,7 +96,7 @@ export async function applyReplicaScope(options: {
     await checkGrant(conn);
     const [prior] = await conn.query(
       'SELECT source_cut,pending_hash FROM facade_scopes WHERE incarnation=? AND scope=?',
-      [context.id, scope],
+      [scopeGeneration, scope],
     );
     if (
       (prior ? Number(prior.source_cut) : 0) !== after ||
@@ -99,7 +110,7 @@ export async function applyReplicaScope(options: {
     await conn.execute(
       'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,0,?) ON CONFLICT(incarnation,scope) DO UPDATE SET ready=0,pending_hash=excluded.pending_hash WHERE ' +
         changedColumns('facade_scopes', 'ready', 'pending_hash'),
-      [context.id, scope, after, record.hash],
+      [scopeGeneration, scope, after, record.hash],
     );
   });
   const result = await options.apply(admit);
@@ -116,7 +127,7 @@ export async function applyReplicaScope(options: {
       const ready = options.ready ? await options.ready(conn) : true;
       const changed = await conn.execute(
         'UPDATE facade_scopes SET source_cut=?,ready=?,pending_hash=NULL WHERE incarnation=? AND scope=? AND source_cut=? AND pending_hash=?',
-        [cut, ready ? 1 : 0, context.id, scope, after, record.hash],
+        [cut, ready ? 1 : 0, scopeGeneration, scope, after, record.hash],
       );
       if (changed !== 1) {
         throw new LinkError(

@@ -39,7 +39,8 @@ import {
   requireSelectionReady,
 } from './domain-control.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import { appendPairedRecord, type Journal } from './journal.ts';
+import { facadeJournalSourceMatches } from './restore-author.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import { integer, LinkError, object, type Stream, text } from './protocol.ts';
@@ -429,9 +430,9 @@ export class ToDeviceOperations {
         if (current && Number(current.source_cut) >= operation.sequence) {
           return null;
         }
-        const record = await appendRecord(conn, peer, {
+        const record = await appendPairedRecord(conn, peer, context.id, {
           source: view.source,
-          incarnation: this.node ? view.incarnation : context.id,
+          incarnation: this.node ? this.node.incarnation : context.id,
           stream: streamName(localpart, view.server),
           type: 'to-device',
           version: 1,
@@ -502,8 +503,13 @@ export class ToDeviceOperations {
       view.grantRevision !== grant.body.revision ||
       view.source !== peer || peer !== (this.node ? 'home' : context.node) ||
       record.source !== peer ||
-      record.incarnation !==
-        (this.node ? context.id : grant.body.transcript.body.incarnation) ||
+      !(this.node
+        ? record.incarnation === context.id
+        : await facadeJournalSourceMatches(
+          await this.store.server(),
+          grant,
+          record,
+        )) ||
       record.stream !== streamName(view.localpart, view.server) ||
       record.operationId !== operationId(view)
     ) {

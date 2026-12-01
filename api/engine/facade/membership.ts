@@ -49,7 +49,8 @@ import {
   requireSelectionReady,
 } from './domain-control.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import { appendPairedRecord, type Journal } from './journal.ts';
+import { facadeJournalSourceMatches } from './restore-author.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import {
@@ -412,8 +413,9 @@ export class MembershipOperations {
       view.pairing !== context.id ||
       view.grantRevision !== grant.body.revision ||
       view.source !== peer || record.source !== peer ||
-      record.incarnation !==
-        (this.node ? context.id : grant.body.transcript.body.incarnation) ||
+      !(this.node
+        ? record.incarnation === context.id
+        : await facadeJournalSourceMatches(server, grant, record)) ||
       record.stream !== view.operation.stream ||
       record.operationId !== operationId(view)
     ) mismatch('membership record differs from enrolled source or scope');
@@ -869,9 +871,9 @@ export class MembershipOperations {
           );
         }
       }
-      const record = await appendRecord(conn, peer, {
+      const record = await appendPairedRecord(conn, peer, context.id, {
         source: view.source,
-        incarnation: this.node ? view.incarnation : context.id,
+        incarnation: this.node ? this.node.incarnation : context.id,
         stream: view.operation.stream,
         type: 'membership-operation',
         version: 1,

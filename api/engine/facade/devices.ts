@@ -64,7 +64,8 @@ import {
   requireDomainControl,
 } from './domain-control.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import { appendPairedRecord, type Journal } from './journal.ts';
+import { facadeJournalSourceMatches } from './restore-author.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import {
@@ -340,14 +341,20 @@ export class DeviceOperations {
     grant: Grant,
     peer: string,
   ) {
-    const { context, incarnation, key } = grant.body.transcript.body;
+    const { context, key } = grant.body.transcript.body;
     if (
       view.kind !== record.type || view.server !== context.server ||
       view.pairing !== context.id ||
       view.grantRevision !== grant.body.revision ||
       view.source !== peer || peer !== (this.node ? 'home' : context.node) ||
       record.source !== peer ||
-      record.incarnation !== (this.node ? context.id : incarnation) ||
+      !(this.node
+        ? record.incarnation === context.id
+        : await facadeJournalSourceMatches(
+          await this.store.server(),
+          grant,
+          record,
+        )) ||
       record.stream !== streamName(view.kind, view.localpart, view.server) ||
       record.operationId !== operationId(view)
     ) mismatch('device record differs from enrolled source or scope');
@@ -619,21 +626,26 @@ export class DeviceOperations {
     return await (await this.store.server()).tx(async (conn) => {
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
-      return await appendRecord(conn, this.node ? 'home' : context.node, {
-        source: view.source,
-        incarnation: this.node ? view.incarnation : context.id,
-        stream: streamName(view.kind, view.localpart, view.server),
-        type: view.kind,
-        // Existing historical envelopes keep their original immutable record
-        // version. Only the extended manifest/publication history requires v2.
-        version: view.kind === 'key-bootstrap' ||
-            (view.kind === 'key-history' &&
-              view.keyKind === 'device-publication')
-          ? 2
-          : 1,
-        operationId: operationId(view),
-        payload: signed,
-      });
+      return await appendPairedRecord(
+        conn,
+        this.node ? 'home' : context.node,
+        context.id,
+        {
+          source: view.source,
+          incarnation: this.node ? this.node.incarnation : context.id,
+          stream: streamName(view.kind, view.localpart, view.server),
+          type: view.kind,
+          // Existing historical envelopes keep their original immutable record
+          // version. Only the extended manifest/publication history requires v2.
+          version: view.kind === 'key-bootstrap' ||
+              (view.kind === 'key-history' &&
+                view.keyKind === 'device-publication')
+            ? 2
+            : 1,
+          operationId: operationId(view),
+          payload: signed,
+        },
+      );
     });
   }
 

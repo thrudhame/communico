@@ -58,7 +58,8 @@ import {
   installForgetInventory,
 } from '#engine/server/membership.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import { appendPairedRecord, type Journal } from './journal.ts';
+import { facadeJournalSourceMatches } from './restore-author.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import {
@@ -465,9 +466,9 @@ export class DomainOperations {
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
       const peer = this.node ? 'home' : context.node;
-      const record = await appendRecord(conn, peer, {
+      const record = await appendPairedRecord(conn, peer, context.id, {
         source: view.source,
-        incarnation: this.node ? view.incarnation : context.id,
+        incarnation: this.node ? this.node.incarnation : context.id,
         stream: streamName(view.localpart, context.server),
         type: 'domain-operation',
         version,
@@ -875,8 +876,13 @@ export class DomainOperations {
       view.server !== context.server || view.pairing !== context.id ||
       view.grantRevision !== grant.body.revision || view.source !== sender ||
       record.source !== sender ||
-      record.incarnation !==
-        (this.node ? context.id : grant.body.transcript.body.incarnation) ||
+      !(this.node
+        ? record.incarnation === context.id
+        : await facadeJournalSourceMatches(
+          await this.store.server(),
+          grant,
+          record,
+        )) ||
       record.stream !== streamName(view.localpart, view.server) ||
       record.operationId !== operationId(view)
     ) {

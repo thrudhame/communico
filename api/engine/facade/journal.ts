@@ -226,6 +226,18 @@ export async function appendFacadeRecord(
 }
 
 /** May be composed into the owning server projection transaction. */
+export async function appendPairedRecord(
+  conn: Conn,
+  peer: string,
+  pairing: string,
+  input: Append,
+): Promise<LinkRecord> {
+  return peer === 'home'
+    ? await appendFacadeRecord(conn, pairing, input)
+    : await appendRecord(conn, peer, input);
+}
+
+/** Append in a specific transport stream. */
 export async function appendRecord(
   conn: Conn,
   peer: string,

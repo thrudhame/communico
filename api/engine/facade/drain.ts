@@ -27,6 +27,7 @@ import {
 } from './mailbox.ts';
 import type { Journal } from './journal.ts';
 import type { Pairings } from './pairing.ts';
+import { facadeJournalSourceMatches } from './restore-author.ts';
 import { LinkError, object, type Stream, text } from './protocol.ts';
 
 export class HomeIngress {
@@ -58,8 +59,7 @@ export class HomeIngress {
     const binding = await pairings.connection(pairing);
     if (
       binding.state !== 'paired' || !binding.grant ||
-      record.source !== peer || binding.context.node !== peer ||
-      record.incarnation !== binding.transcript?.body.incarnation
+      record.source !== peer || binding.context.node !== peer
     ) {
       throw new LinkError(
         'LINK_IDENTITY_MISMATCH',
@@ -139,7 +139,8 @@ export class HomeIngress {
         400,
       );
     }
-    const revision = binding.grant.body.revision;
+    const grant = binding.grant, revision = grant.body.revision;
+    const enrolled = grant.body.transcript.body.incarnation;
     const checkBinding = async (conn: Conn) => {
       const [row] = await conn.query(
         "SELECT state,revision FROM facade_pairings WHERE id=? AND side='home'",
@@ -147,6 +148,13 @@ export class HomeIngress {
       );
       if (row?.state !== 'paired' || Number(row.revision) !== revision) {
         throw new LinkError('LINK_UNPAIRED', 'ingress grant changed', 403);
+      }
+      if (!await facadeJournalSourceMatches(conn, grant, record)) {
+        throw new LinkError(
+          'LINK_IDENTITY_MISMATCH',
+          'ingress source differs',
+          403,
+        );
       }
     };
     await this.db.tx(async (conn) => {
@@ -181,7 +189,7 @@ export class HomeIngress {
             pairing,
             revision,
             peer,
-            record.incarnation,
+            enrolled,
             phase,
           ],
         );
@@ -250,8 +258,22 @@ export class HomeIngress {
               // grant. Only the verified reverse bootstrap's completed journal
               // cut grants ingress, never mere room-file presence or receipt.
               const [imported] = await conn.query(
-                "SELECT r.record_json FROM facade_streams s JOIN facade_scopes v ON v.incarnation=? AND v.scope=s.stream JOIN facade_records r ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied WHERE s.peer=? AND s.direction='in' AND s.source=? AND s.incarnation=? AND s.stream=? AND s.applied>0 AND s.received=s.applied AND s.received_hash=s.applied_hash AND v.ready=1 AND v.pending_hash IS NULL AND v.source_cut>0",
-                [pairing, peer, peer, record.incarnation, name],
+                `SELECT r.record_json FROM facade_streams s
+                   JOIN facade_scopes v ON v.incarnation=CASE WHEN s.incarnation=? THEN ? ELSE s.incarnation END AND v.scope=s.stream
+                   JOIN facade_records r ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied
+                  WHERE s.peer=? AND s.direction='in' AND s.source=? AND s.stream=? AND s.applied>0 AND s.received=s.applied AND s.received_hash=s.applied_hash AND v.ready=1 AND v.pending_hash IS NULL AND v.source_cut>0
+                    AND (s.incarnation=? OR EXISTS (SELECT 1 FROM facade_restore_authors a WHERE a.pairing=? AND a.grant_revision=? AND a.node=s.source AND a.enrolled_incarnation=? AND a.incarnation=s.incarnation))`,
+                [
+                  enrolled,
+                  pairing,
+                  peer,
+                  peer,
+                  name,
+                  enrolled,
+                  pairing,
+                  revision,
+                  enrolled,
+                ],
               );
               if (!imported) return undefined;
               const applied = JSON.parse(String(imported.record_json));

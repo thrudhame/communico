@@ -190,6 +190,24 @@ export async function restoreAuthorMatches(
   return !!row;
 }
 
+/** Validate journal placement independently of the enclosed author's identity.
+ * The link fences live and sealed streams; owners still require their grant. */
+export async function facadeJournalSourceMatches(
+  conn: Query,
+  grant: Grant,
+  record: { source: string; incarnation: string },
+) {
+  const { context, incarnation } = grant.body.transcript.body;
+  return record.source === context.node && await restoreAuthorMatches(
+    conn,
+    context.id,
+    grant.body.revision,
+    context.node,
+    incarnation,
+    record.incarnation,
+  );
+}
+
 /** Allocate in the live author namespace but leave device, account and grant
  * routing on the given enrolled owner. Home never changes its own authorship. */
 export async function localAuthorIncarnation(
