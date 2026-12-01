@@ -301,7 +301,11 @@ export async function prepareRoom(
     if (event.type !== 'm.room.encryption') continue;
     const parsed = parsePowerLevels(effectivePower, spec);
     if (!parsed.ok) {
-      throw encryptionError('Invalid power levels before encryption');
+      throw new MatrixError(
+        400,
+        'M_BAD_JSON',
+        'Invalid power levels before encryption',
+      );
     }
     const level = spec.creatorsHaveInfinitePower
       ? Infinity

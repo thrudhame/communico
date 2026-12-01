@@ -129,10 +129,9 @@ test('knock authentication, room version, strict encryption, rejection and sync 
   );
   setConfigForTests({ encryption: { allowunencryptedjoining: false } });
   try {
-    assertEquals(
-      (await call('knock/' + encoded, guest.access_token!)).status,
-      400,
-    );
+    const knock = await call('knock/' + encoded, guest.access_token!);
+    assertEquals(knock.status, 403);
+    assertEquals(knock.body.errcode, 'M_FORBIDDEN');
     const refused = await call('sync', guest.access_token!, undefined, 'GET');
     assertEquals(refused.body.rooms.knock[id], undefined);
   } finally {

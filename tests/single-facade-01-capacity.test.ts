@@ -246,12 +246,21 @@ Deno.test('facade capacity review: register only verified cache before recovery 
       fix.close();
     }
     await t.step(
-      'unreservable open reports retryable pressure without cache deletion',
+      'physical exhaustion at native open reports pressure without cache deletion',
       async () => {
         // Force the native open to need an inode, without discarding any WAL
         // records. Restore the fixture for the clean-reopen case below.
         assertEquals((await Deno.stat(files.wal)).size, 0);
         await Deno.rename(files.wal, `${tls.dir}/saved-wal`);
+        const open = Turso.prototype.open;
+        Turso.prototype.open = function (path, ceiling) {
+          if (path === files.database && ceiling?.creates) {
+            return Promise.reject(
+              new StoreError(13, 'simulated disk full', ''),
+            );
+          }
+          return open.call(this, path, ceiling);
+        };
         try {
           configure(usage - MiB / 2);
           await assertRejects(
@@ -263,23 +272,82 @@ Deno.test('facade capacity review: register only verified cache before recovery 
           assertEquals(recovered, false);
           assertEquals((await Deno.stat(blobPath)).size, MiB);
         } finally {
+          Turso.prototype.open = open;
           await Deno.rename(`${tls.dir}/saved-wal`, files.wal);
         }
       },
     );
     await t.step(
-      'a clean store can reclaim indexed cache for startup work',
+      'software pressure does not evict verified cache during startup recovery',
       async () => {
         configure(usage - MiB / 2);
         await start();
         assertEquals(recovered, true);
-        await assertRejects(() => Deno.stat(blobPath), Deno.errors.NotFound);
+        assertEquals((await Deno.stat(blobPath)).size, MiB);
       },
     );
   } finally {
     writeDuringStartup = undefined;
     setConfigForTests({});
     await tls.close();
+  }
+});
+
+Deno.test('facade capacity: startup claims stay physical, accounted and scoped', async () => {
+  const root = await Deno.makeTempDir();
+  const filler = `${root}/filler`;
+  const sidecar = `${root}/sidecar`;
+  const budget = 128 * 1024;
+  let freeBytes = 0;
+  let freeInodes = 0;
+  const probe = () => ({
+    device: 'test-disk',
+    totalBytes: MiB,
+    blockSize: 4096,
+    freeInodes,
+    freeBytes,
+  });
+  const capacity = new Capacity([root], budget, probe);
+  const create = () =>
+    capacity.withMetadata(sidecar, 1, async () => {
+      await Deno.writeFile(sidecar, new Uint8Array(4096).fill(1));
+    });
+  const resume = Promise.withResolvers<void>();
+  const opened = Promise.withResolvers<void>();
+  let detached: Promise<void> | undefined;
+  try {
+    await Deno.writeFile(filler, new Uint8Array(budget).fill(1));
+    const before = (await capacity.status()).overBudgetBytes;
+    await capacity.duringStartup(async () => {
+      await assertRejects(create, StoragePressureError);
+      freeInodes = 10;
+      await assertRejects(create, StoragePressureError);
+      freeInodes = 0;
+      freeBytes = MiB;
+      await assertRejects(create, StoragePressureError);
+    });
+    await assertRejects(() => Deno.stat(sidecar), Deno.errors.NotFound);
+    freeInodes = 10;
+    const startup = capacity.duringStartup(async () => {
+      detached = opened.promise.then(create);
+      resume.resolve();
+      await create();
+    });
+    await resume.promise;
+    await assertRejects(
+      create,
+      StoragePressureError,
+      'Storage capacity exhausted',
+    );
+    await startup;
+    opened.resolve();
+    await assertRejects(() => detached!, StoragePressureError);
+    assertEquals((await capacity.status()).overBudgetBytes, before + 4096);
+    await capacity.remove(filler);
+    await create();
+    assertEquals((await capacity.status()).overBudgetBytes, 0);
+  } finally {
+    await Deno.remove(root, { recursive: true });
   }
 });
 
@@ -2427,7 +2495,7 @@ Deno.test('facade capacity: authenticated mTLS admission preserves both cuts and
   }
 });
 
-Deno.test('facade capacity: signed federation refuses on storage exhaustion and replays once after recovery', async (t) => {
+Deno.test('facade capacity: cold over-budget facade serves reads and refuses signed writes until recovery', async (t) => {
   const tls = await facadeTls();
   const previousServer = config().server;
   setConfigForTests({ server: { name: 'logical.test' } });
@@ -2437,7 +2505,12 @@ Deno.test('facade capacity: signed federation refuses on storage exhaustion and 
   const budget = 16 * MiB;
   const storePath = `${tls.dir}/edge-store`;
   const filler = `${storePath}/protected-fixture`;
-  const writeConfig = async (side: string, port: number, home = false) => {
+  const writeConfig = async (
+    side: string,
+    port: number,
+    home = false,
+    cap = budget,
+  ) => {
     await Deno.writeTextFile(
       home ? homeConfig : facadeConfig,
       `[server]\nname="logical.test"\nrole="${
@@ -2446,7 +2519,7 @@ Deno.test('facade capacity: signed federation refuses on storage exhaustion and 
         `[store]\ndir="${tls.dir}/${side}-store"\n` +
         `[media]\nroot="${tls.dir}/${side}-media"\n` +
         `[admin]\nsocket="${tls.dir}/${side}.sock"\n` +
-        `[federation]\nenabled=true\nport=0\ncert="${tls.dir}/${
+        `[federation]\nenabled=true\npublicrooms=true\nport=0\ncert="${tls.dir}/${
           home ? 'home' : 'facade'
         }.crt"\n` +
         `key="${tls.dir}/${
@@ -2459,7 +2532,7 @@ Deno.test('facade capacity: signed federation refuses on storage exhaustion and 
         `linkcacerts=["${tls.dir}/ca.crt"]\npollseconds=1\nreconnectmaxseconds=1\n` +
         (home
           ? `nodes=["edge_a"]\npairfile="${bundlefile}"\n`
-          : `storagebudgetbytes=${budget}\n`),
+          : `storagebudgetbytes=${cap}\n`),
     );
   };
   let edge: Awaited<ReturnType<typeof facadeProcess>> | undefined;
@@ -2472,7 +2545,7 @@ Deno.test('facade capacity: signed federation refuses on storage exhaustion and 
     } finally {
       await seed.close();
     }
-    await writeConfig('edge', 0);
+    await writeConfig('edge', 0, false, budget * 2);
     edge = await facadeProcess(facadeConfig, 'facade: link/local admin ready');
     const linkPort = await edge.port('link');
     const local = (action = 'status', fields?: Record<string, unknown>) =>
@@ -2516,6 +2589,10 @@ Deno.test('facade capacity: signed federation refuses on storage exhaustion and 
         ),
       );
     }, remote);
+    const read = () => call('POST', '/_matrix/federation/v1/publicRooms', {});
+    const directory = await read();
+    assertEquals(directory.status, 200, JSON.stringify(directory));
+    assert(Array.isArray(directory.body.chunk));
     const path = '/_matrix/federation/v1/send/';
     const body = {
       origin: remote.name,
@@ -2558,30 +2635,37 @@ Deno.test('facade capacity: signed federation refuses on storage exhaustion and 
     edge = undefined;
     const saved = await readCuts();
     assertEquals(saved.received.sequence, 1, 'signed ingress owns this cut');
+    await Deno.writeFile(filler, new Uint8Array(budget).fill(1));
+    const wal = databaseFiles(serverDirectory(storePath)).wal;
+    assertEquals((await Deno.stat(wal)).size, 0);
+    await Deno.remove(wal);
     await writeConfig('edge', linkPort);
     edge = await facadeProcess(facadeConfig, 'facade: link/local admin ready');
     port = await edge.port('client');
-    await Deno.writeFile(filler, new Uint8Array(budget).fill(1));
-    // External allocation is picked up at the explicit reconciliation boundary.
-    assertEquals((await local()).status, 200);
+    assert((await Deno.stat(wal)).isFile, 'startup recreated the WAL');
+    assertEquals(await read(), directory);
     const rejected = await call('PUT', path + 'retry', body);
     assertEquals(
       rejected.status,
       503,
       'signed federation pressure must be retryable',
     );
+    assertEquals(rejected.body.errcode, 'M_UNAVAILABLE');
     await t.step(
       'local status shows software budget exhaustion with physical space free',
       async () => {
         const response = await local();
         assertEquals(response.status, 200);
-        const disks = response.body.result.capacity?.filesystems;
+        const capacity = response.body.result.capacity;
+        const disks = capacity?.filesystems;
         assert(
           disks?.[0],
           'local status must report capacity on restart',
         );
         assertEquals(disks[0].budgetBytes, budget);
         assert(disks[0].usedBytes >= budget && disks[0].freeBytes > budget);
+        assertEquals(capacity.overBudgetBytes, disks[0].usedBytes - budget);
+        assert(capacity.overBudgetBytes > 0);
         assertEquals(disks[0].filesystemFull, false);
       },
     );
@@ -2594,7 +2678,7 @@ Deno.test('facade capacity: signed federation refuses on storage exhaustion and 
         assertEquals(afterRefusal, saved);
       },
     );
-    await Deno.remove(filler);
+    await writeConfig('edge', linkPort, false, budget * 2);
     edge = await facadeProcess(facadeConfig, 'facade: link/local admin ready');
     port = await edge.port('client');
     assertEquals(await call('PUT', path + 'previous', body), previous);
@@ -2602,11 +2686,14 @@ Deno.test('facade capacity: signed federation refuses on storage exhaustion and 
     assertEquals(recovered.status, 200);
     assertEquals(await call('PUT', path + 'retry', body), recovered);
     await t.step(
-      'local status clears pressure after space returns',
+      'local status clears pressure after raising the budget',
       async () => {
-        const disks = (await local()).body.result.capacity?.filesystems;
+        const capacity = (await local()).body.result.capacity;
+        const disks = capacity?.filesystems;
         assert(disks?.[0], 'local status must expose capacity after recovery');
-        assert(disks[0].usedBytes < budget);
+        assertEquals(disks[0].budgetBytes, budget * 2);
+        assert(disks[0].usedBytes < budget * 2);
+        assertEquals(capacity.overBudgetBytes, 0);
       },
     );
     await edge.stop();

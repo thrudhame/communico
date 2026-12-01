@@ -138,7 +138,9 @@ export type ReplicaAccess = {
   keys: KeyStore;
   signer: Signer;
   deviceLists?(edus: EduState): Promise<DeviceListService | undefined>;
-  pushSender?(): Promise<PushSender | undefined>;
+  pushSender?(
+    recovery: (work: () => Promise<void>) => Promise<void>,
+  ): Promise<PushSender | undefined>;
   delayedEvents?(tenant: Tenant): Promise<DelayedEvents | undefined>;
   localMediaCache?: MediaCache;
   openLocalMedia?(
@@ -269,6 +271,7 @@ export async function openReplicaApp(
   store: Store,
   tenant: Tenant,
   replica: ReplicaAccess,
+  coldStart = false,
 ): Promise<App> {
   if (current !== null) {
     throw new Error('openReplicaApp: an app is already open');
@@ -330,7 +333,9 @@ export async function openReplicaApp(
     }
   });
   prepareAppRecovery();
-  await recoverServer(store);
+  const recovery = <T>(work: () => Promise<T>) =>
+    coldStart && store.capacity ? store.capacity.duringStartup(work) : work();
+  await recovery(() => recoverServer(store));
   const unavailable = (name: string): never => {
     throw new MatrixError(
       503,
@@ -344,7 +349,7 @@ export async function openReplicaApp(
   try {
     const federationEdus = eduState(server, tenant.serverName, store);
     const deviceLists = await replica.deviceLists?.(federationEdus);
-    const pushSender = await replica.pushSender?.();
+    const pushSender = await replica.pushSender?.(recovery);
     const grantedTenant = { ...tenant, signer: () => replica.signer };
     if (replica.localMediaCache) {
       await recoverLocalUploads(grantedTenant, store.capacity);
@@ -355,7 +360,9 @@ export async function openReplicaApp(
         replica.localMediaCache,
       );
     }
-    stopRuleMigration = await installRuleMigration(store, grantedTenant);
+    stopRuleMigration = await recovery(() =>
+      installRuleMigration(store, grantedTenant)
+    );
     const delayedEvents = await replica.delayedEvents?.(grantedTenant);
     const app: App = {
       store,
