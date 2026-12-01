@@ -181,7 +181,7 @@ import {
 } from '#engine/signing-primitives.js';
 
 async function fixture(
-  seedServer = serverSchema,
+  edgeSchema = serverSchema,
   version = '11',
   facadePin = 'b'.repeat(64),
   homePin = 'a'.repeat(64),
@@ -197,8 +197,9 @@ async function fixture(
     }, {
       schemas: { server: schema, tenant: tenantSchema, room: roomSchema },
     });
-  let home = await open('home', seedServer);
-  let edge = await open('edge', seedServer);
+  // The current exporter produces the fixture record; only its reader upgrades.
+  let home = await open('home');
+  let edge = await open('edge', edgeSchema);
   const tenant = await openTenant(home, 'logical.test', { create: true });
   const node = await initializeNode(
     await edge.server(),
@@ -318,14 +319,6 @@ async function fixture(
       );
     },
     replica: () => openRoom(edge, source.roomId),
-    async downgrade() {
-      await (await edge.server()).tx(async (conn) => {
-        await conn.exec(
-          'DROP TABLE facade_egress_routes; DROP TABLE facade_egress; DROP TABLE facade_ingress_collisions; DROP TABLE facade_ingress_children; DROP TABLE facade_ingress; DROP TABLE server_key_decisions; DROP TABLE federation_policy; DROP TABLE facade_scopes; DROP TABLE facade_exports',
-        );
-        await conn.execute("UPDATE meta SET v='30' WHERE k='schema_version'");
-      }, { mode: 'deferred' });
-    },
     async reopen() {
       await edge.close();
       edge = await open('edge');
@@ -3437,11 +3430,12 @@ Deno.test('reverse room bootstrap requires selected authentic participation and 
         })
       );
       await journal.receive(f.node.node, [forged]);
-      await assertRejects(
+      const rejection = await assertRejects(
         () => owner.apply(journal, forged, f.bundle.id),
-        Error,
-        'source or scope',
+        LinkError,
       );
+      assertEquals(rejection.code, 'LINK_IDENTITY_MISMATCH');
+      assertEquals(rejection.status, 403);
       assertEquals((await f.home.rooms()).includes(source.roomId), false);
       assertEquals(
         (await journal.heads(f.node.node, 'in', forged)).applied.sequence,
@@ -3923,9 +3917,8 @@ Deno.test('room commit before completion survives reopen without readiness or du
 });
 
 Deno.test('v29 server files append scope ownership before room replication', async () => {
-  const f = await fixture(historicalServerSchema(35));
+  const f = await fixture(historicalServerSchema(30));
   try {
-    await f.downgrade();
     await f.reopen();
     const record = await f.exports();
     assert(record);
