@@ -328,7 +328,7 @@ export async function publishAccountAuth(
     generation !== view.pairing && cut.incarnation === generation,
   );
   await conn.execute(
-    'INSERT INTO account_auth_publications(localpart,pairing,grant_revision,owner_revision,source_cut,sequence,hash) VALUES(?,?,?,?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET pairing=excluded.pairing,grant_revision=excluded.grant_revision,owner_revision=excluded.owner_revision,source_cut=excluded.source_cut,sequence=excluded.sequence,hash=excluded.hash',
+    'INSERT INTO account_auth_publications(localpart,pairing,grant_revision,owner_revision,source_cut,sequence,hash,incarnation) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET pairing=excluded.pairing,grant_revision=excluded.grant_revision,owner_revision=excluded.owner_revision,source_cut=excluded.source_cut,sequence=excluded.sequence,hash=excluded.hash,incarnation=excluded.incarnation',
     [
       view.localpart,
       view.pairing,
@@ -337,6 +337,7 @@ export async function publishAccountAuth(
       view.sourceCut,
       cut.sequence,
       cut.hash,
+      cut.incarnation ?? null,
     ],
   );
   const pending = await pendingTenantProjection(conn);

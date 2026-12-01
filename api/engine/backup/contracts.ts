@@ -141,6 +141,8 @@ export const tableContracts = {
       'to_device_operations',
       'to_device_routes',
       'to_device_targets',
+      'to_device_restore_accounts',
+      'to_device_restore_outcomes',
       'profile_fanout',
       'profile_fanout_rooms',
       ...causal,

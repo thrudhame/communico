@@ -138,6 +138,10 @@ export const TO_DEVICE_RESOLVED_CAPABILITY: Capability = {
   type: 'to-device',
   version: 2,
 };
+export const TO_DEVICE_RESTORE_CAPABILITY: Capability = {
+  type: 'to-device',
+  version: 3,
+};
 export const SYMMETRIC_ROOM_CAPABILITY: Capability = {
   type: 'room-replica',
   version: 2,
@@ -195,6 +199,7 @@ export const LINK_SUPPORTED: readonly Capability[] = [
   KEY_HISTORY_V2_CAPABILITY,
   TO_DEVICE_CAPABILITY,
   TO_DEVICE_RESOLVED_CAPABILITY,
+  TO_DEVICE_RESTORE_CAPABILITY,
   SYMMETRIC_ROOM_CAPABILITY,
   MEMBERSHIP_DIRECTORY_CAPABILITY,
   MEMBERSHIP_OPERATION_CAPABILITY,

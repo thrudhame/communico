@@ -23,6 +23,7 @@ import { SESSION_AUTHORITY_SQL } from '#engine/tenant/session-authority.ts';
 import { RESTORE_AUTHORS_SQL } from '#engine/facade/restore-author.ts';
 import {
   TO_DEVICE_ADMISSION_POLICY_SQL,
+  TO_DEVICE_RESTORE_SQL,
   TO_DEVICE_ROUTE_LOOKUPS_SQL,
   TO_DEVICE_ROUTING_SQL,
 } from '#engine/tenant/todevice-routing.ts';
@@ -323,7 +324,7 @@ INSERT INTO deactivation_work SELECT localpart,EXISTS(SELECT 1 FROM erased_users
 `;
 
 export const tenantSchema: SchemaProvider = {
-  version: 53,
+  version: 54,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -375,8 +376,10 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(FALLBACK_CONFIRMATION_SQL);
     await db.exec(RESTORE_AUTHORS_SQL);
     await db.exec(KEY_BOOTSTRAP_GENERATION_SQL);
+    await db.exec(TO_DEVICE_RESTORE_SQL);
   },
   migrations: {
+    53: (conn) => conn.exec(TO_DEVICE_RESTORE_SQL),
     52: (conn) => conn.exec(KEY_BOOTSTRAP_GENERATION_SQL),
     51: (conn) => conn.exec(RESTORE_AUTHORS_SQL),
     50: (conn) => conn.exec(FALLBACK_CONFIRMATION_SQL),

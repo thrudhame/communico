@@ -21,6 +21,7 @@ import {
   activateRestoreAuthor,
   RestoreAuthorProof,
 } from '#engine/facade/restore-author.ts';
+import { prepareToDeviceRestore } from '#engine/tenant/todevice-routing.ts';
 import { auditSnapshot } from './audit.ts';
 import {
   assertCompatible,
@@ -214,7 +215,10 @@ export async function restoreBackup(
               if (file.kind === 'tenants' && file.id === manifest.serverName) {
                 await candidate.tx(
                   file,
-                  (conn) => activateRestoreAuthor(conn, author),
+                  async (conn) => {
+                    await activateRestoreAuthor(conn, author);
+                    await prepareToDeviceRestore(conn, author.signed.body.node);
+                  },
                 );
               }
             }

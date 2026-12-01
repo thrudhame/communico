@@ -256,11 +256,14 @@ Deno.test('to-device pending lookup: indexed current-owner work excludes foreign
       obsolete.recipient,
       { node: obsolete.owner, incarnation: obsolete.ownerIncarnation },
     ])).digest('hex');
-    await f.ed.execute('INSERT INTO to_device_routes VALUES(?,?,?,0)', [
-      obsolete.routeId,
-      obsolete.localpart,
-      canonicalJson(obsolete),
-    ]);
+    await f.ed.execute(
+      'INSERT INTO to_device_routes(route_id,localpart,payload_json,expanded) VALUES(?,?,?,0)',
+      [
+        obsolete.routeId,
+        obsolete.localpart,
+        canonicalJson(obsolete),
+      ],
+    );
     assertEquals(
       (await f.ed.query('SELECT * FROM to_device_routes WHERE expanded=0'))
         .length,
@@ -642,6 +645,10 @@ Deno.test('to-device logical admission: partial import leaves a different recipi
   try {
     await f.home.tx((tx) => tx.users.insert('bob', 'Bob'));
     await upsertDevice(f.home, 'bob', 'BOB_LAN');
+    const bobRegistry = await f.hd.tx((conn) =>
+      captureSessionAuthority(conn, 'bob')
+    );
+    await f.ed.tx((conn) => installSessionAuthority(conn, 'bob', bobRegistry));
     await f.edge.tx((tx) =>
       tx.toDevice.receive(
         'remote.test',
@@ -749,11 +756,17 @@ Deno.test('to-device semantic import: collision, forged expansion/ACK and missin
     const source = await f.ed.tx((conn) =>
       routing.captureToDeviceOperations(conn, 'alice')
     );
-    const route = source.find((op) =>
+    const currentRoute = source.find((op) =>
       op.kind === 'route' && op.value.owner === 'edge'
     );
     const expansion = source.find((op) => op.kind === 'expansion');
-    assert(route?.kind === 'route' && expansion?.kind === 'expansion');
+    assert(currentRoute?.kind === 'route' && expansion?.kind === 'expansion');
+    // Exercise the historical importer here: v2 receipts authenticate every
+    // creation without a registry lookup, including for legacy expansions.
+    const { recipients: _originalRecipients, ...historical } =
+      currentRoute.value;
+    const route = rehash({ ...currentRoute, version: 1, value: historical });
+    assert(route.kind === 'route');
     await assertRejects(
       () => f.hd.tx((conn) => apply(conn, expansion, 'edge')),
       Error,
@@ -893,6 +906,10 @@ Deno.test('to-device semantic import: cross-account targets use the recipient re
   try {
     await f.home.tx((tx) => tx.users.insert('bob', 'Bob'));
     await upsertDevice(f.home, 'bob', 'BOB');
+    const bobRegistry = await f.hd.tx((conn) =>
+      captureSessionAuthority(conn, 'bob')
+    );
+    await f.ed.tx((conn) => installSessionAuthority(conn, 'bob', bobRegistry));
     const sender = await deviceIdentity(f.edge, 'alice', 'PHONE');
     await f.edge.tx((tx) =>
       tx.toDevice.send(
@@ -928,12 +945,14 @@ Deno.test('to-device semantic import: cross-account targets use the recipient re
       routing.captureToDeviceOperations(conn, 'alice')
     );
     assertEquals(disposition.map((op) => op.localpart), ['alice']);
+    const bobAuthority = "SELECT * FROM authority_facts WHERE localpart='bob'";
+    const before = await f.ed.query(bobAuthority);
     for (const op of disposition) {
       await f.ed.tx((conn) => apply(conn, op, 'home'));
     }
     assertEquals(
-      await f.ed.query("SELECT * FROM authority_facts WHERE localpart='bob'"),
-      [],
+      await f.ed.query(bobAuthority),
+      before,
       'a target disposition cannot install another account or its registry authority',
     );
   } finally {
@@ -952,6 +971,10 @@ Deno.test('to-device semantic import: recipient auth alone resumes a cold cross-
     // for this account has not yet arrived. It is not an empty registry.
     await upsertDevice(f.edge, 'bob', 'BOB');
     await upsertDevice(f.edge, 'bob', 'SECOND');
+    const bobRegistry = await f.ed.tx((conn) =>
+      captureSessionAuthority(conn, 'bob')
+    );
+    await f.hd.tx((conn) => installSessionAuthority(conn, 'bob', bobRegistry));
     const recipient = await deviceIdentity(f.edge, 'bob', 'BOB');
     const second = await deviceIdentity(f.edge, 'bob', 'SECOND');
     const retained = {

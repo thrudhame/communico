@@ -48,6 +48,15 @@ CREATE INDEX to_device_routes_pending_owner ON to_device_routes(expanded,localpa
 CREATE INDEX to_device_routes_pending_recipient ON to_device_routes(expanded,json_extract(payload_json,'$.recipient'),json_extract(payload_json,'$.owner'),json_extract(payload_json,'$.ownerIncarnation'));
 `;
 
+export const TO_DEVICE_RESTORE_SQL = `
+ALTER TABLE to_device_routes ADD COLUMN restore_pending INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE account_auth_publications ADD COLUMN incarnation TEXT;
+CREATE INDEX to_device_routes_recipient ON to_device_routes(json_extract(payload_json,'$.recipient'),json_extract(payload_json,'$.owner'));
+CREATE INDEX to_device_operations_route ON to_device_operations(json_extract(payload_json,'$.value.routeId'));
+CREATE TABLE to_device_restore_accounts(incarnation TEXT NOT NULL,localpart TEXT NOT NULL,PRIMARY KEY(incarnation,localpart));
+CREATE TABLE to_device_restore_outcomes(incarnation TEXT NOT NULL,route_id TEXT NOT NULL,replayed INTEGER NOT NULL,unavailable INTEGER NOT NULL,unrecoverable INTEGER NOT NULL,PRIMARY KEY(incarnation,route_id));
+`;
+
 type Origin = { kind: 'client' | 'federation'; origin: string; id: string };
 export type ToDeviceRoute = {
   routeId: string;
@@ -461,16 +470,29 @@ async function expandRoute(
   conn: Conn,
   identity: AuthorityIdentity,
   route: ToDeviceRoute,
+  fresh = false,
 ) {
   if (
     route.owner !== identity.node ||
     route.ownerIncarnation !== identity.incarnation
   ) return;
   const [held] = await conn.query(
-    'SELECT expanded FROM to_device_routes WHERE route_id=?',
+    'SELECT expanded,restore_pending FROM to_device_routes WHERE route_id=?',
     [route.routeId],
   );
-  if (!held || Number(held.expanded) === 1) return;
+  if (!held || Number(held.expanded) === 1 || held.restore_pending) return;
+  if (!fresh && identity.node !== 'home') {
+    const [restoring] = await conn.query(
+      'SELECT a.incarnation FROM facade_restore_active s JOIN facade_restore_authors a ON a.pairing=s.pairing AND a.epoch=s.epoch WHERE a.node=?',
+      [identity.node],
+    );
+    if (
+      restoring && (!route.recipients || !(await conn.query(
+        'SELECT 1 FROM to_device_restore_accounts WHERE incarnation=? AND localpart=?',
+        [restoring.incarnation, localpartOf(route.recipient)],
+      )).length)
+    ) return;
+  }
   const [admission] = await conn.query(
     'SELECT policy FROM to_device_admissions WHERE kind=? AND origin=? AND message_id=?',
     [route.origin.kind, route.origin.origin, route.origin.id],
@@ -672,17 +694,20 @@ export async function routeToDeviceMessages(
       if (held) {
         if (held.payload_json !== encoded) collision();
       } else {
-        await conn.execute('INSERT INTO to_device_routes VALUES(?,?,?,0)', [
-          route.routeId,
-          localpart,
-          encoded,
-        ]);
+        await conn.execute(
+          'INSERT INTO to_device_routes(route_id,localpart,payload_json,expanded) VALUES(?,?,?,0)',
+          [
+            route.routeId,
+            localpart,
+            encoded,
+          ],
+        );
         await appendOperation(conn, identity, localpart, {
           kind: 'route',
           value: route,
         });
       }
-      await expandRoute(conn, identity, route);
+      await expandRoute(conn, identity, route, true);
     }
   }
   return true;
@@ -983,6 +1008,7 @@ export async function importToDeviceOperation(
   raw: unknown,
   expected: { source: string; incarnation: string; localpart: string },
   server: string,
+  restoreRecipient?: string,
 ): Promise<void> {
   const fact = operationOf(raw, server), identity = await tenantAuthority(conn);
   if (!identity) pending('authority');
@@ -999,6 +1025,10 @@ export async function importToDeviceOperation(
     )
   ) collision();
   if (fact.kind === 'route') {
+    if (
+      restoreRecipient && (fact.value.recipient !== restoreRecipient ||
+        fact.value.owner !== identity.node)
+    ) collision();
     await admit(conn, fact.value.origin, fact.value.admissionHash, 'routed');
   }
   const encoded = canonicalJson(fact);
@@ -1008,6 +1038,12 @@ export async function importToDeviceOperation(
   );
   if (held) {
     if (held.payload_json !== encoded) collision();
+    if (restoreRecipient && fact.kind === 'route') {
+      await conn.execute(
+        'UPDATE to_device_routes SET restore_pending=1 WHERE route_id=? AND expanded=0',
+        [fact.value.routeId],
+      );
+    }
     return;
   }
   if (fact.kind === 'route') {
@@ -1024,12 +1060,22 @@ export async function importToDeviceOperation(
     );
     if (prior) {
       if (prior.payload_json !== canonicalJson(route)) collision();
+      if (restoreRecipient) {
+        await conn.execute(
+          'UPDATE to_device_routes SET restore_pending=1 WHERE route_id=? AND expanded=0',
+          [route.routeId],
+        );
+      }
     } else {
-      await conn.execute('INSERT INTO to_device_routes VALUES(?,?,?,0)', [
-        route.routeId,
-        route.localpart,
-        canonicalJson(route),
-      ]);
+      await conn.execute(
+        'INSERT INTO to_device_routes(route_id,localpart,payload_json,expanded,restore_pending) VALUES(?,?,?,0,?)',
+        [
+          route.routeId,
+          route.localpart,
+          canonicalJson(route),
+          Number(restoreRecipient !== undefined),
+        ],
+      );
     }
   } else {
     const [row] = await conn.query(
@@ -1038,6 +1084,10 @@ export async function importToDeviceOperation(
     );
     if (!row) pending('route');
     const route: ToDeviceRoute = JSON.parse(String(row.payload_json));
+    if (
+      restoreRecipient && (route.recipient !== restoreRecipient ||
+        route.owner !== identity.node)
+    ) collision();
     if (
       route.localpart !== fact.localpart || route.owner !== fact.source ||
       route.ownerIncarnation !== fact.incarnation
@@ -1122,14 +1172,10 @@ export async function importToDeviceOperation(
         }
       }
     } else {
-      if (!expanded) pending('expansion');
-      const expansion = JSON.parse(String(expanded.payload_json)) as Extract<
-        ToDeviceOperation,
-        { kind: 'expansion' }
-      >;
       const targets = new Set(
-        expansion.value.targets.map(({ targetId }) => targetId),
+        originalTargets(route, expanded)?.map(({ targetId }) => targetId),
       );
+      if (!expanded && !route.recipients) pending('expansion');
       if (fact.value.targetIds.some((id) => !targets.has(id))) {
         throw new MatrixError(
           400,
@@ -1152,7 +1198,169 @@ export async function importToDeviceOperation(
       encoded,
     ],
   );
-  if (fact.kind === 'route') {
+  if (fact.kind === 'route' && !restoreRecipient) {
     await expandRoute(conn, identity, fact.value);
   }
+}
+
+function originalTargets(
+  route: ToDeviceRoute,
+  expanded?: Record<string, unknown>,
+) {
+  if (expanded) {
+    const fact = JSON.parse(String(expanded.payload_json)) as Extract<
+      ToDeviceOperation,
+      { kind: 'expansion' }
+    >;
+    return fact.value.targets;
+  }
+  return route.recipients?.map((creation) => targetFor(route, creation)!);
+}
+
+/** An archived prefix cannot be observed by a client until its receipts have
+ * been reconciled. Keep the immutable targets; allocate new inbox positions on
+ * publication so an offline sync cannot acknowledge past the withheld work. */
+export async function prepareToDeviceRestore(conn: Conn, owner: string) {
+  await conn.execute(
+    "UPDATE to_device_routes SET restore_pending=1 WHERE json_extract(payload_json,'$.owner')=? AND restore_pending=0",
+    [owner],
+  );
+  await conn.execute(`DELETE FROM to_device_inbox WHERE source_id IN (
+    SELECT t.target_id FROM to_device_targets t JOIN to_device_routes r ON r.route_id=t.route_id WHERE r.restore_pending=1
+  )`);
+}
+
+/** Material held by the home tenant, including edge-authored facts. */
+export async function toDeviceRestoreEvidence(
+  conn: Conn,
+  recipient: string,
+  owner: string,
+): Promise<ToDeviceOperation[]> {
+  return (await conn.query(
+    `SELECT o.payload_json FROM to_device_routes r
+    JOIN to_device_operations o ON json_extract(o.payload_json,'$.value.routeId')=r.route_id
+    WHERE json_extract(r.payload_json,'$.recipient')=? AND json_extract(r.payload_json,'$.owner')=?`,
+    [recipient, owner],
+  )).map((row) => JSON.parse(String(row.payload_json)));
+}
+
+/** Called only at the authenticated end of the recipient's historical cut.
+ * No current registry lookup is allowed to decide who originally received it. */
+export async function reconcileToDeviceRestore(
+  conn: Conn,
+  recipient: string,
+  pairing: string,
+  incarnation: string,
+  owner: string,
+) {
+  const localpart = localpartOf(recipient);
+  if (
+    (await conn.query(
+      'SELECT 1 FROM to_device_restore_accounts WHERE incarnation=? AND localpart=?',
+      [incarnation, localpart],
+    )).length
+  ) return;
+  const [auth] = await conn.query(
+    'SELECT incarnation FROM account_auth_publications WHERE localpart=? AND pairing=?',
+    [localpart, pairing],
+  );
+  if (auth?.incarnation !== incarnation) pending('issuer recovery');
+  const active = new Set(
+    (await routingDeviceCreations(conn, localpart)).map(({ id }) => id),
+  );
+  const [user] = await conn.query(
+    'SELECT deactivated FROM users WHERE localpart=?',
+    [localpart],
+  );
+  const rows = await conn.query(
+    `SELECT payload_json FROM to_device_routes WHERE restore_pending=1
+    AND json_extract(payload_json,'$.recipient')=? AND json_extract(payload_json,'$.owner')=?`,
+    [recipient, owner],
+  );
+  for (const row of rows) {
+    const route = JSON.parse(String(row.payload_json)) as ToDeviceRoute;
+    const evidence = await conn.query(
+      "SELECT kind,payload_json FROM to_device_operations WHERE json_extract(payload_json,'$.value.routeId')=? AND kind<>'route'",
+      [route.routeId],
+    );
+    const targets = originalTargets(
+      route,
+      evidence.find((fact) => fact.kind === 'expansion'),
+    );
+    const terminal = new Map<string, 'ack' | 'cancel'>();
+    for (const fact of evidence) {
+      const op = JSON.parse(String(fact.payload_json)) as ToDeviceOperation;
+      if (op.kind === 'ack' || op.kind === 'cancel') {
+        for (const id of op.value.targetIds) terminal.set(id, op.kind);
+      }
+    }
+    let replayed = 0, unavailable = 0;
+    for (const target of targets ?? []) {
+      const [prior] = await conn.query(
+        'SELECT state FROM to_device_targets WHERE target_id=?',
+        [target.targetId],
+      );
+      const proof = terminal.get(target.targetId);
+      if (proof || (prior && prior.state !== 'pending')) {
+        if (proof && prior?.state === 'pending') {
+          await conn.execute(
+            'UPDATE to_device_targets SET state=? WHERE target_id=?',
+            [proof, target.targetId],
+          );
+        }
+        continue;
+      }
+      const [device] = await conn.query(
+        `SELECT a.generation FROM authority_devices a JOIN devices d
+         ON d.localpart=a.localpart AND d.device_id=a.device_id AND d.generation=a.generation
+         WHERE a.localpart=? AND a.device_id=? AND a.incarnation=?`,
+        [localpart, target.deviceId, target.deviceIncarnation],
+      );
+      if (
+        !user || Number(user.deactivated) !== 0 || !device ||
+        !active.has(target.deviceIncarnation)
+      ) {
+        unavailable++;
+        continue;
+      }
+      if (prior) {
+        await conn.execute('DELETE FROM to_device_targets WHERE target_id=?', [
+          target.targetId,
+        ]);
+      }
+      await queueTarget(conn, route, target, Number(device.generation));
+      replayed++;
+    }
+    await conn.execute(
+      'INSERT INTO to_device_restore_outcomes VALUES(?,?,?,?,?)',
+      [
+        incarnation,
+        route.routeId,
+        replayed,
+        unavailable,
+        Number(targets === undefined),
+      ],
+    );
+    await conn.execute(
+      'UPDATE to_device_routes SET restore_pending=0,expanded=1 WHERE route_id=?',
+      [route.routeId],
+    );
+  }
+  await conn.execute('INSERT INTO to_device_restore_accounts VALUES(?,?)', [
+    incarnation,
+    localpart,
+  ]);
+  await resumePendingToDeviceRoutes(conn, recipient);
+}
+
+export async function toDeviceRestoreStatus(conn: Conn, incarnation: string) {
+  const [row] = await conn.query(
+    'SELECT COALESCE(SUM(replayed),0) AS replayed,COALESCE(SUM(unavailable),0) AS unavailable,COALESCE(SUM(unrecoverable),0) AS unrecoverable FROM to_device_restore_outcomes WHERE incarnation=?',
+    [incarnation],
+  );
+  return {
+    replayed: Number(row.replayed),
+    unavailable: Number(row.unavailable),
+    unrecoverable: Number(row.unrecoverable),
+  };
 }

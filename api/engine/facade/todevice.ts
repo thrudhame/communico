@@ -17,9 +17,11 @@ import {
   captureToDeviceOperations,
   completeIngressToDevice,
   importToDeviceOperation,
+  reconcileToDeviceRestore,
   type ToDeviceIngressReceipt,
   toDeviceMessageHash,
   type ToDeviceOperation,
+  toDeviceRestoreEvidence,
 } from '#engine/tenant/todevice-routing.ts';
 import {
   applyLinkApplication,
@@ -39,17 +41,33 @@ import {
   requireSelectionReady,
 } from './domain-control.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendPairedRecord, type Journal } from './journal.ts';
-import { facadeJournalSourceMatches } from './restore-author.ts';
+import { appendPairedRecord, appendRecord, type Journal } from './journal.ts';
+import {
+  facadeJournalSourceMatches,
+  homeGeneration,
+  homeJournalSourceMatches,
+} from './restore-author.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
-import { integer, LinkError, object, type Stream, text } from './protocol.ts';
+import {
+  integer,
+  LinkError,
+  object,
+  recordOf,
+  type Stream,
+  text,
+} from './protocol.ts';
 import { signingFence } from './signing-authority.ts';
 import { receiveMessages } from '#engine/tenant/todevice.ts';
 
 type ToDeviceView = DomainBinding & {
   kind: 'to-device';
   operation: ToDeviceOperation;
+};
+type ToDeviceRestoreView = DomainBinding & {
+  kind: 'to-device-restore';
+  generation: string;
+  evidence: ToDeviceOperation | null;
 };
 
 function mismatch(message: string): never {
@@ -86,6 +104,51 @@ function operationId(view: ToDeviceView) {
     view.ownerRevision,
     view.operation.operationId,
   ])).digest('hex');
+}
+
+function restoreViewOf(raw: unknown): ToDeviceRestoreView {
+  const row = object(raw);
+  const view: ToDeviceRestoreView = {
+    kind: 'to-device-restore',
+    localpart: text(row.localpart),
+    server: text(row.server),
+    pairing: text(row.pairing),
+    grantRevision: integer(row.grantRevision, 1),
+    ownerRevision: integer(row.ownerRevision, 1),
+    source: text(row.source),
+    incarnation: text(row.incarnation),
+    generation: text(row.generation),
+    evidence: row.evidence === null
+      ? null
+      : object(row.evidence) as ToDeviceOperation,
+  };
+  if (
+    view.source !== 'home' ||
+    checkLocalpart(view.localpart) !== view.localpart ||
+    canonicalJson(view) !== canonicalJson(raw)
+  ) mismatch('invalid to-device restore scope');
+  return view;
+}
+
+function restoreOperationId(view: ToDeviceRestoreView) {
+  return 'to-device:restore:' + (view.evidence?.operationId ?? 'complete');
+}
+
+async function validSignature(
+  view: DomainBinding,
+  signature: unknown,
+  key: string,
+) {
+  try {
+    return await crypto.subtle.verify(
+      'Ed25519',
+      await importPublicKeyFromRaw(matrixBase64(key, 32)),
+      matrixBase64(text(signature), 64),
+      new TextEncoder().encode(canonicalJson(view)),
+    );
+  } catch {
+    return false;
+  }
 }
 
 function streamName(localpart: string, server: string) {
@@ -331,7 +394,7 @@ export class ToDeviceOperations {
       context = grant.body.transcript.body.context;
     const server = await this.store.server();
     const unchanged = signingFence(server);
-    const control = await server.tx(async (conn) => {
+    const { control, generation } = await server.tx(async (conn) => {
       await this.selected(conn, grant, localpart);
       const [row] = await conn.query(
         'SELECT c.signed_json FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision WHERE a.pairing=?',
@@ -344,7 +407,12 @@ export class ToDeviceOperations {
           503,
         );
       }
-      return JSON.parse(String(row.signed_json)).body as OwnerControl;
+      return {
+        control: JSON.parse(String(row.signed_json)).body as OwnerControl,
+        generation: this.node
+          ? context.id
+          : await homeGeneration(conn, context.id),
+      };
     });
     const source = control.nodes.find((n) =>
       n.node === (this.node?.node ?? 'home')
@@ -365,10 +433,16 @@ export class ToDeviceOperations {
     const scope = 'to-device-export:' + canonicalJson(binding);
     const [exported] = await server.query(
       'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-      [peer, context.id, scope],
+      [peer, generation, scope],
     );
     const after = exported ? Number(exported.source_cut) : 0;
-    const application = await (await this.store.tenant(binding.server)).tx(
+    const tenant = await this.store.tenant(binding.server);
+    const records = generation === context.id ? [] : await this.exportRestore(
+      grant,
+      binding,
+      generation,
+    );
+    const application = await tenant.tx(
       async (conn) => {
         conn.admit(unchanged);
         await this.tenantSelected(conn, binding);
@@ -379,7 +453,7 @@ export class ToDeviceOperations {
           captureIdentity(
             binding.source,
             binding.incarnation,
-            'to-device-capture:' + scope,
+            'to-device-capture:' + generation + ':' + scope,
             after,
             { binding, after },
           ),
@@ -411,7 +485,6 @@ export class ToDeviceOperations {
       application.inboxChanged,
       'replica',
     );
-    const records = [];
     for (const operation of application.result.operations) {
       const view = viewOf({ ...binding, kind: 'to-device', operation });
       const signed = {
@@ -423,16 +496,19 @@ export class ToDeviceOperations {
       const record = await server.tx(async (conn) => {
         await this.selected(conn, grant, localpart);
         await requireDomainControl(conn, view);
+        if (
+          !this.node && await homeGeneration(conn, context.id) !== generation
+        ) return null;
         const [current] = await conn.query(
           'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-          [peer, context.id, scope],
+          [peer, generation, scope],
         );
         if (current && Number(current.source_cut) >= operation.sequence) {
           return null;
         }
         const record = await appendPairedRecord(conn, peer, context.id, {
           source: view.source,
-          incarnation: this.node ? this.node.incarnation : context.id,
+          incarnation: this.node ? this.node.incarnation : generation,
           stream: streamName(localpart, view.server),
           type: 'to-device',
           version: operation.version,
@@ -442,13 +518,126 @@ export class ToDeviceOperations {
         // Append and source-cut advancement cannot be separated by a crash.
         await conn.execute(
           'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
-          [peer, context.id, scope, operation.sequence],
+          [peer, generation, scope, operation.sequence],
         );
         return record;
       });
       if (record) records.push(record);
     }
     return records;
+  }
+
+  private async exportRestore(
+    grant: Grant,
+    binding: DomainBinding,
+    generation: string,
+  ) {
+    const context = grant.body.transcript.body.context;
+    const scope = 'to-device-restore:' + binding.localpart;
+    const marker = [context.node, generation, scope];
+    const server = await this.store.server();
+    const published =
+      'SELECT 1 FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?';
+    if ((await server.query(published, marker)).length) return [];
+    const recipient = '@' + binding.localpart + ':' + binding.server;
+    const facts = await (await this.store.tenant(binding.server)).tx((conn) =>
+      toDeviceRestoreEvidence(conn, recipient, context.node)
+    );
+    return await server.tx(async (conn) => {
+      await this.selected(conn, grant, binding.localpart);
+      await requireDomainControl(conn, binding);
+      if (
+        generation !== await homeGeneration(conn, context.id) ||
+        (await conn.query(published, marker)).length
+      ) return [];
+      // Include received-but-unapplied facts, ordered by dependency rather than
+      // application cursors. The old writer was fenced when home admitted the
+      // restore proof. Any subsequently pulled sealed facts also survive in
+      // the recipient's archive and are merged there.
+      const held = await conn.query(
+        `SELECT record_json FROM facade_records
+        WHERE peer=? AND direction='in' AND source=? AND stream LIKE 'to-device:@%'
+        AND incarnation<>? AND (incarnation=? OR incarnation IN
+          (SELECT incarnation FROM facade_restore_authors WHERE pairing=?))`,
+        [
+          context.node,
+          context.node,
+          generation,
+          grant.body.transcript.body.incarnation,
+          context.id,
+        ],
+      );
+      const received = [];
+      for (const row of held) {
+        const record = recordOf(JSON.parse(String(row.record_json)));
+        if (record.type !== 'to-device' || ![1, 2].includes(record.version)) {
+          continue;
+        }
+        const signed = object(record.payload), view = viewOf(signed.body);
+        if (
+          view.server !== binding.server || view.pairing !== context.id ||
+          view.source !== context.node ||
+          view.operation.version !== record.version ||
+          record.stream !== streamName(view.localpart, view.server) ||
+          record.operationId !== operationId(view) || !await validSignature(
+            view,
+            signed.signature,
+            grant.body.transcript.body.key.publicKey,
+          )
+        ) mismatch('invalid retained to-device evidence');
+        received.push(view.operation);
+      }
+      const routes = new Set<string>();
+      for (const op of [...facts, ...received]) {
+        if (
+          op.kind === 'route' && op.value.recipient === recipient &&
+          op.value.owner === context.node
+        ) {
+          routes.add(op.value.routeId);
+        }
+      }
+      const unique = new Map<string, ToDeviceOperation>();
+      for (const op of [...facts, ...received]) {
+        if (!routes.has(op.value.routeId)) continue;
+        const prior = unique.get(op.operationId);
+        if (prior && canonicalJson(prior) !== canonicalJson(op)) {
+          mismatch('changed retained to-device evidence');
+        }
+        unique.set(op.operationId, op);
+      }
+      const order = { route: 0, expansion: 1, ack: 2, cancel: 2 };
+      const evidence = [...unique.values()].sort((a, b) =>
+        order[a.kind] - order[b.kind]
+      );
+      const records = [];
+      for (const op of [...evidence, null]) {
+        const view: ToDeviceRestoreView = {
+          ...binding,
+          kind: 'to-device-restore',
+          generation,
+          evidence: op,
+        };
+        records.push(
+          await appendRecord(conn, context.node, {
+            source: 'home',
+            incarnation: generation,
+            stream: streamName(binding.localpart, binding.server),
+            type: 'to-device',
+            version: 3,
+            operationId: restoreOperationId(view),
+            payload: {
+              body: view,
+              signature: await this.tenant.signer().sign(canonicalJson(view)),
+            },
+          }),
+        );
+      }
+      await conn.execute(
+        'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,1)',
+        marker,
+      );
+      return records;
+    });
   }
 
   async apply(
@@ -462,16 +651,21 @@ export class ToDeviceOperations {
     const peer = this.node ? 'home' : stream.source;
     const record = await journal.next(peer, stream);
     if (!record) return false;
-    if (record.type !== 'to-device' || ![1, 2].includes(record.version)) {
+    if (record.type !== 'to-device' || ![1, 2, 3].includes(record.version)) {
       throw new LinkError(
         'LINK_CAPABILITY_MISMATCH',
         'not to-device operation',
       );
     }
-    const signed = object(record.payload), view = viewOf(signed.body);
+    const signed = object(record.payload);
+    const view = record.version === 3
+      ? restoreViewOf(signed.body)
+      : viewOf(signed.body);
     if (
       view.server !== this.tenant.serverName ||
-      view.operation.version !== record.version ||
+      (view.kind === 'to-device'
+        ? view.operation.version !== record.version
+        : !this.node) ||
       (!this.node && view.pairing !== pairing)
     ) mismatch('to-device completion differs from local scope');
     const tenant = await this.store.tenant(this.tenant.serverName);
@@ -505,32 +699,30 @@ export class ToDeviceOperations {
       view.source !== peer || peer !== (this.node ? 'home' : context.node) ||
       record.source !== peer ||
       !(this.node
-        ? record.incarnation === context.id
+        ? await homeJournalSourceMatches(server, context.id, record)
         : await facadeJournalSourceMatches(
           await this.store.server(),
           grant,
           record,
         )) ||
       record.stream !== streamName(view.localpart, view.server) ||
-      record.operationId !== operationId(view)
+      (view.kind === 'to-device' ? record.operationId !== operationId(view) : (
+        view.generation !== record.incarnation ||
+        view.generation === context.id ||
+        record.operationId !== restoreOperationId(view)
+      ))
     ) {
       mismatch('to-device record differs from enrolled source or scope');
     }
-    let valid = false;
-    try {
-      valid = await crypto.subtle.verify(
-        'Ed25519',
-        await importPublicKeyFromRaw(matrixBase64(
-          this.node
-            ? context.home.publicKey
-            : grant.body.transcript.body.key.publicKey,
-          32,
-        )),
-        matrixBase64(text(signed.signature), 64),
-        new TextEncoder().encode(canonicalJson(view)),
-      );
-    } catch { /* Malformed signatures never grant inbox authority. */ }
-    if (!valid) mismatch('invalid to-device operation signature');
+    if (
+      !await validSignature(
+        view,
+        signed.signature,
+        this.node
+          ? context.home.publicKey
+          : grant.body.transcript.body.key.publicKey,
+      )
+    ) mismatch('invalid to-device operation signature');
     await server.tx(async (conn) => {
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
@@ -545,13 +737,41 @@ export class ToDeviceOperations {
           record,
           async () => {
             const before = await syncStreamHeads(conn);
-            await importToDeviceOperation(
-              conn,
-              view.operation,
-              view,
-              view.server,
-            );
-            const result = { operationId: view.operation.operationId };
+            if (view.kind === 'to-device') {
+              await importToDeviceOperation(
+                conn,
+                view.operation,
+                view,
+                view.server,
+              );
+            } else {
+              if (await homeGeneration(conn, context.id) !== view.generation) {
+                mismatch('changed to-device restore generation');
+              }
+              const recipient = '@' + view.localpart + ':' + view.server;
+              if (view.evidence) {
+                await importToDeviceOperation(
+                  conn,
+                  view.evidence,
+                  view.evidence,
+                  view.server,
+                  recipient,
+                );
+              } else {
+                await reconcileToDeviceRestore(
+                  conn,
+                  recipient,
+                  context.id,
+                  view.generation,
+                  context.node,
+                );
+              }
+            }
+            const result = {
+              operationId: view.kind === 'to-device'
+                ? view.operation.operationId
+                : record.operationId,
+            };
             const inboxChanged =
               (await syncStreamHeads(conn)).inbox !== before.inbox;
             return { result: { ...result, inboxChanged } };

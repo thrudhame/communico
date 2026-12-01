@@ -135,12 +135,15 @@ Deno.test('facade restore work: closed cut discloses owner evidence and all pend
         'operation',
       ]);
     }
-    await tenant.execute('INSERT INTO to_device_routes VALUES(?,?,?,?)', [
-      'route',
-      'alice',
-      '{"secret":"private-selectors"}',
-      1,
-    ]);
+    await tenant.execute(
+      'INSERT INTO to_device_routes(route_id,localpart,payload_json,expanded) VALUES(?,?,?,?)',
+      [
+        'route',
+        'alice',
+        '{"secret":"private-selectors"}',
+        1,
+      ],
+    );
     for (const state of ['pending', 'acked', 'cancelled']) {
       await tenant.execute(
         'INSERT INTO to_device_targets VALUES(?,?,?,?,?,?,?,?)',
