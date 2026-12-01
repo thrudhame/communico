@@ -40,11 +40,13 @@ import { MembershipOperations, startMembershipExports } from './membership.ts';
 import { ActivityExchange } from './activity.ts';
 import { HomeMediaCopies } from './media-copy.ts';
 import { HomeMediaWants } from './media-wants.ts';
+import { ManagedTls, type ManagedTlsPolicy } from '#engine/tls/custody.ts';
 
 export async function startHomeLinks(
   app: App,
   apply: (peer: string, stream: Stream) => Promise<boolean> = () =>
     Promise.resolve(false),
+  managedTlsPolicy?: ManagedTlsPolicy,
 ) {
   const settings = config().facade;
   const media = new HomeMediaCopies(app.tenant, config().media.root);
@@ -89,6 +91,14 @@ export async function startHomeLinks(
     app.tenant.publicB64,
     certificatePin(tls.cert),
   );
+  const managedTls = managedTlsPolicy && await ManagedTls.open({
+    ...managedTlsPolicy,
+    role: 'home',
+    configuredNodes: settings.nodes,
+    db: app.server,
+    pairings,
+    storeDir: config().store.dir,
+  });
   const journal = new Journal(app.server, LINK_SUPPORTED);
   const controller = new AbortController();
   const workers = new Map<string, ReturnType<typeof startHomeLinkWorker>>();
@@ -222,6 +232,7 @@ export async function startHomeLinks(
       secret = text(bundle.secret);
     }
     await enrollLink(pairings, id, tls, secret, controller.signal);
+    if (peer.state === 'revoked') await managedTls?.retired();
     if (peer.state === 'revoked' || controller.signal.aborted) return;
     await exportKeyRoster(
       app.store,
@@ -251,6 +262,8 @@ export async function startHomeLinks(
       startHomeLinkWorker({
         client,
         journal,
+        exchangeTls: managedTls &&
+          ((profile, signal) => managedTls.reconcile(client, profile, signal)),
         activity: settings.phase === 'f2'
           ? new ActivityExchange(app.store, app.tenant, pairings)
           : undefined,

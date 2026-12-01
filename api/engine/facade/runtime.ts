@@ -51,6 +51,7 @@ import { OwnerControls } from './ownership.ts';
 import { bindRole } from './role.ts';
 import { loadLinkTls } from './transport.ts';
 import { startInboxWorker } from './worker.ts';
+import { ManagedTls, type ManagedTlsPolicy } from '#engine/tls/custody.ts';
 import { Mailbox } from './mailbox.ts';
 import { acceptIngressEdu } from './ingress-edus.ts';
 import type { TransactionDeps } from '#engine/federation/transactions.ts';
@@ -106,6 +107,7 @@ export async function openFacadeRuntime(
   storeConfig: StoreConfig = config().store,
   apply: (journal: Journal, stream: Stream) => Promise<boolean> = () =>
     Promise.resolve(false),
+  managedTlsPolicy?: ManagedTlsPolicy,
 ) {
   const settings = config().facade;
   const caps = capabilities(config().server.role, settings.phase);
@@ -206,6 +208,7 @@ export async function openFacadeRuntime(
   );
   const notices = new NoticeHub();
   let node: NodeIdentity | undefined;
+  let managedTls: ManagedTls | undefined;
   let tenant: Tenant | undefined;
   let mediaWants: FacadeMediaWants | undefined;
   const requireReadScope = async (scope: string, allowAbsent?: boolean) =>
@@ -293,6 +296,7 @@ export async function openFacadeRuntime(
           const finish = mediaCache.retireOriginals(pairing);
           pendingOriginals.delete(pairing);
           return async (revoked) => {
+            if (revoked) await managedTls?.retired();
             if (
               !finish(revoked) || closed || !caps.service('media') || !tenant
             ) return;
@@ -304,6 +308,19 @@ export async function openFacadeRuntime(
       ),
     );
   }
+  let openingTls: Promise<ManagedTls> | undefined;
+  const openManagedTls = async () => {
+    if (managedTlsPolicy) {
+      managedTls ??= await (openingTls ??= (async () =>
+        await ManagedTls.open({
+          ...managedTlsPolicy,
+          role: 'facade',
+          db: server,
+          storeDir: storeConfig.dir,
+          pairings: await pairings(),
+        }))().finally(() => openingTls = undefined));
+    }
+  };
   async function restoreRolledBackOriginals(pairing: string, token: symbol) {
     // Serialize scans with rebinding. A newer retirement invalidates this
     // attempt synchronously and the cache fence detaches in-flight admission.
@@ -596,6 +613,7 @@ export async function openFacadeRuntime(
   try {
     if (binding.initialized) {
       node = await loadNode(server, identity.server, identity.node);
+      await openManagedTls();
     }
     await acceptConfigured();
     await refresh();
@@ -1096,6 +1114,7 @@ export async function openFacadeRuntime(
         if (initializing === pending) initializing = undefined;
       }
       node = initialized;
+      await openManagedTls();
       await acceptConfigured();
       await refresh();
       return {
@@ -1161,6 +1180,8 @@ export async function openFacadeRuntime(
         incarnation: node.incarnation,
         pairings,
         journal,
+        managedTlsProfile: managedTls?.profile,
+        managedTls: () => managedTls,
         limits: {
           maxItems: settings.batchmaxitems,
           maxBytes: settings.batchmaxbytes,

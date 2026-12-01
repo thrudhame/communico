@@ -13,6 +13,7 @@ import {
   LinkError,
   LIVE_ACTIVITY_CAPABILITY,
   type LiveActivity,
+  MANAGED_TLS_CAPABILITY,
   MEDIA_COPY_CAPABILITY,
   MEDIA_WANTS_CAPABILITY,
   negotiate,
@@ -22,6 +23,14 @@ import {
   streamOf,
   text,
 } from './protocol.ts';
+import { type ManagedTls, tlsBinding } from '#engine/tls/custody.ts';
+import {
+  TLS_EXCHANGE,
+  TLS_REQUIRED,
+  tlsError,
+  tlsJson,
+  type TlsProfile,
+} from '#engine/tls/wire.ts';
 import { LINK_PREFIX, LinkClient, type LinkTls } from './transport.ts';
 import { type FacadeMediaExports, isMediaCopyRoute } from './media-copy.ts';
 import { type FacadeMediaWants, isMediaWantRoute } from './media-wants.ts';
@@ -215,6 +224,8 @@ export function linkHandler(options: {
   activity?: LiveActivity;
   mediaExports?(): FacadeMediaExports | undefined;
   mediaWants?(): FacadeMediaWants | undefined;
+  managedTls?(): ManagedTls | Promise<ManagedTls> | undefined;
+  managedTlsProfile?: TlsProfile;
 }): (request: Request, peerPin: string) => Promise<Response> {
   const challenges = new Map<string, { token: string; started: number }>();
   const enroll = enrollmentHandler(options);
@@ -241,12 +252,15 @@ export function linkHandler(options: {
         ['hello', 'records', 'notices'].includes(route)) ||
         (request.method === 'POST' &&
           (['records', 'ack', 'key-signature', 'activity'].includes(route) ||
-            isMediaCopyRoute(route) || isMediaWantRoute(route))))
+            isMediaCopyRoute(route) || isMediaWantRoute(route) ||
+            route === TLS_EXCHANGE)))
     ) {
       return new Response(null, { status: 404 });
     }
     const body = request.method === 'GET'
       ? object(json(request.headers.get('x-communico-link')))
+      : route === TLS_EXCHANGE
+      ? object(await tlsJson(request))
       : await message(request);
     const { required } = negotiate(body, options.server, LINK_SUPPORTED);
     const id = text(body.pairing);
@@ -275,6 +289,23 @@ export function linkHandler(options: {
         pairing: id,
         ...value,
       });
+    if (route === TLS_EXCHANGE) {
+      if (
+        !options.managedTlsProfile ||
+        !required.some(({ type, version }) =>
+          type === MANAGED_TLS_CAPABILITY.type &&
+          version === MANAGED_TLS_CAPABILITY.version
+        )
+      ) throw tlsError('capability');
+      const owner = await options.managedTls?.();
+      if (!owner) throw tlsError('capability');
+      return response({
+        ...await owner.exchange(grant, body, request.signal),
+        binding: tlsBinding(grant),
+        profile: owner.profile,
+        required: TLS_REQUIRED,
+      });
+    }
     if (isMediaWantRoute(route)) {
       const wants = options.mediaWants?.();
       if (
@@ -434,14 +465,17 @@ export function linkHandler(options: {
     if (route === 'hello') {
       options.reconciled?.(id);
       const outgoing = await activeStreams('out');
+      const tls = options.managedTlsProfile;
       return response({
         revision: grant.body.revision,
         supported: journal.supported.filter((entry) =>
           (entry.type !== MEDIA_COPY_CAPABILITY.type ||
             options.mediaExports?.() !== undefined) &&
           (entry.type !== MEDIA_WANTS_CAPABILITY.type ||
-            options.mediaWants?.() !== undefined)
-        ),
+            options.mediaWants?.() !== undefined) &&
+          entry.type !== MANAGED_TLS_CAPABILITY.type
+        ).concat(tls ? [MANAGED_TLS_CAPABILITY] : []),
+        ...(tls && { managedTls: tls }),
         scopes: [],
         outgoing,
         incoming: await activeStreams('in'),

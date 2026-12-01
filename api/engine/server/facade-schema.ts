@@ -47,3 +47,11 @@ export const FACADE_INGRESS_POLICY_SQL = `
 ALTER TABLE facade_ingress ADD COLUMN policies_indexed INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE facade_ingress_edu_policy(origin TEXT NOT NULL,message_id TEXT NOT NULL,payload_hash TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('f1','f2')),PRIMARY KEY(origin,message_id));
 `;
+
+// No private bytes or certificate payload in the database. The live pointers
+// resolve to digest-addressed files in the separately protected local store.
+export const FACADE_TLS_SQL = `
+CREATE TABLE facade_tls_state(server TEXT NOT NULL,node TEXT NOT NULL,pairing TEXT NOT NULL,incarnation TEXT NOT NULL,environment TEXT NOT NULL CHECK(environment IN ('production','staging')),grant_hash TEXT NOT NULL,revision INTEGER NOT NULL,latest_key INTEGER,pending_key INTEGER,installed_issue INTEGER,key_acked INTEGER,chain_acked INTEGER,PRIMARY KEY(server,node,pairing,incarnation,environment));
+CREATE TABLE facade_tls_keys(server TEXT NOT NULL,node TEXT NOT NULL,pairing TEXT NOT NULL,incarnation TEXT NOT NULL,environment TEXT NOT NULL,generation INTEGER NOT NULL,key_id TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(server,node,pairing,incarnation,generation));
+CREATE TABLE facade_tls_issues(server TEXT NOT NULL,node TEXT NOT NULL,pairing TEXT NOT NULL,incarnation TEXT NOT NULL,environment TEXT NOT NULL,issue INTEGER NOT NULL,generation INTEGER NOT NULL,chain_digest TEXT NOT NULL,acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged IN (0,1)),PRIMARY KEY(server,node,pairing,incarnation,issue));
+`;
