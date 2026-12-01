@@ -26,7 +26,8 @@ import {
 import type { Database } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import { appendHomeRecord, type Journal } from './journal.ts';
+import { homeJournalSourceMatches } from './restore-author.ts';
 import { homePublicKeys, type Pairings } from './pairing.ts';
 import {
   changeSigningAuthority,
@@ -503,9 +504,8 @@ export async function exportKeyRoster(
           403,
         );
       }
-      return await appendRecord(conn, peer, {
+      return await appendHomeRecord(conn, peer, pairing, {
         source: 'home',
-        incarnation: pairing,
         stream: 'control',
         type: 'control',
         version: 2,
@@ -670,7 +670,7 @@ export class FacadeKeys {
     }
     const grant = await this.pairings.active();
     const context = grant.body.transcript.body.context;
-    if (record.source !== 'home' || record.incarnation !== context.id) {
+    if (!await homeJournalSourceMatches(this.db, context.id, record)) {
       throw new LinkError(
         'LINK_IDENTITY_MISMATCH',
         'wrong control source',

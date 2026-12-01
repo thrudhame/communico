@@ -64,8 +64,16 @@ import {
   requireDomainControl,
 } from './domain-control.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendPairedRecord, type Journal } from './journal.ts';
-import { facadeJournalSourceMatches } from './restore-author.ts';
+import {
+  appendHomeRecord,
+  appendPairedRecord,
+  type Journal,
+} from './journal.ts';
+import {
+  facadeJournalSourceMatches,
+  homeGeneration,
+  homeJournalSourceMatches,
+} from './restore-author.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import {
@@ -349,7 +357,11 @@ export class DeviceOperations {
       view.source !== peer || peer !== (this.node ? 'home' : context.node) ||
       record.source !== peer ||
       !(this.node
-        ? record.incarnation === context.id
+        ? await homeJournalSourceMatches(
+          await this.store.server(),
+          context.id,
+          record,
+        )
         : await facadeJournalSourceMatches(
           await this.store.server(),
           grant,
@@ -542,10 +554,13 @@ export class DeviceOperations {
 
   private async exportFallbacks(localpart: string, pairing?: string) {
     const { grant, binding } = await this.accountBinding(localpart, pairing);
+    const currentInventory = !this.node &&
+      await homeGeneration(await this.store.server(), binding.pairing) !==
+        binding.pairing;
     const facts = await (await this.store.tenant(binding.server)).tx(
       async (conn) => {
         await this.tenantSelected(conn, binding);
-        return await captureFallbackFacts(conn, localpart);
+        return await captureFallbackFacts(conn, localpart, currentInventory);
       },
     );
     const records = [];
@@ -626,7 +641,8 @@ export class DeviceOperations {
     return await (await this.store.server()).tx(async (conn) => {
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
-      return await appendPairedRecord(
+      const append = this.node ? appendPairedRecord : appendHomeRecord;
+      return await append(
         conn,
         this.node ? 'home' : context.node,
         context.id,
@@ -799,8 +815,25 @@ export class DeviceOperations {
                 view,
                 record.sequence,
                 record.hash,
+                record.incarnation,
               );
             } else if (view.kind === 'device-fallback') {
+              if (
+                view.fact.kind === 'publication' &&
+                record.incarnation !== view.pairing
+              ) {
+                const [current] = await conn.query(
+                  'SELECT 1 FROM key_bootstrap_publications WHERE localpart=? AND pairing=? AND transport_incarnation=?',
+                  [view.localpart, view.pairing, record.incarnation],
+                );
+                if (!current) {
+                  throw new LinkError(
+                    'LINK_UNAVAILABLE',
+                    'fallback awaits current device bootstrap',
+                    503,
+                  );
+                }
+              }
               keyPoolChanged = await importFallbackFact(
                 conn,
                 view.localpart,

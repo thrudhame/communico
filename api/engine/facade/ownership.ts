@@ -19,7 +19,8 @@ import {
   type RemoteSignatureCuts,
 } from '#engine/tenant/signature-bootstrap.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import { appendHomeRecord, type Journal } from './journal.ts';
+import { homeJournalSourceMatches } from './restore-author.ts';
 import type { Grant, Pairings, Signed } from './pairing.ts';
 import {
   integer,
@@ -257,9 +258,8 @@ export async function exportOwnerControl(
   const record = await server.tx(async (conn) => {
     await assertGrant(conn, grant, 'home');
     await install(conn, signed);
-    return await appendRecord(conn, connection.context.node, {
+    return await appendHomeRecord(conn, connection.context.node, pairing, {
       source: 'home',
-      incarnation: pairing,
       stream: 'owner-control',
       type: 'owner-control',
       version: 1,
@@ -384,7 +384,7 @@ export class OwnerControls {
     const grant = await this.pairings.active();
     const signed = await this.verified(record.payload, grant);
     if (
-      record.source !== 'home' || record.incarnation !== signed.body.pairing
+      !await homeJournalSourceMatches(this.server, signed.body.pairing, record)
     ) mismatch('wrong ownership source');
     await this.server.tx(async (conn) => {
       await assertGrant(conn, grant, 'facade');

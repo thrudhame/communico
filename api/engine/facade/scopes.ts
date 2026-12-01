@@ -8,7 +8,10 @@ import type { Pairings } from './pairing.ts';
 import { LinkError, type LinkRecord, type Stream } from './protocol.ts';
 import { verificationFence } from './signing-authority.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
-import { facadeJournalSourceMatches } from './restore-author.ts';
+import {
+  facadeJournalSourceMatches,
+  homeJournalSourceMatches,
+} from './restore-author.ts';
 
 export async function applyReplicaScope(options: {
   db: Database;
@@ -50,12 +53,11 @@ export async function applyReplicaScope(options: {
   const source = peer;
   const incarnation = stream.incarnation;
   const enrolled = grant.body.transcript.body.incarnation;
-  const scopeGeneration = connection && incarnation !== enrolled
-    ? incarnation
-    : context.id;
+  const scopeGeneration = connection && incarnation === enrolled
+    ? context.id
+    : incarnation;
   if (
     (connection && context.id !== options.pairing) ||
-    (!connection && incarnation !== context.id) ||
     prefix.some((entry, index) =>
       entry.record.source !== source ||
       entry.record.incarnation !== incarnation ||
@@ -81,7 +83,11 @@ export async function applyReplicaScope(options: {
       Number(binding.revision) !== grant.body.revision ||
       binding.grant_json !== canonicalJson(grant)
     ) throw new LinkError('LINK_UNPAIRED', 'replica grant changed', 403);
-    if (connection && !await facadeJournalSourceMatches(conn, grant, record)) {
+    if (
+      !(connection
+        ? await facadeJournalSourceMatches(conn, grant, record)
+        : await homeJournalSourceMatches(conn, context.id, record))
+    ) {
       throw new LinkError(
         'LINK_IDENTITY_MISMATCH',
         'replica source differs',

@@ -141,6 +141,15 @@ export async function startHomeLinks(
     string,
     ReturnType<typeof startDirectoryExports>
   >();
+  const wakeExports = (id: string) => {
+    exports.get(id)?.wake();
+    publicExports.get(id)?.wake();
+    directoryExports.get(id)?.wake();
+    authExports.get(id)?.wake();
+    keyExports.get(id)?.wake();
+    toDeviceExports.get(id)?.wake();
+    membershipExports.get(id)?.wake();
+  };
   const clients = new Map<string, JournalClient>();
   const egress = new HomeEgress(
     app.server,
@@ -175,13 +184,7 @@ export async function startHomeLinks(
         undefined,
         (error) => failed(node, error),
       );
-      exports.get(id)?.wake();
-      publicExports.get(id)?.wake();
-      directoryExports.get(id)?.wake();
-      authExports.get(id)?.wake();
-      keyExports.get(id)?.wake();
-      toDeviceExports.get(id)?.wake();
-      membershipExports.get(id)?.wake();
+      wakeExports(id);
       return;
     }
     await exports.get(id)?.close();
@@ -233,6 +236,7 @@ export async function startHomeLinks(
       undefined,
       (error) => failed(node, error),
     );
+    let installedEpoch: string | undefined;
     const client = await openJournalClient(
       pairings,
       id,
@@ -243,6 +247,15 @@ export async function startHomeLinks(
           await activateRestoreAuthor(conn, proof);
           for (const archive of archives) await archive.retain(conn);
         });
+        if (installedEpoch !== proof.signed.body.epoch) {
+          if (settings.phase === 'f2') {
+            await exportOwnerControl(app.store, app.tenant, pairings, id);
+          }
+          installedEpoch = proof.signed.body.epoch;
+          // The same owner loops used for enrollment now see an empty export
+          // baseline. Reconnect never creates a second kind of exporter.
+          wakeExports(id);
+        }
       },
     );
     if (controller.signal.aborted) return;

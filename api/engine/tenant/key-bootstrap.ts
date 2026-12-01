@@ -33,6 +33,8 @@ import {
 export const KEY_BOOTSTRAP_SQL = `
 CREATE TABLE key_bootstrap_publications(localpart TEXT PRIMARY KEY NOT NULL,pairing TEXT NOT NULL,grant_revision INTEGER NOT NULL,owner_revision INTEGER NOT NULL,source TEXT NOT NULL,incarnation TEXT NOT NULL,sequence INTEGER NOT NULL,hash TEXT NOT NULL,declaration_json TEXT NOT NULL);
 `;
+export const KEY_BOOTSTRAP_GENERATION_SQL =
+  'ALTER TABLE key_bootstrap_publications ADD COLUMN transport_incarnation TEXT';
 export const DEVICE_CREATION_HISTORY_SQL = `
 CREATE TABLE device_creation_history(id TEXT PRIMARY KEY NOT NULL,payload_json TEXT NOT NULL);
 `;
@@ -300,6 +302,7 @@ export async function retainKeyBootstrap(
   view: KeyBootstrap,
   sequence: number,
   hash: string,
+  generation = view.pairing,
 ) {
   const [pending] = await missingBootstrapFacts(conn, view);
   if (pending) {
@@ -316,7 +319,7 @@ export async function retainKeyBootstrap(
     [view.localpart],
   );
   const sameStream = old?.pairing === view.pairing &&
-    old?.incarnation === view.incarnation;
+    (old?.transport_incarnation ?? old?.pairing) === generation;
   if (sameStream && Number(old.sequence) >= sequence) {
     if (Number(old.sequence) === sequence && old.hash !== hash) {
       throw new LinkError('LINK_DIVERGED', 'bootstrap declaration changed');
@@ -324,7 +327,7 @@ export async function retainKeyBootstrap(
     return;
   }
   await conn.execute(
-    'INSERT INTO key_bootstrap_publications VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET pairing=excluded.pairing,grant_revision=excluded.grant_revision,owner_revision=excluded.owner_revision,source=excluded.source,incarnation=excluded.incarnation,sequence=excluded.sequence,hash=excluded.hash,declaration_json=excluded.declaration_json',
+    'INSERT INTO key_bootstrap_publications VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET pairing=excluded.pairing,grant_revision=excluded.grant_revision,owner_revision=excluded.owner_revision,source=excluded.source,incarnation=excluded.incarnation,sequence=excluded.sequence,hash=excluded.hash,declaration_json=excluded.declaration_json,transport_incarnation=excluded.transport_incarnation',
     [
       view.localpart,
       view.pairing,
@@ -335,6 +338,7 @@ export async function retainKeyBootstrap(
       sequence,
       hash,
       canonicalJson(view),
+      generation,
     ],
   );
 }

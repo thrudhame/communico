@@ -1181,7 +1181,11 @@ export async function openFacadeRuntime(
         },
         reconciled: (pairing) => authHealth.reconciled(pairing),
         contacted: () => contacts.observe(server.path, Date.now()),
-        reconciling: () => authHealth.reconciliation(),
+        reconciling: () => {
+          const observe = authHealth.reconciliation();
+          return (pairing, heads, generation) =>
+            observe(pairing, heads, undefined, generation);
+        },
         connected: (pairing, signal) => authHealth.connected(pairing, signal),
         signKeyDocument: async (raw) => await (await keyOwner()).cosign(raw),
         activity: settings.phase === 'f2'

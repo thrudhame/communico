@@ -5,6 +5,7 @@ import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
 import {
   activeRestoreAuthor,
+  homeGeneration,
   type RestoreAuthorProof,
 } from './restore-author.ts';
 import {
@@ -235,6 +236,20 @@ export async function appendPairedRecord(
   return peer === 'home'
     ? await appendFacadeRecord(conn, pairing, input)
     : await appendRecord(conn, peer, input);
+}
+
+/** Only snapshot/data exporters use this path; one-shot effect journals are
+ * not automatically replayed in the restore generation. */
+export async function appendHomeRecord(
+  conn: Conn,
+  peer: string,
+  pairing: string,
+  input: Omit<Append, 'incarnation'>,
+): Promise<LinkRecord> {
+  return await appendRecord(conn, peer, {
+    ...input,
+    incarnation: await homeGeneration(conn, pairing),
+  });
 }
 
 /** Append in a specific transport stream. */

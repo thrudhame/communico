@@ -110,15 +110,21 @@ export class AuthLinkHealth {
 
   /** Capture before the request's first await. Delayed pages may raise the
    * required cut, but cannot certify a connection opened after they arrived. */
-  reconciliation(): (pairing: string, raw: unknown, now?: number) => void {
+  reconciliation(): (
+    pairing: string,
+    raw: unknown,
+    now?: number,
+    generation?: string,
+  ) => void {
     const connections = [...this.connections];
-    return (pairing, raw, now = Date.now()) => {
-      this.observeHeads(pairing, raw, now, connections);
+    return (pairing, raw, now = Date.now(), generation = pairing) => {
+      this.observeHeads(pairing, generation, raw, now, connections);
     };
   }
 
   private observeHeads(
     pairing: string,
+    generation: string,
     raw: unknown,
     now: number,
     connections: Array<[
@@ -129,7 +135,7 @@ export class AuthLinkHealth {
     const heads = new Map<string, Cut>();
     for (const entry of noticeHeads(raw)) {
       if (
-        entry.source !== 'home' || entry.incarnation !== pairing ||
+        entry.source !== 'home' || entry.incarnation !== generation ||
         heads.has(entry.stream)
       ) {
         throw new LinkError(
@@ -142,7 +148,8 @@ export class AuthLinkHealth {
     }
     // Concurrent pages can arrive out of order. Older captures never
     // lower the already observed required cut or hide a newly declared stream.
-    const prior = this.declarations.get(pairing) ??
+    const identity = JSON.stringify([pairing, generation]);
+    const prior = this.declarations.get(identity) ??
       new Map<string, { at: number; head: Cut }>();
     for (const [scope, next] of heads) {
       const held = prior.get(scope)?.head;
@@ -160,16 +167,17 @@ export class AuthLinkHealth {
         prior.set(scope, { at: now, head: next });
       }
     }
-    this.declarations.set(pairing, prior);
+    this.declarations.set(identity, prior);
     for (const [signal, connection] of connections) {
       if (
         signal.aborted || connection.pairing !== pairing ||
         this.connections.get(signal) !== connection
       ) continue;
       for (const [scope, head] of heads) {
-        const held = connection.heads.get(scope);
+        const key = JSON.stringify([generation, scope]);
+        const held = connection.heads.get(key);
         if (!held || head.sequence >= held.sequence) {
-          connection.heads.set(scope, head);
+          connection.heads.set(key, head);
         }
       }
     }
@@ -180,8 +188,11 @@ export class AuthLinkHealth {
     scope: string,
     applied: Cut,
     now = Date.now(),
+    generation = pairing,
   ): boolean {
-    const declaration = this.declarations.get(pairing)?.get(scope);
+    const declaration = this.declarations.get(
+      JSON.stringify([pairing, generation]),
+    )?.get(scope);
     const target = declaration?.head;
     if (
       !declaration || !target || target.sequence === 0 ||
@@ -194,7 +205,9 @@ export class AuthLinkHealth {
       ? now >= declaration.at &&
         now - declaration.at <= this.settings.pollseconds * 1000
       : [...this.connections].some(([signal, connection]) => {
-        const observed = connection.heads.get(scope);
+        const observed = connection.heads.get(
+          JSON.stringify([generation, scope]),
+        );
         return connection.pairing === pairing && !signal.aborted &&
           observed?.sequence === target.sequence &&
           observed.hash === target.hash;

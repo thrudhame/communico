@@ -58,8 +58,16 @@ import {
   installForgetInventory,
 } from '#engine/server/membership.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendPairedRecord, type Journal } from './journal.ts';
-import { facadeJournalSourceMatches } from './restore-author.ts';
+import {
+  appendHomeRecord,
+  appendPairedRecord,
+  type Journal,
+} from './journal.ts';
+import {
+  facadeJournalSourceMatches,
+  homeGeneration,
+  homeJournalSourceMatches,
+} from './restore-author.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import {
@@ -467,7 +475,8 @@ export class DomainOperations {
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
       const peer = this.node ? 'home' : context.node;
-      const record = await appendPairedRecord(conn, peer, context.id, {
+      const append = this.node ? appendPairedRecord : appendHomeRecord;
+      const record = await append(conn, peer, context.id, {
         source: view.source,
         incarnation: this.node ? this.node.incarnation : context.id,
         stream: streamName(view.localpart, context.server),
@@ -480,7 +489,7 @@ export class DomainOperations {
         await this.storeBackupCursor(
           conn,
           peer,
-          context.id,
+          this.node ? context.id : record.incarnation,
           backupCursor.scope,
           backupCursor.position,
         );
@@ -595,7 +604,7 @@ export class DomainOperations {
         'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
         [
           this.node ? 'home' : context.node,
-          context.id,
+          this.node ? context.id : await homeGeneration(db, context.id),
           'backup-delta:' + localpart,
         ],
       )
@@ -877,7 +886,11 @@ export class DomainOperations {
       view.grantRevision !== grant.body.revision || view.source !== sender ||
       record.source !== sender ||
       !(this.node
-        ? record.incarnation === context.id
+        ? await homeJournalSourceMatches(
+          await this.store.server(),
+          context.id,
+          record,
+        )
         : await facadeJournalSourceMatches(
           await this.store.server(),
           grant,

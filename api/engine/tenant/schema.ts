@@ -43,6 +43,7 @@ import {
 import { SIGNATURE_OPERATIONS_SQL } from '#engine/tenant/signature-operations.ts';
 import {
   DEVICE_CREATION_HISTORY_SQL,
+  KEY_BOOTSTRAP_GENERATION_SQL,
   KEY_BOOTSTRAP_SQL,
 } from '#engine/tenant/key-bootstrap.ts';
 import {
@@ -322,7 +323,7 @@ INSERT INTO deactivation_work SELECT localpart,EXISTS(SELECT 1 FROM erased_users
 `;
 
 export const tenantSchema: SchemaProvider = {
-  version: 52,
+  version: 53,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -373,8 +374,10 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(FALLBACK_PUBLICATIONS_SQL);
     await db.exec(FALLBACK_CONFIRMATION_SQL);
     await db.exec(RESTORE_AUTHORS_SQL);
+    await db.exec(KEY_BOOTSTRAP_GENERATION_SQL);
   },
   migrations: {
+    52: (conn) => conn.exec(KEY_BOOTSTRAP_GENERATION_SQL),
     51: (conn) => conn.exec(RESTORE_AUTHORS_SQL),
     50: (conn) => conn.exec(FALLBACK_CONFIRMATION_SQL),
     49: (conn) => conn.exec(FALLBACK_PUBLICATIONS_SQL),

@@ -31,6 +31,7 @@ import { captureErasureCuts } from '#engine/tenant/erasure.ts';
 import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
 import { applyLinkApplication } from '#engine/tenant/link-applications.ts';
 import { appendFacadeRecord, appendRecord, type Journal } from './journal.ts';
+import { homeGeneration } from './restore-author.ts';
 import { facadeJournalSourceMatches } from './restore-author.ts';
 import type { OwnerControls } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
@@ -332,9 +333,10 @@ export async function exportAccountAuth(
   const server = await store.server();
   const scope = 'auth:@' + localpart + ':' + tenant.serverName;
   for (;;) {
+    const generation = await homeGeneration(server, pairing);
     const [prior] = await server.query(
       'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-      [connection.context.node, pairing, scope],
+      [connection.context.node, generation, scope],
     );
     const after = Number(prior?.source_cut ?? 0);
     const [activation] = await server.query(
@@ -375,14 +377,15 @@ export async function exportAccountAuth(
         binding?.state !== 'paired' ||
         binding.grant_json !== canonicalJson(grant)
       ) throw new LinkError('LINK_UNPAIRED', 'account auth grant changed', 403);
+      if (await homeGeneration(conn, pairing) !== generation) return null;
       const [current] = await conn.query(
         'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-        [connection.context.node, pairing, scope],
+        [connection.context.node, generation, scope],
       );
       if (Number(current?.source_cut ?? 0) !== after) return null;
       const record = await appendRecord(conn, connection.context.node, {
         source: 'home',
-        incarnation: pairing,
+        incarnation: generation,
         stream: scope,
         type: 'account-auth',
         version: 1,
@@ -391,7 +394,7 @@ export async function exportAccountAuth(
       });
       await conn.execute(
         'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
-        [connection.context.node, pairing, scope, view.sourceCut],
+        [connection.context.node, generation, scope, view.sourceCut],
       );
       return record;
     });
@@ -573,7 +576,7 @@ export class AccountSnapshots {
     const db = await this.store.server();
     const [scope] = await db.query(
       'SELECT pending_hash FROM facade_scopes WHERE incarnation=? AND scope=?',
-      [context.id, stream.stream],
+      [stream.incarnation, stream.stream],
     );
     // An interrupted cross-file application resumes its originally admitted
     // finite prefix, even if receipt continued while it was being installed.

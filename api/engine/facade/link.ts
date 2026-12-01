@@ -212,7 +212,7 @@ export function linkHandler(options: {
   contacted?(): void;
   reconciled?(pairing: string): void;
   received?(): void;
-  reconciling?(): (pairing: string, heads: unknown) => void;
+  reconciling?(): (pairing: string, heads: unknown, generation: string) => void;
   connected?(pairing: string, signal: AbortSignal): void;
   signKeyDocument?(raw: unknown): Promise<string>;
   activity?: LiveActivity;
@@ -575,7 +575,7 @@ export function linkHandler(options: {
       if (records.some((record) => record.sequence > head.sequence)) {
         throw new LinkError('LINK_DIVERGED', 'page exceeds declared home head');
       }
-      reconciling?.(id, [{ ...stream, head }]);
+      reconciling?.(id, [{ ...stream, head }], homeIncarnation);
     }
     await journal.receive(
       'home',

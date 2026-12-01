@@ -134,6 +134,22 @@ export async function activeRestoreAuthor(conn: Query, pairing: string) {
     : null;
 }
 
+/** A home-owned projection starts a new transport baseline at restore, but
+ * its owner, grant, and semantic operation identities do not change. */
+export async function homeGeneration(conn: Query, pairing: string) {
+  return (await activeRestoreAuthor(conn, pairing))?.body.incarnation ??
+    pairing;
+}
+
+export async function homeJournalSourceMatches(
+  conn: Query,
+  pairing: string,
+  record: { source: string; incarnation: string },
+) {
+  return record.source === 'home' &&
+    record.incarnation === await homeGeneration(conn, pairing);
+}
+
 export async function assertRestoreEpoch(
   conn: Query,
   pairing: string,

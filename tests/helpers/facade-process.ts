@@ -19,6 +19,7 @@ export const observationPrefix = 'facade-test: ';
 export type ObservationScope = Stream & { peer: string; after?: number };
 export type FacadeObservation =
   | { kind: 'applied'; peer: string; record: LinkRecord }
+  | { kind: 'fallback-ack'; peer: string; stream: Stream; applied: Cut }
   | { kind: 'activity'; pairing: string; snapshot: unknown; appliedMs: number }
   | {
     kind: 'capture';

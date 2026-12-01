@@ -273,6 +273,21 @@ Journal.prototype.complete = observeJournalCompletion(
   completed,
   failure,
 );
+const ack = Journal.prototype.ack;
+Journal.prototype.ack = async function (...args) {
+  const result = await ack.apply(this, args);
+  const [peer, stream] = args;
+  if (stream.stream.startsWith('device-fallback:') && args[4]?.length) {
+    const { source, incarnation } = stream;
+    emit({
+      kind: 'fallback-ack',
+      peer,
+      stream: { source, incarnation, stream: stream.stream },
+      applied: result.applied,
+    });
+  }
+  return result;
+};
 // A cold restart can already hold the required completion. Observe its durable
 // record through the real journal owner, never open a competing store instance.
 const streams = Journal.prototype.streams;

@@ -1,6 +1,9 @@
 import { assertEquals } from '@std/assert';
 import { adminCall } from './admin-client.ts';
-import { facadeProcess } from './helpers/facade-process.ts';
+import {
+  type FacadeObservation,
+  facadeProcess,
+} from './helpers/facade-process.ts';
 import { fixtureLink } from './helpers/fixture-listeners.ts';
 import { facadeTls } from './support/facade-tls.ts';
 import {
@@ -31,7 +34,7 @@ function homeSpare(id: string) {
   };
 }
 
-Deno.test('07-fallback: facade claims a home spare while home is stopped', async () => {
+Deno.test('07-fallback: facade claims a home spare while home is stopped', async (t) => {
   await using fixture = new AsyncDisposableStack();
   const tls = await facadeTls();
   fixture.defer(tls.close);
@@ -66,11 +69,12 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
     body: unknown,
     token?: string,
     prefix = 'v3',
+    method = body === undefined ? 'GET' : 'POST',
   ) {
     const response = await fetch(
       `http://127.0.0.1:${port}/_matrix/client/${prefix}/${path}`,
       {
-        method: body === undefined ? 'GET' : 'POST',
+        method,
         headers: {
           'content-type': 'application/json',
           ...(token ? { authorization: `Bearer ${token}` } : {}),
@@ -145,7 +149,8 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
         .status,
       200,
     );
-    for (const stream of ['auth', 'key-bootstrap', 'devices', 'domain']) {
+    const homeScopes = ['auth', 'key-bootstrap', 'devices', 'domain'];
+    for (const stream of homeScopes) {
       await edge.observations.fact({
         peer: 'home',
         source: 'home',
@@ -374,8 +379,26 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
     assertEquals(atEdge, expected);
     assertEquals(atPeer, peerResult);
 
-    // Take an archive with the old spare and its pending-use evidence. First
-    // prove the live facade actually sees the replacement, then roll it back.
+    const accountPath = `user/${user}/account_data/org.communico.restore`;
+    const putAccount = (port: number, value: string) =>
+      client(port, accountPath, { value }, token, 'v3', 'PUT');
+    const domainScope = {
+      peer: node,
+      source: node,
+      incarnation: edgeIdentity.incarnation,
+      stream: `domain:${user}`,
+    };
+    const domainValue = (value: string) => (record: LinkRecord) => {
+      const { operation } = (record.payload as {
+        body: { operation?: { kind: string; payload: string } };
+      }).body;
+      return operation?.kind === 'account-data' &&
+        JSON.parse(operation.payload).value === value;
+    };
+    // Take an archive with the old spare and an accepted offline mutation.
+    // Advance both directions on the live link, then roll just the facade back.
+    await home.stop();
+    assertEquals((await putAccount(edgePort, 'archived')).status, 200);
     await edge.stop();
     const configPath = file('facade');
     const defaultsPath = 'defaults/communico.toml';
@@ -395,16 +418,30 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
     }
     edge = await facadeProcess(configPath, 'facade: link/local admin ready');
     await fixtureLink(file('home'), await edge.port('link'));
+    home = await facadeProcess(file('home'), 'federation: enabled');
+    const liveHome = await home.port('client');
+    await home.observations.fact(domainScope, domainValue('archived'));
+    assertEquals(
+      (await putAccount(await edge.port('client'), 'after-cut')).status,
+      200,
+    );
+    const oldAuthor = await home.observations.fact(
+      domainScope,
+      domainValue('after-cut'),
+    );
     const replacementId = 'signed_curve25519:replacement';
     const replacement = { key: publicKey(), fallback: true };
     await signJson(replacement, user, signing, pair.privateKey);
     assertEquals(
-      (await post(restarted, 'keys/upload', {
+      (await post(liveHome, 'keys/upload', {
         fallback_keys: { [replacementId]: replacement },
       }, homeToken)).status,
       200,
     );
-    await edge.observations.fact(spareScope, homeSpare('replacement'));
+    const replacementApplied = await edge.observations.fact(
+      spareScope,
+      homeSpare('replacement'),
+    );
     const current = {
       status: 200,
       body: {
@@ -415,6 +452,27 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
     assertEquals(
       await post(await edge.port('client'), 'keys/claim', req, token),
       current,
+    );
+    const homeSettings = loadConfig({
+      defaultsPath,
+      configPath: file('home'),
+      env: {},
+    });
+    const schemas = {
+      tenant: tenantSchema,
+      server: serverSchema,
+      room: roomSchema,
+    };
+    await home.observations.wait(
+      (event) =>
+        event.kind === 'fallback-ack' && event.peer === node &&
+        event.stream.incarnation === spareScope.incarnation &&
+        event.stream.stream === spareScope.stream &&
+        event.applied.sequence === replacementApplied.sequence &&
+        event.applied.hash === replacementApplied.hash,
+      0,
+      undefined,
+      AbortSignal.timeout(10_000),
     );
     await home.stop();
     await edge.stop();
@@ -440,9 +498,27 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
     );
     assertEquals(unavailable.body.failures[server].errcode, 'M_UNAVAILABLE');
     assertEquals((await federationClaim(req.one_time_keys)).status, 503);
-    // Generic paired-link cursor recovery after rollback is not implemented.
-    // Restarting the already restored facade must not re-confirm the spare.
+    assertEquals((await putAccount(edgePort, 'restored-offline')).status, 200);
+    // Restart must preserve the fresh incarnation and not re-confirm the spare.
     await edge.stop();
+    const restoredDisk = await openStore(
+      { ...settings.config.store, dir: `${tls.dir}/restored` },
+      { schemas },
+    );
+    try {
+      const [fact] = await (await restoredDisk.tenant(server)).query(
+        'SELECT incarnation,operation_id FROM domain_operations WHERE kind=? AND payload_json=?',
+        ['account-data', JSON.stringify({ value: 'restored-offline' })],
+      );
+      assertEquals(typeof fact?.operation_id, 'string');
+      assertEquals(
+        fact.incarnation === oldAuthor.incarnation,
+        false,
+        'a restored facade must not reuse its old author incarnation offline',
+      );
+    } finally {
+      await restoredDisk.close();
+    }
     edge = await facadeProcess(
       restored.configPath,
       'facade: link/local admin ready',
@@ -450,6 +526,107 @@ Deno.test('07-fallback: facade claims a home spare while home is stopped', async
     assertEquals(
       await post(await edge.port('client'), 'keys/claim', req, token),
       unavailable,
+    );
+    await fixtureLink(file('home'), await edge.port('link'));
+    home = await facadeProcess(file('home'), 'federation: enabled');
+    const restoredHome = home, restoredEdge = edge;
+    const homeApplied = (stream: string) => (event: FacadeObservation) =>
+      event.kind === 'applied' && event.peer === 'home' &&
+      event.record.source === 'home' && event.record.stream === stream &&
+      event.record.incarnation !== spareScope.incarnation;
+    await t.step(
+      'restored offline account data is observed at home',
+      async () => {
+        await restoredHome.observations.wait(
+          (event) =>
+            event.kind === 'applied' && event.peer === node &&
+            event.record.stream === domainScope.stream &&
+            domainValue('restored-offline')(event.record),
+          0,
+          (scope) => scope.peer === node && scope.stream === domainScope.stream,
+          AbortSignal.timeout(15_000),
+        );
+      },
+    );
+    await t.step(
+      'current home-owned scopes are applied in the new generation',
+      async () => {
+        const signal = AbortSignal.timeout(15_000);
+        const scopes = await Promise.allSettled(homeScopes.map(async (kind) => {
+          const stream = `${kind}:${user}`;
+          await restoredEdge.observations.wait(
+            (event) =>
+              homeApplied(stream)(event) &&
+              (kind !== 'domain' || (event.kind === 'applied' &&
+                (event.record.payload as { body: { kind: string } }).body
+                    .kind ===
+                  'domain-bootstrap')),
+            0,
+            (scope) =>
+              scope.peer === 'home' && scope.stream === stream &&
+              scope.incarnation !== spareScope.incarnation,
+            signal,
+          ).catch((cause) => {
+            throw new Error(`no current ${stream} application`, { cause });
+          });
+        }));
+        const missing = scopes.flatMap((scope) =>
+          scope.status === 'rejected' ? [scope.reason] : []
+        );
+        if (missing.length) {
+          throw new AggregateError(
+            missing,
+            'current home-owned scopes missing',
+          );
+        }
+      },
+    );
+    await t.step(
+      'replacement spare key is observed and claimable',
+      async () => {
+        await restoredEdge.observations.wait(
+          (event) =>
+            event.kind === 'applied' && homeApplied(spareScope.stream)(event) &&
+            homeSpare('replacement')(event.record),
+          0,
+          (scope) =>
+            scope.peer === 'home' && scope.stream === spareScope.stream &&
+            scope.incarnation !== spareScope.incarnation,
+          AbortSignal.timeout(15_000),
+        );
+        assertEquals(
+          await post(
+            await restoredEdge.port('client'),
+            'keys/claim',
+            req,
+            token,
+          ),
+          current,
+        );
+      },
+    );
+    await home.stop();
+    await t.step(
+      'archived account work reconciles without repeating home effects',
+      async () => {
+        const homeDisk = await openStore(homeSettings.config.store, {
+          schemas,
+        });
+        try {
+          const facts = await (await homeDisk.tenant(server)).query(
+            'SELECT incarnation,payload_json FROM domain_operations WHERE kind=? AND source=? ORDER BY payload_json',
+            ['account-data', node],
+          );
+          assertEquals(
+            facts.map((row) => JSON.parse(String(row.payload_json)).value),
+            ['after-cut', 'archived', 'restored-offline'],
+          );
+          assertEquals(facts[0]?.incarnation, oldAuthor.incarnation);
+          assertEquals(facts[1]?.incarnation, oldAuthor.incarnation);
+        } finally {
+          await homeDisk.close();
+        }
+      },
     );
   } finally {
     await edge?.stop();
