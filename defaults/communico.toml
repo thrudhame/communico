@@ -373,9 +373,10 @@ blocklist = [
 allowlist = []
 
 [federation]
-# Server-to-server API on/off. Off = no :8448 listener; /_matrix/federation,
-# /_matrix/key and /.well-known/matrix/server answer 404; no outbound
-# federation requests. COMMUNICO_FEDERATION_ENABLED
+# Server-to-server API on/off. Off = no federation TLS listener;
+# /_matrix/federation and /_matrix/key answer 404; no outbound federation
+# requests. serveserverwellknown can still publish /.well-known/matrix/server.
+# COMMUNICO_FEDERATION_ENABLED
 enabled = true
 # TLS listener port (spec default). COMMUNICO_FEDERATION_PORT
 port = 8448
