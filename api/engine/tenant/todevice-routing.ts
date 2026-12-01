@@ -19,6 +19,7 @@ import {
   type AuthorityFact,
   type AuthorityIdentity,
   registryDevice,
+  routingDeviceCreations,
   tenantAuthority,
 } from './session-authority.ts';
 import {
@@ -59,6 +60,8 @@ export type ToDeviceRoute = {
   sender: string;
   type: string;
   selectors: { id: string; content: Json }[];
+  // Absent only on historical routes. [] is an authoritative empty decision.
+  recipients?: AuthorityFact[];
 };
 export type ToDeviceIngressReceipt = {
   policy: 'legacy' | 'routed';
@@ -88,7 +91,7 @@ type OperationValue =
     value: { routeId: string; targetIds: string[] };
   };
 export type ToDeviceOperation = OperationValue & {
-  version: 1;
+  version: 1 | 2;
   operationId: string;
   source: string;
   incarnation: string;
@@ -375,8 +378,11 @@ async function appendOperation(
     conn,
     canonicalJson(['to-device', identity.node, identity.incarnation]),
   );
+  const version = operation.kind === 'route' && operation.value.recipients
+    ? 2
+    : 1;
   const body = {
-    version: 1 as const,
+    version: version as ToDeviceOperation['version'],
     operationId: canonicalJson([
       identity.node,
       identity.incarnation,
@@ -406,9 +412,51 @@ async function appendOperation(
   return fact;
 }
 
-/** A selector is expanded once by its destination registry, not by a stale
- * public copy. The immutable device incarnation remains the target after
- * deletion, replacement, lost responses and replay. */
+function targetFor(route: ToDeviceRoute, creation: AuthorityFact) {
+  const selector = route.selectors.find(({ id }) => id === creation.deviceId) ??
+    (route.selectors.length === 1 && route.selectors[0].id === '*'
+      ? route.selectors[0]
+      : undefined);
+  if (!selector) return;
+  return {
+    targetId: digest([route.routeId, creation.id]),
+    deviceId: creation.deviceId!,
+    deviceIncarnation: creation.id,
+    creation,
+    event: {
+      sender: route.sender,
+      type: route.type,
+      content: selector.content,
+    },
+  } satisfies ToDeviceTarget;
+}
+
+async function queueTarget(
+  conn: Conn,
+  route: ToDeviceRoute,
+  target: ToDeviceTarget,
+  generation: number,
+) {
+  const localpart = localpartOf(route.recipient);
+  await insertRetainedMessage(
+    conn,
+    { localpart, deviceId: target.deviceId, generation },
+    target.targetId,
+    target.event,
+  );
+  await conn.execute('INSERT INTO to_device_targets VALUES(?,?,?,?,?,?,?,?)', [
+    target.targetId,
+    route.routeId,
+    localpart,
+    target.deviceId,
+    target.deviceIncarnation,
+    generation,
+    canonicalJson(target.event),
+    'pending',
+  ]);
+}
+
+/** Delivery may validate a frozen device, but never substitutes a new one. */
 async function expandRoute(
   conn: Conn,
   identity: AuthorityIdentity,
@@ -446,7 +494,28 @@ async function expandRoute(
     'SELECT deactivated FROM users WHERE localpart=?',
     [localpart],
   );
-  if (user && Number(user.deactivated) === 0) {
+  const cancelled: string[] = [];
+  if (route.recipients) {
+    const active = user && Number(user.deactivated) === 0
+      ? new Map((await routingDeviceCreations(conn, localpart)).map((fact) => [
+        fact.id,
+        fact,
+      ]))
+      : new Map<string, AuthorityFact>();
+    for (const creation of route.recipients) {
+      const target = targetFor(route, creation);
+      if (!target) collision();
+      targets.push(target);
+      const [mapped] = await conn.query(
+        'SELECT generation FROM authority_devices WHERE localpart=? AND device_id=? AND incarnation=?',
+        [localpart, target.deviceId, target.deviceIncarnation],
+      );
+      const held = active.get(creation.id);
+      if (held && canonicalJson(held) !== canonicalJson(creation)) collision();
+      if (!held || !mapped) cancelled.push(target.targetId);
+      else await queueTarget(conn, route, target, Number(mapped.generation));
+    }
+  } else if (user && Number(user.deactivated) === 0) {
     const devices = await devicesOfUser(conn, localpart);
     for (
       const selector of targetSelectors(route.selectors.map((selector) => ({
@@ -476,40 +545,9 @@ async function expandRoute(
           [localpart, device.device_id, device.generation],
         );
         if (mapping?.incarnation !== creation.id) continue;
-        const target: ToDeviceTarget = {
-          targetId: digest([route.routeId, creation.id]),
-          deviceId: device.device_id,
-          deviceIncarnation: creation.id,
-          creation,
-          event: {
-            sender: route.sender,
-            type: route.type,
-            content: selector.content,
-          },
-        };
-        await insertRetainedMessage(
-          conn,
-          {
-            localpart,
-            deviceId: device.device_id,
-            generation: device.generation,
-          },
-          target.targetId,
-          target.event,
-        );
-        await conn.execute(
-          'INSERT INTO to_device_targets VALUES(?,?,?,?,?,?,?,?)',
-          [
-            target.targetId,
-            route.routeId,
-            localpart,
-            target.deviceId,
-            target.deviceIncarnation,
-            device.generation,
-            canonicalJson(target.event),
-            'pending',
-          ],
-        );
+        const target = targetFor(route, creation);
+        if (!target) collision();
+        await queueTarget(conn, route, target, device.generation);
         targets.push(target);
       }
     }
@@ -518,6 +556,12 @@ async function expandRoute(
     kind: 'expansion',
     value: { routeId: route.routeId, targets },
   });
+  if (cancelled.length) {
+    await appendOperation(conn, identity, route.localpart, {
+      kind: 'cancel',
+      value: { routeId: route.routeId, targetIds: cancelled.sort() },
+    });
+  }
   await conn.execute(
     'UPDATE to_device_routes SET expanded=1 WHERE route_id=?',
     [route.routeId],
@@ -590,6 +634,13 @@ export async function routeToDeviceMessages(
   }
   for (const [recipient, selected] of users) {
     const localpart = sourceLocalpart ?? localpartOf(recipient);
+    const [user] = await conn.query(
+      'SELECT deactivated FROM users WHERE localpart=?',
+      [localpartOf(recipient)],
+    );
+    const candidates = Number(user?.deactivated) === 1
+      ? []
+      : await routingDeviceCreations(conn, localpartOf(recipient));
     for (
       const owner of [
         { node: 'home', incarnation: identity.homeIncarnation },
@@ -609,6 +660,10 @@ export async function routeToDeviceMessages(
         selectors: selected.map(({ id, content }) => ({ id, content }))
           .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
       };
+      route.recipients = candidates.filter((fact) =>
+        fact.node === owner.node && fact.incarnation === owner.incarnation &&
+        targetFor(route, fact) !== undefined
+      );
       const encoded = canonicalJson(route);
       const [held] = await conn.query(
         'SELECT payload_json FROM to_device_routes WHERE route_id=?',
@@ -794,7 +849,8 @@ function operationOf(raw: unknown, server: string): ToDeviceOperation {
     incarnation = requiredText(row.incarnation);
   const localpart = requiredText(row.localpart), sequence = row.sequence;
   if (
-    row.version !== 1 || !Number.isSafeInteger(sequence) || Number(sequence) < 1
+    (row.version !== 1 && row.version !== 2) ||
+    !Number.isSafeInteger(sequence) || Number(sequence) < 1
   ) collision();
   const input = object(row.value, 'to-device operation value');
   let operation: OperationValue;
@@ -828,6 +884,21 @@ function operationOf(raw: unknown, server: string): ToDeviceOperation {
       type: requiredText(input.type),
       selectors,
     };
+    if (row.version === 2) {
+      if (!Array.isArray(input.recipients)) collision();
+      value.recipients = input.recipients.map(creationOf)
+        .sort((a, b) => a.deviceId! < b.deviceId! ? -1 : 1);
+      if (
+        new Set(value.recipients.map((fact) => fact.deviceId)).size !==
+          value.recipients.length ||
+        value.recipients.some((fact) =>
+          fact.node !== value.owner ||
+          fact.incarnation !== value.ownerIncarnation ||
+          fact.localpart !== localpartOf(value.recipient) ||
+          !targetFor(value, fact)
+        )
+      ) collision();
+    }
     if (
       !/^[a-f0-9]{64}$/.test(value.admissionHash) ||
       !/^@[^:]+:.+$/.test(value.recipient) ||
@@ -845,7 +916,8 @@ function operationOf(raw: unknown, server: string): ToDeviceOperation {
         }])
     ) collision();
     operation = { kind: 'route', value };
-  } else if (row.kind === 'expansion') {
+  } else if (row.version !== 1) collision();
+  else if (row.kind === 'expansion') {
     if (!Array.isArray(input.targets)) collision();
     const targets = input.targets.map((raw) => {
       const target = object(raw, 'to-device target');
@@ -881,7 +953,7 @@ function operationOf(raw: unknown, server: string): ToDeviceOperation {
     };
   } else collision();
   const body = {
-    version: 1 as const,
+    version: row.version as ToDeviceOperation['version'],
     operationId: canonicalJson([source, incarnation, 'to-device', sequence]),
     source,
     incarnation,
@@ -981,6 +1053,14 @@ export async function importToDeviceOperation(
       [route.routeId],
     );
     if (fact.kind === 'expansion') {
+      if (
+        route.recipients && canonicalJson(fact.value.targets) !==
+          canonicalJson(
+            route.recipients.map((creation) => targetFor(route, creation)),
+          )
+      ) {
+        collision();
+      }
       if (
         expanded &&
         canonicalJson(

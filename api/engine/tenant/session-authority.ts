@@ -222,6 +222,26 @@ export async function registryDevice(
   );
 }
 
+/** The accepting file's registry view, including authenticated peer facts.
+ * This reads the same winners and tombstones as device admission. */
+export async function routingDeviceCreations(conn: Conn, localpart: string) {
+  const facts = (await conn.query(
+    "SELECT payload FROM authority_facts WHERE localpart=? AND kind IN ('device','delete') ORDER BY CASE node WHEN 'home' THEN 0 ELSE 1 END,seq DESC",
+    [localpart],
+  )).map((row) => JSON.parse(String(row.payload)) as AuthorityFact);
+  const deleted = new Set(
+    facts.flatMap((fact) => fact.kind === 'delete' ? [fact.target] : []),
+  );
+  const chosen = new Map<string, AuthorityFact>();
+  for (const fact of facts) {
+    if (fact.kind === 'device' && !chosen.has(fact.deviceId!)) {
+      chosen.set(fact.deviceId!, fact);
+    }
+  }
+  return [...chosen.values()].filter((fact) => !deleted.has(fact.id))
+    .sort((a, b) => a.deviceId! < b.deviceId! ? -1 : 1);
+}
+
 function registryDeviceFromFacts(
   facts: readonly AuthorityFact[],
   deviceId: string,

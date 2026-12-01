@@ -435,7 +435,7 @@ export class ToDeviceOperations {
           incarnation: this.node ? this.node.incarnation : context.id,
           stream: streamName(localpart, view.server),
           type: 'to-device',
-          version: 1,
+          version: operation.version,
           operationId: operationId(view),
           payload: signed,
         });
@@ -462,7 +462,7 @@ export class ToDeviceOperations {
     const peer = this.node ? 'home' : stream.source;
     const record = await journal.next(peer, stream);
     if (!record) return false;
-    if (record.type !== 'to-device' || record.version !== 1) {
+    if (record.type !== 'to-device' || ![1, 2].includes(record.version)) {
       throw new LinkError(
         'LINK_CAPABILITY_MISMATCH',
         'not to-device operation',
@@ -471,6 +471,7 @@ export class ToDeviceOperations {
     const signed = object(record.payload), view = viewOf(signed.body);
     if (
       view.server !== this.tenant.serverName ||
+      view.operation.version !== record.version ||
       (!this.node && view.pairing !== pairing)
     ) mismatch('to-device completion differs from local scope');
     const tenant = await this.store.tenant(this.tenant.serverName);

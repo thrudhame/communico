@@ -34,6 +34,10 @@ import {
   setTenantProjector,
 } from '#engine/tenant/hooks.ts';
 import { insertMessage } from '#engine/tenant/todevice.ts';
+import {
+  captureSessionAuthority,
+  installSessionAuthority,
+} from '#engine/tenant/session-authority.ts';
 import { acceptIngressEdu } from '#engine/facade/ingress-edus.ts';
 import { eduState } from '#engine/federation/edus.ts';
 import { registerToDevice } from '#engine/federation/todevice.ts';
@@ -62,6 +66,13 @@ async function coordinator(
 ) {
   const module = await import('#engine/facade/' + 'todevice.ts');
   return new module.ToDeviceOperations(...args) as ToDeviceOperations;
+}
+
+async function replicateRegistry(source: Store, target: Store, user: string) {
+  const from = await source.tenant('logical.test');
+  const to = await target.tenant('logical.test');
+  const observed = await from.tx((conn) => captureSessionAuthority(conn, user));
+  await to.tx((conn) => installSessionAuthority(conn, user, observed));
 }
 
 async function fixture() {
@@ -140,6 +151,9 @@ async function fixture() {
   await ej.receive('home', [auth]);
   await new AccountSnapshots(edge, et, fp, owners).apply(ej, auth);
   await upsertDevice(et, 'alice', 'PHONE');
+  // Most fixtures start after both devices have been observed by both peers.
+  await replicateRegistry(home, edge, 'alice');
+  await replicateRegistry(edge, home, 'alice');
   return {
     open,
     home,
@@ -196,6 +210,46 @@ function rehash(record: LinkRecord): LinkRecord {
   const { hash: _hash, ...body } = record;
   return { ...body, hash: recordHash(body) };
 }
+
+Deno.test('wildcard acceptance: only devices known at acceptance receive delayed delivery', async () => {
+  const f = await fixture();
+  try {
+    // No link is needed at acceptance. PRIVATE exists only at the edge;
+    // PHONE is known to home and NEW does not yet exist anywhere.
+    await upsertDevice(f.et, 'alice', 'PRIVATE');
+    await send(f, 'home');
+    await upsertDevice(f.et, 'alice', 'NEW');
+    await replicateRegistry(f.edge, f.home, 'alice');
+    await send(f, 'home'); // Retrying the accepted transaction cannot widen it.
+    for (const record of await f.hs.export('alice', f.bundle.id)) {
+      await f.ej.receive('home', [record]);
+      await f.es.apply(f.ej, record);
+    }
+    for (
+      const [id, expected] of [['PHONE', 1], ['PRIVATE', 0], [
+        'NEW',
+        0,
+      ]] as const
+    ) {
+      const device = await deviceIdentity(f.et, 'alice', id);
+      const page = await f.et.tx((tx) =>
+        tx.toDevice.deliverSliding(
+          device,
+          'wildcard-acceptance',
+          100,
+          config().e2ee,
+        )
+      );
+      assertEquals(
+        page.events.length,
+        expected,
+        `recipient ${id} at acceptance`,
+      );
+    }
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('review capture: legacy projection debt cannot freeze an empty export before later to-device delivery', async () => {
   const f = await fixture();
@@ -1184,6 +1238,7 @@ Deno.test('to-device link: recipient auth commits and wakes a pending other-acco
       installDeviceStreamFloor(conn, 'bob', floor)
     );
     await upsertDevice(f.et, 'bob', 'BOB');
+    await replicateRegistry(f.edge, f.home, 'bob');
     const recipient = await deviceIdentity(f.et, 'bob', 'BOB');
     const retained = {
       sender: '@alice:logical.test',
@@ -1286,7 +1341,10 @@ Deno.test('to-device link: signed owner admission precedes ACK, reverse disposit
       for (const record of records) {
         assertEquals([record.type, record.version, record.stream], [
           'to-device',
-          1,
+          (record.payload as { body: { operation: { kind: string } } }).body
+              .operation.kind === 'route'
+            ? 2
+            : 1,
           'to-device:@alice:logical.test',
         ]);
         await f.hj.receive('edge_a', [record]);
@@ -1443,7 +1501,7 @@ Deno.test('to-device link: signature, stream, source, scope, version and operati
       if (change === 'source') bad.incarnation = 'another-store';
       if (change === 'account') signed.body.localpart = 'bob';
       if (change === 'operation') bad.operationId = 'substitution';
-      if (change === 'version') bad.version = 2;
+      if (change === 'version') bad.version = 3;
       const record = rehash(bad);
       const db = await f.home.tenant('logical.test');
       if (change === 'version') {
