@@ -34,6 +34,7 @@ import { KEY_CONSUMPTIONS_SQL } from '#engine/tenant/e2ee.ts';
 import { DEVICE_OPERATIONS_SQL } from '#engine/tenant/device-operations.ts';
 import {
   DEVICE_CHECKPOINT_SQL,
+  DEVICE_RESTORE_WIRE_SQL,
   DEVICE_STREAM_SQL,
 } from '#engine/tenant/device-stream.ts';
 import { SIGNING_OPERATIONS_SQL } from '#engine/tenant/signing-operations.ts';
@@ -324,7 +325,7 @@ INSERT INTO deactivation_work SELECT localpart,EXISTS(SELECT 1 FROM erased_users
 `;
 
 export const tenantSchema: SchemaProvider = {
-  version: 54,
+  version: 55,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -377,8 +378,10 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(RESTORE_AUTHORS_SQL);
     await db.exec(KEY_BOOTSTRAP_GENERATION_SQL);
     await db.exec(TO_DEVICE_RESTORE_SQL);
+    await db.exec(DEVICE_RESTORE_WIRE_SQL);
   },
   migrations: {
+    54: (conn) => conn.exec(DEVICE_RESTORE_WIRE_SQL),
     53: (conn) => conn.exec(TO_DEVICE_RESTORE_SQL),
     52: (conn) => conn.exec(KEY_BOOTSTRAP_GENERATION_SQL),
     51: (conn) => conn.exec(RESTORE_AUTHORS_SQL),

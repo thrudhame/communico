@@ -58,6 +58,7 @@ import {
   retainKeyBootstrap,
 } from '#engine/tenant/key-bootstrap.ts';
 import {
+  domainAuthorMatches,
   type DomainBinding,
   requireAccountExport,
   requireAccountSelection,
@@ -716,19 +717,35 @@ export class DeviceOperations {
             return await captureSigningOperations(conn, localpart);
           case 'signature-operation':
             return await captureSignatureOperations(conn, localpart);
-          case 'device-publication':
-            return (await captureDevicePublications(conn, localpart)).filter((
-              operation,
-            ) =>
-              operation.source === binding.source &&
-              operation.incarnation === binding.incarnation
-            );
+          case 'device-publication': {
+            const selected: DevicePublication[] = [];
+            for (
+              const operation of await captureDevicePublications(
+                conn,
+                localpart,
+              )
+            ) {
+              if (
+                await domainAuthorMatches(conn, binding, binding, operation)
+              ) {
+                selected.push(operation);
+              }
+            }
+            return selected;
+          }
         }
       },
     );
     const records = [];
     for (const operation of operations) {
-      const view = viewOf({ ...binding, kind, operation });
+      const view = viewOf({
+        ...binding,
+        kind,
+        operation,
+        ...(kind === 'device-publication'
+          ? { incarnation: operation.incarnation }
+          : {}),
+      });
       records.push(await this.publish(view, grant));
     }
     return records;
@@ -877,6 +894,7 @@ export class DeviceOperations {
                   view.operation,
                   expected,
                   history,
+                  history ? undefined : view,
                 );
               }
             }

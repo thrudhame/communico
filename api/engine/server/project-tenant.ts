@@ -108,7 +108,9 @@ export async function projectTenant(
               row.payload,
             ],
           );
-          await publishDeviceChange(conn, seq, subject);
+          if (payload.wireReplay !== true) {
+            await publishDeviceChange(conn, seq, subject);
+          }
           await fanoutDeviceChange(
             conn,
             subject,

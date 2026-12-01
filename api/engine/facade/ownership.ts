@@ -12,6 +12,12 @@ import type { Conn, Database } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import { activateTenantAuthority } from '#engine/tenant/session-authority.ts';
+import { releaseHeldDeviceChanges } from '#engine/tenant/changes.ts';
+import {
+  installRestoreWireRange,
+  reserveRestoreWireRange,
+  type RestoreWireRange,
+} from '#engine/tenant/device-stream.ts';
 import { domainOf } from '#engine/ids.ts';
 import { withRemoteSigningStates } from '#engine/server/remote-devices.ts';
 import {
@@ -20,7 +26,11 @@ import {
 } from '#engine/tenant/signature-bootstrap.ts';
 import type { NodeIdentity } from './identity.ts';
 import { appendHomeRecord, type Journal } from './journal.ts';
-import { homeJournalSourceMatches } from './restore-author.ts';
+import {
+  activeRestoreAuthor,
+  assertRestoreEpoch,
+  homeJournalSourceMatches,
+} from './restore-author.ts';
 import type { Grant, Pairings, Signed } from './pairing.ts';
 import {
   integer,
@@ -52,6 +62,7 @@ export type OwnerControl = {
     lane: { offset: number; stride: number };
   }[];
   required: { type: string; version: number }[];
+  restoreWire?: RestoreWireRange;
 };
 
 function hash(raw: unknown): string {
@@ -160,6 +171,23 @@ function controlOf(raw: unknown): OwnerControl {
   if (nodes[0].node !== 'home' || nodes[1].node === 'home') {
     mismatch('invalid ownership nodes');
   }
+  let restoreWire: RestoreWireRange | undefined;
+  if (row.restoreWire !== undefined) {
+    const range = object(row.restoreWire);
+    const incarnation = text(range.incarnation);
+    const first = integer(range.first, 1), last = integer(range.last, first);
+    if (
+      !/^restore-[a-f0-9]{32}$/.test(incarnation) || first % 2 !== 1 ||
+      last % 2 !== 1
+    ) {
+      throw new LinkError(
+        'LINK_BAD_RECORD',
+        'invalid restore device-stream range',
+        400,
+      );
+    }
+    restoreWire = { incarnation, first, last };
+  }
   return {
     kind: 'owner-control',
     server,
@@ -170,6 +198,7 @@ function controlOf(raw: unknown): OwnerControl {
     collision: 'home-wins',
     nodes,
     required,
+    ...(restoreWire ? { restoreWire } : {}),
   };
 }
 
@@ -228,7 +257,9 @@ export async function exportOwnerControl(
   const transcript = grant.body.transcript.body;
   const server = await store.server();
   const identity = await publicationIdentity(server, 'home');
-  const body: OwnerControl = {
+  const db = await store.tenant(tenant.serverName);
+  const restore = (await activeRestoreAuthor(server, pairing))?.body;
+  const declaration: OwnerControl = {
     kind: 'owner-control',
     server: tenant.serverName,
     pairing,
@@ -250,27 +281,65 @@ export async function exportOwnerControl(
     ],
     required: [OWNER_CONTROL_CAPABILITY],
   };
-  const signed = {
-    body,
-    signature: await tenant.signer().sign(canonicalJson(body)),
-  };
-  // Recheck binding in the source transaction after asynchronous preparation.
-  const record = await server.tx(async (conn) => {
-    await assertGrant(conn, grant, 'home');
-    await install(conn, signed);
-    return await appendHomeRecord(conn, connection.context.node, pairing, {
-      source: 'home',
-      stream: 'owner-control',
-      type: 'owner-control',
-      version: 1,
-      operationId: `owner-control:${pairing}:1`,
-      payload: signed,
+  if (restore) {
+    if (
+      restore.grantRevision !== declaration.grantRevision ||
+      restore.node !== declaration.nodes[1].node ||
+      restore.enrolledIncarnation !== declaration.nodes[1].incarnation
+    ) mismatch('wrong restore wire grant');
+    declaration.restoreWire = await db.tx(async (conn) => {
+      await assertRestoreEpoch(conn, pairing, restore.epoch);
+      return await reserveRestoreWireRange(
+        conn,
+        declaration,
+        restore.incarnation,
+      );
     });
+  }
+  // Recheck binding in the source transaction after asynchronous preparation.
+  const { record, signed } = await server.tx(async (conn) => {
+    await assertGrant(conn, grant, 'home');
+    await assertRestoreEpoch(conn, pairing, restore?.epoch);
+    const [current] = await conn.query(
+      'SELECT c.signed_json FROM facade_owner_activation a JOIN facade_owner_controls c ON a.pairing=c.pairing AND a.revision=c.revision WHERE a.pairing=?',
+      [pairing],
+    );
+    const prior = current
+      ? JSON.parse(String(current.signed_json)) as Signed<OwnerControl>
+      : undefined;
+    const revision = prior?.body.revision ?? 1;
+    const unchanged = prior &&
+      canonicalJson(prior.body) === canonicalJson({ ...declaration, revision });
+    const body = {
+      ...declaration,
+      revision: !prior || unchanged ? revision : revision + 1,
+    };
+    const signed = unchanged ? prior : {
+      body,
+      signature: await tenant.signer().sign(canonicalJson(body)),
+    };
+    await install(conn, signed);
+    const record = await appendHomeRecord(
+      conn,
+      connection.context.node,
+      pairing,
+      {
+        source: 'home',
+        stream: 'owner-control',
+        type: 'owner-control',
+        version: 1,
+        operationId: `owner-control:${pairing}:${body.revision}`,
+        payload: signed,
+      },
+    );
+    return { record, signed };
   });
+  const body = signed.body;
   await withTenantAuthorityActivation(
     server,
-    await store.tenant(tenant.serverName),
+    db,
     async (conn, remoteCuts) => {
+      await assertRestoreEpoch(conn, pairing, restore?.epoch);
       await install(conn, signed);
       await activateTenantAuthority(conn, {
         node: 'home',
@@ -336,6 +405,7 @@ export class OwnerControls {
       NodeIdentity,
       'server' | 'node' | 'incarnation'
     >,
+    private readonly released?: (projection: number) => Promise<void>,
   ) {}
 
   private async verified(
@@ -383,14 +453,18 @@ export class OwnerControls {
     }
     const grant = await this.pairings.active();
     const signed = await this.verified(record.payload, grant);
+    const range = signed.body.restoreWire;
+    const epoch = range?.incarnation.slice('restore-'.length);
     if (
       !await homeJournalSourceMatches(this.server, signed.body.pairing, record)
     ) mismatch('wrong ownership source');
     await this.server.tx(async (conn) => {
       await assertGrant(conn, grant, 'facade');
+      if (range) await assertRestoreEpoch(conn, signed.body.pairing, epoch);
       await install(conn, signed);
     });
-    await this.tenant.tx(async (conn) => {
+    const projection = await this.tenant.tx(async (conn) => {
+      if (range) await assertRestoreEpoch(conn, signed.body.pairing, epoch);
       await install(conn, signed);
       await activateTenantAuthority(conn, {
         node: this.node.node,
@@ -399,11 +473,16 @@ export class OwnerControls {
         edgeNode: signed.body.nodes[1].node,
         edgeIncarnation: signed.body.nodes[1].incarnation,
       });
+      if (!range) return 0;
+      await installRestoreWireRange(conn, signed.body, range);
+      return await releaseHeldDeviceChanges(conn);
     });
+    if (projection) await this.released?.(projection);
     // Authority revalidation and the apply ACK share the journal transaction.
     // A separate check followed by complete() would reopen a revocation race.
     return await journal.apply('home', stream, async (conn, current) => {
       await assertGrant(conn, grant, 'facade');
+      if (range) await assertRestoreEpoch(conn, signed.body.pairing, epoch);
       if (current.hash !== record.hash) {
         throw new LinkError('LINK_DIVERGED', 'ownership apply cut changed');
       }

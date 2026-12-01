@@ -60,6 +60,7 @@ import type { Stream } from './protocol.ts';
 import { EgressOwner } from './egress.ts';
 import { dispatchBatch, startSender } from '#engine/federation/sender.ts';
 import { projectTenant } from '#engine/server/project-tenant.ts';
+import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
 import { startNotificationHistory } from '#engine/server/notification-history.ts';
 import { type PushSender, startPushSender } from '#engine/push/sender.ts';
 import { DelayedEvents } from '#engine/delayed-events.ts';
@@ -357,6 +358,8 @@ export async function openFacadeRuntime(
       await store.tenant(identity.server),
       await pairings(),
       node!,
+      (projection) =>
+        tenantChangesCommitted(store, identity.server, projection),
     );
   const refreshBinding = async () => {
     if (closed) return;

@@ -11,10 +11,9 @@ import type { Json } from '#engine/tenant/e2ee.ts';
 import type { SignatureOperation } from '#engine/tenant/signature-operations.ts';
 import {
   allocateDeviceWire,
-  type DeviceWire,
+  type DeviceWireAllocation,
   retainDeviceWire,
 } from '#engine/tenant/device-stream.ts';
-import { tenantAuthority } from '#engine/tenant/session-authority.ts';
 import { recordTenantProjection } from '#engine/tenant/hooks.ts';
 import { publicDeviceKeys } from '#engine/tenant/device-operations.ts';
 
@@ -32,7 +31,7 @@ export async function publicKeysChangedAfter(
   cut: number,
 ): Promise<boolean> {
   return (await conn.query(
-    "SELECT 1 FROM e2ee_changes WHERE pos>? AND (json_extract(payload,'$.kind') IS NULL OR json_extract(payload,'$.kind') IN ('public_signing','restore_reset','semantic_reset') OR (json_extract(payload,'$.kind')='imported_keys' AND json_extract(payload,'$.public')=1)) LIMIT 1",
+    "SELECT 1 FROM e2ee_changes WHERE pos>? AND json_extract(payload,'$.wireReplay') IS NULL AND (json_extract(payload,'$.kind') IS NULL OR json_extract(payload,'$.kind') IN ('public_signing','restore_reset','semantic_reset') OR (json_extract(payload,'$.kind')='imported_keys' AND json_extract(payload,'$.public')=1)) LIMIT 1",
     [cut],
   )).length > 0;
 }
@@ -96,11 +95,11 @@ export async function reconcileDevicePublications(
       : device && canonicalJson(keys) === canonicalJson(payload.keys) &&
         (device.display_name ?? null) === (payload.device_display_name ?? null);
     if (matches) continue;
-    const { pos, stream, wire, wirePending } = await reserveDeviceChange(
+    const { pos, stream, allocation, wirePending } = await reserveDeviceChange(
       conn,
       localpart,
     );
-    if (!wire && !wirePending) {
+    if (!allocation && !wirePending) {
       throw new Error('semantic device reset lost enrolled wire authority');
     }
     await retainDeviceChange(
@@ -112,8 +111,9 @@ export async function reconcileDevicePublications(
         kind: 'semantic_reset',
         device_id: '',
         deleted: true,
-        ...(wire ? { wire } : { wirePending }),
+        ...(allocation ? {} : { wirePending }),
       },
+      allocation,
     );
     await recordTenantProjection(conn);
     return;
@@ -125,33 +125,87 @@ async function reserveDeviceChange(conn: Conn, localpart: string) {
     'SELECT value FROM user_device_stream WHERE localpart=?',
     [localpart],
   );
-  const wire = await allocateDeviceWire(
+  const allocated = await allocateDeviceWire(
     conn,
     localpart,
     prior ? Number(prior.value) : 0,
   );
-  if (wire === 'held') {
+  if (allocated === 'held') {
     return {
       pos: await nextCounter(conn, 'e2ee_changes'),
       stream: 0,
-      wire: null,
+      allocation: null,
       wirePending: true,
     };
   }
-  await conn.execute(
-    'INSERT INTO user_device_stream(localpart,value) VALUES(?,?) ON CONFLICT(localpart) DO UPDATE SET value=excluded.value',
-    [localpart, wire ? wire.streamId : (prior ? Number(prior.value) : 0) + 1],
-  );
-  const [stream] = await conn.query(
-    'SELECT value FROM user_device_stream WHERE localpart=?',
-    [localpart],
-  );
+  const stream = allocated?.wire.streamId ??
+    (prior ? Number(prior.value) : 0) + 1;
+  await setDeviceStream(conn, localpart, stream);
   return {
     pos: await nextCounter(conn, 'e2ee_changes'),
-    stream: Number(stream.value),
-    wire,
+    stream,
+    allocation: allocated,
     wirePending: false,
   };
+}
+
+async function setDeviceStream(conn: Conn, localpart: string, stream: number) {
+  await conn.execute(
+    'INSERT INTO user_device_stream(localpart,value) VALUES(?,?) ON CONFLICT(localpart) DO UPDATE SET value=excluded.value',
+    [localpart, stream],
+  );
+}
+
+/** Append only a wire publication, not a second semantic operation or client
+ * notification. The receipt and original snapshot stay in the same owner file. */
+export async function releaseHeldDeviceChanges(conn: Conn): Promise<number> {
+  let changed = false, cursor = 0;
+  for (;;) {
+    const batch = await conn.query(
+      "SELECT c.* FROM e2ee_changes c WHERE c.pos>? AND c.stream_id=0 AND json_extract(c.payload,'$.wirePending')=1 AND NOT EXISTS(SELECT 1 FROM device_stream_releases r WHERE r.held_pos=c.pos) ORDER BY c.pos LIMIT 256",
+      [cursor],
+    );
+    if (!batch.length) break;
+    for (const row of batch) {
+      cursor = Number(row.pos);
+      const localpart = String(row.localpart);
+      const [prior] = await conn.query(
+        'SELECT value FROM user_device_stream WHERE localpart=?',
+        [localpart],
+      );
+      const allocation = await allocateDeviceWire(
+        conn,
+        localpart,
+        Number(prior?.value ?? 0),
+      );
+      if (!allocation || allocation === 'held' || !allocation.restore) continue;
+      const { operation, signatureOperation, wirePending, ...payload } = JSON
+        .parse(String(row.payload));
+      void [operation, signatureOperation, wirePending];
+      if (payload.kind === 'restore_reset') allocation.wire.prevIds = [];
+      const pos = await nextCounter(conn, 'e2ee_changes');
+      const stream = allocation.wire.streamId;
+      await setDeviceStream(conn, localpart, stream);
+      await retainDeviceChange(
+        conn,
+        {
+          localpart,
+          deviceId: String(row.device_id),
+          generation: Number(row.generation),
+        },
+        pos,
+        stream,
+        { ...payload, wireReplay: true },
+        allocation,
+      );
+      await conn.execute('INSERT INTO device_stream_releases VALUES(?,?)', [
+        cursor,
+        pos,
+      ]);
+      changed = true;
+    }
+  }
+  return changed ? await recordTenantProjection(conn) : 0;
 }
 
 /** Private restore candidate only; immutable reset intents project before serving. */
@@ -197,12 +251,9 @@ export async function rebaseRestoredDeviceStreams(
         users++;
         continue;
       }
-      const wire = allocated ? { ...allocated, prevIds: [] } : null;
-      const stream = wire?.streamId ?? floor;
-      await conn.execute(
-        'INSERT INTO user_device_stream VALUES(?,?) ON CONFLICT(localpart) DO UPDATE SET value=excluded.value',
-        [localpart, stream],
-      );
+      if (allocated) allocated.wire.prevIds = [];
+      const stream = allocated?.wire.streamId ?? floor;
+      await setDeviceStream(conn, localpart, stream);
       await retainDeviceChange(
         conn,
         { localpart, deviceId: '', generation: 0 },
@@ -212,8 +263,8 @@ export async function rebaseRestoredDeviceStreams(
           kind: 'restore_reset',
           device_id: '',
           deleted: true,
-          ...(wire ? { wire } : {}),
         },
+        allocated,
       );
       users++;
     }
@@ -233,7 +284,7 @@ export async function appendDeviceChange(
     'SELECT d.display_name,k.key_json FROM devices d LEFT JOIN device_keys k ON k.localpart=d.localpart AND k.device_id=d.device_id AND k.generation=d.generation WHERE d.localpart=? AND d.device_id=? AND d.generation=?',
     [device.localpart, device.deviceId, device.generation],
   );
-  const { pos, stream, wire, wirePending } = await reserveDeviceChange(
+  const { pos, stream, allocation, wirePending } = await reserveDeviceChange(
     conn,
     device.localpart,
   );
@@ -273,15 +324,14 @@ export async function appendDeviceChange(
         ? null
         : JSON.parse(String(rows[0].key_json)) as Json,
     },
-    wire ?? undefined,
+    allocation?.restore ? undefined : allocation?.wire,
   );
   await retainDeviceChange(conn, device, pos, stream, {
     ...payload,
-    ...(wire ? { wire } : {}),
     ...(wirePending ? { wirePending } : {}),
     ...(operation ? { operation } : {}),
     ...(signatureOperation ? { signatureOperation } : {}),
-  });
+  }, allocation);
   await reconcileDevicePublications(conn, device.localpart);
 }
 
@@ -296,7 +346,7 @@ export async function appendDeviceOverlayChange(
   displayName: string | null,
   signatureOperation: SignatureOperation,
 ) {
-  const { pos, stream, wire, wirePending } = await reserveDeviceChange(
+  const { pos, stream, allocation, wirePending } = await reserveDeviceChange(
     conn,
     localpart,
   );
@@ -310,9 +360,9 @@ export async function appendDeviceOverlayChange(
       keys,
       ...(displayName === null ? {} : { device_display_name: displayName }),
       signatureOperation,
-      ...(wire ? { wire } : {}),
       ...(wirePending ? { wirePending } : {}),
     },
+    allocation,
   );
   await reconcileDevicePublications(conn, localpart);
 }
@@ -323,24 +373,30 @@ async function retainDeviceChange(
   pos: number,
   stream: number,
   payload: Record<string, unknown>,
+  allocation?: Exclude<DeviceWireAllocation, 'held'>,
 ) {
   const [tenant] = await conn.query('SELECT server_name FROM tenant');
-  if (payload.wire) {
-    const identity = await tenantAuthority(conn);
-    if (!identity) throw new Error('device wire source authority missing');
+  if (allocation) {
+    const { author, wire, restore } = allocation;
+    payload = { ...payload, wire };
     await retainDeviceWire(
       conn,
       device.localpart,
-      (payload.operation as { operationId: string } | undefined)?.operationId ??
+      (restore
+        ? undefined
+        : (payload.operation as { operationId: string } | undefined)
+          ?.operationId) ??
         canonicalJson([
-          identity.node,
-          identity.incarnation,
+          author.source,
+          author.incarnation,
           'device-publication',
-          pos,
+          restore ? stream : pos,
         ]),
-      identity.node,
-      identity.incarnation,
-      payload.wire as DeviceWire,
+      author.source,
+      author.incarnation,
+      wire,
+      undefined,
+      restore,
     );
   }
   const server = String(tenant.server_name);
@@ -350,9 +406,17 @@ async function retainDeviceChange(
     signatureOperation: _signatureOperation,
     wire: _wire,
     wirePending: _wirePending,
+    wireReplay: _wireReplay,
     ...wire
   } = payload;
-  void [_generation, _operation, _signatureOperation, _wire, _wirePending];
+  void [
+    _generation,
+    _operation,
+    _signatureOperation,
+    _wire,
+    _wirePending,
+    _wireReplay,
+  ];
   // Like to-device and public signing, reject undeliverable snapshots in their
   // owning transaction, before accepting a durable reliable obligation. Reserve
   // the widest timestamps/stream IDs and causal predecessor, including resets.
@@ -363,7 +427,7 @@ async function retainDeviceChange(
         ...wire,
         user_id: '@' + device.localpart + ':' + server,
         stream_id: Number.MAX_SAFE_INTEGER,
-        prev_id: (payload.wire as DeviceWire | undefined)?.prevIds ??
+        prev_id: allocation?.wire.prevIds ??
           [Number.MAX_SAFE_INTEGER],
       },
     }])),

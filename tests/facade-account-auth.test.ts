@@ -27,6 +27,7 @@ import {
 } from '#engine/facade/protocol.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { projectTenant } from '#engine/server/project-tenant.ts';
+import { startSender } from '#engine/federation/sender.ts';
 import { withProjectionLock } from '#engine/server/project.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
@@ -2192,7 +2193,14 @@ Deno.test('facade restore reactivates only the original issuer digests for a mis
     });
     const grant = await f.fp.active();
     const proof = await RestoreAuthorProof.sign(grant, 'e'.repeat(32), f.node);
-    for (const db of [edge, await f.edge.server(), await f.home.server()]) {
+    for (
+      const db of [
+        edge,
+        await f.edge.server(),
+        await f.home.server(),
+        await f.home.tenant('logical.test'),
+      ]
+    ) {
       await db.tx((conn) => activateRestoreAuthor(conn, proof));
     }
     const owner = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
@@ -2271,6 +2279,186 @@ Deno.test('restored offline facade can log in on a new device without issuing a 
       'accepted change remains durable and available to the publication owner',
     );
   } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restored facade publishes held device changes once on fresh home wire IDs', async () => {
+  const f = await reverseFixture();
+  let sender: ReturnType<typeof startSender> | undefined;
+  try {
+    const edge = await f.edge.tenant('logical.test');
+    const freshDevice = (deviceId: string) =>
+      loginUser(f.et, {
+        localpart: 'alice',
+        password: 'pw',
+        deviceId,
+        refresh: false,
+      });
+    await freshDevice('before-restore');
+    const frontier = async () =>
+      (await edge.query(
+        "SELECT stream_id FROM device_stream_frontier WHERE localpart='alice' ORDER BY stream_id",
+      )).map((row) => Number(row.stream_id));
+    const before = await frontier();
+    assertEquals(before.length > 0, true);
+    const edgeServer = await f.edge.server();
+    await projectTenant(f.edge, 'logical.test');
+    await edgeServer.execute(
+      'INSERT INTO device_subscriptions VALUES(?,?,1,1,?,?)',
+      ['@alice:logical.test', 'receiver.test', before.at(-1)!, before.at(-1)!],
+    );
+    const home = await f.home.tenant('logical.test');
+    const homeDevice = (deviceId: string) =>
+      loginUser(f.ht, {
+        localpart: 'alice',
+        password: 'pw',
+        deviceId,
+        refresh: false,
+      });
+    await homeDevice('home-before');
+
+    const grant = await f.fp.active();
+    const restore = async (epoch: string) => {
+      const proof = await RestoreAuthorProof.sign(grant, epoch, f.node);
+      for (
+        const db of [
+          edge,
+          await f.edge.server(),
+          await f.home.server(),
+          await f.home.tenant('logical.test'),
+        ]
+      ) {
+        await db.tx((conn) => activateRestoreAuthor(conn, proof));
+      }
+    };
+    const reconnect = async (owner = f.owners) => {
+      const record = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
+      await f.journal.receive('home', [record]);
+      return await owner.apply(f.journal, record);
+    };
+    await restore('c'.repeat(32));
+    await freshDevice('held-one');
+    await freshDevice('held-two');
+    assertEquals(await frontier(), before);
+    await projectTenant(f.edge, 'logical.test');
+    const original = await edge.query(
+      "SELECT * FROM e2ee_changes WHERE device_id IN ('held-one','held-two') ORDER BY pos",
+    );
+    assertEquals(original.map((row) => Number(row.stream_id)), [0, 0]);
+    const published = async () =>
+      (await (await f.edge.server()).query(
+        "SELECT device_id,stream_id,payload FROM device_changes WHERE device_id IN ('held-one','held-two','held-next') ORDER BY seq",
+      )).map((row) => ({
+        device: String(row.device_id),
+        stream: Number(row.stream_id),
+        prev: JSON.parse(String(row.payload)).wire.prevIds as number[],
+      }));
+    assertEquals(await published(), []);
+    assertEquals(await edgeServer.query('SELECT source FROM edu_outbox'), []);
+
+    const interrupted = new OwnerControls(
+      edgeServer,
+      edge,
+      f.fp,
+      f.node,
+      () => {
+        throw new Error('lost ownership apply ACK');
+      },
+    );
+    await assertRejects(
+      () => reconnect(interrupted),
+      Error,
+      'lost ownership apply ACK',
+    );
+    assertEquals(
+      await reconnect(),
+      true,
+      'same record can ACK the already released range',
+    );
+    await projectTenant(f.edge, 'logical.test');
+    const [one, two] = await published();
+    assertEquals(one?.device, 'held-one', 'first held change is published');
+    assertEquals(two?.device, 'held-two');
+    assertEquals(one.prev, before);
+    assertEquals(two.prev, [one.stream]);
+    assertEquals(one.stream % 2, 1);
+    assertEquals(two.stream > one.stream && two.stream % 2 === 1, true);
+    const [range] = await home.query(
+      'SELECT first_id,last_id FROM device_stream_ranges',
+    );
+    assertEquals(
+      one.stream >= Number(range.first_id) &&
+        two.stream <= Number(range.last_id),
+      true,
+    );
+    await homeDevice('home-after');
+    assertEquals(
+      Number(
+        (await home.query(
+          "SELECT value FROM user_device_stream WHERE localpart='alice'",
+        ))[0].value,
+      ) > Number(range.last_id),
+      true,
+      'uncorrelated home allocation skips the entire durable reservation',
+    );
+    const delivered = Promise.withResolvers<void>();
+    const dispatched: unknown[] = [];
+    sender = startSender({
+      store: f.edge,
+      signer: f.node.signer(),
+      dispatch: (envelope) => {
+        dispatched.push(...JSON.parse(envelope.body).edus);
+        return Promise.resolve({ pdus: {} });
+      },
+      onDelivered: () => {
+        delivered.resolve();
+        return Promise.resolve();
+      },
+    });
+    sender.wake('receiver.test');
+    await bounded(delivered.promise);
+    await sender.stop();
+    sender = undefined;
+    assertEquals(
+      dispatched,
+      [one, two].map(({ device, stream, prev }) => ({
+        edu_type: 'm.device_list_update',
+        content: {
+          user_id: '@alice:logical.test',
+          device_id: device,
+          stream_id: stream,
+          prev_id: prev,
+        },
+      })),
+    );
+    assertEquals(
+      await edge.query(
+        'SELECT * FROM e2ee_changes WHERE pos IN (?,?) ORDER BY pos',
+        [
+          original[0].pos,
+          original[1].pos,
+        ],
+      ),
+      original,
+    );
+    assertEquals(await reconnect(), false);
+    await projectTenant(f.edge, 'logical.test');
+    assertEquals(await published(), [one, two]);
+    assertEquals(await edgeServer.query('SELECT source FROM edu_outbox'), []);
+
+    await restore('d'.repeat(32));
+    await freshDevice('held-next');
+    assertEquals(await frontier(), [two.stream]);
+    assertEquals(await reconnect(), true);
+    await projectTenant(f.edge, 'logical.test');
+    const all = await published();
+    assertEquals(all.slice(0, 2), [one, two]);
+    assertEquals(all.length, 3);
+    assertEquals(all[2].prev, [two.stream]);
+    assertEquals(all[2].stream > two.stream && all[2].stream % 2 === 1, true);
+  } finally {
+    await sender?.stop();
     await f.close();
   }
 });

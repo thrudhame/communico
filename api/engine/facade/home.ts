@@ -260,7 +260,10 @@ export async function startHomeLinks(
       },
     );
     if (controller.signal.aborted) return;
-    if (settings.phase === 'f2') {
+    // A previous process may have admitted the restore author in the server
+    // file without installing it in the tenant. The authenticated hello
+    // callback rolls that state forward; don't export ahead of it.
+    if (settings.phase === 'f2' && !await pairings.restoreAuthor(id)) {
       await exportOwnerControl(app.store, app.tenant, pairings, id);
     }
     const ingress = new HomeIngress(app.server, {
