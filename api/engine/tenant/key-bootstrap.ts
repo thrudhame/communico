@@ -75,16 +75,20 @@ function deviceCreation(
   operation: DeviceOperation,
 ): AuthorityFact {
   const creation = raw as AuthorityFact | undefined;
-  if (!creation || !Number.isSafeInteger(creation.seq) || creation.seq < 1) {
+  if (
+    !creation || typeof creation.incarnation !== 'string' ||
+    !creation.incarnation ||
+    !Number.isSafeInteger(creation.seq) || creation.seq < 1
+  ) {
     throw new LinkError(
       'LINK_IDENTITY_MISMATCH',
       'invalid historical device creation',
     );
   }
   const expected: AuthorityFact = {
-    id: canonicalJson([operation.source, operation.incarnation, creation.seq]),
+    id: canonicalJson([operation.source, creation.incarnation, creation.seq]),
     node: operation.source,
-    incarnation: operation.incarnation,
+    incarnation: creation.incarnation,
     seq: creation.seq,
     localpart: operation.localpart,
     kind: 'device',

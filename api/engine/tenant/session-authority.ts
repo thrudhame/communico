@@ -2,6 +2,10 @@
 // The tenant transaction owns these together with the existing materializations.
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import {
+  localAuthorIncarnation,
+  selectedAuthorMatches,
+} from '#engine/facade/restore-author.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { Row } from '#engine/store/ffi.ts';
 import {
@@ -191,14 +195,19 @@ async function append(
 ): Promise<AuthorityFact | null> {
   const identity = await tenantAuthority(conn);
   if (!identity) return null;
+  const incarnation = await localAuthorIncarnation(
+    conn,
+    identity.node,
+    identity.incarnation,
+  );
   const seq = await nextCounter(
     conn,
-    'authority:' + identity.node + ':' + identity.incarnation,
+    'authority:' + identity.node + ':' + incarnation,
   );
   const fact: AuthorityFact = {
-    id: canonicalJson([identity.node, identity.incarnation, seq]),
+    id: canonicalJson([identity.node, incarnation, seq]),
     node: identity.node,
-    incarnation: identity.incarnation,
+    incarnation,
     seq,
     localpart,
     ...content,
@@ -276,9 +285,24 @@ export async function assertDeviceOwner(
   if (!device && frontier.length) ownerUnavailable();
   if (
     device &&
-    (device.node !== identity.node ||
-      device.incarnation !== identity.incarnation)
+    !await authorityFactOwnerMatches(
+      conn,
+      device,
+      identity.node,
+      identity.incarnation,
+    )
   ) ownerUnavailable();
+}
+
+export function authorityFactOwnerMatches(
+  conn: Conn,
+  fact: Pick<AuthorityFact, 'node' | 'incarnation'>,
+  node: string,
+  enrolled: string,
+): Promise<boolean> {
+  return fact.node === node
+    ? selectedAuthorMatches(conn, node, enrolled, fact.incarnation)
+    : Promise.resolve(false);
 }
 
 export async function recordDeviceCreation(
@@ -625,11 +649,15 @@ export function validateSessionAuthority(
     canonicalJson(Object.keys(view).sort()) !==
       canonicalJson(['facts', 'sessions'])
   ) collision();
-  const validSource = (node: string, incarnation: string) =>
+  const validSource = (
+    node: string,
+    incarnation: string,
+    sources: typeof options.sources,
+  ) =>
     typeof node === 'string' && node.length > 0 &&
     typeof incarnation === 'string' && incarnation.length > 0 &&
-    (!options.sources ||
-      options.sources.some((source) =>
+    (!sources ||
+      sources.some((source) =>
         source.node === node && source.incarnation === incarnation
       ));
   const digest = (value: unknown): value is string =>
@@ -637,7 +665,9 @@ export function validateSessionAuthority(
   const facts = new Map<string, AuthorityFact>();
   for (const fact of view.facts) {
     if (
-      !object(fact) || !validSource(fact.node, fact.incarnation) ||
+      !object(fact) || !validSource(fact.node, fact.incarnation, undefined) ||
+      (options.sources &&
+        !options.sources.some(({ node }) => node === fact.node)) ||
       fact.localpart !== localpart || !Number.isSafeInteger(fact.seq) ||
       fact.seq < 1 ||
       fact.id !== canonicalJson([fact.node, fact.incarnation, fact.seq])
@@ -710,7 +740,8 @@ export function validateSessionAuthority(
   ) collision();
   for (const session of view.sessions) {
     if (
-      !object(session) || !validSource(session.node, session.incarnation) ||
+      !object(session) ||
+      !validSource(session.node, session.incarnation, options.sources) ||
       session.localpart !== localpart || !digest(session.hash) ||
       typeof session.refresh !== 'boolean' ||
       !Number.isSafeInteger(session.revision) || session.revision < 1 ||
@@ -753,7 +784,6 @@ export function validateSessionAuthority(
       if (
         (session.deviceId !== null && (!device || device.kind !== 'device' ||
           device.node !== session.node ||
-          device.incarnation !== session.incarnation ||
           device.deviceId !== session.deviceId)) ||
         session.barriers.some((id) => facts.get(id)?.kind !== 'barrier')
       ) collision();
@@ -777,12 +807,29 @@ export async function installSessionAuthority(
 ): Promise<void> {
   const identity = await tenantAuthority(conn);
   if (!identity) ownerUnavailable();
+  const sources = [
+    { node: 'home', incarnation: identity.homeIncarnation },
+    { node: identity.edgeNode, incarnation: identity.edgeIncarnation },
+  ];
   validateSessionAuthority(localpart, view, {
-    sources: [
-      { node: 'home', incarnation: identity.homeIncarnation },
-      { node: identity.edgeNode, incarnation: identity.edgeIncarnation },
-    ],
+    sources,
   });
+  const admitted = new Set<string>();
+  for (const fact of view.facts) {
+    const author = canonicalJson([fact.node, fact.incarnation]);
+    if (admitted.has(author)) continue;
+    const owner = sources.find(({ node }) => node === fact.node);
+    if (
+      !owner ||
+      !await authorityFactOwnerMatches(
+        conn,
+        fact,
+        owner.node,
+        owner.incarnation,
+      )
+    ) collision();
+    admitted.add(author);
+  }
   const [beforeNews] = await conn.query(
     "SELECT value FROM counters WHERE name='e2ee_changes'",
   );
@@ -839,8 +886,12 @@ export async function installSessionAuthority(
       const fact = JSON.parse(device) as AuthorityFact;
       if (
         fact.kind !== 'device' ||
-        fact.node !== session.node ||
-        fact.incarnation !== session.incarnation ||
+        !await authorityFactOwnerMatches(
+          conn,
+          fact,
+          session.node,
+          session.incarnation,
+        ) ||
         fact.deviceId !== session.deviceId
       ) collision();
     }

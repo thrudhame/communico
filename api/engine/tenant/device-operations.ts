@@ -23,6 +23,7 @@ import {
 import { type Json, object, validateUpload } from '#engine/tenant/e2ee.ts';
 import { appendImportedKeyNotice } from '#engine/tenant/changes.ts';
 import {
+  authorityFactOwnerMatches,
   registryDevice,
   tenantAuthority,
 } from '#engine/tenant/session-authority.ts';
@@ -158,8 +159,15 @@ export async function importDeviceOperation(
     );
   }
   if (
-    creation.node !== operation.source ||
-    creation.incarnation !== operation.incarnation ||
+    !await authorityFactOwnerMatches(
+      conn,
+      {
+        node: String(creation.node),
+        incarnation: String(creation.incarnation),
+      },
+      operation.source,
+      operation.incarnation,
+    ) ||
     JSON.parse(String(creation.payload)).deviceId !== operation.deviceId
   ) collision();
   const encoded = canonicalJson(operation);
@@ -307,8 +315,12 @@ async function localPublicDevices(conn: Conn, localpart: string) {
     );
     if (
       !removed.length && creation?.id === row.incarnation &&
-      creation.node === identity.node &&
-      creation.incarnation === identity.incarnation
+      await authorityFactOwnerMatches(
+        conn,
+        creation,
+        identity.node,
+        identity.incarnation,
+      )
     ) {
       result.push({
         device_id: String(row.device_id),

@@ -5,7 +5,10 @@ import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
-import { registryDevice } from '#engine/tenant/session-authority.ts';
+import {
+  authorityFactOwnerMatches,
+  registryDevice,
+} from '#engine/tenant/session-authority.ts';
 import { publicDeviceMetadata } from '#engine/tenant/device-operations.ts';
 import {
   captureLocalPresence,
@@ -287,8 +290,12 @@ export class ActivityExchange implements LiveActivity {
           unavailable('live activity awaits device creation');
         }
         if (
-          creation.node !== binding.source ||
-          creation.incarnation !== binding.incarnation ||
+          !await authorityFactOwnerMatches(
+            tx,
+            creation,
+            binding.source,
+            binding.incarnation,
+          ) ||
           !metadata?.some((d) => d.device_id === value.deviceId)
         ) {
           if (capture) continue; // Deleted or superseded local activity is not exported.

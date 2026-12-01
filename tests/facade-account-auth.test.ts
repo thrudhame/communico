@@ -2241,16 +2241,31 @@ Deno.test('facade restore reactivates only the original issuer digests for a mis
   }
 });
 
-Deno.test('restored offline facade can log in on a new device without issuing a federation wire ID', async () => {
+Deno.test('restored offline facade isolates new session facts without changing the issuer or issuing a wire ID', async () => {
   const f = await reverseFixture();
   try {
     const edge = await f.edge.tenant('logical.test');
+    await loginUser(f.et, {
+      localpart: 'alice',
+      password: 'pw',
+      deviceId: 'ARCHIVED',
+      refresh: false,
+    });
+    const archived = (await f.capture()).facts.find(({ deviceId }) =>
+      deviceId === 'ARCHIVED'
+    )!;
+    assertEquals(archived.incarnation, f.node.incarnation);
     const proof = await RestoreAuthorProof.sign(
       await f.fp.active(),
       'c'.repeat(32),
       f.node,
     );
-    await edge.tx((conn) => activateRestoreAuthor(conn, proof));
+    const home = await f.home.tenant('logical.test');
+    for (
+      const db of [edge, await f.edge.server(), home, await f.home.server()]
+    ) {
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    }
     const wire = () =>
       edge.query(
         "SELECT * FROM device_stream_publications WHERE localpart='alice'",
@@ -2260,7 +2275,7 @@ Deno.test('restored offline facade can log in on a new device without issuing a 
       localpart: 'alice',
       password: 'pw',
       deviceId: 'OFFLINE',
-      refresh: false,
+      refresh: true,
     });
     assertEquals(
       (await lookupToken(f.et, session.accessToken))?.device_id,
@@ -2277,6 +2292,47 @@ Deno.test('restored offline facade can log in on a new device without issuing a 
       ),
       [{ stream_id: 0, operation: 'object' }],
       'accepted change remains durable and available to the publication owner',
+    );
+    const digest = await hashToken(session.accessToken);
+    const cut = await f.capture();
+    const issued = cut.sessions.find(({ hash }) => hash === digest)!;
+    const creation = cut.facts.find(({ id }) =>
+      id === issued.deviceIncarnation
+    )!;
+    assertEquals(issued.incarnation, f.node.incarnation, 'issuer is enrolled');
+    assertEquals(creation.incarnation, proof.signed.body.incarnation);
+    const control = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
+    await f.journal.receive('home', [control]);
+    await f.owners.apply(f.journal, control);
+    const selection = await f.emit();
+    await f.journal.receive('home', [selection]);
+    await f.receiver.apply(f.journal, selection);
+    const record = await exportSessionAuthority(
+      f.edge,
+      f.et,
+      f.fp,
+      f.owners,
+      f.node,
+      'alice',
+    );
+    await f.destination.receive(f.node.node, [record]);
+    assertEquals(
+      await f.reverse.applyFromFacade(f.destination, f.bundle.id, record),
+      true,
+    );
+    const echoed = await home.tx((conn) =>
+      captureSessionAuthority(conn, 'alice')
+    );
+    assertEquals(echoed.facts.find(({ id }) => id === archived.id), archived);
+    assertEquals(echoed.facts.find(({ id }) => id === creation.id), creation);
+    assertEquals(echoed.sessions.find(({ hash }) => hash === digest), issued);
+    const auth = await f.emit();
+    await f.journal.receive('home', [auth]);
+    assertEquals(await f.receiver.apply(f.journal, auth), true);
+    const refreshed = await consumeRefreshToken(f.et, session.refreshToken!);
+    assertEquals(
+      (await lookupToken(f.et, refreshed.accessToken))?.device_id,
+      'OFFLINE',
     );
   } finally {
     await f.close();

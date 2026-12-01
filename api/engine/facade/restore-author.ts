@@ -249,3 +249,32 @@ export async function localAuthorIncarnation(
   if (rows.length > 1) mismatch();
   return rows[0]?.incarnation == null ? enrolled : String(rows[0].incarnation);
 }
+
+/** Resolve an authenticated historical semantic author to the enrolled owner
+ * in this tenant. The active epoch is not required for a historical fact. */
+export async function selectedAuthorMatches(
+  conn: Query,
+  node: string,
+  enrolled: string,
+  author: string,
+) {
+  if (author === enrolled) return true;
+  if (node === 'home' || !author.startsWith('restore-')) return false;
+  const rows = await conn.query(
+    `SELECT selected.pairing, json_extract(control.signed_json,'$.body.grantRevision') AS grant_revision
+     FROM facade_owner_activation selected JOIN facade_owner_controls control
+       ON control.pairing=selected.pairing AND control.revision=selected.revision
+       AND control.body_hash=selected.body_hash
+     WHERE EXISTS (SELECT 1 FROM json_each(control.signed_json,'$.body.nodes') owner
+       WHERE json_extract(owner.value,'$.node')=? AND json_extract(owner.value,'$.incarnation')=?)`,
+    [node, enrolled],
+  );
+  return rows.length === 1 && await restoreAuthorMatches(
+    conn,
+    String(rows[0].pairing),
+    Number(rows[0].grant_revision),
+    node,
+    enrolled,
+    author,
+  );
+}

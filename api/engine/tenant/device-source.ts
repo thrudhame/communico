@@ -6,7 +6,10 @@ import { canonicalJson } from '#engine/canonical.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import type { Json } from '#engine/tenant/e2ee.ts';
-import { tenantAuthority } from '#engine/tenant/session-authority.ts';
+import {
+  authorityFactOwnerMatches,
+  tenantAuthority,
+} from '#engine/tenant/session-authority.ts';
 import { appendDeviceChange } from '#engine/tenant/changes.ts';
 import type { DeviceWire } from '#engine/tenant/device-stream.ts';
 import { mergeDeviceFacts } from './device-fact-merge.ts';
@@ -77,8 +80,15 @@ export async function deviceChangeOperation(
     [device.localpart, device.deviceId, device.generation],
   );
   if (
-    !mapping || mapping.node !== identity.node ||
-    mapping.source_incarnation !== identity.incarnation
+    !mapping || !await authorityFactOwnerMatches(
+      conn,
+      {
+        node: String(mapping.node),
+        incarnation: String(mapping.source_incarnation),
+      },
+      identity.node,
+      identity.incarnation,
+    )
   ) {
     throw new Error('public device intent lacks its owning incarnation');
   }

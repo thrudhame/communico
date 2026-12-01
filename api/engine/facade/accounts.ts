@@ -31,8 +31,11 @@ import { captureErasureCuts } from '#engine/tenant/erasure.ts';
 import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
 import { applyLinkApplication } from '#engine/tenant/link-applications.ts';
 import { appendFacadeRecord, appendRecord, type Journal } from './journal.ts';
-import { homeGeneration } from './restore-author.ts';
-import { facadeJournalSourceMatches } from './restore-author.ts';
+import {
+  facadeJournalSourceMatches,
+  homeGeneration,
+  restoreAuthorMatches,
+} from './restore-author.ts';
 import type { OwnerControls } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import type { NodeIdentity } from './identity.ts';
@@ -126,14 +129,13 @@ function sessionAuthorityOf(raw: unknown): SessionAuthority {
   }
   // A facade may contribute its OWN facts/recovery chains only, never mint or
   // replace home facts already carried by a home-authenticated account cut.
-  for (const raw of [...view.authority.facts, ...view.authority.sessions]) {
-    const item = object(raw);
-    if (
-      item.node !== view.source || item.incarnation !== view.incarnation ||
-      item.localpart !== localpart
-    ) {
-      mismatch('session authority contains another source');
-    }
+  if (
+    view.authority.facts.some(({ node }) => node !== view.source) ||
+    view.authority.sessions.some(({ node, incarnation }) =>
+      node !== view.source || incarnation !== view.incarnation
+    )
+  ) {
+    mismatch('session authority contains another source');
   }
   for (const raw of view.authority.sessions) {
     if (
@@ -195,6 +197,24 @@ async function requireControl(conn: Conn, view: SessionAuthority) {
   ) {
     mismatch('session authority differs from ownership control');
   }
+  for (
+    const author of new Set(
+      view.authority.facts.map(({ incarnation }) => incarnation),
+    )
+  ) {
+    if (
+      !await restoreAuthorMatches(
+        conn,
+        view.pairing,
+        view.grantRevision,
+        view.source,
+        view.incarnation,
+        author,
+      )
+    ) {
+      mismatch('session authority contains another author');
+    }
+  }
 }
 
 /** Digest-only reverse exchange, pulled by home on the existing link. No PHC,
@@ -221,10 +241,26 @@ export async function exportSessionAuthority(
       grantRevision: grant.body.revision,
     });
     const view = await captureSessionAuthority(conn, localpart);
+    const facts: AuthorityCut['facts'] = [];
+    const authors = new Map<string, boolean>();
+    for (const fact of view.facts) {
+      if (fact.node !== node.node) continue;
+      let own = authors.get(fact.incarnation);
+      if (own === undefined) {
+        own = await restoreAuthorMatches(
+          conn,
+          context.id,
+          grant.body.revision,
+          node.node,
+          node.incarnation,
+          fact.incarnation,
+        );
+        authors.set(fact.incarnation, own);
+      }
+      if (own) facts.push(fact);
+    }
     return {
-      facts: view.facts.filter((fact) =>
-        fact.node === node.node && fact.incarnation === node.incarnation
-      ),
+      facts,
       sessions: view.sessions.filter((session) =>
         session.node === node.node && session.incarnation === node.incarnation
       ),
