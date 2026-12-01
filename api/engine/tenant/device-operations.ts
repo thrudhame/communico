@@ -6,7 +6,12 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { config } from '#engine/config.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
-import type { DeviceOperation } from '#engine/tenant/device-source.ts';
+import {
+  type DeviceOperation,
+  deviceValueOperations,
+  mergeDeviceValues,
+} from '#engine/tenant/device-source.ts';
+import { validDevicePredecessors } from './device-fact-merge.ts';
 import {
   KeyHistoryProof,
   semanticKeyReader,
@@ -48,6 +53,17 @@ function deviceOperationOf(raw: unknown, server: string): DeviceOperation {
     row.version !== 1 || !Number.isSafeInteger(row.sequence) ||
     Number(row.sequence) < 1
   ) collision();
+  const operationId = canonicalJson([
+    row.source,
+    row.incarnation,
+    'device',
+    row.sequence,
+  ]);
+  const predecessors = row.predecessors;
+  if (
+    Object.hasOwn(row, 'predecessors') &&
+    !validDevicePredecessors(predecessors, operationId)
+  ) collision();
   let value: DeviceOperation['value'] = null;
   if (row.value !== null) {
     const input = object(row.value, 'device operation value');
@@ -71,12 +87,7 @@ function deviceOperationOf(raw: unknown, server: string): DeviceOperation {
   }
   const body = {
     version: 1 as const,
-    operationId: canonicalJson([
-      row.source,
-      row.incarnation,
-      'device',
-      row.sequence,
-    ]),
+    operationId,
     source: String(row.source),
     incarnation: String(row.incarnation),
     sequence: Number(row.sequence),
@@ -84,6 +95,7 @@ function deviceOperationOf(raw: unknown, server: string): DeviceOperation {
     deviceId: String(row.deviceId),
     deviceIncarnation: String(row.deviceIncarnation),
     value,
+    ...(predecessors ? { predecessors: predecessors as string[] } : {}),
     ...(Object.hasOwn(row, 'wire') ? { wire: deviceWireOf(row.wire) } : {}),
   };
   const operation = {
@@ -207,15 +219,15 @@ export async function importDeviceOperation(
  * selection and remove-wins tombstones decide existence; no maximum across
  * independent owner counters, copied generation or F1 snapshot can decide it.
  * The signed bootstrap/link and coherent wire-cut owners compose this view. */
-export async function publicDeviceValues(
+async function publicDeviceSelection(
   conn: Conn,
   localpart: string,
-): Promise<DeviceOperation[]> {
+): Promise<{ values: DeviceOperation[]; observed: Set<string> }> {
   const [user] = await conn.query(
     'SELECT deactivated FROM users WHERE localpart=?',
     [localpart],
   );
-  if (user?.deactivated === 1) return [];
+  if (user?.deactivated === 1) return { values: [], observed: new Set() };
   const identity = await tenantAuthority(conn);
   if (!identity) {
     throw new MatrixError(
@@ -224,22 +236,13 @@ export async function publicDeviceValues(
       'device operation awaits authority',
     );
   }
-  const local = (await conn.query(
-    "SELECT payload FROM e2ee_changes WHERE localpart=? AND json_extract(payload,'$.operation.source')=? AND json_extract(payload,'$.operation.incarnation')=?",
-    [localpart, identity.node, identity.incarnation],
-  )).map((row) => JSON.parse(String(row.payload)).operation as DeviceOperation);
-  const imported = (await conn.query(
-    'SELECT payload_json FROM device_operations WHERE localpart=?',
-    [localpart],
-  )).map((row) => JSON.parse(String(row.payload_json)) as DeviceOperation);
-  const latest = new Map<string, DeviceOperation>(),
+  const candidates = new Map<string, DeviceOperation[]>(),
     deleted = new Set<string>();
-  for (const operation of [...local, ...imported]) {
+  for (const operation of await deviceValueOperations(conn, localpart)) {
     if (operation.value === null) deleted.add(operation.deviceIncarnation);
-    const prior = latest.get(operation.deviceIncarnation);
-    if (!prior || operation.sequence > prior.sequence) {
-      latest.set(operation.deviceIncarnation, operation);
-    }
+    const group = candidates.get(operation.deviceIncarnation) ?? [];
+    group.push(operation);
+    candidates.set(operation.deviceIncarnation, group);
   }
   for (
     const row of await conn.query(
@@ -248,7 +251,9 @@ export async function publicDeviceValues(
     )
   ) deleted.add(String(row.target));
   const result: DeviceOperation[] = [];
-  for (const operation of latest.values()) {
+  for (const group of candidates.values()) {
+    const operation = mergeDeviceValues(group).winner?.operation;
+    if (!operation) continue;
     if (
       deleted.has(operation.deviceIncarnation) ||
       (await registryDevice(conn, localpart, operation.deviceId))?.id !==
@@ -256,9 +261,14 @@ export async function publicDeviceValues(
     ) continue;
     result.push(operation);
   }
-  return result.sort((a, b) =>
+  const values = result.sort((a, b) =>
     a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0
   );
+  return { values, observed: new Set(candidates.keys()) };
+}
+
+export async function publicDeviceValues(conn: Conn, localpart: string) {
+  return (await publicDeviceSelection(conn, localpart)).values;
 }
 
 /** Current execution rows contribute public metadata only while their exact
@@ -271,6 +281,7 @@ async function localPublicDevices(conn: Conn, localpart: string) {
     display_name: string | null;
     key_json: string | null;
     generation: number;
+    incarnation: string;
   }[] = [];
   for (
     const row of await conn.query(
@@ -306,6 +317,7 @@ async function localPublicDevices(conn: Conn, localpart: string) {
           : String(row.display_name),
         key_json: row.key_json === null ? null : String(row.key_json),
         generation: Number(row.generation),
+        incarnation: String(row.incarnation),
       });
     }
   }
@@ -329,7 +341,11 @@ export async function publicDeviceMetadata(conn: Conn, localpart: string) {
     string,
     { device_id: string; display_name: string | null }
   >();
-  for (const operation of await publicDeviceValues(conn, localpart)) {
+  const { values: selected, observed } = await publicDeviceSelection(
+    conn,
+    localpart,
+  );
+  for (const operation of selected) {
     if (operation.value) {
       values.set(operation.deviceId, {
         device_id: operation.deviceId,
@@ -338,6 +354,7 @@ export async function publicDeviceMetadata(conn: Conn, localpart: string) {
     }
   }
   for (const row of await localPublicDevices(conn, localpart)) {
+    if (observed.has(row.incarnation)) continue;
     values.set(row.device_id, {
       device_id: row.device_id,
       display_name: row.display_name,
@@ -366,7 +383,11 @@ export async function publicDeviceKeys(conn: Conn, localpart: string) {
       generation?: number;
     }
   >();
-  for (const operation of await publicDeviceValues(conn, localpart)) {
+  const { values: selected, observed } = await publicDeviceSelection(
+    conn,
+    localpart,
+  );
+  for (const operation of selected) {
     if (operation.value?.keys) {
       values.set(operation.deviceId, {
         device_id: operation.deviceId,
@@ -376,6 +397,11 @@ export async function publicDeviceKeys(conn: Conn, localpart: string) {
     }
   }
   for (const row of await localPublicDevices(conn, localpart)) {
+    if (observed.has(row.incarnation)) {
+      const value = values.get(row.device_id);
+      if (value) value.generation = row.generation;
+      continue;
+    }
     if (row.key_json !== null) {
       values.set(String(row.device_id), {
         device_id: String(row.device_id),

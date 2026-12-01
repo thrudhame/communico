@@ -4,6 +4,10 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { Row } from '#engine/store/ffi.ts';
+import {
+  mergeDeviceFacts,
+  validDevicePredecessors,
+} from './device-fact-merge.ts';
 import { nextCounter } from '#engine/tenant/accountdata.ts';
 import { deleteDevice, deviceById } from '#engine/tenant/devices.ts';
 import { appendImportedKeyNotice } from '#engine/tenant/changes.ts';
@@ -44,6 +48,7 @@ export type AuthorityFact = {
   localpart: string;
   kind: 'device' | 'delete' | 'revoke' | 'barrier' | 'deactivate';
   deviceId?: string;
+  predecessors?: string[];
   target?: string;
   erase?: boolean;
 };
@@ -179,7 +184,10 @@ export async function accountBarriers(
 async function append(
   conn: Conn,
   localpart: string,
-  content: Pick<AuthorityFact, 'kind' | 'deviceId' | 'target' | 'erase'>,
+  content: Pick<
+    AuthorityFact,
+    'kind' | 'deviceId' | 'target' | 'erase' | 'predecessors'
+  >,
 ): Promise<AuthorityFact | null> {
   const identity = await tenantAuthority(conn);
   if (!identity) return null;
@@ -212,13 +220,20 @@ export async function registryDevice(
   localpart: string,
   deviceId: string,
 ): Promise<AuthorityFact | null> {
+  return (await deviceRegistryMerge(conn, localpart, deviceId)).winner;
+}
+
+export async function deviceRegistryMerge(
+  conn: Conn,
+  localpart: string,
+  deviceId: string,
+) {
   const rows = await conn.query(
-    "SELECT payload FROM authority_facts WHERE localpart=? AND kind='device'",
-    [localpart],
+    "SELECT payload FROM authority_facts WHERE localpart=? AND kind='device' AND json_extract(payload,'$.deviceId')=?",
+    [localpart, deviceId],
   );
-  return registryDeviceFromFacts(
+  return mergeDeviceFacts(
     rows.map((row) => JSON.parse(String(row.payload)) as AuthorityFact),
-    deviceId,
   );
 }
 
@@ -226,33 +241,24 @@ export async function registryDevice(
  * This reads the same winners and tombstones as device admission. */
 export async function routingDeviceCreations(conn: Conn, localpart: string) {
   const facts = (await conn.query(
-    "SELECT payload FROM authority_facts WHERE localpart=? AND kind IN ('device','delete') ORDER BY CASE node WHEN 'home' THEN 0 ELSE 1 END,seq DESC",
+    "SELECT payload FROM authority_facts WHERE localpart=? AND kind IN ('device','delete')",
     [localpart],
   )).map((row) => JSON.parse(String(row.payload)) as AuthorityFact);
   const deleted = new Set(
     facts.flatMap((fact) => fact.kind === 'delete' ? [fact.target] : []),
   );
-  const chosen = new Map<string, AuthorityFact>();
+  const devices = new Map<string, AuthorityFact[]>();
   for (const fact of facts) {
-    if (fact.kind === 'device' && !chosen.has(fact.deviceId!)) {
-      chosen.set(fact.deviceId!, fact);
-    }
+    if (fact.kind !== 'device') continue;
+    const group = devices.get(fact.deviceId!) ?? [];
+    group.push(fact);
+    devices.set(fact.deviceId!, group);
   }
-  return [...chosen.values()].filter((fact) => !deleted.has(fact.id))
+  return [...devices.values()].flatMap((group) => {
+    const { winner } = mergeDeviceFacts(group);
+    return winner && !deleted.has(winner.id) ? [winner] : [];
+  })
     .sort((a, b) => a.deviceId! < b.deviceId! ? -1 : 1);
-}
-
-function registryDeviceFromFacts(
-  facts: readonly AuthorityFact[],
-  deviceId: string,
-) {
-  const candidates = facts.filter((fact) =>
-    fact.kind === 'device' && fact.deviceId === deviceId
-  );
-  candidates.sort((a, b) =>
-    a.node === b.node ? b.seq - a.seq : a.node === 'home' ? -1 : 1
-  );
-  return candidates[0] ?? null;
 }
 
 export async function assertDeviceOwner(
@@ -262,7 +268,12 @@ export async function assertDeviceOwner(
 ): Promise<void> {
   const identity = await tenantAuthority(conn);
   if (!identity) return;
-  const device = await registryDevice(conn, localpart, deviceId);
+  const { winner: device, frontier } = await deviceRegistryMerge(
+    conn,
+    localpart,
+    deviceId,
+  );
+  if (!device && frontier.length) ownerUnavailable();
   if (
     device &&
     (device.node !== identity.node ||
@@ -278,7 +289,12 @@ export async function recordDeviceCreation(
 ): Promise<void> {
   if (!await tenantAuthority(conn)) return;
   await assertDeviceOwner(conn, localpart, deviceId);
-  const fact = await append(conn, localpart, { kind: 'device', deviceId });
+  const { frontier } = await deviceRegistryMerge(conn, localpart, deviceId);
+  const fact = await append(conn, localpart, {
+    kind: 'device',
+    deviceId,
+    predecessors: frontier.map(({ id }) => id).sort(),
+  });
   await conn.execute(
     'INSERT INTO authority_devices VALUES(?,?,?,?) ON CONFLICT(localpart,device_id) DO UPDATE SET incarnation=excluded.incarnation,generation=excluded.generation',
     [localpart, deviceId, fact!.id, generation],
@@ -478,7 +494,11 @@ function validateRetainedSession(
     facts.some((fact) => fact.kind === 'barrier' && !observed.includes(fact.id))
   ) invalid();
   if (session.device_id !== null) {
-    const current = registryDeviceFromFacts(facts, String(session.device_id));
+    const { winner: current } = mergeDeviceFacts(
+      facts.filter((fact) =>
+        fact.kind === 'device' && fact.deviceId === session.device_id
+      ),
+    );
     if (!current || current.id !== session.device_incarnation) {
       invalid(current?.node === 'home' && session.node !== 'home');
     }
@@ -633,7 +653,16 @@ export function validateSessionAuthority(
     switch (fact.kind) {
       case 'device':
         if (typeof fact.deviceId !== 'string' || !fact.deviceId) collision();
-        expected = { ...common, kind: 'device', deviceId: fact.deviceId };
+        if (
+          Object.hasOwn(fact, 'predecessors') &&
+          !validDevicePredecessors(fact.predecessors, fact.id)
+        ) collision();
+        expected = {
+          ...common,
+          kind: 'device',
+          deviceId: fact.deviceId,
+          ...(fact.predecessors ? { predecessors: fact.predecessors } : {}),
+        };
         break;
       case 'delete':
         if (
@@ -669,6 +698,16 @@ export function validateSessionAuthority(
     facts.set(fact.id, fact);
   }
   const sessions = new Map<string, SessionFact>();
+  if (
+    view.facts.some((fact) =>
+      fact.predecessors?.some((id) => {
+        const prior = facts.get(id);
+        return prior
+          ? prior.kind !== 'device' || prior.deviceId !== fact.deviceId
+          : options.complete;
+      })
+    )
+  ) collision();
   for (const session of view.sessions) {
     if (
       !object(session) || !validSource(session.node, session.incarnation) ||

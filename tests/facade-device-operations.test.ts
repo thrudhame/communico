@@ -17,8 +17,12 @@ import {
 } from '#engine/tenant/device-source.ts';
 import {
   activateTenantAuthority,
+  type AuthorityFact,
   captureSessionAuthority,
+  deviceRegistryMerge,
   installSessionAuthority,
+  registryDevice,
+  routingDeviceCreations,
 } from '#engine/tenant/session-authority.ts';
 import * as operations from '#engine/tenant/device-operations.ts';
 import { config } from '#engine/config.ts';
@@ -76,6 +80,72 @@ function rehash(op: DeviceOperation): DeviceOperation {
     payloadHash: createHash('sha256').update(canonicalJson(body)).digest('hex'),
   };
 }
+
+Deno.test('restored device registry and wildcard use causal successors, not archived sequence numbers', async () => {
+  const f = await fixture('home');
+  try {
+    await f.db.tx(async (conn) => {
+      const device = (node: string, incarnation: string, seq: number) => ({
+        id: canonicalJson([node, incarnation, seq]),
+        node,
+        incarnation,
+        seq,
+        localpart: 'alice',
+        kind: 'device' as const,
+        deviceId: 'PHONE',
+      });
+      const archived = device('edge', 'edge-store', 40);
+      const restored = {
+        ...device('edge', 'restore-00000000000000000000000000000001', 11),
+        predecessors: [archived.id],
+      };
+      const home = { ...device('home', 'home-store', 1), predecessors: [] };
+      const retain = (fact: AuthorityFact) =>
+        conn.execute(
+          'INSERT INTO authority_facts VALUES(?,?,?,?,?,?,?)',
+          [
+            fact.id,
+            fact.node,
+            fact.incarnation,
+            fact.seq,
+            fact.localpart,
+            fact.kind,
+            canonicalJson(fact),
+          ],
+        );
+      await retain(restored);
+      await retain(archived);
+      assertEquals(
+        (await registryDevice(conn, 'alice', 'PHONE'))?.id,
+        restored.id,
+      );
+      assertEquals(
+        (await routingDeviceCreations(conn, 'alice')).map(({ id }) => id),
+        [restored.id],
+      );
+      await retain(home);
+      assertEquals((await registryDevice(conn, 'alice', 'PHONE'))?.id, home.id);
+      assertEquals(
+        (await routingDeviceCreations(conn, 'alice')).map(({ id }) => id),
+        [home.id],
+      );
+      assertEquals(
+        (await deviceRegistryMerge(conn, 'alice', 'PHONE')).conflicts,
+        [
+          { fact: restored, reason: 'concurrent-home-wins' },
+        ],
+      );
+      assertEquals(
+        (await conn.query('SELECT payload FROM authority_facts WHERE id=?', [
+          restored.id,
+        ]))[0]?.payload,
+        canonicalJson(restored),
+      );
+    });
+  } finally {
+    await f.close();
+  }
+});
 async function setup() {
   const home = await fixture('home'), edge = await fixture('edge');
   await upsertDevice(home.tenant, 'alice', 'LAN', 'home device');
@@ -119,6 +189,49 @@ async function setup() {
     },
   };
 }
+
+Deno.test('restored public device update supersedes its exact archived predecessor', async () => {
+  const f = await setup();
+  try {
+    const archived = f.captured.at(-1)!;
+    const incarnation = 'restore-00000000000000000000000000000001';
+    const restored = rehash({
+      ...archived,
+      incarnation,
+      operationId: canonicalJson([archived.source, incarnation, 'device', 1]),
+      sequence: 1,
+      value: { ...archived.value!, displayName: 'restored name' },
+      predecessors: [archived.operationId],
+    });
+    await f.home.db.tx(async (conn) => {
+      await installSessionAuthority(conn, 'alice', f.facts);
+      await conn.execute(
+        'INSERT INTO device_operations VALUES(?,?,?,?,?,?,?,?,?)',
+        [
+          restored.operationId,
+          restored.source,
+          restored.incarnation,
+          restored.sequence,
+          restored.localpart,
+          restored.deviceId,
+          restored.deviceIncarnation,
+          restored.payloadHash,
+          canonicalJson(restored),
+        ],
+      );
+      for (const op of [...f.captured].reverse()) {
+        await operations.importDeviceOperation(conn, op, expected);
+      }
+      const view = await operations.publicDeviceValues(conn, 'alice');
+      assertEquals(
+        view.find((op) => op.deviceId === 'PHONE')?.operationId,
+        restored.operationId,
+      );
+    });
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('F2 public device owner retains immutable operations without importing execution authority', async () => {
   const f = await setup();

@@ -9,6 +9,7 @@ import type { Json } from '#engine/tenant/e2ee.ts';
 import { tenantAuthority } from '#engine/tenant/session-authority.ts';
 import { appendDeviceChange } from '#engine/tenant/changes.ts';
 import type { DeviceWire } from '#engine/tenant/device-stream.ts';
+import { mergeDeviceFacts } from './device-fact-merge.ts';
 
 export type DeviceOperation = {
   version: 1;
@@ -19,10 +20,48 @@ export type DeviceOperation = {
   localpart: string;
   deviceId: string;
   deviceIncarnation: string;
+  predecessors?: string[];
   value: { displayName: string | null; keys: Json | null } | null;
   payloadHash: string;
   wire?: DeviceWire;
 };
+
+/** Both local and imported logs feed the same per-creation causal merge. */
+export async function deviceValueOperations(
+  conn: Conn,
+  localpart: string,
+  deviceIncarnation?: string,
+) {
+  const values = deviceIncarnation === undefined
+    ? [localpart]
+    : [localpart, deviceIncarnation];
+  const local = await conn.query(
+    "SELECT json_extract(payload,'$.operation') AS payload_json FROM e2ee_changes WHERE localpart=? AND json_extract(payload,'$.operation') IS NOT NULL" +
+      (deviceIncarnation === undefined
+        ? ''
+        : " AND json_extract(payload,'$.operation.deviceIncarnation')=?"),
+    values,
+  );
+  const imported = await conn.query(
+    'SELECT payload_json FROM device_operations WHERE localpart=?' +
+      (deviceIncarnation === undefined ? '' : ' AND device_incarnation=?'),
+    values,
+  );
+  return [...local, ...imported].map((row) =>
+    JSON.parse(String(row.payload_json)) as DeviceOperation
+  );
+}
+
+export function mergeDeviceValues(operations: readonly DeviceOperation[]) {
+  return mergeDeviceFacts(operations.map((operation) => ({
+    id: operation.operationId,
+    node: operation.source,
+    incarnation: operation.incarnation,
+    seq: operation.sequence,
+    predecessors: operation.predecessors,
+    operation,
+  })));
+}
 
 export async function deviceChangeOperation(
   conn: Conn,
@@ -57,6 +96,14 @@ export async function deviceChangeOperation(
     localpart: device.localpart,
     deviceId: device.deviceId,
     deviceIncarnation: String(mapping.incarnation),
+    predecessors: mergeDeviceValues(
+      await deviceValueOperations(
+        conn,
+        device.localpart,
+        String(mapping.incarnation),
+      ),
+    )
+      .frontier.map(({ id }) => id).sort(),
     value,
     ...(wire ? { wire } : {}),
   };

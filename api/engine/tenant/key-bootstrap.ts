@@ -89,6 +89,9 @@ function deviceCreation(
     localpart: operation.localpart,
     kind: 'device',
     deviceId: operation.deviceId,
+    ...(creation.predecessors !== undefined
+      ? { predecessors: creation.predecessors }
+      : {}),
   };
   if (
     expected.id !== operation.deviceIncarnation ||

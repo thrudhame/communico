@@ -106,6 +106,7 @@ Deno.test('F2 device source captures a pre-enrollment device only with its assig
       localpart: 'alice',
       deviceId: 'PHONE',
       deviceIncarnation: incarnation.id,
+      predecessors: [],
       value: { displayName: 'alice', keys: key },
     };
     assertEquals(latest.payload.operation, {

@@ -8,6 +8,7 @@ import { domainOf, localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { nextCounter } from './accountdata.ts';
+import { validDevicePredecessors } from './device-fact-merge.ts';
 import { type DeviceIdentity, devicesOfUser } from './devices.ts';
 import {
   bounded,
@@ -854,14 +855,21 @@ function creationOf(raw: unknown): AuthorityFact {
     row.kind !== 'device' || !Number.isSafeInteger(row.seq) ||
     Number(row.seq) < 1
   ) collision();
+  const id = canonicalJson([node, incarnation, row.seq]);
+  const predecessors = row.predecessors;
+  if (
+    Object.hasOwn(row, 'predecessors') &&
+    !validDevicePredecessors(predecessors, id)
+  ) collision();
   const fact: AuthorityFact = {
-    id: canonicalJson([node, incarnation, row.seq]),
+    id,
     node,
     incarnation,
     seq: Number(row.seq),
     localpart: requiredText(row.localpart),
     kind: 'device',
     deviceId: requiredText(row.deviceId),
+    ...(predecessors ? { predecessors: predecessors as string[] } : {}),
   };
   if (canonicalJson(fact) !== canonicalJson(raw)) collision();
   return fact;
