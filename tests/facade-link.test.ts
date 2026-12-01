@@ -16,7 +16,11 @@ import {
   startInboxWorker,
 } from '#engine/facade/worker.ts';
 import { enrollLink, linkHandler } from '#engine/facade/link.ts';
-import { Journal, sealFacadeJournal } from '#engine/facade/journal.ts';
+import {
+  appendFacadeRecord,
+  Journal,
+  sealFacadeJournal,
+} from '#engine/facade/journal.ts';
 import { NoticeHub, sseMessages } from '#engine/facade/notices.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import {
@@ -146,9 +150,36 @@ Deno.test('restore reconciles sealed facade prefixes without replaying applied e
       EMPTY_CUT,
     );
     await assertRejects(() => append(missing, 'unsealed'), LinkError);
+    const publish = async (operationId: string, payload: unknown = {}) =>
+      (await f.facadeServer()).tx((conn) =>
+        appendFacadeRecord(conn, bundle.id, {
+          ...stream,
+          ...LINK_CAPABILITIES[0],
+          operationId,
+          payload,
+        })
+      );
+    assertEquals((await publish(applied.operationId)).hash, applied.hash);
+    await assertRejects(
+      () => publish(applied.operationId, { changed: true }),
+      LinkError,
+    );
+    const archivedIntent = {
+      operationId: 'archived-intent',
+      author: stream.incarnation,
+    };
+    const recovered = await publish(archivedIntent.operationId, archivedIntent);
+    assertEquals(recovered.incarnation, 'restore-' + 'b'.repeat(32));
+    assertEquals(recovered.operationId, archivedIntent.operationId);
+    assertEquals(recovered.payload, archivedIntent);
+    assertEquals(
+      (await publish(archivedIntent.operationId, archivedIntent)).hash,
+      recovered.hash,
+    );
     await f.reopen();
     await reconcile();
     assertEquals(failures, ['divergent', 'divergent', 'divergent']);
+    // The intentional fork still blocks all live semantic work.
     assertEquals(effects, ['already-applied', 'after-cut', 'first', 'second']);
   } finally {
     await f.close();
@@ -587,6 +618,7 @@ async function fixture(
     tls,
     notices,
     home: () => home,
+    facadeServer: () => facade.server(),
     tenant: () => tenant,
     async restoreAuthor(epoch: string) {
       const proof = await RestoreAuthorProof.sign(

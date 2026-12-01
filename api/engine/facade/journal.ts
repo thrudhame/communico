@@ -3,7 +3,10 @@
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
-import type { RestoreAuthorProof } from './restore-author.ts';
+import {
+  activeRestoreAuthor,
+  type RestoreAuthorProof,
+} from './restore-author.ts';
 import {
   assertCapability,
   type Capability,
@@ -181,6 +184,47 @@ async function recordInTx(
   };
 }
 
+function matchingPublication(record: LinkRecord, input: Append) {
+  if (
+    record.source !== input.source || record.stream !== input.stream ||
+    record.type !== input.type || record.version !== input.version ||
+    canonicalJson(record.payload) !== canonicalJson(input.payload)
+  ) {
+    diverged('operation identity reused with changed content');
+  }
+  return record;
+}
+
+/** Facade producers own immutable semantic publications, not transport cuts.
+ * Return any saved publication from the sealed prefix. An intent with no
+ * publication in the archive uses the live journal without changing its ID or
+ * signed body. Keep this in the source transaction that marks work exported. */
+export async function appendFacadeRecord(
+  conn: Conn,
+  pairing: string,
+  input: Append,
+): Promise<LinkRecord> {
+  const active = await activeRestoreAuthor(conn, pairing);
+  if (!active) return await appendRecord(conn, 'home', input);
+  const { incarnation, node, enrolledIncarnation } = active.body;
+  if (input.source !== node || input.incarnation !== enrolledIncarnation) {
+    throw new LinkError(
+      'LINK_IDENTITY_MISMATCH',
+      'invalid local facade source',
+    );
+  }
+  const [held] = await conn.query(
+    `SELECT r.record_json FROM facade_records r JOIN facade_journal_seals s
+       ON s.source=r.source AND s.incarnation=r.incarnation AND s.stream=r.stream
+      WHERE s.pairing=? AND r.peer='home' AND r.direction='out' AND r.source=?
+        AND r.operation_id=? AND r.sequence<=s.sequence LIMIT 1`,
+    [pairing, input.source, input.operationId],
+  );
+  return held
+    ? matchingPublication(recordOf(JSON.parse(String(held.record_json))), input)
+    : await appendRecord(conn, 'home', { ...input, incarnation });
+}
+
 /** May be composed into the owning server projection transaction. */
 export async function appendRecord(
   conn: Conn,
@@ -199,14 +243,13 @@ export async function appendRecord(
   );
   if (held.length) {
     const record = recordOf(JSON.parse(String(held[0].record_json)));
-    if (
-      !sameStream(stream, record) || record.type !== type ||
-      record.version !== version ||
-      canonicalJson(record.payload) !== canonicalJson(payload)
-    ) {
-      diverged('operation identity reused with changed content');
-    }
-    return record;
+    return matchingPublication(record, {
+      ...stream,
+      type,
+      version,
+      operationId,
+      payload,
+    });
   }
   if (peer === 'home' && stream.source !== 'home') {
     const [active] = await conn.query(
