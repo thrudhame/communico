@@ -163,21 +163,6 @@ export async function restoreBackup(
               manifest.payloads.find((p) => p.path === m.path)?.size !== m.size
             )
           ) throw new Error('restore uploaded media inventory mismatch');
-          const sanitation = [];
-          for (
-            const file of candidate.files.filter((f) => f.kind === 'tenants')
-          ) {
-            sanitation.push({
-              tenant: file.id,
-              ...await candidate.tx(
-                file,
-                async (conn) => ({
-                  ...await sanitizeRestoredTenant(conn),
-                  deviceStreams: await rebaseRestoredDeviceStreams(conn),
-                }),
-              ),
-            });
-          }
           const server = candidate.files.find((f) => f.kind === 'server')!;
           const recovery = await candidate.tx(
             server,
@@ -209,19 +194,25 @@ export async function restoreBackup(
               };
             },
           );
-          if (recovery.author) {
-            const author = recovery.author;
-            for (const file of candidate.files) {
-              if (file.kind === 'tenants' && file.id === manifest.serverName) {
-                await candidate.tx(
-                  file,
-                  async (conn) => {
-                    await activateRestoreAuthor(conn, author);
-                    await prepareToDeviceRestore(conn, author.signed.body.node);
-                  },
-                );
-              }
-            }
+          const sanitation = [];
+          for (
+            const file of candidate.files.filter((f) => f.kind === 'tenants')
+          ) {
+            sanitation.push({
+              tenant: file.id,
+              ...await candidate.tx(file, async (conn) => {
+                const author = file.id === manifest.serverName
+                  ? recovery.author
+                  : undefined;
+                if (author) await activateRestoreAuthor(conn, author);
+                const sanitized = await sanitizeRestoredTenant(conn);
+                const deviceStreams = await rebaseRestoredDeviceStreams(conn);
+                if (author) {
+                  await prepareToDeviceRestore(conn, author.signed.body.node);
+                }
+                return { ...sanitized, deviceStreams };
+              }),
+            });
           }
           const verified = await auditSnapshot(
             settings.config.store,

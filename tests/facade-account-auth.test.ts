@@ -50,6 +50,7 @@ import {
   revokeToken,
 } from '#engine/tenant/auth.ts';
 import { captureSessionAuthority } from '#engine/tenant/session-authority.ts';
+import { checkpointDeviceSnapshot } from '#engine/tenant/device-stream.ts';
 import { deleteDevices } from '#engine/tenant/devices.ts';
 import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { insertMessage } from '#engine/tenant/todevice.ts';
@@ -685,6 +686,47 @@ Deno.test('irreversible deactivation refuses login even when a captured auth cut
       ),
       [],
     );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restored facade reuses an exact federation snapshot checkpoint but refuses to name a changed snapshot', async () => {
+  const f = await reverseFixture();
+  try {
+    const edge = await f.edge.tenant('logical.test');
+    const snapshot = {
+      user_id: '@alice:logical.test',
+      stream_id: 0,
+      devices: [],
+    };
+    const checkpoint = await edge.tx((conn) =>
+      checkpointDeviceSnapshot(conn, 'alice', snapshot)
+    );
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'b'.repeat(32),
+      f.node,
+    );
+    await edge.tx((conn) => activateRestoreAuthor(conn, proof));
+    assertEquals(
+      await edge.tx((conn) =>
+        checkpointDeviceSnapshot(conn, 'alice', snapshot)
+      ),
+      checkpoint,
+    );
+    const error = await assertRejects(
+      () =>
+        edge.tx((conn) =>
+          checkpointDeviceSnapshot(conn, 'alice', {
+            ...snapshot,
+            devices: [{ device_id: 'NEW' }],
+          })
+        ),
+      MatrixError,
+      'device list awaits a fresh federation wire ID',
+    );
+    assertEquals(error.status, 503);
   } finally {
     await f.close();
   }
@@ -2185,6 +2227,48 @@ Deno.test('facade restore reactivates only the original issuer digests for a mis
     assertEquals(
       (await lookupToken(f.et, refreshed.accessToken))?.device_id,
       options.deviceId,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restored offline facade can log in on a new device without issuing a federation wire ID', async () => {
+  const f = await reverseFixture();
+  try {
+    const edge = await f.edge.tenant('logical.test');
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'c'.repeat(32),
+      f.node,
+    );
+    await edge.tx((conn) => activateRestoreAuthor(conn, proof));
+    const wire = () =>
+      edge.query(
+        "SELECT * FROM device_stream_publications WHERE localpart='alice'",
+      );
+    const before = await wire();
+    const session = await loginUser(f.et, {
+      localpart: 'alice',
+      password: 'pw',
+      deviceId: 'OFFLINE',
+      refresh: false,
+    });
+    assertEquals(
+      (await lookupToken(f.et, session.accessToken))?.device_id,
+      'OFFLINE',
+    );
+    assertEquals(
+      await wire(),
+      before,
+      'no new federation ID without a fresh lane',
+    );
+    assertEquals(
+      await edge.query(
+        "SELECT stream_id,json_type(payload,'$.operation') AS operation FROM e2ee_changes WHERE localpart='alice' AND device_id='OFFLINE'",
+      ),
+      [{ stream_id: 0, operation: 'object' }],
+      'accepted change remains durable and available to the publication owner',
     );
   } finally {
     await f.close();

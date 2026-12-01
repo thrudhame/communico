@@ -5,12 +5,14 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { OwnerControl } from '#engine/facade/ownership.ts';
+import { activeRestoreAuthor } from '#engine/facade/restore-author.ts';
 import { tenantAuthority } from '#engine/tenant/session-authority.ts';
 import { KeyHistoryProof } from '#engine/tenant/key-bootstrap.ts';
 import type { DeviceOperation } from '#engine/tenant/device-source.ts';
 import type { Json } from '#engine/tenant/e2ee.ts';
 
 export type DeviceWire = { streamId: number; prevIds: number[] };
+export type DeviceWireAllocation = DeviceWire | 'held' | null;
 
 /** Exact publication evidence, independent of device execution authority. Some
  * publications only join a signature overlay or a complete snapshot frontier. */
@@ -115,6 +117,26 @@ export async function checkpointDeviceSnapshot(
     Number(snapshot.stream_id),
   );
   if (!wire) return snapshot;
+  if (wire === 'held') {
+    // A restored writer cannot use its archived lane for a new version.
+    // An exact immutable checkpoint can still answer the versioned GET.
+    const held = await conn.query(
+      'SELECT snapshot_json FROM device_stream_checkpoints WHERE localpart=? ORDER BY stream_id DESC',
+      [localpart],
+    );
+    const current = canonicalJson({ ...snapshot, stream_id: 0 });
+    for (const row of held) {
+      const previous = JSON.parse(String(row.snapshot_json)) as Json;
+      if (canonicalJson({ ...previous, stream_id: 0 }) === current) {
+        return previous;
+      }
+    }
+    throw new MatrixError(
+      503,
+      'M_UNAVAILABLE',
+      'device list awaits a fresh federation wire ID',
+    );
+  }
   if (wire.prevIds.length === 1) {
     const [held] = await conn.query(
       'SELECT snapshot_json FROM device_stream_checkpoints WHERE localpart=? AND stream_id=?',
@@ -210,16 +232,17 @@ export async function allocateDeviceWire(
   conn: Conn,
   localpart: string,
   previous: number,
-): Promise<DeviceWire | null> {
+): Promise<DeviceWireAllocation> {
   const identity = await tenantAuthority(conn);
   if (!identity) return null;
   const installed = await controls(conn, true);
   if (!installed.length) return null;
-  const lanes = installed.flatMap((control) =>
+  const owned = installed.flatMap((control) =>
     control.nodes.filter((node) =>
       node.node === identity.node && node.incarnation === identity.incarnation
-    ).map((node) => node.lane)
+    ).map((node) => ({ control, lane: node.lane }))
   );
+  const lanes = owned.map(({ lane }) => lane);
   if (
     !lanes.length ||
     lanes.some((lane) => canonicalJson(lane) !== canonicalJson(lanes[0]))
@@ -229,6 +252,16 @@ export async function allocateDeviceWire(
       'M_UNAVAILABLE',
       'device stream awaits ownership control',
     );
+  }
+  if (identity.node !== 'home') {
+    for (const { control } of owned) {
+      const restored = await activeRestoreAuthor(conn, control.pairing);
+      if (
+        restored?.body.grantRevision === control.grantRevision &&
+        restored.body.node === identity.node &&
+        restored.body.enrolledIncarnation === identity.incarnation
+      ) return 'held';
+    }
   }
   const { offset, stride } = lanes[0];
   const [baseline] = await conn.query(

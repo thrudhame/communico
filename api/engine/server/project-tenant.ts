@@ -67,6 +67,12 @@ export async function projectTenant(
         for (const row of rows) {
           const payload = JSON.parse(String(row.payload));
           const subject = '@' + row.localpart + ':' + tenant;
+          if (payload.wirePending === true) {
+            // Clients still see the change. The wire owner will append a
+            // separate publication row only after this restore gets a lane.
+            await publishDeviceChange(conn, await nextDeviceSeq(conn), subject);
+            continue;
+          }
           if (
             payload.kind === 'public_signing' ||
             payload.kind === 'private_signing' ||
