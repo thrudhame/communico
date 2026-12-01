@@ -171,3 +171,19 @@ export async function restoreAuthorMatches(
   );
   return !!row;
 }
+
+/** Allocate in the live author namespace but leave device, account and grant
+ * routing on the given enrolled owner. Home never changes its own authorship. */
+export async function localAuthorIncarnation(
+  conn: Query,
+  node: string,
+  enrolled: string,
+): Promise<string> {
+  if (node === 'home') return enrolled;
+  const rows = await conn.query(
+    'SELECT a.incarnation FROM facade_restore_active s JOIN facade_restore_authors a ON a.pairing=s.pairing AND a.epoch=s.epoch WHERE a.node=? AND a.enrolled_incarnation=?',
+    [node, enrolled],
+  );
+  if (rows.length > 1) mismatch();
+  return rows.length ? String(rows[0].incarnation) : enrolled;
+}

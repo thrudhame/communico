@@ -240,6 +240,48 @@ function entryFromRow(row: Record<string, unknown>): Entry {
     revocation: parsed<Revocation>(row.revocation_json),
   };
 }
+
+/** Also used by offline restore, which has no live listener certificate. */
+export async function activeFacadeGrant(
+  conn: Pick<Conn, 'query'>,
+  node: NodeIdentity,
+  pin?: string,
+  supported: readonly Capability[] = LINK_SUPPORTED,
+): Promise<Grant> {
+  const rows = await conn.query(
+    "SELECT * FROM facade_pairings WHERE side='facade' AND state='paired'",
+  );
+  if (rows.length !== 1) {
+    throw new LinkError('LINK_UNPAIRED', 'facade not enrolled', 503);
+  }
+  const row = entryFromRow(rows[0]);
+  if (!row.grant || !row.receipt || !row.transcript) {
+    refused('corrupt enrolled authority');
+  }
+  const key = keyOf({ keyId: node.keyId, publicKey: node.publicKey });
+  const grant = grantOf(row.grant, supported);
+  if (
+    !equal(grant.body.transcript, row.transcript) ||
+    !equal(row.transcript.body.context, row.context) ||
+    row.id !== row.context.id ||
+    row.context.server !== node.server ||
+    row.context.node !== node.node ||
+    (pin !== undefined && row.context.facadePin !== pin) ||
+    !equal(row.transcript.body.key, key) ||
+    row.transcript.body.incarnation !== node.incarnation ||
+    row.revision !== grant.body.revision
+  ) {
+    refused('enrolled authority does not match local identity');
+  }
+  await verify(row.transcript, key);
+  await verify(grant, row.context.home);
+  await verify(row.receipt, key);
+  if (
+    row.receipt.body.grantHash !== hash(grant) ||
+    row.receipt.body.pairing !== row.id
+  ) collision();
+  return grant;
+}
 function live(row: Entry, side: string, now?: number): void {
   if (row.side !== side) refused('wrong enrollment role');
   if (row.state === 'revoked') refused('pairing revoked');
@@ -531,37 +573,12 @@ export class Pairings {
     if (!this.node) refused('home has no facade authority');
     // Selection and authority material belong to one committed read cut. A
     // later retirement must not replace only the selected row's revision.
-    const rows = await this.db.query(
-      "SELECT * FROM facade_pairings WHERE side='facade' AND state='paired'",
+    return await activeFacadeGrant(
+      this.db,
+      this.node,
+      this.pin,
+      this.supported,
     );
-    if (rows.length !== 1) {
-      throw new LinkError('LINK_UNPAIRED', 'facade not enrolled', 503);
-    }
-    const row = entryFromRow(rows[0]);
-    if (!row.grant || !row.receipt || !row.transcript) {
-      refused('corrupt enrolled authority');
-    }
-    const grant = grantOf(row.grant, this.supported);
-    if (
-      !equal(grant.body.transcript, row.transcript) ||
-      !equal(row.transcript.body.context, row.context) ||
-      row.context.server !== this.node.server ||
-      row.context.node !== this.node.node ||
-      row.context.facadePin !== this.pin ||
-      !equal(row.transcript.body.key, this.key) ||
-      row.transcript.body.incarnation !== this.node.incarnation ||
-      row.revision !== grant.body.revision
-    ) {
-      refused('enrolled authority does not match local identity');
-    }
-    await verify(row.transcript, this.key);
-    await verify(grant, row.context.home);
-    await verify(row.receipt, this.key);
-    if (
-      row.receipt.body.grantHash !== hash(grant) ||
-      row.receipt.body.pairing !== row.id
-    ) collision();
-    return grant;
   }
 
   async revoke(id: string, now = Date.now()): Promise<Revocation> {

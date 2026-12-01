@@ -1,7 +1,7 @@
 // Explicit facade initialization, never the home tenant's implicit genesis.
 // Neither this owner nor its status view exports private material.
 import { createHash, X509Certificate } from 'node:crypto';
-import type { Database } from '#engine/store/db.ts';
+import type { Conn, Database } from '#engine/store/db.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import {
   b64decode,
@@ -17,6 +17,11 @@ import { LinkError, text } from './protocol.ts';
 import type { Pairings } from './pairing.ts';
 import type { Store } from '#engine/store/index.ts';
 import { provisionTenant, type Tenant } from '#engine/tenant/index.ts';
+import {
+  activateRestoreAuthor,
+  activeRestoreAuthor,
+  RestoreAuthorProof,
+} from './restore-author.ts';
 
 /** Cross-file provisioning is recoverable: replay installs the same granted
  * local key through the tenant owner, never home identity genesis or row clone. */
@@ -46,11 +51,22 @@ export async function enrolledTenant(
   const [row] = await db.query(
     'SELECT private_key FROM facade_node WHERE singleton=1',
   );
-  return await provisionTenant(store, server, {
+  const tenant = await provisionTenant(store, server, {
     keyId: identity.keyId,
     publicB64: identity.publicKey,
     privateB64: String(row.private_key),
   }, { ingress });
+  // An archive may have been taken after the server enrollment commit but
+  // before the first tenant was provisioned. Publish the same local author
+  // into that tenant before returning it to the runtime.
+  const active = await activeRestoreAuthor(db, transcript.context.id);
+  if (active) {
+    const proof = await RestoreAuthorProof.verify(grant, active);
+    await (await store.tenant(server)).tx((conn) =>
+      activateRestoreAuthor(conn, proof)
+    );
+  }
+  return tenant;
 }
 
 export type NodeIdentity = {
@@ -80,7 +96,7 @@ function keyIdFor(node: string, raw: Uint8Array): string {
 
 /** Missing/corrupt existing identity is a failure, not authorization to mint. */
 export async function loadNode(
-  db: Database,
+  db: Pick<Conn, 'query'>,
   server: string,
   node: string,
 ): Promise<NodeIdentity> {

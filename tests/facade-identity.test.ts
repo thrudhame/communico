@@ -9,6 +9,7 @@ import type { Grant } from '#engine/facade/pairing.ts';
 import {
   activateRestoreAuthor,
   activeRestoreAuthor,
+  localAuthorIncarnation,
   restoreAuthorMatches,
   RestoreAuthorProof,
 } from '#engine/facade/restore-author.ts';
@@ -160,6 +161,14 @@ Deno.test('restore author proof stays in its grant and a superseded epoch cannot
     const reopened = await store.server();
     const held = await activeRestoreAuthor(reopened, 'test-pairing');
     assertEquals(held, current.signed);
+    assertEquals(
+      await localAuthorIncarnation(reopened, node.node, node.incarnation),
+      current.signed.body.incarnation,
+    );
+    assertEquals(
+      await localAuthorIncarnation(reopened, node.node, 'other-owner'),
+      'other-owner',
+    );
     await reopened.tx((conn) => activateRestoreAuthor(conn, current));
     await assertRejects(
       () => reopened.tx((conn) => activateRestoreAuthor(conn, old)),

@@ -12,6 +12,12 @@ import { rebaseRestoredDeviceStreams } from '#engine/tenant/changes.ts';
 import { invalidateRestoredDeviceCaches } from '#engine/server/remote-devices.ts';
 import { beginRecovery } from '#engine/server/recovery.ts';
 import { fenceRestoredFallbackReceipts } from '#engine/facade/journal.ts';
+import { loadNode } from '#engine/facade/identity.ts';
+import { activeFacadeGrant } from '#engine/facade/pairing.ts';
+import {
+  activateRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
 import { auditSnapshot } from './audit.ts';
 import {
   assertCompatible,
@@ -173,12 +179,42 @@ export async function restoreBackup(
             server,
             async (conn) => {
               await fenceRestoredFallbackReceipts(conn);
+              const state = await beginRecovery(conn);
+              const [paired] = await conn.query(
+                "SELECT node FROM facade_pairings WHERE side='facade' AND state='paired'",
+              );
+              let author: RestoreAuthorProof | undefined;
+              if (paired) {
+                const node = await loadNode(
+                  conn,
+                  manifest.serverName,
+                  String(paired.node),
+                );
+                author = await RestoreAuthorProof.sign(
+                  await activeFacadeGrant(conn, node),
+                  state.epoch,
+                  node,
+                );
+                await activateRestoreAuthor(conn, author);
+              }
               return {
-                state: await beginRecovery(conn),
+                state,
+                author,
                 remoteDeviceCaches: await invalidateRestoredDeviceCaches(conn),
               };
             },
           );
+          if (recovery.author) {
+            const author = recovery.author;
+            for (const file of candidate.files) {
+              if (file.kind === 'tenants' && file.id === manifest.serverName) {
+                await candidate.tx(
+                  file,
+                  (conn) => activateRestoreAuthor(conn, author),
+                );
+              }
+            }
+          }
           const verified = await auditSnapshot(
             settings.config.store,
             target.store,
