@@ -15,6 +15,10 @@ import {
   publicationIdentity,
 } from '#engine/facade/ownership.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
+import {
+  activateRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
 import { JournalReconciler, startInboxWorker } from '#engine/facade/worker.ts';
 import {
   LINK_CAPABILITIES,
@@ -39,9 +43,11 @@ import {
   verifyUserPassword,
 } from '#engine/tenant/users.ts';
 import {
+  consumeRefreshToken,
   hashToken,
   lookupToken,
   revokeAllTokens,
+  revokeToken,
 } from '#engine/tenant/auth.ts';
 import { captureSessionAuthority } from '#engine/tenant/session-authority.ts';
 import { deleteDevices } from '#engine/tenant/devices.ts';
@@ -50,7 +56,6 @@ import { insertMessage } from '#engine/tenant/todevice.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
 import { bounded } from './helpers/server-process.ts';
 import { AuthLinkHealth, FacadeAuth } from '#engine/facade/auth.ts';
-import { consumeRefreshToken } from '#engine/tenant/auth.ts';
 import { PASSWORD_FLOWS, requireUia, uiaAction } from '#engine/tenant/uia.ts';
 import { historicalTenantSchema } from './fixtures/tenant-schema-history.ts';
 import { exportKeyRoster, FacadeKeys } from '#engine/facade/control.ts';
@@ -2097,6 +2102,89 @@ Deno.test('facade authority reaches home durably before ACK and never becomes a 
     assertEquals(
       await f.reverse.applyFromFacade(f.destination, f.bundle.id, record),
       false,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('facade restore reactivates only the original issuer digests for a missing device', async () => {
+  const f = await reverseFixture();
+  try {
+    const options = {
+      localpart: 'alice',
+      password: 'pw',
+      deviceId: 'post-cut',
+      refresh: true,
+    };
+    const revoked = await loginUser(f.et, options);
+    await revokeToken(f.et, revoked.accessToken);
+    const live = await loginUser(f.et, options);
+    const cut = await f.capture();
+    const liveHash = await hashToken(live.accessToken);
+    const creation = cut.sessions.find(({ hash }) => hash === liveHash)!
+      .deviceIncarnation;
+    const reverse = await f.reverseEmit();
+    await f.reverse.applyFromFacade(f.destination, f.bundle.id, reverse);
+    const edge = await f.edge.tenant('logical.test');
+    // Rewind the tenant's device and session rows to the pre-login archive;
+    // the already-admitted home copy remains intact.
+    await edge.tx(async (conn) => {
+      for (
+        const table of [
+          'refresh_tokens',
+          'access_tokens',
+          'session_authority',
+          'authority_devices',
+          'devices',
+        ]
+      ) {
+        await conn.execute(
+          `DELETE FROM ${table} WHERE localpart=? AND device_id=?`,
+          [options.localpart, options.deviceId],
+        );
+      }
+      for (const fact of cut.facts.filter(({ node }) => node === f.node.node)) {
+        await conn.execute('DELETE FROM authority_facts WHERE id=?', [fact.id]);
+      }
+    });
+    const grant = await f.fp.active();
+    const proof = await RestoreAuthorProof.sign(grant, 'e'.repeat(32), f.node);
+    for (const db of [edge, await f.edge.server(), await f.home.server()]) {
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    }
+    const owner = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
+    await f.journal.receive('home', [owner]);
+    await f.owners.apply(f.journal, owner);
+    const auth = await f.emit();
+    await f.journal.receive('home', [auth]);
+    await f.receiver.apply(f.journal, auth);
+    assertEquals(
+      (await lookupToken(f.et, live.accessToken))?.device_id,
+      options.deviceId,
+      'same bearer works after restore',
+    );
+    assertEquals(
+      await edge.query(
+        'SELECT incarnation FROM authority_devices WHERE localpart=? AND device_id=?',
+        [options.localpart, options.deviceId],
+      ),
+      [{ incarnation: creation }],
+    );
+    await assertRejects(
+      () => lookupToken(f.et, revoked.accessToken),
+      MatrixError,
+      'revoked',
+    );
+    await assertRejects(
+      () => lookupToken(f.ht, live.accessToken),
+      MatrixError,
+      'operation owner unavailable',
+    );
+    const refreshed = await consumeRefreshToken(f.et, live.refreshToken!);
+    assertEquals(
+      (await lookupToken(f.et, refreshed.accessToken))?.device_id,
+      options.deviceId,
     );
   } finally {
     await f.close();

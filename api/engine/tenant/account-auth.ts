@@ -18,6 +18,7 @@ import {
   type AuthorityFact,
   captureSessionAuthority,
   installSessionAuthority,
+  restoreIssuedSessions,
   type SessionFact,
 } from '#engine/tenant/session-authority.ts';
 import type { ErasureCut } from '#engine/room/state.ts';
@@ -27,6 +28,7 @@ import {
   installDeviceStreamFloor,
 } from '#engine/tenant/device-stream.ts';
 import { pendingTenantProjection } from '#engine/tenant/hooks.ts';
+import { homeGeneration } from '#engine/facade/restore-author.ts';
 
 export const ACCOUNT_AUTH_SQL = `
 CREATE TABLE account_auth_sources(localpart TEXT PRIMARY KEY NOT NULL,revision INTEGER NOT NULL,material_hash TEXT NOT NULL,captured_ms INTEGER NOT NULL);
@@ -134,6 +136,7 @@ export async function installAccountAuth(
   conn: Conn,
   view: AccountAuth,
   erasureCuts?: Record<string, ErasureCut>,
+  recoverIssuer = false,
 ): Promise<void> {
   const [old] = await conn.query(
     'SELECT * FROM account_auth_snapshots WHERE localpart=?',
@@ -170,7 +173,7 @@ export async function installAccountAuth(
   // Freshness is a new source declaration, not a new semantic authority cut.
   // Its material/binding has already been authenticated and installed. Replaying
   // retained sessions here makes periodic freshness compete with revocations.
-  if (!installed) {
+  if (!installed || recoverIssuer) {
     let user = await userByLocalpart(conn, view.localpart);
     if (!user) {
       await insertUser(conn, view.localpart, view.localpart);
@@ -182,6 +185,13 @@ export async function installAccountAuth(
       view.authority,
       erasureCuts,
     );
+    if (recoverIssuer && !view.deactivated) {
+      await restoreIssuedSessions(
+        conn,
+        view.localpart,
+        view.authority.sessions,
+      );
+    }
     if (view.deviceStreamFloor !== undefined) {
       await installDeviceStreamFloor(
         conn,
@@ -295,7 +305,7 @@ export type AuthSnapshotBinding = {
 export async function publishAccountAuth(
   conn: Conn,
   view: AccountAuth,
-  cut: { sequence: number; hash: string },
+  cut: { sequence: number; hash: string; incarnation?: string },
   erasureCuts?: Record<string, ErasureCut>,
 ): Promise<number> {
   const [held] = await conn.query(
@@ -310,7 +320,13 @@ export async function publishAccountAuth(
   const replay = held?.pairing === view.pairing &&
     Number(held.source_cut) === view.sourceCut;
   const before = await pendingTenantProjection(conn);
-  await installAccountAuth(conn, view, erasureCuts);
+  const generation = await homeGeneration(conn, view.pairing);
+  await installAccountAuth(
+    conn,
+    view,
+    erasureCuts,
+    generation !== view.pairing && cut.incarnation === generation,
+  );
   await conn.execute(
     'INSERT INTO account_auth_publications(localpart,pairing,grant_revision,owner_revision,source_cut,sequence,hash) VALUES(?,?,?,?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET pairing=excluded.pairing,grant_revision=excluded.grant_revision,owner_revision=excluded.owner_revision,source_cut=excluded.source_cut,sequence=excluded.sequence,hash=excluded.hash',
     [

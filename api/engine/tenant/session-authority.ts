@@ -5,7 +5,7 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { Row } from '#engine/store/ffi.ts';
 import { nextCounter } from '#engine/tenant/accountdata.ts';
-import { deleteDevice } from '#engine/tenant/devices.ts';
+import { deleteDevice, deviceById } from '#engine/tenant/devices.ts';
 import { appendImportedKeyNotice } from '#engine/tenant/changes.ts';
 import { recordTenantProjection } from '#engine/tenant/hooks.ts';
 import {
@@ -980,4 +980,91 @@ export async function installSessionAuthority(
       await recordTenantProjection(conn);
     }
   }
+}
+
+/** Current, authenticated restore snapshots return recovery data to its issuer.
+ * This materializes the original identities after the remove-wins merge; it
+ * never issues a session, recreates a revoked device, or activates a peer row. */
+export async function restoreIssuedSessions(
+  conn: Conn,
+  localpart: string,
+  evidence: readonly SessionFact[],
+) {
+  const identity = await tenantAuthority(conn);
+  if (!identity || identity.node === 'home') ownerUnavailable();
+  const [user] = await conn.query(
+    'SELECT deactivated FROM users WHERE localpart=?',
+    [localpart],
+  );
+  if (!user || user.deactivated === 1) return;
+  const cut = await captureSessionAuthority(conn, localpart);
+  const known = new Set(evidence.map(({ hash }) => hash));
+  const sessions = await conn.query(
+    'SELECT * FROM session_authority WHERE localpart=? AND node=? AND incarnation=? ORDER BY refresh,hash',
+    [localpart, identity.node, identity.incarnation],
+  );
+  const access = new Map<string, [string | null, number | null]>();
+  let changed = false;
+  for (const row of sessions) {
+    if (!known.has(String(row.hash))) continue;
+    try {
+      validateRetainedSession(row, cut.facts, false);
+    } catch (error) {
+      if (error instanceof MatrixError && error.status === 401) continue;
+      throw error;
+    }
+    const hash = String(row.hash);
+    const deviceId = row.device_id === null ? null : String(row.device_id);
+    let generation: number | null = null;
+    if (deviceId !== null) {
+      const [mapping] = await conn.query(
+        'SELECT incarnation,generation FROM authority_devices WHERE localpart=? AND device_id=?',
+        [localpart, deviceId],
+      );
+      const device = await deviceById(conn, deviceId, localpart);
+      if (device !== null) {
+        if (
+          mapping?.incarnation !== row.device_incarnation ||
+          Number(mapping.generation) !== device.generation
+        ) continue;
+        generation = device.generation;
+      } else if (row.refresh === 0) {
+        generation = await nextCounter(conn, 'device_generation');
+        await conn.execute(
+          'INSERT INTO devices(device_id,localpart,generation,display_name) VALUES(?,?,?,NULL)',
+          [deviceId, localpart, generation],
+        );
+        await conn.execute(
+          'INSERT INTO authority_devices VALUES(?,?,?,?) ON CONFLICT(localpart,device_id) DO UPDATE SET incarnation=excluded.incarnation,generation=excluded.generation',
+          [localpart, deviceId, String(row.device_incarnation), generation],
+        );
+        changed = true;
+      } else continue;
+    }
+    if (row.refresh === 0) {
+      await conn.execute(
+        'INSERT INTO access_tokens(token,localpart,device_id,generation,expires_ms) VALUES(?,?,?,?,NULL) ON CONFLICT(token) DO NOTHING',
+        [hash, localpart, deviceId, generation],
+      );
+      access.set(hash, [deviceId, generation]);
+    } else {
+      const accessHash = String(row.access_hash);
+      const owner = access.get(accessHash);
+      if (!owner || owner[0] !== deviceId || owner[1] !== generation) continue;
+      // The immutable recovery chain supplies the candidate digest. Restore a
+      // missing row, or move an older archived predecessor to its merged cut.
+      await conn.execute(
+        'INSERT INTO refresh_tokens(token,localpart,device_id,generation,access_token,next_token) VALUES(?,?,?,?,?,?) ON CONFLICT(token) DO UPDATE SET access_token=excluded.access_token,next_token=excluded.next_token WHERE localpart=excluded.localpart AND device_id IS excluded.device_id AND generation IS excluded.generation',
+        [
+          hash,
+          localpart,
+          deviceId,
+          generation,
+          accessHash,
+          row.next_hash === null ? null : String(row.next_hash),
+        ],
+      );
+    }
+  }
+  if (changed) await recordTenantProjection(conn);
 }
