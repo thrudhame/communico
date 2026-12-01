@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import Olm from '@matrix-org/olm';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
 import { config, setConfigForTests } from '#engine/config.ts';
-import { MatrixError } from '#engine/matrix-error.ts';
 import {
   AccountSnapshots,
   exportAccountAuth,
@@ -510,6 +509,17 @@ Deno.test('to-device restore delivers to the recovered original bearer after a c
       await db.tx((conn) => activateRestoreAuthor(conn, proof));
     }
     await edge.tx((conn) => prepareToDeviceRestore(conn, f.node.node));
+    // Home must publish the selected account in the new generation before
+    // exporting its inbox. Keep the publication off the facade until after
+    // verifying that the restore marker waits for recovered issuer evidence.
+    const auth = await exportAccountAuth(
+      f.home,
+      f.ht,
+      f.hp,
+      f.bundle.id,
+      'alice',
+      false,
+    );
     const records = await f.hs.export('alice', f.bundle.id);
     for (
       const record of records.filter(({ version }) => version === 3).slice(
@@ -524,16 +534,8 @@ Deno.test('to-device restore delivers to the recovered original bearer after a c
     await f.ej.receive('home', [finish]);
     await assertRejects(
       () => f.es.apply(f.ej, finish),
-      MatrixError,
+      LinkError,
       'issuer recovery',
-    );
-    const auth = await exportAccountAuth(
-      f.home,
-      f.ht,
-      f.hp,
-      f.bundle.id,
-      'alice',
-      false,
     );
     await f.ej.receive('home', [auth]);
     await new AccountSnapshots(f.edge, f.et, f.fp, f.owners).apply(f.ej, auth);
