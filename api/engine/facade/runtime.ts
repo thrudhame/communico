@@ -1173,6 +1173,9 @@ export async function openFacadeRuntime(
           503,
         );
       }
+      // An initialized node can already answer peer admission. Do not cache
+      // an off-mode handler while its configured TLS owner is still opening.
+      await openManagedTls();
       // Challenges belong to this runtime lifetime, not one HTTP request.
       handleLink ??= linkHandler({
         server: identity.server,

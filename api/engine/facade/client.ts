@@ -269,6 +269,14 @@ export class JournalClient {
         }),
       });
       if (!response.ok) {
+        if (response.status === 409) {
+          const body = object(await tlsJson(response));
+          if (body.code === 'LINK_CAPABILITY_MISMATCH') {
+            throw tlsError('capability');
+          }
+          if (body.code === 'TLS_DIVERGED') throw tlsError('conflict');
+          throw tlsError('bad');
+        }
         await response.body?.cancel();
         switch (response.status) {
           case 400:
@@ -278,8 +286,6 @@ export class JournalClient {
             throw tlsError('authority');
           case 404:
             throw tlsError('capability');
-          case 409:
-            throw tlsError('conflict');
           case 413:
             throw tlsError('size');
           case 503:

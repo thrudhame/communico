@@ -30,6 +30,7 @@ import {
   tlsError,
   tlsJson,
   type TlsProfile,
+  tlsResponse,
 } from '#engine/tls/wire.ts';
 import { LINK_PREFIX, LinkClient, type LinkTls } from './transport.ts';
 import { type FacadeMediaExports, isMediaCopyRoute } from './media-copy.ts';
@@ -280,7 +281,7 @@ export function linkHandler(options: {
     }
     options.contacted?.();
     const response = (value: Record<string, unknown>) =>
-      Response.json({
+      (route === TLS_EXCHANGE ? tlsResponse : Response.json)({
         protocol: LINK_VERSION,
         server: options.server,
         required: LINK_CAPABILITIES,
