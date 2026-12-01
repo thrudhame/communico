@@ -91,9 +91,8 @@ Deno.test('store gate: long reader delays checkpoint and new readers wait withou
   const started = new Promise<void>((resolve) => ready = resolve);
   const paused = latch();
   db.gate.addEventListener('barrier', () => paused.release(), { once: true });
-  const queued = enrollment(
-    (db.gate as unknown as { waiters: (() => void)[] }).waiters,
-  );
+  const waiters = (db.gate as unknown as { waiters: (() => void)[] }).waiters;
+  let queued = enrollment(waiters);
   const pending: Promise<unknown>[] = [];
   try {
     await db.exec('CREATE TABLE rows_test(id INTEGER PRIMARY KEY, body TEXT)');
@@ -118,6 +117,23 @@ Deno.test('store gate: long reader delays checkpoint and new readers wait withou
     assertEquals(db.gate.stats().active, 1);
     assertEquals(db.gate.stats().checkpointing, false);
     assertEquals(committed, false);
+    const abort = new AbortController();
+    const cancelled = assertRejects(
+      () =>
+        db.tx((tx) => tx.query('SELECT count(*) FROM rows_test'), {
+          readOnly: true,
+          signal: abort.signal,
+        }),
+      DOMException,
+    );
+    pending.push(cancelled);
+    await watchdog(queued.wait, 'cancelled reader enrolls at the closed gate');
+    abort.abort();
+    await watchdog(cancelled, 'reader aborts before the checkpoint opens');
+    assertEquals(waiters.length, 0);
+    assertEquals(db.gate.stats().active, 1);
+    queued.restore();
+    queued = enrollment(waiters);
     let admitted = false;
     const next = db.query('SELECT count(*) AS n FROM rows_test').then(
       (rows) => {

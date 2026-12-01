@@ -9,6 +9,7 @@ import {
   type Value,
 } from '#engine/store/ffi.ts';
 import { Gate } from '#engine/store/gate.ts';
+import { waitForAvailability } from '#engine/store/availability.ts';
 import { Writers } from '#engine/store/writers.ts';
 import { isReadQuery } from '#engine/store/read-sql.ts';
 import {
@@ -429,8 +430,9 @@ export class Db {
     for (const wake of this.waiters.splice(0)) wake();
   }
 
-  private async acquire(): Promise<number> {
+  private async acquire(signal?: AbortSignal): Promise<number> {
     for (;;) {
+      signal?.throwIfAborted();
       const connection = this.idle.pop();
       if (connection !== undefined) return connection;
       if (this.connections < 8) {
@@ -443,7 +445,7 @@ export class Db {
           throw error;
         }
       }
-      await new Promise<void>((wake) => this.waiters.push(wake));
+      await waitForAvailability(this.waiters, signal);
     }
   }
 
@@ -482,29 +484,50 @@ export class Db {
         (serialized ? writers?.enqueue(signal) : writers?.enter(signal)));
       queued = undefined;
       serialized = turn?.exclusive ?? false;
+      let promotion: AbortController | undefined;
       try {
         signal?.throwIfAborted();
-        const result = await this.attempt(fn, options, grant, !held);
+        const onConflict = turn && !turn.exclusive
+          ? () => {
+            // Close optimistic admission at the rollback boundary, but keep
+            // this turn until native/gate cleanup finishes to prevent overlap.
+            promotion = new AbortController();
+            const pending = signal
+              ? AbortSignal.any([signal, promotion.signal])
+              : promotion.signal;
+            queued = writers!.enqueue(pending);
+            void queued.catch(() => {});
+            optimisticConflict = true;
+            this.conflictCounters.conflicts++;
+            this.conflictCounters.retries++;
+          }
+          : undefined;
+        const result = await this.attempt(
+          fn,
+          options,
+          grant,
+          !held,
+          onConflict,
+        );
         if (
-          turn && result.kind === 'retry' &&
+          turn?.exclusive && result.kind === 'retry' &&
           result.error instanceof StoreError && result.error.conflict
         ) {
           this.conflictCounters.conflicts++;
-          if (turn.exclusive) {
-            this.conflictCounters.exhausted++;
-            throw new StoreConflictError(
-              this.path,
-              optimisticConflict ? 2 : 1,
-              result.error,
-            );
-          }
-          queued = writers!.enqueue(signal);
-          // The ticket can be cancelled while the attempt wrapper unwinds.
-          void queued.catch(() => {});
-          optimisticConflict = true;
-          this.conflictCounters.retries++;
+          this.conflictCounters.exhausted++;
+          throw new StoreConflictError(
+            this.path,
+            optimisticConflict ? 2 : 1,
+            result.error,
+          );
         }
         return result;
+      } catch (error) {
+        // A failed limit reset or other cleanup must not leave an unowned
+        // exclusive turn. Cancel the ticket while the old turn still owns it.
+        promotion?.abort(error);
+        queued = undefined;
+        throw error;
       } finally {
         turn?.leave();
       }
@@ -515,7 +538,13 @@ export class Db {
         const result = await (this.capacity
           ? storageScope(async () => {
             const grant = requested !== undefined
-              ? await this.capacity!.reserveNative(this.path, 2, requested)
+              ? await this.capacity!.reserveNative(
+                this.path,
+                2,
+                requested,
+                true,
+                signal,
+              )
               : undefined;
             try {
               return await withStorageHold(() => run(grant));
@@ -580,8 +609,9 @@ export class Db {
     options: TxOptions,
     grant?: NativeReservation,
     canDefer = false,
+    onConflict?: () => void,
   ): Promise<Attempt<T>> {
-    await this.gate.enter();
+    await this.gate.enter(options.signal);
     let handle: number | undefined;
     let connection: Conn | undefined;
     let reusable = true;
@@ -590,7 +620,7 @@ export class Db {
     let lease = grant;
     let admission: Promise<void> | undefined;
     try {
-      handle = await this.acquire();
+      handle = await this.acquire(options.signal);
       const checks = new Set<CommitCheck>();
       let refused: DeferNativeWrite | undefined;
       connection = new Conn(
@@ -680,10 +710,11 @@ export class Db {
           ? error.bytes
           : shortfall(error, lease);
         if (bytes !== undefined) return { kind: 'deferred', bytes };
-        if (
-          error instanceof StorageBusyError ||
-          (error instanceof StoreError && error.conflict)
-        ) {
+        if (error instanceof StoreError && error.conflict) {
+          onConflict?.();
+          return { kind: 'retry', error };
+        }
+        if (error instanceof StorageBusyError) {
           return { kind: 'retry', error };
         }
         if (this.capacity && error instanceof StoreError && error.storageFull) {

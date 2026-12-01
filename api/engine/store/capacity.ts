@@ -447,8 +447,14 @@ export class Capacity {
     creates: number,
     bytes: number | readonly NativeFrame[],
     undo = true,
+    signal?: AbortSignal,
   ): Promise<NativeReservation> {
-    return this.claim(path, nativeFootprint(creates, bytes, undo));
+    return this.claim(
+      path,
+      nativeFootprint(creates, bytes, undo),
+      false,
+      signal,
+    );
   }
 
   /** A live transaction may try once, but may only queue after rollback. */

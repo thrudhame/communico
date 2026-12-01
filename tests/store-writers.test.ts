@@ -4,6 +4,7 @@ import { StoreError, Turso } from '#engine/store/ffi.ts';
 import { Writers } from '#engine/store/writers.ts';
 import { Capacity } from '#engine/store/capacity.ts';
 import { StorageBusyError } from '#engine/store/pressure.ts';
+import { enrollment, latch, watchdog } from '#tests/support/ordering.ts';
 
 Deno.test('writer admission drains optimistic writers, then serves FIFO despite arrivals and cancellations', async () => {
   const writers = new Writers();
@@ -76,8 +77,12 @@ Deno.test('native tenant writer retry shares a physical owner with background an
     assertEquals(await reopened.query(add), [{ n: 1 }]);
     change.resolve();
     await Promise.race([retry.promise, update]);
-    assertEquals(await view.query('SELECT n FROM clock'), [{ n: 1 }]);
-    await assertRejects(
+    const read = view.query('SELECT n FROM clock');
+    tasks.push(read);
+    assertEquals(await watchdog(read, 'read-only SELECT bypasses writers'), [{
+      n: 1,
+    }]);
+    const refusedWrite = assertRejects(
       () =>
         view.tx(async (conn) => {
           await conn.query(add).catch(() => {});
@@ -86,6 +91,8 @@ Deno.test('native tenant writer retry shares a physical owner with background an
       TypeError,
       'read-only transaction',
     );
+    tasks.push(refusedWrite);
+    await watchdog(refusedWrite, 'read-only transaction rejects a write');
     const abort = new AbortController();
     const cancelled = assertRejects(
       () => view.tx((conn) => conn.query(add), { signal: abort.signal }),
@@ -94,7 +101,7 @@ Deno.test('native tenant writer retry shares a physical owner with background an
     );
     tasks.push(cancelled);
     abort.abort();
-    await cancelled;
+    await watchdog(cancelled, 'aborted queued writer leaves before release');
     const rolledBack = assertRejects(
       () =>
         view.tx(async (conn) => {
@@ -178,6 +185,7 @@ Deno.test('fallback releases file admission before waiting for storage capacity'
   const waiting = Promise.withResolvers<void>();
   const grant = Promise.withResolvers<void>();
   let update: Promise<number> | undefined;
+  let competing: Promise<number> | undefined;
   try {
     await db.exec('CREATE TABLE log (n INTEGER)');
     let attempts = 0;
@@ -198,7 +206,11 @@ Deno.test('fallback releases file admission before waiting for storage capacity'
     update = db.execute('INSERT INTO log VALUES (1)');
     await Promise.race([waiting.promise, update]);
     assertEquals(db.gate.stats().active, 0);
-    assertEquals(await db.execute('INSERT INTO log VALUES (2)'), 1);
+    competing = db.execute('INSERT INTO log VALUES (2)');
+    assertEquals(
+      await watchdog(competing, 'writer runs before capacity grant'),
+      1,
+    );
     assertEquals(await db.query('SELECT n FROM log'), [{ n: 2 }]);
     grant.resolve();
     assertEquals(await update, 1);
@@ -207,9 +219,200 @@ Deno.test('fallback releases file admission before waiting for storage capacity'
     }]);
   } finally {
     grant.resolve();
-    await update?.catch(() => {});
+    await Promise.allSettled([update, competing]);
     await db.close();
     ffi.close();
     await Deno.remove(root, { recursive: true });
   }
+});
+
+async function reviewFixture(
+  managed: boolean,
+  run: (db: Db, ffi: Turso, capacity: Capacity) => Promise<void>,
+) {
+  const root = await Deno.makeTempDir();
+  const dir = `${root}/tenants/example`;
+  await Deno.mkdir(dir, { recursive: true });
+  const ffi = new Turso('./.native/libturso_ffi.so');
+  const capacity = new Capacity([root], 64 * 2 ** 20);
+  const db = await Db.open(
+    ffi,
+    `${dir}/data.db`,
+    2 ** 20,
+    undefined,
+    managed ? capacity : undefined,
+  );
+  try {
+    await db.exec('CREATE TABLE log (n INTEGER)');
+    await run(db, ffi, capacity);
+  } finally {
+    await db.close();
+    ffi.close();
+    await Deno.remove(root, { recursive: true });
+  }
+}
+
+Deno.test('tenant retry aborts while all native slots are occupied', async () => {
+  await reviewFixture(false, async (db, ffi) => {
+    const release = latch();
+    const tasks: Promise<unknown>[] = [];
+    function read() {
+      const ready = latch();
+      const task = db.tx(async (conn) => {
+        await conn.query('SELECT n FROM log');
+        ready.release();
+        await release.wait;
+      }, { readOnly: true });
+      tasks.push(task);
+      return Promise.race([ready.wait, task]);
+    }
+    const execute = ffi.execute.bind(ffi);
+    ffi.execute = () => {
+      ffi.execute = execute;
+      return Promise.reject(new StoreError(5, 'database is busy', 'Busy'));
+    };
+    const leave = db.gate.leave.bind(db.gate);
+    db.gate.leave = async (committed) => {
+      await leave(committed);
+      if (!committed) {
+        db.gate.leave = leave;
+        // The optimistic attempt just freed the eighth slot; grab it with a
+        // reader before exposing the end of cleanup to its promoted retry.
+        await read();
+      }
+    };
+    const controller = new AbortController();
+    const queued = enrollment(
+      (db as unknown as { waiters: (() => void)[] }).waiters,
+    );
+    try {
+      await watchdog(
+        Promise.all(Array.from({ length: 7 }, read)),
+        'seven pinned native slots',
+      );
+      const cancelled = assertRejects(
+        () =>
+          db.tx((conn) => conn.execute('INSERT INTO log VALUES (1)'), {
+            signal: controller.signal,
+          }),
+        DOMException,
+      );
+      tasks.push(cancelled);
+      await watchdog(queued.wait, 'promoted writer waits for a native slot');
+      assertEquals(db.gate.stats().active, 9);
+      controller.abort();
+      await watchdog(
+        cancelled,
+        'native slot waiter aborts before readers release',
+      );
+      assertEquals(db.gate.stats().active, 8);
+      assertEquals((db as unknown as { waiters: unknown[] }).waiters.length, 0);
+    } finally {
+      release.release();
+      await Promise.allSettled(tasks);
+      queued.restore();
+    }
+    assertEquals(await db.execute('INSERT INTO log VALUES (2)'), 1);
+    assertEquals(await db.query('SELECT n FROM log'), [{ n: 2 }]);
+  });
+});
+
+for (const failCleanup of [false, true]) {
+  Deno.test(`tenant conflict queues before growth-limit reset (reset fails: ${failCleanup})`, async () => {
+    await reviewFixture(true, async (db, ffi) => {
+      const reset = latch();
+      const release = latch();
+      const tasks: Promise<unknown>[] = [];
+      const order: number[] = [];
+      const execute = ffi.execute.bind(ffi);
+      ffi.execute = () => {
+        ffi.execute = execute;
+        return Promise.reject(new StoreError(5, 'database is busy', 'Busy'));
+      };
+      const limit = ffi.setLimit.bind(ffi);
+      ffi.setLimit = async (...args) => {
+        if (args[1].bytes === 0) {
+          ffi.setLimit = limit;
+          reset.release();
+          await release.wait;
+          if (failCleanup) {
+            throw new Error('injected growth-limit reset failure');
+          }
+        }
+        return await limit(...args);
+      };
+      const first = db.execute('INSERT INTO log VALUES (1)').then(() =>
+        order.push(1)
+      );
+      const settled = failCleanup
+        ? assertRejects(
+          () => first,
+          Error,
+          'injected growth-limit reset failure',
+        )
+        : first;
+      tasks.push(settled);
+      try {
+        await watchdog(
+          Promise.race([reset.wait, settled]),
+          'conflicted attempt reaches limit reset',
+        );
+        const second = db.execute('INSERT INTO log VALUES (2)').then(() =>
+          order.push(2)
+        );
+        tasks.push(second);
+        assertEquals(db.conflictStats().fallback?.queued, 2);
+        assertEquals(db.gate.stats().active, 1);
+        release.release();
+        await watchdog(
+          Promise.all(tasks),
+          'retry ticket is served or cancelled after reset',
+        );
+        assertEquals(order, failCleanup ? [2] : [1, 2]);
+      } finally {
+        release.release();
+        await watchdog(Promise.allSettled(tasks), 'drain writers after reset');
+      }
+    });
+  });
+}
+
+Deno.test('tenant native capacity wait aborts before its checkpoint releases', async () => {
+  await reviewFixture(true, async (db, _, capacity) => {
+    const claim = await capacity.tryCheckpoint(db.path);
+    assert(claim);
+    const waiting = latch();
+    const reserve = capacity.reserveNative.bind(capacity);
+    capacity.reserveNative = (...args) => {
+      const reservation = reserve(...args);
+      waiting.release();
+      return reservation;
+    };
+    const controller = new AbortController();
+    const cancelled = assertRejects(
+      () =>
+        db.tx((conn) => conn.execute('INSERT INTO log VALUES (1)'), {
+          signal: controller.signal,
+        }),
+      DOMException,
+    );
+    try {
+      await watchdog(
+        Promise.race([waiting.wait, cancelled]),
+        'native reservation is deferred',
+      );
+      await capacity.status();
+      controller.abort();
+      await watchdog(
+        cancelled,
+        'native reservation aborts before checkpoint release',
+      );
+      assertEquals(db.gate.stats().active, 0);
+    } finally {
+      claim.finish();
+      await cancelled.catch(() => {});
+    }
+    assertEquals(await db.execute('INSERT INTO log VALUES (2)'), 1);
+    assertEquals(await db.query('SELECT n FROM log'), [{ n: 2 }]);
+  });
 });
