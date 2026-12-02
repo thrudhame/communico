@@ -769,6 +769,21 @@ COMMUNICO_CONFIG=/srv/communico/config/restore.toml \
 # Equivalent: deno task restore -- <bundle> [--replace]
 ```
 
+The ordinary bundle preserves managed TLS database metadata, not the serving
+keys or certificate files in `store.dir/managed-tls`. If this state is in use,
+keep a separate, encrypted backup of that directory for each role, from the
+same recovery point as its database. For example, take a protected offline
+snapshot of the complete store after stopping the role. Do not pair an online
+database backup with a later copy of the directory: renewal can remove files
+that an earlier database still references.
+
+Restore each role's matching `managed-tls` directory under its own `store.dir`
+after database restore and before starting the role. The runtime user must own
+the directory (mode `0700`) and files (mode `0600`); do not use symlinks. A missing
+or mismatched referenced file blocks managed TLS rather than generating a new
+key. Recover the matching snapshot; home does not recover its key from the
+facade. Do not copy a private key into the ordinary backup bundle.
+
 Target parents must be writable by the server user; missing parents are created
 where permitted. Restore verifies the exact bundle, supported
 native/schema versions and application references, then migrates private copies,

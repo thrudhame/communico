@@ -26,6 +26,7 @@ import {
   LinkError,
   LIVE_ACTIVITY_CAPABILITY,
   type LiveActivity,
+  MANAGED_TLS_CAPABILITY,
   MEDIA_COPY_CAPABILITY,
   MEDIA_WANTS_CAPABILITY,
   negotiate,
@@ -37,6 +38,22 @@ import {
 } from './protocol.ts';
 import { LINK_PREFIX, LinkClient, type LinkTls } from './transport.ts';
 import type { MediaCopyRoute } from './media-copy.ts';
+import { tlsBinding } from '#engine/tls/custody.ts';
+import {
+  assertTlsEnvelope,
+  type ExchangeRequest,
+  type ExchangeResponse,
+  issuedChainOf,
+  keyReceiptOf,
+  profileOf,
+  sameTls,
+  TLS_EXCHANGE,
+  TLS_REQUIRED,
+  type TlsBinding,
+  tlsError,
+  tlsJson,
+  type TlsProfile,
+} from '#engine/tls/wire.ts';
 
 export type Hello = {
   revision: number;
@@ -46,6 +63,7 @@ export type Hello = {
   exportAcks: Heads[];
   mediaCopy?: true;
   mediaWants?: true;
+  managedTls?: TlsProfile;
 };
 export type Cuts = { received: Cut; applied: Cut };
 
@@ -112,6 +130,7 @@ export async function openJournalClient(
         );
       }
     },
+    tlsBinding(peer.grant),
   );
 }
 
@@ -120,6 +139,7 @@ export class JournalClient {
   #domainReaderVersion?: DomainReaderVersion;
   #deviceFallback = false;
   #egressNeverGranted = false;
+  #managedTls?: TlsProfile;
 
   get egressNeverGranted(): boolean {
     return this.#egressNeverGranted;
@@ -143,6 +163,7 @@ export class JournalClient {
       revision: number;
     },
     private readonly authorized: () => Promise<void>,
+    private readonly managedBinding?: TlsBinding,
   ) {}
 
   private envelope() {
@@ -223,6 +244,83 @@ export class JournalClient {
     return this.response(raw);
   }
 
+  async exchangeTls(
+    binding: TlsBinding,
+    profile: TlsProfile,
+    request: ExchangeRequest,
+    signal?: AbortSignal,
+  ): Promise<ExchangeResponse> {
+    if (!this.managedBinding || !sameTls(this.managedBinding, binding)) {
+      throw tlsError('authority');
+    }
+    if (!sameTls(this.#managedTls, profile)) throw tlsError('capability');
+    await this.authorized();
+    try {
+      const response = await this.wire.fetch(LINK_PREFIX + TLS_EXCHANGE, {
+        method: 'POST',
+        signal,
+        headers: { 'content-type': 'application/json' },
+        body: canonicalJson({
+          ...this.envelope(),
+          required: TLS_REQUIRED,
+          binding,
+          profile,
+          ...request,
+        }),
+      });
+      if (!response.ok) {
+        if (response.status === 409) {
+          const body = object(await tlsJson(response));
+          if (body.code === 'LINK_CAPABILITY_MISMATCH') {
+            throw tlsError('capability');
+          }
+          if (body.code === 'TLS_DIVERGED') throw tlsError('conflict');
+          throw tlsError('bad');
+        }
+        await response.body?.cancel();
+        switch (response.status) {
+          case 400:
+            throw tlsError('bad');
+          case 401:
+          case 403:
+            throw tlsError('authority');
+          case 404:
+            throw tlsError('capability');
+          case 413:
+            throw tlsError('size');
+          case 503:
+            throw tlsError('storage');
+          default:
+            throw new LinkError(
+              'LINK_UNAVAILABLE',
+              'managed TLS exchange unavailable',
+              503,
+            );
+        }
+      }
+      const raw = await tlsJson(response);
+      await this.authorized();
+      const body = assertTlsEnvelope(this.response(raw), binding, profile, [], [
+        'keyReceipt',
+        'chain',
+      ]);
+      return {
+        keyReceipt: body.keyReceipt === undefined
+          ? undefined
+          : keyReceiptOf(body.keyReceipt),
+        chain: body.chain === undefined ? undefined : issuedChainOf(body.chain),
+      };
+    } catch (error) {
+      if (error instanceof LinkError) throw error;
+      signal?.throwIfAborted();
+      throw new LinkError(
+        'LINK_UNAVAILABLE',
+        'managed TLS exchange unavailable',
+        503,
+      );
+    }
+  }
+
   async hello(signal?: AbortSignal): Promise<Hello> {
     const value = await this.call('hello', undefined, signal);
     const heads = (raw: unknown, home: boolean): Heads[] => {
@@ -261,6 +359,17 @@ export class JournalClient {
       readers.some((entry) =>
         entry.type === cap.type && entry.version === cap.version
       );
+    // A missing, disabled or incompatible optional issuer never stops the
+    // journal; only a verified hello with a complete local match sends a key.
+    let managedTls: TlsProfile | undefined;
+    if (supports(MANAGED_TLS_CAPABILITY)) {
+      try {
+        managedTls = profileOf(value.managedTls);
+      } catch {
+        managedTls = undefined;
+      }
+    }
+    this.#managedTls = managedTls;
     this.#deviceFallback ||= supports(DEVICE_FALLBACK_CAPABILITY);
     this.#egressNeverGranted ||= supports(EGRESS_NEVER_GRANTED_CAPABILITY);
     if (supports(BACKUP_DELTA_CAPABILITY)) this.#domainReaderVersion = 3;
@@ -279,6 +388,7 @@ export class JournalClient {
     );
     return {
       ...hello,
+      ...(managedTls && { managedTls }),
       ...(mediaCopy ? { mediaCopy: true } as const : {}),
       ...(mediaWants ? { mediaWants: true } as const : {}),
     };

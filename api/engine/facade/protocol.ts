@@ -162,6 +162,10 @@ export const MEDIA_WANTS_CAPABILITY: Capability = {
   type: 'media-wants',
   version: 1,
 };
+export const MANAGED_TLS_CAPABILITY: Capability = {
+  type: 'managed-tls',
+  version: 1,
+};
 export const EGRESS_NEVER_GRANTED_CAPABILITY: Capability = {
   type: 'egress-never-granted',
   version: 1,
@@ -192,6 +196,7 @@ export const LINK_SUPPORTED: readonly Capability[] = [
   OWNER_INGRESS_CAPABILITY,
   MEDIA_COPY_CAPABILITY,
   MEDIA_WANTS_CAPABILITY,
+  MANAGED_TLS_CAPABILITY,
 ];
 
 function bad(message: string): never {

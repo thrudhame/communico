@@ -205,6 +205,15 @@ export async function initializeNode(
 
 /** Operator-supplied enrollment/private TLS files stay local and protected. */
 export async function readProtectedFile(path: string): Promise<string> {
+  return new TextDecoder('utf-8', { fatal: true }).decode(
+    await readProtectedBytes(path),
+  );
+}
+
+export async function readProtectedBytes(
+  path: string,
+  limit = Infinity,
+): Promise<Uint8Array> {
   // Opening the descriptor then comparing lstat/fstat prevents a symlink swap
   // from redirecting a protected read to another inode between check and read.
   const before = await Deno.lstat(path);
@@ -222,7 +231,8 @@ export async function readProtectedFile(path: string): Promise<string> {
   using file = await Deno.open(path, { read: true });
   const bound = await file.stat();
   if (
-    before.ino !== bound.ino || before.dev !== bound.dev || bound.uid !== uid ||
+    !bound.isFile || before.ino !== bound.ino || before.dev !== bound.dev ||
+    bound.uid !== uid ||
     (bound.mode! & 0o7777) !== 0o600
   ) {
     throw new LinkError(
@@ -230,6 +240,9 @@ export async function readProtectedFile(path: string): Promise<string> {
       'link private file changed while opening',
       403,
     );
+  }
+  if (bound.size > limit) {
+    throw new Error('protected file exceeds its size limit');
   }
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -239,6 +252,7 @@ export async function readProtectedFile(path: string): Promise<string> {
     if (count === null) break;
     chunks.push(chunk.subarray(0, count));
     size += count;
+    if (size > limit) throw new Error('protected file exceeds its size limit');
   }
   const bytes = new Uint8Array(size);
   let offset = 0;
@@ -246,7 +260,7 @@ export async function readProtectedFile(path: string): Promise<string> {
     bytes.set(chunk, offset);
     offset += chunk.length;
   }
-  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  return bytes;
 }
 
 export function certificatePin(pem: string | Uint8Array): string {
@@ -259,6 +273,13 @@ export function certificatePin(pem: string | Uint8Array): string {
 export async function writeProtectedFile(
   path: string,
   value: string,
+): Promise<void> {
+  await writeProtectedBytes(path, new TextEncoder().encode(value));
+}
+
+export async function writeProtectedBytes(
+  path: string,
+  bytes: Uint8Array,
 ): Promise<void> {
   using file = await Deno.open(path, {
     write: true,
@@ -275,7 +296,6 @@ export async function writeProtectedFile(
       403,
     );
   }
-  const bytes = new TextEncoder().encode(value);
   let offset = 0;
   while (offset < bytes.length) {
     offset += await file.write(bytes.subarray(offset));

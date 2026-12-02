@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Hello, JournalClient } from './client.ts';
 import type { Heads, Journal, PageLimits } from './journal.ts';
+import type { TlsProfile } from '#engine/tls/wire.ts';
 import {
   type Cut,
   EMPTY_CUT,
@@ -295,6 +296,7 @@ export function startHomeLinkWorker(
     reconnectmaxseconds: number;
     copyMedia?(signal: AbortSignal): Promise<void>;
     deliverMedia?(signal: AbortSignal): Promise<void>;
+    exchangeTls?(profile: TlsProfile, signal: AbortSignal): Promise<void>;
   },
 ): { wake(): void; close(): Promise<void> } {
   const controller = new AbortController();
@@ -313,6 +315,7 @@ export function startHomeLinkWorker(
   const periodic = setInterval(wake, options.pollseconds * 1000);
   let copying: Promise<void> | undefined;
   let delivering: Promise<void> | undefined;
+  let exchangingTls: Promise<void> | undefined;
   const loop = (async () => {
     while (!signal.aborted) {
       if (!dirty) {
@@ -353,6 +356,16 @@ export function startHomeLinkWorker(
       }
       try {
         const hello = await reconciler.reconcile(signal);
+        if (
+          hello.managedTls && options.exchangeTls && !exchangingTls &&
+          !signal.aborted
+        ) {
+          exchangingTls = options.exchangeTls(hello.managedTls, signal).catch(
+            (error) => {
+              if (!signal.aborted) options.failed(error);
+            },
+          ).finally(() => exchangingTls = undefined);
+        }
         if (
           hello.mediaWants && options.deliverMedia && !delivering &&
           !signal.aborted
@@ -407,6 +420,7 @@ export function startHomeLinkWorker(
         await Promise.all([loop, notices]);
         await copying;
         await delivering;
+        await exchangingTls;
         // Domain work already admitted is not cancelled by transport shutdown.
         await reconciler.drain();
       })();

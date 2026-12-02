@@ -15,6 +15,7 @@ import { LinkError } from './protocol.ts';
 import { lines } from './notices.ts';
 import { requestFailure } from '#engine/request-diagnostics.ts';
 import { isStoragePressure } from '#engine/store/pressure.ts';
+import { TLS_BODY_BYTES, TLS_EXCHANGE, tlsError } from '#engine/tls/wire.ts';
 
 function failureStatus(error: unknown): number {
   return error instanceof LinkError
@@ -216,6 +217,7 @@ export async function startLinkTransport(options: {
     };
     controller.signal.addEventListener('abort', interrupt, { once: true });
     outgoing.once('close', abort);
+    let managedTls = false;
     const work = (async () => {
       try {
         const socket = incoming.socket as TLSSocket;
@@ -235,9 +237,29 @@ export async function startLinkTransport(options: {
           outgoing.writeHead(404, { connection: 'close' }).end();
           return;
         }
+        managedTls = target.pathname === LINK_PREFIX + TLS_EXCHANGE;
+        if (managedTls && (incoming.method !== 'POST' || target.search)) {
+          outgoing.writeHead(404, { connection: 'close' }).end();
+          return;
+        }
+        if (
+          managedTls &&
+          Number(incoming.headers['content-length']) > TLS_BODY_BYTES
+        ) throw tlsError('size');
         controller.signal.throwIfAborted();
         const chunks: Uint8Array[] = [];
-        for await (const chunk of incoming) chunks.push(chunk);
+        let size = 0;
+        for await (
+          const chunk of managedTls
+            ? incoming.iterator({ destroyOnReturn: false })
+            : incoming
+        ) {
+          size += chunk.length;
+          if (managedTls && size > TLS_BODY_BYTES) throw tlsError('size');
+          chunks.push(chunk);
+        }
+        controller.signal.throwIfAborted();
+        if (managedTls && !incoming.complete) throw tlsError('bad');
         const method = incoming.method ?? 'GET';
         const request = new Request(target, {
           method,
@@ -254,7 +276,12 @@ export async function startLinkTransport(options: {
         );
       } catch (error) {
         if (!(error instanceof LinkError) || error.status >= 500) {
-          requestFailure(incoming, error);
+          requestFailure(
+            incoming,
+            managedTls
+              ? tlsError(isStoragePressure(error) ? 'storage' : 'bad')
+              : error,
+          );
         }
         if (outgoing.headersSent) outgoing.destroy();
         else {
