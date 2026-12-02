@@ -254,10 +254,14 @@ export class FacadeAcme {
         // Match the origin-form suffix verbatim. URL.pathname normalizes dot
         // segments, and does not distinguish a bare '?' from no query.
         const origin = request.url.indexOf('/', 'http://'.length);
+        const host = request.headers.get('host');
         if (
           proof && !proof.signal.aborted &&
           (proof.expires === undefined || this.#now() < proof.expires) &&
-          request.method === 'GET' && request.headers.get('host') === name &&
+          // The public HTTP-01 authority is the configured name on port 80,
+          // whether the validator sends the default port explicitly or not.
+          request.method === 'GET' &&
+          (host === name || host === `${name}:80`) &&
           origin !== -1 && request.url.slice(origin) === proof.path
         ) {
           return new Response(proof.authorization, {
