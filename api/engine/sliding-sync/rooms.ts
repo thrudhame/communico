@@ -1,6 +1,7 @@
 // Protocol room payloads compose existing publication, display and live-window owners.
 import { theApp } from '#engine/app.ts';
 import { requireStreamDomain } from '#engine/client/positions.ts';
+import type { SessionIngress } from '#engine/client/session-ingress.ts';
 import { heldRoom, stateAtSeq, type StateRow } from '#engine/client/read.ts';
 import {
   admitState,
@@ -25,6 +26,7 @@ import { formatCursor } from '#engine/room/segments.ts';
 import type { ListCandidate, ListSelection } from './lists.ts';
 import type { RoomConfig } from './types.ts';
 import type { Counts } from '#engine/server/notifications.ts';
+import { publicationRead } from '#engine/server/read.ts';
 import { captureDisplayProof, type DisplayProof } from './display-proof.ts';
 
 type Json = Record<string, unknown>;
@@ -166,9 +168,14 @@ export async function roomPayloads(
     domain?: string;
     read?: SlidingRoomRead;
   },
+  owner?: SessionIngress,
 ) {
+  const read = input.read;
+  const app = owner ?? (read === undefined ? theApp() : undefined);
+  const server = read?.server ?? app!.server;
+  const feed = read?.feed ?? publicationRead(server);
   const domain = input.domain ??
-    await requireStreamDomain(theApp().server, null);
+    await requireStreamDomain(server, null);
   const sent = structuredClone(input.previous);
   const rooms: Record<string, Json> = {};
   const dm = new Set(
@@ -176,7 +183,6 @@ export async function roomPayloads(
       Array.isArray(v) ? v : []
     ),
   );
-  const read = input.read;
   const proofFor = read === undefined
     ? await captureDisplayProof(
       viewer,
@@ -184,6 +190,7 @@ export async function roomPayloads(
         candidate.membership === 'join' && !candidate.prejoin &&
         !candidate.departure
       ).map(([id]) => id),
+      app!,
     )
     : undefined;
   for (const [id, { candidate: c, config }] of selection.rooms) {
@@ -199,7 +206,7 @@ export async function roomPayloads(
       // Keep the previous delivery coverage, not the new connection/event cut.
       continue;
     }
-    const room = await (read?.room ?? heldRoom)(id);
+    const room = await (read ? read.room(id) : heldRoom(id, app!.store));
     if (room === null && !c.prejoin && !c.departure) continue;
     const before = proofFor?.(id);
     const prejoin = c.membership === 'invite' || c.membership === 'knock';
@@ -211,8 +218,8 @@ export async function roomPayloads(
           ceiling: c.cut,
           point: { seq: c.cut },
         },
-        read?.server,
-        read?.feed,
+        server,
+        feed,
       )
       : null;
     const delivery = admission === null || room === null
@@ -225,8 +232,8 @@ export async function roomPayloads(
           previous,
         },
         Math.min(c.cut, admission.seq),
-        read?.server,
-        read?.feed,
+        server,
+        feed,
       );
     const initial = delivery?.reset ?? previous === undefined;
     const entry: Json = { ...(initial ? { initial: true } : {}) };
@@ -286,7 +293,7 @@ export async function roomPayloads(
         ? []
         : await prejoinDisplay(
           room,
-          (await stateAtSeq(room, c.cut, undefined, undefined, read?.feed))
+          (await stateAtSeq(room, c.cut, undefined, undefined, feed))
             .map((r) => r.eventId),
           viewer.userId,
           viewer,
@@ -303,7 +310,7 @@ export async function roomPayloads(
           since: initial || expanded ? 0 : previous!.timelineCut ?? 0,
           end,
           limit: config.timelineLimit,
-        }, read?.feed);
+        }, feed);
       const limited = window.gap || window.trimmed;
       if (config.timelineLimit > 0) {
         const start = window.rows[0];
@@ -356,7 +363,7 @@ export async function roomPayloads(
           end,
           limit: 1,
           filter: { types: bumpTypes },
-        }, read?.feed)).rows.at(-1)?.seq ?? c.seq
+        }, feed)).rows.at(-1)?.seq ?? c.seq
         : c.seq;
       meta = await metadata(room, viewer, admission, dm.has(id), bump);
       if (c.membership !== 'join') {

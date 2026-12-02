@@ -1,7 +1,6 @@
 // Issued connection snapshots are tenant/device state, never room truth or inbox ack.
 import type { Conn } from '#engine/store/db.ts';
-import type { DeviceIdentity } from './devices.ts';
-import { current } from './e2ee.ts';
+import { deviceById, type DeviceIdentity } from './devices.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Config } from '#engine/config.ts';
 import { formatPosition } from '#engine/client/tokens.ts';
@@ -21,6 +20,14 @@ export type PositionLease = {
   replaces?: { connection: string; revision: number; name: string };
 };
 const scope = (d: DeviceIdentity) => [d.localpart, d.deviceId, d.generation];
+async function current(conn: Conn, d: DeviceIdentity) {
+  if (
+    (await deviceById(conn, d.deviceId, d.localpart))?.generation !==
+      d.generation
+  ) {
+    throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'device no longer exists');
+  }
+}
 function unknown(): never {
   throw new MatrixError(400, 'M_UNKNOWN_POS', 'unknown sliding sync position');
 }

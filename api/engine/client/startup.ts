@@ -1,6 +1,7 @@
 import type { Context, PathfinderRequest } from '@pathfinder/pathfinder';
 import { theApp } from '#engine/app.ts';
 import authorizeClient, { authenticatedDevice } from '#engine/auth-context.ts';
+import { sessionIngress } from '#engine/client/session-ingress.ts';
 import { userProfile } from '#engine/client/profile.ts';
 import { localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
@@ -88,7 +89,7 @@ export function startupFilter(context: Context, localpart: string, id: string) {
     localpart,
     id,
   ) ??
-    loadFilter(theApp().tenant, localpart, id);
+    loadFilter(sessionIngress(context).tenant, localpart, id);
 }
 
 export function createStartupFilter(context: Context, doc: unknown) {

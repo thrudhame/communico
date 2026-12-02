@@ -1,7 +1,5 @@
 // Inbox, send receipts and issued acknowledgments belong to the tenant file.
 import type { Conn } from '#engine/store/db.ts';
-import { StoragePressureError } from '#engine/store/pressure.ts';
-import type { Tenant } from '#engine/tenant/index.ts';
 import { changedColumns } from '#engine/store/changed.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import { deviceById, devicesOfUser } from '#engine/tenant/devices.ts';
@@ -345,22 +343,6 @@ export async function acknowledge(
   );
 }
 
-/** Classic sync does not claim its inbound ACK committed. Roll back the
- * entire ACK, including routed dispositions and projection intent, on refusal. */
-export async function acknowledgeClassicSync(
-  tenant: Tenant,
-  device: DeviceIdentity,
-  since: StreamToken | null,
-  signal?: AbortSignal,
-): Promise<void> {
-  try {
-    await tenant.tx((tx) => tx.toDevice.acknowledge(device, since), { signal });
-  } catch (error) {
-    if (!(error instanceof StoragePressureError)) throw error;
-    signal?.throwIfAborted();
-  }
-}
-
 // A sliding position is never a delivery receipt. Even another connection's
 // genuine receipt has a different domain, while both protocols share one ack.
 const slidingReceipt = (connection: string, token: string) =>
@@ -453,10 +435,16 @@ export async function pendingSliding(
 export async function pendingMessages(
   conn: Conn,
   d: DeviceIdentity,
+  since: StreamToken | null = null,
 ): Promise<boolean> {
+  const ack = await issuedAck(
+    conn,
+    d,
+    since === null ? null : await hashToken(encodeStreamToken(since)),
+  );
   return (await conn.query(
-    'SELECT 1 FROM to_device_inbox WHERE localpart=? AND device_id=? AND generation=? LIMIT 1',
-    args(d),
+    'SELECT 1 FROM to_device_inbox WHERE localpart=? AND device_id=? AND generation=? AND msg_pos>? LIMIT 1',
+    [...args(d), ack],
   )).length > 0;
 }
 
@@ -478,39 +466,6 @@ export async function deliverMessages(
     limits,
   );
   return { events: page.events, token: next };
-}
-
-export async function deliverClassicSync(
-  tenant: Tenant,
-  device: DeviceIdentity,
-  token: StreamToken,
-  limits: KeyLimits,
-  signal?: AbortSignal,
-) {
-  async function capture(limit?: number) {
-    return await tenant.tx(async (tx) => {
-      const pools = await tx.e2ee.status(device);
-      const delivered = await tx.toDevice.deliver(
-        device,
-        {
-          ...token,
-          kSeq: pools.seq,
-        },
-        limits,
-        limit,
-      );
-      return { ...delivered, pools };
-    }, { signal, readOnly: limit === 0 ? true : undefined });
-  }
-
-  try {
-    return await capture();
-  } catch (error) {
-    if (!(error instanceof StoragePressureError)) throw error;
-    // Even an empty page can advance past the ACK. Never return such a cut,
-    // or the messages from the rolled-back attempt, without its exact proof.
-    return await capture(0);
-  }
 }
 
 export async function deliverSliding(

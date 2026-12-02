@@ -18,15 +18,19 @@ export async function e2eeExtension(input: {
   server: Pick<Database, 'tx'>;
   tenant: TenantRead;
   device: DeviceIdentity;
-  readPools?: boolean;
+  keyPools?: 'owned' | 'peer' | 'archive';
   since: number | null;
   through: number;
   previousPoolSeq?: number;
 }) {
   if (!input.enabled) return null;
   const { server, tenant, device, since, through } = input;
-  const pools = input.readPools === false
+  // A roaming peer cannot tell the client whether its private fallback is
+  // unused. A restore archive keeps its existing empty live-pool response.
+  const pools = input.keyPools === 'archive'
     ? { counts: {}, unused: [], seq: 0 }
+    : input.keyPools === 'peer'
+    ? { counts: {}, unused: undefined, seq: 0 }
     : await tenant.tx((tx) => tx.e2ee.status(device));
   const lists = since === null
     ? { changed: [], left: [] }

@@ -1,5 +1,7 @@
 // Render first; publish the tenant-owned successor and inbox effects together.
-import type { Tenant } from '#engine/tenant/index.ts';
+import type { Tenant, TenantTx } from '#engine/tenant/index.ts';
+import { publishClientSync } from '#engine/client/sync-publication.ts';
+import { formatPosition } from '#engine/client/tokens.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import type { PositionLease } from '#engine/tenant/sliding-sync.ts';
 import type { Extensions } from './types.ts';
@@ -11,50 +13,69 @@ export async function publishSlidingResponse(input: {
   tenant: Tenant;
   domain: string;
   device: DeviceIdentity;
+  session?: string;
   lease: PositionLease;
   state: Json;
   response: Json & { extensions?: Json };
   toDevice?: Extensions['to_device'];
   signal?: AbortSignal;
+  retire?: (tx: TenantTx) => Promise<void>;
 }): Promise<Json> {
   const { tenant, domain, device, lease, state, response, toDevice, signal } =
     input;
   signal?.throwIfAborted();
-  return await tenant.tx(async (tx) => {
-    signal?.throwIfAborted();
-    const extensions = { ...response.extensions };
-    if (toDevice?.enabled) {
-      // Neither a top-level pos nor a different connection's receipt can
-      // acknowledge this inbox. Lease rejection below rolls back both effects.
-      await tx.toDevice.acknowledgeSliding(
-        device,
-        lease.connection,
-        toDevice.since,
-      );
+  return await publishClientSync(
+    { tenant },
+    {
+      localpart: device.localpart,
+      device,
+      session: input.session,
+    },
+    signal,
+    async (tx, privateStreams) => {
       signal?.throwIfAborted();
-      const page = await tx.toDevice.deliverSliding(
+      const extensions = { ...response.extensions };
+      if (toDevice?.enabled && privateStreams) {
+        // Neither a top-level pos nor a different connection's receipt can
+        // acknowledge this inbox. Lease rejection below rolls back both effects.
+        await tx.toDevice.acknowledgeSliding(
+          device,
+          lease.connection,
+          toDevice.since,
+        );
+        signal?.throwIfAborted();
+        const page = await tx.toDevice.deliverSliding(
+          device,
+          lease.connection,
+          toDevice.limit,
+          config().e2ee,
+          domain,
+        );
+        extensions.to_device = {
+          next_batch: page.nextBatch,
+          events: page.events,
+        };
+      } else if (toDevice?.enabled) {
+        // Empty response is not issued delivery evidence. PR 6 will resolve the
+        // independently fenced inbox here without moving the room position.
+        extensions.to_device = {
+          next_batch: formatPosition(domain, crypto.randomUUID()),
+          events: [],
+        };
+      }
+      signal?.throwIfAborted();
+      const pos = await tx.slidingSync.commit(
         device,
-        lease.connection,
-        toDevice.limit,
-        config().e2ee,
+        lease,
+        state,
+        undefined,
         domain,
       );
-      extensions.to_device = {
-        next_batch: page.nextBatch,
-        events: page.events,
-      };
-    }
-    signal?.throwIfAborted();
-    const pos = await tx.slidingSync.commit(
-      device,
-      lease,
-      state,
-      undefined,
-      domain,
-    );
-    // Abort during the final native operations must still roll back the
-    // successor, acknowledgment and delivery proof before returning any body.
-    signal?.throwIfAborted();
-    return { ...response, pos, extensions };
-  }, { signal });
+      await input.retire?.(tx);
+      // Abort during the final native operations must still roll back the
+      // successor, acknowledgment and delivery proof before returning any body.
+      signal?.throwIfAborted();
+      return { ...response, pos, extensions };
+    },
+  );
 }

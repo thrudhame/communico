@@ -127,6 +127,21 @@ export function slidingDomain(
   return domain;
 }
 
+/** An extension receipt is not the room connection position. A client can
+ * retain it after expiring pos. PR 6 can independently resolve portable proof
+ * here; until then only the exact local spelling is eligible for inbox lookup. */
+export async function localSlidingReceipt(
+  server: Pick<Database, 'query'>,
+  pos: string | null,
+  raw: string | null,
+): Promise<string | null> {
+  // A new local connection has no receipt from a predecessor. Never resolve
+  // one using its new connection ID; a portable resolver must be separate.
+  if (pos === null || raw === null) return null;
+  await requireSlidingDomain(server, raw);
+  return raw;
+}
+
 export async function parseLocalStreamToken(
   server: Pick<Database, 'query'>,
   raw: string | null,

@@ -1,6 +1,7 @@
 // Protocol selection over captured server/tenant owners. Timelines are hydrated
 // by the room payload owner only after this module chooses the windows.
 import { theApp } from '#engine/app.ts';
+import type { SessionIngress } from '#engine/client/session-ingress.ts';
 import { heldRoom, stateAtSeq } from '#engine/client/read.ts';
 import { renderStateEvents } from '#engine/client/render.ts';
 import { admitState } from '#engine/client/state-admission.ts';
@@ -16,6 +17,7 @@ import type { TenantRead } from '#engine/tenant/index.ts';
 import type { SlidingRoomRead } from './read.ts';
 import {
   type MembershipRow,
+  publicationRead,
   slidingListSnapshot,
 } from '#engine/server/read.ts';
 import type { ListFilters, RoomConfig, SlidingRequest } from './types.ts';
@@ -41,8 +43,10 @@ export type ListSelection = {
   listRooms: Map<string, Set<string>>;
 };
 
-export async function captureLists(userId: string) {
-  const app = theApp();
+export async function captureLists(
+  userId: string,
+  app: SessionIngress = theApp(),
+) {
   const server = await app.server.tx((tx) => slidingListSnapshot(tx, userId));
   const tenant = await app.tenant.tx((tx) =>
     tx.accountData.listSelection(localpartOf(userId))
@@ -51,8 +55,10 @@ export async function captureLists(userId: string) {
 }
 type Snapshot = Awaited<ReturnType<typeof captureLists>>;
 
-function liveDeparture(invite: ReturnType<typeof inviteOf>) {
-  const app = theApp();
+function liveDeparture(
+  app: SessionIngress,
+  invite: ReturnType<typeof inviteOf>,
+) {
   return prejoinDeparture(invite, {
     store: app.store,
     server: app.server,
@@ -93,6 +99,7 @@ export async function selectLists(
     since?: number;
     previousRooms?: ReadonlySet<string>;
     read?: SlidingRoomRead & { tenant: TenantRead };
+    owner?: SessionIngress;
   } = {},
 ): Promise<ListSelection> {
   const result: ListSelection = {
@@ -106,16 +113,19 @@ export async function selectLists(
     !Object.keys(request.lists).length &&
     !Object.keys(request.subscriptions).length
   ) return result;
-  const snapshot = options.snapshot ?? await captureLists(userId);
+  const read = options.read;
+  const app = options.owner ?? (read === undefined ? theApp() : undefined);
+  const snapshot = options.snapshot ?? await captureLists(userId, app);
   if (snapshot.userId !== userId) {
     throw new Error('list snapshot owner mismatch');
   }
-  const read = options.read;
   const viewer = {
     userId,
     deviceId: null,
-    tenant: read?.tenant ?? theApp().tenant,
+    tenant: read?.tenant ?? app!.tenant,
   };
+  const server = read?.server ?? app!.server;
+  const feed = read?.feed ?? publicationRead(server);
   const ignored = new Set(
     Object.keys(object(object(snapshot.ignored).ignored_users)),
   );
@@ -130,7 +140,9 @@ export async function selectLists(
   const unlisted = new Set<string>();
   const rooms = new Map<string, RoomRead | null>();
   async function roomFor(id: string) {
-    if (!rooms.has(id)) rooms.set(id, await (read?.room ?? heldRoom)(id));
+    if (!rooms.has(id)) {
+      rooms.set(id, await (read ? read.room(id) : heldRoom(id, app!.store)));
+    }
     return rooms.get(id)!;
   }
   for (const m of snapshot.memberships) {
@@ -154,13 +166,13 @@ export async function selectLists(
         !options.previousRooms?.has(m.roomId)
       ) unlisted.add(m.roomId);
       if (m.membership === 'ban') {
-        const feed = await (read?.server ?? theApp().server).query(
+        const boundary = await server.query(
           'SELECT pos FROM feed WHERE room=? AND seq<=? ORDER BY seq DESC LIMIT 1',
           [m.roomId, m.seq],
         );
-        const joined = feed.length !== 0 &&
+        const joined = boundary.length !== 0 &&
           await room.tx((tx) =>
-            tx.state.hasJoinedBefore(userId, Number(feed[0].pos))
+            tx.state.hasJoinedBefore(userId, Number(boundary[0].pos))
           );
         if (!joined) continue;
       }
@@ -181,7 +193,9 @@ export async function selectLists(
         !options.previousRooms?.has(roomId) &&
         !(options.since !== undefined && seq > options.since)
       ) continue;
-      const departure = await (read?.departure ?? liveDeparture)(inviteOf(row));
+      const invite = inviteOf(row);
+      const departure =
+        await (read ? read.departure(invite) : liveDeparture(app!, invite));
       if (departure !== null) {
         candidates.set(roomId, {
           roomId,
@@ -242,7 +256,7 @@ export async function selectLists(
             const rows = await stateAtSeq(room, c.cut, undefined, [[
               type,
               key,
-            ]], read?.feed);
+            ]], feed);
             return await prejoinDisplay(
               room,
               rows.map((r) => r.eventId),
@@ -258,8 +272,8 @@ export async function selectLists(
               ceiling: c.cut,
               keys: [[type, key]],
             },
-            read?.server,
-            read?.feed,
+            server,
+            feed,
           );
           const rows = admission.rows;
           return [

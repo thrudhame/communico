@@ -97,9 +97,9 @@ import {
 import {
   assembleSyncView,
   classicDurableHeads,
-  emptySyncDelivery,
   type SyncInputs,
 } from '#engine/syncfeed.ts';
+import { emptySyncDelivery } from '#engine/client/sync-publication.ts';
 import { prepareArchivedSigner } from './control.ts';
 import { archivedHeldDestinations } from './egress-custody.ts';
 import { readPublicationIdentity } from './ownership.ts';

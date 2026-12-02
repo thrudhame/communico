@@ -27,7 +27,9 @@ export async function listen(sessionIngress: SessionIngress) {
     close: () => listener.shutdown(),
     async call(route: string, token?: string, body?: unknown) {
       const response = await fetch(
-        `http://127.0.0.1:${listener.addr.port}/_matrix/client/v3/${route}`,
+        `http://127.0.0.1:${listener.addr.port}/_matrix/client/${
+          route.startsWith('unstable/') ? route : 'v3/' + route
+        }`,
         {
           method: body === undefined ? 'GET' : 'POST',
           headers: {

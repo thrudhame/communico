@@ -63,9 +63,12 @@ export async function stateAtSeq(
   });
 }
 
-export async function heldRoom(roomId: string): Promise<Room | null> {
+export async function heldRoom(
+  roomId: string,
+  store = theApp().store,
+): Promise<Room | null> {
   try {
-    return await openRoom(theApp().store, roomId);
+    return await openRoom(store, roomId);
   } catch (e) {
     if (e instanceof Deno.errors.NotFound) return null;
     throw e;

@@ -117,7 +117,7 @@ suite.test('issued top-level and inbox positions carry the existing publication 
   );
 });
 
-suite.test('foreign top-level and enabled-extension positions refuse before completion, leases, presence or inbox effects', async () => {
+suite.test('foreign room position refuses without effects; reset ignores its inbox receipt', async () => {
   const f = await fixture('sliding-domain-effects');
   await f.send(1);
   const first = await f.sync();
@@ -145,11 +145,10 @@ suite.test('foreign top-level and enabled-extension positions refuse before comp
       undefined,
       'online',
     );
-    assertEquals([extension.status, extension.body.errcode], [
-      400,
-      'M_UNKNOWN_POS',
-    ]);
-    assertEquals(await f.snapshot(), before);
+    assertEquals(extension.status, 200);
+    assertEquals(numbers(extension.body), [1]);
+    assertEquals((await f.snapshot()).inbox, before.inbox);
+    const after = await f.snapshot();
     for (const raw of [String(first.body.pos), 'v1.not-canonical']) {
       const error = await assertRejects(() =>
         slidingSync({
@@ -165,7 +164,7 @@ suite.test('foreign top-level and enabled-extension positions refuse before comp
         }), MatrixError);
       assertEquals(error.errcode, 'M_UNKNOWN_POS');
     }
-    assertEquals(await f.snapshot(), before);
+    assertEquals(await f.snapshot(), after);
   } finally {
     await f.app.server.execute('UPDATE publication_domain SET domain=?', [
       f.identity.domain,
