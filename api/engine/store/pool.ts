@@ -426,6 +426,7 @@ export class Pool {
     kind: FileKind,
     id: string,
     fn: (db: Database) => Promise<T>,
+    admit?: import('./commit.ts').CommitCheck,
   ): Promise<T> {
     const key = kind + ':' + await keyFor(id);
     for (;;) {
@@ -437,7 +438,10 @@ export class Pool {
         const waiting = this.fileWork.get(key);
         if (waiting) return { wait: waiting };
         return {
-          work: this.startWork(key, () => this.initializeFile(kind, id, fn)),
+          work: this.startWork(
+            key,
+            () => this.initializeFile(kind, id, fn, admit),
+          ),
         };
       });
       if (result.work) return await result.work;
@@ -450,6 +454,7 @@ export class Pool {
     kind: FileKind,
     id: string,
     fn: (db: Database) => Promise<T>,
+    admit?: import('./commit.ts').CommitCheck,
   ): Promise<T> {
     if (this.closed) throw new Error('open-file pool is closed');
     const parent = join(this.root, kind);
@@ -468,6 +473,7 @@ export class Pool {
       scratchOwner: this.scratchOwner,
       discardOnFailure: true,
       publication: this.admission,
+      admitPublication: admit,
       schema: async (db) => {
         await recordId(db, id);
         await applySchema(db, provider);

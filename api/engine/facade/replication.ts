@@ -1,7 +1,11 @@
 // Room-first semantic export and recoverable cross-file application. Journal
 // bytes pin the bootstrap/closure before its source watermark can advance.
 import type { KeyResolver } from '#engine/room/deps.ts';
-import { openRoom, type Room } from '#engine/room/index.ts';
+import {
+  type AppliedAdmission,
+  openRoom,
+  type Room,
+} from '#engine/room/index.ts';
 import {
   exportReplicaRoom,
   importReplicaRoom,
@@ -25,6 +29,9 @@ import {
   roomAdmissionOf,
   roomBlockReason,
 } from '#engine/tenant/roaming-room-admission.ts';
+import { roomAuthorityFence } from '#engine/tenant/roaming-room-fence.ts';
+import { tenantAuthority } from '#engine/tenant/session-authority.ts';
+import { type CommitCheck, commitCheck } from '#engine/store/commit.ts';
 import { onProjected } from '#engine/server/project.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import { notifyExportChange } from './export-wakes.ts';
@@ -669,10 +676,23 @@ export class RoomReplicas {
     manifest: ReplicaRoom,
     events: readonly Pdu[],
     admissions: Record<string, unknown>,
-    admit: () => void,
+    scopeAdmit: CommitCheck,
   ) {
     const { context, incarnation } = grant.body.transcript.body;
     const tenant = await this.store.tenant(this.self);
+    const fence = Object.keys(admissions).length
+      ? roomAuthorityFence(tenant.path)
+      : null;
+    const admit = fence
+      ? commitCheck(
+        () => {
+          scopeAdmit();
+          fence();
+        },
+        scopeAdmit,
+        fence,
+      )
+      : scopeAdmit;
     const ids = new Set(events.map((pdu) => String(pdu.event_id)));
     if (Object.keys(admissions).some((id) => !ids.has(id))) {
       throw new LinkError(
@@ -681,7 +701,7 @@ export class RoomReplicas {
         400,
       );
     }
-    const applied = new Set<string>();
+    const applied = new Map<string, AppliedAdmission>();
     if (
       Object.keys(admissions).length &&
       (await this.store.rooms()).includes(manifest.roomId)
@@ -689,9 +709,8 @@ export class RoomReplicas {
       const room = await openRoom(this.store, manifest.roomId);
       await room.tx(async (tx) => {
         for (const id of Object.keys(admissions)) {
-          if ((await tx.events.getStatus(id))?.grounding === 'grounded') {
-            applied.add(id);
-          }
+          const receipt = await tx.events.appliedAdmission(id);
+          if (receipt) applied.set(id, receipt);
         }
       });
     }
@@ -704,10 +723,20 @@ export class RoomReplicas {
         )).map(({ event_id }) => String(event_id)),
       );
       const withheld = new Map<string, string>();
+      const eligible = new Map<string, AppliedAdmission>();
+      const authority = Object.keys(admissions).length
+        ? await tenantAuthority(conn)
+        : null;
+      const [head] = authority
+        ? await conn.query(
+          'SELECT value FROM counters WHERE name=?',
+          ['authority:home:' + authority.homeIncarnation],
+        )
+        : [];
       for (const pdu of events) {
         const id = String(pdu.event_id);
         if (
-          !Object.hasOwn(admissions, id) || known.has(id) || applied.has(id)
+          !Object.hasOwn(admissions, id) || known.has(id)
         ) continue;
         if (
           domainOf(pdu.sender) !== this.self ||
@@ -722,16 +751,33 @@ export class RoomReplicas {
             400,
           );
         }
-        const reason = await roomBlockReason(conn, {
-          pairing: context.id,
-          grantRevision: grant.body.revision,
-          localpart: localpartOf(pdu.sender),
-          source: context.node,
-          incarnation,
-        }, roomAdmissionOf(admissions[id]));
+        const original = roomAdmissionOf(admissions[id]);
+        const proof = canonicalJson(original);
+        const prior = applied.get(id);
+        if (prior && prior.proof !== proof) {
+          throw new LinkError('LINK_DIVERGED', 'room admission changed', 409);
+        }
+        const reason = await roomBlockReason(
+          conn,
+          {
+            pairing: context.id,
+            grantRevision: grant.body.revision,
+            localpart: localpartOf(pdu.sender),
+            source: context.node,
+            incarnation,
+          },
+          original,
+          prior,
+        );
         if (reason) {
           known.add(id);
           withheld.set(id, reason);
+        } else if (!prior && authority) {
+          eligible.set(id, {
+            proof,
+            homeIncarnation: authority.homeIncarnation,
+            homeSequence: Number(head?.value ?? 0),
+          });
         }
       }
       const boundary = new Map(
@@ -775,7 +821,7 @@ export class RoomReplicas {
           );
         }
       }
-      return known;
+      return { omitted: known, admit, appliedAdmissions: eligible };
     });
   }
 }

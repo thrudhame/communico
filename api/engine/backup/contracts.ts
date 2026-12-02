@@ -24,6 +24,7 @@ export const tableContracts = {
       'events',
       'event_signatures',
       'event_status',
+      'roaming_room_applied',
       'event_topology',
       'prev_edges',
       'auth_edges',

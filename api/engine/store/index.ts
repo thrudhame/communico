@@ -267,8 +267,12 @@ export class Store implements StartupStore {
     );
   }
 
-  initializeRoom<T>(id: string, fn: (db: Database) => Promise<T>): Promise<T> {
-    return this.create(() => this.pool.initialize('rooms', id, fn));
+  initializeRoom<T>(
+    id: string,
+    fn: (db: Database) => Promise<T>,
+    admit?: import('./commit.ts').CommitCheck,
+  ): Promise<T> {
+    return this.create(() => this.pool.initialize('rooms', id, fn, admit));
   }
 
   // One crash-consistent cut for every file, including inactive rooms/tenants.

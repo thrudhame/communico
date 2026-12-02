@@ -13,7 +13,7 @@ import type { Fetcher, KeyResolver } from './deps.ts';
 import { backfill, recoverSuppliedHistory } from './history.ts';
 import { completeCapturedRoomCut } from './hooks.ts';
 import { afterRoomCommit, ingestInTx } from './ingest.ts';
-import { openRoom, type RoomTx } from './index.ts';
+import { openRoom, type RoomAdmissionOptions, type RoomTx } from './index.ts';
 import type { RetainedPduDelivery } from '#engine/server/restore-pdu-coverage.ts';
 import { withRoomLock } from './lock.ts';
 import { importReplicaBoundary, importReplicaGenesis } from './replica.ts';
@@ -30,7 +30,6 @@ import {
 import type { ReplicaRoom } from './replica-export.ts';
 import { stageSnapshotEvidence } from './snapshot-install.ts';
 import { verifySnapshot } from './snapshot.ts';
-import type { CommitCheck } from '#engine/store/commit.ts';
 import { prepareReceiptPack, type Verified, verify } from './verify.ts';
 import {
   prepareEventSignatures,
@@ -47,11 +46,12 @@ type RoomReplicaInput = {
   signal?: AbortSignal;
   signatureUnion?: boolean;
   home?: boolean;
-  admit?: CommitCheck;
   attempt?: RoomReplicaAttempt;
   /** Filter terminal dispositions before genesis, snapshot evidence and history. */
-  quarantine?(events: readonly Pdu[]): Promise<ReadonlySet<string>>;
-};
+  quarantine?(events: readonly Pdu[]): Promise<
+    RoomAdmissionOptions & { omitted: ReadonlySet<string> }
+  >;
+} & RoomAdmissionOptions;
 
 export class RetainedRoomDropped extends Error {
   constructor() {
@@ -369,8 +369,7 @@ async function importRoomManifest(
     (await readRoomReplicaApplication(store, manifest.roomId, input.attempt))
       .receipt
   ) return;
-  const roomHandle = () =>
-    openRoom(store, manifest.roomId, { admit: input.admit });
+  const roomHandle = () => openRoom(store, manifest.roomId, input);
   function phase(name: string): ReplicaPhase | undefined {
     return input.attempt ? { attempt: input.attempt, name } : undefined;
   }
@@ -419,7 +418,10 @@ async function importRoomManifest(
     pack.set(verified.eventId, verified.pdu);
   }
   if (input.quarantine) {
-    const omitted = await input.quarantine(receipts.map(({ raw }) => raw));
+    const { omitted, ...admission } = await input.quarantine(
+      receipts.map(({ raw }) => raw),
+    );
+    input = { ...input, ...admission };
     if (omitted.size) {
       const available = (id: string) => !omitted.has(id);
       const stays = manifest.stays.filter(({ opening }) =>

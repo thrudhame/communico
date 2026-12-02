@@ -15,6 +15,7 @@ import {
 import { deactivateUserRows } from '#engine/tenant/users.ts';
 import type { ErasureCut } from '#engine/room/state.ts';
 import { authUnavailable } from '#engine/tenant/account-auth.ts';
+import { orderRoomAuthorityBlock } from './roaming-room-fence.ts';
 import {
   requireIssuedRoamingExpiry,
   requireRestoredRoamingAccess,
@@ -214,6 +215,7 @@ async function append(
 ): Promise<AuthorityFact | null> {
   const identity = await tenantAuthority(conn);
   if (!identity) return null;
+  if (content.kind !== 'device') orderRoomAuthorityBlock(conn);
   const seq = await nextAuthorityPosition(conn, identity);
   const fact: AuthorityFact = {
     id: canonicalJson([identity.node, identity.incarnation, seq]),
@@ -875,6 +877,7 @@ export async function installSessionAuthority(
       continue;
     }
     changed = true;
+    if (fact.kind !== 'device') orderRoomAuthorityBlock(conn);
     publicChanged ||= fact.kind === 'device' ||
       (fact.kind === 'delete' &&
         !await historicalCreation(conn, fact.target!)) ||

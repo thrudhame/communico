@@ -45,6 +45,7 @@ function bind(
   edges: EdgeOverlay,
   groups: state.StateGroups,
   rows: events.EventReads,
+  appliedAdmissions?: RoomAdmissionOptions['appliedAdmissions'],
 ) {
   return {
     stayProof: {
@@ -159,6 +160,18 @@ function bind(
       getStatus: (event: string) => events.getStatus(conn, event),
       setStatus: async (event: string, status: events.Status) => {
         await events.setStatus(conn, event, status);
+        const receipt = appliedAdmissions?.get(event);
+        if (receipt && status.grounding === 'grounded') {
+          await conn.execute(
+            'INSERT INTO roaming_room_applied VALUES(?,?,?,?) ON CONFLICT(event) DO NOTHING',
+            [
+              event,
+              receipt.proof,
+              receipt.homeIncarnation,
+              receipt.homeSequence,
+            ],
+          );
+        }
         await waits.readyFor(conn, event);
         // Whichever path grounds a retained local join completes its exact
         // admission context in that same transaction; it is idempotent.
@@ -167,6 +180,21 @@ function bind(
         }
       },
       statuses: (ids: readonly string[]) => events.statuses(conn, ids),
+      appliedAdmission: async (
+        id: string,
+      ): Promise<AppliedAdmission | null> => {
+        const [row] = await conn.query(
+          'SELECT proof,home_incarnation,home_sequence FROM roaming_room_applied WHERE event=?',
+          [id],
+        );
+        return row
+          ? {
+            proof: String(row.proof),
+            homeIncarnation: String(row.home_incarnation),
+            homeSequence: Number(row.home_sequence),
+          }
+          : null;
+      },
       missingCandidates: (
         latest: readonly string[],
         earliest: readonly string[],
@@ -315,6 +343,17 @@ function bind(
 
 export type RoomTx = ReturnType<typeof bind>;
 
+export type AppliedAdmission = {
+  proof: string;
+  homeIncarnation: string;
+  homeSequence: number;
+};
+
+export type RoomAdmissionOptions = {
+  admit?: CommitCheck;
+  appliedAdmissions?: ReadonlyMap<string, AppliedAdmission>;
+};
+
 export type Room = {
   readonly id: string;
   // The opening store — the server stage's projection hook reaches the
@@ -330,14 +369,15 @@ export function initializeRoom<T>(
   roomId: string,
   fn: (tx: RoomTx) => Promise<T>,
   admit?: CommitCheck,
+  appliedAdmissions?: RoomAdmissionOptions['appliedAdmissions'],
 ): Promise<T> {
   admit?.();
   return roomTransaction(
     store,
     roomId,
     fn,
-    (body) => store.initializeRoom(roomId, (db) => db.tx(body)),
-    admit,
+    (body) => store.initializeRoom(roomId, (db) => db.tx(body), admit),
+    { admit, appliedAdmissions },
   );
 }
 
@@ -348,16 +388,23 @@ async function roomTransaction<T>(
   roomId: string,
   fn: (tx: RoomTx) => Promise<T>,
   run: <R>(body: (conn: Conn) => Promise<R>) => Promise<R>,
-  admit?: CommitCheck,
+  options: RoomAdmissionOptions,
 ): Promise<T> {
   const cutoff = roomEdges.cutoff();
   const { result, resolutions, edges } = await run(async (conn) => {
     const edges = roomEdges.attempt(store, roomId, cutoff);
     const groups = new state.StateGroups(conn);
     const rows = new events.EventReads(conn, edges);
-    const tx = bind(conn, roomId, edges, groups, rows);
+    const tx = bind(
+      conn,
+      roomId,
+      edges,
+      groups,
+      rows,
+      options.appliedAdmissions,
+    );
     try {
-      if (admit) conn.admit(admit);
+      if (options.admit) conn.admit(options.admit);
       const result = await fn(tx);
       return { result, resolutions: tx.diagnostics.resolutions, edges };
     } finally {
@@ -375,7 +422,7 @@ async function roomTransaction<T>(
 export async function openRoom(
   store: Store,
   roomId: string,
-  options: { create?: boolean; admit?: CommitCheck } = {},
+  options: RoomAdmissionOptions & { create?: boolean } = {},
 ): Promise<Room> {
   options.admit?.();
   const db: Database = await store.room(roomId, options);
@@ -383,6 +430,6 @@ export async function openRoom(
     id: roomId,
     store,
     tx: (fn) =>
-      roomTransaction(store, roomId, fn, (body) => db.tx(body), options.admit),
+      roomTransaction(store, roomId, fn, (body) => db.tx(body), options),
   };
 }

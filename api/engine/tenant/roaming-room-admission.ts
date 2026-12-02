@@ -18,6 +18,7 @@ import {
   tenantAuthority,
 } from './session-authority.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import type { AppliedAdmission } from '#engine/room/index.ts';
 
 export function roomAdmissionOf(raw: unknown) {
   const proof = object(raw);
@@ -83,6 +84,7 @@ export async function roomBlockReason(
     'pairing' | 'grantRevision' | 'localpart' | 'source' | 'incarnation'
   >,
   proof: RoomAdmission,
+  prior?: AppliedAdmission,
 ): Promise<'post-block' | 'concurrent' | null> {
   const [cut] = await conn.query(
     `SELECT signed_json FROM roaming_device_cuts
@@ -148,6 +150,13 @@ export async function roomBlockReason(
       // Same facade admission order: this block already follows the event.
       continue;
     }
+    // This block's durable local authority position cuts the effective room
+    // commits. The room can only persist its exact witness while that snapshot
+    // still owns native commit admission, including first file publication.
+    if (
+      fact.node === 'home' && prior?.homeIncarnation === fact.incarnation &&
+      prior.homeSequence < fact.seq
+    ) continue;
     concurrent = true;
   }
   return concurrent ? 'concurrent' : null;
