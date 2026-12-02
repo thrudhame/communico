@@ -473,24 +473,73 @@ your behalf. `staging` selects a separate account and untrusted test chain for
 deployment checks; it is not a production fallback. `off` (default) preserves
 existing listener and manual certificate behavior.
 
-Reserve public TCP 80 for ACME challenge requests only and TCP 443 for Matrix
-HTTPS. If federation is enabled, also reserve `federation.port` (8448 by default)
-unless it is already 443. Remove explicit `federation.cert` and `federation.key`
-settings **on the managed facade**. Keep the loopback `server.port` and the
-separate mTLS `facade.linkport` distinct from each other and these public binds.
-Do not run as root to bind low ports. On Linux with systemd, grant only
-`CAP_NET_BIND_SERVICE` to the non-root facade service via `AmbientCapabilities=`
-and limit its `CapabilityBoundingSet=` to that capability. Keep the existing
-link URL, pin and trust configuration unchanged. Home does not run ACME or add
-a listener in this mode.
+Make TCP 80 on the facade reachable from the public Internet for ACME HTTP-01,
+including during renewals. It serves challenges only, not Matrix or admin. Make
+TCP 443 reachable for Matrix HTTPS. If federation is enabled, also reserve
+`federation.port` (8448 by default) unless it is already 443. Stop anything
+already bound to those ports before starting the managed facade. Remove explicit
+`federation.cert` and `federation.key` settings **on the managed facade**. Keep
+the loopback `server.port` and the separate mTLS `facade.linkport` distinct from
+each other and these public binds. Do not run as root to bind low ports. On
+Linux with systemd, grant only `CAP_NET_BIND_SERVICE` to the non-root facade
+service via `AmbientCapabilities=` and limit its `CapabilityBoundingSet=` to
+that capability. Keep the existing link URL, pin and trust configuration
+unchanged. Home does not run ACME or add a listener in this mode.
 
-The facade opens Matrix HTTPS only after enrollment and valid issuance. A home
-or CA outage does not remove a valid certificate for the active binding. At
-expiry the public HTTPS listener closes without falling back to plain HTTP.
-During renewal, new requests receive a retryable 503 while admitted requests
-finish within the configured shutdown grace period. The facade then rebinds in
-the same process, with a brief possible connection-refusal window. Its local
-service log reports the duration of the 503 period for each certificate change.
+The facade opens public Matrix HTTPS only after enrollment and valid issuance in
+the selected mode. Staging can open the same listener with a test chain that
+ordinary clients do not trust. A home or CA outage does not remove a valid
+certificate for the active binding. At expiry the public HTTPS listener closes
+without falling back to plain HTTP; it reopens when a valid replacement is
+ready. During renewal, new requests receive a retryable 503 while admitted
+requests finish within the configured shutdown grace period. The facade then
+rebinds in the same process, with a brief possible connection-refusal window.
+Its local service log reports the duration of the 503 period for each
+certificate change.
+
+Run these against the respective role's local configuration and Unix socket:
+
+```sh
+deno task facade-tls -- status   # home or facade
+deno task facade-tls -- rotate   # home only
+```
+
+Check the facade's listener, certificate expiry and next renewal separately from
+the pairing and home delivery status. `rotate` schedules a new key on home; it
+is not an immediate cutover. While an intent is pending, repeating the command
+returns the same generation. The facade keeps its current certificate until the
+replacement is valid. Home installs the replacement on its next successful pull
+and confirms delivery separately. During ordinary renewal, home can be offline:
+the facade renews with the key it already holds and home pulls the latest chain
+after reconnecting. Home's existing plain HTTP listener is unchanged.
+
+If issuance is rate-limited, check the reported retry time and the
+[Let's Encrypt rate limits](https://letsencrypt.org/docs/rate-limits/). Do not
+delete the store or repeatedly switch between modes or rotate to retry sooner.
+Use staging for bootstrap and reachability checks without using production
+quota, then switch both roles to production together. For `userActionRequired`,
+follow
+[Let's Encrypt's published terms and support workflow](https://letsencrypt.org/repository/).
+The service does not accept changed terms automatically or print action URLs or
+tokens. To leave managed mode, set `facade.acme = "off"` on both roles and
+restore explicit manual certificate and key paths on the facade if using its
+manual federation listener. Configure the public HTTPS termination as in a
+manual setup.
+
+Keep a protected backup of each role's `managed-tls` directory under `store.dir`
+at the same cut as that role's database metadata. Stop both roles or take
+consistent storage snapshots to avoid racing issuance, rotation or cleanup. Keep
+these files separately under operator custody if using the built-in backup
+inventory; it does not include this directory. Protect keys and backups with
+restrictive permissions. Restore files and metadata together before starting the
+roles. A missing home key is not recovered from the facade. A compromised facade
+exposes a copy of the shared HTTPS key, not home's Matrix signing keys. Isolate
+and replace the compromised facade, rotate the key, and arrange CA revocation as
+appropriate; deleting a local key does not revoke a certificate.
+
+Do not use split DNS as automatic failover for existing client sessions. A
+facade-origin token does not move to home; pointing a phone already signed in to
+the facade at an internal override does not make its session roam.
 
 ## Facade replication progress
 
