@@ -10,6 +10,8 @@ import {
   FACADE_RESTORE_CAPABILITY,
   hasCapability,
   integer,
+  isRoamingStream,
+  journalIncarnation,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
   LINK_VERSION,
@@ -22,8 +24,10 @@ import {
   negotiate,
   object,
   recordOf,
+  ROAMING_CAPABILITY,
   type Stream,
   streamOf,
+  supportsRoaming,
   text,
 } from './protocol.ts';
 import { type ManagedTls, tlsBinding } from '#engine/tls/custody.ts';
@@ -38,6 +42,7 @@ import {
 import { LINK_PREFIX, LinkClient, type LinkTls } from './transport.ts';
 import { type FacadeMediaExports, isMediaCopyRoute } from './media-copy.ts';
 import { type FacadeMediaWants, isMediaWantRoute } from './media-wants.ts';
+import { verifyRoamingRecord } from './roaming.ts';
 
 async function message(request: Request): Promise<Record<string, unknown>> {
   try {
@@ -221,6 +226,7 @@ export function linkHandler(options: {
   changed?(): Promise<void>;
   contacted?(): void;
   reconciled?(pairing: string): void;
+  roamingReconciled?(pairing: string): void;
   received?(): void;
   reconciling?(): (pairing: string, heads: unknown, generation: string) => void;
   connected?(pairing: string, signal: AbortSignal): void;
@@ -440,22 +446,34 @@ export function linkHandler(options: {
         signature: await options.signKeyDocument(body.document),
       });
     }
+    const journal = options.journal;
+    const roaming = supportsRoaming(journal.supported) &&
+      supportsRoaming(body.supported);
     const checkedStream = (
       raw: unknown,
       source: string,
       incarnation: string,
     ): Stream => {
       const stream = streamOf(raw);
-      if (stream.source !== source || stream.incarnation !== incarnation) {
+      const enrolled = source === 'home' ? id : options.incarnation;
+      if (
+        stream.source !== source ||
+        stream.incarnation !== journalIncarnation(stream, enrolled, incarnation)
+      ) {
         throw new LinkError(
           'LINK_IDENTITY_MISMATCH',
           'wrong journal source or incarnation',
           403,
         );
       }
+      if (isRoamingStream(stream) && !roaming) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'roaming not negotiated',
+        );
+      }
       return stream;
     };
-    const journal = options.journal;
     const facadeStream = async (raw: unknown, rawSeal?: unknown) => {
       if (rawSeal === undefined || epoch === undefined) {
         return { stream: checkedStream(raw, options.node, facadeIncarnation) };
@@ -463,18 +481,38 @@ export function linkHandler(options: {
       const stream = streamOf(raw);
       const seal = cutOf(rawSeal);
       const held = await journal.seal(id, stream);
-      if (held?.sequence !== seal.sequence || held.hash !== seal.hash) {
+      if (
+        isRoamingStream(stream) || held?.sequence !== seal.sequence ||
+        held.hash !== seal.hash
+      ) {
         throw new LinkError('LINK_DIVERGED', 'wrong sealed archive cut');
       }
       return { stream, seal };
     };
+    const recordResponse = (stream: Stream, value: Record<string, unknown>) =>
+      response(
+        isRoamingStream(stream)
+          ? {
+            ...value,
+            required: [...journalEnvelope.required, ROAMING_CAPABILITY],
+          }
+          : value,
+      );
     // Retention spans enrollment lifetimes; the active wire view does not.
     const activeStreams = async (direction: 'in' | 'out') =>
       (await journal.streams('home', direction)).filter((stream) =>
-        direction === 'in'
-          ? stream.source === 'home' && stream.incarnation === homeIncarnation
+        (!isRoamingStream(stream) || roaming) &&
+        (direction === 'in'
+          ? stream.source === 'home' &&
+            stream.incarnation ===
+              journalIncarnation(stream, id, homeIncarnation)
           : stream.source === options.node &&
-            stream.incarnation === facadeIncarnation
+            stream.incarnation ===
+              journalIncarnation(
+                stream,
+                options.incarnation,
+                facadeIncarnation,
+              ))
       );
     if (route === 'notices') {
       const read = async () => {
@@ -510,6 +548,7 @@ export function linkHandler(options: {
     }
     if (route === 'hello') {
       options.reconciled?.(id);
+      if (roaming) options.roamingReconciled?.(id);
       const outgoing = await activeStreams('out');
       const tls = options.managedTlsProfile;
       return response({
@@ -522,7 +561,9 @@ export function linkHandler(options: {
               author.body.epoch,
             ),
             sealed: await Promise.all(
-              (await journal.seals(id)).map(async (entry) => ({
+              (await journal.seals(id)).filter((entry) =>
+                !isRoamingStream(entry)
+              ).map(async (entry) => ({
                 ...entry,
                 ...await journal.acknowledged('home', entry),
               })),
@@ -534,6 +575,7 @@ export function linkHandler(options: {
             options.mediaExports?.() !== undefined) &&
           (entry.type !== MEDIA_WANTS_CAPABILITY.type ||
             options.mediaWants?.() !== undefined) &&
+          (entry.type !== ROAMING_CAPABILITY.type || roaming) &&
           entry.type !== MANAGED_TLS_CAPABILITY.type
         ).concat(tls ? [MANAGED_TLS_CAPABILITY] : []),
         ...(tls && { managedTls: tls }),
@@ -563,7 +605,7 @@ export function linkHandler(options: {
       if (seal && canonicalJson(page.head) !== canonicalJson(seal)) {
         throw new LinkError('LINK_DIVERGED', 'sealed archive head changed');
       }
-      return response({ page });
+      return recordResponse(stream, { page });
     }
     if (route === 'ack') {
       const { stream } = await facadeStream(body.stream, body.seal);
@@ -574,7 +616,7 @@ export function linkHandler(options: {
           400,
         );
       }
-      return response({
+      return recordResponse(stream, {
         ack: await journal.ack(
           'home',
           stream,
@@ -601,6 +643,11 @@ export function linkHandler(options: {
       }
       return record;
     });
+    if (isRoamingStream(stream)) {
+      for (const record of records) {
+        await verifyRoamingRecord(record, grant, 'home');
+      }
+    }
     const after = cutOf(body.after);
     // Validate the result cursor before any page receipt. A malformed request
     // must not partially advance received state and then fail while forming ACK.
@@ -624,7 +671,7 @@ export function linkHandler(options: {
       if (options.received) options.received();
       else await options.changed?.();
     }
-    return response({
+    return recordResponse(stream, {
       ack: await journal.acknowledgement('home', stream, after, options.limits),
     });
   };

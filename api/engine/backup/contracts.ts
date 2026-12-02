@@ -128,6 +128,7 @@ export const tableContracts = {
       // Includes nullable per-receipt projection_revision, semantic result and
       // publication hints. counters also retains the legacy projection cut.
       'facade_link_applications',
+      'roaming_link_cuts',
       'key_bootstrap_publications',
       'device_creation_history',
       'device_stream_publications',

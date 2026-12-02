@@ -158,6 +158,7 @@ Deno.test('restore retries the exact uncertain egress transaction before the nex
         f.hp,
         bundle.id,
         f.tls.home,
+        undefined,
         () => current.recover(bundle.id, 'edge_a'),
       );
       const hello = await restoredClient.hello();

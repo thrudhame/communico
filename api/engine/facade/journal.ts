@@ -20,6 +20,7 @@ import {
   object,
   recordHash,
   recordOf,
+  ROAMING_STREAM_PREFIX,
   type Stream,
   streamOf,
   text,
@@ -45,9 +46,16 @@ export async function sealFacadeJournal(conn: Conn, proof: RestoreAuthorProof) {
     `INSERT INTO facade_journal_seals
      SELECT ?,source,incarnation,stream,received,received_hash FROM facade_streams
      WHERE peer='home' AND direction='out' AND source=? AND incarnation<>? AND received>0
-       AND (incarnation=? OR incarnation IN (SELECT incarnation FROM facade_restore_authors WHERE pairing=?))
+       AND stream NOT LIKE ? AND (incarnation=? OR incarnation IN (SELECT incarnation FROM facade_restore_authors WHERE pairing=?))
      ON CONFLICT(pairing,source,incarnation,stream) DO NOTHING`,
-    [pairing, node, incarnation, enrolledIncarnation, pairing],
+    [
+      pairing,
+      node,
+      incarnation,
+      ROAMING_STREAM_PREFIX + '%',
+      enrolledIncarnation,
+      pairing,
+    ],
   );
 }
 

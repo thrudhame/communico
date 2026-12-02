@@ -26,6 +26,8 @@ import {
   FACADE_RESTORE_CAPABILITY,
   hasCapability,
   integer,
+  isRoamingStream,
+  journalIncarnation,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
   LINK_VERSION,
@@ -38,8 +40,10 @@ import {
   negotiate,
   object,
   recordOf,
+  ROAMING_CAPABILITY,
   type Stream,
   streamOf,
+  supportsRoaming,
   text,
 } from './protocol.ts';
 import { LINK_PREFIX, LinkClient, type LinkTls } from './transport.ts';
@@ -71,6 +75,7 @@ export type Hello = {
   sealed?: (Heads & { head: Cut })[];
   mediaCopy?: true;
   mediaWants?: true;
+  roaming?: true;
   managedTls?: TlsProfile;
 };
 export type Cuts = { received: Cut; applied: Cut };
@@ -106,6 +111,7 @@ export async function openJournalClient(
   pairings: Pairings,
   id: string,
   tls: LinkTls,
+  readers: readonly Capability[] = LINK_SUPPORTED,
   installRestore?: (
     proof: RestoreAuthorProof,
     archives: readonly RestoreAuthorProof[],
@@ -183,6 +189,7 @@ export async function openJournalClient(
       return { epoch, incarnation };
     },
     tlsBinding(peer.grant),
+    readers,
   );
 }
 
@@ -225,6 +232,7 @@ export class JournalClient {
       sealed?: unknown,
     ) => Promise<RestoreGeneration | void>,
     private readonly managedBinding?: TlsBinding,
+    private readonly readers: readonly Capability[] = LINK_SUPPORTED,
   ) {}
 
   private envelope() {
@@ -238,9 +246,20 @@ export class JournalClient {
     };
   }
 
+  // A link-wide envelope is shared with strict subprotocols (such as managed
+  // TLS). Optional journal negotiation belongs only on journal exchanges.
+  private journalEnvelope() {
+    return {
+      ...this.envelope(),
+      ...(supportsRoaming(this.readers)
+        ? { supported: [ROAMING_CAPABILITY] }
+        : {}),
+    };
+  }
+
   private response(raw: unknown): Record<string, unknown> {
     const value = object(raw);
-    negotiate(value, this.peer.server, LINK_SUPPORTED);
+    negotiate(value, this.peer.server, this.readers);
     if (
       value.source !== this.peer.node ||
       value.incarnation !== this.peer.incarnation ||
@@ -264,9 +283,14 @@ export class JournalClient {
     const stream = streamOf(raw);
     if (
       stream.source !== (home ? 'home' : this.peer.node) ||
+      (seal && isRoamingStream(stream)) ||
       ((!seal || !generation || home) &&
-        stream.incarnation !== (generation?.incarnation ??
-            (home ? this.peer.pairing : this.peer.incarnation)))
+        stream.incarnation !==
+          journalIncarnation(
+            stream,
+            home ? this.peer.pairing : this.peer.incarnation,
+            generation?.incarnation,
+          ))
     ) {
       throw new LinkError(
         'LINK_IDENTITY_MISMATCH',
@@ -282,24 +306,31 @@ export class JournalClient {
     fields: Record<string, unknown> | undefined,
     signal?: AbortSignal,
     generation?: RestoreGeneration,
+    stream?: Stream,
   ) {
     await this.authorized();
+    const roaming = stream !== undefined && isRoamingStream(stream);
+    if (roaming && !supportsRoaming(this.readers)) {
+      throw new LinkError(
+        'LINK_CAPABILITY_MISMATCH',
+        'roaming reader unavailable',
+      );
+    }
+    const required = [...new Map([
+      ...(fields?.required as Capability[] | undefined ?? LINK_CAPABILITIES),
+      ...(roaming ? [ROAMING_CAPABILITY] : []),
+      ...(generation ? [FACADE_RESTORE_CAPABILITY] : []),
+    ].map((cap) => [`${cap.type}/${cap.version}`, cap])).values()];
     const envelope = {
-      ...this.envelope(),
+      ...(roaming || route === 'hello' || route === 'notices'
+        ? this.journalEnvelope()
+        : this.envelope()),
       ...fields,
       ...(route === 'hello' && this.admitRestore
         ? { offered: [FACADE_RESTORE_CAPABILITY] }
         : {}),
-      ...(generation
-        ? {
-          required: [
-            ...(fields?.required as Capability[] | undefined ??
-              LINK_CAPABILITIES),
-            FACADE_RESTORE_CAPABILITY,
-          ],
-          restoreEpoch: generation.epoch,
-        }
-        : {}),
+      ...(generation ? { restoreEpoch: generation.epoch } : {}),
+      required,
     };
     const response = await this.wire.fetch(
       LINK_PREFIX + route,
@@ -329,6 +360,12 @@ export class JournalClient {
     }
     const value = this.response(raw);
     if (route !== 'hello') this.checkGeneration(value, generation);
+    if (roaming && !supportsRoaming(value.required)) {
+      throw new LinkError(
+        'LINK_CAPABILITY_MISMATCH',
+        'roaming response not negotiated',
+      );
+    }
     return value;
   }
 
@@ -464,6 +501,23 @@ export class JournalClient {
       }
       return entries;
     };
+    const supported = value.supported === undefined
+      ? []
+      : list(value.supported);
+    const readers = supported.map((raw) => {
+      const entry = object(raw);
+      return { type: text(entry.type), version: integer(entry.version, 1) };
+    });
+    const roaming = supportsRoaming(this.readers) && supportsRoaming(readers);
+    // A rolled-back listener may enumerate retained optional journals. Do
+    // not let an unavailable reader disable unrelated authenticated streams.
+    const negotiatedHeads = (raw: unknown, home: boolean) =>
+      heads(
+        roaming
+          ? raw
+          : list(raw).filter((entry) => !isRoamingStream(streamOf(entry))),
+        home,
+      );
     const hello = {
       revision,
       ...(restore
@@ -477,17 +531,10 @@ export class JournalClient {
         }
         : {}),
       scopes: list(value.scopes).map(text),
-      incoming: heads(value.incoming, true),
-      outgoing: heads(value.outgoing, false),
-      exportAcks: heads(value.exportAcks, false),
+      incoming: negotiatedHeads(value.incoming, true),
+      outgoing: negotiatedHeads(value.outgoing, false),
+      exportAcks: negotiatedHeads(value.exportAcks, false),
     };
-    const supported = value.supported === undefined
-      ? []
-      : list(value.supported);
-    const readers = supported.map((raw) => {
-      const entry = object(raw);
-      return { type: text(entry.type), version: integer(entry.version, 1) };
-    });
     // A concurrent hello started before the reader upgraded may arrive late.
     const supports = (cap: Capability) =>
       readers.some((entry) =>
@@ -522,6 +569,7 @@ export class JournalClient {
     );
     return {
       ...hello,
+      ...(roaming ? { roaming: true } as const : {}),
       ...(managedTls && { managedTls }),
       ...(mediaCopy ? { mediaCopy: true } as const : {}),
       ...(mediaWants ? { mediaWants: true } as const : {}),
@@ -669,6 +717,7 @@ export class JournalClient {
       undefined,
       signal,
       generation,
+      stream,
     );
     const page = object(value.page);
     const records = list(page.records).map((raw) => {
@@ -722,6 +771,7 @@ export class JournalClient {
       },
       signal,
       generation,
+      stream,
     );
     return acknowledgement(value.ack);
   }
@@ -739,6 +789,7 @@ export class JournalClient {
       { stream: streamOf(stream), ...ack, ...(seal ? { seal } : {}) },
       signal,
       generation,
+      stream,
     );
     const confirmed = cuts(value.ack);
     if (
@@ -778,7 +829,7 @@ export class JournalClient {
     const generation = this.#generation;
     const headers = {
       'x-communico-link': canonicalJson({
-        ...this.envelope(),
+        ...this.journalEnvelope(),
         ...(generation
           ? {
             required: [...LINK_CAPABILITIES, FACADE_RESTORE_CAPABILITY],

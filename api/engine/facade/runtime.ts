@@ -48,7 +48,13 @@ import { PublicReplicas } from './public.ts';
 import { DirectoryReplicas } from './directory.ts';
 import { ReplicaCutPending, ReplicaReadiness } from './readiness.ts';
 import { KeyBootstrapPending } from '#engine/tenant/key-bootstrap.ts';
-import { LINK_SUPPORTED, LinkError } from './protocol.ts';
+import {
+  isRoamingStream,
+  LINK_SUPPORTED,
+  LinkError,
+  ROAMING_CAPABILITY,
+} from './protocol.ts';
+import { RoamingCuts } from './roaming.ts';
 import { OwnerControls } from './ownership.ts';
 import { bindRole } from './role.ts';
 import { loadLinkTls } from './transport.ts';
@@ -207,7 +213,9 @@ export async function openFacadeRuntime(
   const { binding, server, mediaCache, homeAddresses } = prepared;
   const journal = new Journal(
     server,
-    LINK_SUPPORTED,
+    LINK_SUPPORTED.filter((entry) =>
+      settings.phase === 'f2' || entry.type !== ROAMING_CAPABILITY.type
+    ),
     (peer, stream) =>
       peer === 'home' && stream.source === 'home'
         ? readiness.receiving(stream.incarnation, stream.stream)
@@ -217,6 +225,7 @@ export async function openFacadeRuntime(
   let node: NodeIdentity | undefined;
   let managedTls: ManagedTls | undefined;
   let tenant: Tenant | undefined;
+  let roamingPublication: Promise<void> | undefined;
   let mediaWants: FacadeMediaWants | undefined;
   const requireReadScope = async (scope: string, allowAbsent?: boolean) =>
     await new DirectoryReplicas(
@@ -658,6 +667,9 @@ export async function openFacadeRuntime(
           : settings.phase === 'f2' && isKeyStream(stream)
           ? await new DeviceOperations(store, tenant!, await pairings(), node!)
             .apply(journal, stream)
+          : settings.phase === 'f2' && isRoamingStream(stream)
+          ? await new RoamingCuts(store, tenant!, await pairings(), node!)
+            .apply(journal, stream, stream.incarnation)
           : settings.phase === 'f2' && isToDeviceStream(stream)
           ? await new ToDeviceOperations(
             store,
@@ -1224,6 +1236,18 @@ export async function openFacadeRuntime(
           inbox?.wake();
         },
         reconciled: (pairing) => authHealth.reconciled(pairing),
+        roamingReconciled: (pairing) => {
+          if (roamingPublication || !tenant || !node || closed) return;
+          const currentTenant = tenant, currentNode = node;
+          roamingPublication = pairings().then((registry) =>
+            new RoamingCuts(store, currentTenant, registry, currentNode)
+              .publish(pairing)
+          ).then((changed) => {
+            if (changed) notices.changed();
+          }).catch((error) => inbox?.failed(error)).finally(() =>
+            roamingPublication = undefined
+          );
+        },
         contacted: () => contacts.observe(server.path, Date.now()),
         reconciling: () => {
           const observe = authHealth.reconciliation();
@@ -1278,6 +1302,7 @@ export async function openFacadeRuntime(
         await toDeviceExports?.close();
         await membershipExports?.close();
         await inbox?.close();
+        await roamingPublication;
         await deactivation?.close();
         await profileFanout?.close();
         await releaseServices();

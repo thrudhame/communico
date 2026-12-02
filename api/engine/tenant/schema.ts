@@ -14,7 +14,7 @@ import {
   MEDIA_WANTS_SQL,
 } from '#engine/tenant/media.ts';
 import { recordPusherChange } from '#engine/tenant/pushers.ts';
-import { OWNER_CONTROL_SQL } from '#engine/facade/schema.ts';
+import { OWNER_CONTROL_SQL, ROAMING_CUT_SQL } from '#engine/facade/schema.ts';
 import {
   ACCOUNT_AUTH_PUBLICATION_SQL,
   ACCOUNT_AUTH_SQL,
@@ -325,7 +325,7 @@ INSERT INTO deactivation_work SELECT localpart,EXISTS(SELECT 1 FROM erased_users
 `;
 
 export const tenantSchema: SchemaProvider = {
-  version: 55,
+  version: 56,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -375,16 +375,18 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(BACKUP_DELTA_SQL + BACKUP_DIGEST_SQL);
     await db.exec(FALLBACK_PUBLICATIONS_SQL);
     await db.exec(FALLBACK_CONFIRMATION_SQL);
+    await db.exec(ROAMING_CUT_SQL);
     await db.exec(RESTORE_AUTHORS_SQL);
     await db.exec(KEY_BOOTSTRAP_GENERATION_SQL);
     await db.exec(TO_DEVICE_RESTORE_SQL);
     await db.exec(DEVICE_RESTORE_WIRE_SQL);
   },
   migrations: {
-    54: (conn) => conn.exec(DEVICE_RESTORE_WIRE_SQL),
-    53: (conn) => conn.exec(TO_DEVICE_RESTORE_SQL),
-    52: (conn) => conn.exec(KEY_BOOTSTRAP_GENERATION_SQL),
-    51: (conn) => conn.exec(RESTORE_AUTHORS_SQL),
+    55: (conn) => conn.exec(DEVICE_RESTORE_WIRE_SQL),
+    54: (conn) => conn.exec(TO_DEVICE_RESTORE_SQL),
+    53: (conn) => conn.exec(KEY_BOOTSTRAP_GENERATION_SQL),
+    52: (conn) => conn.exec(RESTORE_AUTHORS_SQL),
+    51: (conn) => conn.exec(ROAMING_CUT_SQL),
     50: (conn) => conn.exec(FALLBACK_CONFIRMATION_SQL),
     49: (conn) => conn.exec(FALLBACK_PUBLICATIONS_SQL),
     48: (conn) => conn.exec(BACKUP_DELTA_SQL + BACKUP_DIGEST_SQL),
