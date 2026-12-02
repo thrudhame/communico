@@ -8,7 +8,9 @@ import type { TlsProfile } from '#engine/tls/wire.ts';
 import {
   type Cut,
   EMPTY_CUT,
+  isRoamingStream,
   LinkError,
+  type LinkRecord,
   type LiveActivity,
   type Stream,
   streamOf,
@@ -28,6 +30,8 @@ type Options = {
   // The owning domain chooses Journal.apply for same-file effects, or idempotent
   // domain commit then Journal.complete for cross-file effects. No network in tx.
   apply(stream: Stream): Promise<boolean>;
+  verifyRoaming?(records: readonly LinkRecord[]): Promise<void>;
+  roamingReceived?(): void;
   failed(error: unknown, stream?: Stream): void;
   acknowledged?(stream: Stream): void;
   activity?: LiveActivity;
@@ -102,6 +106,7 @@ export class JournalReconciler {
     // A source disappearing on an unchanged incarnation is data loss, not an
     // empty stream to forget or silently replace with a new source identity.
     for (const held of incoming) {
+      if (isRoamingStream(held) && !hello.roaming) continue;
       if (!remoteOut.has(key(held))) {
         this.options.failed(
           new LinkError('LINK_DIVERGED', 'facade source stream disappeared'),
@@ -110,6 +115,7 @@ export class JournalReconciler {
       }
     }
     for (const stream of outgoing) {
+      if (isRoamingStream(stream) && !hello.roaming) continue;
       this.start('out', stream, signal);
     }
     for (const stream of hello.outgoing) {
@@ -136,6 +142,7 @@ export class JournalReconciler {
             // A wake received during an admitted pass is retained. Its next pass
             // obtains fresh cuts, never the hello preceding the previous ACK.
             const current = await this.options.client.hello(signal);
+            if (isRoamingStream(stream) && !current.roaming) continue;
             if (direction === 'out') await this.push(stream, current, signal);
             else {
               const source = current.outgoing.find((entry) =>
@@ -233,7 +240,17 @@ export class JournalReconciler {
           'source omitted records below its head',
         );
       }
+      if (isRoamingStream(stream)) {
+        if (!this.options.verifyRoaming) {
+          throw new LinkError(
+            'LINK_CAPABILITY_MISMATCH',
+            'roaming verifier not composed',
+          );
+        }
+        await this.options.verifyRoaming(page.records);
+      }
       await journal.receive(peer, page.records);
+      if (isRoamingStream(stream)) this.options.roamingReceived?.();
       held = await journal.heads(peer, 'in', stream);
       target = page.head;
       advance(held.received, target);
@@ -268,6 +285,11 @@ export class JournalReconciler {
       }
     };
     // Receipt survives even if the next domain operation blocks or refuses.
+    if (isRoamingStream(stream) && this.options.roamingReceived) {
+      // A local inbox owns apply even when the next pull/ACK loses its socket.
+      this.options.roamingReceived();
+      return await acknowledge();
+    }
     await acknowledge();
     while (!signal?.aborted && await this.options.apply(stream)) {
       // A callback cannot report success without completing a contiguous record.
@@ -296,6 +318,7 @@ export function startHomeLinkWorker(
     reconnectmaxseconds: number;
     copyMedia?(signal: AbortSignal): Promise<void>;
     deliverMedia?(signal: AbortSignal): Promise<void>;
+    publishRoaming?(): Promise<boolean>;
     exchangeTls?(profile: TlsProfile, signal: AbortSignal): Promise<void>;
   },
 ): { wake(): void; close(): Promise<void> } {
@@ -309,12 +332,33 @@ export function startHomeLinkWorker(
   };
   // A live pull may precede its authority's application. Preserve progress in
   // either direction as a serialized wake, without draining unrelated streams.
-  const reconciler = new JournalReconciler(options, () => {
+  const localRoaming = options.verifyRoaming && startInboxWorker({
+    journal: {
+      streams: async (peer, direction) =>
+        (await options.journal.streams(peer, direction)).filter((stream) =>
+          isRoamingStream(stream) &&
+          stream.source === options.client.peer.node &&
+          stream.incarnation === options.client.peer.incarnation
+        ),
+      heads: (peer, direction, stream) =>
+        options.journal.heads(peer, direction, stream),
+    },
+    peer: options.client.peer.node,
+    pollseconds: options.pollseconds,
+    apply: options.apply,
+    changed: wake,
+    failed: options.failed,
+  });
+  const reconciler = new JournalReconciler({
+    ...options,
+    ...(localRoaming ? { roamingReceived: localRoaming.wake } : {}),
+  }, () => {
     if (options.activity) wake();
   });
   const periodic = setInterval(wake, options.pollseconds * 1000);
   let copying: Promise<void> | undefined;
   let delivering: Promise<void> | undefined;
+  let publishing: Promise<void> | undefined;
   let exchangingTls: Promise<void> | undefined;
   const loop = (async () => {
     while (!signal.aborted) {
@@ -356,6 +400,16 @@ export function startHomeLinkWorker(
       }
       try {
         const hello = await reconciler.reconcile(signal);
+        if (
+          hello.roaming && options.publishRoaming && !publishing &&
+          !signal.aborted
+        ) {
+          publishing = options.publishRoaming().then((changed) => {
+            if (changed) wake();
+          }).catch((error) => {
+            if (!signal.aborted) options.failed(error);
+          }).finally(() => publishing = undefined);
+        }
         if (
           hello.managedTls && options.exchangeTls && !exchangingTls &&
           !signal.aborted
@@ -420,6 +474,8 @@ export function startHomeLinkWorker(
         await Promise.all([loop, notices]);
         await copying;
         await delivering;
+        await publishing;
+        await localRoaming?.close();
         await exchangingTls;
         // Domain work already admitted is not cancelled by transport shutdown.
         await reconciler.drain();

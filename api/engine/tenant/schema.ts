@@ -14,7 +14,7 @@ import {
   MEDIA_WANTS_SQL,
 } from '#engine/tenant/media.ts';
 import { recordPusherChange } from '#engine/tenant/pushers.ts';
-import { OWNER_CONTROL_SQL } from '#engine/facade/schema.ts';
+import { OWNER_CONTROL_SQL, ROAMING_CUT_SQL } from '#engine/facade/schema.ts';
 import {
   ACCOUNT_AUTH_PUBLICATION_SQL,
   ACCOUNT_AUTH_SQL,
@@ -321,7 +321,7 @@ INSERT INTO deactivation_work SELECT localpart,EXISTS(SELECT 1 FROM erased_users
 `;
 
 export const tenantSchema: SchemaProvider = {
-  version: 51,
+  version: 52,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -371,8 +371,10 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(BACKUP_DELTA_SQL + BACKUP_DIGEST_SQL);
     await db.exec(FALLBACK_PUBLICATIONS_SQL);
     await db.exec(FALLBACK_CONFIRMATION_SQL);
+    await db.exec(ROAMING_CUT_SQL);
   },
   migrations: {
+    51: (conn) => conn.exec(ROAMING_CUT_SQL),
     50: (conn) => conn.exec(FALLBACK_CONFIRMATION_SQL),
     49: (conn) => conn.exec(FALLBACK_PUBLICATIONS_SQL),
     48: (conn) => conn.exec(BACKUP_DELTA_SQL + BACKUP_DIGEST_SQL),
