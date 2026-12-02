@@ -11,6 +11,7 @@ import { syncStreamHeads } from '#engine/tenant/streams.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { duplicateClientTransactions } from './roaming-devices.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import * as accountdata from '#engine/tenant/accountdata.ts';
 import * as auth from '#engine/tenant/auth.ts';
@@ -131,6 +132,8 @@ export type Tenant = {
   readonly publicB64: string;
   // The real event signer (stage 3b) from the tenant key.
   signer(author?: import('./roaming-room-admission.ts').RoomAuthor): Signer;
+  requireTransactionCut?(device: devices.DeviceIdentity): Promise<void>;
+  roamingDuplicateTransactions?(pairing: string): Promise<number>;
   writeFederationCert(
     certPath: string,
     keyPath: string,
@@ -1212,6 +1215,7 @@ function bind(
         endpoint: txns.TransactionEndpoint,
         txnId: string,
         payloadHash: string,
+        peerOnly?: boolean,
       ) =>
         roaming?.transactionResult?.(
           conn,
@@ -1219,6 +1223,7 @@ function bind(
           txns.endpointKey(endpoint),
           txnId,
           payloadHash,
+          peerOnly,
         ),
       submission: (
         deviceId: devices.DeviceIdentity,
@@ -1231,6 +1236,7 @@ function bind(
         txnId: string,
         pdu: Pdu,
         session?: string,
+        payloadHash?: string,
       ) =>
         (async () => {
           const submission = await txns.prepareSubmission(
@@ -1246,6 +1252,15 @@ function bind(
               { device: deviceId, session },
               submission.eventId,
             );
+          }
+          if (submission.pdu && payloadHash) {
+            await roaming?.retainTransaction?.(conn, deviceId, {
+              endpoint: txns.endpointKey(endpoint),
+              txnId,
+              payloadHash,
+              eventId: submission.eventId,
+              status: 'prepared',
+            });
           }
           return submission;
         })(),
@@ -1268,12 +1283,13 @@ function bind(
             accepted,
             target,
           );
-          if (accepted && payloadHash) {
+          if (payloadHash) {
             await roaming?.retainTransaction?.(conn, deviceId, {
               endpoint: txns.endpointKey(endpoint),
               txnId,
               payloadHash,
               eventId,
+              status: accepted ? 'accepted' : 'rejected',
             });
           }
         })(),
@@ -1484,6 +1500,9 @@ export async function openTenant(
   const tenant: Tenant = {
     ingress: options.ingress,
     commitReplicaApplication,
+    requireTransactionCut: options.roaming?.requireTransactionCut,
+    roamingDuplicateTransactions: (pairing) =>
+      db.tx((conn) => duplicateClientTransactions(conn, pairing)),
     serverName,
     nativeName: String(row.native_name),
     keyId: 'ed25519:' + String(row.key_id),

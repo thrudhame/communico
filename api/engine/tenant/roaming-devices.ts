@@ -19,7 +19,7 @@ export const ROAMING_DEVICES_SQL = `
 CREATE TABLE roaming_device_cuts(pairing TEXT NOT NULL,grant_revision INTEGER NOT NULL,localpart TEXT NOT NULL,source TEXT NOT NULL,sequence INTEGER NOT NULL,signed_json TEXT NOT NULL,record_hash TEXT,bootstrap_hash TEXT,PRIMARY KEY(pairing,grant_revision,localpart,source,sequence));
 CREATE TABLE roaming_device_edits(pairing TEXT NOT NULL,grant_revision INTEGER NOT NULL,localpart TEXT NOT NULL,source TEXT NOT NULL,incarnation TEXT NOT NULL,sequence INTEGER NOT NULL,body_json TEXT NOT NULL,result TEXT,PRIMARY KEY(pairing,grant_revision,localpart,source,incarnation,sequence));
 CREATE TABLE roaming_device_views(pairing TEXT NOT NULL,grant_revision INTEGER NOT NULL,localpart TEXT NOT NULL,device_id TEXT NOT NULL,device_incarnation TEXT NOT NULL,PRIMARY KEY(pairing,grant_revision,localpart,device_id,device_incarnation));
-CREATE TABLE roaming_client_receipts(pairing TEXT NOT NULL,grant_revision INTEGER NOT NULL,localpart TEXT NOT NULL,device_id TEXT NOT NULL,device_incarnation TEXT NOT NULL,endpoint TEXT NOT NULL,txn_id TEXT NOT NULL,source TEXT NOT NULL,payload_hash TEXT NOT NULL,event_id TEXT NOT NULL,PRIMARY KEY(pairing,grant_revision,localpart,device_id,device_incarnation,endpoint,txn_id,source));
+CREATE TABLE roaming_client_receipts(pairing TEXT NOT NULL,grant_revision INTEGER NOT NULL,localpart TEXT NOT NULL,device_id TEXT NOT NULL,device_incarnation TEXT NOT NULL,endpoint TEXT NOT NULL,txn_id TEXT NOT NULL,source TEXT NOT NULL,payload_hash TEXT NOT NULL,event_id TEXT NOT NULL,status TEXT NOT NULL,PRIMARY KEY(pairing,grant_revision,localpart,device_id,device_incarnation,endpoint,txn_id,source));
 CREATE TABLE roaming_room_admissions(pairing TEXT NOT NULL,grant_revision INTEGER NOT NULL,event_id TEXT NOT NULL,proof_json TEXT NOT NULL,PRIMARY KEY(pairing,grant_revision,event_id));
 CREATE TABLE roaming_room_quarantine(room_id TEXT NOT NULL,event_id TEXT NOT NULL,reason TEXT NOT NULL,pdu_json TEXT NOT NULL,proof_json TEXT,PRIMARY KEY(room_id,event_id));
 `;
@@ -43,6 +43,7 @@ export type ClientReceipt = {
   txnId: string;
   payloadHash: string;
   eventId: string;
+  status: 'prepared' | 'accepted' | 'rejected';
 };
 export type DeviceCut = {
   edits: DeviceEdit[];
@@ -113,7 +114,7 @@ export function deviceCutOf(raw: unknown, binding: DomainBinding): DeviceCut {
     };
   });
   const through = integer(cut.through);
-  const receipts = list(cut.receipts).map((raw) => {
+  const receipts = list(cut.receipts).map((raw): ClientReceipt => {
     const held = object(raw);
     const endpoint = text(held.endpoint);
     let path: unknown;
@@ -130,9 +131,13 @@ export function deviceCutOf(raw: unknown, binding: DomainBinding): DeviceCut {
       canonicalJson(path) !== endpoint
     ) invalid();
     const payloadHash = text(held.payloadHash), eventId = text(held.eventId);
+    const status = held.status;
     if (!/^[a-f0-9]{64}$/.test(payloadHash) || !eventId.startsWith('$')) {
       invalid();
     }
+    if (
+      status !== 'prepared' && status !== 'accepted' && status !== 'rejected'
+    ) invalid();
     return {
       deviceId: text(held.deviceId),
       deviceIncarnation: text(held.deviceIncarnation),
@@ -140,6 +145,7 @@ export function deviceCutOf(raw: unknown, binding: DomainBinding): DeviceCut {
       txnId: text(held.txnId),
       payloadHash,
       eventId,
+      status,
     };
   });
   const value = { edits, settled, through, receipts };
@@ -174,8 +180,15 @@ export async function retainClientReceipt(
   binding: DomainBinding,
   receipt: ClientReceipt,
 ) {
-  const { deviceId, deviceIncarnation, endpoint, txnId, payloadHash, eventId } =
-    receipt;
+  const {
+    deviceId,
+    deviceIncarnation,
+    endpoint,
+    txnId,
+    payloadHash,
+    eventId,
+    status,
+  } = receipt;
   const [known] = await conn.query(
     "SELECT 1 FROM authority_facts WHERE id=? AND localpart=? AND kind='device' AND json_extract(payload,'$.deviceId')=?",
     [deviceIncarnation, binding.localpart, deviceId],
@@ -190,18 +203,25 @@ export async function retainClientReceipt(
     binding.source,
   ];
   const [retained] = await conn.query(
-    'SELECT payload_hash,event_id FROM roaming_client_receipts WHERE pairing=? AND grant_revision=? AND localpart=? AND device_id=? AND device_incarnation=? AND endpoint=? AND txn_id=? AND source=?',
+    'SELECT payload_hash,event_id,status FROM roaming_client_receipts WHERE pairing=? AND grant_revision=? AND localpart=? AND device_id=? AND device_incarnation=? AND endpoint=? AND txn_id=? AND source=?',
     args,
   );
   if (retained) {
     if (
-      retained.payload_hash !== payloadHash || retained.event_id !== eventId
+      retained.payload_hash !== payloadHash || retained.event_id !== eventId ||
+      (retained.status !== 'prepared' && status !== retained.status)
     ) invalid();
+    if (retained.status !== status) {
+      await conn.execute(
+        'UPDATE roaming_client_receipts SET status=? WHERE pairing=? AND grant_revision=? AND localpart=? AND device_id=? AND device_incarnation=? AND endpoint=? AND txn_id=? AND source=?',
+        [status, ...args],
+      );
+    }
     return;
   }
   await conn.execute(
-    'INSERT INTO roaming_client_receipts VALUES(?,?,?,?,?,?,?,?,?,?)',
-    [...args, payloadHash, eventId],
+    'INSERT INTO roaming_client_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+    [...args, payloadHash, eventId, status],
   );
 }
 
@@ -212,14 +232,16 @@ export async function lookupClientReceipt(
   endpoint: string,
   txnId: string,
   payloadHash: string,
+  peerOnly = false,
 ) {
   const row = await deviceRow(conn, binding, device.deviceId);
   if (!row || row.generation !== device.generation) {
     throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'device no longer exists');
   }
   const [held] = await conn.query(
-    `SELECT payload_hash,event_id FROM roaming_client_receipts
+    `SELECT payload_hash,event_id,status,source FROM roaming_client_receipts
     WHERE pairing=? AND grant_revision=? AND localpart=? AND device_id=? AND device_incarnation=? AND endpoint=? AND txn_id=?
+    AND (?=0 OR source<>?)
     ORDER BY CASE WHEN source=? THEN 0 WHEN source='home' THEN 1 ELSE 2 END LIMIT 1`,
     [
       ...scope(binding),
@@ -227,6 +249,8 @@ export async function lookupClientReceipt(
       String(row.incarnation),
       endpoint,
       txnId,
+      peerOnly ? 1 : 0,
+      binding.source,
       binding.source,
     ],
   );
@@ -238,7 +262,34 @@ export async function lookupClientReceipt(
       'client transaction payload changed',
     );
   }
+  if (held.status === 'prepared') {
+    if (held.source === binding.source) return null;
+    throw new MatrixError(
+      503,
+      'M_UNAVAILABLE',
+      'peer is completing the original transaction',
+    );
+  }
+  if (held.status === 'rejected') {
+    throw new MatrixError(
+      403,
+      'M_FORBIDDEN',
+      'original transaction was rejected',
+    );
+  }
   return String(held.event_id);
+}
+
+export async function duplicateClientTransactions(conn: Conn, pairing: string) {
+  const [row] = await conn.query(
+    `SELECT COUNT(*) AS count FROM (
+      SELECT 1 FROM roaming_client_receipts WHERE pairing=? AND status='accepted'
+      GROUP BY grant_revision,localpart,device_id,device_incarnation,endpoint,txn_id
+      HAVING COUNT(DISTINCT event_id)>1
+    )`,
+    [pairing],
+  );
+  return Number(row?.count ?? 0);
 }
 
 async function installPublicEdit(
@@ -380,7 +431,7 @@ export async function captureDeviceCut(
     }
   }
   const receipts = (await conn.query(
-    `SELECT device_id,device_incarnation,endpoint,txn_id,payload_hash,event_id
+    `SELECT device_id,device_incarnation,endpoint,txn_id,payload_hash,event_id,status
     FROM roaming_client_receipts WHERE pairing=? AND grant_revision=? AND localpart=? AND source=?
     ORDER BY device_id,device_incarnation,endpoint,txn_id`,
     [...scope(binding), binding.source],
@@ -391,6 +442,7 @@ export async function captureDeviceCut(
     txnId: String(row.txn_id),
     payloadHash: String(row.payload_hash),
     eventId: String(row.event_id),
+    status: row.status as ClientReceipt['status'],
   }));
   return { edits, settled, through: edits.at(-1)?.sequence ?? after, receipts };
 }

@@ -188,6 +188,14 @@ async function compose(
           ? 'disconnected'
           : 'connected',
       wake: () => {},
+      peerReceiptHead: async (stream, received) => {
+        const source = other(side);
+        await cuts[source].publish(f.pairing);
+        return side === 'home'
+          ? (await client.pull(stream, received.sequence)).head
+          : (await f.hj.page(nodeId, 'out', stream, received.sequence, limits))
+            .head;
+      },
     });
     const hold = (publication: AccessPublication | null) =>
       publication && ({

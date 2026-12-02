@@ -117,6 +117,7 @@ export type PreparedRoamingAccess = {
     endpoint: string,
     txn: string,
     payload: string,
+    peerOnly?: boolean,
   ): Promise<string | null>;
   retainTransaction?(
     conn: Conn,
@@ -139,6 +140,7 @@ export type PreparedRoamingAccess = {
 export type RoamingAccessAuthority = {
   prepare(): Promise<PreparedRoamingAccess>;
   wake(): void;
+  requireTransactionCut?(device: DeviceIdentity): Promise<void>;
 };
 
 export async function markRoamingAccess(

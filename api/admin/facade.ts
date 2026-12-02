@@ -47,10 +47,33 @@ export function facadeOperations(
   deps: Dependencies,
 ): Record<string, Operation> {
   const operations: Record<string, Operation> = {
-    '/v1/facade/status': async () =>
-      deps.status
+    '/v1/facade/status': async () => {
+      const state = deps.status
         ? await deps.status()
-        : await (await deps.pairings()).status(),
+        : await (await deps.pairings()).status();
+      const owner = await deps.tenant?.();
+      const count = owner?.roamingDuplicateTransactions;
+      if (!count) return state;
+      if (Array.isArray(state)) {
+        return await Promise.all(state.map(async (pairing) => ({
+          ...pairing,
+          roamingDuplicateTransactions: await count(pairing.id),
+        })));
+      }
+      if (
+        state && typeof state === 'object' && 'pairings' in state &&
+        Array.isArray(state.pairings)
+      ) {
+        const pairings = await Promise.all(
+          state.pairings.map(async (pairing) => ({
+            ...pairing,
+            roamingDuplicateTransactions: await count(pairing.id),
+          })),
+        );
+        return { ...state, pairings };
+      }
+      return state;
+    },
   };
   if (deps.progress) {
     operations['/v1/facade/replication'] = async (body) => {

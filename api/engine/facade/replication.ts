@@ -148,6 +148,17 @@ function manifestOf(raw: unknown): ReplicaRoom {
   return value as unknown as ReplicaRoom;
 }
 
+// Room-only replication does not provision a tenant. That absence means
+// there is no selected roaming authority here, not that room export failed.
+async function roomAdmissionTenant(store: Store, self: string) {
+  try {
+    return await store.tenant(self);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+    return null;
+  }
+}
+
 export async function exportRoomReplica(
   store: Store,
   room: Room,
@@ -208,8 +219,8 @@ export async function exportRoomReplica(
     if (prior && manifest.cut === after) return null;
     const admissions: Record<string, unknown> = Object.create(null);
     if (reverse) {
-      const tenant = await store.tenant(self);
-      await tenant.tx(async (conn) => {
+      const tenant = await roomAdmissionTenant(store, self);
+      await tenant?.tx(async (conn) => {
         for (const event of manifest.events) {
           if (domainOf(event.sender) !== self) continue;
           const [held] = await conn.query(
@@ -682,7 +693,17 @@ export class RoomReplicas {
   ) {
     const { context, incarnation } = grant.body.transcript.body;
     const facade = grant.body.transcript.body.key;
-    const tenant = await this.store.tenant(this.self);
+    const tenant = await roomAdmissionTenant(this.store, this.self);
+    if (!tenant) {
+      if (Object.keys(admissions).length) {
+        throw new LinkError(
+          'LINK_UNAVAILABLE',
+          'room admission awaits tenant authority',
+          503,
+        );
+      }
+      return { omitted: new Set<string>(), admit: scopeAdmit };
+    }
     const fence = Object.keys(admissions).length
       ? roomAuthorityFence(tenant.path)
       : null;

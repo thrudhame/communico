@@ -605,6 +605,7 @@ export class RoamingCuts {
     readiness: ReplicaReadiness;
     status(): 'connected' | 'disconnected' | 'fenced';
     wake(): void;
+    peerReceiptHead?(stream: Stream, received: Cut): Promise<Cut>;
   }): RoamingAccessAuthority {
     const access = this.access;
     if (!access) throw new TypeError('roaming access selection is required');
@@ -639,6 +640,61 @@ export class RoamingCuts {
     }
     return {
       wake: links.wake,
+      requireTransactionCut: access.devices
+        ? async (device) => {
+          if (
+            !access.selected.has(device.localpart) ||
+            links.status() === 'disconnected'
+          ) return;
+          const grant = await this.grant(access.pairing);
+          const transcript = grant.body.transcript.body;
+          const peer = this.node ? 'home' : transcript.context.node;
+          const stream: Stream = {
+            source: peer,
+            incarnation: this.node ? access.pairing : transcript.incarnation,
+            stream: roamingStream(
+              `@${device.localpart}:${this.tenant.serverName}`,
+              grant.body.revision,
+              version,
+            ),
+          };
+          const db = await this.store.tenant(this.tenant.serverName);
+          const [bootstrap] = await db.query(
+            `SELECT record_hash FROM ${table} WHERE ${where} AND sequence=1 AND bootstrap_hash IS NOT NULL`,
+            [access.pairing, grant.body.revision, device.localpart, peer],
+          );
+          if (!bootstrap) return;
+          const unavailable = () =>
+            new MatrixError(
+              503,
+              'M_UNAVAILABLE',
+              'roaming transaction awaits peer receipt cut',
+            );
+          if (
+            links.status() === 'fenced' || !links.peerReceiptHead
+          ) throw unavailable();
+          const heads = await links.journal.heads(peer, 'in', stream);
+          let wanted: Cut;
+          try {
+            wanted = await links.peerReceiptHead(stream, heads.received);
+          } catch {
+            if (links.status() === 'disconnected') return;
+            throw unavailable();
+          }
+          if (wanted.sequence < heads.received.sequence) throw unavailable();
+          if (heads.applied.sequence < wanted.sequence) links.wake();
+          await this.applied(
+            links.journal,
+            peer,
+            'in',
+            stream,
+            access.pairing,
+            wanted,
+            String(bootstrap.record_hash),
+            () => {},
+          );
+        }
+        : undefined,
       prepare: async () => {
         const grant = await this.grant(access.pairing);
         const server = await this.store.server(),
@@ -775,7 +831,14 @@ export class RoamingCuts {
             if (!view) return;
             await recordRoomAdmission(conn, view, author, eventId);
           },
-          transactionResult: async (conn, device, endpoint, txn, payload) => {
+          transactionResult: async (
+            conn,
+            device,
+            endpoint,
+            txn,
+            payload,
+            peerOnly,
+          ) => {
             if (!access.devices || !await activated(conn, device.localpart)) {
               return null;
             }
@@ -795,6 +858,7 @@ export class RoamingCuts {
               endpoint,
               txn,
               payload,
+              peerOnly,
             );
           },
           retainTransaction: async (conn, device, result) => {
@@ -813,6 +877,7 @@ export class RoamingCuts {
               deviceId: device.deviceId,
               deviceIncarnation: String(mapping.incarnation),
             });
+            await capture(conn, device.localpart);
           },
           editDevice: async (conn, device, edit) => {
             if (!access.devices || !await activated(conn, device.localpart)) {

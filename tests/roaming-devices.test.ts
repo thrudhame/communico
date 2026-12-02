@@ -35,6 +35,7 @@ import { registerRoom } from '#engine/server/registry.ts';
 import { nodeId } from './support/roaming-pair.ts';
 import { LinkError, type LinkRecord } from '#engine/facade/protocol.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { facadeOperations } from '#root/api/admin/facade.ts';
 
 async function login(f: RoamingHttp, side: typeof sides[number], id: string) {
   const staged = f.waitForStage(side);
@@ -326,6 +327,160 @@ Deno.test('roaming room projection waits for device admission evidence', async (
       await room.home.tx((tx) => tx.events.getStatus(authored.eventId)),
       null,
     );
+  }, true);
+});
+
+for (const source of sides) {
+  Deno.test(`PAIR503: a connected switch from ${source} waits for the original room receipt`, async () => {
+    setRoomHooks({ project, register: registerRoom, enroll: () => {} });
+    await withRoamingHttp(async (f) => {
+      const id = 'IN_FLIGHT', destination = other(source);
+      const session = await hashToken(await login(f, 'home', id));
+      const room = await sharedRoom(f);
+      const endpoint = {
+        kind: 'send',
+        roomId: room.roomId,
+        eventType: 'm.room.message',
+      } as const;
+      const content = { msgtype: 'm.text', body: 'first submission' };
+      const payload = transactionPayload(content);
+      const device = (side: typeof sides[number]) =>
+        deviceIdentity(f[side].tenant, 'alice', id);
+      const retry = async (hash = payload) =>
+        await replayTransaction(
+          f[destination].tenant,
+          await device(destination),
+          endpoint,
+          'in-flight',
+          hash,
+        );
+      const first = f[source].tenant;
+      const staged = Promise.withResolvers<string>(),
+        release = Promise.withResolvers<void>();
+      const submission = transactionSubmission(
+        first,
+        await device(source),
+        endpoint,
+        'in-flight',
+        payload,
+        session,
+      )!;
+      const writing = acceptLocal(
+        room[source],
+        {
+          type: endpoint.eventType,
+          sender: room.user,
+          content,
+          origin_server_ts: 10,
+        },
+        first.signer(),
+        {
+          ...submission,
+          async confirm(receipt) {
+            staged.resolve(receipt.eventId);
+            await release.promise;
+            await submission.confirm?.(receipt);
+          },
+        },
+      );
+      const pending = async () => {
+        const error = await assertRejects(() => retry(), MatrixError);
+        assertEquals(error.status, 503);
+      };
+      const preparedId = await Promise.race([
+        staged.promise,
+        writing.then(() => {
+          throw new Error('missing prepared identity');
+        }),
+      ]);
+      try {
+        await pending(); // The peer claim exists, but has not arrived.
+        await f.receive(source);
+        await pending(); // Received is not applied.
+        await f.apply(source);
+        await f.ack(source);
+        await pending(); // Applying preparation does not return success.
+        const mismatch = await assertRejects(
+          () => retry(transactionPayload({ ...content, body: 'different' })),
+          MatrixError,
+        );
+        assertEquals(mismatch.status, 409);
+      } finally {
+        release.resolve();
+        await writing;
+      }
+      const original = await writing;
+      assertEquals(original.standing, 'accepted');
+      assertEquals(original.eventId, preparedId);
+      await pending(); // The completed result has not arrived either.
+      await f.receive(source);
+      await pending();
+      await f.apply(source);
+      await f.ack(source);
+      assertEquals(await retry(), original.eventId);
+      const mismatch = await assertRejects(
+        () => retry(transactionPayload({ ...content, body: 'different' })),
+        MatrixError,
+      );
+      assertEquals(mismatch.status, 409);
+    }, true);
+  });
+}
+
+Deno.test('PAIR503: disconnected duplicates remain accepted and count once after reconciliation', async () => {
+  setRoomHooks({ project, register: registerRoom, enroll: () => {} });
+  await withRoamingHttp(async (f) => {
+    const id = 'OFFLINE_TXN';
+    const session = await hashToken(await login(f, 'home', id));
+    const room = await sharedRoom(f);
+    const endpoint = {
+      kind: 'send',
+      roomId: room.roomId,
+      eventType: 'm.room.message',
+    } as const;
+    const content = { msgtype: 'm.text', body: 'sent during the partition' };
+    const payload = transactionPayload(content), txn = 'offline-txn';
+    const send = async (side: typeof sides[number], time: number) => {
+      const { tenant } = f[side];
+      const device = await deviceIdentity(tenant, 'alice', id);
+      assertEquals(
+        await replayTransaction(tenant, device, endpoint, txn, payload),
+        null,
+      );
+      const result = await acceptLocal(
+        room[side],
+        {
+          type: endpoint.eventType,
+          sender: room.user,
+          content,
+          origin_server_ts: time,
+        },
+        tenant.signer(),
+        transactionSubmission(tenant, device, endpoint, txn, payload, session)!,
+      );
+      assertEquals(result.standing, 'accepted');
+      return result.eventId;
+    };
+    const status = async (side: typeof sides[number]) => {
+      const result = await facadeOperations({
+        role: side === 'edge' ? 'facade' : 'home',
+        pairings: () =>
+          Promise.resolve(side === 'edge' ? f.pair.fp : f.pair.hp),
+        tenant: () => Promise.resolve(f[side].tenant),
+      })['/v1/facade/status']({});
+      return (result as { roamingDuplicateTransactions?: number }[])[0]
+        ?.roamingDuplicateTransactions;
+    };
+    await f.disconnect();
+    const home = await send('home', 100), edge = await send('edge', 200);
+    assert(home !== edge);
+    await f.reconnect();
+    for (const side of sides) await f.transfer(side);
+    assertEquals(await status('home'), 1);
+    assertEquals(await status('edge'), 1);
+    for (const side of sides) await f.transfer(side);
+    assertEquals(await status('home'), 1);
+    assertEquals(await status('edge'), 1);
   }, true);
 });
 
