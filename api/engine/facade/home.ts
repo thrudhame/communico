@@ -482,6 +482,19 @@ export async function startHomeLinks(
   return {
     dispatch: egress.dispatch.bind(egress),
     selectEdus: egress.selectEdus.bind(egress),
+    rotateTls: managedTls && (async () => {
+      const chosen = await selectedTlsPairing();
+      if (chosen?.state !== 'paired') {
+        throw new LinkError(
+          'TLS_AUTHORITY_CHANGED',
+          'managed TLS requires an active pairing',
+          409,
+        );
+      }
+      const intent = await managedTls.rotate(chosen.id, controller.signal);
+      workers.get(chosen.id)?.wake();
+      return intent;
+    }),
     tlsStatus: managedTls && (async () => {
       const node = settings.nodes[0];
       const chosen = await selectedTlsPairing();

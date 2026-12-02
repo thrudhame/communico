@@ -78,11 +78,7 @@ export function tlsOperations(
         listener: info?.listener ?? { ready: false, issue: null },
         active: inventory?.active ?? null,
         pending: inventory?.pending ?? null,
-        rotation: inventory?.active && inventory.pending
-          ? 'staged'
-          : inventory?.active && inventory.active.generation > 1
-          ? inventory.delivery === 'acknowledged' ? 'applied' : 'delivering'
-          : 'none',
+        rotation: inventory?.rotation ?? 'none',
         leaf,
         delivery: inventory?.delivery ?? 'none',
         nextRenewal,

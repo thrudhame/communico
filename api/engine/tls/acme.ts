@@ -74,6 +74,10 @@ type Attempt = IssuanceCut & {
 };
 type Binding = {
   attempt?: Attempt;
+  // A known candidate order may wait here while the serving key renews. No
+  // proof for a parked order is exposed and its CSR/order never regenerate.
+  parked?: Attempt;
+  candidateProblem?: { generation: number; code: string };
   issued?: { issue: number; account: string; id?: string; at?: number };
   ari?: {
     issue: number;
@@ -187,25 +191,33 @@ export class FacadeAcme {
         ? Number(account.retry_ms)
         : null;
       const paused = Boolean(account?.paused || binding.problem);
-      const next = binding.attempt?.poll ??
-        (ari && ari.issue === leaf?.issue && nextRenewal !== null
-          ? Math.min(ari.poll, nextRenewal)
-          : nextRenewal);
+      const nextCheck = ari && ari.issue === leaf?.issue && nextRenewal !== null
+        ? Math.min(ari.poll, nextRenewal)
+        : nextRenewal;
+      const next =
+        binding.attempt && leaf?.issue === binding.attempt.predecessor &&
+          binding.parked
+          ? binding.attempt.poll ?? nextCheck
+          : Math.min(binding.attempt?.poll ?? Infinity, nextCheck ?? Infinity);
       return {
         state: paused
           ? 'paused'
           : account?.problem
           ? 'retry'
-          : next !== null || binding.attempt
+          : (next !== null && Number.isFinite(next)) || binding.attempt
           ? 'scheduled'
           : 'idle',
         nextRenewal,
-        nextAttempt: paused ? null : caRetryAt ?? next,
+        nextAttempt: paused
+          ? null
+          : caRetryAt ?? (Number.isFinite(next) ? next : null),
         caRetryAt,
         lastSuccess: issued && issued.issue === leaf?.issue
           ? issued.at ?? null
           : null,
-        lastError: operatorProblem(binding.problem ?? account?.problem),
+        lastError: operatorProblem(
+          binding.problem ?? account?.problem ?? binding.candidateProblem?.code,
+        ),
       };
     });
   }
@@ -467,6 +479,10 @@ export class FacadeAcme {
         )
       );
     }
+    const replacing = installed &&
+      installed.receipt.generation !== cut.key.generation;
+    let working = binding.attempt?.key.generation;
+    let activeRecheck: number | undefined;
     try {
       const dir = await this.#wire.directory(signal);
       const account = registered?.account_url
@@ -522,16 +538,78 @@ export class FacadeAcme {
         }
       }
       if (binding.attempt && !binding.attempt.order) {
-        if (!await this.#recover(session, binding.attempt)) {
-          if (!binding.attempt.deferred) {
+        const recovered = await this.#recover(session, binding.attempt);
+        if (recovered !== true) {
+          // Do not start the other generation while the result of a prior
+          // newOrder is unknown: account order discovery is name-scoped.
+          if (!binding.attempt.deferred || (replacing && recovered !== false)) {
             throw new AcmeProblem('ambiguousOrder');
           }
           delete binding.attempt;
           await save();
         }
       }
+      let selected = cut;
+      if (
+        replacing &&
+        binding.attempt?.key.generation !== installed.receipt.generation &&
+        !binding.attempt?.chain
+      ) {
+        const timing = await this.#renewal(session, installed);
+        if (timing.due <= this.#now()) {
+          const serving = await custody.issuance(
+            grant,
+            installed.receipt.generation,
+          );
+          if (!serving || serving.predecessor !== installed.receipt.issue) {
+            throw tlsError('conflict');
+          }
+          if (binding.attempt) {
+            // The ambiguity check above guarantees a known order. Keep its
+            // exact CSR and poll state, but run only the serving renewal now.
+            if (binding.parked || !binding.attempt.order) {
+              throw tlsError('storage');
+            }
+            binding.parked = binding.attempt;
+            delete binding.attempt;
+            await save();
+            this.#hide();
+          }
+          selected = serving;
+        } else {
+          activeRecheck = Math.min(timing.due, timing.poll);
+        }
+      }
+      if (
+        !binding.attempt && binding.parked &&
+        selected.key.generation === cut.key.generation
+      ) {
+        const parked = binding.parked;
+        const predecessor = await custody.resumeCandidate(grant, parked);
+        if (predecessor !== undefined) {
+          binding.attempt = { ...parked, predecessor };
+          if (
+            parked.proof && (parked.proof.expires ?? Infinity) > this.#now()
+          ) {
+            await this.#show(pairings, grant, parked.proof, signer.thumbprint);
+          }
+        }
+        delete binding.parked;
+        await save();
+      }
       if (!binding.attempt) {
-        if (installed && installed.receipt.generation === cut.key.generation) {
+        working = selected.key.generation;
+        if (
+          replacing && selected === cut &&
+          binding.candidateProblem?.generation === working
+        ) {
+          return {
+            state: 'waiting',
+            retryAt: activeRecheck,
+            problem: binding.candidateProblem.code,
+          };
+        }
+        if (installed && !replacing) {
           const timing = await this.#renewal(session, installed);
           if (timing.due > this.#now()) {
             return {
@@ -542,15 +620,16 @@ export class FacadeAcme {
         }
         const current = binding.issued;
         const replaces =
-          ca.ari && current?.issue === installed?.receipt.issue &&
+          ca.ari && selected.key.generation === installed?.receipt.generation &&
+            current?.issue === installed?.receipt.issue &&
             current?.account === account.kid
             ? current.id
             : undefined;
-        const csr = await csrFor(cut.pkcs8, this.#name, signal);
+        const csr = await csrFor(selected.pkcs8, this.#name, signal);
         const before = await this.#list(ca);
         const attempt: Attempt = {
-          key: cut.key,
-          predecessor: cut.predecessor,
+          key: selected.key,
+          predecessor: selected.predecessor,
           csr,
           replaces,
           before,
@@ -559,6 +638,7 @@ export class FacadeAcme {
         await save(); // Durable before the possibly ambiguous POST.
         await this.#newOrder(session, attempt);
       }
+      working = binding.attempt.key.generation;
       const status = await this.#advance(session, binding.attempt);
       if (registered?.failures || registered?.problem) {
         await admitted((conn) =>
@@ -568,7 +648,10 @@ export class FacadeAcme {
           )
         );
       }
-      return status;
+      return activeRecheck === undefined ? status : {
+        ...status,
+        retryAt: Math.min(status.retryAt ?? Infinity, activeRecheck),
+      };
     } catch (error) {
       signal.throwIfAborted();
       const problem = error instanceof AcmeProblem
@@ -578,6 +661,19 @@ export class FacadeAcme {
         problem.code === 'invalidChain' || terminalProblem.has(problem.code)
       ) {
         this.#hide();
+        if (replacing && working === cut.key.generation) {
+          binding.candidateProblem = {
+            generation: working,
+            code: problem.code,
+          };
+          delete binding.attempt;
+          await save();
+          return {
+            state: 'waiting',
+            retryAt: activeRecheck,
+            problem: problem.code,
+          };
+        }
         binding.problem = problem.code;
         if (binding.attempt) delete binding.attempt.proof;
         await save();
@@ -688,10 +784,11 @@ export class FacadeAcme {
   }
 
   async #recover(session: Session, attempt: Attempt) {
-    if (!attempt.before) return false;
+    if (!attempt.before) return;
     const listed = await this.#list(session.ca);
     const candidates = listed?.filter((url) => !attempt.before!.includes(url));
-    if (candidates?.length !== 1) return false;
+    if (candidates?.length === 0) return false; // Proven not to exist.
+    if (candidates?.length !== 1) return;
     const order = json(await session.ca.post(candidates[0]));
     if (
       ['pending', 'ready'].includes(String(order.status)) &&
@@ -702,7 +799,6 @@ export class FacadeAcme {
       await session.save();
       return true;
     }
-    return false;
   }
 
   async #newOrder(session: Session, attempt: Attempt) {
@@ -914,6 +1010,12 @@ export class FacadeAcme {
       id,
       at: this.#now(),
     };
+    if (
+      session.binding.candidateProblem?.generation ===
+        session.binding.attempt?.key.generation
+    ) {
+      delete session.binding.candidateProblem;
+    }
     delete session.binding.attempt;
     delete session.binding.ari;
     await session.save();

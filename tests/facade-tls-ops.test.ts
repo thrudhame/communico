@@ -3,6 +3,8 @@ import { startAdmin } from '#root/api/admin/index.ts';
 import { adminCall } from '#tests/admin-client.ts';
 import { startHttp } from '#tests/http-app.ts';
 import { facadeProcess } from '#tests/helpers/facade-process.ts';
+import { fixtureLink } from '#tests/helpers/fixture-listeners.ts';
+import { pause } from '#tests/helpers/server-process.ts';
 import { facadeTls } from '#tests/support/facade-tls.ts';
 
 Deno.test('home reports disabled managed TLS and refuses rotation on its Unix socket only', async () => {
@@ -56,6 +58,96 @@ Deno.test('facade status is local and facade does not mount rotation', async () 
     assertEquals(status.body.result.mode, 'off');
     assertEquals((await adminCall(socket, 'facade/tls/rotate')).status, 404);
   } finally {
+    await edge?.dispose();
+    await tls.close();
+  }
+});
+
+Deno.test('paired home schedules one durable TLS key over its Unix socket without a CA', async () => {
+  const tls = await facadeTls();
+  const path = (side: string, ext: string) => `${tls.dir}/${side}.${ext}`;
+  const socket = path('home', 'sock');
+  const bundlefile = path('pair', 'json');
+  let edge: Awaited<ReturnType<typeof facadeProcess>> | undefined;
+  let home: Awaited<ReturnType<typeof facadeProcess>> | undefined;
+  const startHome = () =>
+    facadeProcess(path('home', 'toml'), 'federation: disabled');
+  try {
+    for (const role of ['home', 'facade']) {
+      await Deno.writeTextFile(
+        path(role, 'toml'),
+        `[server]\nname="logical.test"\nrole="${role}"\nport=0\n[store]\ndir="${tls.dir}/${role}"\n[media]\nroot="${tls.dir}/${role}-media"\n[admin]\nsocket="${
+          path(role, 'sock')
+        }"\n[federation]\nenabled=false\n[facade]\nphase="f2"\nnodeid="edge_a"\nurl="https://127.0.0.1:0"\nlinkport=0\nlinkcert="${
+          path(role, 'crt')
+        }"\nlinkkey="${path(role, 'key')}"\nlinkcacerts=["${
+          path('ca', 'crt')
+        }"]\npollseconds=1\nreconnectmaxseconds=1\n` +
+          (role === 'home'
+            ? `nodes=["edge_a"]\npairfile="${bundlefile}"\nacme="production"\n`
+            : ''),
+      );
+    }
+    // Leave the facade off for this local scheduling test: no ACME requests.
+    edge = await facadeProcess(
+      path('facade', 'toml'),
+      'facade: link/local admin ready',
+    );
+    const port = await edge.port('link');
+    await fixtureLink(path('home', 'toml'), port);
+    assertEquals(
+      (await adminCall(path('facade', 'sock'), 'facade/initialize')).status,
+      200,
+    );
+    home = await startHome();
+    const status = async () =>
+      (await adminCall(socket, 'facade/tls/status')).body.result;
+    const rotate = () => adminCall(socket, 'facade/tls/rotate');
+    const paired = await adminCall(socket, 'facade/pair', {
+      node: 'edge_a',
+      url: `https://127.0.0.1:${port}`,
+      facadePin: tls.facadePin,
+      expires: Date.now() + 60000,
+      bundlefile,
+    });
+    assertEquals(paired.status, 200);
+    assertEquals(
+      (await adminCall(path('facade', 'sock'), 'facade/accept', { bundlefile }))
+        .status,
+      200,
+    );
+    const deadline = Date.now() + 20000;
+    while ((await status()).pairing?.state !== 'paired') {
+      if (Date.now() >= deadline) {
+        throw new Error('home fixture did not enroll');
+      }
+      await pause(30);
+    }
+    await edge.dispose();
+    edge = undefined;
+
+    const replies = await Promise.all([rotate(), rotate()]);
+    for (const response of replies) {
+      assertEquals(
+        response.status,
+        200,
+        'paired home must durably schedule TLS rotation',
+      );
+    }
+    const intent = replies[0].body.result;
+    assertEquals(intent.generation, 1);
+    assertEquals(typeof intent.spkiSha256, 'string');
+    assertEquals(replies[1].body.result, intent);
+    assertEquals((await status()).pending, intent);
+    assertEquals((await status()).active, null);
+    await home.dispose();
+    home = await startHome();
+    const reopened = await rotate();
+    assertEquals(reopened.status, 200);
+    assertEquals(reopened.body.result, intent);
+    assertEquals((await status()).pending, intent);
+  } finally {
+    await home?.dispose();
     await edge?.dispose();
     await tls.close();
   }
