@@ -36,6 +36,17 @@ export class ManagedHttps {
     this.#binds = binds;
   }
 
+  status() {
+    const gen = this.#active;
+    const issue = gen && !gen.replacing && usable(gen)
+      ? gen.material.issue
+      : null;
+    return {
+      ready: issue !== null && gen?.servers.length === this.#binds.length,
+      issue,
+    };
+  }
+
   replace(material: ServingMaterial, authority: AbortSignal): Promise<boolean> {
     if (this.#closing || !usable({ material, authority })) {
       return Promise.resolve(false);

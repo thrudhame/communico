@@ -120,7 +120,7 @@ if (config().server.role === 'facade') {
       await links.close();
       await closeApp();
     };
-    admin = await startAdmin(app, undefined, lifetime);
+    admin = await startAdmin(app, undefined, lifetime, links);
   } catch (error) {
     await closeStore();
     throw error;

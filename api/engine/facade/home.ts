@@ -104,6 +104,7 @@ export async function startHomeLinks(
   });
   const journal = new Journal(app.server, LINK_SUPPORTED);
   const controller = new AbortController();
+  const exchanges = new Map<string, { at?: number; failed?: boolean }>();
   const workers = new Map<string, ReturnType<typeof startHomeLinkWorker>>();
   const exports = new Map<string, ReturnType<typeof startRoomExports>>();
   const publicExports = new Map<
@@ -266,7 +267,17 @@ export async function startHomeLinks(
         client,
         journal,
         exchangeTls: managedTls &&
-          ((profile, signal) => managedTls.reconcile(client, profile, signal)),
+          (async (profile, signal) => {
+            try {
+              await managedTls.reconcile(client, profile, signal);
+              exchanges.set(id, { at: Date.now() });
+            } catch (error) {
+              if (!signal.aborted) {
+                exchanges.set(id, { at: exchanges.get(id)?.at, failed: true });
+              }
+              throw error;
+            }
+          }),
         activity: settings.phase === 'f2'
           ? new ActivityExchange(app.store, app.tenant, pairings)
           : undefined,
@@ -462,9 +473,41 @@ export async function startHomeLinks(
   const timer = setInterval(() => void scan(), settings.pollseconds * 1000);
   await scan();
   let closed: Promise<void> | undefined;
+  const selectedTlsPairing = async () => {
+    const node = settings.nodes[0];
+    const rows = (await pairings.status()).filter((row) => row.node === node);
+    return rows.find(({ state }) => state === 'paired') ??
+      rows.find(({ state }) => state !== 'revoked') ?? rows[0];
+  };
   return {
     dispatch: egress.dispatch.bind(egress),
     selectEdus: egress.selectEdus.bind(egress),
+    tlsStatus: managedTls && (async () => {
+      const node = settings.nodes[0];
+      const chosen = await selectedTlsPairing();
+      if (!chosen) return { node };
+      const { id, state } = chosen;
+      const pairing = { id, state };
+      if (state !== 'paired') return { node, pairing };
+      const { grant } = await pairings.connection(id);
+      if (!grant) return { node };
+      const exchange = exchanges.get(id);
+      try {
+        return {
+          node,
+          pairing,
+          linkReady: workers.has(id),
+          lastExchange: exchange?.at,
+          error: exchange?.failed ? 'link' as const : undefined,
+          inventory: await managedTls.inventory(grant),
+        };
+      } catch (error) {
+        if (
+          error instanceof LinkError && error.code === 'TLS_AUTHORITY_CHANGED'
+        ) return { node };
+        return { node, pairing, error: 'bindingOrStorage' as const };
+      }
+    }),
     close() {
       return closed ??= (async () => {
         clearInterval(timer);

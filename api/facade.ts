@@ -3,6 +3,7 @@ import { adminSocket } from '#engine/config.ts';
 import { openFacadeRuntime } from '#engine/facade/runtime.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
 import { facadeOperations } from './admin/facade.ts';
+import { tlsOperations } from './admin/facade-tls.ts';
 import { reportOperations } from './admin/reports.ts';
 import { operationHandler } from './admin/handler.ts';
 import { startAdminHandler } from './admin/socket.ts';
@@ -211,6 +212,13 @@ export async function startFacade(
     });
     const admin = await startAdminHandler(
       operationHandler({
+        ...tlsOperations(
+          'facade',
+          profile,
+          managed?.status,
+          undefined,
+          config().federation.enabled,
+        ),
         ...reportOperations({ server: runtime.server }),
         ...facadeOperations({
           role: 'facade',

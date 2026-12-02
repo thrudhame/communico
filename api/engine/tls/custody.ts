@@ -7,6 +7,7 @@ import type { Grant, Pairings } from '#engine/facade/pairing.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
 import { Admission } from '#engine/store/admission.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
+import { lifetime } from './certificates.ts';
 import {
   chainBytes,
   generateServingKey,
@@ -181,6 +182,21 @@ type Client = {
 };
 
 export type IssuanceCut = { key: KeyReceipt; predecessor: number };
+
+type PublicKey = { generation: number; spkiSha256: string };
+export type TlsInventory = {
+  active: PublicKey | null;
+  pending: PublicKey | null;
+  leaf: {
+    issue: number;
+    issuer: string;
+    serial: string;
+    notBefore: number;
+    expires: number;
+    fallbackRenewal: number;
+  } | null;
+  delivery: 'none' | 'pending' | 'acknowledged';
+};
 
 declare const validatedServingMaterial: unique symbol;
 export type ServingMaterial = Readonly<{
@@ -717,6 +733,64 @@ export class ManagedTls {
       grant,
       (conn) => state(conn, scope),
     );
+  }
+
+  /** Read-only, public certificate data only; never return a raw work row,
+   * key receipt, chain or private file to the admin adapter. */
+  async inventory(grant: Grant): Promise<TlsInventory> {
+    const scope = this.#scope(grant);
+    return await this.#serial(async () => {
+      const { held, active, pending, receipt } = await this.options.pairings
+        .withTlsGrant(grant, async (conn) => {
+          const held = await state(conn, scope);
+          const key = async (
+            generation?: number,
+          ): Promise<PublicKey | null> => {
+            if (!generation) return null;
+            const found = await keyFor(conn, scope, generation);
+            if (!found) throw tlsError('storage');
+            return { generation, spkiSha256: found.keyId };
+          };
+          return {
+            held,
+            active: await key(held?.active),
+            pending: await key(held?.pending),
+            receipt: held?.installed
+              ? await issueFor(conn, scope, held.installed)
+              : undefined,
+          };
+        });
+      if (held?.installed && !receipt) throw tlsError('storage');
+      let leaf: TlsInventory['leaf'] = null;
+      if (receipt) {
+        const chain = await this.#files.chain(receipt.chainDigest);
+        const cert = new X509Certificate(chain.leaf);
+        const { notBefore, expires, fallback } = lifetime(cert);
+        leaf = {
+          issue: receipt.issue,
+          // Escape control characters in the public issuer DN for CLI output.
+          issuer: cert.issuer.replaceAll('\n', ', '),
+          serial: cert.serialNumber,
+          notBefore,
+          expires,
+          fallbackRenewal: fallback,
+        };
+        await this.options.pairings.withTlsGrant(
+          grant,
+          () => Promise.resolve(),
+        );
+      }
+      return {
+        active,
+        pending,
+        leaf,
+        delivery: !receipt
+          ? 'none'
+          : held?.acknowledged === receipt.issue
+          ? 'acknowledged'
+          : 'pending',
+      };
+    });
   }
 
   /** No deletion outside the owner, and no process-wide teardown on revoke. */

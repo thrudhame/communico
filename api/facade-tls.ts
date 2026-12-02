@@ -2,6 +2,9 @@ import { config } from '#engine/config.ts';
 import type { openFacadeRuntime } from '#engine/facade/runtime.ts';
 import { FacadeAcme } from '#engine/tls/acme.ts';
 import type { TlsProfile } from '#engine/tls/wire.ts';
+import { pairingStatus } from '#engine/facade/pairing.ts';
+import { LinkError } from '#engine/facade/protocol.ts';
+import type { TlsObservation } from './admin/facade-tls.ts';
 import { ManagedHttps } from './managed-https.ts';
 
 export type FacadeTlsFixture = {
@@ -48,7 +51,7 @@ export async function startFacadeTls(
     priorProblem = cause;
     console.warn(`facade managed HTTPS: ${cause}`);
   };
-  let priorProblem: string | undefined;
+  let priorProblem: 'bind' | 'drain' | 'material' | undefined;
   const https = new ManagedHttps(
     managedFacadeBinds(
       fixture?.https ?? { hostname: '::', port: 443 },
@@ -119,6 +122,44 @@ export async function startFacadeTls(
   })();
   let closing: Promise<void> | undefined;
   return {
+    async status(): Promise<TlsObservation> {
+      const bindings = await pairingStatus(runtime.server);
+      const selected = bindings.find((row) => row.state === 'paired') ??
+        bindings[0];
+      const result: TlsObservation = {
+        node: selected?.node ?? config().facade.nodeid,
+        pairing: selected && { id: selected.id, state: selected.state },
+        linkReady: !!selected && selected.state === 'paired',
+        listener: https.status(),
+        error: priorProblem ?? (acme ? undefined : 'challengeBind'),
+      };
+      try {
+        const authority = await runtime.currentTls();
+        if (
+          !authority ||
+          authority.grant.body.transcript.body.context.id !== selected?.id
+        ) return result;
+        const { custody, grant, pairings } = authority;
+        result.inventory = await custody.inventory(grant);
+        result.schedule = await acme?.operatorStatus(
+          grant,
+          pairings,
+          result.inventory.leaf,
+        );
+      } catch (error) {
+        if (
+          error instanceof LinkError && error.code === 'TLS_AUTHORITY_CHANGED'
+        ) {
+          // Do not report material from an authority retired during the read.
+          result.pairing = undefined;
+          result.linkReady = false;
+          result.inventory = undefined;
+        } else {
+          result.error = 'bindingOrStorage';
+        }
+      }
+      return result;
+    },
     close: () =>
       closing ??= (async () => {
         const drain = https.close().finally(() => controller.abort());

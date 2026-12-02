@@ -74,7 +74,7 @@ type Attempt = IssuanceCut & {
 };
 type Binding = {
   attempt?: Attempt;
-  issued?: { issue: number; account: string; id?: string };
+  issued?: { issue: number; account: string; id?: string; at?: number };
   ari?: {
     issue: number;
     poll: number;
@@ -103,6 +103,38 @@ type Status = {
   problem?: string;
 };
 
+const operatorProblems = [
+  'accountNotValid',
+  'ambiguousOrder',
+  'badCSR',
+  'bindingOrStorage',
+  'caa',
+  'connection',
+  'dns',
+  'incorrectResponse',
+  'invalidChain',
+  'invalidResponse',
+  'rateLimited',
+  'rejectedIdentifier',
+  'server',
+  'transport',
+  'unauthorized',
+  'userActionRequired',
+] as const;
+function operatorProblem(value: unknown) {
+  if (!value) return null;
+  return operatorProblems.find((code) => code === value) ?? 'server';
+}
+
+export type AcmeStatus = {
+  state: 'idle' | 'scheduled' | 'retry' | 'paused';
+  nextRenewal: number | null;
+  nextAttempt: number | null;
+  caRetryAt: number | null;
+  lastSuccess: number | null;
+  lastError: ReturnType<typeof operatorProblem>;
+};
+
 /** Facade-only issuance owner. A step keeps no transaction open across CA I/O.
  * Persisted cuts name the exact serving key and the exact CSR, even when the
  * caller reopens the role or offers a different generation in the meantime. */
@@ -126,6 +158,57 @@ export class FacadeAcme {
   readonly #name: string;
   readonly #environment: 'production' | 'staging';
   readonly #now: () => number;
+
+  /** Durable scheduler projection; does not create an account, issue a
+   * request, or expose work JSON, CA URLs, account IDs or proofs. */
+  async operatorStatus(
+    grant: Grant,
+    pairings: Pairings,
+    leaf: { issue: number; fallbackRenewal: number } | null,
+  ): Promise<AcmeStatus> {
+    return await pairings.withTlsGrant(grant, async (conn) => {
+      const [held] = await conn.query(
+        'SELECT grant_hash,work_json FROM facade_acme_bindings WHERE pairing=? AND environment=?',
+        [grant.body.transcript.body.context.id, this.#environment],
+      );
+      const [account] = await conn.query(
+        'SELECT retry_ms,paused,problem FROM facade_acme_accounts WHERE environment=?',
+        [this.#environment],
+      );
+      if (held && held.grant_hash !== tlsBinding(grant).grant) {
+        throw tlsError('storage');
+      }
+      const binding: Binding = held ? JSON.parse(String(held.work_json)) : {};
+      const ari = binding.ari;
+      const issued = binding.issued;
+      const nextRenewal = (ari && ari.issue === leaf?.issue ? ari.due : null) ??
+        leaf?.fallbackRenewal ?? null;
+      const caRetryAt = Number(account?.retry_ms) > this.#now()
+        ? Number(account.retry_ms)
+        : null;
+      const paused = Boolean(account?.paused || binding.problem);
+      const next = binding.attempt?.poll ??
+        (ari && ari.issue === leaf?.issue && nextRenewal !== null
+          ? Math.min(ari.poll, nextRenewal)
+          : nextRenewal);
+      return {
+        state: paused
+          ? 'paused'
+          : account?.problem
+          ? 'retry'
+          : next !== null || binding.attempt
+          ? 'scheduled'
+          : 'idle',
+        nextRenewal,
+        nextAttempt: paused ? null : caRetryAt ?? next,
+        caRetryAt,
+        lastSuccess: issued && issued.issue === leaf?.issue
+          ? issued.at ?? null
+          : null,
+        lastError: operatorProblem(binding.problem ?? account?.problem),
+      };
+    });
+  }
 
   private constructor(private readonly options: Options) {
     const { name, environment } = options.profile;
@@ -825,7 +908,12 @@ export class FacadeAcme {
     leaf: string,
   ): Promise<Status> {
     const id = await renewalId(leaf, session.signal);
-    session.binding.issued = { issue, account: session.ca.account.kid, id };
+    session.binding.issued = {
+      issue,
+      account: session.ca.account.kid,
+      id,
+      at: this.#now(),
+    };
     delete session.binding.attempt;
     delete session.binding.ari;
     await session.save();

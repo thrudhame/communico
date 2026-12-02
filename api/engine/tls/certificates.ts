@@ -133,11 +133,13 @@ export function pemChain(text: string): Chain {
   }
 }
 
-export function lifetime(pem: string) {
-  const cert = new X509Certificate(pem);
+export function lifetime(pem: string | X509Certificate) {
+  const cert = typeof pem === 'string' ? new X509Certificate(pem) : pem;
   const expires = Date.parse(cert.validTo);
-  const length = expires - Date.parse(cert.validFrom);
+  const notBefore = Date.parse(cert.validFrom);
+  const length = expires - notBefore;
   return {
+    notBefore,
     expires,
     fallback: Math.floor(expires - length / (length < 10 * DAY ? 2 : 3)),
   };
