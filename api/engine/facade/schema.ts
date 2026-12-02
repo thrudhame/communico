@@ -12,3 +12,7 @@ CREATE TABLE domain_conflicts(semantic_key TEXT NOT NULL,operation_id TEXT NOT N
 export const PUBLICATION_DOMAIN_SQL = `
 CREATE TABLE publication_domain(singleton INTEGER PRIMARY KEY CHECK(singleton=1),node TEXT NOT NULL,incarnation TEXT NOT NULL,domain TEXT NOT NULL);
 `;
+
+export const ROAMING_CUT_SQL = `
+CREATE TABLE roaming_link_cuts(pairing TEXT NOT NULL,grant_revision INTEGER NOT NULL,localpart TEXT NOT NULL,source TEXT NOT NULL,sequence INTEGER NOT NULL,signed_json TEXT NOT NULL,record_hash TEXT,bootstrap_hash TEXT,PRIMARY KEY(pairing,grant_revision,localpart,source,sequence));
+`;

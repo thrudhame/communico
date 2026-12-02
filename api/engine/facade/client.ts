@@ -20,6 +20,7 @@ import {
   type DomainReaderVersion,
   EGRESS_NEVER_GRANTED_CAPABILITY,
   integer,
+  isRoamingStream,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
   LINK_VERSION,
@@ -31,8 +32,10 @@ import {
   negotiate,
   object,
   recordOf,
+  ROAMING_CAPABILITY,
   type Stream,
   streamOf,
+  supportsRoaming,
   text,
 } from './protocol.ts';
 import { LINK_PREFIX, LinkClient, type LinkTls } from './transport.ts';
@@ -46,6 +49,7 @@ export type Hello = {
   exportAcks: Heads[];
   mediaCopy?: true;
   mediaWants?: true;
+  roaming?: true;
 };
 export type Cuts = { received: Cut; applied: Cut };
 
@@ -80,6 +84,7 @@ export async function openJournalClient(
   pairings: Pairings,
   id: string,
   tls: LinkTls,
+  readers: readonly Capability[] = LINK_SUPPORTED,
 ): Promise<JournalClient> {
   const peer = await pairings.connection(id);
   if (peer.state !== 'paired' || !peer.grant) {
@@ -112,6 +117,7 @@ export async function openJournalClient(
         );
       }
     },
+    readers,
   );
 }
 
@@ -143,6 +149,7 @@ export class JournalClient {
       revision: number;
     },
     private readonly authorized: () => Promise<void>,
+    private readonly readers: readonly Capability[] = LINK_SUPPORTED,
   ) {}
 
   private envelope() {
@@ -150,6 +157,9 @@ export class JournalClient {
       protocol: LINK_VERSION,
       server: this.peer.server,
       required: LINK_CAPABILITIES,
+      ...(supportsRoaming(this.readers)
+        ? { supported: [ROAMING_CAPABILITY] }
+        : {}),
       source: 'home',
       incarnation: this.peer.pairing,
       pairing: this.peer.pairing,
@@ -158,7 +168,7 @@ export class JournalClient {
 
   private response(raw: unknown): Record<string, unknown> {
     const value = object(raw);
-    negotiate(value, this.peer.server, LINK_SUPPORTED);
+    negotiate(value, this.peer.server, this.readers);
     if (
       value.source !== this.peer.node ||
       value.incarnation !== this.peer.incarnation ||
@@ -192,8 +202,20 @@ export class JournalClient {
     route: string,
     fields: Record<string, unknown> | undefined,
     signal?: AbortSignal,
+    stream?: Stream,
   ) {
     await this.authorized();
+    const roaming = stream !== undefined && isRoamingStream(stream);
+    const envelope = this.envelope();
+    if (roaming) {
+      if (!supportsRoaming(this.readers)) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'roaming reader unavailable',
+        );
+      }
+      envelope.required = [...LINK_CAPABILITIES, ROAMING_CAPABILITY];
+    }
     const response = await this.wire.fetch(
       LINK_PREFIX + route,
       fields
@@ -201,11 +223,11 @@ export class JournalClient {
           method: 'POST',
           signal,
           headers: { 'content-type': 'application/json' },
-          body: canonicalJson({ ...this.envelope(), ...fields }),
+          body: canonicalJson({ ...envelope, ...fields }),
         }
         : {
           signal,
-          headers: { 'x-communico-link': canonicalJson(this.envelope()) },
+          headers: { 'x-communico-link': canonicalJson(envelope) },
         },
     );
     const raw = await response.json().catch(() => {
@@ -220,7 +242,14 @@ export class JournalClient {
         response.status,
       );
     }
-    return this.response(raw);
+    const value = this.response(raw);
+    if (roaming && !supportsRoaming(value.required)) {
+      throw new LinkError(
+        'LINK_CAPABILITY_MISMATCH',
+        'roaming response not negotiated',
+      );
+    }
+    return value;
   }
 
   async hello(signal?: AbortSignal): Promise<Hello> {
@@ -256,6 +285,17 @@ export class JournalClient {
       const entry = object(raw);
       return { type: text(entry.type), version: integer(entry.version, 1) };
     });
+    const roaming = supportsRoaming(this.readers) && supportsRoaming(readers);
+    if (
+      !roaming && [hello.incoming, hello.outgoing, hello.exportAcks].some(
+        (streams) => streams.some(isRoamingStream),
+      )
+    ) {
+      throw new LinkError(
+        'LINK_CAPABILITY_MISMATCH',
+        'unnegotiated roaming hello',
+      );
+    }
     // A concurrent hello started before the reader upgraded may arrive late.
     const supports = (cap: Capability) =>
       readers.some((entry) =>
@@ -279,6 +319,7 @@ export class JournalClient {
     );
     return {
       ...hello,
+      ...(roaming ? { roaming: true } as const : {}),
       ...(mediaCopy ? { mediaCopy: true } as const : {}),
       ...(mediaWants ? { mediaWants: true } as const : {}),
     };
@@ -421,6 +462,7 @@ export class JournalClient {
         '&after=' + integer(after),
       undefined,
       signal,
+      stream,
     );
     const page = object(value.page);
     const records = list(page.records).map((raw) => {
@@ -455,19 +497,25 @@ export class JournalClient {
     head?: Cut,
   ): Promise<Acknowledgement> {
     this.stream(stream, true);
-    const value = await this.call('records', {
-      required: [...new Map([
-        ...LINK_CAPABILITIES,
-        ...records.map(recordOf).map(({ type, version }) => ({
-          type,
-          version,
-        })),
-      ].map((item) => [`${item.type}/${item.version}`, item])).values()],
-      stream: streamOf(stream),
-      records,
-      after: cutOf(after),
-      ...(head ? { head: cutOf(head) } : {}),
-    }, signal);
+    const value = await this.call(
+      'records',
+      {
+        required: [...new Map([
+          ...LINK_CAPABILITIES,
+          ...(isRoamingStream(stream) ? [ROAMING_CAPABILITY] : []),
+          ...records.map(recordOf).map(({ type, version }) => ({
+            type,
+            version,
+          })),
+        ].map((item) => [`${item.type}/${item.version}`, item])).values()],
+        stream: streamOf(stream),
+        records,
+        after: cutOf(after),
+        ...(head ? { head: cutOf(head) } : {}),
+      },
+      signal,
+      stream,
+    );
     return acknowledgement(value.ack);
   }
 
@@ -481,6 +529,7 @@ export class JournalClient {
       'ack',
       { stream: streamOf(stream), ...ack },
       signal,
+      stream,
     );
     const confirmed = cuts(value.ack);
     if (

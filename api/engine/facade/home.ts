@@ -19,9 +19,11 @@ import { HomeEgress } from './home-egress.ts';
 import { dispatchBatch } from '#engine/federation/sender.ts';
 import { transactionDependencies } from '#engine/federation/dependencies.ts';
 import {
+  isRoamingStream,
   LINK_SUPPORTED,
   LinkError,
   object,
+  ROAMING_CAPABILITY,
   type Stream,
   text,
 } from './protocol.ts';
@@ -40,6 +42,7 @@ import { MembershipOperations, startMembershipExports } from './membership.ts';
 import { ActivityExchange } from './activity.ts';
 import { HomeMediaCopies } from './media-copy.ts';
 import { HomeMediaWants } from './media-wants.ts';
+import { RoamingCuts } from './roaming.ts';
 
 export async function startHomeLinks(
   app: App,
@@ -89,7 +92,10 @@ export async function startHomeLinks(
     app.tenant.publicB64,
     certificatePin(tls.cert),
   );
-  const journal = new Journal(app.server, LINK_SUPPORTED);
+  const readers = LINK_SUPPORTED.filter((entry) =>
+    settings.phase === 'f2' || entry.type !== ROAMING_CAPABILITY.type
+  );
+  const journal = new Journal(app.server, readers);
   const controller = new AbortController();
   const workers = new Map<string, ReturnType<typeof startHomeLinkWorker>>();
   const exports = new Map<string, ReturnType<typeof startRoomExports>>();
@@ -112,6 +118,7 @@ export async function startHomeLinks(
   const memberships = new MembershipOperations(app.store, app.tenant, pairings);
   const domains = new DomainOperations(app.store, app.tenant, pairings);
   const devices = new DeviceOperations(app.store, app.tenant, pairings);
+  const roaming = new RoamingCuts(app.store, app.tenant, pairings);
   const toDevice = new ToDeviceOperations(app.store, app.tenant, pairings);
   const roomReplicas = new RoomReplicas(
     app.store,
@@ -127,7 +134,12 @@ export async function startHomeLinks(
       if (binding.state !== 'paired') continue;
       const connection = await pairings.connection(binding.id);
       if (connection.grant?.body.transcript.body.key.keyId !== keyId) continue;
-      const client = await openJournalClient(pairings, binding.id, tls);
+      const client = await openJournalClient(
+        pairings,
+        binding.id,
+        tls,
+        readers,
+      );
       return await client.signKeyDocument(document, controller.signal);
     }
     throw new LinkError(
@@ -232,7 +244,7 @@ export async function startHomeLinks(
       undefined,
       (error) => failed(node, error),
     );
-    const client = await openJournalClient(pairings, id, tls);
+    const client = await openJournalClient(pairings, id, tls, readers);
     if (controller.signal.aborted) return;
     if (settings.phase === 'f2') {
       await exportOwnerControl(app.store, app.tenant, pairings, id);
@@ -280,6 +292,12 @@ export async function startHomeLinks(
         notify: settings.notify as 'websocket' | 'sse' | 'poll',
         pollseconds: settings.pollseconds,
         reconnectmaxseconds: settings.reconnectmaxseconds,
+        verifyRoaming: settings.phase === 'f2'
+          ? (records) => roaming.verify(id, records)
+          : undefined,
+        publishRoaming: settings.phase === 'f2'
+          ? () => roaming.publish(id)
+          : undefined,
         apply: (stream) =>
           stream.stream.startsWith('ingress:')
             ? ingress.apply(journal, stream)
@@ -289,6 +307,8 @@ export async function startHomeLinks(
             ? domains.apply(journal, stream, id)
             : settings.phase === 'f2' && isKeyStream(stream)
             ? devices.apply(journal, stream, id)
+            : settings.phase === 'f2' && isRoamingStream(stream)
+            ? roaming.apply(journal, stream, id)
             : settings.phase === 'f2' && isToDeviceStream(stream)
             ? toDevice.apply(journal, stream, id)
             : settings.phase === 'f2' && stream.stream.startsWith('membership:')
