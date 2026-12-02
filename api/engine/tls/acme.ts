@@ -25,14 +25,13 @@ const route = '/.well-known/acme-challenge/';
 const owners = new WeakSet<Database>();
 const terminalAuth = new Set(['invalid', 'deactivated', 'expired', 'revoked']);
 const terminalProblem = new Set([
-  'dns',
   'caa',
-  'connection',
   'incorrectResponse',
   'unauthorized',
   'rejectedIdentifier',
   'badCSR',
 ]);
+const reachabilityProblem = new Set(['dns', 'connection']);
 const pollDefault = 1000;
 
 type Testing = {
@@ -71,6 +70,7 @@ type Attempt = IssuanceCut & {
   poll?: number;
   chain?: Chain;
   deferred?: boolean;
+  uncertainRetryAt?: number;
 };
 type Binding = {
   attempt?: Attempt;
@@ -87,6 +87,7 @@ type Binding = {
     end?: number;
   };
   problem?: string;
+  uncertainOrderRetries?: number;
 };
 type Session = Authority & {
   grant: Grant;
@@ -137,6 +138,7 @@ export type AcmeStatus = {
   caRetryAt: number | null;
   lastSuccess: number | null;
   lastError: ReturnType<typeof operatorProblem>;
+  uncertainOrderRetries: number;
 };
 
 /** Facade-only issuance owner. A step keeps no transaction open across CA I/O.
@@ -168,7 +170,7 @@ export class FacadeAcme {
   async operatorStatus(
     grant: Grant,
     pairings: Pairings,
-    leaf: { issue: number; fallbackRenewal: number } | null,
+    leaf: { issue: number; expires: number; fallbackRenewal: number } | null,
   ): Promise<AcmeStatus> {
     return await pairings.withTlsGrant(grant, async (conn) => {
       const [held] = await conn.query(
@@ -185,7 +187,10 @@ export class FacadeAcme {
       const binding: Binding = held ? JSON.parse(String(held.work_json)) : {};
       const ari = binding.ari;
       const issued = binding.issued;
-      const nextRenewal = (ari && ari.issue === leaf?.issue ? ari.due : null) ??
+      const nextRenewal = (ari && ari.issue === leaf?.issue &&
+          ari.due !== undefined && ari.due < (leaf?.expires ?? Infinity)
+        ? ari.due
+        : null) ??
         leaf?.fallbackRenewal ?? null;
       const caRetryAt = Number(account?.retry_ms) > this.#now()
         ? Number(account.retry_ms)
@@ -208,9 +213,11 @@ export class FacadeAcme {
           ? 'scheduled'
           : 'idle',
         nextRenewal,
-        nextAttempt: paused
-          ? null
-          : caRetryAt ?? (Number.isFinite(next) ? next : null),
+        nextAttempt: paused ? null : caRetryAt ??
+          (binding.attempt?.order
+            ? undefined
+            : binding.attempt?.uncertainRetryAt) ??
+          (Number.isFinite(next) ? next : null),
         caRetryAt,
         lastSuccess: issued && issued.issue === leaf?.issue
           ? issued.at ?? null
@@ -218,6 +225,7 @@ export class FacadeAcme {
         lastError: operatorProblem(
           binding.problem ?? account?.problem ?? binding.candidateProblem?.code,
         ),
+        uncertainOrderRetries: binding.uncertainOrderRetries ?? 0,
       };
     });
   }
@@ -291,6 +299,25 @@ export class FacadeAcme {
 
   get challengePort() {
     return this.#http.addr.port;
+  }
+
+  async resume(): Promise<{ resumed: boolean }> {
+    const { signal } = this.#lifetime;
+    signal.throwIfAborted();
+    await this.#active;
+    const authority = await this.options.authority();
+    if (!authority) throw tlsError('authority');
+    const affected = await authority.pairings.withTlsGrant(
+      authority.grant,
+      (conn) =>
+        conn.execute(
+          `UPDATE facade_acme_accounts SET paused=0,retry_ms=0,failures=0,problem=NULL
+        WHERE environment=? AND directory=? AND paused=1`,
+          [this.#environment, this.#wire.endpoint],
+        ),
+      signal,
+    );
+    return { resumed: affected === 1 };
   }
 
   step(grant: Grant, authority: Authority): Promise<Status> {
@@ -542,15 +569,42 @@ export class FacadeAcme {
         }
       }
       if (binding.attempt && !binding.attempt.order) {
-        const recovered = await this.#recover(session, binding.attempt);
+        const attempt = binding.attempt;
+        working = attempt.key.generation;
+        const recovered = await this.#recover(session, attempt);
         if (recovered !== true) {
-          // Do not start the other generation while the result of a prior
-          // newOrder is unknown: account order discovery is name-scoped.
-          if (!binding.attempt.deferred || (replacing && recovered !== false)) {
+          if (installed) {
+            // Keep the exact CSR and generation. Account discovery is
+            // name-scoped and cannot safely distinguish simultaneous keys.
+            const timing = await this.#renewal(session, installed);
+            const retry = attempt.uncertainRetryAt ??
+              this.#uncertainRetry(timing, this.#now());
+            if (recovered !== false && this.#now() < retry) {
+              attempt.uncertainRetryAt = retry;
+              await save();
+              return {
+                state: 'retry',
+                retryAt: retry,
+                problem: 'ambiguousOrder',
+              };
+            }
+            attempt.before = await this.#list(ca);
+            attempt.uncertainRetryAt = this.#uncertainRetry(
+              timing,
+              this.#now(),
+            );
+            if (recovered !== false) {
+              binding.uncertainOrderRetries =
+                (binding.uncertainOrderRetries ?? 0) + 1;
+            }
+            await save();
+            await this.#newOrder(session, attempt);
+          } else if (!attempt.deferred) {
             throw new AcmeProblem('ambiguousOrder');
+          } else {
+            delete binding.attempt;
+            await save();
           }
-          delete binding.attempt;
-          await save();
         }
       }
       let selected = cut;
@@ -638,6 +692,10 @@ export class FacadeAcme {
           replaces,
           before,
         };
+        if (installed) {
+          const timing = await this.#renewal(session, installed);
+          attempt.uncertainRetryAt = this.#uncertainRetry(timing, this.#now());
+        }
         binding.attempt = attempt;
         await save(); // Durable before the possibly ambiguous POST.
         await this.#newOrder(session, attempt);
@@ -687,9 +745,14 @@ export class FacadeAcme {
       const paused = problem.code === 'userActionRequired';
       const previous = Number(registered?.failures ?? 0);
       const at = retryAt(problem.retry, this.#now());
-      const deadline = at ?? (this.#now() + failureDelay(previous));
-      if (binding.attempt && !binding.attempt.order) {
-        binding.attempt.deferred = true;
+      const uncertain = binding.attempt && !binding.attempt.order
+        ? binding.attempt
+        : undefined;
+      const deadline = at ?? uncertain?.uncertainRetryAt ??
+        (this.#now() + failureDelay(previous));
+      if (uncertain) {
+        uncertain.deferred = true;
+        if (at !== undefined && installed) uncertain.uncertainRetryAt = at;
       }
       await admitted(async (conn) => {
         await writeBinding(conn);
@@ -806,14 +869,16 @@ export class FacadeAcme {
   }
 
   async #newOrder(session: Session, attempt: Attempt) {
+    let retry: string | undefined;
     try {
       const reply = await session.ca.post(session.ca.order, {
         identifiers: [{ type: 'dns', value: this.#name }],
         ...(attempt.replaces && { replaces: attempt.replaces }),
       });
+      retry = retryHeader(reply.headers);
       if (!this.#matches(json(reply))) throw new AcmeProblem('invalidResponse');
       attempt.order = this.#wire.resource(reply.headers.get('location'));
-      const when = retryAt(retryHeader(reply.headers), this.#now());
+      const when = retryAt(retry, this.#now());
       if (when !== undefined) attempt.poll = when;
       await session.save();
     } catch (error) {
@@ -823,6 +888,7 @@ export class FacadeAcme {
         (error.status === 503 || error.status === 429 ||
           error.code === 'rateLimited' ||
           error.code === 'userActionRequired' ||
+          reachabilityProblem.has(error.code) ||
           terminalProblem.has(error.code))
       ) {
         // A 503 may be a proxy response. Reconcile before the next try.
@@ -835,7 +901,7 @@ export class FacadeAcme {
         throw error;
       }
       if (!await this.#recover(session, attempt)) {
-        throw new AcmeProblem('ambiguousOrder');
+        throw new AcmeProblem('ambiguousOrder', 0, retry);
       }
     }
   }
@@ -889,6 +955,11 @@ export class FacadeAcme {
           for (const candidate of challenges) {
             if (candidate?.type !== 'http-01' || !candidate.error) continue;
             const code = problemType(record(candidate.error).type);
+            if (reachabilityProblem.has(code)) {
+              delete session.binding.attempt;
+              await session.save();
+              throw new AcmeProblem(code, 0, retryHeader(response.headers));
+            }
             if (
               code === 'userActionRequired' || code === 'rateLimited' ||
               terminalProblem.has(code)
@@ -1045,22 +1116,30 @@ export class FacadeAcme {
   ) {
     const { binding, ca } = session;
     const issue = installed.receipt.issue;
-    const { expires, fallback } = lifetime(installed.leaf);
+    const { expires, fallback } = lifetime(installed);
     const now = this.#now();
     const id = binding.issued?.issue === issue &&
         binding.issued.account === ca.account.kid
       ? binding.issued.id
       : undefined;
     if (!ca.ari || !id || now >= expires) {
-      return { due: fallback, poll: Infinity };
+      return { due: fallback, end: expires, poll: Infinity };
     }
-    const previous = binding.ari?.issue === issue ? binding.ari : undefined;
+    const previous = binding.ari?.issue === issue &&
+        (binding.ari.due ?? -Infinity) < expires &&
+        (binding.ari.end ?? -Infinity) <= expires
+      ? binding.ari
+      : undefined;
     if (
       previous &&
       (previous.poll > now ||
         (previous.due !== undefined && previous.due <= now))
     ) {
-      return { due: previous.due ?? fallback, poll: previous.poll };
+      return {
+        due: previous.due ?? fallback,
+        end: previous.end ?? expires,
+        poll: previous.poll,
+      };
     }
     const url = new URL(ca.ari);
     url.pathname = url.pathname.replace(/\/$/, '') + '/' + id;
@@ -1096,6 +1175,19 @@ export class FacadeAcme {
       };
     }
     await session.save();
-    return { due: binding.ari.due ?? fallback, poll: binding.ari.poll };
+    return {
+      due: binding.ari.due ?? fallback,
+      end: binding.ari.end ?? expires,
+      poll: binding.ari.poll,
+    };
+  }
+
+  #uncertainRetry(timing: { due: number; end: number }, now: number) {
+    // Half the remaining scheduled window, or the same cadence measured
+    // from now if that window has already closed. No separate CA timer.
+    const remaining = timing.end - now;
+    const window = timing.end - timing.due;
+    return now +
+      Math.max(1, Math.floor((remaining > 0 ? remaining : window) / 2));
   }
 }

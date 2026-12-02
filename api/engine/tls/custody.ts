@@ -7,7 +7,7 @@ import type { Grant, Pairings } from '#engine/facade/pairing.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
 import { Admission } from '#engine/store/admission.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
-import { lifetime } from './certificates.ts';
+import { lifetime, TlsVerifierUnavailable } from './certificates.ts';
 import {
   chainBytes,
   generateServingKey,
@@ -473,11 +473,7 @@ export class ManagedTls {
       const { pkcs8 } = await this.#files.key(receipt);
       await this.#validate(chain, receipt, signal);
       const certificates = [chain.leaf, ...chain.intermediates];
-      const expires = Math.min(
-        ...certificates.map((pem) =>
-          Date.parse(new X509Certificate(pem).validTo)
-        ),
-      );
+      const { expires } = lifetime(chain);
       await admitted(async (conn) => {
         if ((await state(conn, scope))?.installed !== receipt.issue) {
           throw tlsError('conflict');
@@ -565,7 +561,9 @@ export class ManagedTls {
     );
     try {
       await this.options.validate(chain, this.profile, signal);
-    } catch {
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof TlsVerifierUnavailable) throw error;
       throw tlsError('bad');
     }
     signal?.throwIfAborted();
@@ -869,7 +867,7 @@ export class ManagedTls {
       if (receipt) {
         const chain = await this.#files.chain(receipt.chainDigest);
         const cert = new X509Certificate(chain.leaf);
-        const { notBefore, expires, fallback } = lifetime(cert);
+        const { notBefore, expires, fallback } = lifetime(chain);
         leaf = {
           issue: receipt.issue,
           // Escape control characters in the public issuer DN for CLI output.

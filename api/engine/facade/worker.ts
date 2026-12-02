@@ -80,10 +80,17 @@ export class JournalReconciler {
   constructor(
     private readonly options: Options,
     private readonly changed: () => void = () => {},
+    private readonly helloHealth?: (ready: boolean) => void,
   ) {}
 
   async reconcile(signal?: AbortSignal): Promise<Hello> {
-    const hello = await this.options.client.hello(signal);
+    const hello = await this.options.client.hello(signal).then((hello) => {
+      this.helloHealth?.(true);
+      return hello;
+    }, (error) => {
+      this.helloHealth?.(false);
+      throw error;
+    });
     const { client, journal } = this.options;
     const outgoing = (await journal.streams(client.peer.node, 'out')).filter((
       stream,
@@ -298,11 +305,12 @@ export function startHomeLinkWorker(
     deliverMedia?(signal: AbortSignal): Promise<void>;
     exchangeTls?(profile: TlsProfile, signal: AbortSignal): Promise<void>;
   },
-): { wake(): void; close(): Promise<void> } {
+): { wake(): void; close(): Promise<void>; linkReady(): boolean } {
   const controller = new AbortController();
   const signal = controller.signal;
   let dirty = true;
   let waiting: (() => void) | undefined;
+  let ready = false;
   const wake = () => {
     dirty = true;
     waiting?.();
@@ -311,7 +319,7 @@ export function startHomeLinkWorker(
   // either direction as a serialized wake, without draining unrelated streams.
   const reconciler = new JournalReconciler(options, () => {
     if (options.activity) wake();
-  });
+  }, (healthy) => ready = healthy);
   const periodic = setInterval(wake, options.pollseconds * 1000);
   let copying: Promise<void> | undefined;
   let delivering: Promise<void> | undefined;
@@ -412,6 +420,7 @@ export function startHomeLinkWorker(
   let closed: Promise<void> | undefined;
   return {
     wake,
+    linkReady: () => ready && !signal.aborted,
     close() {
       return closed ??= (async () => {
         clearInterval(periodic);

@@ -502,14 +502,14 @@ export async function startHomeLinks(
       const { id, state } = chosen;
       const pairing = { id, state };
       if (state !== 'paired') return { node, pairing };
-      const { grant } = await pairings.connection(id);
-      if (!grant) return { node };
       const exchange = exchanges.get(id);
       try {
+        const { grant } = await pairings.connection(id);
+        if (!grant) return { node };
         return {
           node,
           pairing,
-          linkReady: workers.has(id),
+          linkReady: workers.get(id)?.linkReady(),
           lastExchange: exchange?.at,
           error: exchange?.failed ? 'link' as const : undefined,
           inventory: await managedTls.inventory(grant),

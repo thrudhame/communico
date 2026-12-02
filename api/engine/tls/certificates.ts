@@ -16,20 +16,34 @@ const stagingRoots = new URL('./letsencrypt-staging.pem', import.meta.url);
 // Only the offline staging validation policy reads this file.
 const DAY = 86400000;
 
+export class TlsVerifierUnavailable extends Error {
+  constructor() {
+    super('managed TLS verifier unavailable');
+  }
+}
+
 async function openssl(
   args: string[],
   signal?: AbortSignal,
   input?: Uint8Array<ArrayBuffer>,
 ) {
-  const child = new Deno.Command('openssl', {
-    args,
-    stdout: 'piped',
-    stderr: 'null',
-    stdin: input ? 'piped' : 'null',
-    signal: signal
-      ? AbortSignal.any([signal, AbortSignal.timeout(10000)])
-      : AbortSignal.timeout(10000),
-  }).spawn();
+  const limit = AbortSignal.timeout(10000);
+  const verifier = args[0] === 'verify';
+  let child: Deno.ChildProcess;
+  try {
+    child = new Deno.Command('openssl', {
+      args,
+      env: { LC_ALL: 'C' },
+      stdout: 'piped',
+      stderr: verifier ? 'piped' : 'null',
+      stdin: input ? 'piped' : 'null',
+      signal: signal ? AbortSignal.any([signal, limit]) : limit,
+    }).spawn();
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (verifier) throw new TlsVerifierUnavailable();
+    throw error;
+  }
   const write = async () => {
     if (input) {
       const stdin = child.stdin.getWriter();
@@ -41,14 +55,22 @@ async function openssl(
     }
   };
   const [status, wrote] = await Promise.allSettled([child.output(), write()]);
+  signal?.throwIfAborted();
+  if (
+    verifier && (limit.aborted || wrote.status !== 'fulfilled' ||
+      status.status !== 'fulfilled' || (!status.value.success &&
+        !/^error \d+ at \d+ depth lookup:/m.test(
+          new TextDecoder().decode(status.value.stderr),
+        )))
+  ) {
+    throw new TlsVerifierUnavailable();
+  }
   if (
     status.status !== 'fulfilled' || !status.value.success ||
     wrote.status !== 'fulfilled'
   ) {
-    signal?.throwIfAborted();
     throw tlsError('bad');
   }
-  signal?.throwIfAborted();
   return status.value.stdout;
 }
 
@@ -133,10 +155,16 @@ export function pemChain(text: string): Chain {
   }
 }
 
-export function lifetime(pem: string | X509Certificate) {
-  const cert = typeof pem === 'string' ? new X509Certificate(pem) : pem;
-  const expires = Date.parse(cert.validTo);
-  const notBefore = Date.parse(cert.validFrom);
+export function lifetime(value: string | X509Certificate | Chain) {
+  const certs = typeof value === 'string' || value instanceof X509Certificate
+    ? [typeof value === 'string' ? new X509Certificate(value) : value]
+    : [value.leaf, ...value.intermediates].map((pem) =>
+      new X509Certificate(pem)
+    );
+  const expires = Math.min(...certs.map((cert) => Date.parse(cert.validTo)));
+  const notBefore = Math.max(
+    ...certs.map((cert) => Date.parse(cert.validFrom)),
+  );
   const length = expires - notBefore;
   return {
     notBefore,
@@ -155,9 +183,14 @@ export async function renewalId(pem: string, signal: AbortSignal) {
   );
   const serial = /^serial=([0-9A-F]+)$/mi.exec(result)?.[1];
   const aki =
-    /Authority Key Identifier:[^\n]*\n\s*([0-9a-f]{2}(?::[0-9a-f]{2})*)\s*$/i
+    /^(?:[\t ]*X509v3 Authority Key Identifier:[^\r\n]*\r?\n)?[\t ]*(?:keyid:[\t ]*)?([0-9a-f]{2}(?::[0-9a-f]{2})*)[\t ]*\r?$/im
       .exec(result)?.[1];
-  if (!serial || !aki) return;
+  if (!serial || !aki) {
+    console.warn(
+      'facade ACME: renewal ID unavailable; using certificate lifetime',
+    );
+    return;
+  }
   // OpenSSL renders the nonnegative integer (not its DER sign octet).
   // RFC 9773 uses the original DER contents including the positive sign octet.
   let even = serial.length % 2 ? '0' + serial : serial;

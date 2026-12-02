@@ -28,6 +28,7 @@ export function tlsOperations(
   observe?: () => Promise<TlsObservation>,
   rotate?: () => Promise<{ generation: number; spkiSha256: string }>,
   manual = false,
+  resume?: () => Promise<{ resumed: boolean }>,
 ): Record<string, Operation> {
   return {
     '/v1/facade/tls/status': async () => {
@@ -50,6 +51,8 @@ export function tlsOperations(
         ? 'rateLimited'
         : schedule?.state === 'paused'
         ? 'paused'
+        : error === 'bindingOrStorage'
+        ? 'renewalFailed'
         : !inventory?.active && !inventory?.pending
         ? 'noHomeKey'
         : !leaf
@@ -84,10 +87,11 @@ export function tlsOperations(
         nextRenewal,
         nextAttempt: schedule?.nextAttempt ?? null,
         caRetryAt: schedule?.caRetryAt ?? null,
+        uncertainOrderRetries: schedule?.uncertainOrderRetries ?? 0,
         lastSuccess: schedule?.lastSuccess ?? info?.lastExchange ?? null,
         lastError: error,
         help: error === 'userActionRequired'
-          ? 'https://letsencrypt.org/docs/terms-of-service/'
+          ? 'https://letsencrypt.org/repository/'
           : error === 'rateLimited'
           ? 'https://letsencrypt.org/docs/rate-limits/'
           : null,
@@ -103,6 +107,18 @@ export function tlsOperations(
           );
         }
         return rotate();
+      },
+    }),
+    ...(role === 'facade' && {
+      '/v1/facade/tls/resume': () => {
+        if (!profile || !resume) {
+          throw new AdminError(
+            'TLS_DISABLED',
+            'managed TLS issuance unavailable',
+            409,
+          );
+        }
+        return resume();
       },
     }),
   };

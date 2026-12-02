@@ -27,6 +27,12 @@ type Ca = Awaited<ReturnType<typeof scriptedAcme>>;
 type Authority = { custody: ManagedTls; pairings: Pairings };
 type Owner = {
   step(grant: Grant, authority: Authority): Promise<unknown>;
+  operatorStatus?(
+    grant: Grant,
+    pairings: Pairings,
+    leaf: { issue: number; expires: number; fallbackRenewal: number } | null,
+  ): Promise<{ uncertainOrderRetries?: number }>;
+  resume?(): Promise<{ resumed: boolean }>;
   close(): Promise<void>;
   challengePort: number;
 };
@@ -77,6 +83,8 @@ async function withFixture(
     ca: Ca;
     initialKey: string;
     step: () => Promise<unknown>;
+    status: () => Promise<{ uncertainOrderRetries?: number } | undefined>;
+    resume: () => Promise<{ resumed: boolean } | undefined>;
     installed: () => Promise<Chain | undefined>;
     restart: (environment?: TlsProfile['environment']) => Promise<void>;
     now: number;
@@ -251,6 +259,9 @@ async function withFixture(
           : activeCa.faults.rate
           ? activeCa.legacyOrder()
           : Promise.resolve(),
+      status: () =>
+        daemon?.operatorStatus?.(grant, fp, null) ?? Promise.resolve(undefined),
+      resume: () => daemon?.resume?.() ?? Promise.resolve(undefined),
       installed: () =>
         (custody as ManagedTls & {
           installed?(
@@ -541,6 +552,207 @@ Deno.test('fallback uses actual short lifetime and staging has an independent ac
     assertEquals(f.ca.accounts.size, 2);
     assertEquals(f.ca.orders.length, 3);
     assertNotEquals(f.ca.orders[0].account, f.ca.orders[2].account);
+  });
+});
+
+for (const explicit of [false, true]) {
+  Deno.test(`renewal retries a lost order with the same key (${explicit ? 'Retry-After' : 'certificate window'})`, async () => {
+    await withFixture({}, async (f) => {
+      f.ca.faults.omitOrders = true;
+      for (let i = 0; i < 8 && !await f.installed(); i++) {
+        await f.step();
+        f.now += 1000;
+      }
+      const before = await f.installed();
+      assert(before);
+      const leaf = assertServingKey(before, f.initialKey);
+      const expires = Date.parse(leaf.validTo);
+      const due = (Date.parse(leaf.validFrom) + expires) / 2;
+      f.now = due;
+      if (explicit) f.ca.faults.loseOrderRetry = '93';
+      else f.ca.faults.loseOrder = true;
+      await f.step();
+      assertEquals(f.ca.orders.length, 2, 'the CA created the lost order');
+      const retry = explicit ? due + 93000 : Math.floor((due + expires) / 2);
+      await f.restart();
+      f.now = retry - 1;
+      await f.step();
+      assertEquals(f.ca.orders.length, 2, 'no early duplicate order');
+      f.now++;
+      await f.step();
+      assertEquals(
+        f.ca.orders.length,
+        3,
+        'renewal resumes without order listing',
+      );
+      assertEquals(f.ca.orders[2].account, f.ca.orders[1].account);
+      for (
+        let i = 0;
+        i < 8 && (await f.installed())?.leaf === before.leaf;
+        i++
+      ) {
+        f.now += 1000;
+        await f.step();
+      }
+      const after = await f.installed();
+      assert(after);
+      assertNotEquals(after.leaf, before.leaf);
+      assertServingKey(after, f.initialKey);
+      await f.restart();
+      assertEquals((await f.status())?.uncertainOrderRetries, 1);
+    });
+  });
+}
+
+Deno.test('explicit ACME resume keeps the account and can pause again', async () => {
+  await withFixture({}, async (f) => {
+    f.ca.faults.rate = { type: 'userActionRequired', status: 403 };
+    await f.step();
+    await f.restart();
+    const account = [...f.ca.accounts.keys()][0];
+    assert(account);
+    assertEquals(await f.resume(), { resumed: true });
+    await f.step();
+    assertEquals(f.ca.stats().attempts, 2);
+    await f.restart();
+    await f.step();
+    assertEquals(f.ca.stats().attempts, 2, 'the CA paused the account again');
+    delete f.ca.faults.rate;
+    assertEquals(await f.resume(), { resumed: true });
+    assertEquals(await f.resume(), { resumed: false });
+    for (let i = 0; i < 8 && !await f.installed(); i++) {
+      await f.step();
+      f.now += 1000;
+    }
+    assert(await f.installed());
+    assertEquals([...f.ca.accounts.keys()], [account]);
+    assertEquals(f.ca.orders[0].account, account);
+  });
+});
+
+for (const fault of ['dns', 'connection']) {
+  Deno.test(`renewal restarts an invalid ${fault} order after durable backoff`, async () => {
+    await withFixture({}, async (f) => {
+      for (let i = 0; i < 8 && !await f.installed(); i++) {
+        await f.step();
+        f.now += 1000;
+      }
+      const before = await f.installed();
+      assert(before);
+      const leaf = assertServingKey(before, f.initialKey);
+      f.now = (Date.parse(leaf.validFrom) + Date.parse(leaf.validTo)) / 2;
+      f.ca.faults.invalidOrder = fault;
+      await f.step();
+      assertEquals(f.ca.orders.length, 2);
+      delete f.ca.faults.invalidOrder;
+      await f.restart();
+      f.now += 59999;
+      await f.step();
+      assertEquals(f.ca.orders.length, 2);
+      f.now++;
+      await f.step();
+      assertEquals(f.ca.orders.length, 3, `${fault} must not pause renewal`);
+      for (
+        let i = 0;
+        i < 8 && (await f.installed())?.leaf === before.leaf;
+        i++
+      ) {
+        f.now += 1000;
+        await f.step();
+      }
+      assertNotEquals((await f.installed())?.leaf, before.leaf);
+    });
+  });
+}
+
+for (const ari of [false, true]) {
+  Deno.test(`renewal honors short intermediate lifetime (${ari ? 'ARI' : 'fallback'})`, async () => {
+    let until = 0;
+    await withFixture({
+      ari,
+      shortIntermediate: true,
+      windows: () => ({
+        start: new Date(until + 1000).toISOString(),
+        end: new Date(until + 60000).toISOString(),
+      }),
+    }, async (f) => {
+      for (let i = 0; i < 8 && !await f.installed(); i++) {
+        await f.step();
+        f.now += 1000;
+      }
+      const before = await f.installed();
+      assert(before);
+      const leaf = assertServingKey(before, f.initialKey);
+      const intermediate = new X509Certificate(before.intermediates[0]);
+      until = Date.parse(intermediate.validTo);
+      const start = Math.max(
+        Date.parse(intermediate.validFrom),
+        Date.parse(leaf.validFrom),
+      );
+      assert(until < Date.parse(leaf.validTo));
+      f.now = (start + until) / 2;
+      await f.step();
+      assertEquals(
+        f.ca.orders.length,
+        2,
+        'renew before the intermediate expires',
+      );
+    });
+  });
+}
+
+Deno.test('detailed OpenSSL AKI retains ARI', async () => {
+  await withFixture({
+    ari: true,
+    detailedAki: true,
+    windows: () => ({
+      start: new Date(Date.now() + 60000).toISOString(),
+      end: new Date(Date.now() + 120000).toISOString(),
+    }),
+  }, async (f) => {
+    for (let i = 0; i < 8 && !await f.installed(); i++) {
+      await f.step();
+      f.now += 1000;
+    }
+    assert(await f.installed());
+    await f.step();
+    assert(f.ca.polls.ari > 0, 'must request ARI for the issued certificate');
+  });
+});
+
+Deno.test('verifier execution failure retries the same staged chain', async () => {
+  await withFixture({}, async (f) => {
+    const dir = await Deno.makeTempDir({ prefix: 'verify-failure-' });
+    const path = Deno.env.get('PATH') ?? '';
+    const binary = `${dir}/openssl`;
+    try {
+      await Deno.writeTextFile(
+        binary,
+        '#!/bin/sh\nif [ "$1" = verify ]; then kill -TERM "$$"; fi\nPATH="$FIXTURE_OPENSSL_PATH" exec openssl "$@"\n',
+        { mode: 0o700 },
+      );
+      Deno.env.set('PATH', `${dir}:${path}`);
+      Deno.env.set('FIXTURE_OPENSSL_PATH', path);
+      for (let i = 0; i < 8 && f.ca.polls.download === 0; i++) {
+        await f.step();
+        f.now += 1000;
+      }
+      assertEquals(f.ca.polls.download, 1);
+      assertEquals(await f.installed(), undefined);
+    } finally {
+      Deno.env.set('PATH', path);
+      Deno.env.delete('FIXTURE_OPENSSL_PATH');
+      await Deno.remove(dir, { recursive: true });
+    }
+    await f.restart();
+    f.now += 60000;
+    await f.step();
+    assert(
+      await f.installed(),
+      'successful verifier retry installs the staged chain',
+    );
+    assertEquals(f.ca.orders.length, 1);
+    assertEquals(f.ca.polls.download, 1);
   });
 });
 

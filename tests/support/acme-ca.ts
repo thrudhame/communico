@@ -17,6 +17,8 @@ export async function scriptedAcme(options: {
   name: string;
   initialKey: string;
   ari?: boolean;
+  detailedAki?: boolean;
+  shortIntermediate?: boolean;
   windows?: () => { start: string; end: string };
   probe?: (authorization: string) => Promise<void>;
 }) {
@@ -58,11 +60,53 @@ export async function scriptedAcme(options: {
     await write(
       'issued.ext',
       `subjectAltName=DNS:${options.name}\n` +
-        'authorityKeyIdentifier=keyid:always\nextendedKeyUsage=serverAuth\n',
+        `authorityKeyIdentifier=keyid:always${
+          options.detailedAki ? ',issuer:always' : ''
+        }\nextendedKeyUsage=serverAuth\n`,
     );
+    if (options.shortIntermediate) {
+      await cmd(
+        'req',
+        '-new',
+        '-newkey',
+        'ec',
+        '-pkeyopt',
+        'ec_paramgen_curve:prime256v1',
+        '-nodes',
+        '-keyout',
+        'inter.key',
+        '-out',
+        'inter.csr',
+        '-subj',
+        '/CN=short-intermediate',
+      );
+      await write(
+        'inter.ext',
+        'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n',
+      );
+      await cmd(
+        'x509',
+        '-req',
+        '-in',
+        'inter.csr',
+        '-CA',
+        'issued.crt',
+        '-CAkey',
+        'issued.key',
+        '-set_serial',
+        '7',
+        '-out',
+        'inter.crt',
+        '-days',
+        '1',
+        '-extfile',
+        'inter.ext',
+      );
+    }
     const issuedRoot = await read('issued.crt');
     const accounts = new Map<string, Jwk>();
     const orders: { account: string; chain?: string; replaces?: string }[] = [];
+    const invalid = new Map<number, string>();
     const nonces = new Set<string>();
     const polls = { authorization: 0, order: 0, ari: 0, download: 0 };
     const faults: {
@@ -72,6 +116,9 @@ export async function scriptedAcme(options: {
       download?: string;
       badChain?: 'malformed' | 'untrusted';
       loseOrder?: boolean;
+      loseOrderRetry?: string;
+      omitOrders?: boolean;
+      invalidOrder?: string;
     } = {};
     let attempts = 0;
     let nonceHeads = 0;
@@ -97,7 +144,11 @@ export async function scriptedAcme(options: {
         ),
       );
       assertEquals(inspect.match(/DNS:[^\n]+/g), [`DNS:${options.name}`]);
-      const ca = faults.badChain === 'untrusted' ? 'ca' : 'issued';
+      const ca = faults.badChain === 'untrusted'
+        ? 'ca'
+        : options.shortIntermediate
+        ? 'inter'
+        : 'issued';
       await cmd(
         'x509',
         '-req',
@@ -133,7 +184,9 @@ export async function scriptedAcme(options: {
           'leaf.crt',
           '-noout',
           '-ext',
-          'authorityKeyIdentifier',
+          'subjectKeyIdentifier',
+          '-in',
+          `${ca}.crt`,
         ),
       );
       const aki = text.trim().split('\n').at(-1)!.trim().replaceAll(':', '');
@@ -141,7 +194,11 @@ export async function scriptedAcme(options: {
         Buffer.from([0, 128 + serial]).toString('base64url');
       return faults.badChain === 'malformed'
         ? leaf + 'not a certificate'
-        : leaf + (faults.badChain === 'untrusted' ? tls.facade.ca[0] : '');
+        : leaf + (faults.badChain === 'untrusted'
+          ? tls.facade.ca[0]
+          : options.shortIntermediate
+          ? await read('inter.crt')
+          : '');
     };
     const handler = async (req: Request) => {
       const path = new URL(req.url).pathname;
@@ -247,13 +304,23 @@ export async function scriptedAcme(options: {
           accounts.set(location, jwk);
         }
         return res(
-          { status: 'valid', orders: url('/account-order-index') },
+          {
+            status: 'valid',
+            ...(!faults.omitOrders && { orders: url('/account-order-index') }),
+          },
           200,
           { location },
         );
       }
       const order = (id: number) => ({
-        status: orders[id].chain ? 'valid' : authorized ? 'ready' : 'pending',
+        status: invalid.has(id)
+          ? 'invalid'
+          : orders[id].chain
+          ? 'valid'
+          : authorized
+          ? 'ready'
+          : 'pending',
+        ...(invalid.has(id) && { error: { type: acme + invalid.get(id) } }),
         identifiers: [{ type: 'dns', value: options.name }],
         authorizations: [url('/authz')],
         finalize: url(`/finalize/${id}`),
@@ -272,6 +339,14 @@ export async function scriptedAcme(options: {
         }
         const id =
           orders.push({ account: header.kid, replaces: payload.replaces }) - 1;
+        if (faults.invalidOrder) invalid.set(id, faults.invalidOrder);
+        if (faults.loseOrderRetry) {
+          const retry = faults.loseOrderRetry;
+          delete faults.loseOrderRetry;
+          return res({ type: acme + 'serverInternal' }, 503, {
+            'retry-after': retry,
+          });
+        }
         if (faults.loseOrder) {
           faults.loseOrder = false;
           return res('{', 201);

@@ -1,5 +1,7 @@
 import { assertEquals } from '@std/assert';
 import { startAdmin } from '#root/api/admin/index.ts';
+import { tlsOperations } from '#root/api/admin/facade-tls.ts';
+import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
 import { adminCall } from '#tests/admin-client.ts';
 import { startHttp } from '#tests/http-app.ts';
 import { facadeProcess } from '#tests/helpers/facade-process.ts';
@@ -28,6 +30,24 @@ Deno.test('home reports disabled managed TLS and refuses rotation on its Unix so
       assertEquals(status.body.result.role, 'home');
       assertEquals(status.body.result.mode, 'off');
       assertEquals(status.body.result.lan, 'off');
+      const cli = async (...args: string[]) =>
+        await new DiagnosticCommand(Deno.execPath(), {
+          args: ['task', 'facade-tls', '--', ...args],
+          env: { COMMUNICO_ADMIN_SOCKET: admin.path },
+          stdout: 'piped',
+          stderr: 'piped',
+        }).output();
+      const result = await cli('status');
+      assertEquals(
+        result.success,
+        true,
+        new TextDecoder().decode(result.stderr),
+      );
+      assertEquals(
+        JSON.parse(new TextDecoder().decode(result.stdout)).role,
+        'home',
+      );
+      assertEquals((await cli('status', 'extra')).success, false);
       assertEquals(
         (await adminCall(admin.path, 'facade/tls/rotate')).status,
         409,
@@ -63,7 +83,7 @@ Deno.test('facade status is local and facade does not mount rotation', async () 
   }
 });
 
-Deno.test('paired home schedules one durable TLS key over its Unix socket without a CA', async () => {
+Deno.test('paired home schedules one durable TLS key over its Unix socket without a CA', async (t) => {
   const tls = await facadeTls();
   const path = (side: string, ext: string) => `${tls.dir}/${side}.${ext}`;
   const socket = path('home', 'sock');
@@ -117,7 +137,9 @@ Deno.test('paired home schedules one durable TLS key over its Unix socket withou
       200,
     );
     const deadline = Date.now() + 20000;
-    while ((await status()).pairing?.state !== 'paired') {
+    while (true) {
+      const observed = await status();
+      if (observed.pairing?.state === 'paired' && observed.link.ready) break;
       if (Date.now() >= deadline) {
         throw new Error('home fixture did not enroll');
       }
@@ -125,6 +147,12 @@ Deno.test('paired home schedules one durable TLS key over its Unix socket withou
     }
     await edge.dispose();
     edge = undefined;
+
+    await t.step('offline facade stops reporting a ready link', async () => {
+      const until = Date.now() + 6000;
+      while ((await status()).link.ready && Date.now() < until) await pause(40);
+      assertEquals((await status()).link.ready, false);
+    });
 
     const replies = await Promise.all([rotate(), rotate()]);
     for (const response of replies) {
@@ -146,9 +174,57 @@ Deno.test('paired home schedules one durable TLS key over its Unix socket withou
     assertEquals(reopened.status, 200);
     assertEquals(reopened.body.result, intent);
     assertEquals((await status()).pending, intent);
+    await t.step(
+      'cold home starts with an unconfirmed link while facade is offline',
+      async () => {
+        assertEquals((await status()).link.ready, false);
+      },
+    );
+    await t.step(
+      'wrong retained home pin reports an inventory diagnostic',
+      async () => {
+        await home?.dispose();
+        home = undefined;
+        const toml = path('home', 'toml');
+        const text = await Deno.readTextFile(toml);
+        await Deno.writeTextFile(
+          toml,
+          text.replace(path('home', 'crt'), path('facade', 'crt')).replace(
+            path('home', 'key'),
+            path('facade', 'key'),
+          ),
+        );
+        home = await startHome();
+        const result = await adminCall(socket, 'facade/tls/status');
+        assertEquals(result.status, 200);
+        assertEquals(result.body.result.lastError, 'bindingOrStorage');
+        assertEquals(result.body.result.active, null);
+        assertEquals(result.body.result.pending, null);
+      },
+    );
   } finally {
     await home?.dispose();
     await edge?.dispose();
     await tls.close();
   }
+});
+
+Deno.test('TLS status distinguishes missing key, storage failure and paused account', async (t) => {
+  const profile = { name: 'logical.test', environment: 'production' } as const;
+  const pairing = { id: 'fixture', state: 'paired' };
+  const observe = (error?: 'bindingOrStorage' | 'userActionRequired') =>
+    tlsOperations('facade', profile, () => Promise.resolve({ pairing, error }))
+      ['/v1/facade/tls/status']({}) as Promise<
+        { state: string; help: string | null }
+      >;
+  await t.step('storage is not an empty inventory', async () => {
+    assertEquals((await observe()).state, 'noHomeKey');
+    assertEquals((await observe('bindingOrStorage')).state, 'renewalFailed');
+  });
+  await t.step('CA help points to the legal repository', async () => {
+    assertEquals(
+      (await observe('userActionRequired')).help,
+      'https://letsencrypt.org/repository/',
+    );
+  });
 });

@@ -47,7 +47,12 @@ export async function startFacadeTls(
   const controller = new AbortController();
   const { signal } = controller;
   const report = (cause: 'bind' | 'drain' | 'material') => {
-    if (cause === priorProblem) return;
+    // A transient custody error must not hide an outstanding listener bind
+    // failure. Only successfully applying a serving cut clears that failure.
+    if (
+      cause === priorProblem ||
+      (cause === 'material' && priorProblem === 'bind')
+    ) return;
     priorProblem = cause;
     console.warn(`facade managed HTTPS: ${cause}`);
   };
@@ -99,13 +104,15 @@ export async function startFacadeTls(
             while (!lease.aborted) {
               let retry = false;
               try {
-                const cut = matrix() &&
-                  await custody.serving(grant, applied, lease);
-                if (cut) {
-                  if (await https.replace(cut, lease)) {
-                    applied = cut.issue;
-                    priorProblem = undefined;
-                  } else retry = true;
+                if (matrix()) {
+                  const cut = await custody.serving(grant, applied, lease);
+                  if (priorProblem === 'material') priorProblem = undefined;
+                  if (cut) {
+                    if (await https.replace(cut, lease)) {
+                      applied = cut.issue;
+                      priorProblem = undefined;
+                    } else retry = true;
+                  }
                 }
               } catch {
                 if (!lease.aborted) report('material');
@@ -122,6 +129,7 @@ export async function startFacadeTls(
   })();
   let closing: Promise<void> | undefined;
   return {
+    resume: acme?.resume.bind(acme),
     async status(): Promise<TlsObservation> {
       const bindings = await pairingStatus(runtime.server);
       const selected = bindings.find((row) => row.state === 'paired') ??

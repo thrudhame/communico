@@ -563,7 +563,14 @@ quota, then switch both roles to production together. For `userActionRequired`,
 follow
 [Let's Encrypt's published terms and support workflow](https://letsencrypt.org/repository/).
 The service does not accept changed terms automatically or print action URLs or
-tokens. To leave managed mode, set `facade.acme = "off"` on both roles and
+tokens. After resolving the CA's request, run `deno task facade-tls -- resume`
+against the facade's local admin socket. This clears the pause for its selected
+environment without changing the account or assenting to new terms. If the CA
+still requires action, issuance pauses again. Status includes
+`uncertainOrderRetries`, the number of times the facade could not find a prior
+renewal order and retried it with the same key.
+
+To leave managed mode, set `facade.acme = "off"` on both roles and
 restore explicit manual certificate and key paths on the facade if using its
 manual federation listener. Configure the public HTTPS termination as in a
 manual setup.

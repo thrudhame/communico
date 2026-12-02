@@ -2,6 +2,7 @@ import { assert, assertEquals, assertRejects } from '@std/assert';
 import { Buffer } from 'node:buffer';
 import { request } from 'node:https';
 import { Server } from 'node:net';
+import { adminCall } from '#tests/admin-client.ts';
 import { startFacade } from '#root/api/facade.ts';
 import { ServerLifetime } from '#root/api/server-lifetime.ts';
 import { config, setConfigForTests } from '#engine/config.ts';
@@ -116,6 +117,8 @@ Deno.test('managed facade pairs on mTLS before serving verified HTTPS without ma
   let matrixPort = 0;
   const originalServe = Deno.serve;
   const originalListen = Server.prototype.listen;
+  const originalServing = ManagedTls.prototype.serving;
+  let failRead = false;
   const store = { ...config().store, dir: `${tls.dir}/home-store` };
   const home = await openStore(store, {
     schemas: { server: serverSchema, tenant: tenantSchema },
@@ -244,7 +247,34 @@ Deno.test('managed facade pairs on mTLS before serving verified HTTPS without ma
       ? await verifiedVersions(matrixPort, tls.home.ca)
       : 'no managed HTTPS listener';
     assertEquals(status, 200, 'verified Matrix HTTPS after normal pairing');
+    ManagedTls.prototype.serving = function (...args) {
+      if (failRead) {
+        return Promise.reject(new Error('fixture material read failed'));
+      }
+      return originalServing.apply(this, args);
+    };
+    const observe = async () =>
+      (await adminCall(`${tls.dir}/edge.sock`, 'facade/tls/status')).body
+        .result;
+    const until = async (
+      matches: (state: Awaited<ReturnType<typeof observe>>) => boolean,
+    ) => {
+      const end = performance.now() + 5000;
+      do {
+        const result = await observe();
+        if (matches(result)) return result;
+        await pause(40);
+      } while (performance.now() < end);
+      throw new Error('fixture listener status did not recover');
+    };
+    const before = await observe();
+    failRead = true;
+    await until((state) => state.lastError === 'material');
+    failRead = false;
+    const recovered = await until((state) => state.lastError !== 'material');
+    assertEquals(recovered.listener, before.listener);
   } finally {
+    ManagedTls.prototype.serving = originalServing;
     Deno.serve = originalServe;
     Server.prototype.listen = originalListen;
     lifetime.abort();
@@ -531,11 +561,17 @@ Deno.test('managed HTTPS replaces a complete dual-stack port set, rolls back bin
     assertEquals(reports, ['bind']);
   } finally {
     sampling = false;
-    await sampler;
-    held?.socket.destroy();
-    Deno.serve = originalServe;
-    await owner.close();
-    await tls.close();
+    try {
+      await sampler;
+    } finally {
+      held?.socket.destroy();
+      Deno.serve = originalServe;
+      try {
+        await owner.close();
+      } finally {
+        await tls.close();
+      }
+    }
   }
 });
 

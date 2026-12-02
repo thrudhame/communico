@@ -218,6 +218,7 @@ export async function startFacade(
           managed?.status,
           undefined,
           config().federation.enabled,
+          managed?.resume,
         ),
         ...reportOperations({ server: runtime.server }),
         ...facadeOperations({
