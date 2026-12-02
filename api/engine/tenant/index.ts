@@ -21,6 +21,7 @@ import {
 } from './roaming-access.ts';
 import type { AuthIntent, IngressAuthority } from '#engine/tenant/ingress.ts';
 import {
+  ownsDeviceRow,
   recordLogoutBarrier,
   requireSessionAuthority,
 } from '#engine/tenant/session-authority.ts';
@@ -501,7 +502,30 @@ function bind(
     },
     e2ee: {
       upload: (device: devices.DeviceIdentity, input: e2ee.Upload) =>
-        mutation(() => e2ee.uploadKeys(conn, device, input)),
+        mutation(async () => {
+          if (
+            input.device !== null &&
+            await roaming?.editDevice?.(conn, device, {
+              keys: JSON.parse(input.device),
+            })
+          ) {
+            if (input.otks.length || input.fallbacks.length) {
+              return await e2ee.uploadKeys(conn, device, {
+                ...input,
+                device: null,
+              });
+            }
+            return await ownsDeviceRow(
+                conn,
+                device.localpart,
+                device.deviceId,
+                device.generation,
+              )
+              ? (await e2ee.keyStatus(conn, device)).counts
+              : {};
+          }
+          return await e2ee.uploadKeys(conn, device, input);
+        }),
       query: (
         localpart: string,
         ids: string[],
@@ -636,8 +660,24 @@ function bind(
         displayName?: string,
       ) => {
         await authorize({ kind: 'device', localpart, deviceId });
+        const row = displayName !== undefined && roaming?.editDevice
+          ? await devices.deviceById(conn, deviceId, localpart)
+          : null;
         return await mutation(
-          () => devices.renameDevice(conn, deviceId, localpart, displayName),
+          async () =>
+            row &&
+              await roaming?.editDevice?.(conn, {
+                deviceId,
+                localpart,
+                generation: row.generation,
+              }, { name: displayName! })
+              ? true
+              : await devices.renameDevice(
+                conn,
+                deviceId,
+                localpart,
+                displayName,
+              ),
         );
       },
       delete: (deviceId: string, localpart: string) =>
@@ -1162,6 +1202,19 @@ function bind(
       ) => completion.retireCompletion(conn, device, captured),
     },
     txns: {
+      portable: (
+        device: devices.DeviceIdentity,
+        endpoint: txns.TransactionEndpoint,
+        txnId: string,
+        payloadHash: string,
+      ) =>
+        roaming?.transactionResult?.(
+          conn,
+          device,
+          txns.endpointKey(endpoint),
+          txnId,
+          payloadHash,
+        ),
       submission: (
         deviceId: devices.DeviceIdentity,
         endpoint: txns.TransactionEndpoint,
@@ -1180,16 +1233,27 @@ function bind(
         eventId: string,
         accepted: boolean,
         target?: CompletionTarget,
+        payloadHash?: string,
       ) =>
-        txns.finishSubmission(
-          conn,
-          deviceId,
-          endpoint,
-          txnId,
-          eventId,
-          accepted,
-          target,
-        ),
+        (async () => {
+          await txns.finishSubmission(
+            conn,
+            deviceId,
+            endpoint,
+            txnId,
+            eventId,
+            accepted,
+            target,
+          );
+          if (accepted && payloadHash) {
+            await roaming?.retainTransaction?.(conn, deviceId, {
+              endpoint: txns.endpointKey(endpoint),
+              txnId,
+              payloadHash,
+              eventId,
+            });
+          }
+        })(),
       forEvent: (
         deviceId: devices.DeviceIdentity,
         roomId: string,

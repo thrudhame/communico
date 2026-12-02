@@ -10,6 +10,7 @@ import { exportOwnerControl, OwnerControls } from '#engine/facade/ownership.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
 import { serverSchema } from '#engine/server/schema.ts';
+import { roomSchema } from '#engine/room/index.ts';
 import { openStore } from '#engine/store/index.ts';
 import { facadeTls } from './facade-tls.ts';
 import { assert } from '@std/assert';
@@ -50,7 +51,9 @@ export async function pair(initialSkew?: Skew) {
       checkpointlogbytes: 65536,
       maxopenfiles: 8,
       idleseconds: 300,
-    }, { schemas: { server: serverSchema, tenant: tenantSchema } });
+    }, {
+      schemas: { server: serverSchema, tenant: tenantSchema, room: roomSchema },
+    });
   const home = await open('home');
   let facade = await open('facade');
   const tenant = await openTenant(home, server, { create: true });

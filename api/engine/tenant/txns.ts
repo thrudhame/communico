@@ -14,6 +14,7 @@ import { deviceById } from '#engine/tenant/devices.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { CompletionTarget } from '#engine/room/completion.ts';
 import { finishCompletion } from './completion.ts';
+import { createHash } from 'node:crypto';
 
 export async function deviceIdentity(
   tenant: Tenant,
@@ -46,12 +47,29 @@ export type TransactionEndpoint =
   | { kind: 'send'; roomId: string; eventType: string }
   | { kind: 'redact'; roomId: string; eventId: string };
 
-function endpointKey(endpoint: TransactionEndpoint): string {
+export function endpointKey(endpoint: TransactionEndpoint): string {
   return JSON.stringify([
     endpoint.kind,
     endpoint.roomId,
     endpoint.kind === 'send' ? endpoint.eventType : endpoint.eventId,
   ]);
+}
+
+export function transactionPayload(content: Record<string, unknown>): string {
+  return createHash('sha256').update(canonicalJson(content)).digest('hex');
+}
+
+export async function replayTransaction(
+  tenant: Tenant,
+  device: DeviceIdentity | null,
+  endpoint: TransactionEndpoint,
+  txnId: string,
+  payload: string,
+) {
+  return device &&
+    await tenant.tx(async (tx) =>
+      await tx.txns.portable(device, endpoint, txnId, payload) ?? null
+    );
 }
 
 // --- conn-level rows (bound on TenantTx) -----------------------------------
@@ -240,6 +258,7 @@ export function transactionSubmission(
   device: DeviceIdentity | null,
   endpoint: TransactionEndpoint,
   txnId: string,
+  payloadHash?: string,
 ): LocalSubmission | undefined {
   if (device === null) return undefined;
   return {
@@ -252,7 +271,15 @@ export function transactionSubmission(
       }),
     finish: (eventId, accepted, target) =>
       tenant.tx((tx) =>
-        tx.txns.finish(device, endpoint, txnId, eventId, accepted, target)
+        tx.txns.finish(
+          device,
+          endpoint,
+          txnId,
+          eventId,
+          accepted,
+          target,
+          payloadHash,
+        )
       ),
   };
 }

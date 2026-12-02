@@ -25,7 +25,12 @@ import { ruleId } from '#engine/rulebook/rule-ids.ts';
 import { membershipOf } from '#engine/server/read.ts';
 import { lookupAlias, registerAlias } from '#engine/server/aliases.ts';
 import { setVisibility } from '#engine/server/directory.ts';
-import { deviceIdentity, transactionSubmission } from '#engine/tenant/txns.ts';
+import {
+  deviceIdentity,
+  replayTransaction,
+  transactionPayload,
+  transactionSubmission,
+} from '#engine/tenant/txns.ts';
 import { localpartOf } from '#engine/ids.ts';
 import { getProfile } from '#engine/tenant/users.ts';
 import { requireRoomForAdmission, stateAtSeq, versionOf } from './room.ts';
@@ -89,21 +94,29 @@ export async function sendEvent(
   deviceGeneration?: number,
 ) {
   const app = theApp();
+  const device = deviceId === null ? null : await deviceIdentity(
+    app.tenant,
+    localpartOf(userId),
+    deviceId,
+    deviceGeneration,
+  );
+  const endpoint = { kind: 'send', roomId, eventType: type } as const;
+  const payload = transactionPayload(content);
+  const replay = await replayTransaction(
+    app.tenant,
+    device,
+    endpoint,
+    txnId,
+    payload,
+  );
+  if (replay !== null) return { event_id: replay };
   const room = await requireRoomForAdmission(roomId);
   const submission = transactionSubmission(
     app.tenant,
-    deviceId === null ? null : await deviceIdentity(
-      app.tenant,
-      localpartOf(userId),
-      deviceId,
-      deviceGeneration,
-    ),
-    {
-      kind: 'send',
-      roomId,
-      eventType: type,
-    },
+    device,
+    endpoint,
     txnId,
+    payload,
   );
   const event = { type, sender: userId, content, origin_server_ts: Date.now() };
   const res = submission === undefined
@@ -215,6 +228,22 @@ export async function redactEvent(
   deviceGeneration?: number,
 ) {
   const app = theApp();
+  const device = deviceId === null ? null : await deviceIdentity(
+    app.tenant,
+    localpartOf(userId),
+    deviceId,
+    deviceGeneration,
+  );
+  const endpoint = { kind: 'redact', roomId, eventId: target } as const;
+  const payload = transactionPayload(reason === undefined ? {} : { reason });
+  const replay = await replayTransaction(
+    app.tenant,
+    device,
+    endpoint,
+    txnId,
+    payload,
+  );
+  if (replay !== null) return { eventId: replay };
   const room = await requireRoomForAdmission(roomId);
   const res = await redact(
     room,
@@ -222,21 +251,7 @@ export async function redactEvent(
     target,
     app.tenant.signer(),
     reason,
-    transactionSubmission(
-      app.tenant,
-      deviceId === null ? null : await deviceIdentity(
-        app.tenant,
-        localpartOf(userId),
-        deviceId,
-        deviceGeneration,
-      ),
-      {
-        kind: 'redact',
-        roomId,
-        eventId: target,
-      },
-      txnId,
-    ),
+    transactionSubmission(app.tenant, device, endpoint, txnId, payload),
   );
   return res;
 }

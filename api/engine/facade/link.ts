@@ -580,7 +580,9 @@ export function linkHandler(options: {
     }
     if (route === 'hello') {
       options.reconciled?.(id);
-      if (roaming(1) || roaming(2)) options.roamingReconciled?.(id);
+      if (roaming(1) || roaming(2) || roaming(3)) {
+        options.roamingReconciled?.(id);
+      }
       await options.restoreReplay?.hello(binding, retainedReplay);
       const outgoing = await readableExports(
         id,

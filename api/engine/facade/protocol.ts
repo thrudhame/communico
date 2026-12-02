@@ -242,11 +242,18 @@ export const ROAMING_ACCESS_CAPABILITY: Capability = {
   type: 'roaming',
   version: 2,
 };
+export const ROAMING_DEVICES_CAPABILITY: Capability = {
+  type: 'roaming',
+  version: 3,
+};
 export const roamingStream = (user: string, grant: number, version = 1) =>
   `roaming:v${version}:${grant}:${user}`;
 export function roamingCapability(stream: Stream): Capability | undefined {
   if (stream.stream.startsWith('roaming:v1:')) return ROAMING_CAPABILITY;
   if (stream.stream.startsWith('roaming:v2:')) return ROAMING_ACCESS_CAPABILITY;
+  if (stream.stream.startsWith('roaming:v3:')) {
+    return ROAMING_DEVICES_CAPABILITY;
+  }
 }
 export const isRoamingStream = (stream: Stream) => !!roamingCapability(stream);
 
@@ -262,6 +269,7 @@ export const LINK_SUPPORTED: readonly Capability[] = [
   ...LINK_CAPABILITIES,
   ROAMING_CAPABILITY,
   ROAMING_ACCESS_CAPABILITY,
+  ROAMING_DEVICES_CAPABILITY,
   EGRESS_NEVER_GRANTED_CAPABILITY,
   OWNER_CONTROL_CAPABILITY,
   OWNER_REPLACEMENT_CAPABILITY,

@@ -24,6 +24,8 @@ function acceptsStream(hello: Hello, stream: Stream): boolean {
       return !!hello.roaming;
     case 2:
       return !!hello.roamingAccess;
+    case 3:
+      return !!hello.roamingDevices;
     default:
       return true;
   }
@@ -539,7 +541,8 @@ export function startHomeLinkWorker(
       try {
         const hello = await reconciler.reconcile(signal, streams);
         if (
-          (hello.roaming || hello.roamingAccess) && options.publishRoaming &&
+          (hello.roaming || hello.roamingAccess || hello.roamingDevices) &&
+          options.publishRoaming &&
           !publishing &&
           !signal.aborted
         ) {
