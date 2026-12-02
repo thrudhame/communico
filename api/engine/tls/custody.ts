@@ -557,13 +557,19 @@ export class ManagedTls {
   }
 
   async #validate(chain: Chain, key: KeyReceipt, signal?: AbortSignal) {
-    validateChainIdentity(chain, this.profile.name, key.keyId, Date.now());
+    const usable = validateChainIdentity(
+      chain,
+      this.profile.name,
+      key.keyId,
+      Date.now(),
+    );
     try {
       await this.options.validate(chain, this.profile, signal);
     } catch {
       throw tlsError('bad');
     }
     signal?.throwIfAborted();
+    return usable;
   }
 
   async publish(
@@ -576,7 +582,7 @@ export class ManagedTls {
     const { key } = cut;
     const scope = this.#scope(grant);
     const chain = chainOf(material);
-    await this.#validate(chain, key, signal);
+    const usable = await this.#validate(chain, key, signal);
     const bytes = chainBytes(chain);
     const chainDigest = sha256(bytes);
     return await this.#serial(async () => {
@@ -617,6 +623,7 @@ export class ManagedTls {
           const issue = Number(max.maximum ?? 0) + 1;
           if (!Number.isSafeInteger(issue)) throw tlsError('storage');
           const result = { ...key, issue, chainDigest };
+          conn.admit(() => usable());
           await install(conn, scope, result);
           return result;
         }, signal);
@@ -729,6 +736,7 @@ export class ManagedTls {
     ) throw tlsError('conflict');
     const cert = response.chain;
     let bytes: Uint8Array | undefined;
+    let usable: (() => void) | undefined;
     if (cert) {
       const chain = chainOf({
         leaf: cert.leaf,
@@ -736,7 +744,7 @@ export class ManagedTls {
       });
       bytes = chainBytes(chain);
       if (sha256(bytes) !== cert.chainDigest) throw tlsError('bad');
-      await this.#validate(chain, cert, signal);
+      usable = await this.#validate(chain, cert, signal);
     }
     await this.#serial(async () => {
       const allowed = async (conn: Conn) => {
@@ -786,6 +794,7 @@ export class ManagedTls {
             );
           }
           if (cert && cert.issue !== current.installed) {
+            conn.admit(() => usable?.());
             await install(conn, scope, cert);
           }
           // The authenticated response confirms acceptance of the ACK sent

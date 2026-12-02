@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { createHash } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { request as httpsRequest } from 'node:https';
@@ -22,6 +22,7 @@ import {
 import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
+import { chainOf, TLS_BODY_BYTES } from '#engine/tls/wire.ts';
 import { DiagnosticCommand } from './helpers/child-diagnostics.ts';
 import { facadeTls } from './support/facade-tls.ts';
 
@@ -32,6 +33,19 @@ const capability = { type: 'managed-tls', version: 1 };
 const route = LINK_PREFIX + 'tls/exchange';
 const sha = (value: Uint8Array | string) =>
   createHash('sha256').update(value).digest('hex');
+
+Deno.test('TLS chain parser rejects material that cannot fit in the JSON response budget', () => {
+  const pem = '-----BEGIN CERTIFICATE-----\r\n' + 'A\r\n'.repeat(2700) +
+    '-----END CERTIFICATE-----\r\n';
+  const chain = { leaf: pem, intermediates: [pem, pem, pem, pem] };
+  assert(pem.length < 8192);
+  assert(Buffer.byteLength(JSON.stringify(chain)) > TLS_BODY_BYTES);
+  assertThrows(
+    () => chainOf(chain),
+    Error,
+    'managed TLS envelope too large',
+  );
+});
 
 async function offerOf(generation: number) {
   const pair = await crypto.subtle.generateKey(
@@ -355,6 +369,21 @@ Deno.test('authenticated TLS exchange recovers the exact installed generation af
     const exchange = () => f.wire.fetch(route, { method: 'POST', body });
     f.cut();
     await assertRejects(async () => (await exchange()).json());
+    const rows = await (await f.facadeDB()).query(
+      'SELECT generation,digest,key_id FROM facade_tls_keys',
+    );
+    assertEquals(
+      rows.map((row: Record<string, unknown>) => ({
+        generation: Number(row.generation),
+        digest: row.digest,
+        key_id: row.key_id,
+      })),
+      [{
+        generation: offer.generation,
+        digest: offer.digest,
+        key_id: offer.keyId,
+      }],
+    );
     await f.reopen();
     const response = await exchange();
     assertEquals(

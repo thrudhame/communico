@@ -51,6 +51,8 @@ export const SCHEMA = {
   },
   wellknown: {
     client: 'string',
+    clientextra: 'string',
+    clientmaxage: 'int',
     identity: 'string',
     support: {
       page: 'string',
@@ -162,6 +164,7 @@ export const SCHEMA = {
     keyvalidityhours: 'int',
     keychange: 'string',
     mode: 'string',
+    serveserverwellknown: 'bool',
     wellknown: 'string',
     wellknownmaxage: 'int',
     connectms: 'int',

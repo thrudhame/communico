@@ -48,7 +48,7 @@ export async function startFacade(
     const state = await runtime.status();
     return { ...state, matrix: composed && state.enrolled };
   };
-  const compose = () =>
+  const compose = (coldStart = false) =>
     composing ??= (async () => {
       if (composed) return;
       const tenant = await runtime.grantedTenant();
@@ -76,7 +76,7 @@ export async function startFacade(
           releaseServices: runtime.releaseServices,
           ingress: runtime.ingress,
           profileFanout: runtime.profileFanout,
-        });
+        }, coldStart);
       }
       appBound = true;
       const discovery: MatrixDiscovery = {};
@@ -190,7 +190,7 @@ export async function startFacade(
       if (!compositionFailed) composing = undefined;
     });
   try {
-    await compose();
+    await compose(true);
     if (profile) {
       managed = await startFacadeTls(
         runtime,

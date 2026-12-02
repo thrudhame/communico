@@ -89,6 +89,15 @@ export function validateChainIdentity(
             now < Date.parse(parent.validTo)))
       ) throw tlsError('bad');
     }
+    const starts = Math.max(
+      ...certificates.map((cert) => Date.parse(cert.validFrom)),
+    );
+    const expires = Math.min(
+      ...certificates.map((cert) => Date.parse(cert.validTo)),
+    );
+    return (time = Date.now()) => {
+      if (!(starts <= time && time < expires)) throw tlsError('bad');
+    };
   } catch {
     throw tlsError('bad');
   }

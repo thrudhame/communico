@@ -12,6 +12,8 @@ import {
 
 export const TLS_EXCHANGE = 'tls/exchange';
 export const TLS_BODY_BYTES = 65536;
+// Leave room for the link envelope and both receipts in the same response.
+const TLS_CHAIN_JSON_BYTES = TLS_BODY_BYTES - 4096;
 export const KEY_BYTES = 512;
 const CERT_BYTES = 8192;
 const MAX_INTERMEDIATES = 4;
@@ -210,7 +212,11 @@ export function chainOf(raw: unknown): Chain {
   if (
     !Array.isArray(intermediates) || intermediates.length > MAX_INTERMEDIATES
   ) throw tlsError('bad');
-  return { leaf: pem(leaf), intermediates: intermediates.map(pem) };
+  const chain = { leaf: pem(leaf), intermediates: intermediates.map(pem) };
+  if (Buffer.byteLength(JSON.stringify(chain)) > TLS_CHAIN_JSON_BYTES) {
+    throw tlsError('size');
+  }
+  return chain;
 }
 export function issuedChainOf(raw: unknown): IssuedChain {
   const row = exact(raw, [...chainFields, 'leaf', 'intermediates']);
@@ -218,6 +224,14 @@ export function issuedChainOf(raw: unknown): IssuedChain {
     ...chainReceipt(row),
     ...chainOf({ leaf: row.leaf, intermediates: row.intermediates }),
   };
+}
+
+export function tlsResponse(value: Record<string, unknown>): Response {
+  const body = JSON.stringify(value);
+  if (Buffer.byteLength(body) > TLS_BODY_BYTES) throw tlsError('size');
+  return new Response(body, {
+    headers: { 'content-type': 'application/json' },
+  });
 }
 
 // Read only a complete, bounded UTF-8 response. A partial/lost body is not a receipt.

@@ -77,6 +77,8 @@ outbound = "direct"
 replicaterooms = "local"
 # COMMUNICO_FACADE_STORAGEBUDGETBYTES: -1 = 99% per filesystem,
 # 0 = no software cap, positive = aggregate cap in bytes.
+# Cold startup may exceed an explicit cap to open and recover the store if
+# the filesystem has room. See overBudgetBytes in local facade status.
 storagebudgetbytes = -1
 # Zero is unlimited. Age flags work, never evicts acknowledged undrained work.
 # COMMUNICO_FACADE_MAILBOXMAXBYTES / MAILBOXMAXAGEDAYS / MAXOFFLINEDAYS
@@ -104,6 +106,11 @@ batchmaxitems = 1000
 # Public client API base URL; empty disables /.well-known/matrix/client (404).
 # Explicit URL, independent of federation.enabled. COMMUNICO_WELLKNOWN_CLIENT
 client = ""
+# Extra public client discovery properties as a JSON object (one config leaf).
+# COMMUNICO_WELLKNOWN_CLIENTEXTRA
+clientextra = "{}"
+# Cache-Control max-age (seconds). COMMUNICO_WELLKNOWN_CLIENTMAXAGE
+clientmaxage = 3600
 # Optional identity-server base URL, discovery only. COMMUNICO_WELLKNOWN_IDENTITY
 identity = ""
 
@@ -371,9 +378,10 @@ blocklist = [
 allowlist = []
 
 [federation]
-# Server-to-server API on/off. Off = no :8448 listener; /_matrix/federation,
-# /_matrix/key and /.well-known/matrix/server answer 404; no outbound
-# federation requests. COMMUNICO_FEDERATION_ENABLED
+# Server-to-server API on/off. Off = no federation TLS listener;
+# /_matrix/federation and /_matrix/key answer 404; no outbound federation
+# requests. serveserverwellknown can still publish /.well-known/matrix/server.
+# COMMUNICO_FEDERATION_ENABLED
 enabled = true
 # TLS listener port (spec default). COMMUNICO_FEDERATION_PORT
 port = 8448
@@ -402,8 +410,11 @@ keychange = "warn"
 # only servers in federation_peers; strangers get 403 and a pending row.
 # COMMUNICO_FEDERATION_MODE
 mode = "open"
-# Value served at /.well-known/matrix/server as m.server; empty = not
-# served (404). COMMUNICO_FEDERATION_WELLKNOWN
+# Serve /.well-known/matrix/server, defaulting to server.name on port 443
+# when no port is given. COMMUNICO_FEDERATION_SERVESERVERWELLKNOWN
+serveserverwellknown = false
+# Explicit m.server target (host:port). For compatibility, an explicit
+# target also opts in when federation.enabled=true. COMMUNICO_FEDERATION_WELLKNOWN
 wellknown = ""
 # Cache-Control max-age (seconds) on our own /.well-known answer.
 # COMMUNICO_FEDERATION_WELLKNOWNMAXAGE

@@ -16,6 +16,7 @@ import {
 } from './config-schema.ts';
 import { parseCidr } from './preview/cidr.ts';
 import { validateNumbers } from './config-numbers.ts';
+import { splitServerName } from './federation/server-name.ts';
 import { profileOf } from './tls/wire.ts';
 
 export type { Config } from './config-schema.ts';
@@ -357,6 +358,20 @@ export function loadConfig(opts: {
       problems.push('config: facade.nodes: managed TLS requires one facade');
     }
   }
+  const clientExtra = (built.wellknown as Record<string, unknown> | undefined)
+    ?.clientextra;
+  if (typeof clientExtra === 'string') {
+    try {
+      const extra: unknown = JSON.parse(clientExtra);
+      if (extra === null || typeof extra !== 'object' || Array.isArray(extra)) {
+        throw new Error('not an object');
+      }
+    } catch {
+      problems.push(
+        'config: wellknown.clientextra (COMMUNICO_WELLKNOWN_CLIENTEXTRA): expected a JSON object encoded as a string',
+      );
+    }
+  }
   const rtcUrl = (built.matrixrtc as Record<string, unknown> | undefined)
     ?.livekitserviceurl;
   if (typeof rtcUrl === 'string' && rtcUrl !== '') {
@@ -441,6 +456,19 @@ export function loadConfig(opts: {
     enumLeaf('keychange', ['accept', 'warn', 'block']);
     enumLeaf('mode', ['open', 'closed']);
     enumLeaf('lookups', ['all', 'known', 'none']);
+    const name = (built.server as Record<string, unknown> | undefined)?.name;
+    if (
+      f.serveserverwellknown === true && f.wellknown === '' &&
+      typeof name === 'string'
+    ) {
+      try {
+        splitServerName(name);
+      } catch {
+        problems.push(
+          'config: server.name (COMMUNICO_SERVER_NAME): expected a Matrix server name for federation discovery',
+        );
+      }
+    }
     // M5b delivery/history family: ordering rules across the leaves and
     // the backoff ceiling's ladder rule (plan §3.1).
     const intLeaf = (leaf: string): number | null => {
@@ -654,6 +682,7 @@ export type ConfigPatch = {
     keyvalidityhours?: number;
     keychange?: string;
     mode?: string;
+    serveserverwellknown?: boolean;
     wellknown?: string;
     wellknownmaxage?: number;
     connectms?: number;
