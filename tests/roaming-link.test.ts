@@ -353,6 +353,23 @@ for (const skew of ['legacy-home', 'legacy-facade'] as const) {
         assert(recovered.roaming);
         assertEquals(recovered.exportAcks[0].applied, reverse.received);
       }
+      if (Deno.env.get('TEST_ROAMING_LEGACY_ROOT')) {
+        await f.resume(false, 'legacy-facade');
+        const oldListener = await f.connect();
+        const rolledBack = await oldListener.hello();
+        assertEquals(rolledBack.roaming, undefined);
+        assertEquals(
+          rolledBack.incoming.some(({ stream }) =>
+            stream.startsWith('roaming:')
+          ),
+          false,
+        );
+        await send('post-rollback');
+        assertEquals(
+          (await f.fj.heads('home', 'in', roaming)).applied,
+          cutOfRecord(roaming),
+        );
+      }
     }, skew);
   });
 }
@@ -586,5 +603,70 @@ Deno.test('pinned roaming bootstrap and suffix attest only the exact applied cut
     } finally {
       readiness.close();
     }
+  });
+});
+
+Deno.test('roaming capture keeps access digests within its exact device inventory', async () => {
+  await withPair(async (f) => {
+    await f.selectAccount();
+    const db = await f.home.tenant(server);
+    const bearer = await issueToken(f.tenant, 'alice', 'foreign-device');
+    const heldDigest = createHash('sha256').update(bearer).digest('hex');
+    // Model a retained session bound to a device whose authority fact came
+    // from the peer. It is not eligible for this source-owned inventory.
+    await db.execute(
+      'UPDATE authority_facts SET node=? WHERE id=(SELECT device_incarnation FROM session_authority WHERE hash=?)',
+      [nodeId, heldDigest],
+    );
+    const eligible = await issueToken(f.tenant, 'alice', 'local-device');
+    assertEquals(await f.homeCuts.pin(f.pairing, 'alice'), 1);
+    await f.homeCuts.publish(f.pairing);
+    const { records } = await roamingPage(f);
+    const payload = canonicalJson(records[0].payload);
+    assert(!payload.includes(heldDigest));
+    assert(
+      payload.includes(createHash('sha256').update(eligible).digest('hex')),
+    );
+  });
+});
+
+Deno.test('an exact committed roaming receipt completes despite a later ownership fence', async () => {
+  await withPair(async (f) => {
+    await f.selectAccount();
+    await f.homeCuts.pin(f.pairing, 'alice');
+    await issueToken(f.tenant, 'alice', 'later-device');
+    await f.homeCuts.pin(f.pairing, 'alice');
+    await f.homeCuts.publish(f.pairing);
+    const { records } = await roamingPage(f);
+    const [first, suffix] = records;
+    await f.client.push(first, records, EMPTY_CUT);
+    const owner = await f.facadeCuts();
+    const journal = f.fj;
+    const complete = journal.complete.bind(journal);
+    journal.complete = () =>
+      Promise.reject(new Error('fixture held journal completion'));
+    try {
+      await assertRejects(
+        () => owner.apply(journal, first, f.pairing),
+        Error,
+        'fixture held journal completion',
+      );
+    } finally {
+      journal.complete = complete;
+    }
+    await (await f.facade.server()).execute(
+      'DELETE FROM facade_owner_activation WHERE pairing=?',
+      [f.pairing],
+    );
+    assert(await owner.apply(journal, first, f.pairing));
+    await assertRejects(
+      () => owner.apply(journal, suffix, f.pairing),
+      LinkError,
+      'awaits ownership control',
+    );
+    assertEquals(
+      (await journal.heads('home', 'in', first)).applied,
+      cutOfRecord(first),
+    );
   });
 });

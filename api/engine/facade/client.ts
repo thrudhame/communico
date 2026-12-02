@@ -379,13 +379,6 @@ export class JournalClient {
     if (revision < this.peer.revision) {
       throw new LinkError('LINK_DIVERGED', 'regressing control revision');
     }
-    const hello = {
-      revision,
-      scopes: list(value.scopes).map(text),
-      incoming: heads(value.incoming, true),
-      outgoing: heads(value.outgoing, false),
-      exportAcks: heads(value.exportAcks, false),
-    };
     const supported = value.supported === undefined
       ? []
       : list(value.supported);
@@ -394,16 +387,22 @@ export class JournalClient {
       return { type: text(entry.type), version: integer(entry.version, 1) };
     });
     const roaming = supportsRoaming(this.readers) && supportsRoaming(readers);
-    if (
-      !roaming && [hello.incoming, hello.outgoing, hello.exportAcks].some(
-        (streams) => streams.some(isRoamingStream),
-      )
-    ) {
-      throw new LinkError(
-        'LINK_CAPABILITY_MISMATCH',
-        'unnegotiated roaming hello',
+    // A rolled-back listener may enumerate retained optional journals. Do
+    // not let an unavailable reader disable unrelated authenticated streams.
+    const negotiatedHeads = (raw: unknown, home: boolean) =>
+      heads(
+        roaming
+          ? raw
+          : list(raw).filter((entry) => !isRoamingStream(streamOf(entry))),
+        home,
       );
-    }
+    const hello = {
+      revision,
+      scopes: list(value.scopes).map(text),
+      incoming: negotiatedHeads(value.incoming, true),
+      outgoing: negotiatedHeads(value.outgoing, false),
+      exportAcks: negotiatedHeads(value.exportAcks, false),
+    };
     // A concurrent hello started before the reader upgraded may arrive late.
     const supports = (cap: Capability) =>
       readers.some((entry) =>

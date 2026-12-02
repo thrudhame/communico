@@ -9,7 +9,10 @@ import {
 import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
-import { applyLinkApplication } from '#engine/tenant/link-applications.ts';
+import {
+  applyLinkApplication,
+  linkApplication,
+} from '#engine/tenant/link-applications.ts';
 import { tenantAuthority } from '#engine/tenant/session-authority.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
 import { createHash } from 'node:crypto';
@@ -230,6 +233,9 @@ async function snapshot(
     incarnation: String(row.incarnation),
     name: row.display_name === null ? null : String(row.display_name),
   }));
+  const inventory = new Map(
+    devices.map(({ id, incarnation }) => [id, incarnation]),
+  );
   const sessions = (await conn.query(
     `
     SELECT t.token,t.device_id,t.expires_ms,s.device_incarnation,s.barriers FROM access_tokens t
@@ -238,7 +244,9 @@ async function snapshot(
     WHERE t.localpart=? AND s.node=? AND s.incarnation=? AND s.refresh=0 ORDER BY t.token
   `,
     [localpart, source, incarnation],
-  )).map((row) => ({
+  )).filter((row) =>
+    inventory.get(String(row.device_id)) === row.device_incarnation
+  ).map((row) => ({
     digest: String(row.token),
     device: String(row.device_id),
     incarnation: String(row.device_incarnation),
@@ -430,6 +438,16 @@ export class RoamingCuts {
     const peer = this.node ? 'home' : stream.source;
     const record = await journal.next(peer, stream);
     if (!record) return false;
+    const tenant = await this.store.tenant(this.tenant.serverName);
+    const prior = await tenant.tx((conn) =>
+      linkApplication(conn, peer, record)
+    );
+    // Replay only the exact committed result. Current authority governs new
+    // semantic effects, not completion of this earlier transaction.
+    if (prior) {
+      await journal.complete(peer, stream, record, prior.result);
+      return true;
+    }
     const server = await this.store.server(), unchanged = signingFence(server);
     const grant = await this.grant(pairing);
     const signed = await verifyRoamingRecord(
@@ -442,7 +460,7 @@ export class RoamingCuts {
       await this.checkServer(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
     });
-    const receipt = await (await this.store.tenant(this.tenant.serverName)).tx(
+    const receipt = await tenant.tx(
       async (conn) => {
         conn.admit(unchanged);
         await this.checkTenant(conn, view);
