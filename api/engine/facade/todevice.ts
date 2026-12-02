@@ -131,8 +131,11 @@ function restoreViewOf(raw: unknown): ToDeviceRestoreView {
   return view;
 }
 
+const legacyRestoreCompletion = 'to-device:restore:complete';
 function restoreOperationId(view: ToDeviceRestoreView) {
-  return 'to-device:restore:' + (view.evidence?.operationId ?? 'complete');
+  return view.evidence
+    ? 'to-device:restore:' + view.evidence.operationId
+    : legacyRestoreCompletion + ':' + streamName(view.localpart, view.server);
 }
 
 async function validSignature(
@@ -179,6 +182,12 @@ export function isToDeviceStream(stream: Stream): boolean {
 }
 
 export class ToDeviceOperations {
+  private readonly restoreIndexes = new Map<string, {
+    cut: string;
+    routesByRecipient: Map<string, Set<string>>;
+    evidenceByRoute: Map<string, ToDeviceOperation[]>;
+  }>();
+
   constructor(
     private readonly store: Store,
     private readonly tenant: Tenant,
@@ -555,6 +564,77 @@ export class ToDeviceOperations {
     return records;
   }
 
+  private async retainedRestoreIndex(
+    conn: Conn,
+    grant: Grant,
+    generation: string,
+  ) {
+    const { context, incarnation, key } = grant.body.transcript.body;
+    const where =
+      `peer=? AND direction='in' AND source=? AND stream LIKE 'to-device:@%'
+       AND incarnation<>? AND (incarnation=? OR incarnation IN
+         (SELECT incarnation FROM facade_restore_authors WHERE pairing=?))`;
+    const args = [
+      context.node,
+      context.node,
+      generation,
+      incarnation,
+      context.id,
+    ];
+    // Heads identify the immutable received prefix (not what the applier has
+    // drained). Later sealed arrivals invalidate this index without assuming
+    // a stream's localpart names the destination.
+    const heads = await conn.query(
+      `SELECT incarnation,stream,received,received_hash FROM facade_streams
+       WHERE ${where} AND received>0 ORDER BY incarnation,stream`,
+      args,
+    );
+    const cut = canonicalJson([
+      context.id,
+      grant.body.revision,
+      generation,
+      heads,
+    ]);
+    const cached = this.restoreIndexes.get(context.node);
+    if (cached?.cut === cut) return cached;
+    const routesByRecipient = new Map<string, Set<string>>();
+    const evidenceByRoute = new Map<string, ToDeviceOperation[]>();
+    for (
+      const row of await conn.query(
+        `SELECT record_json FROM facade_records WHERE ${where}`,
+        args,
+      )
+    ) {
+      const record = recordOf(JSON.parse(String(row.record_json)));
+      if (record.type !== 'to-device' || ![1, 2].includes(record.version)) {
+        continue;
+      }
+      const signed = object(record.payload), view = viewOf(signed.body);
+      if (
+        view.server !== context.server || view.pairing !== context.id ||
+        view.source !== context.node ||
+        view.operation.version !== record.version ||
+        record.stream !== streamName(view.localpart, view.server) ||
+        record.operationId !== operationId(view) ||
+        !await validSignature(view, signed.signature, key.publicKey)
+      ) mismatch('invalid retained to-device evidence');
+      const op = view.operation;
+      const { routeId } = op.value;
+      const entries = evidenceByRoute.get(routeId) ?? [];
+      entries.push(op);
+      evidenceByRoute.set(routeId, entries);
+      if (op.kind === 'route' && op.value.owner === context.node) {
+        const routes = routesByRecipient.get(op.value.recipient) ??
+          new Set<string>();
+        routes.add(routeId);
+        routesByRecipient.set(op.value.recipient, routes);
+      }
+    }
+    const indexed = { cut, routesByRecipient, evidenceByRoute };
+    this.restoreIndexes.set(context.node, indexed);
+    return indexed;
+  }
+
   private async exportRestore(
     grant: Grant,
     binding: DomainBinding,
@@ -582,41 +662,9 @@ export class ToDeviceOperations {
       // application cursors. The old writer was fenced when home admitted the
       // restore proof. Any subsequently pulled sealed facts also survive in
       // the recipient's archive and are merged there.
-      const held = await conn.query(
-        `SELECT record_json FROM facade_records
-        WHERE peer=? AND direction='in' AND source=? AND stream LIKE 'to-device:@%'
-        AND incarnation<>? AND (incarnation=? OR incarnation IN
-          (SELECT incarnation FROM facade_restore_authors WHERE pairing=?))`,
-        [
-          context.node,
-          context.node,
-          generation,
-          grant.body.transcript.body.incarnation,
-          context.id,
-        ],
-      );
-      const received = [];
-      for (const row of held) {
-        const record = recordOf(JSON.parse(String(row.record_json)));
-        if (record.type !== 'to-device' || ![1, 2].includes(record.version)) {
-          continue;
-        }
-        const signed = object(record.payload), view = viewOf(signed.body);
-        if (
-          view.server !== binding.server || view.pairing !== context.id ||
-          view.source !== context.node ||
-          view.operation.version !== record.version ||
-          record.stream !== streamName(view.localpart, view.server) ||
-          record.operationId !== operationId(view) || !await validSignature(
-            view,
-            signed.signature,
-            grant.body.transcript.body.key.publicKey,
-          )
-        ) mismatch('invalid retained to-device evidence');
-        received.push(view.operation);
-      }
-      const routes = new Set<string>();
-      for (const op of [...facts, ...received]) {
+      const retained = await this.retainedRestoreIndex(conn, grant, generation);
+      const routes = new Set(retained.routesByRecipient.get(recipient));
+      for (const op of facts) {
         if (
           op.kind === 'route' && op.value.recipient === recipient &&
           op.value.owner === context.node
@@ -624,6 +672,9 @@ export class ToDeviceOperations {
           routes.add(op.value.routeId);
         }
       }
+      const received = [...routes].flatMap((id) =>
+        retained.evidenceByRoute.get(id) ?? []
+      );
       const unique = new Map<string, ToDeviceOperation>();
       for (const op of [...facts, ...received]) {
         if (!routes.has(op.value.routeId)) continue;
@@ -737,7 +788,9 @@ export class ToDeviceOperations {
       (view.kind === 'to-device' ? record.operationId !== operationId(view) : (
         view.generation !== record.incarnation ||
         view.generation === context.id ||
-        record.operationId !== restoreOperationId(view)
+        (record.operationId !== restoreOperationId(view) &&
+          (view.evidence !== null ||
+            record.operationId !== legacyRestoreCompletion))
       ))
     ) {
       mismatch('to-device record differs from enrolled source or scope');

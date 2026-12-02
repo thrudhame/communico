@@ -838,6 +838,21 @@ export async function installSessionAuthority(
     'SELECT id,payload FROM authority_facts WHERE localpart=?',
     [localpart],
   )).map((row) => [String(row.id), String(row.payload)]));
+  const incoming = new Map(view.facts.map((fact) => [fact.id, fact]));
+  // Partial declarations need not repeat retained dependencies. But an
+  // unresolved creation must not reach device/token reconciliation as if it
+  // were evidence that the former winner is no longer valid.
+  for (const fact of view.facts) {
+    for (const id of fact.predecessors ?? []) {
+      const retained = facts.get(id);
+      const prior = incoming.get(id) ??
+        (retained && JSON.parse(retained) as AuthorityFact);
+      if (!prior) authUnavailable();
+      if (prior.kind !== 'device' || prior.deviceId !== fact.deviceId) {
+        collision();
+      }
+    }
+  }
   for (const fact of view.facts) {
     const payload = canonicalJson(fact);
     let old = facts.get(fact.id);
@@ -1079,6 +1094,7 @@ export async function restoreIssuedSessions(
   conn: Conn,
   localpart: string,
   evidence: readonly SessionFact[],
+  recover: ReadonlySet<string>,
 ) {
   const identity = await tenantAuthority(conn);
   if (!identity || identity.node === 'home') ownerUnavailable();
@@ -1118,7 +1134,7 @@ export async function restoreIssuedSessions(
           Number(mapping.generation) !== device.generation
         ) continue;
         generation = device.generation;
-      } else if (row.refresh === 0) {
+      } else if (row.refresh === 0 && recover.has(hash)) {
         generation = await nextCounter(conn, 'device_generation');
         await conn.execute(
           'INSERT INTO devices(device_id,localpart,generation,display_name) VALUES(?,?,?,NULL)',
@@ -1132,12 +1148,19 @@ export async function restoreIssuedSessions(
       } else continue;
     }
     if (row.refresh === 0) {
-      await conn.execute(
-        'INSERT INTO access_tokens(token,localpart,device_id,generation,expires_ms) VALUES(?,?,?,?,NULL) ON CONFLICT(token) DO NOTHING',
+      if (recover.has(hash)) {
+        await conn.execute(
+          'INSERT INTO access_tokens(token,localpart,device_id,generation,expires_ms) VALUES(?,?,?,?,NULL) ON CONFLICT(token) DO NOTHING',
+          [hash, localpart, deviceId, generation],
+        );
+      }
+      const [held] = await conn.query(
+        'SELECT 1 FROM access_tokens WHERE token=? AND localpart=? AND device_id IS ? AND generation IS ?',
         [hash, localpart, deviceId, generation],
       );
+      if (!held) continue;
       access.set(hash, [deviceId, generation]);
-    } else {
+    } else if (recover.has(hash)) {
       const accessHash = String(row.access_hash);
       const owner = access.get(accessHash);
       if (!owner || owner[0] !== deviceId || owner[1] !== generation) continue;

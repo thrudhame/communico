@@ -16,6 +16,7 @@ CREATE TABLE facade_restore_authors(
   pairing TEXT NOT NULL, epoch TEXT NOT NULL, incarnation TEXT NOT NULL,
   node TEXT NOT NULL, enrolled_incarnation TEXT NOT NULL,
   grant_revision INTEGER NOT NULL, proof_json TEXT NOT NULL,
+  activation_order INTEGER,
   PRIMARY KEY(pairing,epoch), UNIQUE(pairing,incarnation)
 );
 CREATE TABLE facade_restore_active(
@@ -110,7 +111,7 @@ export class RestoreAuthorProof {
       return;
     }
     await conn.execute(
-      'INSERT INTO facade_restore_authors VALUES(?,?,?,?,?,?,?)',
+      'INSERT INTO facade_restore_authors(pairing,epoch,incarnation,node,enrolled_incarnation,grant_revision,proof_json) VALUES(?,?,?,?,?,?,?)',
       [
         body.pairing,
         body.epoch,
@@ -182,6 +183,12 @@ export async function activateRestoreAuthor(
   }
   await proof.retain(conn);
   if (active?.body.epoch === body.epoch) return;
+  await conn.execute(
+    `UPDATE facade_restore_authors SET activation_order=(
+      SELECT coalesce(max(activation_order),0)+1 FROM facade_restore_authors WHERE pairing=?
+    ) WHERE pairing=? AND epoch=?`,
+    [body.pairing, body.pairing, body.epoch],
+  );
   await conn.execute(
     'INSERT INTO facade_restore_active VALUES(?,?) ON CONFLICT(pairing) DO UPDATE SET epoch=excluded.epoch',
     [body.pairing, body.epoch],

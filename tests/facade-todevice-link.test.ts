@@ -411,7 +411,58 @@ Deno.test('to-device restore uses the original legacy expansion and terminal pro
     );
     await f.ej.receive('home', [auth]);
     await new AccountSnapshots(f.edge, f.et, f.fp, f.owners).apply(f.ej, auth);
-    const records = await f.hs.export('alice', f.bundle.id);
+    const bobAuth = await exportAccountAuth(
+      f.home,
+      f.ht,
+      f.hp,
+      f.bundle.id,
+      'bob',
+      false,
+    );
+    await f.ej.receive('home', [bobAuth]);
+    await new AccountSnapshots(f.edge, f.et, f.fp, f.owners).apply(
+      f.ej,
+      bobAuth,
+    );
+    const verify = crypto.subtle.verify.bind(crypto.subtle);
+    let retainedChecks = 0;
+    crypto.subtle.verify = (...args) => {
+      const data = JSON.parse(new TextDecoder().decode(args[3]));
+      if (data.kind === 'to-device' && data.source === f.node.node) {
+        retainedChecks++;
+      }
+      return verify(...args);
+    };
+    let records;
+    try {
+      records = await f.hs.export('alice', f.bundle.id);
+      const aliceChecks = retainedChecks;
+      assert(aliceChecks > 0, 'the sealed journal is authenticated');
+      const bob = await f.hs.export('bob', f.bundle.id);
+      assertEquals(
+        retainedChecks,
+        aliceChecks,
+        'one verification pass per cut',
+      );
+      assertEquals(
+        bob.filter(({ version }) => version === 3).length,
+        1,
+        "Bob receives a completion marker, not Alice's routes",
+      );
+      const marker = bob.find(({ version }) => version === 3)!;
+      assert(marker.operationId.endsWith(':to-device:@bob:logical.test'));
+      const { hash: _hash, ...original } = marker;
+      const legacy = { ...original, operationId: 'to-device:restore:complete' };
+      const retained = { ...legacy, hash: recordHash(legacy) };
+      await f.ej.receive('home', [retained]);
+      assertEquals(
+        await f.es.apply(f.ej, retained),
+        true,
+        'already retained legacy markers still apply unchanged',
+      );
+    } finally {
+      crypto.subtle.verify = verify;
+    }
     for (const record of records) {
       await f.ej.receive('home', [record]);
       await f.es.apply(f.ej, record);

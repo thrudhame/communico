@@ -208,6 +208,25 @@ async function install(
 ): Promise<void> {
   const body = signed.body;
   const digest = hash(body);
+  const edge = body.nodes[1];
+  // A tenant has no pairing table. For the same enrolled owner a newer
+  // signed grant supersedes the old activation while leaving its proof intact.
+  const otherGrant = await conn.query(
+    `SELECT c.pairing, json_extract(c.signed_json,'$.body.grantRevision') AS grant_revision
+     FROM facade_owner_activation a JOIN facade_owner_controls c
+       ON c.pairing=a.pairing AND c.revision=a.revision AND c.body_hash=a.body_hash
+     WHERE c.pairing<>? AND json_extract(c.signed_json,'$.body.nodes[1].node')=?
+       AND json_extract(c.signed_json,'$.body.nodes[1].incarnation')=?`,
+    [body.pairing, edge.node, edge.incarnation],
+  );
+  for (const other of otherGrant) {
+    if (Number(other.grant_revision) >= body.grantRevision) {
+      mismatch('ownership grant was superseded');
+    }
+    await conn.execute('DELETE FROM facade_owner_activation WHERE pairing=?', [
+      String(other.pairing),
+    ]);
+  }
   const [current] = await conn.query(
     'SELECT revision,body_hash FROM facade_owner_activation WHERE pairing=?',
     [body.pairing],

@@ -39,7 +39,7 @@ Deno.test('restore review: local receipt writes use the restored semantic author
       "INSERT INTO facade_restore_active VALUES('receipt-test','epoch')",
     );
     await f.db.execute(
-      "INSERT INTO facade_restore_authors VALUES('receipt-test','epoch','restore-test','edge','edge-store',1,'{}')",
+      "INSERT INTO facade_restore_authors(pairing,epoch,incarnation,node,enrolled_incarnation,grant_revision,proof_json) VALUES('receipt-test','epoch','restore-test','edge','edge-store',1,'{}')",
     );
     await f.read(f.right);
     const facts = await f.db.tx((conn) => receiptOperations(conn, '@bob:test'));

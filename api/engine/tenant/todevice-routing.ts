@@ -59,6 +59,7 @@ CREATE INDEX to_device_routes_pending_recipient ON to_device_routes(expanded,jso
 export const TO_DEVICE_RESTORE_SQL = `
 ALTER TABLE to_device_routes ADD COLUMN restore_pending INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE account_auth_publications ADD COLUMN incarnation TEXT;
+ALTER TABLE account_auth_publications ADD COLUMN recovered_digests TEXT NOT NULL DEFAULT '[]';
 CREATE INDEX to_device_routes_recipient ON to_device_routes(json_extract(payload_json,'$.recipient'),json_extract(payload_json,'$.owner'));
 CREATE INDEX to_device_operations_route ON to_device_operations(json_extract(payload_json,'$.value.routeId'));
 CREATE TABLE to_device_restore_accounts(incarnation TEXT NOT NULL,localpart TEXT NOT NULL,PRIMARY KEY(incarnation,localpart));

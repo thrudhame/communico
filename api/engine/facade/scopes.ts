@@ -14,6 +14,22 @@ import {
   homeJournalSourceMatches,
 } from './restore-author.ts';
 
+/** Select the last received cut per stream before inspecting its scope rows.
+ * Only locally activated generations have home inbox authority. A newer
+ * receipt shadows all earlier declarations even if apply has not started. */
+export function homeScopeInbox(scope: 'domain' | 'auth-and-domain') {
+  const streams = scope === 'domain'
+    ? 'j.stream=?'
+    : "(j.stream LIKE 'auth:%' OR j.stream LIKE 'domain:%')";
+  return `SELECT j.*, row_number() OVER (
+       PARTITION BY j.stream ORDER BY coalesce(a.activation_order,0) DESC
+     ) AS selected FROM facade_streams j
+     LEFT JOIN facade_restore_authors a ON a.pairing=? AND a.incarnation=j.incarnation
+     WHERE j.peer='home' AND j.direction='in' AND j.source='home'
+       AND j.received>0 AND (j.incarnation=? OR a.activation_order IS NOT NULL)
+       AND ${streams}`;
+}
+
 /** A domain's subordinate declarations use the same cut as its inbox. The
  * archived cut remains available offline until replacement receipt begins. */
 export async function homeDomainScope(
@@ -25,13 +41,9 @@ export async function homeDomainScope(
   const generation = await homeGeneration(conn, pairing);
   const stream = 'domain:' + user;
   const [cut] = await conn.query(
-    `WITH latest AS (
-       SELECT incarnation,received,received_hash,applied,applied_hash FROM facade_streams
-       WHERE peer='home' AND direction='in' AND source='home' AND stream=? AND received>0 AND incarnation IN (?,?)
-       ORDER BY incarnation=? DESC LIMIT 1
-     )
-     SELECT l.*,f.ready,f.pending_hash FROM latest l JOIN facade_scopes f ON f.incarnation=l.incarnation AND f.scope=?`,
-    [stream, generation, pairing, generation, name + ':' + user],
+    `WITH inbox AS (${homeScopeInbox('domain')})
+     SELECT l.*,f.ready,f.pending_hash FROM inbox l JOIN facade_scopes f ON f.incarnation=l.incarnation AND f.scope=? WHERE l.selected=1`,
+    [pairing, pairing, stream, name + ':' + user],
   );
   return {
     cut,

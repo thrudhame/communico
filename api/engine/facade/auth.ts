@@ -18,6 +18,7 @@ import { noticeHeads } from './notices.ts';
 import type { Pairings } from './pairing.ts';
 import { type Cut, LinkError } from './protocol.ts';
 import { homeGeneration } from './restore-author.ts';
+import { homeScopeInbox } from './scopes.ts';
 
 export class AuthLinkHealth {
   private readonly delivery = new Map<string, {
@@ -438,9 +439,7 @@ export class FacadeAuth {
       // Preserve the archived cut for offline policy only until this scope
       // starts receiving its replacement; never certify that cut as live.
       const scopes = await conn.query(
-        `WITH inbox AS (
-           SELECT * FROM facade_streams WHERE peer='home' AND direction='in' AND source='home' AND incarnation IN (?,?)
-         )
+        `WITH inbox AS (${homeScopeInbox('auth-and-domain')})
          SELECT s.incarnation,s.scope,s.source_cut,s.ready,s.pending_hash,j.received,j.received_hash,j.applied,j.applied_hash,
            EXISTS(SELECT 1 FROM facade_scopes f WHERE f.incarnation=s.incarnation AND f.scope='filters:'||substr(s.scope,8) AND f.ready=1) AS filters_ready,
            EXISTS(SELECT 1 FROM facade_scopes o WHERE o.incarnation=s.incarnation AND o.scope='openid:'||substr(s.scope,8) AND o.ready=1) AS openid_ready,
@@ -449,9 +448,8 @@ export class FacadeAuth {
            EXISTS(SELECT 1 FROM facade_scopes n WHERE n.incarnation=s.incarnation AND n.scope='notifications:'||substr(s.scope,8) AND n.ready=1) AS notifications_ready,
            EXISTS(SELECT 1 FROM facade_scopes d WHERE d.incarnation=s.incarnation AND d.scope='schedules:'||substr(s.scope,8) AND d.ready=1) AS schedules_ready
          FROM inbox j JOIN facade_scopes s ON s.incarnation=j.incarnation AND s.scope=j.stream
-         WHERE (j.incarnation=? OR NOT EXISTS(SELECT 1 FROM inbox a WHERE a.incarnation=? AND a.stream=j.stream AND a.received>0))
-           AND (s.scope LIKE 'auth:%' OR s.scope LIKE 'domain:%')`,
-        [generation, pairing, generation, generation],
+         WHERE j.selected=1`,
+        [pairing, pairing],
       );
       return {
         pairing,

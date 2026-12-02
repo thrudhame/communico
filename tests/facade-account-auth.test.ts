@@ -2182,10 +2182,9 @@ Deno.test('facade restore reactivates only the original issuer digests for a mis
     const creation = cut.sessions.find(({ hash }) => hash === liveHash)!
       .deviceIncarnation;
     const reverse = await f.reverseEmit();
-    await f.reverse.applyFromFacade(f.destination, f.bundle.id, reverse);
     const edge = await f.edge.tenant('logical.test');
     // Rewind the tenant's device and session rows to the pre-login archive;
-    // the already-admitted home copy remains intact.
+    // the sealed source record returns to home after the first publication.
     await edge.tx(async (conn) => {
       for (
         const table of [
@@ -2220,6 +2219,11 @@ Deno.test('facade restore reactivates only the original issuer digests for a mis
     const owner = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
     await f.journal.receive('home', [owner]);
     await f.owners.apply(f.journal, owner);
+    const early = await f.emit();
+    await f.journal.receive('home', [early]);
+    await f.receiver.apply(f.journal, early);
+    assertEquals(await lookupToken(f.et, live.accessToken), null);
+    await f.reverse.applyFromFacade(f.destination, f.bundle.id, reverse);
     const auth = await f.emit();
     await f.journal.receive('home', [auth]);
     await f.receiver.apply(f.journal, auth);

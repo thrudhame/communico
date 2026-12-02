@@ -70,7 +70,7 @@ export function mergeDeviceFacts<T extends DeviceFactDot>(facts: readonly T[]) {
       ? 'concurrent-home-wins' as const
       : 'concurrent-unresolved' as const,
   }));
-  return { winner, frontier, conflicts };
+  return { winner, frontier, conflicts, pending: ready.length < unique.length };
 }
 
 export function validDevicePredecessors(

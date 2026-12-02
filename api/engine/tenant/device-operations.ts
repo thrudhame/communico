@@ -242,12 +242,14 @@ export async function importDeviceOperation(
 async function publicDeviceSelection(
   conn: Conn,
   localpart: string,
-): Promise<{ values: DeviceOperation[]; observed: Set<string> }> {
+) {
   const [user] = await conn.query(
     'SELECT deactivated FROM users WHERE localpart=?',
     [localpart],
   );
-  if (user?.deactivated === 1) return { values: [], observed: new Set() };
+  if (user?.deactivated === 1) {
+    return { values: [], observed: new Set<string>(), pending: false };
+  }
   const identity = await tenantAuthority(conn);
   if (!identity) {
     throw new MatrixError(
@@ -271,24 +273,40 @@ async function publicDeviceSelection(
     )
   ) deleted.add(String(row.target));
   const result: DeviceOperation[] = [];
+  let pending = false;
   for (const group of candidates.values()) {
-    const operation = mergeDeviceValues(group).winner?.operation;
-    if (!operation) continue;
+    const [{ deviceIncarnation, deviceId }] = group;
     if (
-      deleted.has(operation.deviceIncarnation) ||
-      (await registryDevice(conn, localpart, operation.deviceId))?.id !==
-        operation.deviceIncarnation
+      deleted.has(deviceIncarnation) ||
+      (await registryDevice(conn, localpart, deviceId))?.id !==
+        deviceIncarnation
     ) continue;
-    result.push(operation);
+    const merged = mergeDeviceValues(group);
+    pending ||= merged.pending;
+    if (merged.winner) result.push(merged.winner.operation);
   }
   const values = result.sort((a, b) =>
     a.deviceId < b.deviceId ? -1 : a.deviceId > b.deviceId ? 1 : 0
   );
-  return { values, observed: new Set(candidates.keys()) };
+  return { values, observed: new Set(candidates.keys()), pending };
 }
 
 export async function publicDeviceValues(conn: Conn, localpart: string) {
   return (await publicDeviceSelection(conn, localpart)).values;
+}
+
+// Dependency lookups may consume partial evidence. API list/key responses
+// cannot use such a view to assert absence for a live device.
+async function completePublicDevices(conn: Conn, localpart: string) {
+  const selection = await publicDeviceSelection(conn, localpart);
+  if (selection.pending) {
+    throw new MatrixError(
+      503,
+      'M_UNAVAILABLE',
+      'device value awaits predecessor',
+    );
+  }
+  return selection;
 }
 
 /** Current execution rows contribute public metadata only while their exact
@@ -365,7 +383,7 @@ export async function publicDeviceMetadata(conn: Conn, localpart: string) {
     string,
     { device_id: string; display_name: string | null }
   >();
-  const { values: selected, observed } = await publicDeviceSelection(
+  const { values: selected, observed } = await completePublicDevices(
     conn,
     localpart,
   );
@@ -407,7 +425,7 @@ export async function publicDeviceKeys(conn: Conn, localpart: string) {
       generation?: number;
     }
   >();
-  const { values: selected, observed } = await publicDeviceSelection(
+  const { values: selected, observed } = await completePublicDevices(
     conn,
     localpart,
   );

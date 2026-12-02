@@ -233,6 +233,82 @@ Deno.test('restored public device update supersedes its exact archived predecess
   }
 });
 
+Deno.test('restore review: public device reads wait for the missing value predecessor', async () => {
+  const f = await setup();
+  try {
+    const predecessor = f.captured[0], latest = f.captured.at(-1)!;
+    const successor = rehash({
+      ...latest,
+      predecessors: [predecessor.operationId],
+    });
+    await f.home.db.tx(async (conn) => {
+      await installSessionAuthority(conn, 'alice', f.facts);
+      await operations.importDeviceOperation(conn, successor, expected);
+    });
+    await f.home.db.tx(async (conn) => {
+      assert(
+        !(await operations.publicDeviceValues(conn, 'alice')).some((d) =>
+          d.deviceId === 'PHONE'
+        ),
+      );
+      for (
+        const read of [
+          operations.publicDeviceMetadata,
+          operations.publicDeviceKeys,
+        ]
+      ) {
+        const error = await assertRejects(
+          () => read(conn, 'alice'),
+          MatrixError,
+        );
+        assertEquals(error.status, 503);
+      }
+      await operations.importDeviceOperation(conn, predecessor, expected);
+      assert(
+        (await operations.publicDeviceMetadata(conn, 'alice'))?.some((d) =>
+          d.device_id === 'PHONE'
+        ),
+      );
+      assert(
+        (await operations.publicDeviceKeys(conn, 'alice'))?.some((d) =>
+          d.device_id === 'PHONE'
+        ),
+      );
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore review: session installation needs the combined device predecessor graph', async () => {
+  const f = await setup();
+  try {
+    const predecessor = f.facts.facts.find(({ kind }) => kind === 'device')!;
+    const seq = Math.max(...f.facts.facts.map(({ seq }) => seq)) + 1;
+    const successor = {
+      ...predecessor,
+      id: canonicalJson([predecessor.node, predecessor.incarnation, seq]),
+      seq,
+      predecessors: [predecessor.id],
+    };
+    const partial = { facts: [successor], sessions: [] };
+    await assertRejects(() =>
+      f.home.db.tx((conn) => installSessionAuthority(conn, 'alice', partial))
+    );
+    await f.home.db.tx(async (conn) => {
+      assertEquals(await registryDevice(conn, 'alice', 'PHONE'), null);
+      await installSessionAuthority(conn, 'alice', f.facts);
+      await installSessionAuthority(conn, 'alice', partial);
+      assertEquals(
+        (await registryDevice(conn, 'alice', 'PHONE'))?.id,
+        successor.id,
+      );
+    });
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('F2 public device owner retains immutable operations without importing execution authority', async () => {
   const f = await setup();
   try {

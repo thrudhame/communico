@@ -107,6 +107,7 @@ import {
   RestoreAuthorProof,
 } from '#engine/facade/restore-author.ts';
 import { presenceStatusReady } from '#engine/server/presence-operations.ts';
+import { homeDomainScope } from '#engine/facade/scopes.ts';
 import { MembershipOperations } from '#engine/facade/membership.ts';
 import { bindRole } from '#engine/facade/role.ts';
 import {
@@ -1116,6 +1117,24 @@ Deno.test('restored domain readiness follows the replacement inbox', async () =>
       (await getPresence(edge, user)).statusMsg,
       'replacement status',
     );
+    const second = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      '1'.repeat(32),
+      f.node,
+    );
+    await edge.tx((conn) => activateRestoreAuthor(conn, second));
+    const selected = await homeDomainScope(
+      edge,
+      f.bundle.id,
+      user,
+      'presence-status',
+    );
+    assertEquals(
+      selected.cut?.incarnation,
+      proof.signed.body.incarnation,
+      'the last received generation shadows the original enrollment cut',
+    );
+    assertEquals(await presenceStatusReady(edge, user), true);
   } finally {
     await f.close();
   }

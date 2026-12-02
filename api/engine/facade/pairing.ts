@@ -601,6 +601,10 @@ export class Pairings {
           "UPDATE facade_pairings SET state='revoked',revision=?,retired_ms=? WHERE id=?",
           [revision, integer(now), id],
         );
+        await conn.execute(
+          'DELETE FROM facade_owner_activation WHERE pairing=?',
+          [id],
+        );
         return { ...current, revision };
       },
     );
@@ -663,6 +667,10 @@ export class Pairings {
         await conn.execute(
           "UPDATE facade_pairings SET state='revoked',revision=?,revocation_json=? WHERE id=?",
           [revocation.body.revision, canonicalJson(revocation), row.id],
+        );
+        await conn.execute(
+          'DELETE FROM facade_owner_activation WHERE pairing=?',
+          [row.id],
         );
       });
     } catch (error) {
