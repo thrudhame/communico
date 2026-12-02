@@ -86,7 +86,7 @@ async function call(
   );
   assertEquals(response.status, status, await response.clone().text());
   const json = await response.json();
-  if (status === 400) {
+  if (status === 403) {
     assertEquals(json, {
       errcode: 'M_FORBIDDEN',
       error: 'Unencrypted messages in encrypted rooms are disabled',
@@ -146,7 +146,7 @@ suite.test('toggle and content shape apply to HTTP, direct authoring, built inge
                 user.access_token!,
                 base + '/send/m.reaction/t' + ++seq,
                 body,
-                allowed ? 200 : 400,
+                allowed ? 200 : 403,
               );
               if (allowed) {
                 assertEquals(
@@ -233,7 +233,7 @@ suite.test('toggle and content shape apply to HTTP, direct authoring, built inge
             user.access_token!,
             base + '/send/' + type + '/other' + ++seq,
             { 'm.relates_to': relation(target.eventId, 'other' + seq) },
-            messages ? 200 : 400,
+            messages ? 200 : 403,
           );
         }
       }
@@ -300,7 +300,7 @@ suite.test('prepared retries and delayed delivery recheck the toggle; completed 
       deviceId: null,
     });
     policy(false, false);
-    await call(user.access_token!, base + '/send/m.reaction/prepared', {}, 400);
+    await call(user.access_token!, base + '/send/m.reaction/prepared', {}, 403);
     assertEquals(
       await room.tx((tx) => tx.events.get(String(pdu.event_id))),
       null,

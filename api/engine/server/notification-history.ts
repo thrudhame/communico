@@ -36,8 +36,11 @@ export async function pruneNotificationHistory(
  * Receipts remove zero-day entries in their own transaction, not on this timer. */
 export async function startNotificationHistory(
   server: Database,
+  recover: (work: () => Promise<void>) => Promise<void> = (work) => work(),
 ): Promise<() => Promise<void>> {
-  await server.tx((tx) => pruneNotificationHistory(tx, Date.now()));
+  await recover(() =>
+    server.tx((tx) => pruneNotificationHistory(tx, Date.now()))
+  );
   let pending: Promise<void> | null = null;
   const timer = setInterval(() => {
     if (pending !== null) return;

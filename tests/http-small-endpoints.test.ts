@@ -16,11 +16,13 @@ test('well-known client and support are explicit public settings with CORS', asy
   const client = '/.well-known/matrix/client';
   const support = '/.well-known/matrix/support';
   assertEquals((await call(client)).status, 404);
+  assertEquals((await call('/.well-known/matrix/server')).status, 404);
   assertEquals((await call(support)).status, 404);
   setConfigForTests({
     federation: { enabled: false },
     wellknown: {
       client: 'https://matrix.example/client',
+      clientextra: '{"m.homeserver":{"base_url":"https://ignored.example/"}}',
       identity: 'https://identity.example/',
       support: {
         page: 'https://help.example/',
@@ -50,6 +52,25 @@ test('well-known client and support are explicit public settings with CORS', asy
       ],
       support_page: 'https://help.example/',
     });
+  } finally {
+    setConfigForTests({});
+  }
+});
+
+test('well-known server preserves legacy delegation and explicit server-name ports', async () => {
+  const path = '/.well-known/matrix/server';
+  try {
+    setConfigForTests({
+      federation: { enabled: true, wellknown: 'old-delegate.example:9448' },
+    });
+    assertEquals((await call(path)).body, {
+      'm.server': 'old-delegate.example:9448',
+    });
+    setConfigForTests({
+      server: { name: '[2001:db8::1]:8448' },
+      federation: { enabled: false, serveserverwellknown: true },
+    });
+    assertEquals((await call(path)).body, { 'm.server': '[2001:db8::1]:8448' });
   } finally {
     setConfigForTests({});
   }

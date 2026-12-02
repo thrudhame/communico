@@ -232,14 +232,56 @@ That longer-term direction has no promised coverage or dates.
 [e2ee-connections]: https://spec.matrix.org/unstable/client-server-api/#get_matrixclientv3adminwhoisuserid
 [e2ee-search]: https://spec.matrix.org/unstable/client-server-api/#server-side-search
 
-## Client discovery, calls and account inspection
+## Matrix discovery
 
-`wellknown.client` publishes the explicit public homeserver base URL at
-`/.well-known/matrix/client`; `wellknown.identity` optionally advertises an
-identity server, without implementing one. Empty client URL returns 404.
+Home and an enrolled facade both serve `/.well-known/matrix/client` and
+`/.well-known/matrix/server` from their own config, without forwarding either
+request. Point `https://<server-name-hostname>/` on port 443 at the listener
+that should answer discovery. No separate server for the files is needed.
+
+Set `wellknown.client` to the public client API base URL (including `https://`,
+without `/_matrix`). An empty URL returns 404. The JSON response allows
+cross-origin reads. `wellknown.clientextra` is a JSON object written as a TOML
+string: use namespaced keys, and only include public information. Generated
+properties take precedence. `wellknown.identity` optionally advertises an
+identity server, without implementing one.
+
+Enable `federation.serveserverwellknown` to publish `server.name` as the
+federation target, adding port 443 if the name has none. Set
+`federation.wellknown` to advertise a different target. The switch defaults to
+false; an explicit target still opts in when `federation.enabled` is true,
+as before. Discovery does not enable federation on the advertised target.
+Successful answers are cacheable for `wellknown.clientmaxage` and
+`federation.wellknownmaxage` seconds, respectively.
+
+**Public facade:** For users on `example.org` who connect to
+`matrix.example.net`, configure the enrolled facade as follows and route
+the identity domain's HTTPS discovery paths to it. The client and federation
+APIs must also be reachable at the advertised addresses. Home can remain private.
+
+```toml
+[wellknown]
+client = "https://matrix.example.net/"
+clientextra = '{"org.example.help": {"url": "https://example.org/help"}}'
+
+[federation]
+serveserverwellknown = true
+wellknown = "matrix.example.net:443"
+```
+
+**Direct home (no facade):** With `server.name = "example.org"`, make
+the home's Matrix listener available at `https://example.org/` and set
+`wellknown.client = "https://example.org/"` and
+`federation.serveserverwellknown = true`. The server document will advertise
+`example.org:443`. If exposing Communico's TLS listener directly on 443,
+enable federation and configure its `port`, `cert` and `key` accordingly.
+If using a TLS reverse proxy, pass the two root discovery paths through to
+Communico unchanged.
+
 `wellknown.support.page` and the `admin`/`security` `mxids`/`emails` lists
-publish support information; no page or contacts returns 404. Both discovery
-routes are public, allow cross-origin reads and work with federation disabled.
+publish public support information; no page or contacts returns 404.
+
+## Calls and account inspection
 
 Authenticated `GET /_matrix/client/v3/voip/turnServer` returns `{}` until
 `turn.uris` and credentials are configured. Use `turn.secret` for expiring
@@ -726,6 +768,21 @@ COMMUNICO_CONFIG=/srv/communico/config/restore.toml \
   ./communico restore /srv/backups/communico-2026-11-14
 # Equivalent: deno task restore -- <bundle> [--replace]
 ```
+
+The ordinary bundle preserves managed TLS database metadata, not the serving
+keys or certificate files in `store.dir/managed-tls`. If this state is in use,
+keep a separate, encrypted backup of that directory for each role, from the
+same recovery point as its database. For example, take a protected offline
+snapshot of the complete store after stopping the role. Do not pair an online
+database backup with a later copy of the directory: renewal can remove files
+that an earlier database still references.
+
+Restore each role's matching `managed-tls` directory under its own `store.dir`
+after database restore and before starting the role. The runtime user must own
+the directory (mode `0700`) and files (mode `0600`); do not use symlinks. A missing
+or mismatched referenced file blocks managed TLS rather than generating a new
+key. Recover the matching snapshot; home does not recover its key from the
+facade. Do not copy a private key into the ordinary backup bundle.
 
 Target parents must be writable by the server user; missing parents are created
 where permitted. Restore verifies the exact bundle, supported

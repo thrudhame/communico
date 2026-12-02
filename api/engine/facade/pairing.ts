@@ -18,7 +18,10 @@ import {
   RestoreAuthorProof,
   type RestoreGeneration,
 } from './restore-author.ts';
-import { changeSigningAuthority } from './signing-authority.ts';
+import {
+  changeSigningAuthority,
+  verificationFence,
+} from './signing-authority.ts';
 import {
   type Capability,
   integer,
@@ -102,6 +105,23 @@ function sameDigest(left: string, right: string): boolean {
   const a = new TextEncoder().encode(left);
   const b = new TextEncoder().encode(right);
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// Admin and link hold different Pairings instances for the same DB. Revoke
+// also aborts a transfer waiting on the handshake or response, without a tx.
+const tlsTransfers = new Map<string, Set<AbortController>>();
+const tlsTransferId = (db: Database, pairing: string) =>
+  `${db.path}\0${pairing}`;
+function fenceTlsTransfers(db: Database, pairing: string) {
+  for (const transfer of tlsTransfers.get(tlsTransferId(db, pairing)) ?? []) {
+    transfer.abort(
+      new LinkError(
+        'TLS_AUTHORITY_CHANGED',
+        'managed TLS binding is not active',
+        403,
+      ),
+    );
+  }
 }
 function pinOf(value: unknown): string {
   const pin = text(value);
@@ -596,6 +616,7 @@ export class Pairings {
         const current = await entry(conn, id);
         if (current.side !== 'home') refused('wrong enrollment role');
         if (current.state === 'revoked') return current;
+        fenceTlsTransfers(this.db, id);
         const revision = await nextRevision(conn);
         await conn.execute(
           "UPDATE facade_pairings SET state='revoked',revision=?,retired_ms=? WHERE id=?",
@@ -659,6 +680,7 @@ export class Pairings {
           refused('regressing control revision');
         }
         // Fence before the first mutation, once across native write retries.
+        fenceTlsTransfers(this.db, row.id);
         finish ??= this.retiring?.(row.id);
         await conn.execute(
           'UPDATE facade_control SET revision=? WHERE singleton=1',
@@ -803,6 +825,56 @@ export class Pairings {
 
   assertRestore(id: string, epoch: string | undefined) {
     return assertRestoreEpoch(this.db, id, epoch);
+  }
+
+  /** Commit material against the exact locally retained enrollment grant. An
+   * authority change and a TLS write cannot both cross this commit fence. */
+  async withTlsGrant<T>(
+    grant: Grant,
+    work: (conn: Conn) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const admit = verificationFence(this.db);
+    const { context } = grant.body.transcript.body;
+    return await this.db.tx(async (conn) => {
+      const row = await entry(conn, context.id);
+      if (
+        row.state !== 'paired' ||
+        row.side !== (this.node ? 'facade' : 'home') ||
+        row.revision !== grant.body.revision || !row.receipt ||
+        !equal(row.grant, grant)
+      ) {
+        throw new LinkError(
+          'TLS_AUTHORITY_CHANGED',
+          'managed TLS binding is not active',
+          403,
+        );
+      }
+      return await work(conn);
+    }, { admit, signal });
+  }
+
+  async tlsTransfer<T>(
+    grant: Grant,
+    transfer: (signal: AbortSignal) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const id = tlsTransferId(this.db, grant.body.transcript.body.context.id);
+    const active = tlsTransfers.get(id) ?? new Set<AbortController>();
+    tlsTransfers.set(id, active);
+    const controller = new AbortController();
+    active.add(controller);
+    const admitted = signal
+      ? AbortSignal.any([controller.signal, signal])
+      : controller.signal;
+    try {
+      await this.withTlsGrant(grant, () => Promise.resolve(), admitted);
+      admitted.throwIfAborted();
+      return await transfer(admitted);
+    } finally {
+      active.delete(controller);
+      if (active.size === 0) tlsTransfers.delete(id);
+    }
   }
 }
 

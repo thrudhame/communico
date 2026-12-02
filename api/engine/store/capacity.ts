@@ -1,4 +1,5 @@
 import { lstat, realpath, stat, statfs } from 'node:fs/promises';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   storageHeld,
   storageHold,
@@ -107,6 +108,7 @@ function missing(error: unknown): boolean {
 
 /** The facade's capacity inventory is keyed by filesystem, not by root. */
 export class Capacity {
+  private readonly startup = new AsyncLocalStorage<{ active: boolean }>();
   private lane: Promise<unknown> = Promise.resolve();
   private readonly fifo = new Set<() => void>();
   private readonly releaseWaiters = new Set<() => void>();
@@ -140,6 +142,19 @@ export class Capacity {
     private readonly budget?: number | null,
     private readonly probe?: CapacityProbe,
   ) {}
+
+  /** Bounded, awaited recovery may exceed an explicit software budget. Physical
+   * grants, native bounds, and accounting stay in force. Revoke the permit even
+   * from detached descendants when the startup call returns. */
+  async duringStartup<T>(recover: () => Promise<T>): Promise<T> {
+    if (typeof this.budget !== 'number') return await recover();
+    const permit = { active: true };
+    try {
+      return await this.startup.run(permit, recover);
+    } finally {
+      permit.active = false;
+    }
+  }
 
   initialize(): Promise<void> {
     return this.initialized ??= (async () => {
@@ -520,6 +535,7 @@ export class Capacity {
     hold: () => () => void,
     signal?: AbortSignal,
   ): Promise<NativeReservation> {
+    const startup = this.startup.getStore();
     const result = this.lane.then(async () => {
       signal?.throwIfAborted();
       await this.initialize();
@@ -586,6 +602,7 @@ export class Capacity {
       const data = work + undoBytes;
       const needs = data + metadata;
       const budgetRemaining = () => {
+        if (startup?.active && !publication) return Infinity;
         const used = explicit
           ? this.accountedBytes()
           : this.ledger.used(device);
@@ -796,12 +813,14 @@ export class Capacity {
   /** Native work discovers its footprint only as it writes. Reclaim only
    * after rollback and release of its reservation, never inside Turso IO. */
   reclaimAfterFull(path: string): Promise<boolean> {
+    const startup = this.startup.getStore();
     const result = this.lane.then(async () => {
       await this.initialize();
       if (this.checkpointActive || this.cache.size === 0) return false;
       const device = this.ledger.location(this.path(path))?.allocation.device;
       return this.reclaimable().some((entry) =>
-        (entry.device === device || typeof this.budget === 'number') &&
+        (entry.device === device ||
+          (!startup?.active && typeof this.budget === 'number')) &&
         this.evict(entry)
       );
     });
@@ -997,6 +1016,17 @@ export class Capacity {
     );
     return {
       filesystems,
+      overBudgetBytes: typeof this.budget === 'number'
+        ? Math.max(
+          0,
+          filesystems.reduce((sum, disk) => sum + disk.usedBytes, 0) -
+            this.budget,
+        )
+        : filesystems.reduce(
+          (sum, disk) =>
+            sum + Math.max(0, disk.usedBytes - (disk.budgetBytes ?? Infinity)),
+          0,
+        ),
       scratch: {
         currentBytes,
         observedPeakBytes: this.scratchObservedPeakBytes,
