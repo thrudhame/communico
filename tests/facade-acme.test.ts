@@ -17,6 +17,7 @@ import type { Database } from '#engine/store/db.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { ManagedTls } from '#engine/tls/custody.ts';
+import { generateServingKey, servingKey } from '#engine/tls/files.ts';
 import type { Chain, TlsProfile } from '#engine/tls/wire.ts';
 import { challengePath, scriptedAcme, sha } from './support/acme-ca.ts';
 import { facadeTls } from './support/facade-tls.ts';
@@ -82,6 +83,7 @@ async function withFixture(
   work: (fixture: {
     ca: Ca;
     initialKey: string;
+    offerCandidate: () => Promise<string>;
     step: () => Promise<unknown>;
     status: () => Promise<{ uncertainOrderRetries?: number } | undefined>;
     resume: () => Promise<{ resumed: boolean } | undefined>;
@@ -186,10 +188,13 @@ async function withFixture(
     const grant = await fp.active();
     const imported = await custody.issuance(grant);
     assert(imported, 'home serving key present before link cut');
+    const candidateBytes = await generateServingKey();
+    const candidate = servingKey(candidateBytes);
     const activeCa = ca = await scriptedAcme({
       ...configure,
       name,
       initialKey: imported.key.keyId,
+      candidateKey: candidate.keyId,
       probe: (auth) =>
         probe?.(daemon!.challengePort, auth) ?? Promise.resolve(),
     });
@@ -253,6 +258,26 @@ async function withFixture(
     await work({
       ca: activeCa,
       initialKey: imported.key.keyId,
+      offerCandidate: async () => {
+        const { tlsBinding } = await import('#engine/tls/custody.ts');
+        const binding = tlsBinding(grant);
+        await custody.exchange(grant, {
+          protocol: LINK_VERSION,
+          server: name,
+          required: [...LINK_CAPABILITIES, { type: 'managed-tls', version: 1 }],
+          source: 'home',
+          incarnation: binding.incarnation,
+          pairing: grant.body.transcript.body.context.id,
+          binding,
+          profile: custody.profile,
+          offer: {
+            ...candidate,
+            generation: imported.key.generation + 1,
+            pkcs8: Buffer.from(candidateBytes).toString('base64'),
+          },
+        });
+        return candidate.keyId;
+      },
       step: () =>
         daemon
           ? daemon.step(grant, { custody, pairings: fp })
@@ -630,8 +655,15 @@ Deno.test('explicit ACME resume keeps the account and can pause again', async ()
   });
 });
 
-for (const fault of ['dns', 'connection']) {
-  Deno.test(`renewal restarts an invalid ${fault} order after durable backoff`, async () => {
+for (
+  const [field, fault] of [
+    ['invalidOrder', 'dns'],
+    ['invalidOrder', 'connection'],
+    ['invalidAuthorization', 'dns'],
+    ['invalidAuthorization', 'connection'],
+  ] as const
+) {
+  Deno.test(`renewal restarts an invalid ${fault} order after durable backoff (${field})`, async () => {
     await withFixture({}, async (f) => {
       for (let i = 0; i < 8 && !await f.installed(); i++) {
         await f.step();
@@ -641,10 +673,10 @@ for (const fault of ['dns', 'connection']) {
       assert(before);
       const leaf = assertServingKey(before, f.initialKey);
       f.now = (Date.parse(leaf.validFrom) + Date.parse(leaf.validTo)) / 2;
-      f.ca.faults.invalidOrder = fault;
+      f.ca.faults[field] = fault;
       await f.step();
       assertEquals(f.ca.orders.length, 2);
-      delete f.ca.faults.invalidOrder;
+      delete f.ca.faults[field];
       await f.restart();
       f.now += 59999;
       await f.step();
@@ -660,7 +692,10 @@ for (const fault of ['dns', 'connection']) {
         f.now += 1000;
         await f.step();
       }
-      assertNotEquals((await f.installed())?.leaf, before.leaf);
+      const renewed = await f.installed();
+      assert(renewed, 'renewed chain is installed');
+      assertNotEquals(renewed.leaf, before.leaf);
+      assertServingKey(renewed, f.initialKey);
     });
   });
 }
@@ -720,41 +755,157 @@ Deno.test('detailed OpenSSL AKI retains ARI', async () => {
   });
 });
 
-Deno.test('verifier execution failure retries the same staged chain', async () => {
+Deno.test('resume discards a known invalid action-required order', async () => {
   await withFixture({}, async (f) => {
-    const dir = await Deno.makeTempDir({ prefix: 'verify-failure-' });
-    const path = Deno.env.get('PATH') ?? '';
-    const binary = `${dir}/openssl`;
-    try {
-      await Deno.writeTextFile(
-        binary,
-        '#!/bin/sh\nif [ "$1" = verify ]; then kill -TERM "$$"; fi\nPATH="$FIXTURE_OPENSSL_PATH" exec openssl "$@"\n',
-        { mode: 0o700 },
-      );
-      Deno.env.set('PATH', `${dir}:${path}`);
-      Deno.env.set('FIXTURE_OPENSSL_PATH', path);
-      for (let i = 0; i < 8 && f.ca.polls.download === 0; i++) {
+    f.ca.faults.invalidOrder = 'userActionRequired';
+    await f.step();
+    assertEquals(f.ca.orders.length, 1);
+    delete f.ca.faults.invalidOrder;
+    await f.restart();
+    assertEquals(await f.resume(), { resumed: true });
+    for (let i = 0; i < 8 && !await f.installed(); i++) {
+      await f.step();
+      f.now += 1000;
+    }
+    const installed = await f.installed();
+    assert(installed, 'resume uses a new order when the old one was invalid');
+    assertServingKey(installed, f.initialKey);
+    assertEquals(f.ca.orders.length, 2);
+    assertEquals(f.ca.orders[1].account, f.ca.orders[0].account);
+  });
+});
+
+for (const delayed of [false, true]) {
+  Deno.test(`unresolved rotation cannot delay serving-key renewal (${delayed ? 'CA delay' : 'local delay'})`, async () => {
+    let windowStart = 0;
+    let windowEnd = 0;
+    await withFixture({
+      ari: true,
+      windows: () => ({
+        start: new Date(windowStart).toISOString(),
+        end: new Date(windowEnd).toISOString(),
+      }),
+    }, async (f) => {
+      f.ca.faults.omitOrders = true;
+      for (let i = 0; i < 8 && !await f.installed(); i++) {
         await f.step();
         f.now += 1000;
       }
-      assertEquals(f.ca.polls.download, 1);
-      assertEquals(await f.installed(), undefined);
-    } finally {
-      Deno.env.set('PATH', path);
-      Deno.env.delete('FIXTURE_OPENSSL_PATH');
-      await Deno.remove(dir, { recursive: true });
-    }
-    await f.restart();
-    f.now += 60000;
-    await f.step();
-    assert(
-      await f.installed(),
-      'successful verifier retry installs the staged chain',
-    );
-    assertEquals(f.ca.orders.length, 1);
-    assertEquals(f.ca.polls.download, 1);
+      const first = await f.installed();
+      assert(first);
+      const serving = assertServingKey(first, f.initialKey);
+      const candidateKey = await f.offerCandidate();
+      const start = f.now;
+      windowStart = start + 60000;
+      windowEnd = start + 180000;
+      const due = start + 120000;
+      if (delayed) f.ca.faults.loseOrderRetry = '130';
+      else f.ca.faults.loseOrder = true;
+      // First wait for the ARI window to be learned, then create the candidate
+      // close enough to the due point for its local retry to straddle it.
+      f.now = start + 90000;
+      await f.step();
+      assertEquals(f.ca.orders.length, 2);
+      assertServingKey((await f.installed())!, f.initialKey);
+      await f.restart();
+      f.now = due;
+      await f.step();
+      if (delayed) {
+        assertEquals(
+          f.ca.orders.length,
+          2,
+          'active Retry-After gates every order',
+        );
+        f.now = start + 220000;
+        await f.step();
+      }
+      assertEquals(
+        f.ca.orders.length,
+        3,
+        'serving renewal starts ahead of candidate recovery',
+      );
+      for (
+        let i = 0;
+        i < 8 && (await f.installed())?.leaf === first.leaf;
+        i++
+      ) {
+        f.now += 1000;
+        await f.step();
+      }
+      const renewed = await f.installed();
+      assert(renewed);
+      assertNotEquals(
+        assertServingKey(renewed, f.initialKey).fingerprint256,
+        serving.fingerprint256,
+      );
+      windowStart = f.now + 600000;
+      windowEnd = f.now + 1200000;
+      await f.restart();
+      f.now = Math.max(f.now, start + (delayed ? 220000 : 135000));
+      for (
+        let i = 0;
+        i < 8 && (await f.installed())?.leaf === renewed.leaf;
+        i++
+      ) {
+        await f.step();
+        f.now += 1000;
+      }
+      const rotated = await f.installed();
+      assert(rotated);
+      assertServingKey(rotated, candidateKey);
+      assertEquals(f.ca.orders.length, 4);
+      assertEquals((await f.status())?.uncertainOrderRetries, 1);
+    });
   });
-});
+}
+
+for (const fault of ['process', 'temporary files']) {
+  Deno.test(`verifier ${fault} failure retries the same staged chain`, async () => {
+    await withFixture({}, async (f) => {
+      const dir = await Deno.makeTempDir({ prefix: 'verify-failure-' });
+      const path = Deno.env.get('PATH') ?? '';
+      const binary = `${dir}/openssl`;
+      const original = Deno.writeTextFile;
+      try {
+        await Deno.writeTextFile(
+          binary,
+          '#!/bin/sh\nif [ "$1" = verify ]; then kill -TERM "$$"; fi\nPATH="$FIXTURE_OPENSSL_PATH" exec openssl "$@"\n',
+          { mode: 0o700 },
+        );
+        if (fault === 'process') {
+          Deno.env.set('PATH', `${dir}:${path}`);
+          Deno.env.set('FIXTURE_OPENSSL_PATH', path);
+        } else {
+          Deno.writeTextFile = (file, text, options) =>
+            typeof file === 'string' && file.includes('/tls-verify-') &&
+              file.endsWith('/leaf.pem')
+              ? Promise.reject(new Deno.errors.WriteZero('fixture disk full'))
+              : original(file, text, options);
+        }
+        for (let i = 0; i < 8 && f.ca.polls.download === 0; i++) {
+          await f.step();
+          f.now += 1000;
+        }
+        assertEquals(f.ca.polls.download, 1);
+        assertEquals(await f.installed(), undefined);
+      } finally {
+        Deno.writeTextFile = original;
+        Deno.env.set('PATH', path);
+        Deno.env.delete('FIXTURE_OPENSSL_PATH');
+        await Deno.remove(dir, { recursive: true });
+      }
+      await f.restart();
+      f.now += 60000;
+      await f.step();
+      assert(
+        await f.installed(),
+        'successful verifier retry installs the staged chain',
+      );
+      assertEquals(f.ca.orders.length, 1);
+      assertEquals(f.ca.polls.download, 1);
+    });
+  });
+}
 
 for (const chain of ['malformed', 'untrusted'] as const) {
   Deno.test(`valid ACME order with ${chain} chain cannot publish`, async () => {

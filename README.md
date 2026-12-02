@@ -568,7 +568,8 @@ against the facade's local admin socket. This clears the pause for its selected
 environment without changing the account or assenting to new terms. If the CA
 still requires action, issuance pauses again. Status includes
 `uncertainOrderRetries`, the number of times the facade could not find a prior
-renewal order and retried it with the same key.
+order and retried it with the same key. A rotation with an unresolved order
+does not delay renewal of the serving key beyond the CA's `Retry-After`.
 
 To leave managed mode, set `facade.acme = "off"` on both roles and
 restore explicit manual certificate and key paths on the facade if using its

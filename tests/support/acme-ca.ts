@@ -16,6 +16,7 @@ type Jwk = JsonWebKey & { x: string; y: string };
 export async function scriptedAcme(options: {
   name: string;
   initialKey: string;
+  candidateKey?: string;
   ari?: boolean;
   detailedAki?: boolean;
   shortIntermediate?: boolean;
@@ -106,7 +107,7 @@ export async function scriptedAcme(options: {
     const issuedRoot = await read('issued.crt');
     const accounts = new Map<string, Jwk>();
     const orders: { account: string; chain?: string; replaces?: string }[] = [];
-    const invalid = new Map<number, string>();
+    const invalid = new Map<number, { code: string; fromAuth: boolean }>();
     const nonces = new Set<string>();
     const polls = { authorization: 0, order: 0, ari: 0, download: 0 };
     const faults: {
@@ -119,6 +120,7 @@ export async function scriptedAcme(options: {
       loseOrderRetry?: string;
       omitOrders?: boolean;
       invalidOrder?: string;
+      invalidAuthorization?: string;
     } = {};
     let attempts = 0;
     let nonceHeads = 0;
@@ -170,13 +172,11 @@ export async function scriptedAcme(options: {
         'issued.ext',
       );
       const leaf = await read('leaf.crt');
-      assertEquals(
-        sha(new X509Certificate(leaf).publicKey.export({
-          type: 'spki',
-          format: 'der',
-        })),
-        options.initialKey,
-      );
+      const key = sha(new X509Certificate(leaf).publicKey.export({
+        type: 'spki',
+        format: 'der',
+      }));
+      assert(key === options.initialKey || key === options.candidateKey);
       const text = new TextDecoder().decode(
         await cmd(
           'x509',
@@ -320,9 +320,12 @@ export async function scriptedAcme(options: {
           : authorized
           ? 'ready'
           : 'pending',
-        ...(invalid.has(id) && { error: { type: acme + invalid.get(id) } }),
+        ...(invalid.get(id)?.fromAuth === false &&
+          { error: { type: acme + invalid.get(id)!.code } }),
         identifiers: [{ type: 'dns', value: options.name }],
-        authorizations: [url('/authz')],
+        authorizations: [
+          url(invalid.get(id)?.fromAuth ? `/invalid-authz/${id}` : '/authz'),
+        ],
         finalize: url(`/finalize/${id}`),
         ...(orders[id].chain && { certificate: url(`/download/${id}`) }),
       });
@@ -339,7 +342,15 @@ export async function scriptedAcme(options: {
         }
         const id =
           orders.push({ account: header.kid, replaces: payload.replaces }) - 1;
-        if (faults.invalidOrder) invalid.set(id, faults.invalidOrder);
+        if (faults.invalidOrder) {
+          invalid.set(id, { code: faults.invalidOrder, fromAuth: false });
+        }
+        if (faults.invalidAuthorization) {
+          invalid.set(id, {
+            code: faults.invalidAuthorization,
+            fromAuth: true,
+          });
+        }
         if (faults.loseOrderRetry) {
           const retry = faults.loseOrderRetry;
           delete faults.loseOrderRetry;
@@ -360,6 +371,20 @@ export async function scriptedAcme(options: {
           orders: orders.map((_, i) => orderUrl(i)).filter((_, i) =>
             orders[i].account === header.kid
           ),
+        });
+      }
+      if (path.startsWith('/invalid-authz/')) {
+        assertEquals(payload, undefined);
+        const id = Number(path.split('/').at(-1));
+        assertEquals(orders[id].account, header.kid);
+        return res({
+          status: 'invalid',
+          identifier: { type: 'dns', value: options.name },
+          challenges: [{
+            type: 'http-01',
+            status: 'invalid',
+            error: { type: acme + invalid.get(id)!.code },
+          }],
         });
       }
       if (path === '/authz') {

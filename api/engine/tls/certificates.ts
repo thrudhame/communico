@@ -82,38 +82,60 @@ export function managedTlsPolicy(
     profile,
     async validate(chain, selected, signal) {
       if (!sameTls(profile, selected)) throw tlsError('authority');
-      const dir = await Deno.makeTempDir({ prefix: 'tls-verify-' });
+      let dir: string | undefined;
+      let cleanupFailed = false;
       try {
-        const leaf = join(dir, 'leaf.pem');
-        const untrusted = join(dir, 'untrusted.pem');
-        const ca = join(dir, 'roots.pem');
-        const roots = testing?.issuedRoots.join('\n') ??
-          (profile.environment === 'staging'
-            ? await Deno.readTextFile(stagingRoots)
-            : undefined);
-        if (roots !== undefined) await Deno.writeTextFile(ca, roots);
-        await Deno.writeTextFile(leaf, chain.leaf);
-        if (chain.intermediates.length) {
-          await Deno.writeTextFile(
-            untrusted,
-            chain.intermediates.join('\n'),
-          );
-        }
+        const files = await (async () => {
+          try {
+            dir = await Deno.makeTempDir({ prefix: 'tls-verify-' });
+            const leaf = join(dir, 'leaf.pem');
+            const untrusted = join(dir, 'untrusted.pem');
+            const ca = join(dir, 'roots.pem');
+            const roots = testing?.issuedRoots.join('\n') ??
+              (profile.environment === 'staging'
+                ? await Deno.readTextFile(stagingRoots)
+                : undefined);
+            if (roots !== undefined) await Deno.writeTextFile(ca, roots);
+            await Deno.writeTextFile(leaf, chain.leaf);
+            if (chain.intermediates.length) {
+              await Deno.writeTextFile(
+                untrusted,
+                chain.intermediates.join('\n'),
+              );
+            }
+            return {
+              leaf,
+              untrusted,
+              roots: roots === undefined ? undefined : ca,
+            };
+          } catch {
+            signal?.throwIfAborted();
+            throw new TlsVerifierUnavailable();
+          }
+        })();
         await openssl([
           'verify',
           '-purpose',
           'sslserver',
           '-verify_hostname',
           profile.name,
-          ...(roots === undefined
+          ...(files.roots === undefined
             ? []
-            : ['-CAfile', ca, '-no-CApath', '-no-CAstore']),
-          ...(chain.intermediates.length ? ['-untrusted', untrusted] : []),
-          leaf,
+            : ['-CAfile', files.roots, '-no-CApath', '-no-CAstore']),
+          ...(chain.intermediates.length
+            ? ['-untrusted', files.untrusted]
+            : []),
+          files.leaf,
         ], signal);
       } finally {
-        await Deno.remove(dir, { recursive: true });
+        try {
+          if (dir) await Deno.remove(dir, { recursive: true });
+        } catch {
+          cleanupFailed = true;
+        }
       }
+      signal?.throwIfAborted();
+      if (cleanupFailed) throw new TlsVerifierUnavailable();
     },
   };
 }

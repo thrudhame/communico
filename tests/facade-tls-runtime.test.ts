@@ -273,6 +273,17 @@ Deno.test('managed facade pairs on mTLS before serving verified HTTPS without ma
     failRead = false;
     const recovered = await until((state) => state.lastError !== 'material');
     assertEquals(recovered.listener, before.listener);
+    const originalCurrentTls = edge.runtime.currentTls;
+    try {
+      edge.runtime.currentTls = () => Promise.resolve(undefined);
+      const retired = await observe();
+      assertEquals(retired.pairing, null);
+      assertEquals(retired.link.ready, false);
+      assertEquals(retired.active, null);
+      assertEquals(retired.leaf, null);
+    } finally {
+      edge.runtime.currentTls = originalCurrentTls;
+    }
   } finally {
     ManagedTls.prototype.serving = originalServing;
     Deno.serve = originalServe;

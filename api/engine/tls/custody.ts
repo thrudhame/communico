@@ -694,7 +694,8 @@ export class ManagedTls {
   }
 
   async reconcile(client: Client, profile: TlsProfile, signal?: AbortSignal) {
-    if (this.options.role !== 'home' || !sameTls(profile, this.profile)) return;
+    if (this.options.role !== 'home') throw tlsError('authority');
+    if (!sameTls(profile, this.profile)) throw tlsError('capability');
     const grant = await this.#homeGrant(client.peer.pairing);
     const scope = this.#scope(grant);
     const binding = tlsBinding(grant);

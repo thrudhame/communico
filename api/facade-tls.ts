@@ -146,7 +146,13 @@ export async function startFacadeTls(
         if (
           !authority ||
           authority.grant.body.transcript.body.context.id !== selected?.id
-        ) return result;
+        ) {
+          if (result.pairing?.state === 'paired') {
+            result.pairing = undefined;
+            result.linkReady = false;
+          }
+          return result;
+        }
         const { custody, grant, pairings } = authority;
         result.inventory = await custody.inventory(grant);
         result.schedule = await acme?.operatorStatus(

@@ -74,8 +74,8 @@ type Attempt = IssuanceCut & {
 };
 type Binding = {
   attempt?: Attempt;
-  // A known candidate order may wait here while the serving key renews. No
-  // proof for a parked order is exposed and its CSR/order never regenerate.
+  // A candidate may wait here while the serving key renews. A known order
+  // keeps its URL; an uncertain one keeps its CSR, generation and retry time.
   parked?: Attempt;
   candidateProblem?: { generation: number; code: string };
   issued?: { issue: number; account: string; id?: string; at?: number };
@@ -199,11 +199,14 @@ export class FacadeAcme {
       const nextCheck = ari && ari.issue === leaf?.issue && nextRenewal !== null
         ? Math.min(ari.poll, nextRenewal)
         : nextRenewal;
+      const attemptAt = binding.attempt?.order
+        ? binding.attempt.poll
+        : binding.attempt?.uncertainRetryAt;
       const next =
         binding.attempt && leaf?.issue === binding.attempt.predecessor &&
           binding.parked
-          ? binding.attempt.poll ?? nextCheck
-          : Math.min(binding.attempt?.poll ?? Infinity, nextCheck ?? Infinity);
+          ? attemptAt ?? nextCheck
+          : Math.min(attemptAt ?? Infinity, nextCheck ?? Infinity);
       return {
         state: paused
           ? 'paused'
@@ -214,9 +217,6 @@ export class FacadeAcme {
           : 'idle',
         nextRenewal,
         nextAttempt: paused ? null : caRetryAt ??
-          (binding.attempt?.order
-            ? undefined
-            : binding.attempt?.uncertainRetryAt) ??
           (Number.isFinite(next) ? next : null),
         caRetryAt,
         lastSuccess: issued && issued.issue === leaf?.issue
@@ -539,6 +539,11 @@ export class FacadeAcme {
           this.#wire.post(url, signer, account.kid, data, signal),
       };
       const session = { ...authority, grant, signal, binding, save, ca };
+      const renewal = (certificate: NonNullable<typeof installed>) =>
+        this.#renewal(session, certificate);
+      let timing: ReturnType<typeof renewal> | undefined;
+      const schedule = (certificate: NonNullable<typeof installed>) =>
+        timing ??= renewal(certificate);
       if (binding.attempt) {
         const current = binding.attempt;
         const owned = installed &&
@@ -568,15 +573,60 @@ export class FacadeAcme {
           await save();
         }
       }
+      let selected = cut;
+      if (
+        replacing &&
+        binding.attempt?.key.generation !== installed.receipt.generation &&
+        !binding.attempt?.chain
+      ) {
+        const { due, poll } = await schedule(installed);
+        if (due <= this.#now()) {
+          const serving = await custody.issuance(
+            grant,
+            installed.receipt.generation,
+          );
+          if (!serving || serving.predecessor !== installed.receipt.issue) {
+            throw tlsError('conflict');
+          }
+          if (binding.attempt) {
+            if (binding.parked) throw tlsError('storage');
+            // A later name-scoped diff could mistake the serving-key renewal
+            // for the candidate. Retain the candidate, not that baseline.
+            if (!binding.attempt.order) binding.attempt.before = null;
+            binding.parked = binding.attempt;
+            delete binding.attempt;
+            await save();
+            this.#hide();
+          }
+          selected = serving;
+        } else {
+          activeRecheck = Math.min(due, poll);
+        }
+      }
+      if (
+        !binding.attempt && binding.parked &&
+        selected.key.generation === cut.key.generation
+      ) {
+        const parked = binding.parked;
+        const predecessor = await custody.resumeCandidate(grant, parked);
+        if (predecessor !== undefined) {
+          binding.attempt = { ...parked, predecessor };
+          if (
+            parked.proof && (parked.proof.expires ?? Infinity) > this.#now()
+          ) {
+            await this.#show(pairings, grant, parked.proof, signer.thumbprint);
+          }
+        }
+        delete binding.parked;
+        await save();
+      }
       if (binding.attempt && !binding.attempt.order) {
         const attempt = binding.attempt;
         working = attempt.key.generation;
         const recovered = await this.#recover(session, attempt);
         if (recovered !== true) {
           if (installed) {
-            // Keep the exact CSR and generation. Account discovery is
-            // name-scoped and cannot safely distinguish simultaneous keys.
-            const timing = await this.#renewal(session, installed);
+            const timing = await schedule(installed);
             const retry = attempt.uncertainRetryAt ??
               this.#uncertainRetry(timing, this.#now());
             if (recovered !== false && this.#now() < retry) {
@@ -584,7 +634,7 @@ export class FacadeAcme {
               await save();
               return {
                 state: 'retry',
-                retryAt: retry,
+                retryAt: Math.min(retry, activeRecheck ?? Infinity),
                 problem: 'ambiguousOrder',
               };
             }
@@ -607,54 +657,6 @@ export class FacadeAcme {
           }
         }
       }
-      let selected = cut;
-      if (
-        replacing &&
-        binding.attempt?.key.generation !== installed.receipt.generation &&
-        !binding.attempt?.chain
-      ) {
-        const timing = await this.#renewal(session, installed);
-        if (timing.due <= this.#now()) {
-          const serving = await custody.issuance(
-            grant,
-            installed.receipt.generation,
-          );
-          if (!serving || serving.predecessor !== installed.receipt.issue) {
-            throw tlsError('conflict');
-          }
-          if (binding.attempt) {
-            // The ambiguity check above guarantees a known order. Keep its
-            // exact CSR and poll state, but run only the serving renewal now.
-            if (binding.parked || !binding.attempt.order) {
-              throw tlsError('storage');
-            }
-            binding.parked = binding.attempt;
-            delete binding.attempt;
-            await save();
-            this.#hide();
-          }
-          selected = serving;
-        } else {
-          activeRecheck = Math.min(timing.due, timing.poll);
-        }
-      }
-      if (
-        !binding.attempt && binding.parked &&
-        selected.key.generation === cut.key.generation
-      ) {
-        const parked = binding.parked;
-        const predecessor = await custody.resumeCandidate(grant, parked);
-        if (predecessor !== undefined) {
-          binding.attempt = { ...parked, predecessor };
-          if (
-            parked.proof && (parked.proof.expires ?? Infinity) > this.#now()
-          ) {
-            await this.#show(pairings, grant, parked.proof, signer.thumbprint);
-          }
-        }
-        delete binding.parked;
-        await save();
-      }
       if (!binding.attempt) {
         working = selected.key.generation;
         if (
@@ -668,7 +670,7 @@ export class FacadeAcme {
           };
         }
         if (installed && !replacing) {
-          const timing = await this.#renewal(session, installed);
+          const timing = await schedule(installed);
           if (timing.due > this.#now()) {
             return {
               state: 'waiting',
@@ -693,8 +695,10 @@ export class FacadeAcme {
           before,
         };
         if (installed) {
-          const timing = await this.#renewal(session, installed);
-          attempt.uncertainRetryAt = this.#uncertainRetry(timing, this.#now());
+          attempt.uncertainRetryAt = this.#uncertainRetry(
+            await schedule(installed),
+            this.#now(),
+          );
         }
         binding.attempt = attempt;
         await save(); // Durable before the possibly ambiguous POST.
@@ -750,6 +754,9 @@ export class FacadeAcme {
         : undefined;
       const deadline = at ?? uncertain?.uncertainRetryAt ??
         (this.#now() + failureDelay(previous));
+      const candidateDelay = !paused && at === undefined && replacing &&
+        uncertain?.key.generation === cut.key.generation &&
+        uncertain.uncertainRetryAt !== undefined;
       if (uncertain) {
         uncertain.deferred = true;
         if (at !== undefined && installed) uncertain.uncertainRetryAt = at;
@@ -759,7 +766,7 @@ export class FacadeAcme {
         await conn.execute(
           'UPDATE facade_acme_accounts SET retry_ms=?,failures=?,paused=?,problem=? WHERE environment=?',
           [
-            deadline,
+            candidateDelay ? 0 : deadline,
             at === undefined ? Math.min(previous + 1, 3) : 0,
             Number(paused),
             problem.code,
@@ -769,7 +776,11 @@ export class FacadeAcme {
       });
       return {
         state: paused ? 'paused' : 'retry',
-        retryAt: paused ? undefined : deadline,
+        retryAt: paused
+          ? undefined
+          : candidateDelay
+          ? Math.min(deadline, activeRecheck ?? Infinity)
+          : deadline,
         problem: problem.code,
       };
     }
@@ -906,6 +917,41 @@ export class FacadeAcme {
     }
   }
 
+  async #authorization(ca: Ca, order: Record<string, unknown>) {
+    if (
+      !Array.isArray(order.authorizations) || order.authorizations.length !== 1
+    ) {
+      throw new AcmeProblem('invalidResponse');
+    }
+    const auth = this.#wire.resource(order.authorizations[0]);
+    const response = await ca.post(auth);
+    const authorization = json(response);
+    if (
+      authorization.wildcard ||
+      !sameTls(authorization.identifier, { type: 'dns', value: this.#name })
+    ) {
+      throw new AcmeProblem('invalidResponse');
+    }
+    return { auth, response, authorization };
+  }
+
+  #authorizationProblem(authorization: Record<string, unknown>) {
+    if (
+      terminalAuth.has(String(authorization.status)) &&
+      Array.isArray(authorization.challenges)
+    ) {
+      for (const candidate of authorization.challenges) {
+        if (candidate?.type !== 'http-01' || !candidate.error) continue;
+        const code = problemType(record(candidate.error).type);
+        if (
+          code === 'userActionRequired' || code === 'rateLimited' ||
+          terminalProblem.has(code) || reachabilityProblem.has(code)
+        ) return code;
+      }
+    }
+    return 'incorrectResponse';
+  }
+
   async #advance(session: Session, attempt: Attempt): Promise<Status> {
     const { chain, poll } = attempt;
     if (chain) return await this.#publish(session, attempt, chain);
@@ -927,17 +973,10 @@ export class FacadeAcme {
     const orderDelay = retryAt(retryHeader(response.headers), this.#now());
     switch (order.status) {
       case 'pending': {
-        if (
-          !Array.isArray(order.authorizations) ||
-          order.authorizations.length !== 1
-        ) throw new AcmeProblem('invalidResponse');
-        const auth = this.#wire.resource(order.authorizations[0]);
-        const response = await ca.post(auth);
-        const authorization = json(response);
-        if (
-          authorization.wildcard ||
-          !sameTls(authorization.identifier, { type: 'dns', value: this.#name })
-        ) throw new AcmeProblem('invalidResponse');
+        const { auth, response, authorization } = await this.#authorization(
+          ca,
+          order,
+        );
         if (authorization.status === 'valid') {
           await clearProof();
           return await this.#poll(
@@ -949,25 +988,9 @@ export class FacadeAcme {
         }
         if (terminalAuth.has(String(authorization.status))) {
           await clearProof();
-          const challenges = Array.isArray(authorization.challenges)
-            ? authorization.challenges
-            : [];
-          for (const candidate of challenges) {
-            if (candidate?.type !== 'http-01' || !candidate.error) continue;
-            const code = problemType(record(candidate.error).type);
-            if (reachabilityProblem.has(code)) {
-              delete session.binding.attempt;
-              await session.save();
-              throw new AcmeProblem(code, 0, retryHeader(response.headers));
-            }
-            if (
-              code === 'userActionRequired' || code === 'rateLimited' ||
-              terminalProblem.has(code)
-            ) {
-              throw new AcmeProblem(code, 0, retryHeader(response.headers));
-            }
-          }
-          throw new AcmeProblem('incorrectResponse');
+          const code = this.#authorizationProblem(authorization);
+          delete session.binding.attempt;
+          throw new AcmeProblem(code, 0, retryHeader(response.headers));
         }
         if (
           authorization.status !== 'pending' ||
@@ -1043,15 +1066,25 @@ export class FacadeAcme {
       }
       case 'invalid': {
         await clearProof();
-        const code = order.error
-          ? problemType(record(order.error).type)
-          : 'incorrectResponse';
-        if (code === 'userActionRequired' || terminalProblem.has(code)) {
-          throw new AcmeProblem(code, 0, retryHeader(response.headers));
+        let code = 'incorrectResponse';
+        let retry = retryHeader(response.headers);
+        if (order.error) {
+          code = problemType(record(order.error).type);
+        } else if (
+          Array.isArray(order.authorizations) &&
+          order.authorizations.length === 1
+        ) {
+          const evidence = await this.#authorization(ca, order);
+          code = this.#authorizationProblem(evidence.authorization);
+          const hint = retryHeader(evidence.response.headers);
+          const now = this.#now();
+          if (
+            (retryAt(hint, now) ?? -Infinity) >
+              (retryAt(retry, now) ?? -Infinity)
+          ) retry = hint;
         }
         delete session.binding.attempt;
-        await session.save();
-        throw new AcmeProblem(code, 0, retryHeader(response.headers));
+        throw new AcmeProblem(code, 0, retry);
       }
       default:
         throw new AcmeProblem('invalidResponse');

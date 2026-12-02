@@ -425,6 +425,15 @@ Deno.test('poll-only TLS delivery survives late ACKs and keeps ordinary reconcil
     const client = await f.client();
     const hello = await client.hello();
     assert(hello.managedTls);
+    await assertRejects(
+      () =>
+        home.reconcile(client, {
+          ...hello.managedTls!,
+          environment: 'staging',
+        }),
+      Error,
+      'managed TLS not negotiated',
+    );
     await home.reconcile(client, hello.managedTls);
     const grant = await f.activeGrant();
     const imported = await edge.issuance(grant);
