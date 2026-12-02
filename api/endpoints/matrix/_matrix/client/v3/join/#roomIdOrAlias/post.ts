@@ -15,6 +15,8 @@ export default async function (
     via.length > 0 ? via : legacy,
     undefined,
     request._raw.signal,
+    await authenticatedRoomAuthor(context),
   );
   return { room_id: res.roomId };
 }
+import { authenticatedRoomAuthor } from '#engine/auth-context.ts';

@@ -33,15 +33,20 @@ import {
 } from '#engine/tenant/txns.ts';
 import { localpartOf } from '#engine/ids.ts';
 import { getProfile } from '#engine/tenant/users.ts';
+import type { RoomAuthor } from '#engine/tenant/roaming-room-admission.ts';
 import { requireRoomForAdmission, stateAtSeq, versionOf } from './room.ts';
 
 export type { CreateRoomOptions };
 
-export function inviteDeps() {
-  return inviteDependencies(theApp());
+export function inviteDeps(author?: RoomAuthor) {
+  const app = theApp();
+  const deps = inviteDependencies(app);
+  return author === undefined
+    ? deps
+    : { ...deps, signer: app.tenant.signer(author) };
 }
 
-export async function createRoom(opts: CreateRoomOptions) {
+export async function createRoom(opts: CreateRoomOptions, author?: RoomAuthor) {
   const app = theApp();
   // Alias uniqueness and directory publication belong to home. Refuse the
   // complete variant before lookup, signing or creating a room on a replica.
@@ -67,7 +72,7 @@ export async function createRoom(opts: CreateRoomOptions) {
   const res = await create(app.store, {
     ...opts,
     creatorProfile: creatorProfile ?? {},
-  }, app.tenant.signer());
+  }, app.tenant.signer(author));
   if (res.roomAlias !== undefined) {
     await registerAlias(app.server, res.roomAlias, res.roomId, opts.creator);
   }
@@ -78,7 +83,7 @@ export async function createRoom(opts: CreateRoomOptions) {
     if (domainOf(u) !== serverName()) {
       await inviteRemote(res.roomId, opts.creator, u, undefined, {
         isDirect: opts.is_direct,
-      }, inviteDeps());
+      }, inviteDeps(author));
     }
   }
   return res;
@@ -92,6 +97,7 @@ export async function sendEvent(
   deviceId: string | null,
   txnId: string,
   deviceGeneration?: number,
+  session?: string,
 ) {
   const app = theApp();
   const device = deviceId === null ? null : await deviceIdentity(
@@ -117,6 +123,7 @@ export async function sendEvent(
     endpoint,
     txnId,
     payload,
+    session,
   );
   const event = { type, sender: userId, content, origin_server_ts: Date.now() };
   const res = submission === undefined
@@ -140,6 +147,7 @@ export async function writeStateKey(
   type: string,
   stateKey: string,
   content: Record<string, unknown>,
+  author?: RoomAuthor,
 ) {
   const room = await stateWriteRoom(roomId, userId, type);
   assertCanonicalNumbers(content);
@@ -160,7 +168,7 @@ export async function writeStateKey(
     sender: userId,
     content,
     origin_server_ts: Date.now(),
-  }, theApp().tenant.signer());
+  }, theApp().tenant.signer(author));
   return await stateWriteResult(room, res);
 }
 
@@ -170,6 +178,7 @@ export async function updateStateKey(
   type: string,
   stateKey: string,
   update: StateUpdate,
+  author?: RoomAuthor,
 ) {
   const room = await stateWriteRoom(roomId, userId, type);
   const res = await updateLocalState(
@@ -178,7 +187,7 @@ export async function updateStateKey(
     type,
     stateKey,
     update,
-    theApp().tenant.signer(),
+    theApp().tenant.signer(author),
   );
   return res === null ? null : await stateWriteResult(room, res);
 }
@@ -226,6 +235,7 @@ export async function redactEvent(
   deviceId: string | null,
   txnId: string,
   deviceGeneration?: number,
+  session?: string,
 ) {
   const app = theApp();
   const device = deviceId === null ? null : await deviceIdentity(
@@ -251,7 +261,14 @@ export async function redactEvent(
     target,
     app.tenant.signer(),
     reason,
-    transactionSubmission(app.tenant, device, endpoint, txnId, payload),
+    transactionSubmission(
+      app.tenant,
+      device,
+      endpoint,
+      txnId,
+      payload,
+      session,
+    ),
   );
   return res;
 }

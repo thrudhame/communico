@@ -1,3 +1,4 @@
+import { authenticatedRoomAuthor } from '#engine/auth-context.ts';
 import {
   validateCanonicalAliasContent,
   writeStateKey,
@@ -22,5 +23,6 @@ export default async function (
     request.params.type as string,
     '',
     content,
+    await authenticatedRoomAuthor(context),
   );
 }

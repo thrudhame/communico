@@ -15,5 +15,7 @@ export default async function (
     context.state.user as string,
     body.new_version,
     body.additional_creators,
+    await authenticatedRoomAuthor(context),
   );
 }
+import { authenticatedRoomAuthor } from '#engine/auth-context.ts';

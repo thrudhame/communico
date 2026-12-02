@@ -32,6 +32,7 @@ import {
   stateAtSeq,
 } from './room.ts';
 import { inviteDeps } from './write.ts';
+import type { RoomAuthor } from '#engine/tenant/roaming-room-admission.ts';
 
 export async function serversInRoom(
   roomId: string,
@@ -62,10 +63,10 @@ export async function join(
   roomId: string,
   userId: string,
   extra: Record<string, unknown> = {},
-  opts: { via?: string[]; signal?: AbortSignal } = {},
+  opts: { via?: string[]; signal?: AbortSignal; author?: RoomAuthor } = {},
 ) {
   const app = theApp();
-  const signer = app.tenant.signer();
+  const signer = app.tenant.signer(opts.author);
   const profile = await getProfile(
     app.tenant,
     localpartOf(userId),
@@ -137,6 +138,7 @@ export async function joinByIdOrAlias(
   via: string[],
   operation: typeof join = join,
   signal?: AbortSignal,
+  author?: RoomAuthor,
 ) {
   const app = theApp();
   let roomId = id;
@@ -171,6 +173,7 @@ export async function joinByIdOrAlias(
   return await operation(roomId, userId, content, {
     via: [...new Set(candidates)].filter((s) => s !== serverName()),
     signal,
+    author,
   });
 }
 
@@ -178,7 +181,7 @@ export async function knock(
   roomId: string,
   userId: string,
   extra: Record<string, unknown> = {},
-  opts: { via?: string[] } = {},
+  opts: { via?: string[]; author?: RoomAuthor } = {},
 ) {
   const app = theApp();
   const profile = await getProfile(app.tenant, localpartOf(userId));
@@ -193,19 +196,30 @@ export async function knock(
     const result = await local.knock(
       room,
       userId,
-      app.tenant.signer(),
+      app.tenant.signer(opts.author),
       content,
     );
     await clearPurgeable(app.server, roomId, userId);
     return result;
   }
   const via = [...new Set(opts.via ?? [])].filter((s) => s !== serverName());
-  return await knockRemote(roomId, userId, content, via, inviteDeps());
+  return await knockRemote(
+    roomId,
+    userId,
+    content,
+    via,
+    inviteDeps(opts.author),
+  );
 }
 
-export async function leave(roomId: string, userId: string, reason?: string) {
+export async function leave(
+  roomId: string,
+  userId: string,
+  reason?: string,
+  author?: RoomAuthor,
+) {
   const app = theApp();
-  const deps = inviteDeps();
+  const deps = inviteDeps(author);
   const invitation = await inviteFor(roomId, userId, deps);
   const room = await lookupRoomForAdmission(roomId);
   const current = await membershipOf(app.server, roomId, userId, 'admission');
@@ -219,7 +233,7 @@ export async function leave(roomId: string, userId: string, reason?: string) {
   if (room === null) {
     throw new MatrixError(404, 'M_NOT_FOUND', 'room not found: ' + roomId);
   }
-  return await local.leave(room, userId, app.tenant.signer(), reason);
+  return await local.leave(room, userId, app.tenant.signer(author), reason);
 }
 
 export async function memberOperation(
@@ -228,6 +242,7 @@ export async function memberOperation(
   userId: string,
   target: string,
   reason?: string,
+  author?: RoomAuthor,
 ) {
   const room = await requireRoomForAdmission(roomId);
   const app = theApp();
@@ -247,13 +262,13 @@ export async function memberOperation(
       target,
       reason,
       undefined,
-      inviteDeps(),
+      inviteDeps(author),
     );
   } else {result = await local[op](
       room,
       userId,
       target,
-      app.tenant.signer(),
+      app.tenant.signer(author),
       reason,
     );}
   if (op === 'invite') await clearPurgeable(app.server, roomId, target);

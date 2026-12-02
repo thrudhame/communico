@@ -10,6 +10,21 @@ import type { Conn } from '#engine/store/db.ts';
 import type { CompletionCut, CompletionTarget } from './completion.ts';
 import type { Room } from './index.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
+import type { Pdu } from '#engine/pdu.ts';
+
+type EventAuthority = (
+  pdu: Pdu,
+  roomVersion: () => Promise<string>,
+) => Promise<void>;
+const eventAuthorities = new WeakMap<Store, EventAuthority>();
+
+export function setEventAuthority(store: Store, check: EventAuthority) {
+  eventAuthorities.set(store, check);
+}
+
+export function eventAuthority(store: Store) {
+  return eventAuthorities.get(store);
+}
 
 export type RoomHooks = {
   project: (store: Store, roomId: string) => Promise<void>;

@@ -10,6 +10,8 @@ export default async function (
     request.params.roomId as string,
     context.state.user as string,
     body.reason,
+    await authenticatedRoomAuthor(context),
   );
   return {};
 }
+import { authenticatedRoomAuthor } from '#engine/auth-context.ts';

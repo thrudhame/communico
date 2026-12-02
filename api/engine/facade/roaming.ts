@@ -37,7 +37,12 @@ import {
   validateSessionAuthority,
 } from '#engine/tenant/session-authority.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
-import { recordRoomAdmission } from '#engine/tenant/roaming-room-admission.ts';
+import {
+  facadeRoomAuthor,
+  recordRoomAdmission,
+} from '#engine/tenant/roaming-room-admission.ts';
+import { setEventAuthority } from '#engine/room/hooks.ts';
+import { domainOf, localpartOf as senderLocalpart } from '#engine/ids.ts';
 import { createHash } from 'node:crypto';
 import { publishAuthorityAtCommit } from './authority-publication.ts';
 import {
@@ -605,6 +610,33 @@ export class RoamingCuts {
     if (!access) throw new TypeError('roaming access selection is required');
     const version = access.devices ? 3 : 2;
     const table = cutTable(version);
+    if (access.devices && !this.node) {
+      setEventAuthority(this.store, async (pdu, versionOf) => {
+        if (
+          domainOf(pdu.sender) !== this.tenant.serverName ||
+          !access.selected.has(senderLocalpart(pdu.sender))
+        ) return;
+        const connection = await this.pairings.connection(access.pairing);
+        const source = connection.transcript?.body;
+        if (!source) return;
+        const { context, key } = source;
+        if (
+          await facadeRoomAuthor(
+            pdu,
+            context.server,
+            context.home,
+            key,
+            versionOf,
+          )
+        ) {
+          throw new MatrixError(
+            503,
+            'M_UNAVAILABLE',
+            'room admission awaits pair evidence',
+          );
+        }
+      });
+    }
     return {
       wake: links.wake,
       prepare: async () => {
@@ -733,14 +765,15 @@ export class RoamingCuts {
           },
         });
         return {
-          admitRoomEvent: async (conn, device, eventId) => {
+          admitRoomEvent: async (conn, author, eventId) => {
+            const { device } = author;
             if (
               !this.node || !access.devices ||
               !await activated(conn, device.localpart)
             ) return;
             const view = await capture(conn, device.localpart);
             if (!view) return;
-            await recordRoomAdmission(conn, view, device, eventId);
+            await recordRoomAdmission(conn, view, author, eventId);
           },
           transactionResult: async (conn, device, endpoint, txn, payload) => {
             if (!access.devices || !await activated(conn, device.localpart)) {

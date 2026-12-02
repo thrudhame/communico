@@ -15,14 +15,57 @@ import {
   type AuthorityFact,
   nextAuthorityPosition,
   registryDevice,
+  retainedSessionAuthority,
   tenantAuthority,
 } from './session-authority.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { AppliedAdmission } from '#engine/room/index.ts';
+import type { Pdu } from '#engine/pdu.ts';
+import { redact } from '#engine/eventid.ts';
+import type { PublicKey } from '#engine/facade/pairing.ts';
+import {
+  importPublicKeyFromRaw,
+  matrixBase64,
+  verifyJson,
+} from '#engine/signing-primitives.js';
+
+// A union of verified signatures is evidence, not a choice of author. For
+// our logical-local senders the home author can establish its own authority;
+// a facade-only receipt must verify against the exact enrolled key.
+export async function facadeRoomAuthor(
+  pdu: Pdu,
+  self: string,
+  home: PublicKey,
+  facade: PublicKey,
+  version: () => Promise<string>,
+): Promise<boolean> {
+  if (!Object.hasOwn(pdu.signatures?.[self] ?? {}, facade.keyId)) return false;
+  const signed = redact(
+    pdu as unknown as Record<string, unknown>,
+    await version(),
+  );
+  delete signed.event_id;
+  signed.signatures = pdu.signatures;
+  const valid = async ({ keyId, publicKey }: PublicKey) => {
+    if (!Object.hasOwn(pdu.signatures?.[self] ?? {}, keyId)) return false;
+    return await verifyJson(
+      signed,
+      self,
+      keyId,
+      await importPublicKeyFromRaw(matrixBase64(publicKey, 32)),
+    );
+  };
+  return await valid(facade) && !await valid(home);
+}
 
 export function roomAdmissionOf(raw: unknown) {
   const proof = object(raw);
+  const session = text(proof.session);
+  if (!/^[0-9a-f]{64}$/.test(session)) {
+    throw new LinkError('LINK_BAD_RECORD', 'invalid room session digest', 400);
+  }
   return {
+    session,
     deviceId: text(proof.deviceId),
     deviceIncarnation: text(proof.deviceIncarnation),
     position: integer(proof.position, 1),
@@ -30,11 +73,12 @@ export function roomAdmissionOf(raw: unknown) {
   };
 }
 export type RoomAdmission = ReturnType<typeof roomAdmissionOf>;
+export type RoomAuthor = { device: DeviceIdentity; session: string };
 
 export async function recordRoomAdmission(
   conn: Conn,
   binding: DomainBinding,
-  device: DeviceIdentity,
+  { device, session }: RoomAuthor,
   eventId: string,
 ) {
   const key = [binding.pairing, binding.grantRevision, eventId];
@@ -50,6 +94,7 @@ export async function recordRoomAdmission(
     [...key.slice(0, 2), device.localpart],
   );
   const current = await registryDevice(conn, device.localpart, device.deviceId);
+  const token = await retainedSessionAuthority(conn, session, false);
   const identity = await tenantAuthority(conn);
   const [mapping] = await conn.query(
     'SELECT incarnation FROM authority_devices WHERE localpart=? AND device_id=? AND generation=?',
@@ -62,10 +107,15 @@ export async function recordRoomAdmission(
       'room admission awaits home authority',
     );
   }
-  if (!current || current.id !== mapping?.incarnation) {
+  if (
+    !current || current.id !== mapping?.incarnation ||
+    token?.device_incarnation !== current.id ||
+    token.localpart !== device.localpart
+  ) {
     throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'device no longer exists');
   }
   const proof: RoomAdmission = {
+    session,
     deviceId: device.deviceId,
     deviceIncarnation: current.id,
     position: await nextAuthorityPosition(conn, identity),
@@ -117,13 +167,29 @@ export async function roomBlockReason(
     fact.id === proof.deviceIncarnation && fact.kind === 'device' &&
     fact.deviceId === proof.deviceId
   );
-  if (!creation) {
+  const [session] = await conn.query(
+    'SELECT localpart,device_id,device_incarnation,barriers FROM session_authority WHERE hash=? AND refresh=0',
+    [proof.session],
+  );
+  if (!creation || !session) {
     throw new LinkError(
       'LINK_UNAVAILABLE',
-      'room admission device incarnation is not known',
+      'room admission device or session is not known',
       503,
     );
   }
+  if (
+    session.localpart !== binding.localpart ||
+    session.device_id !== proof.deviceId ||
+    session.device_incarnation !== proof.deviceIncarnation
+  ) {
+    throw new LinkError(
+      'LINK_BAD_RECORD',
+      'room admission session mismatch',
+      400,
+    );
+  }
+  const barriers = new Set<string>(JSON.parse(String(session.barriers)));
   if (
     !(observed.has(creation.id) ||
       (creation.node === binding.source &&
@@ -139,7 +205,9 @@ export async function roomBlockReason(
   let concurrent = false;
   for (const fact of facts) {
     if (
-      fact.kind !== 'deactivate' && fact.kind !== 'barrier' &&
+      fact.kind !== 'deactivate' &&
+      !(fact.kind === 'barrier' && !barriers.has(fact.id)) &&
+      !(fact.kind === 'revoke' && fact.target === proof.session) &&
       !(fact.kind === 'delete' && fact.target === creation.id)
     ) continue;
     if (observed.has(fact.id)) return 'post-block';

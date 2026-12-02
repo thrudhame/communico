@@ -4,6 +4,7 @@
 // schema provider (R14).
 import type { Store } from '#engine/store/index.ts';
 import type { ErasureCut } from '#engine/room/state.ts';
+import type { Pdu } from '#engine/pdu.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
 import * as changes from '#engine/room/changes.ts';
@@ -19,13 +20,15 @@ import * as remoteBatches from '#engine/room/remote-batches.ts';
 import * as membershipReceipts from '#engine/room/membership-receipts.ts';
 import * as joinObservations from '#engine/room/join-observations.ts';
 import * as creationReceipt from '#engine/room/creation-receipt.ts';
-import type { LocalJoinObservation } from '#engine/room/hooks.ts';
+import {
+  eventAuthority,
+  type LocalJoinObservation,
+} from '#engine/room/hooks.ts';
 import * as completion from '#engine/room/completion.ts';
 import { replicaApplications } from './replica-applications.ts';
 import type { RemoteOutcome } from '#engine/room/remote.ts';
 import { orderKeys } from '#engine/room/topology.ts';
 import { provesStay, recordStayStart } from './stay-proof.ts';
-import type { Pdu } from '#engine/pdu.ts';
 
 export { roomSchema };
 export { formatCursor, parseCursor } from '#engine/room/segments.ts';
@@ -46,7 +49,30 @@ function bind(
   groups: state.StateGroups,
   rows: events.EventReads,
   appliedAdmissions?: RoomAdmissionOptions['appliedAdmissions'],
+  authority?: ReturnType<typeof eventAuthority>,
 ) {
+  const checked = new Set<string>();
+  const check = async (id: string, pdu: Pdu) => {
+    if (!authority || checked.has(id) || appliedAdmissions?.has(id)) return;
+    if (
+      !(await conn.query('SELECT 1 FROM roaming_room_applied WHERE event=?', [
+        id,
+      ])).length
+    ) {
+      await authority(pdu, async () => {
+        if (pdu.type === 'm.room.create') {
+          return String(pdu.content?.room_version);
+        }
+        const [create] = await conn.query(
+          "SELECT pdu FROM events WHERE type='m.room.create' AND state_key='' LIMIT 1",
+        );
+        return String(
+          create && JSON.parse(String(create.pdu)).content?.room_version,
+        );
+      });
+    }
+    checked.add(id);
+  };
   return {
     stayProof: {
       record: (stay: number, event: string, boundary: 'genesis' | 'join') =>
@@ -126,8 +152,11 @@ function bind(
     events: {
       insert: async (
         id: string,
-        pdu: string | import('#engine/pdu.ts').Pdu,
+        pdu: string | Pdu,
       ) => {
+        if (authority) {
+          await check(id, typeof pdu === 'string' ? JSON.parse(pdu) : pdu);
+        }
         await events.insertEvent(conn, id, pdu, edges);
         await waits.readyFor(conn, id);
       },
@@ -159,6 +188,12 @@ function bind(
       ) => events.ancestors(conn, seeds, stopAt, limit, edges),
       getStatus: (event: string) => events.getStatus(conn, event),
       setStatus: async (event: string, status: events.Status) => {
+        if (
+          authority && status.grounding === 'grounded' && !checked.has(event)
+        ) {
+          const row = await rows.get(event);
+          if (row) await check(event, JSON.parse(row.pdu));
+        }
         await events.setStatus(conn, event, status);
         const receipt = appliedAdmissions?.get(event);
         if (receipt && status.grounding === 'grounded') {
@@ -402,6 +437,7 @@ async function roomTransaction<T>(
       groups,
       rows,
       options.appliedAdmissions,
+      eventAuthority(store),
     );
     try {
       if (options.admit) conn.admit(options.admit);

@@ -1,5 +1,6 @@
 import { MatrixError } from '#engine/matrix-error.ts';
 import { createRoom, type CreateRoomOptions } from '#engine/client/write.ts';
+import { authenticatedRoomAuthor } from '#engine/auth-context.ts';
 import { parseJson } from '#engine/operation-body.ts';
 
 export default async function (
@@ -42,7 +43,7 @@ export default async function (
       | undefined,
   };
   try {
-    const res = await createRoom(opts);
+    const res = await createRoom(opts, await authenticatedRoomAuthor(context));
     const out: Record<string, unknown> = { room_id: res.roomId };
     if (res.roomAlias !== undefined) out.room_alias = res.roomAlias;
     return out;

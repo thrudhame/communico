@@ -343,6 +343,7 @@ export async function finalizeBuilt(
       'event depth exceeds the room version limit',
     );
   }
+  await signer.recordRoomAdmission?.(pdu);
   return pdu;
 }
 

@@ -6,6 +6,7 @@ import type { DomainBinding } from '#engine/facade/domain-control.ts';
 import { nextCounter } from './accountdata.ts';
 import { deviceById } from './devices.ts';
 import type { DeviceIdentity } from './devices.ts';
+import type { RoomAuthor } from './roaming-room-admission.ts';
 import type { ClientReceipt, PublicDeviceEdit } from './roaming-devices.ts';
 import type { AccessTokenRow } from './auth.ts';
 import { confirmAccessToken } from './auth.ts';
@@ -102,7 +103,7 @@ export type AccessPublication = {
 export type PreparedRoamingAccess = {
   admitRoomEvent?(
     conn: Conn,
-    device: DeviceIdentity,
+    author: RoomAuthor,
     eventId: string,
   ): Promise<void>;
   editDevice?(

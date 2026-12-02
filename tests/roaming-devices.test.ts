@@ -1,4 +1,4 @@
-import { assert, assertEquals } from '@std/assert';
+import { assert, assertEquals, assertRejects } from '@std/assert';
 import { config } from '#engine/config.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import {
@@ -8,6 +8,7 @@ import {
   transactionSubmission,
 } from '#engine/tenant/txns.ts';
 import { deleteDevices, updateDeviceName } from '#engine/tenant/devices.ts';
+import { hashToken } from '#engine/tenant/auth.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
 import { publicDeviceKeys } from '#engine/tenant/device-operations.ts';
 import {
@@ -20,7 +21,7 @@ import { createRoom } from '#engine/room/create.ts';
 import { openRoom } from '#engine/room/index.ts';
 import { exportRoomReplica, RoomReplicas } from '#engine/facade/replication.ts';
 import { exportReplicaRoom, importReplicaRoom } from '#engine/room/replica.ts';
-import { acceptLocal } from '#engine/room/ingest.ts';
+import { acceptLocal, sendLocal } from '#engine/room/ingest.ts';
 import { setRoomHooks } from '#engine/room/hooks.ts';
 import {
   importPublicKeyFromRaw,
@@ -33,6 +34,7 @@ import { project } from '#engine/server/project.ts';
 import { registerRoom } from '#engine/server/registry.ts';
 import { nodeId } from './support/roaming-pair.ts';
 import { LinkError, type LinkRecord } from '#engine/facade/protocol.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 
 async function login(f: RoamingHttp, side: typeof sides[number], id: string) {
   const staged = f.waitForStage(side);
@@ -92,6 +94,7 @@ for (const race of [false, true]) {
     await withRoamingHttp(async (f) => {
       const id = 'CAUSAL';
       const token = await login(f, 'home', id);
+      const session = await hashToken(token);
       const room = await sharedRoom(f);
       const pair = f.pair;
       await exportRoomReplica(
@@ -142,7 +145,14 @@ for (const race of [false, true]) {
             origin_server_ts: time,
           },
           edge.signer(),
-          transactionSubmission(edge, device, endpoint, body)!,
+          transactionSubmission(
+            edge,
+            device,
+            endpoint,
+            body,
+            undefined,
+            session,
+          )!,
         );
       // Deliberately reverse the relative origin timestamps.
       const before = await send('applied before block', 9000);
@@ -233,11 +243,97 @@ for (const race of [false, true]) {
   });
 }
 
+Deno.test('roaming room projection waits for device admission evidence', async () => {
+  setRoomHooks({ project, register: registerRoom, enroll: () => {} });
+  await withRoamingHttp(async (f) => {
+    const token = await login(f, 'home', 'STATE');
+    const room = await sharedRoom(f);
+    const pair = f.pair;
+    await exportRoomReplica(
+      f.home.store,
+      room.home,
+      room.self,
+      nodeId,
+      pair.pairing,
+    );
+    const device = await deviceIdentity(f.edge.tenant, 'alice', 'STATE');
+    const state = (topic: string, origin_server_ts: number) => ({
+      type: 'm.room.topic',
+      state_key: '',
+      sender: room.user,
+      content: { topic },
+      origin_server_ts,
+    });
+    const replicas = new RoomReplicas(
+      f.home.store,
+      pair.hp,
+      room.self,
+      room.keys,
+    );
+    const relay = async () => {
+      const record = await exportRoomReplica(
+        f.edge.store,
+        room.edge,
+        room.self,
+        'home',
+        pair.pairing,
+      );
+      assert(record);
+      const peer = await pair.connect();
+      await pair.hj.receive(
+        nodeId,
+        (await peer.pull(record, record.sequence - 1)).records,
+      );
+      return await replicas.apply(pair.hj, record, pair.pairing);
+    };
+    const session = await hashToken(token);
+    const admitted = await sendLocal(
+      room.edge,
+      state('admitted state', 10),
+      f.edge.tenant.signer({ device, session }),
+    );
+    assertEquals(admitted.standing, 'accepted');
+    assert(await relay());
+    assertEquals(
+      (await room.home.tx((tx) => tx.events.getStatus(admitted.eventId)))
+        ?.standing,
+      'accepted',
+    );
+    assertEquals(
+      JSON.parse(
+        (await room.home.tx((tx) =>
+          tx.events.appliedAdmission(admitted.eventId)
+        ))!.proof,
+      ).session,
+      session,
+    );
+
+    const authored = await sendLocal(
+      room.edge,
+      state('needs its own admission', 20),
+      f.edge.tenant.signer(),
+    );
+    assertEquals(authored.standing, 'accepted');
+    const row = await room.edge.tx((tx) => tx.events.stored(authored.eventId));
+    assert(row);
+    await assertRejects(
+      () => room.home.tx((tx) => tx.events.insert(authored.eventId, row)),
+      MatrixError,
+      'awaits pair evidence',
+    );
+    await assertRejects(relay, LinkError, 'room admission evidence missing');
+    assertEquals(
+      await room.home.tx((tx) => tx.events.getStatus(authored.eventId)),
+      null,
+    );
+  }, true);
+});
+
 Deno.test('connected switch retries the original signed room transaction', async () => {
   setRoomHooks({ project, register: registerRoom, enroll: () => {} });
   await withRoamingHttp(async (f) => {
     const deviceId = 'TXN';
-    await login(f, 'home', deviceId);
+    const session = await hashToken(await login(f, 'home', deviceId));
     const room = await sharedRoom(f);
     const endpoint = {
       kind: 'send',
@@ -266,6 +362,7 @@ Deno.test('connected switch retries the original signed room transaction', async
         endpoint,
         'stable-txn',
         payload,
+        session,
       )!;
       const result = await acceptLocal(
         room[side],

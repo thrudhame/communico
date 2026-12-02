@@ -10,6 +10,7 @@ import type { Conn } from '#engine/store/db.ts';
 import { syncStreamHeads } from '#engine/tenant/streams.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import type { Pdu } from '#engine/pdu.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import * as accountdata from '#engine/tenant/accountdata.ts';
 import * as auth from '#engine/tenant/auth.ts';
@@ -129,7 +130,7 @@ export type Tenant = {
   // The public key, standard base64 unpadded.
   readonly publicB64: string;
   // The real event signer (stage 3b) from the tenant key.
-  signer(): Signer;
+  signer(author?: import('./roaming-room-admission.ts').RoomAuthor): Signer;
   writeFederationCert(
     certPath: string,
     keyPath: string,
@@ -1202,6 +1203,10 @@ function bind(
       ) => completion.retireCompletion(conn, device, captured),
     },
     txns: {
+      admitRoomEvent: (
+        author: import('./roaming-room-admission.ts').RoomAuthor,
+        eventId: string,
+      ) => roaming?.admitRoomEvent?.(conn, author, eventId),
       portable: (
         device: devices.DeviceIdentity,
         endpoint: txns.TransactionEndpoint,
@@ -1225,6 +1230,7 @@ function bind(
         endpoint: txns.TransactionEndpoint,
         txnId: string,
         pdu: Pdu,
+        session?: string,
       ) =>
         (async () => {
           const submission = await txns.prepareSubmission(
@@ -1234,10 +1240,10 @@ function bind(
             txnId,
             pdu,
           );
-          if (submission.pdu) {
+          if (submission.pdu && session !== undefined) {
             await roaming?.admitRoomEvent?.(
               conn,
-              deviceId,
+              { device: deviceId, session },
               submission.eventId,
             );
           }
@@ -1475,7 +1481,7 @@ export async function openTenant(
     );
   }
 
-  return {
+  const tenant: Tenant = {
     ingress: options.ingress,
     commitReplicaApplication,
     serverName,
@@ -1484,9 +1490,23 @@ export async function openTenant(
     publicB64: String(row.pubkey_b64),
     writeFederationCert: (certPath, keyPath) =>
       writeCertificate(privateKey, String(row.native_name), certPath, keyPath),
-    signer: () => ({
+    signer: (author) => ({
       serverName,
       keyId: 'ed25519:' + String(row.key_id),
+      recordRoomAdmission: author && options.roaming
+        ? async (pdu) => {
+          if (pdu.sender !== '@' + author.device.localpart + ':' + serverName) {
+            throw new MatrixError(
+              403,
+              'M_FORBIDDEN',
+              'room admission sender mismatch',
+            );
+          }
+          await tenant.tx(async (tx) =>
+            await tx.txns.admitRoomEvent(author, String(pdu.event_id))
+          );
+        }
+        : undefined,
       sign: async (canonical: string) => {
         const signature = await crypto.subtle.sign(
           { name: 'Ed25519' },
@@ -1516,4 +1536,5 @@ export async function openTenant(
       return result;
     },
   };
+  return tenant;
 }

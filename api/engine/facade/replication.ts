@@ -20,12 +20,14 @@ import { createHash } from 'node:crypto';
 import { domainOf, localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Pdu } from '#engine/pdu.ts';
+import { contentHashOf } from '#engine/signing-primitives.js';
 import {
   importPublicKeyFromRaw,
   matrixBase64,
 } from '#engine/signing-primitives.js';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import {
+  facadeRoomAuthor,
   roomAdmissionOf,
   roomBlockReason,
 } from '#engine/tenant/roaming-room-admission.ts';
@@ -679,6 +681,7 @@ export class RoomReplicas {
     scopeAdmit: CommitCheck,
   ) {
     const { context, incarnation } = grant.body.transcript.body;
+    const facade = grant.body.transcript.body.key;
     const tenant = await this.store.tenant(this.self);
     const fence = Object.keys(admissions).length
       ? roomAuthorityFence(tenant.path)
@@ -735,23 +738,49 @@ export class RoomReplicas {
         : [];
       for (const pdu of events) {
         const id = String(pdu.event_id);
-        if (
-          !Object.hasOwn(admissions, id) || known.has(id)
-        ) continue;
-        if (
-          domainOf(pdu.sender) !== this.self ||
-          !Object.hasOwn(
-            pdu.signatures?.[this.self] ?? {},
-            grant.body.transcript.body.key.keyId,
-          )
-        ) {
+        if (known.has(id)) continue;
+        const supplied = Object.hasOwn(admissions, id);
+        const facadeAuthored = domainOf(pdu.sender) === this.self &&
+          await facadeRoomAuthor(
+            pdu,
+            this.self,
+            context.home,
+            facade,
+            () => Promise.resolve(manifest.roomVersion),
+          );
+        if (supplied && !facadeAuthored) {
           throw new LinkError(
             'LINK_BAD_RECORD',
             'room admission does not name facade event',
             400,
           );
         }
+        if (!supplied) {
+          if (
+            facadeAuthored && (await conn.query(
+              `SELECT 1 FROM roaming_device_cuts
+            WHERE pairing=? AND grant_revision=? AND localpart=? AND source='home'
+            AND sequence=1`,
+              [context.id, grant.body.revision, localpartOf(pdu.sender)],
+            )).length
+          ) {
+            throw new LinkError(
+              'LINK_UNAVAILABLE',
+              'room admission evidence missing',
+              503,
+            );
+          }
+          continue;
+        }
         const original = roomAdmissionOf(admissions[id]);
+        const { event_id: _derived, ...hashed } = pdu;
+        if (await contentHashOf(hashed) !== pdu.hashes?.sha256) {
+          throw new LinkError(
+            'LINK_BAD_RECORD',
+            'room admission original content is invalid',
+            400,
+          );
+        }
         const proof = canonicalJson(original);
         const prior = applied.get(id);
         if (prior && prior.proof !== proof) {
@@ -783,12 +812,19 @@ export class RoomReplicas {
       const boundary = new Map(
         manifest.boundaries.map((entry) => [entry.eventId, entry]),
       );
+      const openings = new Map(
+        manifest.stays.map((
+          { opening },
+        ) => [opening.eventId, opening.createId]),
+      );
+      const steps = new Map(manifest.steps.map((step) => [step.eventId, step]));
       let changed: boolean;
       do {
         changed = false;
         for (const pdu of events) {
           const id = String(pdu.event_id);
           const before = boundary.get(id);
+          const step = steps.get(id);
           if (
             !known.has(id) && !applied.has(id) && [
               ...(pdu.prev_events ?? []),
@@ -796,7 +832,10 @@ export class RoomReplicas {
               ...(before?.state ?? []),
               ...(before?.authChain ?? []),
               ...(before?.base ? [before.base] : []),
-            ].some((parent) => known.has(parent))
+              ...(step
+                ? [step.stay, openings.get(step.stay), step.anchor]
+                : []),
+            ].some((parent) => parent != null && known.has(parent))
           ) {
             known.add(id);
             withheld.set(id, 'quarantined-dependency');

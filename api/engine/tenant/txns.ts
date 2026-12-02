@@ -259,6 +259,7 @@ export function transactionSubmission(
   endpoint: TransactionEndpoint,
   txnId: string,
   payloadHash?: string,
+  session?: string,
 ): LocalSubmission | undefined {
   if (device === null) return undefined;
   return {
@@ -267,7 +268,7 @@ export function transactionSubmission(
     prepare: (pdu, admit) =>
       tenant.tx((tx) => {
         if (admit) tx.admit(admit);
-        return tx.txns.prepare(device, endpoint, txnId, pdu);
+        return tx.txns.prepare(device, endpoint, txnId, pdu, session);
       }),
     finish: (eventId, accepted, target) =>
       tenant.tx((tx) =>
