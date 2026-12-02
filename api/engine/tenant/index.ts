@@ -1225,7 +1225,24 @@ function bind(
         endpoint: txns.TransactionEndpoint,
         txnId: string,
         pdu: Pdu,
-      ) => txns.prepareSubmission(conn, deviceId, endpoint, txnId, pdu),
+      ) =>
+        (async () => {
+          const submission = await txns.prepareSubmission(
+            conn,
+            deviceId,
+            endpoint,
+            txnId,
+            pdu,
+          );
+          if (submission.pdu) {
+            await roaming?.admitRoomEvent?.(
+              conn,
+              deviceId,
+              submission.eventId,
+            );
+          }
+          return submission;
+        })(),
       finish: (
         deviceId: devices.DeviceIdentity,
         endpoint: txns.TransactionEndpoint,

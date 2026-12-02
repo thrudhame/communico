@@ -49,6 +49,8 @@ type RoomReplicaInput = {
   home?: boolean;
   admit?: CommitCheck;
   attempt?: RoomReplicaAttempt;
+  /** Filter terminal dispositions before genesis, snapshot evidence and history. */
+  quarantine?(events: readonly Pdu[]): Promise<ReadonlySet<string>>;
 };
 
 export class RetainedRoomDropped extends Error {
@@ -415,6 +417,32 @@ async function importRoomManifest(
     }
     if (evidence) signatures.set(verified.eventId, evidence);
     pack.set(verified.eventId, verified.pdu);
+  }
+  if (input.quarantine) {
+    const omitted = await input.quarantine(receipts.map(({ raw }) => raw));
+    if (omitted.size) {
+      const available = (id: string) => !omitted.has(id);
+      const stays = manifest.stays.filter(({ opening }) =>
+        available(opening.createId) && available(opening.eventId)
+      );
+      if (!stays.length) return;
+      const kept = new Set(stays.map(({ opening }) => opening.eventId));
+      manifest = {
+        ...manifest,
+        stays,
+        steps: manifest.steps.filter((step) =>
+          kept.has(step.stay) && available(step.eventId)
+        ),
+        boundaries: manifest.boundaries.filter(({ eventId }) =>
+          available(eventId)
+        ),
+      };
+      for (const id of omitted) {
+        pack.delete(id);
+        signatures.delete(id);
+        residents.delete(id);
+      }
+    }
   }
   const event = (id: string): Pdu =>
     pack.get(id) ?? unavailable('replica event is unavailable');

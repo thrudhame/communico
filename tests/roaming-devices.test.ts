@@ -1,5 +1,6 @@
 import { assert, assertEquals } from '@std/assert';
 import { config } from '#engine/config.ts';
+import { canonicalJson } from '#engine/canonical.ts';
 import {
   deviceIdentity,
   replayTransaction,
@@ -17,6 +18,7 @@ import {
 } from './support/roaming-http.ts';
 import { createRoom } from '#engine/room/create.ts';
 import { openRoom } from '#engine/room/index.ts';
+import { exportRoomReplica, RoomReplicas } from '#engine/facade/replication.ts';
 import { exportReplicaRoom, importReplicaRoom } from '#engine/room/replica.ts';
 import { acceptLocal } from '#engine/room/ingest.ts';
 import { setRoomHooks } from '#engine/room/hooks.ts';
@@ -29,6 +31,7 @@ import { redact } from '#engine/eventid.ts';
 import type { KeyResolver } from '#engine/room/deps.ts';
 import { project } from '#engine/server/project.ts';
 import { registerRoom } from '#engine/server/registry.ts';
+import { nodeId } from './support/roaming-pair.ts';
 
 async function login(f: RoamingHttp, side: typeof sides[number], id: string) {
   const staged = f.waitForStage(side);
@@ -81,6 +84,111 @@ async function sharedRoom(f: RoamingHttp) {
     keys,
   };
 }
+
+Deno.test('roaming account block retains a concurrent original PDU without making it live at home', async () => {
+  setRoomHooks({ project, register: registerRoom, enroll: () => {} });
+  await withRoamingHttp(async (f) => {
+    const id = 'CAUSAL';
+    const token = await login(f, 'home', id);
+    const room = await sharedRoom(f);
+    const pair = f.pair;
+    await exportRoomReplica(
+      f.home.store,
+      room.home,
+      room.self,
+      nodeId,
+      pair.pairing,
+    );
+    const replicas = new RoomReplicas(
+      f.home.store,
+      pair.hp,
+      room.self,
+      room.keys,
+    );
+    async function relay() {
+      const record = await exportRoomReplica(
+        f.edge.store,
+        room.edge,
+        room.self,
+        'home',
+        pair.pairing,
+      );
+      assert(record);
+      const peer = await pair.connect();
+      const page = await peer.pull(record, record.sequence - 1);
+      await pair.hj.receive(nodeId, page.records);
+      assert(await replicas.apply(pair.hj, record, pair.pairing));
+    }
+    const edge = f.edge.tenant;
+    const device = await deviceIdentity(edge, 'alice', id);
+    const endpoint = {
+      kind: 'send',
+      roomId: room.roomId,
+      eventType: 'm.room.message',
+    } as const;
+    const send = (body: string, time: number) =>
+      acceptLocal(
+        room.edge,
+        {
+          type: endpoint.eventType,
+          sender: room.user,
+          content: { msgtype: 'm.text', body },
+          origin_server_ts: time,
+        },
+        edge.signer(),
+        transactionSubmission(edge, device, endpoint, body)!,
+      );
+    // Deliberately reverse the relative origin timestamps.
+    const before = await send('applied before block', 9000);
+    await relay();
+    assertEquals(
+      (await room.home.tx((tx) => tx.events.getStatus(before.eventId)))
+        ?.standing,
+      'accepted',
+    );
+    await f.disconnect();
+    // The edge keeps serving the applied pre-block cut through the outage.
+    await deleteDevices(f.home.tenant, 'alice', [id]);
+    assertEquals((await f.call('edge', 'account/whoami', token)).status, 200);
+    const authored = await send('concurrent original', 1);
+    assertEquals(authored.standing, 'accepted');
+    const dependent = await send('depends on concurrent original', 2);
+    const original = await room.edge.tx((tx) =>
+      tx.events.get(authored.eventId)
+    );
+    assert(original);
+    await f.reconnect();
+    await f.transfer('home');
+    await relay();
+    const status = await room.home.tx((tx) =>
+      tx.events.getStatus(authored.eventId)
+    );
+    assert(
+      status?.standing !== 'accepted',
+      'concurrent event must not be live at home',
+    );
+    assertEquals(
+      await room.home.tx((tx) => tx.events.getStatus(dependent.eventId)),
+      null,
+    );
+    assertEquals(
+      (await room.home.tx((tx) => tx.events.getStatus(before.eventId)))
+        ?.standing,
+      'accepted',
+    );
+    const db = await f.home.store.tenant(room.self);
+    const [saved] = await db.query(
+      'SELECT reason,pdu_json,proof_json FROM roaming_room_quarantine WHERE room_id=? AND event_id=?',
+      [room.roomId, authored.eventId],
+    );
+    assertEquals(saved?.reason, 'concurrent');
+    assertEquals(saved?.pdu_json, canonicalJson(JSON.parse(original.pdu)));
+    assertEquals(JSON.parse(String(saved?.pdu_json)).prev_events, [
+      before.eventId,
+    ]);
+    assert(JSON.parse(String(saved?.proof_json)).home.hash);
+  }, true);
+});
 
 Deno.test('connected switch retries the original signed room transaction', async () => {
   setRoomHooks({ project, register: registerRoom, enroll: () => {} });

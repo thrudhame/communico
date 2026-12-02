@@ -142,6 +142,8 @@ export const tableContracts = {
       'roaming_device_edits',
       'roaming_device_views',
       'roaming_client_receipts',
+      'roaming_room_admissions',
+      'roaming_room_quarantine',
       'key_bootstrap_publications',
       'device_creation_history',
       'device_stream_publications',

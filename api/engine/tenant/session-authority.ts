@@ -214,10 +214,7 @@ async function append(
 ): Promise<AuthorityFact | null> {
   const identity = await tenantAuthority(conn);
   if (!identity) return null;
-  const seq = await nextCounter(
-    conn,
-    'authority:' + identity.node + ':' + identity.incarnation,
-  );
+  const seq = await nextAuthorityPosition(conn, identity);
   const fact: AuthorityFact = {
     id: canonicalJson([identity.node, identity.incarnation, seq]),
     node: identity.node,
@@ -236,6 +233,13 @@ async function append(
     canonicalJson(fact),
   ]);
   return fact;
+}
+
+export function nextAuthorityPosition(conn: Conn, identity: AuthorityIdentity) {
+  return nextCounter(
+    conn,
+    'authority:' + identity.node + ':' + identity.incarnation,
+  );
 }
 
 export async function registryDevice(

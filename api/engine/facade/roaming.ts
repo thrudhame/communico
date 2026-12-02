@@ -37,6 +37,7 @@ import {
   validateSessionAuthority,
 } from '#engine/tenant/session-authority.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
+import { recordRoomAdmission } from '#engine/tenant/roaming-room-admission.ts';
 import { createHash } from 'node:crypto';
 import { publishAuthorityAtCommit } from './authority-publication.ts';
 import {
@@ -732,6 +733,15 @@ export class RoamingCuts {
           },
         });
         return {
+          admitRoomEvent: async (conn, device, eventId) => {
+            if (
+              !this.node || !access.devices ||
+              !await activated(conn, device.localpart)
+            ) return;
+            const view = await capture(conn, device.localpart);
+            if (!view) return;
+            await recordRoomAdmission(conn, view, device, eventId);
+          },
           transactionResult: async (conn, device, endpoint, txn, payload) => {
             if (!access.devices || !await activated(conn, device.localpart)) {
               return null;

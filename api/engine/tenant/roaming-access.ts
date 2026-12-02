@@ -100,6 +100,11 @@ export type AccessPublication = {
   >;
 };
 export type PreparedRoamingAccess = {
+  admitRoomEvent?(
+    conn: Conn,
+    device: DeviceIdentity,
+    eventId: string,
+  ): Promise<void>;
   editDevice?(
     conn: Conn,
     device: DeviceIdentity,
