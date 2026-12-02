@@ -232,6 +232,79 @@ Deno.test('restore review: a never-granted egress ID cannot acquire a result', a
   }
 });
 
+Deno.test('restore review: an empty egress slot needs both archive bytes and device readiness', async () => {
+  const f = await fixture();
+  try {
+    const proof = await RestoreAuthorProof.sign(
+      await (await f.edgePairings()).active(),
+      'b'.repeat(32),
+      f.node,
+    );
+    const db = await f.db();
+    await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    const envelope = {
+      ...f.envelope,
+      mode: 'facade',
+      body: JSON.stringify({
+        ...JSON.parse(f.envelope.body),
+        edus: [{
+          edu_type: 'm.device_list_update',
+          content: {
+            user_id: '@alice:logical.test',
+            device_id: 'DEVICE',
+            stream_id: 42,
+          },
+        }],
+      }),
+    };
+    const payload = { kind: 'propose', ...envelope };
+    const archived = await new Journal(await f.home.server(), LINK_SUPPORTED)
+      .append(f.node.node, {
+        source: 'home',
+        incarnation: f.bundle.id,
+        stream: 'egress:' + envelope.destination,
+        type: 'egress',
+        version: 1,
+        operationId: 'archived',
+        payload,
+      });
+    const retry = await f.append(
+      { ...payload, restoreRetry: archived.hash },
+      'restore-retry',
+      proof.signed.body.incarnation,
+    );
+    let ready = false;
+    const owner = await f.owner(() => Promise.resolve(ready));
+    const journal = await f.journal();
+    const reservation = async () =>
+      (await db.query('SELECT body,fence FROM facade_egress'))[0];
+    await assertRejects(
+      () => owner.apply(journal, retry),
+      Error,
+      'exact pre-restore egress envelope absent',
+    );
+    const empty = await reservation();
+    assertEquals(empty.body, '');
+    await journal.receive('home', [archived]);
+    await assertRejects(
+      () => owner.apply(journal, retry),
+      Error,
+      'awaits its public device snapshot',
+    );
+    assertEquals(await reservation(), empty);
+    assertEquals(f.sent.length, 0);
+    ready = true;
+    assert(await owner.apply(journal, retry));
+    assertEquals(await reservation(), {
+      body: envelope.body,
+      fence: empty.fence,
+    });
+    assertEquals(f.sent.length, 1);
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('PAIR503: a home device update cannot egress before the public replica covers it', async (t) => {
   for (const mode of ['direct', 'facade'] as const) {
     await t.step(mode, async () => {

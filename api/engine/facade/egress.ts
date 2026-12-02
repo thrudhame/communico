@@ -261,7 +261,7 @@ export class EgressOwner {
     const blocked = new Set<string>();
     let allowRefusal = false;
     if (
-      prior?.result_json == null && !(prior && proposal?.restoreRetry) &&
+      prior?.result_json == null && !(prior?.body && proposal?.restoreRetry) &&
       Array.isArray(body.edus) &&
       !await rejected(this.db, envelope)
     ) {
@@ -346,15 +346,6 @@ export class EgressOwner {
           );
           return { kind: 'missing-archive-envelope' } as const;
         }
-        if (prior) {
-          // Promote the unresolved slot only on exact archived evidence. The
-          // destination never opens a second lane or changes its fence.
-          await conn.execute(
-            'UPDATE facade_egress SET body=? WHERE destination=? AND txn_id=?',
-            [envelope.body, envelope.destination, envelope.txnId],
-          );
-          return { fence: String(prior.fence), response: null };
-        }
       }
       if (blocked.size) {
         // The sender may have frozen an inadmissible envelope before an
@@ -381,6 +372,15 @@ export class EgressOwner {
           'egress awaits its public device snapshot',
           503,
         );
+      }
+      if (awaitingArchive) {
+        // An empty slot fences the lane; it is not a grant. Promote only
+        // after both archive identity and served device readiness are proven.
+        await conn.execute(
+          'UPDATE facade_egress SET body=? WHERE destination=? AND txn_id=?',
+          [envelope.body, envelope.destination, envelope.txnId],
+        );
+        return { fence: String(prior.fence), response: null };
       }
       if (
         (await conn.query(
