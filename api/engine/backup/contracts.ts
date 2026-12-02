@@ -257,6 +257,10 @@ export const tableContracts = {
       'facade_export_acks',
       'facade_control',
       'facade_pairings',
+      // Protected TLS files are operator-custodied separately from DB metadata.
+      'facade_tls_state',
+      'facade_tls_keys',
+      'facade_tls_issues',
       // Keep authenticated home addresses in the restored media egress policy.
       'facade_home_addresses',
       'runtime_identity',
