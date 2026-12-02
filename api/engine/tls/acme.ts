@@ -2,7 +2,7 @@ import type { Grant, Pairings } from '#engine/facade/pairing.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { type IssuanceCut, ManagedTls, tlsBinding } from './custody.ts';
 import { TlsFiles } from './files.ts';
-import { type Chain, sameTls, tlsError } from './wire.ts';
+import { type Chain, sameTls, tlsError, type TlsProfile } from './wire.ts';
 import {
   accountSigner,
   AcmeProblem,
@@ -39,14 +39,15 @@ type Testing = {
   directory: string;
   apiRoots: string[];
   bind: Deno.NetAddr;
-  now(): number;
-  random(): number;
+  now?(): number;
+  random?(): number;
 };
+type Authority = { custody: ManagedTls; pairings: Pairings };
 type Options = {
   db: Database;
   storeDir: string;
-  custody: ManagedTls;
-  pairings: Pairings;
+  profile: TlsProfile;
+  authority(): Promise<(Authority & { grant: Grant }) | undefined>;
   /** Internal fixture composition only. Not read from operator configuration. */
   testing?: Testing;
 };
@@ -83,7 +84,7 @@ type Binding = {
   };
   problem?: string;
 };
-type Session = {
+type Session = Authority & {
   grant: Grant;
   signal: AbortSignal;
   binding: Binding;
@@ -113,6 +114,7 @@ export class FacadeAcme {
   #active?: Promise<Status>;
   #running?: Promise<void>;
   #closing?: Promise<void>;
+  readonly #proofJobs = new Set<Promise<void>>();
   #proof?: {
     path: string;
     authorization: string;
@@ -126,8 +128,7 @@ export class FacadeAcme {
   readonly #now: () => number;
 
   private constructor(private readonly options: Options) {
-    options.custody.assertFacade();
-    const { name, environment } = options.custody.profile;
+    const { name, environment } = options.profile;
     const test = options.testing;
     if (test) {
       const url = new URL(test.directory);
@@ -193,12 +194,16 @@ export class FacadeAcme {
     return this.#http.addr.port;
   }
 
-  step(grant: Grant): Promise<Status> {
+  step(grant: Grant, authority: Authority): Promise<Status> {
     this.#lifetime.signal.throwIfAborted();
     if (this.#active) return this.#active;
-    const current = this.options.pairings.tlsTransfer(
+    authority.custody.assertFacade();
+    if (!sameTls(authority.custody.profile, this.options.profile)) {
+      throw tlsError('authority');
+    }
+    const current = authority.pairings.tlsTransfer(
       grant,
-      (signal) => this.#step(grant, signal),
+      (signal) => this.#step(grant, authority, signal),
       this.#lifetime.signal,
     );
     const active = current.finally(() => {
@@ -210,19 +215,18 @@ export class FacadeAcme {
 
   /** Runtime composition supplies the current grant; no home dial is needed.
    * A bounded recheck also sees newly imported or rotated keys. */
-  start(
-    current: () => Promise<Grant | undefined>,
-    report: (status: Status) => void,
-  ) {
+  start(report: (status: Status) => void) {
     if (this.#running) throw tlsError('conflict');
     const { signal } = this.#lifetime;
     this.#running = (async () => {
       while (!signal.aborted) {
         let status: Status;
         try {
-          const grant = await current();
-          status = grant ? await this.step(grant) : { state: 'idle' };
-          if (!grant) this.#hide();
+          const authority = await this.options.authority();
+          status = authority
+            ? await this.step(authority.grant, authority)
+            : { state: 'idle' };
+          if (!authority) this.#hide();
         } catch {
           if (signal.aborted) return;
           this.#hide();
@@ -252,6 +256,7 @@ export class FacadeAcme {
       this.#lifetime.abort();
       this.#hide();
       await Promise.allSettled([this.#active, this.#running]);
+      await Promise.all(this.#proofJobs);
       try {
         await this.#http.finished;
       } finally {
@@ -266,7 +271,12 @@ export class FacadeAcme {
     this.#proof = undefined;
   }
 
-  async #show(grant: Grant, proof: Proof, thumbprint: string) {
+  async #show(
+    pairings: Pairings,
+    grant: Grant,
+    proof: Proof,
+    thumbprint: string,
+  ) {
     const parent = tlsBinding(grant).grant;
     const path = route + proof.token;
     if (
@@ -291,16 +301,21 @@ export class FacadeAcme {
         signal.addEventListener('abort', () => resolve(), { once: true })
       );
     };
-    this.options.pairings.tlsTransfer(
+    const job = pairings.tlsTransfer(
       grant,
       hold,
       AbortSignal.any([this.#lifetime.signal, stop.signal]),
-    ).catch(ready.reject);
+    ).catch(ready.reject).finally(() => this.#proofJobs.delete(job));
+    this.#proofJobs.add(job);
     await ready.promise;
   }
 
-  async #step(grant: Grant, signal: AbortSignal): Promise<Status> {
-    const { custody, pairings } = this.options;
+  async #step(
+    grant: Grant,
+    authority: Authority,
+    signal: AbortSignal,
+  ): Promise<Status> {
+    const { custody, pairings } = authority;
     const admitted = <T>(fn: (conn: Conn) => Promise<T>) =>
       pairings.withTlsGrant(grant, fn, signal);
     const cut = await custody.issuance(grant);
@@ -349,7 +364,7 @@ export class FacadeAcme {
     if (
       proof && !paused && (proof.expires === undefined || proof.expires > now)
     ) {
-      await this.#show(grant, proof, signer.thumbprint);
+      await this.#show(pairings, grant, proof, signer.thumbprint);
     } else this.#hide();
     if (paused) return { state: 'paused', problem: 'userActionRequired' };
     if (delayed > now) {
@@ -379,7 +394,13 @@ export class FacadeAcme {
             ? this.#wire.resource(registered.orders_url)
             : undefined,
         }
-        : await this.#register(dir.account, signer, signal, admitted);
+        : await this.#register(
+          dir.account,
+          dir.terms,
+          signer,
+          signal,
+          admitted,
+        );
       const ca: Ca = {
         account,
         order: dir.order,
@@ -387,7 +408,7 @@ export class FacadeAcme {
         post: (url, data) =>
           this.#wire.post(url, signer, account.kid, data, signal),
       };
-      const session = { grant, signal, binding, save, ca };
+      const session = { ...authority, grant, signal, binding, save, ca };
       if (binding.attempt) {
         const current = binding.attempt;
         const owned = installed &&
@@ -510,6 +531,7 @@ export class FacadeAcme {
 
   async #register(
     url: string,
+    terms: string | undefined,
     signer: Account['signer'],
     signal: AbortSignal,
     admitted: <T>(fn: (conn: Conn) => Promise<T>) => Promise<T>,
@@ -524,7 +546,11 @@ export class FacadeAcme {
       if (
         !(error instanceof AcmeProblem && error.code === 'accountDoesNotExist')
       ) throw error;
-      reply = await post({ termsOfServiceAgreed: true });
+      // Selecting managed mode authorizes initial registration. Never answer
+      // userActionRequired for an existing account or retry with new assent.
+      reply = await post(
+        terms === undefined ? {} : { termsOfServiceAgreed: true },
+      );
     }
     const body = json(reply);
     if (body.status !== 'valid') throw new AcmeProblem('accountNotValid');
@@ -722,6 +748,7 @@ export class FacadeAcme {
         };
         await session.save();
         await this.#show(
+          session.pairings,
           session.grant,
           attempt.proof,
           ca.account.signer.thumbprint,
@@ -778,7 +805,7 @@ export class FacadeAcme {
   }
 
   async #publish(session: Session, attempt: Attempt, chain: Chain) {
-    const receipt = await this.options.custody.publish(
+    const receipt = await session.custody.publish(
       session.grant,
       attempt,
       chain,

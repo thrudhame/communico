@@ -171,6 +171,7 @@ export async function scriptedAcme(options: {
           newNonce: url('/nonce'),
           newAccount: url('/register'),
           newOrder: url('/orders/new'),
+          meta: { termsOfService: url('/terms') },
           ...(options.ari && {
             renewalInfo: url('/info'),
           }),

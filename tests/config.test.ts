@@ -72,6 +72,7 @@ socket = ""
 users = []
 
 [facade]
+acme = "off"
 phase = "f1"
 nodes = []
 url = ""
@@ -973,7 +974,7 @@ Deno.test('public directory settings use complete defaults and strict leaf-wise 
   }
 });
 
-Deno.test('151 leaves total across the sections (the surface tripwire)', async () => {
+Deno.test('152 leaves total across the sections (the surface tripwire)', async () => {
   const dir = await writeTree({ 'defaults/communico.toml': FULL });
   const loaded = loadConfig({
     defaultsPath: `${dir}/defaults/communico.toml`,
@@ -995,7 +996,7 @@ Deno.test('151 leaves total across the sections (the surface tripwire)', async (
     ['server', 6],
     ['admin', 2],
     ['backup', 2],
-    ['facade', 24],
+    ['facade', 25],
     ['wellknown', 7],
     ['turn', 5],
     ['matrixrtc', 1],
@@ -1017,7 +1018,7 @@ Deno.test('151 leaves total across the sections (the surface tripwire)', async (
   ]);
   assertEquals(
     counts.reduce((total, [, n]) => total + n, 0),
-    151,
+    152,
     'the whole config surface includes discovery, TURN, HTTP administrators, backup and facade role',
   );
 });

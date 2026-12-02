@@ -71,6 +71,7 @@ type Directory = {
   account: string;
   order: string;
   ari?: string;
+  terms?: string;
 };
 
 export class AcmeWire {
@@ -184,10 +185,23 @@ export class AcmeWire {
   async directory(signal: AbortSignal): Promise<Directory> {
     if (this.#directory) return this.#directory;
     const row = json(await this.#request(this.endpoint, {}, signal));
+    const terms = row.meta === undefined
+      ? undefined
+      : record(row.meta).termsOfService;
+    if (terms !== undefined) {
+      const url = typeof terms === 'string' && terms.length <= 4096
+        ? URL.parse(terms)
+        : null;
+      // Metadata is an agreement reference, not an ACME endpoint to fetch.
+      if (url?.protocol !== 'https:' || url.username || url.password) {
+        throw new AcmeProblem('invalidResponse');
+      }
+    }
     return this.#directory = {
       nonce: this.resource(row.newNonce),
       account: this.resource(row.newAccount),
       order: this.resource(row.newOrder),
+      ...(typeof terms === 'string' && { terms }),
       ...(row.renewalInfo !== undefined &&
         { ari: this.resource(row.renewalInfo) }),
     };

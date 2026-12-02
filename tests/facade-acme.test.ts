@@ -24,16 +24,17 @@ import { facadeTls } from './support/facade-tls.ts';
 const name = 'logical.test';
 const nodeId = 'edge_a';
 type Ca = Awaited<ReturnType<typeof scriptedAcme>>;
+type Authority = { custody: ManagedTls; pairings: Pairings };
 type Owner = {
-  step(grant: Grant): Promise<unknown>;
+  step(grant: Grant, authority: Authority): Promise<unknown>;
   close(): Promise<void>;
   challengePort: number;
 };
 type OpenOptions = {
   db: Database;
   storeDir: string;
-  custody: ManagedTls;
-  pairings: Pairings;
+  profile: TlsProfile;
+  authority(): Promise<Authority & { grant: Grant }>;
   testing: {
     directory: string;
     apiRoots: string[];
@@ -229,8 +230,8 @@ async function withFixture(
       daemon = await acme?.FacadeAcme.open({
         db: current,
         storeDir: `${tls.dir}/facade`,
-        custody,
-        pairings: fp,
+        profile: custody.profile,
+        authority: () => Promise.resolve({ grant, custody, pairings: fp }),
         testing: {
           directory: activeCa.directory,
           apiRoots: activeCa.apiRoots,
@@ -246,7 +247,7 @@ async function withFixture(
       initialKey: imported.key.keyId,
       step: () =>
         daemon
-          ? daemon.step(grant)
+          ? daemon.step(grant, { custody, pairings: fp })
           : activeCa.faults.rate
           ? activeCa.legacyOrder()
           : Promise.resolve(),

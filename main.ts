@@ -97,6 +97,7 @@ try {
 }
 
 let admin: { shutdown(): Promise<void> };
+let drainManaged: (() => Promise<void> | undefined) | undefined;
 const servers: Deno.HttpServer[] = [];
 if (config().server.role === 'facade') {
   const facade = await startFacade(
@@ -104,6 +105,7 @@ if (config().server.role === 'facade') {
     (error) => fail(error, 'facade composition failed'),
   );
   admin = facade.admin;
+  drainManaged = facade.drainManaged;
   stopRuntime = facade.close;
   console.log(
     'facade: link/local admin ready; Matrix exposure follows enrollment and replica cuts',
@@ -172,6 +174,7 @@ async function shutdown(): Promise<void> {
   if (stopping) return;
   stopping = true;
   console.log('shutdown: draining');
+  const managed = drainManaged?.();
   const remaining = await lifetime.drain(config().server.shutdowngraceseconds);
   const forced = Object.keys(remaining).length !== 0;
   if (forced) {
@@ -181,6 +184,7 @@ async function shutdown(): Promise<void> {
   await Promise.all([
     ...servers.map((server) => server.shutdown()),
     admin.shutdown(),
+    managed,
   ]);
   await lifetime.settled();
   if (fatal) return;

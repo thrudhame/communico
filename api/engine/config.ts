@@ -16,6 +16,7 @@ import {
 } from './config-schema.ts';
 import { parseCidr } from './preview/cidr.ts';
 import { validateNumbers } from './config-numbers.ts';
+import { profileOf } from './tls/wire.ts';
 
 export type { Config } from './config-schema.ts';
 export { envNameOf, leaves, SCHEMA } from './config-schema.ts';
@@ -307,6 +308,7 @@ export function loadConfig(opts: {
   for (
     const [node, allowed] of [
       ['server.role', ['home', 'facade']],
+      ['facade.acme', ['off', 'production', 'staging']],
       ['facade.phase', ['f1', 'f2']],
       ['facade.notify', ['websocket', 'sse', 'poll']],
       ['facade.outbound', ['direct', 'facade']],
@@ -325,6 +327,34 @@ export function loadConfig(opts: {
           allowed.join(', ')
         }`,
       );
+    }
+  }
+  const selected = built as Config;
+  const mode = selected.facade?.acme;
+  if (mode === 'production' || mode === 'staging') {
+    try {
+      configuredTlsProfile(selected);
+    } catch {
+      problems.push(
+        'config: server.name (COMMUNICO_SERVER_NAME): managed TLS requires a public DNS hostname (A-labels, no port or .home)',
+      );
+    }
+    if (selected.server?.role === 'facade') {
+      for (const leaf of ['cert', 'key']) {
+        const source = sources[`federation.${leaf}`];
+        if (source && source !== 'defaults') {
+          problems.push(
+            `config: federation.${leaf} (${
+              envNameOf(['federation', leaf])
+            }): explicit ${source} setting conflicts with managed facade TLS (facade.acme)`,
+          );
+        }
+      }
+    } else if (
+      selected.server?.role === 'home' &&
+      Array.isArray(selected.facade.nodes) && selected.facade.nodes.length !== 1
+    ) {
+      problems.push('config: facade.nodes: managed TLS requires one facade');
     }
   }
   const rtcUrl = (built.matrixrtc as Record<string, unknown> | undefined)
@@ -672,6 +702,17 @@ export function serverName(): string {
 /** The one listener's port. */
 export function appPort(): number {
   return config().server.port;
+}
+
+export function configuredTlsProfile(c: Config = config()) {
+  const { acme: environment } = c.facade;
+  if (environment === 'off') return;
+  const name = c.server.name;
+  if (typeof name !== 'string' || !/^[A-Za-z0-9.-]+$/.test(name)) {
+    return profileOf({ name: undefined, environment });
+  }
+  // DNS is case insensitive; the configured Matrix identity is not rewritten.
+  return profileOf({ name: name.toLowerCase(), environment });
 }
 
 /** Shared by the listener and operator clients; never opens the store. */

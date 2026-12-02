@@ -1,7 +1,7 @@
 // Home-only connection manager. Pairing registry owns peers, configuration only
 // selects node IDs. A stalled peer never serializes another peer's enrollment.
 import type { App } from '#engine/app.ts';
-import { config } from '#engine/config.ts';
+import { config, configuredTlsProfile } from '#engine/config.ts';
 import { workerFailure } from '#engine/request-diagnostics.ts';
 import { capabilities } from './capabilities.ts';
 import { exportKeyRoster, refreshRetiredKeyDocument } from './control.ts';
@@ -41,6 +41,7 @@ import { ActivityExchange } from './activity.ts';
 import { HomeMediaCopies } from './media-copy.ts';
 import { HomeMediaWants } from './media-wants.ts';
 import { ManagedTls, type ManagedTlsPolicy } from '#engine/tls/custody.ts';
+import { managedTlsPolicy as policyFor } from '#engine/tls/certificates.ts';
 
 export async function startHomeLinks(
   app: App,
@@ -91,8 +92,10 @@ export async function startHomeLinks(
     app.tenant.publicB64,
     certificatePin(tls.cert),
   );
-  const managedTls = managedTlsPolicy && await ManagedTls.open({
-    ...managedTlsPolicy,
+  const profile = configuredTlsProfile();
+  const policy = managedTlsPolicy ?? (profile && policyFor(profile));
+  const managedTls = policy && await ManagedTls.open({
+    ...policy,
     role: 'home',
     configuredNodes: settings.nodes,
     db: app.server,

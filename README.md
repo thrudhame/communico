@@ -461,6 +461,37 @@ retained until DELETE. Only display names and avatars enter room membership.
 Avatar and timezone values must be strings but are otherwise accepted verbatim,
 matching Synapse's permissive default. Use DELETE to remove an avatar field.
 
+## Managed facade HTTPS
+
+After normal pairing, set `[facade] acme = "production"` on home and its single
+facade. Use the same public DNS hostname in `server.name` on both roles and for
+public Matrix discovery. Publish only A/AAAA records that reach the facade;
+if you use CAA, allow `letsencrypt.org`. Selecting production authorizes initial
+account registration under [Let's Encrypt's subscriber terms](https://letsencrypt.org/repository/).
+A CA request for further user action pauses issuance; it is not accepted on
+your behalf. `staging` selects a separate account and untrusted test chain for
+deployment checks; it is not a production fallback. `off` (default) preserves
+existing listener and manual certificate behavior.
+
+Reserve public TCP 80 for ACME challenge requests only and TCP 443 for Matrix
+HTTPS. If federation is enabled, also reserve `federation.port` (8448 by default)
+unless it is already 443. Remove explicit `federation.cert` and `federation.key`
+settings **on the managed facade**. Keep the loopback `server.port` and the
+separate mTLS `facade.linkport` distinct from each other and these public binds.
+Do not run as root to bind low ports. On Linux with systemd, grant only
+`CAP_NET_BIND_SERVICE` to the non-root facade service via `AmbientCapabilities=`
+and limit its `CapabilityBoundingSet=` to that capability. Keep the existing
+link URL, pin and trust configuration unchanged. Home does not run ACME or add
+a listener in this mode.
+
+The facade opens Matrix HTTPS only after enrollment and valid issuance. A home
+or CA outage does not remove a valid certificate for the active binding. At
+expiry the public HTTPS listener closes without falling back to plain HTTP.
+During renewal, new requests receive a retryable 503 while admitted requests
+finish within the configured shutdown grace period. The facade then rebinds in
+the same process, with a brief possible connection-refusal window. Its local
+service log reports the duration of the 503 period for each certificate change.
+
 ## Facade replication progress
 
 Encrypted key backup is home-owned. F2 facade reads retain selected complete

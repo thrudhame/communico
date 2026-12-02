@@ -1,6 +1,7 @@
 // Only this owner moves a managed TLS pointer. The link transports bounded
 // material but cannot write storage. Issuance may take place with home offline.
 import { Buffer } from 'node:buffer';
+import { X509Certificate } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Grant, Pairings } from '#engine/facade/pairing.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
@@ -180,6 +181,15 @@ type Client = {
 };
 
 export type IssuanceCut = { key: KeyReceipt; predecessor: number };
+
+declare const validatedServingMaterial: unique symbol;
+export type ServingMaterial = Readonly<{
+  [validatedServingMaterial]: true;
+  issue: number;
+  cert: string;
+  key: string;
+  expires: number;
+}>;
 
 export class ManagedTls {
   readonly profile: TlsProfile;
@@ -424,6 +434,47 @@ export class ManagedTls {
         signal,
       );
       return { ...chain, receipt };
+    });
+  }
+
+  /** Resolve key and chain by the same installed receipt, not the separately
+   * moving active/pending key pointers. Return only an exact validated cut. */
+  async serving(grant: Grant, after: number, signal: AbortSignal) {
+    const scope = this.#scope(grant);
+    return await this.#serial(async () => {
+      const admitted = <T>(work: (conn: Conn) => Promise<T>) =>
+        this.options.pairings.withTlsGrant(grant, work, signal);
+      const receipt = await admitted(async (conn) => {
+        const held = await state(conn, scope);
+        if (!held?.installed || held.installed <= after) return;
+        const receipt = await issueFor(conn, scope, held.installed);
+        if (!receipt) throw tlsError('storage');
+        return receipt;
+      });
+      if (!receipt) return;
+      const chain = await this.#files.chain(receipt.chainDigest);
+      const { pkcs8 } = await this.#files.key(receipt);
+      await this.#validate(chain, receipt, signal);
+      const certificates = [chain.leaf, ...chain.intermediates];
+      const expires = Math.min(
+        ...certificates.map((pem) =>
+          Date.parse(new X509Certificate(pem).validTo)
+        ),
+      );
+      await admitted(async (conn) => {
+        if ((await state(conn, scope))?.installed !== receipt.issue) {
+          throw tlsError('conflict');
+        }
+      });
+      signal.throwIfAborted();
+      return Object.freeze({
+        issue: receipt.issue,
+        cert: certificates.map((pem) => pem.trim() + '\n').join(''),
+        key: `-----BEGIN PRIVATE KEY-----\n${
+          pkcs8.match(/.{1,64}/g)!.join('\n')
+        }\n-----END PRIVATE KEY-----\n`,
+        expires,
+      }) as ServingMaterial;
     });
   }
 
