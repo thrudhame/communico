@@ -281,16 +281,21 @@ export const tableContracts = {
     // Cache metadata is preserved; existing restore/startup owners invalidate
     // remote keys and reconcile disposable media bytes, not accepted work.
     restored: ['remote_device_users', 'remote_device_keys', 'media_cache'],
+    // Upgrades from server v3 through v19 convert this to prejoin_memberships.
+    retired: ['federation_invites'],
   },
 } as const;
 
-export async function auditTables(
+export async function auditTableClassifications(
   db: CapturedQuery,
   kind: keyof typeof tableContracts,
-): Promise<void> {
+  { upgrading = false } = {},
+): Promise<Set<string>> {
   const names = new Set<string>([
     ...shared,
-    ...Object.values(tableContracts[kind]).flat(),
+    ...Object.entries(tableContracts[kind]).flatMap(([disposition, tables]) =>
+      upgrading || disposition !== 'retired' ? tables : []
+    ),
   ]);
   const actual = new Set<string>();
   for (
@@ -303,8 +308,16 @@ export async function auditTables(
     }
     actual.add(String(name));
   }
+  return actual;
+}
+
+export async function auditTables(
+  db: CapturedQuery,
+  kind: keyof typeof tableContracts,
+): Promise<void> {
+  const actual = await auditTableClassifications(db, kind);
   for (const [disposition, tables] of Object.entries(tableContracts[kind])) {
-    if (disposition === 'historical') continue;
+    if (disposition === 'historical' || disposition === 'retired') continue;
     for (const name of tables) {
       if (!actual.has(name)) {
         auditFailure('missing durable table: ' + kind + '.' + name);
