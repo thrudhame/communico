@@ -170,8 +170,25 @@ export const EGRESS_NEVER_GRANTED_CAPABILITY: Capability = {
   type: 'egress-never-granted',
   version: 1,
 };
+// Readiness of this record reader is not permission to roam at either ingress.
+export const ROAMING_CAPABILITY: Capability = { type: 'roaming', version: 1 };
+const ROAMING_STREAM_PREFIX = 'roaming:v1:';
+export const roamingStream = (user: string, grant: number) =>
+  `${ROAMING_STREAM_PREFIX}${grant}:${user}`;
+export const isRoamingStream = (stream: Stream) =>
+  stream.stream.startsWith(ROAMING_STREAM_PREFIX);
+
+export function supportsRoaming(raw: unknown): boolean {
+  return Array.isArray(raw) &&
+    raw.some((entry) =>
+      entry?.type === ROAMING_CAPABILITY.type &&
+      entry?.version === ROAMING_CAPABILITY.version
+    );
+}
+
 export const LINK_SUPPORTED: readonly Capability[] = [
   ...LINK_CAPABILITIES,
+  ROAMING_CAPABILITY,
   EGRESS_NEVER_GRANTED_CAPABILITY,
   OWNER_CONTROL_CAPABILITY,
   ACCOUNT_AUTH_CAPABILITY,
@@ -323,6 +340,9 @@ export function assertCapability(
   record: LinkRecord,
   supported: readonly Capability[],
 ): void {
+  if ((record.type === ROAMING_CAPABILITY.type) !== isRoamingStream(record)) {
+    bad('roaming records must use their own versioned stream');
+  }
   if (
     !supported.some((item) =>
       item.type === record.type && item.version === record.version

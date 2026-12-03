@@ -9,6 +9,7 @@
     "start": "deno --env --allow-net --allow-env --allow-read --allow-write --allow-ffi --allow-sys=uid,umask,ca,statfs --allow-run=openssl,gpg,gpgconf main.ts",
     "fmt": "deno fmt",
     "test": "COMMUNICO_ENCRYPTION_ALLOWUNENCRYPTEDCREATION=true COMMUNICO_ENCRYPTION_ALLOWUNENCRYPTEDJOINING=true COMMUNICO_ENCRYPTION_ALLOWUNENCRYPTEDMESSAGES=true COMMUNICO_EGRESS_ALLOWLIST=127.0.0.0/8,::1/128 deno test --allow-net --allow-env --allow-read --allow-write --allow-run --allow-ffi --allow-sys=uid,umask,ca,statfs tests/*.test.ts tests/rulebook/*.test.ts",
+    "test:backup-schema": "deno test --allow-env --allow-read --allow-write --allow-ffi --allow-sys=uid,umask,ca,statfs tests/backup-schema-contract.test.ts",
     "config": "deno run --allow-env --allow-read tools/config.ts",
     "federation-block": "sh tools/admin.sh federation-block",
     "federation-peer": "sh tools/admin.sh federation-peer",

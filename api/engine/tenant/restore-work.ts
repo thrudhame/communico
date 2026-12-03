@@ -108,6 +108,11 @@ export async function restoredTenantWork(
         'facade_owner_activation',
         'pairing,revision,body_hash',
       ),
+      roamingCuts: await inventoryRows(
+        db,
+        'roaming_link_cuts',
+        'pairing,grant_revision,localpart,source,sequence,record_hash,bootstrap_hash',
+      ),
       operations: await inventoryRows(
         db,
         'domain_operations',

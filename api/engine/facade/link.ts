@@ -7,6 +7,7 @@ import { NoticeHub } from './notices.ts';
 import {
   cutOf,
   integer,
+  isRoamingStream,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
   LINK_VERSION,
@@ -19,8 +20,10 @@ import {
   negotiate,
   object,
   recordOf,
+  ROAMING_CAPABILITY,
   type Stream,
   streamOf,
+  supportsRoaming,
   text,
 } from './protocol.ts';
 import { type ManagedTls, tlsBinding } from '#engine/tls/custody.ts';
@@ -35,6 +38,7 @@ import {
 import { LINK_PREFIX, LinkClient, type LinkTls } from './transport.ts';
 import { type FacadeMediaExports, isMediaCopyRoute } from './media-copy.ts';
 import { type FacadeMediaWants, isMediaWantRoute } from './media-wants.ts';
+import { verifyRoamingRecord } from './roaming.ts';
 
 async function message(request: Request): Promise<Record<string, unknown>> {
   try {
@@ -218,6 +222,7 @@ export function linkHandler(options: {
   changed?(): Promise<void>;
   contacted?(): void;
   reconciled?(pairing: string): void;
+  roamingReconciled?(pairing: string): void;
   received?(): void;
   reconciling?(): (pairing: string, heads: unknown) => void;
   connected?(pairing: string, signal: AbortSignal): void;
@@ -408,6 +413,9 @@ export function linkHandler(options: {
         signature: await options.signKeyDocument(body.document),
       });
     }
+    const journal = options.journal;
+    const roaming = supportsRoaming(journal.supported) &&
+      supportsRoaming(body.supported);
     const checkedStream = (
       raw: unknown,
       source: string,
@@ -421,16 +429,28 @@ export function linkHandler(options: {
           403,
         );
       }
+      if (isRoamingStream(stream) && !roaming) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'roaming not negotiated',
+        );
+      }
       return stream;
     };
-    const journal = options.journal;
+    const recordResponse = (stream: Stream, value: Record<string, unknown>) =>
+      response(
+        isRoamingStream(stream)
+          ? { ...value, required: [...LINK_CAPABILITIES, ROAMING_CAPABILITY] }
+          : value,
+      );
     // Retention spans enrollment lifetimes; the active wire view does not.
     const activeStreams = async (direction: 'in' | 'out') =>
       (await journal.streams('home', direction)).filter((stream) =>
-        direction === 'in'
+        (!isRoamingStream(stream) || roaming) &&
+        (direction === 'in'
           ? stream.source === 'home' && stream.incarnation === id
           : stream.source === options.node &&
-            stream.incarnation === options.incarnation
+            stream.incarnation === options.incarnation)
       );
     if (route === 'notices') {
       const read = async () => {
@@ -465,6 +485,7 @@ export function linkHandler(options: {
     }
     if (route === 'hello') {
       options.reconciled?.(id);
+      if (roaming) options.roamingReconciled?.(id);
       const outgoing = await activeStreams('out');
       const tls = options.managedTlsProfile;
       return response({
@@ -474,6 +495,7 @@ export function linkHandler(options: {
             options.mediaExports?.() !== undefined) &&
           (entry.type !== MEDIA_WANTS_CAPABILITY.type ||
             options.mediaWants?.() !== undefined) &&
+          (entry.type !== ROAMING_CAPABILITY.type || roaming) &&
           entry.type !== MANAGED_TLS_CAPABILITY.type
         ).concat(tls ? [MANAGED_TLS_CAPABILITY] : []),
         ...(tls && { managedTls: tls }),
@@ -493,7 +515,7 @@ export function linkHandler(options: {
         options.incarnation,
       );
       const after = integer(Number(text(url.searchParams.get('after'))));
-      return response({
+      return recordResponse(stream, {
         page: await journal.page('home', 'out', stream, after, options.limits),
       });
     }
@@ -510,7 +532,7 @@ export function linkHandler(options: {
           400,
         );
       }
-      return response({
+      return recordResponse(stream, {
         ack: await journal.ack(
           'home',
           stream,
@@ -536,6 +558,11 @@ export function linkHandler(options: {
       }
       return record;
     });
+    if (isRoamingStream(stream)) {
+      for (const record of records) {
+        await verifyRoamingRecord(record, grant, 'home');
+      }
+    }
     const after = cutOf(body.after);
     // Validate the result cursor before any page receipt. A malformed request
     // must not partially advance received state and then fail while forming ACK.
@@ -555,7 +582,7 @@ export function linkHandler(options: {
       if (options.received) options.received();
       else await options.changed?.();
     }
-    return response({
+    return recordResponse(stream, {
       ack: await journal.acknowledgement('home', stream, after, options.limits),
     });
   };
