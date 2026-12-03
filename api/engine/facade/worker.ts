@@ -65,9 +65,9 @@ function advance(held: Cut, remote: Cut) {
 class ApplicationDependencies {
   private readonly pending = new Map<string, () => void>();
 
-  track(stream: Stream, heads: Heads, retry: () => void) {
+  track(stream: Stream, heads: Heads, retry: () => void, seal?: Cut) {
     const id = key(stream);
-    if (heads.received.sequence > heads.applied.sequence) {
+    if (applicationPending(heads, seal)) {
       this.pending.set(id, retry);
     } else {
       this.pending.delete(id);
@@ -82,11 +82,23 @@ class ApplicationDependencies {
   }
 }
 
+type SealedHeads = Heads & { head: Cut };
+type Direction = 'in' | 'out' | 'sealed';
+type ApplicationGeneration = {
+  epoch: string | undefined;
+  dependencies: ApplicationDependencies;
+};
+
+export function applicationPending(heads: Heads, seal?: Cut): boolean {
+  return heads.applied.sequence <
+    Math.min(heads.received.sequence, seal?.sequence ?? Infinity);
+}
+
 export class JournalReconciler {
   private readonly running = new Map<string, Promise<void>>();
   private readonly rerun = new Set<string>();
-  private generation = {
-    epoch: undefined as string | undefined,
+  private generation: ApplicationGeneration = {
+    epoch: undefined,
     dependencies: new ApplicationDependencies(),
   };
   constructor(
@@ -148,17 +160,21 @@ export class JournalReconciler {
       if (isRoamingStream(stream) && !hello.roaming) continue;
       this.start('out', stream, signal, hello.restore);
     }
-    const replayed = await Promise.all(
+    // Admit the replacement only after proving the sealed receipts, not after
+    // applying them. Application may need evidence on another admitted stream.
+    const verified = await Promise.all(
       (hello.sealed ?? []).map(async (stream) => {
         try {
-          return await this.pullSealed(stream, hello.restore!, signal);
+          await this.receiveSealed(stream, hello.restore!, signal);
+          this.start('sealed', stream, signal, hello.restore, hello);
+          return true;
         } catch (error) {
           if (!signal?.aborted) this.options.failed(error, stream);
           return false;
         }
       }),
     );
-    if (replayed.every(Boolean)) {
+    if (verified.every(Boolean)) {
       for (const stream of hello.outgoing) {
         this.start('in', stream, signal, hello.restore);
       }
@@ -167,10 +183,11 @@ export class JournalReconciler {
   }
 
   private start(
-    direction: string,
+    direction: Direction,
     stream: Heads,
     signal?: AbortSignal,
     generation?: RestoreGeneration,
+    initial?: Hello,
   ) {
     if (generation?.epoch !== this.generation.epoch) return;
     const id = direction + ':' + (generation?.epoch ?? '') + ':' + key(stream);
@@ -185,11 +202,23 @@ export class JournalReconciler {
           try {
             // A wake received during an admitted pass is retained. Its next pass
             // obtains fresh cuts, never the hello preceding the previous ACK.
-            const current = await this.hello(signal);
+            const current = initial ?? await this.hello(signal);
+            initial = undefined;
             if (current.restore?.epoch !== generation?.epoch) return;
             if (isRoamingStream(stream) && !current.roaming) continue;
             if (direction === 'out') await this.push(stream, current, signal);
-            else {
+            else if (direction === 'sealed') {
+              const source = current.sealed?.find((entry) =>
+                key(entry) === key(stream)
+              );
+              if (!source || !current.restore) {
+                throw new LinkError(
+                  'LINK_DIVERGED',
+                  'sealed source disappeared',
+                );
+              }
+              await this.applySealed(source, current.restore, signal);
+            } else {
               const source = current.outgoing.find((entry) =>
                 key(entry) === key(stream)
               );
@@ -318,13 +347,6 @@ export class JournalReconciler {
     let remoteApplied = remote?.applied ?? EMPTY_CUT;
     advance(remote?.received ?? EMPTY_CUT, held.received);
     advance(remoteApplied, held.applied);
-    const track = () =>
-      generation.dependencies.track(
-        stream,
-        held,
-        () => this.start('in', stream, signal, hello.restore),
-      );
-    track();
     const acknowledge = async () => {
       for (;;) {
         const ack = await journal.acknowledgement(
@@ -349,13 +371,44 @@ export class JournalReconciler {
       this.options.roamingReceived();
       return await acknowledge();
     }
+    await this.applyReceived(
+      stream,
+      held,
+      acknowledge,
+      generation,
+      hello.restore,
+      signal,
+    );
+    signal?.throwIfAborted();
+    await acknowledge();
+  }
+
+  private async applyReceived(
+    stream: Stream,
+    held: Heads,
+    acknowledge: () => Promise<void>,
+    generation: ApplicationGeneration,
+    restore?: RestoreGeneration,
+    signal?: AbortSignal,
+    seal?: Cut,
+  ) {
+    const { journal, client } = this.options;
+    const track = () =>
+      generation.dependencies.track(
+        stream,
+        held,
+        () => this.start(seal ? 'sealed' : 'in', held, signal, restore),
+        seal,
+      );
+    track();
     await acknowledge();
     while (
       !signal?.aborted && this.generation === generation &&
+      (!seal || applicationPending(held, seal)) &&
       await this.options.apply(stream)
     ) {
       // A callback cannot report success without completing a contiguous record.
-      const next = await journal.heads(peer, 'in', stream);
+      const next = await journal.heads(client.peer.node, 'in', stream);
       if (next.applied.sequence <= held.applied.sequence) {
         throw new LinkError(
           'LINK_DIVERGED',
@@ -368,15 +421,13 @@ export class JournalReconciler {
       this.changed();
       await acknowledge();
     }
-    signal?.throwIfAborted();
-    await acknowledge();
   }
 
-  private async pullSealed(
-    stream: Heads & { head: Cut },
+  private async receiveSealed(
+    stream: SealedHeads,
     generation: RestoreGeneration,
     signal?: AbortSignal,
-  ): Promise<boolean> {
+  ) {
     const { client, journal, limits } = this.options;
     const peer = client.peer.node;
     const seal = stream.head;
@@ -401,6 +452,20 @@ export class JournalReconciler {
         seal,
       ))!;
     }
+    // Check the exact cut even if the receiver has already passed it. Hide
+    // neither a fork at the seal nor evidence outside the archived prefix.
+    await journal.acknowledgement(peer, stream, stream.applied, limits, seal);
+  }
+
+  private async applySealed(
+    stream: SealedHeads,
+    generation: RestoreGeneration,
+    signal?: AbortSignal,
+  ) {
+    const { client, journal, limits } = this.options;
+    const application = this.generation;
+    const peer = client.peer.node;
+    const seal = stream.head;
     let after = stream.applied;
     let received = stream.received;
     const acknowledge = async () => {
@@ -421,24 +486,15 @@ export class JournalReconciler {
         after = ack.applied;
       }
     };
-    // Prove the exact cut (even if the receiver already passed it) before
-    // any domain effect. Never replace a receiver head with the archived cut.
-    await acknowledge();
-    while (
-      !signal?.aborted && held.applied.sequence < seal.sequence &&
-      await this.options.apply(stream)
-    ) {
-      const next = await journal.heads(peer, 'in', stream);
-      if (next.applied.sequence <= held.applied.sequence) {
-        throw new LinkError(
-          'LINK_DIVERGED',
-          'domain reported application without a durable completion',
-        );
-      }
-      held = next;
-      await acknowledge();
-    }
-    return sameCut(after, seal);
+    await this.applyReceived(
+      stream,
+      await journal.heads(peer, 'in', stream),
+      acknowledge,
+      application,
+      generation,
+      signal,
+      seal,
+    );
   }
 }
 

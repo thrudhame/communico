@@ -449,6 +449,7 @@ Deno.test('restore reconciles sealed facade prefixes without replaying applied e
     assertEquals(failures, ['divergent', 'divergent', 'divergent']);
     // The intentional fork still blocks all live semantic work.
     assertEquals(effects.includes('outside-seal'), false);
+    assertEquals(effects.includes(recovered.operationId), false);
     assertEquals(effects.sort(), [
       'after-cut',
       'already-applied',
@@ -457,6 +458,64 @@ Deno.test('restore reconciles sealed facade prefixes without replaying applied e
       'within-seal',
     ]);
   } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore retries a sealed dependency after replacement stream progress without a second reconcile', async () => {
+  const f = await fixture();
+  let worker: JournalReconciler | undefined;
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const archived = await f.fj.append('home', {
+      source: client.peer.node,
+      incarnation: client.peer.incarnation,
+      stream: 'sealed-dependent',
+      ...LINK_CAPABILITIES[0],
+      operationId: 'sealed-dependent',
+      payload: {},
+    });
+    const proof = await f.restoreAuthor('a'.repeat(32));
+    const authority = await f.fj.append('home', {
+      source: client.peer.node,
+      incarnation: proof.body.incarnation,
+      stream: 'replacement-authority',
+      ...LINK_CAPABILITIES[0],
+      operationId: 'replacement-authority',
+      payload: {},
+    });
+    const resumed = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const failures: unknown[] = [], effects: string[] = [];
+    const attempted = Promise.withResolvers<void>();
+    worker = new JournalReconciler({
+      journal: f.hj,
+      client: resumed,
+      limits: { maxItems: 1, maxBytes: 10000 },
+      failed: (error) => failures.push(error),
+      apply: async (stream) => {
+        if (stream.stream === archived.stream) {
+          attempted.resolve();
+          if (!effects.includes(authority.operationId)) return false;
+        } else await attempted.promise;
+        return await f.hj.apply(resumed.peer.node, stream, (_conn, record) => {
+          effects.push(record.operationId);
+          return Promise.resolve(record.operationId);
+        });
+      },
+    });
+    await worker.reconcile();
+    await worker.drain();
+    assertEquals(failures, []);
+    assertEquals(effects, [authority.operationId, archived.operationId]);
+    assertEquals((await f.fj.acknowledged('home', archived)).applied, {
+      sequence: archived.sequence,
+      hash: archived.hash,
+    });
+  } finally {
+    await worker?.drain();
     await f.close();
   }
 });

@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { createHash } from 'node:crypto';
 import Olm from '@matrix-org/olm';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
@@ -9,7 +9,10 @@ import {
   exportSessionAuthority,
 } from '#engine/facade/accounts.ts';
 import type { DeviceOperations } from '#engine/facade/devices.ts';
-import type { ToDeviceOperations } from '#engine/facade/todevice.ts';
+import {
+  retainedInPairing,
+  type ToDeviceOperations,
+} from '#engine/facade/todevice.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import {
@@ -266,6 +269,26 @@ Deno.test('wildcard acceptance: only devices known at acceptance receive delayed
   }
 });
 
+Deno.test('retained to-device pairing selection only skips a well-formed foreign binding on the enrolled stream', () => {
+  const active = { pairing: 'current' }, former = { pairing: 'former' };
+  assertEquals(
+    retainedInPairing(active, 'enrolled', 'enrolled', 'current'),
+    true,
+  );
+  assertEquals(
+    retainedInPairing(former, 'enrolled', 'enrolled', 'current'),
+    false,
+  );
+  assertEquals(
+    retainedInPairing(former, 'sealed', 'enrolled', 'current'),
+    true,
+  );
+  assertThrows(
+    () => retainedInPairing({}, 'enrolled', 'enrolled', 'current'),
+    LinkError,
+  );
+});
+
 Deno.test('to-device restore uses the original legacy expansion and terminal proofs, never selectors', async () => {
   const f = await fixture();
   try {
@@ -369,6 +392,31 @@ Deno.test('to-device restore uses the original legacy expansion and terminal pro
             },
           });
           await f.hj.receive(f.node.node, [record]);
+          // A former pairing reused this enrolled incarnation. Its durable
+          // evidence stays in the journal, outside the selected restore grant.
+          const former = {
+            ...body,
+            pairing: 'former-pairing',
+          };
+          const formerRecord = await f.ej.append('home', {
+            source: former.source,
+            incarnation: former.incarnation,
+            stream: record.stream,
+            type: record.type,
+            version: record.version,
+            operationId: 'to-device:' +
+              createHash('sha256').update(canonicalJson([
+                former.pairing,
+                former.grantRevision,
+                former.ownerRevision,
+                operation.operationId,
+              ])).digest('hex'),
+            payload: {
+              body: former,
+              signature: await f.node.signer().sign(canonicalJson(former)),
+            },
+          });
+          await f.hj.receive(f.node.node, [formerRecord]);
           throw archive;
         }),
       Error,

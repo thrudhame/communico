@@ -98,6 +98,18 @@ function viewOf(raw: unknown): ToDeviceView {
   return view;
 }
 
+// The enrolled stream may span pairings. Restore aliases, on the other hand,
+// are selected by their pairing and must not contain a different binding.
+export function retainedInPairing(
+  raw: unknown,
+  transport: string,
+  enrolled: string,
+  pairing: string,
+): boolean {
+  const binding = text(object(raw).pairing);
+  return transport !== enrolled || binding === pairing;
+}
+
 function operationId(view: ToDeviceView) {
   return 'to-device:' + createHash('sha256').update(canonicalJson([
     view.pairing,
@@ -609,7 +621,18 @@ export class ToDeviceOperations {
       if (record.type !== 'to-device' || ![1, 2].includes(record.version)) {
         continue;
       }
-      const signed = object(record.payload), view = viewOf(signed.body);
+      const signed = object(record.payload);
+      if (
+        !retainedInPairing(
+          signed.body,
+          record.incarnation,
+          incarnation,
+          context.id,
+        )
+      ) {
+        continue;
+      }
+      const view = viewOf(signed.body);
       if (
         view.server !== context.server || view.pairing !== context.id ||
         view.source !== context.node ||
