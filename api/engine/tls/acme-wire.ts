@@ -213,6 +213,7 @@ export class AcmeWire {
     kid: string | undefined,
     payload: object | undefined,
     signal: AbortSignal,
+    beforeSend?: () => void,
   ): Promise<Reply> {
     const data = payload === undefined
       ? ''
@@ -239,6 +240,7 @@ export class AcmeWire {
         signer.key,
         new TextEncoder().encode(`${header}.${data}`),
       );
+      beforeSend?.(); // Recheck after obtaining the nonce and signing.
       try {
         return await this.#request(url, {
           method: 'POST',

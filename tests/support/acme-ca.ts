@@ -108,6 +108,7 @@ export async function scriptedAcme(options: {
     const accounts = new Map<string, Jwk>();
     const orders: { account: string; chain?: string; replaces?: string }[] = [];
     const invalid = new Map<number, { code: string; fromAuth: boolean }>();
+    const removed = new Set<number>();
     const nonces = new Set<string>();
     const polls = { authorization: 0, order: 0, ari: 0, download: 0 };
     const faults: {
@@ -121,6 +122,10 @@ export async function scriptedAcme(options: {
       omitOrders?: boolean;
       invalidOrder?: string;
       invalidAuthorization?: string;
+      failInvalidAuthorization?: string;
+      omitListNonce?: boolean;
+      onNonceHead?(): void;
+      onOrderList?(): void;
     } = {};
     let attempts = 0;
     let nonceHeads = 0;
@@ -237,6 +242,7 @@ export async function scriptedAcme(options: {
       if (path === '/nonce') {
         assertEquals(req.method, 'HEAD');
         nonceHeads++;
+        faults.onNonceHead?.();
         return res(null);
       }
       if (path.startsWith('/info/')) {
@@ -367,16 +373,27 @@ export async function scriptedAcme(options: {
       if (path === '/account-order-index') {
         assertEquals(payload, undefined);
         recovered++;
-        return res({
+        faults.onOrderList?.();
+        const reply = res({
           orders: orders.map((_, i) => orderUrl(i)).filter((_, i) =>
             orders[i].account === header.kid
           ),
         });
+        if (faults.omitListNonce) reply.headers.delete('replay-nonce');
+        return reply;
       }
       if (path.startsWith('/invalid-authz/')) {
         assertEquals(payload, undefined);
         const id = Number(path.split('/').at(-1));
         assertEquals(orders[id].account, header.kid);
+        if (faults.failInvalidAuthorization) {
+          const retry = faults.failInvalidAuthorization;
+          delete faults.failInvalidAuthorization;
+          removed.add(id);
+          return res({ type: acme + 'serverInternal' }, 503, {
+            'retry-after': retry,
+          });
+        }
         return res({
           status: 'invalid',
           identifier: { type: 'dns', value: options.name },
@@ -452,6 +469,7 @@ export async function scriptedAcme(options: {
       if (path.startsWith('/resource/')) {
         assertEquals(payload, undefined);
         polls.order++;
+        if (removed.has(id)) return res({ type: acme + 'malformed' }, 404);
         return res(order(id));
       }
       if (path.startsWith('/finalize/')) {

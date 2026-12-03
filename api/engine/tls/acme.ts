@@ -95,13 +95,19 @@ type Session = Authority & {
   binding: Binding;
   save(): Promise<void>;
   ca: Ca;
+  servingRenewal?: { generation: number; due: number };
 };
 type Ca = {
   account: Account;
   order: string;
   ari?: string;
-  post(url: string, payload?: object): ReturnType<AcmeWire['post']>;
+  post(
+    url: string,
+    payload?: object,
+    beforeSend?: () => void,
+  ): ReturnType<AcmeWire['post']>;
 };
+class ServingRenewalDue extends Error {}
 type Status = {
   state: 'idle' | 'waiting' | 'published' | 'paused' | 'retry';
   retryAt?: number;
@@ -535,10 +541,17 @@ export class FacadeAcme {
         account,
         order: dir.order,
         ari: dir.ari,
-        post: (url, data) =>
-          this.#wire.post(url, signer, account.kid, data, signal),
+        post: (url, data, beforeSend) =>
+          this.#wire.post(url, signer, account.kid, data, signal, beforeSend),
       };
-      const session = { ...authority, grant, signal, binding, save, ca };
+      const session: Session = {
+        ...authority,
+        grant,
+        signal,
+        binding,
+        save,
+        ca,
+      };
       const renewal = (certificate: NonNullable<typeof installed>) =>
         this.#renewal(session, certificate);
       let timing: ReturnType<typeof renewal> | undefined;
@@ -580,6 +593,10 @@ export class FacadeAcme {
         !binding.attempt?.chain
       ) {
         const { due, poll } = await schedule(installed);
+        session.servingRenewal = {
+          generation: installed.receipt.generation,
+          due,
+        };
         if (due <= this.#now()) {
           const serving = await custody.issuance(
             grant,
@@ -638,17 +655,13 @@ export class FacadeAcme {
                 problem: 'ambiguousOrder',
               };
             }
-            attempt.before = await this.#list(ca);
-            attempt.uncertainRetryAt = this.#uncertainRetry(
+            const dispatch = await this.#dispatchOrder(
+              session,
+              attempt,
               timing,
-              this.#now(),
+              recovered !== false,
             );
-            if (recovered !== false) {
-              binding.uncertainOrderRetries =
-                (binding.uncertainOrderRetries ?? 0) + 1;
-            }
-            await save();
-            await this.#newOrder(session, attempt);
+            if ('state' in dispatch) return dispatch;
           } else if (!attempt.deferred) {
             throw new AcmeProblem('ambiguousOrder');
           } else {
@@ -657,7 +670,8 @@ export class FacadeAcme {
           }
         }
       }
-      if (!binding.attempt) {
+      let active = binding.attempt;
+      if (!active) {
         working = selected.key.generation;
         if (
           replacing && selected === cut &&
@@ -686,26 +700,23 @@ export class FacadeAcme {
             ? current.id
             : undefined;
         const csr = await csrFor(selected.pkcs8, this.#name, signal);
-        const before = await this.#list(ca);
         const attempt: Attempt = {
           key: selected.key,
           predecessor: selected.predecessor,
           csr,
           replaces,
-          before,
+          before: null,
         };
-        if (installed) {
-          attempt.uncertainRetryAt = this.#uncertainRetry(
-            await schedule(installed),
-            this.#now(),
-          );
-        }
-        binding.attempt = attempt;
-        await save(); // Durable before the possibly ambiguous POST.
-        await this.#newOrder(session, attempt);
+        const dispatch = await this.#dispatchOrder(
+          session,
+          attempt,
+          installed && await schedule(installed),
+        );
+        if ('state' in dispatch) return dispatch;
+        active = dispatch;
       }
-      working = binding.attempt.key.generation;
-      const status = await this.#advance(session, binding.attempt);
+      working = active.key.generation;
+      const status = await this.#advance(session, active);
       if (registered?.failures || registered?.problem) {
         await admitted((conn) =>
           conn.execute(
@@ -879,13 +890,62 @@ export class FacadeAcme {
     }
   }
 
-  async #newOrder(session: Session, attempt: Attempt) {
+  async #dispatchOrder(
+    session: Session,
+    intent: Attempt,
+    timing?: { due: number; end: number },
+    uncertain = false,
+  ): Promise<Attempt | Status> {
+    const { binding, servingRenewal } = session;
+    const priority = servingRenewal &&
+        servingRenewal.generation !== intent.key.generation
+      ? servingRenewal.due
+      : undefined;
+    const checkPriority = () => {
+      if (priority !== undefined && priority <= this.#now()) {
+        throw new ServingRenewalDue();
+      }
+    };
+    const previous = binding.attempt;
+    const retries = binding.uncertainOrderRetries;
+    let prepared = false;
+    try {
+      checkPriority();
+      const before = await this.#list(session.ca);
+      checkPriority();
+      const attempt = { ...intent, before };
+      if (timing) {
+        attempt.uncertainRetryAt = this.#uncertainRetry(timing, this.#now());
+      }
+      binding.attempt = attempt;
+      if (uncertain) binding.uncertainOrderRetries = (retries ?? 0) + 1;
+      prepared = true;
+      await session.save(); // Durable before the possibly ambiguous POST.
+      await this.#newOrder(session, attempt, checkPriority);
+      return attempt;
+    } catch (error) {
+      if (!(error instanceof ServingRenewalDue)) throw error;
+      if (prepared) {
+        // No order was submitted. Restore any genuinely uncertain attempt.
+        binding.attempt = previous;
+        binding.uncertainOrderRetries = retries;
+        await session.save();
+      }
+      return { state: 'waiting', retryAt: priority };
+    }
+  }
+
+  async #newOrder(
+    session: Session,
+    attempt: Attempt,
+    beforeSend: () => void,
+  ) {
     let retry: string | undefined;
     try {
       const reply = await session.ca.post(session.ca.order, {
         identifiers: [{ type: 'dns', value: this.#name }],
         ...(attempt.replaces && { replaces: attempt.replaces }),
-      });
+      }, beforeSend);
       retry = retryHeader(reply.headers);
       if (!this.#matches(json(reply))) throw new AcmeProblem('invalidResponse');
       attempt.order = this.#wire.resource(reply.headers.get('location'));
@@ -894,6 +954,7 @@ export class FacadeAcme {
       await session.save();
     } catch (error) {
       session.signal.throwIfAborted();
+      if (error instanceof ServingRenewalDue) throw error;
       if (
         error instanceof AcmeProblem &&
         (error.status === 503 || error.status === 429 ||
@@ -952,6 +1013,49 @@ export class FacadeAcme {
     return 'incorrectResponse';
   }
 
+  async #retireAttempt(session: Session) {
+    this.#hide();
+    delete session.binding.attempt;
+    await session.save();
+  }
+
+  async #invalidOrder(
+    session: Session,
+    order: Record<string, unknown>,
+    retry: string | undefined,
+  ): Promise<never> {
+    // An optional lookup may explain the failure, but cannot make this order
+    // usable again. Retire the order and proof before any further CA I/O.
+    await this.#retireAttempt(session);
+    let code = 'incorrectResponse';
+    let status = 0;
+    let hint: string | undefined;
+    if (order.error) {
+      code = problemType(record(order.error).type);
+    } else if (
+      Array.isArray(order.authorizations) && order.authorizations.length === 1
+    ) {
+      try {
+        const evidence = await this.#authorization(session.ca, order);
+        code = this.#authorizationProblem(evidence.authorization);
+        hint = retryHeader(evidence.response.headers);
+      } catch (error) {
+        session.signal.throwIfAborted();
+        const problem = error instanceof AcmeProblem
+          ? error
+          : new AcmeProblem('transport');
+        ({ code, status, retry: hint } = problem);
+      }
+    }
+    const now = this.#now();
+    if (
+      (retryAt(hint, now) ?? -Infinity) > (retryAt(retry, now) ?? -Infinity)
+    ) {
+      retry = hint;
+    }
+    throw new AcmeProblem(code, status, retry);
+  }
+
   async #advance(session: Session, attempt: Attempt): Promise<Status> {
     const { chain, poll } = attempt;
     if (chain) return await this.#publish(session, attempt, chain);
@@ -987,9 +1091,8 @@ export class FacadeAcme {
           );
         }
         if (terminalAuth.has(String(authorization.status))) {
-          await clearProof();
+          await this.#retireAttempt(session);
           const code = this.#authorizationProblem(authorization);
-          delete session.binding.attempt;
           throw new AcmeProblem(code, 0, retryHeader(response.headers));
         }
         if (
@@ -1064,28 +1167,12 @@ export class FacadeAcme {
         await session.save(); // Durable bytes before moving the serving pointer.
         return await this.#publish(session, attempt, attempt.chain);
       }
-      case 'invalid': {
-        await clearProof();
-        let code = 'incorrectResponse';
-        let retry = retryHeader(response.headers);
-        if (order.error) {
-          code = problemType(record(order.error).type);
-        } else if (
-          Array.isArray(order.authorizations) &&
-          order.authorizations.length === 1
-        ) {
-          const evidence = await this.#authorization(ca, order);
-          code = this.#authorizationProblem(evidence.authorization);
-          const hint = retryHeader(evidence.response.headers);
-          const now = this.#now();
-          if (
-            (retryAt(hint, now) ?? -Infinity) >
-              (retryAt(retry, now) ?? -Infinity)
-          ) retry = hint;
-        }
-        delete session.binding.attempt;
-        throw new AcmeProblem(code, 0, retry);
-      }
+      case 'invalid':
+        return await this.#invalidOrder(
+          session,
+          order,
+          retryHeader(response.headers),
+        );
       default:
         throw new AcmeProblem('invalidResponse');
     }

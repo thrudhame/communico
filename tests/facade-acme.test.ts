@@ -700,6 +700,43 @@ for (
   });
 }
 
+Deno.test('terminal renewal retires its URL before a failed authorization lookup', async () => {
+  await withFixture({}, async (f) => {
+    for (let i = 0; i < 8 && !await f.installed(); i++) {
+      await f.step();
+      f.now += 1000;
+    }
+    const before = await f.installed();
+    assert(before);
+    const leaf = assertServingKey(before, f.initialKey);
+    f.now = (Date.parse(leaf.validFrom) + Date.parse(leaf.validTo)) / 2;
+    f.ca.faults.invalidAuthorization = 'dns';
+    f.ca.faults.failInvalidAuthorization = '37';
+    await f.step();
+    assertEquals(f.ca.orders.length, 2);
+    assertEquals(f.ca.faults.failInvalidAuthorization, undefined);
+    delete f.ca.faults.invalidAuthorization;
+    await f.restart();
+    f.now += 36999;
+    await f.step();
+    assertEquals(f.ca.orders.length, 2, 'honor authorization Retry-After');
+    const polls = f.ca.polls.order;
+    f.now++;
+    await f.step();
+    assertEquals(f.ca.orders.length, 3, 'do not poll the removed order');
+    assertEquals(f.ca.polls.order, polls + 1, 'only poll the new order');
+    for (let i = 0; i < 8 && (await f.installed())?.leaf === before.leaf; i++) {
+      f.now += 1000;
+      await f.step();
+    }
+    const renewed = await f.installed();
+    assert(renewed);
+    assertNotEquals(renewed.leaf, before.leaf);
+    assertServingKey(renewed, f.initialKey);
+    assertEquals(f.ca.orders[2].account, f.ca.orders[1].account);
+  });
+});
+
 for (const ari of [false, true]) {
   Deno.test(`renewal honors short intermediate lifetime (${ari ? 'ARI' : 'fallback'})`, async () => {
     let until = 0;
@@ -855,6 +892,89 @@ for (const delayed of [false, true]) {
       assertServingKey(rotated, candidateKey);
       assertEquals(f.ca.orders.length, 4);
       assertEquals((await f.status())?.uncertainOrderRetries, 1);
+    });
+  });
+}
+
+for (const crossing of ['fresh list', 'retry list', 'retry nonce'] as const) {
+  Deno.test(`candidate yields if CA preparation crosses serving renewal (${crossing})`, async () => {
+    let start = 0;
+    await withFixture({
+      ari: true,
+      windows: () => ({
+        start: new Date(start + 60000).toISOString(),
+        end: new Date(start + 180000).toISOString(),
+      }),
+    }, async (f) => {
+      for (let i = 0; i < 8 && !await f.installed(); i++) {
+        await f.step();
+        f.now += 1000;
+      }
+      const first = await f.installed();
+      assert(first);
+      assertServingKey(first, f.initialKey);
+      const candidateKey = await f.offerCandidate();
+      start = f.now;
+      f.now = start + 90000;
+      if (crossing !== 'fresh list') {
+        f.ca.faults.loseOrderRetry = '1';
+        f.ca.faults.invalidOrder = 'dns'; // Recovery cannot adopt this order.
+        await f.step();
+        assertEquals(f.ca.orders.length, 2);
+        delete f.ca.faults.invalidOrder;
+        f.now += 1000;
+      }
+      const before = f.ca.stats().attempts;
+      const due = start + 120000;
+      const crossDeadline = () => {
+        f.now = due;
+        delete f.ca.faults.onOrderList;
+        delete f.ca.faults.onNonceHead;
+        delete f.ca.faults.omitListNonce;
+      };
+      if (crossing === 'retry nonce') {
+        let listed = 0;
+        f.ca.faults.onOrderList = () => {
+          // Let recovery finish. Require a new nonce only after the next
+          // listing, so the deadline passes after the retry was persisted.
+          if (++listed === 2) {
+            f.ca.faults.omitListNonce = true;
+            f.ca.faults.onNonceHead = crossDeadline;
+          }
+        };
+      } else f.ca.faults.onOrderList = crossDeadline;
+      await f.step();
+      assertEquals(f.now, due);
+      assertEquals(f.ca.stats().attempts, before, 'no candidate POST at due');
+      await f.restart();
+      await f.step();
+      assertEquals(f.ca.stats().attempts, before + 1);
+      assert(f.ca.orders[before].replaces, 'serving renewal dispatches first');
+      assertEquals((await f.status())?.uncertainOrderRetries, 0);
+      for (
+        let i = 0;
+        i < 8 && (await f.installed())?.leaf === first.leaf;
+        i++
+      ) {
+        f.now += 1000;
+        await f.step();
+      }
+      const renewed = await f.installed();
+      assert(renewed);
+      assertNotEquals(renewed.leaf, first.leaf);
+      assertServingKey(renewed, f.initialKey);
+      start = f.now;
+      for (
+        let i = 0;
+        i < 8 && (await f.installed())?.leaf === renewed.leaf;
+        i++
+      ) {
+        await f.step();
+        f.now += 1000;
+      }
+      const rotated = await f.installed();
+      assert(rotated);
+      assertServingKey(rotated, candidateKey);
     });
   });
 }
