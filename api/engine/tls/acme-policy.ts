@@ -1,3 +1,5 @@
+import { AcmeProblem } from './acme-wire.ts';
+
 const MINUTE = 60000;
 const DAY = 24 * 60 * MINUTE;
 export function retryAt(value: string | undefined, now: number) {
@@ -18,6 +20,38 @@ export function retryAt(value: string | undefined, now: number) {
 
 export const failureDelay = (failures: number) =>
   [MINUTE, 10 * MINUTE, 100 * MINUTE][failures] ?? DAY;
+
+// Call only for the POST-as-GET of a stored order URL. The POST provenance
+// excludes failures from nonce acquisition inside the same operation.
+export function isMissingOrderResponse(error: unknown): error is AcmeProblem {
+  return error instanceof AcmeProblem && error.method === 'POST' &&
+    error.status === 404 &&
+    (error.code === 'malformed' || error.code === 'server');
+}
+
+export function ariFailurePoll(
+  error: unknown,
+  now: number,
+  due: number,
+  expires: number,
+) {
+  const retry = error instanceof AcmeProblem
+    ? retryAt(error.retry, now)
+    : undefined;
+  if (error instanceof AcmeProblem) {
+    if (
+      error.status === 429 || error.code === 'rateLimited' ||
+      error.code === 'userActionRequired'
+    ) throw error;
+    if (error.status === 503) {
+      if (retry !== undefined) throw error;
+      // ARI is unavailable, not issuance. Keep the applicable renewal date;
+      // after it arrives, don't poll again before the old certificate expires.
+      return due > now ? due : expires;
+    }
+  }
+  return retry ?? now + 3600000;
+}
 
 export function rfc3339(value: unknown) {
   if (typeof value !== 'string') return;

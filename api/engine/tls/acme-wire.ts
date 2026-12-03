@@ -15,6 +15,7 @@ export class AcmeProblem extends Error {
     readonly code: string,
     readonly status = 0,
     readonly retry?: string,
+    readonly method?: RequestInit['method'],
   ) {
     super('ACME operation failed'); // Never include URLs, tokens or CA detail.
   }
@@ -177,6 +178,7 @@ export class AcmeWire {
         code,
         response.status,
         retryHeader(response.headers),
+        options.method ?? 'GET',
       );
     }
     return { text, headers: response.headers };

@@ -115,6 +115,9 @@ export async function scriptedAcme(options: {
       badNonce?: boolean;
       rate?: { type: string; status: number; retry?: string };
       poll?: string;
+      nonceMissing?: boolean;
+      orderPoll?: { id: number; status: 404 | 503; retry: string };
+      ariUnavailable?: boolean;
       download?: string;
       badChain?: 'malformed' | 'untrusted';
       loseOrder?: boolean;
@@ -243,12 +246,16 @@ export async function scriptedAcme(options: {
         assertEquals(req.method, 'HEAD');
         nonceHeads++;
         faults.onNonceHead?.();
+        if (faults.nonceMissing) return res(null, 404);
         return res(null);
       }
       if (path.startsWith('/info/')) {
         polls.ari++;
         assertEquals(req.method, 'GET');
         assertEquals(path, '/info/' + ariId);
+        if (faults.ariUnavailable) {
+          return res({ type: acme + 'serverInternal' }, 503);
+        }
         assert(options.windows);
         return res({ suggestedWindow: options.windows() }, 200, {
           'retry-after': '1800',
@@ -469,6 +476,19 @@ export async function scriptedAcme(options: {
       if (path.startsWith('/resource/')) {
         assertEquals(payload, undefined);
         polls.order++;
+        const fault = faults.orderPoll;
+        if (fault?.id === id) {
+          return res(
+            {
+              type: acme +
+                (fault.status === 404 ? 'malformed' : 'serverInternal'),
+            },
+            fault.status,
+            {
+              'retry-after': fault.retry,
+            },
+          );
+        }
         if (removed.has(id)) return res({ type: acme + 'malformed' }, 404);
         return res(order(id));
       }

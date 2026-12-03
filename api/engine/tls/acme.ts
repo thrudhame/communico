@@ -13,7 +13,13 @@ import {
   record,
   retryHeader,
 } from './acme-wire.ts';
-import { failureDelay, retryAt, rfc3339 } from './acme-policy.ts';
+import {
+  ariFailurePoll,
+  failureDelay,
+  isMissingOrderResponse,
+  retryAt,
+  rfc3339,
+} from './acme-policy.ts';
 import { csrFor, lifetime, pemChain, renewalId } from './certificates.ts';
 export { managedTlsPolicy } from './certificates.ts';
 
@@ -108,6 +114,11 @@ type Ca = {
   ): ReturnType<AcmeWire['post']>;
 };
 class ServingRenewalDue extends Error {}
+class MissingOrder extends AcmeProblem {
+  constructor(response: AcmeProblem) {
+    super(response.code, response.status, response.retry);
+  }
+}
 type Status = {
   state: 'idle' | 'waiting' | 'published' | 'paused' | 'retry';
   retryAt?: number;
@@ -759,12 +770,16 @@ export class FacadeAcme {
       if (problem.code === 'userActionRequired') this.#hide();
       const paused = problem.code === 'userActionRequired';
       const previous = Number(registered?.failures ?? 0);
-      const at = retryAt(problem.retry, this.#now());
+      const now = this.#now();
+      const missing = problem instanceof MissingOrder;
+      // Commit retirement and the CA's hint in the same admitted write.
+      if (missing) this.#forgetAttempt(binding);
+      const at = retryAt(problem.retry, now);
       const uncertain = binding.attempt && !binding.attempt.order
         ? binding.attempt
         : undefined;
       const deadline = at ?? uncertain?.uncertainRetryAt ??
-        (this.#now() + failureDelay(previous));
+        (missing ? now : now + failureDelay(previous));
       const candidateDelay = !paused && at === undefined && replacing &&
         uncertain?.key.generation === cut.key.generation &&
         uncertain.uncertainRetryAt !== undefined;
@@ -778,7 +793,7 @@ export class FacadeAcme {
           'UPDATE facade_acme_accounts SET retry_ms=?,failures=?,paused=?,problem=? WHERE environment=?',
           [
             candidateDelay ? 0 : deadline,
-            at === undefined ? Math.min(previous + 1, 3) : 0,
+            at === undefined && !missing ? Math.min(previous + 1, 3) : 0,
             Number(paused),
             problem.code,
             env,
@@ -1013,9 +1028,13 @@ export class FacadeAcme {
     return 'incorrectResponse';
   }
 
-  async #retireAttempt(session: Session) {
+  #forgetAttempt(binding: Binding) {
     this.#hide();
-    delete session.binding.attempt;
+    delete binding.attempt;
+  }
+
+  async #retireAttempt(session: Session) {
+    this.#forgetAttempt(session.binding);
     await session.save();
   }
 
@@ -1056,6 +1075,15 @@ export class FacadeAcme {
     throw new AcmeProblem(code, status, retry);
   }
 
+  async #pollOrder(ca: Ca, orderUrl: string) {
+    try {
+      return await ca.post(orderUrl);
+    } catch (error) {
+      if (isMissingOrderResponse(error)) throw new MissingOrder(error);
+      throw error;
+    }
+  }
+
   async #advance(session: Session, attempt: Attempt): Promise<Status> {
     const { chain, poll } = attempt;
     if (chain) return await this.#publish(session, attempt, chain);
@@ -1064,7 +1092,7 @@ export class FacadeAcme {
     }
     const { ca } = session;
     const orderUrl = attempt.order!;
-    const response = await ca.post(orderUrl);
+    const response = await this.#pollOrder(ca, orderUrl);
     const order = json(response);
     if (!this.#matches(order)) throw new AcmeProblem('invalidResponse');
     const clearProof = async () => {
@@ -1280,18 +1308,9 @@ export class FacadeAcme {
       } else binding.ari = { ...(previous ?? { issue }), poll };
     } catch (error) {
       session.signal.throwIfAborted();
-      if (
-        error instanceof AcmeProblem &&
-        (error.status === 503 || error.status === 429 ||
-          error.code === 'rateLimited' ||
-          error.code === 'userActionRequired')
-      ) throw error;
-      const retry = error instanceof AcmeProblem
-        ? retryAt(error.retry, now)
-        : undefined;
       binding.ari = {
         ...(previous ?? { issue }),
-        poll: retry ?? now + 3600000,
+        poll: ariFailurePoll(error, now, previous?.due ?? fallback, expires),
       };
     }
     await session.save();

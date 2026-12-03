@@ -17,6 +17,7 @@ import type { Database } from '#engine/store/db.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { ManagedTls } from '#engine/tls/custody.ts';
+import { lifetime } from '#engine/tls/certificates.ts';
 import { generateServingKey, servingKey } from '#engine/tls/files.ts';
 import type { Chain, TlsProfile } from '#engine/tls/wire.ts';
 import { challengePath, scriptedAcme, sha } from './support/acme-ca.ts';
@@ -789,6 +790,77 @@ Deno.test('detailed OpenSSL AKI retains ARI', async () => {
     assert(await f.installed());
     await f.step();
     assert(f.ca.polls.ari > 0, 'must request ARI for the issued certificate');
+  });
+});
+
+Deno.test('a definitively missing saved order renews the serving key after reopen', async () => {
+  await withFixture({}, async (f) => {
+    for (let i = 0; i < 8 && !await f.installed(); i++) {
+      await f.step();
+      f.now += 1000;
+    }
+    const before = await f.installed();
+    assert(before);
+    f.now = lifetime(before).fallback;
+    f.ca.faults.orderPoll = { id: 1, status: 503, retry: '10' };
+    await f.step();
+    assertEquals(f.ca.orders.length, 2);
+
+    f.now += 10_000;
+    await f.restart();
+    // A failing nonce fetch is not evidence about the saved order.
+    f.ca.faults.nonceMissing = true;
+    await f.step();
+    delete f.ca.faults.nonceMissing;
+    f.now += 60_000;
+    const polls = f.ca.polls.order;
+    f.ca.faults.orderPoll = { id: 1, status: 404, retry: '93' };
+    await f.step();
+    assertEquals(f.ca.polls.order, polls + 1, 'still polls the saved order');
+    await f.restart();
+    f.now += 92_999;
+    await f.step();
+    assertEquals(f.ca.orders.length, 2, 'cannot rush the CA retry hint');
+    assertEquals(f.ca.polls.order, polls + 1);
+    f.now++;
+    for (let i = 0; i < 8 && (await f.installed())?.leaf === before.leaf; i++) {
+      await f.step();
+      f.now += 1000;
+    }
+    const renewed = await f.installed();
+    assert(renewed);
+    assertNotEquals(renewed.leaf, before.leaf);
+    assertServingKey(renewed, f.initialKey);
+    assertEquals(f.ca.orders.length, 3);
+  });
+});
+
+Deno.test('a headerless ARI 503 cannot block lifetime renewal', async () => {
+  await withFixture({ ari: true }, async (f) => {
+    for (let i = 0; i < 8 && !await f.installed(); i++) {
+      await f.step();
+      f.now += 1000;
+    }
+    const before = await f.installed();
+    assert(before);
+    const { fallback, expires } = lifetime(before);
+    f.ca.faults.ariUnavailable = true;
+    f.now = fallback - 1000;
+    await f.step();
+    assertEquals(f.ca.polls.ari, 1);
+    assertEquals(f.ca.orders.length, 1);
+    await f.restart();
+    f.now = fallback;
+    for (let i = 0; i < 8 && (await f.installed())?.leaf === before.leaf; i++) {
+      await f.step();
+      f.now += 1000;
+    }
+    const renewed = await f.installed();
+    assert(renewed);
+    assertNotEquals(renewed.leaf, before.leaf);
+    assertServingKey(renewed, f.initialKey);
+    assertEquals(f.ca.orders.length, 2);
+    assert(f.now < expires);
   });
 });
 
