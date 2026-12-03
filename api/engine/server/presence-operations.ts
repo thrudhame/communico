@@ -5,6 +5,7 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import { domainOf } from '#engine/ids.ts';
 import { receivedFence } from '#engine/facade/journal.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
+import { homeDomainScope } from '#engine/facade/scopes.ts';
 import {
   type DomainHistoryProof,
   requireDomainSources,
@@ -32,6 +33,10 @@ async function authority(conn: Pick<Conn, 'query'>, pairing?: string) {
     server: String(body.server),
     source: own.node,
     incarnation: own.incarnation,
+    grant: {
+      pairing: String(body.pairing),
+      grantRevision: Number(body.grantRevision),
+    },
     nodes,
   };
 }
@@ -51,18 +56,16 @@ export async function presenceStatusReady(
     "SELECT a.pairing,r.server_name FROM runtime_identity r LEFT JOIN facade_owner_activation a ON 1=1 WHERE r.singleton=1 AND r.role='facade'",
   );
   if (!binding || domainOf(user) !== binding.server_name) return true;
-  const [cut] = await conn.query(
-    "SELECT s.received,s.received_hash,s.applied,s.applied_hash,f.ready,f.pending_hash FROM facade_streams s JOIN facade_scopes f ON f.incarnation=s.incarnation AND f.scope=? WHERE s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? AND s.stream=?",
-    ['presence-status:' + user, binding.pairing, 'domain:' + user],
+  if (typeof binding.pairing !== 'string') return false;
+  const { cut, current: atCut } = await homeDomainScope(
+    conn,
+    binding.pairing,
+    user,
+    'presence-status',
   );
   return !!cut && cut.ready === 1 && cut.pending_hash === null &&
     cut.received === cut.applied && cut.received_hash === cut.applied_hash &&
-    (!current ||
-      current('home', {
-        source: 'home',
-        incarnation: String(binding.pairing),
-        stream: 'domain:' + user,
-      }));
+    (!current || atCut(current));
 }
 
 export async function requirePresenceStatus(
@@ -143,6 +146,7 @@ export async function acceptPresenceStatus(
     })),
     value.user.slice(1, value.user.indexOf(':')),
     history,
+    source.grant,
   );
   if (
     source.source === 'home' &&

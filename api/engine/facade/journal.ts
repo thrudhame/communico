@@ -4,17 +4,24 @@ import { canonicalJson } from '#engine/canonical.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
 import {
+  activeRestoreAuthor,
+  homeGeneration,
+  type RestoreAuthorProof,
+} from './restore-author.ts';
+import {
   assertCapability,
   type Capability,
   type Cut,
   cutOf,
   EMPTY_CUT,
   integer,
+  journalIncarnation,
   LinkError,
   type LinkRecord,
   object,
   recordHash,
   recordOf,
+  ROAMING_STREAM_PREFIX,
   type Stream,
   streamOf,
   text,
@@ -22,8 +29,36 @@ import {
 
 type Direction = 'in' | 'out';
 export type Heads = Stream & { received: Cut; applied: Cut };
+export type SealedStream = Stream & { head: Cut };
 export const FALLBACK_RESTORE_CUT_SQL =
   'ALTER TABLE facade_streams ADD COLUMN fallback_restore_received INTEGER NOT NULL DEFAULT 0';
+
+export const RESTORE_JOURNAL_SQL = `
+CREATE TABLE facade_journal_seals(
+  pairing TEXT NOT NULL, source TEXT NOT NULL, incarnation TEXT NOT NULL,
+  stream TEXT NOT NULL, sequence INTEGER NOT NULL, hash TEXT NOT NULL,
+  PRIMARY KEY(pairing,source,incarnation,stream)
+);`;
+
+/** Capture immutable source cuts on the offline candidate, not at reconnect. */
+export async function sealFacadeJournal(conn: Conn, proof: RestoreAuthorProof) {
+  const { pairing, node, enrolledIncarnation, incarnation } = proof.signed.body;
+  await conn.execute(
+    `INSERT INTO facade_journal_seals
+     SELECT ?,source,incarnation,stream,received,received_hash FROM facade_streams
+     WHERE peer='home' AND direction='out' AND source=? AND incarnation<>? AND received>0
+       AND stream NOT LIKE ? AND (incarnation=? OR incarnation IN (SELECT incarnation FROM facade_restore_authors WHERE pairing=?))
+     ON CONFLICT(pairing,source,incarnation,stream) DO NOTHING`,
+    [
+      pairing,
+      node,
+      incarnation,
+      ROAMING_STREAM_PREFIX + '%',
+      enrolledIncarnation,
+      pairing,
+    ],
+  );
+}
 
 /** Applying an unfinished archived record is not a fresh home delivery. */
 export async function fenceRestoredFallbackReceipts(conn: Conn): Promise<void> {
@@ -159,7 +194,74 @@ async function recordInTx(
   };
 }
 
+function matchingPublication(record: LinkRecord, input: Append) {
+  if (
+    record.source !== input.source || record.stream !== input.stream ||
+    record.type !== input.type || record.version !== input.version ||
+    canonicalJson(record.payload) !== canonicalJson(input.payload)
+  ) {
+    diverged('operation identity reused with changed content');
+  }
+  return record;
+}
+
+/** Facade producers own immutable semantic publications, not transport cuts.
+ * Return any saved publication from the sealed prefix. An intent with no
+ * publication in the archive uses the live journal without changing its ID or
+ * signed body. Keep this in the source transaction that marks work exported. */
+export async function appendFacadeRecord(
+  conn: Conn,
+  pairing: string,
+  input: Append,
+): Promise<LinkRecord> {
+  const active = await activeRestoreAuthor(conn, pairing);
+  if (!active) return await appendRecord(conn, 'home', input);
+  const { incarnation, node, enrolledIncarnation } = active.body;
+  if (input.source !== node || input.incarnation !== enrolledIncarnation) {
+    throw new LinkError(
+      'LINK_IDENTITY_MISMATCH',
+      'invalid local facade source',
+    );
+  }
+  const [held] = await conn.query(
+    `SELECT r.record_json FROM facade_records r JOIN facade_journal_seals s
+       ON s.source=r.source AND s.incarnation=r.incarnation AND s.stream=r.stream
+      WHERE s.pairing=? AND r.peer='home' AND r.direction='out' AND r.source=?
+        AND r.operation_id=? AND r.sequence<=s.sequence LIMIT 1`,
+    [pairing, input.source, input.operationId],
+  );
+  return held
+    ? matchingPublication(recordOf(JSON.parse(String(held.record_json))), input)
+    : await appendRecord(conn, 'home', { ...input, incarnation });
+}
+
 /** May be composed into the owning server projection transaction. */
+export async function appendPairedRecord(
+  conn: Conn,
+  peer: string,
+  pairing: string,
+  input: Append,
+): Promise<LinkRecord> {
+  return peer === 'home'
+    ? await appendFacadeRecord(conn, pairing, input)
+    : await appendRecord(conn, peer, input);
+}
+
+/** Only snapshot/data exporters use this path; one-shot effect journals are
+ * not automatically replayed in the restore generation. */
+export async function appendHomeRecord(
+  conn: Conn,
+  peer: string,
+  pairing: string,
+  input: Omit<Append, 'incarnation'>,
+): Promise<LinkRecord> {
+  return await appendRecord(conn, peer, {
+    ...input,
+    incarnation: await homeGeneration(conn, pairing),
+  });
+}
+
+/** Append in a specific transport stream. */
 export async function appendRecord(
   conn: Conn,
   peer: string,
@@ -177,14 +279,30 @@ export async function appendRecord(
   );
   if (held.length) {
     const record = recordOf(JSON.parse(String(held[0].record_json)));
+    return matchingPublication(record, {
+      ...stream,
+      type,
+      version,
+      operationId,
+      payload,
+    });
+  }
+  if (peer === 'home' && stream.source !== 'home') {
+    const [active] = await conn.query(
+      `SELECT a.incarnation, a.enrolled_incarnation FROM facade_restore_active s JOIN facade_restore_authors a
+       ON a.pairing=s.pairing AND a.epoch=s.epoch JOIN facade_pairings p ON p.id=s.pairing
+       WHERE p.side='facade' AND p.state='paired' AND a.node=?`,
+      [stream.source],
+    );
     if (
-      !sameStream(stream, record) || record.type !== type ||
-      record.version !== version ||
-      canonicalJson(record.payload) !== canonicalJson(payload)
+      active && stream.incarnation !== journalIncarnation(
+          stream,
+          String(active.enrolled_incarnation),
+          String(active.incarnation),
+        )
     ) {
-      diverged('operation identity reused with changed content');
+      diverged('facade journal incarnation is sealed');
     }
-    return record;
   }
   const heads = await headsInTx(conn, peer, 'out', stream);
   const next = {
@@ -258,8 +376,32 @@ export class Journal {
     });
   }
 
+  async seals(pairing: string): Promise<SealedStream[]> {
+    const rows = await this.db.query(
+      'SELECT source,incarnation,stream,sequence,hash FROM facade_journal_seals WHERE pairing=? ORDER BY source,incarnation,stream',
+      [pairing],
+    );
+    return rows.map((row) => ({
+      ...streamOf(row),
+      head: cutOf({ sequence: Number(row.sequence), hash: row.hash }),
+    }));
+  }
+
+  async seal(pairing: string, stream: Stream): Promise<Cut | undefined> {
+    const [row] = await this.db.query(
+      'SELECT sequence,hash FROM facade_journal_seals WHERE pairing=? AND source=? AND incarnation=? AND stream=?',
+      [pairing, stream.source, stream.incarnation, stream.stream],
+    );
+    return row && cutOf({ sequence: Number(row.sequence), hash: row.hash });
+  }
+
   /** Validate the entire page before committing any received record/cursor. */
-  async receive(peer: string, raw: readonly unknown[]): Promise<Heads | null> {
+  async receive(
+    peer: string,
+    raw: readonly unknown[],
+    check?: (conn: Conn) => Promise<void>,
+    sealed?: Cut,
+  ): Promise<Heads | null> {
     text(peer);
     const records = raw.map((value) => {
       const record = recordOf(value);
@@ -286,9 +428,17 @@ export class Journal {
     const finished = this.receiving?.(peer, stream);
     try {
       return await this.db.tx(async (conn) => {
+        await check?.(conn);
         let head = (await headsInTx(conn, peer, 'in', stream)).received;
         await ensureStream(conn, peer, 'in', stream);
         for (const record of records) {
+          if (
+            sealed && (record.sequence > sealed.sequence ||
+              (record.sequence === sealed.sequence &&
+                record.hash !== sealed.hash))
+          ) {
+            diverged('record differs from sealed source cut');
+          }
           const prior = await recordInTx(
             conn,
             peer,
@@ -501,6 +651,7 @@ export class Journal {
     rawReceived: Cut,
     rawApplied: Cut,
     rawResults: readonly unknown[] = [],
+    check?: (conn: Conn) => Promise<void>,
   ): Promise<{ received: Cut; applied: Cut }> {
     const received = cutOf(rawReceived);
     const applied = cutOf(rawApplied);
@@ -524,6 +675,7 @@ export class Journal {
       diverged('duplicate terminal result');
     }
     return await this.db.tx(async (conn) => {
+      await check?.(conn);
       for (const cut of [received, applied]) {
         if (cut.sequence === 0) continue;
         const record = await recordInTx(
@@ -608,13 +760,26 @@ export class Journal {
     stream: Stream,
     rawAfter: Cut,
     limits: PageLimits,
+    rawSeal?: Cut,
   ): Promise<Acknowledgement> {
     const after = cutOf(rawAfter);
     integer(limits.maxBytes, 1);
     integer(limits.maxItems, 1);
     return await this.db.tx(async (conn) => {
       const heads = await headsInTx(conn, peer, 'in', stream);
-      if (after.sequence > heads.applied.sequence) {
+      const seal = rawSeal && cutOf(rawSeal);
+      let received = heads.received;
+      if (seal && seal.sequence <= received.sequence) {
+        const held = await recordInTx(conn, peer, 'in', stream, seal.sequence);
+        if (!held || held.record.hash !== seal.hash) {
+          diverged('receiver has a different sealed source cut');
+        }
+        // Report only what this source archive contains. Never move the real
+        // receiver head or hide a fork at the requested archive cut.
+        received = seal;
+      }
+      const end = Math.min(heads.applied.sequence, received.sequence);
+      if (after.sequence > end) {
         diverged('result cursor exceeds applied cut');
       }
       if (after.sequence) {
@@ -628,7 +793,7 @@ export class Journal {
         [
           ...key(peer, 'in', stream),
           after.sequence,
-          heads.applied.sequence,
+          end,
           limits.maxItems,
         ],
       );
@@ -654,7 +819,7 @@ export class Journal {
         applied = cut;
         bytes += size;
       }
-      return { received: heads.received, applied, results };
+      return { received, applied, results };
     });
   }
 

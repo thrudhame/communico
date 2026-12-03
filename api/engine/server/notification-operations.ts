@@ -56,6 +56,10 @@ export async function notificationAuthority(conn: Pick<Conn, 'query'>) {
     server: String(body.server),
     source: own.node,
     incarnation: own.incarnation,
+    grant: {
+      pairing: String(body.pairing),
+      grantRevision: Number(body.grantRevision),
+    },
     nodes,
   };
 }
@@ -172,6 +176,7 @@ export async function acceptNotificationOperation(
     })),
     value.user.slice(1, value.user.indexOf(':')),
     history,
+    authority.grant,
   );
   // One native saved evaluation per source incarnation and event/account.
   // A register successor is not permission to revise a historical evaluation.

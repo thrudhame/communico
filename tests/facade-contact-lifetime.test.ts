@@ -8,6 +8,7 @@ import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { facadeTls } from './support/facade-tls.ts';
+import { watchdog } from './support/ordering.ts';
 
 async function contactLifetime(fault?: Error) {
   const tls = await facadeTls();
@@ -36,11 +37,7 @@ async function contactLifetime(fault?: Error) {
   const runtime = await openFacadeRuntime(options('edge'));
   const release = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
-  const admitted = Promise.withResolvers<void>();
-  const authorize = Pairings.prototype.authorizedHome;
   const writes: number[] = [];
-  const responses: number[] = [];
-  let admissions = 0;
   let requests: Promise<void>[] = [];
   let closed = false;
   try {
@@ -84,11 +81,6 @@ async function contactLifetime(fault?: Error) {
         };
         return await fn(conn);
       }, settings);
-    Pairings.prototype.authorizedHome = async function (...args) {
-      const grant = await authorize.apply(this, args);
-      if (++admissions === 16) admitted.resolve();
-      return grant;
-    };
     // Isolate the contact boundary from unrelated journal I/O. Authentication
     // and the retained diagnostic transaction still use the real native store.
     runtime.journal.streams = () => Promise.resolve([]);
@@ -101,7 +93,6 @@ async function contactLifetime(fault?: Error) {
       pairing: bundle.id,
     };
     const call = async () => {
-      const started = performance.now();
       const response = await runtime.handle(
         new Request('https://facade.test/_communico/link/v1/hello', {
           headers: { 'x-communico-link': JSON.stringify(envelope) },
@@ -110,26 +101,21 @@ async function contactLifetime(fault?: Error) {
       );
       assertEquals(response.status, 200);
       await response.body?.cancel();
-      responses.push(performance.now() - started);
     };
     requests = [call()];
-    await entered.promise;
-    requests.push(...Array.from({ length: 15 }, call));
-    await admitted.promise;
-    // Flush the runnable promise chain once, not a latency deadline. A held
-    // transaction cannot resolve in this turn regardless of machine speed.
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    console.log(
-      'held contact completions:',
-      responses.length,
-      'of 16; latency ms:',
-      responses,
+    await watchdog(
+      Promise.race([entered.promise, requests[0]]),
+      'first diagnostic write starts',
     );
-    assertEquals(
-      responses.length,
-      16,
+    await watchdog(entered.promise, 'first diagnostic write is held');
+    requests.push(...Array.from({ length: 15 }, call));
+    // Wait for the real responses, including all post-authentication reads,
+    // while the diagnostic write remains deliberately blocked.
+    await watchdog(
+      Promise.all(requests),
       'no authenticated response waits on diagnostic persistence',
     );
+    assertEquals(writes.length, 1);
     const closing = runtime.close();
     void closing.then(() => {
       closed = true;
@@ -160,7 +146,6 @@ async function contactLifetime(fault?: Error) {
   } finally {
     release.resolve();
     await Promise.allSettled(requests);
-    Pairings.prototype.authorizedHome = authorize;
     if (fault && writes.length > 0) await assertRejects(() => runtime.close());
     else await runtime.close();
     await home.close();

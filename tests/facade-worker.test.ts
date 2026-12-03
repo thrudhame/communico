@@ -8,8 +8,25 @@ import {
   type Stream,
 } from '#engine/facade/protocol.ts';
 import type { LinkClient } from '#engine/facade/transport.ts';
-import { startInboxWorker } from '#engine/facade/worker.ts';
+import { applicationPending, startInboxWorker } from '#engine/facade/worker.ts';
 import type { Journal } from '#engine/facade/journal.ts';
+
+Deno.test('application wakes only for received work within the stream bound', () => {
+  const cut = (sequence: number) => ({ sequence, hash: String(sequence) });
+  const heads = {
+    source: 'edge',
+    incarnation: 'old',
+    stream: 'auth',
+    received: cut(3),
+    applied: cut(2),
+  };
+  assertEquals(applicationPending(heads), true);
+  assertEquals(applicationPending(heads, cut(3)), true);
+  assertEquals(applicationPending(heads, cut(2)), false);
+  const caughtUp = { ...heads, received: heads.applied };
+  assertEquals(applicationPending(caughtUp), false);
+  assertEquals(applicationPending(caughtUp, cut(3)), false);
+});
 
 Deno.test('typed client refuses forged response identity, stream ownership and malformed cuts', async () => {
   const peer = {

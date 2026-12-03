@@ -16,9 +16,18 @@ import {
   startInboxWorker,
 } from '#engine/facade/worker.ts';
 import { enrollLink, linkHandler } from '#engine/facade/link.ts';
-import { Journal } from '#engine/facade/journal.ts';
+import {
+  appendFacadeRecord,
+  Journal,
+  sealFacadeJournal,
+} from '#engine/facade/journal.ts';
 import { NoticeHub, sseMessages } from '#engine/facade/notices.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
+import {
+  activateRestoreAuthor,
+  activeRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
 import {
   EGRESS_NEVER_GRANTED_CAPABILITY,
   EMPTY_CUT,
@@ -33,6 +42,615 @@ import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { facadeTls } from './support/facade-tls.ts';
+import { EgressOwner } from '#engine/facade/egress.ts';
+import { HomeEgress } from '#engine/facade/home-egress.ts';
+import { dispatchBatch } from '#engine/federation/sender.ts';
+import { resetCaCertsForTests } from '#engine/federation/client.ts';
+import { config, setConfigForTests } from '#engine/config.ts';
+import { startFakeServer } from './federation/fake-server.ts';
+
+Deno.test('restore retries the exact uncertain egress transaction before the next send', async () => {
+  const f = await fixture(LINK_SUPPORTED);
+  let peer: Awaited<ReturnType<typeof startFakeServer>> | undefined;
+  const { cacerts } = config().federation;
+  try {
+    setConfigForTests({
+      federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
+    });
+    resetCaCertsForTests();
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const signer = f.tenant().signer();
+    const wire: { id: string; body: string }[] = [];
+    const processed = new Map<string, { pdus: Record<string, never> }>();
+    peer = await startFakeServer({
+      ourKeyDoc: () =>
+        Promise.resolve({
+          server_name: signer.serverName,
+          verify_keys: { [signer.keyId]: { key: f.tenant().publicB64 } },
+        }),
+      handlers: (req) => {
+        const id = req.path.split('/send/')[1];
+        if (!id) return null;
+        assert(req.verified && req.origin && req.body);
+        wire.push({ id, body: new TextDecoder().decode(req.body) });
+        const key = `${req.origin}/${id}`;
+        if (!processed.has(key)) processed.set(key, { pdus: {} });
+        return wire.length === 1
+          ? new Response(null, { status: 503 })
+          : Response.json(processed.get(key));
+      },
+    });
+    const first = {
+      destination: peer.name,
+      txnId: 'one',
+      body: '{ "origin": "logical.test", "pdus": [], "origin_server_ts": 1 }',
+    };
+    const second = {
+      ...first,
+      txnId: 'two',
+      body: first.body.replace('1', '2'),
+    };
+    const absent = { ...first, destination: 'never-archived.test' };
+    const home = async () =>
+      new HomeEgress(
+        await f.home().server(),
+        f.hp,
+        f.hj,
+        ['edge_a'],
+        'facade',
+        () => Promise.reject(new Error('unexpected direct send')),
+        () => {},
+      );
+    const db = await f.facadeServer();
+    const owner = () =>
+      new EgressOwner(
+        db,
+        f.fp,
+        (candidate) => dispatchBatch(db, signer, candidate),
+        () => Promise.resolve(true),
+      );
+    let current = await home();
+    await assertRejects(() => current.dispatch(first), LinkError, 'awaits');
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const [archived] = await f.hj.streams(client.peer.node, 'out');
+    const page = await f.hj.page(client.peer.node, 'out', archived, 0, {
+      maxItems: 100,
+      maxBytes: 10000,
+    });
+    await client.push(archived, page.records, EMPTY_CUT);
+    await assertRejects(() => owner().apply(f.fj, archived));
+    assertEquals(wire, [{ id: first.txnId, body: first.body }]);
+    await assertRejects(() => current.dispatch(absent), LinkError, 'awaits');
+    const absentStream = {
+      ...archived,
+      stream: 'egress:' + absent.destination,
+    };
+    const absentArchive = await f.hj.page(
+      client.peer.node,
+      'out',
+      absentStream,
+      0,
+      { maxItems: 100, maxBytes: 10000 },
+    );
+
+    await f.restoreAuthor('c'.repeat(32));
+    await f.reopen();
+    const failures: unknown[] = [];
+    const session = async () => {
+      const restored = await f.facadeServer();
+      const restoredOwner = new EgressOwner(
+        restored,
+        f.fp,
+        (candidate) => {
+          if (candidate.destination !== absent.destination) {
+            return dispatchBatch(restored, signer, candidate);
+          }
+          assertEquals(candidate.body, absent.body);
+          assertEquals(candidate.txnId, absent.txnId);
+          return Promise.resolve({ pdus: {} });
+        },
+        () => Promise.resolve(true),
+      );
+      current = await home();
+      const restoredClient = await openJournalClient(
+        f.hp,
+        bundle.id,
+        f.tls.home,
+        undefined,
+        () => current.recover(bundle.id, 'edge_a'),
+      );
+      const hello = await restoredClient.hello();
+      const link = new JournalReconciler({
+        client: restoredClient,
+        journal: f.hj,
+        limits: { maxItems: 100, maxBytes: 10000 },
+        apply: () => Promise.resolve(false),
+        failed: (error) => failures.push(error),
+      });
+      const round = async () => {
+        await link.reconcile();
+        await link.drain();
+        assertEquals(failures, []);
+      };
+      const apply = (destination: string) =>
+        restoredOwner.apply(f.fj, {
+          source: 'home',
+          incarnation: hello.restore!.incarnation,
+          stream: 'egress:' + destination,
+        });
+      return { round, apply, restoredOwner };
+    };
+    let restored = await session();
+    const finish = async (candidate: typeof first) => {
+      await assertRejects(
+        () => current.dispatch(candidate),
+        LinkError,
+        'awaits',
+      );
+      await restored.round();
+      assert(
+        await restored.apply(candidate.destination),
+        'restored egress must arrive',
+      );
+      await restored.round();
+      assertEquals(await current.dispatch(candidate), { pdus: {} });
+    };
+    await restored.round();
+    await assertRejects(
+      () => restored.apply(absent.destination),
+      LinkError,
+      'exact pre-restore egress envelope absent',
+    );
+    await assertRejects(
+      () =>
+        restored.restoredOwner.dispatchLocal({
+          ...absent,
+          txnId: 'superseding',
+        }),
+      LinkError,
+      'unresolved transaction',
+    );
+    await f.fj.receive('home', absentArchive.records);
+    assert(await restored.apply(absent.destination));
+    await assertRejects(() => current.dispatch(second), LinkError, 'awaits');
+    await finish(first);
+    await finish(second);
+    // A new epoch transfers the durable outcome, not another wire attempt.
+    await f.restoreAuthor('d'.repeat(32));
+    await f.reopen();
+    restored = await session();
+    await finish(first);
+    await finish(second);
+    assertEquals(
+      wire,
+      [first, first, second].map(({ txnId, body }) => ({
+        id: txnId,
+        body,
+      })),
+    );
+    assertEquals(processed.size, 2);
+  } finally {
+    await peer?.close();
+    setConfigForTests({ federation: { cacerts } });
+    resetCaCertsForTests();
+    await f.close();
+  }
+});
+
+Deno.test('restore review: progress does not retry dependencies from a replaced generation', async () => {
+  const f = await fixture();
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const hello = client.hello.bind(client);
+    let calls = 0;
+    client.hello = (signal) => {
+      calls++;
+      return hello(signal);
+    };
+    const append = (incarnation: string, stream: string) =>
+      f.fj.append('home', {
+        source: client.peer.node,
+        incarnation,
+        stream,
+        ...LINK_CAPABILITIES[0],
+        operationId: stream,
+        payload: {},
+      });
+    await append(client.peer.incarnation, 'blocked');
+    const worker = new JournalReconciler({
+      client,
+      journal: f.hj,
+      limits: { maxItems: 10, maxBytes: 10000 },
+      apply: (stream) =>
+        stream.stream === 'blocked'
+          ? Promise.resolve(false)
+          : f.hj.apply(client.peer.node, stream, () => Promise.resolve({})),
+      failed: (error) => {
+        throw error;
+      },
+    });
+    await worker.reconcile();
+    await worker.drain();
+    assertEquals(calls, 2);
+    const proof = await f.restoreAuthor('a'.repeat(32));
+    await append(proof.body.incarnation, 'live');
+    // This test isolates dependency retirement; another fixture exercises the
+    // sealed replay gate. The converged seal must not block live progress.
+    const [blocked] = await f.hj.streams(client.peer.node, 'in');
+    await f.hj.apply(client.peer.node, blocked, () => Promise.resolve({}));
+    await worker.reconcile();
+    await worker.drain();
+    const [live] = (await f.hj.streams(client.peer.node, 'in')).filter((s) =>
+      s.stream === 'live'
+    );
+    assertEquals(live.applied.sequence, 1);
+    assertEquals(calls, 4);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore reconciles sealed facade prefixes without replaying applied effects', async () => {
+  const f = await fixture();
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const stream = {
+      source: client.peer.node,
+      incarnation: client.peer.incarnation,
+      stream: 'ahead',
+    };
+    const append = (target: typeof stream, operationId: string) =>
+      f.fj.append('home', {
+        ...target,
+        ...LINK_CAPABILITIES[0],
+        operationId,
+        payload: {},
+      });
+    const { hash: appliedHash, ...appliedBody } = await append(
+      stream,
+      'already-applied',
+    );
+    const applied = { ...appliedBody, hash: appliedHash };
+    const divergent = { ...stream, stream: 'divergent' };
+    const { hash: _archivedHash, ...archivedBody } = await append(
+      divergent,
+      'archive-side',
+    );
+    await f.hj.receive(client.peer.node, [applied]);
+    const laterBody = {
+      ...appliedBody,
+      sequence: 2,
+      previous: applied.hash,
+      operationId: 'after-cut',
+    };
+    const later = { ...laterBody, hash: recordHash(laterBody) };
+    await f.hj.receive(client.peer.node, [later]);
+    const effects: string[] = [];
+    const apply = (target: typeof stream) =>
+      f.hj.apply(client.peer.node, target, (_conn, record) => {
+        effects.push(record.operationId);
+        return Promise.resolve(record.operationId);
+      });
+    await apply(stream);
+    await apply(stream);
+    const pending = { ...stream, stream: 'pending-suffix' };
+    const prefix = await append(pending, 'within-seal');
+    const suffixBody = {
+      ...laterBody,
+      stream: pending.stream,
+      previous: prefix.hash,
+      operationId: 'outside-seal',
+    };
+    await f.hj.receive(client.peer.node, [
+      prefix,
+      { ...suffixBody, hash: recordHash(suffixBody) },
+    ]);
+    const wrongBody = { ...archivedBody, operationId: 'home-side' };
+    await f.hj.receive(client.peer.node, [{
+      ...wrongBody,
+      hash: recordHash(wrongBody),
+    }]);
+
+    const prior = await f.restoreAuthor('a'.repeat(32));
+    const missing = {
+      ...stream,
+      incarnation: prior.body.incarnation,
+      stream: 'missing',
+    };
+    const first = await append(missing, 'first');
+    const second = await append(missing, 'second');
+    await f.hj.receive(client.peer.node, [first]);
+    await apply(missing);
+    await f.restoreAuthor('b'.repeat(32));
+    const failures: string[] = [];
+    const reconcile = async (interrupted = false) => {
+      const resumed = await openJournalClient(f.hp, bundle.id, f.tls.home);
+      const worker = new JournalReconciler({
+        journal: f.hj,
+        client: resumed,
+        apply: (target) =>
+          interrupted && target.stream === 'missing'
+            ? Promise.resolve(false)
+            : apply(target),
+        limits: { maxItems: 1, maxBytes: 10000 },
+        failed: (_, stream) => failures.push(stream?.stream ?? '<hello>'),
+      });
+      await worker.reconcile();
+      await worker.drain();
+    };
+    await reconcile(true);
+    assertEquals((await f.hj.heads(client.peer.node, 'in', pending)).applied, {
+      sequence: prefix.sequence,
+      hash: prefix.hash,
+    });
+    assertEquals((await f.hj.heads(client.peer.node, 'in', missing)).received, {
+      sequence: 2,
+      hash: second.hash,
+    });
+    assertEquals((await f.fj.acknowledged('home', missing)).applied, {
+      sequence: 1,
+      hash: first.hash,
+    });
+    await f.reopen();
+    await reconcile();
+    assertEquals((await f.fj.acknowledged('home', stream)).applied, {
+      sequence: 1,
+      hash: applied.hash,
+    });
+    assertEquals((await f.hj.heads(client.peer.node, 'in', stream)).applied, {
+      sequence: 2,
+      hash: later.hash,
+    });
+    assertEquals((await f.fj.acknowledged('home', missing)).applied, {
+      sequence: 2,
+      hash: second.hash,
+    });
+    assertEquals(
+      (await f.fj.acknowledged('home', divergent)).applied,
+      EMPTY_CUT,
+    );
+    await assertRejects(() => append(missing, 'unsealed'), LinkError);
+    const publish = async (operationId: string, payload: unknown = {}) =>
+      (await f.facadeServer()).tx((conn) =>
+        appendFacadeRecord(conn, bundle.id, {
+          ...stream,
+          ...LINK_CAPABILITIES[0],
+          operationId,
+          payload,
+        })
+      );
+    assertEquals((await publish(applied.operationId)).hash, applied.hash);
+    await assertRejects(
+      () => publish(applied.operationId, { changed: true }),
+      LinkError,
+    );
+    const archivedIntent = {
+      operationId: 'archived-intent',
+      author: stream.incarnation,
+    };
+    const recovered = await publish(archivedIntent.operationId, archivedIntent);
+    assertEquals(recovered.incarnation, 'restore-' + 'b'.repeat(32));
+    assertEquals(recovered.operationId, archivedIntent.operationId);
+    assertEquals(recovered.payload, archivedIntent);
+    assertEquals(
+      (await publish(archivedIntent.operationId, archivedIntent)).hash,
+      recovered.hash,
+    );
+    await f.reopen();
+    await reconcile();
+    assertEquals(failures, ['divergent', 'divergent', 'divergent']);
+    // The intentional fork still blocks all live semantic work.
+    assertEquals(effects.includes('outside-seal'), false);
+    assertEquals(effects.includes(recovered.operationId), false);
+    assertEquals(effects.sort(), [
+      'after-cut',
+      'already-applied',
+      'first',
+      'second',
+      'within-seal',
+    ]);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore retries a sealed dependency after replacement stream progress without a second reconcile', async () => {
+  const f = await fixture();
+  let worker: JournalReconciler | undefined;
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const archived = await f.fj.append('home', {
+      source: client.peer.node,
+      incarnation: client.peer.incarnation,
+      stream: 'sealed-dependent',
+      ...LINK_CAPABILITIES[0],
+      operationId: 'sealed-dependent',
+      payload: {},
+    });
+    const proof = await f.restoreAuthor('a'.repeat(32));
+    const authority = await f.fj.append('home', {
+      source: client.peer.node,
+      incarnation: proof.body.incarnation,
+      stream: 'replacement-authority',
+      ...LINK_CAPABILITIES[0],
+      operationId: 'replacement-authority',
+      payload: {},
+    });
+    const resumed = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const failures: unknown[] = [], effects: string[] = [];
+    const attempted = Promise.withResolvers<void>();
+    worker = new JournalReconciler({
+      journal: f.hj,
+      client: resumed,
+      limits: { maxItems: 1, maxBytes: 10000 },
+      failed: (error) => failures.push(error),
+      apply: async (stream) => {
+        if (stream.stream === archived.stream) {
+          attempted.resolve();
+          if (!effects.includes(authority.operationId)) return false;
+        } else await attempted.promise;
+        return await f.hj.apply(resumed.peer.node, stream, (_conn, record) => {
+          effects.push(record.operationId);
+          return Promise.resolve(record.operationId);
+        });
+      },
+    });
+    await worker.reconcile();
+    await worker.drain();
+    assertEquals(failures, []);
+    assertEquals(effects, [authority.operationId, archived.operationId]);
+    assertEquals((await f.fj.acknowledged('home', archived)).applied, {
+      sequence: archived.sequence,
+      hash: archived.hash,
+    });
+  } finally {
+    await worker?.drain();
+    await f.close();
+  }
+});
+
+Deno.test('restored facade negotiates a durable journal generation without changing enrollment', async () => {
+  const f = await fixture();
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const original = await client.hello();
+    const proof = await f.restoreAuthor('1'.repeat(32));
+    const restored = await client.hello();
+    assertEquals(restored.restore, {
+      epoch: proof.body.epoch,
+      incarnation: proof.body.incarnation,
+    });
+    assertEquals(restored.revision, original.revision);
+    assertEquals(
+      await activeRestoreAuthor(await f.home().server(), bundle.id),
+      proof,
+    );
+    const stream = {
+      source: 'home',
+      incarnation: proof.body.incarnation,
+      stream: 'test',
+    };
+    const record = await f.hj.append(client.peer.node, {
+      ...stream,
+      type: LINK_CAPABILITIES[0].type,
+      version: LINK_CAPABILITIES[0].version,
+      operationId: 'test:1',
+      payload: {},
+    });
+    const ack = await client.push(
+      stream,
+      [record],
+      EMPTY_CUT,
+      undefined,
+      undefined,
+      restored.restore,
+    );
+    assertEquals(ack.received.sequence, 1);
+    // A base-only home never gets recovery fields or a replication view.
+    const response = await f.client().fetch('/_communico/link/v1/hello', {
+      headers: {
+        'x-communico-link': JSON.stringify({
+          protocol: LINK_VERSION,
+          server: bundle.server,
+          required: LINK_CAPABILITIES,
+          source: 'home',
+          incarnation: bundle.id,
+          pairing: bundle.id,
+        }),
+      },
+    });
+    assert(!response.ok);
+    assertEquals((await response.json()).code, 'LINK_CAPABILITY_MISMATCH');
+    await f.reopen();
+    const resumed = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    assertEquals((await resumed.hello()).incoming[0]?.received, ack.received);
+    assertEquals(
+      await activeRestoreAuthor(await f.home().server(), bundle.id),
+      proof,
+    );
+    const next = await f.restoreAuthor('2'.repeat(32));
+    assertEquals((await resumed.hello()).incoming, []);
+    await assertRejects(
+      () =>
+        resumed.push(
+          stream,
+          [],
+          EMPTY_CUT,
+          undefined,
+          undefined,
+          restored.restore,
+        ),
+      LinkError,
+    );
+    await assertRejects(
+      async () =>
+        await f.hp.admitRestore(
+          bundle.id,
+          (await f.hp.connection(bundle.id)).grant!,
+          proof,
+          ({ epoch }) => Promise.resolve(epoch),
+        ),
+      LinkError,
+      'superseded',
+    );
+    assertEquals(
+      await activeRestoreAuthor(await f.home().server(), bundle.id),
+      next,
+    );
+    assertEquals(
+      (await f.fj.heads('home', 'in', stream)).received,
+      ack.received,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('a delayed restore offer must still be serving at admission', async () => {
+  const captured = Promise.withResolvers<void>();
+  const deliver = Promise.withResolvers<void>();
+  const f = await fixture(LINK_CAPABILITIES, {
+    async afterHello() {
+      captured.resolve();
+      await deliver.promise;
+    },
+  });
+  let pending: Promise<unknown> | undefined;
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    await f.restoreAuthor('1'.repeat(32));
+    const hello = client.hello();
+    pending = hello.catch(() => {});
+    await Promise.race([captured.promise, hello]);
+    const current = await f.restoreAuthor('2'.repeat(32));
+    deliver.resolve();
+    await assertRejects(() => hello, LinkError);
+    assertEquals(await f.hp.restoreAuthor(bundle.id), null);
+    assertEquals((await client.hello()).restore?.epoch, current.body.epoch);
+    assertEquals(await f.hp.restoreAuthor(bundle.id), current);
+  } finally {
+    deliver.resolve();
+    await pending;
+    await f.close();
+  }
+});
 
 Deno.test('polling notices expose only authenticated stream heads', async () => {
   const f = await fixture();
@@ -280,6 +898,7 @@ Deno.test('journal result polling is read-only and does not echo another reconci
 async function fixture(
   supported = LINK_CAPABILITIES,
   activityOptions: {
+    afterHello?: () => Promise<void>;
     activity?: {
       capture(pairing: string): Promise<unknown>;
       apply(
@@ -356,6 +975,7 @@ async function fixture(
     authorize: (pin) => fp.allowsHome(pin),
     handle: async (request, pin) => {
       const response = await handle(request, pin);
+      if (request.url.endsWith('/hello')) await activityOptions.afterHello?.();
       if (dropReceipt && request.url.endsWith('/complete')) {
         dropReceipt = false;
         throw new Error('receipt response lost after durable completion');
@@ -367,7 +987,20 @@ async function fixture(
     tls,
     notices,
     home: () => home,
+    facadeServer: () => facade.server(),
     tenant: () => tenant,
+    async restoreAuthor(epoch: string) {
+      const proof = await RestoreAuthorProof.sign(
+        await fp.active(),
+        epoch,
+        node,
+      );
+      await (await facade.server()).tx(async (conn) => {
+        await activateRestoreAuthor(conn, proof);
+        await sealFacadeJournal(conn, proof);
+      });
+      return proof.signed;
+    },
     ownership: async () => {
       await enrolledTenant(facade, fp, 'logical.test', 'edge_a');
       return new OwnerControls(

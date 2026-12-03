@@ -23,6 +23,7 @@ import {
 } from '#engine/store/pressure.ts';
 import { type Tenant, tenantSchema } from '#engine/tenant/index.ts';
 import { backedMedia } from '#engine/tenant/media.ts';
+import { toDeviceRestoreStatus } from '#engine/tenant/todevice-routing.ts';
 import { capabilities } from './capabilities.ts';
 import { FacadeKeys } from './control.ts';
 import {
@@ -34,6 +35,7 @@ import {
   readProtectedFile,
 } from './identity.ts';
 import { Journal } from './journal.ts';
+import { homeGeneration } from './restore-author.ts';
 import { linkHandler } from './link.ts';
 import { admitHomeBackedOriginal, FacadeMediaExports } from './media-copy.ts';
 import { FacadeMediaWants } from './media-wants.ts';
@@ -65,6 +67,7 @@ import type { Stream } from './protocol.ts';
 import { EgressOwner } from './egress.ts';
 import { dispatchBatch, startSender } from '#engine/federation/sender.ts';
 import { projectTenant } from '#engine/server/project-tenant.ts';
+import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
 import { startNotificationHistory } from '#engine/server/notification-history.ts';
 import { type PushSender, startPushSender } from '#engine/push/sender.ts';
 import { DelayedEvents } from '#engine/delayed-events.ts';
@@ -385,6 +388,8 @@ export async function openFacadeRuntime(
       await store.tenant(identity.server),
       await pairings(),
       node!,
+      (projection) =>
+        tenantChangesCommitted(store, identity.server, projection),
     );
   const refreshBinding = async (startup = false) => {
     if (closed) return;
@@ -1155,6 +1160,7 @@ export async function openFacadeRuntime(
       const active = node
         ? bindings.find((binding) => binding.state === 'paired')
         : undefined;
+      const generation = active && await homeGeneration(server, active.id);
       return {
         role: caps.role,
         server: identity.server,
@@ -1168,8 +1174,13 @@ export async function openFacadeRuntime(
           ...await store.capacityStatus(),
           coldStartReclamation: 'after-identity-and-cache-index' as const,
         },
-        scopes: active ? await (await roomOwner()).scopes(active.id) : [],
+        scopes: generation ? await (await roomOwner()).scopes(generation) : [],
         streams: active ? await journal.streams('home', 'in') : [],
+        toDeviceRestore: generation && generation !== active?.id
+          ? await (await store.tenant(identity.server)).tx((conn) =>
+            toDeviceRestoreStatus(conn, generation)
+          )
+          : null,
         keyRoster: active
           ? await (await keyOwner()).status()
           : { ready: false, revision: 0, lastHome: null },
@@ -1238,7 +1249,11 @@ export async function openFacadeRuntime(
           );
         },
         contacted: () => contacts.observe(server.path, Date.now()),
-        reconciling: () => authHealth.reconciliation(),
+        reconciling: () => {
+          const observe = authHealth.reconciliation();
+          return (pairing, heads, generation) =>
+            observe(pairing, heads, undefined, generation);
+        },
         connected: (pairing, signal) => authHealth.connected(pairing, signal),
         signKeyDocument: async (raw) => await (await keyOwner()).cosign(raw),
         activity: settings.phase === 'f2'

@@ -41,12 +41,10 @@ function authorityFence(db: Database, changed: () => Error): CommitCheck {
 }
 
 export function signingFence(db: Database): CommitCheck {
-  return authorityFence(db, () =>
-    new MatrixError(
-      503,
-      'M_UNAVAILABLE',
-      'facade signing authority changed',
-    ));
+  return authorityFence(
+    db,
+    () => new VerificationUnavailable('facade signing authority changed'),
+  );
 }
 
 /** Verification waits for the authority owner, never rejects a PDU merely

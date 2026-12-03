@@ -2,12 +2,16 @@
 // signatures to their owner, never reads registry tables or provisions a tenant.
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Pairings } from './pairing.ts';
+import { assertRestoreEpoch } from './restore-author.ts';
 import type { Journal, PageLimits } from './journal.ts';
 import { NoticeHub } from './notices.ts';
 import {
   cutOf,
+  FACADE_RESTORE_CAPABILITY,
+  hasCapability,
   integer,
   isRoamingStream,
+  journalIncarnation,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
   LINK_VERSION,
@@ -224,7 +228,7 @@ export function linkHandler(options: {
   reconciled?(pairing: string): void;
   roamingReconciled?(pairing: string): void;
   received?(): void;
-  reconciling?(): (pairing: string, heads: unknown) => void;
+  reconciling?(): (pairing: string, heads: unknown, generation: string) => void;
   connected?(pairing: string, signal: AbortSignal): void;
   signKeyDocument?(raw: unknown): Promise<string>;
   activity?: LiveActivity;
@@ -273,7 +277,8 @@ export function linkHandler(options: {
     if (body.source !== 'home' || body.incarnation !== id) {
       throw new LinkError('LINK_IDENTITY_MISMATCH', 'wrong link source', 403);
     }
-    const grant = await (await options.pairings()).authorizedHome(id, pin);
+    const pairings = await options.pairings();
+    const grant = await pairings.authorizedHome(id, pin);
     if (
       grant.body.transcript.body.context.node !== options.node ||
       grant.body.transcript.body.incarnation !== options.incarnation
@@ -285,14 +290,42 @@ export function linkHandler(options: {
       );
     }
     options.contacted?.();
+    const journalRoute = ['hello', 'notices', 'records', 'ack'].includes(route);
+    const author = journalRoute ? await pairings.restoreAuthor(id) : null;
+    const generation = author?.body;
+    const epoch = generation?.epoch;
+    if (generation) {
+      if (
+        !hasCapability(
+          route === 'hello' ? body.offered : required,
+          FACADE_RESTORE_CAPABILITY,
+        )
+      ) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'restore not negotiated',
+        );
+      }
+    }
+    if (journalRoute && route !== 'hello' && body.restoreEpoch !== epoch) {
+      throw new LinkError('LINK_DIVERGED', 'wrong active restore epoch');
+    }
+    const journalEnvelope = generation
+      ? {
+        required: [...LINK_CAPABILITIES, FACADE_RESTORE_CAPABILITY],
+        restoreEpoch: epoch,
+      }
+      : { required: LINK_CAPABILITIES };
+    const homeIncarnation = generation?.incarnation ?? id;
+    const facadeIncarnation = generation?.incarnation ?? options.incarnation;
     const response = (value: Record<string, unknown>) =>
       (route === TLS_EXCHANGE ? tlsResponse : Response.json)({
         protocol: LINK_VERSION,
         server: options.server,
-        required: LINK_CAPABILITIES,
         source: options.node,
         incarnation: options.incarnation,
         pairing: id,
+        ...journalEnvelope,
         ...value,
       });
     if (route === TLS_EXCHANGE) {
@@ -422,7 +455,11 @@ export function linkHandler(options: {
       incarnation: string,
     ): Stream => {
       const stream = streamOf(raw);
-      if (stream.source !== source || stream.incarnation !== incarnation) {
+      const enrolled = source === 'home' ? id : options.incarnation;
+      if (
+        stream.source !== source ||
+        stream.incarnation !== journalIncarnation(stream, enrolled, incarnation)
+      ) {
         throw new LinkError(
           'LINK_IDENTITY_MISMATCH',
           'wrong journal source or incarnation',
@@ -437,10 +474,28 @@ export function linkHandler(options: {
       }
       return stream;
     };
+    const facadeStream = async (raw: unknown, rawSeal?: unknown) => {
+      if (rawSeal === undefined || epoch === undefined) {
+        return { stream: checkedStream(raw, options.node, facadeIncarnation) };
+      }
+      const stream = streamOf(raw);
+      const seal = cutOf(rawSeal);
+      const held = await journal.seal(id, stream);
+      if (
+        isRoamingStream(stream) || held?.sequence !== seal.sequence ||
+        held.hash !== seal.hash
+      ) {
+        throw new LinkError('LINK_DIVERGED', 'wrong sealed archive cut');
+      }
+      return { stream, seal };
+    };
     const recordResponse = (stream: Stream, value: Record<string, unknown>) =>
       response(
         isRoamingStream(stream)
-          ? { ...value, required: [...LINK_CAPABILITIES, ROAMING_CAPABILITY] }
+          ? {
+            ...value,
+            required: [...journalEnvelope.required, ROAMING_CAPABILITY],
+          }
           : value,
       );
     // Retention spans enrollment lifetimes; the active wire view does not.
@@ -448,13 +503,21 @@ export function linkHandler(options: {
       (await journal.streams('home', direction)).filter((stream) =>
         (!isRoamingStream(stream) || roaming) &&
         (direction === 'in'
-          ? stream.source === 'home' && stream.incarnation === id
+          ? stream.source === 'home' &&
+            stream.incarnation ===
+              journalIncarnation(stream, id, homeIncarnation)
           : stream.source === options.node &&
-            stream.incarnation === options.incarnation)
+            stream.incarnation ===
+              journalIncarnation(
+                stream,
+                options.incarnation,
+                facadeIncarnation,
+              ))
       );
     if (route === 'notices') {
       const read = async () => {
         await (await options.pairings()).authorizedHome(id, pin);
+        await pairings.assertRestore(id, epoch);
         const streams = [
           ...await activeStreams('out'),
           ...await activeStreams('in'),
@@ -462,7 +525,7 @@ export function linkHandler(options: {
         return {
           protocol: LINK_VERSION,
           server: options.server,
-          required: LINK_CAPABILITIES,
+          ...journalEnvelope,
           source: options.node,
           incarnation: options.incarnation,
           pairing: id,
@@ -490,6 +553,23 @@ export function linkHandler(options: {
       const tls = options.managedTlsProfile;
       return response({
         revision: grant.body.revision,
+        ...(author
+          ? {
+            restoreAuthor: author,
+            archivedAuthors: await pairings.restoreHistory(
+              id,
+              author.body.epoch,
+            ),
+            sealed: await Promise.all(
+              (await journal.seals(id)).filter((entry) =>
+                !isRoamingStream(entry)
+              ).map(async (entry) => ({
+                ...entry,
+                ...await journal.acknowledged('home', entry),
+              })),
+            ),
+          }
+          : {}),
         supported: journal.supported.filter((entry) =>
           (entry.type !== MEDIA_COPY_CAPABILITY.type ||
             options.mediaExports?.() !== undefined) &&
@@ -509,22 +589,26 @@ export function linkHandler(options: {
       });
     }
     if (request.method === 'GET') {
-      const stream = checkedStream(
+      const rawSeal = url.searchParams.get('seal');
+      const { stream, seal } = await facadeStream(
         json(url.searchParams.get('stream')),
-        options.node,
-        options.incarnation,
+        rawSeal === null ? undefined : json(rawSeal),
       );
       const after = integer(Number(text(url.searchParams.get('after'))));
-      return recordResponse(stream, {
-        page: await journal.page('home', 'out', stream, after, options.limits),
-      });
+      const page = await journal.page(
+        'home',
+        'out',
+        stream,
+        after,
+        options.limits,
+      );
+      if (seal && canonicalJson(page.head) !== canonicalJson(seal)) {
+        throw new LinkError('LINK_DIVERGED', 'sealed archive head changed');
+      }
+      return recordResponse(stream, { page });
     }
     if (route === 'ack') {
-      const stream = checkedStream(
-        body.stream,
-        options.node,
-        options.incarnation,
-      );
+      const { stream } = await facadeStream(body.stream, body.seal);
       if (!Array.isArray(body.results)) {
         throw new LinkError(
           'LINK_BAD_RECORD',
@@ -539,16 +623,17 @@ export function linkHandler(options: {
           cutOf(body.received),
           cutOf(body.applied),
           body.results,
+          (conn) => assertRestoreEpoch(conn, id, epoch),
         ),
       });
     }
-    const stream = checkedStream(body.stream, 'home', id);
+    const stream = checkedStream(body.stream, 'home', homeIncarnation);
     if (!Array.isArray(body.records)) {
       throw new LinkError('LINK_BAD_RECORD', 'records must be an array', 400);
     }
     const records = body.records.map((raw) => {
       const record = recordOf(raw);
-      const source = checkedStream(record, 'home', id);
+      const source = checkedStream(record, 'home', homeIncarnation);
       if (source.stream !== stream.stream) {
         throw new LinkError(
           'LINK_BAD_RECORD',
@@ -572,9 +657,13 @@ export function linkHandler(options: {
       if (records.some((record) => record.sequence > head.sequence)) {
         throw new LinkError('LINK_DIVERGED', 'page exceeds declared home head');
       }
-      reconciling?.(id, [{ ...stream, head }]);
+      reconciling?.(id, [{ ...stream, head }], homeIncarnation);
     }
-    await journal.receive('home', records);
+    await journal.receive(
+      'home',
+      records,
+      (conn) => assertRestoreEpoch(conn, id, epoch),
+    );
     options.reconciled?.(id);
     // An empty page polls durable results, not a source mutation. Echoing it as
     // a notice makes every reconciler pass schedule another identical pass.

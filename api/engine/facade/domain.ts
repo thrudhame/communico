@@ -58,7 +58,16 @@ import {
   installForgetInventory,
 } from '#engine/server/membership.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import {
+  appendHomeRecord,
+  appendPairedRecord,
+  type Journal,
+} from './journal.ts';
+import {
+  facadeJournalSourceMatches,
+  homeGeneration,
+  homeJournalSourceMatches,
+} from './restore-author.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import {
@@ -75,6 +84,7 @@ import {
   type RegisterOperation,
 } from './registers.ts';
 import {
+  domainAuthorMatches,
   type DomainBinding,
   type DomainHistory,
   DomainHistoryProof,
@@ -450,7 +460,7 @@ export class DomainOperations {
     view: DomainOperation | DomainHistory | DomainBootstrap,
     grant: Grant,
     reader: DomainReaderVersion,
-    backupCursor?: { scope: string; position: number },
+    backupCursor?: { scope: string; generation: string; position: number },
   ) {
     const version = recordVersion(view);
     if (version > reader) mismatch('domain publication exceeds peer reader');
@@ -465,9 +475,17 @@ export class DomainOperations {
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
       const peer = this.node ? 'home' : context.node;
-      const record = await appendRecord(conn, peer, {
+      if (backupCursor) {
+        await this.checkBackupGeneration(
+          conn,
+          context.id,
+          backupCursor.generation,
+        );
+      }
+      const append = this.node ? appendPairedRecord : appendHomeRecord;
+      const record = await append(conn, peer, context.id, {
         source: view.source,
-        incarnation: this.node ? view.incarnation : context.id,
+        incarnation: this.node ? this.node.incarnation : context.id,
         stream: streamName(view.localpart, context.server),
         type: 'domain-operation',
         version,
@@ -478,13 +496,29 @@ export class DomainOperations {
         await this.storeBackupCursor(
           conn,
           peer,
-          context.id,
+          backupCursor.generation,
           backupCursor.scope,
           backupCursor.position,
         );
       }
       return record;
     });
+  }
+
+  private async checkBackupGeneration(
+    conn: Conn,
+    pairing: string,
+    generation: string,
+  ) {
+    if (
+      (this.node ? pairing : await homeGeneration(conn, pairing)) !== generation
+    ) {
+      throw new LinkError(
+        'LINK_UNAVAILABLE',
+        'backup export generation changed',
+        503,
+      );
+    }
   }
 
   private async storeBackupCursor(
@@ -502,15 +536,14 @@ export class DomainOperations {
 
   // Server journal append and cursor advancement share one commit. Recovery
   // never loses an accepted tenant fact between those two files.
-  private async exportBackup(binding: DomainBinding, grant: Grant) {
+  private async exportBackup(
+    binding: DomainBinding,
+    grant: Grant,
+    target: { peer: string; generation: string; scope: string },
+    after: number,
+  ) {
     const db = await this.store.server();
-    const peer = this.node ? 'home' : grant.body.transcript.body.context.node;
-    const scope = 'backup-delta:' + binding.localpart;
-    const [cursor] = await db.query(
-      'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-      [peer, binding.pairing, scope],
-    );
-    let after = Number(cursor?.source_cut ?? 0);
+    const { peer, generation, scope } = target;
     const records: LinkRecord[] = [];
     for (;;) {
       const page = await this.tenant.tx((tx) =>
@@ -518,29 +551,30 @@ export class DomainOperations {
       );
       if (!page.length) return records;
       for (const { operation, publication } of page) {
-        const own = operation.source === binding.source &&
-          operation.incarnation === binding.incarnation;
+        const own = await domainAuthorMatches(db, binding, binding, operation);
         if (own || !this.node) {
           records.push(
             await this.publish(
               viewOf({
                 ...binding,
+                incarnation: own ? operation.incarnation : binding.incarnation,
                 kind: own ? 'domain-operation' : 'domain-history',
                 operation,
               }),
               grant,
               3,
-              { scope, position: publication },
+              { scope, generation, position: publication },
             ),
           );
         } else {
           await db.tx(async (conn) => {
             await this.selected(conn, grant, binding.localpart);
             await requireDomainControl(conn, binding);
+            await this.checkBackupGeneration(conn, binding.pairing, generation);
             await this.storeBackupCursor(
               conn,
               peer,
-              binding.pairing,
+              generation,
               scope,
               publication,
             );
@@ -588,14 +622,19 @@ export class DomainOperations {
       source: source.node,
       incarnation: source.incarnation,
     };
-    const [backupCursor] = reader >= 3
+    const backupTarget = reader >= 3
+      ? {
+        peer: this.node ? 'home' : context.node,
+        generation: this.node
+          ? context.id
+          : await homeGeneration(db, context.id),
+        scope: 'backup-delta:' + localpart,
+      }
+      : undefined;
+    const [backupCursor] = backupTarget
       ? await db.query(
         'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-        [
-          this.node ? 'home' : context.node,
-          context.id,
-          'backup-delta:' + localpart,
-        ],
+        [backupTarget.peer, backupTarget.generation, backupTarget.scope],
       )
       : [];
     const operations = await this.tenant.tx(async (tx) => {
@@ -645,8 +684,7 @@ export class DomainOperations {
     }
     const records = [];
     for (const operation of operations) {
-      const own = operation.source === source.node &&
-        operation.incarnation === source.incarnation;
+      const own = await domainAuthorMatches(db, binding, binding, operation);
       // Only home attests retained foreign facts. Status dependencies must
       // travel in causal order even after the receiver's first bootstrap.
       if (!own && (this.node || operation.kind !== 'presence-status')) continue;
@@ -658,15 +696,22 @@ export class DomainOperations {
         ownerRevision: control.revision,
         localpart,
         source: source.node,
-        incarnation: source.incarnation,
+        incarnation: own ? operation.incarnation : source.incarnation,
         operation,
       });
       if (recordVersion(view) <= reader) {
         records.push(await this.publish(view, grant, reader));
       }
     }
-    if (reader >= 3) {
-      for (const record of await this.exportBackup(binding, grant)) {
+    if (backupTarget) {
+      for (
+        const record of await this.exportBackup(
+          binding,
+          grant,
+          backupTarget,
+          Number(backupCursor?.source_cut ?? 0),
+        )
+      ) {
         records.push(record);
       }
     }
@@ -875,8 +920,17 @@ export class DomainOperations {
       view.server !== context.server || view.pairing !== context.id ||
       view.grantRevision !== grant.body.revision || view.source !== sender ||
       record.source !== sender ||
-      record.incarnation !==
-        (this.node ? context.id : grant.body.transcript.body.incarnation) ||
+      !(this.node
+        ? await homeJournalSourceMatches(
+          await this.store.server(),
+          context.id,
+          record,
+        )
+        : await facadeJournalSourceMatches(
+          await this.store.server(),
+          grant,
+          record,
+        )) ||
       record.stream !== streamName(view.localpart, view.server) ||
       record.operationId !== operationId(view)
     ) {
@@ -941,7 +995,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'presence-status:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.presenceStatus !== undefined ? 1 : 0,
@@ -950,7 +1004,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'notifications:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.notifications !== undefined ? 1 : 0,
@@ -966,7 +1020,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'forget:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.forget !== undefined ? 1 : 0,
@@ -974,12 +1028,12 @@ export class DomainOperations {
         );
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,1,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=1,pending_hash=NULL',
-          [view.pairing, record.stream, record.sequence],
+          [stream.incarnation, record.stream, record.sequence],
         );
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'filters:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.filters !== undefined ? 1 : 0,
@@ -988,7 +1042,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'openid:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.openid !== undefined ? 1 : 0,
@@ -997,7 +1051,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'backups:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.backups !== undefined ? 1 : 0,
@@ -1006,7 +1060,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'pushers:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.pushers !== undefined && view.pusherChoices !== undefined
@@ -1017,7 +1071,7 @@ export class DomainOperations {
         await conn.execute(
           'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
           [
-            view.pairing,
+            stream.incarnation,
             'schedules:@' + view.localpart + ':' + view.server,
             record.sequence,
             view.schedules !== undefined ? 1 : 0,

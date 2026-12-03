@@ -10,6 +10,13 @@ import {
 } from '#engine/facade/ownership.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import {
+  activateRestoreAuthor,
+  localAuthorIncarnation,
+  localAuthorIncarnations,
+  RestoreAuthorProof,
+  selectedAuthorMatches,
+} from '#engine/facade/restore-author.ts';
+import {
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
   LinkError,
@@ -516,14 +523,57 @@ Deno.test('re-enrollment fences old ownership control and preserves independent 
   try {
     const record = await f.receive();
     await (await f.owner()).apply(await f.journal(), record);
+    const db = await f.edge().server();
+    const tenant = await f.edge().tenant('logical.test');
+    const grant = await f.pairings().active();
+    const { node, incarnation } = f.node;
+    const proof = await RestoreAuthorProof.sign(grant, 'a'.repeat(32), f.node);
+    const archived = proof.signed.body.incarnation;
+    for (const file of [db, tenant]) {
+      await file.tx((conn) => activateRestoreAuthor(conn, proof));
+      assertEquals(
+        await file.tx((conn) =>
+          localAuthorIncarnation(conn, node, incarnation)
+        ),
+        archived,
+      );
+    }
     const domain = await publicationIdentity(await f.edge().server(), 'edge_a');
     await f.reenroll();
+    assertEquals(
+      await db.tx((conn) =>
+        selectedAuthorMatches(conn, node, incarnation, archived)
+      ),
+      false,
+    );
     await assertRejects(
       () => (f.owner()).then((owner) => owner.ready()),
       MatrixError,
     );
     const next = await f.receive();
     await (await f.owner()).apply(await f.journal(), next);
+    for (const file of [db, tenant]) {
+      await file.tx(async (conn) => {
+        assertEquals(
+          await localAuthorIncarnation(conn, node, incarnation),
+          incarnation,
+        );
+        assertEquals(await localAuthorIncarnations(conn, node, incarnation), [
+          incarnation,
+        ]);
+        assertEquals(
+          await selectedAuthorMatches(conn, node, incarnation, archived),
+          false,
+        );
+        assertEquals(
+          (await conn.query(
+            'SELECT 1 FROM facade_restore_authors WHERE incarnation=?',
+            [archived],
+          )).length,
+          1,
+        );
+      });
+    }
     assertEquals((await (await f.owner()).ready()).pairing, next.incarnation);
     assertEquals(
       await publicationIdentity(await f.edge().server(), 'edge_a'),

@@ -2,10 +2,19 @@
 // The tenant transaction owns these together with the existing materializations.
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import {
+  localAuthorIncarnation,
+  selectedAuthorMatches,
+} from '#engine/facade/restore-author.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { Row } from '#engine/store/ffi.ts';
+import {
+  deviceCreationConflictPredecessors,
+  mergeDeviceFacts,
+  validDevicePredecessors,
+} from './device-fact-merge.ts';
 import { nextCounter } from '#engine/tenant/accountdata.ts';
-import { deleteDevice } from '#engine/tenant/devices.ts';
+import { deleteDevice, deviceById } from '#engine/tenant/devices.ts';
 import { appendImportedKeyNotice } from '#engine/tenant/changes.ts';
 import { recordTenantProjection } from '#engine/tenant/hooks.ts';
 import {
@@ -44,6 +53,7 @@ export type AuthorityFact = {
   localpart: string;
   kind: 'device' | 'delete' | 'revoke' | 'barrier' | 'deactivate';
   deviceId?: string;
+  predecessors?: string[];
   target?: string;
   erase?: boolean;
 };
@@ -179,18 +189,26 @@ export async function accountBarriers(
 async function append(
   conn: Conn,
   localpart: string,
-  content: Pick<AuthorityFact, 'kind' | 'deviceId' | 'target' | 'erase'>,
+  content: Pick<
+    AuthorityFact,
+    'kind' | 'deviceId' | 'target' | 'erase' | 'predecessors'
+  >,
 ): Promise<AuthorityFact | null> {
   const identity = await tenantAuthority(conn);
   if (!identity) return null;
+  const incarnation = await localAuthorIncarnation(
+    conn,
+    identity.node,
+    identity.incarnation,
+  );
   const seq = await nextCounter(
     conn,
-    'authority:' + identity.node + ':' + identity.incarnation,
+    'authority:' + identity.node + ':' + incarnation,
   );
   const fact: AuthorityFact = {
-    id: canonicalJson([identity.node, identity.incarnation, seq]),
+    id: canonicalJson([identity.node, incarnation, seq]),
     node: identity.node,
-    incarnation: identity.incarnation,
+    incarnation,
     seq,
     localpart,
     ...content,
@@ -212,27 +230,45 @@ export async function registryDevice(
   localpart: string,
   deviceId: string,
 ): Promise<AuthorityFact | null> {
+  return (await deviceRegistryMerge(conn, localpart, deviceId)).winner;
+}
+
+export async function deviceRegistryMerge(
+  conn: Conn,
+  localpart: string,
+  deviceId: string,
+) {
   const rows = await conn.query(
-    "SELECT payload FROM authority_facts WHERE localpart=? AND kind='device'",
-    [localpart],
+    "SELECT payload FROM authority_facts WHERE localpart=? AND kind='device' AND json_extract(payload,'$.deviceId')=?",
+    [localpart, deviceId],
   );
-  return registryDeviceFromFacts(
+  return mergeDeviceFacts(
     rows.map((row) => JSON.parse(String(row.payload)) as AuthorityFact),
-    deviceId,
   );
 }
 
-function registryDeviceFromFacts(
-  facts: readonly AuthorityFact[],
-  deviceId: string,
-) {
-  const candidates = facts.filter((fact) =>
-    fact.kind === 'device' && fact.deviceId === deviceId
+/** The accepting file's registry view, including authenticated peer facts.
+ * This reads the same winners and tombstones as device admission. */
+export async function routingDeviceCreations(conn: Conn, localpart: string) {
+  const facts = (await conn.query(
+    "SELECT payload FROM authority_facts WHERE localpart=? AND kind IN ('device','delete')",
+    [localpart],
+  )).map((row) => JSON.parse(String(row.payload)) as AuthorityFact);
+  const deleted = new Set(
+    facts.flatMap((fact) => fact.kind === 'delete' ? [fact.target] : []),
   );
-  candidates.sort((a, b) =>
-    a.node === b.node ? b.seq - a.seq : a.node === 'home' ? -1 : 1
-  );
-  return candidates[0] ?? null;
+  const devices = new Map<string, AuthorityFact[]>();
+  for (const fact of facts) {
+    if (fact.kind !== 'device') continue;
+    const group = devices.get(fact.deviceId!) ?? [];
+    group.push(fact);
+    devices.set(fact.deviceId!, group);
+  }
+  return [...devices.values()].flatMap((group) => {
+    const { winner } = mergeDeviceFacts(group);
+    return winner && !deleted.has(winner.id) ? [winner] : [];
+  })
+    .sort((a, b) => a.deviceId! < b.deviceId! ? -1 : 1);
 }
 
 export async function assertDeviceOwner(
@@ -242,12 +278,32 @@ export async function assertDeviceOwner(
 ): Promise<void> {
   const identity = await tenantAuthority(conn);
   if (!identity) return;
-  const device = await registryDevice(conn, localpart, deviceId);
+  const { winner: device, frontier } = await deviceRegistryMerge(
+    conn,
+    localpart,
+    deviceId,
+  );
+  if (!device && frontier.length) ownerUnavailable();
   if (
     device &&
-    (device.node !== identity.node ||
-      device.incarnation !== identity.incarnation)
+    !await authorityFactOwnerMatches(
+      conn,
+      device,
+      identity.node,
+      identity.incarnation,
+    )
   ) ownerUnavailable();
+}
+
+export function authorityFactOwnerMatches(
+  conn: Conn,
+  fact: Pick<AuthorityFact, 'node' | 'incarnation'>,
+  node: string,
+  enrolled: string,
+): Promise<boolean> {
+  return fact.node === node
+    ? selectedAuthorMatches(conn, node, enrolled, fact.incarnation)
+    : Promise.resolve(false);
 }
 
 export async function recordDeviceCreation(
@@ -256,9 +312,21 @@ export async function recordDeviceCreation(
   deviceId: string,
   generation: number,
 ): Promise<void> {
-  if (!await tenantAuthority(conn)) return;
-  await assertDeviceOwner(conn, localpart, deviceId);
-  const fact = await append(conn, localpart, { kind: 'device', deviceId });
+  const identity = await tenantAuthority(conn);
+  if (!identity) return;
+  const merge = await deviceRegistryMerge(conn, localpart, deviceId);
+  if (merge.pending) ownerUnavailable();
+  const resolution = deviceCreationConflictPredecessors(identity.node, merge);
+  // A resolution authors a fresh incarnation, never a takeover of a mutable
+  // row (including pre-enrollment rows being assigned to the home authority).
+  if (!resolution || await deviceById(conn, deviceId, localpart)) {
+    await assertDeviceOwner(conn, localpart, deviceId);
+  }
+  const fact = await append(conn, localpart, {
+    kind: 'device',
+    deviceId,
+    predecessors: resolution ?? merge.frontier.map(({ id }) => id).sort(),
+  });
   await conn.execute(
     'INSERT INTO authority_devices VALUES(?,?,?,?) ON CONFLICT(localpart,device_id) DO UPDATE SET incarnation=excluded.incarnation,generation=excluded.generation',
     [localpart, deviceId, fact!.id, generation],
@@ -458,7 +526,11 @@ function validateRetainedSession(
     facts.some((fact) => fact.kind === 'barrier' && !observed.includes(fact.id))
   ) invalid();
   if (session.device_id !== null) {
-    const current = registryDeviceFromFacts(facts, String(session.device_id));
+    const { winner: current } = mergeDeviceFacts(
+      facts.filter((fact) =>
+        fact.kind === 'device' && fact.deviceId === session.device_id
+      ),
+    );
     if (!current || current.id !== session.device_incarnation) {
       invalid(current?.node === 'home' && session.node !== 'home');
     }
@@ -585,11 +657,15 @@ export function validateSessionAuthority(
     canonicalJson(Object.keys(view).sort()) !==
       canonicalJson(['facts', 'sessions'])
   ) collision();
-  const validSource = (node: string, incarnation: string) =>
+  const validSource = (
+    node: string,
+    incarnation: string,
+    sources: typeof options.sources,
+  ) =>
     typeof node === 'string' && node.length > 0 &&
     typeof incarnation === 'string' && incarnation.length > 0 &&
-    (!options.sources ||
-      options.sources.some((source) =>
+    (!sources ||
+      sources.some((source) =>
         source.node === node && source.incarnation === incarnation
       ));
   const digest = (value: unknown): value is string =>
@@ -597,7 +673,9 @@ export function validateSessionAuthority(
   const facts = new Map<string, AuthorityFact>();
   for (const fact of view.facts) {
     if (
-      !object(fact) || !validSource(fact.node, fact.incarnation) ||
+      !object(fact) || !validSource(fact.node, fact.incarnation, undefined) ||
+      (options.sources &&
+        !options.sources.some(({ node }) => node === fact.node)) ||
       fact.localpart !== localpart || !Number.isSafeInteger(fact.seq) ||
       fact.seq < 1 ||
       fact.id !== canonicalJson([fact.node, fact.incarnation, fact.seq])
@@ -613,7 +691,16 @@ export function validateSessionAuthority(
     switch (fact.kind) {
       case 'device':
         if (typeof fact.deviceId !== 'string' || !fact.deviceId) collision();
-        expected = { ...common, kind: 'device', deviceId: fact.deviceId };
+        if (
+          Object.hasOwn(fact, 'predecessors') &&
+          !validDevicePredecessors(fact.predecessors, fact.id)
+        ) collision();
+        expected = {
+          ...common,
+          kind: 'device',
+          deviceId: fact.deviceId,
+          ...(fact.predecessors ? { predecessors: fact.predecessors } : {}),
+        };
         break;
       case 'delete':
         if (
@@ -649,9 +736,20 @@ export function validateSessionAuthority(
     facts.set(fact.id, fact);
   }
   const sessions = new Map<string, SessionFact>();
+  if (
+    view.facts.some((fact) =>
+      fact.predecessors?.some((id) => {
+        const prior = facts.get(id);
+        return prior
+          ? prior.kind !== 'device' || prior.deviceId !== fact.deviceId
+          : options.complete;
+      })
+    )
+  ) collision();
   for (const session of view.sessions) {
     if (
-      !object(session) || !validSource(session.node, session.incarnation) ||
+      !object(session) ||
+      !validSource(session.node, session.incarnation, options.sources) ||
       session.localpart !== localpart || !digest(session.hash) ||
       typeof session.refresh !== 'boolean' ||
       !Number.isSafeInteger(session.revision) || session.revision < 1 ||
@@ -694,7 +792,6 @@ export function validateSessionAuthority(
       if (
         (session.deviceId !== null && (!device || device.kind !== 'device' ||
           device.node !== session.node ||
-          device.incarnation !== session.incarnation ||
           device.deviceId !== session.deviceId)) ||
         session.barriers.some((id) => facts.get(id)?.kind !== 'barrier')
       ) collision();
@@ -718,12 +815,29 @@ export async function installSessionAuthority(
 ): Promise<void> {
   const identity = await tenantAuthority(conn);
   if (!identity) ownerUnavailable();
+  const sources = [
+    { node: 'home', incarnation: identity.homeIncarnation },
+    { node: identity.edgeNode, incarnation: identity.edgeIncarnation },
+  ];
   validateSessionAuthority(localpart, view, {
-    sources: [
-      { node: 'home', incarnation: identity.homeIncarnation },
-      { node: identity.edgeNode, incarnation: identity.edgeIncarnation },
-    ],
+    sources,
   });
+  const admitted = new Set<string>();
+  for (const fact of view.facts) {
+    const author = canonicalJson([fact.node, fact.incarnation]);
+    if (admitted.has(author)) continue;
+    const owner = sources.find(({ node }) => node === fact.node);
+    if (
+      !owner ||
+      !await authorityFactOwnerMatches(
+        conn,
+        fact,
+        owner.node,
+        owner.incarnation,
+      )
+    ) collision();
+    admitted.add(author);
+  }
   const [beforeNews] = await conn.query(
     "SELECT value FROM counters WHERE name='e2ee_changes'",
   );
@@ -732,6 +846,21 @@ export async function installSessionAuthority(
     'SELECT id,payload FROM authority_facts WHERE localpart=?',
     [localpart],
   )).map((row) => [String(row.id), String(row.payload)]));
+  const incoming = new Map(view.facts.map((fact) => [fact.id, fact]));
+  // Partial declarations need not repeat retained dependencies. But an
+  // unresolved creation must not reach device/token reconciliation as if it
+  // were evidence that the former winner is no longer valid.
+  for (const fact of view.facts) {
+    for (const id of fact.predecessors ?? []) {
+      const retained = facts.get(id);
+      const prior = incoming.get(id) ??
+        (retained && JSON.parse(retained) as AuthorityFact);
+      if (!prior) authUnavailable();
+      if (prior.kind !== 'device' || prior.deviceId !== fact.deviceId) {
+        collision();
+      }
+    }
+  }
   for (const fact of view.facts) {
     const payload = canonicalJson(fact);
     let old = facts.get(fact.id);
@@ -780,8 +909,12 @@ export async function installSessionAuthority(
       const fact = JSON.parse(device) as AuthorityFact;
       if (
         fact.kind !== 'device' ||
-        fact.node !== session.node ||
-        fact.incarnation !== session.incarnation ||
+        !await authorityFactOwnerMatches(
+          conn,
+          fact,
+          session.node,
+          session.incarnation,
+        ) ||
         fact.deviceId !== session.deviceId
       ) collision();
     }
@@ -960,4 +1093,100 @@ export async function installSessionAuthority(
       await recordTenantProjection(conn);
     }
   }
+}
+
+/** Current, authenticated restore snapshots return recovery data to its issuer.
+ * This materializes the original identities after the remove-wins merge; it
+ * never issues a session, recreates a revoked device, or activates a peer row. */
+export async function restoreIssuedSessions(
+  conn: Conn,
+  localpart: string,
+  evidence: readonly SessionFact[],
+  recover: ReadonlyMap<string, number>,
+) {
+  const identity = await tenantAuthority(conn);
+  if (!identity || identity.node === 'home') ownerUnavailable();
+  const [user] = await conn.query(
+    'SELECT deactivated FROM users WHERE localpart=?',
+    [localpart],
+  );
+  if (!user || user.deactivated === 1) return;
+  const cut = await captureSessionAuthority(conn, localpart);
+  const known = new Set(evidence.map(({ hash }) => hash));
+  const sessions = await conn.query(
+    'SELECT * FROM session_authority WHERE localpart=? AND node=? AND incarnation=? ORDER BY refresh,hash',
+    [localpart, identity.node, identity.incarnation],
+  );
+  const access = new Map<string, [string | null, number | null]>();
+  let changed = false;
+  for (const row of sessions) {
+    if (!known.has(String(row.hash))) continue;
+    try {
+      validateRetainedSession(row, cut.facts, false);
+    } catch (error) {
+      if (error instanceof MatrixError && error.status === 401) continue;
+      throw error;
+    }
+    const hash = String(row.hash);
+    const recoverExactRevision = recover.get(hash) === Number(row.revision);
+    const deviceId = row.device_id === null ? null : String(row.device_id);
+    let generation: number | null = null;
+    if (deviceId !== null) {
+      const [mapping] = await conn.query(
+        'SELECT incarnation,generation FROM authority_devices WHERE localpart=? AND device_id=?',
+        [localpart, deviceId],
+      );
+      const device = await deviceById(conn, deviceId, localpart);
+      if (device !== null) {
+        if (
+          mapping?.incarnation !== row.device_incarnation ||
+          Number(mapping.generation) !== device.generation
+        ) continue;
+        generation = device.generation;
+      } else if (row.refresh === 0 && recoverExactRevision) {
+        generation = await nextCounter(conn, 'device_generation');
+        await conn.execute(
+          'INSERT INTO devices(device_id,localpart,generation,display_name) VALUES(?,?,?,NULL)',
+          [deviceId, localpart, generation],
+        );
+        await conn.execute(
+          'INSERT INTO authority_devices VALUES(?,?,?,?) ON CONFLICT(localpart,device_id) DO UPDATE SET incarnation=excluded.incarnation,generation=excluded.generation',
+          [localpart, deviceId, String(row.device_incarnation), generation],
+        );
+        changed = true;
+      } else continue;
+    }
+    if (row.refresh === 0) {
+      if (recoverExactRevision) {
+        await conn.execute(
+          'INSERT INTO access_tokens(token,localpart,device_id,generation,expires_ms) VALUES(?,?,?,?,NULL) ON CONFLICT(token) DO NOTHING',
+          [hash, localpart, deviceId, generation],
+        );
+      }
+      const [held] = await conn.query(
+        'SELECT 1 FROM access_tokens WHERE token=? AND localpart=? AND device_id IS ? AND generation IS ?',
+        [hash, localpart, deviceId, generation],
+      );
+      if (!held) continue;
+      access.set(hash, [deviceId, generation]);
+    } else if (recoverExactRevision) {
+      const accessHash = String(row.access_hash);
+      const owner = access.get(accessHash);
+      if (!owner || owner[0] !== deviceId || owner[1] !== generation) continue;
+      // The immutable recovery chain supplies the candidate digest. Restore a
+      // missing row, or move an older archived predecessor to its merged cut.
+      await conn.execute(
+        'INSERT INTO refresh_tokens(token,localpart,device_id,generation,access_token,next_token) VALUES(?,?,?,?,?,?) ON CONFLICT(token) DO UPDATE SET access_token=excluded.access_token,next_token=excluded.next_token WHERE localpart=excluded.localpart AND device_id IS excluded.device_id AND generation IS excluded.generation',
+        [
+          hash,
+          localpart,
+          deviceId,
+          generation,
+          accessHash,
+          row.next_hash === null ? null : String(row.next_hash),
+        ],
+      );
+    }
+  }
+  if (changed) await recordTenantProjection(conn);
 }

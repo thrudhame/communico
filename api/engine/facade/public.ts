@@ -4,7 +4,8 @@ import type { Store } from '#engine/store/index.ts';
 import { onTenantStream } from '#engine/tenant/streams.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import { publicUserOf } from '#engine/tenant/public-replica.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import { appendHomeRecord, type Journal } from './journal.ts';
+import { homeGeneration } from './restore-author.ts';
 import type { Pairings } from './pairing.ts';
 import {
   integer,
@@ -25,9 +26,10 @@ export async function exportPublicReplica(
   const db = await store.server();
   const scope = 'public:@' + localpart + ':' + tenant.serverName;
   for (;;) {
+    const generation = await homeGeneration(db, pairing);
     const [prior] = await db.query(
       'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-      [peer, pairing, scope],
+      [peer, generation, scope],
     );
     const after = prior ? Number(prior.source_cut) : 0;
     const view = await tenant.tx((tx) =>
@@ -49,14 +51,14 @@ export async function exportPublicReplica(
           403,
         );
       }
+      if (await homeGeneration(conn, pairing) !== generation) return null;
       const [current] = await conn.query(
         'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-        [peer, pairing, scope],
+        [peer, generation, scope],
       );
       if ((current ? Number(current.source_cut) : 0) !== after) return null;
-      const record = await appendRecord(conn, peer, {
+      const record = await appendHomeRecord(conn, peer, pairing, {
         source: 'home',
-        incarnation: pairing,
         stream: scope,
         type: 'public-replica',
         version: 1,
@@ -65,7 +67,7 @@ export async function exportPublicReplica(
       });
       await conn.execute(
         'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
-        [peer, pairing, scope, view.cut],
+        [peer, generation, scope, view.cut],
       );
       return record;
     });

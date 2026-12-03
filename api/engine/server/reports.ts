@@ -5,6 +5,7 @@ import type { Row } from '#engine/store/ffi.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { config } from '#engine/config.ts';
 import type { Conn } from '#engine/store/db.ts';
+import { localAuthorIncarnation } from '#engine/facade/restore-author.ts';
 import { Buffer } from 'node:buffer';
 import { domainOf } from '#engine/ids.ts';
 import {
@@ -61,6 +62,10 @@ async function authority(conn: Conn) {
     server: String(body.server),
     source: node.node,
     incarnation: node.incarnation,
+    grant: {
+      pairing: String(body.pairing),
+      grantRevision: Number(body.grantRevision),
+    },
     nodes: body.nodes as { node: string; incarnation: string }[],
   };
 }
@@ -141,7 +146,16 @@ export async function storeReport(db: Database, input: ReportInput) {
       reason: input.reason ?? null,
       score: input.score ?? null,
       receivedMs,
-      reportId: source ? reportId(source, uuid) : null,
+      reportId: source
+        ? reportId({
+          ...source,
+          incarnation: await localAuthorIncarnation(
+            conn,
+            source.source,
+            source.incarnation,
+          ),
+        }, uuid)
+        : null,
     };
     if (source) {
       await writeRegister(
@@ -346,6 +360,7 @@ export async function importReportOperation(
       source.nodes.map((n) => ({ source: n.node, incarnation: n.incarnation })),
       decoded.localpart,
       history,
+      source.grant,
     );
     const prior = await registerOperations(conn, operation.semanticKey);
     if (

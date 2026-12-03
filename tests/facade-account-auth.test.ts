@@ -15,6 +15,10 @@ import {
   publicationIdentity,
 } from '#engine/facade/ownership.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
+import {
+  activateRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
 import { JournalReconciler, startInboxWorker } from '#engine/facade/worker.ts';
 import {
   LINK_CAPABILITIES,
@@ -23,12 +27,15 @@ import {
 } from '#engine/facade/protocol.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { projectTenant } from '#engine/server/project-tenant.ts';
+import { startSender } from '#engine/federation/sender.ts';
 import { withProjectionLock } from '#engine/server/project.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import {
   type AccountAuth,
   installAccountAuth,
+  planIssuerRecovery,
+  publishAccountAuth,
   requireAccountAuth,
 } from '#engine/tenant/account-auth.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
@@ -39,18 +46,33 @@ import {
   verifyUserPassword,
 } from '#engine/tenant/users.ts';
 import {
+  consumeRefreshToken,
   hashToken,
   lookupToken,
   revokeAllTokens,
+  revokeToken,
 } from '#engine/tenant/auth.ts';
 import { captureSessionAuthority } from '#engine/tenant/session-authority.ts';
+import { checkpointDeviceSnapshot } from '#engine/tenant/device-stream.ts';
 import { deleteDevices } from '#engine/tenant/devices.ts';
 import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { insertMessage } from '#engine/tenant/todevice.ts';
+import { captureToDeviceOperations } from '#engine/tenant/todevice-routing.ts';
+import { MembershipOperations } from '#engine/facade/membership.ts';
+import { DeviceOperations } from '#engine/facade/devices.ts';
+import { ToDeviceOperations } from '#engine/facade/todevice.ts';
+import {
+  membershipOperations,
+  recordMembershipOperation,
+} from '#engine/server/membership-operations.ts';
+import { captureDeviceOperations } from '#engine/tenant/device-source.ts';
+import {
+  appendSignatureOperation,
+  captureSignatureOperations,
+} from '#engine/tenant/signature-operations.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
 import { bounded } from './helpers/server-process.ts';
 import { AuthLinkHealth, FacadeAuth } from '#engine/facade/auth.ts';
-import { consumeRefreshToken } from '#engine/tenant/auth.ts';
 import { PASSWORD_FLOWS, requireUia, uiaAction } from '#engine/tenant/uia.ts';
 import { historicalTenantSchema } from './fixtures/tenant-schema-history.ts';
 import { exportKeyRoster, FacadeKeys } from '#engine/facade/control.ts';
@@ -680,6 +702,47 @@ Deno.test('irreversible deactivation refuses login even when a captured auth cut
       ),
       [],
     );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restored facade reuses an exact federation snapshot checkpoint but refuses to name a changed snapshot', async () => {
+  const f = await reverseFixture();
+  try {
+    const edge = await f.edge.tenant('logical.test');
+    const snapshot = {
+      user_id: '@alice:logical.test',
+      stream_id: 0,
+      devices: [],
+    };
+    const checkpoint = await edge.tx((conn) =>
+      checkpointDeviceSnapshot(conn, 'alice', snapshot)
+    );
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'b'.repeat(32),
+      f.node,
+    );
+    await edge.tx((conn) => activateRestoreAuthor(conn, proof));
+    assertEquals(
+      await edge.tx((conn) =>
+        checkpointDeviceSnapshot(conn, 'alice', snapshot)
+      ),
+      checkpoint,
+    );
+    const error = await assertRejects(
+      () =>
+        edge.tx((conn) =>
+          checkpointDeviceSnapshot(conn, 'alice', {
+            ...snapshot,
+            devices: [{ device_id: 'NEW' }],
+          })
+        ),
+      MatrixError,
+      'device list awaits a fresh federation wire ID',
+    );
+    assertEquals(error.status, 503);
   } finally {
     await f.close();
   }
@@ -2099,6 +2162,766 @@ Deno.test('facade authority reaches home durably before ACK and never becomes a 
       false,
     );
   } finally {
+    await f.close();
+  }
+});
+
+Deno.test('facade restore reactivates only the original issuer digests for a missing device', async () => {
+  const f = await reverseFixture();
+  try {
+    const options = {
+      localpart: 'alice',
+      password: 'pw',
+      deviceId: 'post-cut',
+      refresh: true,
+    };
+    const revoked = await loginUser(f.et, options);
+    await revokeToken(f.et, revoked.accessToken);
+    const live = await loginUser(f.et, options);
+    const cut = await f.capture();
+    const liveHash = await hashToken(live.accessToken);
+    const creation = cut.sessions.find(({ hash }) => hash === liveHash)!
+      .deviceIncarnation;
+    const reverse = await f.reverseEmit();
+    const edge = await f.edge.tenant('logical.test');
+    // Rewind the tenant's device and session rows to the pre-login archive;
+    // the sealed source record returns to home after the first publication.
+    await edge.tx(async (conn) => {
+      for (
+        const table of [
+          'refresh_tokens',
+          'access_tokens',
+          'session_authority',
+          'authority_devices',
+          'devices',
+        ]
+      ) {
+        await conn.execute(
+          `DELETE FROM ${table} WHERE localpart=? AND device_id=?`,
+          [options.localpart, options.deviceId],
+        );
+      }
+      for (const fact of cut.facts.filter(({ node }) => node === f.node.node)) {
+        await conn.execute('DELETE FROM authority_facts WHERE id=?', [fact.id]);
+      }
+    });
+    const grant = await f.fp.active();
+    const proof = await RestoreAuthorProof.sign(grant, 'e'.repeat(32), f.node);
+    for (
+      const db of [
+        edge,
+        await f.edge.server(),
+        await f.home.server(),
+        await f.home.tenant('logical.test'),
+      ]
+    ) {
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    }
+    const owner = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
+    await f.journal.receive('home', [owner]);
+    await f.owners.apply(f.journal, owner);
+    const early = await f.emit();
+    await f.journal.receive('home', [early]);
+    await f.receiver.apply(f.journal, early);
+    assertEquals(await lookupToken(f.et, live.accessToken), null);
+    await f.reverse.applyFromFacade(f.destination, f.bundle.id, reverse);
+    const auth = await f.emit();
+    await f.journal.receive('home', [auth]);
+    await f.receiver.apply(f.journal, auth);
+    assertEquals(
+      (await lookupToken(f.et, live.accessToken))?.device_id,
+      options.deviceId,
+      'same bearer works after restore',
+    );
+    for (const notify of ['poll', 'websocket']) {
+      const health = new AuthLinkHealth({ notify, pollseconds: 60 });
+      const connection = new AbortController();
+      try {
+        if (notify === 'websocket') {
+          health.connected(f.bundle.id, connection.signal);
+        }
+        const guarded = await f.guarded({
+          replicatecredentials: true,
+          allowstaleauth: false,
+          authmaxstalehours: 1,
+        }, health);
+        const { source, incarnation, stream, sequence, hash } = auth;
+        health.reconciliation()(
+          f.bundle.id,
+          [{
+            source,
+            incarnation,
+            stream,
+            head: { sequence, hash },
+          }],
+          Date.now(),
+          incarnation,
+        );
+        assertEquals(
+          (await lookupToken(guarded.tenant, live.accessToken))?.device_id,
+          options.deviceId,
+          `${notify} must admit the current restored auth cut`,
+        );
+      } finally {
+        connection.abort();
+      }
+    }
+    assertEquals(
+      await edge.query(
+        'SELECT incarnation FROM authority_devices WHERE localpart=? AND device_id=?',
+        [options.localpart, options.deviceId],
+      ),
+      [{ incarnation: creation }],
+    );
+    await assertRejects(
+      () => lookupToken(f.et, revoked.accessToken),
+      MatrixError,
+      'revoked',
+    );
+    await assertRejects(
+      () => lookupToken(f.ht, live.accessToken),
+      MatrixError,
+      'operation owner unavailable',
+    );
+    const refreshed = await consumeRefreshToken(f.et, live.refreshToken!);
+    assertEquals(
+      (await lookupToken(f.et, refreshed.accessToken))?.device_id,
+      options.deviceId,
+    );
+    assertEquals(
+      await edge.query(
+        "SELECT 1 AS revoked FROM authority_facts WHERE kind='revoke' AND json_extract(payload,'$.target')=?",
+        [liveHash],
+      ),
+      [{ revoked: 1 }],
+    );
+    const fresh = await f.emit();
+    await f.journal.receive('home', [fresh]);
+    await f.receiver.apply(f.journal, fresh);
+    await assertRejects(
+      () => lookupToken(f.et, live.accessToken),
+      MatrixError,
+      'revoked',
+    );
+    const declaration =
+      (fresh.payload as { signed: { body: AccountAuth } }).signed.body;
+    let recovery = 0;
+    await edge.tx(async (conn) => {
+      const query = conn.query.bind(conn);
+      conn.query = (sql, values) => {
+        if (
+          sql.includes('AND node=? AND incarnation=? ORDER BY refresh,hash')
+        ) recovery++;
+        return query(sql, values);
+      };
+      await publishAccountAuth(conn, {
+        ...declaration,
+        sourceCut: declaration.sourceCut + 1,
+        capturedMs: declaration.capturedMs + 1,
+      }, { ...fresh, sequence: fresh.sequence + 1 });
+    });
+    assertEquals(recovery, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('issuer recovery tracks exact revisions per issuer and extends legacy receipts', () => {
+  const issuer = { node: 'facade', incarnation: 'enrolled' };
+  const session = {
+    ...issuer,
+    localpart: 'alice',
+    deviceId: null,
+    deviceIncarnation: null,
+    barriers: [],
+    refresh: true,
+    accessHash: 'access',
+    nextHash: null,
+  };
+  const first = planIssuerRecovery('["refresh"]', issuer, [
+    { ...session, hash: 'refresh', revision: 2, nextHash: 'candidate' },
+    { ...session, hash: 'older', revision: 1 },
+    { ...session, hash: 'foreign', revision: 3, incarnation: 'other' },
+  ]);
+  assertEquals(first.attempt, new Map([['refresh', 2], ['older', 1]]));
+  assertEquals(first.receipt, '[["older",1],["refresh",2]]');
+  const replay = planIssuerRecovery(first.receipt, issuer, [
+    { ...session, hash: 'refresh', revision: 2, nextHash: 'candidate' },
+    { ...session, hash: 'older', revision: 1 },
+    { ...session, hash: 'refresh', revision: 1 },
+  ]);
+  assertEquals(replay.attempt.size, 0);
+  assertEquals(replay.receipt, first.receipt);
+});
+
+Deno.test('facade restore advances a recovered refresh predecessor when sealed rotation arrives', async () => {
+  const f = await reverseFixture();
+  try {
+    const deviceId = 'ROTATED';
+    const login = await loginUser(f.et, {
+      localpart: 'alice',
+      password: 'pw',
+      deviceId,
+      refresh: true,
+    });
+    const predecessor = await hashToken(login.refreshToken!);
+    const originalAccess = await hashToken(login.accessToken);
+    await f.reverse.applyFromFacade(
+      f.destination,
+      f.bundle.id,
+      await f.reverseEmit(),
+    );
+    const candidate = await consumeRefreshToken(f.et, login.refreshToken!);
+    const rotated = await f.reverseEmit();
+    const edge = await f.edge.tenant('logical.test');
+    await edge.tx(async (conn) => {
+      for (
+        const table of [
+          'refresh_tokens',
+          'access_tokens',
+          'session_authority',
+          'authority_devices',
+          'devices',
+        ]
+      ) {
+        await conn.execute(
+          `DELETE FROM ${table} WHERE localpart='alice' AND device_id=?`,
+          [deviceId],
+        );
+      }
+      await conn.execute(
+        `DELETE FROM authority_facts WHERE localpart='alice' AND
+         ((kind='revoke' AND json_extract(payload,'$.target')=?) OR json_extract(payload,'$.deviceId')=?)`,
+        [originalAccess, deviceId],
+      );
+    });
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'e'.repeat(32),
+      f.node,
+    );
+    for (
+      const db of [
+        edge,
+        await f.edge.server(),
+        await f.home.server(),
+        await f.home.tenant('logical.test'),
+      ]
+    ) {
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    }
+    const owner = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
+    await f.journal.receive('home', [owner]);
+    await f.owners.apply(f.journal, owner);
+    const applyAuth = async () => {
+      const record = await f.emit();
+      await f.journal.receive('home', [record]);
+      await f.receiver.apply(f.journal, record);
+    };
+    const held = () =>
+      edge.query(
+        'SELECT access_token,next_token FROM refresh_tokens WHERE token=?',
+        [predecessor],
+      );
+    await applyAuth();
+    assertEquals(await held(), [{
+      access_token: originalAccess,
+      next_token: null,
+    }]);
+
+    await f.reverse.applyFromFacade(f.destination, f.bundle.id, rotated);
+    await applyAuth();
+    assertEquals(await held(), [{
+      access_token: await hashToken(candidate.accessToken),
+      next_token: await hashToken(candidate.refreshToken),
+    }]);
+    assertEquals(
+      (await lookupToken(f.et, candidate.accessToken))?.device_id,
+      deviceId,
+    );
+    assertEquals(await held(), [], 'candidate use confirms the predecessor');
+    await applyAuth();
+    assertEquals(
+      await held(),
+      [],
+      'freshness cannot restore a confirmed predecessor',
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restored offline facade isolates new session facts without changing the issuer or issuing a wire ID', async () => {
+  const f = await reverseFixture();
+  try {
+    const edge = await f.edge.tenant('logical.test');
+    await loginUser(f.et, {
+      localpart: 'alice',
+      password: 'pw',
+      deviceId: 'ARCHIVED',
+      refresh: false,
+    });
+    const archived = (await f.capture()).facts.find(({ deviceId }) =>
+      deviceId === 'ARCHIVED'
+    )!;
+    assertEquals(archived.incarnation, f.node.incarnation);
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'c'.repeat(32),
+      f.node,
+    );
+    const home = await f.home.tenant('logical.test');
+    for (
+      const db of [edge, await f.edge.server(), home, await f.home.server()]
+    ) {
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    }
+    const wire = () =>
+      edge.query(
+        "SELECT * FROM device_stream_publications WHERE localpart='alice'",
+      );
+    const before = await wire();
+    const session = await loginUser(f.et, {
+      localpart: 'alice',
+      password: 'pw',
+      deviceId: 'OFFLINE',
+      refresh: true,
+    });
+    assertEquals(
+      (await lookupToken(f.et, session.accessToken))?.device_id,
+      'OFFLINE',
+    );
+    assertEquals(
+      await wire(),
+      before,
+      'no new federation ID without a fresh lane',
+    );
+    assertEquals(
+      await edge.query(
+        "SELECT stream_id,json_type(payload,'$.operation') AS operation FROM e2ee_changes WHERE localpart='alice' AND device_id='OFFLINE'",
+      ),
+      [{ stream_id: 0, operation: 'object' }],
+      'accepted change remains durable and available to the publication owner',
+    );
+    const digest = await hashToken(session.accessToken);
+    const cut = await f.capture();
+    const issued = cut.sessions.find(({ hash }) => hash === digest)!;
+    const creation = cut.facts.find(({ id }) =>
+      id === issued.deviceIncarnation
+    )!;
+    assertEquals(issued.incarnation, f.node.incarnation, 'issuer is enrolled');
+    assertEquals(creation.incarnation, proof.signed.body.incarnation);
+    const control = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
+    await f.journal.receive('home', [control]);
+    await f.owners.apply(f.journal, control);
+    const selection = await f.emit();
+    await f.journal.receive('home', [selection]);
+    await f.receiver.apply(f.journal, selection);
+    const record = await exportSessionAuthority(
+      f.edge,
+      f.et,
+      f.fp,
+      f.owners,
+      f.node,
+      'alice',
+    );
+    await f.destination.receive(f.node.node, [record]);
+    assertEquals(
+      await f.reverse.applyFromFacade(f.destination, f.bundle.id, record),
+      true,
+    );
+    const echoed = await home.tx((conn) =>
+      captureSessionAuthority(conn, 'alice')
+    );
+    assertEquals(echoed.facts.find(({ id }) => id === archived.id), archived);
+    assertEquals(echoed.facts.find(({ id }) => id === creation.id), creation);
+    assertEquals(echoed.sessions.find(({ hash }) => hash === digest), issued);
+    const auth = await f.emit();
+    await f.journal.receive('home', [auth]);
+    assertEquals(await f.receiver.apply(f.journal, auth), true);
+    const refreshed = await consumeRefreshToken(f.et, session.refreshToken!);
+    assertEquals(
+      (await lookupToken(f.et, refreshed.accessToken))?.device_id,
+      'OFFLINE',
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+async function activateFactAuthor(
+  f: Awaited<ReturnType<typeof reverseFixture>>,
+) {
+  const proof = await RestoreAuthorProof.sign(
+    await f.fp.active(),
+    'f'.repeat(32),
+    f.node,
+  );
+  for (const store of [f.edge, f.home]) {
+    for (
+      const db of [await store.server(), await store.tenant('logical.test')]
+    ) {
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    }
+  }
+  const control = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
+  await f.journal.receive('home', [control]);
+  await f.owners.apply(f.journal, control);
+  const auth = await f.emit();
+  await f.journal.receive('home', [auth]);
+  await f.receiver.apply(f.journal, auth);
+  return proof.signed.body.incarnation;
+}
+
+Deno.test('restored author isolation: to-device uses fresh fact IDs but the enrolled route owner', async () => {
+  const f = await reverseFixture();
+  try {
+    const edge = await f.edge.tenant('logical.test');
+    const login = (deviceId: string) =>
+      loginUser(f.et, {
+        localpart: 'alice',
+        password: 'pw',
+        deviceId,
+        refresh: false,
+      });
+    const send = async (txn: string, deviceId: string) => {
+      const device = await deviceIdentity(f.et, 'alice', deviceId);
+      await f.et.tx((tx) =>
+        tx.toDevice.send(
+          device,
+          'logical.test',
+          'm.room_key',
+          txn,
+          txn,
+          [{ user: '@alice:logical.test', id: deviceId, content: { txn } }],
+          config().e2ee,
+          { enabled: true, maxBytes: 65536 },
+        )
+      );
+    };
+    const capture = () =>
+      edge.tx((conn) => captureToDeviceOperations(conn, 'alice'));
+    await login('ARCHIVED');
+    await send('before', 'ARCHIVED');
+    const before = await capture();
+    const author = await activateFactAuthor(f);
+    await login('FRESH');
+    await send('after', 'FRESH');
+    const after = await capture();
+    assertEquals(
+      after.filter((fact) => fact.incarnation === f.node.incarnation),
+      before,
+    );
+    const fresh = after.filter((fact) => fact.incarnation === author);
+    assertEquals(fresh.map((fact) => fact.sequence), [1, 2, 3]);
+    const exporter = new ToDeviceOperations(f.edge, f.et, f.fp, f.node);
+    const records = await exporter.export('alice');
+    assertEquals(
+      records.map((r) =>
+        (r.payload as { body: { operation: unknown } }).body.operation
+      ),
+      [...before, ...fresh],
+    );
+    assertEquals(await exporter.export('alice'), []);
+    assertEquals(
+      await edge.query(
+        "SELECT COUNT(*) AS count FROM to_device_inbox WHERE device_id='FRESH'",
+      ),
+      [{ count: 1 }],
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restored author isolation: membership prepared work observes but never reuses its archived author', async () => {
+  const f = await reverseFixture();
+  try {
+    const server = await f.edge.server();
+    await publicationIdentity(server, f.node.node);
+    const userId = '@alice:logical.test', roomId = '!a:logical.test';
+    await server.execute(
+      `INSERT INTO prejoin_memberships(room_id,user_id,event_id,room_version,event_json,invite_room_state,origin,received_ms,status,seq,kind)
+       VALUES(?,?,'$before','10','{}','[]','remote.test',1,'pending',1,'invite')`,
+      [roomId, userId],
+    );
+    const observe = () =>
+      server.tx((conn) => recordMembershipOperation(conn, roomId, userId));
+    const capture = () =>
+      server.tx((conn) => membershipOperations(conn, userId));
+    await observe();
+    const [before] = await capture();
+    const author = await activateFactAuthor(f);
+    await server.execute(
+      "UPDATE prejoin_memberships SET status='rejected' WHERE room_id=? AND user_id=?",
+      [roomId, userId],
+    );
+    await observe();
+    const facts = await capture();
+    assertEquals(
+      facts.find((fact) => fact.operationId === before.operationId),
+      before,
+    );
+    const fresh = facts.find((fact) =>
+      fact.operationId !== before.operationId
+    )!;
+    assertEquals([fresh.incarnation, fresh.sequence], [author, 1]);
+    assertEquals(fresh.context, [{
+      source: before.source,
+      incarnation: before.incarnation,
+      sequence: before.sequence,
+    }]);
+    const exporter = new MembershipOperations(f.edge, f.et, f.fp, f.node);
+    const records = await exporter.export('alice');
+    assertEquals(
+      records.map((r) =>
+        (r.payload as { body: { operation: unknown } }).body.operation
+      ),
+      [before, fresh],
+    );
+    assertEquals(await exporter.export('alice'), []);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restored author isolation: device and signature facts keep their exact old basis and export both authors', async () => {
+  const f = await reverseFixture();
+  try {
+    const edge = await f.edge.tenant('logical.test');
+    const login = (deviceId: string) =>
+      loginUser(f.et, {
+        localpart: 'alice',
+        password: 'pw',
+        deviceId,
+        refresh: false,
+      });
+    const capture = () =>
+      edge.tx(async (conn) => ({
+        devices: await captureDeviceOperations(conn, 'alice'),
+        signatures: await captureSignatureOperations(conn, 'alice'),
+      }));
+    const signature = (value: string) =>
+      edge.tx((conn) =>
+        appendSignatureOperation(conn, 'alice', {
+          user: '@alice:logical.test',
+          id: 'ed25519:ARCHIVED',
+          json: { device_id: 'ARCHIVED' },
+          material: value,
+        }, [])
+      );
+    await login('ARCHIVED');
+    await signature('before');
+    const before = await capture();
+    const author = await activateFactAuthor(f);
+    await login('FRESH');
+    await signature('after');
+    const after = await capture();
+    for (const kind of ['devices', 'signatures'] as const) {
+      assertEquals(
+        after[kind].filter((fact) => fact.incarnation === f.node.incarnation),
+        before[kind],
+      );
+      assertEquals(
+        after[kind].some((fact) => fact.incarnation === author),
+        true,
+      );
+    }
+    const exporter = new DeviceOperations(f.edge, f.et, f.fp, f.node);
+    for (
+      const [records, facts] of [[
+        await exporter.export('alice'),
+        after.devices,
+      ], [await exporter.exportSignatures('alice'), after.signatures]] as const
+    ) {
+      assertEquals(
+        records.map((r) =>
+          (r.payload as { body: { operation: unknown } }).body.operation
+        ),
+        facts,
+      );
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restored facade publishes held device changes once on fresh home wire IDs', async () => {
+  const f = await reverseFixture();
+  let sender: ReturnType<typeof startSender> | undefined;
+  try {
+    const edge = await f.edge.tenant('logical.test');
+    const freshDevice = (deviceId: string) =>
+      loginUser(f.et, {
+        localpart: 'alice',
+        password: 'pw',
+        deviceId,
+        refresh: false,
+      });
+    await freshDevice('before-restore');
+    const frontier = async () =>
+      (await edge.query(
+        "SELECT stream_id FROM device_stream_frontier WHERE localpart='alice' ORDER BY stream_id",
+      )).map((row) => Number(row.stream_id));
+    const before = await frontier();
+    assertEquals(before.length > 0, true);
+    const edgeServer = await f.edge.server();
+    await projectTenant(f.edge, 'logical.test');
+    await edgeServer.execute(
+      'INSERT INTO device_subscriptions VALUES(?,?,1,1,?,?)',
+      ['@alice:logical.test', 'receiver.test', before.at(-1)!, before.at(-1)!],
+    );
+    const home = await f.home.tenant('logical.test');
+    const homeDevice = (deviceId: string) =>
+      loginUser(f.ht, {
+        localpart: 'alice',
+        password: 'pw',
+        deviceId,
+        refresh: false,
+      });
+    await homeDevice('home-before');
+
+    const grant = await f.fp.active();
+    const restore = async (epoch: string) => {
+      const proof = await RestoreAuthorProof.sign(grant, epoch, f.node);
+      for (
+        const db of [
+          edge,
+          await f.edge.server(),
+          await f.home.server(),
+          await f.home.tenant('logical.test'),
+        ]
+      ) {
+        await db.tx((conn) => activateRestoreAuthor(conn, proof));
+      }
+    };
+    const reconnect = async (owner = f.owners) => {
+      const record = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
+      await f.journal.receive('home', [record]);
+      return await owner.apply(f.journal, record);
+    };
+    await restore('c'.repeat(32));
+    await freshDevice('held-one');
+    await freshDevice('held-two');
+    assertEquals(await frontier(), before);
+    await projectTenant(f.edge, 'logical.test');
+    const original = await edge.query(
+      "SELECT * FROM e2ee_changes WHERE device_id IN ('held-one','held-two') ORDER BY pos",
+    );
+    assertEquals(original.map((row) => Number(row.stream_id)), [0, 0]);
+    const published = async () =>
+      (await (await f.edge.server()).query(
+        "SELECT device_id,stream_id,payload FROM device_changes WHERE device_id IN ('held-one','held-two','held-next') ORDER BY seq",
+      )).map((row) => ({
+        device: String(row.device_id),
+        stream: Number(row.stream_id),
+        prev: JSON.parse(String(row.payload)).wire.prevIds as number[],
+      }));
+    assertEquals(await published(), []);
+    assertEquals(await edgeServer.query('SELECT source FROM edu_outbox'), []);
+
+    const interrupted = new OwnerControls(
+      edgeServer,
+      edge,
+      f.fp,
+      f.node,
+      () => {
+        throw new Error('lost ownership apply ACK');
+      },
+    );
+    await assertRejects(
+      () => reconnect(interrupted),
+      Error,
+      'lost ownership apply ACK',
+    );
+    assertEquals(
+      await reconnect(),
+      true,
+      'same record can ACK the already released range',
+    );
+    await projectTenant(f.edge, 'logical.test');
+    const [one, two] = await published();
+    assertEquals(one?.device, 'held-one', 'first held change is published');
+    assertEquals(two?.device, 'held-two');
+    assertEquals(one.prev, before);
+    assertEquals(two.prev, [one.stream]);
+    assertEquals(one.stream % 2, 1);
+    assertEquals(two.stream > one.stream && two.stream % 2 === 1, true);
+    const [range] = await home.query(
+      'SELECT first_id,last_id FROM device_stream_ranges',
+    );
+    assertEquals(
+      one.stream >= Number(range.first_id) &&
+        two.stream <= Number(range.last_id),
+      true,
+    );
+    await homeDevice('home-after');
+    assertEquals(
+      Number(
+        (await home.query(
+          "SELECT value FROM user_device_stream WHERE localpart='alice'",
+        ))[0].value,
+      ) > Number(range.last_id),
+      true,
+      'uncorrelated home allocation skips the entire durable reservation',
+    );
+    const delivered = Promise.withResolvers<void>();
+    const dispatched: unknown[] = [];
+    sender = startSender({
+      store: f.edge,
+      signer: f.node.signer(),
+      dispatch: (envelope) => {
+        dispatched.push(...JSON.parse(envelope.body).edus);
+        return Promise.resolve({ pdus: {} });
+      },
+      onDelivered: () => {
+        delivered.resolve();
+        return Promise.resolve();
+      },
+    });
+    sender.wake('receiver.test');
+    await bounded(delivered.promise);
+    await sender.stop();
+    sender = undefined;
+    assertEquals(
+      dispatched,
+      [one, two].map(({ device, stream, prev }) => ({
+        edu_type: 'm.device_list_update',
+        content: {
+          user_id: '@alice:logical.test',
+          device_id: device,
+          stream_id: stream,
+          prev_id: prev,
+        },
+      })),
+    );
+    assertEquals(
+      await edge.query(
+        'SELECT * FROM e2ee_changes WHERE pos IN (?,?) ORDER BY pos',
+        [
+          original[0].pos,
+          original[1].pos,
+        ],
+      ),
+      original,
+    );
+    assertEquals(await reconnect(), false);
+    await projectTenant(f.edge, 'logical.test');
+    assertEquals(await published(), [one, two]);
+    assertEquals(await edgeServer.query('SELECT source FROM edu_outbox'), []);
+
+    await restore('d'.repeat(32));
+    await freshDevice('held-next');
+    assertEquals(await frontier(), [two.stream]);
+    assertEquals(await reconnect(), true);
+    await projectTenant(f.edge, 'logical.test');
+    const all = await published();
+    assertEquals(all.slice(0, 2), [one, two]);
+    assertEquals(all.length, 3);
+    assertEquals(all[2].prev, [two.stream]);
+    assertEquals(all[2].stream > two.stream && all[2].stream % 2 === 1, true);
+  } finally {
+    await sender?.stop();
     await f.close();
   }
 });

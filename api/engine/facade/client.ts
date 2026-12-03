@@ -11,6 +11,10 @@ import type {
 import { type NoticeHead, noticeHeads, sseMessages } from './notices.ts';
 import type { Pairings } from './pairing.ts';
 import {
+  RestoreAuthorProof,
+  type RestoreGeneration,
+} from './restore-author.ts';
+import {
   BACKUP_DELTA_CAPABILITY,
   type Capability,
   type Cut,
@@ -19,8 +23,11 @@ import {
   DOMAIN_OPERATION_V2_CAPABILITY,
   type DomainReaderVersion,
   EGRESS_NEVER_GRANTED_CAPABILITY,
+  FACADE_RESTORE_CAPABILITY,
+  hasCapability,
   integer,
   isRoamingStream,
+  journalIncarnation,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
   LINK_VERSION,
@@ -64,6 +71,8 @@ export type Hello = {
   incoming: Heads[];
   outgoing: Heads[];
   exportAcks: Heads[];
+  restore?: RestoreGeneration;
+  sealed?: (Heads & { head: Cut })[];
   mediaCopy?: true;
   mediaWants?: true;
   roaming?: true;
@@ -103,6 +112,10 @@ export async function openJournalClient(
   id: string,
   tls: LinkTls,
   readers: readonly Capability[] = LINK_SUPPORTED,
+  installRestore?: (
+    proof: RestoreAuthorProof,
+    archives: readonly RestoreAuthorProof[],
+  ) => Promise<void>,
 ): Promise<JournalClient> {
   const peer = await pairings.connection(id);
   if (peer.state !== 'paired' || !peer.grant) {
@@ -135,6 +148,46 @@ export async function openJournalClient(
         );
       }
     },
+    async (confirm, signal, raw, archived, sealed) => {
+      if (raw === undefined) {
+        await pairings.assertRestore(id, undefined);
+        return;
+      }
+      const archives = await Promise.all(
+        list(archived).map((entry) =>
+          RestoreAuthorProof.verify(peer.grant!, entry)
+        ),
+      );
+      const live = object(object(raw).body).incarnation;
+      const allowed = new Set([transcript.incarnation]);
+      for (const archive of archives) {
+        const alias = archive.signed.body.incarnation;
+        if (alias === live || allowed.has(alias)) {
+          throw new LinkError('LINK_DIVERGED', 'duplicate restore author');
+        }
+        allowed.add(alias);
+      }
+      for (const entry of noticeHeads(sealed)) {
+        if (
+          entry.source !== peer.context.node ||
+          !allowed.has(entry.incarnation) ||
+          entry.head.sequence === 0
+        ) {
+          throw new LinkError('LINK_DIVERGED', 'invalid sealed facade stream');
+        }
+      }
+      const proof = await pairings.admitRestore(
+        id,
+        peer.grant!,
+        raw,
+        confirm,
+        archives,
+        signal,
+      );
+      await installRestore?.(proof, archives);
+      const { epoch, incarnation } = proof.signed.body;
+      return { epoch, incarnation };
+    },
     tlsBinding(peer.grant),
     readers,
   );
@@ -145,6 +198,8 @@ export class JournalClient {
   #domainReaderVersion?: DomainReaderVersion;
   #deviceFallback = false;
   #egressNeverGranted = false;
+  #generation?: RestoreGeneration;
+  #admitting: Promise<unknown> = Promise.resolve();
   #managedTls?: TlsProfile;
 
   get egressNeverGranted(): boolean {
@@ -169,6 +224,13 @@ export class JournalClient {
       revision: number;
     },
     private readonly authorized: () => Promise<void>,
+    private readonly admitRestore?: (
+      confirm: (generation: RestoreGeneration) => Promise<string>,
+      signal?: AbortSignal,
+      raw?: unknown,
+      archived?: unknown,
+      sealed?: unknown,
+    ) => Promise<RestoreGeneration | void>,
     private readonly managedBinding?: TlsBinding,
     private readonly readers: readonly Capability[] = LINK_SUPPORTED,
   ) {}
@@ -212,11 +274,23 @@ export class JournalClient {
     return value;
   }
 
-  private stream(raw: unknown, home: boolean): Stream {
+  private stream(
+    raw: unknown,
+    home: boolean,
+    generation?: RestoreGeneration,
+    seal?: Cut,
+  ): Stream {
     const stream = streamOf(raw);
     if (
       stream.source !== (home ? 'home' : this.peer.node) ||
-      stream.incarnation !== (home ? this.peer.pairing : this.peer.incarnation)
+      (seal && isRoamingStream(stream)) ||
+      ((!seal || !generation || home) &&
+        stream.incarnation !==
+          journalIncarnation(
+            stream,
+            home ? this.peer.pairing : this.peer.incarnation,
+            generation?.incarnation,
+          ))
     ) {
       throw new LinkError(
         'LINK_IDENTITY_MISMATCH',
@@ -231,22 +305,33 @@ export class JournalClient {
     route: string,
     fields: Record<string, unknown> | undefined,
     signal?: AbortSignal,
+    generation?: RestoreGeneration,
     stream?: Stream,
   ) {
     await this.authorized();
     const roaming = stream !== undefined && isRoamingStream(stream);
-    const envelope = roaming || route === 'hello' || route === 'notices'
-      ? this.journalEnvelope()
-      : this.envelope();
-    if (roaming) {
-      if (!supportsRoaming(this.readers)) {
-        throw new LinkError(
-          'LINK_CAPABILITY_MISMATCH',
-          'roaming reader unavailable',
-        );
-      }
-      envelope.required = [...LINK_CAPABILITIES, ROAMING_CAPABILITY];
+    if (roaming && !supportsRoaming(this.readers)) {
+      throw new LinkError(
+        'LINK_CAPABILITY_MISMATCH',
+        'roaming reader unavailable',
+      );
     }
+    const required = [...new Map([
+      ...(fields?.required as Capability[] | undefined ?? LINK_CAPABILITIES),
+      ...(roaming ? [ROAMING_CAPABILITY] : []),
+      ...(generation ? [FACADE_RESTORE_CAPABILITY] : []),
+    ].map((cap) => [`${cap.type}/${cap.version}`, cap])).values()];
+    const envelope = {
+      ...(roaming || route === 'hello' || route === 'notices'
+        ? this.journalEnvelope()
+        : this.envelope()),
+      ...fields,
+      ...(route === 'hello' && this.admitRestore
+        ? { offered: [FACADE_RESTORE_CAPABILITY] }
+        : {}),
+      ...(generation ? { restoreEpoch: generation.epoch } : {}),
+      required,
+    };
     const response = await this.wire.fetch(
       LINK_PREFIX + route,
       fields
@@ -254,7 +339,7 @@ export class JournalClient {
           method: 'POST',
           signal,
           headers: { 'content-type': 'application/json' },
-          body: canonicalJson({ ...envelope, ...fields }),
+          body: canonicalJson(envelope),
         }
         : {
           signal,
@@ -274,6 +359,7 @@ export class JournalClient {
       );
     }
     const value = this.response(raw);
+    if (route !== 'hello') this.checkGeneration(value, generation);
     if (roaming && !supportsRoaming(value.required)) {
       throw new LinkError(
         'LINK_CAPABILITY_MISMATCH',
@@ -281,6 +367,16 @@ export class JournalClient {
       );
     }
     return value;
+  }
+
+  private checkGeneration(
+    value: Record<string, unknown>,
+    generation?: RestoreGeneration,
+  ) {
+    if (
+      value.restoreEpoch !== generation?.epoch ||
+      hasCapability(value.required, FACADE_RESTORE_CAPABILITY) !== !!generation
+    ) throw new LinkError('LINK_DIVERGED', 'wrong restore response epoch');
   }
 
   async exchangeTls(
@@ -362,9 +458,39 @@ export class JournalClient {
 
   async hello(signal?: AbortSignal): Promise<Hello> {
     const value = await this.call('hello', undefined, signal);
+    const revision = integer(value.revision, 1);
+    if (revision < this.peer.revision) {
+      throw new LinkError('LINK_DIVERGED', 'regressing control revision');
+    }
+    const install = this.#admitting.then(async () => {
+      signal?.throwIfAborted();
+      const raw = value.restoreAuthor;
+      if (
+        raw !== undefined && (
+          !this.admitRestore || revision !== this.peer.revision ||
+          !hasCapability(value.required, FACADE_RESTORE_CAPABILITY) ||
+          object(object(raw).body).epoch !== value.restoreEpoch
+        )
+      ) throw new LinkError('LINK_DIVERGED', 'invalid restore offer');
+      if (raw === undefined) this.checkGeneration(value);
+      const result = await this.admitRestore?.(
+        async (generation) =>
+          text(
+            (await this.call('notices', undefined, signal, generation))
+              .restoreEpoch,
+          ),
+        signal,
+        raw,
+        value.archivedAuthors,
+        value.sealed,
+      ) || undefined;
+      return this.#generation = result;
+    });
+    this.#admitting = install.catch(() => {});
+    const restore = await install;
     const heads = (raw: unknown, home: boolean): Heads[] => {
       const entries = list(raw).map((entry) => ({
-        ...this.stream(entry, home),
+        ...this.stream(entry, home, restore),
         ...cuts(entry),
       }));
       if (
@@ -375,10 +501,6 @@ export class JournalClient {
       }
       return entries;
     };
-    const revision = integer(value.revision, 1);
-    if (revision < this.peer.revision) {
-      throw new LinkError('LINK_DIVERGED', 'regressing control revision');
-    }
     const supported = value.supported === undefined
       ? []
       : list(value.supported);
@@ -398,6 +520,16 @@ export class JournalClient {
       );
     const hello = {
       revision,
+      ...(restore
+        ? {
+          restore,
+          sealed: list(value.sealed).map((entry) => ({
+            ...streamOf(entry),
+            ...cuts(entry),
+            head: cutOf(object(entry).head),
+          })),
+        }
+        : {}),
       scopes: list(value.scopes).map(text),
       incoming: negotiatedHeads(value.incoming, true),
       outgoing: negotiatedHeads(value.outgoing, false),
@@ -574,20 +706,24 @@ export class JournalClient {
     stream: Stream,
     after: number,
     signal?: AbortSignal,
+    generation?: RestoreGeneration,
+    seal?: Cut,
   ): Promise<Page> {
-    this.stream(stream, false);
+    this.stream(stream, false, generation, seal);
     const value = await this.call(
       'records?stream=' + encodeURIComponent(canonicalJson(streamOf(stream))) +
-        '&after=' + integer(after),
+        '&after=' + integer(after) +
+        (seal ? '&seal=' + encodeURIComponent(canonicalJson(cutOf(seal))) : ''),
       undefined,
       signal,
+      generation,
       stream,
     );
     const page = object(value.page);
     const records = list(page.records).map((raw) => {
       const record = recordOf(raw);
       if (
-        canonicalJson(this.stream(record, false)) !==
+        canonicalJson(this.stream(record, false, generation, seal)) !==
           canonicalJson(streamOf(stream))
       ) {
         throw new LinkError(
@@ -601,6 +737,7 @@ export class JournalClient {
     const head = cutOf(page.head);
     if (
       head.sequence < after ||
+      (seal && canonicalJson(head) !== canonicalJson(seal)) ||
       records.some((record) => record.sequence > head.sequence)
     ) {
       throw new LinkError('LINK_DIVERGED', 'page exceeds source head');
@@ -614,14 +751,14 @@ export class JournalClient {
     after: Cut,
     signal?: AbortSignal,
     head?: Cut,
+    generation?: RestoreGeneration,
   ): Promise<Acknowledgement> {
-    this.stream(stream, true);
+    this.stream(stream, true, generation);
     const value = await this.call(
       'records',
       {
         required: [...new Map([
           ...LINK_CAPABILITIES,
-          ...(isRoamingStream(stream) ? [ROAMING_CAPABILITY] : []),
           ...records.map(recordOf).map(({ type, version }) => ({
             type,
             version,
@@ -633,6 +770,7 @@ export class JournalClient {
         ...(head ? { head: cutOf(head) } : {}),
       },
       signal,
+      generation,
       stream,
     );
     return acknowledgement(value.ack);
@@ -642,12 +780,15 @@ export class JournalClient {
     stream: Stream,
     ack: Acknowledgement,
     signal?: AbortSignal,
+    generation?: RestoreGeneration,
+    seal?: Cut,
   ): Promise<Cuts> {
-    this.stream(stream, false);
+    this.stream(stream, false, generation, seal);
     const value = await this.call(
       'ack',
-      { stream: streamOf(stream), ...ack },
+      { stream: streamOf(stream), ...ack, ...(seal ? { seal } : {}) },
       signal,
+      generation,
       stream,
     );
     const confirmed = cuts(value.ack);
@@ -663,16 +804,21 @@ export class JournalClient {
     return confirmed;
   }
 
-  private heads(raw: unknown): NoticeHead[] {
+  private heads(raw: unknown, generation?: RestoreGeneration): NoticeHead[] {
     const value = this.response(raw);
+    this.checkGeneration(value, generation);
     return noticeHeads(value.heads).map((entry) => ({
-      ...this.stream(entry, entry.source === 'home'),
+      ...this.stream(entry, entry.source === 'home', generation),
       head: entry.head,
     }));
   }
 
   async poll(signal?: AbortSignal): Promise<NoticeHead[]> {
-    return this.heads(await this.call('notices', undefined, signal));
+    const generation = this.#generation;
+    return this.heads(
+      await this.call('notices', undefined, signal, generation),
+      generation,
+    );
   }
 
   async *notices(
@@ -680,8 +826,17 @@ export class JournalClient {
     signal: AbortSignal,
   ): AsyncGenerator<NoticeHead[]> {
     await this.authorized();
+    const generation = this.#generation;
     const headers = {
-      'x-communico-link': canonicalJson(this.journalEnvelope()),
+      'x-communico-link': canonicalJson({
+        ...this.journalEnvelope(),
+        ...(generation
+          ? {
+            required: [...LINK_CAPABILITIES, FACADE_RESTORE_CAPABILITY],
+            restoreEpoch: generation.epoch,
+          }
+          : {}),
+      }),
     };
     if (mode === 'websocket') {
       const body = await this.wire.websocket(LINK_PREFIX + 'notices', {
@@ -690,7 +845,7 @@ export class JournalClient {
       });
       for await (const message of body) {
         await this.authorized();
-        yield this.heads(JSON.parse(message));
+        yield this.heads(JSON.parse(message), generation);
       }
     } else {
       const response = await this.wire.fetch(LINK_PREFIX + 'notices', {
@@ -711,7 +866,7 @@ export class JournalClient {
       }
       for await (const message of sseMessages(response.body)) {
         await this.authorized();
-        yield this.heads(JSON.parse(message));
+        yield this.heads(JSON.parse(message), generation);
       }
     }
   }

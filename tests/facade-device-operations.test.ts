@@ -6,8 +6,10 @@ import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { registerUser } from '#engine/tenant/users.ts';
 import {
   deleteDevices,
+  deviceById,
   getDevice,
   listDevices,
+  renameDevice,
   updateDeviceName,
   upsertDevice,
 } from '#engine/tenant/devices.ts';
@@ -16,9 +18,17 @@ import {
   type DeviceOperation,
 } from '#engine/tenant/device-source.ts';
 import {
+  deviceCreationConflictPredecessors,
+  mergeDeviceFacts,
+} from '#engine/tenant/device-fact-merge.ts';
+import {
   activateTenantAuthority,
+  type AuthorityFact,
   captureSessionAuthority,
+  deviceRegistryMerge,
   installSessionAuthority,
+  registryDevice,
+  routingDeviceCreations,
 } from '#engine/tenant/session-authority.ts';
 import * as operations from '#engine/tenant/device-operations.ts';
 import { config } from '#engine/config.ts';
@@ -27,6 +37,11 @@ import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { whois } from '#engine/tenant/whois.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { IngressAuthority } from '#engine/tenant/ingress.ts';
+import {
+  activateRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
+import { fixture as pairedFixture } from './support/facade-device-link-fixture.ts';
 
 const expected = {
   source: 'edge',
@@ -76,6 +91,174 @@ function rehash(op: DeviceOperation): DeviceOperation {
     payloadHash: createHash('sha256').update(canonicalJson(body)).digest('hex'),
   };
 }
+
+Deno.test('restored device registry and wildcard use causal successors, not archived sequence numbers', async () => {
+  const f = await fixture('home');
+  try {
+    await f.db.tx(async (conn) => {
+      const device = (node: string, incarnation: string, seq: number) => ({
+        id: canonicalJson([node, incarnation, seq]),
+        node,
+        incarnation,
+        seq,
+        localpart: 'alice',
+        kind: 'device' as const,
+        deviceId: 'PHONE',
+      });
+      const archived = device('edge', 'edge-store', 40);
+      const restored = {
+        ...device('edge', 'restore-00000000000000000000000000000001', 11),
+        predecessors: [archived.id],
+      };
+      const home = { ...device('home', 'home-store', 1), predecessors: [] };
+      const retain = (fact: AuthorityFact) =>
+        conn.execute(
+          'INSERT INTO authority_facts VALUES(?,?,?,?,?,?,?)',
+          [
+            fact.id,
+            fact.node,
+            fact.incarnation,
+            fact.seq,
+            fact.localpart,
+            fact.kind,
+            canonicalJson(fact),
+          ],
+        );
+      await retain(restored);
+      await retain(archived);
+      assertEquals(
+        (await registryDevice(conn, 'alice', 'PHONE'))?.id,
+        restored.id,
+      );
+      assertEquals(
+        (await routingDeviceCreations(conn, 'alice')).map(({ id }) => id),
+        [restored.id],
+      );
+      await retain(home);
+      assertEquals((await registryDevice(conn, 'alice', 'PHONE'))?.id, home.id);
+      assertEquals(
+        (await routingDeviceCreations(conn, 'alice')).map(({ id }) => id),
+        [home.id],
+      );
+      assertEquals(
+        (await deviceRegistryMerge(conn, 'alice', 'PHONE')).conflicts,
+        [
+          { fact: restored, reason: 'concurrent-home-wins' },
+        ],
+      );
+      assertEquals(
+        (await conn.query('SELECT payload FROM authority_facts WHERE id=?', [
+          restored.id,
+        ]))[0]?.payload,
+        canonicalJson(restored),
+      );
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('conflict resolution requires home and complete competing roots without a winner', () => {
+  const root = (id: string, seq: number, node = 'edge') => ({
+    id,
+    seq,
+    node,
+    incarnation: `${node}-store`,
+    predecessors: [] as string[],
+  });
+  const roots = [root('b', 1), root('a', 2)];
+  const unresolved = mergeDeviceFacts(roots);
+  assertEquals(deviceCreationConflictPredecessors('home', unresolved), [
+    'a',
+    'b',
+  ]);
+  assertEquals(deviceCreationConflictPredecessors('edge', unresolved), null);
+  const incomplete = mergeDeviceFacts([
+    ...roots,
+    { ...root('pending', 3), predecessors: ['b', 'missing'] },
+  ]);
+  assert(incomplete.pending);
+  assertEquals(incomplete.frontier, unresolved.frontier);
+  assertEquals(deviceCreationConflictPredecessors('home', incomplete), null);
+  assertEquals(
+    deviceCreationConflictPredecessors('home', mergeDeviceFacts([])),
+    null,
+  );
+  const assigned = mergeDeviceFacts([...roots, root('c', 1, 'home')]);
+  assertEquals(deviceCreationConflictPredecessors('home', assigned), null);
+});
+
+Deno.test('only fresh home device creation resolves a complete unresolved frontier', async () => {
+  const home = await fixture('home'), edge = await fixture('edge');
+  try {
+    const facts = [1, 2].map((seq): AuthorityFact => ({
+      id: canonicalJson(['edge', 'edge-store', seq]),
+      node: 'edge',
+      incarnation: 'edge-store',
+      seq,
+      localpart: 'alice',
+      kind: 'device',
+      deviceId: 'PHONE',
+      predecessors: [],
+    }));
+    for (const { db } of [home, edge]) {
+      await db.tx(async (conn) => {
+        await installSessionAuthority(conn, 'alice', { facts, sessions: [] });
+        assertEquals(await registryDevice(conn, 'alice', 'PHONE'), null);
+        assertEquals(await routingDeviceCreations(conn, 'alice'), []);
+        assertEquals(await deviceById(conn, 'PHONE', 'alice'), null);
+      });
+      const blocked = await assertRejects(
+        () => db.tx((conn) => renameDevice(conn, 'PHONE', 'alice', 'rename')),
+        MatrixError,
+      );
+      assertEquals(blocked.status, 503);
+    }
+    const blocked = await assertRejects(
+      () => upsertDevice(edge.tenant, 'alice', 'PHONE', 'facade'),
+      MatrixError,
+    );
+    assertEquals(blocked.status, 503);
+
+    await upsertDevice(home.tenant, 'alice', 'PHONE', 'home resolution');
+    const resolution = await home.db.tx(async (conn) => {
+      const { winner, pending } = await deviceRegistryMerge(
+        conn,
+        'alice',
+        'PHONE',
+      );
+      assert(!pending);
+      assert(winner);
+      assertEquals(winner.node, 'home');
+      assertEquals(winner.predecessors, facts.map(({ id }) => id).sort());
+      assertEquals(
+        (await routingDeviceCreations(conn, 'alice')).map(({ id }) => id),
+        [winner.id],
+      );
+      assertEquals(
+        (await deviceById(conn, 'PHONE', 'alice'))?.display_name,
+        'home resolution',
+      );
+      const held = (await captureSessionAuthority(conn, 'alice')).facts;
+      for (const fact of facts) {
+        assertEquals(held.find(({ id }) => id === fact.id), fact);
+      }
+      return winner;
+    });
+    await edge.db.tx(async (conn) => {
+      await installSessionAuthority(conn, 'alice', {
+        facts: [resolution],
+        sessions: [],
+      });
+      assertEquals(await registryDevice(conn, 'alice', 'PHONE'), resolution);
+      assertEquals(await deviceById(conn, 'PHONE', 'alice'), null);
+    });
+  } finally {
+    await home.close();
+    await edge.close();
+  }
+});
+
 async function setup() {
   const home = await fixture('home'), edge = await fixture('edge');
   await upsertDevice(home.tenant, 'alice', 'LAN', 'home device');
@@ -119,6 +302,143 @@ async function setup() {
     },
   };
 }
+
+Deno.test('restored public device update supersedes its exact archived predecessor', async () => {
+  const f = await pairedFixture();
+  try {
+    const home = await f.home.tenant('logical.test');
+    const edge = await f.edge.tenant('logical.test');
+    await upsertDevice(f.et, 'alice', 'PHONE', 'original');
+    await updateDeviceName(f.et, 'alice', 'PHONE', 'archived name');
+    const authority = await edge.tx((conn) =>
+      captureSessionAuthority(conn, 'alice')
+    );
+    await home.tx((conn) => installSessionAuthority(conn, 'alice', authority));
+    const archived = await edge.tx(async (conn) =>
+      (await captureDeviceOperations(conn, 'alice')).filter((op) =>
+        op.deviceId === 'PHONE'
+      )
+    );
+    assertEquals(archived.length, 2);
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      '1'.repeat(32),
+      f.node,
+    );
+    const incarnation = proof.signed.body.incarnation;
+    await edge.tx((conn) => activateRestoreAuthor(conn, proof));
+    await updateDeviceName(f.et, 'alice', 'PHONE', 'restored name');
+    const restored = await edge.tx(async (conn) => {
+      const op = (await captureDeviceOperations(conn, 'alice')).find((op) =>
+        op.deviceId === 'PHONE' && op.incarnation === incarnation
+      );
+      assert(op);
+      return op;
+    });
+    assertEquals(restored.predecessors, [archived[1].operationId]);
+    const accept = (op: DeviceOperation) =>
+      home.tx((conn) =>
+        operations.importDeviceOperation(conn, op, {
+          source: f.node.node,
+          incarnation: op.incarnation,
+          localpart: 'alice',
+        })
+      );
+    const refused = await assertRejects(() => accept(restored), MatrixError);
+    assertEquals(refused.status, 409);
+    assertEquals(refused.message, 'M_UNKNOWN: device operation collision');
+    await home.tx((conn) => activateRestoreAuthor(conn, proof));
+    await accept(restored);
+    const phone = () =>
+      home.tx(async (conn) =>
+        (await operations.publicDeviceValues(conn, 'alice')).find((op) =>
+          op.deviceId === 'PHONE'
+        )
+      );
+    assertEquals(await phone(), undefined);
+    for (const op of [...archived].reverse()) await accept(op);
+    assertEquals((await phone())?.operationId, restored.operationId);
+    assertEquals((await phone())?.value?.displayName, 'restored name');
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore review: public device reads wait for the missing value predecessor', async () => {
+  const f = await setup();
+  try {
+    const predecessor = f.captured[0], latest = f.captured.at(-1)!;
+    const successor = rehash({
+      ...latest,
+      predecessors: [predecessor.operationId],
+    });
+    await f.home.db.tx(async (conn) => {
+      await installSessionAuthority(conn, 'alice', f.facts);
+      await operations.importDeviceOperation(conn, successor, expected);
+    });
+    await f.home.db.tx(async (conn) => {
+      assert(
+        !(await operations.publicDeviceValues(conn, 'alice')).some((d) =>
+          d.deviceId === 'PHONE'
+        ),
+      );
+      for (
+        const read of [
+          operations.publicDeviceMetadata,
+          operations.publicDeviceKeys,
+        ]
+      ) {
+        const error = await assertRejects(
+          () => read(conn, 'alice'),
+          MatrixError,
+        );
+        assertEquals(error.status, 503);
+      }
+      await operations.importDeviceOperation(conn, predecessor, expected);
+      assert(
+        (await operations.publicDeviceMetadata(conn, 'alice'))?.some((d) =>
+          d.device_id === 'PHONE'
+        ),
+      );
+      assert(
+        (await operations.publicDeviceKeys(conn, 'alice'))?.some((d) =>
+          d.device_id === 'PHONE'
+        ),
+      );
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore review: session installation needs the combined device predecessor graph', async () => {
+  const f = await setup();
+  try {
+    const predecessor = f.facts.facts.find(({ kind }) => kind === 'device')!;
+    const seq = Math.max(...f.facts.facts.map(({ seq }) => seq)) + 1;
+    const successor = {
+      ...predecessor,
+      id: canonicalJson([predecessor.node, predecessor.incarnation, seq]),
+      seq,
+      predecessors: [predecessor.id],
+    };
+    const partial = { facts: [successor], sessions: [] };
+    await assertRejects(() =>
+      f.home.db.tx((conn) => installSessionAuthority(conn, 'alice', partial))
+    );
+    await f.home.db.tx(async (conn) => {
+      assertEquals(await registryDevice(conn, 'alice', 'PHONE'), null);
+      await installSessionAuthority(conn, 'alice', f.facts);
+      await installSessionAuthority(conn, 'alice', partial);
+      assertEquals(
+        (await registryDevice(conn, 'alice', 'PHONE'))?.id,
+        successor.id,
+      );
+    });
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('F2 public device owner retains immutable operations without importing execution authority', async () => {
   const f = await setup();

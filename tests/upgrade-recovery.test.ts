@@ -8,6 +8,7 @@ import { lookupAlias } from '#engine/server/aliases.ts';
 import { join, leave } from '#engine/client/membership.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { withRoomLock } from '#engine/room/lock.ts';
+import { completionService } from '#engine/server/completion.ts';
 
 for (const kind of ['tombstone', 'power'] as const) {
   Deno.test(`upgrade conditional ${kind} write preserves a competing state update`, async () => {
@@ -35,9 +36,10 @@ for (const kind of ['tombstone', 'power'] as const) {
         ...original,
         users: { [user.user_id]: 100, [moderator]: 50 },
       });
-      const room = app.store.room.bind(app.store);
+      const completion = completionService(app.store);
+      const complete = completion.complete;
       const execute = app.server.execute.bind(app.server);
-      let armed = false, opens = 0, injected = false;
+      let armed = false, injected = false;
       app.server.execute = async (sql, values) => {
         const result = await execute(sql, values);
         if (
@@ -46,11 +48,11 @@ for (const kind of ['tombstone', 'power'] as const) {
         ) armed = true;
         return result;
       };
-      app.store.room = async (id, options) => {
-        // The first open starts the conditional action. Its next room open
-        // is either a separate stale-read/write gap, or post-commit repair
-        // when the action is atomic. Inject outside either room transaction.
-        if (armed && id === old.roomId && ++opens === 2) {
+      completion.complete = async (self, target, signal) => {
+        // Compete after the conditional commit releases the mutation lock, but
+        // before the upgrade proceeds. Do not stall a shared completion open
+        // that the competing write itself needs to finish.
+        if (armed && target.roomId === old.roomId) {
           armed = false;
           injected = true;
           if (kind === 'tombstone') {
@@ -82,7 +84,7 @@ for (const kind of ['tombstone', 'power'] as const) {
             );
           }
         }
-        return await room(id, options);
+        return await complete.call(completion, self, target, signal);
       };
       let failure: unknown;
       try {
@@ -90,10 +92,10 @@ for (const kind of ['tombstone', 'power'] as const) {
       } catch (error) {
         failure = error;
       } finally {
-        app.store.room = room;
+        completion.complete = complete;
         app.server.execute = execute;
       }
-      assertEquals(injected, true, 'fixture missed the read/write gap');
+      assertEquals(injected, true, 'fixture missed the conditional commit');
       const state = await stateAtSeq(old.roomId, null);
       if (kind === 'tombstone') {
         assertEquals(

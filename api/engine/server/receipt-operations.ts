@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { domainOf } from '#engine/ids.ts';
 import type { Conn } from '#engine/store/db.ts';
+import { localAuthorIncarnation } from '#engine/facade/restore-author.ts';
 import {
   type DomainHistoryProof,
   requireDomainSources,
@@ -166,6 +167,10 @@ async function control(conn: Conn) {
     server: String(body.server),
     nodes: body.nodes as { node: string; incarnation: string }[],
     node: String(row.node),
+    grant: {
+      pairing: String(body.pairing),
+      grantRevision: Number(body.grantRevision),
+    },
   };
 }
 
@@ -195,6 +200,7 @@ export async function acceptReceiptOperation(
       })),
       mark.userId.slice(1, mark.userId.indexOf(':')),
       history,
+      held.grant,
     );
   } catch {
     throw new Error('receipt source unavailable');
@@ -239,7 +245,14 @@ async function writeReceiptOperation(conn: Conn, mark: ReceiptMark) {
   if (!held || domainOf(mark.userId) !== held.server) return;
   const node = held.nodes.find((node) => node.node === held.node);
   if (!node) throw new Error('receipt source unavailable');
-  const source = { source: node.node, incarnation: node.incarnation };
+  const source = {
+    source: node.node,
+    incarnation: await localAuthorIncarnation(
+      conn,
+      node.node,
+      node.incarnation,
+    ),
+  };
   const semanticKey = key(mark), stream = 'receipts:' + semanticKey;
   const history = (await receiptOperations(conn, mark.userId)).filter((op) =>
     op.semanticKey === semanticKey

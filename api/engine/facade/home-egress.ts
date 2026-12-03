@@ -2,7 +2,7 @@
 // dispatch/result loss can only retry that envelope, never select a new owner.
 import { canonicalJson } from '#engine/canonical.ts';
 import { sendVerdicts } from '#engine/federation/responses.ts';
-import type { Database } from '#engine/store/db.ts';
+import type { Conn, Database } from '#engine/store/db.ts';
 import {
   devicePublication,
   type EgressEnvelope,
@@ -14,14 +14,17 @@ import {
   retireUngrantableBatch,
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
-import type { Journal } from './journal.ts';
+import { appendRecord, type Journal } from './journal.ts';
 import type { Pairings } from './pairing.ts';
 import {
   EGRESS_NEVER_GRANTED_CAPABILITY,
   LinkError,
+  type LinkRecord,
   object,
+  recordOf,
   text,
 } from './protocol.ts';
+import { homeGeneration } from './restore-author.ts';
 
 function pending(): never {
   throw new LinkError(
@@ -32,6 +35,90 @@ function pending(): never {
 }
 function responseOf(raw: unknown) {
   return { pdus: sendVerdicts(raw) };
+}
+
+/** Move custody, not journal positions. Known responses are evidence, not
+ * proposals. Only an unresolved owner envelope can request an exact retry. */
+async function restoreCustody(
+  conn: Conn,
+  peer: string,
+  pairing: string,
+  incarnation: string,
+  stream: string,
+) {
+  if (incarnation === pairing) return;
+  const scope = 'egress-custody:' + stream;
+  if (
+    (await conn.query(
+      'SELECT 1 FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+      [peer, incarnation, scope],
+    )).length
+  ) return;
+  const predecessors = await conn.query(
+    `SELECT record_json,result_json FROM facade_records
+      WHERE peer=? AND direction='out' AND source='home' AND stream=?
+      AND incarnation!=? AND (incarnation=? OR incarnation IN
+        (SELECT incarnation FROM facade_restore_authors WHERE pairing=?))
+      ORDER BY rowid`,
+    [peer, stream, incarnation, pairing, pairing],
+  );
+  const transactions = new Map<string, {
+    proposal?: LinkRecord;
+    response?: unknown;
+    refused?: unknown;
+  }>();
+  for (const row of predecessors) {
+    const record = recordOf(JSON.parse(String(row.record_json)));
+    if (record.type !== 'egress') continue;
+    const payload = object(record.payload);
+    const id = canonicalJson([text(payload.destination), text(payload.txnId)]);
+    const held = transactions.get(id) ?? {};
+    transactions.set(id, held);
+    if (payload.kind === 'propose') {
+      held.proposal ??= record;
+      if (row.result_json !== null) {
+        const result = object(JSON.parse(String(row.result_json)));
+        if (result.kind === 'never-granted') held.refused = result.subjects;
+        else if (result.response !== null) {
+          held.response = responseOf(result.response);
+        }
+      }
+    } else if (
+      payload.kind === 'complete' || payload.kind === 'restore-result'
+    ) {
+      held.response = responseOf(payload.response);
+    } else if (payload.kind === 'restore-refusal') {
+      held.refused = payload.subjects;
+    }
+  }
+  for (const [id, held] of transactions) {
+    if (!held.proposal) continue;
+    const payload = object(held.proposal.payload);
+    await appendRecord(conn, peer, {
+      source: 'home',
+      incarnation,
+      stream,
+      type: 'egress',
+      version: 1,
+      operationId: held.response === undefined && held.refused === undefined
+        ? held.proposal.operationId
+        : 'egress:restore-result:' + id,
+      payload: held.refused !== undefined
+        ? {
+          ...payload,
+          kind: 'restore-refusal',
+          subjects: held.refused,
+          proposal: held.proposal.hash,
+        }
+        : held.response === undefined
+        ? { ...payload, restoreRetry: held.proposal.hash }
+        : { ...payload, kind: 'restore-result', response: held.response },
+    });
+  }
+  await conn.execute(
+    'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,0)',
+    [peer, incarnation, scope],
+  );
 }
 
 export class HomeEgress {
@@ -142,13 +229,40 @@ export class HomeEgress {
     return { peer, pairing };
   }
 
+  async recover(pairing: string, peer: string) {
+    const routes = await this.db.query(
+      'SELECT destination FROM facade_egress_routes WHERE peer=? AND pairing=?',
+      [peer, pairing],
+    );
+    for (const route of routes) {
+      await this.db.tx(async (conn) => {
+        await restoreCustody(
+          conn,
+          peer,
+          pairing,
+          await homeGeneration(conn, pairing),
+          'egress:' + text(route.destination),
+        );
+      });
+    }
+    if (routes.length) this.changed(peer);
+  }
+
   async dispatch(candidate: Parameters<Dispatch>[0]): Promise<unknown> {
     const { peer, pairing } = await this.route(candidate.destination);
-    const stream = {
-      source: 'home',
-      incarnation: pairing,
-      stream: 'egress:' + candidate.destination,
-    };
+    const name = 'egress:' + candidate.destination;
+    const stream = await this.db.tx(async (conn) => {
+      const incarnation = await homeGeneration(conn, pairing);
+      await restoreCustody(conn, peer, pairing, incarnation, name);
+      return { source: 'home', incarnation, stream: name };
+    });
+    const append = (input: Parameters<Journal['append']>[1]) =>
+      this.db.tx(async (conn) => {
+        if (await homeGeneration(conn, pairing) !== stream.incarnation) {
+          pending();
+        }
+        return await appendRecord(conn, peer, input);
+      });
     const identity = canonicalJson([candidate.destination, candidate.txnId]);
     const proposalId = 'egress:propose:' + identity;
     const prior = await this.journal.outgoing(peer, stream, proposalId);
@@ -167,7 +281,46 @@ export class HomeEgress {
     ) {
       throw new LinkError('LINK_DIVERGED', 'changed home egress candidate');
     }
-    const proposal = await this.journal.append(peer, {
+    const restored = await this.journal.outgoing(
+      peer,
+      stream,
+      'egress:restore-result:' + identity,
+    );
+    if (restored) {
+      const saved = object(restored.record.payload);
+      if (saved.body !== candidate.body) {
+        throw new LinkError(
+          'LINK_DIVERGED',
+          'changed restored egress candidate',
+        );
+      }
+      this.changed(peer);
+      if (restored.result === null) pending();
+      if (saved.kind === 'restore-refusal') {
+        const result = object(restored.result);
+        if (canonicalJson(result.subjects) !== canonicalJson(saved.subjects)) {
+          throw new LinkError(
+            'LINK_DIVERGED',
+            'changed restored egress refusal',
+          );
+        }
+        const subjects = new Set<string>();
+        const body = object(JSON.parse(envelope.body));
+        if (Array.isArray(body.edus)) {
+          for (const raw of body.edus) {
+            const publication = devicePublication(object(raw));
+            if (publication) subjects.add(publication.user);
+          }
+        }
+        return await this.retire(envelope, result.subjects, subjects);
+      }
+      const result = responseOf(object(restored.result).response);
+      if (canonicalJson(result) !== canonicalJson(responseOf(saved.response))) {
+        throw new LinkError('LINK_DIVERGED', 'changed restored egress result');
+      }
+      return result;
+    }
+    const proposal = prior?.record ?? await append({
       ...stream,
       type: 'egress',
       version: 1,
@@ -184,8 +337,11 @@ export class HomeEgress {
       }
     }
     const optIn = neverGrantedId(proposal);
-    if (!accepted && subjects.size && this.supportsRefusal(pairing)) {
-      await this.journal.append(peer, {
+    if (
+      !accepted && subjects.size && !savedProposal?.restoreRetry &&
+      this.supportsRefusal(pairing)
+    ) {
+      await append({
         ...stream,
         ...EGRESS_NEVER_GRANTED_CAPABILITY,
         operationId: optIn,
@@ -197,7 +353,10 @@ export class HomeEgress {
     const grant = object(accepted.result);
     if (grant.kind === 'never-granted') {
       const marker = await this.journal.outgoing(peer, stream, optIn);
-      if (marker?.record.previous !== proposal.hash) {
+      if (
+        marker?.record.previous !== proposal.hash &&
+        !savedProposal?.restoreRetry
+      ) {
         throw new LinkError(
           'LINK_DIVERGED',
           'never-granted egress outcome without opt-in',
@@ -227,7 +386,7 @@ export class HomeEgress {
     let completed = await this.journal.outgoing(peer, stream, completionId);
     if (!completed) {
       const response = responseOf(await this.direct(candidate));
-      const record = await this.journal.append(peer, {
+      const record = await append({
         ...stream,
         type: 'egress',
         version: 1,

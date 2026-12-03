@@ -1,6 +1,7 @@
 import type { Conn, Database } from '#engine/store/db.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { domainOf, localpartOf } from '#engine/ids.ts';
+import { homeDomainScope } from '#engine/facade/scopes.ts';
 import {
   type DomainHistoryProof,
   requireDomainSources,
@@ -32,6 +33,7 @@ async function authority(conn: Pick<Conn, 'query'>) {
       server: String(home.server_name),
       source: String(home.node),
       incarnation: String(home.incarnation),
+      grant: undefined,
       nodes: [{
         node: String(home.node),
         incarnation: String(home.incarnation),
@@ -46,6 +48,10 @@ async function authority(conn: Pick<Conn, 'query'>) {
     server: String(body.server),
     source: node.node,
     incarnation: node.incarnation,
+    grant: {
+      pairing: String(body.pairing),
+      grantRevision: Number(body.grantRevision),
+    },
     nodes,
   };
 }
@@ -163,9 +169,11 @@ export async function requireForgetKnowledge(
     "SELECT a.pairing,r.server_name FROM facade_owner_activation a JOIN runtime_identity r ON r.singleton=1 AND r.role='facade'",
   );
   if (!binding || domainOf(user) !== binding.server_name) return;
-  const [cut] = await conn.query(
-    "SELECT s.received,s.received_hash,s.applied,s.applied_hash,f.ready FROM facade_streams s JOIN facade_scopes f ON f.incarnation=s.incarnation AND f.scope=? WHERE s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? AND s.stream=?",
-    ['forget:' + user, binding.pairing, 'domain:' + user],
+  const { cut, current: atCut } = await homeDomainScope(
+    conn,
+    String(binding.pairing),
+    user,
+    'forget',
   );
   const pending = await conn.query(
     "SELECT 1 FROM domain_operations o WHERE o.kind='forget' AND json_extract(o.semantic_key,'$[1]')=? AND NOT EXISTS (SELECT 1 FROM domain_frontiers f WHERE f.operation_id=o.operation_id) AND NOT EXISTS (SELECT 1 FROM domain_conflicts c WHERE c.operation_id=o.operation_id) LIMIT 1",
@@ -175,12 +183,7 @@ export async function requireForgetKnowledge(
     !cut || cut.ready !== 1 || pending.length ||
     (access === 'admission' &&
       (cut.received !== cut.applied || cut.received_hash !== cut.applied_hash ||
-        (current &&
-          !current('home', {
-            source: 'home',
-            incarnation: String(binding.pairing),
-            stream: 'domain:' + user,
-          }))))
+        (current && !atCut(current))))
   ) {
     throw new MatrixError(503, 'M_UNAVAILABLE', 'forget snapshot unavailable');
   }
@@ -343,6 +346,7 @@ export async function importForgetOperation(
       })),
       name,
       history,
+      source.grant,
     );
     if (
       source.source === 'home' &&

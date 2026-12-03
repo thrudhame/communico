@@ -134,6 +134,14 @@ export const TO_DEVICE_CAPABILITY: Capability = {
   type: 'to-device',
   version: 1,
 };
+export const TO_DEVICE_RESOLVED_CAPABILITY: Capability = {
+  type: 'to-device',
+  version: 2,
+};
+export const TO_DEVICE_RESTORE_CAPABILITY: Capability = {
+  type: 'to-device',
+  version: 3,
+};
 export const SYMMETRIC_ROOM_CAPABILITY: Capability = {
   type: 'room-replica',
   version: 2,
@@ -170,13 +178,27 @@ export const EGRESS_NEVER_GRANTED_CAPABILITY: Capability = {
   type: 'egress-never-granted',
   version: 1,
 };
+export const FACADE_RESTORE_CAPABILITY: Capability = {
+  type: 'facade-restore',
+  version: 1,
+};
 // Readiness of this record reader is not permission to roam at either ingress.
 export const ROAMING_CAPABILITY: Capability = { type: 'roaming', version: 1 };
-const ROAMING_STREAM_PREFIX = 'roaming:v1:';
+export const ROAMING_STREAM_PREFIX = 'roaming:v1:';
 export const roamingStream = (user: string, grant: number) =>
   `${ROAMING_STREAM_PREFIX}${grant}:${user}`;
 export const isRoamingStream = (stream: Stream) =>
   stream.stream.startsWith(ROAMING_STREAM_PREFIX);
+
+/** Roaming sequences are signed inside a grant-scoped chain, independent of
+ * restore transport baselines. Its requests still carry the active epoch. */
+export function journalIncarnation(
+  stream: Stream,
+  enrolled: string,
+  replacement?: string,
+) {
+  return isRoamingStream(stream) ? enrolled : replacement ?? enrolled;
+}
 
 export function supportsRoaming(raw: unknown): boolean {
   return Array.isArray(raw) &&
@@ -188,6 +210,7 @@ export function supportsRoaming(raw: unknown): boolean {
 
 export const LINK_SUPPORTED: readonly Capability[] = [
   ...LINK_CAPABILITIES,
+  FACADE_RESTORE_CAPABILITY,
   ROAMING_CAPABILITY,
   EGRESS_NEVER_GRANTED_CAPABILITY,
   OWNER_CONTROL_CAPABILITY,
@@ -206,6 +229,8 @@ export const LINK_SUPPORTED: readonly Capability[] = [
   KEY_BOOTSTRAP_V2_CAPABILITY,
   KEY_HISTORY_V2_CAPABILITY,
   TO_DEVICE_CAPABILITY,
+  TO_DEVICE_RESOLVED_CAPABILITY,
+  TO_DEVICE_RESTORE_CAPABILITY,
   SYMMETRIC_ROOM_CAPABILITY,
   MEMBERSHIP_DIRECTORY_CAPABILITY,
   MEMBERSHIP_OPERATION_CAPABILITY,
@@ -215,6 +240,14 @@ export const LINK_SUPPORTED: readonly Capability[] = [
   MEDIA_WANTS_CAPABILITY,
   MANAGED_TLS_CAPABILITY,
 ];
+
+export function hasCapability(raw: unknown, capability: Capability): boolean {
+  return Array.isArray(raw) && raw.some((entry) => {
+    const item = entry as Partial<Capability> | null;
+    return item?.type === capability.type &&
+      item.version === capability.version;
+  });
+}
 
 function bad(message: string): never {
   throw new LinkError('LINK_BAD_RECORD', message, 400);

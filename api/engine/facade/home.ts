@@ -11,6 +11,7 @@ import { certificatePin, readProtectedFile } from './identity.ts';
 import { Journal } from './journal.ts';
 import { enrollLink } from './link.ts';
 import { Pairings } from './pairing.ts';
+import { activateRestoreAuthor } from './restore-author.ts';
 import { RoomReplicas, startRoomExports } from './replication.ts';
 import { startPublicExports } from './public.ts';
 import { startDirectoryExports } from './directory.ts';
@@ -162,6 +163,15 @@ export async function startHomeLinks(
     string,
     ReturnType<typeof startDirectoryExports>
   >();
+  const wakeExports = (id: string) => {
+    exports.get(id)?.wake();
+    publicExports.get(id)?.wake();
+    directoryExports.get(id)?.wake();
+    authExports.get(id)?.wake();
+    keyExports.get(id)?.wake();
+    toDeviceExports.get(id)?.wake();
+    membershipExports.get(id)?.wake();
+  };
   const clients = new Map<string, JournalClient>();
   const egress = new HomeEgress(
     app.server,
@@ -196,13 +206,7 @@ export async function startHomeLinks(
         undefined,
         (error) => failed(node, error),
       );
-      exports.get(id)?.wake();
-      publicExports.get(id)?.wake();
-      directoryExports.get(id)?.wake();
-      authExports.get(id)?.wake();
-      keyExports.get(id)?.wake();
-      toDeviceExports.get(id)?.wake();
-      membershipExports.get(id)?.wake();
+      wakeExports(id);
       return;
     }
     await exports.get(id)?.close();
@@ -255,9 +259,35 @@ export async function startHomeLinks(
       undefined,
       (error) => failed(node, error),
     );
-    const client = await openJournalClient(pairings, id, tls, readers);
+    let installedEpoch: string | undefined;
+    const client = await openJournalClient(
+      pairings,
+      id,
+      tls,
+      readers,
+      async (proof, archives) => {
+        const db = await app.store.tenant(app.tenant.serverName);
+        await db.tx(async (conn) => {
+          await activateRestoreAuthor(conn, proof);
+          for (const archive of archives) await archive.retain(conn);
+        });
+        if (installedEpoch !== proof.signed.body.epoch) {
+          await egress.recover(id, node);
+          if (settings.phase === 'f2') {
+            await exportOwnerControl(app.store, app.tenant, pairings, id);
+          }
+          installedEpoch = proof.signed.body.epoch;
+          // The same owner loops used for enrollment now see an empty export
+          // baseline. Reconnect never creates a second kind of exporter.
+          wakeExports(id);
+        }
+      },
+    );
     if (controller.signal.aborted) return;
-    if (settings.phase === 'f2') {
+    // A previous process may have admitted the restore author in the server
+    // file without installing it in the tenant. The authenticated hello
+    // callback rolls that state forward; don't export ahead of it.
+    if (settings.phase === 'f2' && !await pairings.restoreAuthor(id)) {
       await exportOwnerControl(app.store, app.tenant, pairings, id);
     }
     const ingress = new HomeIngress(app.server, {

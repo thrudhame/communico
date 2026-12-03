@@ -11,7 +11,12 @@ import type { Store } from '#engine/store/index.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { domainOf } from '#engine/ids.ts';
 import { onProjected } from '#engine/server/project.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import {
+  appendHomeRecord,
+  appendPairedRecord,
+  type Journal,
+} from './journal.ts';
+import { homeGeneration } from './restore-author.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import { applyReplicaScope } from './scopes.ts';
 import { requireSelectionReady } from './domain-control.ts';
@@ -88,9 +93,10 @@ export async function exportRoomReplica(
     const incarnation = reverse
       ? grant.body.transcript.body.incarnation
       : pairing;
+    const generation = await homeGeneration(db, pairing);
     const [prior] = await db.query(
       'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-      [peer, pairing, scope],
+      [peer, generation, scope],
     );
     const after = prior ? Number(prior.source_cut) : 0;
     const manifest = await exportReplicaRoom(
@@ -116,12 +122,14 @@ export async function exportRoomReplica(
           403,
         );
       }
+      if (await homeGeneration(conn, pairing) !== generation) return null;
       const [current] = await conn.query(
         'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-        [peer, pairing, scope],
+        [peer, generation, scope],
       );
       if ((current ? Number(current.source_cut) : 0) !== after) return null;
-      const record = await appendRecord(conn, peer, {
+      const append = reverse ? appendPairedRecord : appendHomeRecord;
+      const record = await append(conn, peer, pairing, {
         source,
         incarnation,
         stream: scope,
@@ -129,12 +137,12 @@ export async function exportRoomReplica(
         version: wireVersion,
         operationId: wireVersion === 1
           ? `room:${pairing}:${room.id}:${manifest.cut}`
-          : `room:${pairing}:${source}:${room.id}:${manifest.cut}`,
+          : `room:${generation}:${source}:${room.id}:${manifest.cut}`,
         payload: { kind: 'room-replica', manifest },
       });
       await conn.execute(
         'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
-        [peer, pairing, scope, manifest.cut],
+        [peer, generation, scope, manifest.cut],
       );
       return record;
     });
@@ -239,9 +247,13 @@ export class RoomReplicas {
   ) {}
 
   async scopes(incarnation?: string) {
+    const db = await this.store.server();
     const binding = incarnation ??
-      (await this.pairings.active()).body.transcript.body.context.id;
-    const rows = await (await this.store.server()).query(
+      await homeGeneration(
+        db,
+        (await this.pairings.active()).body.transcript.body.context.id,
+      );
+    const rows = await db.query(
       'SELECT scope,source_cut,ready,pending_hash FROM facade_scopes WHERE incarnation=? ORDER BY scope',
       [binding],
     );
@@ -258,7 +270,10 @@ export class RoomReplicas {
     const db = await this.store.server();
     const [held] = await db.query(
       'SELECT source_cut,ready,pending_hash FROM facade_scopes WHERE incarnation=? AND scope=?',
-      [grant.body.transcript.body.context.id, 'room:' + roomId],
+      [
+        await homeGeneration(db, grant.body.transcript.body.context.id),
+        'room:' + roomId,
+      ],
     );
     return held
       ? {
@@ -309,9 +324,10 @@ export class RoomReplicas {
       // The room owner still verifies every event before installing anything.
       authorize: connection
         ? async (conn) => {
+          const generation = await homeGeneration(conn, pairing!);
           const [known] = await conn.query(
             'SELECT 1 FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-            [peer, pairing!, scope],
+            [peer, generation, scope],
           );
           if (known) return;
           const openings = new Set(
@@ -329,7 +345,7 @@ export class RoomReplicas {
             participation = true;
             const [selected] = await conn.query(
               'SELECT 1 FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-              [peer, pairing!, 'auth:' + event.sender],
+              [peer, generation, 'auth:' + event.sender],
             );
             if (selected) return;
           }

@@ -102,6 +102,12 @@ import { linkHandler } from '#engine/facade/link.ts';
 import { LinkClient } from '#engine/facade/transport.ts';
 import { exportOwnerControl, OwnerControls } from '#engine/facade/ownership.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
+import {
+  activateRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
+import { presenceStatusReady } from '#engine/server/presence-operations.ts';
+import { homeDomainScope } from '#engine/facade/scopes.ts';
 import { MembershipOperations } from '#engine/facade/membership.ts';
 import { bindRole } from '#engine/facade/role.ts';
 import {
@@ -1010,6 +1016,148 @@ Deno.test('domain presence status: bootstrap and causal suffix preserve status w
     assertEquals((await getPresence(home, user)).presence, 'offline');
     await f.toEdge(records);
     assertEquals((await getPresence(edge, user)).statusMsg, 'edge successor');
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore review: backup delta cursor advances in the replacement generation', async () => {
+  const f = await fixture();
+  try {
+    await f.ht.tx((tx) =>
+      tx.keyBackup.version('alice', 'post', undefined, {
+        algorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+        auth_data: { public_key: 'restore-cursor' },
+      })
+    );
+    const domains = new DomainOperations(f.home, f.ht, f.hp);
+    await domains.bootstrap('alice', f.bundle.id, 3);
+    const home = await f.home.server();
+    const cursor = (generation: string) =>
+      home.query(
+        "SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope='backup-delta:alice'",
+        [f.node.node, generation],
+      );
+    const positions = () =>
+      f.ht.tx(async (tx) =>
+        (await tx.keyBackup.deltaPage('alice', 0)).map(({ publication }) =>
+          publication
+        )
+      );
+    const enrolledCut = (await positions()).at(-1)!;
+    assertEquals(await cursor(f.bundle.id), [{ source_cut: enrolledCut }]);
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'f'.repeat(32),
+      f.node,
+    );
+    await home.tx((conn) => activateRestoreAuthor(conn, proof));
+    await exportAccountAuth(f.home, f.ht, f.hp, f.bundle.id, 'alice', false);
+    await f.ht.tx((tx) =>
+      tx.keyBackup.version('alice', 'post', undefined, {
+        algorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+        auth_data: { public_key: 'restore-cursor-next' },
+      })
+    );
+    const backups = async () =>
+      (await domains.export('alice', f.bundle.id, 3)).filter((record) =>
+        object(object(record.payload).body).operation &&
+        object(object(object(record.payload).body).operation).kind ===
+          'backup-delta'
+      );
+    const generation = proof.signed.body.incarnation;
+    const replacementPositions = await positions();
+    const replacementCut = replacementPositions.at(-1)!;
+    assert(replacementCut > enrolledCut);
+    assertEquals(await cursor(generation), []);
+    assertEquals(
+      (await backups()).map(({ incarnation }) => incarnation),
+      replacementPositions.map(() => generation),
+    );
+    assertEquals(await cursor(generation), [{ source_cut: replacementCut }]);
+    assertEquals(await cursor(f.bundle.id), [{ source_cut: enrolledCut }]);
+    assertEquals((await backups()).length, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restored domain readiness follows the replacement inbox', async () => {
+  const f = await fixture();
+  try {
+    const user = '@alice:logical.test';
+    const home = await f.home.server(), edge = await f.edge.server();
+    await setPresence(home, user, 'online', 'archive status');
+    await f.toEdge(await f.hs.bootstrap('alice', f.bundle.id));
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'f'.repeat(32),
+      f.node,
+    );
+    for (
+      const db of [
+        home,
+        edge,
+        await f.home.tenant('logical.test'),
+        await f.edge.tenant('logical.test'),
+      ]
+    ) {
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    }
+    assertEquals(
+      await presenceStatusReady(edge, user),
+      true,
+      'archived offline status',
+    );
+    const control = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
+    await f.ej.receive('home', [control]);
+    await f.owners.apply(f.ej, control);
+    const auth = await exportAccountAuth(
+      f.home,
+      f.ht,
+      f.hp,
+      f.bundle.id,
+      'alice',
+      false,
+    );
+    await f.ej.receive('home', [auth]);
+    await new AccountSnapshots(f.edge, f.et, f.fp, f.owners).apply(f.ej, auth);
+    await setPresence(home, user, 'online', 'replacement status');
+    const records = await f.hs.bootstrap('alice', f.bundle.id);
+    await f.ej.receive('home', records);
+    assertEquals(
+      await presenceStatusReady(edge, user),
+      false,
+      'replacement received but incomplete',
+    );
+    await f.toEdge(records);
+    assertEquals(
+      await presenceStatusReady(edge, user),
+      true,
+      'replacement declared complete',
+    );
+    assertEquals(
+      (await getPresence(edge, user)).statusMsg,
+      'replacement status',
+    );
+    const second = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      '1'.repeat(32),
+      f.node,
+    );
+    await edge.tx((conn) => activateRestoreAuthor(conn, second));
+    const selected = await homeDomainScope(
+      edge,
+      f.bundle.id,
+      user,
+      'presence-status',
+    );
+    assertEquals(
+      selected.cut?.incarnation,
+      proof.signed.body.incarnation,
+      'the last received generation shadows the original enrollment cut',
+    );
+    assertEquals(await presenceStatusReady(edge, user), true);
   } finally {
     await f.close();
   }

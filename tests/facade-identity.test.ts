@@ -1,10 +1,19 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
+import { requireDomainControl } from '#engine/facade/domain-control.ts';
 import {
   initializeNode,
   loadNode,
   readProtectedFile,
 } from '#engine/facade/identity.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
+import type { Grant } from '#engine/facade/pairing.ts';
+import {
+  activateRestoreAuthor,
+  activeRestoreAuthor,
+  localAuthorIncarnation,
+  restoreAuthorMatches,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
 import {
   importPublicKeyFromRaw,
   matrixBase64,
@@ -88,6 +97,168 @@ Deno.test('corrupt stored facade authority is refused and never regenerated', as
       public_key: node.publicKey,
       key_id: 'ed25519:wrong',
     }]);
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('restore author proof stays in its grant and a superseded epoch cannot become active again', async () => {
+  const dir = await Deno.makeTempDir({ prefix: 'facade-restore-author-' });
+  const schemas = { server: serverSchema };
+  let store = await openStore(cfg(dir), { schemas });
+  try {
+    const db = await store.server();
+    const node = await initializeNode(db, 'logical.test', 'edge_a');
+    const key = { keyId: node.keyId, publicKey: node.publicKey };
+    // The pairing owner authenticates the grant before the epoch layers use it.
+    const grant: Grant = {
+      signature: 'test-grant',
+      body: {
+        kind: 'facade-enrollment-grant',
+        revision: 1,
+        transcript: {
+          signature: 'test-transcript',
+          body: {
+            kind: 'facade-enrollment-transcript',
+            incarnation: node.incarnation,
+            challenge: 'test-challenge',
+            key,
+            context: {
+              id: 'test-pairing',
+              server: node.server,
+              node: node.node,
+              url: 'https://edge.test',
+              home: key,
+              homePin: 'home-pin',
+              facadePin: 'edge-pin',
+              expires: 0,
+              protocol: { major: 1, minor: 0 },
+              required: [],
+              secretHash: 'test-secret-hash',
+            },
+          },
+        },
+      },
+    };
+    const old = await RestoreAuthorProof.sign(grant, 'a'.repeat(32), node);
+    const current = await RestoreAuthorProof.sign(grant, 'b'.repeat(32), node);
+    const altered = old.signed;
+    altered.body.incarnation = current.signed.body.incarnation;
+    await assertRejects(
+      () => RestoreAuthorProof.verify(grant, altered),
+      LinkError,
+    );
+    const another = structuredClone(grant);
+    another.body.revision++;
+    await assertRejects(
+      () => RestoreAuthorProof.verify(another, old.signed),
+      LinkError,
+    );
+    await db.tx((conn) => activateRestoreAuthor(conn, old));
+    await db.tx((conn) => activateRestoreAuthor(conn, current));
+    await store.close();
+    store = await openStore(cfg(dir), { schemas });
+    const reopened = await store.server();
+    const held = await activeRestoreAuthor(reopened, 'test-pairing');
+    assertEquals(held, current.signed);
+    await reopened.tx((conn) => activateRestoreAuthor(conn, current));
+    await assertRejects(
+      () => reopened.tx((conn) => activateRestoreAuthor(conn, old)),
+      LinkError,
+      'superseded',
+    );
+    const body = old.signed.body;
+    const selection = {
+      server: body.server,
+      pairing: body.pairing,
+      grantRevision: 1,
+      ownerRevision: 1,
+      localpart: 'alice',
+      source: body.node,
+      incarnation: body.incarnation,
+    };
+    await reopened.tx(async (conn) => {
+      await conn.execute('INSERT INTO facade_owner_controls VALUES(?,1,?,?)', [
+        body.pairing,
+        'test-control-hash',
+        JSON.stringify({
+          body: {
+            server: body.server,
+            pairing: body.pairing,
+            grantRevision: 1,
+            nodes: [{ node: body.node, incarnation: body.enrolledIncarnation }],
+          },
+        }),
+      ]);
+      await conn.execute('INSERT INTO facade_owner_activation VALUES(?,1,?)', [
+        body.pairing,
+        'test-control-hash',
+      ]);
+      const unselectedGrant = structuredClone(grant);
+      unselectedGrant.body.transcript.body.context.id = 'unselected-pairing';
+      await activateRestoreAuthor(
+        conn,
+        await RestoreAuthorProof.sign(unselectedGrant, 'c'.repeat(32), node),
+      );
+      assertEquals(
+        await localAuthorIncarnation(conn, node.node, node.incarnation),
+        current.signed.body.incarnation,
+        'local authorship must use the selected grant even when another pairing has an active alias',
+      );
+      assertEquals(
+        await localAuthorIncarnation(conn, node.node, 'other-owner'),
+        'other-owner',
+      );
+      await requireDomainControl(conn, selection);
+      await assertRejects(
+        () => requireDomainControl(conn, { ...selection, source: 'other' }),
+        LinkError,
+        'differs from active control',
+      );
+      const revised = {
+        body: {
+          server: body.server,
+          pairing: body.pairing,
+          grantRevision: 2,
+          nodes: [{ node: body.node, incarnation: body.enrolledIncarnation }],
+        },
+      };
+      await conn.execute('INSERT INTO facade_owner_controls VALUES(?,2,?,?)', [
+        body.pairing,
+        'revised-test-control-hash',
+        JSON.stringify(revised),
+      ]);
+      await conn.execute(
+        'UPDATE facade_owner_activation SET revision=2,body_hash=? WHERE pairing=?',
+        ['revised-test-control-hash', body.pairing],
+      );
+      assertEquals(
+        await localAuthorIncarnation(conn, node.node, node.incarnation),
+        node.incarnation,
+        'an alias from an earlier revision of the selected grant is not current',
+      );
+    });
+    for (
+      const [pairing, revision, owner, admitted] of [
+        [body.pairing, 1, body.enrolledIncarnation, true],
+        [body.pairing, 2, body.enrolledIncarnation, false],
+        ['another-pairing', 1, body.enrolledIncarnation, false],
+        [body.pairing, 1, 'another-owner', false],
+      ] as const
+    ) {
+      assertEquals(
+        await restoreAuthorMatches(
+          reopened,
+          pairing,
+          revision,
+          body.node,
+          owner,
+          body.incarnation,
+        ),
+        admitted,
+      );
+    }
   } finally {
     await store.close();
     await Deno.remove(dir, { recursive: true });

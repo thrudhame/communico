@@ -58,13 +58,23 @@ import {
   retainKeyBootstrap,
 } from '#engine/tenant/key-bootstrap.ts';
 import {
+  domainAuthorMatches,
   type DomainBinding,
   requireAccountExport,
   requireAccountSelection,
   requireDomainControl,
 } from './domain-control.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import {
+  appendHomeRecord,
+  appendPairedRecord,
+  type Journal,
+} from './journal.ts';
+import {
+  facadeJournalSourceMatches,
+  homeGeneration,
+  homeJournalSourceMatches,
+} from './restore-author.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import {
@@ -340,14 +350,24 @@ export class DeviceOperations {
     grant: Grant,
     peer: string,
   ) {
-    const { context, incarnation, key } = grant.body.transcript.body;
+    const { context, key } = grant.body.transcript.body;
     if (
       view.kind !== record.type || view.server !== context.server ||
       view.pairing !== context.id ||
       view.grantRevision !== grant.body.revision ||
       view.source !== peer || peer !== (this.node ? 'home' : context.node) ||
       record.source !== peer ||
-      record.incarnation !== (this.node ? context.id : incarnation) ||
+      !(this.node
+        ? await homeJournalSourceMatches(
+          await this.store.server(),
+          context.id,
+          record,
+        )
+        : await facadeJournalSourceMatches(
+          await this.store.server(),
+          grant,
+          record,
+        )) ||
       record.stream !== streamName(view.kind, view.localpart, view.server) ||
       record.operationId !== operationId(view)
     ) mismatch('device record differs from enrolled source or scope');
@@ -379,11 +399,13 @@ export class DeviceOperations {
     observe: ObserveCut,
   ): Promise<ReplicaCutPending> {
     const grant = await this.binding(pairing);
+    const server = await this.store.server();
+    const generation = await homeGeneration(server, pairing);
     const name = (kind: KeyEnvelope['kind']) =>
       streamName(kind, localpart, this.tenant.serverName);
     const inbox = (stream: string): Stream => ({
       source: 'home',
-      incarnation: pairing,
+      incarnation: generation,
       stream,
     });
     const stream = name('key-bootstrap');
@@ -424,8 +446,11 @@ export class DeviceOperations {
         throw error;
       }
     };
-    const serverReady = await (await this.store.server()).tx(async (conn) => {
+    const serverReady = await server.tx(async (conn) => {
       await this.selected(conn, grant, localpart);
+      if (generation !== await homeGeneration(conn, pairing)) {
+        mismatch('superseded key bootstrap inbox');
+      }
       return await controlReady(conn);
     });
     const { missing, tenantReady } = await tenant.tx(async (conn) => {
@@ -535,10 +560,13 @@ export class DeviceOperations {
 
   private async exportFallbacks(localpart: string, pairing?: string) {
     const { grant, binding } = await this.accountBinding(localpart, pairing);
+    const currentInventory = !this.node &&
+      await homeGeneration(await this.store.server(), binding.pairing) !==
+        binding.pairing;
     const facts = await (await this.store.tenant(binding.server)).tx(
       async (conn) => {
         await this.tenantSelected(conn, binding);
-        return await captureFallbackFacts(conn, localpart);
+        return await captureFallbackFacts(conn, localpart, currentInventory);
       },
     );
     const records = [];
@@ -619,21 +647,27 @@ export class DeviceOperations {
     return await (await this.store.server()).tx(async (conn) => {
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
-      return await appendRecord(conn, this.node ? 'home' : context.node, {
-        source: view.source,
-        incarnation: this.node ? view.incarnation : context.id,
-        stream: streamName(view.kind, view.localpart, view.server),
-        type: view.kind,
-        // Existing historical envelopes keep their original immutable record
-        // version. Only the extended manifest/publication history requires v2.
-        version: view.kind === 'key-bootstrap' ||
-            (view.kind === 'key-history' &&
-              view.keyKind === 'device-publication')
-          ? 2
-          : 1,
-        operationId: operationId(view),
-        payload: signed,
-      });
+      const append = this.node ? appendPairedRecord : appendHomeRecord;
+      return await append(
+        conn,
+        this.node ? 'home' : context.node,
+        context.id,
+        {
+          source: view.source,
+          incarnation: this.node ? this.node.incarnation : context.id,
+          stream: streamName(view.kind, view.localpart, view.server),
+          type: view.kind,
+          // Existing historical envelopes keep their original immutable record
+          // version. Only the extended manifest/publication history requires v2.
+          version: view.kind === 'key-bootstrap' ||
+              (view.kind === 'key-history' &&
+                view.keyKind === 'device-publication')
+            ? 2
+            : 1,
+          operationId: operationId(view),
+          payload: signed,
+        },
+      );
     });
   }
 
@@ -688,19 +722,33 @@ export class DeviceOperations {
             return await captureSigningOperations(conn, localpart);
           case 'signature-operation':
             return await captureSignatureOperations(conn, localpart);
-          case 'device-publication':
-            return (await captureDevicePublications(conn, localpart)).filter((
-              operation,
-            ) =>
-              operation.source === binding.source &&
-              operation.incarnation === binding.incarnation
-            );
+          case 'device-publication': {
+            const selected: DevicePublication[] = [];
+            for (
+              const operation of await captureDevicePublications(
+                conn,
+                localpart,
+              )
+            ) {
+              if (
+                await domainAuthorMatches(conn, binding, binding, operation)
+              ) {
+                selected.push(operation);
+              }
+            }
+            return selected;
+          }
         }
       },
     );
     const records = [];
     for (const operation of operations) {
-      const view = viewOf({ ...binding, kind, operation });
+      const view = viewOf({
+        ...binding,
+        kind,
+        operation,
+        incarnation: operation.incarnation,
+      });
       records.push(await this.publish(view, grant));
     }
     return records;
@@ -787,14 +835,30 @@ export class DeviceOperations {
                 view,
                 record.sequence,
                 record.hash,
+                record.incarnation,
               );
             } else if (view.kind === 'device-fallback') {
+              const replacement = view.fact.kind === 'publication' &&
+                record.incarnation !== view.pairing;
+              if (replacement) {
+                const [current] = await conn.query(
+                  'SELECT 1 FROM key_bootstrap_publications WHERE localpart=? AND pairing=? AND transport_incarnation=?',
+                  [view.localpart, view.pairing, record.incarnation],
+                );
+                if (!current) {
+                  throw new LinkError(
+                    'LINK_UNAVAILABLE',
+                    'fallback awaits current device bootstrap',
+                    503,
+                  );
+                }
+              }
               keyPoolChanged = await importFallbackFact(
                 conn,
                 view.localpart,
                 view.source,
                 view.fact,
-                !archived,
+                archived ? 'archive' : replacement ? 'restored-live' : 'live',
               );
             } else {
               const kind = view.kind === 'key-history'
@@ -832,6 +896,7 @@ export class DeviceOperations {
                   view.operation,
                   expected,
                   history,
+                  history ? undefined : view,
                 );
               }
             }

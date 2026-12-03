@@ -374,18 +374,23 @@ Deno.test('routed to-device: tenant40 lookup upgrade indexes retained routes wit
       recipient: '@bob:logical.test',
       selectors: [{ id: '*', content: { key: 'retained' } }],
     });
-    await db.execute('INSERT INTO to_device_routes VALUES(?,?,?,0)', [
-      'route',
-      'alice',
-      payload,
-    ]);
-    const before = await db.query('SELECT * FROM to_device_routes');
+    await db.execute(
+      'INSERT INTO to_device_routes(route_id,localpart,payload_json,expanded) VALUES(?,?,?,0)',
+      [
+        'route',
+        'alice',
+        payload,
+      ],
+    );
+    const projection =
+      'SELECT route_id,localpart,payload_json,expanded FROM to_device_routes';
+    const before = await db.query(projection);
     await store.close();
     store = await openStore(storage, { schemas: { tenant: tenantSchema } });
     const upgraded = await store.tenant('lookup-upgrade.test');
     const fresh = await store.tenant('lookup-fresh.test', { create: true });
     assertEquals(
-      await upgraded.query('SELECT * FROM to_device_routes'),
+      await upgraded.query(projection),
       before,
     );
     const shape =

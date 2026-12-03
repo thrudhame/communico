@@ -12,6 +12,10 @@ import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { exportPublicReplica, PublicReplicas } from '#engine/facade/public.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
+import {
+  activateRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import {
   type DevicePublicationCheck,
@@ -128,7 +132,7 @@ async function fixture(seedServer = serverSchema) {
   };
   const append = async (
     payload: unknown,
-    operationId = crypto.randomUUID(),
+    operationId: string = crypto.randomUUID(),
     incarnation = bundle.id,
     destination = 'remote.test',
   ) => {
@@ -185,6 +189,192 @@ async function fixture(seedServer = serverSchema) {
     },
   };
 }
+
+Deno.test('restore review: a never-granted egress ID cannot acquire a result', async () => {
+  const f = await fixture();
+  try {
+    const proof = await RestoreAuthorProof.sign(
+      await (await f.edgePairings()).active(),
+      'a'.repeat(32),
+      f.node,
+    );
+    await (await f.db()).tx((conn) => activateRestoreAuthor(conn, proof));
+    const generation = proof.signed.body.incarnation;
+    const stream = await f.append(
+      {
+        kind: 'restore-refusal',
+        ...f.envelope,
+        proposal: 'never-granted',
+        subjects: [],
+      },
+      'refusal',
+      generation,
+    );
+    const owner = await f.owner(), journal = await f.journal();
+    assert(await owner.apply(journal, stream));
+    await f.append(
+      {
+        kind: 'restore-result',
+        ...f.envelope,
+        response: { pdus: {} },
+      },
+      'result',
+      generation,
+    );
+    await assertRejects(
+      () => owner.apply(journal, stream),
+      Error,
+      'never-granted',
+    );
+    assertEquals(await (await f.db()).query('SELECT * FROM facade_egress'), []);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore review: an empty egress slot needs both archive bytes and device readiness', async () => {
+  const f = await fixture();
+  try {
+    const proof = await RestoreAuthorProof.sign(
+      await (await f.edgePairings()).active(),
+      'b'.repeat(32),
+      f.node,
+    );
+    const db = await f.db();
+    await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    const envelope = {
+      ...f.envelope,
+      mode: 'facade',
+      body: JSON.stringify({
+        ...JSON.parse(f.envelope.body),
+        edus: [{
+          edu_type: 'm.device_list_update',
+          content: {
+            user_id: '@alice:logical.test',
+            device_id: 'DEVICE',
+            stream_id: 42,
+          },
+        }],
+      }),
+    };
+    const payload = { kind: 'propose', ...envelope };
+    const archived = await new Journal(await f.home.server(), LINK_SUPPORTED)
+      .append(f.node.node, {
+        source: 'home',
+        incarnation: f.bundle.id,
+        stream: 'egress:' + envelope.destination,
+        type: 'egress',
+        version: 1,
+        operationId: 'archived',
+        payload,
+      });
+    const retry = await f.append(
+      { ...payload, restoreRetry: archived.hash },
+      'restore-retry',
+      proof.signed.body.incarnation,
+    );
+    let ready = false;
+    const owner = await f.owner(() => Promise.resolve(ready));
+    const journal = await f.journal();
+    const reservation = async () =>
+      (await db.query('SELECT body,fence FROM facade_egress'))[0];
+    await assertRejects(
+      () => owner.apply(journal, retry),
+      Error,
+      'exact pre-restore egress envelope absent',
+    );
+    const empty = await reservation();
+    assertEquals(empty.body, '');
+    await journal.receive('home', [archived]);
+    await assertRejects(
+      () => owner.apply(journal, retry),
+      Error,
+      'awaits its public device snapshot',
+    );
+    assertEquals(await reservation(), empty);
+    assertEquals(f.sent.length, 0);
+    ready = true;
+    assert(await owner.apply(journal, retry));
+    assertEquals(await reservation(), {
+      body: envelope.body,
+      fence: empty.fence,
+    });
+    assertEquals(f.sent, [envelope]);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore review: an archived egress result releases an empty reservation without dispatch', async () => {
+  const f = await fixture();
+  try {
+    const db = await f.db();
+    const activate = async (epoch: string) => {
+      const proof = await RestoreAuthorProof.sign(
+        await (await f.edgePairings()).active(),
+        epoch,
+        f.node,
+      );
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+      return proof.signed.body.incarnation;
+    };
+    const owner = await f.owner(), journal = await f.journal();
+    const retry = await f.append(
+      {
+        ...f.envelope,
+        kind: 'propose',
+        restoreRetry: 'missing-archive',
+      },
+      'retry',
+      await activate('c'.repeat(32)),
+    );
+    await assertRejects(
+      () => owner.apply(journal, retry),
+      Error,
+      'exact pre-restore egress envelope absent',
+    );
+    const reservation = async () =>
+      (await db.query(
+        'SELECT body,fence,result_json FROM facade_egress WHERE txn_id=?',
+        [f.envelope.txnId],
+      ))[0];
+    const empty = await reservation();
+    assertEquals(empty.body, '');
+    const mismatch = await f.append(
+      {
+        ...f.envelope,
+        mode: 'facade',
+        kind: 'restore-result',
+        response: { pdus: {} },
+      },
+      'mismatch',
+      await activate('d'.repeat(32)),
+    );
+    await assertRejects(() => owner.apply(journal, mismatch), Error, 'fence');
+    assertEquals(await reservation(), empty);
+    const result = await f.append(
+      {
+        ...f.envelope,
+        kind: 'restore-result',
+        response: { pdus: {} },
+      },
+      'result',
+      await activate('e'.repeat(32)),
+    );
+    assert(await owner.apply(journal, result));
+    assertEquals(await reservation(), {
+      body: f.envelope.body,
+      fence: empty.fence,
+      result_json: '{"pdus":{}}',
+    });
+    assertEquals(f.sent, []);
+    const next = { ...f.envelope, txnId: 'two', mode: 'facade' };
+    await owner.dispatchLocal(next);
+    assertEquals(f.sent, [next]);
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('PAIR503: a home device update cannot egress before the public replica covers it', async (t) => {
   for (const mode of ['direct', 'facade'] as const) {
@@ -1554,7 +1744,18 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
     );
     const batch = { ...envelope, rows: [], sources: ['held'] };
     assert(await freezeBatch(db, envelope.destination, batch));
-    await assertRejects(() => home().dispatch(envelope), Error, 'awaits');
+    // Seed the v63 writer's exact v1 record: the current owner runs only
+    // after migration has installed the restore generation registry.
+    await journal.append(f.node.node, {
+      ...stream,
+      type: 'egress',
+      version: 1,
+      operationId: 'egress:propose:' + JSON.stringify([
+        envelope.destination,
+        envelope.txnId,
+      ]),
+      payload: { kind: 'propose', ...envelope },
+    });
     const v1 = await journal.page(f.node.node, 'out', stream, 0, limits);
     assertEquals(v1.records.length, 1);
     const proposal = v1.records[0];

@@ -29,6 +29,34 @@ import { bobJoins, genesis } from '#tests/fixtures/genesis.ts';
 import { historicalServerSchema } from '#tests/fixtures/server-schema-history.ts';
 import { advance, get } from '#engine/store/watermark.ts';
 
+Deno.test('restore review: local receipt writes use the restored semantic author', async () => {
+  const f = await fixture();
+  try {
+    await activateReceiptSource(f);
+    await f.db.execute("UPDATE publication_domain SET node='edge'");
+    await f.read(f.left);
+    await f.db.execute(
+      "INSERT INTO facade_restore_active VALUES('receipt-test','epoch')",
+    );
+    await f.db.execute(
+      "INSERT INTO facade_restore_authors(pairing,epoch,incarnation,node,enrolled_incarnation,grant_revision,proof_json) VALUES('receipt-test','epoch','restore-test','edge','edge-store',1,'{}')",
+    );
+    await f.read(f.right);
+    const facts = await f.db.tx((conn) => receiptOperations(conn, '@bob:test'));
+    const original = facts.find((fact) => fact.incarnation === 'edge-store');
+    const restored = facts.find((fact) => fact.incarnation === 'restore-test');
+    assertEquals(original?.sequence, 1);
+    assertEquals(restored?.sequence, 1);
+    assertEquals(restored?.context, [{
+      source: 'edge',
+      incarnation: 'edge-store',
+      sequence: 1,
+    }]);
+  } finally {
+    await f.close();
+  }
+});
+
 async function activateReceiptSource(f: Awaited<ReturnType<typeof fixture>>) {
   await f.db.execute(
     "INSERT INTO publication_domain VALUES(1,'home','publication','domain')",
@@ -42,6 +70,8 @@ async function activateReceiptSource(f: Awaited<ReturnType<typeof fixture>>) {
       JSON.stringify({
         body: {
           server: 'test',
+          pairing: 'receipt-test',
+          grantRevision: 1,
           nodes: [
             { node: 'home', incarnation: 'home-store' },
             { node: 'edge', incarnation: 'edge-store' },

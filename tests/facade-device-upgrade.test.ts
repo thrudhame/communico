@@ -1,8 +1,9 @@
 import { assertEquals } from '@std/assert';
+import { createHash } from 'node:crypto';
+import { canonicalJson } from '#engine/canonical.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { registerUser } from '#engine/tenant/users.ts';
-import { upsertDevice } from '#engine/tenant/devices.ts';
 import { captureDeviceOperations } from '#engine/tenant/device-source.ts';
 import {
   importDeviceOperation,
@@ -104,7 +105,7 @@ Deno.test('F2 public device schema upgrades the prior pool owner and retains imp
     schemas: { tenant: historicalTenantSchema(30) },
   });
   try {
-    let tenant = await openTenant(store, 'logical.test', { create: true });
+    const tenant = await openTenant(store, 'logical.test', { create: true });
     await registerUser(tenant, {
       localpart: 'alice',
       password: 'pw',
@@ -120,24 +121,85 @@ Deno.test('F2 public device schema upgrades the prior pool owner and retains imp
         edgeIncarnation: 'edge-store',
       })
     );
-    await upsertDevice(tenant, 'alice', 'LAN', 'retained device');
+    // Fixed v30 bytes. A current writer can depend on tables that the test
+    // deliberately has not migrated yet, or emit a different fact format.
+    const creation = {
+      id: canonicalJson(['home', 'home-store', 1]),
+      node: 'home',
+      incarnation: 'home-store',
+      seq: 1,
+      localpart: 'alice',
+      kind: 'device',
+      deviceId: 'LAN',
+    };
+    const body = {
+      version: 1 as const,
+      operationId: canonicalJson(['home', 'home-store', 'device', 1]),
+      source: 'home',
+      incarnation: 'home-store',
+      sequence: 1,
+      localpart: 'alice',
+      deviceId: 'LAN',
+      deviceIncarnation: creation.id,
+      value: { displayName: 'retained device', keys: null },
+    };
+    const operation = {
+      ...body,
+      payloadHash: createHash('sha256').update(canonicalJson(body)).digest(
+        'hex',
+      ),
+    };
+    const payload = canonicalJson({
+      device_id: 'LAN',
+      generation: 1,
+      device_display_name: 'retained device',
+      operation,
+    });
+    await db.tx(async (conn) => {
+      await conn.execute(
+        "INSERT INTO devices(device_id,localpart,generation,display_name) VALUES('LAN','alice',1,'retained device')",
+      );
+      await conn.execute('INSERT INTO authority_facts VALUES(?,?,?,?,?,?,?)', [
+        creation.id,
+        creation.node,
+        creation.incarnation,
+        creation.seq,
+        creation.localpart,
+        creation.kind,
+        canonicalJson(creation),
+      ]);
+      await conn.execute(
+        "INSERT INTO authority_devices VALUES('alice','LAN',?,1)",
+        [creation.id],
+      );
+      await conn.execute(
+        "INSERT INTO counters VALUES('device_generation',1),('authority:home:home-store',1),('e2ee_changes',1)",
+      );
+      await conn.execute("INSERT INTO user_device_stream VALUES('alice',1)");
+      await conn.execute(
+        "INSERT INTO e2ee_changes VALUES(1,'alice','LAN',1,1,?)",
+        [
+          payload,
+        ],
+      );
+    });
+    await store.close();
+    store = await openStore(options, { schemas: { tenant: tenantSchema } });
+    db = await store.tenant('logical.test');
+    assertEquals(await db.query('SELECT payload FROM e2ee_changes'), [{
+      payload,
+    }]);
     const captured = await db.tx((conn) =>
       captureDeviceOperations(conn, 'alice')
     );
-    await store.close();
-    store = await openStore(options, { schemas: { tenant: tenantSchema } });
-    tenant = await openTenant(store, 'logical.test');
-    db = await store.tenant('logical.test');
-    for (const op of captured) {
-      await db.tx((conn) =>
-        importDeviceOperation(conn, op, {
-          source: 'home',
-          incarnation: 'home-store',
-          localpart: 'alice',
-        })
-      );
-    }
-    const before = await db.tx((conn) => publicDeviceValues(conn, 'alice'));
+    assertEquals(captured, [operation]);
+    await db.tx((conn) =>
+      importDeviceOperation(conn, captured[0], {
+        source: 'home',
+        incarnation: 'home-store',
+        localpart: 'alice',
+      })
+    );
     const schema = await db.query(
       "SELECT name,sql FROM sqlite_master WHERE name IN ('device_operations','device_operations_account') ORDER BY name",
     );
@@ -153,7 +215,11 @@ Deno.test('F2 public device schema upgrades the prior pool owner and retains imp
     db = await store.tenant('logical.test');
     assertEquals(
       await db.tx((conn) => publicDeviceValues(conn, 'alice')),
-      before,
+      [operation],
+    );
+    assertEquals(
+      await db.query('SELECT payload_json FROM device_operations'),
+      [{ payload_json: canonicalJson(operation) }],
     );
     assertEquals(
       (await db.query("SELECT v FROM meta WHERE k='schema_version'"))[0].v,

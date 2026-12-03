@@ -156,18 +156,27 @@ async function held(
   } as Publication;
 }
 
+export type FallbackProvenance = 'archive' | 'live' | 'restored-live';
+
 async function retain(
   conn: Conn,
   localpart: string,
   publication: Publication,
-  confirmed = true,
+  provenance: FallbackProvenance = 'live',
 ) {
   const old = await held(conn, localpart, publication);
   if (old && old.revision >= publication.revision) {
-    if (
-      old.revision === publication.revision &&
-      canonicalJson(old) !== canonicalJson(publication)
-    ) invalid();
+    if (old.revision === publication.revision) {
+      if (canonicalJson(old) !== canonicalJson(publication)) invalid();
+      // A legacy duplicate cannot vouch for a withheld spare. Only an
+      // unarchived publication in the verified replacement generation can.
+      if (provenance === 'restored-live') {
+        await conn.execute(
+          'UPDATE fallback_publications SET confirmed=1 WHERE localpart=? AND device_id=? AND device_incarnation=? AND confirmed=0',
+          [localpart, publication.deviceId, publication.deviceIncarnation],
+        );
+      }
+    }
     return;
   }
   await conn.execute(
@@ -181,7 +190,7 @@ async function retain(
       publication.homeIncarnation,
       publication.revision,
       publication.spare === null ? null : canonicalJson(publication.spare),
-      Number(confirmed),
+      Number(provenance !== 'archive'),
     ],
   );
 }
@@ -201,6 +210,7 @@ export async function withholdRestoredFallbacks(conn: Conn): Promise<void> {
 export async function refreshFallbackPublication(
   conn: Conn,
   device: DeviceIdentity,
+  includeEmpty = false,
 ) {
   const owner = await tenantAuthority(conn);
   if (!owner || owner.node !== 'home') return;
@@ -225,7 +235,10 @@ export async function refreshFallbackPublication(
   };
   const previous = await held(conn, device.localpart, ref);
   const spare = await activeSpare(conn, device);
-  if (canonicalJson(previous?.spare ?? null) === canonicalJson(spare)) return;
+  if (
+    (previous || !includeEmpty) &&
+    canonicalJson(previous?.spare ?? null) === canonicalJson(spare)
+  ) return;
   await retain(conn, device.localpart, {
     ...ref,
     kind: 'publication',
@@ -237,6 +250,7 @@ export async function refreshFallbackPublication(
 export async function captureFallbackFacts(
   conn: Conn,
   localpart: string,
+  includeEmpty = false,
 ): Promise<FallbackFact[]> {
   const owner = await tenantAuthority(conn);
   if (!owner) return [];
@@ -257,7 +271,7 @@ export async function captureFallbackFacts(
       localpart,
       deviceId: String(row.device_id),
       generation: Number(row.generation),
-    });
+    }, includeEmpty);
   }
   const result: Publication[] = [];
   for (
@@ -316,7 +330,7 @@ export async function importFallbackFact(
   localpart: string,
   source: string,
   fact: FallbackFact,
-  confirmed: boolean,
+  provenance: FallbackProvenance,
 ): Promise<boolean> {
   const owner = await tenantAuthority(conn);
   if (!owner) {
@@ -331,7 +345,7 @@ export async function importFallbackFact(
       source !== 'home' || owner.node === 'home' ||
       fact.homeIncarnation !== owner.homeIncarnation
     ) invalid();
-    await retain(conn, localpart, fact, confirmed);
+    await retain(conn, localpart, fact, provenance);
     return false;
   }
   if (owner.node !== 'home' || source !== owner.edgeNode) invalid();

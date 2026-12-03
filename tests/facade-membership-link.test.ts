@@ -66,7 +66,7 @@ import {
   matrixBase64,
 } from '#engine/signing-primitives.js';
 
-async function fixture(historicalHome = false, applyAccount = true) {
+async function fixture(applyAccount = true) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-membership-link-' });
   const settings = (side: string) => ({
     dir: dir + '/' + side,
@@ -83,14 +83,8 @@ async function fixture(historicalHome = false, applyAccount = true) {
         room: roomSchema,
       },
     });
-  if (historicalHome) {
-    const legacy = await openStore(settings('home'), {
-      schemas: { server: { version: 13, apply: (db) => db.exec(SERVER_V13) } },
-    });
-    await legacy.server();
-    await legacy.close();
-  }
-  let home = await open('home', historicalHome ? 51 : serverSchema.version);
+  let home = await open('home');
+  let historical: Awaited<ReturnType<typeof openStore>> | undefined;
   const edge = await open('edge');
   await bindRole(home, { role: 'home', server: 'logical.test', node: '' });
   await bindRole(edge, {
@@ -172,6 +166,52 @@ async function fixture(historicalHome = false, applyAccount = true) {
     ej,
     owners,
     auth,
+    historicalHome: async () => {
+      // Run today's wire producers on today's schema. Only copy the input
+      // rows owned by the pre-jobs migration into the real historical schema.
+      const legacy = await openStore(settings('historical'), {
+        schemas: {
+          server: { version: 13, apply: (db) => db.exec(SERVER_V13) },
+        },
+      });
+      try {
+        await legacy.server();
+      } finally {
+        await legacy.close();
+      }
+      historical = await open('historical', 51);
+      const current = await home.server();
+      const old = await historical.server();
+      await old.tx(async (conn) => {
+        for (
+          const table of [
+            'publication_domain',
+            'facade_owner_controls',
+            'facade_owner_activation',
+            'counters',
+            'domain_operations',
+            'domain_frontiers',
+            'prejoin_memberships',
+          ]
+        ) {
+          for (const row of await current.query(`SELECT * FROM ${table}`)) {
+            const columns = Object.keys(row);
+            await conn.execute(
+              `INSERT OR REPLACE INTO ${table}(${columns.join(',')}) VALUES(${
+                columns.map(() => '?').join(',')
+              })`,
+              Object.values(row),
+            );
+          }
+        }
+      });
+      return old;
+    },
+    reopenHistoricalHome: async () => {
+      await historical?.close();
+      historical = await open('historical');
+      return await historical.server();
+    },
     reopenHome: async () => {
       await home.close();
       home = await open('home');
@@ -185,6 +225,7 @@ async function fixture(historicalHome = false, applyAccount = true) {
       return { home, owner: new MembershipOperations(home, tenant, pairings) };
     },
     close: async () => {
+      await historical?.close();
       await home.close();
       await edge.close();
       await Deno.remove(dir, { recursive: true });
@@ -1198,7 +1239,7 @@ async function exportSuccessor(
 }
 
 Deno.test('membership upgrade: an enrolled historical installation freezes local work and never promotes foreign display into a job', async () => {
-  const f = await fixture(true);
+  const f = await fixture();
   try {
     // Seed the historical retraction state without publishing a new pending
     // invite through today's notification schema before the jobs migration.
@@ -1211,8 +1252,7 @@ Deno.test('membership upgrade: an enrolled historical installation freezes local
       undefined,
       'rejecting',
     );
-    const db = await f.home.server();
-    const journal = new Journal(db, [...LINK_SUPPORTED, {
+    const journal = new Journal(await f.home.server(), [...LINK_SUPPORTED, {
       type: 'membership-operation',
       version: 1,
     }]);
@@ -1236,6 +1276,7 @@ Deno.test('membership upgrade: an enrolled historical installation freezes local
       fakeKeyResolver(await testRemoteServer('remote.test'), local),
       f.bundle.id,
     );
+    const db = await f.historicalHome();
     const [bound] = await db.query(
       'SELECT * FROM prejoin_memberships WHERE room_id=?',
       [foreign.roomId],
@@ -1297,11 +1338,12 @@ Deno.test('membership upgrade: an enrolled historical installation freezes local
       [],
     );
     assertEquals(
-      await db.query("SELECT * FROM sqlite_master WHERE name='prejoin_jobs'"),
+      await db.query(
+        "SELECT name FROM sqlite_master WHERE name IN ('prejoin_jobs','facade_restore_active')",
+      ),
       [],
     );
-    const reopened = await f.reopenHome();
-    const current = await reopened.home.server();
+    const current = await f.reopenHistoricalHome();
     const jobs = await prejoinJobs(current);
     assertEquals(jobs.length, 1);
     assertEquals(jobs[0].id, prejoinJobId(expectedWork));
@@ -1342,8 +1384,7 @@ Deno.test('membership upgrade: an enrolled historical installation freezes local
       )).length,
       1,
     );
-    const twice = await f.reopenHome();
-    const cold = await twice.home.server();
+    const cold = await f.reopenHistoricalHome();
     assertEquals(await prejoinJobs(cold), jobs);
     assertEquals(
       await cold.query('SELECT * FROM prejoin_memberships WHERE room_id=?', [
@@ -1361,7 +1402,7 @@ Deno.test('membership upgrade: an enrolled historical installation freezes local
 });
 
 Deno.test('membership application: account completion wakes a blocked OOB stream without another receive or polling', async () => {
-  const f = await fixture(false, false);
+  const f = await fixture(false);
   const release = Promise.withResolvers<void>();
   const blocked = Promise.withResolvers<void>();
   const completed = Promise.withResolvers<void>();

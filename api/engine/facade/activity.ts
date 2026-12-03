@@ -5,7 +5,10 @@ import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
-import { registryDevice } from '#engine/tenant/session-authority.ts';
+import {
+  authorityFactOwnerMatches,
+  registryDevice,
+} from '#engine/tenant/session-authority.ts';
 import { publicDeviceMetadata } from '#engine/tenant/device-operations.ts';
 import {
   captureLocalPresence,
@@ -34,6 +37,7 @@ import { receivedFence } from './journal.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import { signingFence } from './signing-authority.ts';
+import { homeGeneration } from './restore-author.ts';
 import {
   integer,
   LinkError,
@@ -207,15 +211,22 @@ export class ActivityExchange implements LiveActivity {
       source: source.node,
       incarnation: source.incarnation,
     };
+    const generation = await homeGeneration(server, pairing);
+    const incoming = this.node || generation !== pairing
+      ? generation
+      : grant.body.transcript.body.incarnation;
     const streams = (await server.query(
-      "SELECT source,incarnation,stream,received,applied,received_hash,applied_hash FROM facade_streams WHERE direction='in' AND peer=?",
-      [this.node ? 'home' : context.node],
+      "SELECT source,incarnation,stream,received,applied,received_hash,applied_hash FROM facade_streams WHERE direction='in' AND peer=? AND incarnation=?",
+      [this.node ? 'home' : context.node, incoming],
     )).filter((r) =>
       r.stream === 'owner-control' ||
       /^(auth:|authority:|device|key-)/.test(String(r.stream))
     );
     const check = async (tx: Conn, users: Iterable<string>) => {
       current();
+      if (await homeGeneration(tx, pairing) !== generation) {
+        unavailable('live activity generation changed');
+      }
       const selected = new Set(users);
       for (
         const r of streams.filter((r) =>
@@ -279,8 +290,12 @@ export class ActivityExchange implements LiveActivity {
           unavailable('live activity awaits device creation');
         }
         if (
-          creation.node !== binding.source ||
-          creation.incarnation !== binding.incarnation ||
+          !await authorityFactOwnerMatches(
+            tx,
+            creation,
+            binding.source,
+            binding.incarnation,
+          ) ||
           !metadata?.some((d) => d.device_id === value.deviceId)
         ) {
           if (capture) continue; // Deleted or superseded local activity is not exported.
@@ -322,7 +337,7 @@ export class ActivityExchange implements LiveActivity {
         )
         : (await authority.server.query(
           'SELECT scope FROM facade_exports WHERE peer=? AND incarnation=?',
-          [authority.peer, pairing],
+          [authority.peer, await homeGeneration(authority.server, pairing)],
         )).filter((row) => String(row.scope).startsWith('auth:')).map((row) =>
           String(row.scope).slice(5)
         ),

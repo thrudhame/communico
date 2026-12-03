@@ -3,6 +3,7 @@ import { openStore, type Store } from '#engine/store/index.ts';
 import { openRoom, roomSchema } from '#engine/room/index.ts';
 import { buildInTx } from '#engine/room/build.ts';
 import { afterRoomCommit, ingestInTx } from '#engine/room/ingest.ts';
+import { enrollCompletion } from '#engine/room/hooks.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import {
   CompletionFailure,
@@ -60,6 +61,47 @@ function guard<T>(task: Promise<T>): Promise<T> {
     }),
   ]).finally(() => clearTimeout(timer));
 }
+
+Deno.test('completion owner: accepted work outlives the writer admission fence', async () => {
+  await withStore(async (store) => {
+    const g = await genesis(store, { roomId: '!owned-fence:test' });
+    let current = true;
+    const writer = await openRoom(store, g.roomId, {
+      admit: () => {
+        if (!current) throw new Error('writer authority changed');
+      },
+    });
+    const target = await committed(
+      { ...g, room: writer },
+      'accepted at old cut',
+    );
+    assert(enrollCompletion(writer, g.signer.serverName, target));
+    // Enrollment is synchronous, so rotation happens before the owned worker
+    // can begin. A subsequent waiter opens at the new authority cut.
+    current = false;
+    try {
+      await assertRejects(
+        () => writer.tx((tx) => tx.completion.state()),
+        Error,
+        'writer authority changed',
+      );
+      await guard(
+        completionService(store).wait(
+          target,
+          'completion',
+          undefined,
+          g.signer.serverName,
+        ),
+      );
+      assertEquals(
+        (await g.room.tx((tx) => tx.completion.state())).completedThrough,
+        target.through,
+      );
+    } finally {
+      current = true; // Allow the pre-fix store to drain after the assertion.
+    }
+  });
+});
 
 Deno.test('completion owner: callback failure is explicit, publication is independent, retry needs no arrival', async () => {
   await withStore(async (store) => {
@@ -270,7 +312,7 @@ Deno.test('completion owner: failure without a full waiter is observable and aut
       retried.resolve();
     });
     try {
-      completionService(store).enroll(g.room, g.signer.serverName, target);
+      completionService(store).enroll(g.signer.serverName, target);
       await guard(retried.promise);
       const line = logs.flat().find((arg) =>
         typeof arg === 'string' && arg.startsWith('worker failure: ')

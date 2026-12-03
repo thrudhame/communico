@@ -30,7 +30,12 @@ import {
 import { captureErasureCuts } from '#engine/tenant/erasure.ts';
 import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
 import { applyLinkApplication } from '#engine/tenant/link-applications.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import { appendFacadeRecord, appendRecord, type Journal } from './journal.ts';
+import {
+  facadeJournalSourceMatches,
+  homeGeneration,
+  restoreAuthorMatches,
+} from './restore-author.ts';
 import type { OwnerControls } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import type { NodeIdentity } from './identity.ts';
@@ -124,14 +129,13 @@ function sessionAuthorityOf(raw: unknown): SessionAuthority {
   }
   // A facade may contribute its OWN facts/recovery chains only, never mint or
   // replace home facts already carried by a home-authenticated account cut.
-  for (const raw of [...view.authority.facts, ...view.authority.sessions]) {
-    const item = object(raw);
-    if (
-      item.node !== view.source || item.incarnation !== view.incarnation ||
-      item.localpart !== localpart
-    ) {
-      mismatch('session authority contains another source');
-    }
+  if (
+    view.authority.facts.some(({ node }) => node !== view.source) ||
+    view.authority.sessions.some(({ node, incarnation }) =>
+      node !== view.source || incarnation !== view.incarnation
+    )
+  ) {
+    mismatch('session authority contains another source');
   }
   for (const raw of view.authority.sessions) {
     if (
@@ -193,6 +197,24 @@ async function requireControl(conn: Conn, view: SessionAuthority) {
   ) {
     mismatch('session authority differs from ownership control');
   }
+  for (
+    const author of new Set(
+      view.authority.facts.map(({ incarnation }) => incarnation),
+    )
+  ) {
+    if (
+      !await restoreAuthorMatches(
+        conn,
+        view.pairing,
+        view.grantRevision,
+        view.source,
+        view.incarnation,
+        author,
+      )
+    ) {
+      mismatch('session authority contains another author');
+    }
+  }
 }
 
 /** Digest-only reverse exchange, pulled by home on the existing link. No PHC,
@@ -219,10 +241,26 @@ export async function exportSessionAuthority(
       grantRevision: grant.body.revision,
     });
     const view = await captureSessionAuthority(conn, localpart);
+    const facts: AuthorityCut['facts'] = [];
+    const authors = new Map<string, boolean>();
+    for (const fact of view.facts) {
+      if (fact.node !== node.node) continue;
+      let own = authors.get(fact.incarnation);
+      if (own === undefined) {
+        own = await restoreAuthorMatches(
+          conn,
+          context.id,
+          grant.body.revision,
+          node.node,
+          node.incarnation,
+          fact.incarnation,
+        );
+        authors.set(fact.incarnation, own);
+      }
+      if (own) facts.push(fact);
+    }
     return {
-      facts: view.facts.filter((fact) =>
-        fact.node === node.node && fact.incarnation === node.incarnation
-      ),
+      facts,
       sessions: view.sessions.filter((session) =>
         session.node === node.node && session.incarnation === node.incarnation
       ),
@@ -246,7 +284,7 @@ export async function exportSessionAuthority(
   return await (await store.server()).tx(async (conn) => {
     await assertBinding(conn, grant, 'facade');
     await requireControl(conn, body);
-    return await appendRecord(conn, 'home', {
+    return await appendFacadeRecord(conn, context.id, {
       source: node.node,
       incarnation: node.incarnation,
       stream: 'authority:@' + localpart + ':' + tenant.serverName,
@@ -331,9 +369,10 @@ export async function exportAccountAuth(
   const server = await store.server();
   const scope = 'auth:@' + localpart + ':' + tenant.serverName;
   for (;;) {
+    const generation = await homeGeneration(server, pairing);
     const [prior] = await server.query(
       'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-      [connection.context.node, pairing, scope],
+      [connection.context.node, generation, scope],
     );
     const after = Number(prior?.source_cut ?? 0);
     const [activation] = await server.query(
@@ -374,14 +413,15 @@ export async function exportAccountAuth(
         binding?.state !== 'paired' ||
         binding.grant_json !== canonicalJson(grant)
       ) throw new LinkError('LINK_UNPAIRED', 'account auth grant changed', 403);
+      if (await homeGeneration(conn, pairing) !== generation) return null;
       const [current] = await conn.query(
         'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-        [connection.context.node, pairing, scope],
+        [connection.context.node, generation, scope],
       );
       if (Number(current?.source_cut ?? 0) !== after) return null;
       const record = await appendRecord(conn, connection.context.node, {
         source: 'home',
-        incarnation: pairing,
+        incarnation: generation,
         stream: scope,
         type: 'account-auth',
         version: 1,
@@ -390,7 +430,7 @@ export async function exportAccountAuth(
       });
       await conn.execute(
         'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
-        [connection.context.node, pairing, scope, view.sourceCut],
+        [connection.context.node, generation, scope, view.sourceCut],
       );
       return record;
     });
@@ -431,7 +471,11 @@ export class AccountSnapshots {
       view.source !== context.node ||
       view.incarnation !== transcript.incarnation ||
       record.source !== view.source ||
-      record.incarnation !== view.incarnation ||
+      !await facadeJournalSourceMatches(
+        await this.store.server(),
+        grant,
+        record,
+      ) ||
       record.stream !== 'authority:@' + view.localpart + ':' + view.server
     ) {
       mismatch('session authority differs from enrolled source or scope');
@@ -568,7 +612,7 @@ export class AccountSnapshots {
     const db = await this.store.server();
     const [scope] = await db.query(
       'SELECT pending_hash FROM facade_scopes WHERE incarnation=? AND scope=?',
-      [context.id, stream.stream],
+      [stream.incarnation, stream.stream],
     );
     // An interrupted cross-file application resumes its originally admitted
     // finite prefix, even if receipt continued while it was being installed.

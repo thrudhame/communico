@@ -1,4 +1,14 @@
-import { assert, assertEquals } from '@std/assert';
+import { assert, assertEquals, assertRejects } from '@std/assert';
+import {
+  activateRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
+import { LinkError } from '#engine/facade/protocol.ts';
+import { exportAccountAuth } from '#engine/facade/accounts.ts';
+import {
+  type KeyBootstrap,
+  retainKeyBootstrap,
+} from '#engine/tenant/key-bootstrap.ts';
 import { config, setConfigForTests } from '#engine/config.ts';
 import { closeApp, openReplicaApp } from '#engine/app.ts';
 import { queryKeys } from '#engine/client/e2ee.ts';
@@ -19,6 +29,90 @@ import { type Tenant } from '#engine/tenant/index.ts';
 import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
 import { fixture } from './support/facade-device-link-fixture.ts';
+
+Deno.test('restore review: key wait examines received replacement declaration', async () => {
+  const f = await fixture();
+  try {
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'a'.repeat(32),
+      f.node,
+    );
+    for (
+      const db of [
+        await f.home.server(),
+        await f.edge.server(),
+        await f.edge.tenant('logical.test'),
+      ]
+    ) {
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    }
+    await exportAccountAuth(f.home, f.ht, f.hp, f.bundle.id, 'alice', false);
+    const records = await f.hs.bootstrap('alice', f.bundle.id);
+    const declaration = records.find((record) =>
+      record.type === 'key-bootstrap'
+    );
+    assert(declaration);
+    for (
+      const page of Map.groupBy(records, (record) => record.stream).values()
+    ) {
+      await f.ej.receive('home', page);
+    }
+    const pending = await f.es.bootstrapCut(
+      f.ej,
+      'alice',
+      f.bundle.id,
+      () => {},
+    );
+    assertEquals(pending.after, declaration.sequence - 1);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore review: key owner rejects superseded completeness', async () => {
+  const f = await fixture();
+  try {
+    const records = await f.hs.bootstrap('alice', f.bundle.id);
+    const declaration = records.find((record) =>
+      record.type === 'key-bootstrap'
+    );
+    assert(declaration);
+    const body: KeyBootstrap = {
+      ...object(declaration.payload).body as KeyBootstrap,
+      manifest: {
+        'device-operation': [],
+        'signing-operation': [],
+        'signature-operation': [],
+      },
+    };
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'a'.repeat(32),
+      f.node,
+    );
+    const db = await f.edge.tenant('logical.test'),
+      generation = proof.signed.body.incarnation;
+    await db.tx(async (conn) => {
+      await activateRestoreAuthor(conn, proof);
+      await retainKeyBootstrap(conn, body, 1, 'current', generation);
+    });
+    await assertRejects(
+      () => db.tx((conn) => retainKeyBootstrap(conn, body, 2, 'archived')),
+      LinkError,
+    );
+    assertEquals(
+      await db.query(
+        'SELECT transport_incarnation,hash FROM key_bootstrap_publications',
+      ),
+      [
+        { transport_incarnation: generation, hash: 'current' },
+      ],
+    );
+  } finally {
+    await f.close();
+  }
+});
 
 for (const complete of [true, false]) {
   Deno.test(

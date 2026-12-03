@@ -18,7 +18,9 @@ import {
   type AuthorityFact,
   captureSessionAuthority,
   installSessionAuthority,
+  restoreIssuedSessions,
   type SessionFact,
+  tenantAuthority,
 } from '#engine/tenant/session-authority.ts';
 import type { ErasureCut } from '#engine/room/state.ts';
 import { resumePendingToDeviceRoutes } from '#engine/tenant/todevice-routing.ts';
@@ -27,6 +29,7 @@ import {
   installDeviceStreamFloor,
 } from '#engine/tenant/device-stream.ts';
 import { pendingTenantProjection } from '#engine/tenant/hooks.ts';
+import { homeGeneration } from '#engine/facade/restore-author.ts';
 
 export const ACCOUNT_AUTH_SQL = `
 CREATE TABLE account_auth_sources(localpart TEXT PRIMARY KEY NOT NULL,revision INTEGER NOT NULL,material_hash TEXT NOT NULL,captured_ms INTEGER NOT NULL);
@@ -134,6 +137,7 @@ export async function installAccountAuth(
   conn: Conn,
   view: AccountAuth,
   erasureCuts?: Record<string, ErasureCut>,
+  recoverIssuer?: ReadonlyMap<string, number>,
 ): Promise<void> {
   const [old] = await conn.query(
     'SELECT * FROM account_auth_snapshots WHERE localpart=?',
@@ -170,7 +174,7 @@ export async function installAccountAuth(
   // Freshness is a new source declaration, not a new semantic authority cut.
   // Its material/binding has already been authenticated and installed. Replaying
   // retained sessions here makes periodic freshness compete with revocations.
-  if (!installed) {
+  if (!installed || recoverIssuer?.size) {
     let user = await userByLocalpart(conn, view.localpart);
     if (!user) {
       await insertUser(conn, view.localpart, view.localpart);
@@ -182,6 +186,14 @@ export async function installAccountAuth(
       view.authority,
       erasureCuts,
     );
+    if (recoverIssuer?.size && !view.deactivated) {
+      await restoreIssuedSessions(
+        conn,
+        view.localpart,
+        view.authority.sessions,
+        recoverIssuer,
+      );
+    }
     if (view.deviceStreamFloor !== undefined) {
       await installDeviceStreamFloor(
         conn,
@@ -288,6 +300,31 @@ export type AuthSnapshotBinding = {
   sourceCut?: number;
 };
 
+/** Older receipts recorded only a digest; that proves its base revision, not
+ * any particular refresh successor. Keep the highest observed revision. */
+export function planIssuerRecovery(
+  receipt: string,
+  issuer: Pick<SessionFact, 'node' | 'incarnation'> | undefined,
+  sessions: readonly SessionFact[],
+) {
+  const recovered = new Map<string, number>(
+    (JSON.parse(receipt) as (string | [string, number])[]).map((entry) =>
+      typeof entry === 'string' ? [entry, 1] : entry
+    ),
+  );
+  const attempt = new Map<string, number>();
+  for (const session of sessions) {
+    if (
+      !issuer || session.node !== issuer.node ||
+      session.incarnation !== issuer.incarnation ||
+      session.revision <= (recovered.get(session.hash) ?? 0)
+    ) continue;
+    attempt.set(session.hash, session.revision);
+    recovered.set(session.hash, session.revision);
+  }
+  return { attempt, receipt: canonicalJson([...recovered].sort()) };
+}
+
 /** Publish admission with its installed owner state. The caller retains this
  * obligation in its link application transaction. An exact old publication with
  * no such receipt predates that metadata and needs conservative recovery. New
@@ -295,11 +332,11 @@ export type AuthSnapshotBinding = {
 export async function publishAccountAuth(
   conn: Conn,
   view: AccountAuth,
-  cut: { sequence: number; hash: string },
+  cut: { sequence: number; hash: string; incarnation?: string },
   erasureCuts?: Record<string, ErasureCut>,
 ): Promise<number> {
   const [held] = await conn.query(
-    'SELECT pairing,source_cut,sequence,hash FROM account_auth_publications WHERE localpart=?',
+    'SELECT pairing,source_cut,sequence,hash,incarnation,recovered_digests FROM account_auth_publications WHERE localpart=?',
     [view.localpart],
   );
   if (
@@ -310,9 +347,29 @@ export async function publishAccountAuth(
   const replay = held?.pairing === view.pairing &&
     Number(held.source_cut) === view.sourceCut;
   const before = await pendingTenantProjection(conn);
-  await installAccountAuth(conn, view, erasureCuts);
+  const generation = await homeGeneration(conn, view.pairing);
+  const restored = generation !== view.pairing &&
+    cut.incarnation === generation;
+  const recovery = planIssuerRecovery(
+    restored && held?.pairing === view.pairing &&
+      held.incarnation === generation
+      ? String(held.recovered_digests)
+      : '[]',
+    // A new generation does not imply home has drained the sealed reverse
+    // stream. Each later exact issuer revision can add recovery evidence.
+    restored && !replay
+      ? (await tenantAuthority(conn)) ?? undefined
+      : undefined,
+    view.authority.sessions,
+  );
+  await installAccountAuth(
+    conn,
+    view,
+    erasureCuts,
+    recovery.attempt,
+  );
   await conn.execute(
-    'INSERT INTO account_auth_publications(localpart,pairing,grant_revision,owner_revision,source_cut,sequence,hash) VALUES(?,?,?,?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET pairing=excluded.pairing,grant_revision=excluded.grant_revision,owner_revision=excluded.owner_revision,source_cut=excluded.source_cut,sequence=excluded.sequence,hash=excluded.hash',
+    'INSERT INTO account_auth_publications(localpart,pairing,grant_revision,owner_revision,source_cut,sequence,hash,incarnation,recovered_digests) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET pairing=excluded.pairing,grant_revision=excluded.grant_revision,owner_revision=excluded.owner_revision,source_cut=excluded.source_cut,sequence=excluded.sequence,hash=excluded.hash,incarnation=excluded.incarnation,recovered_digests=excluded.recovered_digests',
     [
       view.localpart,
       view.pairing,
@@ -321,6 +378,8 @@ export async function publishAccountAuth(
       view.sourceCut,
       cut.sequence,
       cut.hash,
+      cut.incarnation ?? null,
+      recovery.receipt,
     ],
   );
   const pending = await pendingTenantProjection(conn);

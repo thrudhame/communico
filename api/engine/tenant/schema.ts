@@ -20,8 +20,10 @@ import {
   ACCOUNT_AUTH_SQL,
 } from '#engine/tenant/account-auth.ts';
 import { SESSION_AUTHORITY_SQL } from '#engine/tenant/session-authority.ts';
+import { RESTORE_AUTHORS_SQL } from '#engine/facade/restore-author.ts';
 import {
   TO_DEVICE_ADMISSION_POLICY_SQL,
+  TO_DEVICE_RESTORE_SQL,
   TO_DEVICE_ROUTE_LOOKUPS_SQL,
   TO_DEVICE_ROUTING_SQL,
 } from '#engine/tenant/todevice-routing.ts';
@@ -32,6 +34,7 @@ import { KEY_CONSUMPTIONS_SQL } from '#engine/tenant/e2ee.ts';
 import { DEVICE_OPERATIONS_SQL } from '#engine/tenant/device-operations.ts';
 import {
   DEVICE_CHECKPOINT_SQL,
+  DEVICE_RESTORE_WIRE_SQL,
   DEVICE_STREAM_SQL,
 } from '#engine/tenant/device-stream.ts';
 import { SIGNING_OPERATIONS_SQL } from '#engine/tenant/signing-operations.ts';
@@ -42,6 +45,7 @@ import {
 import { SIGNATURE_OPERATIONS_SQL } from '#engine/tenant/signature-operations.ts';
 import {
   DEVICE_CREATION_HISTORY_SQL,
+  KEY_BOOTSTRAP_GENERATION_SQL,
   KEY_BOOTSTRAP_SQL,
 } from '#engine/tenant/key-bootstrap.ts';
 import {
@@ -321,7 +325,7 @@ INSERT INTO deactivation_work SELECT localpart,EXISTS(SELECT 1 FROM erased_users
 `;
 
 export const tenantSchema: SchemaProvider = {
-  version: 52,
+  version: 56,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -372,8 +376,16 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(FALLBACK_PUBLICATIONS_SQL);
     await db.exec(FALLBACK_CONFIRMATION_SQL);
     await db.exec(ROAMING_CUT_SQL);
+    await db.exec(RESTORE_AUTHORS_SQL);
+    await db.exec(KEY_BOOTSTRAP_GENERATION_SQL);
+    await db.exec(TO_DEVICE_RESTORE_SQL);
+    await db.exec(DEVICE_RESTORE_WIRE_SQL);
   },
   migrations: {
+    55: (conn) => conn.exec(DEVICE_RESTORE_WIRE_SQL),
+    54: (conn) => conn.exec(TO_DEVICE_RESTORE_SQL),
+    53: (conn) => conn.exec(KEY_BOOTSTRAP_GENERATION_SQL),
+    52: (conn) => conn.exec(RESTORE_AUTHORS_SQL),
     51: (conn) => conn.exec(ROAMING_CUT_SQL),
     50: (conn) => conn.exec(FALLBACK_CONFIRMATION_SQL),
     49: (conn) => conn.exec(FALLBACK_PUBLICATIONS_SQL),

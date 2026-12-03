@@ -40,7 +40,7 @@ import {
   verifyJson,
 } from '#engine/signing-primitives.js';
 
-async function fixture(seedServer = serverSchema) {
+async function fixture(edgeSchema = serverSchema) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-control-' });
   const open = (name: string, schema = serverSchema) =>
     openStore({
@@ -50,9 +50,10 @@ async function fixture(seedServer = serverSchema) {
       maxopenfiles: 8,
       idleseconds: 300,
     }, { schemas: { server: schema, tenant: tenantSchema } });
-  const home = await open('home', seedServer);
+  // The current exporter produces the fixture record; only its reader upgrades.
+  const home = await open('home');
   let homeClosed = false;
-  let edge = await open('edge', seedServer);
+  let edge = await open('edge', edgeSchema);
   const tenant = await openTenant(home, 'logical.test', { create: true });
   const node = await initializeNode(
     await edge.server(),
@@ -153,14 +154,6 @@ async function fixture(seedServer = serverSchema) {
         next.id,
         (_id, doc) => keys().cosign(doc),
       );
-    },
-    async downgrade() {
-      await edgeServer.tx(async (conn) => {
-        await conn.exec(
-          'DROP TABLE facade_egress_routes; DROP TABLE facade_egress; DROP TABLE facade_ingress_collisions; DROP TABLE facade_ingress_children; DROP TABLE facade_ingress; DROP TABLE server_key_decisions; DROP TABLE federation_policy; DROP TABLE facade_scopes; DROP TABLE facade_exports; DROP TABLE facade_key_roster',
-        );
-        await conn.execute("UPDATE meta SET v='29' WHERE k='schema_version'");
-      }, { mode: 'deferred' });
     },
     async receive(now?: number) {
       const record = await exportRoster(now);
@@ -1304,10 +1297,9 @@ Deno.test('roster retirement is preserved, and changed or forged control cannot 
 });
 
 Deno.test('v28 upgrade preserves the received roster and rejects home-signed same-revision substitution', async () => {
-  const f = await fixture(historicalServerSchema(35));
+  const f = await fixture(historicalServerSchema(29));
   try {
     const first = await f.receive();
-    await f.downgrade();
     await f.reopen();
     await f.keys().apply(f.journal(), first);
     const before = await f.keys().document();

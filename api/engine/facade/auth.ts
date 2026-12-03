@@ -16,7 +16,9 @@ import type { NodeIdentity } from './identity.ts';
 import { receivedFence } from './journal.ts';
 import { noticeHeads } from './notices.ts';
 import type { Pairings } from './pairing.ts';
-import { type Cut, LinkError } from './protocol.ts';
+import { type Cut, journalIncarnation, LinkError } from './protocol.ts';
+import { homeGeneration } from './restore-author.ts';
+import { homeScopeInbox } from './scopes.ts';
 
 export class AuthLinkHealth {
   private readonly delivery = new Map<string, {
@@ -110,15 +112,21 @@ export class AuthLinkHealth {
 
   /** Capture before the request's first await. Delayed pages may raise the
    * required cut, but cannot certify a connection opened after they arrived. */
-  reconciliation(): (pairing: string, raw: unknown, now?: number) => void {
+  reconciliation(): (
+    pairing: string,
+    raw: unknown,
+    now?: number,
+    generation?: string,
+  ) => void {
     const connections = [...this.connections];
-    return (pairing, raw, now = Date.now()) => {
-      this.observeHeads(pairing, raw, now, connections);
+    return (pairing, raw, now = Date.now(), generation = pairing) => {
+      this.observeHeads(pairing, generation, raw, now, connections);
     };
   }
 
   private observeHeads(
     pairing: string,
+    generation: string,
     raw: unknown,
     now: number,
     connections: Array<[
@@ -129,7 +137,8 @@ export class AuthLinkHealth {
     const heads = new Map<string, Cut>();
     for (const entry of noticeHeads(raw)) {
       if (
-        entry.source !== 'home' || entry.incarnation !== pairing ||
+        entry.source !== 'home' ||
+        entry.incarnation !== journalIncarnation(entry, pairing, generation) ||
         heads.has(entry.stream)
       ) {
         throw new LinkError(
@@ -142,7 +151,8 @@ export class AuthLinkHealth {
     }
     // Concurrent pages can arrive out of order. Older captures never
     // lower the already observed required cut or hide a newly declared stream.
-    const prior = this.declarations.get(pairing) ??
+    const identity = JSON.stringify([pairing, generation]);
+    const prior = this.declarations.get(identity) ??
       new Map<string, { at: number; head: Cut }>();
     for (const [scope, next] of heads) {
       const held = prior.get(scope)?.head;
@@ -160,16 +170,17 @@ export class AuthLinkHealth {
         prior.set(scope, { at: now, head: next });
       }
     }
-    this.declarations.set(pairing, prior);
+    this.declarations.set(identity, prior);
     for (const [signal, connection] of connections) {
       if (
         signal.aborted || connection.pairing !== pairing ||
         this.connections.get(signal) !== connection
       ) continue;
       for (const [scope, head] of heads) {
-        const held = connection.heads.get(scope);
+        const key = JSON.stringify([generation, scope]);
+        const held = connection.heads.get(key);
         if (!held || head.sequence >= held.sequence) {
-          connection.heads.set(scope, head);
+          connection.heads.set(key, head);
         }
       }
     }
@@ -180,8 +191,11 @@ export class AuthLinkHealth {
     scope: string,
     applied: Cut,
     now = Date.now(),
+    generation = pairing,
   ): boolean {
-    const declaration = this.declarations.get(pairing)?.get(scope);
+    const declaration = this.declarations.get(
+      JSON.stringify([pairing, generation]),
+    )?.get(scope);
     const target = declaration?.head;
     if (
       !declaration || !target || target.sequence === 0 ||
@@ -194,7 +208,9 @@ export class AuthLinkHealth {
       ? now >= declaration.at &&
         now - declaration.at <= this.settings.pollseconds * 1000
       : [...this.connections].some(([signal, connection]) => {
-        const observed = connection.heads.get(scope);
+        const observed = connection.heads.get(
+          JSON.stringify([generation, scope]),
+        );
         return connection.pairing === pairing && !signal.aborted &&
           observed?.sequence === target.sequence &&
           observed.hash === target.hash;
@@ -245,7 +261,7 @@ export class FacadeAuth {
           const inventoryCurrent = () =>
             received('home', {
               source: 'home',
-              incarnation: admission.pairing,
+              incarnation: admission.generation,
               stream: 'directory',
             });
           if (!held.length && (!admission.inventory || !inventoryCurrent())) {
@@ -292,12 +308,15 @@ export class FacadeAuth {
         const scope = (domain ? 'domain:@' : 'auth:@') +
           localpart + ':' + this.node.server;
         const cut = admission.scopes.find((row) => row.scope === scope);
-        const current = () =>
+        const currentAt = (incarnation: string) =>
           received('home', {
             source: 'home',
-            incarnation: admission.pairing,
+            incarnation,
             stream: scope,
           });
+        const current = () =>
+          currentAt(String(cut?.incarnation)) &&
+          currentAt(admission.generation);
         // Ordinary domain reads need completed bootstrap, not a drained newer
         // suffix. The tenant owner publishes each register atomically. Mutations
         // retain current receive/admission fences; auth retains its own policy.
@@ -364,16 +383,20 @@ export class FacadeAuth {
             sourceCut: publication.sourceCut,
           },
           this.settings,
-          current() && cut.ready === 1 && cut.pending_hash === null &&
+          current() && cut.incarnation === admission.generation &&
+            cut.ready === 1 && cut.pending_hash === null &&
             Number(cut.source_cut) === publication.sourceCut &&
             Number(cut.applied) === publication.sequence &&
             cut.applied_hash === publication.hash &&
             Number(cut.received) === Number(cut.applied) &&
             cut.received_hash === cut.applied_hash &&
-            this.health.ready(admission.pairing, scope, {
-              sequence: Number(cut.applied),
-              hash: String(cut.applied_hash),
-            }),
+            this.health.ready(
+              admission.pairing,
+              scope,
+              { sequence: Number(cut.applied), hash: String(cut.applied_hash) },
+              Date.now(),
+              admission.generation,
+            ),
           intent.kind === 'password',
         );
       },
@@ -413,12 +436,25 @@ export class FacadeAuth {
         body.nodes[1].node !== this.node.node ||
         body.nodes[1].incarnation !== this.node.incarnation
       ) authUnavailable();
+      const generation = await homeGeneration(conn, pairing);
+      // Preserve the archived cut for offline policy only until this scope
+      // starts receiving its replacement; never certify that cut as live.
       const scopes = await conn.query(
-        "SELECT s.scope,s.source_cut,s.ready,s.pending_hash,j.received,j.received_hash,j.applied,j.applied_hash,EXISTS(SELECT 1 FROM facade_scopes f WHERE f.incarnation=s.incarnation AND f.scope='filters:'||substr(s.scope,8) AND f.ready=1) AS filters_ready,EXISTS(SELECT 1 FROM facade_scopes o WHERE o.incarnation=s.incarnation AND o.scope='openid:'||substr(s.scope,8) AND o.ready=1) AS openid_ready,EXISTS(SELECT 1 FROM facade_scopes b WHERE b.incarnation=s.incarnation AND b.scope='backups:'||substr(s.scope,8) AND b.ready=1) AS backups_ready,EXISTS(SELECT 1 FROM facade_scopes p WHERE p.incarnation=s.incarnation AND p.scope='pushers:'||substr(s.scope,8) AND p.ready=1) AS pushers_ready,EXISTS(SELECT 1 FROM facade_scopes n WHERE n.incarnation=s.incarnation AND n.scope='notifications:'||substr(s.scope,8) AND n.ready=1) AS notifications_ready,EXISTS(SELECT 1 FROM facade_scopes d WHERE d.incarnation=s.incarnation AND d.scope='schedules:'||substr(s.scope,8) AND d.ready=1) AS schedules_ready FROM facade_scopes s JOIN facade_streams j ON j.incarnation=s.incarnation AND j.stream=s.scope AND j.peer='home' AND j.direction='in' AND j.source='home' WHERE s.incarnation=? AND (s.scope LIKE 'auth:%' OR s.scope LIKE 'domain:%')",
-        [pairing],
+        `WITH inbox AS (${homeScopeInbox('auth-and-domain')})
+         SELECT s.incarnation,s.scope,s.source_cut,s.ready,s.pending_hash,j.received,j.received_hash,j.applied,j.applied_hash,
+           EXISTS(SELECT 1 FROM facade_scopes f WHERE f.incarnation=s.incarnation AND f.scope='filters:'||substr(s.scope,8) AND f.ready=1) AS filters_ready,
+           EXISTS(SELECT 1 FROM facade_scopes o WHERE o.incarnation=s.incarnation AND o.scope='openid:'||substr(s.scope,8) AND o.ready=1) AS openid_ready,
+           EXISTS(SELECT 1 FROM facade_scopes b WHERE b.incarnation=s.incarnation AND b.scope='backups:'||substr(s.scope,8) AND b.ready=1) AS backups_ready,
+           EXISTS(SELECT 1 FROM facade_scopes p WHERE p.incarnation=s.incarnation AND p.scope='pushers:'||substr(s.scope,8) AND p.ready=1) AS pushers_ready,
+           EXISTS(SELECT 1 FROM facade_scopes n WHERE n.incarnation=s.incarnation AND n.scope='notifications:'||substr(s.scope,8) AND n.ready=1) AS notifications_ready,
+           EXISTS(SELECT 1 FROM facade_scopes d WHERE d.incarnation=s.incarnation AND d.scope='schedules:'||substr(s.scope,8) AND d.ready=1) AS schedules_ready
+         FROM inbox j JOIN facade_scopes s ON s.incarnation=j.incarnation AND s.scope=j.stream
+         WHERE j.selected=1`,
+        [pairing, pairing],
       );
       return {
         pairing,
+        generation,
         grantRevision: grant.body.revision,
         control,
         scopes,

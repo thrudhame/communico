@@ -1,15 +1,24 @@
-import { assert, assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
+import { createHash } from 'node:crypto';
 import Olm from '@matrix-org/olm';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
 import { config, setConfigForTests } from '#engine/config.ts';
 import {
   AccountSnapshots,
   exportAccountAuth,
+  exportSessionAuthority,
 } from '#engine/facade/accounts.ts';
 import type { DeviceOperations } from '#engine/facade/devices.ts';
-import type { ToDeviceOperations } from '#engine/facade/todevice.ts';
+import {
+  retainedInPairing,
+  type ToDeviceOperations,
+} from '#engine/facade/todevice.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { Journal } from '#engine/facade/journal.ts';
+import {
+  activateRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
 import { exportOwnerControl, OwnerControls } from '#engine/facade/ownership.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import {
@@ -24,6 +33,7 @@ import { serverSchema } from '#engine/server/schema.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
+import { issueToken, lookupToken } from '#engine/tenant/auth.ts';
 import { deleteDevices, upsertDevice } from '#engine/tenant/devices.ts';
 import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { onTenantStream } from '#engine/tenant/streams.ts';
@@ -34,6 +44,10 @@ import {
   setTenantProjector,
 } from '#engine/tenant/hooks.ts';
 import { insertMessage } from '#engine/tenant/todevice.ts';
+import {
+  captureSessionAuthority,
+  installSessionAuthority,
+} from '#engine/tenant/session-authority.ts';
 import { acceptIngressEdu } from '#engine/facade/ingress-edus.ts';
 import { eduState } from '#engine/federation/edus.ts';
 import { registerToDevice } from '#engine/federation/todevice.ts';
@@ -51,6 +65,14 @@ import { keyStore } from '#engine/federation/keys.ts';
 import { signJson } from '#engine/signing-primitives.js';
 import { canonicalJson } from '#engine/canonical.ts';
 import {
+  acknowledgeToDeviceTargets,
+  captureToDeviceOperations,
+  importToDeviceOperation,
+  prepareToDeviceRestore,
+  requireRestoreTargetDisposition,
+  toDeviceRestoreStatus,
+} from '#engine/tenant/todevice-routing.ts';
+import {
   captureDeviceStreamFloor,
   installDeviceStreamFloor,
 } from '#engine/tenant/device-stream.ts';
@@ -62,6 +84,13 @@ async function coordinator(
 ) {
   const module = await import('#engine/facade/' + 'todevice.ts');
   return new module.ToDeviceOperations(...args) as ToDeviceOperations;
+}
+
+async function replicateRegistry(source: Store, target: Store, user: string) {
+  const from = await source.tenant('logical.test');
+  const to = await target.tenant('logical.test');
+  const observed = await from.tx((conn) => captureSessionAuthority(conn, user));
+  await to.tx((conn) => installSessionAuthority(conn, user, observed));
 }
 
 async function fixture() {
@@ -140,6 +169,9 @@ async function fixture() {
   await ej.receive('home', [auth]);
   await new AccountSnapshots(edge, et, fp, owners).apply(ej, auth);
   await upsertDevice(et, 'alice', 'PHONE');
+  // Most fixtures start after both devices have been observed by both peers.
+  await replicateRegistry(home, edge, 'alice');
+  await replicateRegistry(edge, home, 'alice');
   return {
     open,
     home,
@@ -166,6 +198,7 @@ async function fixture() {
 async function send(
   f: Awaited<ReturnType<typeof fixture>>,
   side: 'home' | 'edge' = 'edge',
+  txn = 'retry',
 ) {
   const tenant = side === 'home' ? f.ht : f.et;
   const device = await deviceIdentity(
@@ -178,8 +211,8 @@ async function send(
       device,
       tenant.serverName,
       'm.room_key_request',
-      'retry',
-      'source',
+      txn,
+      txn === 'retry' ? 'source' : 'source:' + txn,
       [{
         user: '@alice:logical.test',
         id: '*',
@@ -196,6 +229,505 @@ function rehash(record: LinkRecord): LinkRecord {
   const { hash: _hash, ...body } = record;
   return { ...body, hash: recordHash(body) };
 }
+
+Deno.test('wildcard acceptance: only devices known at acceptance receive delayed delivery', async () => {
+  const f = await fixture();
+  try {
+    // No link is needed at acceptance. PRIVATE exists only at the edge;
+    // PHONE is known to home and NEW does not yet exist anywhere.
+    await upsertDevice(f.et, 'alice', 'PRIVATE');
+    await send(f, 'home');
+    await upsertDevice(f.et, 'alice', 'NEW');
+    await replicateRegistry(f.edge, f.home, 'alice');
+    await send(f, 'home'); // Retrying the accepted transaction cannot widen it.
+    for (const record of await f.hs.export('alice', f.bundle.id)) {
+      await f.ej.receive('home', [record]);
+      await f.es.apply(f.ej, record);
+    }
+    for (
+      const [id, expected] of [['PHONE', 1], ['PRIVATE', 0], [
+        'NEW',
+        0,
+      ]] as const
+    ) {
+      const device = await deviceIdentity(f.et, 'alice', id);
+      const page = await f.et.tx((tx) =>
+        tx.toDevice.deliverSliding(
+          device,
+          'wildcard-acceptance',
+          100,
+          config().e2ee,
+        )
+      );
+      assertEquals(
+        page.events.length,
+        expected,
+        `recipient ${id} at acceptance`,
+      );
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('retained to-device pairing selection only skips a well-formed foreign binding on the enrolled stream', () => {
+  const active = { pairing: 'current' }, former = { pairing: 'former' };
+  assertEquals(
+    retainedInPairing(active, 'enrolled', 'enrolled', 'current'),
+    true,
+  );
+  assertEquals(
+    retainedInPairing(former, 'enrolled', 'enrolled', 'current'),
+    false,
+  );
+  assertEquals(
+    retainedInPairing(former, 'sealed', 'enrolled', 'current'),
+    true,
+  );
+  assertThrows(
+    () => retainedInPairing({}, 'enrolled', 'enrolled', 'current'),
+    LinkError,
+  );
+});
+
+Deno.test('to-device restore requires exact creation evidence to close an active account target', () => {
+  assertThrows(
+    () => requireRestoreTargetDisposition(true, false),
+    LinkError,
+    'target creation',
+  );
+  requireRestoreTargetDisposition(true, true);
+  requireRestoreTargetDisposition(false, false);
+});
+
+Deno.test('to-device restore uses the original legacy expansion and terminal proofs, never selectors', async () => {
+  const f = await fixture();
+  try {
+    const home = await f.home.tenant('logical.test');
+    const edge = await f.edge.tenant('logical.test');
+    await upsertDevice(f.et, 'alice', 'TABLET');
+    await replicateRegistry(f.edge, f.home, 'alice');
+    await send(f, 'home', 'known');
+    await send(f, 'home', 'unknown');
+    await send(f, 'home', 'legacy-without-expansion');
+    const routes = await home.tx(async (conn) => {
+      const routes = [];
+      for (const fact of await captureToDeviceOperations(conn, 'alice')) {
+        if (fact.kind !== 'route' || fact.value.owner !== f.node.node) {
+          continue;
+        }
+        // Seed pre-v2 transactions without going through today's acceptance.
+        const { recipients: _recipients, ...value } = fact.value;
+        const { payloadHash: _hash, ...old } = fact;
+        const body = { ...old, version: 1 as const, value };
+        const payloadHash = createHash('sha256').update(canonicalJson(body))
+          .digest('hex');
+        const route = { ...body, payloadHash };
+        await conn.execute(
+          'UPDATE to_device_operations SET payload_json=?,payload_hash=? WHERE operation_id=?',
+          [canonicalJson(route), payloadHash, route.operationId],
+        );
+        await conn.execute(
+          'UPDATE to_device_routes SET payload_json=? WHERE route_id=?',
+          [canonicalJson(value), value.routeId],
+        );
+        routes.push(route);
+      }
+      assertEquals(routes.length, 3);
+      return routes;
+    });
+    const [known, unknown] = routes;
+    await edge.tx((conn) =>
+      importToDeviceOperation(conn, known, known, 'logical.test')
+    );
+    const phone = await deviceIdentity(f.et, 'alice', 'PHONE');
+    const archive = new Error('restore before the edge received these sends');
+    await assertRejects(
+      () =>
+        edge.tx(async (conn) => {
+          for (const route of [known, unknown]) {
+            await importToDeviceOperation(conn, route, route, 'logical.test');
+          }
+          // Record a real durable acknowledgment for PHONE only. The older
+          // archive contains neither the inbox effects nor this terminal proof.
+          const [first] = await conn.query(
+            'SELECT MIN(msg_pos) AS pos FROM to_device_inbox WHERE device_id=?',
+            ['PHONE'],
+          );
+          assert(
+            await acknowledgeToDeviceTargets(conn, phone, Number(first.pos)),
+          );
+          const dispositions = await captureToDeviceOperations(conn, 'alice');
+          assertEquals(dispositions.map(({ kind }) => kind), [
+            'expansion',
+            'expansion',
+            'ack',
+          ]);
+          await home.tx(async (conn) => {
+            for (const fact of dispositions) {
+              if (fact.kind !== 'ack') {
+                await importToDeviceOperation(conn, fact, fact, 'logical.test');
+              }
+            }
+          });
+          // A valid ACK has reached home storage, but has not yet progressed
+          // through the tenant importer. It is still terminal evidence.
+          const operation = dispositions[2];
+          const body = {
+            kind: 'to-device',
+            localpart: 'alice',
+            server: 'logical.test',
+            pairing: f.bundle.id,
+            grantRevision: (await f.fp.active()).body.revision,
+            ownerRevision: (await f.owners.ready()).revision,
+            source: f.node.node,
+            incarnation: f.node.incarnation,
+            operation,
+          };
+          const record = await f.ej.append('home', {
+            source: body.source,
+            incarnation: body.incarnation,
+            stream: 'to-device:@alice:logical.test',
+            type: 'to-device',
+            version: 1,
+            operationId: 'to-device:' +
+              createHash('sha256').update(canonicalJson([
+                body.pairing,
+                body.grantRevision,
+                body.ownerRevision,
+                operation.operationId,
+              ])).digest('hex'),
+            payload: {
+              body,
+              signature: await f.node.signer().sign(canonicalJson(body)),
+            },
+          });
+          await f.hj.receive(f.node.node, [record]);
+          // A former pairing reused this enrolled incarnation. Its durable
+          // evidence stays in the journal, outside the selected restore grant.
+          const former = {
+            ...body,
+            pairing: 'former-pairing',
+          };
+          const formerRecord = await f.ej.append('home', {
+            source: former.source,
+            incarnation: former.incarnation,
+            stream: record.stream,
+            type: record.type,
+            version: record.version,
+            operationId: 'to-device:' +
+              createHash('sha256').update(canonicalJson([
+                former.pairing,
+                former.grantRevision,
+                former.ownerRevision,
+                operation.operationId,
+              ])).digest('hex'),
+            payload: {
+              body: former,
+              signature: await f.node.signer().sign(canonicalJson(former)),
+            },
+          });
+          await f.hj.receive(f.node.node, [formerRecord]);
+          throw archive;
+        }),
+      Error,
+      archive.message,
+    );
+    // The original transport cut is already exported before the restore.
+    assert((await f.hs.export('alice', f.bundle.id)).length > 0);
+    await upsertDevice(f.et, 'alice', 'STALE');
+    await replicateRegistry(f.edge, f.home, 'alice');
+    await send(f, 'home', 'v2-without-expansion');
+    const v2 = await home.tx(async (conn) =>
+      (await captureToDeviceOperations(conn, 'alice')).find((op) =>
+        op.kind === 'route' && op.value.owner === f.node.node &&
+        op.value.recipients?.some((f) => f.deviceId === 'STALE')
+      )!
+    );
+    assert(v2.kind === 'route');
+    await deleteDevices(f.et, 'alice', ['STALE']);
+    await upsertDevice(f.et, 'alice', 'STALE');
+    await upsertDevice(f.et, 'alice', 'LATE');
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'a'.repeat(32),
+      f.node,
+    );
+    for (
+      const db of [home, edge, await f.home.server(), await f.edge.server()]
+    ) {
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    }
+    await edge.tx((conn) => prepareToDeviceRestore(conn, f.node.node));
+    assertEquals(await edge.query('SELECT source_id FROM to_device_inbox'), []);
+    const auth = await exportAccountAuth(
+      f.home,
+      f.ht,
+      f.hp,
+      f.bundle.id,
+      'alice',
+      false,
+    );
+    await f.ej.receive('home', [auth]);
+    await new AccountSnapshots(f.edge, f.et, f.fp, f.owners).apply(f.ej, auth);
+    const bobAuth = await exportAccountAuth(
+      f.home,
+      f.ht,
+      f.hp,
+      f.bundle.id,
+      'bob',
+      false,
+    );
+    await f.ej.receive('home', [bobAuth]);
+    await new AccountSnapshots(f.edge, f.et, f.fp, f.owners).apply(
+      f.ej,
+      bobAuth,
+    );
+    const verify = crypto.subtle.verify.bind(crypto.subtle);
+    let retainedChecks = 0;
+    crypto.subtle.verify = (...args) => {
+      const data = JSON.parse(new TextDecoder().decode(args[3]));
+      if (data.kind === 'to-device' && data.source === f.node.node) {
+        retainedChecks++;
+      }
+      return verify(...args);
+    };
+    let records;
+    try {
+      records = await f.hs.export('alice', f.bundle.id);
+      const aliceChecks = retainedChecks;
+      assert(aliceChecks > 0, 'the sealed journal is authenticated');
+      const bob = await f.hs.export('bob', f.bundle.id);
+      assertEquals(
+        retainedChecks,
+        aliceChecks,
+        'one verification pass per cut',
+      );
+      assertEquals(
+        bob.filter(({ version }) => version === 3).length,
+        1,
+        "Bob receives a completion marker, not Alice's routes",
+      );
+      const marker = bob.find(({ version }) => version === 3)!;
+      assert(marker.operationId.endsWith(':to-device:@bob:logical.test'));
+      const { hash: _hash, ...original } = marker;
+      const legacy = { ...original, operationId: 'to-device:restore:complete' };
+      const retained = { ...legacy, hash: recordHash(legacy) };
+      await f.ej.receive('home', [retained]);
+      assertEquals(
+        await f.es.apply(f.ej, retained),
+        true,
+        'already retained legacy markers still apply unchanged',
+      );
+    } finally {
+      crypto.subtle.verify = verify;
+    }
+    for (const record of records) {
+      await f.ej.receive('home', [record]);
+      await f.es.apply(f.ej, record);
+      assertEquals(await f.es.apply(f.ej, record), false);
+    }
+    const inbox = await edge.query(
+      'SELECT device_id,source_id FROM to_device_inbox ORDER BY device_id,source_id',
+    );
+    assertEquals(
+      inbox.map(({ device_id }) => device_id),
+      ['PHONE', 'PHONE', 'TABLET', 'TABLET', 'TABLET'],
+      'only original targets without a terminal receipt may be delivered',
+    );
+    assertEquals(
+      await edge.tx((conn) =>
+        toDeviceRestoreStatus(conn, proof.signed.body.incarnation)
+      ),
+      {
+        replayed: 5,
+        unavailable: 1,
+        unrecoverable: 1,
+      },
+    );
+    for (
+      const creation of v2.value.recipients!.filter((f) =>
+        f.deviceId !== 'STALE'
+      )
+    ) {
+      assert(
+        inbox.some(({ source_id }) =>
+          source_id === createHash('sha256').update(canonicalJson([
+            v2.value.routeId,
+            creation.id,
+          ])).digest('hex')
+        ),
+      );
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('to-device restore delivers to the recovered original bearer after a cold reopen', async () => {
+  const f = await fixture();
+  try {
+    const bearer = await issueToken(f.et, 'alice', 'POST-CUT');
+    const authority = await exportSessionAuthority(
+      f.edge,
+      f.et,
+      f.fp,
+      f.owners,
+      f.node,
+      'alice',
+    );
+    assert(authority);
+    await f.hj.receive(f.node.node, [authority]);
+    const edge = await f.edge.tenant('logical.test');
+    const [original] = await edge.query(
+      "SELECT incarnation FROM authority_devices WHERE localpart='alice' AND device_id='POST-CUT'",
+    );
+    // Preserve the already accepted route independently of reverse application
+    // so the replacement marker can arrive before the sealed authority cut.
+    const home = await f.home.tenant('logical.test');
+    await replicateRegistry(f.edge, f.home, 'alice');
+    await send(f, 'home', 'after-archive');
+    await home.tx(async (conn) => {
+      await conn.execute('DELETE FROM authority_facts WHERE id=?', [
+        original.incarnation,
+      ]);
+      await conn.execute(
+        "DELETE FROM session_authority WHERE localpart='alice' AND device_id='POST-CUT'",
+      );
+    });
+
+    // Rewind only the facade-owned semantic rows: the signed home copy and
+    // home-accepted send are both newer than this archive's tenant cut.
+    await edge.tx(async (conn) => {
+      for (const table of ['access_tokens', 'devices', 'authority_devices']) {
+        await conn.execute(
+          `DELETE FROM ${table} WHERE localpart='alice' AND device_id='POST-CUT'`,
+        );
+      }
+      await conn.execute('DELETE FROM authority_facts WHERE id=?', [
+        original.incarnation,
+      ]);
+    });
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'b'.repeat(32),
+      f.node,
+    );
+    for (
+      const db of [
+        await f.home.tenant('logical.test'),
+        edge,
+        await f.home.server(),
+        await f.edge.server(),
+      ]
+    ) {
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    }
+    await edge.tx((conn) => prepareToDeviceRestore(conn, f.node.node));
+    // Home must publish the selected account in the new generation before
+    // exporting its inbox. Keep the publication off the facade until after
+    // verifying that the restore marker waits for recovered issuer evidence.
+    const auth = await exportAccountAuth(
+      f.home,
+      f.ht,
+      f.hp,
+      f.bundle.id,
+      'alice',
+      false,
+    );
+    const records = await f.hs.export('alice', f.bundle.id);
+    for (
+      const record of records.filter(({ version }) => version === 3).slice(
+        0,
+        -1,
+      )
+    ) {
+      await f.ej.receive('home', [record]);
+      assert(await f.es.apply(f.ej, record));
+    }
+    const finish = records.filter(({ version }) => version === 3).at(-1)!;
+    await f.ej.receive('home', [finish]);
+    await assertRejects(
+      () => f.es.apply(f.ej, finish),
+      LinkError,
+      'issuer recovery',
+    );
+    const receiver = new AccountSnapshots(f.edge, f.et, f.fp, f.owners);
+    await f.ej.receive('home', [auth]);
+    await receiver.apply(f.ej, auth);
+    await assertRejects(
+      () => f.es.apply(f.ej, finish),
+      LinkError,
+      'target creation',
+    );
+    assertEquals(
+      await edge.query('SELECT * FROM to_device_restore_outcomes'),
+      [],
+      'no partial or final dispositions before exact creation evidence',
+    );
+    assert(
+      await new AccountSnapshots(f.home, f.ht, f.hp).applyFromFacade(
+        f.hj,
+        f.bundle.id,
+        authority,
+      ),
+    );
+    const recovered = await exportAccountAuth(
+      f.home,
+      f.ht,
+      f.hp,
+      f.bundle.id,
+      'alice',
+      false,
+    );
+    await f.ej.receive('home', [recovered]);
+    await receiver.apply(f.ej, recovered);
+    assert(await f.es.apply(f.ej, finish));
+
+    await f.edge.close();
+    const reopened = await f.open('edge');
+    try {
+      const tenant = await enrolledTenant(
+        reopened,
+        new Pairings(
+          await reopened.server(),
+          f.node.signer(),
+          f.node.publicKey,
+          'b'.repeat(64),
+          f.node,
+        ),
+        'logical.test',
+        f.node.node,
+      );
+      const live = await lookupToken(tenant, bearer);
+      assertEquals(live?.device_id, 'POST-CUT');
+      const device = await deviceIdentity(
+        tenant,
+        live!.localpart,
+        live!.device_id!,
+      );
+      assertEquals(device.generation, live!.generation);
+      assertEquals(
+        await (await reopened.tenant('logical.test')).query(
+          "SELECT incarnation FROM authority_devices WHERE localpart='alice' AND device_id='POST-CUT'",
+        ),
+        [original],
+      );
+      const page = await tenant.tx((tx) =>
+        tx.toDevice.deliverSliding(device, 'restored', 100, config().e2ee)
+      );
+      assertEquals(page.events, [{
+        sender: '@alice:logical.test',
+        type: 'm.room_key_request',
+        content: { request_id: 'fresh-session' },
+      }]);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('review capture: legacy projection debt cannot freeze an empty export before later to-device delivery', async () => {
   const f = await fixture();
@@ -1184,6 +1716,7 @@ Deno.test('to-device link: recipient auth commits and wakes a pending other-acco
       installDeviceStreamFloor(conn, 'bob', floor)
     );
     await upsertDevice(f.et, 'bob', 'BOB');
+    await replicateRegistry(f.edge, f.home, 'bob');
     const recipient = await deviceIdentity(f.et, 'bob', 'BOB');
     const retained = {
       sender: '@alice:logical.test',
@@ -1286,7 +1819,10 @@ Deno.test('to-device link: signed owner admission precedes ACK, reverse disposit
       for (const record of records) {
         assertEquals([record.type, record.version, record.stream], [
           'to-device',
-          1,
+          (record.payload as { body: { operation: { kind: string } } }).body
+              .operation.kind === 'route'
+            ? 2
+            : 1,
           'to-device:@alice:logical.test',
         ]);
         await f.hj.receive('edge_a', [record]);
@@ -1443,7 +1979,7 @@ Deno.test('to-device link: signature, stream, source, scope, version and operati
       if (change === 'source') bad.incarnation = 'another-store';
       if (change === 'account') signed.body.localpart = 'bob';
       if (change === 'operation') bad.operationId = 'substitution';
-      if (change === 'version') bad.version = 2;
+      if (change === 'version') bad.version = 4;
       const record = rehash(bad);
       const db = await f.home.tenant('logical.test');
       if (change === 'version') {

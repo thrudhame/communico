@@ -6,6 +6,21 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { domainOf } from '#engine/ids.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { RegisterDot } from '#engine/facade/registers.ts';
+import {
+  localAuthorIncarnation,
+  selectedAuthorMatches,
+} from '#engine/facade/restore-author.ts';
+
+async function enrolledMembershipSource(conn: Conn, node?: string) {
+  const [control] = await conn.query(
+    'SELECT c.signed_json,p.node FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision AND c.body_hash=a.body_hash LEFT JOIN publication_domain p ON p.singleton=1',
+  );
+  if (!control || (node === undefined && control.node == null)) return;
+  const body = JSON.parse(String(control.signed_json)).body;
+  const source = (body.nodes as { node: string; incarnation: string }[])
+    .find((source) => source.node === (node ?? control.node));
+  return { server: String(body.server), source };
+}
 
 export type MembershipState = {
   roomId: string;
@@ -139,15 +154,15 @@ export async function recordMembershipOperation(
   roomId: string,
   userId: string,
 ) {
-  const [control] = await conn.query(
-    'SELECT c.signed_json,p.node FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision CROSS JOIN publication_domain p WHERE p.singleton=1',
-  );
-  if (!control) return;
-  const body = JSON.parse(String(control.signed_json)).body;
-  if (domainOf(userId) !== body.server) return;
-  const source = (body.nodes as { node: string; incarnation: string }[])
-    .find((source) => source.node === control.node);
+  const owner = await enrolledMembershipSource(conn);
+  if (!owner || domainOf(userId) !== owner.server) return;
+  const source = owner.source;
   if (!source) throw new Error('membership source unavailable');
+  const author = await localAuthorIncarnation(
+    conn,
+    source.node,
+    source.incarnation,
+  );
   const [row] = await conn.query(
     'SELECT * FROM prejoin_memberships WHERE room_id=? AND user_id=?',
     [roomId, userId],
@@ -210,13 +225,13 @@ export async function recordMembershipOperation(
   const own = new Set(
     history.ready.filter((operation) =>
       operation.source === source.node &&
-      operation.incarnation === source.incarnation
+      operation.incarnation === author
     ).map((operation) => operation.sequence),
   );
   if (
     retained.some((operation) =>
       operation.context.some((dot) =>
-        dot.source === source.node && dot.incarnation === source.incarnation &&
+        dot.source === source.node && dot.incarnation === author &&
         !own.has(dot.sequence)
       )
     )
@@ -225,7 +240,7 @@ export async function recordMembershipOperation(
   // Prepared completions do not make a source sequence a causal prefix.
   const operation = await appendMembershipFact(
     conn,
-    { source: source.node, incarnation: source.incarnation },
+    { source: source.node, incarnation: author },
     stream,
     semanticKey,
     payload,
@@ -255,9 +270,24 @@ export async function appendMembershipSuccessor(
     prior.semanticKey !==
       canonicalJson(['membership', state.roomId, state.userId])
   ) throw new Error('membership successor changed identity');
+  const enrolled = (await enrolledMembershipSource(conn, prior.source))?.source;
+  if (
+    enrolled &&
+    !await selectedAuthorMatches(
+      conn,
+      enrolled.node,
+      enrolled.incarnation,
+      prior.incarnation,
+    )
+  ) {
+    throw new Error('membership successor has no selected source');
+  }
+  const incarnation = enrolled
+    ? await localAuthorIncarnation(conn, enrolled.node, enrolled.incarnation)
+    : prior.incarnation;
   return await appendMembershipFact(
     conn,
-    prior,
+    { source: prior.source, incarnation },
     prior.stream,
     prior.semanticKey,
     canonicalJson(state),

@@ -1,10 +1,11 @@
-import { assert, assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { canonicalJson } from '#engine/canonical.ts';
 import { createHash } from 'node:crypto';
 import {
   AccountSnapshots,
   exportAccountAuth,
 } from '#engine/facade/accounts.ts';
+import { AuthLinkHealth } from '#engine/facade/auth.ts';
 import { openJournalClient } from '#engine/facade/client.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { Journal } from '#engine/facade/journal.ts';
@@ -25,6 +26,10 @@ import {
   ReplicaReadiness,
 } from '#engine/facade/readiness.ts';
 import { RoamingCuts } from '#engine/facade/roaming.ts';
+import {
+  activateRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
 import { JournalReconciler } from '#engine/facade/worker.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -101,6 +106,7 @@ async function pair(initialSkew?: Skew) {
     );
   let fj = await facadeJournal();
   const hj = new Journal(await home.server(), LINK_SUPPORTED);
+  const authHealth = new AuthLinkHealth({ notify: 'poll', pollseconds: 60 });
   const handler = () =>
     (skew === 'legacy-facade' ? legacyLink : linkHandler)({
       server,
@@ -109,6 +115,11 @@ async function pair(initialSkew?: Skew) {
       journal: fj,
       limits,
       pairings: () => Promise.resolve(fp),
+      reconciling: () => {
+        const observe = authHealth.reconciliation();
+        return (pairing, heads, generation) =>
+          observe(pairing, heads, undefined, generation);
+      },
     });
   let handle = handler();
   const listen = (port: number) =>
@@ -150,6 +161,65 @@ async function pair(initialSkew?: Skew) {
       tenant,
       pairing: bundle.id,
       revision: (await fp.active()).body.revision,
+      async activateRestore() {
+        const proof = await RestoreAuthorProof.sign(
+          await fp.active(),
+          'e'.repeat(32),
+          node,
+        );
+        await (await facade.server()).tx((conn) =>
+          activateRestoreAuthor(conn, proof)
+        );
+        await (await facade.tenant(server)).tx((conn) =>
+          activateRestoreAuthor(conn, proof)
+        );
+        return proof;
+      },
+      async refreshAccount(
+        client: Awaited<ReturnType<typeof connect>>,
+        proof: RestoreAuthorProof,
+      ) {
+        const generation = proof.signed.body;
+        await (await home.tenant(server)).tx((conn) =>
+          activateRestoreAuthor(conn, proof)
+        );
+        const control = await exportOwnerControl(home, tenant, hp, bundle.id);
+        await client.push(
+          control,
+          [control],
+          EMPTY_CUT,
+          undefined,
+          undefined,
+          generation,
+        );
+        const owners = new OwnerControls(
+          await facade.server(),
+          await facade.tenant(server),
+          fp,
+          node,
+        );
+        assert(await owners.apply(fj, control));
+        const auth = await exportAccountAuth(
+          home,
+          tenant,
+          hp,
+          bundle.id,
+          'alice',
+          false,
+        );
+        await client.push(
+          auth,
+          [auth],
+          EMPTY_CUT,
+          undefined,
+          undefined,
+          generation,
+        );
+        assert(
+          await new AccountSnapshots(facade, await facadeTenant(), fp, owners)
+            .apply(fj, auth),
+        );
+      },
       get facade() {
         return facade;
       },
@@ -231,6 +301,164 @@ Deno.test('roaming peer negotiates a separate record family over an authenticate
     );
     assertEquals(hello.incoming, []);
     assertEquals(hello.outgoing, []);
+  });
+});
+
+Deno.test('auth reconciliation validates mixed-generation heads by record family', () => {
+  const health = new AuthLinkHealth({ notify: 'poll', pollseconds: 60 });
+  const auth = {
+    source: 'home',
+    incarnation: 'replacement',
+    stream: `auth:@alice:${server}`,
+    head: { sequence: 1, hash: 'a'.repeat(64) },
+  };
+  const roaming = {
+    ...auth,
+    incarnation: 'enrolled',
+    stream: `roaming:v1:2:@alice:${server}`,
+  };
+  const observe = health.reconciliation();
+  for (
+    const invalid of [
+      [auth, { ...roaming, incarnation: 'replacement' }],
+      [{ ...auth, incarnation: 'enrolled' }, roaming],
+      [auth, roaming, roaming],
+    ]
+  ) {
+    assertEquals(
+      assertThrows(
+        () => observe('enrolled', invalid, 1000, 'replacement'),
+        LinkError,
+      ).code,
+      'LINK_IDENTITY_MISMATCH',
+    );
+  }
+  observe('enrolled', [auth, roaming], 1000, 'replacement');
+  assert(health.ready('enrolled', auth.stream, auth.head, 1000, 'replacement'));
+  assertEquals(
+    health.ready('enrolled', roaming.stream, roaming.head, 1000, 'replacement'),
+    false,
+  );
+});
+
+Deno.test('restore epoch fences a continued roaming chain without renumbering it', async () => {
+  await withPair(async (f) => {
+    await f.selectAccount();
+    await upsertDevice(f.tenant, 'first', 'alice', 'First');
+    await issueToken(f.tenant, 'alice', 'first');
+    assertEquals(await f.homeCuts.pin(f.pairing, 'alice'), 1);
+    assert(await f.homeCuts.publish(f.pairing));
+    const [first] = (await roamingPage(f)).records;
+    const stream = streamOf(first);
+    await f.client.push(stream, [first], EMPTY_CUT);
+    assert(await (await f.facadeCuts()).apply(f.fj, stream, f.pairing));
+    const replacement = await f.activateRestore();
+    const hello = await f.client.hello();
+    assertEquals(
+      hello.restore?.incarnation,
+      replacement.signed.body.incarnation,
+    );
+    assertEquals(hello.roaming, true);
+    assertEquals(
+      hello.incoming.find((head) => head.stream === stream.stream)?.incarnation,
+      f.pairing,
+    );
+    await f.refreshAccount(f.client, replacement);
+    await issueToken(f.tenant, 'alice', 'first');
+    assertEquals(await f.homeCuts.pin(f.pairing, 'alice'), 2);
+    assert(await f.homeCuts.publish(f.pairing));
+    const second = (await roamingPage(f)).records[1];
+    // The stream is unchanged, so the rejection must be the epoch fence.
+    const refused = await assertRejects(
+      () => f.client.push(stream, [second], cutOfRecord(first)),
+      LinkError,
+    );
+    assertEquals(refused.code, 'LINK_CAPABILITY_MISMATCH');
+    assertEquals(
+      (await assertRejects(
+        () =>
+          f.client.push(
+            stream,
+            [second],
+            cutOfRecord(first),
+            undefined,
+            cutOfRecord(second),
+            { ...replacement.signed.body, epoch: '0'.repeat(32) },
+          ),
+        LinkError,
+      )).code,
+      'LINK_DIVERGED',
+    );
+    assertEquals(
+      (await f.fj.heads('home', 'in', stream)).received,
+      cutOfRecord(first),
+    );
+    await f.client.push(
+      stream,
+      [second],
+      cutOfRecord(first),
+      undefined,
+      cutOfRecord(second),
+      hello.restore,
+    );
+    assert(await (await f.facadeCuts()).apply(f.fj, stream, f.pairing));
+    assertEquals(
+      (await f.fj.heads('home', 'in', stream)).applied,
+      cutOfRecord(second),
+    );
+  });
+});
+
+Deno.test('restored facade publishes its enrolled roaming chain over the active epoch', async () => {
+  await withPair(async (f) => {
+    await f.selectAccount();
+    assertEquals(await (await f.facadeCuts()).pin(f.pairing, 'alice'), 1);
+    const replacement = await f.activateRestore();
+    await f.client.hello();
+    await f.refreshAccount(f.client, replacement);
+    assert(await (await f.facadeCuts()).publish(f.pairing));
+    const hello = await f.client.hello();
+    const first = hello.outgoing.find((head) =>
+      head.stream.startsWith('roaming:')
+    );
+    assert(first);
+    assertEquals(
+      first.incarnation,
+      replacement.signed.body.enrolledIncarnation,
+    );
+    const [record] =
+      (await f.client.pull(first, 0, undefined, hello.restore)).records;
+    assertEquals(record.sequence, 1);
+    await assertRejects(
+      () =>
+        f.fj.append('home', {
+          ...record,
+          incarnation: replacement.signed.body.incarnation,
+          operationId: 'wrong-roaming-generation',
+        }),
+      LinkError,
+      'facade journal incarnation is sealed',
+    );
+    await assertRejects(
+      () =>
+        f.fj.append('home', {
+          ...streamOf(record),
+          stream: 'ordinary',
+          operationId: 'wrong-ordinary-generation',
+          type: 'control',
+          version: 1,
+          payload: {},
+        }),
+      LinkError,
+      'facade journal incarnation is sealed',
+    );
+    await f.homeCuts.verify(f.pairing, [record]);
+    await f.hj.receive(nodeId, [record]);
+    assert(await f.homeCuts.apply(f.hj, first, f.pairing));
+    assertEquals(
+      (await f.hj.heads(nodeId, 'in', first)).applied,
+      cutOfRecord(record),
+    );
   });
 });
 

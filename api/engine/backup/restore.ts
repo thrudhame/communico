@@ -11,7 +11,17 @@ import { sanitizeRestoredTenant } from '#engine/tenant/restore.ts';
 import { rebaseRestoredDeviceStreams } from '#engine/tenant/changes.ts';
 import { invalidateRestoredDeviceCaches } from '#engine/server/remote-devices.ts';
 import { beginRecovery } from '#engine/server/recovery.ts';
-import { fenceRestoredFallbackReceipts } from '#engine/facade/journal.ts';
+import {
+  fenceRestoredFallbackReceipts,
+  sealFacadeJournal,
+} from '#engine/facade/journal.ts';
+import { loadNode } from '#engine/facade/identity.ts';
+import { activeFacadeGrant } from '#engine/facade/pairing.ts';
+import {
+  activateRestoreAuthor,
+  RestoreAuthorProof,
+} from '#engine/facade/restore-author.ts';
+import { prepareToDeviceRestore } from '#engine/tenant/todevice-routing.ts';
 import { auditSnapshot } from './audit.ts';
 import {
   assertCompatible,
@@ -153,32 +163,57 @@ export async function restoreBackup(
               manifest.payloads.find((p) => p.path === m.path)?.size !== m.size
             )
           ) throw new Error('restore uploaded media inventory mismatch');
+          const server = candidate.files.find((f) => f.kind === 'server')!;
+          const recovery = await candidate.tx(
+            server,
+            async (conn) => {
+              await fenceRestoredFallbackReceipts(conn);
+              const state = await beginRecovery(conn);
+              const [paired] = await conn.query(
+                "SELECT node FROM facade_pairings WHERE side='facade' AND state='paired'",
+              );
+              let author: RestoreAuthorProof | undefined;
+              if (paired) {
+                const node = await loadNode(
+                  conn,
+                  manifest.serverName,
+                  String(paired.node),
+                );
+                author = await RestoreAuthorProof.sign(
+                  await activeFacadeGrant(conn, node),
+                  state.epoch,
+                  node,
+                );
+                await activateRestoreAuthor(conn, author);
+                await sealFacadeJournal(conn, author);
+              }
+              return {
+                state,
+                author,
+                remoteDeviceCaches: await invalidateRestoredDeviceCaches(conn),
+              };
+            },
+          );
           const sanitation = [];
           for (
             const file of candidate.files.filter((f) => f.kind === 'tenants')
           ) {
             sanitation.push({
               tenant: file.id,
-              ...await candidate.tx(
-                file,
-                async (conn) => ({
-                  ...await sanitizeRestoredTenant(conn),
-                  deviceStreams: await rebaseRestoredDeviceStreams(conn),
-                }),
-              ),
+              ...await candidate.tx(file, async (conn) => {
+                const author = file.id === manifest.serverName
+                  ? recovery.author
+                  : undefined;
+                if (author) await activateRestoreAuthor(conn, author);
+                const sanitized = await sanitizeRestoredTenant(conn);
+                const deviceStreams = await rebaseRestoredDeviceStreams(conn);
+                if (author) {
+                  await prepareToDeviceRestore(conn, author.signed.body.node);
+                }
+                return { ...sanitized, deviceStreams };
+              }),
             });
           }
-          const server = candidate.files.find((f) => f.kind === 'server')!;
-          const recovery = await candidate.tx(
-            server,
-            async (conn) => {
-              await fenceRestoredFallbackReceipts(conn);
-              return {
-                state: await beginRecovery(conn),
-                remoteDeviceCaches: await invalidateRestoredDeviceCaches(conn),
-              };
-            },
-          );
           const verified = await auditSnapshot(
             settings.config.store,
             target.store,
