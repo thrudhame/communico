@@ -15,6 +15,7 @@ import {
   cutOf,
   EMPTY_CUT,
   integer,
+  journalIncarnation,
   LinkError,
   type LinkRecord,
   object,
@@ -288,12 +289,18 @@ export async function appendRecord(
   }
   if (peer === 'home' && stream.source !== 'home') {
     const [active] = await conn.query(
-      `SELECT a.incarnation FROM facade_restore_active s JOIN facade_restore_authors a
+      `SELECT a.incarnation, a.enrolled_incarnation FROM facade_restore_active s JOIN facade_restore_authors a
        ON a.pairing=s.pairing AND a.epoch=s.epoch JOIN facade_pairings p ON p.id=s.pairing
        WHERE p.side='facade' AND p.state='paired' AND a.node=?`,
       [stream.source],
     );
-    if (active && active.incarnation !== stream.incarnation) {
+    if (
+      active && stream.incarnation !== journalIncarnation(
+          stream,
+          String(active.enrolled_incarnation),
+          String(active.incarnation),
+        )
+    ) {
       diverged('facade journal incarnation is sealed');
     }
   }

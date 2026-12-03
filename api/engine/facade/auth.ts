@@ -16,7 +16,7 @@ import type { NodeIdentity } from './identity.ts';
 import { receivedFence } from './journal.ts';
 import { noticeHeads } from './notices.ts';
 import type { Pairings } from './pairing.ts';
-import { type Cut, LinkError } from './protocol.ts';
+import { type Cut, journalIncarnation, LinkError } from './protocol.ts';
 import { homeGeneration } from './restore-author.ts';
 import { homeScopeInbox } from './scopes.ts';
 
@@ -137,7 +137,8 @@ export class AuthLinkHealth {
     const heads = new Map<string, Cut>();
     for (const entry of noticeHeads(raw)) {
       if (
-        entry.source !== 'home' || entry.incarnation !== generation ||
+        entry.source !== 'home' ||
+        entry.incarnation !== journalIncarnation(entry, pairing, generation) ||
         heads.has(entry.stream)
       ) {
         throw new LinkError(
