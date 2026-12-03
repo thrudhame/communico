@@ -520,32 +520,7 @@ export class EgressOwner {
       return await journal.apply('home', stream, async (conn, next) => {
         if (next.hash !== record.hash) diverged('egress apply changed');
         await check(conn);
-        if (await rejected(conn, envelope)) {
-          diverged('archived result conflicts with a never-granted proposal');
-        }
-        const prior = await held(conn, envelope.destination, envelope.txnId);
-        if (prior) {
-          await this.finish(
-            conn,
-            envelope,
-            auth.pairing,
-            text(prior.fence),
-            response,
-          );
-        } else {
-          await conn.execute(
-            'INSERT INTO facade_egress VALUES(?,?,?,?,?,?,?)',
-            [
-              envelope.destination,
-              envelope.txnId,
-              envelope.body,
-              envelope.mode,
-              auth.pairing,
-              crypto.randomUUID(),
-              canonicalJson(response),
-            ],
-          );
-        }
+        await this.finishArchived(conn, envelope, auth.pairing, response);
         return { response };
       }, record);
     }
@@ -594,17 +569,55 @@ export class EgressOwner {
     });
   }
 
+  /** The authenticated archive supplies both bytes and outcome. Unlike a
+   * retry grant it needs no readiness check: nothing is put on the wire. */
+  private async finishArchived(
+    conn: Conn,
+    envelope: EgressEnvelope,
+    pairing: string,
+    response: unknown,
+  ) {
+    if (await rejected(conn, envelope)) {
+      diverged('archived result conflicts with a never-granted proposal');
+    }
+    const prior = await held(conn, envelope.destination, envelope.txnId);
+    if (prior) {
+      await this.finish(
+        conn,
+        envelope,
+        pairing,
+        text(prior.fence),
+        response,
+        'archive',
+      );
+      return;
+    }
+    await conn.execute('INSERT INTO facade_egress VALUES(?,?,?,?,?,?,?)', [
+      envelope.destination,
+      envelope.txnId,
+      envelope.body,
+      envelope.mode,
+      pairing,
+      crypto.randomUUID(),
+      canonicalJson(response),
+    ]);
+  }
+
   private async finish(
     conn: Conn,
     envelope: EgressEnvelope,
     pairing: string,
     fence: string,
     response: unknown,
+    evidence: 'dispatch' | 'archive' = 'dispatch',
   ) {
     const prior = await held(conn, envelope.destination, envelope.txnId);
     if (
       !prior || prior.fence !== fence || prior.pairing !== pairing ||
-      prior.body !== envelope.body || prior.mode !== envelope.mode
+      prior.mode !== envelope.mode ||
+      (prior.body !== envelope.body &&
+        !(evidence === 'archive' && prior.body === '' &&
+          prior.result_json === null))
     ) diverged('egress completion has no matching dispatch fence');
     const encoded = canonicalJson(response);
     if (prior.result_json !== null) {
@@ -612,8 +625,8 @@ export class EgressOwner {
       return;
     }
     await conn.execute(
-      'UPDATE facade_egress SET result_json=? WHERE destination=? AND txn_id=?',
-      [encoded, envelope.destination, envelope.txnId],
+      'UPDATE facade_egress SET body=?,result_json=? WHERE destination=? AND txn_id=?',
+      [envelope.body, encoded, envelope.destination, envelope.txnId],
     );
   }
 }

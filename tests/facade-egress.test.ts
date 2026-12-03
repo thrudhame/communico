@@ -299,7 +299,78 @@ Deno.test('restore review: an empty egress slot needs both archive bytes and dev
       body: envelope.body,
       fence: empty.fence,
     });
-    assertEquals(f.sent.length, 1);
+    assertEquals(f.sent, [envelope]);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore review: an archived egress result releases an empty reservation without dispatch', async () => {
+  const f = await fixture();
+  try {
+    const db = await f.db();
+    const activate = async (epoch: string) => {
+      const proof = await RestoreAuthorProof.sign(
+        await (await f.edgePairings()).active(),
+        epoch,
+        f.node,
+      );
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+      return proof.signed.body.incarnation;
+    };
+    const owner = await f.owner(), journal = await f.journal();
+    const retry = await f.append(
+      {
+        ...f.envelope,
+        kind: 'propose',
+        restoreRetry: 'missing-archive',
+      },
+      'retry',
+      await activate('c'.repeat(32)),
+    );
+    await assertRejects(
+      () => owner.apply(journal, retry),
+      Error,
+      'exact pre-restore egress envelope absent',
+    );
+    const reservation = async () =>
+      (await db.query(
+        'SELECT body,fence,result_json FROM facade_egress WHERE txn_id=?',
+        [f.envelope.txnId],
+      ))[0];
+    const empty = await reservation();
+    assertEquals(empty.body, '');
+    const mismatch = await f.append(
+      {
+        ...f.envelope,
+        mode: 'facade',
+        kind: 'restore-result',
+        response: { pdus: {} },
+      },
+      'mismatch',
+      await activate('d'.repeat(32)),
+    );
+    await assertRejects(() => owner.apply(journal, mismatch), Error, 'fence');
+    assertEquals(await reservation(), empty);
+    const result = await f.append(
+      {
+        ...f.envelope,
+        kind: 'restore-result',
+        response: { pdus: {} },
+      },
+      'result',
+      await activate('e'.repeat(32)),
+    );
+    assert(await owner.apply(journal, result));
+    assertEquals(await reservation(), {
+      body: f.envelope.body,
+      fence: empty.fence,
+      result_json: '{"pdus":{}}',
+    });
+    assertEquals(f.sent, []);
+    const next = { ...f.envelope, txnId: 'two', mode: 'facade' };
+    await owner.dispatchLocal(next);
+    assertEquals(f.sent, [next]);
   } finally {
     await f.close();
   }
