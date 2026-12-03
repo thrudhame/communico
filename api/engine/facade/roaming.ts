@@ -10,8 +10,9 @@ import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import {
-  applyLinkApplication,
-  linkApplication,
+  commitLinkApplication,
+  matchLinkApplication,
+  readLinkApplication,
 } from '#engine/tenant/link-applications.ts';
 import { tenantAuthority } from '#engine/tenant/session-authority.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
@@ -439,13 +440,16 @@ export class RoamingCuts {
     const record = await journal.next(peer, stream);
     if (!record) return false;
     const tenant = await this.store.tenant(this.tenant.serverName);
-    const prior = await tenant.tx((conn) =>
-      linkApplication(conn, peer, record)
-    );
+    const prior = await readLinkApplication(tenant, peer, record);
     // Replay only the exact committed result. Current authority governs new
     // semantic effects, not completion of this earlier transaction.
     if (prior) {
-      await journal.complete(peer, stream, record, prior.result);
+      await journal.complete(
+        peer,
+        stream,
+        record,
+        matchLinkApplication(tenant, peer, record, prior).result,
+      );
       return true;
     }
     const server = await this.store.server(), unchanged = signingFence(server);
@@ -460,44 +464,54 @@ export class RoamingCuts {
       await this.checkServer(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
     });
-    const receipt = await tenant.tx(
+    const receipt = await commitLinkApplication(
+      tenant,
+      peer,
+      record,
       async (conn) => {
-        conn.admit(unchanged);
-        await this.checkTenant(conn, view);
-        return await applyLinkApplication(conn, peer, record, async () => {
-          let bootstrap = record.hash;
-          if (view.sequence > 1) {
-            const [prior] = await conn.query(
-              `SELECT record_hash,bootstrap_hash FROM roaming_link_cuts WHERE ${where} AND sequence=?`,
-              [...rowKey(view), view.sequence - 1],
-            );
-            if (
-              !prior || prior.record_hash !== record.previous ||
-              !prior.bootstrap_hash
-            ) diverged('roaming suffix lacks applied predecessor');
-            bootstrap = String(prior.bootstrap_hash);
-          }
-          await conn.execute(
-            'INSERT INTO roaming_link_cuts VALUES(?,?,?,?,?,?,?,?)',
-            [
-              ...rowKey(view),
-              view.sequence,
-              canonicalJson(signed),
-              record.hash,
-              bootstrap,
-            ],
+        let bootstrap = record.hash;
+        if (view.sequence > 1) {
+          const [prior] = await conn.query(
+            `SELECT record_hash,bootstrap_hash FROM roaming_link_cuts WHERE ${where} AND sequence=?`,
+            [...rowKey(view), view.sequence - 1],
           );
-          return {
-            result: {
-              kind: 'roaming-cut',
-              bootstrap,
-              cut: { sequence: record.sequence, hash: record.hash },
-            },
-          };
-        });
+          if (
+            !prior || prior.record_hash !== record.previous ||
+            !prior.bootstrap_hash
+          ) diverged('roaming suffix lacks applied predecessor');
+          bootstrap = String(prior.bootstrap_hash);
+        }
+        await conn.execute(
+          'INSERT INTO roaming_link_cuts VALUES(?,?,?,?,?,?,?,?)',
+          [
+            ...rowKey(view),
+            view.sequence,
+            canonicalJson(signed),
+            record.hash,
+            bootstrap,
+          ],
+        );
+        return {
+          result: {
+            kind: 'roaming-cut',
+            bootstrap,
+            cut: { sequence: record.sequence, hash: record.hash },
+          },
+        };
+      },
+      {
+        admit: async (conn) => {
+          conn.admit(unchanged);
+          await this.checkTenant(conn, view);
+        },
       },
     );
-    await journal.complete(peer, stream, record, receipt.result);
+    await journal.complete(
+      peer,
+      stream,
+      record,
+      matchLinkApplication(tenant, peer, record, receipt).result,
+    );
     return true;
   }
 

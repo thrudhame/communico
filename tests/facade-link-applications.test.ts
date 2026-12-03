@@ -1,18 +1,159 @@
-import { assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
+import * as applications from '#engine/tenant/link-applications.ts';
 import { type LinkRecord, recordHash } from '#engine/facade/protocol.ts';
+import type { Conn } from '#engine/store/db.ts';
 import { openStore } from '#engine/store/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import {
-  applyLinkApplication,
-  linkApplication,
-  linkApplicationProjection,
-  retainLinkApplication,
+  captureLinkApplication,
+  commitLinkApplication,
+  type LinkApplicationIdentity,
+  matchLinkApplication,
+  readLinkApplication,
 } from '#engine/tenant/link-applications.ts';
 import {
   pendingTenantProjection,
   recordTenantProjection,
 } from '#engine/tenant/hooks.ts';
 import { historicalTenantSchema } from '#tests/fixtures/tenant-schema-history.ts';
+
+function seedApplication(
+  conn: Pick<Conn, 'execute'>,
+  peer: string,
+  record: LinkApplicationIdentity,
+  result: unknown,
+  projectionRevision: number | null,
+) {
+  return conn.execute(
+    'INSERT INTO facade_link_applications VALUES(?,?,?,?,?,?,?,?)',
+    [
+      peer,
+      record.source,
+      record.incarnation,
+      record.stream,
+      record.sequence,
+      record.hash,
+      JSON.stringify(result),
+      projectionRevision,
+    ],
+  );
+}
+
+Deno.test('tenant receipt capability requires exact committed owner evidence', async () => {
+  const api = applications as Record<string, unknown>;
+  assert(
+    typeof api.commitLinkApplication === 'function',
+    'missing tenant settlement entry point',
+  );
+  assert(
+    typeof api.readLinkApplication === 'function',
+    'missing exact tenant receipt lookup',
+  );
+  assert(
+    typeof api.matchLinkApplication === 'function',
+    'missing tenant receipt matcher',
+  );
+  const commit = api
+    .commitLinkApplication as typeof applications.commitLinkApplication;
+  const read = api
+    .readLinkApplication as typeof applications.readLinkApplication;
+  const match = api
+    .matchLinkApplication as typeof applications.matchLinkApplication;
+  const dir = await Deno.makeTempDir({ prefix: 'settled-receipt-' });
+  const store = await openStore({
+    dir,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  }, { schemas: { tenant: tenantSchema } });
+  try {
+    const db = await store.tenant('logical.test', { create: true });
+    const elsewhere = await store.tenant('elsewhere.test', { create: true });
+    const record = {
+      source: 'home',
+      incarnation: 'enrollment',
+      stream: 'test',
+      sequence: 1,
+      hash: 'exact',
+    };
+    const result = { applied: true };
+    const order: string[] = [];
+    await assertRejects(
+      () =>
+        commit(db, 'home', record, async (conn) => {
+          order.push('apply');
+          await recordTenantProjection(conn);
+          return { result };
+        }, {
+          admit: (conn) => {
+            order.push('admit');
+            let captured = false;
+            conn.admit(() => {
+              if (!captured) {
+                captured = true;
+                return;
+              }
+              order.push('commit check');
+              throw new Error('owner refused native commit');
+            });
+            return Promise.resolve();
+          },
+        }),
+      Error,
+      'owner refused native commit',
+    );
+    assertEquals(order, ['admit', 'apply', 'commit check']);
+    assertEquals(await read(db, 'home', record), null);
+    assertEquals(await pendingTenantProjection(db), 0);
+
+    const receipt = await commit(
+      db,
+      'home',
+      record,
+      () => Promise.resolve({ result }),
+    );
+    const exact = await read(db, 'home', record);
+    assert(exact);
+    for (const evidence of [receipt, exact]) {
+      assertEquals(match(db, 'home', record, evidence), {
+        result,
+        projectionRevision: 0,
+      });
+      assertThrows(() =>
+        match(db, 'home', { ...record, hash: 'changed' }, evidence)
+      );
+      assertThrows(() => match(db, 'other', record, evidence));
+      assertThrows(() => match(elsewhere, 'home', record, evidence));
+    }
+    assertThrows(() =>
+      match(
+        db,
+        'home',
+        record,
+        { result, projectionRevision: 0 } as unknown as typeof receipt,
+      )
+    );
+    const observed = match(db, 'home', record, receipt);
+    observed.result.applied = false;
+    assertEquals(match(db, 'home', record, receipt).result.applied, true);
+
+    const local = { ...record, stream: 'local-capture' };
+    const capture = () =>
+      db.tx((conn) =>
+        captureLinkApplication(
+          conn,
+          local,
+          () => Promise.resolve({ result, retain: false }),
+        )
+      );
+    assertEquals(await capture(), { result, projectionRevision: 0 });
+    assertEquals(await read(db, 'local', local), null);
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
 
 Deno.test('tenant link applications: prior schema upgrade, exact immutable receipt, rollback and cold recovery', async () => {
   const dir = await Deno.makeTempDir({ prefix: 'link-applications-' });
@@ -51,18 +192,33 @@ Deno.test('tenant link applications: prior schema upgrade, exact immutable recei
     await assertRejects(
       () =>
         db.tx(async (conn) => {
-          await retainLinkApplication(conn, 'home', record, result);
+          await seedApplication(conn, 'home', record, result, null);
           throw new Error('owner rollback');
         }),
       Error,
       'owner rollback',
     );
     assertEquals(
-      await db.tx((conn) => linkApplication(conn, 'home', record)),
+      await readLinkApplication(db, 'home', record),
       null,
     );
-    await db.tx((conn) => retainLinkApplication(conn, 'home', record, result));
-    await db.tx((conn) => retainLinkApplication(conn, 'home', record, result));
+    const written = await commitLinkApplication(
+      db,
+      'home',
+      record,
+      async (conn) => {
+        // Exercise the retain path's same-attempt prior row validation.
+        await seedApplication(conn, 'home', record, result, 0);
+        return { result };
+      },
+    );
+    assertEquals(matchLinkApplication(db, 'home', record, written), {
+      result,
+      projectionRevision: 0,
+    });
+    await commitLinkApplication(db, 'home', record, () => {
+      throw new Error('must not rerun owner');
+    });
     for (
       const other of [
         { ...record, incarnation: 'other' },
@@ -72,37 +228,37 @@ Deno.test('tenant link applications: prior schema upgrade, exact immutable recei
       ]
     ) {
       assertEquals(
-        await db.tx((conn) => linkApplication(conn, 'home', other)),
+        await readLinkApplication(db, 'home', other),
         null,
       );
     }
     assertEquals(
-      await db.tx((conn) => linkApplication(conn, 'other', record)),
+      await readLinkApplication(db, 'other', record),
       null,
     );
     await assertRejects(
-      () =>
-        db.tx((conn) =>
-          linkApplication(conn, 'home', { ...record, hash: 'changed' })
-        ),
+      () => readLinkApplication(db, 'home', { ...record, hash: 'changed' }),
       Error,
       'changed tenant application record',
     );
+    const collision = { ...record, sequence: 2 };
     await assertRejects(
       () =>
-        db.tx((conn) =>
-          retainLinkApplication(conn, 'home', record, {
-            operationId: 'changed',
-          })
-        ),
+        commitLinkApplication(db, 'home', collision, async (conn) => {
+          await seedApplication(conn, 'home', collision, result, 0);
+          return { result: { operationId: 'changed' } };
+        }),
       Error,
       'changed tenant application result',
     );
     await store.close();
     store = await openStore(options, { schemas: { tenant: tenantSchema } });
     db = await store.tenant('logical.test');
-    assertEquals(await db.tx((conn) => linkApplication(conn, 'home', record)), {
+    const recovered = await readLinkApplication(db, 'home', record);
+    assert(recovered);
+    assertEquals(matchLinkApplication(db, 'home', record, recovered), {
       result,
+      projectionRevision: 0,
     });
     assertEquals(
       (await db.query('SELECT * FROM facade_link_applications')).length,
@@ -154,21 +310,27 @@ Deno.test('tenant projection obligations: exact zero and semantic cuts survive c
     const fresh = { ...identity, sequence: 2, hash: 'fresh' };
     const semantic = { ...identity, sequence: 3, hash: 'semantic' };
     assertEquals(
-      await db.tx((conn) =>
-        applyLinkApplication(
-          conn,
+      matchLinkApplication(
+        db,
+        'home',
+        fresh,
+        await commitLinkApplication(
+          db,
           'home',
           fresh,
           () => Promise.resolve({ result: { fresh: true } }),
-        )
+        ),
       ),
       { result: { fresh: true }, projectionRevision: 0 },
     );
-    const changed = await db.tx((conn) =>
-      applyLinkApplication(conn, 'home', semantic, async () => {
+    const changed = matchLinkApplication(
+      db,
+      'home',
+      semantic,
+      await commitLinkApplication(db, 'home', semantic, async (conn) => {
         await recordTenantProjection(conn);
         return { result: { semantic: true } };
-      })
+      }),
     );
     assertEquals(changed.projectionRevision > old, true);
     const later = await db.tx(recordTenantProjection);
@@ -180,12 +342,10 @@ Deno.test('tenant projection obligations: exact zero and semantic cuts survive c
     };
     assertEquals(
       (await db.tx((conn) =>
-        applyLinkApplication(
+        captureLinkApplication(
           conn,
-          'local',
           local,
           () => Promise.resolve({ result: {} }),
-          true,
         )
       )).projectionRevision,
       old,
@@ -200,28 +360,28 @@ Deno.test('tenant projection obligations: exact zero and semantic cuts survive c
         changed.projectionRevision,
       ]] as const
     ) {
-      const recovered = await db.tx((conn) =>
-        applyLinkApplication(conn, 'home', record, () => {
-          throw new Error('must not rerun owner');
-        })
+      const recovered = await commitLinkApplication(db, 'home', record, () => {
+        throw new Error('must not rerun owner');
+      });
+      assertEquals(
+        matchLinkApplication(db, 'home', record, recovered).projectionRevision,
+        expected,
       );
-      assertEquals(recovered.projectionRevision, expected);
     }
+    const legacy = await readLinkApplication(db, 'home', identity);
+    assert(legacy);
     assertEquals(
-      await db.tx(async (conn) =>
-        linkApplicationProjection(
-          conn,
-          (await linkApplication(conn, 'home', identity))!,
-        )
-      ),
+      matchLinkApplication(db, 'home', identity, legacy).projectionRevision,
       later,
     );
     assertEquals(await pendingTenantProjection(db), later);
+    const collision = { ...fresh, sequence: 4 };
     await assertRejects(
       () =>
-        db.tx((conn) =>
-          retainLinkApplication(conn, 'home', fresh, { fresh: true }, later)
-        ),
+        commitLinkApplication(db, 'home', collision, async (conn) => {
+          await seedApplication(conn, 'home', collision, { fresh: true }, null);
+          return { result: { fresh: true }, projectionRevision: 0 };
+        }),
       Error,
       'changed tenant application result',
     );
