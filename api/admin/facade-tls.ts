@@ -16,6 +16,7 @@ export type TlsObservation = {
   linkReady?: boolean;
   lastExchange?: number;
   listener?: { ready: boolean; issue: number | null };
+  lanEnabled?: boolean;
   inventory?: TlsInventory;
   schedule?: AcmeStatus;
   error?: ErrorCause;
@@ -61,7 +62,7 @@ export function tlsOperations(
         ? 'renewalFailed'
         : nextRenewal !== null && nextRenewal <= Date.now()
         ? 'renewalDue'
-        : role === 'facade' && !info?.listener?.ready
+        : (role === 'facade' || info?.lanEnabled) && !info?.listener?.ready
         ? 'waitingForListener'
         : inventory?.delivery === 'pending'
         ? 'homeDeliveryPending'
@@ -71,7 +72,11 @@ export function tlsOperations(
         mode,
         state,
         name: profile?.name ?? null,
-        lan: 'off',
+        lan: !info?.lanEnabled
+          ? 'off'
+          : info.listener?.ready
+          ? 'ready'
+          : 'waiting',
         node: info?.node ?? null,
         pairing: info?.pairing ?? null,
         link: {

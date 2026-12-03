@@ -16,6 +16,7 @@ const hours = { min: 0, scale: 3600000 };
 const days = { min: 0, scale: 86400000 };
 export const INTEGER_DOMAINS = {
   'server.port': { min: 0, max: 65535 },
+  'lanhttps.port': { min: 1, max: 65535 },
   'server.shutdowngraceseconds': { min: 0, scale: 1000, timer: true },
   'server.maxrequestbytes': positive,
   'facade.linkport': { min: 0, max: 65535 },

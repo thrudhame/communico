@@ -28,7 +28,7 @@ type State = {
   leaf: { issue: number; serial: string } | null;
   nextRenewal: number | null;
   delivery: 'none' | 'pending' | 'acknowledged';
-  lan: 'off';
+  lan: 'off' | 'waiting' | 'ready';
 };
 const socket = (role: Role) => `${dir}/${role}.sock`;
 const call = (role: Role, op: string, body: unknown = {}) =>
@@ -108,11 +108,11 @@ const trust = (
   file: string,
 ) => ['--cacert', `${dir}/${file}`, '--capath', `${dir}/empty`];
 const edgeAddress = '--resolve';
-async function served() {
+async function served(role: Role = 'facade') {
   const reply = await curl(
     `https://logical.test${path}`,
     edgeAddress,
-    'logical.test:443:127.0.0.2',
+    `logical.test:443:${role === 'home' ? '192.168.90.2' : '127.0.0.2'}`,
     ...trust('issued.pem'),
     '-w',
     '%{http_code}\n%{certs}',
@@ -137,7 +137,6 @@ async function homeLeaf(leaf: Leaf, ack: boolean) {
       home.leaf?.serial !== leaf.serial ||
       home.delivery !== (ack ? 'acknowledged' : 'pending')
     ) return;
-    assertEquals(home.lan, 'off');
     assertEquals(home.active?.spkiSha256, leaf.spki);
     // Check the exact DER in the protected home store, not just matching
     // serials or a response produced by the facade.
@@ -152,6 +151,13 @@ async function homeLeaf(leaf: Leaf, ack: boolean) {
       }
     }
     throw new Error('home acknowledged an absent or different leaf');
+  });
+}
+
+async function waitForServedLeaf(role: Role, leaf: Leaf, label: string) {
+  return await wait(label, async () => {
+    const servedLeaf = await served(role);
+    if (servedLeaf?.fingerprint === leaf.fingerprint) return servedLeaf;
   });
 }
 const report = (label: string, leaf: Leaf) =>
@@ -179,7 +185,7 @@ const start = (role: Role) =>
 let facade: Awaited<ReturnType<typeof start>> | undefined;
 let home: Awaited<ReturnType<typeof start>> | undefined;
 try {
-  for (const name of ['clock', 'drop-ack']) await write(name, '0');
+  for (const name of ['clock', 'drop-ack', 'cut-link']) await write(name, '0');
   for (
     const name of [
       'orders',
@@ -196,8 +202,10 @@ try {
       config(role),
       `[server]\nname="logical.test"\nrole="${role}"\nport=0\n[store]\ndir="${dir}/${role}"\n[media]\nroot="${dir}/${role}-media"\n[admin]\nsocket="${
         socket(role)
-      }"\n[federation]\nenabled=false\n[facade]\nphase="f2"\nnodeid="edge_a"\nurl="https://127.0.0.1:0"\nlinkport=0\nlinkcert="${tls.dir}/${role}.crt"\nlinkkey="${tls.dir}/${role}.key"\nlinkcacerts=["${tls.dir}/ca.crt"]\nacme="production"\npollseconds=1\nreconnectmaxseconds=1\n` +
-        (role === 'home' ? `nodes=["edge_a"]\npairfile="${bundlefile}"\n` : ''),
+      }"\n[federation]\nenabled=false\n[facade]\nphase="f2"\nnodeid="edge_a"\nurl="https://localhost:0"\nlinkport=0\nlinkcert="${tls.dir}/${role}.crt"\nlinkkey="${tls.dir}/${role}.key"\nlinkcacerts=["${tls.dir}/ca.crt"]\nacme="production"\npollseconds=1\nreconnectmaxseconds=1\n` +
+        (role === 'home'
+          ? `nodes=["edge_a"]\npairfile="${bundlefile}"\n[lanhttps]\nbind="192.168.90.2"\n`
+          : ''),
     );
   }
   facade = await start('facade');
@@ -239,7 +247,7 @@ try {
   assertEquals(
     (await call('home', 'pair', {
       node: 'edge_a',
-      url: `https://127.0.0.1:${port}`,
+      url: `https://localhost:${port}`,
       facadePin: tls.facadePin,
       expires: Date.now() + 300_000,
       bundlefile,
@@ -273,9 +281,35 @@ try {
   const initial = await homeLeaf(first, true);
   assertEquals(await orders(), ['new']);
   report('initial + home ACK', first);
+  assertEquals(
+    await wait('initial verified home LAN HTTPS', () => served('home')),
+    first,
+  );
+  assertEquals((await state('home')).lan, 'ready');
+  for (
+    const denied of [
+      '/.well-known/matrix/server',
+      '/.well-known/acme-challenge/invalid',
+      '/_matrix/federation/v1/version',
+      '/_matrix/key/v2/server',
+      '/v1/facade/tls/status',
+      '/v1/facade/tls/rotate',
+    ]
+  ) {
+    assertEquals(
+      await curl(
+        `https://logical.test${denied}`,
+        '--resolve',
+        'logical.test:443:192.168.90.2',
+        ...trust('issued.pem'),
+        '-w',
+        '%{http_code}',
+      ),
+      { code: 0, text: '404' },
+    );
+  }
 
-  await home.stop();
-  home = undefined;
+  await write('cut-link', '1');
   await moveClock((await nextRenewal(first)) + 50);
   const renewed = await wait('home-away renewal', async () => {
     const leaf = await served();
@@ -286,17 +320,22 @@ try {
   await facade.stop();
   facade = await start('facade');
   assertEquals(await wait('renewal survives facade restart', served), renewed);
+  assertEquals(await served('home'), first);
   // Stop the reconnecting home after the first post-commit ACK response is
   // lost so we can prove the leaf survived reopen while still unconfirmed.
   const issue = initial.leaf!.issue + 1;
   await write('drop-ack', String(issue));
-  home = await start('home');
+  await write('cut-link', '0');
   await wait(
     'real ACK response lost at committed cut',
     async () => (await read('lost-ack')).trim() || undefined,
   );
   assertEquals((await state('facade')).delivery, 'acknowledged');
   await homeLeaf(renewed, false);
+  assertEquals(
+    await waitForServedLeaf('home', renewed, 'renewed LAN HTTPS before ACK'),
+    renewed,
+  );
   await home.stop();
   home = await start('home');
   await homeLeaf(renewed, false);
@@ -355,6 +394,10 @@ try {
   await home.stop();
   home = await start('home');
   await homeLeaf(rotated, true);
+  assertEquals(
+    await wait('rotated LAN HTTPS after reopen', () => served('home')),
+    rotated,
+  );
   assertEquals(await orders(), ['new', 'renewal', 'new', 'renewal']);
   assertEquals(await read('unexpected'), '');
   report('same candidate + durable rotated leaf and ACK after reopen', rotated);

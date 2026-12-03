@@ -3,6 +3,10 @@ import { X509Certificate } from 'node:crypto';
 import { pathfinder } from '@pathfinder/pathfinder';
 import { startAdmin } from '#root/api/admin/index.ts';
 import { startFacade } from '#root/api/facade.ts';
+import {
+  observeHomeLanTls,
+  startHomeLanHttps,
+} from '#root/api/home-lan-https.ts';
 import { ServerLifetime } from '#root/api/server-lifetime.ts';
 import { closeApp, openApp } from '#engine/app.ts';
 import { appPort, config, configuredTlsProfile } from '#engine/config.ts';
@@ -167,6 +171,7 @@ LinkClient.prototype.fetch = async function (path, init) {
     throw new Error('facade initiated a link dial');
   }
   if (path.endsWith('notices')) throw new Error('notices disabled in fixture');
+  if (read('cut-link').trim() === '1') throw new Error('link cut in fixture');
   const ack = path.endsWith(TLS_EXCHANGE) && init?.body &&
     JSON.parse(String(init.body)).ack?.issue;
   const drop = Number(read('drop-ack'));
@@ -224,8 +229,17 @@ if (edge) {
     undefined,
     managedTlsPolicy(profile, fixture),
   );
-  const admin = await startAdmin(app, undefined, lifetime, links);
-  const matrix = await pathfinder({ roots: ['api/endpoints/matrix/'] });
+  const matrix = await pathfinder({
+    roots: ['api/endpoints/matrix/'],
+    app: { sessionIngress: app },
+  });
+  const lan = startHomeLanHttps(links, matrix);
+  const admin = await startAdmin(app, undefined, lifetime, {
+    ...links,
+    tlsStatus() {
+      return observeHomeLanTls(links, lan);
+    },
+  });
   const http = Deno.serve({
     hostname: '192.168.90.2',
     port: appPort(),
@@ -234,6 +248,7 @@ if (edge) {
   close = async () => {
     await admin.shutdown();
     await http.finished;
+    await lan?.close();
     await links.close();
     await closeApp();
   };

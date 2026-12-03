@@ -58,6 +58,7 @@ import { HomeMediaWants } from './media-wants.ts';
 import { RoamingCuts } from './roaming.ts';
 import { ManagedTls, type ManagedTlsPolicy } from '#engine/tls/custody.ts';
 import { managedTlsPolicy as policyFor } from '#engine/tls/certificates.ts';
+import { distinctLanLink } from '#engine/tls/lan-policy.ts';
 
 export async function startHomeLinks(
   app: App,
@@ -107,6 +108,7 @@ export async function startHomeLinks(
       dispatch: undefined,
       selectEdus: undefined,
       recovery: undefined,
+      currentTls: undefined,
       close: () => Promise.resolve(),
     };
   }
@@ -669,6 +671,17 @@ export async function startHomeLinks(
     return rows.find(({ state }) => state === 'paired') ??
       rows.find(({ state }) => state !== 'revoked') ?? rows[0];
   };
+  async function currentTls() {
+    if (!managedTls || profile?.environment !== 'production') return;
+    const chosen = await selectedTlsPairing();
+    if (chosen?.state !== 'paired') return;
+    const { grant } = await pairings.connection(chosen.id);
+    if (
+      !grant ||
+      !distinctLanLink(grant.body.transcript.body.context.url, profile.name)
+    ) return;
+    return { custody: managedTls, grant, pairings };
+  }
   return {
     dispatch: egress.dispatch.bind(egress),
     selectEdus: egress.selectEdus.bind(egress),
@@ -676,6 +689,7 @@ export async function startHomeLinks(
       ? egress.delivery(config().store, app.store, app.tenant.serverName)
         .recovery
       : undefined,
+    currentTls,
     rotateTls: managedTls && (async () => {
       const chosen = await selectedTlsPairing();
       if (chosen?.state !== 'paired') {

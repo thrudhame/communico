@@ -1634,9 +1634,12 @@ serves the facade's Matrix routes with a chain validated for the selected ACME
 mode. Ordinary clients do not trust the staging chain. Neither listener serves
 admin or authenticated link routes. The facade's independently pinned mTLS
 listener remains available while public HTTPS is absent. Home keeps its ordinary
-HTTP listener; managed TLS does not add a LAN listener or an ACME client on
-home. Both roles expose status on their local Unix admin socket, and only home
-exposes rotation there.
+HTTP listener. An opt-in `[lanhttps]` bind serves only client, media and client
+discovery routes on a concrete private address, using the validated production
+chain for the same public name. The enrolled link must have a different DNS
+name and does not follow the internal client DNS override. Home does not run an
+ACME client. Both roles expose status on their local Unix admin socket, and
+only home exposes rotation there.
 
 Home generates and retains the Matrix HTTPS serving key and sends a protected
 copy over the paired link. Neither role derives it from its link identity, the

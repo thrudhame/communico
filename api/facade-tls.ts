@@ -6,6 +6,7 @@ import { pairingStatus } from '#engine/facade/pairing.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
 import type { TlsObservation } from './admin/facade-tls.ts';
 import { ManagedHttps } from './managed-https.ts';
+import { followManagedMaterial } from './managed-serving.ts';
 
 export type FacadeTlsFixture = {
   https: Deno.NetAddr;
@@ -14,19 +15,6 @@ export type FacadeTlsFixture = {
   issuedRoots: string[];
   directory: string;
 };
-
-function wait(signal: AbortSignal, ms = 250) {
-  return new Promise<void>((resolve) => {
-    if (signal.aborted) return resolve();
-    const done = () => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal.addEventListener('abort', done, { once: true });
-  });
-}
 
 export function managedFacadeBinds(
   primary: Pick<Deno.NetAddr, 'hostname' | 'port'>,
@@ -44,8 +32,6 @@ export async function startFacadeTls(
   fixture?: FacadeTlsFixture,
 ) {
   const { federation, server, store } = config();
-  const controller = new AbortController();
-  const { signal } = controller;
   const report = (cause: 'bind' | 'drain' | 'material') => {
     // A transient custody error must not hide an outstanding listener bind
     // failure. Only successfully applying a serving cut clears that failure.
@@ -93,40 +79,20 @@ export async function startFacadeTls(
     }
     paused = status.state === 'paused';
   });
-  const running = (async () => {
-    while (!signal.aborted) {
-      try {
-        const authority = await runtime.currentTls();
-        if (authority) {
-          const { custody, grant, pairings } = authority;
-          await pairings.tlsTransfer(grant, async (lease) => {
-            let applied = 0;
-            while (!lease.aborted) {
-              let retry = false;
-              try {
-                if (matrix()) {
-                  const cut = await custody.serving(grant, applied, lease);
-                  if (priorProblem === 'material') priorProblem = undefined;
-                  if (cut) {
-                    if (await https.replace(cut, lease)) {
-                      applied = cut.issue;
-                      priorProblem = undefined;
-                    } else retry = true;
-                  }
-                }
-              } catch {
-                if (!lease.aborted) report('material');
-              }
-              await wait(lease, retry ? 5000 : 250);
-            }
-          }, signal);
-        }
-      } catch {
-        if (!signal.aborted) report('material');
-      }
-      await wait(signal);
-    }
-  })();
+  function appliedCut() {
+    priorProblem = undefined;
+  }
+  function readCut() {
+    if (priorProblem === 'material') priorProblem = undefined;
+  }
+  const closeServing = followManagedMaterial(
+    https,
+    runtime.currentTls,
+    () => !!matrix(),
+    report,
+    appliedCut,
+    readCut,
+  );
   let closing: Promise<void> | undefined;
   return {
     resume: acme?.resume.bind(acme),
@@ -176,8 +142,7 @@ export async function startFacadeTls(
     },
     close: () =>
       closing ??= (async () => {
-        const drain = https.close().finally(() => controller.abort());
-        await Promise.all([acme?.close(), running, drain]);
+        await Promise.all([acme?.close(), closeServing()]);
       })(),
   };
 }
