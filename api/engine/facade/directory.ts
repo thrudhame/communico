@@ -35,7 +35,6 @@ import {
   ReplicaCutPending,
   type ReplicaReadiness,
 } from './readiness.ts';
-import { signingFence } from './signing-authority.ts';
 import { type CommitCheck, commitCheck } from '#engine/store/commit.ts';
 import {
   integer,
@@ -607,9 +606,10 @@ export class DirectoryReplicas {
     localUser?: string,
     observe?: ObserveCut,
   ): Promise<ReplicaRoomAdmission> {
-    const received = receivedFence(this.db), authority = signingFence(this.db);
-    const grant = await this.pairings.active();
-    const pairing = grant.body.transcript.body.context.id;
+    const received = receivedFence(this.db);
+    const { binding, check: authority } = await this.pairings
+      .captureSigningBinding();
+    const pairing = binding.id;
     observe?.(pairing, 'directory');
     const snapshot = await this.snapshotAt(pairing, access);
     const view = snapshot.view;
@@ -631,26 +631,18 @@ export class DirectoryReplicas {
         observe?.(pairing, stream);
       }
     }
-    const checkCurrent = commitCheck(() => {
-      authority();
+    const checkCurrent = commitCheck(function checkReceiptFence() {
       const streams = access === 'applied'
         ? [...localAuth]
         : ['directory', scope, ...localAuth];
       for (const stream of streams) {
         if (
-          !received('home', { source: 'home', incarnation: pairing, stream })
+          !received(binding.inbound.peer, { ...binding.inbound, stream })
         ) throw new ReplicaAdmissionSuperseded();
       }
     }, authority);
     const verify = async (conn: Conn, observe?: ObserveCut) => {
-      const [binding] = await conn.query(
-        "SELECT state,grant_json FROM facade_pairings WHERE id=? AND side='facade'",
-        [pairing],
-      );
-      if (
-        binding?.state !== 'paired' ||
-        binding.grant_json !== canonicalJson(grant)
-      ) unavailable();
+      if (!await binding.matches(conn, 'legacy-grant')) unavailable();
       if (localUser !== undefined) {
         const [account] = await conn.query(
           "SELECT ? AS local_join_user,s.stream,s.received,s.received_hash,s.applied,s.applied_hash,v.source_cut,v.ready,v.pending_hash,r.record_json,a.revision AS owner_revision,c.received AS owner_received,c.applied AS owner_applied,c.received_hash AS owner_received_hash,c.applied_hash AS owner_applied_hash FROM facade_streams s LEFT JOIN facade_scopes v ON v.incarnation=s.incarnation AND v.scope=s.stream LEFT JOIN facade_records r ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied LEFT JOIN facade_owner_activation a ON a.pairing=s.incarnation LEFT JOIN facade_streams c ON c.peer=s.peer AND c.direction=s.direction AND c.source=s.source AND c.incarnation=s.incarnation AND c.stream='owner-control' WHERE s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? AND s.stream=?",
@@ -661,7 +653,7 @@ export class DirectoryReplicas {
           !selectedAccountScope(
             account,
             pairing,
-            grant.body.revision,
+            binding.revision,
             this.self,
           )
         ) {
@@ -675,7 +667,7 @@ export class DirectoryReplicas {
           conn,
           membership,
           pairing,
-          grant.body.revision,
+          binding.revision,
           view.cuts[membership],
         );
       }
@@ -683,7 +675,7 @@ export class DirectoryReplicas {
         conn,
         scope,
         pairing,
-        grant.body.revision,
+        binding.revision,
         view.cuts[scope],
         access,
         localAuth,

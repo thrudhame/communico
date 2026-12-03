@@ -13,6 +13,12 @@ const health = {
   onDeliveryLoss: () => () => {},
 };
 
+Deno.test('PAIR503: pending dependencies capture delivery and cursor separately', () => {
+  const pending = new ReplicaCutPending(pairing, stream, true, 7);
+  assertEquals(pending.delivery, { pairing });
+  assertEquals(pending.cut, { incarnation: pairing, stream, after: 7 });
+});
+
 for (const outcome of ['success', 'refusal'] as const) {
   Deno.test(`PAIR503: recheck a stale admission ${outcome}`, async () => {
     const readiness = new ReplicaReadiness(health);

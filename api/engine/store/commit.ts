@@ -9,11 +9,15 @@ export type CommitCheck = (() => void) & {
 };
 
 export function commitCheck(
-  check: () => void,
+  check: CommitCheck,
   ...dependencies: readonly CommitCheck[]
 ): CommitCheck {
-  return Object.assign(check, {
-    permits: dependencies.flatMap((dependency) => dependency.permits ?? []),
+  function composed() {
+    for (const dependency of dependencies) dependency();
+    check();
+  }
+  return Object.assign(composed, {
+    permits: [...dependencies, check].flatMap((step) => step.permits ?? []),
   });
 }
 

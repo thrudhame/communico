@@ -2747,6 +2747,22 @@ Deno.test('operator reverse progress resolves the active enrollment after reenro
     await incoming.receive(f.node.node, [oldReverse]);
     assert(await owner.apply(incoming, oldReverse, f.bundle.id));
     const edge = await f.edgePairings();
+    const selected = await f.homePairings.captureReplicaBinding(f.bundle.id);
+    const signed = await edge.captureSigningBinding();
+    assertEquals(signed.binding.id, selected.id);
+    assertEquals(signed.binding.fingerprint, selected.fingerprint);
+    assertEquals(signed.binding.inbound, {
+      peer: 'home',
+      source: 'home',
+      incarnation: f.bundle.id,
+    });
+    assertEquals(selected.inbound, {
+      peer: f.node.node,
+      source: f.node.node,
+      incarnation: f.node.incarnation,
+    });
+    const db = await f.home.server();
+    assert(await db.tx((conn) => selected.matches(conn, 'exact')));
     await edge.retire(await f.homePairings.revoke(f.bundle.id), 'a'.repeat(64));
     const next = await f.homePairings.create({
       node: f.node.node,
@@ -2766,6 +2782,11 @@ Deno.test('operator reverse progress resolves the active enrollment after reenro
     );
     assert(next.id !== f.bundle.id);
     assertEquals(grant.body.transcript.body.incarnation, f.node.incarnation);
+    const successor = await f.homePairings.captureReplicaBinding(next.id);
+    assertEquals(successor.inbound, selected.inbound);
+    assert(successor.fingerprint !== selected.fingerprint);
+    assert(!await db.tx((conn) => selected.matches(conn, 'exact')));
+    assert(await db.tx((conn) => successor.matches(conn, 'exact')));
     const pending = (await replicationProgress(
       f.home,
       f.tenant.serverName,

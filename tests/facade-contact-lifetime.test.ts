@@ -9,6 +9,63 @@ import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { facadeTls } from './support/facade-tls.ts';
 
+async function awaitContactPhase(
+  work: Promise<unknown>,
+  phase: string,
+  watchdogMs = 30_000,
+) {
+  // Watchdog for a missing event, not a response-time assertion. The write
+  // remains held until the test explicitly releases it, however long this takes.
+  const missing = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    missing.reject(new Error(`contact lifetime fixture stalled: ${phase}`));
+  }, watchdogMs);
+  try {
+    await Promise.race([work, missing.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function withContactFixture(
+  exercise: () => Promise<void>,
+  close: () => Promise<void>,
+) {
+  try {
+    await exercise();
+  } catch (failure) {
+    try {
+      await close();
+    } catch (error) {
+      console.error('contact fixture teardown:', error);
+    }
+    throw failure;
+  }
+  await close();
+}
+
+Deno.test('contact fixture reports a rejected request before write entry', async () => {
+  const entered = Promise.withResolvers<void>();
+  const failure = new Error('request failed before write entry');
+  const waiting = awaitContactPhase(
+    Promise.all([entered.promise, Promise.reject(failure)]),
+    'first authenticated response and diagnostic write entry',
+  );
+  assertStrictEquals(await assertRejects(() => waiting), failure);
+});
+
+Deno.test('contact fixture reports the primary failure even when a request cannot drain', async () => {
+  const failure = new Error('request phase failed');
+  const stalled = Promise.withResolvers<void>();
+  const err = await assertRejects(() =>
+    withContactFixture(
+      () => Promise.reject(failure),
+      () => awaitContactPhase(stalled.promise, 'request drain', 0),
+    )
+  );
+  assertStrictEquals(err, failure);
+});
+
 async function contactLifetime(fault?: Error) {
   const tls = await facadeTls();
   const options = (side: string) => ({
@@ -36,14 +93,10 @@ async function contactLifetime(fault?: Error) {
   const runtime = await openFacadeRuntime(options('edge'));
   const release = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
-  const admitted = Promise.withResolvers<void>();
-  const authorize = Pairings.prototype.authorizedHome;
   const writes: number[] = [];
-  const responses: number[] = [];
-  let admissions = 0;
-  let requests: Promise<void>[] = [];
+  const requests: Promise<void>[] = [];
   let closed = false;
-  try {
+  async function exercise() {
     const tenant = await openTenant(home, 'logical.test', { create: true });
     await runtime.initialize();
     const homePin = certificatePin(tls.home.cert);
@@ -84,11 +137,6 @@ async function contactLifetime(fault?: Error) {
         };
         return await fn(conn);
       }, settings);
-    Pairings.prototype.authorizedHome = async function (...args) {
-      const grant = await authorize.apply(this, args);
-      if (++admissions === 16) admitted.resolve();
-      return grant;
-    };
     // Isolate the contact boundary from unrelated journal I/O. Authentication
     // and the retained diagnostic transaction still use the real native store.
     runtime.journal.streams = () => Promise.resolve([]);
@@ -101,7 +149,6 @@ async function contactLifetime(fault?: Error) {
       pairing: bundle.id,
     };
     const call = async () => {
-      const started = performance.now();
       const response = await runtime.handle(
         new Request('https://facade.test/_communico/link/v1/hello', {
           headers: { 'x-communico-link': JSON.stringify(envelope) },
@@ -110,26 +157,19 @@ async function contactLifetime(fault?: Error) {
       );
       assertEquals(response.status, 200);
       await response.body?.cancel();
-      responses.push(performance.now() - started);
     };
-    requests = [call()];
-    await entered.promise;
+    const first = call();
+    requests.push(first);
+    await awaitContactPhase(
+      Promise.all([entered.promise, first]),
+      'first authenticated response and diagnostic write entry',
+    );
     requests.push(...Array.from({ length: 15 }, call));
-    await admitted.promise;
-    // Flush the runnable promise chain once, not a latency deadline. A held
-    // transaction cannot resolve in this turn regardless of machine speed.
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    console.log(
-      'held contact completions:',
-      responses.length,
-      'of 16; latency ms:',
-      responses,
+    await awaitContactPhase(
+      Promise.all(requests),
+      'all authenticated responses while the diagnostic write is held',
     );
-    assertEquals(
-      responses.length,
-      16,
-      'no authenticated response waits on diagnostic persistence',
-    );
+    assertEquals(writes.length, 1, 'only the held write has started');
     const closing = runtime.close();
     void closing.then(() => {
       closed = true;
@@ -139,8 +179,14 @@ async function contactLifetime(fault?: Error) {
     await Promise.resolve();
     assertEquals(closed, false, 'shutdown retains the outstanding write');
     release.resolve();
-    if (fault) assertStrictEquals(await assertRejects(() => closing), fault);
-    else await closing;
+    await awaitContactPhase(
+      fault
+        ? assertRejects(() => closing).then((error) =>
+          assertStrictEquals(error, fault)
+        )
+        : closing,
+      'shutdown drains the diagnostic write',
+    );
     assertEquals(
       writes.length,
       fault ? 1 : 2,
@@ -157,16 +203,33 @@ async function contactLifetime(fault?: Error) {
     } finally {
       await reopened.close();
     }
-  } finally {
-    release.resolve();
-    await Promise.allSettled(requests);
-    Pairings.prototype.authorizedHome = authorize;
-    if (fault && writes.length > 0) await assertRejects(() => runtime.close());
-    else await runtime.close();
-    await home.close();
-    await tls.close();
-    setConfigForTests({});
   }
+  async function teardown() {
+    release.resolve();
+    try {
+      await awaitContactPhase(Promise.allSettled(requests), 'request drain');
+    } finally {
+      try {
+        await awaitContactPhase(
+          fault && writes.length > 0
+            ? assertRejects(() => runtime.close())
+            : runtime.close(),
+          'runtime shutdown',
+        );
+      } finally {
+        try {
+          await home.close();
+        } finally {
+          try {
+            await tls.close();
+          } finally {
+            setConfigForTests({});
+          }
+        }
+      }
+    }
+  }
+  await withContactFixture(exercise, teardown);
 }
 
 Deno.test('home contact diagnostics never hold authenticated requests and shutdown drains the exact maximum', () =>

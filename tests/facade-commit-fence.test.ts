@@ -2,10 +2,51 @@ import { assertEquals, assertRejects } from '@std/assert';
 import { Db } from '#engine/store/db.ts';
 import { Turso } from '#engine/store/ffi.ts';
 import { Admission } from '#engine/store/admission.ts';
+import { commitAdmitted, commitCheck } from '#engine/store/commit.ts';
 import {
   changeSigningAuthority,
   signingFence,
 } from '#engine/facade/signing-authority.ts';
+
+Deno.test('commit fence: composition retains checks and acquires a shared permit once', async () => {
+  const events: string[] = [];
+  function sharedCheck() {
+    events.push('shared check');
+  }
+  async function hold<T>(commit: () => Promise<T>): Promise<T> {
+    events.push('permit entered');
+    try {
+      return await commit();
+    } finally {
+      events.push('permit released');
+    }
+  }
+  const shared = Object.assign(sharedCheck, { permits: [{ run: hold }] });
+  function innerCheck() {
+    events.push('inner check');
+  }
+  function outerCheck() {
+    events.push('outer check');
+  }
+  function nativeCommit() {
+    events.push('native commit');
+    return Promise.resolve('settled');
+  }
+  const nested = commitCheck(outerCheck, commitCheck(innerCheck, shared));
+  assertEquals(
+    await commitAdmitted(new Set([shared, nested]), nativeCommit),
+    'settled',
+  );
+  assertEquals(events, [
+    'permit entered',
+    'shared check',
+    'shared check',
+    'inner check',
+    'outer check',
+    'native commit',
+    'permit released',
+  ]);
+});
 
 async function fixture() {
   const dir = await Deno.makeTempDir();

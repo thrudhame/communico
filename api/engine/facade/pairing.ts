@@ -13,8 +13,10 @@ import {
 import { nodeId, type NodeIdentity } from './identity.ts';
 import {
   changeSigningAuthority,
+  signingFence,
   verificationFence,
 } from './signing-authority.ts';
+import type { CommitCheck } from '#engine/store/commit.ts';
 import {
   type Capability,
   integer,
@@ -81,6 +83,58 @@ type Entry = {
   revocation: Revocation | null;
   revision: number;
 };
+
+/** Exact selected grant. Only this registry can construct one from a stored
+ * selection; the delivery key and journal placement are distinct identities. */
+class SelectedBinding {
+  readonly #grant: string;
+  readonly #db: Database;
+  readonly id: string;
+  readonly server: string;
+  readonly revision: number;
+  readonly fingerprint: string;
+  readonly inbound: Readonly<
+    { peer: string; source: string; incarnation: string }
+  >;
+
+  constructor(
+    readonly side: 'home' | 'facade',
+    grant: Grant,
+    db: Database,
+  ) {
+    const { context, incarnation } = grant.body.transcript.body;
+    const peer = side === 'home' ? context.node : 'home';
+    this.id = context.id;
+    this.server = context.server;
+    this.revision = grant.body.revision;
+    this.#db = db;
+    this.#grant = canonicalJson(grant);
+    this.fingerprint = hash(grant);
+    this.inbound = Object.freeze({
+      peer,
+      source: peer,
+      incarnation: side === 'home' ? incarnation : context.id,
+    });
+    Object.freeze(this);
+  }
+
+  async matches(
+    conn: Conn,
+    policy: 'exact' | 'legacy-grant',
+  ): Promise<boolean> {
+    const [row] = await conn.query(
+      'SELECT state,revision,grant_json FROM facade_pairings WHERE id=? AND side=?',
+      [this.id, this.side],
+    );
+    return row?.state === 'paired' && row.grant_json === this.#grant &&
+      (policy === 'legacy-grant' || Number(row.revision) === this.revision);
+  }
+
+  verificationCheck(): CommitCheck {
+    return verificationFence(this.#db);
+  }
+}
+export type { SelectedBinding };
 
 function refused(message: string, status = 403): never {
   throw new LinkError('LINK_ENROLLMENT_REFUSED', message, status);
@@ -582,6 +636,33 @@ export class Pairings {
       row.receipt.body.pairing !== row.id
     ) collision();
     return grant;
+  }
+
+  /** A read must capture its authority fence before observing the grant. */
+  async captureSigningBinding(): Promise<{
+    binding: SelectedBinding;
+    check: CommitCheck;
+  }> {
+    const check = signingFence(this.db);
+    return {
+      binding: new SelectedBinding('facade', await this.active(), this.db),
+      check,
+    };
+  }
+
+  async captureReplicaBinding(pairing?: string): Promise<SelectedBinding> {
+    if (!pairing) {
+      return new SelectedBinding('facade', await this.active(), this.db);
+    }
+    const connection = await this.connection(pairing);
+    if (!connection?.grant || connection.state !== 'paired') {
+      throw new LinkError(
+        'LINK_UNPAIRED',
+        'replica requires paired source',
+        403,
+      );
+    }
+    return new SelectedBinding('home', connection.grant, this.db);
   }
 
   async revoke(id: string, now = Date.now()): Promise<Revocation> {
