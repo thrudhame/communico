@@ -1317,6 +1317,22 @@ export async function toDeviceRestoreEvidence(
   )).map((row) => JSON.parse(String(row.payload_json)));
 }
 
+/** A missing projection is final only once its exact authority is known, or
+ * the account is terminal. Route/expansion evidence authenticates a target,
+ * but is not a substitute for installing its creation in the registry. */
+export function requireRestoreTargetDisposition(
+  accountActive: boolean,
+  creationKnown: boolean,
+) {
+  if (accountActive && !creationKnown) {
+    throw new LinkError(
+      'LINK_UNAVAILABLE',
+      'to-device restore awaits target creation',
+      503,
+    );
+  }
+}
+
 /** Called only at the authenticated end of the recipient's historical cut.
  * No current registry lookup is allowed to decide who originally received it. */
 export async function reconcileToDeviceRestore(
@@ -1351,6 +1367,7 @@ export async function reconcileToDeviceRestore(
     'SELECT deactivated FROM users WHERE localpart=?',
     [localpart],
   );
+  const accountActive = Boolean(user && Number(user.deactivated) === 0);
   const rows = await conn.query(
     `SELECT payload_json FROM to_device_routes WHERE restore_pending=1
     AND json_extract(payload_json,'$.recipient')=? AND json_extract(payload_json,'$.owner')=?`,
@@ -1396,9 +1413,16 @@ export async function reconcileToDeviceRestore(
         [localpart, target.deviceId, target.deviceIncarnation],
       );
       if (
-        !user || Number(user.deactivated) !== 0 || !device ||
+        !accountActive || !device ||
         !active.has(target.deviceIncarnation)
       ) {
+        const [creation] = accountActive
+          ? await conn.query(
+            "SELECT 1 FROM authority_facts WHERE id=? AND localpart=? AND kind='device'",
+            [target.deviceIncarnation, localpart],
+          )
+          : [];
+        requireRestoreTargetDisposition(accountActive, Boolean(creation));
         unavailable++;
         continue;
       }

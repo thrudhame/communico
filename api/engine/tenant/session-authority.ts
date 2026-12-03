@@ -1102,7 +1102,7 @@ export async function restoreIssuedSessions(
   conn: Conn,
   localpart: string,
   evidence: readonly SessionFact[],
-  recover: ReadonlySet<string>,
+  recover: ReadonlyMap<string, number>,
 ) {
   const identity = await tenantAuthority(conn);
   if (!identity || identity.node === 'home') ownerUnavailable();
@@ -1128,6 +1128,7 @@ export async function restoreIssuedSessions(
       throw error;
     }
     const hash = String(row.hash);
+    const recoverExactRevision = recover.get(hash) === Number(row.revision);
     const deviceId = row.device_id === null ? null : String(row.device_id);
     let generation: number | null = null;
     if (deviceId !== null) {
@@ -1142,7 +1143,7 @@ export async function restoreIssuedSessions(
           Number(mapping.generation) !== device.generation
         ) continue;
         generation = device.generation;
-      } else if (row.refresh === 0 && recover.has(hash)) {
+      } else if (row.refresh === 0 && recoverExactRevision) {
         generation = await nextCounter(conn, 'device_generation');
         await conn.execute(
           'INSERT INTO devices(device_id,localpart,generation,display_name) VALUES(?,?,?,NULL)',
@@ -1156,7 +1157,7 @@ export async function restoreIssuedSessions(
       } else continue;
     }
     if (row.refresh === 0) {
-      if (recover.has(hash)) {
+      if (recoverExactRevision) {
         await conn.execute(
           'INSERT INTO access_tokens(token,localpart,device_id,generation,expires_ms) VALUES(?,?,?,?,NULL) ON CONFLICT(token) DO NOTHING',
           [hash, localpart, deviceId, generation],
@@ -1168,7 +1169,7 @@ export async function restoreIssuedSessions(
       );
       if (!held) continue;
       access.set(hash, [deviceId, generation]);
-    } else if (recover.has(hash)) {
+    } else if (recoverExactRevision) {
       const accessHash = String(row.access_hash);
       const owner = access.get(accessHash);
       if (!owner || owner[0] !== deviceId || owner[1] !== generation) continue;

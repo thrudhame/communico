@@ -137,7 +137,7 @@ export async function installAccountAuth(
   conn: Conn,
   view: AccountAuth,
   erasureCuts?: Record<string, ErasureCut>,
-  recoverIssuer?: ReadonlySet<string>,
+  recoverIssuer?: ReadonlyMap<string, number>,
 ): Promise<void> {
   const [old] = await conn.query(
     'SELECT * FROM account_auth_snapshots WHERE localpart=?',
@@ -300,6 +300,31 @@ export type AuthSnapshotBinding = {
   sourceCut?: number;
 };
 
+/** Older receipts recorded only a digest; that proves its base revision, not
+ * any particular refresh successor. Keep the highest observed revision. */
+export function planIssuerRecovery(
+  receipt: string,
+  issuer: Pick<SessionFact, 'node' | 'incarnation'> | undefined,
+  sessions: readonly SessionFact[],
+) {
+  const recovered = new Map<string, number>(
+    (JSON.parse(receipt) as (string | [string, number])[]).map((entry) =>
+      typeof entry === 'string' ? [entry, 1] : entry
+    ),
+  );
+  const attempt = new Map<string, number>();
+  for (const session of sessions) {
+    if (
+      !issuer || session.node !== issuer.node ||
+      session.incarnation !== issuer.incarnation ||
+      session.revision <= (recovered.get(session.hash) ?? 0)
+    ) continue;
+    attempt.set(session.hash, session.revision);
+    recovered.set(session.hash, session.revision);
+  }
+  return { attempt, receipt: canonicalJson([...recovered].sort()) };
+}
+
 /** Publish admission with its installed owner state. The caller retains this
  * obligation in its link application transaction. An exact old publication with
  * no such receipt predates that metadata and needs conservative recovery. New
@@ -325,32 +350,23 @@ export async function publishAccountAuth(
   const generation = await homeGeneration(conn, view.pairing);
   const restored = generation !== view.pairing &&
     cut.incarnation === generation;
-  const recovered = new Set<string>(
+  const recovery = planIssuerRecovery(
     restored && held?.pairing === view.pairing &&
       held.incarnation === generation
-      ? JSON.parse(String(held.recovered_digests))
-      : [],
+      ? String(held.recovered_digests)
+      : '[]',
+    // A new generation does not imply home has drained the sealed reverse
+    // stream. Each later exact issuer revision can add recovery evidence.
+    restored && !replay
+      ? (await tenantAuthority(conn)) ?? undefined
+      : undefined,
+    view.authority.sessions,
   );
-  const recoverIssuer = new Set<string>();
-  // A new generation does not imply home has drained the sealed reverse
-  // authority stream. Recover each exact issuer digest when it first returns.
-  if (restored && !replay) {
-    const issuer = await tenantAuthority(conn);
-    for (const session of view.authority.sessions) {
-      if (
-        session.node !== issuer?.node ||
-        session.incarnation !== issuer.incarnation ||
-        recovered.has(session.hash)
-      ) continue;
-      recoverIssuer.add(session.hash);
-      recovered.add(session.hash);
-    }
-  }
   await installAccountAuth(
     conn,
     view,
     erasureCuts,
-    recoverIssuer,
+    recovery.attempt,
   );
   await conn.execute(
     'INSERT INTO account_auth_publications(localpart,pairing,grant_revision,owner_revision,source_cut,sequence,hash,incarnation,recovered_digests) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET pairing=excluded.pairing,grant_revision=excluded.grant_revision,owner_revision=excluded.owner_revision,source_cut=excluded.source_cut,sequence=excluded.sequence,hash=excluded.hash,incarnation=excluded.incarnation,recovered_digests=excluded.recovered_digests',
@@ -363,7 +379,7 @@ export async function publishAccountAuth(
       cut.sequence,
       cut.hash,
       cut.incarnation ?? null,
-      canonicalJson([...recovered].sort()),
+      recovery.receipt,
     ],
   );
   const pending = await pendingTenantProjection(conn);

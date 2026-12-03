@@ -34,6 +34,7 @@ import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import {
   type AccountAuth,
   installAccountAuth,
+  planIssuerRecovery,
   publishAccountAuth,
   requireAccountAuth,
 } from '#engine/tenant/account-auth.ts';
@@ -2320,6 +2321,131 @@ Deno.test('facade restore reactivates only the original issuer digests for a mis
       }, { ...fresh, sequence: fresh.sequence + 1 });
     });
     assertEquals(recovery, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('issuer recovery tracks exact revisions per issuer and extends legacy receipts', () => {
+  const issuer = { node: 'facade', incarnation: 'enrolled' };
+  const session = {
+    ...issuer,
+    localpart: 'alice',
+    deviceId: null,
+    deviceIncarnation: null,
+    barriers: [],
+    refresh: true,
+    accessHash: 'access',
+    nextHash: null,
+  };
+  const first = planIssuerRecovery('["refresh"]', issuer, [
+    { ...session, hash: 'refresh', revision: 2, nextHash: 'candidate' },
+    { ...session, hash: 'older', revision: 1 },
+    { ...session, hash: 'foreign', revision: 3, incarnation: 'other' },
+  ]);
+  assertEquals(first.attempt, new Map([['refresh', 2], ['older', 1]]));
+  assertEquals(first.receipt, '[["older",1],["refresh",2]]');
+  const replay = planIssuerRecovery(first.receipt, issuer, [
+    { ...session, hash: 'refresh', revision: 2, nextHash: 'candidate' },
+    { ...session, hash: 'older', revision: 1 },
+    { ...session, hash: 'refresh', revision: 1 },
+  ]);
+  assertEquals(replay.attempt.size, 0);
+  assertEquals(replay.receipt, first.receipt);
+});
+
+Deno.test('facade restore advances a recovered refresh predecessor when sealed rotation arrives', async () => {
+  const f = await reverseFixture();
+  try {
+    const deviceId = 'ROTATED';
+    const login = await loginUser(f.et, {
+      localpart: 'alice',
+      password: 'pw',
+      deviceId,
+      refresh: true,
+    });
+    const predecessor = await hashToken(login.refreshToken!);
+    const originalAccess = await hashToken(login.accessToken);
+    await f.reverse.applyFromFacade(
+      f.destination,
+      f.bundle.id,
+      await f.reverseEmit(),
+    );
+    const candidate = await consumeRefreshToken(f.et, login.refreshToken!);
+    const rotated = await f.reverseEmit();
+    const edge = await f.edge.tenant('logical.test');
+    await edge.tx(async (conn) => {
+      for (
+        const table of [
+          'refresh_tokens',
+          'access_tokens',
+          'session_authority',
+          'authority_devices',
+          'devices',
+        ]
+      ) {
+        await conn.execute(
+          `DELETE FROM ${table} WHERE localpart='alice' AND device_id=?`,
+          [deviceId],
+        );
+      }
+      await conn.execute(
+        `DELETE FROM authority_facts WHERE localpart='alice' AND
+         ((kind='revoke' AND json_extract(payload,'$.target')=?) OR json_extract(payload,'$.deviceId')=?)`,
+        [originalAccess, deviceId],
+      );
+    });
+    const proof = await RestoreAuthorProof.sign(
+      await f.fp.active(),
+      'e'.repeat(32),
+      f.node,
+    );
+    for (
+      const db of [
+        edge,
+        await f.edge.server(),
+        await f.home.server(),
+        await f.home.tenant('logical.test'),
+      ]
+    ) {
+      await db.tx((conn) => activateRestoreAuthor(conn, proof));
+    }
+    const owner = await exportOwnerControl(f.home, f.ht, f.hp, f.bundle.id);
+    await f.journal.receive('home', [owner]);
+    await f.owners.apply(f.journal, owner);
+    const applyAuth = async () => {
+      const record = await f.emit();
+      await f.journal.receive('home', [record]);
+      await f.receiver.apply(f.journal, record);
+    };
+    const held = () =>
+      edge.query(
+        'SELECT access_token,next_token FROM refresh_tokens WHERE token=?',
+        [predecessor],
+      );
+    await applyAuth();
+    assertEquals(await held(), [{
+      access_token: originalAccess,
+      next_token: null,
+    }]);
+
+    await f.reverse.applyFromFacade(f.destination, f.bundle.id, rotated);
+    await applyAuth();
+    assertEquals(await held(), [{
+      access_token: await hashToken(candidate.accessToken),
+      next_token: await hashToken(candidate.refreshToken),
+    }]);
+    assertEquals(
+      (await lookupToken(f.et, candidate.accessToken))?.device_id,
+      deviceId,
+    );
+    assertEquals(await held(), [], 'candidate use confirms the predecessor');
+    await applyAuth();
+    assertEquals(
+      await held(),
+      [],
+      'freshness cannot restore a confirmed predecessor',
+    );
   } finally {
     await f.close();
   }

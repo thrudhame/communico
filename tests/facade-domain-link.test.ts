@@ -1033,6 +1033,19 @@ Deno.test('restore review: backup delta cursor advances in the replacement gener
     const domains = new DomainOperations(f.home, f.ht, f.hp);
     await domains.bootstrap('alice', f.bundle.id, 3);
     const home = await f.home.server();
+    const cursor = (generation: string) =>
+      home.query(
+        "SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope='backup-delta:alice'",
+        [f.node.node, generation],
+      );
+    const positions = () =>
+      f.ht.tx(async (tx) =>
+        (await tx.keyBackup.deltaPage('alice', 0)).map(({ publication }) =>
+          publication
+        )
+      );
+    const enrolledCut = (await positions()).at(-1)!;
+    assertEquals(await cursor(f.bundle.id), [{ source_cut: enrolledCut }]);
     const proof = await RestoreAuthorProof.sign(
       await f.fp.active(),
       'f'.repeat(32),
@@ -1052,7 +1065,17 @@ Deno.test('restore review: backup delta cursor advances in the replacement gener
         object(object(object(record.payload).body).operation).kind ===
           'backup-delta'
       );
-    assert((await backups()).length > 0);
+    const generation = proof.signed.body.incarnation;
+    const replacementPositions = await positions();
+    const replacementCut = replacementPositions.at(-1)!;
+    assert(replacementCut > enrolledCut);
+    assertEquals(await cursor(generation), []);
+    assertEquals(
+      (await backups()).map(({ incarnation }) => incarnation),
+      replacementPositions.map(() => generation),
+    );
+    assertEquals(await cursor(generation), [{ source_cut: replacementCut }]);
+    assertEquals(await cursor(f.bundle.id), [{ source_cut: enrolledCut }]);
     assertEquals((await backups()).length, 0);
   } finally {
     await f.close();

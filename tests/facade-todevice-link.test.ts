@@ -69,6 +69,7 @@ import {
   captureToDeviceOperations,
   importToDeviceOperation,
   prepareToDeviceRestore,
+  requireRestoreTargetDisposition,
   toDeviceRestoreStatus,
 } from '#engine/tenant/todevice-routing.ts';
 import {
@@ -287,6 +288,16 @@ Deno.test('retained to-device pairing selection only skips a well-formed foreign
     () => retainedInPairing({}, 'enrolled', 'enrolled', 'current'),
     LinkError,
   );
+});
+
+Deno.test('to-device restore requires exact creation evidence to close an active account target', () => {
+  assertThrows(
+    () => requireRestoreTargetDisposition(true, false),
+    LinkError,
+    'target creation',
+  );
+  requireRestoreTargetDisposition(true, true);
+  requireRestoreTargetDisposition(false, false);
 });
 
 Deno.test('to-device restore uses the original legacy expansion and terminal proofs, never selectors', async () => {
@@ -567,18 +578,23 @@ Deno.test('to-device restore delivers to the recovered original bearer after a c
     );
     assert(authority);
     await f.hj.receive(f.node.node, [authority]);
-    assert(
-      await new AccountSnapshots(f.home, f.ht, f.hp).applyFromFacade(
-        f.hj,
-        f.bundle.id,
-        authority,
-      ),
-    );
     const edge = await f.edge.tenant('logical.test');
     const [original] = await edge.query(
       "SELECT incarnation FROM authority_devices WHERE localpart='alice' AND device_id='POST-CUT'",
     );
+    // Preserve the already accepted route independently of reverse application
+    // so the replacement marker can arrive before the sealed authority cut.
+    const home = await f.home.tenant('logical.test');
+    await replicateRegistry(f.edge, f.home, 'alice');
     await send(f, 'home', 'after-archive');
+    await home.tx(async (conn) => {
+      await conn.execute('DELETE FROM authority_facts WHERE id=?', [
+        original.incarnation,
+      ]);
+      await conn.execute(
+        "DELETE FROM session_authority WHERE localpart='alice' AND device_id='POST-CUT'",
+      );
+    });
 
     // Rewind only the facade-owned semantic rows: the signed home copy and
     // home-accepted send are both newer than this archive's tenant cut.
@@ -636,8 +652,36 @@ Deno.test('to-device restore delivers to the recovered original bearer after a c
       LinkError,
       'issuer recovery',
     );
+    const receiver = new AccountSnapshots(f.edge, f.et, f.fp, f.owners);
     await f.ej.receive('home', [auth]);
-    await new AccountSnapshots(f.edge, f.et, f.fp, f.owners).apply(f.ej, auth);
+    await receiver.apply(f.ej, auth);
+    await assertRejects(
+      () => f.es.apply(f.ej, finish),
+      LinkError,
+      'target creation',
+    );
+    assertEquals(
+      await edge.query('SELECT * FROM to_device_restore_outcomes'),
+      [],
+      'no partial or final dispositions before exact creation evidence',
+    );
+    assert(
+      await new AccountSnapshots(f.home, f.ht, f.hp).applyFromFacade(
+        f.hj,
+        f.bundle.id,
+        authority,
+      ),
+    );
+    const recovered = await exportAccountAuth(
+      f.home,
+      f.ht,
+      f.hp,
+      f.bundle.id,
+      'alice',
+      false,
+    );
+    await f.ej.receive('home', [recovered]);
+    await receiver.apply(f.ej, recovered);
     assert(await f.es.apply(f.ej, finish));
 
     await f.edge.close();
