@@ -23,6 +23,7 @@ export const SCHEMA = {
   },
   backup: { encrypt: 'bool', passphrasefile: 'string' },
   facade: {
+    acme: 'string',
     phase: 'string',
     nodes: 'list',
     url: 'string',

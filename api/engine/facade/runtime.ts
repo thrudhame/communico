@@ -323,7 +323,7 @@ export async function openFacadeRuntime(
   }
   let openingTls: Promise<ManagedTls> | undefined;
   const openManagedTls = async () => {
-    if (managedTlsPolicy) {
+    if (managedTlsPolicy && node) {
       managedTls ??= await (openingTls ??= (async () =>
         await ManagedTls.open({
           ...managedTlsPolicy,
@@ -631,7 +631,6 @@ export async function openFacadeRuntime(
   try {
     if (binding.initialized) {
       node = await loadNode(server, identity.server, identity.node);
-      await openManagedTls();
     }
     await acceptConfigured();
     await bindingWork(() => refreshBinding(true));
@@ -1135,7 +1134,6 @@ export async function openFacadeRuntime(
         if (initializing === pending) initializing = undefined;
       }
       node = initialized;
-      await openManagedTls();
       await acceptConfigured();
       await refresh();
       return {
@@ -1204,8 +1202,11 @@ export async function openFacadeRuntime(
         incarnation: node.incarnation,
         pairings,
         journal,
-        managedTlsProfile: managedTls?.profile,
-        managedTls: () => managedTls,
+        managedTlsProfile: managedTlsPolicy?.profile,
+        managedTls: async () => {
+          await openManagedTls();
+          return managedTls!;
+        },
         limits: {
           maxItems: settings.batchmaxitems,
           maxBytes: settings.batchmaxbytes,
@@ -1275,6 +1276,18 @@ export async function openFacadeRuntime(
       return await handleLink(request, peerPin);
     },
     changed: refresh,
+    async currentTls() {
+      if (!node || !managedTlsPolicy) return;
+      const owner = await pairings();
+      const grant = await owner.active().catch((error) => {
+        if (!(error instanceof LinkError && error.code === 'LINK_UNPAIRED')) {
+          throw error;
+        }
+      });
+      if (!grant) return;
+      await openManagedTls();
+      return { grant, pairings: owner, custody: managedTls! };
+    },
     keyDocument: async () => await (await keyOwner()).document(),
     close: () =>
       closed ??= (async () => {

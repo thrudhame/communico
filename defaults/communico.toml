@@ -41,6 +41,9 @@ encrypt = false
 passphrasefile = ""
 
 [facade]
+# Managed TLS environment. Set the same mode on home and its single facade.
+# COMMUNICO_FACADE_ACME
+acme = "off"
 # Maximum phase; individual scopes activate only when delivered and ready.
 # COMMUNICO_FACADE_PHASE
 phase = "f1"

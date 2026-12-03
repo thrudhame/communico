@@ -1,5 +1,9 @@
 import { assertEquals, assertThrows } from '@std/assert';
-import { ConfigError, loadConfig } from '#engine/config.ts';
+import {
+  ConfigError,
+  configuredTlsProfile,
+  loadConfig,
+} from '#engine/config.ts';
 
 function load(env: Record<string, string> = {}) {
   return loadConfig({
@@ -8,6 +12,67 @@ function load(env: Record<string, string> = {}) {
     env,
   }).config;
 }
+
+Deno.test('managed TLS uses only server.name and rejects explicit facade overrides of even the default manual paths', async () => {
+  assertEquals(load().facade.acme, 'off');
+  const env = {
+    COMMUNICO_SERVER_ROLE: 'facade',
+    COMMUNICO_FACADE_ACME: 'staging',
+    COMMUNICO_SERVER_NAME: 'XN--BCHER-KVA.example.org',
+    COMMUNICO_FACADE_URL: 'https://unrelated.example.org:9000',
+  };
+  const cfg = load(env);
+  assertEquals(cfg.server.name, env.COMMUNICO_SERVER_NAME);
+  assertEquals(configuredTlsProfile(cfg), {
+    name: 'xn--bcher-kva.example.org',
+    environment: 'staging',
+  });
+  for (
+    const name of [
+      'host.home',
+      'host.test:443',
+      '127.0.0.1',
+      '127.1',
+      '[::1]',
+      '*.a.test',
+      'bücher.example.org',
+      'host.test.',
+    ]
+  ) {
+    assertThrows(
+      () => load({ ...env, COMMUNICO_SERVER_NAME: name }),
+      ConfigError,
+      'public DNS hostname',
+    );
+  }
+  assertThrows(
+    () => load({ ...env, COMMUNICO_FACADE_ACME: 'unknown' }),
+    ConfigError,
+    'facade.acme',
+  );
+  assertThrows(
+    () => load({ ...env, COMMUNICO_FEDERATION_CERT: cfg.federation.cert }),
+    ConfigError,
+    'explicit env setting',
+  );
+  const configPath = await Deno.makeTempFile();
+  try {
+    await Deno.writeTextFile(
+      configPath,
+      `[federation]\nkey = ${JSON.stringify(cfg.federation.key)}\n`,
+    );
+    const read = (env: Record<string, string>) =>
+      loadConfig({ defaultsPath: 'defaults/communico.toml', configPath, env })
+        .config;
+    assertThrows(() => read(env), ConfigError, 'explicit config setting');
+    assertEquals(
+      read({ ...env, COMMUNICO_FACADE_ACME: 'off' }).federation.key,
+      cfg.federation.key,
+    );
+  } finally {
+    await Deno.remove(configPath);
+  }
+});
 
 Deno.test('facade storage budget accepts default, uncapped and aggregate bytes', () => {
   assertEquals(load().facade.storagebudgetbytes, -1);

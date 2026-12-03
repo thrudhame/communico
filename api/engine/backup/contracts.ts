@@ -261,6 +261,8 @@ export const tableContracts = {
       'facade_tls_state',
       'facade_tls_keys',
       'facade_tls_issues',
+      'facade_acme_accounts',
+      'facade_acme_bindings',
       // Keep authenticated home addresses in the restored media egress policy.
       'facade_home_addresses',
       'runtime_identity',

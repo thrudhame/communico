@@ -1,11 +1,13 @@
 // Only this owner moves a managed TLS pointer. The link transports bounded
 // material but cannot write storage. Issuance may take place with home offline.
 import { Buffer } from 'node:buffer';
+import { X509Certificate } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Grant, Pairings } from '#engine/facade/pairing.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
 import { Admission } from '#engine/store/admission.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
+import { lifetime, TlsVerifierUnavailable } from './certificates.ts';
 import {
   chainBytes,
   generateServingKey,
@@ -180,6 +182,31 @@ type Client = {
 };
 
 export type IssuanceCut = { key: KeyReceipt; predecessor: number };
+
+type PublicKey = { generation: number; spkiSha256: string };
+export type TlsInventory = {
+  active: PublicKey | null;
+  pending: PublicKey | null;
+  leaf: {
+    issue: number;
+    issuer: string;
+    serial: string;
+    notBefore: number;
+    expires: number;
+    fallbackRenewal: number;
+  } | null;
+  delivery: 'none' | 'pending' | 'acknowledged';
+  rotation: 'none' | 'staged' | 'delivering' | 'applied';
+};
+
+declare const validatedServingMaterial: unique symbol;
+export type ServingMaterial = Readonly<{
+  [validatedServingMaterial]: true;
+  issue: number;
+  cert: string;
+  key: string;
+  expires: number;
+}>;
 
 export class ManagedTls {
   readonly profile: TlsProfile;
@@ -402,6 +429,72 @@ export class ManagedTls {
   }
 
   /** The facade can renew or issue from its protected copy without home. */
+  async installed(grant: Grant, signal?: AbortSignal) {
+    const scope = this.#scope(grant);
+    return await this.#serial(async () => {
+      const receipt = await this.options.pairings.withTlsGrant(
+        grant,
+        async (conn) => {
+          const held = await state(conn, scope);
+          if (!held?.installed) return;
+          const receipt = await issueFor(conn, scope, held.installed);
+          if (!receipt) throw tlsError('storage');
+          return receipt;
+        },
+        signal,
+      );
+      if (!receipt) return;
+      const chain = await this.#files.chain(receipt.chainDigest);
+      await this.options.pairings.withTlsGrant(
+        grant,
+        () => Promise.resolve(),
+        signal,
+      );
+      return { ...chain, receipt };
+    });
+  }
+
+  /** Resolve key and chain by the same installed receipt, not the separately
+   * moving active/pending key pointers. Return only an exact validated cut. */
+  async serving(grant: Grant, after: number, signal: AbortSignal) {
+    const scope = this.#scope(grant);
+    return await this.#serial(async () => {
+      const admitted = <T>(work: (conn: Conn) => Promise<T>) =>
+        this.options.pairings.withTlsGrant(grant, work, signal);
+      const receipt = await admitted(async (conn) => {
+        const held = await state(conn, scope);
+        if (!held?.installed || held.installed <= after) return;
+        const receipt = await issueFor(conn, scope, held.installed);
+        if (!receipt) throw tlsError('storage');
+        return receipt;
+      });
+      if (!receipt) return;
+      const chain = await this.#files.chain(receipt.chainDigest);
+      const { pkcs8 } = await this.#files.key(receipt);
+      await this.#validate(chain, receipt, signal);
+      const certificates = [chain.leaf, ...chain.intermediates];
+      const { expires } = lifetime(chain);
+      await admitted(async (conn) => {
+        if ((await state(conn, scope))?.installed !== receipt.issue) {
+          throw tlsError('conflict');
+        }
+      });
+      signal.throwIfAborted();
+      return Object.freeze({
+        issue: receipt.issue,
+        cert: certificates.map((pem) => pem.trim() + '\n').join(''),
+        key: `-----BEGIN PRIVATE KEY-----\n${
+          pkcs8.match(/.{1,64}/g)!.join('\n')
+        }\n-----END PRIVATE KEY-----\n`,
+        expires,
+      }) as ServingMaterial;
+    });
+  }
+
+  assertFacade(): void {
+    if (this.options.role !== 'facade') throw tlsError('authority');
+  }
+
   async issuance(grant: Grant, generation?: number) {
     if (this.options.role !== 'facade') throw tlsError('authority');
     const scope = this.#scope(grant);
@@ -427,6 +520,38 @@ export class ManagedTls {
     });
   }
 
+  /** Resume the exact pending key after the predecessor advanced only by
+   * renewal of the same active key. Publication still fences the returned cut. */
+  async resumeCandidate(
+    grant: Grant,
+    cut: IssuanceCut,
+  ): Promise<number | undefined> {
+    if (this.options.role !== 'facade') throw tlsError('authority');
+    const scope = this.#scope(grant);
+    return await this.#serial(() =>
+      this.options.pairings.withTlsGrant(grant, async (conn) => {
+        const held = await state(conn, scope);
+        if (held?.pending !== cut.key.generation) return;
+        if (!sameTls(await keyFor(conn, scope, held.pending), cut.key)) {
+          throw tlsError('storage');
+        }
+        const next = held.installed ?? 0;
+        if (next !== cut.predecessor) {
+          const old = await issueFor(conn, scope, cut.predecessor);
+          const current = await issueFor(conn, scope, next);
+          if (
+            !old || !current || next < cut.predecessor ||
+            !sameTls(keyReceipt(old), keyReceipt(current)) ||
+            current.generation !== held.active
+          ) {
+            throw tlsError('conflict');
+          }
+        }
+        return next;
+      })
+    );
+  }
+
   async #validate(chain: Chain, key: KeyReceipt, signal?: AbortSignal) {
     const usable = validateChainIdentity(
       chain,
@@ -436,7 +561,9 @@ export class ManagedTls {
     );
     try {
       await this.options.validate(chain, this.profile, signal);
-    } catch {
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof TlsVerifierUnavailable) throw error;
       throw tlsError('bad');
     }
     signal?.throwIfAborted();
@@ -504,8 +631,71 @@ export class ManagedTls {
     });
   }
 
+  // Called under the local serial owner. The intent and the initial exchange
+  // share this path so neither can stage a competing home key or skip fencing.
+  async #homeKey(
+    grant: Grant,
+    scope: Scope,
+    rotate: boolean,
+    signal?: AbortSignal,
+  ) {
+    const owner = this.options.pairings;
+    const held = await owner.withTlsGrant(
+      grant,
+      (conn) => state(conn, scope),
+      signal,
+    );
+    const existing = held?.pending ?? (rotate ? undefined : held?.active);
+    if (existing !== undefined) {
+      const key = await keyFor(this.options.db, scope, existing);
+      if (!key) throw tlsError('storage');
+      await this.#files.key(key);
+      return { held: held!, key };
+    }
+    const bytes = await generateServingKey();
+    const identity = servingKey(bytes);
+    await this.#files.stage('key', identity.digest, bytes);
+    return await owner.withTlsGrant(grant, async (conn) => {
+      const current = await holdState(conn, scope, tlsBinding(grant));
+      const [max] = await conn.query(
+        'SELECT MAX(generation) AS maximum FROM facade_tls_keys WHERE server=?',
+        [scope[0]],
+      );
+      const generation = Number(max.maximum ?? 0) + 1;
+      if (
+        !Number.isSafeInteger(generation) || current.pending ||
+        current.active !== held?.active
+      ) {
+        throw tlsError('storage');
+      }
+      const key = { ...identity, generation };
+      await insertKey(conn, scope, key);
+      return { held: { ...current, pending: generation }, key };
+    }, signal);
+  }
+
+  async rotate(id: string, signal?: AbortSignal): Promise<PublicKey> {
+    if (this.options.role !== 'home') throw tlsError('authority');
+    const grant = await this.#homeGrant(id);
+    const scope = this.#scope(grant);
+    return await this.#serial(async () => {
+      try {
+        const { key } = await this.#homeKey(grant, scope, true, signal);
+        await this.options.pairings.withTlsGrant(
+          grant,
+          () => Promise.resolve(),
+          signal,
+        );
+        return { generation: key.generation, spkiSha256: key.keyId };
+      } finally {
+        await this.#checkFiles();
+      }
+    });
+  }
+
   async reconcile(client: Client, profile: TlsProfile, signal?: AbortSignal) {
-    if (this.options.role !== 'home' || !sameTls(profile, this.profile)) return;
+    if (this.options.role !== 'home') throw tlsError('authority');
+    if (!sameTls(profile, this.profile)) throw tlsError('capability');
     const grant = await this.#homeGrant(client.peer.pairing);
     const scope = this.#scope(grant);
     const binding = tlsBinding(grant);
@@ -517,39 +707,14 @@ export class ManagedTls {
     const owner = this.options.pairings;
     const request: ExchangeRequest = await this.#serial(async () => {
       try {
-        let held = await owner.withTlsGrant(
-          grant,
-          (conn) => state(conn, scope),
-          signal,
-        );
-        if (!held) {
-          const bytes = await generateServingKey();
-          const key = servingKey(bytes);
-          await this.#files.stage('key', key.digest, bytes);
-          held = await owner.withTlsGrant(grant, async (conn) => {
-            const held = await holdState(conn, scope, binding);
-            const [max] = await conn.query(
-              'SELECT MAX(generation) AS maximum FROM facade_tls_keys WHERE server=?',
-              [scope[0]],
-            );
-            const generation = Number(max.maximum ?? 0) + 1;
-            if (
-              !Number.isSafeInteger(generation) || held.pending || held.active
-            ) throw tlsError('storage');
-            await insertKey(conn, scope, { ...key, generation });
-            return { ...held, pending: generation };
-          }, signal);
-        }
-        const generation = held.pending ?? held.active;
-        if (generation === undefined) throw tlsError('storage');
-        const key = await keyFor(this.options.db, scope, generation);
+        const { held, key } = await this.#homeKey(grant, scope, false, signal);
         const ack = held.installed === undefined
           ? undefined
           : await issueFor(this.options.db, scope, held.installed);
-        if (!key || (held.installed !== undefined && !ack)) {
+        if (held.installed !== undefined && !ack) {
           throw tlsError('storage');
         }
-        const offer = held.keyAcked === generation
+        const offer = held.keyAcked === key.generation
           ? undefined
           : await this.#files.key(key);
         return { offer, ack };
@@ -584,12 +749,14 @@ export class ManagedTls {
       const allowed = async (conn: Conn) => {
         const held = await state(conn, scope);
         if (!held) throw tlsError('storage');
-        const key = held.pending ?? held.active;
+        const receipt = response.keyReceipt;
         if (
-          response.keyReceipt && (response.keyReceipt.generation !== key ||
+          receipt &&
+          ((receipt.generation !== held.pending &&
+            receipt.generation !== held.active) ||
             !sameTls(
-              response.keyReceipt,
-              await keyFor(conn, scope, key) ?? null,
+              receipt,
+              await keyFor(conn, scope, receipt.generation) ?? null,
             ))
         ) throw tlsError('conflict');
         if (
@@ -618,7 +785,7 @@ export class ManagedTls {
           const current = await allowed(conn);
           if (
             response.keyReceipt &&
-            response.keyReceipt.generation !== current.keyAcked
+            response.keyReceipt.generation > (current.keyAcked ?? 0)
           ) {
             await conn.execute(
               `UPDATE facade_tls_state SET key_acked=? WHERE ${where}`,
@@ -628,6 +795,14 @@ export class ManagedTls {
           if (cert && cert.issue !== current.installed) {
             conn.admit(() => usable?.());
             await install(conn, scope, cert);
+          }
+          // The authenticated response confirms acceptance of the ACK sent
+          // with this request, not of a new chain in that response.
+          if (request.ack && request.ack.issue > (current.acknowledged ?? 0)) {
+            await conn.execute(
+              `UPDATE facade_tls_state SET chain_acked=? WHERE ${where}`,
+              [request.ack.issue, ...scope],
+            );
           }
         }, signal);
       } finally {
@@ -646,6 +821,80 @@ export class ManagedTls {
       grant,
       (conn) => state(conn, scope),
     );
+  }
+
+  /** Read-only, public certificate data only; never return a raw work row,
+   * key receipt, chain or private file to the admin adapter. */
+  async inventory(grant: Grant): Promise<TlsInventory> {
+    const scope = this.#scope(grant);
+    return await this.#serial(async () => {
+      const { held, active, pending, receipt, rotation } = await this.options
+        .pairings
+        .withTlsGrant(grant, async (conn) => {
+          const held = await state(conn, scope);
+          const key = async (
+            generation?: number,
+          ): Promise<PublicKey | null> => {
+            if (!generation) return null;
+            const found = await keyFor(conn, scope, generation);
+            if (!found) throw tlsError('storage');
+            return { generation, spkiSha256: found.keyId };
+          };
+          let rotation: TlsInventory['rotation'] = 'none';
+          if (held?.active && held.pending) rotation = 'staged';
+          else if (held?.active) {
+            const [first] = await conn.query(
+              `SELECT MIN(issue) AS first, MIN(CASE WHEN generation=? THEN issue END) AS first_active FROM facade_tls_issues WHERE ${where}`,
+              [held.active, ...scope],
+            );
+            if (first.first !== first.first_active) {
+              rotation = (held.acknowledged ?? 0) >= Number(first.first_active)
+                ? 'applied'
+                : 'delivering';
+            }
+          }
+          return {
+            held,
+            rotation,
+            active: await key(held?.active),
+            pending: await key(held?.pending),
+            receipt: held?.installed
+              ? await issueFor(conn, scope, held.installed)
+              : undefined,
+          };
+        });
+      if (held?.installed && !receipt) throw tlsError('storage');
+      let leaf: TlsInventory['leaf'] = null;
+      if (receipt) {
+        const chain = await this.#files.chain(receipt.chainDigest);
+        const cert = new X509Certificate(chain.leaf);
+        const { notBefore, expires, fallback } = lifetime(chain);
+        leaf = {
+          issue: receipt.issue,
+          // Escape control characters in the public issuer DN for CLI output.
+          issuer: cert.issuer.replaceAll('\n', ', '),
+          serial: cert.serialNumber,
+          notBefore,
+          expires,
+          fallbackRenewal: fallback,
+        };
+        await this.options.pairings.withTlsGrant(
+          grant,
+          () => Promise.resolve(),
+        );
+      }
+      return {
+        active,
+        pending,
+        rotation,
+        leaf,
+        delivery: !receipt
+          ? 'none'
+          : held?.acknowledged === receipt.issue
+          ? 'acknowledged'
+          : 'pending',
+      };
+    });
   }
 
   /** No deletion outside the owner, and no process-wide teardown on revoke. */

@@ -16,6 +16,7 @@
     "federation-key": "sh tools/admin.sh federation-key",
     "federation-outbox": "sh tools/admin.sh federation-outbox",
     "federation-cert": "sh tools/admin.sh federation-cert",
+    "facade-tls": "sh tools/admin.sh facade-tls",
     "rooms": "sh tools/admin.sh rooms",
     "backup": "sh tools/admin.sh backup",
     "restore": "deno run --env --allow-env --allow-read --allow-write --allow-ffi --allow-sys=uid --allow-run=gpg,gpgconf tools/restore.ts",

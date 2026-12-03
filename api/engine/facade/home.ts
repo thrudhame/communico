@@ -1,7 +1,7 @@
 // Home-only connection manager. Pairing registry owns peers, configuration only
 // selects node IDs. A stalled peer never serializes another peer's enrollment.
 import type { App } from '#engine/app.ts';
-import { config } from '#engine/config.ts';
+import { config, configuredTlsProfile } from '#engine/config.ts';
 import { workerFailure } from '#engine/request-diagnostics.ts';
 import { capabilities } from './capabilities.ts';
 import { exportKeyRoster, refreshRetiredKeyDocument } from './control.ts';
@@ -44,6 +44,7 @@ import { HomeMediaCopies } from './media-copy.ts';
 import { HomeMediaWants } from './media-wants.ts';
 import { RoamingCuts } from './roaming.ts';
 import { ManagedTls, type ManagedTlsPolicy } from '#engine/tls/custody.ts';
+import { managedTlsPolicy as policyFor } from '#engine/tls/certificates.ts';
 
 export async function startHomeLinks(
   app: App,
@@ -94,8 +95,10 @@ export async function startHomeLinks(
     app.tenant.publicB64,
     certificatePin(tls.cert),
   );
-  const managedTls = managedTlsPolicy && await ManagedTls.open({
-    ...managedTlsPolicy,
+  const profile = configuredTlsProfile();
+  const policy = managedTlsPolicy ?? (profile && policyFor(profile));
+  const managedTls = policy && await ManagedTls.open({
+    ...policy,
     role: 'home',
     configuredNodes: settings.nodes,
     db: app.server,
@@ -107,6 +110,7 @@ export async function startHomeLinks(
   );
   const journal = new Journal(app.server, readers);
   const controller = new AbortController();
+  const exchanges = new Map<string, { at?: number; failed?: boolean }>();
   const workers = new Map<string, ReturnType<typeof startHomeLinkWorker>>();
   const exports = new Map<string, ReturnType<typeof startRoomExports>>();
   const publicExports = new Map<
@@ -275,7 +279,17 @@ export async function startHomeLinks(
         client,
         journal,
         exchangeTls: managedTls &&
-          ((profile, signal) => managedTls.reconcile(client, profile, signal)),
+          (async (profile, signal) => {
+            try {
+              await managedTls.reconcile(client, profile, signal);
+              exchanges.set(id, { at: Date.now() });
+            } catch (error) {
+              if (!signal.aborted) {
+                exchanges.set(id, { at: exchanges.get(id)?.at, failed: true });
+              }
+              throw error;
+            }
+          }),
         activity: settings.phase === 'f2'
           ? new ActivityExchange(app.store, app.tenant, pairings)
           : undefined,
@@ -479,9 +493,54 @@ export async function startHomeLinks(
   const timer = setInterval(() => void scan(), settings.pollseconds * 1000);
   await scan();
   let closed: Promise<void> | undefined;
+  const selectedTlsPairing = async () => {
+    const node = settings.nodes[0];
+    const rows = (await pairings.status()).filter((row) => row.node === node);
+    return rows.find(({ state }) => state === 'paired') ??
+      rows.find(({ state }) => state !== 'revoked') ?? rows[0];
+  };
   return {
     dispatch: egress.dispatch.bind(egress),
     selectEdus: egress.selectEdus.bind(egress),
+    rotateTls: managedTls && (async () => {
+      const chosen = await selectedTlsPairing();
+      if (chosen?.state !== 'paired') {
+        throw new LinkError(
+          'TLS_AUTHORITY_CHANGED',
+          'managed TLS requires an active pairing',
+          409,
+        );
+      }
+      const intent = await managedTls.rotate(chosen.id, controller.signal);
+      workers.get(chosen.id)?.wake();
+      return intent;
+    }),
+    tlsStatus: managedTls && (async () => {
+      const node = settings.nodes[0];
+      const chosen = await selectedTlsPairing();
+      if (!chosen) return { node };
+      const { id, state } = chosen;
+      const pairing = { id, state };
+      if (state !== 'paired') return { node, pairing };
+      const exchange = exchanges.get(id);
+      try {
+        const { grant } = await pairings.connection(id);
+        if (!grant) return { node };
+        return {
+          node,
+          pairing,
+          linkReady: workers.get(id)?.linkReady(),
+          lastExchange: exchange?.at,
+          error: exchange?.failed ? 'link' as const : undefined,
+          inventory: await managedTls.inventory(grant),
+        };
+      } catch (error) {
+        if (
+          error instanceof LinkError && error.code === 'TLS_AUTHORITY_CHANGED'
+        ) return { node };
+        return { node, pairing, error: 'bindingOrStorage' as const };
+      }
+    }),
     close() {
       return closed ??= (async () => {
         clearInterval(timer);

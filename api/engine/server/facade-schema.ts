@@ -55,3 +55,8 @@ CREATE TABLE facade_tls_state(server TEXT NOT NULL,node TEXT NOT NULL,pairing TE
 CREATE TABLE facade_tls_keys(server TEXT NOT NULL,node TEXT NOT NULL,pairing TEXT NOT NULL,incarnation TEXT NOT NULL,environment TEXT NOT NULL,generation INTEGER NOT NULL,key_id TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(server,node,pairing,incarnation,generation));
 CREATE TABLE facade_tls_issues(server TEXT NOT NULL,node TEXT NOT NULL,pairing TEXT NOT NULL,incarnation TEXT NOT NULL,environment TEXT NOT NULL,issue INTEGER NOT NULL,generation INTEGER NOT NULL,chain_digest TEXT NOT NULL,acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged IN (0,1)),PRIMARY KEY(server,node,pairing,incarnation,issue));
 `;
+
+export const FACADE_ACME_SQL = `
+CREATE TABLE facade_acme_accounts(environment TEXT PRIMARY KEY CHECK(environment IN ('production','staging')), directory TEXT NOT NULL, key_digest TEXT NOT NULL, account_url TEXT, orders_url TEXT, retry_ms INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, problem TEXT, paused INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE facade_acme_bindings(pairing TEXT NOT NULL, environment TEXT NOT NULL, grant_hash TEXT NOT NULL, work_json TEXT NOT NULL, PRIMARY KEY(pairing,environment));
+`;

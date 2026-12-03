@@ -3,11 +3,12 @@ import { adminSocket } from '#engine/config.ts';
 import { openFacadeRuntime } from '#engine/facade/runtime.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
 import { facadeOperations } from './admin/facade.ts';
+import { tlsOperations } from './admin/facade-tls.ts';
 import { reportOperations } from './admin/reports.ts';
 import { operationHandler } from './admin/handler.ts';
 import { startAdminHandler } from './admin/socket.ts';
 import type { ServerLifetime } from './server-lifetime.ts';
-import { config } from '#engine/config.ts';
+import { config, configuredTlsProfile } from '#engine/config.ts';
 import { appPort } from '#engine/config.ts';
 import { closeApp, openReplicaApp, prepareAppRecovery } from '#engine/app.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
@@ -20,14 +21,24 @@ import {
 } from '#engine/facade/versions.ts';
 import { federationPolicy } from '#engine/federation/policy.ts';
 import { requestFailure } from '#engine/request-diagnostics.ts';
+import { managedTlsPolicy } from '#engine/tls/certificates.ts';
+import { type FacadeTlsFixture, startFacadeTls } from './facade-tls.ts';
 
 export async function startFacade(
   lifetime: ServerLifetime,
   fail: (error: unknown) => void,
+  fixture?: FacadeTlsFixture,
 ) {
   prepareAppRecovery();
-  const runtime = await openFacadeRuntime();
+  const profile = configuredTlsProfile();
+  const runtime = await openFacadeRuntime(
+    config().store,
+    undefined,
+    profile && managedTlsPolicy(profile, fixture),
+  );
   let link: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
+  let managed: Awaited<ReturnType<typeof startFacadeTls>> | undefined;
+  let matrixHandler: Deno.ServeHandler<Deno.NetAddr> | undefined;
   const servers: Deno.HttpServer[] = [];
   let composed = false;
   let appBound = false;
@@ -142,11 +153,15 @@ export async function startFacade(
       };
       servers.push(
         Deno.serve(
-          { port: appPort(), signal: lifetime.controller.signal },
+          {
+            port: appPort(),
+            ...(profile && { hostname: '127.0.0.1' }),
+            signal: lifetime.controller.signal,
+          },
           lifetime.wrap('cs', handle),
         ),
       );
-      if (config().federation.enabled) {
+      if (!profile && config().federation.enabled) {
         const { port, cert, key } = config().federation;
         servers.push(
           Deno.serve({
@@ -158,6 +173,7 @@ export async function startFacade(
         );
       }
       composed = true;
+      matrixHandler = handle;
     })().catch(async (error) => {
       // Composition is startup, even when enrollment triggers it later. A
       // configured listener failure must not become retryable link traffic.
@@ -175,6 +191,14 @@ export async function startFacade(
     });
   try {
     await compose(true);
+    if (profile) {
+      managed = await startFacadeTls(
+        runtime,
+        profile,
+        () => matrixHandler,
+        fixture,
+      );
+    }
     link = await startLinkTransport({
       hostname: '0.0.0.0',
       port: config().facade.linkport,
@@ -188,6 +212,14 @@ export async function startFacade(
     });
     const admin = await startAdminHandler(
       operationHandler({
+        ...tlsOperations(
+          'facade',
+          profile,
+          managed?.status,
+          undefined,
+          config().federation.enabled,
+          managed?.resume,
+        ),
         ...reportOperations({ server: runtime.server }),
         ...facadeOperations({
           role: 'facade',
@@ -210,18 +242,25 @@ export async function startFacade(
     return {
       admin,
       runtime,
+      drainManaged: () => managed?.close(),
       close() {
         return closed ??= (async () => {
-          await link!.close();
-          await Promise.all(servers.map((server) => server.shutdown()));
+          await Promise.all([
+            managed?.close(),
+            link!.close(),
+            ...servers.map((server) => server.shutdown()),
+          ]);
           await runtime.close();
           if (appBound) await closeApp();
         })();
       },
     };
   } catch (error) {
-    await link?.close();
-    await Promise.all(servers.map((server) => server.shutdown()));
+    await Promise.all([
+      managed?.close(),
+      link?.close(),
+      ...servers.map((server) => server.shutdown()),
+    ]);
     await runtime.close();
     if (appBound) await closeApp();
     throw error;

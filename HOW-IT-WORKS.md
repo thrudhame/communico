@@ -1578,6 +1578,34 @@ Clean storage closure exits successfully even when cancellation was needed;
 fatal rejection and storage-close failures retain their non-zero outcomes.
 (`api/server-lifetime.ts`, `main.ts`)
 
+## Managed facade TLS
+
+The public facade owns the ACME account and handles validation on TCP 80. That
+listener serves only the current HTTP-01 proof. The managed HTTPS listener
+serves the facade's Matrix routes with a chain validated for the selected ACME
+mode. Ordinary clients do not trust the staging chain. Neither listener serves
+admin or authenticated link routes. The facade's independently pinned mTLS
+listener remains available while public HTTPS is absent. Home keeps its ordinary
+HTTP listener; managed TLS does not add a LAN listener or an ACME client on
+home. Both roles expose status on their local Unix admin socket, and only home
+exposes rotation there.
+
+Home generates and retains the Matrix HTTPS serving key and sends a protected
+copy over the paired link. Neither role derives it from its link identity, the
+facade's ACME account key, or Matrix signing keys. Only the facade contacts the
+CA. It can renew the active key while home is disconnected. A home rotation
+stages one pending generation; the facade keeps serving, and can renew the old
+generation if due while the candidate order is unfinished.
+
+Each role installs a validated chain beside the exact matching local key. The
+facade publishes before home can pull, and home durably installs before it
+acknowledges; the two activations need not be simultaneous. A lost exchange
+response replays the same receipt rather than creating another key or order.
+Reopening a store validates its durable references; public HTTPS refuses expired
+material and resumes only with a chain valid for the selected mode. A revoked
+pairing stops managed serving and transfers for that binding. It does not revoke
+an already-issued certificate at the CA.
+
 ## Discovery, TURN and whois
 
 Public client/support well-known responses read explicit layered settings and

@@ -20,6 +20,7 @@ import {
   sha256,
   TLS_BODY_BYTES,
   tlsError,
+  type TlsProfile,
 } from './wire.ts';
 
 export function servingKey(bytes: Uint8Array) {
@@ -213,6 +214,37 @@ export class TlsFiles {
       await Deno.remove(temporary).catch(() => {});
       throw tlsError('storage');
     }
+  }
+
+  async account(environment: TlsProfile['environment'], expected?: string) {
+    await this.check(true);
+    using dir = await this.directory();
+    const path = join(this.path, `acme-${environment}.pk8`);
+    const read = () => readProtectedBytes(path, KEY_BYTES);
+    let bytes: Uint8Array;
+    try {
+      bytes = await read();
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound) || expected) {
+        throw tlsError('storage');
+      }
+      const temporary = join(this.path, `.account-${crypto.randomUUID()}`);
+      try {
+        await writeProtectedBytes(temporary, await generateServingKey());
+        try {
+          await Deno.link(temporary, path);
+        } catch (error) {
+          if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+        }
+      } finally {
+        await Deno.remove(temporary).catch(() => {});
+      }
+      bytes = await read();
+    }
+    await dir.sync();
+    const { digest } = servingKey(bytes);
+    if (expected && digest !== expected) throw tlsError('storage');
+    return { digest, bytes: Uint8Array.from(bytes) };
   }
 
   async sweep(referenced: ReadonlySet<string>): Promise<void> {

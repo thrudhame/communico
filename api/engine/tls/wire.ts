@@ -105,6 +105,7 @@ export function profileOf(raw: unknown): TlsProfile {
   if (
     typeof name !== 'string' || name.length > 253 || !name.includes('.') ||
     name.endsWith('.home') || isIP(name) ||
+    URL.parse(`https://${name}`)?.hostname !== name ||
     !name.split('.').every((label) =>
       /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)
     ) ||
