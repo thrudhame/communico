@@ -1,7 +1,7 @@
 // One asynchronous owner per stream. A blocked domain holds only its own apply
 // cut; hello reconciliation and unrelated streams continue independently.
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Hello, JournalClient } from './client.ts';
+import { acceptsStream, type Hello, type JournalClient } from './client.ts';
 import type { Heads, Journal, PageLimits } from './journal.ts';
 import type { TlsProfile } from '#engine/tls/wire.ts';
 import type { Database } from '#engine/store/db.ts';
@@ -13,25 +13,9 @@ import {
   LinkError,
   type LinkRecord,
   type LiveActivity,
-  roamingCapability,
   type Stream,
   streamKey as key,
 } from './protocol.ts';
-
-function acceptsStream(hello: Hello, stream: Stream): boolean {
-  switch (roamingCapability(stream)?.version) {
-    case 1:
-      return !!hello.roaming;
-    case 2:
-      return !!hello.roamingAccess;
-    case 3:
-      return !!hello.roamingDevices;
-    case 4:
-      return !!hello.roamingKeys;
-    default:
-      return true;
-  }
-}
 
 type Peer =
   & Pick<

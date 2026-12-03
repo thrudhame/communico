@@ -6,13 +6,53 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import { StoragePressureError } from '#engine/store/pressure.ts';
 import { withAccountAuthClock } from '#engine/tenant/auth-clock.ts';
 import type { Json, KeyLimits } from '#engine/tenant/e2ee.ts';
-import type { StreamToken } from './tokens.ts';
+import { encodeStreamToken, type StreamToken } from './tokens.ts';
+import type { InboxReceipt } from '#engine/tenant/roaming-inbox.ts';
 
 type SyncIdentity = {
   localpart: string;
   device: DeviceIdentity | null;
   session?: string;
 };
+export async function acknowledgeOnRoomReset(
+  owner: Pick<SessionIngress, 'tenant'>,
+  device: DeviceIdentity | null,
+  session: string | undefined,
+  signal: AbortSignal | undefined,
+  receipt: InboxReceipt | null,
+) {
+  if (!receipt || !device || !owner.tenant.roamingInbox) return;
+  try {
+    const window = await owner.tenant.roamingInbox(device, signal);
+    if (window) {
+      await publishClientSync(
+        owner,
+        { localpart: device.localpart, device, session },
+        signal,
+        function acknowledge(tx) {
+          return tx.toDevice.acknowledgeRoaming(device, window, receipt);
+        },
+      );
+    }
+  } catch (error) {
+    // Room position is already invalid. An unavailable inbox cut must not
+    // mask the reset or authorize any consumption of the portable receipt.
+    if (
+      !(error instanceof StoragePressureError ||
+        error instanceof MatrixError && error.status === 503 &&
+          error.errcode === 'M_UNAVAILABLE')
+    ) throw error;
+  }
+}
+
+export function classicInboxReceipt(
+  token: StreamToken | null,
+): InboxReceipt | null {
+  return token?.inboxReceipt === undefined ? null : {
+    kind: 'ordinary',
+    token: encodeStreamToken(token),
+  };
+}
 
 /** Read-only rendering has no publication authority. Recheck the exact
  * authenticated device and session in the attempt that commits the response.
@@ -76,6 +116,23 @@ export function emptySyncDelivery(token: StreamToken): ClassicDelivery {
 const classicEffects = ['ack', 'delivery', 'retirement'] as const;
 type ClassicEffect = typeof classicEffects[number];
 
+async function classicInboxWindow(
+  owner: Pick<SessionIngress, 'tenant'>,
+  device: DeviceIdentity | null,
+  signal?: AbortSignal,
+) {
+  if (!device) return null;
+  try {
+    return await owner.tenant.roamingInbox?.(device, signal) ?? null;
+  } catch (error) {
+    if (!(error instanceof StoragePressureError)) throw error;
+    signal?.throwIfAborted();
+    // The request is required for a roaming page. Keep the room response
+    // readable without falling back to a legacy, independently issued page.
+    return false;
+  }
+}
+
 /** Retry only after the entire refused attempt rolls back. A response may
  * defer bookkeeping, but must never disclose an inbox page without its proof. */
 export async function publishClassicSync(
@@ -88,6 +145,7 @@ export async function publishClassicSync(
   signal?: AbortSignal,
 ) {
   const { device } = identity;
+  const window = await classicInboxWindow(owner, device, signal);
   const deferred = new Set<ClassicEffect>();
   for (;;) {
     let effect: ClassicEffect | 'commit' | undefined;
@@ -106,7 +164,35 @@ export async function publishClassicSync(
             );
             const pools = { counts, unused: unused ?? [] };
             const keyed = { ...token, kSeq: seq };
-            if (privateStreams) {
+            if (window) {
+              effect = 'delivery';
+              if (deferred.has('delivery')) {
+                delivery = { events: [], token: keyed, pools };
+              } else {
+                const page = await tx.toDevice.deliverRoaming(
+                  device,
+                  window,
+                  classicInboxReceipt(receipt),
+                  100,
+                  function mintClassicInboxToken(mSeq, nonce) {
+                    const value = {
+                      ...keyed,
+                      mSeq,
+                      inboxReceipt: nonce.replaceAll('-', ''),
+                    };
+                    return {
+                      value,
+                      receipt: {
+                        kind: 'ordinary',
+                        token: encodeStreamToken(value),
+                      },
+                    };
+                  },
+                );
+                delivery = { events: page.events, token: page.next, pools };
+              }
+              effect = undefined;
+            } else if (window === null && privateStreams) {
               if (!deferred.has('ack')) {
                 effect = 'ack';
                 await tx.toDevice.acknowledge(device, receipt);

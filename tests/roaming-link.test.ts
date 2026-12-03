@@ -6,6 +6,7 @@ import {
   LinkError,
   type LinkRecord,
   recordHash,
+  ROAMING_INBOX_CAPABILITY,
   streamOf,
 } from '#engine/facade/protocol.ts';
 import {
@@ -36,6 +37,53 @@ Deno.test('roaming peer negotiates a separate record family over an authenticate
 });
 
 const cutOfRecord = ({ sequence, hash }: LinkRecord) => ({ sequence, hash });
+
+Deno.test('inbox review: worker retains v5 facts for a v4 facade and still sends negotiated work', async () => {
+  await withPair(async (f) => {
+    const inbox = {
+      source: 'home',
+      incarnation: f.pairing,
+      stream: `roaming:v5:${f.revision}:@alice:${server}`,
+    };
+    const unrelated = { ...inbox, stream: 'unrelated' };
+    await f.hj.append(nodeId, {
+      ...inbox,
+      ...ROAMING_INBOX_CAPABILITY,
+      operationId: 'pending inbox',
+      payload: {},
+    });
+    const legacy = await f.hj.append(nodeId, {
+      ...unrelated,
+      type: 'control',
+      version: 1,
+      operationId: 'unrelated',
+      payload: {},
+    });
+    const failures: unknown[] = [];
+    const worker = new JournalReconciler({
+      journal: f.hj,
+      client: f.client,
+      limits,
+      apply: () => Promise.resolve(false),
+      failed: (error) => failures.push(error),
+    });
+    const hello = await worker.reconcile();
+    await worker.drain();
+    assertEquals(hello.roamingKeys, true);
+    assertEquals(Reflect.get(hello, 'roamingInbox'), undefined);
+    assertEquals(failures, []);
+    assertEquals((await f.fj.heads('home', 'in', inbox)).received, EMPTY_CUT);
+    assertEquals(
+      (await f.fj.heads('home', 'in', unrelated)).received,
+      cutOfRecord(legacy),
+    );
+    await f.resume(false);
+    assertEquals(
+      Reflect.get(await (await f.connect()).hello(), 'roamingInbox'),
+      true,
+    );
+  }, 'v4-facade');
+});
 
 async function roamingPage(f: Awaited<ReturnType<typeof pair>>) {
   const stream = {

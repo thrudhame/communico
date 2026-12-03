@@ -968,6 +968,104 @@ export async function acknowledgeToDeviceTargets(
   return await finishTargets(conn, identity, rows, 'ack');
 }
 
+function pendingRetainedRows(
+  conn: Conn,
+  device: DeviceIdentity,
+  incarnation: string,
+  server: string,
+  limit: number,
+  excluded: string[],
+  held: string[] | null,
+) {
+  return conn.query(
+    `SELECT r.route_id, j.value AS target FROM to_device_routes r
+    JOIN to_device_operations o ON o.kind='expansion' AND json_extract(o.payload_json,'$.value.routeId')=r.route_id
+    JOIN json_each(o.payload_json,'$.value.targets') j
+    LEFT JOIN json_each(?) h ON h.value=json_extract(j.value,'$.targetId')
+    WHERE json_extract(r.payload_json,'$.recipient')=? AND json_extract(j.value,'$.deviceIncarnation')=?
+    AND (?=0 OR h.key IS NOT NULL)
+    AND json_extract(j.value,'$.targetId') NOT IN (SELECT value FROM json_each(?))
+    AND NOT EXISTS (SELECT 1 FROM to_device_targets t WHERE t.target_id=json_extract(j.value,'$.targetId'))
+    AND NOT EXISTS (
+      SELECT 1 FROM to_device_operations done JOIN json_each(done.payload_json,'$.value.targetIds') t
+      WHERE done.kind IN ('ack','cancel') AND json_extract(done.payload_json,'$.value.routeId')=r.route_id
+      AND t.value=json_extract(j.value,'$.targetId')
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM roaming_inbox_acks a WHERE a.device=? AND a.target=json_extract(j.value,'$.targetId')
+    )
+    ORDER BY CAST(h.key AS INTEGER), o.rowid LIMIT ?`,
+    [
+      canonicalJson(held ?? []),
+      '@' + device.localpart + ':' + server,
+      incarnation,
+      Number(held !== null),
+      canonicalJson(excluded),
+      incarnation,
+      limit,
+    ],
+  );
+}
+
+export async function pendingRetainedTargets(
+  conn: Conn,
+  device: DeviceIdentity,
+  incarnation: string,
+  server: string,
+  excluded: string[],
+) {
+  return (await pendingRetainedRows(
+    conn,
+    device,
+    incarnation,
+    server,
+    1,
+    excluded,
+    null,
+  )).length > 0;
+}
+
+/** Materialize only a retained, authenticated expansion, never run selectors
+ * again on another registry. Existing end dispositions remain authoritative
+ * in their retained operations/tombstones and need no inbox projection. */
+export async function materializeRoamingTargets(
+  conn: Conn,
+  device: DeviceIdentity,
+  incarnation: string,
+  server: string,
+  limit: number,
+  held: string[] | null,
+) {
+  if (!limit) return;
+  for (
+    const row of await pendingRetainedRows(
+      conn,
+      device,
+      incarnation,
+      server,
+      limit,
+      [],
+      held,
+    )
+  ) {
+    const target: ToDeviceTarget = JSON.parse(String(row.target));
+    await conn.execute(
+      'INSERT INTO to_device_targets VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING',
+      [
+        target.targetId,
+        String(row.route_id),
+        device.localpart,
+        target.deviceId,
+        incarnation,
+        device.generation,
+        canonicalJson(target.event),
+        'pending',
+      ],
+    );
+    await insertRetainedMessage(conn, device, target.targetId, target.event);
+  }
+}
+
 /** Lifecycle removal cancels its old incarnation's obligations; it is never a
  * client ACK and can never attach accepted material to a replacement device. */
 export async function cancelToDeviceTargets(
@@ -1361,6 +1459,21 @@ export async function importToDeviceOperation(
           400,
           'M_BAD_JSON',
           'to-device target differs from expansion',
+        );
+      }
+      for (const targetId of fact.value.targetIds) {
+        const target = expansion.value.targets.find((target) =>
+          target.targetId === targetId
+        )!;
+        await conn.execute(
+          `DELETE FROM to_device_inbox WHERE source_id=? AND EXISTS
+            (SELECT 1 FROM to_device_targets t WHERE t.target_id=? AND t.device_incarnation=?
+             AND t.localpart=to_device_inbox.localpart AND t.device_id=to_device_inbox.device_id AND t.generation=to_device_inbox.generation)`,
+          [targetId, targetId, target.deviceIncarnation],
+        );
+        await conn.execute(
+          "UPDATE to_device_targets SET state=? WHERE target_id=? AND device_incarnation=? AND state='pending'",
+          [fact.kind, targetId, target.deviceIncarnation],
         );
       }
     }

@@ -2,10 +2,13 @@
 // has no feed position and cannot enter a new timeline. R6 cuts use the
 // published state, never the last event's own DAG state.
 import { theApp } from '#engine/app.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 import { clientCompletion } from '#engine/client/completion.ts';
 import type { SessionIngress } from '#engine/client/session-ingress.ts';
 import {
+  acknowledgeOnRoomReset,
   type ClassicDelivery,
+  classicInboxReceipt,
   publishClassicSync,
 } from '#engine/client/sync-publication.ts';
 import { heldRoom, stateAtSeq } from '#engine/client/read.ts';
@@ -286,7 +289,13 @@ async function relevantChanged(
     device !== null &&
     await app.tenant.tx(async function privateStreamsChanged(tx) {
       const { privateStreams } = await tx.syncDevice(device);
-      return (privateStreams && await tx.toDevice.pending(device, receipt)) ||
+      return await tx.toDevice.pendingSyncInbox(
+        device,
+        classicInboxReceipt(receipt),
+        async function pendingLocalInbox() {
+          return privateStreams && await tx.toDevice.pending(device, receipt);
+        },
+      ) ||
         (await tx.e2ee.syncStatus(device, privateStreams)).seq > i.since!.kSeq;
     }, {
       readOnly: true,
@@ -339,13 +348,6 @@ export async function syncFor(
   i: SyncInputs,
   app: SessionIngress = theApp(),
 ): Promise<Record<string, unknown>> {
-  const { domain, foreign } = await classicStreamDomain(
-    app.server,
-    i.since,
-    app.replica && function sealedReplica() {
-      return localRestoreSealed(app.server);
-    },
-  );
   const localpart = localpartOf(i.userId);
   const device = i.deviceId === null || i.deviceGeneration === undefined
     ? null
@@ -354,6 +356,26 @@ export async function syncFor(
       deviceId: i.deviceId,
       generation: i.deviceGeneration,
     };
+  const { domain, foreign } = await classicStreamDomain(
+    app.server,
+    i.since,
+    app.replica && function sealedReplica() {
+      return localRestoreSealed(app.server);
+    },
+  ).catch(
+    async function acknowledgeBeforeRoomReset(error) {
+      if (error instanceof MatrixError && error.errcode === 'M_UNKNOWN_POS') {
+        await acknowledgeOnRoomReset(
+          app,
+          device,
+          i.session,
+          i.signal,
+          classicInboxReceipt(i.since),
+        );
+      }
+      throw error;
+    },
+  );
   const completion = await clientCompletion(
     app,
     device,

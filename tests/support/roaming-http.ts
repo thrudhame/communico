@@ -7,6 +7,7 @@ import { ReplicaReadiness } from '#engine/facade/readiness.ts';
 import { openTenant } from '#engine/tenant/index.ts';
 import type { AccessPublication } from '#engine/tenant/roaming-access.ts';
 import { limits, nodeId, server, withPair } from './roaming-pair.ts';
+import { createInboxPump } from './roaming-inbox-pump.ts';
 
 export const password = 'roaming-fixture-password';
 export const sides = ['home', 'edge'] as const;
@@ -56,21 +57,28 @@ export async function withRoamingHttp(
   test: (fixture: Awaited<ReturnType<typeof compose>>) => Promise<void>,
   devices?: true,
   keys?: true | 'deferred',
+  inbox?: true,
+  storage?: Parameters<typeof withPair>[2],
 ) {
-  await withPair(async (pair) => {
-    const fixture = await compose(pair, devices, keys);
-    try {
-      await test(fixture);
-    } finally {
-      await fixture.close();
-    }
-  });
+  await withPair(
+    async (pair) => {
+      const fixture = await compose(pair, devices, keys, inbox);
+      try {
+        await test(fixture);
+      } finally {
+        await fixture.close();
+      }
+    },
+    undefined,
+    storage,
+  );
 }
 
 async function compose(
   f: Parameters<Parameters<typeof withPair>[0]>[0],
   devices?: true,
   keys?: true | 'deferred',
+  inbox?: true,
 ) {
   await f.selectAccount(password);
   const selection = {
@@ -78,6 +86,7 @@ async function compose(
     selected: new Set(['alice']),
     devices,
     keys: keys === true ? true as const : undefined,
+    inbox,
   };
   const cuts = {
     home: new RoamingCuts(f.home, f.tenant, f.hp, undefined, selection),
@@ -109,13 +118,16 @@ async function compose(
   const wakes: { side: Side; streams?: readonly typeof forward[] }[] = [];
   await client.hello();
 
-  const bindingOf = (side: Side, key: boolean) => {
+  const bindingOf = (side: Side, key: boolean | 5) => {
     const binding = side === 'home' ? forward : reverse;
     return key
-      ? { ...binding, stream: `roaming:v4:${f.revision}:@alice:${server}` }
+      ? {
+        ...binding,
+        stream: `roaming:v${key === 5 ? 5 : 4}:${f.revision}:@alice:${server}`,
+      }
       : binding;
   };
-  const receive = async (side: Side, key = false) => {
+  const receive = async (side: Side, key: boolean | 5 = false) => {
     const binding = bindingOf(side, key);
     await cuts[side].publish(f.pairing);
     if (side === 'home') {
@@ -137,7 +149,7 @@ async function compose(
       if (page.records.length) await f.hj.receive(nodeId, page.records);
     }
   };
-  const apply = async (side: Side, key = false) => {
+  const apply = async (side: Side, key: boolean | 5 = false) => {
     const { journal, peer } = side === 'home'
       ? { journal: f.fj, peer: 'home' }
       : { journal: f.hj, peer: nodeId };
@@ -149,7 +161,7 @@ async function compose(
       assert(await cuts[other(side)].apply(journal, binding, f.pairing));
     }
   };
-  const ack = async (side: Side, key = false) => {
+  const ack = async (side: Side, key: boolean | 5 = false) => {
     const binding = bindingOf(side, key);
     if (side === 'home') {
       const prior = await f.hj.acknowledged(nodeId, binding);
@@ -168,6 +180,7 @@ async function compose(
         await f.hj.acknowledgement(nodeId, binding, prior.applied, limits),
       );
     }
+    readiness[other(side)].applied(f.pairing, binding.stream);
     if (!key) readiness[side].applied(f.pairing, stream);
   };
   const transfer = async (side: Side) => {
@@ -175,6 +188,21 @@ async function compose(
     await apply(side);
     await ack(side);
   };
+  const drainInbox = async (side: Side) => {
+    await receive(side, 5);
+    await apply(side, 5);
+    await ack(side, 5);
+  };
+  let automatic = true;
+  const { wake: wakeInbox, idle: waitInbox, quiesce: quiesceInbox } =
+    createInboxPump(
+      () => !!inbox && automatic && !connection.signal.aborted,
+      async function sweepInbox() {
+        await drainInbox('home');
+        await drainInbox('edge');
+        await drainInbox('home');
+      },
+    );
   for (const side of sides) {
     await cuts[side].pin(f.pairing, 'alice');
     await transfer(side);
@@ -191,9 +219,13 @@ async function compose(
           : connection.signal.aborted
           ? 'disconnected'
           : 'connected',
-      wake: function traceRoamingWake(streams?: readonly typeof forward[]) {
+      wake: function traceRoamingWake(streams: readonly typeof forward[]) {
         wakes.push({ side, streams });
+        if (streams.some((stream) => stream.stream.startsWith('roaming:v5:'))) {
+          wakeInbox();
+        }
       },
+      inboxLink: () => connection.signal,
       peerReceiptHead: async (stream, received) => {
         const source = other(side);
         await cuts[source].publish(f.pairing);
@@ -276,6 +308,15 @@ async function compose(
     selectKeys() {
       selection.keys = true;
     },
+    drainInbox,
+    async holdInbox() {
+      automatic = false;
+      await waitInbox();
+    },
+    resumeInbox() {
+      automatic = true;
+      wakeInbox();
+    },
     async reconcile() {
       for (const side of ['edge', 'home'] as const) {
         await cuts[side].pin(f.pairing, 'alice');
@@ -290,8 +331,10 @@ async function compose(
       }
     },
     async disconnect() {
-      await f.cut();
-      connection.abort();
+      await quiesceInbox(async () => {
+        await f.cut();
+        connection.abort();
+      });
     },
     async reconnect(reopen = false) {
       if (reopen) await listeners.edge.close();
@@ -311,6 +354,7 @@ async function compose(
       await client.hello();
       connection = new AbortController();
       health.connected(f.pairing, connection.signal);
+      wakeInbox();
     },
     fence() {
       fenced = true;
@@ -322,9 +366,13 @@ async function compose(
     },
     pair: f,
     close: async () => {
-      for (const side of sides) readiness[side].close();
-      connection.abort();
-      await Promise.all(sides.map((side) => listeners[side].close()));
+      try {
+        await waitInbox();
+      } finally {
+        for (const side of sides) readiness[side].close();
+        connection.abort();
+        await Promise.all(sides.map((side) => listeners[side].close()));
+      }
     },
   };
 }

@@ -3,6 +3,7 @@
 import { theApp } from '#engine/app.ts';
 import { clientCompletion } from '#engine/client/completion.ts';
 import { localpartOf } from '#engine/ids.ts';
+import { acknowledgeOnRoomReset } from '#engine/client/sync-publication.ts';
 import { slidingListSnapshot } from '#engine/server/read.ts';
 import {
   type ReceiptRow,
@@ -97,20 +98,6 @@ export async function slidingSync(
   const view = local ?? app!;
   const request = input.request, signal = input.signal;
   const toDevice = request.extensions.to_device;
-  // Only the live inbox can validate or consume an inbox cursor.
-  const domain = local === undefined
-    ? await requireSlidingDomain(view.server, request.pos)
-    : slidingDomain(local.domain, false, request.pos);
-  const liveInbox = local === undefined && toDevice?.enabled
-    ? {
-      ...toDevice,
-      since: await localSlidingReceipt(
-        view.server,
-        request.pos,
-        toDevice.since,
-      ),
-    }
-    : undefined;
   if (input.deviceId === null) {
     throw new MatrixError(
       400,
@@ -125,6 +112,40 @@ export async function slidingSync(
     input.deviceId,
     input.generation,
   );
+  const portable =
+    app && toDevice?.enabled && toDevice.limit > 0 && toDevice.since !== null
+      ? {
+        kind: 'sliding' as const,
+        connection: request.connId,
+        token: toDevice.since,
+      }
+      : null;
+  async function reset(error: unknown): Promise<never> {
+    if (
+      app && error instanceof MatrixError && error.errcode === 'M_UNKNOWN_POS'
+    ) {
+      await acknowledgeOnRoomReset(
+        app,
+        device,
+        input.session,
+        signal,
+        portable,
+      );
+    }
+    throw error;
+  }
+  // Archive sync never validates or consumes a saved inbox cursor.
+  const domain = local
+    ? slidingDomain(local.domain, false, request.pos)
+    : await requireSlidingDomain(view.server, request.pos).catch(reset);
+  const liveInbox = app && toDevice?.enabled
+    ? {
+      ...toDevice,
+      since: app.tenant.roamingInbox
+        ? toDevice.since
+        : await localSlidingReceipt(view.server, request.pos, toDevice.since),
+    }
+    : undefined;
   return await withSlidingConnection(
     view.tenant,
     device,
@@ -144,7 +165,7 @@ export async function slidingSync(
             return { lease, ...scope };
           },
           { signal },
-        )
+        ).catch(reset)
         : { lease: await local.begin(device), privateStreams: false };
       const previous = lease.state as ConnectionState | null;
       async function deliver() {
@@ -220,14 +241,19 @@ export async function slidingSync(
                   ),
                 )
                 : null,
-              inbox: liveInbox && privateStreams
-                ? await tx.toDevice.pendingSliding(
+              inbox: !!liveInbox && liveInbox.limit > 0 &&
+                await tx.toDevice.pendingSyncInbox(
                   device,
-                  lease.connection,
-                  liveInbox.since,
-                  liveInbox.limit,
-                )
-                : false,
+                  portable,
+                  async function pendingLocalInbox() {
+                    return privateStreams && await tx.toDevice.pendingSliding(
+                      device,
+                      lease.connection,
+                      liveInbox.since,
+                      liveInbox.limit,
+                    );
+                  },
+                ),
             }), { readOnly: true, signal });
             const selection = await selectLists(input.userId, request, {
               snapshot: { ...server, ...tenant, userId: input.userId },
@@ -437,6 +463,7 @@ export async function slidingSync(
           lease,
           ...captured,
           toDevice: liveInbox,
+          connection: request.connId,
           retire: completion!.retireIn,
           signal,
         });

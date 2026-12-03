@@ -28,13 +28,14 @@ export const nodeId = 'edge_a';
 export const limits = { maxItems: 100, maxBytes: 100000 };
 
 const oldManifest = LINK_SUPPORTED.filter(({ type }) => type !== 'roaming');
-type Skew = 'legacy-home' | 'legacy-facade';
+type Skew = 'legacy-home' | 'legacy-facade' | 'v4-facade';
 
 export async function withPair<T>(
   test: (fixture: Awaited<ReturnType<typeof pair>>) => Promise<T>,
   skew?: Skew,
+  storage?: { home: string; facade: string },
 ) {
-  const fixture = await pair(skew);
+  const fixture = await pair(skew, storage);
   try {
     return await test(fixture);
   } finally {
@@ -42,11 +43,14 @@ export async function withPair<T>(
   }
 }
 
-export async function pair(initialSkew?: Skew) {
+export async function pair(
+  initialSkew?: Skew,
+  storage?: { home: string; facade: string },
+) {
   const tls = await facadeTls();
-  const open = (side: string) =>
+  const open = (side: 'home' | 'facade') =>
     openStore({
-      dir: tls.dir + '/' + side,
+      dir: storage?.[side] ?? tls.dir + '/' + side,
       library: './.native/libturso_ffi.so',
       checkpointlogbytes: 65536,
       maxopenfiles: 8,
@@ -88,7 +92,13 @@ export async function pair(initialSkew?: Skew) {
   const facadeJournal = async () =>
     new Journal(
       await facade.server(),
-      skew === 'legacy-facade' ? oldManifest : LINK_SUPPORTED,
+      skew === 'legacy-facade'
+        ? oldManifest
+        : skew === 'v4-facade'
+        ? LINK_SUPPORTED.filter(({ type, version }) =>
+          type !== 'roaming' || version < 5
+        )
+        : LINK_SUPPORTED,
     );
   let fj = await facadeJournal();
   const hj = new Journal(await home.server(), LINK_SUPPORTED);

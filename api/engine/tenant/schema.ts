@@ -42,6 +42,7 @@ import { CLIENT_COMPLETION_SQL } from '#engine/tenant/completion.ts';
 import { PROFILE_FANOUT_SQL } from '#engine/tenant/profile-fanout.ts';
 import { KEY_CONSUMPTIONS_SQL } from '#engine/tenant/e2ee.ts';
 import { ROAMING_KEY_SHARES_SQL } from './roaming-key-shares.ts';
+import { ROAMING_INBOX_SQL } from './roaming-inbox.ts';
 import { DEVICE_OPERATIONS_SQL } from '#engine/tenant/device-operations.ts';
 import { RETAINED_KEY_CONSUMPTIONS_SQL } from '#engine/tenant/key-consumption-replay.ts';
 import {
@@ -359,7 +360,7 @@ async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const tenantSchema: SchemaProvider = {
-  version: 63,
+  version: 64,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -420,8 +421,10 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(ROAMING_ACCESS_SQL);
     await db.exec(ROAMING_DEVICES_SQL);
     await db.exec(ROAMING_KEY_SHARES_SQL + FALLBACK_ROAMING_SQL);
+    await db.exec(ROAMING_INBOX_SQL);
   },
   migrations: {
+    63: (conn) => conn.exec(ROAMING_INBOX_SQL),
     62: (conn) => conn.exec(ROAMING_KEY_SHARES_SQL + FALLBACK_ROAMING_SQL),
     61: (conn) => conn.exec(ROAMING_DEVICES_SQL),
     60: (conn) => conn.exec(ROAMING_ACCESS_SQL),

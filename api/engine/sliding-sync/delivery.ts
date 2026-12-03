@@ -15,6 +15,7 @@ export async function publishSlidingResponse(input: {
   device: DeviceIdentity;
   session?: string;
   lease: PositionLease;
+  connection?: string;
   state: Json;
   response: Json & { extensions?: Json };
   toDevice?: Extensions['to_device'];
@@ -24,6 +25,9 @@ export async function publishSlidingResponse(input: {
   const { tenant, domain, device, lease, state, response, toDevice, signal } =
     input;
   signal?.throwIfAborted();
+  const inbox = toDevice?.enabled
+    ? await tenant.roamingInbox?.(device, signal)
+    : null;
   return await publishClientSync(
     { tenant },
     {
@@ -35,7 +39,25 @@ export async function publishSlidingResponse(input: {
     async (tx, privateStreams) => {
       signal?.throwIfAborted();
       const extensions = { ...response.extensions };
-      if (toDevice?.enabled && privateStreams) {
+      if (toDevice?.enabled && inbox) {
+        const connection = input.connection ?? lease.connection;
+        const page = await tx.toDevice.deliverRoaming(
+          device,
+          inbox,
+          toDevice.since === null
+            ? null
+            : { kind: 'sliding', connection, token: toDevice.since },
+          toDevice.limit,
+          (_cut, nonce) => {
+            const value = formatPosition(domain, nonce);
+            return {
+              value,
+              receipt: { kind: 'sliding', connection, token: value },
+            };
+          },
+        );
+        extensions.to_device = { next_batch: page.next, events: page.events };
+      } else if (toDevice?.enabled && privateStreams) {
         // Neither a top-level pos nor a different connection's receipt can
         // acknowledge this inbox. Lease rejection below rolls back both effects.
         await tx.toDevice.acknowledgeSliding(
@@ -56,8 +78,7 @@ export async function publishSlidingResponse(input: {
           events: page.events,
         };
       } else if (toDevice?.enabled) {
-        // Empty response is not issued delivery evidence. PR 6 will resolve the
-        // independently fenced inbox here without moving the room position.
+        // An unselected replica has no independent inbox publication window.
         extensions.to_device = {
           next_batch: formatPosition(domain, crypto.randomUUID()),
           events: [],

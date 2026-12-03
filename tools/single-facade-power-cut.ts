@@ -26,7 +26,11 @@ const control = `${root}/control`;
 const large = 4 * 1024 * 1024;
 const names = ['db', 'out', 'in', 'apply', 'file'] as const;
 type Step = typeof names[number];
-type Ack = { step: Step | 'control'; id: number; hash?: string };
+type Ack = {
+  step: Step | 'control' | 'intake' | 'issue' | 'delivery' | 'pending';
+  id: number;
+  hash?: string;
+};
 
 function syncWrite(path: string, data: Uint8Array, append = false) {
   using file = Deno.openSync(path, { create: true, write: true, append });
@@ -286,4 +290,12 @@ async function run() {
   }
 }
 
-await run();
+if (mode === 'roaming-record' || mode === 'roaming-verify') {
+  const { recordRoaming, verifyRoaming } = await import(
+    './single-facade-power-cut-roaming.ts'
+  );
+  const home = ledger + '.home'; // independent of the faulted block mapping
+  if (mode === 'roaming-record') {
+    await recordRoaming(root + '/store', home, ack);
+  } else await verifyRoaming(root + '/store', home, ledger, Number(arg));
+} else await run();
