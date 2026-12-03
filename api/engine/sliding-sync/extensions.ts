@@ -25,13 +25,13 @@ export async function e2eeExtension(input: {
 }) {
   if (!input.enabled) return null;
   const { server, tenant, device, since, through } = input;
-  // A roaming peer cannot tell the client whether its private fallback is
-  // unused. A restore archive keeps its existing empty live-pool response.
+  // Archive mode has no live pools. Inbox ownership and allocated pools are
+  // independent on a live peer.
   const pools = input.keyPools === 'archive'
     ? { counts: {}, unused: [], seq: 0 }
-    : input.keyPools === 'peer'
-    ? { counts: {}, unused: undefined, seq: 0 }
-    : await tenant.tx((tx) => tx.e2ee.status(device));
+    : await tenant.tx((tx) =>
+      tx.e2ee.syncStatus(device, input.keyPools !== 'peer')
+    );
   const lists = since === null
     ? { changed: [], left: [] }
     : await deviceListsBetween(

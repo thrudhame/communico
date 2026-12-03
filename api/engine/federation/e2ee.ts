@@ -13,6 +13,7 @@ import { localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { assertFederationEnabled } from './keydoc.ts';
 import { bounded } from '#engine/tenant/e2ee.ts';
+import type { Tenant } from '#engine/tenant/index.ts';
 
 export async function queryUserKeys(body: unknown, signal?: AbortSignal) {
   assertFederationEnabled();
@@ -26,10 +27,13 @@ export async function queryUserKeys(body: unknown, signal?: AbortSignal) {
     return await localQuery(tenant, entries, '', config().e2ee);
   });
 }
-export async function claimUserKeys(body: unknown) {
+export async function claimUserKeys(
+  body: unknown,
+  tenant: Tenant = theApp().tenant,
+) {
   assertFederationEnabled();
   return await localClaim(
-    theApp().tenant,
+    tenant,
     claimRequest(body, config().e2ee),
     config().e2ee,
   );

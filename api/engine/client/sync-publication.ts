@@ -99,24 +99,36 @@ export async function publishClassicSync(
         async function publish(tx, privateStreams) {
           effect = undefined;
           let delivery = emptySyncDelivery(token);
-          if (device !== null && privateStreams) {
-            if (!deferred.has('ack')) {
-              effect = 'ack';
-              await tx.toDevice.acknowledge(device, receipt);
+          if (device !== null) {
+            const { counts, unused, seq } = await tx.e2ee.syncStatus(
+              device,
+              privateStreams,
+            );
+            const pools = { counts, unused: unused ?? [] };
+            const keyed = { ...token, kSeq: seq };
+            if (privateStreams) {
+              if (!deferred.has('ack')) {
+                effect = 'ack';
+                await tx.toDevice.acknowledge(device, receipt);
+              }
+              effect = 'delivery';
+              delivery = {
+                ...await tx.toDevice.deliver(
+                  device,
+                  keyed,
+                  limits,
+                  deferred.has('delivery') ? 0 : undefined,
+                ),
+                pools,
+              };
               effect = undefined;
+            } else {
+              delivery = {
+                events: [],
+                token: keyed,
+                pools,
+              };
             }
-            const pools = await tx.e2ee.status(device);
-            effect = 'delivery';
-            delivery = {
-              ...await tx.toDevice.deliver(
-                device,
-                { ...token, kSeq: pools.seq },
-                limits,
-                deferred.has('delivery') ? 0 : undefined,
-              ),
-              pools,
-            };
-            effect = undefined;
           }
           if (!deferred.has('retirement')) {
             effect = 'retirement';

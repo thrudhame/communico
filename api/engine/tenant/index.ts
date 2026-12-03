@@ -194,7 +194,7 @@ function bind(
       throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'device no longer exists');
     }
     // Only the negotiated exact peer incarnation can publish room positions
-    // at this ingress. Its inbox and private key pools retain their owner.
+    // at this ingress. The inbox and allocated pools have separate owners.
     const replica = await roaming?.reuseDevice(conn, d.localpart, d.deviceId);
     if (!replica) await assertDeviceOwner(conn, d.localpart, d.deviceId);
     return { privateStreams: !replica };
@@ -573,6 +573,8 @@ function bind(
       claim: (localpart: string, id: string, algorithm: string) =>
         mutation(() => e2ee.claimKey(conn, localpart, id, algorithm)),
       status: (device: devices.DeviceIdentity) => e2ee.keyStatus(conn, device),
+      syncStatus: (device: devices.DeviceIdentity, owned: boolean) =>
+        e2ee.syncKeyStatus(conn, device, owned),
       snapshot: (localpart: string, owner: string, limits: e2ee.KeyLimits) =>
         e2ee.deviceSnapshot(conn, localpart, owner, limits),
       coversDevicePublication: (

@@ -226,6 +226,46 @@ export async function readArchivedToDevice(
   };
 }
 
+/** Report archived key-share work separately from executable replay. No key
+ * material or grant payload can enter the operator report. */
+export async function roamingKeyRestoreInventory(db: CapturedQuery) {
+  return {
+    scopes: await inventoryRows(
+      db,
+      'roaming_key_scopes',
+      'localpart,pairing,revision,home,edge,ready,burned,probe',
+    ),
+    allocations: await inventoryRows(
+      db,
+      'roaming_key_ids',
+      'localpart,device_id,incarnation,algorithm,key_id,owner,state,allocation',
+    ),
+    pending: await inventoryRows(
+      db,
+      'roaming_key_pending',
+      'localpart,incarnation,algorithm,key_id,cohort',
+    ),
+    intents: await inventoryRows(
+      db,
+      'roaming_key_intents',
+      "localpart,pairing,revision,pos,published,device_cut,owner_revision,json_extract(payload,'$.kind') AS kind",
+    ),
+    spareHistory: await inventoryRows(
+      db,
+      'roaming_spare_history',
+      'localpart,incarnation,algorithm,key_id,revision,edge_base',
+    ),
+    spareUses: await inventoryRows(
+      db,
+      'fallback_use_intents',
+      `localpart,edge_incarnation,identity,json_extract(payload,'$.algorithm') AS algorithm,
+       json_extract(payload,'$.deviceIncarnation') AS incarnation,json_extract(payload,'$.id') AS key_id,
+       json_extract(payload,'$.revision') AS revision`,
+      "json_extract(payload,'$.algorithm') IS NOT NULL",
+    ),
+  };
+}
+
 /** Every retained command, including completed reconciliation work, is visible. */
 export async function restoredTenantWork(
   db: CapturedQuery,
@@ -369,6 +409,7 @@ export async function restoredTenantWork(
         'roaming_device_views',
         'pairing,grant_revision,localpart,device_id,device_incarnation',
       ),
+      roamingKeys: await roamingKeyRestoreInventory(db),
       roamingClientReceipts: await inventoryRows(
         db,
         'roaming_client_receipts',

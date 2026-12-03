@@ -243,7 +243,9 @@ export async function readArchivedDevice(
   }
   if (table === 'fallback_use_intents') {
     const [row] = await db.query(
-      'SELECT localpart,payload FROM fallback_use_intents WHERE identity=? AND edge_incarnation=?',
+      // Algorithm-tagged uses belong to v4. The restore report inventories
+      // them, but the legacy device replay lane cannot authorize them.
+      "SELECT localpart,payload FROM fallback_use_intents WHERE identity=? AND edge_incarnation=? AND json_extract(payload,'$.algorithm') IS NULL",
       [id, incarnation],
     );
     return row

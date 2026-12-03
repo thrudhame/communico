@@ -55,9 +55,10 @@ export type RoamingHttp = Parameters<Parameters<typeof withRoamingHttp>[0]>[0];
 export async function withRoamingHttp(
   test: (fixture: Awaited<ReturnType<typeof compose>>) => Promise<void>,
   devices?: true,
+  keys?: true | 'deferred',
 ) {
   await withPair(async (pair) => {
-    const fixture = await compose(pair, devices);
+    const fixture = await compose(pair, devices, keys);
     try {
       await test(fixture);
     } finally {
@@ -69,12 +70,14 @@ export async function withRoamingHttp(
 async function compose(
   f: Parameters<Parameters<typeof withPair>[0]>[0],
   devices?: true,
+  keys?: true | 'deferred',
 ) {
   await f.selectAccount(password);
   const selection = {
     pairing: f.pairing,
     selected: new Set(['alice']),
     devices,
+    keys: keys === true ? true as const : undefined,
   };
   const cuts = {
     home: new RoamingCuts(f.home, f.tenant, f.hp, undefined, selection),
@@ -106,31 +109,39 @@ async function compose(
   const wakes: { side: Side; streams?: readonly typeof forward[] }[] = [];
   await client.hello();
 
-  const receive = async (side: Side) => {
+  const bindingOf = (side: Side, key: boolean) => {
+    const binding = side === 'home' ? forward : reverse;
+    return key
+      ? { ...binding, stream: `roaming:v4:${f.revision}:@alice:${server}` }
+      : binding;
+  };
+  const receive = async (side: Side, key = false) => {
+    const binding = bindingOf(side, key);
     await cuts[side].publish(f.pairing);
     if (side === 'home') {
-      const prior = await f.hj.acknowledged(nodeId, forward);
+      const prior = await f.hj.acknowledged(nodeId, binding);
       const page = await f.hj.page(
         nodeId,
         'out',
-        forward,
+        binding,
         prior.received.sequence,
         limits,
       );
       if (page.records.length) {
-        await client.push(forward, page.records, prior.applied);
+        await client.push(binding, page.records, prior.applied);
       }
     } else {
-      const prior = await f.hj.heads(nodeId, 'in', reverse);
-      const page = await client.pull(reverse, prior.received.sequence);
+      const prior = await f.hj.heads(nodeId, 'in', binding);
+      const page = await client.pull(binding, prior.received.sequence);
       await cuts.home.verify(f.pairing, page.records);
       if (page.records.length) await f.hj.receive(nodeId, page.records);
     }
   };
-  const apply = async (side: Side) => {
-    const { journal, peer, binding } = side === 'home'
-      ? { journal: f.fj, peer: 'home', binding: forward }
-      : { journal: f.hj, peer: nodeId, binding: reverse };
+  const apply = async (side: Side, key = false) => {
+    const { journal, peer } = side === 'home'
+      ? { journal: f.fj, peer: 'home' }
+      : { journal: f.hj, peer: nodeId };
+    const binding = bindingOf(side, key);
     while (
       (await journal.heads(peer, 'in', binding)).received.sequence >
         (await journal.heads(peer, 'in', binding)).applied.sequence
@@ -138,25 +149,26 @@ async function compose(
       assert(await cuts[other(side)].apply(journal, binding, f.pairing));
     }
   };
-  const ack = async (side: Side) => {
+  const ack = async (side: Side, key = false) => {
+    const binding = bindingOf(side, key);
     if (side === 'home') {
-      const prior = await f.hj.acknowledged(nodeId, forward);
-      const result = await client.push(forward, [], prior.applied);
+      const prior = await f.hj.acknowledged(nodeId, binding);
+      const result = await client.push(binding, [], prior.applied);
       await f.hj.ack(
         nodeId,
-        forward,
+        binding,
         result.received,
         result.applied,
         result.results,
       );
     } else {
-      const prior = await f.fj.acknowledged('home', reverse);
+      const prior = await f.fj.acknowledged('home', binding);
       await client.ack(
-        reverse,
-        await f.hj.acknowledgement(nodeId, reverse, prior.applied, limits),
+        binding,
+        await f.hj.acknowledgement(nodeId, binding, prior.applied, limits),
       );
     }
-    readiness[side].applied(f.pairing, stream);
+    if (!key) readiness[side].applied(f.pairing, stream);
   };
   const transfer = async (side: Side) => {
     await receive(side);
@@ -168,17 +180,6 @@ async function compose(
     await transfer(side);
   }
 
-  const facadeAuth = new FacadeAuth(
-    await f.facade.server(),
-    f.fp,
-    f.node,
-    health,
-    {
-      replicatecredentials: true,
-      allowstaleauth: true,
-      authmaxstalehours: 1,
-    },
-  );
   const ingress = async (side: Side) => {
     const store = side === 'home' ? f.home : f.facade;
     const authority = cuts[side].admission({
@@ -213,7 +214,21 @@ async function compose(
         },
       });
     const tenant = await openTenant(store, server, {
-      ...(side === 'edge' ? { ingress: facadeAuth } : {}),
+      ...(side === 'edge'
+        ? {
+          ingress: new FacadeAuth(
+            await f.facade.server(),
+            f.fp,
+            f.node,
+            health,
+            {
+              replicatecredentials: true,
+              allowstaleauth: true,
+              authmaxstalehours: 1,
+            },
+          ),
+        }
+        : {}),
       roaming: {
         ...authority,
         async prepare() {
@@ -229,7 +244,7 @@ async function compose(
     return { tenant, store, server: await store.server() };
   };
   const home = await ingress('home');
-  const edge = await ingress('edge');
+  let edge = await ingress('edge');
   const listeners = { home: await listen(home), edge: await listen(edge) };
   return {
     call: (side: Side, ...args: Parameters<typeof listeners.home.call>) =>
@@ -254,12 +269,44 @@ async function compose(
     cuts,
     wakes,
     streams: { home: forward, edge: reverse },
+    keyStreams: {
+      home: bindingOf('home', true),
+      edge: bindingOf('edge', true),
+    },
+    selectKeys() {
+      selection.keys = true;
+    },
+    async reconcile() {
+      for (const side of ['edge', 'home'] as const) {
+        await cuts[side].pin(f.pairing, 'alice');
+        await transfer(side);
+      }
+      if (selection.keys) {
+        for (const side of ['edge', 'home', 'edge', 'home'] as const) {
+          await receive(side, true);
+          await apply(side, true);
+          await ack(side, true);
+        }
+      }
+    },
     async disconnect() {
       await f.cut();
       connection.abort();
     },
-    async reconnect() {
-      await f.resume(false);
+    async reconnect(reopen = false) {
+      if (reopen) await listeners.edge.close();
+      await f.resume(reopen);
+      if (reopen) {
+        cuts.edge = new RoamingCuts(
+          f.facade,
+          await f.facadeTenant(),
+          f.fp,
+          f.node,
+          selection,
+        );
+        edge = await ingress('edge');
+        listeners.edge = await listen(edge);
+      }
       client = await f.connect();
       await client.hello();
       connection = new AbortController();
@@ -270,7 +317,9 @@ async function compose(
       for (const side of sides) readiness[side].bindingChanged();
     },
     home,
-    edge,
+    get edge() {
+      return edge;
+    },
     pair: f,
     close: async () => {
       for (const side of sides) readiness[side].close();

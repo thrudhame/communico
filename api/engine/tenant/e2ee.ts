@@ -15,7 +15,6 @@ import {
 } from '#engine/tenant/cross-signing.ts';
 import { signatureView } from '#engine/tenant/signature-view.ts';
 import { readPublicReplica } from './public-replica.ts';
-import { createHash } from 'node:crypto';
 import {
   assertDeviceOwner,
   registryDevice,
@@ -23,13 +22,27 @@ import {
 } from '#engine/tenant/session-authority.ts';
 import {
   claimPublishedFallback,
+  fallbackAlgorithmTag,
+  heldFallback,
   refreshFallbackPublication,
+  roamingFallbackAlgorithm,
+  unusedPublishedFallbacks,
 } from './fallback-publications.ts';
 import { publicDeviceKeys } from '#engine/tenant/device-operations.ts';
+import { createHash } from 'node:crypto';
 import {
   allocateDeviceWire,
   checkpointDeviceSnapshot,
 } from '#engine/tenant/device-stream.ts';
+import {
+  keyPoolScope,
+  publishHomeSpareUse,
+  retainSpareUse,
+  spendSharedKey,
+  unavailable as keyOwnerUnavailable,
+  uploadSharedFallback,
+  uploadSharedKeys,
+} from './roaming-key-shares.ts';
 
 export const KEY_CONSUMPTIONS_SQL = `
 CREATE TABLE key_consumptions(localpart TEXT NOT NULL,device_id TEXT NOT NULL,generation INTEGER NOT NULL,algorithm TEXT NOT NULL,key_id TEXT NOT NULL,material_hash TEXT NOT NULL,PRIMARY KEY(localpart,device_id,generation,algorithm,key_id));
@@ -74,6 +87,22 @@ function signatures(value: unknown): void {
   }
 }
 type PoolKey = { algorithm: string; id: string; json: string };
+
+/** Intrinsic material validation, shared by upload admission and the key journal. */
+export function validatePoolKey(name: string, key: unknown): PoolKey {
+  const [algorithm, id] = keyId(name);
+  assertCanonicalNumbers(key);
+  if (typeof key !== 'string') {
+    const signed = object(key, 'signed key');
+    if (
+      typeof signed.key !== 'string' ||
+      (signed.fallback !== undefined && typeof signed.fallback !== 'boolean')
+    ) throw new MatrixError(400, 'M_BAD_JSON', 'invalid signed key');
+    signatures(signed.signatures);
+  }
+  return { algorithm, id, json: canonicalJson(key) };
+}
+
 export type Upload = {
   device: string | null;
   otks: PoolKey[];
@@ -123,18 +152,9 @@ export function validateUpload(
     raw === undefined
       ? []
       : Object.entries(object(raw, 'key pool')).map(([name, key]) => {
-        const [algorithm, id] = keyId(name);
-        if (typeof key !== 'string') {
-          const signed = object(key, 'signed key');
-          if (
-            typeof signed.key !== 'string' ||
-            (signed.fallback !== undefined &&
-              typeof signed.fallback !== 'boolean')
-          ) throw new MatrixError(400, 'M_BAD_JSON', 'invalid signed key');
-          signatures(signed.signatures);
-        }
+        const parsed = validatePoolKey(name, key);
         bounded(key, limits.maxkeybytes);
-        return { algorithm, id, json: canonicalJson(key) };
+        return parsed;
       });
   const otks = parse(body.one_time_keys), fallbacks = parse(body.fallback_keys);
   limitEntries(otks.length + fallbacks.length, limits.maxkeys);
@@ -178,7 +198,9 @@ export async function uploadKeys(
   device: DeviceIdentity,
   input: Upload,
 ): Promise<Record<string, number>> {
-  await current(conn, device);
+  const scope = await keyPoolScope(conn, device);
+  if (!scope) await current(conn, device);
+  else if (scope.burned) keyOwnerUnavailable();
   const args = identity(device);
   if (input.device !== null) {
     const old = await conn.query(
@@ -213,12 +235,18 @@ export async function uploadKeys(
       await appendDeviceChange(conn, device);
     }
   }
-  let changed = false;
+  const sharing = await uploadSharedKeys(
+    conn,
+    device,
+    input.otks,
+    input.limits.maxonetimekeys,
+  );
+  let changed = sharing === true;
   // upload_pos identifies the accepted upload call, not iteration order within
   // its key map. Retries retain existing cohorts; only new inventory joins this
   // call's cohort, allocated on the same retrying owner transaction.
   let cohort: number | undefined;
-  for (const key of input.otks) {
+  for (const key of sharing === undefined ? input.otks : []) {
     // A lost claim response does not make its key available again. Upload is
     // not a new identity for a consumed key in the same device incarnation.
     const [consumed] = await conn.query(
@@ -260,6 +288,12 @@ export async function uploadKeys(
     changed = true;
   }
   for (const key of input.fallbacks) {
+    const algorithm = roamingFallbackAlgorithm(key.algorithm);
+    if (
+      scope && algorithm &&
+      await uploadSharedFallback(conn, device, algorithm, key.id, key.json)
+    ) continue;
+    if (scope && !scope.isHome) keyOwnerUnavailable();
     const old = await conn.query(
       'SELECT key_id,key_json FROM fallback_keys WHERE localpart=? AND device_id=? AND generation=? AND algorithm=?',
       [...args, key.algorithm],
@@ -296,7 +330,9 @@ export async function keyStatus(
   conn: Conn,
   device: DeviceIdentity,
 ): Promise<{ counts: Record<string, number>; unused: string[]; seq: number }> {
-  await assertDeviceOwner(conn, device.localpart, device.deviceId);
+  const scope = await keyPoolScope(conn, device);
+  if (!scope) await assertDeviceOwner(conn, device.localpart, device.deviceId);
+  if (scope?.burned) return { counts: {}, unused: [], seq: 0 };
   const args = identity(device);
   const counts: Record<string, number> = Object.create(null);
   // MSC4186 treats an omitted algorithm as unchanged, unlike ordinary sync.
@@ -308,15 +344,32 @@ export async function keyStatus(
       args,
     )
   ) counts[String(row.algorithm)] = Number(row.n);
-  const unused = (await conn.query(
-    'SELECT algorithm FROM fallback_keys WHERE localpart=? AND device_id=? AND generation=? AND used=0 ORDER BY algorithm',
-    args,
-  )).map((row) => String(row.algorithm));
+  const unused = scope?.ready && !scope.isHome
+    ? await unusedPublishedFallbacks(conn, device, {
+      deviceId: device.deviceId,
+      deviceIncarnation: scope.incarnation,
+      homeIncarnation: scope.home,
+    }, scope.edge)
+    : (await conn.query(
+      'SELECT algorithm FROM fallback_keys WHERE localpart=? AND device_id=? AND generation=? AND used=0 ORDER BY algorithm',
+      args,
+    )).map((row) => String(row.algorithm));
   const seq = await conn.query(
     'SELECT seq FROM key_pool_updates WHERE localpart=? AND device_id=? AND generation=?',
     args,
   );
   return { counts, unused, seq: seq.length ? Number(seq[0].seq) : 0 };
+}
+
+export async function syncKeyStatus(
+  conn: Conn,
+  device: DeviceIdentity,
+  owned: boolean,
+) {
+  const scope = await keyPoolScope(conn, device);
+  return owned || (scope?.ready && !scope.burned)
+    ? await keyStatus(conn, device)
+    : { counts: {}, unused: undefined, seq: 0 };
 }
 
 // A backup may predate a claim or fallback rotation. No restored consuming key
@@ -614,7 +667,12 @@ export async function claimKey(
   if (!await deviceExists(conn, deviceId, localpart)) return null;
   const owner = await tenantAuthority(conn);
   const creation = owner && await registryDevice(conn, localpart, deviceId);
+  const row = await deviceById(conn, deviceId, localpart);
+  const device = row && { localpart, deviceId, generation: row.generation };
+  const scope = device && await keyPoolScope(conn, device);
+  if (scope?.burned) keyOwnerUnavailable();
   if (
+    !scope?.ready &&
     owner && owner.node !== 'home' && creation?.node === 'home' &&
     creation.incarnation === owner.homeIncarnation
   ) {
@@ -631,23 +689,27 @@ export async function claimKey(
     );
     if (spare) return spare;
   }
-  await assertDeviceOwner(conn, localpart, deviceId);
-  const row = await deviceById(conn, deviceId, localpart);
-  if (row === null) return null;
-  const device = { localpart, deviceId, generation: row.generation },
-    args = identity(device);
+  if (!scope?.ready) await assertDeviceOwner(conn, localpart, deviceId);
+  if (!device) return null;
+  const args = identity(device);
   const keys = await conn.query(
     'SELECT key_id,key_json FROM one_time_keys WHERE localpart=? AND device_id=? AND generation=? AND algorithm=? ORDER BY upload_pos,key_id LIMIT 1',
     [...args, algorithm],
   );
   if (keys.length) {
+    const hash = materialHash(String(keys[0].key_json));
+    await spendSharedKey(conn, device, {
+      algorithm,
+      id: String(keys[0].key_id),
+      hash,
+    });
     await conn.execute(
       'INSERT INTO key_consumptions VALUES(?,?,?,?,?,?)',
       [
         ...args,
         algorithm,
         keys[0].key_id,
-        materialHash(String(keys[0].key_json)),
+        hash,
       ],
     );
     await conn.execute(
@@ -659,6 +721,28 @@ export async function claimKey(
       [algorithm + ':' + keys[0].key_id]: JSON.parse(String(keys[0].key_json)),
     };
   }
+  if (scope?.ready && !scope.isHome) {
+    const shared = roamingFallbackAlgorithm(algorithm);
+    if (!shared) return null;
+    const ref = {
+      ...fallbackAlgorithmTag(shared),
+      deviceId,
+      deviceIncarnation: scope.incarnation,
+      homeIncarnation: scope.home,
+    };
+    const spare = await claimPublishedFallback(
+      conn,
+      localpart,
+      ref,
+      algorithm,
+      scope.edge,
+      device,
+      (fact) => retainSpareUse(conn, scope, fact),
+    );
+    if (spare) return spare;
+    if (!await heldFallback(conn, localpart, ref, true)) keyOwnerUnavailable();
+    return null;
+  }
   const fallback = await conn.query(
     'SELECT key_id,key_json,used FROM fallback_keys WHERE localpart=? AND device_id=? AND generation=? AND algorithm=?',
     [...args, algorithm],
@@ -669,6 +753,10 @@ export async function claimKey(
       'UPDATE fallback_keys SET used=1 WHERE localpart=? AND device_id=? AND generation=? AND algorithm=?',
       [...args, algorithm],
     );
+    const shared = roamingFallbackAlgorithm(algorithm);
+    if (scope?.isHome && scope.ready && shared) {
+      await publishHomeSpareUse(conn, scope, device, shared);
+    }
     await poolChanged(conn, device);
   }
   return {

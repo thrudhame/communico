@@ -285,9 +285,9 @@ async function relevantChanged(
   if (
     device !== null &&
     await app.tenant.tx(async function privateStreamsChanged(tx) {
-      return (await tx.syncDevice(device)).privateStreams &&
-        (await tx.toDevice.pending(device, receipt) ||
-          (await tx.e2ee.status(device)).seq > i.since!.kSeq);
+      const { privateStreams } = await tx.syncDevice(device);
+      return (privateStreams && await tx.toDevice.pending(device, receipt)) ||
+        (await tx.e2ee.syncStatus(device, privateStreams)).seq > i.since!.kSeq;
     }, {
       readOnly: true,
       signal: i.signal,
