@@ -54,21 +54,22 @@ export async function upsertDeviceRow(
   localpart: string,
   displayName: string | null,
 ): Promise<void> {
-  await assertDeviceOwner(conn, localpart, deviceId);
-  await signingCollision(conn, localpart, deviceId);
   const existing = await deviceById(conn, deviceId, localpart);
   if (existing !== null) {
+    await assertDeviceOwner(conn, localpart, deviceId);
+    await signingCollision(conn, localpart, deviceId);
     if (displayName !== null) {
       await renameDevice(conn, deviceId, localpart, displayName);
     }
     return;
   }
+  await signingCollision(conn, localpart, deviceId);
   const generation = await nextCounter(conn, 'device_generation');
+  await recordDeviceCreation(conn, localpart, deviceId, generation);
   await conn.execute(
     'INSERT INTO devices(device_id, localpart, generation, display_name) VALUES(?,?,?,?)',
     [deviceId, localpart, generation, displayName],
   );
-  await recordDeviceCreation(conn, localpart, deviceId, generation);
   await appendDeviceChange(conn, { localpart, deviceId, generation });
 }
 

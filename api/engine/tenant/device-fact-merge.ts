@@ -73,6 +73,22 @@ export function mergeDeviceFacts<T extends DeviceFactDot>(facts: readonly T[]) {
   return { winner, frontier, conflicts, pending: ready.length < unique.length };
 }
 
+/** Only home can resolve a complete, unresolved creation frontier. A missing
+ * dependency is not a competing creation and must not be resolved around. */
+export function deviceCreationConflictPredecessors(
+  node: string,
+  merge: {
+    winner: Pick<DeviceFactDot, 'id'> | null;
+    frontier: readonly Pick<DeviceFactDot, 'id'>[];
+    pending: boolean;
+  },
+): string[] | null {
+  return node === 'home' && !merge.pending && !merge.winner &&
+      merge.frontier.length > 1
+    ? merge.frontier.map(({ id }) => id).sort()
+    : null;
+}
+
 export function validDevicePredecessors(
   value: unknown,
   self: string,

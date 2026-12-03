@@ -9,6 +9,7 @@ import {
 import type { Conn } from '#engine/store/db.ts';
 import type { Row } from '#engine/store/ffi.ts';
 import {
+  deviceCreationConflictPredecessors,
   mergeDeviceFacts,
   validDevicePredecessors,
 } from './device-fact-merge.ts';
@@ -311,13 +312,20 @@ export async function recordDeviceCreation(
   deviceId: string,
   generation: number,
 ): Promise<void> {
-  if (!await tenantAuthority(conn)) return;
-  await assertDeviceOwner(conn, localpart, deviceId);
-  const { frontier } = await deviceRegistryMerge(conn, localpart, deviceId);
+  const identity = await tenantAuthority(conn);
+  if (!identity) return;
+  const merge = await deviceRegistryMerge(conn, localpart, deviceId);
+  if (merge.pending) ownerUnavailable();
+  const resolution = deviceCreationConflictPredecessors(identity.node, merge);
+  // A resolution authors a fresh incarnation, never a takeover of a mutable
+  // row (including pre-enrollment rows being assigned to the home authority).
+  if (!resolution || await deviceById(conn, deviceId, localpart)) {
+    await assertDeviceOwner(conn, localpart, deviceId);
+  }
   const fact = await append(conn, localpart, {
     kind: 'device',
     deviceId,
-    predecessors: frontier.map(({ id }) => id).sort(),
+    predecessors: resolution ?? merge.frontier.map(({ id }) => id).sort(),
   });
   await conn.execute(
     'INSERT INTO authority_devices VALUES(?,?,?,?) ON CONFLICT(localpart,device_id) DO UPDATE SET incarnation=excluded.incarnation,generation=excluded.generation',
