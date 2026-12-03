@@ -1,11 +1,48 @@
 import { assertEquals, assertRejects } from '@std/assert';
-import { auditTables } from '#engine/backup/contracts.ts';
+import {
+  auditTableClassifications,
+  auditTables,
+} from '#engine/backup/contracts.ts';
 import { roomSchema } from '#engine/room/schema.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
+import type { SchemaProvider } from '#engine/store/create.ts';
 import { openStore } from '#engine/store/index.ts';
+import { historicalRoomSchema } from '#tests/fixtures/room-schema-history.ts';
 import { historicalServerSchema } from '#tests/fixtures/server-schema-history.ts';
-import { historicalTenantSchema } from '#tests/fixtures/tenant-schema-history.ts';
+import { TENANT_V3 } from '#tests/fixtures/tenant-v3.ts';
+
+function checkedMigrations(
+  kind: Parameters<typeof auditTables>[1],
+  schema: SchemaProvider,
+  oldest: number,
+): SchemaProvider {
+  const migrations = Object.entries(schema.migrations ?? {}).map(
+    ([version, migrate]) => {
+      const from = Number(version);
+      if (from < oldest || from >= schema.version) {
+        throw new Error(`${kind} migration from v${from} not exercised`);
+      }
+      const checked: typeof migrate = async (conn) => {
+        await migrate(conn);
+        // A table can be renamed or removed by the next migration. Check the
+        // real catalog at every version, not just at the end of the chain.
+        try {
+          await auditTableClassifications(conn, kind, { upgrading: true });
+        } catch (cause) {
+          throw new Error(
+            `${kind} migration v${from} -> v${from + 1}: ${cause}`,
+            {
+              cause,
+            },
+          );
+        }
+      };
+      return [version, checked] as const;
+    },
+  );
+  return { ...schema, migrations: Object.fromEntries(migrations) };
+}
 
 // Run this small schema test before broad backup/application suites. A migration
 // adding a durable table must explicitly declare its backup disposition.
@@ -25,19 +62,31 @@ for (const migrated of [false, true]) {
         store = await openStore(config, {
           schemas: {
             server: historicalServerSchema(3),
-            tenant: historicalTenantSchema(4),
-            room: roomSchema,
+            tenant: { version: 3, apply: (db) => db.exec(TENANT_V3) },
+            room: historicalRoomSchema(1),
           },
         });
-        await store.tenant('schema.test', { create: true });
-        await store.room('!schema:test', { create: true });
+        const legacy = [
+          ['server', await store.server()],
+          ['tenants', await store.tenant('schema.test', { create: true })],
+          ['rooms', await store.room('!schema:test', { create: true })],
+        ] as const;
+        for (const [kind, db] of legacy) {
+          await auditTableClassifications(db, kind, { upgrading: true });
+        }
         await store.close();
       }
       store = await openStore(config, {
         schemas: {
-          server: serverSchema,
-          tenant: tenantSchema,
-          room: roomSchema,
+          server: migrated
+            ? checkedMigrations('server', serverSchema, 3)
+            : serverSchema,
+          tenant: migrated
+            ? checkedMigrations('tenants', tenantSchema, 3)
+            : tenantSchema,
+          room: migrated
+            ? checkedMigrations('rooms', roomSchema, 1)
+            : roomSchema,
         },
       });
       for (

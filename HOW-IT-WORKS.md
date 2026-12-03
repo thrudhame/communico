@@ -1009,6 +1009,12 @@ bodies and durable delivery obligations are not rewritten or discarded.
 
 ## Tenant data, storage and process lifetime
 
+When adding a durable table to a server, tenant or room schema, choose its
+backup disposition in `api/engine/backup/contracts.ts` in the same change.
+Run `deno task test:backup-schema` after the native build. It checks the actual
+catalog for fresh databases and after every supported migration step, using the
+schema providers shared by home and facade.
+
 Local encryption policy belongs to the shared room authoring gate, not individual
 client routes or Matrix remote-event auth. In encrypted rooms the independent
 `encryption.allowunencryptedreactions` toggle (default true) admits only
