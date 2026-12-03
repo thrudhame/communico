@@ -93,6 +93,8 @@ class SelectedBinding {
   readonly server: string;
   readonly revision: number;
   readonly fingerprint: string;
+  readonly node: string;
+  readonly nodeIncarnation: string;
   readonly inbound: Readonly<
     { peer: string; source: string; incarnation: string }
   >;
@@ -107,6 +109,8 @@ class SelectedBinding {
     this.id = context.id;
     this.server = context.server;
     this.revision = grant.body.revision;
+    this.node = context.node;
+    this.nodeIncarnation = incarnation;
     this.#db = db;
     this.#grant = canonicalJson(grant);
     this.fingerprint = hash(grant);
@@ -807,6 +811,13 @@ export class Pairings {
   }
 
   async authorizedHome(id: string, peerPin: string): Promise<Grant> {
+    return (await this.captureAuthorizedHome(id, peerPin)).grant;
+  }
+
+  async captureAuthorizedHome(id: string, peerPin: string): Promise<{
+    binding: SelectedBinding;
+    grant: Grant;
+  }> {
     const grant = await this.active().catch((error) => {
       if (error instanceof LinkError && error.code === 'LINK_UNPAIRED') {
         refused('link requires completed enrollment');
@@ -820,7 +831,7 @@ export class Pairings {
     if (context.id !== id) {
       refused('wrong active pairing');
     }
-    return grant;
+    return { binding: new SelectedBinding('facade', grant, this.db), grant };
   }
 
   /** Commit material against the exact locally retained enrollment grant. An

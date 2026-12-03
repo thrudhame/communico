@@ -180,11 +180,11 @@ export async function captureCompletionCut(
   roomId: string,
 ): Promise<CompletionCut> {
   const snapshot = await completionSnapshot(conn);
-  return {
+  return Object.freeze({
     roomId,
     generation: snapshot.state.generation,
     through: snapshot.head,
-  };
+  });
 }
 
 export async function captureAcceptedCut(

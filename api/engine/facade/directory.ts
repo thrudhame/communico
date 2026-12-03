@@ -287,6 +287,15 @@ function selectedAccountScope(
 }
 
 type ScopeAccess = 'current' | 'applied';
+type RoomScopeDecision = 'current-applied' | 'ordinary-applied' | 'absent';
+
+function roomScopeDecision(
+  access: ScopeAccess,
+  held: 'ready' | 'absent',
+): RoomScopeDecision {
+  if (held === 'absent') return held;
+  return access === 'current' ? 'current-applied' : 'ordinary-applied';
+}
 
 function pendingSuffix(row: Record<string, unknown> | undefined): boolean {
   return !!row && Number(row.received) > Number(row.applied);
@@ -671,17 +680,20 @@ export class DirectoryReplicas {
           view.cuts[membership],
         );
       }
-      const state = await this.scopeStateAt(
-        conn,
-        scope,
-        pairing,
-        binding.revision,
-        view.cuts[scope],
+      const decision = roomScopeDecision(
         access,
-        localAuth,
-        observe,
+        await this.scopeStateAt(
+          conn,
+          scope,
+          pairing,
+          binding.revision,
+          view.cuts[scope],
+          access,
+          localAuth,
+          observe,
+        ),
       );
-      if (state === 'absent' && !allowAbsent) {
+      if (decision === 'absent' && !allowAbsent) {
         throw new MatrixError(404, 'M_NOT_FOUND', 'scope not found');
       }
       conn.admit(checkCurrent);

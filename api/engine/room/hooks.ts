@@ -158,8 +158,10 @@ export async function admitLocalJoin(
   await joinAdmissions.get(store)?.(roomId, userId, eventId);
 }
 
-export function setRoomHooks(next: RoomHooks): void {
+export function setRoomHooks(next: RoomHooks | null): RoomHooks | null {
+  const previous = hooks;
   hooks = next;
+  return previous;
 }
 
 export function requireCompletionOwner(): void {
@@ -193,15 +195,18 @@ export function completeRoomWrite(
   room: Room,
   self: string,
   signal?: AbortSignal,
-): Promise<void> | undefined {
+): Promise<CompletionCut> | undefined {
   const complete = hooks?.complete;
   if (complete === undefined) return undefined;
-  return room.tx((tx) => tx.completion.capture()).then((target) => {
-    // The committed obligation belongs to the store even if this caller's
-    // signal was already cancelled before its completion wait is admitted.
-    enrollCompletion(room, self, target);
-    return complete(room, self, target, signal);
-  });
+  return room.tx((tx) => tx.completion.capture()).then(
+    async function completeCapturedRoomCut(target) {
+      // The committed obligation belongs to the store even if this caller's
+      // signal was already cancelled before its completion wait is admitted.
+      enrollCompletion(room, self, target);
+      await complete(room, self, target, signal);
+      return target;
+    },
+  );
 }
 
 // After a successful room write: project. A projection failure is logged

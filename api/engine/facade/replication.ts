@@ -293,6 +293,7 @@ export class RoomReplicas {
     }
     const manifest = manifestOf(payload.manifest);
     const scope = 'room:' + manifest.roomId;
+    const { store, keys, self } = this;
     return await applyReplicaScope({
       db: await this.store.server(),
       pairings: this.pairings,
@@ -346,13 +347,13 @@ export class RoomReplicas {
           );
         }
         : undefined,
-      apply: async (admit) => {
-        await importReplicaRoom(this.store, manifest, {
-          self: this.self,
-          keys: this.keys,
+      apply: async function applyRoomReplica(admission) {
+        await importReplicaRoom(store, manifest, {
+          self,
+          keys,
           signatureUnion: record.version === 2,
           home: !connection,
-          admit,
+          admit: admission.nativeCheck,
         });
         return { roomId: manifest.roomId, cut: manifest.cut };
       },

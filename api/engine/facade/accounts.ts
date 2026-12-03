@@ -43,6 +43,7 @@ import {
   text,
 } from './protocol.ts';
 import { applyReplicaScope } from './scopes.ts';
+import { readOwnerScopeRevision } from './ownership.ts';
 import { onTenantStream, syncStreamHeads } from '#engine/tenant/streams.ts';
 import {
   requireAccountExport,
@@ -605,19 +606,21 @@ export class AccountSnapshots {
     // snapshots can be retired; future snapshots wait for their control. Repeat
     // in each owning transaction so an asynchronous control advance cannot
     // install old credentials or publish obsolete readiness.
-    const current = async (conn: Conn) => {
-      const [activation] = await conn.query(
-        'SELECT revision FROM facade_owner_activation WHERE pairing=?',
-        [view.pairing],
+    const selectedScope = 'auth:@' + view.localpart + ':' + view.server;
+    const current = async function currentAccountScope(conn: Conn) {
+      const activation = await readOwnerScopeRevision(
+        conn,
+        view.pairing,
+        selectedScope,
       );
-      if (!activation || Number(activation.revision) < view.ownerRevision) {
+      if (!activation || activation.revision < view.ownerRevision) {
         throw new LinkError(
           'LINK_UNAVAILABLE',
           'account auth awaits ownership control',
           503,
         );
       }
-      return Number(activation.revision) === view.ownerRevision;
+      return activation.revision === view.ownerRevision;
     };
     return await applyReplicaScope({
       db,
@@ -626,7 +629,7 @@ export class AccountSnapshots {
       journal,
       stream,
       record,
-      scope: 'auth:@' + view.localpart + ':' + view.server,
+      scope: selectedScope,
       after: superseded[0]?.after ?? selected.after,
       cut: view.sourceCut,
       superseded: superseded.map((entry) => ({

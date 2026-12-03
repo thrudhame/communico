@@ -3,6 +3,7 @@
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
+import { requireStagedRecord, type StagedRecord } from './scopes.ts';
 import {
   assertCapability,
   type Capability,
@@ -453,6 +454,28 @@ export class Journal {
       [cut.sequence, cut.hash, ...key(peer, 'in', stream)],
     );
     return { ...heads, applied: cut };
+  }
+
+  /** Only the scope owner can present a prepared stage. For main's legacy
+   * composition the transaction reauthorizes before matching each record. */
+  applyStaged(
+    stage: StagedRecord,
+    beforeMatch: (conn: Conn) => Promise<void>,
+    settle: (conn: Conn, record: LinkRecord) => Promise<unknown>,
+  ): Promise<boolean> {
+    requireStagedRecord(stage, this.db.path);
+    const first = stage.prefix[0].sequence;
+    return this.apply(
+      stage.peer,
+      stage.stream,
+      async function finishStagedRecord(conn, record) {
+        await beforeMatch(conn);
+        const held = stage.prefix[record.sequence - first];
+        if (record.hash !== held?.hash) diverged('replica application raced');
+        return await settle(conn, record);
+      },
+      stage.prefix.length > 1 ? stage.terminal : undefined,
+    );
   }
 
   apply(

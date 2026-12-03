@@ -896,11 +896,11 @@ Deno.test('auth admission reads one committed publication across preparation and
           const committed = Promise.withResolvers<void>();
           const journal = new Proxy(f.journal, {
             get(target, key) {
-              if (key === 'apply') {
-                return async (...args: Parameters<Journal['apply']>) => {
+              if (key === 'applyStaged') {
+                return async (...args: Parameters<Journal['applyStaged']>) => {
                   committed.resolve();
                   await release.promise;
-                  return await target.apply(...args);
+                  return await target.applyStaged(...args);
                 };
               }
               const value = Reflect.get(target, key);
@@ -1086,7 +1086,7 @@ Deno.test('auth projection obligation: freshness replay does not adopt later unr
     await f.journal.receive('home', [fresh]);
     const interrupted = new Proxy(f.journal, {
       get(journal, key) {
-        if (key === 'apply') {
+        if (key === 'applyStaged') {
           return () => Promise.reject(new Error('lost freshness ACK'));
         }
         const value = Reflect.get(journal, key);
@@ -1131,7 +1131,7 @@ Deno.test('review projection: completed production auth projection replays its l
     await f.journal.receive('home', [changed]);
     const interrupted = new Proxy(f.journal, {
       get(journal, key) {
-        if (key === 'apply') {
+        if (key === 'applyStaged') {
           return () => Promise.reject(new Error('lost projected ACK'));
         }
         const value = Reflect.get(journal, key);
@@ -1207,7 +1207,7 @@ Deno.test('auth publication retains its semantic projection across tenant-only c
     });
     const interrupted = new Proxy(f.journal, {
       get(journal, key) {
-        if (key === 'apply') {
+        if (key === 'applyStaged') {
           return () => Promise.reject(new Error('after tenant publication'));
         }
         const value = Reflect.get(journal, key);
@@ -1417,7 +1417,7 @@ Deno.test('interrupted coalesced auth installation resumes its admitted prefix b
     await f.journal.receive('home', [older, newest]);
     const interrupted = new Proxy(f.journal, {
       get(journal, key) {
-        if (key === 'apply') {
+        if (key === 'applyStaged') {
           return () =>
             Promise.reject(new Error('prefix completion interrupted'));
         }
@@ -1496,7 +1496,7 @@ Deno.test('auth publication rolls back with installation and survives cold loss 
     assertEquals(await db.query('SELECT * FROM account_auth_publications'), []);
     const interrupted = new Proxy(f.journal, {
       get(journal, key) {
-        if (key === 'apply') {
+        if (key === 'applyStaged') {
           return () => Promise.reject(new Error('after tenant publication'));
         }
         const value = Reflect.get(journal, key);
