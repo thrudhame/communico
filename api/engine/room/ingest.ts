@@ -78,7 +78,10 @@ import { mapEntries } from '#engine/room/state.ts';
 import { copyEventReceipt, oversizedOf } from '#engine/room/verify.ts';
 import { assertLocalEncryption } from '#engine/room/encryption-policy.ts';
 import { assertAcl } from '#engine/room/acl.ts';
-import type { CompletionTarget } from '#engine/room/completion.ts';
+import type {
+  CompletionCut,
+  CompletionTarget,
+} from '#engine/room/completion.ts';
 
 export type Standing = 'accepted' | 'rejected' | 'soft_failed';
 
@@ -582,11 +585,13 @@ export async function afterRoomCommit(
   arrived: readonly string[] = [],
   signal?: AbortSignal,
   wait: CommitWait = 'published',
+  observeCompleted?: (cut: CompletionCut) => void,
 ): Promise<void> {
   if (wait === 'accepted' && await enrollRoomWrite(room, self)) return;
   const owned = completeRoomWrite(room, self, signal);
   if (owned !== undefined) {
-    await owned;
+    const completed = await owned;
+    observeCompleted?.(completed);
     return;
   }
   try {

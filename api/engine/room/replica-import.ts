@@ -7,6 +7,7 @@ import type { Pdu } from '#engine/pdu.ts';
 import type { Store } from '#engine/store/index.ts';
 import { assertAcl } from './acl.ts';
 import { roomCreateId, roomVersionOf } from './build.ts';
+import type { CompletionCut } from './completion.ts';
 import type { Fetcher, KeyResolver } from './deps.ts';
 import { backfill } from './history.ts';
 import { afterRoomCommit, ingestInTx } from './ingest.ts';
@@ -16,6 +17,7 @@ import { importReplicaBoundary, importReplicaGenesis } from './replica.ts';
 import type { ReplicaRoom } from './replica-export.ts';
 import { stageSnapshotEvidence } from './snapshot-install.ts';
 import { verifySnapshot } from './snapshot.ts';
+import type { CommitCheck } from '#engine/store/commit.ts';
 import { prepareReceiptPack, type Verified, verify } from './verify.ts';
 import {
   prepareEventSignatures,
@@ -35,9 +37,9 @@ export async function importReplicaRoom(
     signal?: AbortSignal;
     signatureUnion?: boolean;
     home?: boolean;
-    admit?: () => void;
+    admit?: CommitCheck;
   },
-): Promise<void> {
+): Promise<CompletionCut | undefined> {
   if (manifest.version !== 1) {
     throw new MatrixError(400, 'M_BAD_JSON', 'replica manifest version');
   }
@@ -460,5 +462,18 @@ export async function importReplicaRoom(
       }
       await stageSnapshotEvidence(tx, evidence, evidence.createId);
     }));
-  await afterRoomCommit(room, input.self);
+  // Forward the existing completion owner's exact projection target. This
+  // is neither proof of which manifest ran nor an import receipt for the link.
+  let completed: CompletionCut | undefined;
+  await afterRoomCommit(
+    room,
+    input.self,
+    [],
+    undefined,
+    'published',
+    function observeReplicaCompletion(cut) {
+      completed = cut;
+    },
+  );
+  return completed;
 }

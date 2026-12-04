@@ -2,7 +2,7 @@
 // It permits only completion of that immutable record, never new link work.
 import { canonicalJson } from '#engine/canonical.ts';
 import { LinkError, type LinkRecord } from '#engine/facade/protocol.ts';
-import type { Conn } from '#engine/store/db.ts';
+import type { Conn, Database } from '#engine/store/db.ts';
 import { pendingTenantProjection } from './hooks.ts';
 
 export const LINK_APPLICATIONS_SQL = `
@@ -32,11 +32,135 @@ function key(peer: string, record: LinkApplicationIdentity) {
   ];
 }
 
-export async function linkApplication(
+type Outcome<T> = { result: T; projectionRevision?: number };
+type Applied<T> = { result: T; projectionRevision: number };
+
+declare const settled: unique symbol;
+class SettledReceipt<T> {
+  declare private readonly [settled]: T;
+}
+export type TenantLinkReceipt<T = unknown> = SettledReceipt<T>;
+
+const receipts = new WeakMap<object, {
+  tenant: Database;
+  peer: string;
+  record: LinkApplicationIdentity;
+  application: Applied<unknown>;
+}>();
+
+function captureIdentity(
+  record: LinkApplicationIdentity,
+): LinkApplicationIdentity {
+  const { source, incarnation, stream, sequence, hash } = record;
+  return { source, incarnation, stream, sequence, hash };
+}
+
+function issueReceipt<T>(
+  tenant: Database,
+  peer: string,
+  record: LinkApplicationIdentity,
+  application: Applied<T>,
+): TenantLinkReceipt<T> {
+  const receipt = new SettledReceipt<T>();
+  Object.freeze(receipt);
+  receipts.set(receipt, {
+    tenant,
+    peer,
+    record,
+    application: structuredClone(application),
+  });
+  return receipt;
+}
+
+/** Evidence discharges only the exact record at the captured tenant owner.
+ * The Database handle pins its file incarnation; a path alone cannot do so. */
+export function matchLinkApplication<T>(
+  tenant: Database,
+  peer: string,
+  record: LinkApplicationIdentity,
+  receipt: TenantLinkReceipt<T>,
+): Applied<T> {
+  const evidence = receipts.get(receipt);
+  if (
+    !evidence || evidence.tenant !== tenant || evidence.peer !== peer ||
+    evidence.record.source !== record.source ||
+    evidence.record.incarnation !== record.incarnation ||
+    evidence.record.stream !== record.stream ||
+    evidence.record.sequence !== record.sequence ||
+    evidence.record.hash !== record.hash
+  ) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'tenant application receipt differs from exact record',
+    );
+  }
+  return structuredClone(evidence.application) as Applied<T>;
+}
+
+/** Exact replay never performs current admission. Resolve legacy projection
+ * debt in the same snapshot as the row, before issuing a receipt. */
+export async function readLinkApplication(
+  tenant: Database,
+  peer: string,
+  record: LinkApplicationIdentity,
+): Promise<TenantLinkReceipt | null> {
+  const identity = captureIdentity(record);
+  const application = await tenant.tx(async (conn) => {
+    const prior = await linkApplication(conn, peer, identity);
+    if (!prior) return null;
+    return {
+      result: prior.result,
+      projectionRevision: await linkApplicationProjection(conn, prior),
+    };
+  });
+  return application && issueReceipt(tenant, peer, identity, application);
+}
+
+/** Keep legacy same-file admission before the replay lookup. Transaction bodies
+ * carry attempt-local data only; even a final native refusal issues no receipt. */
+export async function commitLinkApplication<T>(
+  tenant: Database,
+  peer: string,
+  record: LinkApplicationIdentity,
+  apply: (conn: Conn) => Promise<Outcome<T>>,
+  options: {
+    admit?: (conn: Conn) => Promise<void>;
+    legacyCapture?: boolean;
+  } = {},
+): Promise<TenantLinkReceipt<T>> {
+  const identity = captureIdentity(record);
+  const { admit, legacyCapture } = options;
+  const application = await tenant.tx(async (conn) => {
+    if (admit) await admit(conn);
+    return await applyLinkApplication(
+      conn,
+      peer,
+      identity,
+      async () => {
+        const { result, projectionRevision } = await apply(conn);
+        return { result, projectionRevision };
+      },
+      legacyCapture,
+    );
+  });
+  return issueReceipt(tenant, peer, identity, application);
+}
+
+/** Local source capture can be explicitly empty, and leaves no durable result
+ * in that case. This is attempt data, never permission to finish a link stage. */
+export function captureLinkApplication<T>(
+  conn: Conn,
+  record: LinkApplicationIdentity,
+  capture: () => Promise<Outcome<T> & { retain?: boolean }>,
+): Promise<Applied<T>> {
+  return applyLinkApplication(conn, 'local', record, capture, true);
+}
+
+async function linkApplication(
   conn: Conn,
   peer: string,
   record: LinkApplicationIdentity,
-): Promise<{ result: unknown; projectionRevision?: number } | null> {
+): Promise<Outcome<unknown> | null> {
   const [row] = await conn.query(
     'SELECT hash,result_json,projection_revision FROM facade_link_applications WHERE peer=? AND source=? AND incarnation=? AND stream=? AND sequence=?',
     key(peer, record),
@@ -55,7 +179,7 @@ export async function linkApplication(
 
 /** Replay owns its committed cut, not whatever another mutation owes now.
  * Metadata-absent evidence is deliberately conservative. */
-export async function linkApplicationProjection(
+async function linkApplicationProjection(
   conn: Conn,
   application: { projectionRevision?: number },
 ): Promise<number> {
@@ -65,15 +189,13 @@ export async function linkApplicationProjection(
 /** The tenant transaction owns state, semantic result, publication hints and
  * completion together. Local ingress/capture uses its durable operation/cut
  * identity at this same boundary, so a crash cannot lose an earlier obligation. */
-export async function applyLinkApplication<T>(
+async function applyLinkApplication<T>(
   conn: Conn,
   peer: string,
   record: LinkApplicationIdentity,
-  apply: () => Promise<
-    { result: T; projectionRevision?: number; retain?: boolean }
-  >,
+  apply: () => Promise<Outcome<T> & { retain?: boolean }>,
   legacyCapture = false,
-): Promise<{ result: T; projectionRevision: number }> {
+): Promise<Applied<T>> {
   const prior = await linkApplication(conn, peer, record);
   if (prior) {
     return {
@@ -108,7 +230,7 @@ export async function applyLinkApplication<T>(
   return { result: applied.result, projectionRevision };
 }
 
-export async function retainLinkApplication(
+async function retainLinkApplication(
   conn: Conn,
   peer: string,
   record: LinkApplicationIdentity,

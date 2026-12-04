@@ -22,10 +22,12 @@ import {
   type ToDeviceOperation,
 } from '#engine/tenant/todevice-routing.ts';
 import {
-  applyLinkApplication,
-  linkApplication,
+  captureLinkApplication,
+  commitLinkApplication,
   type LinkApplicationIdentity,
-  linkApplicationProjection,
+  matchLinkApplication,
+  readLinkApplication,
+  type TenantLinkReceipt,
 } from '#engine/tenant/link-applications.ts';
 import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
 import { tenantAuthority } from '#engine/tenant/session-authority.ts';
@@ -270,9 +272,8 @@ export class ToDeviceOperations {
             );
           }
         }
-        const applied = await applyLinkApplication(
+        const applied = await captureLinkApplication(
           conn,
-          'local',
           captureIdentity(
             identity!.node,
             identity!.incarnation,
@@ -305,7 +306,6 @@ export class ToDeviceOperations {
               beforeOperation?.operation_id !== afterOperation?.operation_id;
             return { result: { receipt: result, changed } };
           },
-          true,
         );
         const [afterOperation] = await conn.query(
           'SELECT operation_id FROM to_device_operations ORDER BY rowid DESC LIMIT 1',
@@ -372,9 +372,8 @@ export class ToDeviceOperations {
         conn.admit(unchanged);
         await this.tenantSelected(conn, binding);
         const before = await syncStreamHeads(conn);
-        const applied = await applyLinkApplication(
+        const applied = await captureLinkApplication(
           conn,
-          'local',
           captureIdentity(
             binding.source,
             binding.incarnation,
@@ -395,7 +394,6 @@ export class ToDeviceOperations {
               retain: operations.length > 0 || inboxChanged,
             };
           },
-          true,
         );
         const inboxChanged =
           (await syncStreamHeads(conn)).inbox !== before.inbox;
@@ -473,27 +471,21 @@ export class ToDeviceOperations {
       (!this.node && view.pairing !== pairing)
     ) mismatch('to-device completion differs from local scope');
     const tenant = await this.store.tenant(this.tenant.serverName);
-    const { prior, projectionRevision } = await tenant.tx(async (conn) => {
-      const prior = await linkApplication(conn, peer, record);
-      return {
-        prior,
-        projectionRevision: prior
-          ? await linkApplicationProjection(conn, prior)
-          : 0,
-      };
-    });
-    if (prior) {
-      const { inboxChanged, ...result } = object(prior.result);
+    const prior = await readLinkApplication(tenant, peer, record);
+    const complete = async (receipt: TenantLinkReceipt) => {
+      const application = matchLinkApplication(tenant, peer, record, receipt);
+      const { inboxChanged, ...result } = object(application.result);
       await tenantChangesCommitted(
         this.store,
         this.tenant.serverName,
-        projectionRevision,
+        application.projectionRevision,
         inboxChanged === true,
         'replica',
       );
       await journal.complete(peer, stream, record, result);
       return true;
-    }
+    };
+    if (prior) return await complete(prior);
     const server = await this.store.server(), unchanged = signingFence(server);
     const grant = await this.binding(pairing),
       context = grant.body.transcript.body.context;
@@ -528,32 +520,33 @@ export class ToDeviceOperations {
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
     });
-    const application = await tenant.tx(
+    const receipt = await commitLinkApplication(
+      tenant,
+      peer,
+      record,
       async (conn) => {
-        conn.admit(unchanged);
-        await this.tenantSelected(conn, view);
-        const applied = await applyLinkApplication(
+        const before = await syncStreamHeads(conn);
+        await importToDeviceOperation(
           conn,
-          peer,
-          record,
-          async () => {
-            const before = await syncStreamHeads(conn);
-            await importToDeviceOperation(
-              conn,
-              view.operation,
-              view,
-              view.server,
-            );
-            const result = { operationId: view.operation.operationId };
-            const inboxChanged =
-              (await syncStreamHeads(conn)).inbox !== before.inbox;
-            return { result: { ...result, inboxChanged } };
-          },
+          view.operation,
+          view,
+          view.server,
         );
-        // The connection retains authority through native COMMIT.
-        return applied;
+        const result = { operationId: view.operation.operationId };
+        const inboxChanged =
+          (await syncStreamHeads(conn)).inbox !== before.inbox;
+        return { result: { ...result, inboxChanged } };
+      },
+      {
+        admit: async (conn) => {
+          // The connection retains authority through native COMMIT.
+          conn.admit(unchanged);
+          await this.tenantSelected(conn, view);
+        },
       },
     );
+    const application = matchLinkApplication(tenant, peer, record, receipt);
+    // Preserve the fresh completion's publication hint handling.
     const { inboxChanged, ...result } = application.result;
     await tenantChangesCommitted(
       this.store,

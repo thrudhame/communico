@@ -25,8 +25,20 @@ export async function retryReplicaAdmission<T>(
   }
 }
 
-/** A known dependency, not a generic retry on Matrix 503s. */
+export type ReplicaDelivery = Readonly<{ pairing: string }>;
+export type ReplicaCutIdentity = Readonly<{
+  incarnation: string;
+  stream: string;
+  after?: number;
+}>;
+
+/** A known dependency, not a generic retry on Matrix 503s. Current main uses
+ * the pairing as the inbound cursor incarnation; delivery still uses its own
+ * identity. Capture that translation here, not in the wait loop. */
 export class ReplicaCutPending extends MatrixError {
+  readonly delivery: ReplicaDelivery;
+  readonly cut: ReplicaCutIdentity;
+
   constructor(
     readonly pairing: string,
     readonly stream: string,
@@ -37,6 +49,8 @@ export class ReplicaCutPending extends MatrixError {
       readonly (readonly { stream: string; after: number }[])[] = [],
   ) {
     super(503, 'M_UNAVAILABLE', 'replica unavailable');
+    this.delivery = Object.freeze({ pairing });
+    this.cut = Object.freeze({ incarnation: pairing, stream, after });
   }
 }
 
@@ -154,27 +168,34 @@ export class ReplicaReadiness {
           const { error } = outcome;
           if (error instanceof ReplicaAdmissionSuperseded) continue;
           if (!(error instanceof ReplicaCutPending)) throw error;
-          const { pairing, stream, needsHome, after, prerequisites } = error;
-          observe(pairing, stream);
+          const { cut, delivery, needsHome, prerequisites } = error;
+          const { incarnation, stream, after } = cut;
+          observe(incarnation, stream);
           if (
             (after !== undefined &&
-              this.#refused.get(key(pairing, stream)) === after) ||
+              this.#refused.get(key(incarnation, stream)) === after) ||
             prerequisites.some((sources) =>
               sources.every(({ stream, after }) =>
-                this.#refused.get(key(pairing, stream)) === after
+                this.#refused.get(key(incarnation, stream)) === after
               )
             )
           ) {
             throw error;
           }
           if (needsHome && !receiving()) {
-            if (remoteDeadline?.aborted || !this.health.canDeliver(pairing)) {
+            if (
+              remoteDeadline?.aborted ||
+              !this.health.canDeliver(delivery.pairing)
+            ) {
               throw error;
             }
-            const delivery = this.health.onDeliveryLoss(pairing, wake);
+            const stopDeliveryObserver = this.health.onDeliveryLoss(
+              delivery.pairing,
+              wake,
+            );
             remoteDeadline?.addEventListener('abort', wake, { once: true });
             off = () => {
-              delivery();
+              stopDeliveryObserver();
               remoteDeadline?.removeEventListener('abort', wake);
             };
           }

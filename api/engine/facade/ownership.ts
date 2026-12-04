@@ -53,6 +53,23 @@ export type OwnerControl = {
   required: { type: string; version: number }[];
 };
 
+/** Read activation in the owning file's current attempt, scoped to its subject. */
+export async function readOwnerScopeRevision(
+  conn: Conn,
+  pairing: string,
+  scope: string,
+): Promise<
+  Readonly<{ pairing: string; scope: string; revision: number }> | null
+> {
+  const [activation] = await conn.query(
+    'SELECT revision FROM facade_owner_activation WHERE pairing=?',
+    [pairing],
+  );
+  return activation
+    ? { pairing, scope, revision: Number(activation.revision) }
+    : null;
+}
+
 function hash(raw: unknown): string {
   return createHash('sha256').update(canonicalJson(raw)).digest('hex');
 }

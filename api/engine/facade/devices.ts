@@ -40,9 +40,10 @@ import {
   type SignatureOperation,
 } from '#engine/tenant/signature-operations.ts';
 import {
-  applyLinkApplication,
-  linkApplication,
-  linkApplicationProjection,
+  commitLinkApplication,
+  matchLinkApplication,
+  readLinkApplication,
+  type TenantLinkReceipt,
 } from '#engine/tenant/link-applications.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
 import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
@@ -725,23 +726,18 @@ export class DeviceOperations {
       mismatch('device completion differs from local scope');
     }
     const tenant = await this.store.tenant(this.tenant.serverName);
-    const { prior, projectionRevision } = await tenant.tx(async (conn) => {
-      const prior = await linkApplication(conn, peer, record);
-      return {
-        prior,
-        projectionRevision: prior
-          ? await linkApplicationProjection(conn, prior)
-          : 0,
-      };
-    });
+    const prior = await readLinkApplication(tenant, peer, record);
     // Both fresh commits and exact receipt replays publish the local effects;
     // these hints are not part of the journal result sent to the peer.
-    const complete = async (receipt: unknown, projectionRevision: number) => {
-      const { keyPoolChanged, publicKeysChanged, ...result } = object(receipt);
+    const complete = async (receipt: TenantLinkReceipt) => {
+      const application = matchLinkApplication(tenant, peer, record, receipt);
+      const { keyPoolChanged, publicKeysChanged, ...result } = object(
+        application.result,
+      );
       await tenantChangesCommitted(
         this.store,
         this.tenant.serverName,
-        projectionRevision,
+        application.projectionRevision,
         keyPoolChanged === true,
         'replica',
         publicKeysChanged === true,
@@ -749,7 +745,7 @@ export class DeviceOperations {
       await journal.complete(peer, stream, record, result);
       return true;
     };
-    if (prior) return await complete(prior.result, projectionRevision);
+    if (prior) return await complete(prior);
     const server = await this.store.server();
     const unchanged = signingFence(server);
     const grant = await this.binding(pairing),
@@ -770,90 +766,87 @@ export class DeviceOperations {
     const archived = view.kind === 'device-fallback' &&
       view.fact.kind === 'publication' &&
       await journal.isArchivedFallbackReceipt(peer, record);
-    const application = await tenant.tx(
+    const receipt = await commitLinkApplication(
+      tenant,
+      peer,
+      record,
       async (conn) => {
-        conn.admit(unchanged);
-        await this.tenantSelected(conn, view);
-        const applied = await applyLinkApplication(
-          conn,
-          peer,
-          record,
-          async () => {
-            const keyCut = await keyChangesCut(conn);
-            let keyPoolChanged = false;
-            if (view.kind === 'key-bootstrap') {
-              await retainKeyBootstrap(
-                conn,
-                view,
-                record.sequence,
-                record.hash,
-              );
-            } else if (view.kind === 'device-fallback') {
-              keyPoolChanged = await importFallbackFact(
-                conn,
-                view.localpart,
-                view.source,
-                view.fact,
-                !archived,
-              );
-            } else {
-              const kind = view.kind === 'key-history'
-                ? view.keyKind
-                : view.kind;
-              const expected = {
-                source: view.operation.source,
-                incarnation: view.operation.incarnation,
-                localpart: view.localpart,
-              };
-              if (kind === 'device-operation') {
-                await importDeviceOperation(
-                  conn,
-                  view.operation,
-                  expected,
-                  history,
-                );
-              } else if (kind === 'signing-operation') {
-                await importSigningOperation(
-                  conn,
-                  view.operation,
-                  expected,
-                  history,
-                );
-              } else if (kind === 'signature-operation') {
-                await importSignatureOperation(
-                  conn,
-                  view.operation,
-                  expected,
-                  history,
-                );
-              } else {
-                await importDevicePublication(
-                  conn,
-                  view.operation,
-                  expected,
-                  history,
-                );
-              }
-            }
-            const result = {
-              operationId:
-                view.kind === 'key-bootstrap' || view.kind === 'device-fallback'
-                  ? record.operationId
-                  : view.operation.operationId,
-            };
-            const publicKeysChanged = await publicKeysChangedAfter(
+        const keyCut = await keyChangesCut(conn);
+        let keyPoolChanged = false;
+        if (view.kind === 'key-bootstrap') {
+          await retainKeyBootstrap(
+            conn,
+            view,
+            record.sequence,
+            record.hash,
+          );
+        } else if (view.kind === 'device-fallback') {
+          keyPoolChanged = await importFallbackFact(
+            conn,
+            view.localpart,
+            view.source,
+            view.fact,
+            !archived,
+          );
+        } else {
+          const kind = view.kind === 'key-history' ? view.keyKind : view.kind;
+          const expected = {
+            source: view.operation.source,
+            incarnation: view.operation.incarnation,
+            localpart: view.localpart,
+          };
+          if (kind === 'device-operation') {
+            await importDeviceOperation(
               conn,
-              keyCut,
+              view.operation,
+              expected,
+              history,
             );
-            return { result: { ...result, publicKeysChanged, keyPoolChanged } };
-          },
+          } else if (kind === 'signing-operation') {
+            await importSigningOperation(
+              conn,
+              view.operation,
+              expected,
+              history,
+            );
+          } else if (kind === 'signature-operation') {
+            await importSignatureOperation(
+              conn,
+              view.operation,
+              expected,
+              history,
+            );
+          } else {
+            await importDevicePublication(
+              conn,
+              view.operation,
+              expected,
+              history,
+            );
+          }
+        }
+        const result = {
+          operationId:
+            view.kind === 'key-bootstrap' || view.kind === 'device-fallback'
+              ? record.operationId
+              : view.operation.operationId,
+        };
+        const publicKeysChanged = await publicKeysChangedAfter(
+          conn,
+          keyCut,
         );
-        // The connection retains authority through native COMMIT.
-        return applied;
+        return { result: { ...result, publicKeysChanged, keyPoolChanged } };
+      },
+      {
+        admit: async (conn) => {
+          // The connection retains authority through native COMMIT.
+          conn.admit(unchanged);
+          await this.tenantSelected(conn, view);
+        },
       },
     );
     // Completion cannot retroactively revoke admitted work. After ACK loss,
     // only the exact durable receipt can take this path, including cold replay.
-    return await complete(application.result, application.projectionRevision);
+    return await complete(receipt);
   }
 }

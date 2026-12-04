@@ -577,8 +577,7 @@ export class FacadeKeys {
     const document = await this.document();
     unchanged();
     const deadline = document.valid_until_ts;
-    const check = () => {
-      unchanged();
+    const check = commitCheck(function validity() {
       if (Date.now() >= deadline) {
         throw new MatrixError(
           503,
@@ -586,11 +585,11 @@ export class FacadeKeys {
           'offline signing validity expired',
         );
       }
-    };
+    }, unchanged);
     return {
       serverName: this.signer.serverName,
       keyId: this.signer.keyId,
-      admit: commitCheck(check, unchanged),
+      admit: check,
       sign: async (canonical) => {
         check();
         const signature = await this.signer.sign(canonical);

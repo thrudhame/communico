@@ -273,10 +273,11 @@ export function linkHandler(options: {
     if (body.source !== 'home' || body.incarnation !== id) {
       throw new LinkError('LINK_IDENTITY_MISMATCH', 'wrong link source', 403);
     }
-    const grant = await (await options.pairings()).authorizedHome(id, pin);
+    const { binding, grant } = await (await options.pairings())
+      .captureAuthorizedHome(id, pin);
     if (
-      grant.body.transcript.body.context.node !== options.node ||
-      grant.body.transcript.body.incarnation !== options.incarnation
+      binding.node !== options.node ||
+      binding.nodeIncarnation !== options.incarnation
     ) {
       throw new LinkError(
         'LINK_IDENTITY_MISMATCH',

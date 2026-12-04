@@ -2747,6 +2747,22 @@ Deno.test('operator reverse progress resolves the active enrollment after reenro
     await incoming.receive(f.node.node, [oldReverse]);
     assert(await owner.apply(incoming, oldReverse, f.bundle.id));
     const edge = await f.edgePairings();
+    const selected = await f.homePairings.captureReplicaBinding(f.bundle.id);
+    const signed = await edge.captureSigningBinding();
+    assertEquals(signed.binding.id, selected.id);
+    assertEquals(signed.binding.fingerprint, selected.fingerprint);
+    assertEquals(signed.binding.inbound, {
+      peer: 'home',
+      source: 'home',
+      incarnation: f.bundle.id,
+    });
+    assertEquals(selected.inbound, {
+      peer: f.node.node,
+      source: f.node.node,
+      incarnation: f.node.incarnation,
+    });
+    const db = await f.home.server();
+    assert(await db.tx((conn) => selected.matches(conn, 'exact')));
     await edge.retire(await f.homePairings.revoke(f.bundle.id), 'a'.repeat(64));
     const next = await f.homePairings.create({
       node: f.node.node,
@@ -2766,6 +2782,11 @@ Deno.test('operator reverse progress resolves the active enrollment after reenro
     );
     assert(next.id !== f.bundle.id);
     assertEquals(grant.body.transcript.body.incarnation, f.node.incarnation);
+    const successor = await f.homePairings.captureReplicaBinding(next.id);
+    assertEquals(successor.inbound, selected.inbound);
+    assert(successor.fingerprint !== selected.fingerprint);
+    assert(!await db.tx((conn) => selected.matches(conn, 'exact')));
+    assert(await db.tx((conn) => successor.matches(conn, 'exact')));
     const pending = (await replicationProgress(
       f.home,
       f.tenant.serverName,
@@ -3618,6 +3639,102 @@ Deno.test('room readiness waits for missing and held verification authority with
     await applying;
     await worker?.close();
     observations.close(new Error('test finished'));
+    await f.close();
+  }
+});
+
+Deno.test('replica scope stage rejects a naked completion without advancing ACK', async () => {
+  const f = await fixture();
+  try {
+    const record = await f.exports();
+    assert(record);
+    const journal = await f.journal();
+    await journal.receive('home', [record]);
+    const prepare = {
+      db: await f.edgeServer(),
+      pairings: await f.edgePairings(),
+      self: f.signing.name,
+      journal,
+      stream: record,
+      record,
+      scope: record.stream,
+      after: 0,
+      cut: 1,
+    };
+    const order: string[] = [];
+    await assertRejects(
+      () =>
+        applyReplicaScope({
+          ...prepare,
+          record: { ...record, hash: '0'.repeat(64) },
+          authorize: () => {
+            order.push('authorize');
+            if (order.length > 2) throw new Error('legacy authorization first');
+            return Promise.resolve();
+          },
+          apply: () => {
+            order.push('apply');
+            return Promise.resolve(null);
+          },
+        }),
+      Error,
+      'legacy authorization first',
+    );
+    assertEquals(order, ['authorize', 'apply', 'authorize']);
+    const finish = Reflect.get(journal, 'applyStaged');
+    assert(typeof finish === 'function', 'missing typed stage entry point');
+    await assertRejects(
+      async () => {
+        await Reflect.apply(finish, journal, [
+          {
+            peer: 'home',
+            stream: record,
+            terminal: record,
+            prefix: [record],
+          },
+          () => Promise.resolve(),
+          () => Promise.resolve(null),
+        ]);
+      },
+      LinkError,
+      'missing validated replica stage',
+    );
+    assertEquals(
+      (await journal.heads('home', 'in', record)).applied.sequence,
+      0,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('room replica forwards the final cut from the injected completion owner', async () => {
+  const f = await fixture();
+  const completed: unknown[] = [];
+  const previous = setRoomHooks({
+    project: () => Promise.resolve(),
+    register: registerRoom,
+    complete: async function completeSeenCut(room, _self, cut) {
+      await room.tx((tx) => tx.completion.validate(cut));
+      completed.push(cut);
+    },
+  });
+  try {
+    const record = await f.exports();
+    assert(record);
+    const { manifest } = record.payload as {
+      manifest: Parameters<typeof importReplicaRoom>[1];
+    };
+    const cut = await importReplicaRoom(f.edgeStore(), manifest, {
+      self: f.signing.name,
+      keys: fakeKeyResolver(f.signing),
+      home: true,
+    });
+    assert(cut);
+    assert(cut === completed.at(-1));
+    assertEquals(cut.roomId, manifest.roomId);
+  } finally {
+    setRoomHooks(previous);
     await f.close();
   }
 });

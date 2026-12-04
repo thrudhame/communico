@@ -29,7 +29,10 @@ import {
 } from '#engine/tenant/session-authority.ts';
 import { captureErasureCuts } from '#engine/tenant/erasure.ts';
 import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
-import { applyLinkApplication } from '#engine/tenant/link-applications.ts';
+import {
+  commitLinkApplication,
+  matchLinkApplication,
+} from '#engine/tenant/link-applications.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import type { OwnerControls } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
@@ -43,6 +46,7 @@ import {
   text,
 } from './protocol.ts';
 import { applyReplicaScope } from './scopes.ts';
+import { readOwnerScopeRevision } from './ownership.ts';
 import { onTenantStream, syncStreamHeads } from '#engine/tenant/streams.ts';
 import {
   requireAccountExport,
@@ -465,39 +469,44 @@ export class AccountSnapshots {
         )
         ? await captureErasureCuts(this.store)
         : undefined;
-    const application = await (await this.store.tenant(view.server)).tx(
+    const tenant = await this.store.tenant(view.server);
+    const receipt = await commitLinkApplication(
+      tenant,
+      context.node,
+      record,
       async (conn) => {
-        await requireControl(conn, view);
-        const identity = await tenantAuthority(conn);
-        if (
-          identity?.node !== 'home' || identity.edgeNode !== view.source ||
-          identity.edgeIncarnation !== view.incarnation ||
-          !await userByLocalpart(conn, view.localpart)
-        ) {
-          mismatch('session authority tenant is not the selected home');
-        }
-        return await applyLinkApplication(
+        const keyCut = await keyChangesCut(conn);
+        await installSessionAuthority(
           conn,
-          context.node,
-          record,
-          async () => {
-            const keyCut = await keyChangesCut(conn);
-            await installSessionAuthority(
-              conn,
-              view.localpart,
-              view.authority,
-              cuts,
-            );
-            return {
-              result: {
-                localpart: view.localpart,
-                publicKeysChanged: await publicKeysChangedAfter(conn, keyCut),
-              },
-            };
-          },
-          true,
+          view.localpart,
+          view.authority,
+          cuts,
         );
+        return {
+          result: {
+            localpart: view.localpart,
+            publicKeysChanged: await publicKeysChangedAfter(conn, keyCut),
+          },
+        };
       },
+      {
+        admit: async (conn) => {
+          await requireControl(conn, view);
+          const identity = await tenantAuthority(conn);
+          if (
+            identity?.node !== 'home' || identity.edgeNode !== view.source ||
+            identity.edgeIncarnation !== view.incarnation ||
+            !await userByLocalpart(conn, view.localpart)
+          ) mismatch('session authority tenant is not the selected home');
+        },
+        legacyCapture: true,
+      },
+    );
+    const application = matchLinkApplication(
+      tenant,
+      context.node,
+      record,
+      receipt,
     );
     await tenantChangesCommitted(
       this.store,
@@ -605,19 +614,21 @@ export class AccountSnapshots {
     // snapshots can be retired; future snapshots wait for their control. Repeat
     // in each owning transaction so an asynchronous control advance cannot
     // install old credentials or publish obsolete readiness.
-    const current = async (conn: Conn) => {
-      const [activation] = await conn.query(
-        'SELECT revision FROM facade_owner_activation WHERE pairing=?',
-        [view.pairing],
+    const selectedScope = 'auth:@' + view.localpart + ':' + view.server;
+    const current = async function currentAccountScope(conn: Conn) {
+      const activation = await readOwnerScopeRevision(
+        conn,
+        view.pairing,
+        selectedScope,
       );
-      if (!activation || Number(activation.revision) < view.ownerRevision) {
+      if (!activation || activation.revision < view.ownerRevision) {
         throw new LinkError(
           'LINK_UNAVAILABLE',
           'account auth awaits ownership control',
           503,
         );
       }
-      return Number(activation.revision) === view.ownerRevision;
+      return activation.revision === view.ownerRevision;
     };
     return await applyReplicaScope({
       db,
@@ -626,7 +637,7 @@ export class AccountSnapshots {
       journal,
       stream,
       record,
-      scope: 'auth:@' + view.localpart + ':' + view.server,
+      scope: selectedScope,
       after: superseded[0]?.after ?? selected.after,
       cut: view.sourceCut,
       superseded: superseded.map((entry) => ({
@@ -645,41 +656,45 @@ export class AccountSnapshots {
           )
           ? await captureErasureCuts(this.store)
           : undefined;
-        const application = await (await this.store.tenant(view.server))
-          .tx(async (conn) => {
-            return await applyLinkApplication(
-              conn,
-              'home',
-              record,
-              async () => {
-                const keyCut = await keyChangesCut(conn);
-                const before = await syncStreamHeads(conn);
-                let projectionRevision = 0;
-                if (await current(conn)) {
-                  projectionRevision = await publishAccountAuth(
-                    conn,
-                    view,
-                    record,
-                    cuts,
-                  );
-                }
-                return {
-                  projectionRevision,
-                  result: {
-                    localpart: view.localpart,
-                    cut: view.sourceCut,
-                    revision: view.revision,
-                    publicKeysChanged: await publicKeysChangedAfter(
-                      conn,
-                      keyCut,
-                    ),
-                    inboxChanged:
-                      (await syncStreamHeads(conn)).inbox !== before.inbox,
-                  },
-                };
+        const tenant = await this.store.tenant(view.server);
+        const receipt = await commitLinkApplication(
+          tenant,
+          'home',
+          record,
+          async (conn) => {
+            const keyCut = await keyChangesCut(conn);
+            const before = await syncStreamHeads(conn);
+            let projectionRevision = 0;
+            if (await current(conn)) {
+              projectionRevision = await publishAccountAuth(
+                conn,
+                view,
+                record,
+                cuts,
+              );
+            }
+            return {
+              projectionRevision,
+              result: {
+                localpart: view.localpart,
+                cut: view.sourceCut,
+                revision: view.revision,
+                publicKeysChanged: await publicKeysChangedAfter(
+                  conn,
+                  keyCut,
+                ),
+                inboxChanged:
+                  (await syncStreamHeads(conn)).inbox !== before.inbox,
               },
-            );
-          });
+            };
+          },
+        );
+        const application = matchLinkApplication(
+          tenant,
+          'home',
+          record,
+          receipt,
+        );
         await tenantChangesCommitted(
           this.store,
           view.server,
