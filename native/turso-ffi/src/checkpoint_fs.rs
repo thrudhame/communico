@@ -2,13 +2,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 const FS_NOCOW_FL: libc::c_int = 0x0080_0000;
 const FS_PROJINHERIT_FL: libc::c_int = 0x2000_0000;
-const FIEMAP_FLAG_SYNC: u32 = 1;
 const FIEMAP_EXTENT_LAST: u32 = 1;
 
 // Linux UAPI linux/fiemap.h: the ioctl size describes just the header; the
@@ -46,7 +46,8 @@ fn first_extent(file: &File, start: u64, length: u64) -> io::Result<Option<Exten
         header: Fiemap {
             start,
             length,
-            flags: FIEMAP_FLAG_SYNC,
+            // Read-only discovery: FIEMAP_FLAG_SYNC can write back delayed
+            // allocation before the owning checkpoint has admitted it.
             count: 1,
             ..Fiemap::default()
         },
@@ -132,14 +133,65 @@ pub(crate) struct Probe {
     pub(crate) prepared_nocow: bool,
 }
 
+/// Find the filesystem blocks in a write span which have no mapping at all.
+/// An extent with unproven overwrite semantics is neither coverage nor a hole
+/// that the checkpoint can allocate and punch on abort. Call on a descriptor
+/// whose mapping is stable under the caller's exclusive ownership.
+fn live_holes(file: &File, range: Range<u64>, block: u64) -> io::Result<Vec<Range<u64>>> {
+    if range.is_empty() {
+        return Ok(Vec::new());
+    }
+    let end = range
+        .end
+        .checked_next_multiple_of(block)
+        .filter(|&end| end <= i64::MAX as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid checkpoint range"))?;
+    let mut cursor = range.start / block * block;
+    let mut holes = Vec::new();
+    while cursor < end {
+        let Some(extent) = first_extent(file, cursor, end - cursor)? else {
+            holes.push(cursor..end);
+            break;
+        };
+        let extent_end = extent
+            .logical
+            .checked_add(extent.length)
+            .filter(|&at| at > cursor);
+        if !extent.logical.is_multiple_of(block)
+            || !extent.length.is_multiple_of(block)
+            || extent_end.is_none()
+            || extent.logical >= end
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unusable checkpoint extent geometry",
+            ));
+        }
+        // Accept only written, initialized, unshared extents. LAST merely
+        // reports end of the map; all other flags require backend-specific proof.
+        if extent.physical == 0 || extent.flags & !FIEMAP_EXTENT_LAST != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "checkpoint range contains an unqualified extent",
+            ));
+        }
+        if cursor < extent.logical {
+            holes.push(cursor..extent.logical);
+        }
+        cursor = extent_end.expect("validated extent end");
+    }
+    Ok(holes)
+}
+
 fn written_extent_start(file: &File, length: u64) -> io::Result<Option<u64>> {
-    Ok(first_extent(file, 0, length)?.and_then(|extent| {
-        (extent.logical == 0
-            && extent.length >= length
-            && extent.physical != 0
-            && extent.flags & !FIEMAP_EXTENT_LAST == 0)
-            .then_some(extent.physical)
-    }))
+    match live_holes(file, 0..length, length) {
+        Ok(holes) if holes.is_empty() => {
+            Ok(first_extent(file, 0, length)?.map(|extent| extent.physical))
+        }
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn probe_overwrite(directory: &File, fs_block: u64) -> io::Result<(u64, bool)> {
@@ -449,5 +501,56 @@ mod tests {
                 .physical,
             mapped.physical
         );
+    }
+
+    #[test]
+    fn tsp_checkpoint_ext4_live_coverage_distinguishes_holes_from_unwritten() {
+        let root = Root::new("coverage");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(root.0.join("db"))
+            .unwrap();
+        let geometry = statfs(&file).unwrap();
+        assert_eq!(geometry.f_type, libc::EXT4_SUPER_MAGIC);
+        let block = filesystem_block(&geometry).unwrap();
+        let unit = run_probe(&root.0).unwrap().allocation_unit;
+        file.write_all_at(b"first", 0).unwrap();
+        file.write_all_at(b"last", 3 * unit).unwrap();
+        let unwritten = unit;
+        assert_eq!(
+            unsafe {
+                libc::fallocate(
+                    file.as_raw_fd(),
+                    libc::FALLOC_FL_KEEP_SIZE,
+                    unwritten as i64,
+                    block as i64,
+                )
+            },
+            0
+        );
+        file.sync_all().unwrap();
+        let entry = file.metadata().unwrap();
+        let original = first_extent(&file, unwritten, block).unwrap().unwrap();
+        assert_eq!(
+            live_holes(&file, 2 * unit + 1..3 * unit + 2, block).unwrap(),
+            vec![2 * unit..3 * unit],
+            "written data at the end of an unaligned span is not a hole"
+        );
+        assert!(live_holes(&file, 1..3, block).unwrap().is_empty());
+        assert_eq!(
+            live_holes(&file, unwritten + 1..unwritten + 2, block)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported,
+            "old unwritten reservation must not be converted or punched"
+        );
+        let after = first_extent(&file, unwritten, block).unwrap().unwrap();
+        assert_eq!(
+            (after.physical, after.flags),
+            (original.physical, original.flags)
+        );
+        assert_eq!(file.metadata().unwrap().blocks(), entry.blocks());
     }
 }
