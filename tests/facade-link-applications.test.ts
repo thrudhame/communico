@@ -1,8 +1,16 @@
-import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+  assertThrows,
+} from '@std/assert';
+import { dirname, join } from '@std/path';
 import * as applications from '#engine/tenant/link-applications.ts';
 import { type LinkRecord, recordHash } from '#engine/facade/protocol.ts';
 import type { Conn } from '#engine/store/db.ts';
-import { openStore } from '#engine/store/index.ts';
+import { openStore, type Store } from '#engine/store/index.ts';
+import type { SchemaProvider } from '#engine/store/create.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import {
   captureLinkApplication,
@@ -39,6 +47,91 @@ function seedApplication(
   );
 }
 
+async function withReceiptStore(
+  prefix: string,
+  schema: SchemaProvider,
+  use: (
+    store: Store,
+    reopen: (schema: SchemaProvider) => Promise<Store>,
+  ) => Promise<void>,
+  open = openStore,
+): Promise<void> {
+  await using cleanup = new AsyncDisposableStack();
+  const dir = await Deno.makeTempDir({ prefix });
+  cleanup.defer(() => Deno.remove(dir, { recursive: true }));
+  const options = {
+    // The store's ownership lock is a sibling of its root.
+    dir: join(dir, 'store'),
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  };
+  let store: Store | undefined;
+  async function closeCurrent(): Promise<void> {
+    const current = store;
+    store = undefined;
+    await current?.close();
+  }
+  async function reopen(schema: SchemaProvider): Promise<Store> {
+    await closeCurrent();
+    store = await open(options, { schemas: { tenant: schema } });
+    return store;
+  }
+  cleanup.defer(closeCurrent);
+  await use(await reopen(schema), reopen);
+}
+
+for (const phase of ['open', 'close'] as const) {
+  Deno.test(`tenant receipt fixture removes its directory when ${phase} rejects`, async function checkFixtureCleanup() {
+    const failure = new Error(`receipt fixture ${phase} failed`);
+    let dir: string | undefined;
+    const events: string[] = [];
+    await using safeguard = new AsyncDisposableStack();
+    safeguard.defer(async function removeLeakedDirectory() {
+      if (!dir) return;
+      try {
+        await Deno.remove(dir, { recursive: true });
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+    });
+    const error = await assertRejects(() =>
+      withReceiptStore(
+        'receipt-cleanup-',
+        tenantSchema,
+        function observeUse() {
+          events.push('use');
+          return Promise.resolve();
+        },
+        async function openWithFailure(options, config) {
+          const root = dirname(options.dir);
+          dir = root;
+          events.push('open');
+          if (phase === 'open') throw failure;
+          const store = await openStore(options, config);
+          const close = store.close.bind(store);
+          store.close = async function closeWithFailure() {
+            await close();
+            events.push('close');
+            await Deno.stat(root);
+            throw failure;
+          };
+          return store;
+        },
+      )
+    );
+    assertStrictEquals(error, failure);
+    assertEquals(
+      events,
+      phase === 'open' ? ['open'] : ['open', 'use', 'close'],
+    );
+    const path = dir;
+    assert(path);
+    await assertRejects(() => Deno.stat(path), Deno.errors.NotFound);
+  });
+}
+
 Deno.test('tenant receipt capability requires exact committed owner evidence', async () => {
   const api = applications as Record<string, unknown>;
   assert(
@@ -59,15 +152,7 @@ Deno.test('tenant receipt capability requires exact committed owner evidence', a
     .readLinkApplication as typeof applications.readLinkApplication;
   const match = api
     .matchLinkApplication as typeof applications.matchLinkApplication;
-  const dir = await Deno.makeTempDir({ prefix: 'settled-receipt-' });
-  const store = await openStore({
-    dir,
-    library: './.native/libturso_ffi.so',
-    checkpointlogbytes: 65536,
-    maxopenfiles: 8,
-    idleseconds: 300,
-  }, { schemas: { tenant: tenantSchema } });
-  try {
+  await withReceiptStore('settled-receipt-', tenantSchema, async (store) => {
     const db = await store.tenant('logical.test', { create: true });
     const elsewhere = await store.tenant('elsewhere.test', { create: true });
     const record = {
@@ -149,24 +234,10 @@ Deno.test('tenant receipt capability requires exact committed owner evidence', a
       );
     assertEquals(await capture(), { result, projectionRevision: 0 });
     assertEquals(await read(db, 'local', local), null);
-  } finally {
-    await store.close();
-    await Deno.remove(dir, { recursive: true });
-  }
+  });
 });
 
 Deno.test('tenant link applications: prior schema upgrade, exact immutable receipt, rollback and cold recovery', async () => {
-  const dir = await Deno.makeTempDir({ prefix: 'link-applications-' });
-  const options = {
-    dir,
-    library: './.native/libturso_ffi.so',
-    checkpointlogbytes: 65536,
-    maxopenfiles: 8,
-    idleseconds: 300,
-  };
-  let store = await openStore(options, {
-    schemas: { tenant: historicalTenantSchema(32) },
-  });
   const body = {
     source: 'home',
     incarnation: 'enrollment',
@@ -180,10 +251,10 @@ Deno.test('tenant link applications: prior schema upgrade, exact immutable recei
   };
   const record: LinkRecord = { ...body, hash: recordHash(body) };
   const result = { operationId: 'one' };
-  try {
+  const old = historicalTenantSchema(32);
+  await withReceiptStore('link-applications-', old, async (store, reopen) => {
     await store.tenant('logical.test', { create: true });
-    await store.close();
-    store = await openStore(options, { schemas: { tenant: tenantSchema } });
+    store = await reopen(tenantSchema);
     let db = await store.tenant('logical.test');
     const fresh = await store.tenant('fresh.test', { create: true });
     const sql =
@@ -251,8 +322,7 @@ Deno.test('tenant link applications: prior schema upgrade, exact immutable recei
       Error,
       'changed tenant application result',
     );
-    await store.close();
-    store = await openStore(options, { schemas: { tenant: tenantSchema } });
+    store = await reopen(tenantSchema);
     db = await store.tenant('logical.test');
     const recovered = await readLinkApplication(db, 'home', record);
     assert(recovered);
@@ -264,24 +334,10 @@ Deno.test('tenant link applications: prior schema upgrade, exact immutable recei
       (await db.query('SELECT * FROM facade_link_applications')).length,
       1,
     );
-  } finally {
-    await store.close();
-    await Deno.remove(dir, { recursive: true });
-  }
+  });
 });
 
 Deno.test('tenant projection obligations: exact zero and semantic cuts survive cold replay, legacy retains older pending recovery', async () => {
-  const dir = await Deno.makeTempDir({ prefix: 'link-projection-' });
-  const options = {
-    dir,
-    library: './.native/libturso_ffi.so',
-    checkpointlogbytes: 65536,
-    maxopenfiles: 8,
-    idleseconds: 300,
-  };
-  let store = await openStore(options, {
-    schemas: { tenant: historicalTenantSchema(40) },
-  });
   const identity = {
     source: 'home',
     incarnation: 'enrollment',
@@ -289,7 +345,8 @@ Deno.test('tenant projection obligations: exact zero and semantic cuts survive c
     sequence: 1,
     hash: 'exact',
   };
-  try {
+  const upgrade = historicalTenantSchema(40);
+  await withReceiptStore('link-projection-', upgrade, async (store, reopen) => {
     let db = await store.tenant('logical.test', { create: true });
     const old = await db.tx(recordTenantProjection);
     await db.execute(
@@ -304,8 +361,7 @@ Deno.test('tenant projection obligations: exact zero and semantic cuts survive c
         '{"legacy":true}',
       ],
     );
-    await store.close();
-    store = await openStore(options, { schemas: { tenant: tenantSchema } });
+    store = await reopen(tenantSchema);
     db = await store.tenant('logical.test');
     const fresh = { ...identity, sequence: 2, hash: 'fresh' };
     const semantic = { ...identity, sequence: 3, hash: 'semantic' };
@@ -351,8 +407,7 @@ Deno.test('tenant projection obligations: exact zero and semantic cuts survive c
       old,
       'legacy capture retains the upgrade cut, not later work',
     );
-    await store.close();
-    store = await openStore(options, { schemas: { tenant: tenantSchema } });
+    store = await reopen(tenantSchema);
     db = await store.tenant('logical.test');
     for (
       const [record, expected] of [[fresh, 0], [
@@ -385,8 +440,5 @@ Deno.test('tenant projection obligations: exact zero and semantic cuts survive c
       Error,
       'changed tenant application result',
     );
-  } finally {
-    await store.close();
-    await Deno.remove(dir, { recursive: true });
-  }
+  });
 });
