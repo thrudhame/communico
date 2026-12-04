@@ -440,6 +440,22 @@ export class Store implements StartupStore {
   }
 }
 
+// Product decision pending: keep a capability miss advisory until the facade
+// policy for existing stores without an in-place backend is decided. A
+// deferred probe is capacity pressure, not evidence of filesystem support.
+function decideUnavailableCheckpointFilesystem(
+  result: import('./ffi.ts').CheckpointFilesystem,
+): void {
+  if ('deferred' in result) return;
+  if ('unavailable' in result) {
+    console.warn(`Managed Store checkpoint filesystem: ${result.unavailable}`);
+  } else if (!result.inPlace) {
+    console.warn(
+      'Managed Store checkpoint filesystem: overwrite was not in place',
+    );
+  }
+}
+
 export async function openStore(
   config: StoreConfig,
   options: {
@@ -467,6 +483,12 @@ export async function openStore(
     await sweep(join(config.dir, 'tenants'), options.capacityOwner);
     if (options.capacityOwner) {
       await options.capacityOwner.ensureDirectory(config.dir, 0o700);
+      decideUnavailableCheckpointFilesystem(
+        await options.capacityOwner.prepareCheckpointFilesystem(
+          config.dir,
+          ffi,
+        ),
+      );
       restoreScratch = await routeStoreScratch(
         config.dir,
         options.capacityOwner,

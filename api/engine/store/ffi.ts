@@ -51,7 +51,10 @@ type OwnedCheckpoint =
 
 export type CheckpointFilesystem =
   | { allocationUnit: number; inPlace: boolean; preparedNoCow: boolean }
-  | { unavailable: string };
+  | { unavailable: string }
+  | { deferred: string };
+
+type CheckpointFilesystemPlan = { bytes: number; plan: string };
 
 const definitions = {
   ffi_open: { parameters: ['buffer'], result: 'pointer', nonblocking: true },
@@ -60,8 +63,8 @@ const definitions = {
     result: 'pointer',
     nonblocking: true,
   },
-  ffi_checkpoint_filesystem: {
-    parameters: ['buffer'],
+  ffi_checkpoint_filesystem_probe: {
+    parameters: ['buffer', 'buffer'],
     result: 'pointer',
     nonblocking: true,
   },
@@ -407,9 +410,15 @@ export class Turso {
     );
   }
 
-  checkpointFilesystem(root: string): Promise<CheckpointFilesystem> {
+  checkpointFilesystem(
+    root: string,
+    plan = '',
+  ): Promise<CheckpointFilesystem | CheckpointFilesystemPlan> {
     return this.value(() =>
-      this.library.symbols.ffi_checkpoint_filesystem(bytes(root))
+      this.library.symbols.ffi_checkpoint_filesystem_probe(
+        bytes(root),
+        bytes(plan),
+      )
     );
   }
 }

@@ -7,6 +7,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 const FS_NOCOW_FL: libc::c_int = 0x0080_0000;
+const FS_PROJINHERIT_FL: libc::c_int = 0x2000_0000;
 const FIEMAP_FLAG_SYNC: u32 = 1;
 const FIEMAP_EXTENT_LAST: u32 = 1;
 
@@ -167,23 +168,113 @@ fn probe_overwrite(directory: &File, fs_block: u64) -> io::Result<(u64, bool)> {
     Ok((unit, in_place && data.iter().all(|&byte| byte == 0xa7)))
 }
 
-pub(crate) fn probe_checkpoint_directory(path: &Path) -> io::Result<Probe> {
-    let directory = directory(path)?;
-    let geometry = statfs(&directory)?;
-    let prepared_nocow = if geometry.f_type == libc::BTRFS_SUPER_MAGIC {
-        prepare_nocow_directory(&directory)?
-    } else {
-        false
-    };
-    let block = geometry
-        .f_bsize
-        .try_into()
+pub(crate) struct ProbePlan {
+    pub(crate) bytes: u64,
+    device: u64,
+    inode: u64,
+    block: u64,
+    btrfs: bool,
+}
+
+impl ProbePlan {
+    pub(crate) fn encode(&self) -> String {
+        serde_json::json!([self.bytes, self.device, self.inode, self.block, self.btrfs]).to_string()
+    }
+
+    pub(crate) fn decode(encoded: &str) -> Option<Self> {
+        let (bytes, device, inode, block, btrfs) = serde_json::from_str(encoded).ok()?;
+        Some(Self {
+            bytes,
+            device,
+            inode,
+            block,
+            btrfs,
+        })
+    }
+}
+
+fn filesystem_block(geometry: &libc::statfs) -> io::Result<u64> {
+    u64::try_from(geometry.f_bsize)
         .ok()
-        .filter(|&bytes| bytes > 0)
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid filesystem block size")
-        })?;
-    let (allocation_unit, in_place) = probe_overwrite(&directory, block)?;
+        .filter(|bytes| bytes.is_power_of_two())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid filesystem block size"))
+}
+
+fn ext4_probe_bytes(block: u64, free_blocks: u64, project_inherit: bool) -> u64 {
+    // EXT4_MAX_CLUSTER_LOG_SIZE in fs/ext4/ext4.h. A project quota can clamp
+    // f_bfree in filesystem blocks rather than clusters. Without that clamp,
+    // ext4_statfs reports a multiple of its (power of two) cluster ratio.
+    // The lowest set bit is an upper bound, not the measured allocation unit.
+    const MAX_CLUSTER: u64 = 1 << 30;
+    if project_inherit || free_blocks == 0 {
+        MAX_CLUSTER
+    } else {
+        (free_blocks & free_blocks.wrapping_neg())
+            .saturating_mul(block)
+            .min(MAX_CLUSTER)
+    }
+}
+
+pub(crate) fn checkpoint_probe_plan(path: &Path) -> io::Result<ProbePlan> {
+    let dir = directory(path)?;
+    let geometry = statfs(&dir)?;
+    let block = filesystem_block(&geometry)?;
+    let bytes = match geometry.f_type {
+        libc::EXT4_SUPER_MAGIC => ext4_probe_bytes(
+            block,
+            geometry.f_bfree,
+            inode_flags(dir.as_raw_fd())? & FS_PROJINHERIT_FL != 0,
+        ),
+        // The sentinel writes at most one sector of a fresh inode. Btrfs
+        // reports its sector size as f_bsize; this is not a guarantee about
+        // its private metadata pools or live overwrite behavior.
+        libc::BTRFS_SUPER_MAGIC => block,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no bounded checkpoint probe for this filesystem",
+            ))
+        }
+    };
+    let entry = dir.metadata()?;
+    Ok(ProbePlan {
+        bytes,
+        device: entry.dev(),
+        inode: entry.ino(),
+        block,
+        btrfs: geometry.f_type == libc::BTRFS_SUPER_MAGIC,
+    })
+}
+
+pub(crate) fn probe_checkpoint_directory(path: &Path, plan: ProbePlan) -> io::Result<Probe> {
+    let dir = directory(path)?;
+    let entry = dir.metadata()?;
+    let geometry = statfs(&dir)?;
+    let expected_type = if plan.btrfs {
+        libc::BTRFS_SUPER_MAGIC
+    } else {
+        libc::EXT4_SUPER_MAGIC
+    };
+    if (
+        entry.dev(),
+        entry.ino(),
+        geometry.f_type,
+        filesystem_block(&geometry)?,
+    ) != (plan.device, plan.inode, expected_type, plan.block)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "checkpoint probe root changed after planning",
+        ));
+    }
+    let prepared_nocow = plan.btrfs && prepare_nocow_directory(&dir)?;
+    let (allocation_unit, in_place) = probe_overwrite(&dir, plan.block)?;
+    if allocation_unit > plan.bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "checkpoint probe exceeded its filesystem allocation bound",
+        ));
+    }
     Ok(Probe {
         allocation_unit,
         in_place,
@@ -230,6 +321,33 @@ mod tests {
         }
     }
 
+    fn run_probe(path: &Path) -> io::Result<Probe> {
+        probe_checkpoint_directory(path, checkpoint_probe_plan(path)?)
+    }
+
+    #[test]
+    fn tsp_checkpoint_bootstrap_ext4_bound_uses_clusters_not_statfs_blocks() {
+        assert_eq!(ext4_probe_bytes(4096, 16 * 5, false), 65536);
+        assert_eq!(ext4_probe_bytes(4096, 16 * 4, false), 262144);
+        assert_eq!(ext4_probe_bytes(4096, 33, false), 4096);
+        assert_eq!(ext4_probe_bytes(4096, 33, true), 1 << 30);
+        assert_eq!(ext4_probe_bytes(4096, 0, false), 1 << 30);
+    }
+
+    #[test]
+    fn tsp_checkpoint_probe_rejects_a_replaced_root() {
+        let first = Root::new("planned");
+        let second = Root::new("replacement");
+        let plan = ProbePlan::decode(&checkpoint_probe_plan(&first.0).unwrap().encode()).unwrap();
+        assert_eq!(
+            probe_checkpoint_directory(&second.0, plan)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read_dir(&second.0).unwrap().count(), 0);
+    }
+
     #[test]
     fn tsp_checkpoint_ext4_measures_and_overwrites_without_a_path() {
         let root = Root::new("measure");
@@ -238,7 +356,7 @@ mod tests {
         if geometry.f_type != libc::EXT4_SUPER_MAGIC {
             return;
         }
-        let observed = probe_checkpoint_directory(&root.0).unwrap();
+        let observed = run_probe(&root.0).unwrap();
         let expected = std::env::var("TSP_EXPECT_EXT4_UNIT")
             .ok()
             .map_or(geometry.f_bsize as u64, |bytes| bytes.parse().unwrap());
@@ -256,7 +374,7 @@ mod tests {
             return;
         }
         assert_eq!(statfs(&dir).unwrap().f_type, libc::BTRFS_SUPER_MAGIC);
-        let observed = probe_checkpoint_directory(&root.0).unwrap();
+        let observed = run_probe(&root.0).unwrap();
         assert!(
             observed.prepared_nocow,
             "empty Btrfs root did not acquire NOCOW"
@@ -270,7 +388,7 @@ mod tests {
         fs::create_dir(&child).unwrap();
         let file = File::create_new(child.join("db")).unwrap();
         assert_ne!(inode_flags(file.as_raw_fd()).unwrap() & FS_NOCOW_FL, 0);
-        assert!(!probe_checkpoint_directory(&root.0).unwrap().prepared_nocow);
+        assert!(!run_probe(&root.0).unwrap().prepared_nocow);
     }
 
     #[test]
@@ -285,7 +403,7 @@ mod tests {
         file.write_all_at(b"old", 0).unwrap();
         let old_dir_flags = inode_flags(dir.as_raw_fd()).unwrap();
         let old_file_flags = inode_flags(file.as_raw_fd()).unwrap();
-        let observed = probe_checkpoint_directory(&root.0).unwrap();
+        let observed = run_probe(&root.0).unwrap();
         assert!(!observed.prepared_nocow && !observed.in_place);
         assert_eq!(inode_flags(dir.as_raw_fd()).unwrap(), old_dir_flags);
         assert_eq!(inode_flags(file.as_raw_fd()).unwrap(), old_file_flags);

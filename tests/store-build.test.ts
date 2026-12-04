@@ -62,12 +62,17 @@ Deno.test('store build: checkpoint filesystem probe uses the native ABI', async 
   const dir = await Deno.makeTempDir();
   const ffi = new Turso('./.native/libturso_ffi.so');
   try {
-    const probe = await ffi.checkpointFilesystem(dir);
-    if ('unavailable' in probe) {
-      assert(probe.unavailable.length > 0);
-    } else {
-      assert(probe.allocationUnit > 0);
+    const plan = await ffi.checkpointFilesystem(dir);
+    if ('plan' in plan) {
+      assert(plan.bytes > 0);
+      assertEquals(await Array.fromAsync(Deno.readDir(dir)), []);
+      const probe = await ffi.checkpointFilesystem(dir, plan.plan);
+      assert('allocationUnit' in probe, JSON.stringify(probe));
+      assert(probe.allocationUnit > 0 && probe.allocationUnit <= plan.bytes);
       assertEquals(typeof probe.inPlace, 'boolean');
+    } else {
+      assert('unavailable' in plan, JSON.stringify(plan));
+      assert(plan.unavailable.length > 0);
     }
     assertEquals(await Array.fromAsync(Deno.readDir(dir)), []);
   } finally {

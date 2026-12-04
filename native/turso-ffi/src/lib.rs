@@ -357,16 +357,32 @@ pub unsafe extern "C" fn ffi_quota_enforced(path: *const c_char) -> *mut c_char 
 /// Probe the root of an exclusively owned managed Store before creating any
 /// children. A probe failure is advisory here, not a Store startup error.
 #[no_mangle]
-pub unsafe extern "C" fn ffi_checkpoint_filesystem(path: *const c_char) -> *mut c_char {
-    reply(|| Ok(checkpoint_filesystem(Path::new(&text(path)?))))
+pub unsafe extern "C" fn ffi_checkpoint_filesystem_probe(
+    path: *const c_char,
+    plan: *const c_char,
+) -> *mut c_char {
+    reply(|| Ok(checkpoint_filesystem(Path::new(&text(path)?), &text(plan)?)))
 }
 
-fn checkpoint_filesystem(_root: &Path) -> Json {
+fn checkpoint_filesystem(_root: &Path, _plan: &str) -> Json {
     #[cfg(target_os = "linux")]
     {
-        return match checkpoint_fs::probe_checkpoint_directory(_root) {
+        // Keep the descriptor identity opaque to JavaScript (u64 inodes).
+        if _plan.is_empty() {
+            return match checkpoint_fs::checkpoint_probe_plan(_root) {
+                Ok(plan) => json!({"bytes": plan.bytes, "plan": plan.encode()}),
+                Err(error) => json!({"unavailable": error.to_string()}),
+            };
+        }
+        let Some(plan) = checkpoint_fs::ProbePlan::decode(_plan) else {
+            return json!({"unavailable": "invalid checkpoint probe plan"});
+        };
+        return match checkpoint_fs::probe_checkpoint_directory(_root, plan) {
             Ok(probe) => json!({"allocationUnit": probe.allocation_unit,
                 "inPlace": probe.in_place, "preparedNoCow": probe.prepared_nocow}),
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => {
+                json!({"deferred": error.to_string()})
+            }
             Err(error) => json!({"unavailable": error.to_string()}),
         };
     }

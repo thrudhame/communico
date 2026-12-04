@@ -9,6 +9,7 @@ import { type BigIntStats, lstatSync } from 'node:fs';
 import { dirname, join, relative, resolve, SEPARATOR } from '@std/path';
 import { databaseFiles } from '#engine/store/layout.ts';
 import { abortable } from '#engine/net/abort.ts';
+import type { CheckpointFilesystem, Turso } from './ffi.ts';
 import {
   type Allocation,
   CapacityLedger,
@@ -136,6 +137,7 @@ export class Capacity {
   private readonly checkpointFailures = new Map<string, string>();
   private scratchRoot?: string;
   private scratchObservedPeakBytes = 0;
+  private checkpointBackend?: CheckpointFilesystem;
 
   constructor(
     private readonly roots: readonly string[],
@@ -486,6 +488,44 @@ export class Capacity {
     );
   }
 
+  get checkpointFilesystem(): CheckpointFilesystem | undefined {
+    return this.checkpointBackend;
+  }
+
+  async prepareCheckpointFilesystem(
+    root: string,
+    ffi: Turso,
+  ): Promise<CheckpointFilesystem> {
+    const plan = await ffi.checkpointFilesystem(root);
+    if (!('plan' in plan)) return this.checkpointBackend = plan;
+    let lease: Reservation;
+    try {
+      // The unnamed inode is invisible to inventory until close. A real claim
+      // covers the data allocation and the normal single native inode charge.
+      // Optional qualification must not use startup's software-budget bypass.
+      lease = await this.tryClaim(
+        root,
+        nativeFootprint(1, plan.bytes, false),
+        false,
+        storageHold(),
+        undefined,
+        true,
+      );
+    } catch (error) {
+      if (!(error instanceof StoragePressureError)) throw error;
+      return this.checkpointBackend = { deferred: error.message };
+    }
+    try {
+      const result = await ffi.checkpointFilesystem(root, plan.plan);
+      if ('plan' in result) {
+        throw new Error('native checkpoint probe did not run');
+      }
+      return this.checkpointBackend = result;
+    } finally {
+      lease.release();
+    }
+  }
+
   private async claim(
     path: string,
     footprint: Footprint,
@@ -534,6 +574,7 @@ export class Capacity {
     publication: boolean,
     hold: () => () => void,
     signal?: AbortSignal,
+    opportunistic = false,
   ): Promise<NativeReservation> {
     const startup = this.startup.getStore();
     const result = this.lane.then(async () => {
@@ -602,7 +643,7 @@ export class Capacity {
       const data = work + undoBytes;
       const needs = data + metadata;
       const budgetRemaining = () => {
-        if (startup?.active && !publication) return Infinity;
+        if (startup?.active && !publication && !opportunistic) return Infinity;
         const used = explicit
           ? this.accountedBytes()
           : this.ledger.used(device);
@@ -619,6 +660,7 @@ export class Capacity {
       if (this.checkpointActive) throw busy();
       let local = this.claimsByDevice.get(device);
       if (physical > 0 || software > 0 || inodes > 0) {
+        if (opportunistic) throw new StoragePressureError();
         const eligible = this.reclaimable();
         const here = eligible.filter((entry) => entry.device === device);
         const blocks = (entries: Reclaimable[]) =>
