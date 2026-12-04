@@ -68,10 +68,25 @@ index 0ed6da91f..a9d8976da 100644
  }
  
 diff --git a/core/io/mod.rs b/core/io/mod.rs
-index 10b759333..306052cec 100644
+index 10b759333..8af94ab73 100644
 --- a/core/io/mod.rs
 +++ b/core/io/mod.rs
-@@ -421,6 +421,27 @@ impl Default for OpenFlags {
+@@ -199,6 +199,14 @@ pub trait File: Send + Sync {
+     fn size(&self) -> Result<u64>;
+     fn truncate(&self, len: u64, c: Completion) -> Result<Completion>;
+ 
++    /// Only a synchronous backend may expose its actual open file to an
++    /// embedding-owned checkpoint lease. Share the descriptor's lifetime;
++    /// reopening the path or closing a dup can break POSIX lock ownership.
++    #[cfg(target_os = "linux")]
++    fn checkpoint_descriptor(&self) -> Option<Arc<std::fs::File>> {
++        None
++    }
++
+     /// Optional method implemented by the IO which supports "partial" files (e.g. file with "holes")
+     /// This method is used in sync engine only for now (in partial sync mode) and never used in the core database code
+     ///
+@@ -421,6 +429,30 @@ impl Default for OpenFlags {
      }
  }
  
@@ -80,6 +95,9 @@ index 10b759333..306052cec 100644
 +/// successful submissions return terminal completions, and failed submissions
 +/// leave no IO outstanding. Scoping the lease does not authorize other SQL.
 +pub trait CheckpointLease: Send + Sync {
++    /// Capture/qualify the live WAL under its writer or checkpoint guard,
++    /// before any reservation or discard can change its physical entry.
++    fn begin_wal(&self, file: &dyn File) -> Result<()>;
 +    /// Authorize a reversible WAL write before issuing it.
 +    fn authorize_wal_write(&self, file: &dyn File, offset: u64, len: u64) -> Result<()>;
 +    /// Back all final WAL writes before any commit marker can be issued.
@@ -93,13 +111,13 @@ index 10b759333..306052cec 100644
 +        final_size: u64,
 +    ) -> Result<()>;
 +    /// Restore attempt-only allocations, including a partial reservation.
-+    fn abort_backfill(&self) -> Result<()>;
++    fn abort_reservations(&self) -> Result<()>;
 +}
 +
  pub trait IO: Clock + Send + Sync {
      fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>>;
  
-@@ -436,6 +457,12 @@ pub trait IO: Clock + Send + Sync {
+@@ -436,6 +468,12 @@ pub trait IO: Clock + Send + Sync {
          false
      }
  
@@ -112,7 +130,7 @@ index 10b759333..306052cec 100644
      fn step(&self) -> Result<()> {
          Ok(())
      }
-@@ -554,30 +581,55 @@ impl<'a> WriteBatch<'a> {
+@@ -554,30 +592,55 @@ impl<'a> WriteBatch<'a> {
              .sum()
      }
  
@@ -182,7 +200,7 @@ index 10b759333..306052cec 100644
      /// Returns the file for fsync after writes complete.
      #[inline]
      pub const fn file(&self) -> &Arc<dyn File> {
-@@ -585,6 +637,25 @@ impl<'a> WriteBatch<'a> {
+@@ -585,6 +648,25 @@ impl<'a> WriteBatch<'a> {
      }
  }
  
@@ -208,6 +226,69 @@ index 10b759333..306052cec 100644
  pub type BufferData = Pin<Box<[u8]>>;
  
  #[derive(Clone)]
+diff --git a/core/io/unix.rs b/core/io/unix.rs
+index 43a904c55..4889b0e9c 100644
+--- a/core/io/unix.rs
++++ b/core/io/unix.rs
+@@ -61,7 +61,7 @@ impl IO for UnixIO {
+ 
+         #[allow(clippy::arc_with_non_send_sync)]
+         let unix_file = Arc::new(UnixFile {
+-            file,
++            file: Arc::new(file),
+             path: path.to_string(),
+         });
+         if std::env::var(common::ENV_DISABLE_FILE_LOCK).is_err()
+@@ -84,7 +84,7 @@ impl IO for UnixIO {
+ }
+ 
+ pub struct UnixFile {
+-    file: std::fs::File,
++    file: Arc<std::fs::File>,
+     path: String,
+ }
+ 
+@@ -275,6 +275,11 @@ pub(crate) fn unix_shared_wal_map(
+ }
+ 
+ impl File for UnixFile {
++    #[cfg(target_os = "linux")]
++    fn checkpoint_descriptor(&self) -> Option<Arc<std::fs::File>> {
++        Some(self.file.clone())
++    }
++
+     fn lock_file(&self, exclusive: bool) -> Result<()> {
+         let fd = self.file.as_fd();
+         // F_SETLK is a non-blocking lock. The lock will be released when the file is closed
+@@ -595,6 +600,28 @@ mod tests {
+         common::tests::test_multiple_processes_cannot_open_file(UnixIO::new);
+     }
+ 
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn tsp_checkpoint_descriptor_pins_the_open_inode() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("db");
++        std::fs::write(&path, b"entry").unwrap();
++        let file = UnixIO::new()
++            .unwrap()
++            .open_file(path.to_str().unwrap(), OpenFlags::NoLock, false)
++            .unwrap();
++        let descriptor = file.checkpoint_descriptor().unwrap();
++        let again = file.checkpoint_descriptor().unwrap();
++        assert!(Arc::ptr_eq(&descriptor, &again));
++        let held = dir.path().join("held");
++        std::fs::rename(&path, &held).unwrap();
++        std::fs::write(&path, b"replacement").unwrap();
++        descriptor.set_len(0).unwrap();
++        assert_eq!(file.size().unwrap(), 0);
++        assert_eq!(std::fs::metadata(held).unwrap().len(), 0);
++        assert_eq!(std::fs::read(path).unwrap(), b"replacement");
++    }
++
+     #[test]
+     fn test_shared_wal_map_supports_unaligned_logical_offset() {
+         let file = tempfile::NamedTempFile::new().unwrap();
 diff --git a/core/mvcc/database/checkpoint_state_machine.rs b/core/mvcc/database/checkpoint_state_machine.rs
 index cb469c237..e3e9bc2d2 100644
 --- a/core/mvcc/database/checkpoint_state_machine.rs
@@ -585,7 +666,7 @@ index cb469c237..e3e9bc2d2 100644
          checkpoint.durable_txid_max_new = 5;
  
 diff --git a/core/mvcc/database/tests.rs b/core/mvcc/database/tests.rs
-index 04cfc4cd0..46732087b 100644
+index 04cfc4cd0..ef36021d6 100644
 --- a/core/mvcc/database/tests.rs
 +++ b/core/mvcc/database/tests.rs
 @@ -1659,12 +1659,15 @@ impl MvccTestDbNoConn {
@@ -605,7 +686,7 @@ index 04cfc4cd0..46732087b 100644
          println!("path: {}", path.as_os_str().to_str().unwrap());
          let db = Database::open_file_with_flags(
              io,
-@@ -2540,6 +2543,667 @@ fn abandoned_journal_mode_checkpoint_releases_pager_transaction_and_lock() {
+@@ -2540,6 +2543,691 @@ fn abandoned_journal_mode_checkpoint_releases_pager_transaction_and_lock() {
      conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
  }
  
@@ -874,6 +955,7 @@ index 04cfc4cd0..46732087b 100644
 +
 +#[derive(Default)]
 +struct CheckpointProbeLease {
++    wal_entries: AtomicU64,
 +    wal_bytes: AtomicU64,
 +    refuse_wal: AtomicBool,
 +    aborted: AtomicBool,
@@ -881,9 +963,16 @@ index 04cfc4cd0..46732087b 100644
 +    backfill_reservations: AtomicU64,
 +    main_reservation: std::sync::Mutex<Option<(Arc<dyn crate::io::File>, u64)>>,
 +    fail_backfill: AtomicBool,
++    wal_path: Option<String>,
++    wal_bytes_at_abort: AtomicU64,
 +}
 +
 +impl crate::io::CheckpointLease for CheckpointProbeLease {
++    fn begin_wal(&self, _: &dyn crate::io::File) -> Result<()> {
++        self.wal_entries.fetch_add(1, Ordering::SeqCst);
++        Ok(())
++    }
++
 +    fn authorize_wal_write(&self, _: &dyn crate::io::File, _: u64, len: u64) -> Result<()> {
 +        if self.refuse_wal.load(Ordering::SeqCst) {
 +            return Err(LimboError::DatabaseFull);
@@ -923,8 +1012,12 @@ index 04cfc4cd0..46732087b 100644
 +        Ok(())
 +    }
 +
-+    fn abort_backfill(&self) -> Result<()> {
++    fn abort_reservations(&self) -> Result<()> {
 +        self.aborted.store(true, Ordering::SeqCst);
++        if let Some(path) = &self.wal_path {
++            self.wal_bytes_at_abort
++                .store(std::fs::metadata(path).unwrap().len(), Ordering::SeqCst);
++        }
 +        if let Some((file, original)) = self.main_reservation.lock().unwrap().take() {
 +            let c = file.truncate(original, Completion::new_trunc(|_| {}))?;
 +            assert!(c.succeeded());
@@ -995,7 +1088,10 @@ index 04cfc4cd0..46732087b 100644
 +    let path = db.path.as_ref().unwrap();
 +    let main_before = std::fs::read(path).unwrap();
 +    let wal = format!("{path}-wal");
-+    let lease = Arc::new(CheckpointProbeLease::default());
++    let lease = Arc::new(CheckpointProbeLease {
++        wal_path: Some(wal.clone()),
++        ..CheckpointProbeLease::default()
++    });
 +    lease.fail_backfill.store(true, Ordering::SeqCst);
 +    *io.1.lock() = Some(lease.clone());
 +    assert!(matches!(
@@ -1011,6 +1107,10 @@ index 04cfc4cd0..46732087b 100644
 +        "final WAL wasn't authorized before refusal"
 +    );
 +    assert!(lease.aborted.load(Ordering::SeqCst));
++    assert!(
++        lease.wal_bytes_at_abort.load(Ordering::SeqCst) > 0,
++        "WAL suffix discarded before reservation rollback"
++    );
 +    assert_eq!(
 +        std::fs::metadata(&wal).unwrap().len(),
 +        0,
@@ -1254,6 +1354,11 @@ index 04cfc4cd0..46732087b 100644
 +    assert_eq!(lease.wal_bytes.load(Ordering::SeqCst), 0);
 +    assert_eq!(lease.final_wal.load(Ordering::SeqCst), 0);
 +    assert_eq!(
++        lease.wal_entries.load(Ordering::SeqCst),
++        1,
++        "existing committed WAL was retired without qualifying the descriptor"
++    );
++    assert_eq!(
 +        lease.backfill_reservations.load(Ordering::SeqCst),
 +        1,
 +        "existing committed WAL was backfilled without reserving coverage"
@@ -1389,7 +1494,7 @@ index f3b54dfd4..01130c662 100644
      fn read_header(&self, c: Completion) -> Result<Completion> {
          self.file.pread(0, c)
 diff --git a/core/storage/pager.rs b/core/storage/pager.rs
-index 72c4550bd..5cdf328b6 100644
+index 72c4550bd..c78ca6f9d 100644
 --- a/core/storage/pager.rs
 +++ b/core/storage/pager.rs
 @@ -5,7 +5,7 @@ use crate::io::FileSyncType;
@@ -1480,7 +1585,7 @@ index 72c4550bd..5cdf328b6 100644
                          sync_mode,
                          connection.get_data_sync_retry(),
                      ));
-@@ -3461,6 +3500,156 @@ impl Pager {
+@@ -3461,6 +3500,182 @@ impl Pager {
          }
      }
  
@@ -1494,6 +1599,9 @@ index 72c4550bd..5cdf328b6 100644
 +            boundary,
 +            marker_submitted: false,
 +        });
++        if let Some(lease) = self.checkpoint_lease() {
++            lease.begin_wal(wal.wal_file()?.as_ref())?;
++        }
 +        Ok(())
 +    }
 +
@@ -1551,11 +1659,19 @@ index 72c4550bd..5cdf328b6 100644
 +        Ok(OwnedBackfill { final_pages, pages })
 +    }
 +
-+    pub(crate) fn prepare_owned_backfill(&self, frames: &mut Vec<(u64, u64)>) -> Result<()> {
++    pub(crate) fn prepare_owned_backfill(
++        &self,
++        wal: &dyn Wal,
++        frames: &mut Vec<(u64, u64)>,
++    ) -> Result<()> {
 +        let Some(lease) = self.checkpoint_lease() else {
 +            return Ok(());
 +        };
-+        if self.owned_backfill.read().is_none() && !frames.is_empty() {
++        if self.owned_backfill.read().is_none() {
++            lease.begin_wal(wal.wal_file()?.as_ref())?;
++            if frames.is_empty() {
++                return Ok(());
++            }
 +            // No new pager commit: the committed WAL view, not physical EOF,
 +            // supplies the final size. The WAL checkpoint guard is already held.
 +            let final_pages = self
@@ -1569,7 +1685,11 @@ index 72c4550bd..5cdf328b6 100644
 +            let coverage = match coverage {
 +                Ok(coverage) => coverage,
 +                Err(err) => {
-+                    lease.abort_backfill()?;
++                    if let Err(cleanup) = lease.abort_reservations() {
++                        return Err(LimboError::CheckpointFailed(format!(
++                            "{err}; checkpoint reservation rollback failed: {cleanup}"
++                        )));
++                    }
 +                    return Err(err);
 +                }
 +            };
@@ -1621,11 +1741,22 @@ index 72c4550bd..5cdf328b6 100644
 +                Ok(())
 +            }
 +            Some(write) => {
-+                let reclaim_wal = wal.reclaim_checkpoint_wal(write.boundary);
-+                let reclaim_db = self
++                // The lease can have dirtied entry holes before ever allowing
++                // Turso to write, and its physical entry can exceed the last
++                // committed frame. Restore its backing before dropping the
++                // logical suffix; doing this in reverse can regrow that suffix.
++                let reservations = self
 +                    .checkpoint_lease()
-+                    .map_or(Ok(()), |lease| lease.abort_backfill());
-+                reclaim_wal.and(reclaim_db)
++                    .map_or(Ok(()), |lease| lease.abort_reservations());
++                let suffix = wal.reclaim_checkpoint_wal(write.boundary);
++                if reservations.is_err() || suffix.is_err() {
++                    wal.fence_checkpoint_recovery();
++                    Err(LimboError::CheckpointFailed(format!(
++                        "checkpoint cleanup unresolved: reservations={reservations:?}, WAL={suffix:?}"
++                    )))
++                } else {
++                    Ok(())
++                }
 +            }
 +            _ => Ok(()),
 +        };
@@ -1637,7 +1768,7 @@ index 72c4550bd..5cdf328b6 100644
      #[instrument(skip_all, level = Level::DEBUG)]
      pub fn rollback_tx(&self, connection: &Connection) {
          if connection.is_nested_stmt() {
-@@ -4215,7 +4404,7 @@ impl Pager {
+@@ -4215,7 +4430,7 @@ impl Pager {
                                  // IO we transition through `PreparingWalStart` /
                                  // `PreparingWalFinish` and yield rather than block,
                                  // carrying the pinned `pages` across each yield.
@@ -1646,7 +1777,7 @@ index 72c4550bd..5cdf328b6 100644
                                      Some(c) => {
                                          *self.spill_state.write() = SpillState::PreparingWalStart {
                                              pages,
-@@ -4353,7 +4542,15 @@ impl Pager {
+@@ -4353,7 +4568,15 @@ impl Pager {
                  Ok(p.to_page())
              })
              .collect::<Result<Vec<_>>>()?;
@@ -1663,7 +1794,7 @@ index 72c4550bd..5cdf328b6 100644
  
          if c.succeeded() {
              // Synchronous completion, WAL tags already set by callback.
-@@ -4513,7 +4710,7 @@ impl Pager {
+@@ -4513,7 +4736,7 @@ impl Pager {
              match state {
                  CommitState::PrepareWal => {
                      let page_sz = self.get_page_size_unchecked();
@@ -1672,7 +1803,7 @@ index 72c4550bd..5cdf328b6 100644
                      let Some(c) = c else {
                          self.commit_info.write().state = CommitState::GetDbSize;
                          continue;
-@@ -4666,8 +4863,49 @@ impl Pager {
+@@ -4666,8 +4889,49 @@ impl Pager {
                      for prepared in &commit_info.prepared_frames {
                          batch.writev(prepared.offset, &prepared.bufs);
                      }
@@ -1723,7 +1854,7 @@ index 72c4550bd..5cdf328b6 100644
                      commit_info.group = Some(group);
                      commit_info.completion_group = None;
                      commit_info.state = CommitState::WaitWrites;
-@@ -4681,9 +4919,8 @@ impl Pager {
+@@ -4681,9 +4945,8 @@ impl Pager {
                      if !writes.succeeded() {
                          commit_info.completion_group = None;
                          commit_info.prepared_frames.clear();
@@ -1767,7 +1898,7 @@ index 27aacd3c7..2a53187d9 100644
          group.add(&c);
      }
 diff --git a/core/storage/wal.rs b/core/storage/wal.rs
-index cf8bc7389..ade143926 100644
+index cf8bc7389..159d88469 100644
 --- a/core/storage/wal.rs
 +++ b/core/storage/wal.rs
 @@ -60,6 +60,36 @@ pub struct RollbackTo {
@@ -2160,7 +2291,7 @@ index cf8bc7389..ade143926 100644
                          .coordination
                          .iter_latest_frames(oc_min_frame, oc_max_frame);
 +                    if restart_after_db_sync {
-+                        pager.prepare_owned_backfill(&mut to_checkpoint)?;
++                        pager.prepare_owned_backfill(self, &mut to_checkpoint)?;
 +                    }
                      // sort by frame_id for read locality
                      to_checkpoint.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
