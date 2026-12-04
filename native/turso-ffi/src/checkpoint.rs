@@ -164,6 +164,18 @@ impl Observer {
         *self.open_limit.lock().unwrap() = grant;
     }
 
+    fn check_checkpoint_create(&self, _path: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if owned::forbids_create(self) {
+            fs::symlink_metadata(_path).map_err(|error| {
+                turso_core::LimboError::CheckpointFailed(format!(
+                    "checkpoint cannot create sidecar: {error}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
     fn check_create(&self, path: &str) -> Result<()> {
         if !fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
             return Ok(());
@@ -206,6 +218,247 @@ impl Drop for Measurement<'_> {
 // intact. Only paths of this database may contribute to its checkpoint peak.
 pub struct ObservedIo(pub PlatformIO, pub Arc<Observer>);
 
+#[cfg(target_os = "linux")]
+pub(crate) mod owned {
+    use super::*;
+    use crate::checkpoint_fs::LiveReservation;
+    use std::{io, ops::Range};
+    use turso_core::{io::CheckpointLease, CompletionError, LimboError};
+
+    tokio::task_local! {
+        pub(crate) static CHECKPOINT: Arc<Attempt>;
+    }
+
+    pub(crate) struct Attempt {
+        observer: Arc<Observer>,
+        _ownership: Arc<crate::StoreLock>,
+        capability: crate::checkpoint_fs::RootCapability,
+        bytes: u64,
+        state: Mutex<State>,
+    }
+
+    #[derive(Default)]
+    struct State {
+        consumed: bool,
+        refused: bool,
+        db: Option<Reservation>,
+        wal: Option<Reservation>,
+    }
+
+    struct Reservation {
+        file: Arc<fs::File>,
+        backing: LiveReservation,
+    }
+
+    fn filesystem_error(error: io::Error) -> LimboError {
+        if crate::exhausted(error.kind()) {
+            LimboError::CompletionError(CompletionError::IOError(
+                error.kind(),
+                "checkpoint reservation",
+            ))
+        } else {
+            LimboError::CheckpointFailed(format!("checkpoint reservation: {error}"))
+        }
+    }
+
+    fn within_ceiling(bytes: u64, other_growth: u64, growth: u64, bound: u64) -> bool {
+        bytes
+            .checked_sub(other_growth)
+            .and_then(|left| left.checked_sub(growth))
+            .is_some_and(|left| bound <= left)
+    }
+
+    impl Attempt {
+        pub(crate) fn new(
+            observer: Arc<Observer>,
+            ownership: Arc<crate::StoreLock>,
+            capability: crate::checkpoint_fs::RootCapability,
+            bytes: u64,
+        ) -> Self {
+            Self {
+                observer,
+                _ownership: ownership,
+                capability,
+                bytes,
+                state: Mutex::default(),
+            }
+        }
+
+        pub(crate) fn consumed(&self) -> bool {
+            self.state.lock().unwrap().consumed
+        }
+
+        pub(crate) fn refused(&self) -> bool {
+            self.state.lock().unwrap().refused
+        }
+
+        fn matches(&self, observer: &Arc<Observer>) -> bool {
+            Arc::ptr_eq(&self.observer, observer)
+        }
+
+        fn reservation(&self, path: &Path, file: &dyn File) -> io::Result<Reservation> {
+            let unsupported = || {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "checkpoint file role or descriptor changed",
+                )
+            };
+            self.capability.validate(&self._ownership.root)?;
+            if !path.starts_with(&self._ownership.root) || fs::canonicalize(path)? != path {
+                return Err(unsupported());
+            }
+            let fd = file.checkpoint_descriptor().ok_or_else(unsupported)?;
+            let entry = fd.metadata()?;
+            let expected = fs::symlink_metadata(path)?;
+            if !expected.is_file()
+                || entry.nlink() != 1
+                || (entry.dev(), entry.ino()) != (expected.dev(), expected.ino())
+            {
+                return Err(unsupported());
+            }
+            let backing = LiveReservation::new(fd.clone(), self.capability.filesystem)?;
+            backing.guard_tail()?;
+            Ok(Reservation { file: fd, backing })
+        }
+
+        fn reserve(&self, file: &dyn File, ranges: &[Range<u64>], main: bool) -> Result<()> {
+            let mut state = self.state.lock().unwrap();
+            let State {
+                db, wal, refused, ..
+            } = &mut *state;
+            let (owner, other) = if main { (db, wal) } else { (wal, db) };
+            if main && owner.is_none() {
+                *owner = Some(
+                    self.reservation(&self.observer.paths[0], file)
+                        .map_err(filesystem_error)?,
+                );
+            }
+            let owner = owner
+                .as_mut()
+                .filter(|owner| {
+                    file.checkpoint_descriptor()
+                        .is_some_and(|fd| Arc::ptr_eq(&fd, &owner.file))
+                })
+                .ok_or_else(|| {
+                    LimboError::CheckpointFailed(
+                        "checkpoint reservation lost its descriptor".into(),
+                    )
+                })?;
+            let other_growth = other
+                .as_ref()
+                .map(|r| r.backing.growth())
+                .transpose()
+                .map_err(filesystem_error)?
+                .unwrap_or(0);
+            let mut denied = false;
+            let result = owner.backing.reserve(ranges, |growth, bound| {
+                if within_ceiling(self.bytes, other_growth, growth, bound) {
+                    return Ok(());
+                }
+                denied = true;
+                Err(io::Error::other("checkpoint lease exhausted"))
+            });
+            // Descriptor allocations bypass ObservedFile, including a short
+            // or failed reservation. Sample before the pager aborts them.
+            self.observer.sample();
+            if denied {
+                *refused = true;
+                return Err(LimboError::DatabaseFull);
+            }
+            result.map_err(filesystem_error)
+        }
+    }
+
+    pub(super) fn forbids_create(observer: &Observer) -> bool {
+        CHECKPOINT
+            .try_with(|attempt| std::ptr::eq(observer, attempt.observer.as_ref()))
+            .unwrap_or(false)
+    }
+
+    pub(super) fn take(observer: &Arc<Observer>) -> Option<Arc<dyn CheckpointLease>> {
+        CHECKPOINT
+            .try_with(|attempt| {
+                if !attempt.matches(observer) {
+                    return None;
+                }
+                let mut state = attempt.state.lock().unwrap();
+                if std::mem::replace(&mut state.consumed, true) {
+                    return None;
+                }
+                Some(attempt.clone() as Arc<dyn CheckpointLease>)
+            })
+            .ok()
+            .flatten()
+    }
+
+    impl CheckpointLease for Attempt {
+        fn begin_wal(&self, file: &dyn File) -> Result<()> {
+            let mut state = self.state.lock().unwrap();
+            if let Some(owner) = &state.wal {
+                if file
+                    .checkpoint_descriptor()
+                    .is_some_and(|fd| Arc::ptr_eq(&fd, &owner.file))
+                {
+                    return Ok(());
+                }
+                return Err(LimboError::CheckpointFailed(
+                    "checkpoint WAL descriptor changed".into(),
+                ));
+            }
+            state.wal = Some(
+                self.reservation(&self.observer.paths[2], file)
+                    .map_err(filesystem_error)?,
+            );
+            Ok(())
+        }
+
+        fn authorize_wal_write(&self, file: &dyn File, offset: u64, len: u64) -> Result<()> {
+            let end = offset.checked_add(len).ok_or_else(|| {
+                LimboError::CheckpointFailed("checkpoint WAL range overflow".into())
+            })?;
+            self.reserve_wal_commit(file, offset..end)
+        }
+
+        fn reserve_wal_commit(&self, file: &dyn File, range: Range<u64>) -> Result<()> {
+            self.reserve(file, &[range], false)
+        }
+
+        fn reserve_backfill(
+            &self,
+            file: Arc<dyn File>,
+            ranges: &[Range<u64>],
+            final_size: u64,
+        ) -> Result<()> {
+            if ranges.iter().any(|r| r.start > r.end || r.end > final_size) {
+                return Err(LimboError::CheckpointFailed(
+                    "backfill exceeds final database size".into(),
+                ));
+            }
+            self.reserve(file.as_ref(), ranges, true)
+        }
+
+        fn abort_reservations(&self) -> Result<()> {
+            self.observer.sample();
+            let mut state = self.state.lock().unwrap();
+            let db = state.db.as_mut().map(|r| r.backing.rollback()).transpose();
+            let wal = state.wal.as_mut().map(|r| r.backing.rollback()).transpose();
+            if db.is_err() || wal.is_err() {
+                return Err(LimboError::CheckpointFailed(format!(
+                    "checkpoint reservation rollback: main={db:?}; WAL={wal:?}"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tsp_checkpoint_ceiling_includes_both_files_and_next_transient_charge() {
+        assert!(within_ceiling(23, 12, 7, 4));
+        assert!(!within_ceiling(22, 12, 7, 4));
+        assert!(!within_ceiling(u64::MAX, u64::MAX, 1, 0));
+    }
+}
+
 impl Clock for ObservedIo {
     fn current_time_monotonic(&self) -> MonotonicInstant {
         self.0.current_time_monotonic()
@@ -219,6 +472,7 @@ impl Clock for ObservedIo {
 impl IO for ObservedIo {
     fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
         let _open = self.1.opens.lock().unwrap();
+        self.1.check_checkpoint_create(path)?;
         if self.1.is_scratch(path) {
             return self.0.open_file(path, flags, direct);
         }
@@ -237,6 +491,7 @@ impl IO for ObservedIo {
 
     fn open_shared_wal_file(&self, path: &str) -> Result<Arc<dyn File>> {
         let _open = self.1.opens.lock().unwrap();
+        self.1.check_checkpoint_create(path)?;
         if self.1.is_scratch(path) {
             return self.0.open_shared_wal_file(path);
         }
@@ -248,11 +503,20 @@ impl IO for ObservedIo {
     fn supports_shared_wal_coordination(&self) -> bool {
         self.0.supports_shared_wal_coordination()
     }
+
+    #[cfg(target_os = "linux")]
+    fn take_checkpoint_lease(&self) -> Option<Arc<dyn turso_core::io::CheckpointLease>> {
+        owned::take(&self.1)
+    }
 }
 
 struct ObservedFile(Arc<dyn File>, Arc<Observer>);
 
 impl File for ObservedFile {
+    fn checkpoint_descriptor(&self) -> Option<Arc<fs::File>> {
+        self.0.checkpoint_descriptor()
+    }
+
     fn lock_file(&self, exclusive: bool) -> Result<()> {
         self.0.lock_file(exclusive)
     }

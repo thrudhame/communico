@@ -43,10 +43,13 @@ export class StoreError extends Error {
 type OwnedCheckpoint =
   & { peakBytes: number }
   & (
-    { rows: Row[]; error?: never } | {
+    | { rows: Row[]; error?: never }
+    | {
       rows?: never;
       error: { code: number; message: string; lastError: string };
     }
+    | { refused: true }
+    | { unavailable: string }
   );
 
 export type CheckpointFilesystem =
@@ -64,7 +67,7 @@ const definitions = {
     nonblocking: true,
   },
   ffi_checkpoint_filesystem_probe: {
-    parameters: ['buffer', 'buffer'],
+    parameters: ['u32', 'buffer'],
     result: 'pointer',
     nonblocking: true,
   },
@@ -100,7 +103,7 @@ const definitions = {
     nonblocking: true,
   },
   ffi_lock_store: {
-    parameters: ['buffer'],
+    parameters: ['buffer', 'buffer'],
     result: 'pointer',
     nonblocking: true,
   },
@@ -130,8 +133,8 @@ const definitions = {
     result: 'pointer',
     nonblocking: true,
   },
-  ffi_owned_checkpoint: {
-    parameters: ['u32'],
+  ffi_bounded_checkpoint: {
+    parameters: ['u32', 'u32', 'u64'],
     result: 'pointer',
     nonblocking: true,
   },
@@ -290,9 +293,9 @@ export class Turso {
     );
   }
 
-  async lockStore(path: string): Promise<number> {
+  async lockStore(path: string, root: string): Promise<number> {
     const handle = await this.value<number>(() =>
-      this.library.symbols.ffi_lock_store(bytes(path))
+      this.library.symbols.ffi_lock_store(bytes(path), bytes(root))
     );
     this.files++;
     return handle;
@@ -374,9 +377,17 @@ export class Turso {
     );
   }
 
-  ownedCheckpoint(connection: number): Promise<OwnedCheckpoint> {
+  ownedCheckpoint(
+    connection: number,
+    owner: number,
+    ceiling: number,
+  ): Promise<OwnedCheckpoint> {
     return this.value(() =>
-      this.library.symbols.ffi_owned_checkpoint(connection)
+      this.library.symbols.ffi_bounded_checkpoint(
+        connection,
+        owner,
+        BigInt(ceiling),
+      )
     );
   }
 
@@ -411,12 +422,12 @@ export class Turso {
   }
 
   checkpointFilesystem(
-    root: string,
+    owner: number,
     plan = '',
   ): Promise<CheckpointFilesystem | CheckpointFilesystemPlan> {
     return this.value(() =>
       this.library.symbols.ffi_checkpoint_filesystem_probe(
-        bytes(root),
+        owner,
         bytes(plan),
       )
     );

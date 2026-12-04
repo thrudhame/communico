@@ -24,6 +24,7 @@ import { createDatabase } from '#engine/store/create.ts';
 import { type Database, Db } from '#engine/store/db.ts';
 import { StoreError, Turso } from '#engine/store/ffi.ts';
 import { databaseFiles, serverDirectory } from '#engine/store/layout.ts';
+import { ownershipPath } from '#engine/store/ownership.ts';
 import {
   StorageBusyError,
   StoragePressureError,
@@ -109,6 +110,8 @@ Deno.test('facade capacity: local status exposes the default budget before pairi
         overshootBytes: 0,
         peakOvershootBytes: 0,
         retainedWalBytes: 0,
+        refused: false,
+        unavailable: false,
       });
       const scratch = async () =>
         (await adminCall(socket, 'facade/status')).body.result.capacity.scratch;
@@ -834,11 +837,17 @@ Deno.test('facade capacity review: a statement rejection before callback return 
 });
 
 Deno.test('facade capacity: scratch peak samples checkpoints and status, not statements', async () => {
-  const root = await Deno.makeTempDir({ prefix: 'facade-observed-scratch-' });
+  const dir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: 'facade-observed-scratch-' }),
+  );
+  const root = `${dir}/store`;
+  await Deno.mkdir(root);
   const ffi = new Turso('./.native/libturso_ffi.so');
   const capacity = new Capacity([root]);
+  const owner = await ffi.lockStore(await ownershipPath(root), root);
   let db: Db | undefined;
   try {
+    await capacity.prepareCheckpointFilesystem(root, ffi, owner);
     const scratch = `${root}/.scratch`;
     await Deno.mkdir(scratch);
     capacity.setScratchRoot(scratch);
@@ -867,8 +876,9 @@ Deno.test('facade capacity: scratch peak samples checkpoints and status, not sta
     });
   } finally {
     await db?.close();
+    await ffi.unlockStore(owner);
     ffi.close();
-    await Deno.remove(root, { recursive: true });
+    await Deno.remove(dir, { recursive: true });
   }
 });
 

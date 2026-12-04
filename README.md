@@ -974,10 +974,17 @@ expiry in the current core. CLI punctuation uses ASCII.
 ### Facade storage pressure
 
 On the admin socket, `POST /v1/facade/status` reports capacity per filesystem.
-If the filesystem runs out of space during a checkpoint, WAL blocks can remain
-allocated. Status reports `filesystemFull` and `checkpoint.retainedWalBytes`;
-those bytes count as protected until a scheduled retry succeeds. Cache eviction
-can make room for the retry. On cold startup, the facade can reclaim indexed
+Managed checkpoints use a separate claim on the available device space and
+configured budget. `checkpoint.refused` means the claim could not cover the
+attempt, not that a write hit kernel ENOSPC. The file gate defers the retry
+without undoing the transaction that triggered maintenance. Unpublished WAL
+allocations are reclaimed; after WAL publication a backfill or sync failure
+can leave authoritative WAL. Status reports physical pressure as
+`filesystemFull` and counts measured `checkpoint.retainedWalBytes` as protected.
+Cache eviction can make room for the retry. `checkpoint.unavailable` means the
+backend could not qualify for bounded maintenance; it never falls back to an
+unbounded checkpoint. The live reservation backend is currently Linux ext4.
+On cold startup, the facade can reclaim indexed
 cache only after it opens the database and verifies its identity and cache
 index (`capacity.coldStartReclamation`). A clean database can open without a
 growth reservation. If opening needs space it cannot reserve, startup fails

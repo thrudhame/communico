@@ -121,6 +121,13 @@ impl Drop for Connecting {
 type SharedConnection = Arc<tokio::sync::Mutex<Connection>>;
 type ConnectionLimit = Option<Arc<checkpoint::Grant>>;
 
+struct StoreLock {
+    _file: std::fs::File,
+    root: PathBuf,
+    #[cfg(target_os = "linux")]
+    checkpoint: Mutex<Option<checkpoint_fs::RootCapability>>,
+}
+
 #[derive(Default)]
 struct Handles {
     next: u32,
@@ -128,7 +135,7 @@ struct Handles {
     paths: HashMap<PathBuf, u32>,
     opening: HashMap<PathBuf, Arc<Opening>>,
     connections: HashMap<u32, (u32, SharedConnection, ConnectionLimit)>,
-    locks: HashMap<u32, std::fs::File>,
+    locks: HashMap<u32, Arc<StoreLock>>,
 }
 
 impl Handles {
@@ -358,18 +365,25 @@ pub unsafe extern "C" fn ffi_quota_enforced(path: *const c_char) -> *mut c_char 
 /// children. A probe failure is advisory here, not a Store startup error.
 #[no_mangle]
 pub unsafe extern "C" fn ffi_checkpoint_filesystem_probe(
-    path: *const c_char,
+    owner: u32,
     plan: *const c_char,
 ) -> *mut c_char {
-    reply(|| Ok(checkpoint_filesystem(Path::new(&text(path)?), &text(plan)?)))
+    reply(|| {
+        let owner = handles()?
+            .locks
+            .get(&owner)
+            .cloned()
+            .ok_or_else(|| Failure::binding("invalid Store owner"))?;
+        Ok(checkpoint_filesystem(&owner, &text(plan)?))
+    })
 }
 
-fn checkpoint_filesystem(_root: &Path, _plan: &str) -> Json {
+fn checkpoint_filesystem(_owner: &StoreLock, _plan: &str) -> Json {
     #[cfg(target_os = "linux")]
     {
         // Keep the descriptor identity opaque to JavaScript (u64 inodes).
         if _plan.is_empty() {
-            return match checkpoint_fs::checkpoint_probe_plan(_root) {
+            return match checkpoint_fs::checkpoint_probe_plan(&_owner.root) {
                 Ok(plan) => json!({"bytes": plan.bytes, "plan": plan.encode()}),
                 Err(error) => json!({"unavailable": error.to_string()}),
             };
@@ -377,9 +391,14 @@ fn checkpoint_filesystem(_root: &Path, _plan: &str) -> Json {
         let Some(plan) = checkpoint_fs::ProbePlan::decode(_plan) else {
             return json!({"unavailable": "invalid checkpoint probe plan"});
         };
-        return match checkpoint_fs::probe_checkpoint_directory(_root, plan) {
-            Ok(probe) => json!({"allocationUnit": probe.allocation_unit,
-                "inPlace": probe.in_place, "preparedNoCow": probe.prepared_nocow}),
+        let mut capability = _owner.checkpoint.lock().unwrap();
+        *capability = None;
+        return match checkpoint_fs::probe_checkpoint_directory(&_owner.root, plan) {
+            Ok(probe) => {
+                *capability = probe.capability;
+                json!({"allocationUnit": probe.allocation_unit,
+                    "inPlace": probe.in_place, "preparedNoCow": probe.prepared_nocow})
+            }
             Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => {
                 json!({"deferred": error.to_string()})
             }
@@ -887,12 +906,26 @@ fn publication_failure(error: std::io::Error) -> Result<Json> {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn ffi_lock_store(path: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn ffi_lock_store(path: *const c_char, root: *const c_char) -> *mut c_char {
     unsafe extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
     }
     reply(|| {
         let path = text(path)?;
+        let root = PathBuf::from(text(root)?);
+        let name = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Failure::binding("invalid Store root"))?;
+        let parent = root
+            .parent()
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| Failure::binding("Store root is not absolute"))?;
+        if std::fs::canonicalize(parent).ok().as_deref() != Some(parent)
+            || Path::new(&path) != parent.join(format!(".{name}.communico.lock"))
+        {
+            return Err(Failure::binding("ownership lock does not match Store root"));
+        }
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -918,7 +951,15 @@ pub unsafe extern "C" fn ffi_lock_store(path: *const c_char) -> *mut c_char {
         }
         let mut handles = handles()?;
         let id = handles.id()?;
-        handles.locks.insert(id, file);
+        handles.locks.insert(
+            id,
+            Arc::new(StoreLock {
+                _file: file,
+                root,
+                #[cfg(target_os = "linux")]
+                checkpoint: Mutex::default(),
+            }),
+        );
         Ok(json!(id))
     })
 }
@@ -1022,35 +1063,75 @@ pub extern "C" fn ffi_checkpoint(handle: u32, mode: u32) -> *mut c_char {
 }
 
 #[no_mangle]
-pub extern "C" fn ffi_owned_checkpoint(handle: u32) -> *mut c_char {
+pub extern "C" fn ffi_bounded_checkpoint(_handle: u32, _owner: u32, _bytes: u64) -> *mut c_char {
     reply(|| {
-        let (connection, observer) = {
-            let handles = handles()?;
-            let (file, connection, _) = handles
-                .connections
-                .get(&handle)
-                .ok_or_else(|| Failure::binding("invalid connection"))?;
-            let observer = handles
-                .files
-                .get(file)
-                .ok_or_else(|| Failure::binding("invalid database"))?
-                .checkpoint
-                .clone();
-            (connection.clone(), observer)
-        };
-        run(async move {
-            let connection = connection.lock().await;
-            let _measurement = observer.begin();
-            let result = query(&connection, "PRAGMA wal_checkpoint(TRUNCATE)", vec![]).await;
-            let peak = observer.sample();
-            // Report the peak even if the pager failed. JS owns rollback and
-            // decides whether this connection is safe to return to the pool.
-            Ok(match result {
-                Ok(rows) => json!({"peakBytes": peak, "rows": rows}),
-                Err(error) => json!({"peakBytes": peak, "error": {
-                    "code": error.code, "message": error.message, "lastError": error.last_error,
-                }}),
-            })
+        #[cfg(not(target_os = "linux"))]
+        return Ok(json!({"peakBytes": 0, "unavailable": "bounded checkpoint requires Linux"}));
+        #[cfg(target_os = "linux")]
+        bounded_checkpoint(_handle, _owner, _bytes)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn bounded_checkpoint(handle: u32, owner: u32, bytes: u64) -> Result<Json> {
+    let (connection, observer, owner) = {
+        let handles = handles()?;
+        let (file, connection, limit) = handles
+            .connections
+            .get(&handle)
+            .ok_or_else(|| Failure::binding("invalid connection"))?;
+        let file = handles
+            .files
+            .get(file)
+            .ok_or_else(|| Failure::binding("invalid database"))?;
+        let owner = handles
+            .locks
+            .get(&owner)
+            .ok_or_else(|| Failure::binding("invalid Store owner"))?;
+        // Managed pooled connections carry an ordinary limit even when idle.
+        // This fixed opcode uses only CHECKPOINT, not that connection limit.
+        if !file.managed || limit.is_none() || !file.path.starts_with(&owner.root) {
+            return Err(Failure::binding("bounded checkpoint requires the managed file's maintenance connection and Store owner"));
+        }
+        (connection.clone(), file.checkpoint.clone(), owner.clone())
+    };
+    let capability = *owner.checkpoint.lock().unwrap();
+    let Some(capability) = capability else {
+        return Ok(
+            json!({"peakBytes": 0, "unavailable": "no qualified live checkpoint filesystem"}),
+        );
+    };
+    let attempt = Arc::new(checkpoint::owned::Attempt::new(
+        observer.clone(),
+        owner,
+        capability,
+        bytes,
+    ));
+    run(async move {
+        let connection = connection.lock().await;
+        let _measurement = observer.begin();
+        let result = checkpoint::owned::CHECKPOINT
+            .scope(
+                attempt.clone(),
+                query(&connection, "PRAGMA wal_checkpoint(TRUNCATE)", vec![]),
+            )
+            .await;
+        let peak = observer.sample();
+        // Report the peak even if the pager failed. JS owns rollback and
+        // decides whether this connection is safe to return to the pool.
+        Ok(match result {
+            Ok(rows) if attempt.consumed() => json!({"peakBytes": peak, "rows": rows}),
+            Ok(_) => {
+                return Err(Failure::binding(
+                    "owned TRUNCATE did not take its checkpoint lease",
+                ))
+            }
+            Err(error) if error.code == 13 && attempt.refused() => {
+                json!({"peakBytes": peak, "refused": true})
+            }
+            Err(error) => json!({"peakBytes": peak, "error": {
+                "code": error.code, "message": error.message, "lastError": error.last_error,
+            }}),
         })
     })
 }

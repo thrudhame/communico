@@ -134,6 +134,26 @@ pub(crate) struct Probe {
     pub(crate) allocation_unit: u64,
     pub(crate) in_place: bool,
     pub(crate) prepared_nocow: bool,
+    pub(crate) capability: Option<RootCapability>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RootCapability {
+    pub(crate) filesystem: Ext4Capability,
+    inode: u64,
+}
+
+impl RootCapability {
+    pub(crate) fn validate(self, path: &Path) -> io::Result<()> {
+        let entry = directory(path)?.metadata()?;
+        if (entry.dev(), entry.ino()) != (self.filesystem.device, self.inode) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "checkpoint Store root changed",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -264,6 +284,19 @@ impl LiveReservation {
             guard_shrink_to_entry(&self.file, self.entry.len(), block)?;
         }
         Ok((coalesce_ranges(holes), grows))
+    }
+
+    pub(crate) fn guard_tail(&self) -> io::Result<()> {
+        guard_shrink_to_entry(&self.file, self.entry.len(), self.capability.block)
+    }
+
+    pub(crate) fn growth(&self) -> io::Result<u64> {
+        Ok(self
+            .file
+            .metadata()?
+            .blocks()
+            .saturating_sub(self.entry.blocks())
+            * 512)
     }
 
     /// `admit` checks the lease against this file's settled growth and the
@@ -609,6 +642,14 @@ pub(crate) fn probe_checkpoint_directory(path: &Path, plan: ProbePlan) -> io::Re
         allocation_unit,
         in_place,
         prepared_nocow,
+        capability: (!plan.btrfs && in_place).then_some(RootCapability {
+            filesystem: Ext4Capability {
+                device: plan.device,
+                block: plan.block,
+                cluster: allocation_unit,
+            },
+            inode: plan.inode,
+        }),
     })
 }
 

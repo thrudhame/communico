@@ -474,7 +474,10 @@ export async function openStore(
     checkBuildInfo(await ffi.buildInfo());
     config = { ...config, dir: await canonicalRoot(config.dir) };
     await Deno.mkdir(dirname(config.dir), { recursive: true, mode: 0o700 });
-    ownership = await ffi.lockStore(await ownershipPath(config.dir));
+    ownership = await ffi.lockStore(
+      await ownershipPath(config.dir),
+      config.dir,
+    );
     await assertNoPromotion(config.dir);
     // Abandoned, unpublished trees can be removed without a write grant.
     // Reclaim them under the ownership lock before reserving scratch metadata.
@@ -487,6 +490,7 @@ export async function openStore(
         await options.capacityOwner.prepareCheckpointFilesystem(
           config.dir,
           ffi,
+          ownership,
         ),
       );
       restoreScratch = await routeStoreScratch(

@@ -8,6 +8,7 @@ import {
 } from '#engine/store/build.ts';
 import { openStore } from '#engine/store/index.ts';
 import { Turso } from '#engine/store/ffi.ts';
+import { ownershipPath } from '#engine/store/ownership.ts';
 
 function info(overrides: Partial<BuildInfo> = {}): BuildInfo {
   return {
@@ -80,14 +81,17 @@ Deno.test('store build: openStore accepts the built library', async () => {
 });
 
 Deno.test('store build: checkpoint filesystem probe uses the native ABI', async () => {
-  const dir = await Deno.makeTempDir();
+  const parent = await Deno.realPath(await Deno.makeTempDir());
+  const dir = parent + '/store';
+  await Deno.mkdir(dir);
   const ffi = new Turso('./.native/libturso_ffi.so');
+  const owner = await ffi.lockStore(await ownershipPath(dir), dir);
   try {
-    const plan = await ffi.checkpointFilesystem(dir);
+    const plan = await ffi.checkpointFilesystem(owner);
     if ('plan' in plan) {
       assert(plan.bytes > 0);
       assertEquals(await Array.fromAsync(Deno.readDir(dir)), []);
-      const probe = await ffi.checkpointFilesystem(dir, plan.plan);
+      const probe = await ffi.checkpointFilesystem(owner, plan.plan);
       assert('allocationUnit' in probe, JSON.stringify(probe));
       assert(probe.allocationUnit > 0 && probe.allocationUnit <= plan.bytes);
       assertEquals(typeof probe.inPlace, 'boolean');
@@ -97,7 +101,8 @@ Deno.test('store build: checkpoint filesystem probe uses the native ABI', async 
     }
     assertEquals(await Array.fromAsync(Deno.readDir(dir)), []);
   } finally {
+    await ffi.unlockStore(owner);
     ffi.close();
-    await Deno.remove(dir, { recursive: true });
+    await Deno.remove(parent, { recursive: true });
   }
 });

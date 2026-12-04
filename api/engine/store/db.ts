@@ -277,13 +277,15 @@ export class Db {
     }
     this.gate = new Gate(path, checkpointlogbytes, async (started) => {
       if (this.capacity && this.privateDatabase) {
-        // A staging database has no owned-checkpoint exception. Its journal
+        // A staging database has no live checkpoint owner. Its journal
         // is part of the private tree and can survive until publication.
         return;
       }
+      const owner = await this.capacity?.checkpointOwner(this.ffi);
+      if (this.capacity && owner === undefined) return;
       const lease = await this.capacity?.tryCheckpoint(path);
       if (this.capacity && !lease) return;
-      let outcome: 'full' | 'completed' | undefined;
+      let outcome: Parameters<NonNullable<typeof lease>['finish']>[0];
       let connection: number | undefined;
       let reusable = true;
       try {
@@ -293,27 +295,42 @@ export class Db {
           started();
           return await result;
         }
-        const result = this.ffi.ownedCheckpoint(connection);
+        const result = this.ffi.ownedCheckpoint(
+          connection,
+          owner!,
+          lease.bytes,
+        );
         started();
-        const { rows, error, peakBytes } = await result;
-        lease.observe(peakBytes);
+        const settled = await result;
+        lease.observe(settled.peakBytes);
+        if ('refused' in settled || 'unavailable' in settled) {
+          outcome = 'refused' in settled ? 'refused' : 'unavailable';
+          try {
+            await this.ffi.rollback(connection, true);
+          } catch (error) {
+            reusable = false;
+            outcome = 'failed';
+            throw error;
+          }
+          return;
+        }
+        const { rows, error } = settled;
         if (error) {
           const failure = new StoreError(
             error.code,
             error.message,
             error.lastError,
           );
-          if (failure.storageFull) outcome = 'full';
+          outcome = failure.storageFull ? 'full' : 'failed';
           try {
             await this.ffi.rollback(connection, true);
           } catch (rollback) {
             reusable = false;
-            if (!failure.storageFull) {
-              throw new AggregateError(
-                [failure, rollback],
-                'checkpoint and rollback failed',
-              );
-            }
+            outcome = 'failed';
+            throw new AggregateError(
+              [failure, rollback],
+              'checkpoint and rollback failed',
+            );
           }
           // COMMIT already succeeded: ENOSPC in maintenance must neither
           // replay the transaction nor report its confirmed write as refused.
