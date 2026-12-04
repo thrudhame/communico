@@ -585,7 +585,7 @@ index cb469c237..e3e9bc2d2 100644
          checkpoint.durable_txid_max_new = 5;
  
 diff --git a/core/mvcc/database/tests.rs b/core/mvcc/database/tests.rs
-index 04cfc4cd0..fb15ad383 100644
+index 04cfc4cd0..46732087b 100644
 --- a/core/mvcc/database/tests.rs
 +++ b/core/mvcc/database/tests.rs
 @@ -1659,12 +1659,15 @@ impl MvccTestDbNoConn {
@@ -605,7 +605,7 @@ index 04cfc4cd0..fb15ad383 100644
          println!("path: {}", path.as_os_str().to_str().unwrap());
          let db = Database::open_file_with_flags(
              io,
-@@ -2540,6 +2543,615 @@ fn abandoned_journal_mode_checkpoint_releases_pager_transaction_and_lock() {
+@@ -2540,6 +2543,667 @@ fn abandoned_journal_mode_checkpoint_releases_pager_transaction_and_lock() {
      conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
  }
  
@@ -875,14 +875,19 @@ index 04cfc4cd0..fb15ad383 100644
 +#[derive(Default)]
 +struct CheckpointProbeLease {
 +    wal_bytes: AtomicU64,
++    refuse_wal: AtomicBool,
 +    aborted: AtomicBool,
 +    final_wal: AtomicU64,
++    backfill_reservations: AtomicU64,
 +    main_reservation: std::sync::Mutex<Option<(Arc<dyn crate::io::File>, u64)>>,
 +    fail_backfill: AtomicBool,
 +}
 +
 +impl crate::io::CheckpointLease for CheckpointProbeLease {
 +    fn authorize_wal_write(&self, _: &dyn crate::io::File, _: u64, len: u64) -> Result<()> {
++        if self.refuse_wal.load(Ordering::SeqCst) {
++            return Err(LimboError::DatabaseFull);
++        }
 +        self.wal_bytes.fetch_add(len, Ordering::SeqCst);
 +        Ok(())
 +    }
@@ -906,6 +911,7 @@ index 04cfc4cd0..fb15ad383 100644
 +        assert!(ranges
 +            .iter()
 +            .all(|range| !range.is_empty() && range.end <= final_size));
++        self.backfill_reservations.fetch_add(1, Ordering::SeqCst);
 +        if self.fail_backfill.load(Ordering::SeqCst) {
 +            let original = file.size()?;
 +            assert!(final_size > original, "fixture did not require DB growth");
@@ -925,6 +931,44 @@ index 04cfc4cd0..fb15ad383 100644
 +        }
 +        Ok(())
 +    }
++}
++
++#[test]
++fn tsp_checkpoint_refusal_before_first_wal_write_preserves_entry() {
++    let io = Arc::new(CheckpointProbeIo(
++        PlatformIO::new().unwrap(),
++        Mutex::new(None),
++    ));
++    let db = MvccTestDbNoConn::new_with_random_db_with_io(DatabaseOpts::new(), io.clone());
++    let conn = db.connect();
++    conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
++        .unwrap();
++    conn.execute("CREATE TABLE t(n INTEGER)").unwrap();
++    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
++    conn.execute("INSERT INTO t VALUES (23)").unwrap();
++    let wal = format!("{}-wal", db.path.as_ref().unwrap());
++    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
++    let entry = vec![0x73; 8192];
++    std::fs::write(&wal, &entry).unwrap();
++
++    let lease = Arc::new(CheckpointProbeLease::default());
++    lease.refuse_wal.store(true, Ordering::SeqCst);
++    *io.1.lock() = Some(lease.clone());
++    assert!(matches!(
++        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)"),
++        Err(LimboError::DatabaseFull)
++    ));
++    assert!(lease.aborted.load(Ordering::SeqCst));
++    assert!(
++        std::fs::read(&wal).unwrap() == entry,
++        "checkpoint truncated the entry WAL without submitting any WAL mutation"
++    );
++    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
++    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
++    assert_eq!(
++        get_rows(&conn, "SELECT n FROM t"),
++        vec![vec![Value::from_i64(23)]]
++    );
 +}
 +
 +#[test]
@@ -1198,7 +1242,8 @@ index 04cfc4cd0..fb15ad383 100644
 +        vec![vec![Value::from_i64(2)]]
 +    );
 +    let log = db.get_mvcc_store().get_logical_log_file();
-+    let mut retry = owned_truncate();
++    let lease = Arc::new(CheckpointProbeLease::default());
++    let mut retry = owned_truncate().with_checkpoint_lease(lease.clone()).unwrap();
 +    while !matches!(retry.state_for_test(), CheckpointState::TruncateLogicalLog) {
 +        match retry.step(&()).unwrap() {
 +            TransitionResult::Io(io) => io.wait(pager.io.as_ref()).unwrap(),
@@ -1206,6 +1251,13 @@ index 04cfc4cd0..fb15ad383 100644
 +            TransitionResult::Done(_) => panic!("checkpoint did not clear the logical log"),
 +        }
 +    }
++    assert_eq!(lease.wal_bytes.load(Ordering::SeqCst), 0);
++    assert_eq!(lease.final_wal.load(Ordering::SeqCst), 0);
++    assert_eq!(
++        lease.backfill_reservations.load(Ordering::SeqCst),
++        1,
++        "existing committed WAL was backfilled without reserving coverage"
++    );
 +    assert_eq!(wal.wal_file().unwrap().size().unwrap(), 0);
 +    assert!(log.size().unwrap() > 0);
 +    loop {
@@ -1337,9 +1389,18 @@ index f3b54dfd4..01130c662 100644
      fn read_header(&self, c: Completion) -> Result<Completion> {
          self.file.pread(0, c)
 diff --git a/core/storage/pager.rs b/core/storage/pager.rs
-index 72c4550bd..aca0df9f5 100644
+index 72c4550bd..5cdf328b6 100644
 --- a/core/storage/pager.rs
 +++ b/core/storage/pager.rs
+@@ -5,7 +5,7 @@ use crate::io::FileSyncType;
+ use crate::io::WriteBatch;
+ use crate::storage::btree::PinGuard;
+ use crate::storage::subjournal::Subjournal;
+-use crate::storage::wal::{CheckpointLockSource, PreparedFrames};
++use crate::storage::wal::{CheckpointLockSource, CheckpointWalWrite, PreparedFrames};
+ use crate::storage::{
+     buffer_pool::BufferPool,
+     database::DatabaseStorage,
 @@ -54,7 +54,7 @@ use super::sqlite3_ondisk::{
      FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR,
  };
@@ -1349,13 +1410,30 @@ index 72c4550bd..aca0df9f5 100644
  use crate::storage::encryption::{CipherMode, EncryptionContext, EncryptionKey};
  
  /// SQLite's default maximum page count
-@@ -1574,6 +1574,17 @@ impl Savepoint {
+@@ -1574,6 +1574,34 @@ impl Savepoint {
      }
  }
  
 +struct OwnedCheckpointWrite {
 +    boundary: CheckpointWalBoundary,
 +    marker_submitted: bool,
++}
++
++impl OwnedCheckpointWrite {
++    fn wal_write<'a>(
++        &'a self,
++        lease: Option<&'a dyn crate::io::CheckpointLease>,
++    ) -> CheckpointWalWrite<'a> {
++        CheckpointWalWrite {
++            boundary: &self.boundary,
++            lease,
++        }
++    }
++
++    fn note_final_submission(&mut self, last: bool) {
++        self.boundary.note_write_submission();
++        self.marker_submitted |= last;
++    }
 +}
 +
 +#[derive(Default)]
@@ -1367,7 +1445,7 @@ index 72c4550bd..aca0df9f5 100644
  /// The pager interface implements the persistence layer by providing access
  /// to pages of the database file, including caching, concurrency control, and
  /// transaction management.
-@@ -1629,6 +1640,9 @@ pub struct Pager {
+@@ -1629,6 +1657,9 @@ pub struct Pager {
      free_page_state: RwLock<FreePageState>,
      /// State machine for async cache spilling.
      spill_state: RwLock<SpillState>,
@@ -1377,7 +1455,7 @@ index 72c4550bd..aca0df9f5 100644
      /// State machine for async cacheflush operation.
      cacheflush_state: RwLock<CacheFlushState>,
      /// Maximum number of pages allowed in the database. Default is 1073741823 (SQLite default).
-@@ -1937,6 +1951,9 @@ impl Pager {
+@@ -1937,6 +1968,9 @@ impl Pager {
              schema_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
              free_page_state: RwLock::new(FreePageState::Start),
              spill_state: RwLock::new(SpillState::Idle),
@@ -1387,7 +1465,7 @@ index 72c4550bd..aca0df9f5 100644
              cacheflush_state: RwLock::new(CacheFlushState::default()),
              allocate_page_state: RwLock::new(AllocatePageState::Start),
              max_page_count: AtomicU32::new(DEFAULT_MAX_PAGE_COUNT),
-@@ -3421,8 +3438,13 @@ impl Pager {
+@@ -3421,8 +3455,13 @@ impl Pager {
                      return Ok(IOResult::Done(()));
                  }
                  _ => {
@@ -1402,7 +1480,7 @@ index 72c4550bd..aca0df9f5 100644
                          sync_mode,
                          connection.get_data_sync_retry(),
                      ));
-@@ -3461,6 +3483,147 @@ impl Pager {
+@@ -3461,6 +3500,156 @@ impl Pager {
          }
      }
  
@@ -1430,6 +1508,15 @@ index 72c4550bd..aca0df9f5 100644
 +
 +    fn checkpoint_lease(&self) -> Option<Arc<dyn crate::io::CheckpointLease>> {
 +        self.checkpoint_lease.read().clone()
++    }
++
++    fn prepare_wal_start(&self, wal: &dyn Wal, page_size: PageSize) -> Result<Option<Completion>> {
++        let lease = self.checkpoint_lease();
++        let write = self.owned_checkpoint_write.read();
++        wal.prepare_wal_start_tracked(
++            page_size,
++            write.as_ref().map(|write| write.wal_write(lease.as_deref())),
++        )
 +    }
 +
 +    pub(crate) fn clear_checkpoint_lease(&self) {
@@ -1550,37 +1637,42 @@ index 72c4550bd..aca0df9f5 100644
      #[instrument(skip_all, level = Level::DEBUG)]
      pub fn rollback_tx(&self, connection: &Connection) {
          if connection.is_nested_stmt() {
-@@ -4215,7 +4378,8 @@ impl Pager {
+@@ -4215,7 +4404,7 @@ impl Pager {
                                  // IO we transition through `PreparingWalStart` /
                                  // `PreparingWalFinish` and yield rather than block,
                                  // carrying the pinned `pages` across each yield.
 -                                match wal.prepare_wal_start(page_sz)? {
-+                                let lease = self.checkpoint_lease();
-+                                match wal.prepare_wal_start_with_lease(page_sz, lease.as_deref())? {
++                                match self.prepare_wal_start(wal.as_ref(), page_sz)? {
                                      Some(c) => {
                                          *self.spill_state.write() = SpillState::PreparingWalStart {
                                              pages,
-@@ -4353,7 +4517,8 @@ impl Pager {
+@@ -4353,7 +4542,15 @@ impl Pager {
                  Ok(p.to_page())
              })
              .collect::<Result<Vec<_>>>()?;
 -        let c = wal.append_frames_vectored(wal_pages, page_sz)?;
 +        let lease = self.checkpoint_lease();
-+        let c = wal.append_frames_with_lease(wal_pages, page_sz, lease.as_deref())?;
++        let c = {
++            let write = self.owned_checkpoint_write.read();
++            wal.append_frames_tracked(
++                wal_pages,
++                page_sz,
++                write.as_ref().map(|write| write.wal_write(lease.as_deref())),
++            )?
++        };
  
          if c.succeeded() {
              // Synchronous completion, WAL tags already set by callback.
-@@ -4513,7 +4678,8 @@ impl Pager {
+@@ -4513,7 +4710,7 @@ impl Pager {
              match state {
                  CommitState::PrepareWal => {
                      let page_sz = self.get_page_size_unchecked();
 -                    let c = wal.prepare_wal_start(page_sz)?;
-+                    let lease = self.checkpoint_lease();
-+                    let c = wal.prepare_wal_start_with_lease(page_sz, lease.as_deref())?;
++                    let c = self.prepare_wal_start(wal.as_ref(), page_sz)?;
                      let Some(c) = c else {
                          self.commit_info.write().state = CommitState::GetDbSize;
                          continue;
-@@ -4666,8 +4832,51 @@ impl Pager {
+@@ -4666,8 +4863,49 @@ impl Pager {
                      for prepared in &commit_info.prepared_frames {
                          batch.writev(prepared.offset, &prepared.bufs);
                      }
@@ -1614,13 +1706,11 @@ index 72c4550bd..aca0df9f5 100644
 +                            Some(&mut group),
 +                            Some(self.io.as_ref()),
 +                            |last| {
-+                                if last {
-+                                    self.owned_checkpoint_write
-+                                        .write()
-+                                        .as_mut()
-+                                        .expect("checkpoint owns the writer")
-+                                        .marker_submitted = true;
-+                                }
++                                self.owned_checkpoint_write
++                                    .write()
++                                    .as_mut()
++                                    .expect("checkpoint owns the writer")
++                                    .note_final_submission(last);
 +                            },
 +                        );
 +                        if let Err(error) = submit {
@@ -1633,7 +1723,7 @@ index 72c4550bd..aca0df9f5 100644
                      commit_info.group = Some(group);
                      commit_info.completion_group = None;
                      commit_info.state = CommitState::WaitWrites;
-@@ -4681,9 +4890,8 @@ impl Pager {
+@@ -4681,9 +4919,8 @@ impl Pager {
                      if !writes.succeeded() {
                          commit_info.completion_group = None;
                          commit_info.prepared_frames.clear();
@@ -1677,10 +1767,10 @@ index 27aacd3c7..2a53187d9 100644
          group.add(&c);
      }
 diff --git a/core/storage/wal.rs b/core/storage/wal.rs
-index cf8bc7389..1ceb7fb22 100644
+index cf8bc7389..ade143926 100644
 --- a/core/storage/wal.rs
 +++ b/core/storage/wal.rs
-@@ -60,6 +60,14 @@ pub struct RollbackTo {
+@@ -60,6 +60,36 @@ pub struct RollbackTo {
      pub checkpoint_seq: u32,
  }
  
@@ -1690,12 +1780,34 @@ index cf8bc7389..1ceb7fb22 100644
 +pub struct CheckpointWalBoundary {
 +    position: RollbackTo,
 +    committed_end: u64,
++    write_submitted: AtomicBool,
++}
++
++impl CheckpointWalBoundary {
++    pub(crate) fn note_write_submission(&self) {
++        self.write_submitted.store(true, Ordering::Relaxed);
++    }
++}
++
++pub struct CheckpointWalWrite<'a> {
++    pub(crate) boundary: &'a CheckpointWalBoundary,
++    pub(crate) lease: Option<&'a dyn crate::io::CheckpointLease>,
++}
++
++impl CheckpointWalWrite<'_> {
++    fn before_submit(&self, file: &dyn File, offset: u64, len: u64) -> Result<()> {
++        if let Some(lease) = self.lease {
++            lease.authorize_wal_write(file, offset, len)?;
++        }
++        self.boundary.note_write_submission();
++        Ok(())
++    }
 +}
 +
  #[derive(Debug, Clone, Default)]
  pub struct CheckpointResult {
      /// max frame in the WAL after checkpoint
-@@ -78,6 +86,7 @@ pub struct CheckpointResult {
+@@ -78,6 +108,7 @@ pub struct CheckpointResult {
      pub wal_truncate_sent: bool,
      /// Whether WAL sync I/O has been submitted after truncation
      pub wal_sync_sent: bool,
@@ -1703,7 +1815,7 @@ index cf8bc7389..1ceb7fb22 100644
  }
  
  impl Drop for CheckpointResult {
-@@ -101,6 +110,7 @@ impl CheckpointResult {
+@@ -101,6 +132,7 @@ impl CheckpointResult {
              db_truncate_sent: false,
              wal_truncate_sent: false,
              wal_sync_sent: false,
@@ -1711,42 +1823,42 @@ index cf8bc7389..1ceb7fb22 100644
          }
      }
  
-@@ -711,7 +721,14 @@ pub trait Wal: Debug + Send + Sync {
+@@ -711,7 +743,14 @@ pub trait Wal: Debug + Send + Sync {
  
      /// Prepare WAL header for the future append
      /// Most of the time this method will return Ok(None)
 -    fn prepare_wal_start(&self, page_sz: PageSize) -> Result<Option<Completion>>;
 +    fn prepare_wal_start(&self, page_sz: PageSize) -> Result<Option<Completion>> {
-+        self.prepare_wal_start_with_lease(page_sz, None)
++        self.prepare_wal_start_tracked(page_sz, None)
 +    }
-+    fn prepare_wal_start_with_lease(
++    fn prepare_wal_start_tracked(
 +        &self,
 +        page_sz: PageSize,
-+        lease: Option<&dyn crate::io::CheckpointLease>,
++        checkpoint: Option<CheckpointWalWrite<'_>>,
 +    ) -> Result<Option<Completion>>;
  
      fn prepare_wal_finish(&self, sync_type: FileSyncType) -> Result<Completion>;
  
-@@ -738,7 +755,17 @@ pub trait Wal: Debug + Send + Sync {
+@@ -738,7 +777,17 @@ pub trait Wal: Debug + Send + Sync {
      /// db_size is the database size in pages after the transaction finishes.
      /// db_size is set  -> last frame written in transaction
      /// db_size is none -> non-last frame written in transaction
 -    fn append_frames_vectored(&self, pages: Vec<PageRef>, page_sz: PageSize) -> Result<Completion>;
 +    fn append_frames_vectored(&self, pages: Vec<PageRef>, page_sz: PageSize) -> Result<Completion> {
-+        self.append_frames_with_lease(pages, page_sz, None)
++        self.append_frames_tracked(pages, page_sz, None)
 +    }
-+    fn append_frames_with_lease(
++    fn append_frames_tracked(
 +        &self,
 +        pages: Vec<PageRef>,
 +        page_sz: PageSize,
-+        lease: Option<&dyn crate::io::CheckpointLease>,
++        checkpoint: Option<CheckpointWalWrite<'_>>,
 +    ) -> Result<Completion>;
 +    /// Latest visible frames, including this writer's completed spills.
 +    fn checkpoint_backfill_pages(&self) -> Result<Vec<u64>>;
  
      /// Complete append of frames by updating shared wal state. Before this
      /// all changes were stored locally.
-@@ -755,6 +782,11 @@ pub trait Wal: Debug + Send + Sync {
+@@ -755,6 +804,11 @@ pub trait Wal: Debug + Send + Sync {
          mode: CheckpointMode,
          sync_mode: SyncMode,
      ) -> IOResultOr<CheckpointResult>;
@@ -1758,7 +1870,7 @@ index cf8bc7389..1ceb7fb22 100644
      fn install_durable_backfill_proof(
          &self,
          max_frame: u64,
-@@ -791,6 +823,10 @@ pub trait Wal: Debug + Send + Sync {
+@@ -791,6 +845,10 @@ pub trait Wal: Debug + Send + Sync {
      /// reader pinned at the boundary). Used as the passive-checkpoint version-store GC floor.
      fn backfill_frame(&self) -> u64;
      fn rollback(&self, rollback_to: Option<RollbackTo>);
@@ -1769,7 +1881,7 @@ index cf8bc7389..1ceb7fb22 100644
      fn abort_checkpoint(&self);
      fn get_last_checksum(&self) -> (u32, u32);
  
-@@ -2928,6 +2964,9 @@ pub struct WalSharedMetadata {
+@@ -2928,6 +2986,9 @@ pub struct WalSharedMetadata {
  
  /// Process-local coordination and caches layered around the shared WAL metadata.
  pub struct WalSharedRuntime {
@@ -1779,7 +1891,7 @@ index cf8bc7389..1ceb7fb22 100644
      // Frame cache maps a Page to all the frames it has stored in WAL in ascending order.
      // This is to easily find the frame it must checkpoint each connection if a checkpoint is
      // necessary.
-@@ -3448,6 +3487,7 @@ impl WalFile {
+@@ -3448,6 +3509,7 @@ impl WalFile {
  
  impl Wal for WalFile {
      fn begin_read_tx(&self) -> Result<bool> {
@@ -1787,7 +1899,7 @@ index cf8bc7389..1ceb7fb22 100644
          // Implement progressive backoff because transient lock contention
          // should resolve quickly, but under heavy contention busy-spinning wastes
          // CPU. SQLite uses quadratic backoff after 5 retries, with total delay
-@@ -3531,6 +3571,10 @@ impl Wal for WalFile {
+@@ -3531,6 +3593,10 @@ impl Wal for WalFile {
              if !self.coordination.try_begin_write_tx() {
                  return Err(LimboError::Busy);
              }
@@ -1798,7 +1910,7 @@ index cf8bc7389..1ceb7fb22 100644
              let db_changed =
                  self.db_changed_against(self.load_coordination_snapshot(), self.connection_state());
              if db_changed {
-@@ -3607,7 +3651,7 @@ impl Wal for WalFile {
+@@ -3607,7 +3673,7 @@ impl Wal for WalFile {
      }
  
      fn should_checkpoint_on_close(&self) -> bool {
@@ -1807,7 +1919,7 @@ index cf8bc7389..1ceb7fb22 100644
      }
  
      /// Find the latest frame containing a page.
-@@ -4108,7 +4152,7 @@ impl Wal for WalFile {
+@@ -4108,7 +4174,7 @@ impl Wal for WalFile {
          mode: CheckpointMode,
          sync_mode: SyncMode,
      ) -> IOResultOr<CheckpointResult> {
@@ -1816,7 +1928,7 @@ index cf8bc7389..1ceb7fb22 100644
              .inspect_err(|e| {
                  tracing::debug!("WAL checkpoint failed: {e}");
                  let _ = self.checkpoint_guard.write().take();
-@@ -4116,6 +4160,24 @@ impl Wal for WalFile {
+@@ -4116,6 +4182,24 @@ impl Wal for WalFile {
              })
      }
  
@@ -1841,7 +1953,7 @@ index cf8bc7389..1ceb7fb22 100644
      fn vacuum_checkpoint_with_held_lock(
          &self,
          pager: &Pager,
-@@ -4128,6 +4190,7 @@ impl Wal for WalFile {
+@@ -4128,6 +4212,7 @@ impl Wal for WalFile {
              },
              CheckpointLockSource::HeldByCaller,
              sync_mode,
@@ -1849,7 +1961,7 @@ index cf8bc7389..1ceb7fb22 100644
          )
          .inspect_err(|e| {
              tracing::debug!("WAL checkpoint failed: {e}");
-@@ -4280,6 +4343,76 @@ impl Wal for WalFile {
+@@ -4280,6 +4365,80 @@ impl Wal for WalFile {
          }
      }
  
@@ -1876,6 +1988,7 @@ index cf8bc7389..1ceb7fb22 100644
 +                checkpoint_seq: snapshot.checkpoint_seq,
 +            },
 +            committed_end,
++            write_submitted: AtomicBool::new(false),
 +        })
 +    }
 +
@@ -1886,6 +1999,9 @@ index cf8bc7389..1ceb7fb22 100644
 +        turso_assert!(snapshot.max_frame == position.frame);
 +        turso_assert!(snapshot.checkpoint_seq == position.checkpoint_seq);
 +        self.rollback(Some(position));
++        if !boundary.write_submitted.load(Ordering::Relaxed) {
++            return Ok(());
++        }
 +        let file = self.wal_file()?;
 +        // A failed header write may have changed initialization even if the file
 +        // is still empty. The next writer must issue a new header in that case.
@@ -1926,7 +2042,7 @@ index cf8bc7389..1ceb7fb22 100644
      fn abort_checkpoint(&self) {
          let _ = self.checkpoint_guard.write().take();
          self.reset_internal_states();
-@@ -4402,7 +4535,32 @@ impl Wal for WalFile {
+@@ -4402,7 +4561,32 @@ impl Wal for WalFile {
          Ok(pages)
      }
  
@@ -1952,49 +2068,39 @@ index cf8bc7389..1ceb7fb22 100644
 +        Ok(pages)
 +    }
 +
-+    fn prepare_wal_start_with_lease(
++    fn prepare_wal_start_tracked(
 +        &self,
 +        page_size: PageSize,
-+        lease: Option<&dyn crate::io::CheckpointLease>,
++        checkpoint: Option<CheckpointWalWrite<'_>>,
 +    ) -> Result<Option<Completion>> {
          if self.coordination.wal_is_initialized() {
              return Ok(None);
          }
-@@ -4417,6 +4575,9 @@ impl Wal for WalFile {
+@@ -4417,6 +4601,9 @@ impl Wal for WalFile {
  
          self.max_frame.store(0, Ordering::Release);
          let file = self.coordination.wal_file()?;
-+        if let Some(lease) = lease {
-+            lease.authorize_wal_write(file.as_ref(), 0, WAL_HEADER_SIZE as u64)?;
++        if let Some(checkpoint) = checkpoint {
++            checkpoint.before_submit(file.as_ref(), 0, WAL_HEADER_SIZE as u64)?;
 +        }
          let mut group = CompletionGroup::new(|_| {});
          let _header_c =
              sqlite3_ondisk::begin_write_wal_header(file.as_ref(), &header, Some(&mut group))?;
-@@ -4642,7 +4803,12 @@ impl Wal for WalFile {
+@@ -4642,7 +4829,12 @@ impl Wal for WalFile {
      /// this method should only be used for cacheflush/spilling,
      /// the commit path should use prepare_frames + commit_prepared_frames instead,
      /// as it prevents prematurely modifing WAL state before durability is ensured.
 -    fn append_frames_vectored(&self, pages: Vec<PageRef>, page_sz: PageSize) -> Result<Completion> {
-+    fn append_frames_with_lease(
++    fn append_frames_tracked(
 +        &self,
 +        pages: Vec<PageRef>,
 +        page_sz: PageSize,
-+        lease: Option<&dyn crate::io::CheckpointLease>,
++        checkpoint: Option<CheckpointWalWrite<'_>>,
 +    ) -> Result<Completion> {
          turso_assert!(
              pages.len() <= IOV_MAX,
              "we limit number of iovecs to IOV_MAX"
-@@ -4706,6 +4872,9 @@ impl Wal for WalFile {
- 
-         // single completion for the whole batch
-         let total_len: i32 = iovecs.iter().map(|b| b.len() as i32).sum();
-+        if let Some(lease) = lease {
-+            lease.authorize_wal_write(self.wal_file()?.as_ref(), start_off, total_len as u64)?;
-+        }
-         let page_frame_for_cb = page_frame_and_checksum.clone();
-         // Make the frames readable only once the write is durable. `find_frame`
-         // (reads) and `iter_latest_frames` (checkpoint) resolve a page->frame
-@@ -4716,14 +4885,9 @@ impl Wal for WalFile {
+@@ -4716,14 +4908,9 @@ impl Wal for WalFile {
          // publish nothing.
          let coordination = self.coordination.clone();
          let on_complete = move |res: Result<i32, CompletionError>| {
@@ -2011,7 +2117,7 @@ index cf8bc7389..1ceb7fb22 100644
  
              for (page, fid, _csum) in &page_frame_for_cb {
                  page.set_wal_tag(*fid, epoch);
-@@ -4731,7 +4895,7 @@ impl Wal for WalFile {
+@@ -4731,9 +4918,12 @@ impl Wal for WalFile {
              }
          };
  
@@ -2019,8 +2125,13 @@ index cf8bc7389..1ceb7fb22 100644
 +        let c = Completion::new_exact_write(total_len, on_complete);
  
          let file = self.coordination.wal_file()?;
++        if let Some(checkpoint) = checkpoint {
++            checkpoint.before_submit(file.as_ref(), start_off, total_len as u64)?;
++        }
          let c = file.pwritev(start_off, iovecs, c)?;
-@@ -4929,6 +5093,7 @@ impl WalFile {
+ 
+         // Advance the connection-private write cursor (max_frame / rolling
+@@ -4929,6 +5119,7 @@ impl WalFile {
          mode: CheckpointMode,
          lock_source: CheckpointLockSource,
          sync_mode: SyncMode,
@@ -2028,7 +2139,7 @@ index cf8bc7389..1ceb7fb22 100644
      ) -> IOResultOr<CheckpointResult> {
          loop {
              let state = self.ongoing_checkpoint.read().state.clone();
-@@ -4938,6 +5103,7 @@ impl WalFile {
+@@ -4938,6 +5129,7 @@ impl WalFile {
                  // so no other checkpointer can run. fsync WAL if there are unapplied frames.
                  // Decide the largest frame we are allowed to back‑fill.
                  CheckpointState::Start => {
@@ -2036,7 +2147,7 @@ index cf8bc7389..1ceb7fb22 100644
                      let snapshot = self.load_coordination_snapshot();
                      let max_frame = snapshot.max_frame;
                      let nbackfills = snapshot.nbackfills;
-@@ -4959,6 +5125,7 @@ impl WalFile {
+@@ -4959,6 +5151,7 @@ impl WalFile {
                      }
                      // acquire the appropriate exclusive locks depending on the checkpoint mode
                      self.acquire_proper_checkpoint_guard(mode, lock_source)?;
@@ -2044,7 +2155,7 @@ index cf8bc7389..1ceb7fb22 100644
                      let mut max_frame = self.determine_max_safe_checkpoint_frame();
                      let nbackfills = self.load_coordination_snapshot().nbackfills;
  
-@@ -5002,6 +5169,9 @@ impl WalFile {
+@@ -5002,6 +5195,9 @@ impl WalFile {
                      let mut to_checkpoint = self
                          .coordination
                          .iter_latest_frames(oc_min_frame, oc_max_frame);
@@ -2054,7 +2165,7 @@ index cf8bc7389..1ceb7fb22 100644
                      // sort by frame_id for read locality
                      to_checkpoint.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
                      // Every frame we are about to backfill must be durable in
-@@ -5159,7 +5329,7 @@ impl WalFile {
+@@ -5159,7 +5355,7 @@ impl WalFile {
                      let wal_checkpoint_backfilled =
                          wal_total_backfilled.saturating_sub(ongoing_chkpt.min_frame - 1);
  
@@ -2063,7 +2174,7 @@ index cf8bc7389..1ceb7fb22 100644
                          wal_max_frame,
                          wal_total_backfilled,
                          wal_checkpoint_backfilled,
-@@ -5177,7 +5347,11 @@ impl WalFile {
+@@ -5177,7 +5373,11 @@ impl WalFile {
                              "We must hold writer and checkpoint locks to restart the log",
                              { "checkpoint_guard": *self.checkpoint_guard.read() }
                          );
@@ -2076,7 +2187,7 @@ index cf8bc7389..1ceb7fb22 100644
                      }
                      ongoing_chkpt.state = CheckpointState::Finalize {
                          checkpoint_result: Some(checkpoint_result),
-@@ -5190,7 +5364,7 @@ impl WalFile {
+@@ -5190,7 +5390,7 @@ impl WalFile {
                      // This ensures data durability: if a crash occurs after WAL truncation
                      // but before DB sync, the data would be lost. By truncating the WAL
                      // only after the DB is safely synced, we guarantee recoverability.
@@ -2085,7 +2196,7 @@ index cf8bc7389..1ceb7fb22 100644
                          Self::unlock_after_restart(&self.coordination, None);
                      }
                      let mut checkpoint_result = {
-@@ -5340,6 +5514,12 @@ impl WalFile {
+@@ -5340,6 +5540,12 @@ impl WalFile {
          result: &mut CheckpointResult,
          sync_type: FileSyncType,
      ) -> IOResultOr<()> {
@@ -2098,7 +2209,7 @@ index cf8bc7389..1ceb7fb22 100644
          let file = self.coordination.prepare_truncate()?;
  
          if !result.wal_truncate_sent {
-@@ -5868,6 +6048,7 @@ impl WalFileShared {
+@@ -5868,6 +6074,7 @@ impl WalFileShared {
                  initialized: AtomicBool::new(wal_is_initialized),
              },
              runtime: WalSharedRuntime {
@@ -2106,7 +2217,7 @@ index cf8bc7389..1ceb7fb22 100644
                  frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
                  frame_cache_high_water: AtomicU64::new(0),
                  file: Some(file),
-@@ -5944,6 +6125,7 @@ impl WalFileShared {
+@@ -5944,6 +6151,7 @@ impl WalFileShared {
                  initialized: AtomicBool::new(false),
              },
              runtime: WalSharedRuntime {
@@ -2114,7 +2225,7 @@ index cf8bc7389..1ceb7fb22 100644
                  frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
                  frame_cache_high_water: AtomicU64::new(0),
                  file: None,
-@@ -5986,6 +6168,7 @@ impl WalFileShared {
+@@ -5986,6 +6194,7 @@ impl WalFileShared {
                  initialized: AtomicBool::new(false),
              },
              runtime: WalSharedRuntime {
