@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::Arc;
 
 const FS_NOCOW_FL: libc::c_int = 0x0080_0000;
 const FS_PROJINHERIT_FL: libc::c_int = 0x2000_0000;
@@ -144,6 +145,7 @@ pub(crate) struct Ext4Capability {
 
 impl Ext4Capability {
     fn validate(self, file: &File, entry: &fs::Metadata) -> io::Result<()> {
+        validate_random_write_descriptor(file)?;
         let geometry = statfs(file)?;
         if !entry.is_file()
             || entry.dev() != self.device
@@ -171,6 +173,21 @@ impl Ext4Capability {
         const MAX_EXTENT_DEPTH: u64 = 5;
         self.cluster * (1 + 3 * MAX_EXTENT_DEPTH)
     }
+}
+
+fn validate_random_write_descriptor(file: &File) -> io::Result<()> {
+    // Linux pwrite on O_APPEND appends regardless of the supplied offset.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::O_ACCMODE != libc::O_RDWR || flags & libc::O_APPEND != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "checkpoint requires a read/write nonappend descriptor",
+        ));
+    }
+    Ok(())
 }
 
 fn coalesce_ranges(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
@@ -208,7 +225,7 @@ fn change_allocation(file: &File, mode: libc::c_int, range: Range<u64>) -> io::R
 /// exclusive file guard. The caller settles/rolls back before releasing it;
 /// after possible WAL publication it must not roll back either file.
 pub(crate) struct LiveReservation {
-    file: File,
+    file: Arc<File>,
     capability: Ext4Capability,
     entry: fs::Metadata,
     attempted: Vec<Range<u64>>,
@@ -218,7 +235,7 @@ pub(crate) struct LiveReservation {
 }
 
 impl LiveReservation {
-    pub(crate) fn new(file: File, capability: Ext4Capability) -> io::Result<Self> {
+    pub(crate) fn new(file: Arc<File>, capability: Ext4Capability) -> io::Result<Self> {
         let entry = file.metadata()?;
         capability.validate(&file, &entry)?;
         Ok(Self {
@@ -437,7 +454,7 @@ fn written_extent_start(file: &File, length: u64) -> io::Result<Option<u64>> {
 }
 
 fn probe_overwrite(directory: &File, plan: &ProbePlan) -> io::Result<(u64, bool)> {
-    let file = open_probe(directory)?;
+    let file = Arc::new(open_probe(directory)?);
     let fs_block = plan.block;
     let entry = file.metadata()?.blocks();
     let mut reserved = None;
@@ -446,7 +463,7 @@ fn probe_overwrite(directory: &File, plan: &ProbePlan) -> io::Result<(u64, bool)
         file.sync_all()?;
     } else {
         let mut attempt = LiveReservation::new(
-            file.try_clone()?,
+            file.clone(),
             Ext4Capability {
                 device: plan.device,
                 block: fs_block,
@@ -819,12 +836,14 @@ mod tests {
     fn tsp_checkpoint_reservation_restores_sparse_entry_on_held_inode() {
         let root = Root::new("reserve-old");
         let path = root.0.join("db");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .unwrap();
+        let file = Arc::new(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap(),
+        );
         let geometry = statfs(&file).unwrap();
         assert_eq!(geometry.f_type, libc::EXT4_SUPER_MAGIC);
         let block = filesystem_block(&geometry).unwrap();
@@ -841,7 +860,7 @@ mod tests {
         fs::rename(&path, root.0.join("old")).unwrap();
         fs::write(&path, b"replacement").unwrap();
         let mut reservation = LiveReservation::new(
-            file.try_clone().unwrap(),
+            file.clone(),
             Ext4Capability {
                 device: entry.dev(),
                 block,
@@ -881,7 +900,7 @@ mod tests {
     #[test]
     fn tsp_checkpoint_reservation_refusal_preserves_unwritten_neighbor() {
         let root = Root::new("reserve-refuse");
-        let file = open_probe(&directory(&root.0).unwrap()).unwrap();
+        let file = Arc::new(open_probe(&directory(&root.0).unwrap()).unwrap());
         let block = filesystem_block(&statfs(&file).unwrap()).unwrap();
         let cluster = run_probe(&root.0).unwrap().allocation_unit;
         let offset = cluster + block;
@@ -895,7 +914,7 @@ mod tests {
             block,
             cluster,
         };
-        let mut reservation = LiveReservation::new(file.try_clone().unwrap(), capability).unwrap();
+        let mut reservation = LiveReservation::new(file.clone(), capability).unwrap();
         let first = cluster..offset;
         let refused = 3 * cluster..3 * cluster + block;
         let mut admitted = Vec::new();
@@ -942,7 +961,7 @@ mod tests {
     #[test]
     fn tsp_checkpoint_reservation_refuses_tail_before_first_mutation() {
         let root = Root::new("reserve-tail");
-        let file = open_probe(&directory(&root.0).unwrap()).unwrap();
+        let file = Arc::new(open_probe(&directory(&root.0).unwrap()).unwrap());
         let block = filesystem_block(&statfs(&file).unwrap()).unwrap();
         let cluster = run_probe(&root.0).unwrap().allocation_unit;
         file.set_len(cluster + 7).unwrap();
@@ -951,7 +970,7 @@ mod tests {
         let entry = file.metadata().unwrap();
         let old = first_extent(&file, 4 * cluster, cluster).unwrap().unwrap();
         let mut reservation = LiveReservation::new(
-            file.try_clone().unwrap(),
+            file.clone(),
             Ext4Capability {
                 device: entry.dev(),
                 block,
@@ -979,5 +998,32 @@ mod tests {
             old.physical
         );
         assert!(first_extent(&file, 0, entry.len()).unwrap().is_none());
+    }
+
+    #[test]
+    fn tsp_checkpoint_reservation_requires_writable_nonappend_descriptor() {
+        let root = Root::new("reserve-mode");
+        let path = root.0.join("file");
+        fs::write(&path, b"original").unwrap();
+        let entry = fs::metadata(&path).unwrap();
+        let file = File::open(&path).unwrap();
+        let capability = Ext4Capability {
+            device: entry.dev(),
+            block: filesystem_block(&statfs(&file).unwrap()).unwrap(),
+            cluster: run_probe(&root.0).unwrap().allocation_unit,
+        };
+        let append = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        for descriptor in [file, append] {
+            assert!(
+                matches!(LiveReservation::new(Arc::new(descriptor), capability),
+                    Err(error) if error.kind() == io::ErrorKind::Unsupported),
+                "checkpoint accepted a descriptor that cannot write exact offsets"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"original");
     }
 }
