@@ -6,7 +6,9 @@ cache=${COMMUNICO_NATIVE_CACHE:-"$root/.native-cache"}
 mkdir -p "$cache" "$root/.native"
 cache=$(CDPATH='' cd -- "$cache" && pwd)
 pin=607bff9fd0e547a25a97b3bf06e83bcc5d99d53c
-set -- "$root/native/turso-ffi/patches/turso-pr-9770.patch"
+set -- \
+  "$root/native/turso-ffi/patches/turso-pr-9770.patch" \
+  "$root/native/turso-ffi/patches/turso-space-01-checkpoint.patch"
 
 patch_hashes() {
   for patch do
@@ -51,7 +53,7 @@ stage_source() (
 )
 
 hashes=$(patch_hashes "$@")
-patches=$(printf '%s\n' "$hashes" | paste -sd ' ' -)
+patches=$(printf '%s\n' "$hashes" | paste -sd ',' -)
 series=$(printf '%s\n' "$hashes" | sha256sum)
 source="$cache/turso-$pin-${series%% *}"
 (
@@ -83,7 +85,7 @@ source="$cache/turso-$pin-${series%% *}"
 ) 9>"$cache/.turso-source.lock"
 printf 'turso-source=%s\n' "$source"
 # The library states what it is: rev and version of the checkout, sha256 of
-# the applied patch, and the manifest's feature set — all read at compile
+# the applied patches in order, and the manifest's feature set — all read at compile
 # time (env!), so a build without these variables fails.
 manifest="$root/native/turso-ffi/Cargo.toml"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$source/Cargo.toml" | head -1)

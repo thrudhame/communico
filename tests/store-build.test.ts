@@ -42,6 +42,27 @@ Deno.test('store build: a mismatching rev or patch set is refused', () => {
   );
 });
 
+Deno.test('store build: reversing the qualified patch order is refused', () => {
+  const reversed = [...EXPECTED_BUILD.patches].reverse();
+  assert(reversed.length > 1, 'expected a dependent patch series');
+  assertThrows(
+    () => checkBuildInfo(info({ patches: reversed })),
+    Error,
+    'patches',
+  );
+});
+
+Deno.test('store build: shipped native library attests the ordered checkpoint series', async () => {
+  const ffi = new Turso('./.native/libturso_ffi.so');
+  try {
+    const build = await ffi.buildInfo();
+    assertEquals(build.patches, [...EXPECTED_BUILD.patches]);
+    checkBuildInfo(build);
+  } finally {
+    ffi.close();
+  }
+});
+
 Deno.test('store build: openStore accepts the built library', async () => {
   const dir = await Deno.makeTempDir();
   try {
