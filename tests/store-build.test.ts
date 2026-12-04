@@ -1,12 +1,13 @@
 // tests/store-build.test.ts — the store refuses a library whose stated build
 // differs from the qualified pin and patch set; the product library passes.
-import { assertThrows } from '@std/assert';
+import { assert, assertEquals, assertThrows } from '@std/assert';
 import {
   type BuildInfo,
   checkBuildInfo,
   EXPECTED_BUILD,
 } from '#engine/store/build.ts';
 import { openStore } from '#engine/store/index.ts';
+import { Turso } from '#engine/store/ffi.ts';
 
 function info(overrides: Partial<BuildInfo> = {}): BuildInfo {
   return {
@@ -53,6 +54,24 @@ Deno.test('store build: openStore accepts the built library', async () => {
     });
     await store.close();
   } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('store build: checkpoint filesystem probe uses the native ABI', async () => {
+  const dir = await Deno.makeTempDir();
+  const ffi = new Turso('./.native/libturso_ffi.so');
+  try {
+    const probe = await ffi.checkpointFilesystem(dir);
+    if ('unavailable' in probe) {
+      assert(probe.unavailable.length > 0);
+    } else {
+      assert(probe.allocationUnit > 0);
+      assertEquals(typeof probe.inPlace, 'boolean');
+    }
+    assertEquals(await Array.fromAsync(Deno.readDir(dir)), []);
+  } finally {
+    ffi.close();
     await Deno.remove(dir, { recursive: true });
   }
 });

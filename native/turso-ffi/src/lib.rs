@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use turso::{Connection, Database, Value};
 mod checkpoint;
+#[cfg(target_os = "linux")]
+mod checkpoint_fs;
 
 #[derive(Debug)]
 struct Failure {
@@ -350,6 +352,26 @@ pub unsafe extern "C" fn ffi_open(path: *const c_char) -> *mut c_char {
 #[no_mangle]
 pub unsafe extern "C" fn ffi_quota_enforced(path: *const c_char) -> *mut c_char {
     reply(|| Ok(json!(quota_enforced(Path::new(&text(path)?)))))
+}
+
+/// Probe the root of an exclusively owned managed Store before creating any
+/// children. A probe failure is advisory here, not a Store startup error.
+#[no_mangle]
+pub unsafe extern "C" fn ffi_checkpoint_filesystem(path: *const c_char) -> *mut c_char {
+    reply(|| Ok(checkpoint_filesystem(Path::new(&text(path)?))))
+}
+
+fn checkpoint_filesystem(_root: &Path) -> Json {
+    #[cfg(target_os = "linux")]
+    {
+        return match checkpoint_fs::probe_checkpoint_directory(_root) {
+            Ok(probe) => json!({"allocationUnit": probe.allocation_unit,
+                "inPlace": probe.in_place, "preparedNoCow": probe.prepared_nocow}),
+            Err(error) => json!({"unavailable": error.to_string()}),
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    json!({"unavailable": "checkpoint filesystem probe requires Linux"})
 }
 
 fn quota_enforced(_path: &Path) -> bool {

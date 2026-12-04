@@ -49,9 +49,18 @@ type OwnedCheckpoint =
     }
   );
 
+export type CheckpointFilesystem =
+  | { allocationUnit: number; inPlace: boolean; preparedNoCow: boolean }
+  | { unavailable: string };
+
 const definitions = {
   ffi_open: { parameters: ['buffer'], result: 'pointer', nonblocking: true },
   ffi_quota_enforced: {
+    parameters: ['buffer'],
+    result: 'pointer',
+    nonblocking: true,
+  },
+  ffi_checkpoint_filesystem: {
     parameters: ['buffer'],
     result: 'pointer',
     nonblocking: true,
@@ -395,6 +404,12 @@ export class Turso {
   quotaEnforced(path: string): Promise<boolean> {
     return this.value(() =>
       this.library.symbols.ffi_quota_enforced(bytes(path))
+    );
+  }
+
+  checkpointFilesystem(root: string): Promise<CheckpointFilesystem> {
+    return this.value(() =>
+      this.library.symbols.ffi_checkpoint_filesystem(bytes(root))
     );
   }
 }
