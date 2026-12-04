@@ -4,7 +4,7 @@ Base: 607bff9fd0e547a25a97b3bf06e83bcc5d99d53c
 Depends-on: turso-pr-9770.patch
 
 diff --git a/core/io/completions.rs b/core/io/completions.rs
-index 0ed6da91f..a9d8976da 100644
+index 0ed6da91f99c51a61c17d833f0c80682b431119c..a9d8976dafef56a7221af80ea14315e62d5efe0e 100644
 --- a/core/io/completions.rs
 +++ b/core/io/completions.rs
 @@ -318,6 +318,17 @@ impl Completion {
@@ -68,7 +68,7 @@ index 0ed6da91f..a9d8976da 100644
  }
  
 diff --git a/core/io/mod.rs b/core/io/mod.rs
-index 10b759333..8af94ab73 100644
+index 10b7593338f71b64b10edf1385c12910910f8f13..8af94ab73e14bee161e94704e3b61c72a21bf929 100644
 --- a/core/io/mod.rs
 +++ b/core/io/mod.rs
 @@ -199,6 +199,14 @@ pub trait File: Send + Sync {
@@ -227,7 +227,7 @@ index 10b759333..8af94ab73 100644
  
  #[derive(Clone)]
 diff --git a/core/io/unix.rs b/core/io/unix.rs
-index 43a904c55..4889b0e9c 100644
+index 43a904c556c1dcb054e5b7f4a8cb0700dcf55aee..4889b0e9c9948f5a3b2babb1e0db7816d145b841 100644
 --- a/core/io/unix.rs
 +++ b/core/io/unix.rs
 @@ -61,7 +61,7 @@ impl IO for UnixIO {
@@ -290,7 +290,7 @@ index 43a904c55..4889b0e9c 100644
      fn test_shared_wal_map_supports_unaligned_logical_offset() {
          let file = tempfile::NamedTempFile::new().unwrap();
 diff --git a/core/mvcc/database/checkpoint_state_machine.rs b/core/mvcc/database/checkpoint_state_machine.rs
-index cb469c237..e3e9bc2d2 100644
+index cb469c23766f3ec9dea5546498254bb2a1eb41f1..572196e1cb40eb58a0dba19b9824a5c4a178f022 100644
 --- a/core/mvcc/database/checkpoint_state_machine.rs
 +++ b/core/mvcc/database/checkpoint_state_machine.rs
 @@ -118,6 +118,7 @@ pub enum CheckpointState {
@@ -372,7 +372,7 @@ index cb469c237..e3e9bc2d2 100644
  
          // Drop this checkpoint's staged (not-yet-applied) root-map mutations. They were never
          // written to the shared map (deferred to the post-commit publish window), so a failed
-@@ -919,20 +959,27 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+@@ -919,31 +959,49 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
          self.pending_rootmap_ops.clear();
          self.pending_alloc_roots.clear();
  
@@ -404,7 +404,8 @@ index cb469c237..e3e9bc2d2 100644
  
          // MVCC checkpointing drives WAL checkpoint directly; on errors we must
          // explicitly reset both pager and WAL checkpoint states.
-@@ -940,10 +987,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
++        let backfill = self.pager.abort_unused_owned_backfill(&err);
+         self.pager.clear_checkpoint_state();
          if let Some(wal) = self.pager.wal.as_ref() {
              wal.abort_checkpoint();
          }
@@ -414,7 +415,7 @@ index cb469c237..e3e9bc2d2 100644
 +        let end = self.mvstore.storage.on_checkpoint_end(Err(err));
 +        self.clear_installed_lease();
          self.release_checkpoint_locks_if_needed();
-+        drained.and(rollback).and(end)
++        drained.and(rollback).and(backfill).and(end)
 +    }
  
 -        result
@@ -426,7 +427,7 @@ index cb469c237..e3e9bc2d2 100644
      }
  
      /// Returns all checkpointable [RowVersion]s for that `table_id`
-@@ -1528,6 +1585,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+@@ -1528,6 +1586,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
          Ok(c)
      }
  
@@ -449,7 +450,7 @@ index cb469c237..e3e9bc2d2 100644
      /// A TRUNCATE checkpoint may clear the whole logical log only when it holds the
      /// blocking checkpoint lock from before `snapshot_ts` and writers respect it. Then
      /// every frame in the log was written to the B-tree by this checkpoint. With
-@@ -1543,9 +1616,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+@@ -1543,9 +1617,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
          let Some(wal) = &self.pager.wal else {
              panic!("No WAL to checkpoint");
          };
@@ -463,7 +464,7 @@ index cb469c237..e3e9bc2d2 100644
          }
      }
  
-@@ -2101,6 +2175,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+@@ -2101,6 +2176,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
  
                  // Sample the snapshot only after the stop-the-world lock: no concurrent
                  // commits can land between snapshot_ts and collection on this path.
@@ -474,7 +475,7 @@ index cb469c237..e3e9bc2d2 100644
                  self.snapshot_ts = self.mvstore.checkpoint_snapshot_ts();
                  // Checkpoint state machines can be created before they are run.
                  // Resample after serializing with other checkpoints so already-durable
-@@ -2242,15 +2320,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+@@ -2242,15 +2321,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
                      self.lock_states.pager_read_tx = true;
                  }
  
@@ -500,7 +501,7 @@ index cb469c237..e3e9bc2d2 100644
                  self.state = CheckpointState::WriteRow {
                      write_set_index: 0,
                      requires_seek: true,
-@@ -2819,6 +2905,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+@@ -2819,6 +2906,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
                  }
              }
              CheckpointState::CommitPagerTxn => {
@@ -508,7 +509,7 @@ index cb469c237..e3e9bc2d2 100644
                  inject_transition_yield!(self, CheckpointYieldPoint::BeforePagerCommit);
                  let passive = matches!(self.mode, CheckpointMode::Passive { .. });
                  let passive_auto_publish_retry = passive && !self.update_transaction_state;
-@@ -2867,6 +2954,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+@@ -2867,6 +2955,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
                          self.update_transaction_state,
                      )? {
                          IOResult::Done(_) => {
@@ -518,7 +519,7 @@ index cb469c237..e3e9bc2d2 100644
                              self.pager_commit_done = true;
                              self.lock_states.pager_read_tx = false;
                              self.lock_states.pager_write_tx = false;
-@@ -2912,7 +3002,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+@@ -2912,7 +3003,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
  
              CheckpointState::TruncateLogicalLog => {
                  tracing::debug!("Truncating logical log file");
@@ -531,7 +532,7 @@ index cb469c237..e3e9bc2d2 100644
                  self.state = CheckpointState::FsyncLogicalLog;
                  // if Completion Completed without errors we can continue
                  if c.succeeded() {
-@@ -2940,12 +3034,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+@@ -2940,12 +3035,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
                  // Skip fsync when synchronous mode is off
                  if self.sync_mode == SyncMode::Off {
                      tracing::debug!("Skipping fsync of logical log file (synchronous=off)");
@@ -546,15 +547,15 @@ index cb469c237..e3e9bc2d2 100644
                  // if Completion Completed without errors we can continue
                  if c.succeeded() {
                      Ok(TransitionResult::Continue)
-@@ -2958,6 +3052,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
-                 tracing::debug!("Performing checkpoint on WAL");
+@@ -2959,6 +3054,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
                  match self.checkpoint_wal() {
                      Ok(IOResult::Done(result)) => {
-+                        self.shrank_db_file = self.pager.shrink_owned_backfill()?;
                          self.checkpoint_result = Some(result);
++                        self.shrank_db_file = self.pager.shrink_owned_backfill()?;
                          self.state = CheckpointState::SyncDbFile;
                          Ok(TransitionResult::Continue)
-@@ -2992,7 +3087,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+                     }
+@@ -2992,7 +3088,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
                  if self.sync_mode == SyncMode::Off {
                      tracing::debug!("Skipping fsync of database file (synchronous=off)");
                      self.publish_wal_backfill_if_needed();
@@ -563,7 +564,7 @@ index cb469c237..e3e9bc2d2 100644
                      return Ok(TransitionResult::Continue);
                  }
  
-@@ -3002,15 +3097,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+@@ -3002,15 +3098,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
                      .expect("checkpoint_result should be set");
  
                  // Only sync if we actually backfilled any frames
@@ -582,7 +583,16 @@ index cb469c237..e3e9bc2d2 100644
                      return Ok(TransitionResult::Continue);
                  }
  
-@@ -3049,6 +3144,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+@@ -3043,12 +3139,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock,
+                         .checkpoint_result
+                         .as_mut()
+                         .expect("checkpoint_result should be set");
++                    // The DB is durable. Even if no pages needed copying,
++                    // the reservation cannot be unwound after WAL retirement.
++                    self.pager.submit_owned_backfill_mutation();
+                     if let IOResult::IO(io) =
+                         wal.truncate_wal(checkpoint_result, self.pager.get_sync_type())?
+                     {
                          return Ok(TransitionResult::Io(io));
                      }
                  }
@@ -597,7 +607,7 @@ index cb469c237..e3e9bc2d2 100644
                  // Passive leaves the WAL non-empty; the logical log is already truncated, so
                  // recovery sees NoLog + committed WAL — the normal passive steady state.
                  // Scope to THIS checkpoint's own staged work: a no-op (nothing-to-write) pass
-@@ -3163,6 +3266,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
+@@ -3163,6 +3270,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
      type SMResult = CheckpointResult;
  
      fn step(&mut self, _context: &Self::Context) -> Result<TransitionResult<Self::SMResult>> {
@@ -607,7 +617,7 @@ index cb469c237..e3e9bc2d2 100644
          let res = self.step_inner(&());
          match res {
              Err(ref err) => {
-@@ -3174,10 +3280,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
+@@ -3174,10 +3284,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
              Ok(TransitionResult::Done(ref result)) => {
                  // End hook before unlock so storage cannot race the next writer/checkpoint.
                  let end = self.mvstore.storage.on_checkpoint_end(Ok(result));
@@ -624,7 +634,7 @@ index cb469c237..e3e9bc2d2 100644
              Ok(result) => Ok(result),
          }
      }
-@@ -3191,6 +3303,24 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
+@@ -3191,6 +3307,24 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
      }
  }
  
@@ -649,7 +659,7 @@ index cb469c237..e3e9bc2d2 100644
  /// Re-entrant state machine that builds a snapshot-consistent `Schema` for the
  /// checkpoint: scans the on-disk `sqlite_schema` B-tree (root page 1) and overlays the
  /// MVCC delta visible at `snapshot_ts`, matching exactly the rows the checkpoint
-@@ -3916,6 +4046,7 @@ mod tests {
+@@ -3916,6 +4050,7 @@ mod tests {
                  upper_bound_inclusive: None,
              },
          );
@@ -657,7 +667,7 @@ index cb469c237..e3e9bc2d2 100644
          checkpoint.lock_states.blocking_checkpoint_lock_held = true;
          checkpoint.durable_txid_max_new = 5;
  
-@@ -3995,6 +4126,7 @@ mod tests {
+@@ -3995,6 +4130,7 @@ mod tests {
                  upper_bound_inclusive: None,
              },
          );
@@ -666,7 +676,7 @@ index cb469c237..e3e9bc2d2 100644
          checkpoint.durable_txid_max_new = 5;
  
 diff --git a/core/mvcc/database/tests.rs b/core/mvcc/database/tests.rs
-index 04cfc4cd0..ef36021d6 100644
+index 04cfc4cd036bc8b001a29a616a9ff2161dbbd64a..d4f5c9e84e6059421289c642ca0904abc87cc1ab 100644
 --- a/core/mvcc/database/tests.rs
 +++ b/core/mvcc/database/tests.rs
 @@ -1659,12 +1659,15 @@ impl MvccTestDbNoConn {
@@ -686,7 +696,7 @@ index 04cfc4cd0..ef36021d6 100644
          println!("path: {}", path.as_os_str().to_str().unwrap());
          let db = Database::open_file_with_flags(
              io,
-@@ -2540,6 +2543,691 @@ fn abandoned_journal_mode_checkpoint_releases_pager_transaction_and_lock() {
+@@ -2540,6 +2543,749 @@ fn abandoned_journal_mode_checkpoint_releases_pager_transaction_and_lock() {
      conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
  }
  
@@ -962,6 +972,7 @@ index 04cfc4cd0..ef36021d6 100644
 +    final_wal: AtomicU64,
 +    backfill_reservations: AtomicU64,
 +    main_reservation: std::sync::Mutex<Option<(Arc<dyn crate::io::File>, u64)>>,
++    extend_main: AtomicBool,
 +    fail_backfill: AtomicBool,
 +    wal_path: Option<String>,
 +    wal_bytes_at_abort: AtomicU64,
@@ -1001,12 +1012,20 @@ index 04cfc4cd0..ef36021d6 100644
 +            .iter()
 +            .all(|range| !range.is_empty() && range.end <= final_size));
 +        self.backfill_reservations.fetch_add(1, Ordering::SeqCst);
-+        if self.fail_backfill.load(Ordering::SeqCst) {
++        let fail = self.fail_backfill.load(Ordering::SeqCst);
++        if fail || self.extend_main.load(Ordering::SeqCst) {
 +            let original = file.size()?;
-+            assert!(final_size > original, "fixture did not require DB growth");
++            let size = if fail {
++                assert!(final_size > original, "fixture did not require DB growth");
++                final_size
++            } else {
++                original + 4096
++            };
 +            *self.main_reservation.lock().unwrap() = Some((file.clone(), original));
-+            let c = file.truncate(final_size, Completion::new_trunc(|_| {}))?;
++            let c = file.truncate(size, Completion::new_trunc(|_| {}))?;
 +            assert!(c.succeeded());
++        }
++        if fail {
 +            return Err(LimboError::DatabaseFull);
 +        }
 +        Ok(())
@@ -1342,6 +1361,55 @@ index 04cfc4cd0..ef36021d6 100644
 +        vec![vec![Value::from_i64(2)]]
 +    );
 +    let log = db.get_mvcc_store().get_logical_log_file();
++    let before_wal = std::fs::read(format!("{}-wal", db.path.as_ref().unwrap())).unwrap();
++    let main_before = pager.db_file.size().unwrap();
++    let log_before = log.size().unwrap();
++    let cancelled = Arc::new(CheckpointProbeLease::default());
++    cancelled.extend_main.store(true, Ordering::SeqCst);
++    let mut at_wal_sync = owned_truncate()
++        .with_checkpoint_lease(cancelled.clone())
++        .unwrap();
++    while cancelled.backfill_reservations.load(Ordering::SeqCst) == 0 {
++        match at_wal_sync.step(&()).unwrap() {
++            TransitionResult::Io(io) => io.wait(pager.io.as_ref()).unwrap(),
++            TransitionResult::Continue => {}
++            TransitionResult::Done(_) => panic!("checkpoint did not reserve before WAL sync"),
++        }
++    }
++    assert_eq!(pager.db_file.size().unwrap(), main_before + 4096);
++    assert_eq!(cancelled.wal_bytes.load(Ordering::SeqCst), 0);
++    drop(at_wal_sync);
++    assert_eq!(
++        pager.db_file.size().unwrap(),
++        main_before,
++        "cancelled existing-WAL checkpoint retained unused main reservation"
++    );
++    assert_eq!(log.size().unwrap(), log_before);
++    assert_eq!(wal.get_max_frame_in_wal(), committed_frames);
++    assert_eq!(
++        std::fs::read(format!("{}-wal", db.path.as_ref().unwrap())).unwrap(),
++        before_wal
++    );
++    let used = Arc::new(CheckpointProbeLease::default());
++    used.extend_main.store(true, Ordering::SeqCst);
++    let mut at_db_sync = owned_truncate()
++        .with_checkpoint_lease(used.clone())
++        .unwrap();
++    while !matches!(at_db_sync.state_for_test(), CheckpointState::SyncDbFile) {
++        match at_db_sync.step(&()).unwrap() {
++            TransitionResult::Io(io) => io.wait(pager.io.as_ref()).unwrap(),
++            TransitionResult::Continue => {}
++            TransitionResult::Done(_) => panic!("checkpoint completed without backfill"),
++        }
++    }
++    assert_eq!(used.backfill_reservations.load(Ordering::SeqCst), 1);
++    drop(at_db_sync);
++    assert!(
++        !used.aborted.load(Ordering::SeqCst),
++        "cancelled checkpoint rolled back backing after submitting main writes"
++    );
++    assert_eq!(log.size().unwrap(), log_before);
++    assert_eq!(wal.get_max_frame_in_wal(), committed_frames);
 +    let lease = Arc::new(CheckpointProbeLease::default());
 +    let mut retry = owned_truncate().with_checkpoint_lease(lease.clone()).unwrap();
 +    while !matches!(retry.state_for_test(), CheckpointState::TruncateLogicalLog) {
@@ -1379,7 +1447,7 @@ index 04cfc4cd0..ef36021d6 100644
  fn test_recovery_checkpoint_then_more_writes() {
      let mut db = MvccTestDbNoConn::new_maybe_encrypted(encrypted);
 diff --git a/core/mvcc/persistent_storage/logical_log.rs b/core/mvcc/persistent_storage/logical_log.rs
-index 59645f739..cb36de240 100644
+index 59645f739b75f5c165c22a0ec0404320e49b18c1..cb36de240ef5a2a8a76fa2ffd50c3f8c1fdcfe98 100644
 --- a/core/mvcc/persistent_storage/logical_log.rs
 +++ b/core/mvcc/persistent_storage/logical_log.rs
 @@ -1045,17 +1045,13 @@ impl LogicalLog {
@@ -1436,7 +1504,7 @@ index 59645f739..cb36de240 100644
      /// without the blocking lock pass `durable_txid_max_new` so later commits survive;
      /// the blocking TRUNCATE path passes `u64::MAX` (always empty after checkpoint).
 diff --git a/core/mvcc/persistent_storage/mod.rs b/core/mvcc/persistent_storage/mod.rs
-index c416df01a..df6d54b76 100644
+index c416df01ac4b73ae5d1b57707279984116a8abfb..df6d54b76cf469e8fe333d6919aa135a624e7906 100644
 --- a/core/mvcc/persistent_storage/mod.rs
 +++ b/core/mvcc/persistent_storage/mod.rs
 @@ -86,6 +86,14 @@ pub trait DurableStorage: Send + Sync + Debug {
@@ -1468,7 +1536,7 @@ index c416df01a..df6d54b76 100644
          self.logical_log.read().file.clone()
      }
 diff --git a/core/storage/database.rs b/core/storage/database.rs
-index f3b54dfd4..01130c662 100644
+index f3b54dfd43ea190d3a692c1cb533c4198a90a83a..01130c6627bb3d69a3dfe4770acad6655ac7635b 100644
 --- a/core/storage/database.rs
 +++ b/core/storage/database.rs
 @@ -104,6 +104,10 @@ impl Default for IOContext {
@@ -1494,7 +1562,7 @@ index f3b54dfd4..01130c662 100644
      fn read_header(&self, c: Completion) -> Result<Completion> {
          self.file.pread(0, c)
 diff --git a/core/storage/pager.rs b/core/storage/pager.rs
-index 72c4550bd..c78ca6f9d 100644
+index 72c4550bd4573752ab670d84ca5e0f22ebe4f5b8..84d447d167271ffa73678d914a385fd1e5dd11d6 100644
 --- a/core/storage/pager.rs
 +++ b/core/storage/pager.rs
 @@ -5,7 +5,7 @@ use crate::io::FileSyncType;
@@ -1550,27 +1618,31 @@ index 72c4550bd..c78ca6f9d 100644
  /// The pager interface implements the persistence layer by providing access
  /// to pages of the database file, including caching, concurrency control, and
  /// transaction management.
-@@ -1629,6 +1657,9 @@ pub struct Pager {
+@@ -1629,6 +1657,12 @@ pub struct Pager {
      free_page_state: RwLock<FreePageState>,
      /// State machine for async cache spilling.
      spill_state: RwLock<SpillState>,
 +    owned_checkpoint_write: RwLock<Option<OwnedCheckpointWrite>>,
 +    checkpoint_lease: RwLock<Option<Arc<dyn crate::io::CheckpointLease>>>,
 +    owned_backfill: RwLock<Option<OwnedBackfill>>,
++    // A reservation made while retiring an existing WAL (no new marker) is
++    // reversible until the first submission that can change main-file data.
++    reversible_backfill: AtomicBool,
      /// State machine for async cacheflush operation.
      cacheflush_state: RwLock<CacheFlushState>,
      /// Maximum number of pages allowed in the database. Default is 1073741823 (SQLite default).
-@@ -1937,6 +1968,9 @@ impl Pager {
+@@ -1937,6 +1971,10 @@ impl Pager {
              schema_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
              free_page_state: RwLock::new(FreePageState::Start),
              spill_state: RwLock::new(SpillState::Idle),
 +            owned_checkpoint_write: RwLock::new(None),
 +            checkpoint_lease: RwLock::new(None),
 +            owned_backfill: RwLock::new(None),
++            reversible_backfill: AtomicBool::new(false),
              cacheflush_state: RwLock::new(CacheFlushState::default()),
              allocate_page_state: RwLock::new(AllocatePageState::Start),
              max_page_count: AtomicU32::new(DEFAULT_MAX_PAGE_COUNT),
-@@ -3421,8 +3455,13 @@ impl Pager {
+@@ -3421,8 +3459,13 @@ impl Pager {
                      return Ok(IOResult::Done(()));
                  }
                  _ => {
@@ -1585,7 +1657,7 @@ index 72c4550bd..c78ca6f9d 100644
                          sync_mode,
                          connection.get_data_sync_retry(),
                      ));
-@@ -3461,6 +3500,182 @@ impl Pager {
+@@ -3461,6 +3504,195 @@ impl Pager {
          }
      }
  
@@ -1628,6 +1700,7 @@ index 72c4550bd..c78ca6f9d 100644
 +    }
 +
 +    pub(crate) fn clear_checkpoint_lease(&self) {
++        turso_assert!(!self.reversible_backfill.load(Ordering::Relaxed));
 +        self.owned_backfill.write().take();
 +        self.checkpoint_lease.write().take();
 +    }
@@ -1677,22 +1750,12 @@ index 72c4550bd..c78ca6f9d 100644
 +            let final_pages = self
 +                .io
 +                .block(|| self.with_header(|header| header.database_size.get()))?;
++            self.reversible_backfill.store(true, Ordering::Relaxed);
 +            let coverage = self.reserve_checkpoint_backfill(
 +                lease.as_ref(),
 +                final_pages,
 +                frames.iter().map(|&(page, _)| page),
-+            );
-+            let coverage = match coverage {
-+                Ok(coverage) => coverage,
-+                Err(err) => {
-+                    if let Err(cleanup) = lease.abort_reservations() {
-+                        return Err(LimboError::CheckpointFailed(format!(
-+                            "{err}; checkpoint reservation rollback failed: {cleanup}"
-+                        )));
-+                    }
-+                    return Err(err);
-+                }
-+            };
++            )?;
 +            *self.owned_backfill.write() = Some(coverage);
 +        }
 +        let coverage = self.owned_backfill.read();
@@ -1708,6 +1771,27 @@ index 72c4550bd..c78ca6f9d 100644
 +        Ok(())
 +    }
 +
++    pub(crate) fn submit_owned_backfill_mutation(&self) {
++        self.reversible_backfill.store(false, Ordering::Relaxed);
++    }
++
++    /// Called after draining IO and before surrendering the WAL checkpoint
++    /// guard. After the first main-file mutation the WAL is authoritative;
++    /// leave the backing in place, even if that first submission errored.
++    pub(crate) fn abort_unused_owned_backfill(&self, err: &LimboError) -> Result<()> {
++        if !self.reversible_backfill.swap(false, Ordering::Relaxed) {
++            return Ok(());
++        }
++        let lease = self.checkpoint_lease().expect("reservation holds a lease");
++        if let Err(cleanup) = lease.abort_reservations() {
++            self.wal.as_ref().unwrap().fence_checkpoint_recovery();
++            return Err(LimboError::CheckpointFailed(format!(
++                "{err}; checkpoint reservation rollback failed: {cleanup}"
++            )));
++        }
++        Ok(())
++    }
++
 +    pub(crate) fn shrink_owned_backfill(&self) -> Result<bool> {
 +        let Some(final_pages) = self.owned_backfill.read().as_ref().map(|c| c.final_pages) else {
 +            return Ok(false);
@@ -1717,6 +1801,7 @@ index 72c4550bd..c78ca6f9d 100644
 +            return Ok(false);
 +        }
 +        let length = usize::try_from(length).map_err(|_| LimboError::IntegerOverflow)?;
++        self.submit_owned_backfill_mutation();
 +        let c = self
 +            .db_file
 +            .truncate(length, Completion::new_trunc(|_| {}))?;
@@ -1768,7 +1853,7 @@ index 72c4550bd..c78ca6f9d 100644
      #[instrument(skip_all, level = Level::DEBUG)]
      pub fn rollback_tx(&self, connection: &Connection) {
          if connection.is_nested_stmt() {
-@@ -4215,7 +4430,7 @@ impl Pager {
+@@ -4215,7 +4447,7 @@ impl Pager {
                                  // IO we transition through `PreparingWalStart` /
                                  // `PreparingWalFinish` and yield rather than block,
                                  // carrying the pinned `pages` across each yield.
@@ -1777,7 +1862,7 @@ index 72c4550bd..c78ca6f9d 100644
                                      Some(c) => {
                                          *self.spill_state.write() = SpillState::PreparingWalStart {
                                              pages,
-@@ -4353,7 +4568,15 @@ impl Pager {
+@@ -4353,7 +4585,15 @@ impl Pager {
                  Ok(p.to_page())
              })
              .collect::<Result<Vec<_>>>()?;
@@ -1794,7 +1879,7 @@ index 72c4550bd..c78ca6f9d 100644
  
          if c.succeeded() {
              // Synchronous completion, WAL tags already set by callback.
-@@ -4513,7 +4736,7 @@ impl Pager {
+@@ -4513,7 +4753,7 @@ impl Pager {
              match state {
                  CommitState::PrepareWal => {
                      let page_sz = self.get_page_size_unchecked();
@@ -1803,7 +1888,7 @@ index 72c4550bd..c78ca6f9d 100644
                      let Some(c) = c else {
                          self.commit_info.write().state = CommitState::GetDbSize;
                          continue;
-@@ -4666,8 +4889,49 @@ impl Pager {
+@@ -4666,8 +4906,49 @@ impl Pager {
                      for prepared in &commit_info.prepared_frames {
                          batch.writev(prepared.offset, &prepared.bufs);
                      }
@@ -1854,7 +1939,7 @@ index 72c4550bd..c78ca6f9d 100644
                      commit_info.group = Some(group);
                      commit_info.completion_group = None;
                      commit_info.state = CommitState::WaitWrites;
-@@ -4681,9 +4945,8 @@ impl Pager {
+@@ -4681,9 +4962,8 @@ impl Pager {
                      if !writes.succeeded() {
                          commit_info.completion_group = None;
                          commit_info.prepared_frames.clear();
@@ -1867,7 +1952,7 @@ index 72c4550bd..c78ca6f9d 100644
                          .into());
                      }
 diff --git a/core/storage/sqlite3_ondisk.rs b/core/storage/sqlite3_ondisk.rs
-index 27aacd3c7..2a53187d9 100644
+index 27aacd3c7d616e59005f51eb1343c754a28c34c7..2a53187d940027fd562d047570fbc97d3c454200 100644
 --- a/core/storage/sqlite3_ondisk.rs
 +++ b/core/storage/sqlite3_ondisk.rs
 @@ -1572,6 +1572,7 @@ impl BuildSharedWal {
@@ -1898,7 +1983,7 @@ index 27aacd3c7..2a53187d9 100644
          group.add(&c);
      }
 diff --git a/core/storage/wal.rs b/core/storage/wal.rs
-index cf8bc7389..159d88469 100644
+index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdeff0342053 100644
 --- a/core/storage/wal.rs
 +++ b/core/storage/wal.rs
 @@ -60,6 +60,36 @@ pub struct RollbackTo {
@@ -2296,7 +2381,17 @@ index cf8bc7389..159d88469 100644
                      // sort by frame_id for read locality
                      to_checkpoint.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
                      // Every frame we are about to backfill must be durable in
-@@ -5159,7 +5355,7 @@ impl WalFile {
+@@ -5119,6 +5315,9 @@ impl WalFile {
+                         let batch_map = ongoing_chkpt.pending_writes.take();
+                         if !batch_map.is_empty() {
+                             let new_write = InflightWriteBatch::new();
++                            if restart_after_db_sync {
++                                pager.submit_owned_backfill_mutation();
++                            }
+                             nr_completions += write_pages_vectored(
+                                 pager,
+                                 batch_map,
+@@ -5159,7 +5358,7 @@ impl WalFile {
                      let wal_checkpoint_backfilled =
                          wal_total_backfilled.saturating_sub(ongoing_chkpt.min_frame - 1);
  
@@ -2305,7 +2400,7 @@ index cf8bc7389..159d88469 100644
                          wal_max_frame,
                          wal_total_backfilled,
                          wal_checkpoint_backfilled,
-@@ -5177,7 +5373,11 @@ impl WalFile {
+@@ -5177,7 +5376,11 @@ impl WalFile {
                              "We must hold writer and checkpoint locks to restart the log",
                              { "checkpoint_guard": *self.checkpoint_guard.read() }
                          );
@@ -2318,7 +2413,7 @@ index cf8bc7389..159d88469 100644
                      }
                      ongoing_chkpt.state = CheckpointState::Finalize {
                          checkpoint_result: Some(checkpoint_result),
-@@ -5190,7 +5390,7 @@ impl WalFile {
+@@ -5190,7 +5393,7 @@ impl WalFile {
                      // This ensures data durability: if a crash occurs after WAL truncation
                      // but before DB sync, the data would be lost. By truncating the WAL
                      // only after the DB is safely synced, we guarantee recoverability.
@@ -2327,7 +2422,7 @@ index cf8bc7389..159d88469 100644
                          Self::unlock_after_restart(&self.coordination, None);
                      }
                      let mut checkpoint_result = {
-@@ -5340,6 +5540,12 @@ impl WalFile {
+@@ -5340,6 +5543,12 @@ impl WalFile {
          result: &mut CheckpointResult,
          sync_type: FileSyncType,
      ) -> IOResultOr<()> {
@@ -2340,7 +2435,7 @@ index cf8bc7389..159d88469 100644
          let file = self.coordination.prepare_truncate()?;
  
          if !result.wal_truncate_sent {
-@@ -5868,6 +6074,7 @@ impl WalFileShared {
+@@ -5868,6 +6077,7 @@ impl WalFileShared {
                  initialized: AtomicBool::new(wal_is_initialized),
              },
              runtime: WalSharedRuntime {
@@ -2348,7 +2443,7 @@ index cf8bc7389..159d88469 100644
                  frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
                  frame_cache_high_water: AtomicU64::new(0),
                  file: Some(file),
-@@ -5944,6 +6151,7 @@ impl WalFileShared {
+@@ -5944,6 +6154,7 @@ impl WalFileShared {
                  initialized: AtomicBool::new(false),
              },
              runtime: WalSharedRuntime {
@@ -2356,7 +2451,7 @@ index cf8bc7389..159d88469 100644
                  frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
                  frame_cache_high_water: AtomicU64::new(0),
                  file: None,
-@@ -5986,6 +6194,7 @@ impl WalFileShared {
+@@ -5986,6 +6197,7 @@ impl WalFileShared {
                  initialized: AtomicBool::new(false),
              },
              runtime: WalSharedRuntime {
@@ -2365,7 +2460,7 @@ index cf8bc7389..159d88469 100644
                  frame_cache_high_water: AtomicU64::new(0),
                  file: Some(file),
 diff --git a/core/vdbe/execute.rs b/core/vdbe/execute.rs
-index acc5e6dd6..a789d5ef9 100644
+index acc5e6dd6744a62b449100cd9dd966fa323aa5c9..a789d5ef98a4a9b2ca13a128fde16eedb6bb722a 100644
 --- a/core/vdbe/execute.rs
 +++ b/core/vdbe/execute.rs
 @@ -747,6 +747,18 @@ pub fn op_checkpoint(
