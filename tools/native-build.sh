@@ -22,15 +22,14 @@ else
   git -C "$source" apply "$patch"
 fi
 # The library states what it is: rev and version of the checkout, sha256 of
-# every carried patch, and the manifest's feature set — all read at compile
+# the applied patch, and the manifest's feature set — all read at compile
 # time (env!), so a build without these variables fails.
 manifest="$root/native/turso-ffi/Cargo.toml"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$source/Cargo.toml" | head -1)
 dep=$(grep -E '^turso = ' "$manifest")
 default_features=$(printf '%s\n' "$dep" | sed -n 's/.*default-features = \([a-z]*\).*/\1/p')
 features=$(printf '%s\n' "$dep" | sed -n 's/.*features = \[\([^]]*\)\].*/\1/p' | tr -d ' "')
-patches=$(find "$root/native/turso-ffi/patches" -name '*.patch' -type f |
-  sort | xargs -r sha256sum | awk '{print $1}' | paste -sd, -)
+patches=$(sha256sum "$patch" | awk '{print $1}')
 for value in "$version" "$default_features"; do
   if [ -z "$value" ]; then
     echo "native-build: cannot read turso version/default-features" >&2
