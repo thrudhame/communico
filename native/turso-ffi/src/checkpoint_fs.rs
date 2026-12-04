@@ -9,6 +9,8 @@ use std::path::Path;
 
 const FS_NOCOW_FL: libc::c_int = 0x0080_0000;
 const FS_PROJINHERIT_FL: libc::c_int = 0x2000_0000;
+const EXT4_EXTENTS_FL: libc::c_int = 0x0008_0000;
+const EXT4_INLINE_DATA_FL: libc::c_int = 0x1000_0000;
 const FIEMAP_EXTENT_LAST: u32 = 1;
 
 // Linux UAPI linux/fiemap.h: the ioctl size describes just the header; the
@@ -133,6 +135,246 @@ pub(crate) struct Probe {
     pub(crate) prepared_nocow: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ext4Capability {
+    device: u64,
+    block: u64,
+    cluster: u64,
+}
+
+impl Ext4Capability {
+    fn validate(self, file: &File, entry: &fs::Metadata) -> io::Result<()> {
+        let geometry = statfs(file)?;
+        if !entry.is_file()
+            || entry.dev() != self.device
+            || geometry.f_type != libc::EXT4_SUPER_MAGIC
+            || filesystem_block(&geometry)? != self.block
+            || inode_flags(file.as_raw_fd())? & (EXT4_EXTENTS_FL | EXT4_INLINE_DATA_FL)
+                != EXT4_EXTENTS_FL
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "checkpoint descriptor is not on the qualified extent-based ext4 backend",
+            ));
+        }
+        Ok(())
+    }
+
+    fn allocation_bound(self) -> u64 {
+        // Only one dirty filesystem block can be new per writeback, so at most
+        // one data cluster is committed (mballoc speculative preallocations
+        // are in-memory only). An allocation inserts one extent and the
+        // unwritten writeback path may split at both conversion boundaries.
+        // Per insertion ext4_ext_split allocates at most one
+        // block per tree level, including possible root growth (max depth 5,
+        // ext4_extents.h). A metadata allocation can cost a whole cluster too.
+        const MAX_EXTENT_DEPTH: u64 = 5;
+        self.cluster * (1 + 3 * MAX_EXTENT_DEPTH)
+    }
+}
+
+fn coalesce_ranges(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut merged: Vec<Range<u64>> = Vec::new();
+    for range in ranges {
+        if let Some(last) = merged.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
+
+fn change_allocation(file: &File, mode: libc::c_int, range: Range<u64>) -> io::Result<()> {
+    // Callers use previously validated, block-aligned ranges within off_t.
+    if unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            mode,
+            range.start as i64,
+            (range.end - range.start) as i64,
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// One file's reversible backing, under the synchronous checkpoint's
+/// exclusive file guard. The caller settles/rolls back before releasing it;
+/// after possible WAL publication it must not roll back either file.
+pub(crate) struct LiveReservation {
+    file: File,
+    capability: Ext4Capability,
+    entry: fs::Metadata,
+    attempted: Vec<Range<u64>>,
+    tail: bool,
+    needs_sync: bool,
+    fresh_probe: bool,
+}
+
+impl LiveReservation {
+    pub(crate) fn new(file: File, capability: Ext4Capability) -> io::Result<Self> {
+        let entry = file.metadata()?;
+        capability.validate(&file, &entry)?;
+        Ok(Self {
+            file,
+            capability,
+            entry,
+            attempted: Vec::new(),
+            tail: false,
+            needs_sync: false,
+            fresh_probe: false,
+        })
+    }
+
+    fn prepare_ranges(&self, ranges: &[Range<u64>]) -> io::Result<(Vec<Range<u64>>, bool)> {
+        let mut holes = Vec::new();
+        let mut grows = false;
+        let block = self.capability.block;
+        for range in ranges.iter().filter(|range| !range.is_empty()) {
+            grows |= range.end > self.entry.len();
+            for hole in live_holes(&self.file, range.clone(), block)? {
+                grows |= hole.end > self.entry.len();
+                holes.push(hole);
+            }
+        }
+        if grows && !self.tail {
+            guard_shrink_to_entry(&self.file, self.entry.len(), block)?;
+        }
+        Ok((coalesce_ranges(holes), grows))
+    }
+
+    /// `admit` checks the lease against this file's settled growth and the
+    /// next operation's transient bound. An already written block needs no
+    /// admission. All submitted operations are synchronous and measured only
+    /// after sync, so their unused margin need not be retained indefinitely.
+    pub(crate) fn reserve(
+        &mut self,
+        ranges: &[Range<u64>],
+        mut admit: impl FnMut(u64, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (holes, grows) = self.prepare_ranges(ranges)?;
+        self.back_holes(holes, &mut admit)?;
+        // A subsequent authorized external write can grow EOF inside an
+        // already written partial block, even when no backing was added.
+        self.tail |= grows;
+        Ok(())
+    }
+
+    fn back_holes(
+        &mut self,
+        holes: Vec<Range<u64>>,
+        admit: &mut impl FnMut(u64, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let block = self.capability.block;
+        if holes.is_empty() {
+            return Ok(());
+        }
+        let zeros = vec![0; block as usize];
+        let mut before = self.file.metadata()?.blocks();
+        for hole in holes {
+            for offset in (hole.start..hole.end).step_by(zeros.len()) {
+                let end = offset + block;
+                let bound = if self.fresh_probe {
+                    // The first extent of a newly created unlinked inode fits
+                    // inside the inode. Conversion of its only block cannot
+                    // split it. Never apply this exemption to a live file.
+                    self.capability.cluster
+                } else {
+                    self.capability.allocation_bound()
+                };
+                admit(before.saturating_sub(self.entry.blocks()) * 512, bound)?;
+                // A failing allocation or write can still change mappings
+                // and EOF. Restore ownership even if neither call succeeds.
+                self.attempted.push(offset..end);
+                self.tail |= end > self.entry.len();
+                self.needs_sync = true;
+                self.fresh_probe = false;
+                // Write only a true hole. Preallocating an unwritten extent
+                // could merge with a neighbor before buffered conversion and
+                // let ext4 zero/convert the neighbor as part of writeback.
+                self.file.write_all_at(&zeros, offset)?;
+                self.file.sync_all()?;
+                let after = self.file.metadata()?.blocks();
+                if after.saturating_sub(before) * 512 > bound {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "checkpoint allocation exceeded its filesystem bound",
+                    ));
+                }
+                before = after;
+            }
+            if !live_holes(&self.file, hole, block)?.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "checkpoint allocation did not establish written coverage",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback(&mut self) -> io::Result<()> {
+        if self.attempted.is_empty() && !self.tail && !self.needs_sync {
+            return Ok(());
+        }
+        let eof = self.entry.len();
+        let rounded = eof.next_multiple_of(self.capability.block);
+        let holes = coalesce_ranges(std::mem::take(&mut self.attempted));
+        let mut first_error = None;
+        for hole in holes {
+            let interior = hole.start..hole.end.min(rounded);
+            if interior.is_empty() {
+                continue;
+            }
+            let result = self.punch_entry_hole(interior.clone());
+            if let Err(err) = result {
+                self.attempted.push(interior);
+                first_error.get_or_insert(err);
+            }
+        }
+        if self.tail {
+            // The guard proved all pre-existing mappings beyond the partial
+            // entry block were absent. Even an equal-size ext4 truncate here
+            // can release an allocation left off-EOF by a failed syscall.
+            if let Err(err) = self.file.set_len(eof) {
+                first_error.get_or_insert(err);
+            }
+        }
+        if let Err(err) = self.file.sync_all() {
+            first_error.get_or_insert(err);
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => {
+                self.tail = false;
+                self.needs_sync = false;
+                Ok(())
+            }
+        }
+    }
+
+    fn punch_entry_hole(&self, hole: Range<u64>) -> io::Result<()> {
+        if self.file.metadata()?.len() < hole.end {
+            // A sparse partial entry block survives shrink. Give its entire
+            // block an in-EOF punch: a punch crossing EOF may round to the
+            // kernel page size, not the filesystem block size.
+            debug_assert!(self.tail);
+            self.file.set_len(hole.end)?;
+        }
+        change_allocation(
+            &self.file,
+            libc::FALLOC_FL_KEEP_SIZE | libc::FALLOC_FL_PUNCH_HOLE,
+            hole,
+        )
+    }
+}
+
 /// Find the filesystem blocks in a write span which have no mapping at all.
 /// An extent with unproven overwrite semantics is neither coverage nor a hole
 /// that the checkpoint can allocate and punch on abort. Call on a descriptor
@@ -194,11 +436,27 @@ fn written_extent_start(file: &File, length: u64) -> io::Result<Option<u64>> {
     }
 }
 
-fn probe_overwrite(directory: &File, fs_block: u64) -> io::Result<(u64, bool)> {
+fn probe_overwrite(directory: &File, plan: &ProbePlan) -> io::Result<(u64, bool)> {
     let file = open_probe(directory)?;
+    let fs_block = plan.block;
     let entry = file.metadata()?.blocks();
-    file.write_all_at(&[0x43], 0)?;
-    file.sync_all()?;
+    let mut reserved = None;
+    if plan.btrfs {
+        file.write_all_at(&[0x43], 0)?;
+        file.sync_all()?;
+    } else {
+        let mut attempt = LiveReservation::new(
+            file.try_clone()?,
+            Ext4Capability {
+                device: plan.device,
+                block: fs_block,
+                cluster: plan.bytes,
+            },
+        )?;
+        attempt.fresh_probe = true;
+        attempt.reserve(&[0..1], |_, _| Ok(()))?;
+        reserved = Some(attempt);
+    }
     let unit = (file.metadata()?.blocks().saturating_sub(entry) * 512).max(fs_block);
     // Verify the backend can attest a shrink boundary as well as a written
     // mapping. An opaque/unsupported range query cannot authorize tail growth.
@@ -217,6 +475,9 @@ fn probe_overwrite(directory: &File, fs_block: u64) -> io::Result<(u64, bool)> {
     let in_place = before.is_some() && before == after;
     data.fill(0);
     file.read_exact_at(&mut data, 0)?;
+    if let Some(mut attempt) = reserved {
+        attempt.rollback()?;
+    }
     Ok((unit, in_place && data.iter().all(|&byte| byte == 0xa7)))
 }
 
@@ -320,7 +581,7 @@ pub(crate) fn probe_checkpoint_directory(path: &Path, plan: ProbePlan) -> io::Re
         ));
     }
     let prepared_nocow = plan.btrfs && prepare_nocow_directory(&dir)?;
-    let (allocation_unit, in_place) = probe_overwrite(&dir, plan.block)?;
+    let (allocation_unit, in_place) = probe_overwrite(&dir, &plan)?;
     if allocation_unit > plan.bytes {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -552,5 +813,171 @@ mod tests {
             (original.physical, original.flags)
         );
         assert_eq!(file.metadata().unwrap().blocks(), entry.blocks());
+    }
+
+    #[test]
+    fn tsp_checkpoint_reservation_restores_sparse_entry_on_held_inode() {
+        let root = Root::new("reserve-old");
+        let path = root.0.join("db");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let geometry = statfs(&file).unwrap();
+        assert_eq!(geometry.f_type, libc::EXT4_SUPER_MAGIC);
+        let block = filesystem_block(&geometry).unwrap();
+        let probe = run_probe(&root.0).unwrap();
+        let unit = probe.allocation_unit;
+        file.write_all_at(b"old", 0).unwrap();
+        // Sparse partial final block, and (with bigalloc) other holes in the
+        // same allocation cluster as an old written block.
+        let eof = 2 * unit + 17;
+        file.set_len(eof).unwrap();
+        file.sync_all().unwrap();
+        let entry = file.metadata().unwrap();
+        let old_mapping = first_extent(&file, 0, block).unwrap().unwrap().physical;
+        fs::rename(&path, root.0.join("old")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        let mut reservation = LiveReservation::new(
+            file.try_clone().unwrap(),
+            Ext4Capability {
+                device: entry.dev(),
+                block,
+                cluster: unit,
+            },
+        )
+        .unwrap();
+        let range = block - 1..eof + block + 9;
+        reservation
+            .reserve(std::slice::from_ref(&range), |_, _| Ok(()))
+            .unwrap();
+        assert!(live_holes(&file, range, block).unwrap().is_empty());
+        assert!(file.metadata().unwrap().blocks() > entry.blocks());
+        reservation.rollback().unwrap();
+        reservation.rollback().unwrap();
+        assert_eq!(file.metadata().unwrap().len(), eof);
+        assert_eq!(
+            file.metadata().unwrap().blocks(),
+            entry.blocks(),
+            "abort retained attempt-owned interior or partial-EOF blocks"
+        );
+        assert_eq!(
+            first_extent(&file, 0, block).unwrap().unwrap().physical,
+            old_mapping
+        );
+        assert_eq!(
+            live_holes(&file, block..eof, block).unwrap(),
+            vec![block..eof.next_multiple_of(block)]
+        );
+        let mut bytes = vec![0; eof as usize];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes[..3], b"old");
+        assert!(bytes[3..].iter().all(|&byte| byte == 0));
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn tsp_checkpoint_reservation_refusal_preserves_unwritten_neighbor() {
+        let root = Root::new("reserve-refuse");
+        let file = open_probe(&directory(&root.0).unwrap()).unwrap();
+        let block = filesystem_block(&statfs(&file).unwrap()).unwrap();
+        let cluster = run_probe(&root.0).unwrap().allocation_unit;
+        let offset = cluster + block;
+        file.set_len(4 * cluster).unwrap();
+        change_allocation(&file, libc::FALLOC_FL_KEEP_SIZE, offset..offset + block).unwrap();
+        file.sync_all().unwrap();
+        let entry = file.metadata().unwrap();
+        let old = first_extent(&file, offset, block).unwrap().unwrap();
+        let capability = Ext4Capability {
+            device: entry.dev(),
+            block,
+            cluster,
+        };
+        let mut reservation = LiveReservation::new(file.try_clone().unwrap(), capability).unwrap();
+        let first = cluster..offset;
+        let refused = 3 * cluster..3 * cluster + block;
+        let mut admitted = Vec::new();
+        let err = reservation
+            .reserve(
+                &[refused.clone(), first.clone(), first.clone()],
+                |spent, bound| {
+                    admitted.push((spent, bound));
+                    if admitted.len() == 1 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::from(io::ErrorKind::WouldBlock))
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(admitted[0], (0, capability.allocation_bound()));
+        assert_eq!(
+            admitted[1].0,
+            (file.metadata().unwrap().blocks() - entry.blocks()) * 512
+        );
+        assert!(live_holes(&file, first.clone(), block).unwrap().is_empty());
+        reservation
+            .reserve(std::slice::from_ref(&first), |_, _| {
+                panic!("covered region charged twice")
+            })
+            .unwrap();
+        assert_eq!(
+            live_holes(&file, refused.clone(), block).unwrap(),
+            vec![refused]
+        );
+        reservation.rollback().unwrap();
+        let after = first_extent(&file, offset, block).unwrap().unwrap();
+        assert_eq!((after.physical, after.flags), (old.physical, old.flags));
+        assert_eq!(file.metadata().unwrap().blocks(), entry.blocks());
+        assert_eq!(file.metadata().unwrap().len(), entry.len());
+        assert_eq!(
+            live_holes(&file, first.clone(), block).unwrap(),
+            vec![first]
+        );
+    }
+
+    #[test]
+    fn tsp_checkpoint_reservation_refuses_tail_before_first_mutation() {
+        let root = Root::new("reserve-tail");
+        let file = open_probe(&directory(&root.0).unwrap()).unwrap();
+        let block = filesystem_block(&statfs(&file).unwrap()).unwrap();
+        let cluster = run_probe(&root.0).unwrap().allocation_unit;
+        file.set_len(cluster + 7).unwrap();
+        change_allocation(&file, libc::FALLOC_FL_KEEP_SIZE, 4 * cluster..5 * cluster).unwrap();
+        file.sync_all().unwrap();
+        let entry = file.metadata().unwrap();
+        let old = first_extent(&file, 4 * cluster, cluster).unwrap().unwrap();
+        let mut reservation = LiveReservation::new(
+            file.try_clone().unwrap(),
+            Ext4Capability {
+                device: entry.dev(),
+                block,
+                cluster,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reservation
+                .reserve(std::slice::from_ref(&(0..2 * cluster)), |_, _| panic!(
+                    "unqualified tail admitted"
+                ))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        reservation.rollback().unwrap();
+        assert_eq!(file.metadata().unwrap().len(), entry.len());
+        assert_eq!(file.metadata().unwrap().blocks(), entry.blocks());
+        assert_eq!(
+            first_extent(&file, 4 * cluster, cluster)
+                .unwrap()
+                .unwrap()
+                .physical,
+            old.physical
+        );
+        assert!(first_extent(&file, 0, entry.len()).unwrap().is_none());
     }
 }
