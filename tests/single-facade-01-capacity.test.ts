@@ -836,7 +836,7 @@ Deno.test('facade capacity review: a statement rejection before callback return 
   }
 });
 
-Deno.test('facade capacity: scratch peak samples checkpoints and status, not statements', async () => {
+Deno.test('facade capacity: scratch peak samples checkpoints and status, not statements', async (t) => {
   const dir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: 'facade-observed-scratch-' }),
   );
@@ -847,7 +847,12 @@ Deno.test('facade capacity: scratch peak samples checkpoints and status, not sta
   const owner = await ffi.lockStore(await ownershipPath(root), root);
   let db: Db | undefined;
   try {
-    await capacity.prepareCheckpointFilesystem(root, ffi, owner);
+    const backend = await capacity.prepareCheckpointFilesystem(
+      root,
+      ffi,
+      owner,
+    );
+    if (!await checkpointFilesystemReady(t, backend)) return;
     const scratch = `${root}/.scratch`;
     await Deno.mkdir(scratch);
     capacity.setScratchRoot(scratch);
@@ -1922,7 +1927,7 @@ Deno.test('facade capacity: checkpoint pressure retries reclaim only eligible lo
     });
     const unavailable = await capacity.tryCheckpoint(db);
     assert(unavailable);
-    unavailable.finish('unavailable');
+    unavailable.finish(undefined, true);
     const noReclaim = await capacity.tryCheckpoint(db);
     assert(noReclaim);
     assertEquals(evicted, []);
@@ -2991,3 +2996,4 @@ Deno.test('facade capacity: cold over-budget facade serves reads and refuses sig
     await tls.close();
   }
 });
+import { checkpointFilesystemReady } from '#tests/helpers/checkpoint-filesystem.ts';

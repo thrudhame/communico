@@ -64,6 +64,92 @@ Deno.test('store gate: one failed shared barrier diagnoses both commits once and
   }
 });
 
+for (const fault of ['log stat', 'eligibility', 'shared checkpoint'] as const) {
+  Deno.test(`store gate: broken diagnostics do not reject commits after ${fault} fails`, async () => {
+    const dir = await Deno.makeTempDir();
+    const files = databaseFiles(dir);
+    const entered = Promise.withResolvers<void>();
+    const failure = new Error(fault);
+    const gate = new Gate(files.database, 1, function failCheckpoint() {
+      return Promise.reject(failure);
+    }, function eligible() {
+      if (fault === 'eligibility') throw failure;
+      return true;
+    });
+    gate.addEventListener('barrier', () => entered.resolve(), { once: true });
+    const logged: unknown[] = [];
+    const log = console.error;
+    try {
+      if (fault !== 'log stat') await Deno.writeTextFile(files.log, 'trigger');
+      console.error = function failDiagnostic(...args) {
+        logged.push(args.at(-1));
+        throw new Deno.errors.WriteZero('diagnostic disk is full');
+      };
+      await gate.enter();
+      if (fault === 'shared checkpoint') {
+        await gate.enter();
+        const first = gate.leave(true);
+        await entered.promise;
+        const waiting = gate.enter().then(() => gate.leave(false));
+        const second = gate.leave(true);
+        const settled = await Promise.allSettled([first, second]);
+        await waiting;
+        assertEquals(settled.map(({ status }) => status), [
+          'fulfilled',
+          'fulfilled',
+        ]);
+      } else {
+        await gate.leave(true);
+      }
+      assertEquals(logged.length, 1);
+      if (fault === 'log stat') assert(logged[0] instanceof StoreError);
+      else assertEquals(logged[0], failure);
+      assertEquals(gate.stats().closed, false);
+      assertEquals(gate.stats().active, 0);
+    } finally {
+      console.error = log;
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+}
+
+Deno.test('store gate: failed barrier setup does not leave a settled barrier published', async () => {
+  const dir = await Deno.makeTempDir();
+  const files = databaseFiles(dir);
+  let checkpoints = 0;
+  const gate = new Gate(files.database, 1, function checkpoint() {
+    checkpoints++;
+    return Promise.resolve([]);
+  });
+  const dispatch = gate.dispatchEvent.bind(gate);
+  const failure = new Error('barrier setup failed');
+  const logged: unknown[] = [];
+  const log = console.error;
+  gate.dispatchEvent = function failBarrier(event) {
+    if (event.type === 'barrier') {
+      gate.dispatchEvent = dispatch;
+      throw failure;
+    }
+    return dispatch(event);
+  };
+  try {
+    console.error = function captureFailure(...args) {
+      logged.push(args.at(-1));
+    };
+    await Deno.writeTextFile(files.log, 'threshold');
+    await gate.enter();
+    await gate.leave(true);
+    assertEquals(logged, [failure]);
+    assertEquals(gate.stats().closed, false);
+    await gate.enter();
+    await gate.leave(true);
+    assertEquals(checkpoints, 1);
+  } finally {
+    console.error = log;
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test('store gate: eight concurrent writers, 16000 rows and bounded logical log', async () => {
   const dir = await Deno.makeTempDir();
   const ffi = new Turso('./.native/libturso_ffi.so');

@@ -82,11 +82,14 @@ async function physicalSpace(path: string, device: string): Promise<Space> {
   };
 }
 
-type CheckpointFailure = 'full' | 'refused' | 'unavailable' | 'failed';
+type CheckpointFailure = 'full' | 'refused' | 'failed';
 type CheckpointClaim = {
   bytes: number;
   observe(peakBytes: number): void;
-  finish(outcome?: CheckpointFailure | 'completed'): void;
+  finish(
+    outcome?: CheckpointFailure | 'completed',
+    unavailable?: boolean,
+  ): void;
 };
 
 type FilesystemCapacity = {
@@ -145,7 +148,8 @@ export class Capacity {
   private readonly checkpointPeaks = new Map<string, number>();
   private readonly checkpointFailures = new Map<string, {
     device: string;
-    outcome: CheckpointFailure;
+    outcome?: CheckpointFailure;
+    unavailable?: boolean;
   }>();
   private scratchRoot?: string;
   private scratchObservedPeakBytes = 0;
@@ -1010,12 +1014,16 @@ export class Capacity {
               used - dbBytes + peak - budget,
             );
           },
-          finish: (outcome) => {
+          finish: (outcome, unavailable) => {
             if (this.checkpointActive !== active) return;
             if (outcome === 'completed') {
               this.checkpointFailures.delete(database);
-            } else if (outcome) {
-              this.checkpointFailures.set(database, { device, outcome });
+            } else if (outcome || unavailable) {
+              this.checkpointFailures.set(database, {
+                device,
+                outcome,
+                unavailable,
+              });
             }
             try {
               this.refreshPaths(paths);
@@ -1099,12 +1107,15 @@ export class Capacity {
           'unavailable' in this.checkpointBackend;
       }
     }
-    for (const [database, { device, outcome }] of this.checkpointFailures) {
+    for (
+      const [database, { device, outcome, unavailable }] of this
+        .checkpointFailures
+    ) {
       const disk = byDevice.get(device);
       if (!disk) continue;
       if (outcome === 'full') disk.filesystemFull = true;
       if (outcome === 'refused') disk.checkpoint.refused = true;
-      if (outcome === 'unavailable') disk.checkpoint.unavailable = true;
+      if (unavailable) disk.checkpoint.unavailable = true;
       // Already counted once in protectedBytes by the ordinary inventory.
       disk.checkpoint.retainedWalBytes += allocated(database + '-wal');
     }

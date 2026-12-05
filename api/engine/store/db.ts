@@ -24,6 +24,7 @@ import {
   withStorageHold,
 } from '#engine/store/holds.ts';
 import { commitAdmitted, type CommitCheck } from '#engine/store/commit.ts';
+import { reportStoreFailure } from '#engine/store/diagnostics.ts';
 import type { Admission } from '#engine/store/admission.ts';
 import type { Capacity, NativeReservation } from '#engine/store/capacity.ts';
 import { databaseFiles } from '#engine/store/layout.ts';
@@ -301,6 +302,7 @@ export class Db {
     const lease = await this.capacity?.tryCheckpoint(this.path);
     if (this.capacity && !lease) return;
     let outcome: Parameters<NonNullable<typeof lease>['finish']>[0];
+    let backendUnavailable = false;
     let connection: number | undefined;
     // An owned connection is unsafe until the reply or rollback proves
     // that it can be pooled. This also covers a rejected or malformed reply.
@@ -323,8 +325,10 @@ export class Db {
       const settled = await result;
       lease.observe(settled.peakBytes);
       if ('refused' in settled || 'unavailable' in settled) {
-        if ('unavailable' in settled) this.checkpointUnavailable = true;
-        outcome = 'refused' in settled ? 'refused' : 'unavailable';
+        if ('unavailable' in settled) {
+          backendUnavailable = this.checkpointUnavailable = true;
+        }
+        outcome = 'refused' in settled ? 'refused' : undefined;
         try {
           await this.ffi.rollback(connection, true);
           reusable = true;
@@ -377,9 +381,12 @@ export class Db {
           }
         }
       } finally {
-        lease?.finish(outcome);
-        await this.capacity?.observeScratch()?.catch(() => {});
-        this.notify();
+        try {
+          lease?.finish(outcome, backendUnavailable);
+          await this.capacity?.observeScratch()?.catch(() => {});
+        } finally {
+          this.notify();
+        }
       }
     }
   }
@@ -398,6 +405,36 @@ export class Db {
         'checkpoint and connection discard failed',
       );
     }
+  }
+
+  private async recycleTransactionConnection(
+    handle: number,
+    reusable: boolean,
+    lease?: NativeReservation,
+  ): Promise<void> {
+    if (!reusable) {
+      try {
+        await this.ffi.closeConnection(handle);
+      } finally {
+        this.connections--;
+      }
+      return;
+    }
+    try {
+      if (lease) await this.ffi.setLimit(handle, NO_GROWTH, 0);
+    } catch (reset) {
+      this.connections--;
+      try {
+        await this.ffi.closeConnection(handle);
+      } catch (discard) {
+        throw new AggregateError(
+          [reset, discard],
+          'transaction limit reset and connection discard failed',
+        );
+      }
+      throw reset;
+    }
+    this.idle.push(handle);
   }
 
   static async open(
@@ -533,6 +570,10 @@ export class Db {
     let queued: ReturnType<Writers['enqueue']> | undefined;
     let serialized = false;
     let optimisticConflict = false;
+    let committed: { value: T } | undefined;
+    function acknowledge(value: T): void {
+      committed = { value };
+    }
     // Prepared authority and other external prerequisites belong to the
     // caller, outside tx. Order: capacity grant (when needed), writer turn,
     // checkpoint gate, native slot/snapshot, and existing commit admission.
@@ -566,6 +607,7 @@ export class Db {
           grant,
           !held,
           onConflict,
+          acknowledge,
         );
         if (
           turn?.exclusive && result.kind === 'retry' &&
@@ -656,6 +698,14 @@ export class Db {
         }
         attempt++;
       }
+    } catch (error) {
+      if (!committed) throw error;
+      reportStoreFailure(
+        'committed transaction cleanup failed for %s',
+        this.path,
+        error,
+      );
+      return committed.value;
     } finally {
       this.users--;
       this.notify();
@@ -665,9 +715,10 @@ export class Db {
   private async attempt<T>(
     fn: (connection: Conn) => Promise<T>,
     options: TxOptions,
-    grant?: NativeReservation,
-    canDefer = false,
-    onConflict?: () => void,
+    grant: NativeReservation | undefined,
+    canDefer: boolean,
+    onConflict: (() => void) | undefined,
+    acknowledge: (value: T) => void,
   ): Promise<Attempt<T>> {
     await this.gate.enter(options.signal);
     let handle: number | undefined;
@@ -737,17 +788,27 @@ export class Db {
         await admission;
         if (refused) throw refused;
         if (failed) throw failed.reason;
+        const commitNative = this.ffi.commit.bind(this.ffi, handle);
+        const finish = (value: T) => {
+          acknowledge(value);
+          if (writing) this.revision++;
+        };
         const commit = () =>
-          commitAdmitted(checks, () => this.ffi.commit(handle!));
+          commitAdmitted(checks, async function confirmCommit() {
+            await commitNative();
+            // This is the durable result, even if returning through a permit,
+            // recycling the handle or running automatic maintenance fails.
+            committed = true;
+            finish(result);
+          });
         if (this.admission) {
           await this.admission.run(commit);
         } else {
           await commit();
         }
-        if (writing) this.revision++;
-        committed = true;
         return { kind: 'committed', value: result };
       } catch (error) {
+        if (committed) throw error;
         // Admission is part of the issued write promise. Drain before any
         // rollback, limit reset or release; a late setLimit must not target
         // a recycled handle. The original body failure owns this outcome.
@@ -786,30 +847,16 @@ export class Db {
       if (writing) this.writers--;
       try {
         if (handle !== undefined) {
-          if (reusable) {
-            try {
-              if (lease) await this.ffi.setLimit(handle, NO_GROWTH, 0);
-              this.idle.push(handle);
-              handle = undefined;
-            } finally {
-              if (handle !== undefined) {
-                this.connections--;
-                await this.ffi.closeConnection(handle);
-              }
-            }
-          } else {
-            try {
-              await this.ffi.closeConnection(handle);
-            } finally {
-              this.connections--;
-            }
-          }
+          await this.recycleTransactionConnection(handle, reusable, lease);
         }
       } finally {
-        lease?.release();
-        this.notify();
-        // The file gate reports automatic maintenance errors separately.
-        await this.gate.leave(committed);
+        try {
+          lease?.release();
+        } finally {
+          // Even failed settlement must release the transaction's gate slot.
+          this.notify();
+          await this.gate.leave(committed);
+        }
       }
     }
   }

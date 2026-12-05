@@ -1,4 +1,8 @@
 import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
+import {
+  checkpointFilesystemReady,
+  probeCheckpointFilesystem,
+} from '#tests/helpers/checkpoint-filesystem.ts';
 import { Capacity } from '#engine/store/capacity.ts';
 import { Db } from '#engine/store/db.ts';
 import { Turso } from '#engine/store/ffi.ts';
@@ -76,12 +80,31 @@ async function withCheckpointOwner(
   }
 }
 
-Deno.test('tsp_checkpoint: dense overflow updates, index, deletion and drop survive reopen', async () => {
+Deno.test('tsp_checkpoint: unsupported and deferred fixture steps do not run native cases', async (t) => {
+  for (
+    const result of [{ unavailable: 'unsupported test backend' }, {
+      deferred: 'probe pressure',
+    }]
+  ) {
+    assertEquals(await checkpointFilesystemReady(t, result), false);
+  }
+  assertEquals(
+    await checkpointFilesystemReady(t, await simulateQualifiedCheckpoint()),
+    true,
+  );
+});
+
+Deno.test('tsp_checkpoint: dense overflow updates, index, deletion and drop survive reopen', async (t) => {
   await withCheckpointOwner('tsp-dense-', async (root, ffi, owner) => {
     const capacity = new Capacity([root]);
     let db: Db | undefined;
     try {
-      await capacity.prepareCheckpointFilesystem(root, ffi, owner);
+      const backend = await capacity.prepareCheckpointFilesystem(
+        root,
+        ffi,
+        owner,
+      );
+      if (!await checkpointFilesystemReady(t, backend)) return;
       const path = join(root, 'data.db');
       db = await Db.open(ffi, path, 65536, undefined, capacity);
       await db.exec(
@@ -152,10 +175,9 @@ Deno.test('tsp_checkpoint: dense overflow updates, index, deletion and drop surv
 for (const privateDatabase of [false, true]) {
   Deno.test(`tsp_checkpoint: skip ineligible ${privateDatabase ? 'private' : 'unsupported'} database before draining`, async () => {
     await withCheckpointOwner('tsp-ineligible-', async (root, ffi, owner) => {
-      if (!privateDatabase) {
-        ffi.checkpointFilesystem = () =>
-          Promise.resolve({ unavailable: 'unsupported' });
-      }
+      ffi.checkpointFilesystem = privateDatabase
+        ? simulateQualifiedCheckpoint
+        : () => Promise.resolve({ unavailable: 'unsupported' });
       const capacity = new Capacity([root]);
       await capacity.prepareCheckpointFilesystem(root, ffi, owner);
       const db = await Db.open(
@@ -178,6 +200,14 @@ for (const privateDatabase of [false, true]) {
   });
 }
 
+function simulateQualifiedCheckpoint() {
+  return Promise.resolve({
+    allocationUnit: 4096,
+    inPlace: true,
+    preparedNoCow: false,
+  });
+}
+
 for (
   const fault of [
     'unsettled capacity',
@@ -194,7 +224,6 @@ for (
       const closed: number[] = [];
       const close = ffi.closeConnection.bind(ffi);
       const rollback = ffi.rollback.bind(ffi);
-      const checkpoint = ffi.ownedCheckpoint.bind(ffi);
       const rejected = new Error('checkpoint reply rejected');
       const closeFailure = new Error('checkpoint close reply rejected');
       const rollbackFailure = new Error('checkpoint rollback failed');
@@ -207,6 +236,9 @@ for (
       let handle: number | undefined;
       let db: Db | undefined;
       try {
+        // All checkpoint outcomes in these cases are injected; never run an
+        // actual native lease using the simulated qualification.
+        ffi.checkpointFilesystem = simulateQualifiedCheckpoint;
         await capacity.prepareCheckpointFilesystem(root, ffi, owner);
         db = await Db.open(
           ffi,
@@ -235,9 +267,9 @@ for (
           owned && connection === handle
             ? Promise.reject(rollbackFailure)
             : rollback(connection, owned);
-        ffi.ownedCheckpoint = (connection, owner, ceiling) => {
+        ffi.ownedCheckpoint = function simulateCheckpoint(connection) {
           if (handle !== undefined) {
-            return checkpoint(connection, owner, ceiling);
+            return Promise.resolve({ peakBytes: 0, rows: [{ busy: 0 }] });
           }
           handle = connection;
           if (fault === 'unsettled capacity') {
@@ -293,7 +325,9 @@ for (
           assertEquals(handle, undefined);
           assertEquals(closed, []);
           assert(diagnostics.includes(pressure));
-          ffi.ownedCheckpoint = checkpoint;
+          ffi.ownedCheckpoint = function simulateSuccessfulCheckpoint() {
+            return Promise.resolve({ peakBytes: 0, rows: [{ busy: 0 }] });
+          };
         } else {
           assert(handle !== undefined, 'owned checkpoint was not called');
           assertEquals(
@@ -315,9 +349,120 @@ for (
         }]);
         if (fault === 'unavailable with failed rollback') {
           assertEquals(db.gate.stats().barriers, barriers);
+          assertEquals(
+            (await capacity.status()).filesystems[0].checkpoint.unavailable,
+            true,
+          );
         }
       } finally {
         await db?.close();
+      }
+    });
+  });
+}
+
+for (
+  const fault of [
+    'limit reset and close',
+    'commit permit',
+    'reservation release',
+  ] as const
+) {
+  Deno.test(`tsp_checkpoint: committed transaction survives ${fault} cleanup failure`, async () => {
+    await withCheckpointOwner('tsp-cleanup-', async (root, ffi) => {
+      const capacity = new Capacity([root]);
+      const db = await Db.open(
+        ffi,
+        join(root, 'data.db'),
+        65536,
+        undefined,
+        capacity,
+      );
+      const commit = ffi.commit.bind(ffi);
+      const rollback = ffi.rollback.bind(ffi);
+      const setLimit = ffi.setLimit.bind(ffi);
+      const close = ffi.closeConnection.bind(ffi);
+      const reserve = capacity.tryReserveNative.bind(capacity);
+      const primary = new Error(`failed ${fault} cleanup`);
+      const discarded = new Error('discard reply failed');
+      let committed: number | undefined;
+      let writes = 0;
+      const rollbacks: number[] = [];
+      const closed: number[] = [];
+      const diagnostics: unknown[] = [];
+      const log = console.error;
+      try {
+        await db.exec('CREATE TABLE counter (value INTEGER)');
+        await db.exec('INSERT INTO counter VALUES (0)');
+        ffi.commit = async function confirm(handle) {
+          await commit(handle);
+          committed ??= handle;
+        };
+        ffi.rollback = function observeRollback(handle, owned) {
+          rollbacks.push(handle);
+          return rollback(handle, owned);
+        };
+        ffi.setLimit = function reset(handle, grant, undo) {
+          if (fault === 'limit reset and close' && handle === committed) {
+            return Promise.reject(primary);
+          }
+          return setLimit(handle, grant, undo);
+        };
+        ffi.closeConnection = async function discard(handle, owned) {
+          await close(handle, owned);
+          if (fault === 'limit reset and close' && handle === committed) {
+            closed.push(handle);
+            throw discarded;
+          }
+        };
+        capacity.tryReserveNative = async function reserveWithFault(...args) {
+          const grant = await reserve(...args);
+          const release = grant.release;
+          grant.release = function releaseWithFault() {
+            release();
+            if (fault === 'reservation release' && committed !== undefined) {
+              throw primary;
+            }
+          };
+          return grant;
+        };
+        console.error = function observeDiagnostic(...args) {
+          diagnostics.push(...args);
+          throw new Deno.errors.WriteZero('diagnostic disk is full');
+        };
+        const got = await db.tx(async (conn) => {
+          writes++;
+          if (fault === 'commit permit') {
+            conn.admit(Object.assign(function check() {}, {
+              permits: [{
+                async run<T>(work: () => Promise<T>): Promise<T> {
+                  await work();
+                  throw primary;
+                },
+              }],
+            }));
+          }
+          await conn.execute('UPDATE counter SET value = value + 1');
+          return 'committed value';
+        });
+        assertEquals(got, 'committed value');
+        assertEquals(writes, 1);
+        assertEquals(rollbacks, []);
+        assertEquals(db.gate.stats().active, 0);
+        assertEquals((await capacity.status()).filesystems[0].reservedBytes, 0);
+        const causes = diagnostics.flatMap(checkpointCauses);
+        assert(causes.includes(primary));
+        if (fault === 'limit reset and close') {
+          assertEquals(closed, [committed]);
+          assert(causes.includes(discarded));
+        }
+        assertEquals(await db.query('SELECT value FROM counter'), [{
+          value: 1,
+        }]);
+      } finally {
+        console.error = log;
+        ffi.closeConnection = close;
+        await db.close();
       }
     });
   });
@@ -331,13 +476,15 @@ function checkpointCauses(value: unknown): unknown[] {
 }
 
 for (const kind of ['sparse', 'early', 'authoritative'] as const) {
-  Deno.test(`tsp_checkpoint: ${kind}`, async () => {
+  Deno.test(`tsp_checkpoint: ${kind}`, async (t) => {
     const work = await Deno.makeTempDir({ prefix: 'tsp1-' });
     const decoder = new TextDecoder();
     try {
       const root = await Deno.realPath(work);
       const store = join(root, 'store');
       await Deno.mkdir(store);
+      const backend = await probeCheckpointFilesystem(store);
+      if (!await checkpointFilesystemReady(t, backend)) return;
       const database = join(store, 'data.db');
       const trace = join(root, 'trace');
       const arm = join(root, 'arm');
@@ -397,7 +544,14 @@ for (const kind of ['sparse', 'early', 'authoritative'] as const) {
         row.errno === 28 || row.db + row.wal + row.log + otherBytes > budget
       );
       console.log(
-        JSON.stringify({ kind, budget, peak, preWal, retainedWal, witness }),
+        JSON.stringify({
+          kind,
+          budget,
+          peak,
+          preWal,
+          retainedWal,
+          witness,
+        }),
       );
       if (kind === 'sparse') {
         assert(
