@@ -6,6 +6,7 @@ import { databaseFiles } from '#engine/store/layout.ts';
 import { ownershipPath } from '#engine/store/ownership.ts';
 import { StoragePressureError } from '#engine/store/pressure.ts';
 import { stat } from 'node:fs/promises';
+import { assertColdOpenRows } from './turso-space-cold-open.ts';
 
 const root = '/fixture/work/store';
 const files = databaseFiles(root);
@@ -17,17 +18,19 @@ const expected = Array.from(
   (_, i) => ({ id: i + 1, n: 8192 }),
 );
 const rows = 'SELECT id,length(payload) AS n FROM receipts ORDER BY id';
+const coldRows = 'SELECT id,payload FROM receipts ORDER BY id';
 
 async function withDatabase(
   body: (db: Db, capacity: Capacity) => Promise<void>,
   threshold = 128 * 1024,
   allocatingRecovery = false,
+  budget: number | null = null,
 ) {
   const ffi = new Turso('/proof/libturso_ffi.so');
   try {
     const owner = await ffi.lockStore(await ownershipPath(root), root);
     try {
-      const capacity = new Capacity(['/fixture/work'], null);
+      const capacity = new Capacity(['/fixture/work'], budget);
       const fs = await capacity.prepareCheckpointFilesystem(root, ffi, owner);
       assert(
         ('inPlace' in fs && fs.inPlace) || 'deferred' in fs,
@@ -67,8 +70,128 @@ async function cold() {
   });
 }
 
-function ackRows(values: unknown = expected) {
-  using file = Deno.openSync(ackPath, { createNew: true, write: true });
+async function coldSeed() {
+  // Bypass the owned lease only to generate the older, unreserved cut. The
+  // managed opens below use the same existing Store entry point on red/green.
+  const ffi = new Turso('/proof/libturso_ffi.so');
+  try {
+    const handle = await ffi.open(files.database);
+    try {
+      const connection = await ffi.connect(handle);
+      try {
+        await ffi.exec(connection, 'PRAGMA wal_autocheckpoint=0');
+        await ffi.exec(
+          connection,
+          'CREATE TABLE receipts(id INTEGER PRIMARY KEY, payload BLOB)',
+        );
+        await ffi.checkpoint(connection, 'TRUNCATE');
+        assertEquals((await stat(files.wal)).size, 0);
+        assertEquals((await stat(files.log)).size, 0);
+        assertEquals(
+          await ffi.execute(
+            connection,
+            'WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<128) ' +
+              "INSERT INTO receipts SELECT id, replace(hex(zeroblob(4096)), '00', 'ab')||id FROM ids",
+          ),
+          expected.length,
+        );
+        const acknowledged = expected.map(({ id }) => ({
+          id,
+          payload: 'ab'.repeat(4096) + id,
+        }));
+        assertColdOpenRows(await ffi.query(connection, coldRows), acknowledged);
+        ackRows(acknowledged);
+        console.log(
+          `TSP cold seed main-eof=${(await stat(files.database)).size}`,
+        );
+        await Deno.writeTextFile(`${output}/cold-cut-armed`, '');
+        await ffi.checkpoint(connection, 'TRUNCATE');
+        throw new Error('expected fixture exit after synced WAL commit');
+      } finally {
+        await ffi.closeConnection(connection);
+      }
+    } finally {
+      await ffi.closeFile(handle);
+    }
+  } finally {
+    ffi.close();
+  }
+}
+
+async function coldAllocation() {
+  return await Promise.all(
+    [files.database, files.wal, files.log].map(async (path) => {
+      try {
+        const s = await stat(path);
+        return [s.ino, s.size, s.blocks];
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw cause;
+      }
+    }),
+  );
+}
+
+async function coldRead(
+  mode:
+    | 'managed'
+    | 'repeat'
+    | 'absent'
+    | 'tail'
+    | 'legacy'
+    | 'legacy-repeat'
+    | 'legacy-retry'
+    | 'retry',
+) {
+  const before = await coldAllocation();
+  const acks = JSON.parse(await Deno.readTextFile(ackPath));
+  try {
+    await withDatabase(
+      async (db) => {
+        assertColdOpenRows(await db.query(coldRows), acks);
+        assertEquals(
+          Object.values((await db.query('PRAGMA integrity_check'))[0]),
+          ['ok'],
+        );
+        if (mode === 'retry') {
+          assertEquals(
+            db.gate.stats().completed,
+            1,
+            'recovery maintenance not settled',
+          );
+          assertEquals((await stat(files.wal)).size, 0);
+          assertEquals((await stat(files.log)).size, 0);
+        }
+        if (mode === 'absent') {
+          assertEquals(before.slice(1), [null, null]);
+          await assertRejects(
+            () => db.execute("INSERT INTO receipts VALUES(129, 'refused')"),
+            StoragePressureError,
+          );
+          assertColdOpenRows(await db.query(coldRows), acks);
+        }
+      },
+      Number.MAX_SAFE_INTEGER,
+      mode.startsWith('legacy'),
+    );
+  } catch (cause) {
+    if (mode.startsWith('legacy')) throw cause;
+    throw new Error(`cold open must expose exact prior ACKs (${mode})`, {
+      cause,
+    });
+  }
+  if (mode === 'managed' || mode === 'repeat' || mode === 'absent') {
+    assertEquals(
+      await coldAllocation(),
+      before,
+      'cold read changed data or allocation',
+    );
+  }
+  console.log(`TSP cold ${mode} ACKs=${acks.length} integrity=ok`);
+}
+
+function ackRows(values: unknown = expected, path = ackPath) {
+  using file = Deno.openSync(path, { createNew: true, write: true });
   let data = new TextEncoder().encode(JSON.stringify(values));
   while (data.length) data = data.subarray(file.writeSync(data));
   file.syncSync();
@@ -76,6 +199,7 @@ function ackRows(values: unknown = expected) {
 
 const replaySeedRow = { id: 0, payload: 'seed' };
 const replayRows = 'SELECT id,payload FROM receipts ORDER BY id';
+const firstAckPath = `${output}/first-ack.json`;
 
 async function replaySeed() {
   await withDatabase(async (db) => {
@@ -88,13 +212,18 @@ async function replaySeed() {
   }, 1);
 }
 
-async function replayRecord() {
+function replayMarker() {
   const marks = Deno.dlopen('/proof/barrier.so', {
     tsp_mark: { parameters: ['buffer'], result: 'void' },
   });
   function mark(name: string) {
     marks.symbols.tsp_mark(new TextEncoder().encode(`${name}\0`));
   }
+  return { mark, close: () => marks.close() };
+}
+
+async function replayRecord() {
+  const { mark, close } = replayMarker();
   try {
     await withDatabase(async (db) => {
       const release = await db.gate.retain();
@@ -137,16 +266,54 @@ async function replayRecord() {
       assertEquals((await stat(files.log)).size, 0);
     });
   } finally {
-    marks.close();
+    close();
   }
 }
 
-async function replayVerify(acked: boolean) {
-  // PR 1 proves persistence with the existing allocating recovery path. Managed
-  // zero-growth recovery at these committed-WAL cuts is the separate PR 2 gate.
-  const acks = acked
-    ? JSON.parse(await Deno.readTextFile(ackPath))
-    : [replaySeedRow];
+async function recordFirstAppend() {
+  const { mark, close } = replayMarker();
+  try {
+    await withDatabase(async (db) => {
+      assertEquals((await coldAllocation()).slice(1), [null, null]);
+      mark('first-append-start');
+      assertEquals(
+        await db.execute(
+          "UPDATE receipts SET payload=payload||'+first' WHERE id=0",
+        ),
+        1,
+      );
+      assertEquals(await db.query(replayRows), [{
+        id: 0,
+        payload: 'seed+first',
+      }]);
+      assertEquals((await coldAllocation())[1], null);
+      ackRows(await db.query(replayRows), firstAckPath);
+      mark('first-append-ack');
+    }, Number.MAX_SAFE_INTEGER);
+  } finally {
+    close();
+  }
+}
+
+type ReplayRead =
+  | 'seed'
+  | 'acked'
+  | 'first-seed'
+  | 'first-optional'
+  | 'first-directory'
+  | 'first-acked';
+
+async function replayVerify(mode: ReplayRead, managed: boolean) {
+  const first = mode.startsWith('first-');
+  const acks = mode === 'seed' || mode === 'first-seed'
+    ? [replaySeedRow]
+    : JSON.parse(await Deno.readTextFile(first ? firstAckPath : ackPath));
+  const before = managed ? await coldAllocation() : null;
+  if (first) {
+    assertEquals(before?.[1], null, 'unexpected WAL at first log append cut');
+    if (mode === 'first-seed') assertEquals(before?.[2], null);
+    if (mode === 'first-directory') assertEquals(before?.[2]?.[1], 0);
+  }
   await withDatabase(
     async (db) => {
       const release = await db.gate.retain();
@@ -154,26 +321,56 @@ async function replayVerify(acked: boolean) {
         const rows = await db.query(replayRows);
         // A lost write must be detected by the actual SQL read, not by an open,
         // ABI or integrity failure. Avoid printing megabytes of fixture payload.
-        assertEquals(rows.length, acks.length, 'ACK_LOST replay durable write');
+        const wanted = mode === 'first-directory' ||
+            (mode === 'first-optional' &&
+              rows[0]?.payload === replaySeedRow.payload)
+          ? [replaySeedRow]
+          : acks;
+        assertEquals(
+          rows.length,
+          wanted.length,
+          'ACK_LOST replay durable write',
+        );
         for (const [index, actual] of rows.entries()) {
-          assertEquals(actual.id, acks[index].id);
+          assertEquals(actual.id, wanted[index].id);
           assert(
-            actual.payload === acks[index].payload,
-            `ACK payload differs for row ${index}`,
+            actual.payload === wanted[index].payload,
+            `ACK_LOST replay durable write: payload differs for row ${index}`,
           );
         }
         assertEquals(
           Object.values((await db.query('PRAGMA integrity_check'))[0]),
           ['ok'],
         );
-        console.log(`TSP ACKs=${rows.length} integrity=ok`);
+        console.log(
+          `TSP ACKs=${rows.length} integrity=ok mode=${mode} managed=${managed}`,
+        );
       } finally {
         release();
       }
     },
     128 * 1024,
-    true,
+    !managed,
+    managed ? 0 : null,
   );
+  if (before !== null) {
+    const [main, wal, log] = await coldAllocation();
+    assertEquals(
+      [main, log],
+      [before[0], before[2]],
+      'cold read changed main or log',
+    );
+    const originalWal = before[1];
+    if (wal === null || originalWal === null) {
+      assertEquals(wal, originalWal, 'cold read changed WAL presence');
+    } else {
+      assertEquals(wal[0], originalWal[0], 'cold read replaced WAL');
+      assert(
+        wal[1] <= originalWal[1] && wal[2] <= originalWal[2],
+        'cold read grew WAL',
+      );
+    }
+  }
 }
 
 async function underPressure(coldCut: boolean) {
@@ -257,17 +454,40 @@ switch (Deno.args[0]) {
   case 'cold':
     await cold();
     break;
+  case 'cold-seed':
+    await coldSeed();
+    break;
+  case 'cold-managed':
+  case 'cold-repeat':
+  case 'cold-absent':
+  case 'cold-tail':
+  case 'cold-legacy':
+  case 'cold-legacy-repeat':
+  case 'cold-legacy-retry':
+  case 'cold-retry':
+    await coldRead(
+      Deno.args[0].slice('cold-'.length) as Parameters<typeof coldRead>[0],
+    );
+    break;
   case 'replay-seed':
     await replaySeed();
     break;
   case 'replay-record':
     await replayRecord();
     break;
-  case 'replay-verify-seed':
-    await replayVerify(false);
+  case 'replay-first-record':
+    await recordFirstAppend();
     break;
+  case 'replay-verify-seed':
   case 'replay-verify-acked':
-    await replayVerify(true);
+  case 'replay-verify-first-seed':
+  case 'replay-verify-first-optional':
+  case 'replay-verify-first-directory':
+  case 'replay-verify-first-acked':
+    await replayVerify(
+      Deno.args[0].slice('replay-verify-'.length) as ReplayRead,
+      Deno.args[1] === 'managed',
+    );
     break;
   default:
     throw new Error('unknown block fixture mode');

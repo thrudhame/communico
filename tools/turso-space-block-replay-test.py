@@ -81,6 +81,29 @@ class ReplayTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no durable I/O at after-backfill-wal-sync'):
             r.cut_points(trace)
 
+    def test_first_append_requires_directory_and_log_barriers_in_order(self):
+        trace = [item for label in r.FIRST_APPEND_MARKS + ('dm-log-writes-end',)
+                 for item in ((0, 0, r.MARK, 0, label), (0, 0, r.FLUSH, 0, None))][:-1]
+
+        def first_cuts(entries):
+            return r.cut_points(entries, r.FIRST_APPEND_MARKS, r.FIRST_APPEND_SYNCS, 'first-append-start')
+
+        names, cuts = first_cuts(trace)
+        self.assertIn(names['first-append-start'], dict(cuts))
+        for label, mode in zip(r.FIRST_APPEND_MARKS, (
+                'first-seed', 'first-optional', 'first-directory', 'first-directory',
+                'first-optional', 'first-acked', 'first-acked'), strict=True):
+            self.assertEqual(r.first_read_mode(names[label], names), mode)
+        for before, after in r.FIRST_APPEND_SYNCS:
+            barrier = names[before] + 1
+            self.assertIn(barrier, dict(cuts))
+            with self.assertRaisesRegex(ValueError, f'no durable I/O at {after}'):
+                first_cuts(trace[:barrier] + trace[barrier + 1:])
+        directory, write = (names[label] for label in ('after-first-dir-sync', 'before-first-log-write'))
+        trace[directory], trace[write] = trace[write], trace[directory]
+        with self.assertRaisesRegex(ValueError, 'durability marks missing, duplicated or out of order'):
+            first_cuts(trace)
+
 
 if __name__ == '__main__':
     unittest.main()

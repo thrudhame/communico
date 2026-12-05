@@ -348,7 +348,7 @@ pub unsafe extern "C" fn ffi_open(path: *const c_char) -> *mut c_char {
             canonical_file(&text(path)?)?,
             None,
             false,
-            |name, observer| initialize_database(name, observer, false),
+            |name, observer| initialize_database(name, observer, false, false),
         )
         .map(|id| json!(id))
     })
@@ -454,6 +454,25 @@ pub unsafe extern "C" fn ffi_open_bounded(
     creates: u32,
     scratch_root: *const c_char,
 ) -> *mut c_char {
+    open_bounded(path, block, bytes, creates, scratch_root, false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ffi_open_existing(
+    path: *const c_char,
+    scratch_root: *const c_char,
+) -> *mut c_char {
+    open_bounded(path, 1, 0, 0, scratch_root, true)
+}
+
+unsafe fn open_bounded(
+    path: *const c_char,
+    block: u64,
+    bytes: u64,
+    creates: u32,
+    scratch_root: *const c_char,
+    defer_checkpoint: bool,
+) -> *mut c_char {
     reply(|| {
         if block == 0 {
             return Err(Failure::binding("invalid native grant"));
@@ -473,7 +492,7 @@ pub unsafe extern "C" fn ffi_open_bounded(
             |name, observer| {
                 let grant = Arc::new(checkpoint::Grant::new(block, bytes, 0, creates));
                 observer.limit_open(Some(grant.clone()));
-                let result = initialize_database(name, observer.clone(), true);
+                let result = initialize_database(name, observer.clone(), true, defer_checkpoint);
                 observer.limit_open(None);
                 result.map_err(|mut error| {
                     error.required_write_bytes = grant.required_write_bytes();
@@ -486,15 +505,29 @@ pub unsafe extern "C" fn ffi_open_bounded(
     })
 }
 
+#[no_mangle]
+pub extern "C" fn ffi_recovery_state(file: u32) -> *mut c_char {
+    reply(|| {
+        let database = handles()?
+            .files.get(&file)
+            .ok_or_else(|| Failure::binding("invalid database"))?
+            .database.clone();
+        let (wal_missing, log_missing) = database.deferred_sidecars_missing()?;
+        Ok(json!({"pending": database.has_committed_wal()?, "walMissing": wal_missing, "logMissing": log_missing}))
+    })
+}
+
 fn initialize_database(
     name: String,
     observer: Arc<checkpoint::Observer>,
     managed: bool,
+    defer_checkpoint: bool,
 ) -> Result<Database> {
     run(async move {
         let io = turso_core::io::PlatformIO::new().map_err(|e| Failure::binding(e.to_string()))?;
         let database = turso::Builder::new_local(&name)
             .with_io_impl(Arc::new(checkpoint::ObservedIo(io, observer)))
+            .with_deferred_mvcc_open_checkpoint(defer_checkpoint)
             .build()
             .await?;
         let connection = database.connect()?;
@@ -729,7 +762,7 @@ mod registry_tests {
             .join(format!("registry-connect-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let handle = open_file(dir.join("data.db"), None, false, |name, observer| {
-            initialize_database(name, observer, false)
+            initialize_database(name, observer, false, false)
         })
         .unwrap();
         let (entered, ready) = mpsc::channel();
@@ -1063,17 +1096,17 @@ pub extern "C" fn ffi_checkpoint(handle: u32, mode: u32) -> *mut c_char {
 }
 
 #[no_mangle]
-pub extern "C" fn ffi_bounded_checkpoint(_handle: u32, _owner: u32, _bytes: u64) -> *mut c_char {
+pub extern "C" fn ffi_bounded_checkpoint(_handle: u32, _owner: u32, _bytes: u64, _create_wal: bool) -> *mut c_char {
     reply(|| {
         #[cfg(not(target_os = "linux"))]
         return Ok(json!({"peakBytes": 0, "unavailable": "bounded checkpoint requires Linux"}));
         #[cfg(target_os = "linux")]
-        bounded_checkpoint(_handle, _owner, _bytes)
+        bounded_checkpoint(_handle, _owner, _bytes, _create_wal)
     })
 }
 
 #[cfg(target_os = "linux")]
-fn bounded_checkpoint(handle: u32, owner: u32, bytes: u64) -> Result<Json> {
+fn bounded_checkpoint(handle: u32, owner: u32, bytes: u64, create_wal: bool) -> Result<Json> {
     let (connection, observer, owner) = {
         let handles = handles()?;
         let (file, connection, limit) = handles
@@ -1106,6 +1139,7 @@ fn bounded_checkpoint(handle: u32, owner: u32, bytes: u64) -> Result<Json> {
         owner,
         capability,
         bytes,
+        create_wal,
     ));
     run(async move {
         let connection = connection.lock().await;

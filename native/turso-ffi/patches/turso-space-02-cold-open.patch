@@ -1,0 +1,1577 @@
+Subject: [PATCH 2/4] Open initialized MVCC files through the committed WAL view
+
+Base: 607bff9fd0e547a25a97b3bf06e83bcc5d99d53c
+Depends-on: turso-pr-9770.patch, turso-space-01-checkpoint.patch
+
+diff --git a/bindings/rust/src/lib.rs b/bindings/rust/src/lib.rs
+index 8a0bd2b7cc02e2e9e141aa11f1ca94c432ae5b4e..a2be9abbb9c3c25a7052a74c5c7b8c6787a89240 100644
+--- a/bindings/rust/src/lib.rs
++++ b/bindings/rust/src/lib.rs
+@@ -177,6 +177,7 @@ pub struct Builder {
+     enable_multiprocess_wal: bool,
+     enable_without_rowid: bool,
+     enable_mvcc_passive_checkpoint: bool,
++    defer_mvcc_open_checkpoint: bool,
+     vfs: IoBackend,
+     encryption_opts: Option<turso_sdk_kit::rsapi::EncryptionOpts>,
+     io: Option<Arc<dyn turso_core::IO>>,
+@@ -198,6 +199,7 @@ impl Builder {
+             enable_multiprocess_wal: false,
+             enable_without_rowid: false,
+             enable_mvcc_passive_checkpoint: false,
++            defer_mvcc_open_checkpoint: false,
+             vfs: IoBackend::Default,
+             encryption_opts: None,
+             io: None,
+@@ -280,6 +282,13 @@ impl Builder {
+         self
+     }
+ 
++    /// Defer checkpointing on open for initialized MVCC files. The caller
++    /// must exclusively own the database and schedule checkpoint maintenance.
++    pub fn with_deferred_mvcc_open_checkpoint(mut self, enabled: bool) -> Self {
++        self.defer_mvcc_open_checkpoint = enabled;
++        self
++    }
++
+     /// Open the database without write access.
+     pub fn read_only(mut self, read_only: bool) -> Self {
+         self.read_only = read_only;
+@@ -329,7 +338,7 @@ impl Builder {
+     pub async fn build(self) -> Result<Database> {
+         let features = self.build_features_string();
+         let db =
+-            turso_sdk_kit::rsapi::TursoDatabase::new(turso_sdk_kit::rsapi::TursoDatabaseConfig {
++            turso_sdk_kit::rsapi::TursoDatabase::new_with_deferred_mvcc_open_checkpoint(turso_sdk_kit::rsapi::TursoDatabaseConfig {
+                 path: self.path,
+                 experimental_features: features,
+                 async_io: true,
+@@ -343,7 +352,7 @@ impl Builder {
+                 } else {
+                     turso_core::OpenFlags::default()
+                 },
+-            });
++            }, self.defer_mvcc_open_checkpoint);
+         while let Some(io_c) = db.open()?.io() {
+             // At this point IO must already be created
+             let io = db
+@@ -372,6 +381,16 @@ impl Debug for Database {
+ }
+ 
+ impl Database {
++    /// Whether the open/maintenance owner has a committed WAL to backfill.
++    pub fn has_committed_wal(&self) -> Result<bool> {
++        Ok(self.inner.db_core()?.has_committed_wal())
++    }
++
++    pub fn deferred_sidecars_missing(&self) -> Result<(bool, bool)> {
++        let db = self.inner.db_core()?;
++        Ok((db.deferred_wal_missing(), db.deferred_log_missing()))
++    }
++
+     /// Connect to the database.
+     pub fn connect(&self) -> Result<Connection> {
+         let conn = self.inner.connect()?;
+diff --git a/core/connection.rs b/core/connection.rs
+index 4b680b95a8bd45a3e5aadb2e5b11518806fc6514..8be0db3efb8ff321967a5cb5c04d03c43a7d6279 100644
+--- a/core/connection.rs
++++ b/core/connection.rs
+@@ -652,6 +652,14 @@ impl Connection {
+         self.schema_reparse_in_progress.load(Ordering::Acquire)
+     }
+ 
++    /// Keep a private bootstrap pager's schema for this synchronous step, even
++    /// if the shared schema has already been read from a newer WAL view.
++    pub(crate) fn with_bootstrap_schema<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
++        debug_assert!(self.is_mvcc_bootstrap_connection());
++        let _guard = self.schema_reparse_guard();
++        f()
++    }
++
+     pub(crate) fn empty_temp_schema(&self) -> Arc<Schema> {
+         // with_options only fails if built-in type SQL is malformed (programmer bug).
+         let mut schema = Schema::with_options(
+diff --git a/core/database.rs b/core/database.rs
+index 173d75b54761c3e91bd1e325d4bc11d2e390a36a..650ed2420549ad82b4727943dd4a912b2bf56cd3 100644
+--- a/core/database.rs
++++ b/core/database.rs
+@@ -80,6 +80,7 @@ pub struct DatabaseOpts {
+     pub enable_multiprocess_wal: bool,
+     pub enable_without_rowid: bool,
+     pub enable_experimental_mvcc_passive_checkpoint: bool,
++    pub(crate) defer_mvcc_open_checkpoint: bool,
+     pub unsafe_testing: bool,
+     pub(crate) enable_load_extension: bool,
+ }
+@@ -89,6 +90,13 @@ impl DatabaseOpts {
+         Self::default()
+     }
+ 
++    /// Open an initialized MVCC database through its committed WAL view.
++    /// The exclusive embedding owner must schedule a later checkpoint.
++    pub fn with_deferred_mvcc_open_checkpoint(mut self, enabled: bool) -> Self {
++        self.defer_mvcc_open_checkpoint = enabled;
++        self
++    }
++
+     #[cfg(feature = "cli_only")]
+     pub fn turso_cli(mut self) -> Self {
+         self.enable_load_extension = true;
+@@ -339,6 +347,7 @@ pub enum OpenDbAsyncPhase {
+     ReadingHeader,
+     LoadingSchema,
+     BootstrapMvStore,
++    ShrinkRecoveredWal(Completion),
+     Done,
+ }
+ 
+@@ -1705,10 +1714,20 @@ impl Database {
+                         }
+                         let conn = state.mvcc_bootstrap_conn.as_ref().expect("created above");
+                         return_if_io!(
+-                            mv_store.bootstrap_nonblock(conn, &mut state.mvcc_bootstrap_state)
++                            mv_store.bootstrap_open_nonblock(
++                                conn,
++                                &mut state.mvcc_bootstrap_state,
++                                db.defers_mvcc_open_checkpoint(),
++                            )
+                         );
+                         // Done — drop the bootstrap connection.
+                         state.mvcc_bootstrap_conn = None;
++                        if db.defers_mvcc_open_checkpoint() {
++                            if let Some(c) = db.shared_wal.write().shrink_recovered_tail()? {
++                                state.phase = OpenDbAsyncPhase::ShrinkRecoveredWal(c);
++                                continue;
++                            }
++                        }
+                     }
+ 
+                     state.phase = OpenDbAsyncPhase::Done;
+@@ -1720,6 +1739,16 @@ impl Database {
+                     ));
+                 }
+ 
++                OpenDbAsyncPhase::ShrinkRecoveredWal(completion) => {
++                    if !completion.succeeded() {
++                        io_yield_one!(completion.clone());
++                    }
++                    state.phase = OpenDbAsyncPhase::Done;
++                    return Ok(IOResult::Done(
++                        state.db.take().expect("database bootstrapped"),
++                    ));
++                }
++
+                 OpenDbAsyncPhase::Done => {
+                     panic!("do_open_async_internal called after completion");
+                 }
+@@ -2156,17 +2185,14 @@ impl Database {
+                     discarded_orphan_wal,
+                     ..
+                 } => {
++                    let defer_sidecars = *open_mv_store && self.defers_mvcc_open_checkpoint();
+                     // Always open shared WAL and set it in the Database and Pager.
+                     // MVCC currently requires a WAL open to function.
+                     let mut shared_wal = {
+                         #[cfg(not(host_shared_wal))]
+                         {
+                             if driver.is_none() {
+-                                *driver = Some(WalFileShared::open_shared_if_exists_begin(
+-                                    &self.io,
+-                                    &self.wal_path,
+-                                    self.open_flags,
+-                                )?);
++                                *driver = Some(self.open_exclusive_wal_for_header(defer_sidecars)?);
+                             }
+                             return_if_io!(driver.as_mut().expect("driver initialized above").poll())
+                         }
+@@ -2195,11 +2221,8 @@ impl Database {
+                                     )?
+                                 }
+                             } else {
+-                                WalFileShared::open_shared_if_exists(
+-                                    &self.io,
+-                                    &self.wal_path,
+-                                    flags,
+-                                )?
++                                let mut driver = self.open_exclusive_wal_for_header(defer_sidecars)?;
++                                self.io.block(|| driver.poll())?
+                             }
+                         }
+                     };
+@@ -2272,7 +2295,7 @@ impl Database {
+                     if open_mv_store {
+                         let canonical_path = self.get_database_canonical_path();
+                         let enc_ctx = pager.io_ctx.read().encryption_context().cloned();
+-                        let mv_store = journal_mode::open_mv_store(
++                        let mv_store = journal_mode::open_mv_store_with_sidecar_policy(
+                             self.io.clone(),
+                             &canonical_path,
+                             self.open_flags,
+@@ -2280,6 +2303,7 @@ impl Database {
+                             enc_ctx,
+                             self.allocators.mv_store.clone(),
+                             self.experimental_mvcc_passive_checkpoint_enabled(),
++                            defer_sidecars,
+                         )?;
+                         self.mv_store.store(Some(mv_store));
+                     }
+@@ -2384,6 +2408,59 @@ impl Database {
+         self._connect(false, None, None, None, StatsRefresh::Blocking)
+     }
+ 
++    pub fn has_committed_wal(&self) -> bool {
++        self.shared_wal.read().last_checksum_and_max_frame().1 > 0
++    }
++
++    pub fn deferred_wal_missing(&self) -> bool {
++        self.shared_wal.read().deferred_file_missing()
++    }
++
++    pub fn deferred_log_missing(&self) -> bool {
++        self.mv_store.load().as_ref().is_some_and(|store| {
++            store.get_logical_log_file().is_deferred_missing()
++        })
++    }
++
++    fn open_exclusive_wal_for_header(&self, defer_sidecars: bool) -> Result<storage::wal::OpenSharedWal> {
++        if !defer_sidecars {
++            return WalFileShared::open_shared_if_exists_begin(
++                &self.io, &self.wal_path, self.open_flags,
++            );
++        }
++        let file = crate::io::DeferredSidecar::open(&self.io, &self.wal_path, self.open_flags)?;
++        Ok(storage::wal::OpenSharedWal::Build(storage::sqlite3_ondisk::BuildSharedWal::begin(&file)?))
++    }
++
++    fn defers_mvcc_open_checkpoint(&self) -> bool {
++        self.opts.defer_mvcc_open_checkpoint
++            && self.io.supports_deferred_sidecars()
++            && !self.opts.enable_multiprocess_wal
++            && !self.is_in_memory_db()
++            && self.durable_storage.is_none()
++            && !self.open_flags.contains(OpenFlags::ReadOnly)
++    }
++
++    /// A private schema/metadata read that cannot resolve a page through WAL.
++    pub(crate) fn main_only_bootstrap_connection(
++        self: &Arc<Self>,
++        source: &Arc<Connection>,
++    ) -> Result<Arc<Connection>> {
++        let overlay = source.pager.load();
++        let pager = Pager::new(
++            self.db_file.clone(),
++            None,
++            self.io.clone(),
++            PageCache::default(),
++            overlay.buffer_pool.clone(),
++            self.init_lock.clone(),
++            self.init_page_1.clone(),
++        )?;
++        pager.set_page_size(overlay.get_page_size_unchecked());
++        *pager.io_ctx.write() = overlay.io_ctx.read().clone();
++        self.new_connection(true, Arc::new(pager), None, 0)
++    }
++
+     /// Connect with an encryption key.
+     /// Use this when opening an encrypted database where the key is known at connect time.
+     #[instrument(skip_all, level = Level::DEBUG)]
+diff --git a/core/incremental/cursor.rs b/core/incremental/cursor.rs
+index 93f211a37c67bdedda39a9f127045b666324ebbd..0b5efb8b337f23939d229e108be4bb646234b44e 100644
+--- a/core/incremental/cursor.rs
++++ b/core/incremental/cursor.rs
+@@ -405,6 +405,7 @@ mod tests {
+                 enable_multiprocess_wal: false,
+                 enable_without_rowid: false,
+                 enable_experimental_mvcc_passive_checkpoint: false,
++                defer_mvcc_open_checkpoint: false,
+                 unsafe_testing: false,
+             },
+             None,
+diff --git a/core/io/deferred_sidecar.rs b/core/io/deferred_sidecar.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cb8d45b8ca82e596f2e84e3f5b5f43747b4f152
+--- /dev/null
++++ b/core/io/deferred_sidecar.rs
+@@ -0,0 +1,134 @@
++use super::{Completion, File, FileSyncType, OpenFlags, IO};
++use crate::sync::{Arc, Mutex};
++use crate::{Buffer, CompletionError, LimboError, Result};
++
++/// A sidecar of an exclusively owned file. Absent really means an empty
++/// stream, not a zeroed on-disk header. All allocating operations go through
++/// the same injected IO and hold the resulting file for the whole lifetime.
++pub(crate) struct DeferredSidecar {
++    io: Arc<dyn IO>,
++    path: String,
++    flags: OpenFlags,
++    state: Mutex<State>,
++}
++
++struct State {
++    file: Option<Arc<dyn File>>,
++    needs_parent_sync: bool,
++}
++
++impl DeferredSidecar {
++    pub(crate) fn open(io: &Arc<dyn IO>, path: &str, flags: OpenFlags) -> Result<Arc<dyn File>> {
++        let file = match io.open_file(path, flags & !OpenFlags::Create, false) {
++            Ok(file) if file.size()? != 0 => return Ok(file),
++            Ok(file) => Some(file),
++            Err(LimboError::CompletionError(CompletionError::IOError(
++                std::io::ErrorKind::NotFound,
++                "open",
++            ))) if flags.contains(OpenFlags::Create) => None,
++            Err(error) => return Err(error),
++        };
++        // An existing empty entry may also be from a process that failed
++        // before syncing the parent. No read/cleanup needs to sync it.
++        Ok(Arc::new(Self {
++            io: io.clone(),
++            path: path.into(),
++            flags,
++            state: Mutex::new(State {
++                file,
++                needs_parent_sync: true,
++            }),
++        }))
++    }
++
++    fn file(&self) -> Option<Arc<dyn File>> {
++        self.state.lock().file.clone()
++    }
++
++    fn file_for_write(&self) -> Result<Arc<dyn File>> {
++        let mut state = self.state.lock();
++        let file = match &state.file {
++            Some(file) => file.clone(),
++            None => {
++                let file = self.io.open_file(&self.path, self.flags, false)?;
++                state.file = Some(file.clone());
++                file
++            }
++        };
++        if state.needs_parent_sync {
++            self.io.sync_sidecar_parent(&self.path)?;
++            state.needs_parent_sync = false;
++        }
++        Ok(file)
++    }
++}
++
++fn finish_empty(c: Completion) -> Result<Completion> {
++    c.complete(0);
++    Ok(c)
++}
++
++impl File for DeferredSidecar {
++    fn lock_file(&self, exclusive: bool) -> Result<()> {
++        self.file().map_or(Ok(()), |file| file.lock_file(exclusive))
++    }
++
++    fn unlock_file(&self) -> Result<()> {
++        self.file().map_or(Ok(()), |file| file.unlock_file())
++    }
++
++    fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
++        match self.file() {
++            Some(file) => file.pread(pos, c),
++            None => finish_empty(c),
++        }
++    }
++
++    fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
++        if buffer.len() == 0 {
++            return finish_empty(c);
++        }
++        self.file_for_write()?.pwrite(pos, buffer, c)
++    }
++
++    fn pwritev(&self, pos: u64, buffers: Vec<Arc<Buffer>>, c: Completion) -> Result<Completion> {
++        if buffers.iter().all(|buffer| buffer.len() == 0) {
++            return finish_empty(c);
++        }
++        self.file_for_write()?.pwritev(pos, buffers, c)
++    }
++
++    fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion> {
++        match self.file() {
++            Some(file) => file.sync(c, sync_type),
++            None => finish_empty(c),
++        }
++    }
++
++    fn size(&self) -> Result<u64> {
++        self.file().map_or(Ok(0), |file| file.size())
++    }
++
++    fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
++        if len > 0 {
++            return self.file_for_write()?.truncate(len, c);
++        }
++        match self.file() {
++            Some(file) => file.truncate(len, c),
++            None => finish_empty(c),
++        }
++    }
++
++    fn is_deferred_missing(&self) -> bool {
++        self.file().is_none()
++    }
++
++    fn materialize_for_write(&self) -> Result<()> {
++        self.file_for_write().map(|_| ())
++    }
++
++    #[cfg(target_os = "linux")]
++    fn checkpoint_descriptor(&self) -> Option<std::sync::Arc<std::fs::File>> {
++        self.file()?.checkpoint_descriptor()
++    }
++}
+diff --git a/core/io/mod.rs b/core/io/mod.rs
+index 8af94ab73e14bee161e94704e3b61c72a21bf929..963f3d1eb2a77912e502f32e3259cb8c689b752b 100644
+--- a/core/io/mod.rs
++++ b/core/io/mod.rs
+@@ -15,6 +15,9 @@ use std::sync::LazyLock;
+ use std::{fmt::Debug, pin::Pin};
+ use turso_macros::AtomicEnum;
+ 
++mod deferred_sidecar;
++pub(crate) use deferred_sidecar::DeferredSidecar;
++
+ cfg_block! {
+     #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))] {
+         mod io_uring;
+@@ -199,6 +202,17 @@ pub trait File: Send + Sync {
+     fn size(&self) -> Result<u64>;
+     fn truncate(&self, len: u64, c: Completion) -> Result<Completion>;
+ 
++    /// Only true for a sidecar whose non-creating open proved it was absent.
++    fn is_deferred_missing(&self) -> bool {
++        false
++    }
++
++    /// A writer that needs a real descriptor before submitting data calls this
++    /// under its normal write authority. It is not needed for reads or cleanup.
++    fn materialize_for_write(&self) -> Result<()> {
++        Ok(())
++    }
++
+     /// Only a synchronous backend may expose its actual open file to an
+     /// embedding-owned checkpoint lease. Share the descriptor's lifetime;
+     /// reopening the path or closing a dup can break POSIX lock ownership.
+@@ -456,6 +470,18 @@ pub trait CheckpointLease: Send + Sync {
+ pub trait IO: Clock + Send + Sync {
+     fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>>;
+ 
++    /// Whether this backend supports deferred create with a durable parent entry.
++    fn supports_deferred_sidecars(&self) -> bool {
++        false
++    }
++
++    /// Persist a deferred sidecar's directory entry before its first write.
++    fn sync_sidecar_parent(&self, _path: &str) -> Result<()> {
++        Err(crate::LimboError::InvalidArgument(
++            "backend does not support syncing deferred sidecar directories".into(),
++        ))
++    }
++
+     fn open_shared_wal_file(&self, path: &str) -> Result<Arc<dyn File>> {
+         self.open_file(path, OpenFlags::Create | OpenFlags::NoLock, false)
+     }
+diff --git a/core/io/unix.rs b/core/io/unix.rs
+index 4889b0e9c9948f5a3b2babb1e0db7816d145b841..a25addab56549e7829f32720ebd7f61a8d951126 100644
+--- a/core/io/unix.rs
++++ b/core/io/unix.rs
+@@ -77,6 +77,20 @@ impl IO for UnixIO {
+         Ok(())
+     }
+ 
++    fn supports_deferred_sidecars(&self) -> bool {
++        true
++    }
++
++    fn sync_sidecar_parent(&self, path: &str) -> Result<()> {
++        let parent = std::path::Path::new(path)
++            .parent()
++            .filter(|parent| !parent.as_os_str().is_empty())
++            .unwrap_or_else(|| std::path::Path::new("."));
++        std::fs::File::open(parent)
++            .and_then(|dir| dir.sync_all())
++            .map_err(|error| io_error(error, "sync sidecar directory"))
++    }
++
+     #[instrument(err, skip_all, level = Level::TRACE)]
+     fn step(&self) -> Result<()> {
+         Ok(())
+diff --git a/core/mvcc/database/mod.rs b/core/mvcc/database/mod.rs
+index 53bb4921bdf0c5c61cb9d14577c8209df00d32ec..41cac24e7523639f898d0e36739122df9a95d3b8 100644
+--- a/core/mvcc/database/mod.rs
++++ b/core/mvcc/database/mod.rs
+@@ -40,7 +40,6 @@ use crate::IOExt;
+ use crate::LimboError;
+ use crate::PageSize;
+ use crate::Result;
+-#[cfg(feature = "conn_raw_api")]
+ use crate::Value;
+ use crate::ValueRef;
+ use crate::{io::FileSyncType, io_yield_one, return_if_io};
+@@ -4205,6 +4204,13 @@ pub enum RecoverLogicalLogState {
+         header_present: bool,
+         txts_st: ReadPersistentTxTsMaxState,
+     },
++    ValidateEmptyLogWithWal {
++        main: Arc<Connection>,
++        reparse: crate::connection::ReparseSchemaState,
++        txts_st: ReadPersistentTxTsMaxState,
++        overlay_ts: u64,
++        schema_loaded: bool,
++    },
+     ReadCookie {
+         reader: Box<StreamingLogicalLogReader>,
+         preserved_tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+@@ -4971,6 +4977,29 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+         Ok(Some(value as u64))
+     }
+ 
++    fn initialized_watermark(
++        previous: Option<i64>,
++        rowid: &Value,
++        key: &Value,
++        value: &Value,
++    ) -> Result<i64> {
++        if previous.is_some() {
++            return Err(LimboError::Corrupt(
++                "Invalid MVCC metadata cardinality".into(),
++            ));
++        }
++        if rowid.as_int() != Some(1)
++            || !matches!(key, Value::Text(text) if text.as_str() == MVCC_META_KEY_PERSISTENT_TX_TS_MAX)
++        {
++            return Err(LimboError::Corrupt(
++                "Invalid MVCC metadata row identity".into(),
++            ));
++        }
++        value.as_int().ok_or_else(|| {
++            LimboError::Corrupt("MVCC metadata watermark must be an integer".into())
++        })
++    }
++
+     /// Non-blocking variant of [`Self::try_read_persistent_tx_ts_max`]: runs the
+     /// metadata SELECT cooperatively via the supplied
+     /// [`ReadPersistentTxTsMaxState`], yielding IO instead of pumping it. Returns
+@@ -4979,14 +5008,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+         &self,
+         connection: &Arc<Connection>,
+         st: &mut ReadPersistentTxTsMaxState,
++        initialized: bool,
+     ) -> IOResultOr<Option<u64>> {
+         loop {
+             match st {
+                 ReadPersistentTxTsMaxState::Start => {
+-                    let query_result = connection.query(format!(
+-                        "SELECT v FROM {MVCC_META_TABLE_NAME}
+-                         WHERE k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
+-                    ));
++                    let sql = if initialized {
++                        format!("SELECT rowid, k, v FROM {MVCC_META_TABLE_NAME}")
++                    } else {
++                        format!("SELECT v FROM {MVCC_META_TABLE_NAME}
++                                 WHERE k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'")
++                    };
++                    let query_result = connection.query(sql);
+                     let maybe_stmt = match query_result {
+                         Ok(stmt) => stmt,
+                         Err(LimboError::ParseError(msg)) if msg.contains("no such table") => {
+@@ -5017,7 +5050,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+                 }
+                 ReadPersistentTxTsMaxState::Running { stmt, value } => {
+                     return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
+-                        *value = Some(row.get::<i64>(0)?);
++                        *value = Some(if initialized {
++                            Self::initialized_watermark(*value, row.get(0)?, row.get(1)?, row.get(2)?)?
++                        } else {
++                            row.get::<i64>(0)?
++                        });
+                         Ok(())
+                     }));
+                     let value = *value;
+@@ -5052,6 +5089,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+         &self,
+         bootstrap_conn: &Arc<Connection>,
+         st: &mut BootstrapState,
++    ) -> IOResultOr<()> {
++        self.bootstrap_open_nonblock(bootstrap_conn, st, false)
++    }
++
++    pub(crate) fn bootstrap_open_nonblock(
++        &self,
++        bootstrap_conn: &Arc<Connection>,
++        st: &mut BootstrapState,
++        defer_checkpoint: bool,
+     ) -> IOResultOr<()> {
+         loop {
+             match st {
+@@ -5059,9 +5105,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+                     // Capture built-in table-valued functions before the schema
+                     // reparse drops them (sync, no IO).
+                     let tvfs = Self::capture_table_valued_functions(&bootstrap_conn.schema.read());
+-                    *st = BootstrapState::PreCheckpoint {
+-                        tvfs,
+-                        checkpoint_st: CompleteCheckpointState::default(),
++                    *st = if defer_checkpoint {
++                        BootstrapState::PreReparse {
++                            tvfs,
++                            reparse_st: Default::default(),
++                        }
++                    } else {
++                        BootstrapState::PreCheckpoint {
++                            tvfs,
++                            checkpoint_st: CompleteCheckpointState::default(),
++                        }
+                     };
+                 }
+                 BootstrapState::PreCheckpoint {
+@@ -5094,15 +5147,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+                     }
+                 }
+                 BootstrapState::BeginReadTxTs { read_st } => {
+-                    let persistent_tx_ts = return_if_io!(
+-                        self.try_read_persistent_tx_ts_max_nonblock(bootstrap_conn, read_st)
+-                    );
++                    let persistent_tx_ts = return_if_io!(self.try_read_persistent_tx_ts_max_nonblock(
++                        bootstrap_conn, read_st, defer_checkpoint
++                    ));
+                     if persistent_tx_ts.is_some() {
+                         // Metadata already durable — no bootstrap IO chain needed.
+                         self.bootstrap_map_root_pages(bootstrap_conn)?;
+                         *st = BootstrapState::Recover {
+                             recover_st: RecoverLogicalLogState::default(),
+                         };
++                    } else if defer_checkpoint {
++                        return Err(LimboError::Corrupt("Missing MVCC metadata table".into()).into());
+                     } else if let Some(next) = self.bootstrap_issue_metadata_io(bootstrap_conn)? {
+                         *st = BootstrapState::MetadataIo(next);
+                     } else {
+@@ -5182,7 +5237,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+                     // reads from the pager-backed schema, so recovery can merge
+                     // checkpointed sqlite_schema rows with non-checkpointed rows
+                     // from log replay.
+-                    return_if_io!(self.maybe_recover_logical_log(bootstrap_conn, recover_st));
++                    return_if_io!(self.recover_logical_log(bootstrap_conn, recover_st, defer_checkpoint));
+                     // Recovery done; switch back to regular MVCC reads.
+                     bootstrap_conn.promote_to_regular_connection();
+                     *st = BootstrapState::LoadSequences {
+@@ -9241,6 +9296,38 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+         &self,
+         connection: &Arc<Connection>,
+         st: &mut RecoverLogicalLogState,
++    ) -> IOResultOr<bool> {
++        self.recover_logical_log(connection, st, false)
++    }
++
++    fn validate_wal_without_log_frames(
++        &self,
++        connection: &Arc<Connection>,
++        overlay_ts: u64,
++        defer_checkpoint: bool,
++    ) -> Result<Option<RecoverLogicalLogState>> {
++        if !defer_checkpoint || !connection.db.has_committed_wal() {
++            return Ok(None);
++        }
++        if self.get_logical_log_file().is_deferred_missing() {
++            return Err(LimboError::Corrupt(
++                "Logical log missing with a committed WAL".into(),
++            ));
++        }
++        Ok(Some(RecoverLogicalLogState::ValidateEmptyLogWithWal {
++            main: connection.db.main_only_bootstrap_connection(connection)?,
++            reparse: Default::default(),
++            txts_st: Default::default(),
++            overlay_ts,
++            schema_loaded: false,
++        }))
++    }
++
++    fn recover_logical_log(
++        &self,
++        connection: &Arc<Connection>,
++        st: &mut RecoverLogicalLogState,
++        defer_checkpoint: bool,
+     ) -> IOResultOr<bool> {
+         loop {
+             match st {
+@@ -9258,7 +9345,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+                 RecoverLogicalLogState::ReadHeader { reader, .. } => {
+                     let header = match return_if_io!(reader.try_read_header_nonblock()) {
+                         HeaderReadResult::Valid(header) => Some(header),
+-                        HeaderReadResult::NoLog => None,
++                        HeaderReadResult::NoLog if !defer_checkpoint || self.get_logical_log_file().size()? == 0 => None,
++                        HeaderReadResult::NoLog |
+                         HeaderReadResult::Invalid => {
+                             return Err(LimboError::Corrupt(
+                                 "Logical log header corrupt and no WAL recovery available"
+@@ -9292,9 +9380,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+                 } => {
+                     let header_present = *header_present;
+                     let persistent_tx_ts_max = if self.uses_durable_mvcc_metadata(connection) {
+-                        match return_if_io!(
+-                            self.try_read_persistent_tx_ts_max_nonblock(connection, txts_st)
+-                        ) {
++                        match return_if_io!(self.try_read_persistent_tx_ts_max_nonblock(
++                            connection, txts_st, defer_checkpoint
++                        )) {
+                             Some(ts) => ts,
+                             None if !header_present => 0,
+                             None => {
+@@ -9313,6 +9401,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+ 
+                     if !header_present || self.get_logical_log_file().size()? <= LOG_HDR_SIZE as u64
+                     {
++                        if defer_checkpoint && header_present {
++                            let RecoverLogicalLogState::ReadTxTs { reader, .. } = st else {
++                                unreachable!();
++                            };
++                            self.storage.restore_logical_log_state_after_recovery(
++                                reader.last_valid_offset() as u64,
++                                reader.running_crc(),
++                            );
++                        }
++                        if let Some(validate) = self.validate_wal_without_log_frames(
++                            connection, persistent_tx_ts_max, defer_checkpoint,
++                        )? {
++                            *st = validate;
++                            continue;
++                        }
+                         *st = RecoverLogicalLogState::Done;
+                         return Ok(IOResult::Done(false));
+                     }
+@@ -9330,6 +9433,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+                         persistent_tx_ts_max,
+                     };
+                 }
++                RecoverLogicalLogState::ValidateEmptyLogWithWal {
++                    main, reparse, txts_st, overlay_ts, schema_loaded,
++                } => {
++                    if !*schema_loaded {
++                        return_if_io!(main.reparse_schema_nonblock(reparse));
++                        *schema_loaded = true;
++                    }
++                    let main_ts = return_if_io!(main.with_bootstrap_schema(|| {
++                        self.try_read_persistent_tx_ts_max_nonblock(main, txts_st, true)
++                    }));
++                    if main_ts.is_none_or(|ts| ts < *overlay_ts) {
++                        return Err(LimboError::Corrupt(
++                            "Empty MVCC logical log with WAL ahead of main watermark".into(),
++                        ).into());
++                    }
++                    // Keep the WAL authoritative until an owned checkpoint settles.
++                    *st = RecoverLogicalLogState::Done;
++                    return Ok(IOResult::Done(false));
++                }
+                 RecoverLogicalLogState::ReadCookie { .. } => {
+                     let fallback_cookie = if self.global_header.read().is_some() {
+                         0
+@@ -9404,9 +9526,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+                 }
+                 RecoverLogicalLogState::Replay { ctx } => {
+                     turso_assert_reachable!("MVCC recovery (replaying a frame)");
++                    let recovered_offset;
+                     loop {
+                         let Some(frame) = return_if_io!(ctx.reader.next_frame()) else {
+-                            let recovered_offset = ctx.reader.last_valid_offset() as u64;
++                            recovered_offset = ctx.reader.last_valid_offset() as u64;
+                             let recovered_running_crc = ctx.reader.running_crc();
+                             self.storage.restore_logical_log_state_after_recovery(
+                                 recovered_offset,
+@@ -9435,6 +9558,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
+                     self.clock.reset(max_commit_ts_seen + 1);
+                     self.last_committed_tx_ts
+                         .store(max_commit_ts_seen, Ordering::SeqCst);
++                    if recovered_offset == LOG_HDR_SIZE as u64 {
++                        if let Some(validate) = self.validate_wal_without_log_frames(
++                            connection, persistent_tx_ts_max, defer_checkpoint,
++                        )? {
++                            *st = validate;
++                            continue;
++                        }
++                    }
+                     *st = RecoverLogicalLogState::Done;
+                     return Ok(IOResult::Done(true));
+                 }
+diff --git a/core/mvcc/database/tests.rs b/core/mvcc/database/tests.rs
+index 844a1ff4e0a2f5e7fa3ddf0b450bdab0d05b7c42..d046e50ebc088473a139f1cc1821939492f3c6e7 100644
+--- a/core/mvcc/database/tests.rs
++++ b/core/mvcc/database/tests.rs
+@@ -2493,6 +2493,457 @@ fn test_recovery_replays_schema_op_after_data_op_in_frame() {
+     assert_eq!(rows, vec![vec![Value::Text(Text::new("data".to_string()))]]);
+ }
+ 
++#[test]
++fn tsp_cold_open_reads_committed_overlay_without_backfill() {
++    let mut db = MvccTestDbNoConn::new_with_random_db();
++    let path = db.path.as_ref().unwrap().clone();
++    let wal_path = wal_path_for_db(&path);
++    let log_path = std::path::Path::new(&path).with_extension("db-log");
++    let conn = db.connect();
++    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
++        .unwrap();
++    conn.execute("INSERT INTO t VALUES (1, 'prior ACK')").unwrap();
++    advance_checkpoint_until_wal_has_commit_frame(db.get_mvcc_store(), &conn);
++    let main = std::fs::read(&path).unwrap();
++    let wal = std::fs::read(&wal_path).unwrap();
++    let log = std::fs::read(&log_path).unwrap();
++    assert!(!wal.is_empty() && log.len() > LOG_HDR_SIZE);
++    drop(conn);
++
++    db.opts = db.opts.with_deferred_mvcc_open_checkpoint(true);
++    for _ in 0..2 {
++        db.restart();
++        let conn = db.connect();
++        let rows = get_rows(&conn, "SELECT id, v FROM t ORDER BY id");
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0][0].as_int().unwrap(), 1);
++        assert_eq!(rows[0][1].to_string(), "prior ACK");
++        assert_eq!(get_rows(&conn, "PRAGMA integrity_check")[0][0].to_string(), "ok");
++        assert!(std::fs::read(&path).unwrap() == main, "cold open must not backfill main");
++        assert!(std::fs::read(&wal_path).unwrap() == wal, "cold open must preserve committed WAL");
++        assert!(std::fs::read(&log_path).unwrap() == log, "cold open must not rewrite the log");
++    }
++}
++
++#[test]
++fn tsp_cold_open_reclaims_only_the_uncommitted_wal_tail() {
++    let mut db = MvccTestDbNoConn::new_with_random_db();
++    let path = db.path.as_ref().unwrap().clone();
++    let wal_path = wal_path_for_db(&path);
++    let log_path = std::path::Path::new(&path).with_extension("db-log");
++    let conn = db.connect();
++    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
++    conn.execute("INSERT INTO t VALUES (42)").unwrap();
++    advance_checkpoint_until_wal_has_commit_frame(db.get_mvcc_store(), &conn);
++    drop(conn);
++    db.db.take();
++    let main = std::fs::read(&path).unwrap();
++    let wal = std::fs::read(&wal_path).unwrap();
++    let log = std::fs::read(&log_path).unwrap();
++    assert!(wal.len() > WAL_HEADER_SIZE && log.len() > LOG_HDR_SIZE);
++
++    db.opts = db.opts.with_deferred_mvcc_open_checkpoint(true);
++    let prefix_len = wal.len();
++    let word = |offset| u32::from_be_bytes(wal[offset..offset + 4].try_into().unwrap());
++    let frame_len = WAL_FRAME_HEADER_SIZE + word(8) as usize;
++    let native_endian = cfg!(target_endian = "big") == ((word(0) & 1) != 0);
++    let previous = prefix_len - frame_len;
++    assert_ne!(word(previous + 4), 0, "fixture must end on a commit frame");
++    let mut frame = wal[previous..].to_vec();
++    frame[4..8].fill(0);
++    let header = WalHeader::new();
++    let checksum = checksum_wal(
++        &frame[..8],
++        &header,
++        (word(previous + 16), word(previous + 20)),
++        native_endian,
++    );
++    let checksum = checksum_wal(
++        &frame[WAL_FRAME_HEADER_SIZE..],
++        &header,
++        checksum,
++        native_endian,
++    );
++    frame[16..20].copy_from_slice(&checksum.0.to_be_bytes());
++    frame[20..24].copy_from_slice(&checksum.1.to_be_bytes());
++    let mut malformed = frame.clone();
++    malformed[16] ^= 1;
++
++    // Complete uncommitted spill, torn next frame, clean reopen, and an
++    // ambiguous complete frame (checksum mismatch, leave it untouched).
++    for (suffix, reclaim) in [
++        (frame.as_slice(), true),
++        (&frame[..WAL_FRAME_HEADER_SIZE - 1], true),
++        (&[][..], true),
++        (malformed.as_slice(), false),
++    ] {
++        db.db.take();
++        let with_tail = [wal.as_slice(), suffix].concat();
++        std::fs::write(&wal_path, &with_tail).unwrap();
++        db.restart();
++        let conn = db.connect();
++        assert_eq!(get_rows(&conn, "SELECT id FROM t")[0][0].as_int(), Some(42));
++        assert_eq!(get_rows(&conn, "PRAGMA integrity_check")[0][0].to_string(), "ok");
++        assert!(std::fs::read(&path).unwrap() == main);
++        assert!(std::fs::read(&log_path).unwrap() == log);
++        let expected = if reclaim { &wal } else { &with_tail };
++        assert!(
++            std::fs::read(&wal_path).unwrap() == *expected,
++            "cold open must shrink uncommitted WAL tail to the exact committed prefix and preserve ambiguous bytes",
++        );
++    }
++}
++
++#[test]
++fn tsp_cold_open_checks_main_watermark_for_empty_log() {
++    let mut db = MvccTestDbNoConn::new_with_random_db();
++    let path = db.path.as_ref().unwrap().clone();
++    let wal_path = wal_path_for_db(&path);
++    let log_path = std::path::Path::new(&path).with_extension("db-log");
++    let conn = db.connect();
++    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
++    conn.execute("INSERT INTO t VALUES (42)").unwrap();
++    advance_checkpoint_until_wal_has_commit_frame(db.get_mvcc_store(), &conn);
++    let wal = std::fs::read(&wal_path).unwrap();
++    let log = std::fs::read(&log_path).unwrap();
++    assert!(!wal.is_empty() && log.len() > LOG_HDR_SIZE);
++    drop(conn);
++
++    db.opts = db.opts.with_deferred_mvcc_open_checkpoint(true);
++    for broken_header in [vec![0], vec![0; LOG_HDR_SIZE], vec![0xAB; LOG_HDR_SIZE]] {
++        std::fs::write(&log_path, &broken_header).unwrap();
++        assert!(matches!(db.restart_result(), Err(LimboError::Corrupt(_))));
++        assert!(std::fs::read(&log_path).unwrap() == broken_header);
++        assert!(std::fs::read(&wal_path).unwrap() == wal);
++    }
++    std::fs::write(&log_path, []).unwrap();
++    let error = db.restart_result().expect_err("empty log must not hide a newer WAL");
++    assert!(matches!(&error, LimboError::Corrupt(message)
++        if message.contains("WAL ahead of main watermark")), "{error:?}");
++
++    for end in [LOG_HDR_SIZE, LOG_HDR_SIZE + 1] {
++        std::fs::write(&log_path, &log[..end]).unwrap();
++        let error = db.restart_result().expect_err("log without complete frames must not hide a newer WAL");
++        assert!(matches!(&error, LimboError::Corrupt(message)
++            if message.contains("WAL ahead of main watermark")), "{error:?}");
++        assert_eq!(std::fs::read(&log_path).unwrap(), log[..end]);
++    }
++
++    // Supply the valid log to the unchanged default recovery path to obtain
++    // durably backfilled main pages, then reproduce the earlier log-first cut.
++    std::fs::write(&log_path, &log).unwrap();
++    db.opts = db.opts.with_deferred_mvcc_open_checkpoint(false);
++    db.restart();
++    db.db.take();
++    std::fs::write(&wal_path, &wal).unwrap();
++    std::fs::write(&log_path, []).unwrap();
++
++    db.opts = db.opts.with_deferred_mvcc_open_checkpoint(true);
++    db.restart();
++    assert!(db.db.as_ref().unwrap().has_committed_wal());
++    let conn = db.connect();
++    assert_eq!(get_rows(&conn, "SELECT id FROM t")[0][0].as_int().unwrap(), 42);
++    assert_eq!(get_rows(&conn, "PRAGMA integrity_check")[0][0].to_string(), "ok");
++    assert!(std::fs::read(&wal_path).unwrap() == wal);
++    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
++    drop(conn);
++    std::fs::remove_file(&log_path).unwrap();
++    let error = db.restart_result().expect_err("missing is not the old truncate cut");
++    assert!(matches!(&error, LimboError::Corrupt(message)
++        if message.contains("Logical log missing with a committed WAL")), "{error:?}");
++    assert!(!log_path.exists());
++
++    // A header-only legacy cut is valid when main already covers WAL. The
++    // next transaction must append after that header and survive reopen.
++    std::fs::write(&log_path, &log[..LOG_HDR_SIZE]).unwrap();
++    db.restart();
++    let conn = db.connect();
++    conn.execute("INSERT INTO t VALUES (43)").unwrap();
++    drop(conn);
++    db.restart();
++    let conn = db.connect();
++    let rows = get_rows(&conn, "SELECT id FROM t ORDER BY id");
++    assert_eq!(rows.iter().map(|row| row[0].as_int().unwrap()).collect::<Vec<_>>(), vec![42, 43]);
++}
++
++#[test]
++fn tsp_cold_open_without_directory_sync_keeps_existing_backend_policy() {
++    // Model an injected VFS which opens real files but lacks directory sync,
++    // like the async backend. Its default policy opens empty sidecars eagerly.
++    struct NoDirectorySync(PlatformIO);
++    impl crate::io::Clock for NoDirectorySync {
++        fn current_time_monotonic(&self) -> crate::io::clock::MonotonicInstant {
++            self.0.current_time_monotonic()
++        }
++        fn current_time_wall_clock(&self) -> crate::io::clock::WallClockInstant {
++            self.0.current_time_wall_clock()
++        }
++    }
++    impl IO for NoDirectorySync {
++        fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn crate::io::File>> {
++            self.0.open_file(path, flags, direct)
++        }
++        fn remove_file(&self, path: &str) -> Result<()> {
++            self.0.remove_file(path)
++        }
++    }
++
++    let mut db = MvccTestDbNoConn::new_with_random_db();
++    let path = db.path.as_ref().unwrap().clone();
++    let log_path = std::path::Path::new(&path).with_extension("db-log");
++    let conn = db.connect();
++    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
++    conn.execute("INSERT INTO t VALUES (1)").unwrap();
++    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
++    drop(conn);
++    db.db.take();
++    std::fs::remove_file(&log_path).unwrap();
++    let db = Database::open_file_with_flags(
++        Arc::new(NoDirectorySync(PlatformIO::new().unwrap())),
++        &path,
++        OpenFlags::default(),
++        db.opts.with_deferred_mvcc_open_checkpoint(true),
++        None,
++        Arc::new(SqliteDialect),
++    ).unwrap();
++    let conn = db.connect().unwrap();
++    assert_eq!(get_rows(&conn, "SELECT id FROM t")[0][0].as_int(), Some(1));
++    conn.execute("INSERT INTO t VALUES (2)")
++        .expect("backend without directory sync must retain its ordinary writable open policy");
++    assert_eq!(get_rows(&conn, "SELECT count(*) FROM t")[0][0].as_int(), Some(2));
++}
++
++#[test]
++fn tsp_cold_open_defers_missing_sidecars_until_they_are_needed() {
++    let mut db = MvccTestDbNoConn::new_with_random_db();
++    let path = db.path.as_ref().unwrap().clone();
++    let wal_path = wal_path_for_db(&path);
++    let log_path = std::path::Path::new(&path).with_extension("db-log");
++    let conn = db.connect();
++    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
++    conn.execute("INSERT INTO t VALUES (1)").unwrap();
++    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
++    drop(conn);
++    db.db.take();
++    for sidecar in [wal_path.as_path(), log_path.as_path()] {
++        assert_eq!(std::fs::metadata(sidecar).unwrap().len(), 0);
++        std::fs::remove_file(sidecar).unwrap();
++    }
++    db.opts = db.opts.with_deferred_mvcc_open_checkpoint(true);
++    db.restart();
++    let conn = db.connect();
++    assert_eq!(get_rows(&conn, "SELECT id FROM t")[0][0].as_int().unwrap(), 1);
++    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
++    assert!(db.get_db().deferred_wal_missing());
++    assert!(db.get_db().deferred_log_missing());
++    assert!(!wal_path.exists() && !log_path.exists());
++    conn.execute("INSERT INTO t VALUES (2)").unwrap();
++    assert!(std::fs::metadata(&log_path).unwrap().len() > LOG_HDR_SIZE as u64);
++    assert!(!db.get_db().deferred_log_missing());
++    assert!(!wal_path.exists());
++    drop(conn);
++    db.restart();
++    let conn = db.connect();
++    assert_eq!(get_rows(&conn, "SELECT id FROM t ORDER BY id"), vec![
++        vec![Value::from_i64(1)], vec![Value::from_i64(2)],
++    ]);
++    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
++    assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
++    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
++}
++
++#[test]
++fn tsp_cold_open_replays_frames_newer_than_committed_wal() {
++    let mut db = MvccTestDbNoConn::new_with_random_db();
++    let path = db.path.as_ref().unwrap().clone();
++    let wal_path = wal_path_for_db(&path);
++    let log_path = std::path::Path::new(&path).with_extension("db-log");
++    let conn = db.connect();
++    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
++        .unwrap();
++    conn.execute("INSERT INTO t VALUES (1, 'WAL')").unwrap();
++    advance_checkpoint_until_wal_has_commit_frame(db.get_mvcc_store(), &conn);
++    drop(conn);
++    let wal = std::fs::read(&wal_path).unwrap();
++    let log = std::fs::read(&log_path).unwrap();
++    db.opts = db.opts.with_deferred_mvcc_open_checkpoint(true);
++
++    db.restart();
++    let conn = db.connect();
++    conn.execute("INSERT INTO t VALUES (2, 'newer log')")
++        .unwrap();
++    assert_eq!(std::fs::read(&wal_path).unwrap(), wal);
++    assert!(std::fs::read(&log_path).unwrap().starts_with(&log));
++    drop(conn);
++
++    for (last_id, append) in [(2, true), (3, false)] {
++        db.restart();
++        assert!(db.get_db().has_committed_wal());
++        let conn = db.connect();
++        let expected = ["WAL", "newer log", "after replay"][..last_id]
++            .iter()
++            .enumerate()
++            .map(|(i, value)| {
++                vec![
++                    Value::from_i64((i + 1) as i64),
++                    Value::Text(Text::new(value.to_string())),
++                ]
++            })
++            .collect::<Vec<_>>();
++        assert_eq!(get_rows(&conn, "SELECT id, v FROM t ORDER BY id"), expected);
++        assert_eq!(std::fs::read(&wal_path).unwrap(), wal);
++        if append {
++            conn.execute("INSERT INTO t VALUES (3, 'after replay')")
++                .unwrap();
++        } else {
++            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
++            assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
++            assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
++            drop(conn);
++            db.restart();
++            let conn = db.connect();
++            assert_eq!(get_rows(&conn, "SELECT id, v FROM t ORDER BY id"), expected);
++            assert_eq!(
++                get_rows(&conn, "PRAGMA integrity_check")[0][0].to_string(),
++                "ok"
++            );
++        }
++    }
++}
++
++// Construct an MVCC mode-change cut from real pager-written pages, with no
++// committed WAL, before the internal metadata table has been initialized.
++fn cold_open_mode_change_cut(path: &str, statements: &[&str]) {
++    let io = Arc::new(PlatformIO::new().unwrap());
++    let db = Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
++    let conn = db.connect().unwrap();
++    for sql in statements {
++        conn.execute(*sql).unwrap();
++    }
++    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
++    conn.close().unwrap();
++    drop(conn);
++    drop(db);
++    let mut main = std::fs::read(path).unwrap();
++    // SQLite file-format write/read version bytes.
++    assert_eq!(&main[18..20], &[2, 2]);
++    main[18..20].fill(crate::storage::sqlite3_ondisk::Version::Mvcc as u8);
++    std::fs::write(path, main).unwrap();
++}
++
++#[test]
++#[cfg(not(feature = "checksum"))]
++fn tsp_cold_open_missing_metadata_needs_explicit_bootstrap_policy() {
++    let temp = tempfile::tempdir().unwrap();
++    let path = temp.path().join("mode-change.db");
++    let path = path.to_str().unwrap();
++    cold_open_mode_change_cut(path, &["CREATE TABLE t(id INTEGER PRIMARY KEY)"]);
++    let log = std::path::Path::new(path).with_extension("db-log");
++    std::fs::write(&log, [0xAB; LOG_HDR_SIZE / 2]).unwrap();
++    let opts = DatabaseOpts::default().with_deferred_mvcc_open_checkpoint(true);
++    let io = Arc::new(PlatformIO::new().unwrap());
++    let result = Database::open_file_with_flags(
++        io,
++        path,
++        OpenFlags::default(),
++        opts,
++        None,
++        Arc::new(SqliteDialect),
++    );
++    assert!(
++        matches!(result, Err(LimboError::Corrupt(message)) if message.contains("Missing MVCC metadata table"))
++    );
++    assert_eq!(std::fs::read(&log).unwrap(), [0xAB; LOG_HDR_SIZE / 2]);
++
++    let io = Arc::new(PlatformIO::new().unwrap());
++    let db = Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
++    let conn = db.connect().unwrap();
++    let rows = get_rows(&conn, "SELECT v FROM __turso_internal_mvcc_meta");
++    assert_eq!(rows, vec![vec![Value::from_i64(0)]]);
++    conn.execute("INSERT INTO t VALUES (7)").unwrap();
++    assert_eq!(
++        get_rows(&conn, "SELECT id FROM t"),
++        vec![vec![Value::from_i64(7)]]
++    );
++}
++
++#[test]
++fn tsp_cold_open_watermark_accepts_only_the_first_integer_at_the_owned_key() {
++    let validate = |previous, rowid, key, value| {
++        MvStore::<MvccClock>::initialized_watermark(
++            previous,
++            &Value::from_i64(rowid),
++            &Value::build_text(key),
++            &value,
++        )
++    };
++    let key = MVCC_META_KEY_PERSISTENT_TX_TS_MAX;
++    assert_eq!(validate(None, 1, key, Value::from_i64(17)).unwrap(), 17);
++    for invalid in [
++        validate(Some(17), 1, key, Value::from_i64(17)),
++        validate(None, 2, key, Value::from_i64(17)),
++        validate(None, 1, "other", Value::from_i64(17)),
++        validate(None, 1, key, Value::build_text("17")),
++    ] {
++        assert!(matches!(invalid, Err(LimboError::Corrupt(_))));
++    }
++}
++
++#[test]
++#[cfg(not(feature = "checksum"))]
++fn tsp_cold_open_requires_one_typed_watermark_at_the_owned_rowid() {
++    for (rows, expected) in [
++        (
++            "(1, 'persistent_tx_ts_max', 0), (2, 'persistent_tx_ts_max', 3)",
++            "cardinality",
++        ),
++        ("(1, 'persistent_tx_ts_max', 'broken')", "integer"),
++        ("(2, 'persistent_tx_ts_max', 0)", "row identity"),
++        ("(1, 'other', 0)", "row identity"),
++    ] {
++        let temp = tempfile::tempdir().unwrap();
++        let path = temp.path().join("invalid.db");
++        let path = path.to_str().unwrap();
++        cold_open_mode_change_cut(
++            path,
++            &[
++                "CREATE TABLE zzturso_internal_mvcc_meta(k TEXT, v INTEGER NOT NULL)",
++                &format!("INSERT INTO zzturso_internal_mvcc_meta(rowid,k,v) VALUES {rows}"),
++            ],
++        );
++        // The SQL compiler reserves the internal name. Change the name in
++        // the stored schema record (name, tbl_name and SQL) without moving it.
++        let mut before = std::fs::read(path).unwrap();
++        let marker = b"zzturso_internal_mvcc_meta";
++        let offsets: Vec<_> = before
++            .windows(marker.len())
++            .enumerate()
++            .filter_map(|(i, bytes)| (bytes == marker).then_some(i))
++            .collect();
++        assert_eq!(offsets.len(), 3);
++        for i in offsets {
++            before[i..i + 2].copy_from_slice(b"__");
++        }
++        std::fs::write(path, &before).unwrap();
++        let io = Arc::new(PlatformIO::new().unwrap());
++        let opts = DatabaseOpts::default().with_deferred_mvcc_open_checkpoint(true);
++        let result = Database::open_file_with_flags(
++            io,
++            path,
++            OpenFlags::default(),
++            opts,
++            None,
++            Arc::new(SqliteDialect),
++        );
++        assert!(
++            matches!(&result, Err(LimboError::Corrupt(message)) if message.contains(expected)),
++            "cold open must reject invalid metadata {expected}"
++        );
++        assert_eq!(std::fs::read(path).unwrap(), before);
++        assert!(!std::path::Path::new(path).with_extension("db-log").exists());
++    }
++}
++
+ /// What this test checks: Checkpoint transitions preserve DB/WAL/log ordering and watermark updates for the tested edge case.
+ /// Why this matters: Incorrect ordering breaks crash safety, replay boundaries, or durability guarantees.
+ #[test]
+diff --git a/core/storage/journal_mode.rs b/core/storage/journal_mode.rs
+index 0c85870a1088a29c214da2ec03e04b07c3235ac7..fb5c11c44c37463c5dd8f7fa9b2a6265705ae4a4 100644
+--- a/core/storage/journal_mode.rs
++++ b/core/storage/journal_mode.rs
+@@ -70,6 +70,22 @@ pub fn open_mv_store(
+     encryption_ctx: Option<crate::storage::encryption::EncryptionContext>,
+     allocator: DynAllocator,
+     experimental_mvcc_passive_checkpoint: bool,
++) -> Result<Arc<MvStore>> {
++    open_mv_store_with_sidecar_policy(
++        io, db_path, flags, durable_storage, encryption_ctx, allocator,
++        experimental_mvcc_passive_checkpoint, false,
++    )
++}
++
++pub(crate) fn open_mv_store_with_sidecar_policy(
++    io: Arc<dyn IO>,
++    db_path: impl AsRef<std::path::Path>,
++    flags: OpenFlags,
++    durable_storage: Option<Arc<dyn mvcc::persistent_storage::DurableStorage>>,
++    encryption_ctx: Option<crate::storage::encryption::EncryptionContext>,
++    allocator: DynAllocator,
++    experimental_mvcc_passive_checkpoint: bool,
++    defer_log: bool,
+ ) -> Result<Arc<MvStore>> {
+     // `encryption_ctx` encrypts database pages, but a custom DurableStorage
+     // writes the MVCC log itself. If the database is encrypted, the custom
+@@ -92,7 +108,11 @@ pub fn open_mv_store(
+                 .as_os_str()
+                 .to_str()
+                 .expect("path should be valid string");
+-            let file = io.open_file(string_path, flags, false)?;
++            let file = if defer_log {
++                crate::io::DeferredSidecar::open(&io, string_path, flags)?
++            } else {
++                io.open_file(string_path, flags, false)?
++            };
+             Arc::new(mvcc::persistent_storage::Storage::new(
+                 file,
+                 io,
+diff --git a/core/storage/pager.rs b/core/storage/pager.rs
+index 84d447d167271ffa73678d914a385fd1e5dd11d6..995917633d5415f9688d992b2ecd11087b6725f5 100644
+--- a/core/storage/pager.rs
++++ b/core/storage/pager.rs
+@@ -3515,7 +3515,9 @@ impl Pager {
+             marker_submitted: false,
+         });
+         if let Some(lease) = self.checkpoint_lease() {
+-            lease.begin_wal(wal.wal_file()?.as_ref())?;
++            let file = wal.wal_file()?;
++            file.materialize_for_write()?;
++            lease.begin_wal(file.as_ref())?;
+         }
+         Ok(())
+     }
+@@ -3584,7 +3586,11 @@ impl Pager {
+             return Ok(());
+         };
+         if self.owned_backfill.read().is_none() {
+-            lease.begin_wal(wal.wal_file()?.as_ref())?;
++            let file = wal.wal_file()?;
++            if file.is_deferred_missing() && frames.is_empty() {
++                return Ok(());
++            }
++            lease.begin_wal(file.as_ref())?;
+             if frames.is_empty() {
+                 return Ok(());
+             }
+diff --git a/core/storage/sqlite3_ondisk.rs b/core/storage/sqlite3_ondisk.rs
+index 2a53187d940027fd562d047570fbc97d3c454200..e8f8cbfb9735458b20aa07c172cc264e5642eb29 100644
+--- a/core/storage/sqlite3_ondisk.rs
++++ b/core/storage/sqlite3_ondisk.rs
+@@ -1572,6 +1572,7 @@ impl BuildSharedWal {
+                 initialized: AtomicBool::new(false),
+             },
+             runtime: WalSharedRuntime {
++                recovered_tail: None,
+                 checkpoint_recovery_required: AtomicBool::new(false),
+                 frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
+                 frame_cache_high_water: AtomicU64::new(0),
+@@ -1871,13 +1872,43 @@ impl StreamingWalReader {
+         };
+ 
+         let consumed = self.process_frames(buf_slice, &header_copy, use_native);
+-        self.off_atomic.fetch_add(consumed as u64, Ordering::AcqRel);
++        let offset = self.off_atomic.fetch_add(consumed as u64, Ordering::AcqRel);
++        if let Some(tail) = self.recovered_tail(&header_copy, offset, consumed, buf_slice.len()) {
++            self.wal_shared.write().runtime.recovered_tail = Some(tail);
++        }
+         // If we didn’t consume the full chunk, we hit a stop condition
+         if consumed < buf_slice.len() || self.off_atomic.load(Ordering::Acquire) >= self.file_size {
+             self.finalize_loading();
+         }
+     }
+ 
++    /// Only trim after reading the scanned EOF with no invalid complete
++    /// frame. Preserve malformed WAL for diagnosis, rather than mistaking a
++    /// checksum error, stale generation or short read for an aborted write.
++    fn recovered_tail(
++        &self,
++        header: &WalHeader,
++        offset: u64,
++        consumed: usize,
++        read: usize,
++    ) -> Option<super::wal::RecoveredWalTail> {
++        let st = self.state.read();
++        let frame_size = WAL_FRAME_HEADER_SIZE + st.page_size;
++        if !st.header_valid
++            || !matches!(header.magic, WAL_MAGIC_LE | WAL_MAGIC_BE)
++            || header.file_format != WalHeader::new().file_format
++            || offset + read as u64 != self.file_size
++            || read - consumed >= frame_size
++        {
++            return None;
++        }
++        let truncate_to = WAL_HEADER_SIZE as u64 + st.last_valid_frame * frame_size as u64;
++        (truncate_to < self.file_size).then_some(super::wal::RecoveredWalTail {
++            scanned_size: self.file_size,
++            truncate_to,
++        })
++    }
++
+     // Processes frames from a buffer, returns bytes processed
+     fn process_frames(&self, buf: &[u8], header: &WalHeader, use_native: bool) -> usize {
+         let mut st = self.state.write();
+diff --git a/core/storage/wal.rs b/core/storage/wal.rs
+index 6fb7fa24d4163df8528a824c8ba57d8562478149..fa377f19ab1637fcabfb2707ee789464e74e153a 100644
+--- a/core/storage/wal.rs
++++ b/core/storage/wal.rs
+@@ -2986,6 +2986,9 @@ pub struct WalSharedMetadata {
+ 
+ /// Process-local coordination and caches layered around the shared WAL metadata.
+ pub struct WalSharedRuntime {
++    /// A complete scan proved that the bytes after this boundary cannot
++    /// contain a commit. Consumed only by exclusive MVCC cold open.
++    pub(crate) recovered_tail: Option<RecoveredWalTail>,
+     /// An owned commit may be on disk but is not reflected in the live frame
+     /// cursor. Only opening and scanning the file again can settle it.
+     pub(crate) checkpoint_recovery_required: AtomicBool,
+@@ -3056,6 +3059,12 @@ pub struct WalFileShared {
+     pub runtime: WalSharedRuntime,
+ }
+ 
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct RecoveredWalTail {
++    pub(crate) scanned_size: u64,
++    pub(crate) truncate_to: u64,
++}
++
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct OverflowFallbackCoverage {
+     checkpoint_seq: u32,
+@@ -5966,6 +5975,20 @@ fn classify_authority_snapshot_against_wal(
+ }
+ 
+ impl WalFileShared {
++    /// Only called during exclusive open, before publishing the database.
++    /// The committed frame cache/checksum already omit this suffix. Reclaim
++    /// it without rewriting or syncing the committed prefix.
++    pub(crate) fn shrink_recovered_tail(&mut self) -> Result<Option<Completion>> {
++        let Some(tail) = self.runtime.recovered_tail.take() else {
++            return Ok(None);
++        };
++        let file = self.runtime.file.as_ref().expect("scanned WAL has a file");
++        if file.size()? != tail.scanned_size {
++            return Ok(None);
++        }
++        file.truncate(tail.truncate_to, Completion::new_trunc(|_| {}))
++            .map(Some)
++    }
+     pub fn last_checksum_and_max_frame(&self) -> ((u32, u32), u64) {
+         (
+             self.metadata.last_checksum,
+@@ -6082,6 +6105,7 @@ impl WalFileShared {
+                 initialized: AtomicBool::new(wal_is_initialized),
+             },
+             runtime: WalSharedRuntime {
++                recovered_tail: None,
+                 checkpoint_recovery_required: AtomicBool::new(false),
+                 frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
+                 frame_cache_high_water: AtomicU64::new(0),
+@@ -6137,6 +6161,10 @@ impl WalFileShared {
+         Ok(self.metadata.initialized.load(Ordering::Acquire))
+     }
+ 
++    pub(crate) fn deferred_file_missing(&self) -> bool {
++        self.runtime.file.as_ref().is_some_and(|file| file.is_deferred_missing())
++    }
++
+     pub fn new_noop() -> Arc<RwLock<WalFileShared>> {
+         let wal_header = WalHeader::new();
+         let read_locks = array::from_fn(|_| TursoRwLock::new());
+@@ -6159,6 +6187,7 @@ impl WalFileShared {
+                 initialized: AtomicBool::new(false),
+             },
+             runtime: WalSharedRuntime {
++                recovered_tail: None,
+                 checkpoint_recovery_required: AtomicBool::new(false),
+                 frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
+                 frame_cache_high_water: AtomicU64::new(0),
+@@ -6202,6 +6231,7 @@ impl WalFileShared {
+                 initialized: AtomicBool::new(false),
+             },
+             runtime: WalSharedRuntime {
++                recovered_tail: None,
+                 checkpoint_recovery_required: AtomicBool::new(false),
+                 frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
+                 frame_cache_high_water: AtomicU64::new(0),
+diff --git a/docs/internals/mvcc/RECOVERY_SEMANTICS.md b/docs/internals/mvcc/RECOVERY_SEMANTICS.md
+index c69d12a3f4ac0b077349ca98672a08fe4295854c..ba0ffd6018803a4f6d21ef0853bc5d3eb92fd07f 100644
+--- a/docs/internals/mvcc/RECOVERY_SEMANTICS.md
++++ b/docs/internals/mvcc/RECOVERY_SEMANTICS.md
+@@ -18,7 +18,7 @@ magic, version, flags, hdr_len, salt (u64), reserved, hdr_crc32c.
+ The salt is regenerated on each log truncation; frame CRCs are chained
+ (`crc32c_append(prev_frame_crc, data)`) with the initial seed derived from the salt.
+ 
+-`persistent_tx_ts_max` in `__turso_internal_mvcc_meta`is the durable replay boundary, stored inside the main database file/WAL.
++`persistent_tx_ts_max` in `__turso_internal_mvcc_meta` is the durable replay boundary, stored inside the main database file/WAL.
+ Recovery replays logical-log frames only when `commit_ts > persistent_tx_ts_max`.
+ 
+ ## Bootstrap Order
+@@ -34,6 +34,32 @@ Recovery replays logical-log frames only when `commit_ts > persistent_tx_ts_max`
+ Any committed WAL state is reconciled before logical-log replay.
+ The replay boundary comes from the metadata row.
+ 
++### Deferred recovery for initialized databases
++
++An embedding that owns the database exclusively can opt into deferred MVCC
++open checkpointing. This policy is for already initialized files, not first
++MVCC bootstrap or a journal-mode change. The default open still reconciles an
++interrupted checkpoint as described below. Backends that cannot sync a
++deferred sidecar's parent directory retain that default open policy.
++
++The deferred open keeps the committed WAL view for schema and metadata reads
++and replays only newer validated logical-log frames. The metadata row must be
++unique, at the rowid used by the checkpoint writer, with the expected key and
++a nonnegative integer value. No backfill, header rewrite, or allocating sync
++is needed to establish this view. An existing log with no complete frames and
++committed WAL is accepted only when an independent main-only read validates a
++watermark at least as recent as the WAL's. A valid log header still supplies
++the append offset and checksum seed. A missing log with committed WAL, an
++invalid nonempty header, or invalid required metadata fails closed.
++
++Without committed WAL, optional absent sidecars behave as empty files until
++first mutation. A new sidecar's directory entry is synced before its first
++data write. The deferred open may shrink a WAL suffix when the scan proves it
++contains only uncommitted frames or an incomplete final frame; ambiguous data
++is not shrunk. The embedding must schedule the retained committed WAL for
++maintenance even if the log is below its normal checkpoint threshold. Reads
++do not depend on that maintenance succeeding.
++
+ ## Startup Case Classification
+ 
+ Recovery classifies startup state using two checks:
+@@ -73,6 +99,11 @@ Notes:
+ WAL truncation is last. Until the DB file and logical-log cleanup are durable,
+ the WAL remains the authoritative recovery source.
+ 
++An owned blocking truncate with a checkpoint lease uses a different cleanup
++order: sync the fully backfilled DB, truncate and sync WAL, then truncate and
++sync the logical log. If the old log survives, the durable main watermark skips
++its checkpointed prefix. This does not change passive or unmanaged checkpoints.
++
+ ## Correctness Invariants
+ 
+ 1. Startup reaches one consistent state or fails closed; no best-effort ambiguity.
+@@ -83,7 +114,8 @@ the WAL remains the authoritative recovery source.
+ 6. `persistent_tx_ts_max` is advanced atomically with pager commit during checkpoint.
+ 7. Same-process checkpoint retries resume from the pager-committed boundary even if later checkpoint phases fail.
+ 8. Logical clock is reseeded to `max(persistent_tx_ts_max, max_replayed_log_commit_ts) + 1`.
+-9. After interrupted-checkpoint reconciliation, WAL is truncated.
++9. After interrupted-checkpoint reconciliation, WAL is truncated. With deferred
++   recovery, its committed view remains live until the later checkpoint settles.
+ 
+ ## SyncMode::Off
+ 
+diff --git a/sdk-kit/src/rsapi.rs b/sdk-kit/src/rsapi.rs
+index b6bc73f1b2e076a3a800348d7b8840cdadac71ba..96d449df2261dd7198bb542a3640736650660b83 100644
+--- a/sdk-kit/src/rsapi.rs
++++ b/sdk-kit/src/rsapi.rs
+@@ -581,6 +581,7 @@ fn open_flags_from_capi(flags: u32) -> Result<OpenFlags, TursoError> {
+ }
+ 
+ pub struct TursoDatabase {
++    defer_mvcc_open_checkpoint: bool,
+     config: TursoDatabaseConfig,
+     open_state: Mutex<TursoDatabaseOpenState>,
+     db: Arc<Mutex<Option<Arc<Database>>>>,
+@@ -894,7 +895,16 @@ impl TursoDatabase {
+     /// create database holder struct but do not initialize it yet
+     /// this can be useful for some environments, where IO operations must be executed in certain fashion (and open do IO under the hood)
+     pub fn new(config: TursoDatabaseConfig) -> Arc<Self> {
++        Self::new_with_deferred_mvcc_open_checkpoint(config, false)
++    }
++
++    #[doc(hidden)]
++    pub fn new_with_deferred_mvcc_open_checkpoint(
++        config: TursoDatabaseConfig,
++        defer_mvcc_open_checkpoint: bool,
++    ) -> Arc<Self> {
+         Arc::new(Self {
++            defer_mvcc_open_checkpoint,
+             config,
+             db: Arc::new(Mutex::new(None)),
+             open_state: Mutex::new(TursoDatabaseOpenState::new()),
+@@ -984,7 +994,8 @@ impl TursoDatabase {
+                     // OpenFlags::NoLock when multiprocess WAL is enabled — taking
+                     // the OS-level fcntl lock here would block every other
+                     // multiprocess process from opening the same file.
+-                    let opts = self.config.database_opts();
++                    let opts = self.config.database_opts()
++                        .with_deferred_mvcc_open_checkpoint(self.defer_mvcc_open_checkpoint);
+ 
+                     if self.config.encryption.is_some() && !opts.enable_encryption {
+                         return Err(TursoError::Error(

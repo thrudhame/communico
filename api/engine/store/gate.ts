@@ -47,6 +47,8 @@ export class Gate extends EventTarget {
       started: () => void,
     ) => Promise<Row[] | undefined>,
     private readonly checkpointEnabled: () => boolean = () => true,
+    private readonly optionalLogMissing: () => Promise<boolean> = () =>
+      Promise.resolve(false),
   ) {
     super();
     if (!Number.isSafeInteger(threshold) || threshold < 1) {
@@ -61,6 +63,10 @@ export class Gate extends EventTarget {
       closed: this.paused,
       checkpointing: this.checkpointing,
     };
+  }
+
+  requireCheckpoint(): void {
+    this.retryCheckpoint = true;
   }
 
   async enter(signal?: AbortSignal): Promise<void> {
@@ -133,18 +139,22 @@ export class Gate extends EventTarget {
 
   private async logBytes(): Promise<number> {
     const path = databaseFiles(dirname(this.path)).log;
-    try {
-      return (await Deno.stat(path)).size;
-    } catch (error) {
-      if (error instanceof Deno.errors.NotFound) {
-        throw new StoreError(
-          14,
-          `expected MVCC logical log missing: ${path}`,
-          'Turso sidecar naming mismatch',
-        );
-      }
-      throw error;
-    }
+    const measure = async () =>
+      (await Deno.stat(path).catch((error) => {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }))?.size;
+    const size = await measure();
+    if (size !== undefined) return size;
+    if (await this.optionalLogMissing()) return 0;
+    // A concurrent admitted writer may have created the log between stat and
+    // the native check. Once materialized, absence is no longer optional.
+    const recheck = await measure();
+    if (recheck !== undefined) return recheck;
+    throw new StoreError(
+      14,
+      `expected MVCC logical log missing: ${path}`,
+      'Turso sidecar naming mismatch',
+    );
   }
 
   private async maintain(): Promise<void> {
