@@ -252,6 +252,7 @@ export class Db {
   private references = 1;
   private closing = false;
   private closed = false;
+  private checkpointUnavailable = false;
   private closingTask?: Promise<void>;
   private waiters: (() => void)[] = [];
   private readonly conflictCounters: ConflictStats = {
@@ -279,16 +280,23 @@ export class Db {
       path,
       checkpointlogbytes,
       (started) => this.checkpoint(started),
+      () => this.checkpointEnabled(),
     );
   }
 
+  private checkpointEnabled(): boolean {
+    if (!this.capacity) return true;
+    // A staging database has no live checkpoint owner. Its journal
+    // is part of the private tree and can survive until publication.
+    if (this.privateDatabase || this.checkpointUnavailable) return false;
+    const filesystem = this.capacity.checkpointFilesystem;
+    return !filesystem || !('unavailable' in filesystem);
+  }
+
   private async checkpoint(started: () => void): Promise<Row[] | undefined> {
-    if (this.capacity && this.privateDatabase) {
-      // A staging database has no live checkpoint owner. Its journal
-      // is part of the private tree and can survive until publication.
-      return;
-    }
     const owner = await this.capacity?.checkpointOwner(this.ffi);
+    // A deferred probe can settle as unavailable while the gate is drained.
+    if (!this.checkpointEnabled()) return;
     if (this.capacity && owner === undefined) return;
     const lease = await this.capacity?.tryCheckpoint(this.path);
     if (this.capacity && !lease) return;
@@ -297,7 +305,7 @@ export class Db {
     // An owned connection is unsafe until the reply or rollback proves
     // that it can be pooled. This also covers a rejected or malformed reply.
     let reusable = !lease;
-    let preserveWrite = false;
+    let checkpointFailure: { cause: unknown } | undefined;
     try {
       connection = await this.acquire();
       if (!lease) {
@@ -315,6 +323,7 @@ export class Db {
       const settled = await result;
       lease.observe(settled.peakBytes);
       if ('refused' in settled || 'unavailable' in settled) {
+        if ('unavailable' in settled) this.checkpointUnavailable = true;
         outcome = 'refused' in settled ? 'refused' : 'unavailable';
         try {
           await this.ffi.rollback(connection, true);
@@ -333,28 +342,18 @@ export class Db {
           error.message,
           error.lastError,
         );
-        preserveWrite = failure.storageFull;
         outcome = failure.storageFull ? 'full' : 'failed';
         try {
           await this.ffi.rollback(connection, true);
           reusable = true;
         } catch (rollback) {
           reusable = false;
-          // Discard the connection even though the user COMMIT succeeded.
-          if (preserveWrite) {
-            console.error(
-              'rolling back checkpoint after storage pressure',
-              rollback,
-            );
-            return;
-          }
           throw new AggregateError(
             [failure, rollback],
             'checkpoint and rollback failed',
           );
         }
-        // COMMIT already succeeded: ENOSPC in maintenance must neither
-        // replay the transaction nor report its confirmed write as refused.
+        // A settled full attempt defers automatic maintenance like refusal.
         if (failure.storageFull) return;
         throw failure;
       }
@@ -363,14 +362,19 @@ export class Db {
       } else outcome = undefined;
       reusable = true;
       return rows;
+    } catch (error) {
+      checkpointFailure = { cause: error };
+      throw error;
     } finally {
       try {
         if (connection !== undefined) {
           if (reusable) this.idle.push(connection);
-          else {await this.discardCheckpointConnection(
+          else {
+            await this.discardCheckpointConnection(
               connection,
-              preserveWrite,
-            );}
+              checkpointFailure,
+            );
+          }
         }
       } finally {
         lease?.finish(outcome);
@@ -382,16 +386,16 @@ export class Db {
 
   private async discardCheckpointConnection(
     connection: number,
-    preserveWrite: boolean,
+    checkpointFailure?: { cause: unknown },
   ): Promise<void> {
     this.connections--;
     try {
       await this.ffi.closeConnection(connection, true);
-    } catch (error) {
-      if (!preserveWrite) throw error;
-      console.error(
-        'discarding checkpoint connection after storage pressure',
-        error,
+    } catch (discard) {
+      if (!checkpointFailure) throw discard;
+      throw new AggregateError(
+        [checkpointFailure.cause, discard],
+        'checkpoint and connection discard failed',
       );
     }
   }
@@ -804,7 +808,7 @@ export class Db {
       } finally {
         lease?.release();
         this.notify();
-        // Maintenance errors after COMMIT must never replay a committed body.
+        // The file gate reports automatic maintenance errors separately.
         await this.gate.leave(committed);
       }
     }

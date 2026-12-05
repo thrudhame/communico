@@ -45,6 +45,7 @@ export class Gate extends EventTarget {
     private readonly checkpoint: (
       started: () => void,
     ) => Promise<Row[] | undefined>,
+    private readonly checkpointEnabled: () => boolean = () => true,
   ) {
     super();
     if (!Number.isSafeInteger(threshold) || threshold < 1) {
@@ -95,17 +96,38 @@ export class Gate extends EventTarget {
     }
     if (!committed) return;
     this.counters.commits++;
+    // Automatic maintenance may delay acknowledgement, but cannot change it.
+    await this.checkpointAfterCommit();
+  }
+
+  private async checkpointAfterCommit(): Promise<void> {
     // Check every commit, including read-only ones: query SQL can return rows
     // while writing (RETURNING). No SQL-text guesses can bypass maintenance.
     if (this.retained) return;
     if (this.barrier) return await this.barrier;
-    if (!this.retryCheckpoint && await this.logBytes() < this.threshold) return;
+    if (!this.checkpointEnabled()) return;
+    if (!this.retryCheckpoint) {
+      try {
+        if (await this.logBytes() < this.threshold) return;
+      } catch (error) {
+        this.reportCheckpointFailure(error);
+        return;
+      }
+    }
     // retain() can have acquired ownership while stat was in flight.
     if (this.retained) return;
     if (this.barrier) return await this.barrier;
+    if (!this.checkpointEnabled()) return;
     this.paused = true;
-    this.barrier = this.maintain();
+    this.barrier = this.maintain().catch((error) => {
+      // The barrier is shared; report its failure once, not per commit.
+      this.reportCheckpointFailure(error);
+    });
     await this.barrier;
+  }
+
+  private reportCheckpointFailure(error: unknown): void {
+    console.error('automatic checkpoint failed for %s', this.path, error);
   }
 
   private async logBytes(): Promise<number> {

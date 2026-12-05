@@ -1676,36 +1676,45 @@ Deno.test('facade capacity: cold room creation waits for a genuinely competing g
 });
 
 Deno.test('facade capacity: checkpoint does not grant after failed settlement', async () => {
-  const root = await Deno.makeTempDir({ prefix: 'checkpoint-settlement-' });
+  const work = await Deno.makeTempDir({ prefix: 'checkpoint-settlement-' });
+  const root = await Deno.realPath(work);
   const db = `${root}/data.db`;
   let fail = false;
-  const capacity = new Capacity([root], MiB, async () => {
-    if (fail) await Deno.chmod(root, 0o000);
-    return {
+  const failure = new Deno.errors.PermissionDenied('allocation stat failed');
+  const lstatSync = Deno.lstatSync;
+  const capacity = new Capacity([root], MiB, () =>
+    Promise.resolve({
       totalBytes: MiB,
       freeBytes: MiB,
       freeInodes: 100,
       blockSize: 4096,
       device: 'test',
-    };
-  });
+    }));
   try {
     await Deno.writeTextFile(db, 'previously accounted');
     await capacity.initialize();
-    fail = true;
-    const error = await assertRejects(async () => {
-      const lease = await capacity.tryCheckpoint(db);
-      lease?.finish();
-    }, StoragePressureError);
-    assertEquals((error.cause as { code: string }).code, 'EACCES');
+    Deno.lstatSync = (path) => {
+      if (path === db) {
+        fail = true;
+        throw failure;
+      }
+      return lstatSync(path);
+    };
+    const error = await assertRejects(
+      () => capacity.tryCheckpoint(db),
+      StoragePressureError,
+    );
+    assert(fail, 'checkpoint did not sample the target allocation');
+    assertEquals(error.cause, failure);
   } finally {
-    await Deno.chmod(root, 0o700);
-    await Deno.remove(root, { recursive: true });
+    Deno.lstatSync = lstatSync;
+    await Deno.remove(work, { recursive: true });
   }
 });
 
 Deno.test('facade capacity: checkpoint status observes settlement during inventory', async () => {
-  const root = await Deno.makeTempDir({ prefix: 'checkpoint-status-' });
+  const work = await Deno.makeTempDir({ prefix: 'checkpoint-status-' });
+  const root = await Deno.realPath(work);
   const capacity = new Capacity([root], MiB);
   const blocked = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
@@ -1754,12 +1763,14 @@ Deno.test('facade capacity: checkpoint status observes settlement during invento
     Deno.readDir = readDir;
     resume.resolve();
     await status?.catch(() => undefined);
-    await Deno.remove(root, { recursive: true });
+    await Deno.remove(work, { recursive: true });
   }
 });
 
 Deno.test('facade capacity: checkpoint status excludes discarded concurrent allocation', async () => {
-  const root = await Deno.makeTempDir({ prefix: 'checkpoint-status-discard-' });
+  const root = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: 'checkpoint-status-discard-' }),
+  );
   const staging = root + '/staging';
   const db = root + '/data.db';
   const capacity = new Capacity([root], MiB);

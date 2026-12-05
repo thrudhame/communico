@@ -3,7 +3,8 @@ import { Capacity } from '#engine/store/capacity.ts';
 import { Db } from '#engine/store/db.ts';
 import { Turso } from '#engine/store/ffi.ts';
 import { ownershipPath } from '#engine/store/ownership.ts';
-import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
+import { StoragePressureError } from '#engine/store/pressure.ts';
+import { assert, assertEquals, assertThrows } from '@std/assert';
 import { join } from '@std/path';
 
 type Allocation = {
@@ -51,15 +52,34 @@ Deno.test('checkpoint allocation trace rejects a missing byte count', () => {
   assertThrows(() => allocationTrace('pwritev wal 32 4120 -1 28  512 4096\n'));
 });
 
-Deno.test('tsp_checkpoint: dense overflow updates, index, deletion and drop survive reopen', async () => {
-  const work = await Deno.makeTempDir({ prefix: 'tsp-dense-' });
-  const root = join(work, 'store');
-  await Deno.mkdir(root);
-  const ffi = new Turso('./.native/libturso_ffi.so');
-  const capacity = new Capacity([root]);
-  let db: Db | undefined;
+async function withCheckpointOwner(
+  prefix: string,
+  run: (root: string, ffi: Turso, owner: number) => Promise<void>,
+): Promise<void> {
+  const work = await Deno.makeTempDir({ prefix });
   try {
-    const owner = await ffi.lockStore(await ownershipPath(root), root);
+    const root = join(await Deno.realPath(work), 'store');
+    await Deno.mkdir(root);
+    const ffi = new Turso('./.native/libturso_ffi.so');
+    try {
+      const owner = await ffi.lockStore(await ownershipPath(root), root);
+      try {
+        await run(root, ffi, owner);
+      } finally {
+        await ffi.unlockStore(owner);
+      }
+    } finally {
+      ffi.close();
+    }
+  } finally {
+    await Deno.remove(work, { recursive: true });
+  }
+}
+
+Deno.test('tsp_checkpoint: dense overflow updates, index, deletion and drop survive reopen', async () => {
+  await withCheckpointOwner('tsp-dense-', async (root, ffi, owner) => {
+    const capacity = new Capacity([root]);
+    let db: Db | undefined;
     try {
       await capacity.prepareCheckpointFilesystem(root, ffi, owner);
       const path = join(root, 'data.db');
@@ -125,63 +145,115 @@ Deno.test('tsp_checkpoint: dense overflow updates, index, deletion and drop surv
       }]);
     } finally {
       await db?.close();
-      await ffi.unlockStore(owner);
     }
-  } finally {
-    ffi.close();
-    await Deno.remove(work, { recursive: true });
-  }
+  });
 });
+
+for (const privateDatabase of [false, true]) {
+  Deno.test(`tsp_checkpoint: skip ineligible ${privateDatabase ? 'private' : 'unsupported'} database before draining`, async () => {
+    await withCheckpointOwner('tsp-ineligible-', async (root, ffi, owner) => {
+      if (!privateDatabase) {
+        ffi.checkpointFilesystem = () =>
+          Promise.resolve({ unavailable: 'unsupported' });
+      }
+      const capacity = new Capacity([root]);
+      await capacity.prepareCheckpointFilesystem(root, ffi, owner);
+      const db = await Db.open(
+        ffi,
+        join(root, 'data.db'),
+        1,
+        undefined,
+        capacity,
+        privateDatabase,
+      );
+      try {
+        await db.exec('CREATE TABLE kept (value INTEGER)');
+        await db.exec('INSERT INTO kept VALUES (1)');
+        assertEquals(await db.query('SELECT value FROM kept'), [{ value: 1 }]);
+        assertEquals(db.gate.stats().barriers, 0);
+      } finally {
+        await db.close();
+      }
+    });
+  });
+}
 
 for (
   const fault of [
+    'unsettled capacity',
     'rejected reply',
+    'refused with failed rollback',
+    'unavailable with failed rollback',
     'full with failed rollback',
     'full with failed rollback and close',
   ] as const
 ) {
-  Deno.test(`tsp_checkpoint: discard maintenance connection after ${fault}`, async () => {
-    const root = await Deno.makeTempDir({ prefix: 'tsp-connection-' });
-    const ffi = new Turso('./.native/libturso_ffi.so');
-    const capacity = new Capacity([root]);
-    const closed: number[] = [];
-    const close = ffi.closeConnection.bind(ffi);
-    const rollback = ffi.rollback.bind(ffi);
-    const checkpoint = ffi.ownedCheckpoint.bind(ffi);
-    const rejected = new Error('checkpoint reply rejected');
-    let handle: number | undefined;
-    let db: Db | undefined;
-    let owner: number | undefined;
-    try {
-      owner = await ffi.lockStore(await ownershipPath(root), root);
-      await capacity.prepareCheckpointFilesystem(root, ffi, owner);
-      db = await Db.open(
-        ffi,
-        join(root, 'data.db'),
-        65536,
-        undefined,
-        capacity,
+  Deno.test(`tsp_checkpoint: acknowledge a committed write despite ${fault}`, async () => {
+    await withCheckpointOwner('tsp-connection-', async (root, ffi, owner) => {
+      const capacity = new Capacity([root]);
+      const closed: number[] = [];
+      const close = ffi.closeConnection.bind(ffi);
+      const rollback = ffi.rollback.bind(ffi);
+      const checkpoint = ffi.ownedCheckpoint.bind(ffi);
+      const rejected = new Error('checkpoint reply rejected');
+      const closeFailure = new Error('checkpoint close reply rejected');
+      const rollbackFailure = new Error('checkpoint rollback failed');
+      const pressure = new StoragePressureError(
+        new Error('unsettled accounting'),
       );
-      await db.exec('CREATE TABLE counter (value INTEGER)');
-      await db.exec('CREATE TABLE payload (data BLOB)');
-      await db.exec('INSERT INTO counter VALUES (0)');
-      ffi.closeConnection = async (connection, owned) => {
-        if (owned) closed.push(connection);
-        await close(connection, owned);
-        if (owned && fault === 'full with failed rollback and close') {
-          throw new Error('checkpoint close reply rejected');
-        }
-      };
-      ffi.rollback = (connection, owned) =>
-        owned && connection === handle
-          ? Promise.reject(new Error('checkpoint rollback failed'))
-          : rollback(connection, owned);
-      ffi.ownedCheckpoint = (connection, owner, ceiling) => {
-        if (handle !== undefined) return checkpoint(connection, owner, ceiling);
-        handle = connection;
-        return fault === 'rejected reply'
-          ? Promise.reject(rejected)
-          : Promise.resolve({
+      const tryCheckpoint = capacity.tryCheckpoint.bind(capacity);
+      let admissionFailed = false;
+      let writes = 0;
+      let handle: number | undefined;
+      let db: Db | undefined;
+      try {
+        await capacity.prepareCheckpointFilesystem(root, ffi, owner);
+        db = await Db.open(
+          ffi,
+          join(root, 'data.db'),
+          65536,
+          undefined,
+          capacity,
+        );
+        await db.exec('CREATE TABLE counter (value INTEGER, payload BLOB)');
+        await db.exec('INSERT INTO counter (value) VALUES (0)');
+        capacity.tryCheckpoint = (path) => {
+          if (fault === 'unsettled capacity' && !admissionFailed) {
+            admissionFailed = true;
+            return Promise.reject(pressure);
+          }
+          return tryCheckpoint(path);
+        };
+        ffi.closeConnection = async (connection, owned) => {
+          if (owned) closed.push(connection);
+          await close(connection, owned);
+          if (owned && fault === 'full with failed rollback and close') {
+            throw closeFailure;
+          }
+        };
+        ffi.rollback = (connection, owned) =>
+          owned && connection === handle
+            ? Promise.reject(rollbackFailure)
+            : rollback(connection, owned);
+        ffi.ownedCheckpoint = (connection, owner, ceiling) => {
+          if (handle !== undefined) {
+            return checkpoint(connection, owner, ceiling);
+          }
+          handle = connection;
+          if (fault === 'unsettled capacity') {
+            throw new Error('checkpoint acquired a connection without a grant');
+          }
+          if (fault === 'rejected reply') return Promise.reject(rejected);
+          if (fault === 'refused with failed rollback') {
+            return Promise.resolve({ peakBytes: 0, refused: true });
+          }
+          if (fault === 'unavailable with failed rollback') {
+            return Promise.resolve({
+              peakBytes: 0,
+              unavailable: 'unsupported',
+            });
+          }
+          return Promise.resolve({
             peakBytes: 0,
             error: {
               code: 13,
@@ -189,41 +261,73 @@ for (
               lastError: '',
             },
           });
-      };
-      const update = () =>
-        db!.tx(async (conn) => {
-          await conn.exec('UPDATE counter SET value = value + 1');
-          await conn.execute('INSERT INTO payload VALUES (?)', [
-            new Uint8Array(128 * 1024).fill(5),
-          ]);
-          return 'committed';
-        });
-      if (fault === 'rejected reply') {
-        assertEquals(
-          await assertRejects(update, Error, rejected.message),
-          rejected,
-        );
-      } else {
-        assertEquals(await update(), 'committed');
-        assertEquals(
-          (await capacity.status()).filesystems[0].filesystemFull,
-          true,
-        );
+        };
+        const diagnostics: unknown[] = [];
+        const log = console.error;
+        console.error = (...args: unknown[]) => diagnostics.push(...args);
+        try {
+          const result = await db.tx(async (conn) => {
+            writes++;
+            await conn.execute(
+              'UPDATE counter SET value = value + 1, payload = ?',
+              [new Uint8Array(128 * 1024).fill(5)],
+            );
+            return 'committed';
+          });
+          assertEquals(result, 'committed');
+        } finally {
+          console.error = log;
+        }
+        assertEquals(writes, 1);
+        assertEquals(db.conflictStats().retries, 0);
+        assertEquals(db.gate.stats().active, 0);
+        assertEquals(db.gate.stats().closed, false);
+        if (fault.startsWith('full')) {
+          assertEquals(
+            (await capacity.status()).filesystems[0].filesystemFull,
+            true,
+          );
+        }
+        if (fault === 'unsettled capacity') {
+          assert(admissionFailed);
+          assertEquals(handle, undefined);
+          assertEquals(closed, []);
+          assert(diagnostics.includes(pressure));
+          ffi.ownedCheckpoint = checkpoint;
+        } else {
+          assert(handle !== undefined, 'owned checkpoint was not called');
+          assertEquals(
+            closed,
+            [handle],
+            'maintenance returned its connection to the pool',
+          );
+          const causes = diagnostics.flatMap(checkpointCauses);
+          assert(causes.includes(
+            fault === 'rejected reply' ? rejected : rollbackFailure,
+          ));
+          if (fault === 'full with failed rollback and close') {
+            assert(causes.includes(closeFailure));
+          }
+        }
+        const barriers = db.gate.stats().barriers;
+        assertEquals(await db.query('SELECT value FROM counter'), [{
+          value: 1,
+        }]);
+        if (fault === 'unavailable with failed rollback') {
+          assertEquals(db.gate.stats().barriers, barriers);
+        }
+      } finally {
+        await db?.close();
       }
-      assert(handle !== undefined, 'owned checkpoint was not called');
-      assertEquals(
-        closed,
-        [handle],
-        'maintenance returned its connection to the pool',
-      );
-      assertEquals(await db.query('SELECT value FROM counter'), [{ value: 1 }]);
-    } finally {
-      await db?.close();
-      if (owner !== undefined) await ffi.unlockStore(owner);
-      ffi.close();
-      await Deno.remove(root, { recursive: true });
-    }
+    });
   });
+}
+
+function checkpointCauses(value: unknown): unknown[] {
+  if (value instanceof AggregateError) {
+    return value.errors.flatMap(checkpointCauses);
+  }
+  return [value];
 }
 
 for (const kind of ['sparse', 'early', 'authoritative'] as const) {

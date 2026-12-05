@@ -7,22 +7,59 @@ import { Gate } from '#engine/store/gate.ts';
 import { databaseFiles } from '#engine/store/layout.ts';
 import { enrollment, latch, watchdog } from '#tests/support/ordering.ts';
 
-Deno.test('store gate: a missing expected log fails loudly after commit', async () => {
+Deno.test('store gate: a missing expected log is diagnosed without rejecting a commit', async () => {
   const dir = await Deno.makeTempDir();
+  let checkpoints = 0;
   const gate = new Gate(
     databaseFiles(dir).database,
     65536,
-    () => Promise.resolve([]),
+    () => {
+      checkpoints++;
+      return Promise.resolve([]);
+    },
   );
+  const logged: unknown[] = [];
+  const log = console.error;
+  console.error = (...args: unknown[]) => logged.push(...args);
   try {
     await gate.enter();
-    await assertRejects(
-      () => gate.leave(true),
-      StoreError,
-      'expected MVCC logical log missing',
-    );
+    await gate.leave(true);
+    const failure = logged.find((value) => value instanceof StoreError);
+    assert(failure?.message.includes('expected MVCC logical log missing'));
+    assertEquals(checkpoints, 0);
     assertEquals(gate.stats().active, 0);
   } finally {
+    console.error = log;
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('store gate: one failed shared barrier diagnoses both commits once and reopens', async () => {
+  const dir = await Deno.makeTempDir();
+  const files = databaseFiles(dir);
+  const failure = new Error('checkpoint failed');
+  const barrier = Promise.withResolvers<void>();
+  const gate = new Gate(files.database, 1, () => Promise.reject(failure));
+  gate.addEventListener('barrier', () => barrier.resolve(), { once: true });
+  const logged: unknown[] = [];
+  const log = console.error;
+  console.error = (...args: unknown[]) => logged.push(...args);
+  try {
+    await Deno.writeTextFile(files.log, 'threshold');
+    await gate.enter();
+    await gate.enter();
+    const first = gate.leave(true);
+    await barrier.promise;
+    const second = gate.leave(true);
+    assertEquals(await Promise.allSettled([first, second]), [
+      { status: 'fulfilled', value: undefined },
+      { status: 'fulfilled', value: undefined },
+    ]);
+    assertEquals(logged.filter((value) => value === failure), [failure]);
+    assertEquals(gate.stats().closed, false);
+    assertEquals(gate.stats().active, 0);
+  } finally {
+    console.error = log;
     await Deno.remove(dir, { recursive: true });
   }
 });

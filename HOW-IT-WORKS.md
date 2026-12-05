@@ -1329,7 +1329,8 @@ retains physical incarnations while reading outside it. Shutdown drains accepted
 listings, reservations, leases and retention before native lifetime ends.
 At the configured log
 threshold (default 4,120,000 bytes), the file gate pauses admission, drains
-active transactions and checkpoints before reopening admission.
+active transactions and checkpoints before reopening admission. Automatic
+checkpoint failures are diagnosed separately from already committed transactions.
 (`api/engine/store/index.ts:88-105`, `api/engine/store/pool.ts:118-154`,
 `api/engine/store/pool.ts:250-300`, `api/engine/store/gate.ts:59-83`,
 `api/engine/store/gate.ts:102-142`, `defaults/communico.toml:28-42`)
