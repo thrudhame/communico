@@ -1695,7 +1695,12 @@ Deno.test('facade capacity: checkpoint status observes settlement during invento
       yield* readDir(path);
     };
     status = capacity.status();
-    await blocked.promise;
+    await Promise.race([
+      blocked.promise,
+      status.then(() => {
+        throw new Error('status completed without pausing inventory');
+      }),
+    ]);
     await Deno.writeTextFile(db, 'residual backing');
     const residual = Number((await lstat(db, { bigint: true })).blocks * 512n);
     assert(residual > 0);

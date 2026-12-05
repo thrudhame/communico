@@ -158,6 +158,65 @@ Deno.test('tsp_checkpoint startup defers an allocating probe without borrowing s
   }
 });
 
+Deno.test('tsp_checkpoint deferred probe reclaims local cache only on a maintenance retry', async () => {
+  const root = await Deno.makeTempDir();
+  const cache = `${root}/cache`;
+  const ffi = new Turso('./.native/libturso_ffi.so');
+  let freeInodes = 0;
+  let reclaimed = false;
+  const capacity = new Capacity([root], null, () => ({
+    device: 1,
+    totalBytes: 2 ** 20,
+    freeBytes: 2 ** 20,
+    freeInodes,
+    blockSize: 4096,
+  }));
+  ffi.checkpointFilesystem = (_owner, plan) =>
+    Promise.resolve(
+      plan
+        ? { allocationUnit: 4096, inPlace: true, preparedNoCow: false }
+        : { bytes: 4096, plan: 'test plan' },
+    );
+  try {
+    await Deno.writeTextFile(cache, 'replaceable');
+    capacity.registerCacheBlob(cache, {
+      accessedMs: 0,
+      unleased: () => true,
+      removed: () => {
+        reclaimed = true;
+        freeInodes++;
+      },
+    });
+    assert(
+      'deferred' in await capacity.prepareCheckpointFilesystem(root, ffi, 1),
+    );
+    assert(!reclaimed, 'startup probe evicted cache before maintenance');
+    const refused = (await capacity.status()).filesystems[0].checkpoint.refused;
+    freeInodes = 1;
+    const live = await capacity.reserveStaging(`${root}/stage`, 4096);
+    try {
+      freeInodes = 0;
+      assertEquals(await capacity.checkpointOwner(ffi), undefined);
+      assert(!reclaimed, 'deferred probe evicted cache with a live claim');
+    } finally {
+      live.release();
+    }
+    assertEquals(
+      await capacity.checkpointOwner(ffi),
+      1,
+      'deferred probe did not reclaim local cache',
+    );
+    assert(reclaimed && refused);
+    assertEquals(
+      (await capacity.status()).filesystems[0].checkpoint.refused,
+      false,
+    );
+  } finally {
+    ffi.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test('tsp_checkpoint startup keeps unsupported filesystems advisory', async () => {
   const dir = await Deno.makeTempDir();
   const capacity = new Capacity([dir], null);

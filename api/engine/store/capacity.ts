@@ -150,6 +150,7 @@ export class Capacity {
   private scratchRoot?: string;
   private scratchObservedPeakBytes = 0;
   private checkpointBackend?: CheckpointFilesystem;
+  private checkpointProbePressure?: 'refused' | 'full';
   private checkpointStore?: { root: string; ffi: Turso; owner: number };
 
   constructor(
@@ -511,8 +512,27 @@ export class Capacity {
     owner: number,
   ): Promise<CheckpointFilesystem> {
     this.checkpointStore = { root, ffi, owner };
+    return await this.qualifyCheckpointFilesystem(
+      root,
+      ffi,
+      owner,
+      'startup-probe',
+    );
+  }
+
+  private async qualifyCheckpointFilesystem(
+    root: string,
+    ffi: Turso,
+    owner: number,
+    mode: 'startup-probe' | 'checkpoint-probe',
+  ): Promise<CheckpointFilesystem> {
     const plan = await ffi.checkpointFilesystem(owner);
-    if (!('plan' in plan)) return this.checkpointBackend = plan;
+    if (!('plan' in plan)) {
+      return this.setCheckpointProbeResult(
+        plan,
+        'deferred' in plan ? 'full' : undefined,
+      );
+    }
     let lease: Reservation;
     try {
       // The unnamed inode is invisible to inventory until close. A real claim
@@ -524,28 +544,49 @@ export class Capacity {
         false,
         storageHold(),
         undefined,
-        true,
+        mode,
       );
     } catch (error) {
       if (!(error instanceof StoragePressureError)) throw error;
-      return this.checkpointBackend = { deferred: error.message };
+      return this.setCheckpointProbeResult(
+        { deferred: error.message },
+        error instanceof StorageBusyError
+          ? this.checkpointProbePressure
+          : 'refused',
+      );
     }
     try {
       const result = await ffi.checkpointFilesystem(owner, plan.plan);
       if ('plan' in result) {
         throw new Error('native checkpoint probe did not run');
       }
-      return this.checkpointBackend = result;
+      return this.setCheckpointProbeResult(
+        result,
+        'deferred' in result ? 'full' : undefined,
+      );
     } finally {
       lease.release();
     }
+  }
+
+  private setCheckpointProbeResult(
+    result: CheckpointFilesystem,
+    pressure: 'refused' | 'full' | undefined,
+  ): CheckpointFilesystem {
+    this.checkpointProbePressure = pressure;
+    return this.checkpointBackend = result;
   }
 
   async checkpointOwner(ffi: Turso): Promise<number | undefined> {
     const store = this.checkpointStore;
     if (!store || store.ffi !== ffi) return;
     if (this.checkpointBackend && 'deferred' in this.checkpointBackend) {
-      await this.prepareCheckpointFilesystem(store.root, ffi, store.owner);
+      await this.qualifyCheckpointFilesystem(
+        store.root,
+        ffi,
+        store.owner,
+        'checkpoint-probe',
+      );
     }
     if (this.checkpointBackend && 'deferred' in this.checkpointBackend) return;
     return store.owner;
@@ -599,7 +640,7 @@ export class Capacity {
     publication: boolean,
     hold: () => () => void,
     signal?: AbortSignal,
-    opportunistic = false,
+    mode: 'ordinary' | 'startup-probe' | 'checkpoint-probe' = 'ordinary',
   ): Promise<NativeReservation> {
     const startup = this.startup.getStore();
     const result = this.lane.then(async () => {
@@ -639,7 +680,10 @@ export class Capacity {
         const result = await (this.probe?.(path) ??
           physicalSpace(location.path, location.device));
         signal?.throwIfAborted();
-        if (this.checkpointActive) throw busy();
+        if (
+          this.checkpointActive ||
+          (mode === 'checkpoint-probe' && this.claims.size !== 0)
+        ) throw busy();
         if (this.settlementFailure) {
           throw new StoragePressureError(this.settlementFailure.cause);
         }
@@ -668,7 +712,9 @@ export class Capacity {
       const data = work + undoBytes;
       const needs = data + metadata;
       const budgetRemaining = () => {
-        if (startup?.active && !publication && !opportunistic) return Infinity;
+        if (startup?.active && !publication && mode === 'ordinary') {
+          return Infinity;
+        }
         const used = explicit
           ? this.accountedBytes()
           : this.ledger.used(device);
@@ -685,8 +731,10 @@ export class Capacity {
       if (this.checkpointActive) throw busy();
       let local = this.claimsByDevice.get(device);
       if (physical > 0 || software > 0 || inodes > 0) {
-        if (opportunistic) throw new StoragePressureError();
-        const eligible = this.reclaimable();
+        if (mode === 'startup-probe') throw new StoragePressureError();
+        const eligible = this.reclaimable().filter((entry) =>
+          mode !== 'checkpoint-probe' || entry.device === device
+        );
         const here = eligible.filter((entry) => entry.device === device);
         const blocks = (entries: Reclaimable[]) =>
           entries.reduce((sum, entry) => sum + entry.bytes, 0);
@@ -1012,6 +1060,15 @@ export class Capacity {
           0,
         overshoot,
       );
+    }
+    const root = this.checkpointStore?.root;
+    if (root && this.checkpointProbePressure) {
+      const device = ledger.location(this.path(root))?.allocation.device;
+      const disk = device && byDevice.get(device);
+      if (disk) {
+        if (this.checkpointProbePressure === 'full') disk.filesystemFull = true;
+        else disk.checkpoint.refused = true;
+      }
     }
     for (const [wal, { device, outcome }] of this.checkpointFailures) {
       const disk = byDevice.get(device);
