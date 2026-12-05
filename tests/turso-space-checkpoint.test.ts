@@ -128,7 +128,13 @@ Deno.test('tsp_checkpoint: dense overflow updates, index, deletion and drop surv
   }
 });
 
-for (const fault of ['rejected reply', 'full with failed rollback'] as const) {
+for (
+  const fault of [
+    'rejected reply',
+    'full with failed rollback',
+    'full with failed rollback and close',
+  ] as const
+) {
   Deno.test(`tsp_checkpoint: discard maintenance connection after ${fault}`, async () => {
     const root = await Deno.makeTempDir({ prefix: 'tsp-connection-' });
     const ffi = new Turso('./.native/libturso_ffi.so');
@@ -154,9 +160,12 @@ for (const fault of ['rejected reply', 'full with failed rollback'] as const) {
       await db.exec('CREATE TABLE counter (value INTEGER)');
       await db.exec('CREATE TABLE payload (data BLOB)');
       await db.exec('INSERT INTO counter VALUES (0)');
-      ffi.closeConnection = (connection, owned) => {
+      ffi.closeConnection = async (connection, owned) => {
         if (owned) closed.push(connection);
-        return close(connection, owned);
+        await close(connection, owned);
+        if (owned && fault === 'full with failed rollback and close') {
+          throw new Error('checkpoint close reply rejected');
+        }
       };
       ffi.rollback = (connection, owned) =>
         owned && connection === handle

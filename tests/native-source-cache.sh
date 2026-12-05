@@ -8,6 +8,7 @@ work=$(mktemp -d "${TMPDIR:?}/native-source.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/project/tools" "$work/project/native/turso-ffi" "$work/bin" "$work/cache"
 cp "$root/tools/native-build.sh" "$work/project/tools/"
+cp "$root/tools/native-source-bytes.ts" "$work/project/tools/"
 cp -R "$root/native/turso-ffi/patches" "$work/project/native/turso-ffi/"
 cp "$root/native/turso-ffi/Cargo.toml" "$work/project/native/turso-ffi/"
 cat > "$work/bin/cargo" <<'CARGO'
@@ -36,6 +37,26 @@ refuses_before_cargo() {
   grep -q 'native-build: invalid Turso source cache' "$work/build.log"
 }
 
+relative_seed() (
+  export COMMUNICO_NATIVE_CACHE="$work/relative-cache" COMMUNICO_TURSO_SEED=local-seed
+  ln -s -- "$seed" "$work/local-seed"
+  cd "$work"
+  build || { echo 'relative seed failed' >&2; cat "$work/build.log" >&2; return 1; }
+  grep -q '^turso-source=' "$work/build.log"
+)
+
+refuses_crlf_source() {
+  # Git normalizes this file, but Cargo would read the different raw bytes.
+  git -C "$source" config core.autocrlf true
+  git -C "$source" show :core/lib.rs | sed 's/$/\r/' > "$source/core/lib.rs"
+  refuses_before_cargo 'CRLF-normalized file'
+  git -C "$source" show :core/lib.rs > "$source/core/lib.rs"
+}
+
+if [ "${2:-}" = relative ]; then
+  relative_seed
+  exit
+fi
 if [ "${TEST_CACHE_BASELINE:-}" = 1 ]; then
   # The old builder has no local seed option. Provide its disposable cache.
   cp -R -- "$seed" "$COMMUNICO_NATIVE_CACHE/turso"
@@ -44,12 +65,19 @@ build || { cat "$work/build.log" >&2; exit 1; }
 source=$(sed -n 's/^turso-source=//p' "$work/build.log")
 # The pre-qualification builder used this directory and did not report it.
 source=${source:-"$COMMUNICO_NATIVE_CACHE/turso"}
+gradle=bindings/java/example/gradlew.bat
+if [ "${TEST_CACHE_BASELINE:-}" != 1 ]; then
+  git -C "$source" show ":$gradle" > "$work/gradle-blob"
+  cmp "$work/gradle-blob" "$source/$gradle"
+fi
 build || { cat "$work/build.log" >&2; exit 1; }
 printf 'unexpected\n' > "$source/cargo-local.toml"
 refuses_before_cargo 'untracked file'
 rm -- "$source/cargo-local.toml"
+refuses_crlf_source
 printf 'unexpected\n' >> "$source/Cargo.toml"
 refuses_before_cargo 'unstaged change'
 git -C "$source" add Cargo.toml
 refuses_before_cargo 'staged change'
-echo 'source qualification: fresh, hit, untracked, unstaged and staged checks passed'
+relative_seed
+echo 'source qualification: fresh, hit, untracked, unstaged, staged, raw bytes and relative seed passed'

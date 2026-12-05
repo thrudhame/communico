@@ -1758,6 +1758,62 @@ Deno.test('facade capacity: checkpoint status observes settlement during invento
   }
 });
 
+Deno.test('facade capacity: checkpoint status excludes discarded concurrent allocation', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'checkpoint-status-discard-' });
+  const staging = root + '/staging';
+  const db = root + '/data.db';
+  const capacity = new Capacity([root], MiB);
+  const scanned = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const readDir = Deno.readDir;
+  let status: ReturnType<Capacity['status']> | undefined;
+  try {
+    await capacity.status();
+    // Temporary allocations are charged to a grant and can grow before
+    // settlement; this inventory samples the physical file before removal.
+    await Deno.writeFile(staging, new Uint8Array(2 * MiB));
+    assert(Number((await lstat(staging)).blocks) * 512 > MiB);
+    Deno.readDir = async function* (path) {
+      if (path !== root) return yield* readDir(path);
+      yield {
+        name: 'staging',
+        isFile: true,
+        isDirectory: false,
+        isSymlink: false,
+      };
+      scanned.resolve();
+      await resume.promise;
+    };
+    status = capacity.status();
+    await Promise.race([
+      scanned.promise,
+      status.then(() => {
+        throw new Error('status completed without sampling staging');
+      }),
+    ]);
+    await capacity.remove(staging);
+    const checkpoint = await capacity.tryCheckpoint(db);
+    assert(checkpoint);
+    try {
+      resume.resolve();
+      const disk = (await status).filesystems[0];
+      assertEquals(disk.checkpoint.active, true);
+      assertEquals(disk.checkpoint.overshootBytes, 0);
+      assertEquals(disk.checkpoint.peakOvershootBytes, 0);
+      assert(disk.usedBytes < MiB);
+    } finally {
+      Deno.readDir = readDir;
+      checkpoint.finish();
+      await capacity.status();
+    }
+  } finally {
+    Deno.readDir = readDir;
+    resume.resolve();
+    await status?.catch(() => undefined);
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test('facade capacity: checkpoint pressure retries reclaim only eligible local cache', async () => {
   const root = await Deno.makeTempDir({ prefix: 'checkpoint-reclaim-' });
   const store = root + '/store';

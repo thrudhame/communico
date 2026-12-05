@@ -33,29 +33,38 @@ validate_source() (
   expected=$(git -C "$tree" write-tree) || exit 1
   test "$indexed" = "$expected" || exit 1
   git -C "$tree" -c core.filemode=true add --all --force -- . || exit 1
-  test "$(git -C "$tree" write-tree)" = "$expected"
+  test "$(git -C "$tree" write-tree)" = "$expected" || exit 1
+  # The index applies Git's clean filters; Cargo reads the worktree bytes.
+  git -C "$tree" ls-files --stage -z > "$work/raw-index" || exit 1
+  deno run --no-config --allow-read="$tree,$work/raw-index" \
+    "$root/tools/native-source-bytes.ts" "$tree" "$work/raw-index"
 )
 
 stage_source() (
-  cd "$work"
-  git init --quiet tree
   seed=${COMMUNICO_TURSO_SEED:-"$cache/turso"}
   if [ ! -d "$seed" ]; then
     seed=https://github.com/tursodatabase/turso.git
   else
     seed=$(realpath "$seed")
   fi
+  cd "$work"
+  git init --quiet tree
   git -C tree fetch --quiet --depth 1 "$seed" "$pin"
+  # Materialize the pinned blobs, not a filtered checkout (the tree includes
+  # explicit CRLF attributes). Patches and future validation still use Git.
+  printf '%s\n' '* -text -eol -filter -working-tree-encoding -ident' > tree/.git/info/attributes
   git -C tree checkout --quiet --detach "$pin"
   for patch do
     git -C tree apply --index "$patch"
   done
+  rm -- tree/.git/info/attributes
 )
 
 hashes=$(patch_hashes "$@")
 patches=$(printf '%s\n' "$hashes" | paste -sd ',' -)
 series=$(printf '%s\n' "$hashes" | sha256sum)
-source="$cache/turso-$pin-${series%% *}"
+# Do not reuse caches materialized before raw-byte qualification.
+source="$cache/turso-$pin-${series%% *}-raw"
 (
   flock -x 9
   work=$(mktemp -d "$cache/.turso-stage.XXXXXXXX")

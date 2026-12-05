@@ -167,7 +167,7 @@ impl Observer {
     fn check_checkpoint_create(&self, _path: &str) -> Result<()> {
         #[cfg(target_os = "linux")]
         if owned::forbids_create(self) {
-            fs::symlink_metadata(_path).map_err(|error| {
+            fs::metadata(_path).map_err(|error| {
                 turso_core::LimboError::CheckpointFailed(format!(
                     "checkpoint cannot create sidecar: {error}"
                 ))
@@ -457,6 +457,50 @@ pub(crate) mod owned {
         assert!(!within_ceiling(22, 12, 7, 4));
         assert!(!within_ceiling(u64::MAX, u64::MAX, 1, 0));
     }
+
+    #[test]
+    fn tsp_checkpoint_sidecar_guard_checks_the_open_target() {
+        use crate::checkpoint_fs::tests::{run_probe, Root};
+        use std::os::unix::fs::symlink;
+
+        let root = Root::new("sidecar-target");
+        let db = root.0.join("db");
+        fs::write(&db, b"existing").unwrap();
+        let observer = Arc::new(Observer::new(db.to_str().unwrap(), None));
+        let capability = run_probe(&root.0).unwrap().capability.unwrap();
+        let lock = Arc::new(crate::StoreLock {
+            _file: fs::File::open(&db).unwrap(),
+            root: root.0.clone(),
+            checkpoint: Mutex::new(Some(capability)),
+        });
+        let linked = root.0.join("linked");
+        let missing = root.0.join("absent");
+        let dangling = root.0.join("dangling");
+        symlink(&db, &linked).unwrap();
+        symlink(&missing, &dangling).unwrap();
+        let attempt = Arc::new(Attempt::new(observer.clone(), lock, capability, 0));
+        CHECKPOINT.sync_scope(attempt, || {
+            for existing in [&db, &linked] {
+                observer
+                    .check_checkpoint_create(existing.to_str().unwrap())
+                    .unwrap();
+            }
+            for absent in [&missing, &dangling] {
+                assert!(
+                    matches!(
+                        observer.check_checkpoint_create(absent.to_str().unwrap()),
+                        Err(LimboError::CheckpointFailed(_))
+                    ),
+                    "sidecar open could create through {}",
+                    absent.display()
+                );
+            }
+        });
+        assert!(!missing.exists());
+        observer
+            .check_checkpoint_create(dangling.to_str().unwrap())
+            .unwrap();
+    }
 }
 
 impl Clock for ObservedIo {
@@ -513,6 +557,7 @@ impl IO for ObservedIo {
 struct ObservedFile(Arc<dyn File>, Arc<Observer>);
 
 impl File for ObservedFile {
+    #[cfg(target_os = "linux")]
     fn checkpoint_descriptor(&self) -> Option<Arc<fs::File>> {
         self.0.checkpoint_descriptor()
     }

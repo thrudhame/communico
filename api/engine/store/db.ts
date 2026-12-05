@@ -297,6 +297,7 @@ export class Db {
     // An owned connection is unsafe until the reply or rollback proves
     // that it can be pooled. This also covers a rejected or malformed reply.
     let reusable = !lease;
+    let preserveWrite = false;
     try {
       connection = await this.acquire();
       if (!lease) {
@@ -332,6 +333,7 @@ export class Db {
           error.message,
           error.lastError,
         );
+        preserveWrite = failure.storageFull;
         outcome = failure.storageFull ? 'full' : 'failed';
         try {
           await this.ffi.rollback(connection, true);
@@ -360,16 +362,32 @@ export class Db {
       try {
         if (connection !== undefined) {
           if (reusable) this.idle.push(connection);
-          else {
-            this.connections--;
-            await this.ffi.closeConnection(connection, true);
-          }
+          else {await this.discardCheckpointConnection(
+              connection,
+              preserveWrite,
+            );}
         }
       } finally {
         lease?.finish(outcome);
         await this.capacity?.observeScratch()?.catch(() => {});
         this.notify();
       }
+    }
+  }
+
+  private async discardCheckpointConnection(
+    connection: number,
+    preserveWrite: boolean,
+  ): Promise<void> {
+    this.connections--;
+    try {
+      await this.ffi.closeConnection(connection, true);
+    } catch (error) {
+      if (!preserveWrite) throw error;
+      console.error(
+        'discarding checkpoint connection after storage pressure',
+        error,
+      );
     }
   }
 

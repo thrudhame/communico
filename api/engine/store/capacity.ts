@@ -213,19 +213,9 @@ export class Capacity {
       if (!this.managed(path)) continue;
       this.changes?.add(path);
       try {
-        const entry = lstatSync(path, { bigint: true });
-        const location = this.ledger.location(dirname(path));
-        const physicalDevice = String(entry.dev);
-        const existing = this.ledger.paths.get(path);
-        const device = existing?.physicalDevice === physicalDevice
-          ? existing.device
-          : location?.allocation.physicalDevice === physicalDevice
-          ? location.allocation.device
-          : String(physicalDevice);
-        this.ledger.set(path, allocation(entry, device));
+        this.ledger.set(path, observeAllocation(this.ledger, path));
       } catch (error) {
-        if (missing(error)) this.ledger.set(path);
-        else this.settlementFailure = { cause: error };
+        this.settlementFailure = { cause: error };
       }
     }
   }
@@ -283,8 +273,8 @@ export class Capacity {
       const priorFailure = this.settlementFailure;
       try {
         const fresh = await this.inventory();
-        this.observeCheckpointStatus(fresh);
         scan.merge(fresh.ledger, changed);
+        this.observeCheckpointStatus(fresh);
         this.ledger = fresh.ledger;
         const reclaimable = new Map<string, number>();
         for (const entry of this.reclaimable()) {
@@ -1040,20 +1030,31 @@ export class Capacity {
       ReturnType<Capacity['inventory']>
     >,
   ): void {
-    // Sample all mutable checkpoint state after the asynchronous walk. Use
-    // the walk's raw allocation (before merging reserved paths) for overshoot.
+    // The merged inventory excludes allocations already discarded. The active
+    // attempt can still have transient backing not charged to the settled
+    // ledger; sample only the paths that attempt owns, without installing them.
     const active = this.checkpointActive;
+    const observations = new Map<string, Allocation | undefined>();
+    for (const input of active?.paths ?? []) {
+      const path = this.path(input);
+      if (this.managed(path)) {
+        observations.set(path, observeAllocation(ledger, path));
+      }
+    }
     const byDevice = new Map(filesystems.map((disk) => [disk.device, disk]));
     for (const disk of filesystems) {
       const attempt = active?.device === disk.device ? active : undefined;
       disk.reservedBytes = (this.claimsByDevice.get(disk.device)?.bytes ?? 0) +
         (attempt?.bytes ?? 0);
       disk.checkpoint.active = attempt !== undefined;
-      const used = typeof this.budget === 'number'
-        ? ledger.total + scratch.total
-        : ledger.used(disk.device) + scratch.used(disk.device);
+      const device = typeof this.budget === 'number' ? undefined : disk.device;
       const overshoot = attempt
-        ? Math.max(0, used - (disk.budgetBytes ?? Infinity))
+        ? Math.max(
+          0,
+          ledger.observedUsed(observations, device) +
+            (device === undefined ? scratch.total : scratch.used(device)) -
+            (disk.budgetBytes ?? Infinity),
+        )
         : 0;
       disk.checkpoint.overshootBytes = overshoot;
       disk.checkpoint.peakOvershootBytes = Math.max(
@@ -1199,6 +1200,27 @@ export class Capacity {
         observedPeakBytes: this.scratchObservedPeakBytes,
       },
     };
+  }
+}
+
+function observeAllocation(
+  ledger: CapacityLedger,
+  path: string,
+): Allocation | undefined {
+  try {
+    const entry = lstatSync(path, { bigint: true });
+    const location = ledger.location(dirname(path));
+    const physicalDevice = String(entry.dev);
+    const existing = ledger.paths.get(path);
+    const device = existing?.physicalDevice === physicalDevice
+      ? existing.device
+      : location?.allocation.physicalDevice === physicalDevice
+      ? location.allocation.device
+      : physicalDevice;
+    return allocation(entry, device);
+  } catch (error) {
+    if (missing(error)) return;
+    throw error;
   }
 }
 

@@ -674,15 +674,15 @@ pub(crate) fn guard_shrink_to_entry(file: &File, entry_eof: u64, fs_block: u64) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
 
-    struct Root(PathBuf);
+    pub(crate) struct Root(pub(crate) PathBuf);
 
     impl Root {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let root = std::env::temp_dir().join(format!("tsp-{name}-XXXXXX"));
             let mut template = std::ffi::CString::new(root.as_os_str().as_bytes())
                 .unwrap()
@@ -702,7 +702,7 @@ mod tests {
         }
     }
 
-    fn run_probe(path: &Path) -> io::Result<Probe> {
+    pub(crate) fn run_probe(path: &Path) -> io::Result<Probe> {
         probe_checkpoint_directory(path, checkpoint_probe_plan(path)?)
     }
 
