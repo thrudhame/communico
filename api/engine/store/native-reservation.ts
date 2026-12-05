@@ -63,6 +63,7 @@ export async function openNative(
   ffi: Turso,
   path: string,
   capacity?: Capacity,
+  scratchOwner?: number,
 ): Promise<number> {
   try {
     if (!capacity) return await ffi.open(path);
@@ -77,7 +78,7 @@ export async function openNative(
       // Closing the file settles canonical paths even when no grant ran.
       await capacity.initialize();
       try {
-        return await ffi.openExisting(path, capacity.nativeScratchRoot);
+        return await ffi.openExisting(path, scratchOwner);
       } catch (error) {
         if (!(error instanceof StoreError && error.openNeedsAllocation)) {
           throw error;
@@ -86,7 +87,7 @@ export async function openNative(
     }
     const grant = await capacity.reserveNative(path, 3, bootstrapFrames, false);
     try {
-      return await ffi.open(path, grant);
+      return await ffi.open(path, grant, scratchOwner);
     } finally {
       grant.release();
     }

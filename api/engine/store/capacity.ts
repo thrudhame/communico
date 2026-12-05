@@ -5,10 +5,10 @@ import {
   storageHold,
   withStorageHold,
 } from '#engine/store/holds.ts';
-import { type BigIntStats, lstatSync } from 'node:fs';
+import { type BigIntStats, lstatSync, statfsSync } from 'node:fs';
 import { dirname, join, relative, resolve, SEPARATOR } from '@std/path';
 import { abortable } from '#engine/net/abort.ts';
-import type { CheckpointFilesystem, Turso } from './ffi.ts';
+import type { CheckpointFilesystem, ScratchEvent, Turso } from './ffi.ts';
 import {
   type Allocation,
   CapacityLedger,
@@ -36,6 +36,18 @@ type Claim = {
   bytes: number;
   inodes: number;
   paths: Set<string>;
+};
+type ScratchRoot = {
+  path: string;
+  runtime: bigint;
+  bounded: boolean;
+  retired: boolean;
+  allocation: Allocation;
+  bytes: number;
+  inodes: number;
+  pending?: { bytes: number; inodes: number };
+  active: boolean;
+  uncertain: boolean;
 };
 type NativeFrame = { offset: number; length: number };
 type Footprint = {
@@ -68,11 +80,22 @@ export type NativeReservation = Reservation & {
   bytes: number;
   undoBytes: number;
   creates: number;
-  scratchRoot?: string;
 };
 
 async function physicalSpace(path: string, device: string): Promise<Space> {
-  const fs = await statfs(path, { bigint: true });
+  return spaceFromStat(await statfs(path, { bigint: true }), device);
+}
+
+function spaceFromStat(
+  fs: {
+    blocks: bigint;
+    bsize: bigint;
+    bavail: bigint;
+    files: bigint;
+    ffree: bigint;
+  },
+  device: string,
+): Space {
   return {
     device,
     totalBytes: Number(fs.blocks * fs.bsize),
@@ -83,6 +106,12 @@ async function physicalSpace(path: string, device: string): Promise<Space> {
 }
 
 type CheckpointFailure = 'full' | 'refused' | 'failed';
+type CheckpointStore = {
+  root: string;
+  owner: number;
+  backend?: CheckpointFilesystem;
+  pressure?: 'refused' | 'full';
+};
 type CheckpointClaim = {
   bytes: number;
   createWal: boolean;
@@ -119,6 +148,10 @@ function missing(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
 }
 
+function nonnegative(...values: number[]): boolean {
+  return values.every((n) => Number.isSafeInteger(n) && n >= 0);
+}
+
 /** The facade's capacity inventory is keyed by filesystem, not by root. */
 export class Capacity {
   private readonly startup = new AsyncLocalStorage<{ active: boolean }>();
@@ -143,6 +176,7 @@ export class Capacity {
   private checkpointActive?: {
     device?: string;
     bytes: number;
+    inodes: number;
     peakOvershootBytes: number;
     paths: string[];
   };
@@ -152,16 +186,17 @@ export class Capacity {
     outcome?: CheckpointFailure;
     unavailable?: boolean;
   }>();
-  private scratchRoot?: string;
-  private scratchObservedPeakBytes = 0;
-  private checkpointBackend?: CheckpointFilesystem;
-  private checkpointProbePressure?: 'refused' | 'full';
-  private checkpointStore?: { root: string; ffi: Turso; owner: number };
+  private readonly scratchOwners = new Map<string, ScratchRoot>();
+  private scratchEpoch = 0;
+  private scratchPeakBytes = 0;
+  private scratchPeakUncertain = false;
+  private readonly checkpointStores = new Map<Turso, CheckpointStore>();
 
   constructor(
     private readonly roots: readonly string[],
     private readonly budget?: number | null,
     private readonly probe?: CapacityProbe,
+    private readonly probeScratch?: (path: string) => Space,
   ) {}
 
   /** Bounded, awaited recovery may exceed an explicit software budget. Physical
@@ -187,7 +222,7 @@ export class Capacity {
   }
 
   accountedBytes(): number {
-    return this.ledger.total;
+    return this.ledger.total + this.scratchUsed();
   }
 
   private managed(path: string): boolean {
@@ -215,7 +250,7 @@ export class Capacity {
   private refreshPaths(paths: Iterable<string>): void {
     for (const input of paths) {
       const path = this.path(input);
-      if (!this.managed(path)) continue;
+      if (!this.managed(path) || this.scratchOwnerAt(path)) continue;
       this.changes?.add(path);
       try {
         this.ledger.set(path, observeAllocation(this.ledger, path));
@@ -225,9 +260,12 @@ export class Capacity {
     }
   }
 
-  private requireSettledAllocation(): void {
+  private requireSettledAllocation(device?: string): void {
     if (this.settlementFailure) {
       throw new StoragePressureError(this.settlementFailure.cause);
+    }
+    if (device !== undefined && this.scratchUncertain(device)) {
+      throw new StoragePressureError(new Error('scratch allocation uncertain'));
     }
   }
 
@@ -286,25 +324,18 @@ export class Capacity {
         for (const path of claim.paths) changed.add(path);
       }
       for (const path of this.checkpointActive?.paths ?? []) changed.add(path);
+      for (const path of this.scratchOwners.keys()) changed.add(path);
       const priorFailure = this.settlementFailure;
       try {
         const fresh = await this.inventory();
         scan.merge(fresh.ledger, changed);
+        for (const key of fresh.ledger.paths.keys()) {
+          const owned = this.scratchOwnerAt(key);
+          if (owned && owned.path !== key) fresh.ledger.set(key);
+        }
         this.observeCheckpointStatus(fresh);
         this.ledger = fresh.ledger;
-        const reclaimable = new Map<string, number>();
-        for (const entry of this.reclaimable()) {
-          reclaimable.set(
-            entry.device,
-            (reclaimable.get(entry.device) ?? 0) + entry.bytes,
-          );
-        }
-        for (const disk of fresh.filesystems) {
-          disk.usedBytes = this.ledger.used(disk.device) +
-            fresh.scratch.used(disk.device);
-          disk.reclaimableBytes = reclaimable.get(disk.device) ?? 0;
-          disk.protectedBytes = disk.usedBytes - disk.reclaimableBytes;
-        }
+        this.observeUsage(fresh.filesystems);
         if (this.settlementFailure === priorFailure) {
           this.settlementFailure = undefined;
         }
@@ -324,6 +355,21 @@ export class Capacity {
     this.releaseWaiters.clear();
   }
 
+  private observeUsage(filesystems: FilesystemCapacity[]): void {
+    const reclaimable = new Map<string, number>();
+    for (const entry of this.reclaimable()) {
+      reclaimable.set(
+        entry.device,
+        (reclaimable.get(entry.device) ?? 0) + entry.bytes,
+      );
+    }
+    for (const disk of filesystems) {
+      disk.usedBytes = this.used(disk.device);
+      disk.reclaimableBytes = reclaimable.get(disk.device) ?? 0;
+      disk.protectedBytes = disk.usedBytes - disk.reclaimableBytes;
+    }
+  }
+
   private async waitForRelease(released: Promise<void>, signal?: AbortSignal) {
     if (!signal) return await released;
     signal.throwIfAborted();
@@ -337,22 +383,239 @@ export class Capacity {
     }
   }
 
-  setScratchRoot(path: string): void {
-    this.scratchRoot = path;
-    if (this.rootPaths.length === 0) return;
-    // Routing can follow initial inventory (directory creation needs the
-    // owner). Discard any previously observed transient allocations once.
-    const root = this.path(path);
+  /** Register an empty, exclusively owned directory before exposing its IO. */
+  async registerScratchRoot(input: string, runtime: bigint, bounded = true) {
+    await this.initialize();
+    const path = this.path(input);
+    if (!this.managed(path)) {
+      throw new Error('scratch root is outside capacity');
+    }
+    const location = await ancestor(path);
+    const space = await this.space(location);
+    const entry = lstatSync(path, { bigint: true });
+    if (
+      location.path !== path || !entry.isDirectory() ||
+      String(entry.dev) !== location.device ||
+      !Deno.readDirSync(path)[Symbol.iterator]().next().done
+    ) throw new Error('scratch registration requires an empty owned directory');
+    for (const owner of this.scratchOwners.values()) {
+      if (owner.retired && owner.path === path) continue;
+      if (contains(owner.path, path) || contains(path, owner.path)) {
+        throw new Error('scratch root already owned');
+      }
+      if (!owner.retired && owner.runtime !== runtime) {
+        throw new Error('scratch owners do not share the native runtime');
+      }
+    }
+    const root: ScratchRoot = {
+      path,
+      runtime,
+      bounded,
+      retired: false,
+      allocation: allocation(entry, String(space.device)),
+      bytes: 0,
+      inodes: 0,
+      active: false,
+      uncertain: false,
+    };
+    if (!bounded) this.markScratchBestEffort();
+    this.scratchOwners.set(path, root);
+    ++this.scratchEpoch;
+    this.changes?.add(path);
+    this.ledger.set(path, { ...root.allocation });
     for (const known of this.ledger.paths.keys()) {
-      if (known !== root && contains(root, known)) {
+      if (known !== path && contains(path, known)) {
         this.changes?.add(known);
         this.ledger.set(known);
       }
     }
+    return {
+      notify: (event: ScratchEvent) => this.scratchEvent(root, event),
+      release: () => this.releaseScratchRoot(root),
+    };
   }
 
-  get nativeScratchRoot(): string | undefined {
-    return this.scratchRoot;
+  markScratchBestEffort(): void {
+    this.scratchPeakUncertain = true;
+  }
+
+  private scratchUncertain(device: string): boolean {
+    return [...this.scratchOwners.values()].some((root) =>
+      root.uncertain &&
+      (typeof this.budget === 'number' || root.allocation.device === device)
+    );
+  }
+
+  // Called only once the Store lock has closed, after the final native sample.
+  // Known cleanup residuals stay charged; a subsequent lock owner can sweep
+  // and replace this retired registration after proving the directory empty.
+  private releaseScratchRoot(root: ScratchRoot): void {
+    if (root.retired) return;
+    root.retired = true;
+    if (root.active) this.uncertainScratch(root);
+    root.active = false;
+    if (!root.bytes && !root.inodes && !root.pending && !root.uncertain) {
+      this.scratchOwners.delete(root.path);
+    }
+    ++this.scratchEpoch;
+    this.notifyRelease();
+  }
+
+  private scratchOwnerAt(path: string): ScratchRoot | undefined {
+    for (const owner of this.scratchOwners.values()) {
+      if (contains(owner.path, path)) return owner;
+    }
+  }
+
+  private scratchUsed(device?: string): number {
+    let bytes = 0;
+    for (const root of this.scratchOwners.values()) {
+      if (device === undefined || root.allocation.device === device) {
+        bytes += root.bytes;
+      }
+    }
+    return bytes;
+  }
+
+  private used(device: string): number {
+    return this.ledger.used(device) + this.scratchUsed(device);
+  }
+
+  private scratchReserved(device?: string) {
+    let bytes = 0;
+    let inodes = 0;
+    for (const root of this.scratchOwners.values()) {
+      if (
+        root.pending &&
+        (device === undefined || root.allocation.device === device)
+      ) {
+        bytes += root.pending.bytes;
+        inodes += root.pending.inodes;
+      }
+    }
+    return { bytes, inodes };
+  }
+
+  private scratchAdmission(root: ScratchRoot, bytes: number, inodes: number) {
+    if (root.active || root.uncertain || !nonnegative(bytes, inodes)) {
+      return false;
+    }
+    if (!root.bounded) return true;
+    if (bytes === 0 && inodes === 0) return true;
+    const { path, allocation } = root;
+    if (this.settlementFailure || this.scratchUncertain(allocation.device)) {
+      return false;
+    }
+    const entry = lstatSync(path, { bigint: true });
+    if (
+      !entry.isDirectory() || entry.ino !== allocation.inode ||
+      String(entry.dev) !== allocation.physicalDevice
+    ) return false;
+    const device = allocation.device;
+    const checkpoint = this.checkpointActive;
+    if (checkpoint && checkpoint.device === undefined) return false;
+    const local = this.claimsByDevice.get(device);
+    const sameDevice = checkpoint?.device === device ? checkpoint : undefined;
+    const scratch = this.scratchReserved(device);
+    const space = this.probeScratch?.(path) ?? spaceFromStat(
+      statfsSync(path, { bigint: true }),
+      allocation.physicalDevice,
+    );
+    if (
+      String(space.device) !==
+        (this.probeScratch ? device : allocation.physicalDevice)
+    ) {
+      return false;
+    }
+    const explicit = typeof this.budget === 'number';
+    const budget = this.budget === null
+      ? Infinity
+      : this.budget ?? Math.floor(space.totalBytes * 0.99);
+    const used = explicit ? this.accountedBytes() : this.used(device);
+    const reserved = explicit
+      ? this.reserved + this.scratchReserved().bytes + (checkpoint?.bytes ?? 0)
+      : (local?.bytes ?? 0) + scratch.bytes + (sameDevice?.bytes ?? 0);
+    return bytes <= budget - used - reserved &&
+      bytes <= space.freeBytes - (local?.bytes ?? 0) - scratch.bytes -
+          (sameDevice?.bytes ?? 0) &&
+      inodes <= (space.freeInodes ?? Infinity) - (local?.inodes ?? 0) -
+          scratch.inodes - (sameDevice?.inodes ?? 0);
+  }
+
+  private scratchEvent(root: ScratchRoot, event: ScratchEvent): boolean {
+    if (root.retired) return false;
+    let settled = true;
+    switch (event.kind) {
+      case 'admit': {
+        const bytes = Number(event.bytes);
+        if (!this.scratchAdmission(root, bytes, event.inodes)) return false;
+        if (root.bounded) root.pending = { bytes, inodes: event.inodes };
+        root.active = true;
+        ++this.scratchEpoch;
+        return true;
+      }
+      case 'cleanup':
+        root.active = true;
+        ++this.scratchEpoch;
+        return true;
+      case 'uncertain':
+        this.uncertainScratch(root);
+        root.active = false;
+        break;
+      case 'settle': {
+        settled = this.settleScratch(root, event);
+        if (!settled) this.uncertainScratch(root);
+        if (!root.uncertain) root.pending = undefined;
+        root.active = false;
+        break;
+      }
+    }
+    ++this.scratchEpoch;
+    this.notifyRelease();
+    return settled;
+  }
+
+  private uncertainScratch(root: ScratchRoot): void {
+    root.uncertain = true;
+    this.markScratchBestEffort();
+  }
+
+  private settleScratch(
+    root: ScratchRoot,
+    event: Extract<ScratchEvent, { kind: 'settle' }>,
+  ): boolean {
+    const scratch = Number(event.scratch);
+    const parent = Number(event.root);
+    const creations = Number(event.inodes);
+    const bytes = root.bytes + scratch;
+    const ordinary = root.allocation.bytes + parent;
+    const inodes = root.inodes + creations;
+    if (!nonnegative(bytes, ordinary, inodes)) return false;
+    root.bytes = bytes;
+    root.inodes = inodes;
+    root.allocation.bytes = ordinary;
+    this.changes?.add(root.path);
+    this.ledger.set(root.path, { ...root.allocation });
+    this.scratchPeakBytes = Math.max(this.scratchPeakBytes, this.scratchUsed());
+    const pending = root.pending;
+    return !pending || root.uncertain ||
+      (Math.max(0, scratch) + Math.max(0, parent) <= pending.bytes &&
+        creations <= pending.inodes);
+  }
+
+  private scratchIdle(): boolean {
+    return ![...this.scratchOwners.values()].some((root) => root.active);
+  }
+
+  private async sampleEpoch(signal?: AbortSignal) {
+    while (!this.scratchIdle()) {
+      await this.waitForRelease(this.released.promise, signal);
+    }
+    return this.scratchEpoch;
+  }
+
+  private stableScratchSample(epoch: number): boolean {
+    return this.scratchIdle() && epoch === this.scratchEpoch;
   }
 
   /** The cache owner registers committed, replaceable blobs, never staging. */
@@ -431,45 +694,6 @@ export class Capacity {
     return true;
   }
 
-  // Sample scratch at checkpoints and status reads, never on the SQL hot path.
-  observeScratch(): Promise<number> | undefined {
-    if (this.scratchRoot === undefined) return;
-    return this.measureScratch(this.scratchRoot).then((bytes) => {
-      this.scratchObservedPeakBytes = Math.max(
-        this.scratchObservedPeakBytes,
-        bytes,
-      );
-      return bytes;
-    });
-  }
-
-  private async measureScratch(root: string): Promise<number> {
-    const seen = new Set<string>();
-    const visit = async (path: string): Promise<number> => {
-      let bytes = 0;
-      try {
-        const entry = await lstat(path, { bigint: true });
-        const identity = `${entry.dev}:${entry.ino}`;
-        if (seen.has(identity)) return 0;
-        seen.add(identity);
-        // The permanent scratch directory belongs to ordinary inventory;
-        // report only its temporary contents in the scratch counter.
-        if (path !== root) bytes = Number(entry.blocks * 512n);
-        if (entry.isDirectory()) {
-          for await (const child of Deno.readDir(path)) {
-            bytes += await visit(join(path, child.name));
-          }
-        }
-      } catch (error) {
-        if (!missing(error) && !(error instanceof Deno.errors.NotFound)) {
-          throw error;
-        }
-      }
-      return bytes;
-    };
-    return await visit(root);
-  }
-
   private async space(
     at: Awaited<ReturnType<typeof ancestor>>,
   ): Promise<Space> {
@@ -515,7 +739,18 @@ export class Capacity {
   }
 
   get checkpointFilesystem(): CheckpointFilesystem | undefined {
-    return this.checkpointBackend;
+    if (this.checkpointStores.size === 1) {
+      return this.checkpointStores.values().next().value?.backend;
+    }
+    return undefined;
+  }
+
+  checkpointFilesystemFor(ffi: Turso): CheckpointFilesystem | undefined {
+    return this.checkpointStores.get(ffi)?.backend;
+  }
+
+  releaseCheckpointFilesystem(ffi: Turso): void {
+    this.checkpointStores.delete(ffi);
   }
 
   async prepareCheckpointFilesystem(
@@ -523,24 +758,20 @@ export class Capacity {
     ffi: Turso,
     owner: number,
   ): Promise<CheckpointFilesystem> {
-    this.checkpointStore = { root, ffi, owner };
-    return await this.qualifyCheckpointFilesystem(
-      root,
-      ffi,
-      owner,
-      'startup-probe',
-    );
+    const store = { root, owner };
+    this.checkpointStores.set(ffi, store);
+    return await this.qualifyCheckpointFilesystem(store, ffi, 'startup-probe');
   }
 
   private async qualifyCheckpointFilesystem(
-    root: string,
+    store: CheckpointStore,
     ffi: Turso,
-    owner: number,
     mode: 'startup-probe' | 'checkpoint-probe',
   ): Promise<CheckpointFilesystem> {
-    const plan = await ffi.checkpointFilesystem(owner);
+    const plan = await ffi.checkpointFilesystem(store.owner);
     if (!('plan' in plan)) {
       return this.setCheckpointProbeResult(
+        store,
         plan,
         'deferred' in plan ? 'full' : undefined,
       );
@@ -551,7 +782,7 @@ export class Capacity {
       // covers the data allocation and the normal single native inode charge.
       // Optional qualification must not use startup's software-budget bypass.
       lease = await this.tryClaim(
-        root,
+        store.root,
         nativeFootprint(1, plan.bytes, false),
         false,
         storageHold(),
@@ -561,18 +792,18 @@ export class Capacity {
     } catch (error) {
       if (!(error instanceof StoragePressureError)) throw error;
       return this.setCheckpointProbeResult(
+        store,
         { deferred: error.message },
-        error instanceof StorageBusyError
-          ? this.checkpointProbePressure
-          : 'refused',
+        error instanceof StorageBusyError ? store.pressure : 'refused',
       );
     }
     try {
-      const result = await ffi.checkpointFilesystem(owner, plan.plan);
+      const result = await ffi.checkpointFilesystem(store.owner, plan.plan);
       if ('plan' in result) {
         throw new Error('native checkpoint probe did not run');
       }
       return this.setCheckpointProbeResult(
+        store,
         result,
         'deferred' in result ? 'full' : undefined,
       );
@@ -582,25 +813,21 @@ export class Capacity {
   }
 
   private setCheckpointProbeResult(
+    store: CheckpointStore,
     result: CheckpointFilesystem,
     pressure: 'refused' | 'full' | undefined,
   ): CheckpointFilesystem {
-    this.checkpointProbePressure = pressure;
-    return this.checkpointBackend = result;
+    store.pressure = pressure;
+    return store.backend = result;
   }
 
   async checkpointOwner(ffi: Turso): Promise<number | undefined> {
-    const store = this.checkpointStore;
-    if (!store || store.ffi !== ffi) return;
-    if (this.checkpointBackend && 'deferred' in this.checkpointBackend) {
-      await this.qualifyCheckpointFilesystem(
-        store.root,
-        ffi,
-        store.owner,
-        'checkpoint-probe',
-      );
+    const store = this.checkpointStores.get(ffi);
+    if (!store) return;
+    if (store.backend && 'deferred' in store.backend) {
+      await this.qualifyCheckpointFilesystem(store, ffi, 'checkpoint-probe');
     }
-    if (this.checkpointBackend && 'deferred' in this.checkpointBackend) return;
+    if (store.backend && 'deferred' in store.backend) return;
     return store.owner;
   }
 
@@ -686,6 +913,7 @@ export class Capacity {
         ? { path: at.path, device: at.allocation.device }
         : (root && this.locations.get(root)) || await ancestor(path);
       const sample = async () => {
+        const scratchEpoch = await this.sampleEpoch(signal);
         const epoch = this.released;
         const result = await (this.probe?.(path) ??
           physicalSpace(location.path, location.device));
@@ -694,14 +922,17 @@ export class Capacity {
           this.checkpointActive ||
           (mode === 'checkpoint-probe' && this.claims.size !== 0)
         ) throw busy();
-        this.requireSettledAllocation();
-        return { space: result, epoch };
+        this.requireSettledAllocation(String(result.device));
+        return { space: result, epoch, scratchEpoch };
       };
+      const stable = (sampled: Awaited<ReturnType<typeof sample>>) =>
+        sampled.epoch === this.released &&
+        this.stableScratchSample(sampled.scratchEpoch);
       const explicit = typeof this.budget === 'number';
       // Releases may change both free space and unsettled claims during a
       // probe. Compare its epoch in the same turn that decides admission.
       let observed = await sample();
-      while (observed.epoch !== this.released) observed = await sample();
+      while (!stable(observed)) observed = await sample();
       signal?.throwIfAborted();
       let { space } = observed;
       const { blockSize } = space;
@@ -723,9 +954,7 @@ export class Capacity {
         if (startup?.active && !publication && mode === 'ordinary') {
           return Infinity;
         }
-        const used = explicit
-          ? this.accountedBytes()
-          : this.ledger.used(device);
+        const used = explicit ? this.accountedBytes() : this.used(device);
         const budget = this.budget === null
           ? Infinity
           : this.budget ?? Math.floor(space.totalBytes * 0.99);
@@ -770,7 +999,7 @@ export class Capacity {
           if (physical <= 0 && software <= 0 && inodes <= 0) break;
         }
         observed = await sample();
-        while (observed.epoch !== this.released) observed = await sample();
+        while (!stable(observed)) observed = await sample();
         signal?.throwIfAborted();
         space = observed.space;
         local = this.claimsByDevice.get(device);
@@ -848,7 +1077,6 @@ export class Capacity {
         bytes: data,
         undoBytes,
         creates: footprint.inodes,
-        scratchRoot: this.scratchRoot,
       };
     });
     this.lane = result.catch(() => {});
@@ -974,6 +1202,7 @@ export class Capacity {
     const active: NonNullable<Capacity['checkpointActive']> = {
       peakOvershootBytes: 0,
       bytes: 0,
+      inodes: 0,
       paths,
     };
     this.checkpointActive = active;
@@ -984,14 +1213,22 @@ export class Capacity {
         this.requireSettledAllocation();
         const database = this.path(path);
         const location = await ancestor(path);
-        let space = await this.space(location);
-        const device = active.device = String(space.device);
-        if (this.reclaimAfterCheckpointPressure(database, device)) {
-          this.notifyRelease();
+        let space: Space;
+        let reclaimed = false;
+        for (;;) {
+          const epoch = await this.sampleEpoch();
           space = await this.space(location);
+          if (!this.stableScratchSample(epoch)) continue;
+          if (
+            reclaimed ||
+            !this.reclaimAfterCheckpointPressure(database, String(space.device))
+          ) break;
+          reclaimed = true;
+          this.notifyRelease();
         }
+        const device = active.device = String(space.device);
         this.refreshPaths(paths);
-        this.requireSettledAllocation();
+        this.requireSettledAllocation(device);
         const budget = this.budget === null
           ? Infinity
           : this.budget ?? Math.floor(space.totalBytes * 0.99);
@@ -1002,7 +1239,7 @@ export class Capacity {
         );
         const used = typeof this.budget === 'number'
           ? this.accountedBytes()
-          : this.ledger.used(device);
+          : this.used(device);
         if ((space.freeInodes ?? Infinity) === 0) {
           this.checkpointFailures.set(database, { device, outcome: 'refused' });
           return;
@@ -1013,6 +1250,7 @@ export class Capacity {
         const walMetadata = nativeFootprint(1, 0, false).metadataBlocks *
           space.blockSize;
         const createWal = walMissing && active.bytes >= walMetadata;
+        active.inodes = Number(createWal);
         return {
           // Keep the full claim through settlement, but the same bytes cannot
           // cover both creating the WAL and writing its ranges.
@@ -1060,9 +1298,10 @@ export class Capacity {
   }
 
   private observeCheckpointStatus(
-    { filesystems, ledger }: Awaited<
-      ReturnType<Capacity['inventory']>
-    >,
+    { filesystems, ledger }: {
+      filesystems: FilesystemCapacity[];
+      ledger: CapacityLedger;
+    },
   ): void {
     // The merged inventory excludes allocations already discarded. The active
     // attempt can still have transient backing not charged to the settled
@@ -1077,13 +1316,14 @@ export class Capacity {
     }
     const byDevice = new Map(filesystems.map((disk) => [disk.device, disk]));
     for (const disk of filesystems) {
+      disk.checkpoint.retainedWalBytes = 0;
+      disk.checkpoint.refused = false;
+      disk.checkpoint.unavailable = false;
       const attempt = active?.device === disk.device ? active : undefined;
       disk.reservedBytes = (this.claimsByDevice.get(disk.device)?.bytes ?? 0) +
-        (attempt?.bytes ?? 0);
+        (attempt?.bytes ?? 0) + this.scratchReserved(disk.device).bytes;
       disk.checkpoint.active = attempt !== undefined;
       const device = typeof this.budget === 'number' ? undefined : disk.device;
-      // Scratch has its own current/peak metric and is not part of the
-      // settled admission ledger or this attempt's managed allocation.
       const overshoot = attempt
         ? Math.max(
           0,
@@ -1104,17 +1344,17 @@ export class Capacity {
         overshoot,
       );
     }
-    const root = this.checkpointStore?.root;
-    if (root) {
+    for (const { root, backend, pressure } of this.checkpointStores.values()) {
       const device = ledger.location(this.path(root))?.allocation.device;
       const disk = device && byDevice.get(device);
       if (disk) {
-        if (this.checkpointProbePressure === 'full') disk.filesystemFull = true;
-        if (this.checkpointProbePressure === 'refused') {
+        if (pressure === 'full') disk.filesystemFull = true;
+        if (pressure === 'refused') {
           disk.checkpoint.refused = true;
         }
-        disk.checkpoint.unavailable = this.checkpointBackend !== undefined &&
-          'unavailable' in this.checkpointBackend;
+        if (backend && 'unavailable' in backend) {
+          disk.checkpoint.unavailable = true;
+        }
       }
     }
     for (
@@ -1133,9 +1373,8 @@ export class Capacity {
 
   private async inventory(quotaPaths?: Map<FilesystemCapacity, string>) {
     const ledger = new CapacityLedger();
-    const scratch = new CapacityLedger();
-    const scratchRoot = this.scratchRoot && this.path(this.scratchRoot);
     const filesystems = new Map<string, FilesystemCapacity>();
+    const paths = new Map<FilesystemCapacity, string>();
     const seen = new Set<string>();
     const filesystem = (space: Space, path: string) => {
       const device = String(space.device);
@@ -1165,6 +1404,7 @@ export class Capacity {
         },
       };
       filesystems.set(device, disk);
+      paths.set(disk, path);
       quotaPaths?.set(disk, path);
       return disk;
     };
@@ -1172,9 +1412,10 @@ export class Capacity {
       path: string,
       parent: FilesystemCapacity,
       parentDevice: string,
-      volatile = false,
     ) => {
       try {
+        const owner = this.scratchOwnerAt(path);
+        if (owner && owner.path !== path) return;
         const entry = await lstat(path, { bigint: true });
         const device = String(entry.dev);
         const identity = `${device}:${entry.ino}`;
@@ -1186,7 +1427,11 @@ export class Capacity {
             await this.space({ path, device, original: path, target: path }),
             path,
           );
-        (volatile ? scratch : ledger).set(path, allocation(entry, disk.device));
+        if (owner) {
+          ledger.set(path, { ...owner.allocation });
+          return;
+        }
+        ledger.set(path, allocation(entry, disk.device));
         if (seen.has(identity)) return;
         seen.add(identity);
         if (entry.isDirectory()) {
@@ -1195,7 +1440,6 @@ export class Capacity {
               join(path, child.name),
               disk,
               device,
-              volatile || path === scratchRoot,
             );
           }
         }
@@ -1212,11 +1456,12 @@ export class Capacity {
       // not include the ancestor's existing data in the facade inventory.
       if (at.original === resolve(root)) await visit(at.path, disk, at.device);
     }
-    return { filesystems: [...filesystems.values()], scratch, ledger };
+    return { filesystems: [...filesystems.values()], ledger, paths };
   }
 
   async status(probeQuota?: QuotaProbe) {
-    const { filesystems, scratch } = await this.reconcile();
+    const started = this.scratchEpoch;
+    const { filesystems, paths } = await this.reconcile();
     if (probeQuota) {
       await Promise.all(filesystems.map(async (disk) => {
         const path = [...this.ledger.paths].find(([, entry]) =>
@@ -1225,11 +1470,27 @@ export class Capacity {
         disk.quotaBackstop = await probeQuota(path);
       }));
     }
-    const currentBytes = scratch.total;
-    this.scratchObservedPeakBytes = Math.max(
-      this.scratchObservedPeakBytes,
-      currentBytes,
-    );
+    if (this.scratchOwners.size || this.scratchEpoch !== started) {
+      for (;;) {
+        const epoch = await this.sampleEpoch();
+        const spaces = await Promise.all(
+          filesystems.map(async (disk) =>
+            await this.space(await ancestor(paths.get(disk)!))
+          ),
+        );
+        if (!this.stableScratchSample(epoch)) continue;
+        for (const [i, disk] of filesystems.entries()) {
+          const space = spaces[i];
+          if (String(space.device) !== disk.device) continue;
+          disk.freeBytes = space.freeBytes;
+          disk.freeInodes = space.freeInodes;
+          disk.filesystemFull = space.freeBytes === 0 || space.freeInodes === 0;
+        }
+        this.observeUsage(filesystems);
+        this.observeCheckpointStatus({ filesystems, ledger: this.ledger });
+        break;
+      }
+    }
     return {
       filesystems,
       overBudgetBytes: typeof this.budget === 'number'
@@ -1244,8 +1505,10 @@ export class Capacity {
           0,
         ),
       scratch: {
-        currentBytes,
-        observedPeakBytes: this.scratchObservedPeakBytes,
+        currentBytes: this.scratchUsed(),
+        peakBytes: this.scratchPeakBytes,
+        observedPeakBytes: this.scratchPeakBytes,
+        ...(this.scratchPeakUncertain ? { accountingUncertain: true } : {}),
       },
     };
   }

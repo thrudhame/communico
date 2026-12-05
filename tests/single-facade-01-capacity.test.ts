@@ -116,20 +116,10 @@ Deno.test('facade capacity: local status exposes the default budget before pairi
       const scratch = async () =>
         (await adminCall(socket, 'facade/status')).body.result.capacity.scratch;
       const baseline = await scratch();
-      const spill = `${tls.dir}/store/.scratch/live-spill`;
-      await Deno.writeFile(spill, new Uint8Array(8192).fill(1));
-      const bytes = Number(
-        (await lstat(spill, { bigint: true })).blocks * 512n,
-      );
-      assert(bytes > 0);
-      const current = await scratch();
-      assertEquals(current.currentBytes, baseline.currentBytes + bytes);
-      assert(current.observedPeakBytes >= current.currentBytes);
-      await Deno.remove(spill);
-      assertEquals(await scratch(), {
-        currentBytes: baseline.currentBytes,
-        observedPeakBytes: current.observedPeakBytes,
-      });
+      assert(baseline.currentBytes <= baseline.peakBytes);
+      assert(baseline.peakBytes > 0, 'completed native TEMP and sorter peak');
+      assertEquals(baseline.observedPeakBytes, baseline.peakBytes);
+      assertEquals(await scratch(), baseline);
     } finally {
       await edge.stop();
     }
@@ -259,7 +249,7 @@ Deno.test('facade capacity review: register only verified cache before recovery 
         await Deno.rename(files.wal, `${tls.dir}/saved-wal`);
         const openExisting = Turso.prototype.openExisting;
         const open = Turso.prototype.open;
-        Turso.prototype.openExisting = function (path, scratchRoot) {
+        Turso.prototype.openExisting = function (path, scratchOwner) {
           if (path === files.database) {
             return Promise.reject(
               new StoreError(
@@ -271,15 +261,15 @@ Deno.test('facade capacity review: register only verified cache before recovery 
               ),
             );
           }
-          return openExisting.call(this, path, scratchRoot);
+          return openExisting.call(this, path, scratchOwner);
         };
-        Turso.prototype.open = function (path, ceiling) {
+        Turso.prototype.open = function (path, ceiling, scratchOwner) {
           if (path === files.database && ceiling?.creates) {
             return Promise.reject(
               new StoreError(13, 'simulated disk full', ''),
             );
           }
-          return open.call(this, path, ceiling);
+          return open.call(this, path, ceiling, scratchOwner);
         };
         try {
           configure(usage - MiB / 2);
@@ -393,8 +383,9 @@ Deno.test('facade capacity review: sweep private staging before reserving scratc
   });
   let store: Store | undefined;
   try {
+    const tmpdir = Deno.env.get('TMPDIR');
     store = await openStore(settings, { schemas, capacityOwner });
-    assertEquals(Deno.env.get('TMPDIR'), `${settings.dir}/.scratch`);
+    assertEquals(Deno.env.get('TMPDIR'), tmpdir);
     assert((await Deno.stat(`${settings.dir}/.scratch`)).isDirectory);
     await assertRejects(() => Deno.stat(stage), Deno.errors.NotFound);
   } finally {
@@ -677,9 +668,12 @@ Deno.test('facade capacity review: observing scratch does not leave an admission
     const before =
       (await new Capacity([root]).status()).filesystems[0].usedBytes;
     const capacity = new Capacity([root], before + 64 * 1024);
-    capacity.setScratchRoot(scratch);
-    const spill = `${scratch}/spill`;
-    await Deno.writeFile(spill, new Uint8Array(128 * 1024).fill(1));
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n, false);
+    const bytes = 128 * 1024;
+    assert(notify({ kind: 'admit', bytes: 0n, inodes: 1 }));
+    assert(
+      notify({ kind: 'settle', scratch: BigInt(bytes), root: 0n, inodes: 1n }),
+    );
     const observed = await capacity.status();
     assert(observed.scratch.currentBytes >= 128 * 1024);
     assertEquals(
@@ -690,7 +684,15 @@ Deno.test('facade capacity review: observing scratch does not leave an admission
       observed.filesystems[0].protectedBytes,
       before + observed.scratch.currentBytes,
     );
-    await Deno.remove(spill);
+    assert(notify({ kind: 'cleanup' }));
+    assert(
+      notify({
+        kind: 'settle',
+        scratch: -BigInt(bytes),
+        root: 0n,
+        inodes: -1n,
+      }),
+    );
     (await capacity.reserveStaging(`${root}/stage`, 4096)).release();
     const clean = await capacity.status();
     assertEquals(clean.scratch.currentBytes, 0);
@@ -854,7 +856,7 @@ Deno.test('facade capacity review: a statement rejection before callback return 
   }
 });
 
-Deno.test('facade capacity: scratch peak samples checkpoints and status, not statements', async (t) => {
+Deno.test('facade capacity: scratch peak persists without a status read or a checkpoint', async (t) => {
   const dir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: 'facade-observed-scratch-' }),
   );
@@ -873,28 +875,50 @@ Deno.test('facade capacity: scratch peak samples checkpoints and status, not sta
     if (!await checkpointFilesystemReady(t, backend)) return;
     const scratch = `${root}/.scratch`;
     await Deno.mkdir(scratch);
-    capacity.setScratchRoot(scratch);
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
     db = await Db.open(ffi, root + '/data.db', 65536, undefined, capacity);
     await db.exec('CREATE TABLE receipt(body BLOB)');
-    const spill = `${scratch}/live-spill`;
-    await Deno.writeFile(spill, new Uint8Array(8192).fill(1));
-    const bytes = Number((await lstat(spill, { bigint: true })).blocks * 512n);
-    assert(bytes > 0);
+    const bytes = 8192;
+    const allocate = () => {
+      assert(notify({ kind: 'admit', bytes: BigInt(bytes), inodes: 1 }));
+      assert(
+        notify({
+          kind: 'settle',
+          scratch: BigInt(bytes),
+          root: 0n,
+          inodes: 1n,
+        }),
+      );
+    };
+    const reclaim = () => {
+      assert(notify({ kind: 'cleanup' }));
+      assert(
+        notify({
+          kind: 'settle',
+          scratch: -BigInt(bytes),
+          root: 0n,
+          inodes: -1n,
+        }),
+      );
+    };
+    allocate();
     const before = db.gate.stats().completed;
     assertEquals(await db.query('SELECT 1 AS id'), [{ id: 1 }]);
-    await Deno.remove(spill);
+    reclaim();
     assertEquals(db.gate.stats().completed, before);
     assertEquals((await capacity.status()).scratch, {
       currentBytes: 0,
-      observedPeakBytes: 0,
+      peakBytes: bytes,
+      observedPeakBytes: bytes,
     });
 
-    await Deno.writeFile(spill, new Uint8Array(8192).fill(1));
+    allocate();
     await db.execute('INSERT INTO receipt VALUES (?)', [new Uint8Array(98304)]);
     assertEquals(db.gate.stats().completed, before + 1);
-    await Deno.remove(spill);
+    reclaim();
     assertEquals((await capacity.status()).scratch, {
       currentBytes: 0,
+      peakBytes: bytes,
       observedPeakBytes: bytes,
     });
   } finally {
@@ -1853,13 +1877,21 @@ Deno.test('facade capacity: checkpoint status keeps its managed peak and reports
   const db = `${root}/data.db`;
   const scratch = `${root}/scratch`;
   const capacity = new Capacity([root], MiB);
-  capacity.setScratchRoot(scratch);
   try {
     await Deno.mkdir(scratch);
-    await Deno.writeFile(`${scratch}/temp`, new Uint8Array(2 * MiB));
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n, false);
     const checkpoint = await capacity.tryCheckpoint(db);
     assert(checkpoint);
     try {
+      assert(notify({ kind: 'admit', bytes: 0n, inodes: 1 }));
+      assert(
+        notify({
+          kind: 'settle',
+          scratch: BigInt(2 * MiB),
+          root: 0n,
+          inodes: 1n,
+        }),
+      );
       const onlyScratch = await capacity.status();
       assert(onlyScratch.scratch.currentBytes > MiB);
       assertEquals(onlyScratch.filesystems[0].checkpoint.overshootBytes, 0);

@@ -9,7 +9,8 @@ pin=607bff9fd0e547a25a97b3bf06e83bcc5d99d53c
 set -- \
   "$root/native/turso-ffi/patches/turso-pr-9770.patch" \
   "$root/native/turso-ffi/patches/turso-space-01-checkpoint.patch" \
-  "$root/native/turso-ffi/patches/turso-space-02-cold-open.patch"
+  "$root/native/turso-ffi/patches/turso-space-02-cold-open.patch" \
+  "$root/native/turso-ffi/patches/turso-space-03-scratch.patch"
 
 patch_hashes() {
   for patch do

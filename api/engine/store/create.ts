@@ -17,6 +17,7 @@ export type CreateOptions = {
   discardOnFailure?: boolean;
   publication?: Admission;
   capacity?: Capacity;
+  scratchOwner?: number;
 };
 
 // A schema provider owns one database kind's domain tables. Safe create
@@ -192,6 +193,7 @@ export async function createDatabase(
         undefined,
         options.capacity,
         true,
+        options.scratchOwner,
       );
     let db = await open();
     try {

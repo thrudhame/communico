@@ -69,7 +69,7 @@ fn first_extent(file: &File, start: u64, length: u64) -> io::Result<Option<Exten
     Ok((query.header.mapped == 1).then_some(query.result))
 }
 
-fn statfs(file: &File) -> io::Result<libc::statfs> {
+pub(crate) fn statfs(file: &File) -> io::Result<libc::statfs> {
     let mut result = MaybeUninit::uninit();
     if unsafe { libc::fstatfs(file.as_raw_fd(), result.as_mut_ptr()) } == -1 {
         return Err(io::Error::last_os_error());
@@ -77,7 +77,7 @@ fn statfs(file: &File) -> io::Result<libc::statfs> {
     Ok(unsafe { result.assume_init() })
 }
 
-fn directory(path: &Path) -> io::Result<File> {
+pub(crate) fn directory(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -182,7 +182,7 @@ impl Ext4Capability {
         Ok(())
     }
 
-    fn allocation_bound(self) -> u64 {
+    pub(crate) fn allocation_bound(self) -> u64 {
         // Only one dirty filesystem block can be new per writeback, so at most
         // one data cluster is committed (mballoc speculative preallocations
         // are in-memory only). An allocation inserts one extent and the
@@ -558,7 +558,7 @@ impl ProbePlan {
     }
 }
 
-fn filesystem_block(geometry: &libc::statfs) -> io::Result<u64> {
+pub(crate) fn filesystem_block(geometry: &libc::statfs) -> io::Result<u64> {
     u64::try_from(geometry.f_bsize)
         .ok()
         .filter(|bytes| bytes.is_power_of_two())
@@ -577,6 +577,53 @@ fn ext4_probe_bytes(block: u64, free_blocks: u64, project_inherit: bool) -> u64 
         (free_blocks & free_blocks.wrapping_neg())
             .saturating_mul(block)
             .min(MAX_CLUSTER)
+    }
+}
+
+impl Ext4Capability {
+    /// Scratch does not require in-place overwrite. Reuse the independently
+    /// bounded allocation geometry when an overwrite probe could not run.
+    pub(crate) fn scratch(dir: &File, measured: Option<Self>) -> io::Result<Self> {
+        let geometry = statfs(dir)?;
+        let device = dir.metadata()?.dev();
+        let block = filesystem_block(&geometry)?;
+        if geometry.f_type != libc::EXT4_SUPER_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unqualified scratch allocation geometry",
+            ));
+        }
+        if let Some(measured) = measured.filter(|m| m.device == device && m.block == block) {
+            return Ok(measured);
+        }
+        Ok(Self {
+            device,
+            block,
+            cluster: ext4_probe_bytes(
+                block,
+                geometry.f_bfree,
+                inode_flags(dir.as_raw_fd())? & FS_PROJINHERIT_FL != 0,
+            ),
+        })
+    }
+
+    pub(crate) fn scratch_write_bound(self, offset: u64, len: u64) -> u64 {
+        if len == 0 {
+            return 0;
+        }
+        (offset % self.block)
+            .saturating_add(len)
+            .div_ceil(self.block)
+            .saturating_mul(self.allocation_bound())
+    }
+
+    pub(crate) fn scratch_create_bound(self, mkdir: bool) -> u64 {
+        // ext4's large_dir htree has at most three interior levels. An
+        // insertion can split one leaf and each level, and on conversion
+        // from a linear directory it can add both an index and a data block.
+        // Also cover the new directory's first block and inherited xattrs.
+        const DX_MAX_LEVELS: u64 = 3;
+        (DX_MAX_LEVELS + 2 + u64::from(mkdir) + 1) * self.allocation_bound()
     }
 }
 

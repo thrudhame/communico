@@ -11,6 +11,13 @@ use turso::{Connection, Database, Value};
 mod checkpoint;
 #[cfg(target_os = "linux")]
 mod checkpoint_fs;
+#[cfg(target_os = "linux")]
+mod scratch;
+
+#[cfg(target_os = "linux")]
+type ScratchOwner = Arc<scratch::Owner>;
+#[cfg(not(target_os = "linux"))]
+type ScratchOwner = Arc<()>;
 
 #[derive(Debug)]
 struct Failure {
@@ -79,6 +86,7 @@ struct File {
     connecting: usize,
     path: PathBuf,
     managed: bool,
+    scratch: Option<ScratchOwner>,
 }
 
 #[derive(Default)]
@@ -126,6 +134,7 @@ struct StoreLock {
     root: PathBuf,
     #[cfg(target_os = "linux")]
     checkpoint: Mutex<Option<checkpoint_fs::RootCapability>>,
+    scratch: Mutex<Option<ScratchOwner>>,
 }
 
 #[derive(Default)]
@@ -452,17 +461,123 @@ pub unsafe extern "C" fn ffi_open_bounded(
     block: u64,
     bytes: u64,
     creates: u32,
-    scratch_root: *const c_char,
 ) -> *mut c_char {
-    open_bounded(path, block, bytes, creates, scratch_root, false)
+    open_bounded(path, block, bytes, creates, None, false)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn ffi_open_existing(
-    path: *const c_char,
-    scratch_root: *const c_char,
+pub unsafe extern "C" fn ffi_open_existing(path: *const c_char) -> *mut c_char {
+    open_bounded(path, 1, 0, 0, None, true)
+}
+
+type ScratchCallback = unsafe extern "C" fn(u32, u64, u32, i64, i64, i64) -> bool;
+
+/// Owners feeding the same Capacity must serialize on the same native lock.
+#[no_mangle]
+pub extern "C" fn ffi_store_scratch_runtime() -> u64 {
+    #[cfg(target_os = "linux")]
+    return scratch::runtime_id();
+    #[cfg(not(target_os = "linux"))]
+    return 0;
+}
+
+#[no_mangle]
+pub extern "C" fn ffi_store_scratch_geometry(owner: u32) -> *mut c_char {
+    reply(|| {
+        let owner = handles()?
+            .locks
+            .get(&owner)
+            .cloned()
+            .ok_or_else(|| Failure::binding("invalid Store owner"))?;
+        #[cfg(target_os = "linux")]
+        return Ok(
+            match scratch::Owner::check_geometry(
+                &owner.root.join(".scratch"),
+                scratch_checkpoint_geometry(&owner),
+            ) {
+                Ok(()) => Json::Null,
+                Err(error) => json!(error.to_string()),
+            },
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = owner;
+            Ok(json!("synchronous Store scratch requires Linux"))
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn scratch_checkpoint_geometry(owner: &StoreLock) -> Option<checkpoint_fs::Ext4Capability> {
+    owner
+        .checkpoint
+        .lock()
+        .unwrap()
+        .map(|capability| capability.filesystem)
+}
+
+/// Register one callback on the Store lock before opening its files. The
+/// caller must keep the callback alive until successful Store lock close.
+#[no_mangle]
+pub unsafe extern "C" fn ffi_store_scratch(
+    owner: u32,
+    callback: Option<ScratchCallback>,
+    bounded: bool,
 ) -> *mut c_char {
-    open_bounded(path, 1, 0, 0, scratch_root, true)
+    reply(|| {
+        #[cfg(target_os = "linux")]
+        {
+            let callback = callback.ok_or_else(|| Failure::binding("missing scratch callback"))?;
+            let handles = handles()?;
+            let owner = handles
+                .locks
+                .get(&owner)
+                .ok_or_else(|| Failure::binding("invalid Store owner"))?;
+            let mut slot = owner.scratch.lock().unwrap();
+            if slot.is_some() {
+                return Err(Failure::binding("Store already has a scratch callback"));
+            }
+            *slot = Some(
+                scratch::Owner::new(
+                    owner.root.join(".scratch"),
+                    scratch_checkpoint_geometry(owner),
+                    bounded,
+                    Box::new(move |event| {
+                        use scratch::Event;
+                        match event {
+                            Event::Begin { bytes, inodes } => callback(0, bytes, inodes, 0, 0, 0),
+                            Event::Settle {
+                                scratch,
+                                root,
+                                inodes,
+                            } => callback(1, 0, 0, scratch, root, inodes),
+                            Event::Uncertain => callback(2, 0, 0, 0, 0, 0),
+                            Event::Cleanup => callback(3, 0, 0, 0, 0, 0),
+                        }
+                    }),
+                )
+                .map_err(|e| Failure::binding(e.to_string()))?,
+            );
+            Ok(Json::Null)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (owner, callback, bounded);
+            Err(Failure::binding("synchronous Store scratch requires Linux"))
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ffi_open_store(
+    path: *const c_char,
+    block: u64,
+    bytes: u64,
+    creates: u32,
+    owner: u32,
+    existing: bool,
+) -> *mut c_char {
+    open_bounded(path, block, bytes, creates, Some(owner), existing)
 }
 
 unsafe fn open_bounded(
@@ -470,39 +585,45 @@ unsafe fn open_bounded(
     block: u64,
     bytes: u64,
     creates: u32,
-    scratch_root: *const c_char,
+    owner: Option<u32>,
     defer_checkpoint: bool,
 ) -> *mut c_char {
     reply(|| {
         if block == 0 {
             return Err(Failure::binding("invalid native grant"));
         }
-        let scratch = if scratch_root.is_null() {
-            None
-        } else {
-            Some(
-                std::fs::canonicalize(text(scratch_root)?)
-                    .map_err(|e| Failure::binding(e.to_string()))?,
-            )
-        };
-        open_file(
-            canonical_file(&text(path)?)?,
-            scratch,
-            true,
-            |name, observer| {
-                let grant = Arc::new(checkpoint::Grant::new(block, bytes, 0, creates));
-                observer.limit_open(Some(grant.clone()));
-                let result = initialize_database(name, observer.clone(), true, defer_checkpoint);
-                observer.limit_open(None);
-                result.map_err(|mut error| {
-                    error.required_write_bytes = grant.required_write_bytes();
-                    error.open_needs_allocation = error.code == 13 && grant.refused_allocation();
-                    error
-                })
-            },
-        )
+        let path = canonical_file(&text(path)?)?;
+        let scratch_owner = owner
+            .map(|handle| store_scratch(handle, &path))
+            .transpose()?;
+        open_file(path, scratch_owner, true, |name, observer| {
+            let grant = Arc::new(checkpoint::Grant::new(block, bytes, 0, creates));
+            observer.limit_open(Some(grant.clone()));
+            let result = initialize_database(name, observer.clone(), true, defer_checkpoint);
+            observer.limit_open(None);
+            result.map_err(|mut error| {
+                error.required_write_bytes = grant.required_write_bytes();
+                error.open_needs_allocation = error.code == 13 && grant.refused_allocation();
+                error
+            })
+        })
         .map(|id| json!(id))
     })
+}
+
+fn store_scratch(handle: u32, path: &Path) -> Result<ScratchOwner> {
+    let handles = handles()?;
+    let owner = handles
+        .locks
+        .get(&handle)
+        .ok_or_else(|| Failure::binding("invalid Store owner"))?;
+    if !path.starts_with(&owner.root) || path.starts_with(owner.root.join(".scratch")) {
+        return Err(Failure::binding(
+            "managed database is outside its Store data paths",
+        ));
+    }
+    let scratch = owner.scratch.lock().unwrap().clone();
+    scratch.ok_or_else(|| Failure::binding("Store has no scratch callback"))
 }
 
 #[no_mangle]
@@ -513,7 +634,9 @@ pub extern "C" fn ffi_recovery_state(file: u32) -> *mut c_char {
             .ok_or_else(|| Failure::binding("invalid database"))?
             .database.clone();
         let (wal_missing, log_missing) = database.deferred_sidecars_missing()?;
-        Ok(json!({"pending": database.has_committed_wal()?, "walMissing": wal_missing, "logMissing": log_missing}))
+        Ok(
+            json!({"pending": database.has_committed_wal()?, "walMissing": wal_missing, "logMissing": log_missing}),
+        )
     })
 }
 
@@ -547,7 +670,7 @@ fn initialize_database(
 
 fn open_file(
     path: PathBuf,
-    scratch: Option<PathBuf>,
+    scratch_owner: Option<ScratchOwner>,
     managed: bool,
     initialize: impl FnOnce(String, Arc<checkpoint::Observer>) -> Result<Database>,
 ) -> Result<u32> {
@@ -558,7 +681,12 @@ fn open_file(
                 .files
                 .get_mut(&handle)
                 .ok_or_else(|| Failure::binding("missing file handle"))?;
-            if file.managed != managed {
+            let same_owner = match (&file.scratch, &scratch_owner) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if file.managed != managed || !same_owner {
                 return Err(Failure::binding(
                     "database already open in a different capacity mode",
                 ));
@@ -591,7 +719,9 @@ fn open_file(
         .to_str()
         .ok_or_else(|| Failure::binding("non-UTF8 path"))?
         .to_owned();
-    let checkpoint = Arc::new(checkpoint::Observer::new(&name, scratch));
+    let mut observer = checkpoint::Observer::new(&name);
+    observer.scratch_owner = scratch_owner.clone();
+    let checkpoint = Arc::new(observer);
     let database = Arc::new(initialize(name, checkpoint.clone())?);
     let handle = {
         let mut handles = handles()?;
@@ -606,6 +736,7 @@ fn open_file(
                 connecting: 0,
                 path,
                 managed,
+                scratch: scratch_owner,
             },
         );
         handle
@@ -640,7 +771,7 @@ mod registry_tests {
             .unwrap();
             let open = |bounded| unsafe {
                 decoded(if bounded {
-                    ffi_open_bounded(path.as_ptr(), 4096, 1024 * 1024, 3, std::ptr::null())
+                    ffi_open_bounded(path.as_ptr(), 4096, 1024 * 1024, 3)
                 } else {
                     ffi_open(path.as_ptr())
                 })
@@ -700,18 +831,26 @@ mod registry_tests {
         let (entered, ready) = mpsc::channel();
         let (release, held) = mpsc::channel();
         let slow = std::thread::spawn(move || {
-            open_file(PathBuf::from("slow-registry-test"), None, false, |_, _| {
-                entered.send(()).unwrap();
-                held.recv().unwrap();
-                Err(Failure::binding("injected initialization failure"))
-            })
+            open_file(
+                PathBuf::from("slow-registry-test"),
+                None,
+                false,
+                |_, _| {
+                    entered.send(()).unwrap();
+                    held.recv().unwrap();
+                    Err(Failure::binding("injected initialization failure"))
+                },
+            )
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         let (completed, result) = mpsc::channel();
         let fast = std::thread::spawn(move || {
-            let outcome = open_file(PathBuf::from("other-registry-test"), None, false, |_, _| {
-                Err(Failure::binding("independent initialization"))
-            });
+            let outcome = open_file(
+                PathBuf::from("other-registry-test"),
+                None,
+                false,
+                |_, _| Err(Failure::binding("independent initialization")),
+            );
             completed.send(outcome.is_err()).unwrap();
         });
         let independent = result.recv_timeout(Duration::from_secs(1));
@@ -730,19 +869,29 @@ mod registry_tests {
         let (entered, ready) = mpsc::channel();
         let (release, held) = mpsc::channel();
         let first = std::thread::spawn(move || {
-            open_file(PathBuf::from("same-registry-test"), None, false, |_, _| {
-                entered.send(()).unwrap();
-                held.recv().unwrap();
-                Err(Failure::binding("first initialization fails"))
-            })
+            open_file(
+                PathBuf::from("same-registry-test"),
+                None,
+                false,
+                |_, _| {
+                    entered.send(()).unwrap();
+                    held.recv().unwrap();
+                    Err(Failure::binding("first initialization fails"))
+                },
+            )
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         let (entered_second, second_ready) = mpsc::channel();
         let second = std::thread::spawn(move || {
-            open_file(PathBuf::from("same-registry-test"), None, false, |_, _| {
-                entered_second.send(()).unwrap();
-                Err(Failure::binding("retry initialization fails"))
-            })
+            open_file(
+                PathBuf::from("same-registry-test"),
+                None,
+                false,
+                |_, _| {
+                    entered_second.send(()).unwrap();
+                    Err(Failure::binding("retry initialization fails"))
+                },
+            )
         });
         let premature = second_ready.recv_timeout(Duration::from_millis(100));
         release.send(()).unwrap();
@@ -991,6 +1140,7 @@ pub unsafe extern "C" fn ffi_lock_store(path: *const c_char, root: *const c_char
                 root,
                 #[cfg(target_os = "linux")]
                 checkpoint: Mutex::default(),
+                scratch: Mutex::default(),
             }),
         );
         Ok(json!(id))
@@ -1176,6 +1326,21 @@ pub extern "C" fn ffi_close(handle: u32, kind: u32, owned_checkpoint: bool) -> *
         let mut handles = handles()?;
         match kind {
             2 => {
+                let owner = handles
+                    .locks
+                    .get(&handle)
+                    .ok_or_else(|| Failure::binding("invalid store lock"))?;
+                if owner
+                    .scratch
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|owner| Arc::strong_count(owner) != 1)
+                {
+                    return Err(Failure::binding(
+                        "Store scratch still has live native references",
+                    ));
+                }
                 handles
                     .locks
                     .remove(&handle)

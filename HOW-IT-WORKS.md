@@ -1380,6 +1380,17 @@ the needed sidecar. Identity and schema checks still run, and bootstrap for
 new files, migrations, and other startup writes still require space admission.
 (`api/engine/store/{index,ownership}.ts`, `native/turso-ffi/src/lib.rs`)
 
+Each managed Linux Store binds a scratch owner to its exclusive lock before
+opening any files, including private creation and in-root snapshot export.
+Disk TEMP lasts through the connection; spills last through their last file
+reference. A synchronous callback admits allocation on qualified geometry
+against the shared Capacity ledger and physical headroom. Native serialization
+makes the allocated-block peak a simultaneous sum across managed owners, not
+a sum of independent maxima. Store shutdown drains all callbacks before
+unlocking. Unqualified geometry keeps the Linux owner in best-effort mode;
+unmanaged opens retain the engine's existing defaults.
+(`api/engine/store/{index,scratch,capacity,ffi}.ts`, `native/turso-ffi/src/scratch.rs`)
+
 The internal offline restore lifecycle shares that lock, rejects symlink or
 overlapping roots and refuses nonempty store or media targets without explicit
 replacement. Private candidates live beside each target, even when the two roots

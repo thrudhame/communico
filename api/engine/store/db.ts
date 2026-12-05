@@ -271,6 +271,7 @@ export class Db {
     private readonly admission?: Admission,
     private readonly capacity?: Capacity,
     private readonly privateDatabase = false,
+    private readonly scratchOwner?: number,
   ) {
     // Identify the live tenant layout after realPath, not by which logical
     // adapter opened the file. The store-root flock excludes another runtime.
@@ -292,7 +293,7 @@ export class Db {
     // A staging database has no live checkpoint owner. Its journal
     // is part of the private tree and can survive until publication.
     if (this.privateDatabase || this.checkpointUnavailable) return false;
-    const filesystem = this.capacity.checkpointFilesystem;
+    const filesystem = this.capacity.checkpointFilesystemFor(this.ffi);
     return !filesystem || !('unavailable' in filesystem);
   }
 
@@ -389,7 +390,6 @@ export class Db {
       } finally {
         try {
           lease?.finish(outcome, backendUnavailable);
-          await this.capacity?.observeScratch()?.catch(() => {});
         } finally {
           this.notify();
         }
@@ -450,6 +450,7 @@ export class Db {
     admission?: Admission,
     capacity?: Capacity,
     privateDatabase = false,
+    scratchOwner?: number,
   ): Promise<Db> {
     path = resolve(path);
     if (path !== databaseFiles(dirname(path)).database) {
@@ -473,11 +474,13 @@ export class Db {
           admission,
           capacity,
           privateDatabase,
+          scratchOwner,
         );
       }
       if (
         db.ffi !== ffi || db.gate.threshold !== checkpointlogbytes ||
         db.privateDatabase !== privateDatabase ||
+        db.scratchOwner !== scratchOwner ||
         (admission !== undefined && db.admission !== admission) ||
         (capacity !== undefined && db.capacity !== capacity)
       ) {
@@ -486,37 +489,43 @@ export class Db {
       db.references++;
       return db;
     }
-    const opened = openNative(ffi, path, capacity).then(async (handle) => {
-      const db = new Db(
-        ffi,
-        path,
-        handle,
-        checkpointlogbytes,
-        admission,
-        capacity,
-        privateDatabase,
-      );
-      try {
-        if (capacity && (await ffi.recoveryState(handle)).pending) {
-          db.gate.requireCheckpoint();
-        }
-        const connection = await db.acquire();
+    const opened = openNative(ffi, path, capacity, scratchOwner).then(
+      async (handle) => {
+        const db = new Db(
+          ffi,
+          path,
+          handle,
+          checkpointlogbytes,
+          admission,
+          capacity,
+          privateDatabase,
+          scratchOwner,
+        );
         try {
-          // File admission owns checkpoints. Native auto-checkpoint runs inside
-          // COMMIT, before the gate can drain peers, and makes unrelated begins
-          // exhaust their conflict retries while maintenance holds its lock.
-          if (!capacity) {
-            await ffi.query(connection, 'PRAGMA mvcc_checkpoint_threshold=-1');
+          if (capacity && (await ffi.recoveryState(handle)).pending) {
+            db.gate.requireCheckpoint();
           }
-        } finally {
-          db.idle.push(connection);
+          const connection = await db.acquire();
+          try {
+            // File admission owns checkpoints. Native auto-checkpoint runs inside
+            // COMMIT, before the gate can drain peers, and makes unrelated begins
+            // exhaust their conflict retries while maintenance holds its lock.
+            if (!capacity) {
+              await ffi.query(
+                connection,
+                'PRAGMA mvcc_checkpoint_threshold=-1',
+              );
+            }
+          } finally {
+            db.idle.push(connection);
+          }
+          return db;
+        } catch (error) {
+          await db.shutdown();
+          throw storageFailure(error);
         }
-        return db;
-      } catch (error) {
-        await db.shutdown();
-        throw storageFailure(error);
-      }
-    });
+      },
+    );
     this.openFiles.set(path, opened);
     try {
       return await opened;
@@ -964,6 +973,7 @@ export class Db {
                     destination,
                     this.capacity,
                     dirname(dirname(this.path)),
+                    this.scratchOwner,
                   )
                 );
               },
