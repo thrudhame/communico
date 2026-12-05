@@ -34,6 +34,19 @@ static bool wal_commit_frame(const struct iovec *iov, int count) {
     return false;
 }
 
+static bool wal_commit_written(const struct iovec *iov, int count, ssize_t bytes) {
+    if (bytes <= 0) return false;
+    for (int i = 0; i < count; i++) {
+        if ((size_t)bytes < iov[i].iov_len) return false;
+        bytes -= iov[i].iov_len;
+    }
+    return bytes == 0 && wal_commit_frame(iov, count);
+}
+
+static bool cold_cut_ready(bool committed, bool is_wal, int sync_result) {
+    return committed && is_wal && sync_result == 0;
+}
+
 static const char *wal_sync_label(unsigned completed) {
     if (completed == 0) return "before-wal-sync";
     if (completed == 1) return "before-backfill-wal-sync";
@@ -55,19 +68,31 @@ int main(void) {
     assert(!wal_commit_frame(&iov, 1));
     frame[7] = 2;
     assert(wal_commit_frame(&iov, 1));
+    assert(wal_commit_written(&iov, 1, sizeof frame));
+    assert(!wal_commit_written(&iov, 1, sizeof frame - 1));
+    assert(!wal_commit_written(&iov, 1, -1));
+    assert(!wal_commit_written(&iov, 1, sizeof frame + 1));
+    assert(cold_cut_ready(true, true, 0));
+    assert(!cold_cut_ready(false, true, 0));
+    assert(!cold_cut_ready(true, false, 0));
+    assert(!cold_cut_ready(true, true, -1));
     assert(!strcmp(wal_sync_label(0), "before-wal-sync"));
     assert(!strcmp(wal_sync_label(1), "before-backfill-wal-sync"));
     assert(wal_sync_label(2) == NULL);
 }
 #else
 static const char database[] = "/fixture/work/store/data.db";
+static const char parent[] = "/fixture/work/store";
 static const char wal[] = "/fixture/work/store/data.db-wal";
 static const char log_file[] = "/fixture/work/store/data.db-log";
 static _Thread_local bool spilled, tail_synced, commit_seen, wal_retired, log_retired;
 static _Thread_local unsigned wal_syncs;
+static _Thread_local bool cold_commit_seen;
 // The Deno fixture arms on its own thread; the scoped checkpoint runs on a
 // native worker. After arming, only that synchronous lane touches these files.
 static _Atomic bool replay_armed;
+static _Atomic bool first_append_armed;
+static _Thread_local bool first_log_write_seen;
 static _Thread_local int pending_zero = -1;
 
 static bool identifies(int fd, const char *expected) {
@@ -92,8 +117,17 @@ void tsp_mark(const char *label) {
     }
     if (!strcmp(label, "checkpoint-start")) replay_armed = true;
     if (!strcmp(label, "checkpoint-end")) replay_armed = false;
+    if (!strcmp(label, "first-append-start")) first_append_armed = true;
+    if (!strcmp(label, "first-append-ack")) first_append_armed = false;
     if (dprintf(STDERR_FILENO, "TSP mark=%s\n", label) < 0) abort();
     errno = saved;
+}
+
+static void first_log_write(int fd) {
+    if (first_append_armed && !first_log_write_seen && identifies(fd, log_file)) {
+        tsp_mark("before-first-log-write");
+        first_log_write_seen = true;
+    }
 }
 
 static bool is_main_tail(int fd, const void *data, size_t length, uint64_t pos) {
@@ -133,6 +167,7 @@ ssize_t name(int fd, const void *data, size_t size, offset pos) { \
     ssize_t (*next)(int, const void *, size_t, offset) = dlsym(RTLD_NEXT, #name); \
     const int saved = errno; \
     bool tail = replay_armed && !tail_synced && is_main_tail(fd, data, size, pos); \
+    first_log_write(fd); \
     errno = saved; \
     before_reservation(fd, data, size, pos); \
     ssize_t n = next(fd, data, size, pos); \
@@ -145,8 +180,15 @@ WRITE(pwrite64, off64_t)
 
 ssize_t pwritev(int fd, const struct iovec *iov, int count, off_t pos) {
     ssize_t (*next)(int, const struct iovec *, int, off_t) = dlsym(RTLD_NEXT, "pwritev");
+    const int before = errno;
+    first_log_write(fd);
+    errno = before;
     ssize_t n = next(fd, iov, count, pos);
     const int saved = errno;
+    if (identifies(fd, wal) && wal_commit_written(iov, count, n)
+        && access("/proof/out/cold-cut-armed", F_OK) == 0) {
+        cold_commit_seen = true;
+    }
     if (replay_armed && n > 0 && identifies(fd, wal)) {
         if (wal_commit_frame(iov, count)) {
             if (!spilled || !tail_synced) {
@@ -165,6 +207,10 @@ ssize_t pwritev(int fd, const struct iovec *iov, int count, off_t pos) {
 }
 
 static const char *sync_before(int fd) {
+    if (first_append_armed) {
+        if (identifies(fd, parent)) return "before-first-dir-sync";
+        if (identifies(fd, log_file)) return "before-first-log-sync";
+    }
     if (!replay_armed) return NULL;
     if (identifies(fd, wal)) {
         if (wal_retired) return "before-wal-retire-sync";
@@ -202,7 +248,11 @@ int name(int fd) { \
     if (before != NULL) tsp_mark(before); \
     errno = saved; \
     int rc = next(fd); \
-    if (rc == 0 && replay_armed) sync_after(fd, before); \
+    if (cold_cut_ready(cold_commit_seen, identifies(fd, wal), rc)) { \
+        dprintf(STDERR_FILENO, "TSP cold cut after WAL commit sync, before DB backfill\n"); \
+        _exit(73); \
+    } \
+    if (rc == 0 && (replay_armed || first_append_armed)) sync_after(fd, before); \
     return rc; \
 }
 SYNC(fsync)

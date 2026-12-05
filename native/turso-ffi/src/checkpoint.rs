@@ -166,13 +166,7 @@ impl Observer {
 
     fn check_checkpoint_create(&self, _path: &str) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if owned::forbids_create(self) {
-            fs::metadata(_path).map_err(|error| {
-                turso_core::LimboError::CheckpointFailed(format!(
-                    "checkpoint cannot create sidecar: {error}"
-                ))
-            })?;
-        }
+        owned::authorize_create(self, Path::new(_path))?;
         Ok(())
     }
 
@@ -241,6 +235,7 @@ pub(crate) mod owned {
     struct State {
         consumed: bool,
         refused: bool,
+        create_wal: bool,
         db: Option<Reservation>,
         wal: Option<Reservation>,
     }
@@ -274,13 +269,14 @@ pub(crate) mod owned {
             ownership: Arc<crate::StoreLock>,
             capability: crate::checkpoint_fs::RootCapability,
             bytes: u64,
+            create_wal: bool,
         ) -> Self {
             Self {
                 observer,
                 _ownership: ownership,
                 capability,
                 bytes,
-                state: Mutex::default(),
+                state: Mutex::new(State { create_wal, ..State::default() }),
             }
         }
 
@@ -369,10 +365,39 @@ pub(crate) mod owned {
         }
     }
 
-    pub(super) fn forbids_create(observer: &Observer) -> bool {
+    pub(super) fn authorize_create(observer: &Observer, path: &Path) -> Result<()> {
         CHECKPOINT
-            .try_with(|attempt| std::ptr::eq(observer, attempt.observer.as_ref()))
-            .unwrap_or(false)
+            .try_with(|attempt| {
+                if !std::ptr::eq(observer, attempt.observer.as_ref()) {
+                    return Ok(());
+                }
+                match fs::symlink_metadata(path) {
+                    Ok(entry) if entry.is_file() => return Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound
+                        && path == attempt.observer.paths[2] => {}
+                    _ => return Err(LimboError::CheckpointFailed(
+                        "checkpoint cannot create a noncanonical sidecar".into(),
+                    )),
+                }
+                let mut state = attempt.state.lock().unwrap();
+                if !state.consumed || !std::mem::take(&mut state.create_wal) {
+                    state.refused = true;
+                    return Err(LimboError::DatabaseFull);
+                }
+                attempt.capability.validate(&attempt._ownership.root).map_err(filesystem_error)?;
+                let parent = path.parent().ok_or_else(|| {
+                    LimboError::CheckpointFailed("checkpoint WAL has no parent".into())
+                })?;
+                if !parent.starts_with(&attempt._ownership.root)
+                    || fs::canonicalize(parent).map_err(filesystem_error)? != parent
+                {
+                    return Err(LimboError::CheckpointFailed(
+                        "checkpoint WAL parent changed".into(),
+                    ));
+                }
+                Ok(())
+            })
+            .unwrap_or(Ok(()))
     }
 
     pub(super) fn take(observer: &Arc<Observer>) -> Option<Arc<dyn CheckpointLease>> {
@@ -459,7 +484,7 @@ pub(crate) mod owned {
     }
 
     #[test]
-    fn tsp_checkpoint_sidecar_guard_checks_the_open_target() {
+    fn tsp_checkpoint_sidecar_guard_refuses_unowned_creation_and_symlinks() {
         use crate::checkpoint_fs::tests::{run_probe, Root};
         use std::os::unix::fs::symlink;
 
@@ -478,21 +503,19 @@ pub(crate) mod owned {
         let dangling = root.0.join("dangling");
         symlink(&db, &linked).unwrap();
         symlink(&missing, &dangling).unwrap();
-        let attempt = Arc::new(Attempt::new(observer.clone(), lock, capability, 0));
+        let attempt = Arc::new(Attempt::new(observer.clone(), lock, capability, 0, false));
         CHECKPOINT.sync_scope(attempt, || {
-            for existing in [&db, &linked] {
-                observer
-                    .check_checkpoint_create(existing.to_str().unwrap())
-                    .unwrap();
-            }
-            for absent in [&missing, &dangling] {
+            observer
+                .check_checkpoint_create(db.to_str().unwrap())
+                .unwrap();
+            for unowned in [&missing, &linked, &dangling] {
                 assert!(
                     matches!(
-                        observer.check_checkpoint_create(absent.to_str().unwrap()),
+                        observer.check_checkpoint_create(unowned.to_str().unwrap()),
                         Err(LimboError::CheckpointFailed(_))
                     ),
-                    "sidecar open could create through {}",
-                    absent.display()
+                    "checkpoint accepted an unowned create path {}",
+                    unowned.display()
                 );
             }
         });
@@ -516,13 +539,26 @@ impl Clock for ObservedIo {
 impl IO for ObservedIo {
     fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
         let _open = self.1.opens.lock().unwrap();
-        self.1.check_checkpoint_create(path)?;
+        let creates = flags.contains(OpenFlags::Create) && !flags.contains(OpenFlags::ReadOnly);
+        if creates {
+            self.1.check_checkpoint_create(path)?;
+        }
         if self.1.is_scratch(path) {
             return self.0.open_file(path, flags, direct);
         }
-        self.1.check_create(path)?;
+        if creates {
+            self.1.check_create(path)?;
+        }
         let file = self.0.open_file(path, flags, direct)?;
         Ok(Arc::new(ObservedFile(file, self.1.clone())))
+    }
+
+    fn supports_deferred_sidecars(&self) -> bool {
+        self.0.supports_deferred_sidecars()
+    }
+
+    fn sync_sidecar_parent(&self, path: &str) -> Result<()> {
+        self.0.sync_sidecar_parent(path)
     }
 
     fn remove_file(&self, path: &str) -> Result<()> {

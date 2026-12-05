@@ -85,6 +85,7 @@ async function physicalSpace(path: string, device: string): Promise<Space> {
 type CheckpointFailure = 'full' | 'refused' | 'failed';
 type CheckpointClaim = {
   bytes: number;
+  createWal: boolean;
   observe(peakBytes: number): void;
   finish(
     outcome?: CheckpointFailure | 'completed',
@@ -962,7 +963,10 @@ export class Capacity {
   }
 
   /** Never wait here: the file gate already has ordinary transactions paused. */
-  async tryCheckpoint(path: string): Promise<CheckpointClaim | undefined> {
+  async tryCheckpoint(
+    path: string,
+    walMissing = false,
+  ): Promise<CheckpointClaim | undefined> {
     // Never wait for a claim while its writer may be waiting on this file gate.
     if (this.checkpointActive || this.claims.size !== 0) return;
     const wal = path + '-wal';
@@ -1006,8 +1010,14 @@ export class Capacity {
         active.bytes = Math.floor(
           Math.max(0, Math.min(space.freeBytes, budget - used)),
         );
+        const walMetadata = nativeFootprint(1, 0, false).metadataBlocks *
+          space.blockSize;
+        const createWal = walMissing && active.bytes >= walMetadata;
         return {
-          bytes: active.bytes,
+          // Keep the full claim through settlement, but the same bytes cannot
+          // cover both creating the WAL and writing its ranges.
+          bytes: active.bytes - (createWal ? walMetadata : 0),
+          createWal,
           observe: (peak) => {
             active.peakOvershootBytes = Math.max(
               active.peakOvershootBytes,

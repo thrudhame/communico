@@ -53,7 +53,7 @@ Deno.test('store build: reversing the qualified patch order is refused', () => {
   );
 });
 
-Deno.test('store build: shipped native library attests the ordered checkpoint series', async () => {
+Deno.test('store build: shipped native library attests the ordered space patch series', async () => {
   const ffi = new Turso('./.native/libturso_ffi.so');
   try {
     const build = await ffi.buildInfo();

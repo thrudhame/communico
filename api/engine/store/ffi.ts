@@ -61,6 +61,16 @@ type CheckpointFilesystemPlan = { bytes: number; plan: string };
 
 const definitions = {
   ffi_open: { parameters: ['buffer'], result: 'pointer', nonblocking: true },
+  ffi_open_existing: {
+    parameters: ['buffer', 'buffer'],
+    result: 'pointer',
+    nonblocking: true,
+  },
+  ffi_recovery_state: {
+    parameters: ['u32'],
+    result: 'pointer',
+    nonblocking: true,
+  },
   ffi_quota_enforced: {
     parameters: ['buffer'],
     result: 'pointer',
@@ -134,7 +144,7 @@ const definitions = {
     nonblocking: true,
   },
   ffi_bounded_checkpoint: {
-    parameters: ['u32', 'u32', 'u64'],
+    parameters: ['u32', 'u32', 'u64', 'bool'],
     result: 'pointer',
     nonblocking: true,
   },
@@ -244,6 +254,23 @@ export class Turso {
         ? this.library.symbols.ffi_connect_bounded(file)
         : this.library.symbols.ffi_connect(file)
     );
+  }
+
+  async openExisting(path: string, scratchRoot?: string): Promise<number> {
+    const handle = await this.value<number>(() =>
+      this.library.symbols.ffi_open_existing(
+        bytes(path),
+        scratchRoot === undefined ? null : bytes(scratchRoot),
+      )
+    );
+    this.files++;
+    return handle;
+  }
+
+  recoveryState(
+    file: number,
+  ): Promise<{ pending: boolean; walMissing: boolean; logMissing: boolean }> {
+    return this.value(() => this.library.symbols.ffi_recovery_state(file));
   }
 
   setLimit(
@@ -381,12 +408,14 @@ export class Turso {
     connection: number,
     owner: number,
     ceiling: number,
+    createWal: boolean,
   ): Promise<OwnedCheckpoint> {
     return this.value(() =>
       this.library.symbols.ffi_bounded_checkpoint(
         connection,
         owner,
         BigInt(ceiling),
+        createWal,
       )
     );
   }

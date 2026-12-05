@@ -282,6 +282,8 @@ export class Db {
       checkpointlogbytes,
       (started) => this.checkpoint(started),
       () => this.checkpointEnabled(),
+      async () =>
+        !!this.capacity && (await ffi.recoveryState(handle)).logMissing,
     );
   }
 
@@ -299,7 +301,10 @@ export class Db {
     // A deferred probe can settle as unavailable while the gate is drained.
     if (!this.checkpointEnabled()) return;
     if (this.capacity && owner === undefined) return;
-    const lease = await this.capacity?.tryCheckpoint(this.path);
+    const lease = this.capacity && await this.capacity.tryCheckpoint(
+      this.path,
+      (await this.ffi.recoveryState(this.handle)).walMissing,
+    );
     if (this.capacity && !lease) return;
     let outcome: Parameters<NonNullable<typeof lease>['finish']>[0];
     let backendUnavailable = false;
@@ -320,6 +325,7 @@ export class Db {
         connection,
         owner!,
         lease.bytes,
+        lease.createWal,
       );
       started();
       const settled = await result;
@@ -491,6 +497,9 @@ export class Db {
         privateDatabase,
       );
       try {
+        if (capacity && (await ffi.recoveryState(handle)).pending) {
+          db.gate.requireCheckpoint();
+        }
         const connection = await db.acquire();
         try {
           // File admission owns checkpoints. Native auto-checkpoint runs inside
