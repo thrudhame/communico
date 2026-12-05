@@ -36,8 +36,9 @@ validate_source() (
   test "$(git -C "$tree" write-tree)" = "$expected" || exit 1
   # The index applies Git's clean filters; Cargo reads the worktree bytes.
   git -C "$tree" ls-files --stage -z > "$work/raw-index" || exit 1
-  deno run --no-config --allow-read="$tree,$work/raw-index" \
-    "$root/tools/native-source-bytes.ts" "$tree" "$work/raw-index"
+  cd "$tree" || exit 1
+  deno run --no-config --allow-read=. \
+    "$root/tools/native-source-bytes.ts" < "$work/raw-index"
 )
 
 stage_source() (
@@ -48,7 +49,7 @@ stage_source() (
     seed=$(realpath "$seed")
   fi
   cd "$work"
-  git init --quiet tree
+  git init --quiet --object-format=sha1 tree
   git -C tree fetch --quiet --depth 1 "$seed" "$pin"
   # Materialize the pinned blobs, not a filtered checkout (the tree includes
   # explicit CRLF attributes). Patches and future validation still use Git.

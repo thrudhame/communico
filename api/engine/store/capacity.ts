@@ -235,8 +235,19 @@ export class Capacity {
     affected.push(dirname(path));
     try {
       await Deno.remove(path, options);
+      this.retireCheckpointFailures(path, options?.recursive ?? false);
     } finally {
       this.refreshPaths(affected);
+    }
+  }
+
+  private retireCheckpointFailures(path: string, recursive: boolean): void {
+    if (!recursive) {
+      this.checkpointFailures.delete(path);
+      return;
+    }
+    for (const database of this.checkpointFailures.keys()) {
+      if (contains(path, database)) this.checkpointFailures.delete(database);
     }
   }
 
@@ -935,8 +946,11 @@ export class Capacity {
     return result;
   }
 
-  private reclaimAfterCheckpointPressure(wal: string, device: string): boolean {
-    const outcome = this.checkpointFailures.get(wal)?.outcome;
+  private reclaimAfterCheckpointPressure(
+    database: string,
+    device: string,
+  ): boolean {
+    const outcome = this.checkpointFailures.get(database)?.outcome;
     if (outcome !== 'full' && outcome !== 'refused') return false;
     return this.reclaimable().some((entry) =>
       entry.device === device && this.evict(entry)
@@ -960,10 +974,11 @@ export class Capacity {
       async (): Promise<CheckpointClaim | undefined> => {
         await this.initialize();
         this.requireSettledAllocation();
+        const database = this.path(path);
         const location = await ancestor(path);
         let space = await this.space(location);
         const device = active.device = String(space.device);
-        if (this.reclaimAfterCheckpointPressure(wal, device)) {
+        if (this.reclaimAfterCheckpointPressure(database, device)) {
           this.notifyRelease();
           space = await this.space(location);
         }
@@ -981,7 +996,7 @@ export class Capacity {
           ? this.accountedBytes()
           : this.ledger.used(device);
         if ((space.freeInodes ?? Infinity) === 0) {
-          this.checkpointFailures.set(wal, { device, outcome: 'refused' });
+          this.checkpointFailures.set(database, { device, outcome: 'refused' });
           return;
         }
         active.bytes = Math.floor(
@@ -997,9 +1012,10 @@ export class Capacity {
           },
           finish: (outcome) => {
             if (this.checkpointActive !== active) return;
-            if (outcome === 'completed') this.checkpointFailures.delete(wal);
-            else if (outcome) {
-              this.checkpointFailures.set(wal, { device, outcome });
+            if (outcome === 'completed') {
+              this.checkpointFailures.delete(database);
+            } else if (outcome) {
+              this.checkpointFailures.set(database, { device, outcome });
             }
             try {
               this.refreshPaths(paths);
@@ -1026,7 +1042,7 @@ export class Capacity {
   }
 
   private observeCheckpointStatus(
-    { filesystems, ledger, scratch }: Awaited<
+    { filesystems, ledger }: Awaited<
       ReturnType<Capacity['inventory']>
     >,
   ): void {
@@ -1048,14 +1064,21 @@ export class Capacity {
         (attempt?.bytes ?? 0);
       disk.checkpoint.active = attempt !== undefined;
       const device = typeof this.budget === 'number' ? undefined : disk.device;
+      // Scratch has its own current/peak metric and is not part of the
+      // settled admission ledger or this attempt's managed allocation.
       const overshoot = attempt
         ? Math.max(
           0,
-          ledger.observedUsed(observations, device) +
-            (device === undefined ? scratch.total : scratch.used(device)) -
+          ledger.observedUsed(observations, device) -
             (disk.budgetBytes ?? Infinity),
         )
         : 0;
+      if (attempt) {
+        attempt.peakOvershootBytes = Math.max(
+          attempt.peakOvershootBytes,
+          overshoot,
+        );
+      }
       disk.checkpoint.overshootBytes = overshoot;
       disk.checkpoint.peakOvershootBytes = Math.max(
         attempt?.peakOvershootBytes ?? this.checkpointPeaks.get(disk.device) ??
@@ -1064,22 +1087,26 @@ export class Capacity {
       );
     }
     const root = this.checkpointStore?.root;
-    if (root && this.checkpointProbePressure) {
+    if (root) {
       const device = ledger.location(this.path(root))?.allocation.device;
       const disk = device && byDevice.get(device);
       if (disk) {
         if (this.checkpointProbePressure === 'full') disk.filesystemFull = true;
-        else disk.checkpoint.refused = true;
+        if (this.checkpointProbePressure === 'refused') {
+          disk.checkpoint.refused = true;
+        }
+        disk.checkpoint.unavailable = this.checkpointBackend !== undefined &&
+          'unavailable' in this.checkpointBackend;
       }
     }
-    for (const [wal, { device, outcome }] of this.checkpointFailures) {
+    for (const [database, { device, outcome }] of this.checkpointFailures) {
       const disk = byDevice.get(device);
       if (!disk) continue;
       if (outcome === 'full') disk.filesystemFull = true;
       if (outcome === 'refused') disk.checkpoint.refused = true;
       if (outcome === 'unavailable') disk.checkpoint.unavailable = true;
       // Already counted once in protectedBytes by the ordinary inventory.
-      disk.checkpoint.retainedWalBytes += allocated(wal);
+      disk.checkpoint.retainedWalBytes += allocated(database + '-wal');
     }
   }
 

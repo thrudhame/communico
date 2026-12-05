@@ -74,6 +74,13 @@ class ReplayTest(unittest.TestCase):
         self.assertIn('write', dict(cuts)[index])
         self.assertIn('write', dict(cuts)[index + 1])
 
+    def test_requires_barrier_at_backfill_wal_sync(self):
+        trace = [item for label in r.MARKS + ('dm-log-writes-end',)
+                 for item in ((0, 0, r.MARK, 0, label), (0, 0, r.FLUSH, 0, None))][:-1]
+        del trace[2 * r.MARKS.index('before-backfill-wal-sync') + 1]
+        with self.assertRaisesRegex(ValueError, 'no durable I/O at after-backfill-wal-sync'):
+            r.cut_points(trace)
+
 
 if __name__ == '__main__':
     unittest.main()

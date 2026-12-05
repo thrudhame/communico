@@ -3,7 +3,7 @@ import { Capacity } from '#engine/store/capacity.ts';
 import { Db } from '#engine/store/db.ts';
 import { Turso } from '#engine/store/ffi.ts';
 import { ownershipPath } from '#engine/store/ownership.ts';
-import { assert, assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { join } from '@std/path';
 
 type Allocation = {
@@ -22,6 +22,7 @@ function allocationTrace(text: string): Allocation[] {
   return text.trim().split('\n').filter(Boolean).map((line) => {
     const [operation, file, ...values] = line.split(' ');
     assertEquals(values.length, 7, line);
+    assert(values.every((value) => /^-?\d+$/.test(value)), line);
     const [offset, length, result, errno, db, wal, log] = values.map(Number);
     assert(
       [offset, length, result, errno, db, wal, log].every(Number.isSafeInteger),
@@ -44,6 +45,10 @@ Deno.test('checkpoint allocation trace preserves unaligned offsets and errno', (
       log: 4096,
     },
   ]);
+});
+
+Deno.test('checkpoint allocation trace rejects a missing byte count', () => {
+  assertThrows(() => allocationTrace('pwritev wal 32 4120 -1 28  512 4096\n'));
 });
 
 Deno.test('tsp_checkpoint: dense overflow updates, index, deletion and drop survive reopen', async () => {
@@ -200,6 +205,10 @@ for (
         );
       } else {
         assertEquals(await update(), 'committed');
+        assertEquals(
+          (await capacity.status()).filesystems[0].filesystemFull,
+          true,
+        );
       }
       assert(handle !== undefined, 'owned checkpoint was not called');
       assertEquals(

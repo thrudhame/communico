@@ -1814,6 +1814,65 @@ Deno.test('facade capacity: checkpoint status excludes discarded concurrent allo
   }
 });
 
+Deno.test('facade capacity: checkpoint status keeps its managed peak and reports scratch separately', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'checkpoint-peak-' });
+  const db = `${root}/data.db`;
+  const scratch = `${root}/scratch`;
+  const capacity = new Capacity([root], MiB);
+  capacity.setScratchRoot(scratch);
+  try {
+    await Deno.mkdir(scratch);
+    await Deno.writeFile(`${scratch}/temp`, new Uint8Array(2 * MiB));
+    const checkpoint = await capacity.tryCheckpoint(db);
+    assert(checkpoint);
+    try {
+      const onlyScratch = await capacity.status();
+      assert(onlyScratch.scratch.currentBytes > MiB);
+      assertEquals(onlyScratch.filesystems[0].checkpoint.overshootBytes, 0);
+      await Deno.writeFile(db, new Uint8Array(2 * MiB));
+      const peak = (await capacity.status()).filesystems[0].checkpoint;
+      assert(peak.overshootBytes > 0);
+      assertEquals(peak.peakOvershootBytes, peak.overshootBytes);
+      await Deno.truncate(db, 0);
+      const settled = (await capacity.status()).filesystems[0].checkpoint;
+      assertEquals(settled.overshootBytes, 0);
+      assertEquals(settled.peakOvershootBytes, peak.peakOvershootBytes);
+    } finally {
+      checkpoint.finish();
+    }
+    assert(
+      (await capacity.status()).filesystems[0].checkpoint.peakOvershootBytes >
+        0,
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test('facade capacity: retiring a database forgets pressure without relying on WAL presence', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'checkpoint-retired-' });
+  const tenant = `${root}/tenant`;
+  const db = `${tenant}/data.db`;
+  const capacity = new Capacity([root]);
+  try {
+    await Deno.mkdir(tenant);
+    await Deno.writeTextFile(db, 'database');
+    const checkpoint = await capacity.tryCheckpoint(db);
+    assert(checkpoint);
+    checkpoint.finish('full');
+    assertEquals((await capacity.status()).filesystems[0].filesystemFull, true);
+    await capacity.remove(tenant, { recursive: true });
+    await Deno.mkdir(tenant);
+    await Deno.writeTextFile(db, 'replacement database');
+    assertEquals(
+      (await capacity.status()).filesystems[0].filesystemFull,
+      false,
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test('facade capacity: checkpoint pressure retries reclaim only eligible local cache', async () => {
   const root = await Deno.makeTempDir({ prefix: 'checkpoint-reclaim-' });
   const store = root + '/store';

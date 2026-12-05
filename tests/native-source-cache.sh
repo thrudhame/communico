@@ -57,6 +57,15 @@ if [ "${2:-}" = relative ]; then
   relative_seed
   exit
 fi
+if [ "${2:-}" = sha256-default ]; then
+  GIT_DEFAULT_HASH=sha256 relative_seed
+  exit
+fi
+if [ "${2:-}" = comma ]; then
+  export COMMUNICO_NATIVE_CACHE="$work/cache,local"
+  build || { cat "$work/build.log" >&2; exit 1; }
+  exit
+fi
 if [ "${TEST_CACHE_BASELINE:-}" = 1 ]; then
   # The old builder has no local seed option. Provide its disposable cache.
   cp -R -- "$seed" "$COMMUNICO_NATIVE_CACHE/turso"
@@ -80,4 +89,8 @@ refuses_before_cargo 'unstaged change'
 git -C "$source" add Cargo.toml
 refuses_before_cargo 'staged change'
 relative_seed
+GIT_DEFAULT_HASH=sha256 COMMUNICO_NATIVE_CACHE="$work/cache,local" build || {
+  cat "$work/build.log" >&2
+  exit 1
+}
 echo 'source qualification: fresh, hit, untracked, unstaged, staged, raw bytes and relative seed passed'

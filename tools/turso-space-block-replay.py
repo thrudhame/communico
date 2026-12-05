@@ -74,7 +74,9 @@ def cut_points(entries):
             f'durability marks missing, duplicated or out of order: {list(names)}')
     barriers = [i for i, e in enumerate(entries) if e[2] & (FLUSH | FUA)]
     for before, after in (('before-ack', 'ack'), ('spill', 'zero-tail-synced'),
-                          ('before-wal-sync', 'after-wal-sync'), ('before-db-sync', 'after-db-sync'),
+                          ('before-wal-sync', 'after-wal-sync'),
+                          ('before-backfill-wal-sync', 'after-backfill-wal-sync'),
+                          ('before-db-sync', 'after-db-sync'),
                           ('before-wal-retire-sync', 'after-wal-retire-sync'),
                           ('before-log-retire-sync', 'after-log-retire-sync')):
         require(any(names[before] < i < names[after] for i in barriers), f'no durable I/O at {after}')

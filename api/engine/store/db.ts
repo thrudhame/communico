@@ -340,9 +340,14 @@ export class Db {
           reusable = true;
         } catch (rollback) {
           reusable = false;
-          outcome = 'failed';
           // Discard the connection even though the user COMMIT succeeded.
-          if (failure.storageFull) return;
+          if (preserveWrite) {
+            console.error(
+              'rolling back checkpoint after storage pressure',
+              rollback,
+            );
+            return;
+          }
           throw new AggregateError(
             [failure, rollback],
             'checkpoint and rollback failed',

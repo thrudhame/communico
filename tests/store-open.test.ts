@@ -227,6 +227,10 @@ Deno.test('tsp_checkpoint startup keeps unsupported filesystems advisory', async
     const store = await openStore(config(dir), { capacityOwner: capacity });
     try {
       assertEquals(capacity.checkpointFilesystem, unsupported);
+      assertEquals(
+        (await capacity.status()).filesystems[0].checkpoint.unavailable,
+        true,
+      );
       await integrityCheck(await store.server());
     } finally {
       await store.close();

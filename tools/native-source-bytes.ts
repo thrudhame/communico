@@ -30,5 +30,4 @@ function verifySourceBytes(tree: string, index: Buffer): void {
   }
 }
 
-const [tree, index] = Deno.args;
-verifySourceBytes(tree, readFileSync(index));
+verifySourceBytes(Deno.cwd(), readFileSync(0));
