@@ -230,6 +230,12 @@ export class Capacity {
     }
   }
 
+  private requireSettledAllocation(): void {
+    if (this.settlementFailure) {
+      throw new StoragePressureError(this.settlementFailure.cause);
+    }
+  }
+
   async remove(path: string, options?: Deno.RemoveOptions): Promise<void> {
     await this.initialize();
     path = this.path(path);
@@ -646,9 +652,7 @@ export class Capacity {
     const result = this.lane.then(async () => {
       signal?.throwIfAborted();
       await this.initialize();
-      if (this.settlementFailure) {
-        throw new StoragePressureError(this.settlementFailure.cause);
-      }
+      this.requireSettledAllocation();
       const busy = () => new StorageBusyError(this.released.promise);
       if (this.checkpointActive) throw busy();
       if (
@@ -684,9 +688,7 @@ export class Capacity {
           this.checkpointActive ||
           (mode === 'checkpoint-probe' && this.claims.size !== 0)
         ) throw busy();
-        if (this.settlementFailure) {
-          throw new StoragePressureError(this.settlementFailure.cause);
-        }
+        this.requireSettledAllocation();
         return { space: result, epoch };
       };
       const explicit = typeof this.budget === 'number';
@@ -967,9 +969,7 @@ export class Capacity {
     const claim = this.lane.then(
       async (): Promise<CheckpointClaim | undefined> => {
         await this.initialize();
-        if (this.settlementFailure) {
-          throw new StoragePressureError(this.settlementFailure.cause);
-        }
+        this.requireSettledAllocation();
         const location = await ancestor(path);
         let space = await this.space(location);
         const device = active.device = String(space.device);
@@ -978,6 +978,7 @@ export class Capacity {
           space = await this.space(location);
         }
         this.refreshPaths(paths);
+        this.requireSettledAllocation();
         const budget = this.budget === null
           ? Infinity
           : this.budget ?? Math.floor(space.totalBytes * 0.99);

@@ -3,7 +3,7 @@ import { Capacity } from '#engine/store/capacity.ts';
 import { Db } from '#engine/store/db.ts';
 import { Turso } from '#engine/store/ffi.ts';
 import { ownershipPath } from '#engine/store/ownership.ts';
-import { assert, assertEquals } from '@std/assert';
+import { assert, assertEquals, assertRejects } from '@std/assert';
 import { join } from '@std/path';
 
 type Allocation = {
@@ -127,6 +127,86 @@ Deno.test('tsp_checkpoint: dense overflow updates, index, deletion and drop surv
     await Deno.remove(work, { recursive: true });
   }
 });
+
+for (const fault of ['rejected reply', 'full with failed rollback'] as const) {
+  Deno.test(`tsp_checkpoint: discard maintenance connection after ${fault}`, async () => {
+    const root = await Deno.makeTempDir({ prefix: 'tsp-connection-' });
+    const ffi = new Turso('./.native/libturso_ffi.so');
+    const capacity = new Capacity([root]);
+    const closed: number[] = [];
+    const close = ffi.closeConnection.bind(ffi);
+    const rollback = ffi.rollback.bind(ffi);
+    const checkpoint = ffi.ownedCheckpoint.bind(ffi);
+    const rejected = new Error('checkpoint reply rejected');
+    let handle: number | undefined;
+    let db: Db | undefined;
+    let owner: number | undefined;
+    try {
+      owner = await ffi.lockStore(await ownershipPath(root), root);
+      await capacity.prepareCheckpointFilesystem(root, ffi, owner);
+      db = await Db.open(
+        ffi,
+        join(root, 'data.db'),
+        65536,
+        undefined,
+        capacity,
+      );
+      await db.exec('CREATE TABLE counter (value INTEGER)');
+      await db.exec('CREATE TABLE payload (data BLOB)');
+      await db.exec('INSERT INTO counter VALUES (0)');
+      ffi.closeConnection = (connection, owned) => {
+        if (owned) closed.push(connection);
+        return close(connection, owned);
+      };
+      ffi.rollback = (connection, owned) =>
+        owned && connection === handle
+          ? Promise.reject(new Error('checkpoint rollback failed'))
+          : rollback(connection, owned);
+      ffi.ownedCheckpoint = (connection, owner, ceiling) => {
+        if (handle !== undefined) return checkpoint(connection, owner, ceiling);
+        handle = connection;
+        return fault === 'rejected reply'
+          ? Promise.reject(rejected)
+          : Promise.resolve({
+            peakBytes: 0,
+            error: {
+              code: 13,
+              message: 'database or disk is full',
+              lastError: '',
+            },
+          });
+      };
+      const update = () =>
+        db!.tx(async (conn) => {
+          await conn.exec('UPDATE counter SET value = value + 1');
+          await conn.execute('INSERT INTO payload VALUES (?)', [
+            new Uint8Array(128 * 1024).fill(5),
+          ]);
+          return 'committed';
+        });
+      if (fault === 'rejected reply') {
+        assertEquals(
+          await assertRejects(update, Error, rejected.message),
+          rejected,
+        );
+      } else {
+        assertEquals(await update(), 'committed');
+      }
+      assert(handle !== undefined, 'owned checkpoint was not called');
+      assertEquals(
+        closed,
+        [handle],
+        'maintenance returned its connection to the pool',
+      );
+      assertEquals(await db.query('SELECT value FROM counter'), [{ value: 1 }]);
+    } finally {
+      await db?.close();
+      if (owner !== undefined) await ffi.unlockStore(owner);
+      ffi.close();
+      await Deno.remove(root, { recursive: true });
+    }
+  });
+}
 
 for (const kind of ['sparse', 'early', 'authoritative'] as const) {
   Deno.test(`tsp_checkpoint: ${kind}`, async () => {

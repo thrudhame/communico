@@ -1675,6 +1675,35 @@ Deno.test('facade capacity: cold room creation waits for a genuinely competing g
   }
 });
 
+Deno.test('facade capacity: checkpoint does not grant after failed settlement', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'checkpoint-settlement-' });
+  const db = `${root}/data.db`;
+  let fail = false;
+  const capacity = new Capacity([root], MiB, async () => {
+    if (fail) await Deno.chmod(root, 0o000);
+    return {
+      totalBytes: MiB,
+      freeBytes: MiB,
+      freeInodes: 100,
+      blockSize: 4096,
+      device: 'test',
+    };
+  });
+  try {
+    await Deno.writeTextFile(db, 'previously accounted');
+    await capacity.initialize();
+    fail = true;
+    const error = await assertRejects(async () => {
+      const lease = await capacity.tryCheckpoint(db);
+      lease?.finish();
+    }, StoragePressureError);
+    assertEquals((error.cause as { code: string }).code, 'EACCES');
+  } finally {
+    await Deno.chmod(root, 0o700);
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test('facade capacity: checkpoint status observes settlement during inventory', async () => {
   const root = await Deno.makeTempDir({ prefix: 'checkpoint-status-' });
   const capacity = new Capacity([root], MiB);

@@ -275,88 +275,102 @@ export class Db {
     if (basename(dirname(dirname(path))) === 'tenants') {
       this.writeAdmission = new Writers();
     }
-    this.gate = new Gate(path, checkpointlogbytes, async (started) => {
-      if (this.capacity && this.privateDatabase) {
-        // A staging database has no live checkpoint owner. Its journal
-        // is part of the private tree and can survive until publication.
+    this.gate = new Gate(
+      path,
+      checkpointlogbytes,
+      (started) => this.checkpoint(started),
+    );
+  }
+
+  private async checkpoint(started: () => void): Promise<Row[] | undefined> {
+    if (this.capacity && this.privateDatabase) {
+      // A staging database has no live checkpoint owner. Its journal
+      // is part of the private tree and can survive until publication.
+      return;
+    }
+    const owner = await this.capacity?.checkpointOwner(this.ffi);
+    if (this.capacity && owner === undefined) return;
+    const lease = await this.capacity?.tryCheckpoint(this.path);
+    if (this.capacity && !lease) return;
+    let outcome: Parameters<NonNullable<typeof lease>['finish']>[0];
+    let connection: number | undefined;
+    // An owned connection is unsafe until the reply or rollback proves
+    // that it can be pooled. This also covers a rejected or malformed reply.
+    let reusable = !lease;
+    try {
+      connection = await this.acquire();
+      if (!lease) {
+        const result = this.ffi.checkpoint(connection, 'TRUNCATE');
+        started();
+        return await result;
+      }
+      outcome = 'failed';
+      const result = this.ffi.ownedCheckpoint(
+        connection,
+        owner!,
+        lease.bytes,
+      );
+      started();
+      const settled = await result;
+      lease.observe(settled.peakBytes);
+      if ('refused' in settled || 'unavailable' in settled) {
+        outcome = 'refused' in settled ? 'refused' : 'unavailable';
+        try {
+          await this.ffi.rollback(connection, true);
+          reusable = true;
+        } catch (error) {
+          reusable = false;
+          outcome = 'failed';
+          throw error;
+        }
         return;
       }
-      const owner = await this.capacity?.checkpointOwner(this.ffi);
-      if (this.capacity && owner === undefined) return;
-      const lease = await this.capacity?.tryCheckpoint(path);
-      if (this.capacity && !lease) return;
-      let outcome: Parameters<NonNullable<typeof lease>['finish']>[0];
-      let connection: number | undefined;
-      let reusable = true;
-      try {
-        connection = await this.acquire();
-        if (!lease) {
-          const result = this.ffi.checkpoint(connection, 'TRUNCATE');
-          started();
-          return await result;
-        }
-        const result = this.ffi.ownedCheckpoint(
-          connection,
-          owner!,
-          lease.bytes,
+      const { rows, error } = settled;
+      if (error) {
+        const failure = new StoreError(
+          error.code,
+          error.message,
+          error.lastError,
         );
-        started();
-        const settled = await result;
-        lease.observe(settled.peakBytes);
-        if ('refused' in settled || 'unavailable' in settled) {
-          outcome = 'refused' in settled ? 'refused' : 'unavailable';
-          try {
-            await this.ffi.rollback(connection, true);
-          } catch (error) {
-            reusable = false;
-            outcome = 'failed';
-            throw error;
-          }
-          return;
-        }
-        const { rows, error } = settled;
-        if (error) {
-          const failure = new StoreError(
-            error.code,
-            error.message,
-            error.lastError,
-          );
-          outcome = failure.storageFull ? 'full' : 'failed';
-          try {
-            await this.ffi.rollback(connection, true);
-          } catch (rollback) {
-            reusable = false;
-            outcome = 'failed';
-            throw new AggregateError(
-              [failure, rollback],
-              'checkpoint and rollback failed',
-            );
-          }
-          // COMMIT already succeeded: ENOSPC in maintenance must neither
-          // replay the transaction nor report its confirmed write as refused.
-          if (failure.storageFull) return;
-          throw failure;
-        }
-        if (!rows.some((row) => Number(row.busy ?? 0) !== 0)) {
-          outcome = 'completed';
-        }
-        return rows;
-      } finally {
+        outcome = failure.storageFull ? 'full' : 'failed';
         try {
-          if (connection !== undefined) {
-            if (reusable) this.idle.push(connection);
-            else {
-              this.connections--;
-              await this.ffi.closeConnection(connection, true);
-            }
-          }
-        } finally {
-          lease?.finish(outcome);
-          await this.capacity?.observeScratch()?.catch(() => {});
-          this.notify();
+          await this.ffi.rollback(connection, true);
+          reusable = true;
+        } catch (rollback) {
+          reusable = false;
+          outcome = 'failed';
+          // Discard the connection even though the user COMMIT succeeded.
+          if (failure.storageFull) return;
+          throw new AggregateError(
+            [failure, rollback],
+            'checkpoint and rollback failed',
+          );
         }
+        // COMMIT already succeeded: ENOSPC in maintenance must neither
+        // replay the transaction nor report its confirmed write as refused.
+        if (failure.storageFull) return;
+        throw failure;
       }
-    });
+      if (!rows.some((row) => Number(row.busy ?? 0) !== 0)) {
+        outcome = 'completed';
+      } else outcome = undefined;
+      reusable = true;
+      return rows;
+    } finally {
+      try {
+        if (connection !== undefined) {
+          if (reusable) this.idle.push(connection);
+          else {
+            this.connections--;
+            await this.ffi.closeConnection(connection, true);
+          }
+        }
+      } finally {
+        lease?.finish(outcome);
+        await this.capacity?.observeScratch()?.catch(() => {});
+        this.notify();
+      }
+    }
   }
 
   static async open(
