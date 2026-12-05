@@ -197,28 +197,32 @@ Deno.test('store conflicts: exhaustion is typed and bounded; rollback failure ne
 });
 
 Deno.test('store conflicts: a post-commit gate failure never replays the body', async () => {
-  await withDb(async (db) => {
-    const leave = db.gate.leave.bind(db.gate);
+  await withDb(async (db, ffi) => {
+    await db.exec('CREATE TABLE payload (data BLOB)');
+    const checkpoint = ffi.checkpoint.bind(ffi);
     let calls = 0;
-    const failure = new StoreError(5, 'maintenance busy', 'Busy');
-    db.gate.leave = async (committed) => {
-      await leave(committed);
-      throw failure;
+    let checkpoints = 0;
+    ffi.checkpoint = () => {
+      checkpoints++;
+      return Promise.reject(new Error('maintenance failed'));
     };
     try {
       assertEquals(
-        await assertRejects(() =>
-          db.tx(async (tx) => {
-            calls++;
-            await tx.execute('UPDATE counter SET value = value + 1');
-          })
-        ),
-        failure,
+        await db.tx(async (tx) => {
+          calls++;
+          await tx.execute('UPDATE counter SET value = value + 1');
+          await tx.execute('INSERT INTO payload VALUES (?)', [
+            new Uint8Array(128 * 1024).fill(5),
+          ]);
+          return 'committed';
+        }),
+        'committed',
       );
     } finally {
-      db.gate.leave = leave;
+      ffi.checkpoint = checkpoint;
     }
     assertEquals(calls, 1);
+    assertEquals(checkpoints, 1);
     assertEquals(await db.query('SELECT value FROM counter'), [{ value: 1 }]);
     assertEquals(db.conflictStats().retries, 0);
     assertEquals(db.gate.stats().active, 0);

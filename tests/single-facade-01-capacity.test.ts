@@ -24,6 +24,7 @@ import { createDatabase } from '#engine/store/create.ts';
 import { type Database, Db } from '#engine/store/db.ts';
 import { StoreError, Turso } from '#engine/store/ffi.ts';
 import { databaseFiles, serverDirectory } from '#engine/store/layout.ts';
+import { ownershipPath } from '#engine/store/ownership.ts';
 import {
   StorageBusyError,
   StoragePressureError,
@@ -109,6 +110,8 @@ Deno.test('facade capacity: local status exposes the default budget before pairi
         overshootBytes: 0,
         peakOvershootBytes: 0,
         retainedWalBytes: 0,
+        refused: false,
+        unavailable: false,
       });
       const scratch = async () =>
         (await adminCall(socket, 'facade/status')).body.result.capacity.scratch;
@@ -833,12 +836,23 @@ Deno.test('facade capacity review: a statement rejection before callback return 
   }
 });
 
-Deno.test('facade capacity: scratch peak samples checkpoints and status, not statements', async () => {
-  const root = await Deno.makeTempDir({ prefix: 'facade-observed-scratch-' });
+Deno.test('facade capacity: scratch peak samples checkpoints and status, not statements', async (t) => {
+  const dir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: 'facade-observed-scratch-' }),
+  );
+  const root = `${dir}/store`;
+  await Deno.mkdir(root);
   const ffi = new Turso('./.native/libturso_ffi.so');
   const capacity = new Capacity([root]);
+  const owner = await ffi.lockStore(await ownershipPath(root), root);
   let db: Db | undefined;
   try {
+    const backend = await capacity.prepareCheckpointFilesystem(
+      root,
+      ffi,
+      owner,
+    );
+    if (!await checkpointFilesystemReady(t, backend)) return;
     const scratch = `${root}/.scratch`;
     await Deno.mkdir(scratch);
     capacity.setScratchRoot(scratch);
@@ -867,8 +881,9 @@ Deno.test('facade capacity: scratch peak samples checkpoints and status, not sta
     });
   } finally {
     await db?.close();
+    await ffi.unlockStore(owner);
     ffi.close();
-    await Deno.remove(root, { recursive: true });
+    await Deno.remove(dir, { recursive: true });
   }
 });
 
@@ -1661,6 +1676,280 @@ Deno.test('facade capacity: cold room creation waits for a genuinely competing g
     assertEquals((await capacity.status()).filesystems[0].reservedBytes, 0);
   } finally {
     ffi.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test('facade capacity: checkpoint does not grant after failed settlement', async () => {
+  const work = await Deno.makeTempDir({ prefix: 'checkpoint-settlement-' });
+  const root = await Deno.realPath(work);
+  const db = `${root}/data.db`;
+  let fail = false;
+  const failure = new Deno.errors.PermissionDenied('allocation stat failed');
+  const lstatSync = Deno.lstatSync;
+  const capacity = new Capacity([root], MiB, () =>
+    Promise.resolve({
+      totalBytes: MiB,
+      freeBytes: MiB,
+      freeInodes: 100,
+      blockSize: 4096,
+      device: 'test',
+    }));
+  try {
+    await Deno.writeTextFile(db, 'previously accounted');
+    await capacity.initialize();
+    Deno.lstatSync = (path) => {
+      if (path === db) {
+        fail = true;
+        throw failure;
+      }
+      return lstatSync(path);
+    };
+    const error = await assertRejects(
+      () => capacity.tryCheckpoint(db),
+      StoragePressureError,
+    );
+    assert(fail, 'checkpoint did not sample the target allocation');
+    assertEquals(error.cause, failure);
+  } finally {
+    Deno.lstatSync = lstatSync;
+    await Deno.remove(work, { recursive: true });
+  }
+});
+
+Deno.test('facade capacity: checkpoint status observes settlement during inventory', async () => {
+  const work = await Deno.makeTempDir({ prefix: 'checkpoint-status-' });
+  const root = await Deno.realPath(work);
+  const capacity = new Capacity([root], MiB);
+  const blocked = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const readDir = Deno.readDir;
+  let status: ReturnType<Capacity['status']> | undefined;
+  try {
+    const db = root + '/data.db';
+    const checkpoint = await capacity.tryCheckpoint(db);
+    assert(checkpoint);
+    assert(checkpoint.bytes > 0);
+    Deno.readDir = async function* (path) {
+      if (path === root) {
+        blocked.resolve();
+        await resume.promise;
+      }
+      yield* readDir(path);
+    };
+    status = capacity.status();
+    await Promise.race([
+      blocked.promise,
+      status.then(() => {
+        throw new Error('status completed without pausing inventory');
+      }),
+    ]);
+    await Deno.writeTextFile(db, 'residual backing');
+    const residual = Number((await lstat(db, { bigint: true })).blocks * 512n);
+    assert(residual > 0);
+    checkpoint.observe(2 * MiB);
+    checkpoint.finish('refused');
+    resume.resolve();
+    const disk = (await status).filesystems[0];
+    assertEquals(disk.reservedBytes, 0);
+    assertEquals(
+      disk.checkpoint.active,
+      false,
+      'settled checkpoint is still active',
+    );
+    assertEquals(disk.checkpoint.refused, true);
+    assert(disk.checkpoint.peakOvershootBytes > 0);
+    assert(disk.protectedBytes >= residual);
+    const next = await capacity.tryCheckpoint(db);
+    assert(next);
+    assertEquals(next.bytes, checkpoint.bytes - residual);
+    next.finish();
+  } finally {
+    Deno.readDir = readDir;
+    resume.resolve();
+    await status?.catch(() => undefined);
+    await Deno.remove(work, { recursive: true });
+  }
+});
+
+Deno.test('facade capacity: checkpoint status excludes discarded concurrent allocation', async () => {
+  const root = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: 'checkpoint-status-discard-' }),
+  );
+  const staging = root + '/staging';
+  const db = root + '/data.db';
+  const capacity = new Capacity([root], MiB);
+  const scanned = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const readDir = Deno.readDir;
+  let status: ReturnType<Capacity['status']> | undefined;
+  try {
+    await capacity.status();
+    // Temporary allocations are charged to a grant and can grow before
+    // settlement; this inventory samples the physical file before removal.
+    await Deno.writeFile(staging, new Uint8Array(2 * MiB));
+    assert(Number((await lstat(staging)).blocks) * 512 > MiB);
+    Deno.readDir = async function* (path) {
+      if (path !== root) return yield* readDir(path);
+      yield {
+        name: 'staging',
+        isFile: true,
+        isDirectory: false,
+        isSymlink: false,
+      };
+      scanned.resolve();
+      await resume.promise;
+    };
+    status = capacity.status();
+    await Promise.race([
+      scanned.promise,
+      status.then(() => {
+        throw new Error('status completed without sampling staging');
+      }),
+    ]);
+    await capacity.remove(staging);
+    const checkpoint = await capacity.tryCheckpoint(db);
+    assert(checkpoint);
+    try {
+      resume.resolve();
+      const disk = (await status).filesystems[0];
+      assertEquals(disk.checkpoint.active, true);
+      assertEquals(disk.checkpoint.overshootBytes, 0);
+      assertEquals(disk.checkpoint.peakOvershootBytes, 0);
+      assert(disk.usedBytes < MiB);
+    } finally {
+      Deno.readDir = readDir;
+      checkpoint.finish();
+      await capacity.status();
+    }
+  } finally {
+    Deno.readDir = readDir;
+    resume.resolve();
+    await status?.catch(() => undefined);
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test('facade capacity: checkpoint status keeps its managed peak and reports scratch separately', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'checkpoint-peak-' });
+  const db = `${root}/data.db`;
+  const scratch = `${root}/scratch`;
+  const capacity = new Capacity([root], MiB);
+  capacity.setScratchRoot(scratch);
+  try {
+    await Deno.mkdir(scratch);
+    await Deno.writeFile(`${scratch}/temp`, new Uint8Array(2 * MiB));
+    const checkpoint = await capacity.tryCheckpoint(db);
+    assert(checkpoint);
+    try {
+      const onlyScratch = await capacity.status();
+      assert(onlyScratch.scratch.currentBytes > MiB);
+      assertEquals(onlyScratch.filesystems[0].checkpoint.overshootBytes, 0);
+      await Deno.writeFile(db, new Uint8Array(2 * MiB));
+      const peak = (await capacity.status()).filesystems[0].checkpoint;
+      assert(peak.overshootBytes > 0);
+      assertEquals(peak.peakOvershootBytes, peak.overshootBytes);
+      await Deno.truncate(db, 0);
+      const settled = (await capacity.status()).filesystems[0].checkpoint;
+      assertEquals(settled.overshootBytes, 0);
+      assertEquals(settled.peakOvershootBytes, peak.peakOvershootBytes);
+    } finally {
+      checkpoint.finish();
+    }
+    assert(
+      (await capacity.status()).filesystems[0].checkpoint.peakOvershootBytes >
+        0,
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test('facade capacity: retiring a database forgets pressure without relying on WAL presence', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'checkpoint-retired-' });
+  const tenant = `${root}/tenant`;
+  const db = `${tenant}/data.db`;
+  const capacity = new Capacity([root]);
+  try {
+    await Deno.mkdir(tenant);
+    await Deno.writeTextFile(db, 'database');
+    const checkpoint = await capacity.tryCheckpoint(db);
+    assert(checkpoint);
+    checkpoint.finish('full');
+    assertEquals((await capacity.status()).filesystems[0].filesystemFull, true);
+    await capacity.remove(tenant, { recursive: true });
+    await Deno.mkdir(tenant);
+    await Deno.writeTextFile(db, 'replacement database');
+    assertEquals(
+      (await capacity.status()).filesystems[0].filesystemFull,
+      false,
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test('facade capacity: checkpoint pressure retries reclaim only eligible local cache', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'checkpoint-reclaim-' });
+  const store = root + '/store';
+  const media = root + '/media';
+  try {
+    await Deno.mkdir(store);
+    await Deno.mkdir(media);
+    const local = store + '/cache';
+    const remote = media + '/cache';
+    const db = store + '/data.db';
+    for (const file of [local, remote, db]) await Deno.writeTextFile(file, 'x');
+    let freeInodes = 1;
+    let freeBytes = 0;
+    const capacity = new Capacity([store, media], null, (path) => ({
+      totalBytes: MiB,
+      freeBytes: path.startsWith(store) ? freeBytes : MiB,
+      freeInodes: path.startsWith(store) ? freeInodes : 100,
+      blockSize: 4096,
+      device: path.startsWith(store) ? 1 : 2,
+    }));
+    const evicted: string[] = [];
+    let leased = false;
+    capacity.registerCacheBlob(local, {
+      accessedMs: 1,
+      unleased: () => !leased,
+      removed: () => {
+        evicted.push(local);
+        freeInodes++;
+        freeBytes += 4096;
+      },
+    });
+    capacity.registerCacheBlob(remote, {
+      accessedMs: 0,
+      unleased: () => true,
+      removed: () => evicted.push(remote),
+    });
+    const unavailable = await capacity.tryCheckpoint(db);
+    assert(unavailable);
+    unavailable.finish(undefined, true);
+    const noReclaim = await capacity.tryCheckpoint(db);
+    assert(noReclaim);
+    assertEquals(evicted, []);
+    noReclaim.finish('refused');
+    leased = true;
+    freeInodes = 0;
+    assertEquals(await capacity.tryCheckpoint(db), undefined);
+    assertEquals(evicted, []);
+    leased = false;
+    const staging = await capacity.reserveStaging(media + '/staging', 4096);
+    try {
+      assertEquals(await capacity.tryCheckpoint(db), undefined);
+      assertEquals(evicted, []);
+    } finally {
+      staging.release();
+    }
+    const retried = await capacity.tryCheckpoint(db);
+    assert(retried, 'checkpoint did not retry after reclaiming a local inode');
+    assertEquals(retried.bytes, 4096);
+    assertEquals(evicted, [local]);
+    retried.finish('completed');
+  } finally {
     await Deno.remove(root, { recursive: true });
   }
 });
@@ -2707,3 +2996,4 @@ Deno.test('facade capacity: cold over-budget facade serves reads and refuses sig
     await tls.close();
   }
 });
+import { checkpointFilesystemReady } from '#tests/helpers/checkpoint-filesystem.ts';

@@ -34,6 +34,51 @@ export class CapacityLedger {
     return this.devices.get(device) ?? 0;
   }
 
+  /** Measure replacements without altering the settled ledger or double-counting aliases. */
+  observedUsed(
+    observations: ReadonlyMap<string, Allocation | undefined>,
+    device?: string,
+  ): number {
+    const changed = new Map<
+      string,
+      { count: number; allocation: Allocation }
+    >();
+    for (const [path, latest] of observations) {
+      const old = this.paths.get(path);
+      if (old) {
+        const key = identity(old);
+        const entry = changed.get(key) ?? { ...this.inodes.get(key)! };
+        entry.count--;
+        changed.set(key, entry);
+      }
+      if (latest) {
+        const key = identity(latest);
+        const prior = changed.get(key) ?? this.inodes.get(key);
+        changed.set(key, {
+          count: (prior?.count ?? 0) + 1,
+          allocation: {
+            ...latest,
+            device: prior?.allocation.device ?? latest.device,
+          },
+        });
+      }
+    }
+    let used = device === undefined ? this.total : this.used(device);
+    for (const [key, entry] of changed) {
+      const old = this.inodes.get(key)?.allocation;
+      if (old && (device === undefined || old.device === device)) {
+        used -= old.bytes;
+      }
+      if (
+        entry.count > 0 &&
+        (device === undefined || entry.allocation.device === device)
+      ) {
+        used += entry.allocation.bytes;
+      }
+    }
+    return used;
+  }
+
   private charge(device: string, bytes: number) {
     this.devices.set(device, this.used(device) + bytes);
     this.total += bytes;

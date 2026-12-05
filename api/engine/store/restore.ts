@@ -219,7 +219,7 @@ export async function withRestoreTarget<T>(
     | undefined;
   try {
     checkBuildInfo(await ffi.buildInfo());
-    ownership = await ffi.lockStore(await ownershipPath(store));
+    ownership = await ffi.lockStore(await ownershipPath(store), store);
     await recover(ffi, journalPath, [store, media]);
     if (!options.replace && (await nonempty(store) || await nonempty(media))) {
       throw new Error(

@@ -24,6 +24,7 @@ import {
   withStorageHold,
 } from '#engine/store/holds.ts';
 import { commitAdmitted, type CommitCheck } from '#engine/store/commit.ts';
+import { reportStoreFailure } from '#engine/store/diagnostics.ts';
 import type { Admission } from '#engine/store/admission.ts';
 import type { Capacity, NativeReservation } from '#engine/store/capacity.ts';
 import { databaseFiles } from '#engine/store/layout.ts';
@@ -252,6 +253,7 @@ export class Db {
   private references = 1;
   private closing = false;
   private closed = false;
+  private checkpointUnavailable = false;
   private closingTask?: Promise<void>;
   private waiters: (() => void)[] = [];
   private readonly conflictCounters: ConflictStats = {
@@ -275,71 +277,164 @@ export class Db {
     if (basename(dirname(dirname(path))) === 'tenants') {
       this.writeAdmission = new Writers();
     }
-    this.gate = new Gate(path, checkpointlogbytes, async (started) => {
-      if (this.capacity && this.privateDatabase) {
-        // A staging database has no owned-checkpoint exception. Its journal
-        // is part of the private tree and can survive until publication.
+    this.gate = new Gate(
+      path,
+      checkpointlogbytes,
+      (started) => this.checkpoint(started),
+      () => this.checkpointEnabled(),
+    );
+  }
+
+  private checkpointEnabled(): boolean {
+    if (!this.capacity) return true;
+    // A staging database has no live checkpoint owner. Its journal
+    // is part of the private tree and can survive until publication.
+    if (this.privateDatabase || this.checkpointUnavailable) return false;
+    const filesystem = this.capacity.checkpointFilesystem;
+    return !filesystem || !('unavailable' in filesystem);
+  }
+
+  private async checkpoint(started: () => void): Promise<Row[] | undefined> {
+    const owner = await this.capacity?.checkpointOwner(this.ffi);
+    // A deferred probe can settle as unavailable while the gate is drained.
+    if (!this.checkpointEnabled()) return;
+    if (this.capacity && owner === undefined) return;
+    const lease = await this.capacity?.tryCheckpoint(this.path);
+    if (this.capacity && !lease) return;
+    let outcome: Parameters<NonNullable<typeof lease>['finish']>[0];
+    let backendUnavailable = false;
+    let connection: number | undefined;
+    // An owned connection is unsafe until the reply or rollback proves
+    // that it can be pooled. This also covers a rejected or malformed reply.
+    let reusable = !lease;
+    let checkpointFailure: { cause: unknown } | undefined;
+    try {
+      connection = await this.acquire();
+      if (!lease) {
+        const result = this.ffi.checkpoint(connection, 'TRUNCATE');
+        started();
+        return await result;
+      }
+      outcome = 'failed';
+      const result = this.ffi.ownedCheckpoint(
+        connection,
+        owner!,
+        lease.bytes,
+      );
+      started();
+      const settled = await result;
+      lease.observe(settled.peakBytes);
+      if ('refused' in settled || 'unavailable' in settled) {
+        if ('unavailable' in settled) {
+          backendUnavailable = this.checkpointUnavailable = true;
+        }
+        outcome = 'refused' in settled ? 'refused' : undefined;
+        try {
+          await this.ffi.rollback(connection, true);
+          reusable = true;
+        } catch (error) {
+          reusable = false;
+          outcome = 'failed';
+          throw error;
+        }
         return;
       }
-      const lease = await this.capacity?.tryCheckpoint(path);
-      if (this.capacity && !lease) return;
-      let outcome: 'full' | 'completed' | undefined;
-      let connection: number | undefined;
-      let reusable = true;
-      try {
-        connection = await this.acquire();
-        if (!lease) {
-          const result = this.ffi.checkpoint(connection, 'TRUNCATE');
-          started();
-          return await result;
-        }
-        const result = this.ffi.ownedCheckpoint(connection);
-        started();
-        const { rows, error, peakBytes } = await result;
-        lease.observe(peakBytes);
-        if (error) {
-          const failure = new StoreError(
-            error.code,
-            error.message,
-            error.lastError,
+      const { rows, error } = settled;
+      if (error) {
+        const failure = new StoreError(
+          error.code,
+          error.message,
+          error.lastError,
+        );
+        outcome = failure.storageFull ? 'full' : 'failed';
+        try {
+          await this.ffi.rollback(connection, true);
+          reusable = true;
+        } catch (rollback) {
+          reusable = false;
+          throw new AggregateError(
+            [failure, rollback],
+            'checkpoint and rollback failed',
           );
-          if (failure.storageFull) outcome = 'full';
-          try {
-            await this.ffi.rollback(connection, true);
-          } catch (rollback) {
-            reusable = false;
-            if (!failure.storageFull) {
-              throw new AggregateError(
-                [failure, rollback],
-                'checkpoint and rollback failed',
-              );
-            }
+        }
+        // A settled full attempt defers automatic maintenance like refusal.
+        if (failure.storageFull) return;
+        throw failure;
+      }
+      if (!rows.some((row) => Number(row.busy ?? 0) !== 0)) {
+        outcome = 'completed';
+      } else outcome = undefined;
+      reusable = true;
+      return rows;
+    } catch (error) {
+      checkpointFailure = { cause: error };
+      throw error;
+    } finally {
+      try {
+        if (connection !== undefined) {
+          if (reusable) this.idle.push(connection);
+          else {
+            await this.discardCheckpointConnection(
+              connection,
+              checkpointFailure,
+            );
           }
-          // COMMIT already succeeded: ENOSPC in maintenance must neither
-          // replay the transaction nor report its confirmed write as refused.
-          if (failure.storageFull) return;
-          throw failure;
         }
-        if (!rows.some((row) => Number(row.busy ?? 0) !== 0)) {
-          outcome = 'completed';
-        }
-        return rows;
       } finally {
         try {
-          if (connection !== undefined) {
-            if (reusable) this.idle.push(connection);
-            else {
-              this.connections--;
-              await this.ffi.closeConnection(connection, true);
-            }
-          }
-        } finally {
-          lease?.finish(outcome);
+          lease?.finish(outcome, backendUnavailable);
           await this.capacity?.observeScratch()?.catch(() => {});
+        } finally {
           this.notify();
         }
       }
-    });
+    }
+  }
+
+  private async discardCheckpointConnection(
+    connection: number,
+    checkpointFailure?: { cause: unknown },
+  ): Promise<void> {
+    this.connections--;
+    try {
+      await this.ffi.closeConnection(connection, true);
+    } catch (discard) {
+      if (!checkpointFailure) throw discard;
+      throw new AggregateError(
+        [checkpointFailure.cause, discard],
+        'checkpoint and connection discard failed',
+      );
+    }
+  }
+
+  private async recycleTransactionConnection(
+    handle: number,
+    reusable: boolean,
+    lease?: NativeReservation,
+  ): Promise<void> {
+    if (!reusable) {
+      try {
+        await this.ffi.closeConnection(handle);
+      } finally {
+        this.connections--;
+      }
+      return;
+    }
+    try {
+      if (lease) await this.ffi.setLimit(handle, NO_GROWTH, 0);
+    } catch (reset) {
+      this.connections--;
+      try {
+        await this.ffi.closeConnection(handle);
+      } catch (discard) {
+        throw new AggregateError(
+          [reset, discard],
+          'transaction limit reset and connection discard failed',
+        );
+      }
+      throw reset;
+    }
+    this.idle.push(handle);
   }
 
   static async open(
@@ -475,6 +570,10 @@ export class Db {
     let queued: ReturnType<Writers['enqueue']> | undefined;
     let serialized = false;
     let optimisticConflict = false;
+    let committed: { value: T } | undefined;
+    function acknowledge(value: T): void {
+      committed = { value };
+    }
     // Prepared authority and other external prerequisites belong to the
     // caller, outside tx. Order: capacity grant (when needed), writer turn,
     // checkpoint gate, native slot/snapshot, and existing commit admission.
@@ -508,6 +607,7 @@ export class Db {
           grant,
           !held,
           onConflict,
+          acknowledge,
         );
         if (
           turn?.exclusive && result.kind === 'retry' &&
@@ -598,6 +698,14 @@ export class Db {
         }
         attempt++;
       }
+    } catch (error) {
+      if (!committed) throw error;
+      reportStoreFailure(
+        'committed transaction cleanup failed for %s',
+        this.path,
+        error,
+      );
+      return committed.value;
     } finally {
       this.users--;
       this.notify();
@@ -607,9 +715,10 @@ export class Db {
   private async attempt<T>(
     fn: (connection: Conn) => Promise<T>,
     options: TxOptions,
-    grant?: NativeReservation,
-    canDefer = false,
-    onConflict?: () => void,
+    grant: NativeReservation | undefined,
+    canDefer: boolean,
+    onConflict: (() => void) | undefined,
+    acknowledge: (value: T) => void,
   ): Promise<Attempt<T>> {
     await this.gate.enter(options.signal);
     let handle: number | undefined;
@@ -679,17 +788,27 @@ export class Db {
         await admission;
         if (refused) throw refused;
         if (failed) throw failed.reason;
+        const commitNative = this.ffi.commit.bind(this.ffi, handle);
+        const finish = (value: T) => {
+          acknowledge(value);
+          if (writing) this.revision++;
+        };
         const commit = () =>
-          commitAdmitted(checks, () => this.ffi.commit(handle!));
+          commitAdmitted(checks, async function confirmCommit() {
+            await commitNative();
+            // This is the durable result, even if returning through a permit,
+            // recycling the handle or running automatic maintenance fails.
+            committed = true;
+            finish(result);
+          });
         if (this.admission) {
           await this.admission.run(commit);
         } else {
           await commit();
         }
-        if (writing) this.revision++;
-        committed = true;
         return { kind: 'committed', value: result };
       } catch (error) {
+        if (committed) throw error;
         // Admission is part of the issued write promise. Drain before any
         // rollback, limit reset or release; a late setLimit must not target
         // a recycled handle. The original body failure owns this outcome.
@@ -728,30 +847,16 @@ export class Db {
       if (writing) this.writers--;
       try {
         if (handle !== undefined) {
-          if (reusable) {
-            try {
-              if (lease) await this.ffi.setLimit(handle, NO_GROWTH, 0);
-              this.idle.push(handle);
-              handle = undefined;
-            } finally {
-              if (handle !== undefined) {
-                this.connections--;
-                await this.ffi.closeConnection(handle);
-              }
-            }
-          } else {
-            try {
-              await this.ffi.closeConnection(handle);
-            } finally {
-              this.connections--;
-            }
-          }
+          await this.recycleTransactionConnection(handle, reusable, lease);
         }
       } finally {
-        lease?.release();
-        this.notify();
-        // Maintenance errors after COMMIT must never replay a committed body.
-        await this.gate.leave(committed);
+        try {
+          lease?.release();
+        } finally {
+          // Even failed settlement must release the transaction's gate slot.
+          this.notify();
+          await this.gate.leave(committed);
+        }
       }
     }
   }

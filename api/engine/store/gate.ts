@@ -4,6 +4,7 @@ import { type Row, StoreError } from '#engine/store/ffi.ts';
 import { dirname } from '@std/path';
 import { databaseFiles } from '#engine/store/layout.ts';
 import { waitForAvailability } from '#engine/store/availability.ts';
+import { reportStoreFailure } from '#engine/store/diagnostics.ts';
 
 export type GateStats = {
   active: number;
@@ -45,6 +46,7 @@ export class Gate extends EventTarget {
     private readonly checkpoint: (
       started: () => void,
     ) => Promise<Row[] | undefined>,
+    private readonly checkpointEnabled: () => boolean = () => true,
   ) {
     super();
     if (!Number.isSafeInteger(threshold) || threshold < 1) {
@@ -95,17 +97,38 @@ export class Gate extends EventTarget {
     }
     if (!committed) return;
     this.counters.commits++;
+    // Automatic maintenance may delay acknowledgement, but cannot change it.
+    try {
+      await this.checkpointAfterCommit();
+    } catch (error) {
+      this.reportCheckpointFailure(error);
+    }
+  }
+
+  private async checkpointAfterCommit(): Promise<void> {
     // Check every commit, including read-only ones: query SQL can return rows
     // while writing (RETURNING). No SQL-text guesses can bypass maintenance.
     if (this.retained) return;
     if (this.barrier) return await this.barrier;
+    if (!this.checkpointEnabled()) return;
     if (!this.retryCheckpoint && await this.logBytes() < this.threshold) return;
     // retain() can have acquired ownership while stat was in flight.
     if (this.retained) return;
     if (this.barrier) return await this.barrier;
+    if (!this.checkpointEnabled()) return;
     this.paused = true;
-    this.barrier = this.maintain();
+    // Publish the shared barrier before even synchronous setup can finish it.
+    this.barrier = Promise.resolve().then(() => this.maintain()).catch(
+      (error) => {
+        // The barrier is shared; report its failure once, not per commit.
+        this.reportCheckpointFailure(error);
+      },
+    );
     await this.barrier;
+  }
+
+  private reportCheckpointFailure(error: unknown): void {
+    reportStoreFailure('automatic checkpoint failed for %s', this.path, error);
   }
 
   private async logBytes(): Promise<number> {
@@ -125,10 +148,11 @@ export class Gate extends EventTarget {
   }
 
   private async maintain(): Promise<void> {
-    const start = performance.now();
+    let start: number | undefined;
     this.counters.barriers++;
-    this.dispatchEvent(new Event('barrier'));
     try {
+      start = performance.now();
+      this.dispatchEvent(new Event('barrier'));
       if (this.active) await new Promise<void>((wake) => this.drained = wake);
       for (let attempt = 0; attempt < 50; attempt++) {
         let busy = false;
@@ -164,11 +188,16 @@ export class Gate extends EventTarget {
       }
       this.counters.exhausted++;
     } finally {
-      this.counters.pauseMs += performance.now() - start;
       this.paused = false;
       this.barrier = undefined;
-      this.dispatchEvent(new Event('open'));
-      for (const wake of this.waiters.splice(0)) wake();
+      try {
+        if (start !== undefined) {
+          this.counters.pauseMs += performance.now() - start;
+        }
+        this.dispatchEvent(new Event('open'));
+      } finally {
+        for (const wake of this.waiters.splice(0)) wake();
+      }
     }
   }
 }

@@ -1,12 +1,14 @@
 // tests/store-build.test.ts — the store refuses a library whose stated build
 // differs from the qualified pin and patch set; the product library passes.
-import { assertThrows } from '@std/assert';
+import { assert, assertEquals, assertThrows } from '@std/assert';
 import {
   type BuildInfo,
   checkBuildInfo,
   EXPECTED_BUILD,
 } from '#engine/store/build.ts';
 import { openStore } from '#engine/store/index.ts';
+import { Turso } from '#engine/store/ffi.ts';
+import { ownershipPath } from '#engine/store/ownership.ts';
 
 function info(overrides: Partial<BuildInfo> = {}): BuildInfo {
   return {
@@ -41,6 +43,27 @@ Deno.test('store build: a mismatching rev or patch set is refused', () => {
   );
 });
 
+Deno.test('store build: reversing the qualified patch order is refused', () => {
+  const reversed = [...EXPECTED_BUILD.patches].reverse();
+  assert(reversed.length > 1, 'expected a dependent patch series');
+  assertThrows(
+    () => checkBuildInfo(info({ patches: reversed })),
+    Error,
+    'patches',
+  );
+});
+
+Deno.test('store build: shipped native library attests the ordered checkpoint series', async () => {
+  const ffi = new Turso('./.native/libturso_ffi.so');
+  try {
+    const build = await ffi.buildInfo();
+    assertEquals(build.patches, [...EXPECTED_BUILD.patches]);
+    checkBuildInfo(build);
+  } finally {
+    ffi.close();
+  }
+});
+
 Deno.test('store build: openStore accepts the built library', async () => {
   const dir = await Deno.makeTempDir();
   try {
@@ -54,5 +77,32 @@ Deno.test('store build: openStore accepts the built library', async () => {
     await store.close();
   } finally {
     await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('store build: checkpoint filesystem probe uses the native ABI', async () => {
+  const parent = await Deno.realPath(await Deno.makeTempDir());
+  const dir = parent + '/store';
+  await Deno.mkdir(dir);
+  const ffi = new Turso('./.native/libturso_ffi.so');
+  const owner = await ffi.lockStore(await ownershipPath(dir), dir);
+  try {
+    const plan = await ffi.checkpointFilesystem(owner);
+    if ('plan' in plan) {
+      assert(plan.bytes > 0);
+      assertEquals(await Array.fromAsync(Deno.readDir(dir)), []);
+      const probe = await ffi.checkpointFilesystem(owner, plan.plan);
+      assert('allocationUnit' in probe, JSON.stringify(probe));
+      assert(probe.allocationUnit > 0 && probe.allocationUnit <= plan.bytes);
+      assertEquals(typeof probe.inPlace, 'boolean');
+    } else {
+      assert('unavailable' in plan, JSON.stringify(plan));
+      assert(plan.unavailable.length > 0);
+    }
+    assertEquals(await Array.fromAsync(Deno.readDir(dir)), []);
+  } finally {
+    await ffi.unlockStore(owner);
+    ffi.close();
+    await Deno.remove(parent, { recursive: true });
   }
 });

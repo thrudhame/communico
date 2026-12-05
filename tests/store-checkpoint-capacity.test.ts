@@ -1,20 +1,25 @@
 import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
+import {
+  checkpointFilesystemReady,
+  probeCheckpointFilesystem,
+} from '#tests/helpers/checkpoint-filesystem.ts';
 import { assert } from '@std/assert';
 import { join } from '@std/path';
 
 for (const kind of ['early', 'main', 'peak']) {
-  Deno.test(`owned checkpoint capacity: ${kind}`, async () => {
+  Deno.test(`owned checkpoint capacity: ${kind}`, async (t) => {
     const directory = await Deno.makeTempDir({
       prefix: 'checkpoint-capacity-',
     });
-    const operation = kind === 'early' ? 'pwritev' : 'pwrite';
+    const operation = kind === 'early' ? 'pwritev' : 'backfill';
     const env: Record<string, string> = {};
     const decoder = new TextDecoder();
     try {
       // The preload compares its target with Linux's resolved /proc fd path.
-      const fixture = kind === 'peak'
-        ? directory
-        : await Deno.realPath(directory);
+      const fixture = join(await Deno.realPath(directory), 'store');
+      await Deno.mkdir(fixture);
+      const backend = await probeCheckpointFilesystem(fixture);
+      if (!await checkpointFilesystemReady(t, backend)) return;
       const database = join(fixture, 'data.db');
       const preload = join(fixture, 'enospc.so');
       const arm = join(fixture, 'arm');
