@@ -77,10 +77,7 @@ export async function openNative(
       // Closing the file settles canonical paths even when no grant ran.
       await capacity.initialize();
       try {
-        return await ffi.open(path, {
-          ...NO_GROWTH,
-          scratchRoot: capacity.nativeScratchRoot,
-        });
+        return await ffi.openExisting(path, capacity.nativeScratchRoot);
       } catch (error) {
         if (!(error instanceof StoreError && error.openNeedsAllocation)) {
           throw error;

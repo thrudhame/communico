@@ -251,11 +251,28 @@ Deno.test('facade capacity review: register only verified cache before recovery 
     await t.step(
       'physical exhaustion at native open reports pressure without cache deletion',
       async () => {
-        // Force the native open to need an inode, without discarding any WAL
+        // Model an existing file whose bootstrap needs allocation before
+        // a handle is exposed. An absent empty WAL no longer implies that.
+        // Keep the no-sidecar-on-refusal assertion without discarding any WAL
         // records. Restore the fixture for the clean-reopen case below.
         assertEquals((await Deno.stat(files.wal)).size, 0);
         await Deno.rename(files.wal, `${tls.dir}/saved-wal`);
+        const openExisting = Turso.prototype.openExisting;
         const open = Turso.prototype.open;
+        Turso.prototype.openExisting = function (path, scratchRoot) {
+          if (path === files.database) {
+            return Promise.reject(
+              new StoreError(
+                13,
+                'bootstrap needs allocation',
+                '',
+                undefined,
+                true,
+              ),
+            );
+          }
+          return openExisting.call(this, path, scratchRoot);
+        };
         Turso.prototype.open = function (path, ceiling) {
           if (path === files.database && ceiling?.creates) {
             return Promise.reject(
@@ -275,6 +292,7 @@ Deno.test('facade capacity review: register only verified cache before recovery 
           assertEquals(recovered, false);
           assertEquals((await Deno.stat(blobPath)).size, MiB);
         } finally {
+          Turso.prototype.openExisting = openExisting;
           Turso.prototype.open = open;
           await Deno.rename(`${tls.dir}/saved-wal`, files.wal);
         }
@@ -2931,7 +2949,7 @@ Deno.test('facade capacity: cold over-budget facade serves reads and refuses sig
     await writeConfig('edge', linkPort);
     edge = await facadeProcess(facadeConfig, 'facade: link/local admin ready');
     port = await edge.port('client');
-    assert((await Deno.stat(wal)).isFile, 'startup recreated the WAL');
+    await assertRejects(() => Deno.stat(wal), Deno.errors.NotFound);
     assertEquals(await read(), directory);
     const rejected = await call('PUT', path + 'retry', body);
     assertEquals(
@@ -2940,6 +2958,7 @@ Deno.test('facade capacity: cold over-budget facade serves reads and refuses sig
       'signed federation pressure must be retryable',
     );
     assertEquals(rejected.body.errcode, 'M_UNAVAILABLE');
+    await assertRejects(() => Deno.stat(wal), Deno.errors.NotFound);
     await t.step(
       'local status shows software budget exhaustion with physical space free',
       async () => {

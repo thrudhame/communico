@@ -168,10 +168,18 @@ Deno.test('managed native open: clean existing file does not book bootstrap spac
       await opened.close();
     }
     await Deno.remove(`${db.path}-wal`);
-    await assertRejects(
-      () => Db.open(ffi, db.path, MiB, undefined, noRoom),
-      StoragePressureError,
-    );
+    // An initialized database can replay its logical log without an empty WAL.
+    // The same zero budget still forbids an allocating operation.
+    const withoutWal = await Db.open(ffi, db.path, MiB, undefined, noRoom);
+    try {
+      assertEquals(await withoutWal.query('SELECT n FROM records'), [{ n: 7 }]);
+      await assertRejects(
+        () => withoutWal.execute('INSERT INTO records VALUES (8)'),
+        StoragePressureError,
+      );
+    } finally {
+      await withoutWal.close();
+    }
     await assertRejects(
       () => Deno.stat(`${db.path}-wal`),
       Deno.errors.NotFound,

@@ -986,14 +986,16 @@ can leave authoritative WAL. Status reports physical pressure as
 Cache eviction can make room for the retry. `checkpoint.unavailable` means the
 backend could not qualify for bounded maintenance; it never falls back to an
 unbounded checkpoint. The live reservation backend is currently Linux ext4.
-On cold startup, the facade can reclaim indexed
-cache only after it opens the database and verifies its identity and cache
-index (`capacity.coldStartReclamation`). A clean database can open without a
-growth reservation. If opening needs space it cannot reserve, startup fails
-with retryable storage pressure before the admin socket is available. Free
-space on the affected filesystem or increase the configured budget as
-appropriate, then retry. Do not delete database or WAL files. Confirmed data
-is not lost.
+On cold startup, a validated, initialized managed database can open for reads
+without a growth reservation, including when it needs to read committed data
+from WAL. Backfill can wait for space. The facade can reclaim indexed cache
+only after it opens the database and verifies its identity and cache index
+(`capacity.coldStartReclamation`). Fresh databases, migrations, and other
+startup writes still need space. If a required startup write cannot reserve
+space, startup fails with retryable storage pressure before the admin socket
+is available. Free space on the affected filesystem or increase the configured
+budget as appropriate, then retry. Do not delete database or recovery sidecar
+files.
 
 Native temporary files live in `.scratch` under the facade store.
 `capacity.scratch.currentBytes` is sampled on status reads.
