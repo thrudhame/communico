@@ -1,4 +1,8 @@
 import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
+import { Capacity } from '#engine/store/capacity.ts';
+import { Db } from '#engine/store/db.ts';
+import { Turso } from '#engine/store/ffi.ts';
+import { ownershipPath } from '#engine/store/ownership.ts';
 import { assert, assertEquals } from '@std/assert';
 import { join } from '@std/path';
 
@@ -40,6 +44,88 @@ Deno.test('checkpoint allocation trace preserves unaligned offsets and errno', (
       log: 4096,
     },
   ]);
+});
+
+Deno.test('tsp_checkpoint: dense overflow updates, index, deletion and drop survive reopen', async () => {
+  const work = await Deno.makeTempDir({ prefix: 'tsp-dense-' });
+  const root = join(work, 'store');
+  await Deno.mkdir(root);
+  const ffi = new Turso('./.native/libturso_ffi.so');
+  const capacity = new Capacity([root]);
+  let db: Db | undefined;
+  try {
+    const owner = await ffi.lockStore(await ownershipPath(root), root);
+    try {
+      await capacity.prepareCheckpointFilesystem(root, ffi, owner);
+      const path = join(root, 'data.db');
+      db = await Db.open(ffi, path, 65536, undefined, capacity);
+      await db.exec(
+        'CREATE TABLE kept (id INTEGER PRIMARY KEY, tag INTEGER, payload TEXT)',
+      );
+      await db.exec('CREATE INDEX kept_tag ON kept(tag)');
+      await db.exec('CREATE TABLE discarded (payload TEXT)');
+      await db.tx(async (conn) => {
+        for (let i = 0; i < 32; i++) {
+          await conn.execute('INSERT INTO kept VALUES (?, ?, ?)', [
+            i,
+            i,
+            'x'.repeat(8192),
+          ]);
+          await conn.execute('INSERT INTO discarded VALUES (?)', [
+            'z'.repeat(8192),
+          ]);
+        }
+      }, { mode: 'immediate' });
+      for (const prefix of ['a', 'b']) {
+        const before = db.gate.stats().completed;
+        await db.execute(
+          'UPDATE kept SET payload = ? || payload, tag = tag + 32',
+          [prefix],
+        );
+        assertEquals(db.gate.stats().completed, before + 1);
+      }
+      const before = db.gate.stats().completed;
+      await db.tx(async (conn) => {
+        await conn.exec('DELETE FROM kept WHERE tag < 80');
+        await conn.exec('DROP TABLE discarded');
+        await conn.exec("UPDATE kept SET payload = 'c' || payload");
+      }, { mode: 'immediate' });
+      assertEquals(db.gate.stats().completed, before + 1);
+      for (const sidecar of ['-wal', '-log']) {
+        assertEquals((await Deno.stat(path + sidecar)).size, 0);
+      }
+      await db.close();
+      db = await Db.open(ffi, path, 65536, undefined, capacity);
+      assertEquals(
+        await db.query(
+          'SELECT id, tag, payload FROM kept INDEXED BY kept_tag WHERE tag >= 64 ORDER BY tag',
+        ),
+        Array.from(
+          { length: 16 },
+          (_, i) => ({
+            id: i + 16,
+            tag: i + 80,
+            payload: 'cba' + 'x'.repeat(8192),
+          }),
+        ),
+      );
+      assertEquals(
+        await db.query(
+          "SELECT name FROM sqlite_schema WHERE name = 'discarded'",
+        ),
+        [],
+      );
+      assertEquals(await db.query('PRAGMA integrity_check'), [{
+        integrity_check: 'ok',
+      }]);
+    } finally {
+      await db?.close();
+      await ffi.unlockStore(owner);
+    }
+  } finally {
+    ffi.close();
+    await Deno.remove(work, { recursive: true });
+  }
 });
 
 for (const kind of ['sparse', 'early', 'authoritative'] as const) {

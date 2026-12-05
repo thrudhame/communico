@@ -676,7 +676,7 @@ index cb469c23766f3ec9dea5546498254bb2a1eb41f1..572196e1cb40eb58a0dba19b9824a5c4
          checkpoint.durable_txid_max_new = 5;
  
 diff --git a/core/mvcc/database/tests.rs b/core/mvcc/database/tests.rs
-index 04cfc4cd036bc8b001a29a616a9ff2161dbbd64a..d4f5c9e84e6059421289c642ca0904abc87cc1ab 100644
+index 04cfc4cd036bc8b001a29a616a9ff2161dbbd64a..844a1ff4e0a2f5e7fa3ddf0b450bdab0d05b7c42 100644
 --- a/core/mvcc/database/tests.rs
 +++ b/core/mvcc/database/tests.rs
 @@ -1659,12 +1659,15 @@ impl MvccTestDbNoConn {
@@ -696,7 +696,7 @@ index 04cfc4cd036bc8b001a29a616a9ff2161dbbd64a..d4f5c9e84e6059421289c642ca0904ab
          println!("path: {}", path.as_os_str().to_str().unwrap());
          let db = Database::open_file_with_flags(
              io,
-@@ -2540,6 +2543,749 @@ fn abandoned_journal_mode_checkpoint_releases_pager_transaction_and_lock() {
+@@ -2540,6 +2543,784 @@ fn abandoned_journal_mode_checkpoint_releases_pager_transaction_and_lock() {
      conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
  }
  
@@ -974,6 +974,7 @@ index 04cfc4cd036bc8b001a29a616a9ff2161dbbd64a..d4f5c9e84e6059421289c642ca0904ab
 +    main_reservation: std::sync::Mutex<Option<(Arc<dyn crate::io::File>, u64)>>,
 +    extend_main: AtomicBool,
 +    fail_backfill: AtomicBool,
++    fail_abort: AtomicBool,
 +    wal_path: Option<String>,
 +    wal_bytes_at_abort: AtomicU64,
 +}
@@ -1033,6 +1034,9 @@ index 04cfc4cd036bc8b001a29a616a9ff2161dbbd64a..d4f5c9e84e6059421289c642ca0904ab
 +
 +    fn abort_reservations(&self) -> Result<()> {
 +        self.aborted.store(true, Ordering::SeqCst);
++        if self.fail_abort.load(Ordering::SeqCst) {
++            return Err(LimboError::InternalError("injected reservation undo failure".into()));
++        }
 +        if let Some(path) = &self.wal_path {
 +            self.wal_bytes_at_abort
 +                .store(std::fs::metadata(path).unwrap().len(), Ordering::SeqCst);
@@ -1314,6 +1318,15 @@ index 04cfc4cd036bc8b001a29a616a9ff2161dbbd64a..d4f5c9e84e6059421289c642ca0904ab
 +
 +#[test]
 +fn tsp_checkpoint_before_db_sync_preserves_published_wal() {
++    checkpoint_published_wal(false);
++}
++
++#[test]
++fn tsp_checkpoint_existing_wal_undo_failure_fences_recovery() {
++    checkpoint_published_wal(true);
++}
++
++fn checkpoint_published_wal(fail_undo: bool) {
 +    let db = MvccTestDbNoConn::new_with_random_db();
 +    let conn = db.connect();
 +    conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
@@ -1364,6 +1377,28 @@ index 04cfc4cd036bc8b001a29a616a9ff2161dbbd64a..d4f5c9e84e6059421289c642ca0904ab
 +    let before_wal = std::fs::read(format!("{}-wal", db.path.as_ref().unwrap())).unwrap();
 +    let main_before = pager.db_file.size().unwrap();
 +    let log_before = log.size().unwrap();
++    if fail_undo {
++        let sibling = db.connect();
++        let lease = Arc::new(CheckpointProbeLease::default());
++        lease.extend_main.store(true, Ordering::SeqCst);
++        lease.fail_abort.store(true, Ordering::SeqCst);
++        let mut at_wal_sync = owned_truncate().with_checkpoint_lease(lease.clone()).unwrap();
++        while lease.backfill_reservations.load(Ordering::SeqCst) == 0 {
++            match at_wal_sync.step(&()).unwrap() {
++                TransitionResult::Io(io) => io.wait(pager.io.as_ref()).unwrap(),
++                TransitionResult::Continue => {}
++                TransitionResult::Done(_) => panic!("checkpoint did not reserve before WAL sync"),
++            }
++        }
++        assert_eq!(pager.db_file.size().unwrap(), main_before + 4096);
++        assert_eq!(lease.wal_bytes.load(Ordering::SeqCst), 0);
++        let err = at_wal_sync.cleanup_after_external_io_error(LimboError::Interrupt).unwrap_err();
++        assert!(matches!(err, LimboError::CheckpointFailed(reason) if reason.contains("injected reservation undo failure")));
++        assert_eq!(log.size().unwrap(), log_before);
++        assert_eq!(std::fs::read(format!("{}-wal", db.path.as_ref().unwrap())).unwrap(), before_wal);
++        assert!(matches!(sibling.execute("PRAGMA wal_checkpoint(TRUNCATE)"), Err(LimboError::CheckpointFailed(reason)) if reason.contains("reopen")));
++        return;
++    }
 +    let cancelled = Arc::new(CheckpointProbeLease::default());
 +    cancelled.extend_main.store(true, Ordering::SeqCst);
 +    let mut at_wal_sync = owned_truncate()
@@ -1983,7 +2018,7 @@ index 27aacd3c7d616e59005f51eb1343c754a28c34c7..2a53187d940027fd562d047570fbc97d
          group.add(&c);
      }
 diff --git a/core/storage/wal.rs b/core/storage/wal.rs
-index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdeff0342053 100644
+index cf8bc73892ffa8765efe4eac0194c35c4d08a053..6fb7fa24d4163df8528a824c8ba57d8562478149 100644
 --- a/core/storage/wal.rs
 +++ b/core/storage/wal.rs
 @@ -60,6 +60,36 @@ pub struct RollbackTo {
@@ -2177,7 +2212,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
          )
          .inspect_err(|e| {
              tracing::debug!("WAL checkpoint failed: {e}");
-@@ -4280,6 +4365,80 @@ impl Wal for WalFile {
+@@ -4280,6 +4365,85 @@ impl Wal for WalFile {
          }
      }
  
@@ -2232,7 +2267,12 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
 +    }
 +
 +    fn fence_checkpoint_recovery(&self) {
-+        turso_assert!(self.holds_write_lock());
++        // An existing-WAL backfill reserves under the checkpoint's writer
++        // guard, not a pager write transaction. Read0 is not writer ownership.
++        let guard = self.checkpoint_guard.read();
++        turso_assert!(
++            self.holds_write_lock() || matches!(*guard, Some(CheckpointLocks::Writer { .. }))
++        );
 +        self.with_shared(|shared| {
 +            shared
 +                .runtime
@@ -2258,7 +2298,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
      fn abort_checkpoint(&self) {
          let _ = self.checkpoint_guard.write().take();
          self.reset_internal_states();
-@@ -4402,7 +4561,32 @@ impl Wal for WalFile {
+@@ -4402,7 +4566,32 @@ impl Wal for WalFile {
          Ok(pages)
      }
  
@@ -2292,7 +2332,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
          if self.coordination.wal_is_initialized() {
              return Ok(None);
          }
-@@ -4417,6 +4601,9 @@ impl Wal for WalFile {
+@@ -4417,6 +4606,9 @@ impl Wal for WalFile {
  
          self.max_frame.store(0, Ordering::Release);
          let file = self.coordination.wal_file()?;
@@ -2302,7 +2342,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
          let mut group = CompletionGroup::new(|_| {});
          let _header_c =
              sqlite3_ondisk::begin_write_wal_header(file.as_ref(), &header, Some(&mut group))?;
-@@ -4642,7 +4829,12 @@ impl Wal for WalFile {
+@@ -4642,7 +4834,12 @@ impl Wal for WalFile {
      /// this method should only be used for cacheflush/spilling,
      /// the commit path should use prepare_frames + commit_prepared_frames instead,
      /// as it prevents prematurely modifing WAL state before durability is ensured.
@@ -2316,7 +2356,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
          turso_assert!(
              pages.len() <= IOV_MAX,
              "we limit number of iovecs to IOV_MAX"
-@@ -4716,14 +4908,9 @@ impl Wal for WalFile {
+@@ -4716,14 +4913,9 @@ impl Wal for WalFile {
          // publish nothing.
          let coordination = self.coordination.clone();
          let on_complete = move |res: Result<i32, CompletionError>| {
@@ -2333,7 +2373,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
  
              for (page, fid, _csum) in &page_frame_for_cb {
                  page.set_wal_tag(*fid, epoch);
-@@ -4731,9 +4918,12 @@ impl Wal for WalFile {
+@@ -4731,9 +4923,12 @@ impl Wal for WalFile {
              }
          };
  
@@ -2347,7 +2387,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
          let c = file.pwritev(start_off, iovecs, c)?;
  
          // Advance the connection-private write cursor (max_frame / rolling
-@@ -4929,6 +5119,7 @@ impl WalFile {
+@@ -4929,6 +5124,7 @@ impl WalFile {
          mode: CheckpointMode,
          lock_source: CheckpointLockSource,
          sync_mode: SyncMode,
@@ -2355,7 +2395,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
      ) -> IOResultOr<CheckpointResult> {
          loop {
              let state = self.ongoing_checkpoint.read().state.clone();
-@@ -4938,6 +5129,7 @@ impl WalFile {
+@@ -4938,6 +5134,7 @@ impl WalFile {
                  // so no other checkpointer can run. fsync WAL if there are unapplied frames.
                  // Decide the largest frame we are allowed to back‑fill.
                  CheckpointState::Start => {
@@ -2363,7 +2403,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
                      let snapshot = self.load_coordination_snapshot();
                      let max_frame = snapshot.max_frame;
                      let nbackfills = snapshot.nbackfills;
-@@ -4959,6 +5151,7 @@ impl WalFile {
+@@ -4959,6 +5156,7 @@ impl WalFile {
                      }
                      // acquire the appropriate exclusive locks depending on the checkpoint mode
                      self.acquire_proper_checkpoint_guard(mode, lock_source)?;
@@ -2371,7 +2411,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
                      let mut max_frame = self.determine_max_safe_checkpoint_frame();
                      let nbackfills = self.load_coordination_snapshot().nbackfills;
  
-@@ -5002,6 +5195,9 @@ impl WalFile {
+@@ -5002,6 +5200,9 @@ impl WalFile {
                      let mut to_checkpoint = self
                          .coordination
                          .iter_latest_frames(oc_min_frame, oc_max_frame);
@@ -2381,7 +2421,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
                      // sort by frame_id for read locality
                      to_checkpoint.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
                      // Every frame we are about to backfill must be durable in
-@@ -5119,6 +5315,9 @@ impl WalFile {
+@@ -5119,6 +5320,9 @@ impl WalFile {
                          let batch_map = ongoing_chkpt.pending_writes.take();
                          if !batch_map.is_empty() {
                              let new_write = InflightWriteBatch::new();
@@ -2391,7 +2431,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
                              nr_completions += write_pages_vectored(
                                  pager,
                                  batch_map,
-@@ -5159,7 +5358,7 @@ impl WalFile {
+@@ -5159,7 +5363,7 @@ impl WalFile {
                      let wal_checkpoint_backfilled =
                          wal_total_backfilled.saturating_sub(ongoing_chkpt.min_frame - 1);
  
@@ -2400,7 +2440,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
                          wal_max_frame,
                          wal_total_backfilled,
                          wal_checkpoint_backfilled,
-@@ -5177,7 +5376,11 @@ impl WalFile {
+@@ -5177,7 +5381,11 @@ impl WalFile {
                              "We must hold writer and checkpoint locks to restart the log",
                              { "checkpoint_guard": *self.checkpoint_guard.read() }
                          );
@@ -2413,7 +2453,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
                      }
                      ongoing_chkpt.state = CheckpointState::Finalize {
                          checkpoint_result: Some(checkpoint_result),
-@@ -5190,7 +5393,7 @@ impl WalFile {
+@@ -5190,7 +5398,7 @@ impl WalFile {
                      // This ensures data durability: if a crash occurs after WAL truncation
                      // but before DB sync, the data would be lost. By truncating the WAL
                      // only after the DB is safely synced, we guarantee recoverability.
@@ -2422,7 +2462,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
                          Self::unlock_after_restart(&self.coordination, None);
                      }
                      let mut checkpoint_result = {
-@@ -5340,6 +5543,12 @@ impl WalFile {
+@@ -5340,6 +5548,12 @@ impl WalFile {
          result: &mut CheckpointResult,
          sync_type: FileSyncType,
      ) -> IOResultOr<()> {
@@ -2435,7 +2475,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
          let file = self.coordination.prepare_truncate()?;
  
          if !result.wal_truncate_sent {
-@@ -5868,6 +6077,7 @@ impl WalFileShared {
+@@ -5868,6 +6082,7 @@ impl WalFileShared {
                  initialized: AtomicBool::new(wal_is_initialized),
              },
              runtime: WalSharedRuntime {
@@ -2443,7 +2483,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
                  frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
                  frame_cache_high_water: AtomicU64::new(0),
                  file: Some(file),
-@@ -5944,6 +6154,7 @@ impl WalFileShared {
+@@ -5944,6 +6159,7 @@ impl WalFileShared {
                  initialized: AtomicBool::new(false),
              },
              runtime: WalSharedRuntime {
@@ -2451,7 +2491,7 @@ index cf8bc73892ffa8765efe4eac0194c35c4d08a053..7cadfa153e3efcb4429d6cd0fa36bdef
                  frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
                  frame_cache_high_water: AtomicU64::new(0),
                  file: None,
-@@ -5986,6 +6197,7 @@ impl WalFileShared {
+@@ -5986,6 +6202,7 @@ impl WalFileShared {
                  initialized: AtomicBool::new(false),
              },
              runtime: WalSharedRuntime {

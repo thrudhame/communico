@@ -276,6 +276,7 @@ export class Capacity {
       const priorFailure = this.settlementFailure;
       try {
         const fresh = await this.inventory();
+        this.observeCheckpointStatus(fresh);
         scan.merge(fresh.ledger, changed);
         this.ledger = fresh.ledger;
         const reclaimable = new Map<string, number>();
@@ -290,11 +291,6 @@ export class Capacity {
             fresh.scratch.used(disk.device);
           disk.reclaimableBytes = reclaimable.get(disk.device) ?? 0;
           disk.protectedBytes = disk.usedBytes - disk.reclaimableBytes;
-          disk.reservedBytes =
-            (this.claimsByDevice.get(disk.device)?.bytes ?? 0) +
-            (this.checkpointActive?.device === disk.device
-              ? this.checkpointActive.bytes
-              : 0);
         }
         if (this.settlementFailure === priorFailure) {
           this.settlementFailure = undefined;
@@ -899,6 +895,14 @@ export class Capacity {
     return result;
   }
 
+  private reclaimAfterCheckpointPressure(wal: string, device: string): boolean {
+    const outcome = this.checkpointFailures.get(wal)?.outcome;
+    if (outcome !== 'full' && outcome !== 'refused') return false;
+    return this.reclaimable().some((entry) =>
+      entry.device === device && this.evict(entry)
+    );
+  }
+
   /** Never wait here: the file gate already has ordinary transactions paused. */
   async tryCheckpoint(path: string): Promise<CheckpointClaim | undefined> {
     // Never wait for a claim while its writer may be waiting on this file gate.
@@ -921,12 +925,7 @@ export class Capacity {
         const location = await ancestor(path);
         let space = await this.space(location);
         const device = active.device = String(space.device);
-        if (
-          this.checkpointFailures.get(wal)?.outcome === 'full' &&
-          this.reclaimable().some((entry) =>
-            entry.device === device && this.evict(entry)
-          )
-        ) {
+        if (this.reclaimAfterCheckpointPressure(wal, device)) {
           this.notifyRelease();
           space = await this.space(location);
         }
@@ -987,6 +986,44 @@ export class Capacity {
     }
   }
 
+  private observeCheckpointStatus(
+    { filesystems, ledger, scratch }: Awaited<
+      ReturnType<Capacity['inventory']>
+    >,
+  ): void {
+    // Sample all mutable checkpoint state after the asynchronous walk. Use
+    // the walk's raw allocation (before merging reserved paths) for overshoot.
+    const active = this.checkpointActive;
+    const byDevice = new Map(filesystems.map((disk) => [disk.device, disk]));
+    for (const disk of filesystems) {
+      const attempt = active?.device === disk.device ? active : undefined;
+      disk.reservedBytes = (this.claimsByDevice.get(disk.device)?.bytes ?? 0) +
+        (attempt?.bytes ?? 0);
+      disk.checkpoint.active = attempt !== undefined;
+      const used = typeof this.budget === 'number'
+        ? ledger.total + scratch.total
+        : ledger.used(disk.device) + scratch.used(disk.device);
+      const overshoot = attempt
+        ? Math.max(0, used - (disk.budgetBytes ?? Infinity))
+        : 0;
+      disk.checkpoint.overshootBytes = overshoot;
+      disk.checkpoint.peakOvershootBytes = Math.max(
+        attempt?.peakOvershootBytes ?? this.checkpointPeaks.get(disk.device) ??
+          0,
+        overshoot,
+      );
+    }
+    for (const [wal, { device, outcome }] of this.checkpointFailures) {
+      const disk = byDevice.get(device);
+      if (!disk) continue;
+      if (outcome === 'full') disk.filesystemFull = true;
+      if (outcome === 'refused') disk.checkpoint.refused = true;
+      if (outcome === 'unavailable') disk.checkpoint.unavailable = true;
+      // Already counted once in protectedBytes by the ordinary inventory.
+      disk.checkpoint.retainedWalBytes += allocated(wal);
+    }
+  }
+
   private async inventory(quotaPaths?: Map<FilesystemCapacity, string>) {
     const ledger = new CapacityLedger();
     const scratch = new CapacityLedger();
@@ -1012,11 +1049,9 @@ export class Capacity {
         quotaBackstop: false,
         filesystemFull: space.freeBytes === 0 || space.freeInodes === 0,
         checkpoint: {
-          active: this.checkpointActive?.device === device,
+          active: false,
           overshootBytes: 0,
-          peakOvershootBytes: this.checkpointActive?.device === device
-            ? this.checkpointActive.peakOvershootBytes
-            : this.checkpointPeaks.get(device) ?? 0,
+          peakOvershootBytes: 0,
           retainedWalBytes: 0,
           refused: false,
           unavailable: false,
@@ -1070,29 +1105,7 @@ export class Capacity {
       // not include the ancestor's existing data in the facade inventory.
       if (at.original === resolve(root)) await visit(at.path, disk, at.device);
     }
-    for (const [wal, { device, outcome }] of this.checkpointFailures) {
-      const disk = filesystems.get(device);
-      if (!disk) continue;
-      if (outcome === 'full') disk.filesystemFull = true;
-      if (outcome === 'refused') disk.checkpoint.refused = true;
-      if (outcome === 'unavailable') disk.checkpoint.unavailable = true;
-      // Already counted once in protectedBytes by the ordinary inventory.
-      disk.checkpoint.retainedWalBytes += await allocated(wal);
-    }
-    const disks = [...filesystems.values()];
-    for (const disk of disks) {
-      if (!disk.checkpoint.active) continue;
-      const used = typeof this.budget === 'number'
-        ? ledger.total + scratch.total
-        : ledger.used(disk.device) + scratch.used(disk.device);
-      const overshoot = Math.max(0, used - (disk.budgetBytes ?? Infinity));
-      disk.checkpoint.overshootBytes = overshoot;
-      disk.checkpoint.peakOvershootBytes = Math.max(
-        disk.checkpoint.peakOvershootBytes,
-        overshoot,
-      );
-    }
-    return { filesystems: disks, scratch, ledger };
+    return { filesystems: [...filesystems.values()], scratch, ledger };
   }
 
   async status(probeQuota?: QuotaProbe) {
@@ -1177,9 +1190,9 @@ async function ancestor(target: string) {
   }
 }
 
-async function allocated(path: string): Promise<number> {
+function allocated(path: string): number {
   try {
-    return Number((await lstat(path, { bigint: true })).blocks * 512n);
+    return Number(lstatSync(path, { bigint: true }).blocks * 512n);
   } catch (error) {
     if (missing(error)) return 0;
     throw error;

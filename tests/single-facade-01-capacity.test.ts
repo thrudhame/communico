@@ -1675,6 +1675,120 @@ Deno.test('facade capacity: cold room creation waits for a genuinely competing g
   }
 });
 
+Deno.test('facade capacity: checkpoint status observes settlement during inventory', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'checkpoint-status-' });
+  const capacity = new Capacity([root], MiB);
+  const blocked = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const readDir = Deno.readDir;
+  let status: ReturnType<Capacity['status']> | undefined;
+  try {
+    const db = root + '/data.db';
+    const checkpoint = await capacity.tryCheckpoint(db);
+    assert(checkpoint);
+    assert(checkpoint.bytes > 0);
+    Deno.readDir = async function* (path) {
+      if (path === root) {
+        blocked.resolve();
+        await resume.promise;
+      }
+      yield* readDir(path);
+    };
+    status = capacity.status();
+    await blocked.promise;
+    await Deno.writeTextFile(db, 'residual backing');
+    const residual = Number((await lstat(db, { bigint: true })).blocks * 512n);
+    assert(residual > 0);
+    checkpoint.observe(2 * MiB);
+    checkpoint.finish('refused');
+    resume.resolve();
+    const disk = (await status).filesystems[0];
+    assertEquals(disk.reservedBytes, 0);
+    assertEquals(
+      disk.checkpoint.active,
+      false,
+      'settled checkpoint is still active',
+    );
+    assertEquals(disk.checkpoint.refused, true);
+    assert(disk.checkpoint.peakOvershootBytes > 0);
+    assert(disk.protectedBytes >= residual);
+    const next = await capacity.tryCheckpoint(db);
+    assert(next);
+    assertEquals(next.bytes, checkpoint.bytes - residual);
+    next.finish();
+  } finally {
+    Deno.readDir = readDir;
+    resume.resolve();
+    await status?.catch(() => undefined);
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test('facade capacity: checkpoint pressure retries reclaim only eligible local cache', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'checkpoint-reclaim-' });
+  const store = root + '/store';
+  const media = root + '/media';
+  try {
+    await Deno.mkdir(store);
+    await Deno.mkdir(media);
+    const local = store + '/cache';
+    const remote = media + '/cache';
+    const db = store + '/data.db';
+    for (const file of [local, remote, db]) await Deno.writeTextFile(file, 'x');
+    let freeInodes = 1;
+    let freeBytes = 0;
+    const capacity = new Capacity([store, media], null, (path) => ({
+      totalBytes: MiB,
+      freeBytes: path.startsWith(store) ? freeBytes : MiB,
+      freeInodes: path.startsWith(store) ? freeInodes : 100,
+      blockSize: 4096,
+      device: path.startsWith(store) ? 1 : 2,
+    }));
+    const evicted: string[] = [];
+    let leased = false;
+    capacity.registerCacheBlob(local, {
+      accessedMs: 1,
+      unleased: () => !leased,
+      removed: () => {
+        evicted.push(local);
+        freeInodes++;
+        freeBytes += 4096;
+      },
+    });
+    capacity.registerCacheBlob(remote, {
+      accessedMs: 0,
+      unleased: () => true,
+      removed: () => evicted.push(remote),
+    });
+    const unavailable = await capacity.tryCheckpoint(db);
+    assert(unavailable);
+    unavailable.finish('unavailable');
+    const noReclaim = await capacity.tryCheckpoint(db);
+    assert(noReclaim);
+    assertEquals(evicted, []);
+    noReclaim.finish('refused');
+    leased = true;
+    freeInodes = 0;
+    assertEquals(await capacity.tryCheckpoint(db), undefined);
+    assertEquals(evicted, []);
+    leased = false;
+    const staging = await capacity.reserveStaging(media + '/staging', 4096);
+    try {
+      assertEquals(await capacity.tryCheckpoint(db), undefined);
+      assertEquals(evicted, []);
+    } finally {
+      staging.release();
+    }
+    const retried = await capacity.tryCheckpoint(db);
+    assert(retried, 'checkpoint did not retry after reclaiming a local inode');
+    assertEquals(retried.bytes, 4096);
+    assertEquals(evicted, [local]);
+    retried.finish('completed');
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test('facade capacity: outstanding claims fence concurrent staging and checkpoints', async () => {
   const root = await Deno.makeTempDir({ prefix: 'capacity-claims-' });
   const store = root + '/store';

@@ -13,7 +13,7 @@ export const EXPECTED_BUILD = {
   tursoRev: '607bff9fd0e547a25a97b3bf06e83bcc5d99d53c',
   patches: [
     'b43a81770cea76ced953309175aef06027d65cde27b2e09aeff48d352fb2012d',
-    '40d42aa736bbd2d891e0f996838f940ee82bfeb64cc216c11d85a88942a652ce',
+    'e3687866abd87551b2d24e93d9a9aade673c6e6cadc37819ca4c7929a58b75ed',
   ],
 } as const;
 

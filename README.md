@@ -978,7 +978,9 @@ Managed checkpoints use a separate claim on the available device space and
 configured budget. `checkpoint.refused` means the claim could not cover the
 attempt, not that a write hit kernel ENOSPC. The file gate defers the retry
 without undoing the transaction that triggered maintenance. Unpublished WAL
-allocations are reclaimed; after WAL publication a backfill or sync failure
+allocations are reclaimed. Ext4 may retain extent-tree metadata for the
+original file mappings after the attempt's data blocks are released; those
+blocks stay charged to the measured file allocation. After WAL publication a backfill or sync failure
 can leave authoritative WAL. Status reports physical pressure as
 `filesystemFull` and counts measured `checkpoint.retainedWalBytes` as protected.
 Cache eviction can make room for the retry. `checkpoint.unavailable` means the

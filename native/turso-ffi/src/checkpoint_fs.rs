@@ -369,6 +369,8 @@ impl LiveReservation {
         Ok(())
     }
 
+    // Restore data coverage and EOF, not ext4's internal tree shape. A live
+    // metadata leaf can survive punching; the caller measures actual blocks.
     pub(crate) fn rollback(&mut self) -> io::Result<()> {
         if self.attempted.is_empty() && !self.tail && !self.needs_sync {
             return Ok(());
@@ -674,15 +676,23 @@ pub(crate) fn guard_shrink_to_entry(file: &File, entry_eof: u64, fs_block: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
 
     struct Root(PathBuf);
 
     impl Root {
         fn new(name: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("tsp-{name}-{}", std::process::id()));
-            fs::create_dir(&root).unwrap();
-            Self(root)
+            let root = std::env::temp_dir().join(format!("tsp-{name}-XXXXXX"));
+            let mut template = std::ffi::CString::new(root.as_os_str().as_bytes())
+                .unwrap()
+                .into_bytes_with_nul();
+            // mkdtemp exclusively creates a private directory and rewrites
+            // the suffix in the supplied writable, NUL-terminated buffer.
+            let created = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+            assert!(!created.is_null(), "{}", io::Error::last_os_error());
+            template.pop();
+            Self(std::ffi::OsString::from_vec(template).into())
         }
     }
 
@@ -694,6 +704,64 @@ mod tests {
 
     fn run_probe(path: &Path) -> io::Result<Probe> {
         probe_checkpoint_directory(path, checkpoint_probe_plan(path)?)
+    }
+
+    #[test]
+    fn tsp_checkpoint_test_roots_do_not_reuse_an_existing_name() {
+        let first = Root::new("same-name");
+        let marker = first.0.join("keep");
+        fs::write(&marker, b"first").unwrap();
+        let second = Root::new("same-name");
+        assert_ne!(first.0, second.0);
+        let second_path = second.0.clone();
+        drop(second);
+        assert!(!second_path.exists());
+        assert_eq!(fs::read(marker).unwrap(), b"first");
+    }
+
+    #[test]
+    fn tsp_checkpoint_rollback_preserves_data_when_ext4_retains_tree_metadata() {
+        let root = Root::new("extent-metadata");
+        let file = Arc::new(open_probe(&directory(&root.0).unwrap()).unwrap());
+        let block = filesystem_block(&statfs(&file).unwrap()).unwrap();
+        let capability = run_probe(&root.0).unwrap().capability.unwrap().filesystem;
+        let stride = 2 * capability.cluster;
+        let eof = 6 * stride;
+        for n in 0..4 {
+            file.write_all_at(&[n as u8 + 1], n * stride).unwrap();
+        }
+        file.set_len(eof).unwrap();
+        file.sync_all().unwrap();
+        let entry = file.metadata().unwrap().blocks();
+        let mut backing = LiveReservation::new(file.clone(), capability).unwrap();
+        let hole = 4 * stride..4 * stride + block;
+        let mut admitted = false;
+        let error = backing
+            .reserve(&[hole.clone(), 5 * stride..5 * stride + block], |_, _| {
+                if std::mem::replace(&mut admitted, true) {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let reserved = file.metadata().unwrap().blocks();
+        backing.rollback().unwrap();
+        let settled = file.metadata().unwrap();
+        eprintln!(
+            "extent tree: {entry} -> {reserved} -> {} sectors",
+            settled.blocks()
+        );
+        assert!(reserved > entry);
+        assert!(settled.blocks() < reserved);
+        assert_eq!(settled.len(), eof);
+        assert_eq!(live_holes(&file, hole.clone(), block).unwrap(), vec![hole]);
+        for n in 0..4 {
+            let mut value = [0];
+            file.read_exact_at(&mut value, n * stride).unwrap();
+            assert_eq!(value, [n as u8 + 1]);
+        }
     }
 
     #[test]
