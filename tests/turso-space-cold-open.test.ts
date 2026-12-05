@@ -34,25 +34,29 @@ Deno.test('tsp_cold_open_receipts_require_exact_rows_and_payloads', () => {
   );
 });
 
-Deno.test('tsp_cold_open_pending_checkpoint_retries_below_log_threshold', async () => {
+Deno.test('tsp_cold_open_pending_checkpoint_waits_for_commit_below_log_threshold', async () => {
   const dir = await Deno.makeTempDir();
   const files = databaseFiles(dir);
   try {
     await Deno.writeFile(files.log, new Uint8Array());
     let attempts = 0;
-    const gate = new Gate(files.database, 64, (started) => {
+    const gate = new Gate(files.database, 64, function checkpoint(started) {
       if (++attempts === 1) return Promise.resolve(undefined);
       started();
       return Promise.resolve([{ busy: 0 }]);
     });
     gate.requireCheckpoint();
-    for (const completed of [0, 1, 1]) {
+    assertEquals(attempts, 0, 'marking recovery must not start a checkpoint');
+    await gate.enter();
+    await gate.leave(false);
+    assertEquals(attempts, 0, 'leaving without a commit must not start one');
+    for (const [expectedAttempts, completed] of [[1, 0], [2, 1], [2, 1]]) {
       await gate.enter();
       await gate.leave(true);
+      assertEquals(attempts, expectedAttempts);
       assertEquals(gate.stats().completed, completed);
       assertEquals(gate.stats().closed, false);
     }
-    assertEquals(attempts, 2);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

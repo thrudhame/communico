@@ -1327,15 +1327,19 @@ only synchronous metadata changes. Per-file reservations serialize opening,
 initialization and detached closing without holding that queue; identity listing
 retains physical incarnations while reading outside it. Shutdown drains accepted
 listings, reservations, leases and retention before native lifetime ends.
-At the configured log threshold (default 4,120,000 bytes), or when an open
-finds a committed recovery WAL, the file gate pauses admission, drains active
-transactions and attempts a capacity-owned checkpoint before reopening
-admission. A deferred attempt leaves the recovery WAL in place for later
-maintenance. Checkpoint failures are diagnosed separately from already
-committed transactions.
+Opening with a committed recovery WAL marks checkpoint work as pending; it
+does not attempt a checkpoint. After a transaction commits (including a
+read-only transaction), the file gate checks for pending work or a logical log
+at or above the configured threshold (default 4,120,000 bytes). When a
+checkpoint is eligible, the gate pauses admission, drains active transactions
+and attempts a capacity-owned checkpoint before reopening admission. A
+deferred attempt leaves the recovery WAL in place for later maintenance.
+Checkpoint failures are diagnosed separately from already committed
+transactions.
 (`api/engine/store/index.ts:88-105`, `api/engine/store/pool.ts:118-154`,
-`api/engine/store/pool.ts:250-300`, `api/engine/store/gate.ts:59-83`,
-`api/engine/store/gate.ts:102-142`, `defaults/communico.toml:28-42`)
+`api/engine/store/pool.ts:250-300`, `api/engine/store/db.ts:489-514`,
+`api/engine/store/gate.ts:68-79`, `api/engine/store/gate.ts:97-134`,
+`defaults/communico.toml:28-42`)
 
 Write conflicts retry the entire transaction after rollback, with bounded
 jittered backoff; other errors propagate. Transaction bodies must use only
