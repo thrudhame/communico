@@ -56,6 +56,32 @@ Deno.test('checkpoint allocation trace rejects a missing byte count', () => {
   assertThrows(() => allocationTrace('pwritev wal 32 4120 -1 28  512 4096\n'));
 });
 
+function checkpointFault(
+  records: readonly Allocation[],
+  file: string,
+  operation: string,
+): Allocation | undefined {
+  return records.find((row) =>
+    row.file === file && row.operation === operation && row.result === -1 &&
+    row.errno === 28
+  );
+}
+
+Deno.test('checkpoint allocation trace requires the selected failed operation', () => {
+  const records = allocationTrace([
+    'truncate wal 0 0 -1 28 4096 512 4096',
+    'pwritev wal 32 4120 4120 28 4096 512 4096',
+    'pwrite db 0 4096 -1 28 4096 512 4096',
+    'pwritev wal 32 4120 -1 28 4096 512 4096',
+  ].join('\n'));
+  assertEquals(checkpointFault(records, 'wal', 'pwritev'), records[3]);
+  assertEquals(
+    checkpointFault(records.slice(0, 3), 'wal', 'pwritev'),
+    undefined,
+  );
+  assertEquals(checkpointFault(records, 'db', 'pwrite'), records[2]);
+});
+
 async function withCheckpointOwner(
   prefix: string,
   run: (root: string, ffi: Turso, owner: number) => Promise<void>,
@@ -486,6 +512,19 @@ for (const kind of ['sparse', 'early', 'authoritative'] as const) {
       const backend = await probeCheckpointFilesystem(store);
       if (!await checkpointFilesystemReady(t, backend)) return;
       const database = join(store, 'data.db');
+      const fault = kind === 'sparse' ? undefined : kind === 'early'
+        ? {
+          file: 'wal',
+          operation: 'pwritev',
+          injection: 'pwritev',
+          path: `${database}-wal`,
+        }
+        : {
+          file: 'db',
+          operation: 'pwrite',
+          injection: 'backfill',
+          path: database,
+        };
       const trace = join(root, 'trace');
       const arm = join(root, 'arm');
       const preload = join(root, 'enospc.so');
@@ -517,13 +556,9 @@ for (const kind of ['sparse', 'early', 'authoritative'] as const) {
           CHECKPOINT_TRACE: trace,
           CHECKPOINT_TRACE_DB: database,
           CHECKPOINT_FAULT_ARM: arm,
-          ...(kind === 'sparse' ? {} : {
-            CHECKPOINT_FAULT_PATH: kind === 'early'
-              ? `${database}-wal`
-              : database,
-            CHECKPOINT_FAULT_OPERATION: kind === 'early'
-              ? 'pwritev'
-              : 'backfill',
+          ...(!fault ? {} : {
+            CHECKPOINT_FAULT_PATH: fault.path,
+            CHECKPOINT_FAULT_OPERATION: fault.injection,
           }),
         },
       }).output();
@@ -540,9 +575,11 @@ for (const kind of ['sparse', 'early', 'authoritative'] as const) {
         ...records.map(({ db, wal, log }) => db + wal + log + otherBytes),
       );
       // Keep the first forbidden allocation / failing range in the receipt.
-      const witness = records.find((row) =>
-        row.errno === 28 || row.db + row.wal + row.log + otherBytes > budget
-      );
+      const witness = fault
+        ? checkpointFault(records, fault.file, fault.operation)
+        : records.find((row) =>
+          row.errno === 28 || row.db + row.wal + row.log + otherBytes > budget
+        );
       console.log(
         JSON.stringify({
           kind,
@@ -553,16 +590,20 @@ for (const kind of ['sparse', 'early', 'authoritative'] as const) {
           witness,
         }),
       );
-      if (kind === 'sparse') {
+      if (!fault) {
         assert(
           peak <= budget,
           `sparse spill exceeded checkpoint capacity: peak=${peak} budget=${budget}`,
         );
       } else {
-        const file = kind === 'early' ? 'wal' : 'db';
         assert(
-          records.some((row) => row.file === file && row.errno === 28),
-          `no ENOSPC on ${file}`,
+          witness,
+          `no failed ${fault.operation} with ENOSPC on ${fault.file}`,
+        );
+        assert(
+          diagnostics.includes(
+            `injected ENOSPC: ${fault.injection} ${fault.path}\n`,
+          ),
         );
         assertEquals(
           reportedWal,
