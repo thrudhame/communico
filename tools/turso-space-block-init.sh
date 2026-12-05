@@ -48,12 +48,19 @@ run_guest() {
   test "$proof" != "$data"
   test "$(blockdev --getsize64 "$data")" -eq $((64 * 1024 * 1024))
   mount -t ext4 -o nodiscard "$proof" /proof
-  format_fixture
-  test "$(stat -c %d /fixture)" != "$(stat -c %d /proof)"
   echo "TSP target=$data extent=$(blockdev --getsize64 "$data") proof=$proof dm-log-writes=loaded"
   chown 1000:1000 /proof/t /proof/out
   export TMPDIR=/proof/t DENO_DIR=/proof/t/deno TURSO_TMPDIR=/proof/t
   export HOME=/proof/t NO_COLOR=1
+  if grep -qw tsp_mode=replay /proc/cmdline; then
+    (cd /proof && sha256sum -c inputs.sha256)
+    /bin/python3 -B /replay.py "$data" "$(get_disk tsp-log)" "$(get_disk tsp-replay)" "$(get_disk tsp-cow)"
+    sync
+    umount /proof
+    return
+  fi
+  format_fixture
+  test "$(stat -c %d /fixture)" != "$(stat -c %d /proof)"
   case "$(cat /proc/cmdline)" in
     *tsp_mode=preflight*) preflight ;;
     *tsp_mode=full*) full ;;

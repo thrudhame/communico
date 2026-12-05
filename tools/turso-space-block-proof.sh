@@ -38,7 +38,7 @@ stage_initrd() {
   install -m 755 "$(command -v busybox)" "$initrd/bin/busybox"
   local applet
   for applet in sh mount umount poweroff sync hostname mkdir ls cat grep awk \
-    stat blockdev rm mv touch chown sha256sum; do
+    stat blockdev rm mv touch chown sha256sum dd; do
     ln -s busybox "$initrd/bin/$applet"
   done
   stage_executable mke2fs sbin/mke2fs
@@ -49,9 +49,17 @@ stage_initrd() {
   stage_executable kmod sbin/kmod
   ln -s kmod "$initrd/sbin/modprobe"
   install -m 644 /etc/mke2fs.conf "$initrd/etc/mke2fs.conf"
-  if [[ $mode = full ]]; then
+  if [[ $mode = full || $mode = replay ]]; then
     stage_libraries "$(command -v deno)"
     stage_libraries "$library"
+  fi
+  if [[ $mode = replay ]]; then
+    local stdlib
+    stdlib=$(python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
+    stage_executable python3 bin/python3
+    mkdir -p "$initrd/$(dirname -- "$stdlib")"
+    cp -a "$stdlib" "$initrd/$stdlib"
+    install -m 644 tools/turso-space-block-replay.py "$initrd/replay.py"
   fi
   mkdir -p "$initrd/lib/modules"
   cp -a "$root/kernel/usr/lib/modules/$release" "$initrd/lib/modules/"
@@ -66,7 +74,7 @@ stage_initrd() {
 stage_proof_disk() {
   local stage=$run/stage
   mkdir -p "$stage/t" "$stage/out"
-  if [[ $mode = full ]]; then
+  if [[ $mode = full || $mode = replay ]]; then
     install -m 755 "$(command -v deno)" "$stage/deno"
     install -m 644 "$library" "$stage/libturso_ffi.so"
     gcc -Wall -Wextra -Werror -O2 -DTSP_TEST_BARRIER \
@@ -82,17 +90,25 @@ stage_proof_disk() {
 
 run_vm() {
   local serial=$run/serial.log
-  [[ $(stat -c %h "$run/fixture.img") = 1 && $(stat -c %h "$run/proof.img") = 1 ]] || die 'disk image is linked'
-  [[ $(stat -c %d:%i "$run/fixture.img") != "$(stat -c %d:%i "$run/proof.img")" ]] || die 'disk identities collide'
+  local disk image identity
+  local -a disks=(proof fixture) drives=()
+  local -A seen=()
+  if [[ $mode = replay ]]; then disks+=(log replay cow); fi
+  for disk in "${disks[@]}"; do
+    image=$run/$disk.img
+    [[ -f $image && ! -L $image && -O $image && $(stat -c %h "$image") = 1 ]] || die 'disk image is not private'
+    identity=$(stat -c %d:%i "$image")
+    [[ ! ${seen[$identity]+x} ]] || die 'disk identities collide'
+    seen[$identity]=1
+    drives+=(-drive "if=none,format=raw,id=$disk,file=$image,cache=writeback"
+      -device "virtio-blk-pci,drive=$disk,serial=tsp-$disk")
+  done
   qemu-system-x86_64 -name tsp-block -nodefaults -no-user-config -no-reboot \
     -machine q35,accel=tcg -cpu max -smp 2 -m 768 -nic none \
     -display none -monitor none -serial "file:$serial" \
     -kernel "$kernel" -initrd "$run/initrd.gz" \
     -append "console=ttyS0 quiet panic=-1 hostname=tsp-block tsp_mode=$mode" \
-    -drive "if=none,format=raw,id=proof,file=$run/proof.img,cache=writeback" \
-    -device virtio-blk-pci,drive=proof,serial=tsp-proof \
-    -drive "if=none,format=raw,id=fixture,file=$run/fixture.img,cache=writeback" \
-    -device virtio-blk-pci,drive=fixture,serial=tsp-fixture || return
+    "${drives[@]}" || return
   mkdir "$run/out" || return
   debugfs -R "rdump /out $run/out" "$run/proof.img" > "$run/extract.log" 2>&1 || return
   tr -d '\r' < "$serial" > "$run/serial.txt" || return
@@ -101,7 +117,7 @@ run_vm() {
 }
 
 main() {
-  [[ $# -ge 2 ]] || die "usage: $0 preflight BLOCK | full BLOCK LIB checkpoint"
+  [[ $# -ge 2 ]] || die "usage: $0 preflight BLOCK | {full,replay} BLOCK LIB checkpoint"
   local mode=$1 root workspace run initrd kernel library=''
   local release=6.12.117+deb13-amd64
   root=$(realpath -e -- "$2")
@@ -109,7 +125,7 @@ main() {
   check_environment "$@"
   case "$mode:$#" in
     preflight:2) ;;
-    full:4)
+    full:4|replay:4)
       [[ $4 = checkpoint ]] || die 'expected checkpoint workload'
       [[ -f $root/preflight.ok ]] || die 'run preflight first'
       library=$(realpath -e -- "$3")
@@ -119,14 +135,23 @@ main() {
   esac
   kernel=$root/kernel/boot/vmlinuz-$release
   [[ -f $kernel && -d $root/kernel/usr/lib/modules/$release ]] || die 'missing extracted pinned kernel'
-  local avail unit
+  local avail unit required=$((224 + 64 + 64))
+  if [[ $mode = replay ]]; then
+    command -v python3 >/dev/null || die 'missing python3'
+    required=$((required + 128 + 2 * 64 + 48))
+  fi
   read -r avail unit < <(stat -f -c '%a %S' "$root")
   # Require space for both private images at their apparent size, plus initrd and extracted logs.
-  ((avail * unit > (224 + 64 + 64) * 1024 * 1024)) || die 'not enough space for owned images'
+  ((avail * unit > required * 1024 * 1024)) || die 'not enough space for owned images'
   run=$(mktemp -d "$root/$mode.XXXXXX")
   initrd=$run/init
   printf 'TSP run=%s mode=%s\n' "$run" "$mode"
   truncate -s 64M "$run/fixture.img"
+  if [[ $mode = replay ]]; then
+    python3 -B tools/turso-space-block-replay-test.py
+    truncate -s 128M "$run/log.img"
+    truncate -s 64M "$run/replay.img" "$run/cow.img"
+  fi
   stage_initrd
   stage_proof_disk
   if run_vm; then

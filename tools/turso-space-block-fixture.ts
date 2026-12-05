@@ -20,6 +20,8 @@ const rows = 'SELECT id,length(payload) AS n FROM receipts ORDER BY id';
 
 async function withDatabase(
   body: (db: Db, capacity: Capacity) => Promise<void>,
+  threshold = 128 * 1024,
+  allocatingRecovery = false,
 ) {
   const ffi = new Turso('/proof/libturso_ffi.so');
   try {
@@ -34,9 +36,9 @@ async function withDatabase(
       const db = await Db.open(
         ffi,
         files.database,
-        128 * 1024,
+        threshold,
         undefined,
-        capacity,
+        allocatingRecovery ? undefined : capacity,
       );
       try {
         await body(db, capacity);
@@ -65,11 +67,113 @@ async function cold() {
   });
 }
 
-function ackRows() {
+function ackRows(values: unknown = expected) {
   using file = Deno.openSync(ackPath, { createNew: true, write: true });
-  let data = new TextEncoder().encode(JSON.stringify(expected));
+  let data = new TextEncoder().encode(JSON.stringify(values));
   while (data.length) data = data.subarray(file.writeSync(data));
   file.syncSync();
+}
+
+const replaySeedRow = { id: 0, payload: 'seed' };
+const replayRows = 'SELECT id,payload FROM receipts ORDER BY id';
+
+async function replaySeed() {
+  await withDatabase(async (db) => {
+    await db.exec(
+      'CREATE TABLE receipts(id INTEGER PRIMARY KEY, payload TEXT)',
+    );
+    assertEquals(await db.execute("INSERT INTO receipts VALUES(0, 'seed')"), 1);
+    assertEquals((await stat(files.log)).size, 0);
+    assertEquals((await stat(files.wal)).size, 0);
+  }, 1);
+}
+
+async function replayRecord() {
+  const marks = Deno.dlopen('/proof/barrier.so', {
+    tsp_mark: { parameters: ['buffer'], result: 'void' },
+  });
+  function mark(name: string) {
+    marks.symbols.tsp_mark(new TextEncoder().encode(`${name}\0`));
+  }
+  try {
+    await withDatabase(async (db) => {
+      const release = await db.gate.retain();
+      try {
+        // Turso clamps its cache to at least 200 pages. These 128 overflow
+        // records exceed that floor and force a real spill, even at cache=64.
+        await db.exec('PRAGMA cache_size=64');
+        mark('before-ack');
+        await db.tx(async (conn) => {
+          assertEquals(
+            await conn.execute(
+              "UPDATE receipts SET payload=payload||'+one' WHERE id=0",
+            ),
+            1,
+          );
+          assertEquals(
+            await conn.execute(
+              'WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<128) ' +
+                "INSERT INTO receipts SELECT id, replace(hex(zeroblob(3200)), '00', 'AB')||id FROM ids",
+            ),
+            128,
+          );
+        });
+        const payload = 'AB'.repeat(3200);
+        const acks = [
+          { id: 0, payload: 'seed+one' },
+          ...expected.map(({ id }) => ({ id, payload: payload + id })),
+        ];
+        ackRows(acks);
+        mark('ack');
+      } finally {
+        release();
+      }
+      mark('checkpoint-start');
+      const completed = db.gate.stats().completed;
+      await db.query('SELECT 1');
+      mark('checkpoint-end');
+      assertEquals(db.gate.stats().completed, completed + 1);
+      assertEquals((await stat(files.wal)).size, 0);
+      assertEquals((await stat(files.log)).size, 0);
+    });
+  } finally {
+    marks.close();
+  }
+}
+
+async function replayVerify(acked: boolean) {
+  // PR 1 proves persistence with the existing allocating recovery path. Managed
+  // zero-growth recovery at these committed-WAL cuts is the separate PR 2 gate.
+  const acks = acked
+    ? JSON.parse(await Deno.readTextFile(ackPath))
+    : [replaySeedRow];
+  await withDatabase(
+    async (db) => {
+      const release = await db.gate.retain();
+      try {
+        const rows = await db.query(replayRows);
+        // A lost write must be detected by the actual SQL read, not by an open,
+        // ABI or integrity failure. Avoid printing megabytes of fixture payload.
+        assertEquals(rows.length, acks.length, 'ACK_LOST replay durable write');
+        for (const [index, actual] of rows.entries()) {
+          assertEquals(actual.id, acks[index].id);
+          assert(
+            actual.payload === acks[index].payload,
+            `ACK payload differs for row ${index}`,
+          );
+        }
+        assertEquals(
+          Object.values((await db.query('PRAGMA integrity_check'))[0]),
+          ['ok'],
+        );
+        console.log(`TSP ACKs=${rows.length} integrity=ok`);
+      } finally {
+        release();
+      }
+    },
+    128 * 1024,
+    true,
+  );
 }
 
 async function underPressure(coldCut: boolean) {
@@ -152,6 +256,18 @@ switch (Deno.args[0]) {
     break;
   case 'cold':
     await cold();
+    break;
+  case 'replay-seed':
+    await replaySeed();
+    break;
+  case 'replay-record':
+    await replayRecord();
+    break;
+  case 'replay-verify-seed':
+    await replayVerify(false);
+    break;
+  case 'replay-verify-acked':
+    await replayVerify(true);
     break;
   default:
     throw new Error('unknown block fixture mode');
