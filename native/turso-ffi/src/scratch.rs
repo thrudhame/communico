@@ -233,6 +233,14 @@ impl Owner {
         self: &Arc<Self>,
         pin: impl FnOnce(&Path) -> io::Result<File>,
     ) -> Result<ScratchDirectory> {
+        self.create_with_observation(pin, |path| fs::symlink_metadata(path))
+    }
+
+    fn create_with_observation(
+        self: &Arc<Self>,
+        pin: impl FnOnce(&Path) -> io::Result<File>,
+        observe: impl FnOnce(&Path) -> io::Result<Metadata>,
+    ) -> Result<ScratchDirectory> {
         let mut created = None;
         let subtree = with_mutation(|| {
             let bound = self.bound(|fs| fs.scratch_create_bound(true))?;
@@ -255,14 +263,33 @@ impl Owner {
                         }
                     };
                     delta.inodes += 1;
-                    created = Some((anchored, None));
-                    Ok(self.path.join(name))
+                    created = Some((anchored.clone(), None));
+                    let pinned = pin(&anchored)?;
+                    let metadata = pinned.metadata()?;
+                    if !metadata.is_dir() {
+                        return Err(changed());
+                    }
+                    let expected = identity(&metadata);
+                    // Keep the descriptor's identity and block count even
+                    // if the pathname cannot be observed for handoff.
+                    created = Some((anchored.clone(), Some(metadata)));
+                    if identity(&observe(&anchored)?) != expected {
+                        return Err(changed());
+                    }
+                    Ok((self.path.join(name), pinned))
                 })();
                 let sampled = (|| {
                     if let Some((anchored, entry)) = &mut created {
-                        let metadata = fs::symlink_metadata(anchored)?;
-                        delta.scratch = bytes(&metadata);
-                        *entry = Some(metadata);
+                        if entry.is_none() {
+                            // A failed pin can still leave a known directory
+                            // that must be charged and then removed.
+                            let metadata = fs::symlink_metadata(anchored)?;
+                            if !metadata.is_dir() {
+                                return Err(changed());
+                            }
+                            *entry = Some(metadata);
+                        }
+                        delta.scratch = bytes(entry.as_ref().expect("observed scratch directory"));
                     }
                     if let Some(before) = before {
                         delta.root = bytes(&self.root.metadata()?) - before;
@@ -276,19 +303,7 @@ impl Owner {
         let Some((anchored, Some(entry))) = created else {
             return Err(subtree.expect_err("successful scratch mkdir records its entry"));
         };
-        let pinned = subtree.and_then(|path| {
-            let pinned = pin(&anchored).map_err(|e| io_error(e, "pin scratch directory"))?;
-            if identity(
-                &pinned
-                    .metadata()
-                    .map_err(|e| io_error(e, "pin scratch identity"))?,
-            ) != identity(&entry)
-            {
-                return Err(io_error(changed(), "pin scratch identity"));
-            }
-            Ok((path, pinned))
-        });
-        let (path, pinned) = match pinned {
+        let (path, pinned) = match subtree {
             Ok(pair) => pair,
             Err(error) => {
                 self.remove_subtree(&anchored, identity(&entry), None);
@@ -1197,6 +1212,16 @@ mod tests {
         drop(file);
         drop(scratch);
         assert_eq!(events.live(), (0, 0));
+    }
+
+    #[test]
+    fn tsp_scratch_failed_first_child_observation_releases_created_directory() {
+        let (root, scratch, _) = fixture("scratch-first-observation");
+        let result = scratch.create_with_observation(directory, |_| {
+            Err(io::Error::other("first scratch path observation failed"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
     }
 
     #[test]

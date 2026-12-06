@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { Capacity, type CapacityProbe } from '#engine/store/capacity.ts';
+import { Turso } from '#engine/store/ffi.ts';
 import { StoragePressureError } from '#engine/store/pressure.ts';
 import { withStorageHold } from '#engine/store/holds.ts';
 
@@ -566,5 +567,81 @@ Deno.test('status reports scratch and filesystem usage from one turn', async fun
     }
     onSample = undefined;
     assertEquals((await capacity.status()).scratch.currentBytes, live);
+  });
+});
+
+Deno.test('a fitting ordinary grant completes while async scratch samples keep changing', async function fittingGrantSurvivesChurn() {
+  await withScratchLedger(async (root, scratch) => {
+    const path = `${root}/stage`;
+    const signal = new AbortController();
+    let sampling = false;
+    let invalidations = 0;
+    const capacity = new Capacity([root], null, function churn(target) {
+      if (sampling && target === path) {
+        if (++invalidations === 2) {
+          // The test must fail with a causal assertion, not a hung retry.
+          signal.abort(
+            new Error('ordinary grant repeated its stale async sample'),
+          );
+          return Promise.resolve(space);
+        }
+        assert(notify({ kind: 'cleanup' }));
+        assert(notify({ kind: 'settle', scratch: 0n, root: 0n, inodes: 0n }));
+      }
+      return Promise.resolve(space);
+    }, () => space);
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    sampling = true;
+    const grant = await capacity.reserveNative(
+      path,
+      1,
+      block,
+      false,
+      signal.signal,
+    );
+    grant.release();
+    assertEquals(invalidations, 1);
+  });
+});
+
+Deno.test('concurrent checkpoint gates share Store filesystem qualification', async function checkpointGatesShareQualification() {
+  await withScratchLedger(async (root) => {
+    const capacity = new Capacity([root], null, () => space);
+    const ffi = new Turso('./.native/libturso_ffi.so');
+    let plans = 0;
+    let probes = 0;
+    try {
+      ffi.checkpointFilesystem = function qualify(_owner, plan) {
+        if (plan) {
+          probes++;
+          return Promise.resolve({
+            inPlace: true,
+            allocationUnit: block,
+            preparedNoCow: false,
+          });
+        }
+        if (++plans === 1) return Promise.resolve({ deferred: 'startup' });
+        return Promise.resolve({ plan: 'test', bytes: block });
+      };
+      assertEquals(await capacity.prepareCheckpointFilesystem(root, ffi, 1), {
+        deferred: 'startup',
+      });
+      assertEquals(
+        await Promise.all([
+          capacity.checkpointOwner(ffi),
+          capacity.checkpointOwner(ffi),
+        ]),
+        [1, 1],
+      );
+      assertEquals(probes, 1);
+      assertEquals(plans, 2);
+      assertEquals(capacity.checkpointFilesystemFor(ffi), {
+        inPlace: true,
+        allocationUnit: block,
+        preparedNoCow: false,
+      });
+    } finally {
+      ffi.close();
+    }
   });
 });

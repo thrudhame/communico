@@ -112,6 +112,7 @@ type CheckpointStore = {
   owner: number;
   backend?: CheckpointFilesystem;
   pressure?: 'refused' | 'full';
+  qualifying?: Promise<CheckpointFilesystem>;
 };
 type CheckpointClaim = {
   bytes: number;
@@ -206,7 +207,7 @@ export class Capacity {
     private readonly roots: readonly string[],
     private readonly budget?: number | null,
     private readonly probe?: CapacityProbe,
-    private readonly probeScratch?: (path: string) => Space,
+    private readonly probeSpaceSync?: (path: string) => Space,
   ) {}
 
   /** Bounded, awaited recovery may exceed an explicit software budget. Physical
@@ -526,13 +527,13 @@ export class Capacity {
     const local = this.claimsByDevice.get(device);
     const sameDevice = checkpoint?.device === device ? checkpoint : undefined;
     const scratch = this.scratchReserved(device);
-    const space = this.probeScratch?.(path) ?? spaceFromStat(
+    const space = this.probeSpaceSync?.(path) ?? spaceFromStat(
       statfsSync(path, { bigint: true }),
       allocation.physicalDevice,
     );
     if (
       String(space.device) !==
-        (this.probeScratch ? device : allocation.physicalDevice)
+        (this.probeSpaceSync ? device : allocation.physicalDevice)
     ) {
       return false;
     }
@@ -780,7 +781,18 @@ export class Capacity {
     return await this.qualifyCheckpointFilesystem(store, ffi, 'startup-probe');
   }
 
-  private async qualifyCheckpointFilesystem(
+  private qualifyCheckpointFilesystem(
+    store: CheckpointStore,
+    ffi: Turso,
+    mode: 'startup-probe' | 'checkpoint-probe',
+  ): Promise<CheckpointFilesystem> {
+    return store.qualifying ??= this.probeCheckpointFilesystem(store, ffi, mode)
+      .finally(function releaseQualification() {
+        store.qualifying = undefined;
+      });
+  }
+
+  private async probeCheckpointFilesystem(
     store: CheckpointStore,
     ffi: Turso,
     mode: 'startup-probe' | 'checkpoint-probe',
@@ -897,6 +909,7 @@ export class Capacity {
     hold: () => () => void,
     signal?: AbortSignal,
   ): Promise<NativeReservation> {
+    let resample = false;
     for (;;) {
       try {
         return await this.claimOnce(
@@ -905,6 +918,8 @@ export class Capacity {
           publication,
           hold,
           signal,
+          'ordinary',
+          resample,
         );
       } catch (error) {
         if (error instanceof ScratchBusyError) {
@@ -913,6 +928,9 @@ export class Capacity {
           await abortable(signal, () => error.released);
         } else if (error !== STALE_ALLOCATION_SAMPLE) throw error;
         // Take a new turn behind other claims with a fresh physical sample.
+        // Read it synchronously on that turn: another async read could keep
+        // overlapping arriving native scratch callbacks and never settle.
+        resample = !this.probe || !!this.probeSpaceSync;
       }
     }
   }
@@ -924,6 +942,7 @@ export class Capacity {
     hold: () => () => void,
     signal?: AbortSignal,
     mode: ClaimMode = 'ordinary',
+    resample = false,
   ): Promise<NativeReservation> {
     const startup = this.startup.getStore();
     const result = this.lane.then(async () => {
@@ -959,8 +978,12 @@ export class Capacity {
       const sample = () => {
         const scratchEpoch = this.scratchEpoch;
         const epoch = this.allocationEpoch;
-        const space = this.probe?.(path) ??
-          physicalSpace(location.path, location.device);
+        const space = resample
+          ? this.probeSpaceSync?.(path) ?? spaceFromStat(
+            statfsSync(location.path, { bigint: true }),
+            location.device,
+          )
+          : this.probe?.(path) ?? physicalSpace(location.path, location.device);
         return { space, epoch, scratchEpoch };
       };
       const validate = (
@@ -988,7 +1011,9 @@ export class Capacity {
       // Releases may change both free space and unsettled claims during a
       // probe. Compare its epoch in the same turn that decides admission.
       let observed = sample();
-      let space = await observed.space;
+      let space = observed.space instanceof Promise
+        ? await observed.space
+        : observed.space;
       validate(observed, space);
       const { blockSize } = space;
       const device = String(space.device);
@@ -1057,7 +1082,9 @@ export class Capacity {
           if (physical <= 0 && software <= 0 && inodes <= 0) break;
         }
         observed = sample();
-        space = await observed.space;
+        space = observed.space instanceof Promise
+          ? await observed.space
+          : observed.space;
         validate(observed, space);
         if (String(space.device) !== device) throw new StoragePressureError();
         local = this.claimsByDevice.get(device);
