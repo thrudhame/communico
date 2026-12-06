@@ -1,6 +1,7 @@
 // Durable EDU work and frozen mixed envelopes are server-owned delivery truth.
 import type { Conn, Database } from '#engine/store/db.ts';
 import type { OutboxDueRow } from '#engine/server/read.ts';
+import { canonicalJson } from '#engine/canonical.ts';
 
 export type ReliableEdu = {
   source: string;
@@ -181,11 +182,60 @@ export async function freezeBatch(
 export async function retireUngrantableBatch(
   tx: Conn,
   envelope: DispatchEnvelope,
+  resets: readonly DeviceCutReset[] = [],
 ): Promise<boolean> {
+  if (resets.length) await requeueDeviceSnapshots(tx, envelope, resets);
   return await tx.execute(
     'DELETE FROM federation_batches WHERE destination=? AND txn_id=? AND body=?',
     [envelope.destination, envelope.txnId, envelope.body],
   ) === 1;
+}
+
+export type DeviceCutReset = {
+  user: string;
+  streamId: number;
+  replaced: readonly Record<string, unknown>[];
+};
+
+/** Transfer only the pending source rows belonging to the refused bytes to
+ * an equivalent snapshot invalidation. Neither refusal nor transfer records
+ * success or advances a subscription. Other destinations are not consulted. */
+async function requeueDeviceSnapshots(
+  tx: Conn,
+  envelope: DispatchEnvelope,
+  resets: readonly DeviceCutReset[],
+): Promise<void> {
+  const { destination, txnId, body } = envelope;
+  const rows = await tx.query(
+    "SELECT e.source,e.payload FROM federation_batches b JOIN json_each(b.edu_sources) s JOIN edu_outbox e ON e.destination=b.destination AND e.source=s.value WHERE b.destination=? AND b.txn_id=? AND b.body=? AND e.edu_type='m.device_list_update' AND e.state='pending'",
+    [destination, txnId, body],
+  );
+  for (const { user, streamId, replaced } of resets) {
+    const bytes = new Set(replaced.map(canonicalJson));
+    const matching = rows.filter((row) =>
+      bytes.has(canonicalJson(JSON.parse(String(row.payload))))
+    );
+    if (!matching.length) continue;
+    await enqueueEdu(
+      tx,
+      'device-cut-reset:' + canonicalJson([txnId, user]),
+      destination,
+      'm.device_list_update',
+      {
+        user_id: user,
+        stream_id: streamId,
+        prev_id: [],
+        device_id: '',
+        deleted: true,
+      },
+    );
+    for (const row of matching) {
+      await tx.execute(
+        'DELETE FROM edu_outbox WHERE source=? AND destination=?',
+        [row.source, destination],
+      );
+    }
+  }
 }
 
 export async function deliveryTurn(

@@ -1,8 +1,10 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import {
+  completeBatch,
   enqueueEdu,
   freezeBatch,
   frozenBatch,
+  pendingEdus,
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -40,6 +42,8 @@ import { roomSchema } from '#engine/room/index.ts';
 import { sendLocal } from '#engine/room/ingest.ts';
 import { genesis } from './fixtures/genesis.ts';
 import { startFakeServer } from './federation/fake-server.ts';
+import { fixture as f2Fixture } from './support/facade-device-link-fixture.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 
 function localDispatch(owner: EgressOwner): Dispatch {
   const dispatch = Reflect.get(owner, 'dispatchLocal');
@@ -50,6 +54,249 @@ function localDispatch(owner: EgressOwner): Dispatch {
   );
   return dispatch.bind(owner);
 }
+
+Deno.test('home egress requeues a never-granted serial device delta as a proved F2 reset', async () => {
+  const f = await f2Fixture(true, 2);
+  try {
+    const user = '@alice:logical.test', destination = 'remote.test';
+    const homeDb = await f.home.server();
+    await homeDb.execute(
+      'INSERT INTO device_subscriptions VALUES(?,?,1,1,0,NULL)',
+      [user, destination],
+    );
+    await projectTenant(f.home, 'logical.test');
+    const legacy = (await pendingEdus(homeDb, destination, 10)).at(-1)!;
+    assertEquals(legacy.content.device_display_name, 'legacy home 1');
+    const other = {
+      sender: user,
+      message_id: 'frozen-message',
+      type: 'm.test',
+      messages: { '@bob:remote.test': { PHONE: { exact: 1 } } },
+    };
+    await homeDb.tx((tx) =>
+      enqueueEdu(tx, 'other', destination, 'm.direct_to_device', other)
+    );
+    await homeDb.tx((tx) =>
+      enqueueEdu(
+        tx,
+        legacy.source,
+        'other.test',
+        legacy.edu_type,
+        legacy.content,
+      )
+    );
+    const freeze = async function freeze(
+      txnId: string,
+      reliable: Awaited<ReturnType<typeof pendingEdus>>,
+    ) {
+      const batch = {
+        txnId,
+        body: JSON.stringify({
+          origin: 'logical.test',
+          origin_server_ts: 1,
+          pdus: [],
+          edus: reliable.map(({ edu_type, content }) => ({
+            edu_type,
+            content,
+          })),
+        }),
+        rows: [],
+        sources: reliable.map(({ source }) => source),
+      };
+      assert(await freezeBatch(homeDb, destination, batch));
+      return { ...batch, destination };
+    };
+    const original = await freeze(
+      'frozen-before-f2',
+      await pendingEdus(homeDb, destination, 10),
+    );
+    const sent: EgressEnvelope[] = [];
+    const owner = new EgressOwner(await f.edge.server(), f.fp, (envelope) => {
+      sent.push({ ...envelope, mode: 'facade' });
+      return Promise.resolve({ pdus: {} });
+    }, async (user, id) => {
+      try {
+        return await f.et.tx((tx) =>
+          tx.e2ee.coversDevicePublication('alice', user, id)
+        );
+      } catch (error) {
+        if (error instanceof MatrixError && error.status === 503) return false;
+        throw error;
+      }
+    });
+    const home = new HomeEgress(
+      homeDb,
+      f.hp,
+      f.hj,
+      [f.node.node],
+      'facade',
+      () => {
+        throw new Error('unexpected home dispatch');
+      },
+      () => {},
+      () => true,
+      (_pairing, owner, ids) =>
+        f.ht.tx((tx) => tx.e2ee.replacementDeviceCut('alice', owner, ids)),
+    );
+    const limits = { maxItems: 100, maxBytes: 1000000 };
+    const stream = {
+      source: 'home',
+      incarnation: f.bundle.id,
+      stream: 'egress:' + destination,
+    };
+    const pump = async function pump(envelope: typeof original) {
+      await assertRejects(
+        () => home.dispatch(envelope),
+        Error,
+        'awaits its destination owner',
+      );
+      const head = await f.ej.heads('home', 'in', stream);
+      const page = await f.hj.page(
+        f.node.node,
+        'out',
+        stream,
+        head.received.sequence,
+        limits,
+      );
+      await f.ej.receive('home', page.records);
+      while (await owner.apply(f.ej, stream)) { /* drain the egress prefix */ }
+      const before = await f.hj.acknowledged(f.node.node, stream);
+      const ack = await f.ej.acknowledgement(
+        'home',
+        stream,
+        before.applied,
+        limits,
+      );
+      await f.hj.ack(
+        f.node.node,
+        stream,
+        ack.received,
+        ack.applied,
+        ack.results,
+      );
+    };
+    const applyBootstrap = async function applyBootstrap() {
+      for (const fact of await f.hs.bootstrap('alice', f.bundle.id)) {
+        await f.ej.receive('home', [fact]);
+        await f.es.apply(f.ej, fact);
+      }
+    };
+    await applyBootstrap();
+    const view = await f.et.tx((tx) =>
+      tx.e2ee.snapshot('alice', user, config().e2ee)
+    );
+    assert(Number(view.stream_id) > Number(legacy.content.stream_id));
+    assertEquals(
+      await f.et.tx((tx) =>
+        tx.e2ee.coversDevicePublication(
+          'alice',
+          user,
+          Number(legacy.content.stream_id),
+        )
+      ),
+      false,
+    );
+    await pump(original);
+    assertEquals(sent, []);
+    assertEquals(await frozenBatch(homeDb, destination, true), {
+      txnId: original.txnId,
+      body: original.body,
+      rows: original.rows,
+      sources: original.sources,
+    });
+    await assertRejects(() => home.dispatch(original), UnattemptedBatch);
+    assertEquals(await frozenBatch(homeDb, destination, true), null);
+    const pending = await pendingEdus(homeDb, destination, 10);
+    const reset = pending.find((edu) => edu.content.device_id === '');
+    assert(
+      reset,
+      'the retired serial publication must be requeued, not selected unchanged',
+    );
+    assertEquals(
+      pending.length,
+      2,
+      'one reset covers the serial bytes for this destination',
+    );
+    assertEquals(
+      await homeDb.query(
+        'SELECT 1 FROM device_publications WHERE destination=? AND sent=1',
+        [destination],
+      ),
+      [],
+    );
+    await assertRejects(() => home.dispatch(original), UnattemptedBatch);
+    assertEquals(await pendingEdus(homeDb, destination, 10), pending);
+    assertEquals(reset.content, {
+      user_id: user,
+      device_id: '',
+      deleted: true,
+      stream_id: reset.content.stream_id,
+      prev_id: [],
+    });
+    assertEquals(await pendingEdus(homeDb, 'other.test', 10), [legacy]);
+    assertEquals(
+      pending.find(({ source }) => source === 'other')?.content,
+      other,
+    );
+    assertEquals(
+      await f.et.tx((tx) =>
+        tx.e2ee.coversDevicePublication(
+          'alice',
+          user,
+          Number(reset.content.stream_id),
+        )
+      ),
+      false,
+    );
+    for (
+      const publication of await f.hs.exportPublications('alice', f.bundle.id)
+    ) {
+      await f.ej.receive('home', [publication]);
+      await f.es.apply(f.ej, publication);
+    }
+    // The DAG identity alone doesn't attest historical serial material.
+    assertEquals(
+      await f.et.tx((tx) =>
+        tx.e2ee.coversDevicePublication(
+          'alice',
+          user,
+          Number(reset.content.stream_id),
+        )
+      ),
+      false,
+    );
+    await applyBootstrap();
+    assertEquals(
+      await f.et.tx((tx) =>
+        tx.e2ee.coversDevicePublication(
+          'alice',
+          user,
+          Number(reset.content.stream_id),
+        )
+      ),
+      true,
+    );
+    const replacement = await freeze('f2-replacement', [
+      reset,
+      pending.find(({ source }) => source === 'other')!,
+    ]);
+    await pump(replacement);
+    assertEquals(await home.dispatch(replacement), { pdus: {} });
+    await homeDb.tx((tx) => completeBatch(tx, destination, replacement));
+    assertEquals(
+      sent.map(({ destination, txnId, body }) => ({
+        destination,
+        txnId,
+        body,
+      })),
+      [{ destination, txnId: replacement.txnId, body: replacement.body }],
+    );
+    assertEquals(await pendingEdus(homeDb, destination, 10), []);
+    assertEquals(await pendingEdus(homeDb, 'other.test', 10), [legacy]);
+  } finally {
+    await f.close();
+  }
+});
 
 const settings = (dir: string) => ({
   dir,

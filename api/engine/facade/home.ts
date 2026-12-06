@@ -14,6 +14,8 @@ import { Pairings } from './pairing.ts';
 import { RoomReplicas, startRoomExports } from './replication.ts';
 import { startPublicExports } from './public.ts';
 import { startDirectoryExports } from './directory.ts';
+import { splitId } from '#engine/ids.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 import { HomeIngress } from './drain.ts';
 import { HomeEgress } from './home-egress.ts';
 import { dispatchBatch } from '#engine/federation/sender.ts';
@@ -167,6 +169,30 @@ export async function startHomeLinks(
     ReturnType<typeof startDirectoryExports>
   >();
   const clients = new Map<string, JournalClient>();
+  async function prepareDeviceReset(
+    pairing: string,
+    user: string,
+    ids: readonly number[],
+  ) {
+    const { localpart, server } = splitId(user);
+    if (
+      settings.phase !== 'f2' || !user.startsWith('@') || !localpart ||
+      server !== app.tenant.serverName
+    ) return null;
+    try {
+      const reset = await app.tenant.tx((tx) =>
+        tx.e2ee.replacementDeviceCut(localpart, user, ids)
+      );
+      if (reset) keyExports.get(pairing)?.wake();
+      return reset;
+    } catch (error) {
+      // A recoverable snapshot failure must not keep unrelated work frozen.
+      if (
+        error instanceof MatrixError && [404, 413, 503].includes(error.status)
+      ) return null;
+      throw error;
+    }
+  }
   const egress = new HomeEgress(
     app.server,
     pairings,
@@ -178,6 +204,7 @@ export async function startHomeLinks(
       for (const worker of workers.values()) worker.wake();
     },
     (pairing) => clients.get(pairing)?.egressNeverGranted === true,
+    prepareDeviceReset,
   );
   const failed = (node: string, error: unknown) => {
     if (!controller.signal.aborted) {

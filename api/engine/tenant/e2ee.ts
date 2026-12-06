@@ -26,7 +26,10 @@ import {
   refreshFallbackPublication,
 } from './fallback-publications.ts';
 import { publicDeviceKeys } from '#engine/tenant/device-operations.ts';
-import { checkpointDeviceSnapshot } from '#engine/tenant/device-stream.ts';
+import {
+  allocateDeviceWire,
+  checkpointDeviceSnapshot,
+} from '#engine/tenant/device-stream.ts';
 
 export const KEY_CONSUMPTIONS_SQL = `
 CREATE TABLE key_consumptions(localpart TEXT NOT NULL,device_id TEXT NOT NULL,generation INTEGER NOT NULL,algorithm TEXT NOT NULL,key_id TEXT NOT NULL,material_hash TEXT NOT NULL,PRIMARY KEY(localpart,device_id,generation,algorithm,key_id));
@@ -508,11 +511,67 @@ export async function coversDevicePublication(
   const stream = Number(snapshot.stream_id);
   // Zero is the initial invalidation-only reset, not a publication in an
   // F2 author's DAG. Any complete, servable snapshot answers that reset.
-  if (streamId === 0 || stream === streamId) return true;
+  if (streamId === 0) return true;
+  const [publication] = await conn.query(
+    'SELECT operation_id FROM device_stream_publications WHERE localpart=? AND stream_id=?',
+    [localpart, streamId],
+  );
+  // A predecessor edge can arrive before its source fact. A home checkpoint
+  // used for a reset additionally needs the complete applied home declaration:
+  // its F2 edges cannot name the serial material that the reset replaces.
+  if (
+    !publication ||
+    !await coversHomeDeviceCheckpoint(
+      conn,
+      localpart,
+      String(publication.operation_id),
+    )
+  ) return false;
   return (await conn.query(
     'WITH RECURSIVE ancestors(id) AS (SELECT ? UNION SELECT p.previous_id FROM device_stream_predecessors p JOIN ancestors a ON p.stream_id=a.id WHERE p.localpart=?) SELECT 1 FROM ancestors WHERE id=? LIMIT 1',
     [stream, localpart, streamId],
   )).length > 0;
+}
+
+async function coversHomeDeviceCheckpoint(
+  conn: Conn,
+  localpart: string,
+  operation: string,
+) {
+  if (
+    !operation.startsWith('["device-checkpoint","home",') ||
+    (await tenantAuthority(conn))?.node === 'home'
+  ) return true;
+  return (await conn.query(
+    "SELECT 1 FROM key_bootstrap_publications b, json_each(b.declaration_json,'$.manifest.device-publication') fact WHERE b.localpart=? AND json_extract(fact.value,'$.operationId')=?",
+    [localpart, operation],
+  )).length > 0;
+}
+
+/** Name a complete F2 home cut only for exact retained serial work. A numeric
+ * allocation floor does not establish which stream IDs were serial. */
+export async function replacementDeviceCut(
+  conn: Conn,
+  localpart: string,
+  owner: string,
+  ids: readonly number[],
+): Promise<{ streamId: number; replaced: number[] } | null> {
+  const replaced: number[] = [];
+  for (const id of ids) {
+    if (id === 0) continue;
+    if (
+      (await conn.query(
+        "SELECT 1 FROM e2ee_changes WHERE localpart=? AND stream_id=? AND json_type(payload,'$.wire') IS NULL AND (json_extract(payload,'$.kind') IS NULL OR json_extract(payload,'$.kind')='restore_reset') LIMIT 1",
+        [localpart, id],
+      )).length
+    ) replaced.push(id);
+  }
+  if (
+    !replaced.length || (await tenantAuthority(conn))?.node !== 'home' ||
+    !await allocateDeviceWire(conn, localpart, 0)
+  ) return null;
+  const snapshot = await deviceSnapshot(conn, localpart, owner, config().e2ee);
+  return { streamId: Number(snapshot.stream_id), replaced };
 }
 
 /** Shared consuming primitive for C-S and federation; empty means exhaustion. */

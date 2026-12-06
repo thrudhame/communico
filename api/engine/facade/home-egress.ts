@@ -9,6 +9,7 @@ import {
   neverGrantedId,
 } from './egress.ts';
 import {
+  type DeviceCutReset,
   type Dispatch,
   type EduAdmission,
   retireUngrantableBatch,
@@ -34,6 +35,27 @@ function responseOf(raw: unknown) {
   return { pdus: sendVerdicts(raw) };
 }
 
+type PrepareDeviceReset = (
+  pairing: string,
+  user: string,
+  ids: readonly number[],
+) => Promise<{ streamId: number; replaced: number[] } | null>;
+
+function offeredPublications(edus: unknown) {
+  const offered = new Map<string, Map<number, Record<string, unknown>>>();
+  if (!Array.isArray(edus)) return offered;
+  for (const raw of edus) {
+    const edu = object(raw);
+    const publication = devicePublication(edu);
+    if (!publication) continue;
+    const { user, id } = publication;
+    let updates = offered.get(user);
+    if (!updates) offered.set(user, updates = new Map());
+    updates.set(id, object(edu.content));
+  }
+  return offered;
+}
+
 export class HomeEgress {
   constructor(
     private readonly db: Database,
@@ -45,6 +67,7 @@ export class HomeEgress {
     private readonly changed: (peer: string) => void,
     private readonly supportsRefusal: (pairing: string) => boolean = () =>
       false,
+    private readonly prepareDeviceReset?: PrepareDeviceReset,
   ) {}
 
   async selectEdus(destination: string) {
@@ -65,9 +88,10 @@ export class HomeEgress {
   }
 
   private async retire(
+    pairing: string,
     envelope: EgressEnvelope,
     raw: unknown,
-    offered: ReadonlySet<string>,
+    offered: ReturnType<typeof offeredPublications>,
   ): Promise<never> {
     if (!Array.isArray(raw) || !raw.length) {
       throw new LinkError(
@@ -85,10 +109,11 @@ export class HomeEgress {
         'never-granted outcome names a different device stream',
       );
     }
+    const resets = await this.deviceResets(pairing, subjects, offered);
     await this.db.tx(async (conn) => {
       // The exact batch and the per-subject deferral move together. A crash
       // before this transaction merely replays the same retained result.
-      if (!await retireUngrantableBatch(conn, envelope)) return;
+      if (!await retireUngrantableBatch(conn, envelope, resets)) return;
       const now = Date.now();
       for (const subject of subjects) {
         const [prior] = await conn.query(
@@ -108,6 +133,28 @@ export class HomeEgress {
       }
     });
     throw new UnattemptedBatch('egress requires a new selection');
+  }
+
+  private async deviceResets(
+    pairing: string,
+    subjects: Set<string>,
+    offered: ReturnType<typeof offeredPublications>,
+  ): Promise<DeviceCutReset[]> {
+    if (!this.prepareDeviceReset) return [];
+    const resets: DeviceCutReset[] = [];
+    for (const user of subjects) {
+      const updates = offered.get(user)!;
+      const cut = await this.prepareDeviceReset(pairing, user, [
+        ...updates.keys(),
+      ]);
+      if (!cut) continue;
+      resets.push({
+        user,
+        streamId: cut.streamId,
+        replaced: cut.replaced.map((id) => updates.get(id)!),
+      });
+    }
+    return resets;
   }
 
   private async route(destination: string) {
@@ -175,14 +222,9 @@ export class HomeEgress {
       payload: { kind: 'propose', ...envelope },
     });
     const accepted = await this.journal.result(peer, 'out', proposal, proposal);
-    const body = object(JSON.parse(envelope.body));
-    const subjects = new Set<string>();
-    if (Array.isArray(body.edus)) {
-      for (const raw of body.edus) {
-        const publication = devicePublication(object(raw));
-        if (publication) subjects.add(publication.user);
-      }
-    }
+    const subjects = offeredPublications(
+      object(JSON.parse(envelope.body)).edus,
+    );
     const optIn = neverGrantedId(proposal);
     if (!accepted && subjects.size && this.supportsRefusal(pairing)) {
       await this.journal.append(peer, {
@@ -203,12 +245,12 @@ export class HomeEgress {
           'never-granted egress outcome without opt-in',
         );
       }
-      await this.retire(envelope, grant.subjects, subjects);
+      await this.retire(pairing, envelope, grant.subjects, subjects);
     }
     const fence = text(grant.fence);
     if (subjects.size) {
       await this.db.tx(async (conn) => {
-        for (const subject of subjects) {
+        for (const subject of subjects.keys()) {
           await conn.execute(
             'DELETE FROM facade_egress_device_deferrals WHERE destination=? AND subject=?',
             [envelope.destination, subject],
