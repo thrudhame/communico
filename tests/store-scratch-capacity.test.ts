@@ -446,3 +446,76 @@ Deno.test('overlapping capacity status calls return independent filesystem snaps
     );
   });
 });
+
+Deno.test('a stale guarded sample releases the lane to an unrelated grant', async function staleSampleYieldsLane() {
+  await withScratchLedger(async (root, scratch) => {
+    const path = `${root}/stage`;
+    const other = `${root}/independent`;
+    const footprint = { bytes: block, inodes: 1, metadataBlocks: 0 };
+    const order: string[] = [];
+    let outside: Promise<void> | undefined;
+    const capacity = new Capacity([root], null, function probe(target) {
+      if (target === other) {
+        order.push('unrelated');
+        return { ...space, device: 'independent' };
+      }
+      if (target === path) {
+        order.push('scratch device');
+        if (!outside) {
+          outside = capacity.reserve(other, footprint).then((grant) =>
+            grant.release()
+          );
+          assert(notify({ kind: 'cleanup' }));
+          assert(notify({ kind: 'settle', scratch: 0n, root: 0n, inodes: 0n }));
+        }
+      }
+      return space;
+    });
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    await withStorageHold(async () => {
+      const grant = await capacity.reserve(path, footprint);
+      grant.release();
+    });
+    await outside;
+    assertEquals(order.slice(0, 3), [
+      'scratch device',
+      'unrelated',
+      'scratch device',
+    ]);
+  });
+});
+
+Deno.test('status joins a scan invalidated before its own call by the last scratch retirement', async function sharedStatusUsesScanEpoch() {
+  await withScratchLedger(async (root, scratch) => {
+    const other = `${root}/other`;
+    await Deno.mkdir(other);
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    let blockScan = false;
+    let freeBytes = space.freeBytes;
+    const capacity = new Capacity(
+      [root, other],
+      null,
+      async function probe(path) {
+        if (blockScan && path === other) {
+          blockScan = false;
+          entered.resolve();
+          await proceed.promise;
+        }
+        return { ...space, freeBytes };
+      },
+    );
+    const { notify, release } = await capacity.registerScratchRoot(scratch, 1n);
+    blockScan = true;
+    const first = capacity.status();
+    await entered.promise;
+    assert(notify({ kind: 'cleanup' }));
+    assert(notify({ kind: 'settle', scratch: 0n, root: 0n, inodes: 0n }));
+    release();
+    freeBytes += block;
+    const next = capacity.status();
+    proceed.resolve();
+    assertEquals((await first).filesystems[0].freeBytes, freeBytes);
+    assertEquals((await next).filesystems[0].freeBytes, freeBytes);
+  });
+});

@@ -144,6 +144,8 @@ type FilesystemCapacity = {
   };
 };
 
+const STALE_ALLOCATION_SAMPLE = Symbol('stale allocation sample');
+
 function missing(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
 }
@@ -168,7 +170,9 @@ export class Capacity {
   >();
   private rootPaths: readonly string[] = [];
   private initialized?: Promise<void>;
-  private scanning?: Promise<Awaited<ReturnType<Capacity['inventory']>>>;
+  private scanning?: Promise<
+    Awaited<ReturnType<Capacity['inventory']>> & { scratchEpoch: number }
+  >;
   private changes?: Set<string>;
   private settlementFailure?: { cause: unknown };
   private readonly cache = new Map<string, RegisteredBlob>();
@@ -316,6 +320,7 @@ export class Capacity {
   private async reconcile() {
     await this.initialize();
     return await (this.scanning ??= (async () => {
+      const scratchEpoch = this.scratchEpoch;
       // Neither this walk nor a paused observer holds the admission lane.
       // Grants register mutation paths at admission and again at settlement;
       // retain those entries from the live ledger rather than installing a
@@ -341,7 +346,7 @@ export class Capacity {
         if (this.settlementFailure === priorFailure) {
           this.settlementFailure = undefined;
         }
-        return fresh;
+        return { ...fresh, scratchEpoch };
       } finally {
         scan.close();
         this.changes = undefined;
@@ -876,7 +881,33 @@ export class Capacity {
     }
   }
 
-  private tryClaim(
+  private async tryClaim(
+    path: string,
+    footprint: Footprint,
+    publication: boolean,
+    hold: () => () => void,
+    signal?: AbortSignal,
+    mode: 'ordinary' | 'startup-probe' | 'checkpoint-probe' = 'ordinary',
+  ): Promise<NativeReservation> {
+    for (;;) {
+      try {
+        return await this.claimOnce(
+          path,
+          footprint,
+          publication,
+          hold,
+          signal,
+          mode,
+        );
+      } catch (error) {
+        if (error !== STALE_ALLOCATION_SAMPLE) throw error;
+        // A settled overlap invalidates the sample, not the request. Take a
+        // new turn behind other claims rather than holding the lane to retry.
+      }
+    }
+  }
+
+  private claimOnce(
     path: string,
     footprint: Footprint,
     publication: boolean,
@@ -925,7 +956,7 @@ export class Capacity {
       const validate = (
         sampled: ReturnType<typeof sample>,
         space: Space,
-      ): boolean => {
+      ): void => {
         signal?.throwIfAborted();
         if (
           this.checkpointActive ||
@@ -934,18 +965,20 @@ export class Capacity {
         const device = String(space.device);
         this.requireSettledAllocation(device);
         if (!this.scratchIdle(device)) throw busy();
-        return sampled.epoch === this.allocationEpoch &&
-          this.stableScratchSample(sampled.scratchEpoch, device);
+        if (
+          sampled.epoch !== this.allocationEpoch ||
+          !this.stableScratchSample(sampled.scratchEpoch, device)
+        ) {
+          if (mode !== 'ordinary') throw busy();
+          throw STALE_ALLOCATION_SAMPLE;
+        }
       };
       const explicit = typeof this.budget === 'number';
       // Releases may change both free space and unsettled claims during a
       // probe. Compare its epoch in the same turn that decides admission.
       let observed = sample();
       let space = await observed.space;
-      while (!validate(observed, space)) {
-        observed = sample();
-        space = await observed.space;
-      }
+      validate(observed, space);
       const { blockSize } = space;
       const device = String(space.device);
       const metadata = footprint.metadataBlocks * blockSize;
@@ -1011,10 +1044,7 @@ export class Capacity {
         }
         observed = sample();
         space = await observed.space;
-        while (!validate(observed, space)) {
-          observed = sample();
-          space = await observed.space;
-        }
+        validate(observed, space);
         if (String(space.device) !== device) throw new StoragePressureError();
         local = this.claimsByDevice.get(device);
         budgetLeft = budgetRemaining();
@@ -1481,7 +1511,6 @@ export class Capacity {
   }
 
   async status(probeQuota?: QuotaProbe) {
-    const started = this.scratchEpoch;
     const fresh = await this.reconcile();
     // The inventory scan is shared, but status enrichment is request local.
     const filesystems = fresh.filesystems.map(function copyFilesystem(disk) {
@@ -1497,7 +1526,7 @@ export class Capacity {
       }));
     }
     const uncertainSpace = (this.scratchOwners.size > 0 ||
-      this.scratchEpoch !== started) &&
+      this.scratchEpoch !== fresh.scratchEpoch) &&
       !await this.sampleStatusSpace(filesystems, paths);
     return {
       filesystems,
