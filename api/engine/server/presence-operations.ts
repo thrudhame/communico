@@ -87,6 +87,12 @@ export async function presenceStatusOperations(conn: Conn, user: string) {
   return await registerOperations(conn, key(user));
 }
 
+export async function provedPresenceStatus(conn: Conn, user: string) {
+  if (!await presenceStatusReady(conn, user)) return null;
+  const { winner } = await readRegister(conn, key(user));
+  return winner ? JSON.parse(winner.payload).status as string | null : null;
+}
+
 export async function recordPresenceStatus(
   conn: Conn,
   user: string,

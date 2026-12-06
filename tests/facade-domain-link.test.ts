@@ -84,6 +84,7 @@ import { notificationOperations } from '#engine/server/notification-operations.t
 import {
   capturePresence,
   getPresence,
+  onEphemeral,
   setPresence,
   setPresenceValue,
 } from '#engine/server/ephemeral.ts';
@@ -1315,6 +1316,70 @@ Deno.test('domain presence status: received but unapplied suffix refuses without
     assertEquals(after.statusMsg, 'awaited status');
     assertEquals(after.presence, before.presence);
     assertEquals(after.lastActiveMs, before.lastActiveMs);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('presence proof withdraws the published status and hides intermediate applied facts', async function presenceProofPublication() {
+  const f = await fixture();
+  try {
+    const user = '@alice:logical.test';
+    const home = await f.home.server(), edge = await f.edge.server();
+    await setPresence(home, user, 'offline', 'visible');
+    const bootstrap = await f.hs.bootstrap('alice', f.bundle.id);
+    await f.toEdge(bootstrap);
+    const before = await getPresence(edge, user);
+    assertEquals(before.statusMsg, 'visible');
+
+    await setPresence(home, user, 'offline', 'intermediate');
+    await f.hs.export('alice', f.bundle.id);
+    await setPresence(home, user, 'offline', 'ready');
+    const suffix = (await f.hs.export('alice', f.bundle.id)).filter((record) =>
+      record.sequence > bootstrap.at(-1)!.sequence
+    );
+    assertEquals(suffix.length, 2);
+    const [first, last] = suffix;
+    await f.ej.receive('home', suffix);
+    const captured = await edge.tx((conn) => capturePresence(conn, user, edge));
+    const hidden = captured.rows.get(user)!;
+    assertEquals(hidden.statusMsg, null);
+    assert(
+      hidden.seq > before.seq,
+      'incremental sync must deliver the withdrawal',
+    );
+    const repeated = await edge.tx((conn) => capturePresence(conn, user, edge));
+    assertEquals(repeated.rows.get(user), hidden);
+
+    const statuses: (string | null)[] = [];
+    const stop = onEphemeral(function recordPresence(db, change) {
+      if (
+        db.path === edge.path && change.kind === 'presence' &&
+        change.userId === user
+      ) {
+        statuses.push(change.row.statusMsg);
+      }
+    });
+    try {
+      await f.es.apply(f.ej, first);
+      assert(!statuses.includes('intermediate'));
+      await f.es.apply(f.ej, last);
+      assertEquals(statuses.at(-1), 'ready');
+      assertEquals((await getPresence(edge, user)).statusMsg, 'ready');
+
+      const declaration = (await f.hs.bootstrap('alice', f.bundle.id)).at(-1)!;
+      assertEquals(declaration.sequence, last.sequence + 1);
+      await setPresence(home, user, 'offline', 'after declaration');
+      const successor = (await f.hs.export('alice', f.bundle.id)).at(-1)!;
+      await f.ej.receive('home', [declaration, successor]);
+      statuses.length = 0;
+      assert(await f.es.apply(f.ej, declaration));
+      assertEquals(statuses, [null]);
+      assert(await f.es.apply(f.ej, successor));
+      assertEquals(statuses, [null, 'after declaration']);
+    } finally {
+      stop();
+    }
   } finally {
     await f.close();
   }
@@ -4667,6 +4732,12 @@ Deno.test('domain feature reads: private consumers retain applied values without
         auth_data: { public_key: 'opaque' },
       })
     );
+    await setPresence(
+      await f.home.server(),
+      '@alice:logical.test',
+      'online',
+      'before reconnect',
+    );
     const bootstrap = await f.hs.bootstrap('alice', f.bundle.id);
     await f.toEdge(bootstrap);
     const { roomId } = await createRoom(f.edge, {
@@ -4743,6 +4814,13 @@ Deno.test('domain feature reads: private consumers retain applied values without
       return result;
     };
     const initial = await sync();
+    assert(
+      typeof initial.next_batch === 'string' && initial.next_batch.length > 0,
+    );
+    assertEquals(
+      initial.presence.events[0]?.content.status_msg,
+      'before reconnect',
+    );
     const baseline = new Map<string, unknown>();
     for (const [name, read] of Object.entries(reads)) {
       baseline.set(name, await read());
@@ -4829,6 +4907,12 @@ Deno.test('domain feature reads: private consumers retain applied values without
       (event: { event_id: string }) => event.event_id === eventId,
     ));
     assert(!JSON.stringify(during.presence).includes('after reconnect'));
+    assertEquals(
+      during.presence.events.map((
+        event: { sender: string; content: { status_msg?: string } },
+      ) => [event.sender, event.content.status_msg]),
+      [['@alice:logical.test', undefined]],
+    );
     assertEquals(await f.ej.heads('home', 'in', suffix[0]), before);
     await f.toEdge(suffix);
     const after = await sync(during.next_batch);

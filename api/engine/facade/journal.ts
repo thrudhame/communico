@@ -483,6 +483,9 @@ export class Journal {
     stream: Stream,
     handler: (conn: Conn, record: LinkRecord) => Promise<unknown>,
     through?: Cut,
+    // Projections which depend on their own applied cut can see it here,
+    // without making the receipt visible before the projection commits.
+    settled?: (conn: Conn, record: LinkRecord) => Promise<void>,
   ): Promise<boolean> {
     return this.db.tx(async (conn) => {
       const heads = await headsInTx(conn, peer, 'in', stream);
@@ -513,6 +516,7 @@ export class Journal {
           sequence: next.record.sequence,
           hash: next.record.hash,
         }, canonicalJson(result));
+        await settled?.(conn, next.record);
       }
       return true;
     });

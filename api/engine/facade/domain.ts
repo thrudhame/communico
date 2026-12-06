@@ -41,10 +41,11 @@ import {
 import {
   applyPresenceStatus,
   importReceiptOperation,
+  projectReplicaPresenceStatus,
   publishPresenceChange,
-  republishProvedStatus,
 } from '#engine/server/ephemeral.ts';
 import {
+  acceptPresenceStatus,
   capturePresenceStatus,
   presenceStatusOperations,
 } from '#engine/server/presence-operations.ts';
@@ -927,7 +928,8 @@ export class DomainOperations {
           await requirePusherChoices(conn, view.localpart);
         }
       });
-      let presence: Awaited<ReturnType<typeof republishProvedStatus>> = null;
+      let presence: Awaited<ReturnType<typeof projectReplicaPresenceStatus>> =
+        null;
       const applied = await journal.apply(
         peer,
         stream,
@@ -953,12 +955,6 @@ export class DomainOperations {
               view.presenceStatus !== undefined ? 1 : 0,
             ],
           );
-          if (view.presenceStatus !== undefined) {
-            presence = await republishProvedStatus(
-              conn,
-              '@' + view.localpart + ':' + view.server,
-            );
-          }
           await conn.execute(
             'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
             [
@@ -1037,6 +1033,13 @@ export class DomainOperations {
           );
           return { kind: 'domain-bootstrap', localpart: view.localpart };
         },
+        undefined,
+        async function projectBootstrapStatus(conn) {
+          presence = await projectReplicaPresenceStatus(
+            conn,
+            '@' + view.localpart + ':' + view.server,
+          );
+        },
       );
       if (applied) publishPresenceChange(await this.store.server(), presence);
       return applied;
@@ -1058,15 +1061,32 @@ export class DomainOperations {
           if (current.hash !== record.hash) {
             throw new LinkError('LINK_DIVERGED', 'domain application raced');
           }
-          presence = await applyPresenceStatus(
-            conn,
-            view.operation,
-            view.pairing,
-            history,
-            !!this.node,
-          );
+          if (this.node) {
+            await acceptPresenceStatus(
+              conn,
+              view.operation,
+              view.pairing,
+              history,
+            );
+          } else {
+            presence = await applyPresenceStatus(
+              conn,
+              view.operation,
+              view.pairing,
+              history,
+            );
+          }
           return { operationId: view.operation.operationId };
         },
+        undefined,
+        this.node
+          ? async function projectSettledStatus(conn) {
+            presence = await projectReplicaPresenceStatus(
+              conn,
+              '@' + view.localpart + ':' + view.server,
+            );
+          }
+          : undefined,
       );
       if (applied) publishPresenceChange(await this.store.server(), presence);
       return applied;
