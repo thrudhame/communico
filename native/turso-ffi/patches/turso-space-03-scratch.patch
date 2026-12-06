@@ -1,0 +1,1223 @@
+Subject: [PATCH 3/4] Route and observe disk scratch IO
+
+Base: 607bff9fd0e547a25a97b3bf06e83bcc5d99d53c
+Depends-on: turso-pr-9770.patch, turso-space-01-checkpoint.patch, turso-space-02-cold-open.patch
+
+diff --git a/core/connection.rs b/core/connection.rs
+index 8be0db3efb8ff321967a5cb5c04d03c43a7d6279..1c9533a467bd104da7f22e3b5adf05c99adc1e11 100644
+--- a/core/connection.rs
++++ b/core/connection.rs
+@@ -722,17 +722,22 @@ impl Connection {
+ 
+         #[cfg(not(target_family = "wasm"))]
+         {
+-            let temp_dir = self.create_tempdir()?;
+-            let temp_path = temp_dir.path().join("tursodb-temp.db");
++            let (temp_path, scratch_io, temp_dir) = match self.db.io.create_sync_scratch()? {
++                Some(scratch) => (scratch.path.join("tursodb-temp.db"), Some(scratch.io), None),
++                None => {
++                    let temp_dir = self.create_tempdir()?;
++                    (temp_dir.path().join("tursodb-temp.db"), None, Some(temp_dir))
++                }
++            };
+             let temp_path_str = temp_path.to_str().ok_or_else(|| {
+                 LimboError::InternalError("temp db path is not valid UTF-8".into())
+             })?;
+-            // Always create a fresh IO for the temp file. Cloning the
+-            // main db's IO is wrong when the main db uses a mock /
+-            // simulated backend (e.g. the deterministic simulator
+-            // with `--io-backend=memory`) that can't access real
+-            // filesystem paths produced by `tempfile::tempdir()`.
+-            let io = Database::io_for_path(temp_path_str)?;
++            let io = match scratch_io {
++                Some(io) => io,
++                // The default needs fresh platform IO: a simulated main DB
++                // cannot necessarily open a real path from tempfile::tempdir.
++                None => Database::io_for_path(temp_path_str)?,
++            };
+             let db = Database::open_file_with_flags(
+                 io,
+                 temp_path_str,
+@@ -746,7 +751,7 @@ impl Connection {
+             Ok(TempDatabase {
+                 db,
+                 pager,
+-                _temp_dir: Some(temp_dir),
++                _temp_dir: temp_dir,
+             })
+         }
+ 
+@@ -802,6 +807,10 @@ impl Connection {
+         Ok(())
+     }
+ 
++    pub(crate) fn skip_unopened_temp_transaction(&self) -> bool {
++        self.db.io.lazy_temp_transaction() && self.temp.database.read().is_none()
++    }
++
+     /// Tear down the per-connection temp database.
+     ///
+     /// Drops the temp pager, clears the committed schema snapshot and
+diff --git a/core/io/mod.rs b/core/io/mod.rs
+index 963f3d1eb2a77912e502f32e3259cb8c689b752b..1efb2f2b9b13c893f41bb0efd5f87c96963fd42b 100644
+--- a/core/io/mod.rs
++++ b/core/io/mod.rs
+@@ -10,6 +10,8 @@ use rand::{Rng, RngCore};
+ use std::cell::RefCell;
+ use std::collections::HashMap;
+ use std::fmt;
++#[cfg(all(feature = "fs", not(target_family = "wasm")))]
++use std::path::PathBuf;
+ use std::ptr::NonNull;
+ use std::sync::LazyLock;
+ use std::{fmt::Debug, pin::Pin};
+@@ -17,6 +19,8 @@ use turso_macros::AtomicEnum;
+ 
+ mod deferred_sidecar;
+ pub(crate) use deferred_sidecar::DeferredSidecar;
++#[cfg(all(test, target_os = "linux", feature = "fs"))]
++mod scratch_tests;
+ 
+ cfg_block! {
+     #[cfg(all(target_os = "linux", feature = "io_uring", not(miri)))] {
+@@ -29,6 +33,8 @@ cfg_block! {
+         mod unix;
+         #[cfg(feature = "fs")]
+         pub use unix::UnixIO;
++        #[cfg(target_os = "linux")]
++        pub use unix::{ScratchFilePolicy, ScratchMutation};
+         pub use unix::UnixIO as PlatformIO;
+         pub use PlatformIO as SyscallIO;
+     }
+@@ -324,15 +330,17 @@ impl TempFile {
+     pub fn new(io: &Arc<dyn IO>) -> Result<Self> {
+         #[cfg(not(target_family = "wasm"))]
+         {
++            #[cfg(feature = "fs")]
++            if let Some(scratch) = io.create_sync_scratch()? {
++                return Ok(TempFile {
++                    file: Self::open_in(&scratch.io, &scratch.path)?,
++                    temp_dir: None,
++                });
++            }
+             let temp_dir = tempfile::tempdir().map_err(|e| crate::error::io_error(e, "tempdir"))?;
+-            let chunk_file_path = temp_dir.as_ref().join("tursodb_temp_file");
+-            let chunk_file_path_str = chunk_file_path.to_str().ok_or_else(|| {
+-                crate::LimboError::InternalError("temp file path is not valid UTF-8".to_string())
+-            })?;
+-            let chunk_file = io.open_file(chunk_file_path_str, OpenFlags::Create, false)?;
+             Ok(TempFile {
++                file: Self::open_in(io, temp_dir.path())?,
+                 temp_dir: Some(temp_dir),
+-                file: chunk_file.clone(),
+             })
+         }
+         // on WASM in browser we do not support temp files (as we pre-register db files in advance and can't easily create a new one)
+@@ -350,6 +358,15 @@ impl TempFile {
+         }
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
++    fn open_in(io: &Arc<dyn IO>, dir: &std::path::Path) -> Result<Arc<dyn File>> {
++        let path = dir.join("tursodb_temp_file");
++        let path = path.to_str().ok_or_else(|| {
++            crate::LimboError::InternalError("temp file path is not valid UTF-8".to_string())
++        })?;
++        io.open_file(path, OpenFlags::Create, false)
++    }
++
+     /// Creates a TempFile respecting the temp_store setting.
+     /// When temp_store is Memory, uses in-memory storage.
+     /// When temp_store is Default or File, uses file-based storage when
+@@ -467,9 +484,28 @@ pub trait CheckpointLease: Send + Sync {
+     fn abort_reservations(&self) -> Result<()>;
+ }
+ 
++#[cfg(all(feature = "fs", not(target_family = "wasm")))]
++pub struct ScratchDirectory {
++    pub path: PathBuf,
++    pub io: Arc<dyn IO>,
++}
++
+ pub trait IO: Clock + Send + Sync {
+     fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>>;
+ 
++    /// `None` keeps the caller's default. The returned synchronous IO and all
++    /// of its files must retain the directory until their last reference drops.
++    #[cfg(all(feature = "fs", not(target_family = "wasm")))]
++    fn create_sync_scratch(&self) -> Result<Option<ScratchDirectory>> {
++        Ok(None)
++    }
++
++    /// BEGIN should enlist TEMP only if it already exists. Use this for
++    /// allocation-governed TEMP so beginning a read cannot allocate it.
++    fn lazy_temp_transaction(&self) -> bool {
++        false
++    }
++
+     /// Whether this backend supports deferred create with a durable parent entry.
+     fn supports_deferred_sidecars(&self) -> bool {
+         false
+diff --git a/core/io/scratch_tests.rs b/core/io/scratch_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4907f70372f5967031a3768cffa191425fee59f4
+--- /dev/null
++++ b/core/io/scratch_tests.rs
+@@ -0,0 +1,268 @@
++use super::*;
++use crate::dialect::SqliteDialect;
++use crate::sync::Mutex;
++use crate::{Connection, Database, DatabaseOpts, LimboError};
++use std::path::PathBuf;
++
++struct ProbeIo {
++    platform: PlatformIO,
++    paths: Arc<Mutex<Vec<PathBuf>>>,
++    owner: Option<ProbeOwner>,
++    directory: Option<Arc<tempfile::TempDir>>,
++}
++
++enum ProbeOwner {
++    Route(PathBuf),
++    Refuse,
++}
++
++struct ProbeFile {
++    file: Arc<dyn File>,
++    _directory: Arc<tempfile::TempDir>,
++}
++
++impl File for ProbeFile {
++    fn lock_file(&self, exclusive: bool) -> Result<()> {
++        self.file.lock_file(exclusive)
++    }
++
++    fn unlock_file(&self) -> Result<()> {
++        self.file.unlock_file()
++    }
++
++    fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
++        self.file.pread(pos, c)
++    }
++
++    fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
++        self.file.pwrite(pos, buffer, c)
++    }
++
++    fn pwritev(&self, pos: u64, buffers: Vec<Arc<Buffer>>, c: Completion) -> Result<Completion> {
++        self.file.pwritev(pos, buffers, c)
++    }
++
++    fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion> {
++        self.file.sync(c, sync_type)
++    }
++
++    fn size(&self) -> Result<u64> {
++        self.file.size()
++    }
++
++    fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
++        self.file.truncate(len, c)
++    }
++}
++
++impl Clock for ProbeIo {
++    fn current_time_monotonic(&self) -> clock::MonotonicInstant {
++        self.platform.current_time_monotonic()
++    }
++
++    fn current_time_wall_clock(&self) -> clock::WallClockInstant {
++        self.platform.current_time_wall_clock()
++    }
++}
++
++impl IO for ProbeIo {
++    fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
++        self.paths.lock().push(PathBuf::from(path));
++        let file = self.platform.open_file(path, flags, direct)?;
++        match &self.directory {
++            Some(directory) => Ok(Arc::new(ProbeFile {
++                file,
++                _directory: directory.clone(),
++            })),
++            None => Ok(file),
++        }
++    }
++
++    fn remove_file(&self, path: &str) -> Result<()> {
++        self.platform.remove_file(path)
++    }
++
++    fn create_sync_scratch(&self) -> Result<Option<ScratchDirectory>> {
++        let root = match &self.owner {
++            Some(ProbeOwner::Route(path)) => path,
++            Some(ProbeOwner::Refuse) => return Err(LimboError::DatabaseFull),
++            None => return Ok(None),
++        };
++        let directory = Arc::new(
++            tempfile::tempdir_in(root).map_err(|err| crate::io_error(err, "test scratch tempdir"))?,
++        );
++        Ok(Some(ScratchDirectory {
++            path: directory.path().to_owned(),
++            io: Arc::new(Self {
++                platform: PlatformIO::new()?,
++                paths: self.paths.clone(),
++                owner: None,
++                directory: Some(directory),
++            }),
++        }))
++    }
++
++    fn lazy_temp_transaction(&self) -> bool {
++        self.owner.is_some()
++    }
++}
++
++struct Fixture {
++    main: tempfile::TempDir,
++    root: tempfile::TempDir,
++    io: Arc<ProbeIo>,
++}
++
++impl Fixture {
++    fn new() -> Self {
++        Self::with_refusal(false)
++    }
++
++    fn with_refusal(refuse: bool) -> Self {
++        let root = tempfile::tempdir().unwrap();
++        let owner = if refuse {
++            ProbeOwner::Refuse
++        } else {
++            ProbeOwner::Route(root.path().to_owned())
++        };
++        Self {
++            main: tempfile::tempdir().unwrap(),
++            root,
++            io: Arc::new(ProbeIo {
++                platform: PlatformIO::new().unwrap(),
++                paths: Arc::new(Mutex::new(Vec::new())),
++                owner: Some(owner),
++                directory: None,
++            }),
++        }
++    }
++
++    fn database(&self) -> Arc<Database> {
++        Database::open_file_with_flags(
++            self.io.clone(),
++            self.main.path().join("main.db").to_str().unwrap(),
++            OpenFlags::Create,
++            DatabaseOpts::new(),
++            None,
++            Arc::new(SqliteDialect),
++        )
++        .unwrap()
++    }
++
++    fn assert_scratch_opened(&self, name: &str) -> PathBuf {
++        let paths = self.io.paths.lock();
++        paths
++            .iter()
++            .find(|path| {
++                path.file_name().is_some_and(|file| file == name)
++                    && path.starts_with(self.root.path())
++            })
++            .unwrap_or_else(|| panic!("scratch owner did not open {name}: {paths:?}"))
++            .clone()
++    }
++}
++
++#[test]
++fn tsp_scratch_temp_database_and_wal_are_connection_local() {
++    let fixture = Fixture::new();
++    let db = fixture.database();
++    let conn = db.connect().unwrap();
++    conn.execute("PRAGMA temp_store=FILE").unwrap();
++    conn.execute("CREATE TEMP TABLE t(value INT)").unwrap();
++    conn.execute("INSERT INTO t VALUES (23)").unwrap();
++    let temp = fixture.assert_scratch_opened("tursodb-temp.db");
++    let wal = fixture.assert_scratch_opened("tursodb-temp.db-wal");
++    assert_eq!(temp.parent(), wal.parent());
++    assert!(temp.exists());
++    assert!(conn.query("SELECT value FROM temp.t").is_ok());
++    let sibling = db.connect().unwrap();
++    assert!(sibling.query("SELECT value FROM temp.t").is_err());
++    drop(conn);
++    assert!(!temp.parent().unwrap().exists());
++}
++
++#[test]
++fn tsp_scratch_spill_files_use_the_owner() {
++    let fixture = Fixture::new();
++    let io: Arc<dyn IO> = fixture.io.clone();
++    let spill = TempFile::with_temp_store(&io, crate::TempStore::File).unwrap();
++    let path = fixture.assert_scratch_opened("tursodb_temp_file");
++    assert!(path.exists());
++    let file = spill.file.clone();
++    drop(spill);
++    assert_eq!(file.size().unwrap(), 0);
++    assert!(path.exists());
++    drop(file);
++    assert!(!path.parent().unwrap().exists());
++}
++
++#[test]
++fn tsp_scratch_factory_refusal_does_not_fall_back_to_disk_or_memory() {
++    let fixture = Fixture::with_refusal(true);
++    let db = fixture.database();
++    let conn = db.connect().unwrap();
++    conn.execute("PRAGMA temp_store=FILE").unwrap();
++    let count = fixture.io.paths.lock().len();
++    assert!(matches!(
++        conn.execute("CREATE TEMP TABLE t(value INT)"),
++        Err(LimboError::DatabaseFull)
++    ));
++    let io: Arc<dyn IO> = fixture.io.clone();
++    assert!(matches!(
++        TempFile::with_temp_store(&io, crate::TempStore::File),
++        Err(LimboError::DatabaseFull)
++    ));
++    assert!(matches!(
++        crate::vdbe::vacuum::open_vacuum_temp_db(&conn, &db, 4096, 0),
++        Err(LimboError::DatabaseFull)
++    ));
++    assert_eq!(fixture.io.paths.lock().len(), count);
++    assert!(fixture.root.path().read_dir().unwrap().next().is_none());
++}
++
++#[test]
++fn tsp_scratch_in_place_vacuum_uses_the_owner() {
++    let fixture = Fixture::new();
++    let db = fixture.database();
++    let conn = db.connect().unwrap();
++    let vacuum = crate::vdbe::vacuum::open_vacuum_temp_db(&conn, &db, 4096, 0).unwrap();
++    vacuum.conn.execute("CREATE TABLE t(value INT)").unwrap();
++    let path = fixture.assert_scratch_opened("etilqs_main.db");
++    assert!(path.exists());
++    drop(vacuum);
++    assert!(!path.parent().unwrap().exists());
++}
++
++#[test]
++fn tsp_scratch_begin_enlists_only_existing_temp_on_managed_io() {
++    let denied = Fixture::with_refusal(true);
++    let conn = denied.database().connect().unwrap();
++    conn.execute("BEGIN IMMEDIATE").unwrap();
++    conn.execute("SELECT 1").unwrap();
++    conn.execute("COMMIT").unwrap();
++    assert!(matches!(
++        conn.execute("CREATE TEMP TABLE explicit_t(n)"),
++        Err(LimboError::DatabaseFull)
++    ));
++
++    let allowed = Fixture::new();
++    let conn = allowed.database().connect().unwrap();
++    conn.execute("CREATE TEMP TABLE explicit_t(n)").unwrap();
++    conn.execute("BEGIN IMMEDIATE").unwrap();
++    conn.execute("INSERT INTO explicit_t VALUES (1)").unwrap();
++    conn.execute("ROLLBACK").unwrap();
++    assert!(allowed.assert_scratch_opened("tursodb-temp.db").exists());
++}
++
++#[test]
++fn tsp_scratch_memory_temp_and_subjournal_do_not_open_disk_scratch() {
++    let fixture = Fixture::new();
++    let conn: Arc<Connection> = fixture.database().connect().unwrap();
++    conn.execute("PRAGMA temp_store=MEMORY").unwrap();
++    let count = fixture.io.paths.lock().len();
++    conn.execute("CREATE TEMP TABLE t(value INT)").unwrap();
++    conn.execute("INSERT INTO t VALUES (23)").unwrap();
++    conn.get_pager().open_subjournal().unwrap();
++    assert_eq!(fixture.io.paths.lock().len(), count);
++    assert!(fixture.root.path().read_dir().unwrap().next().is_none());
++}
+diff --git a/core/io/unix.rs b/core/io/unix.rs
+index a25addab56549e7829f32720ebd7f61a8d951126..ade8da4c50927e9a92b55c19b80fefebfab234e1 100644
+--- a/core/io/unix.rs
++++ b/core/io/unix.rs
+@@ -22,6 +22,31 @@ const MAX_PWRITE_LEN: usize = i32::MAX as usize;
+ 
+ const MAX_IOV: usize = 1024;
+ 
++/// One mutation of a synchronous scratch descriptor, not a VDBE completion.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ScratchMutation {
++    Write { offset: u64, len: usize },
++    Writev { offset: u64, len: usize },
++    Truncate { len: u64 },
++    Sync,
++}
++
++/// Policy for an exclusively owned scratch descriptor. The policy may refuse
++/// before running the syscall, but must settle every syscall it runs, including
++/// short writes and errors. It must consume the descriptor at close; no other
++/// handle to it is exported. Turso completions run after `mutate` returns.
++#[cfg(target_os = "linux")]
++pub trait ScratchFilePolicy: Send + Sync {
++    fn mutate(
++        &self,
++        file: &std::fs::File,
++        op: ScratchMutation,
++        syscall: &mut dyn FnMut() -> std::io::Result<isize>,
++    ) -> Result<std::io::Result<isize>>;
++
++    fn close(&self, file: std::fs::File);
++}
++
+ pub struct UnixIO {}
+ 
+ impl UnixIO {
+@@ -30,6 +55,23 @@ impl UnixIO {
+         debug!("Using IO backend 'syscall'");
+         Ok(Self {})
+     }
++
++    /// Open a scratch file with the same flags/locking as ordinary Unix IO.
++    /// `open` owns the create admission around the actual open syscall.
++    #[cfg(target_os = "linux")]
++    pub fn open_scratch_file(
++        path: &str,
++        flags: OpenFlags,
++        policy: Arc<dyn ScratchFilePolicy>,
++        open: impl FnOnce(std::fs::OpenOptions) -> Result<std::fs::File>,
++    ) -> Result<Arc<dyn File>> {
++        UnixFile::from_open(
++            open(UnixFile::open_options(flags))?,
++            path,
++            flags,
++            Some(policy),
++        )
++    }
+ }
+ 
+ impl Clock for UnixIO {
+@@ -49,27 +91,16 @@ impl IO for UnixIO {
+ 
+     fn open_file(&self, path: &str, flags: OpenFlags, _direct: bool) -> Result<Arc<dyn File>> {
+         trace!("open_file(path = {})", path);
+-        let mut file = std::fs::File::options();
+-        file.read(true);
+-
+-        if !flags.contains(OpenFlags::ReadOnly) {
+-            file.write(true);
+-            file.create(flags.contains(OpenFlags::Create));
+-        }
+-
+-        let file = file.open(path).map_err(|e| io_error(e, "open"))?;
+-
+-        #[allow(clippy::arc_with_non_send_sync)]
+-        let unix_file = Arc::new(UnixFile {
+-            file: Arc::new(file),
+-            path: path.to_string(),
+-        });
+-        if std::env::var(common::ENV_DISABLE_FILE_LOCK).is_err()
+-            && !flags.intersects(OpenFlags::ReadOnly | OpenFlags::NoLock)
+-        {
+-            unix_file.lock_file(true)?;
+-        }
+-        Ok(unix_file)
++        let file = UnixFile::open_options(flags)
++            .open(path)
++            .map_err(|e| io_error(e, "open"))?;
++        UnixFile::from_open(
++            file,
++            path,
++            flags,
++            #[cfg(target_os = "linux")]
++            None,
++        )
+     }
+ 
+     fn remove_file(&self, path: &str) -> Result<()> {
+@@ -98,8 +129,79 @@ impl IO for UnixIO {
+ }
+ 
+ pub struct UnixFile {
+-    file: Arc<std::fs::File>,
++    file: Option<Arc<std::fs::File>>,
+     path: String,
++    #[cfg(target_os = "linux")]
++    scratch: Option<Arc<dyn ScratchFilePolicy>>,
++}
++
++impl UnixFile {
++    fn open_options(flags: OpenFlags) -> std::fs::OpenOptions {
++        let mut options = std::fs::File::options();
++        options.read(true);
++        if !flags.contains(OpenFlags::ReadOnly) {
++            options
++                .write(true)
++                .create(flags.contains(OpenFlags::Create));
++        }
++        options
++    }
++
++    fn from_open(
++        file: std::fs::File,
++        path: &str,
++        flags: OpenFlags,
++        #[cfg(target_os = "linux")] scratch: Option<Arc<dyn ScratchFilePolicy>>,
++    ) -> Result<Arc<dyn File>> {
++        let unix_file = Arc::new(Self {
++            file: Some(Arc::new(file)),
++            path: path.to_string(),
++            #[cfg(target_os = "linux")]
++            scratch,
++        });
++        if std::env::var(common::ENV_DISABLE_FILE_LOCK).is_err()
++            && !flags.intersects(OpenFlags::ReadOnly | OpenFlags::NoLock)
++        {
++            unix_file.lock_file(true)?;
++        }
++        Ok(unix_file)
++    }
++
++    fn descriptor(&self) -> &Arc<std::fs::File> {
++        self.file.as_ref().expect("live UnixFile descriptor")
++    }
++
++    fn syscall(
++        &self,
++        _op: impl FnOnce() -> ScratchMutation,
++        mut syscall: impl FnMut() -> std::io::Result<isize>,
++    ) -> Result<std::io::Result<isize>> {
++        #[cfg(target_os = "linux")]
++        if let Some(policy) = &self.scratch {
++            // Capture errno *before* any settlement IO. A policy refusal is
++            // distinct from a syscall error (including EINTR, which retries).
++            return policy.mutate(self.descriptor(), _op(), &mut syscall);
++        }
++        Ok(syscall())
++    }
++
++    fn require_shared_wal_descriptor(&self) -> Result<RawFd> {
++        #[cfg(target_os = "linux")]
++        if self.scratch.is_some() {
++            return Err(LimboError::InvalidArgument(
++                "shared WAL coordination is unavailable for scratch files".into(),
++            ));
++        }
++        Ok(self.descriptor().as_raw_fd())
++    }
++}
++
++fn syscall_result(rc: isize) -> std::io::Result<isize> {
++    if rc == -1 {
++        Err(std::io::Error::last_os_error())
++    } else {
++        Ok(rc)
++    }
+ }
+ 
+ pub(crate) struct UnixSharedWalMapping {
+@@ -291,11 +393,11 @@ pub(crate) fn unix_shared_wal_map(
+ impl File for UnixFile {
+     #[cfg(target_os = "linux")]
+     fn checkpoint_descriptor(&self) -> Option<Arc<std::fs::File>> {
+-        Some(self.file.clone())
++        self.scratch.is_none().then(|| self.descriptor().clone())
+     }
+ 
+     fn lock_file(&self, exclusive: bool) -> Result<()> {
+-        let fd = self.file.as_fd();
++        let fd = self.descriptor().as_fd();
+         // F_SETLK is a non-blocking lock. The lock will be released when the file is closed
+         // or the process exits or after an explicit unlock.
+         fs::fcntl_lock(
+@@ -322,7 +424,7 @@ impl File for UnixFile {
+     }
+ 
+     fn unlock_file(&self) -> Result<()> {
+-        let fd = self.file.as_fd();
++        let fd = self.descriptor().as_fd();
+         fs::fcntl_lock(fd, FlockOperation::NonBlockingUnlock).map_err(|e| {
+             LimboError::LockingError(format!(
+                 "Failed to release file lock: {}",
+@@ -339,7 +441,7 @@ impl File for UnixFile {
+             let buf = r.buf();
+             let slice = buf.as_mut_slice();
+             libc::pread(
+-                self.file.as_raw_fd(),
++                self.descriptor().as_raw_fd(),
+                 slice.as_mut_ptr() as *mut libc::c_void,
+                 slice.len(),
+                 pos as libc::off_t,
+@@ -367,23 +469,30 @@ impl File for UnixFile {
+         while total_written < total_size {
+             let remaining_slice = &buf_slice[total_written..];
+             let write_len = remaining_slice.len().min(MAX_PWRITE_LEN);
+-            let result = unsafe {
+-                libc::pwrite(
+-                    self.file.as_raw_fd(),
+-                    remaining_slice.as_ptr() as *const libc::c_void,
+-                    write_len,
+-                    current_pos as libc::off_t,
+-                )
+-            };
+-            if result == -1 {
+-                let e = std::io::Error::last_os_error();
+-                if e.kind() == ErrorKind::Interrupted {
++            let result = self.syscall(
++                || ScratchMutation::Write {
++                    offset: current_pos,
++                    len: write_len,
++                },
++                || {
++                    syscall_result(unsafe {
++                        libc::pwrite(
++                            self.descriptor().as_raw_fd(),
++                            remaining_slice.as_ptr() as *const libc::c_void,
++                            write_len,
++                            current_pos as libc::off_t,
++                        )
++                    })
++                },
++            )?;
++            let written = match result {
++                Err(e) if e.kind() == ErrorKind::Interrupted => {
+                     // EINTR, retry without advancing
+                     continue;
+                 }
+-                return Err(io_error(e, "pwrite"));
+-            }
+-            let written = result as usize;
++                Err(e) => return Err(io_error(e, "pwrite")),
++                Ok(n) => n as usize,
++            };
+             if written == 0 {
+                 // Unexpected EOF for regular files
+                 return Err(LimboError::CompletionError(CompletionError::IOError(
+@@ -438,22 +547,27 @@ impl File for UnixFile {
+             if iov.is_empty() {
+                 break;
+             }
+-            let n = unsafe {
+-                libc::pwritev(
+-                    self.file.as_raw_fd(),
+-                    iov.as_ptr(),
+-                    iov.len() as i32,
+-                    current_pos as libc::off_t,
+-                )
++            let result = self.syscall(
++                || ScratchMutation::Writev {
++                    offset: current_pos,
++                    len: iov.iter().map(|entry| entry.iov_len).sum(),
++                },
++                || {
++                    syscall_result(unsafe {
++                        libc::pwritev(
++                            self.descriptor().as_raw_fd(),
++                            iov.as_ptr(),
++                            iov.len() as i32,
++                            current_pos as libc::off_t,
++                        )
++                    })
++                },
++            )?;
++            let written = match result {
++                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
++                Err(e) => return Err(io_error(e, "pwritev")),
++                Ok(n) => n as usize,
+             };
+-            if n < 0 {
+-                let e = std::io::Error::last_os_error();
+-                if e.kind() == ErrorKind::Interrupted {
+-                    continue;
+-                }
+-                return Err(io_error(e, "pwritev"));
+-            }
+-            let written = n as usize;
+             if written == 0 {
+                 return Err(LimboError::CompletionError(CompletionError::IOError(
+                     ErrorKind::UnexpectedEof,
+@@ -472,26 +586,29 @@ impl File for UnixFile {
+ 
+     #[instrument(err, skip_all, level = Level::TRACE)]
+     fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion> {
+-        let result = unsafe {
+-            #[cfg(target_vendor = "apple")]
+-            {
+-                match sync_type {
+-                    FileSyncType::Fsync => libc::fsync(self.file.as_raw_fd()),
+-                    FileSyncType::FullFsync => {
+-                        libc::fcntl(self.file.as_raw_fd(), libc::F_FULLFSYNC)
++        let result = self.syscall(
++            || ScratchMutation::Sync,
++            || {
++                syscall_result(unsafe {
++                    let fd = self.descriptor().as_raw_fd();
++                    #[cfg(target_vendor = "apple")]
++                    {
++                        match sync_type {
++                            FileSyncType::Fsync => libc::fsync(fd),
++                            FileSyncType::FullFsync => libc::fcntl(fd, libc::F_FULLFSYNC),
++                        }
+                     }
+-                }
+-            }
+-            #[cfg(not(target_vendor = "apple"))]
+-            {
+-                // FullFsync has no effect on non-Apple platforms
+-                let _ = sync_type;
+-                libc::fsync(self.file.as_raw_fd())
+-            }
+-        };
++                    #[cfg(not(target_vendor = "apple"))]
++                    {
++                        // FullFsync has no effect on non-Apple platforms
++                        let _ = sync_type;
++                        libc::fsync(fd)
++                    }
++                } as isize)
++            },
++        )?;
+ 
+-        if result == -1 {
+-            let e = std::io::Error::last_os_error();
++        if let Err(e) = result {
+             Err(io_error(e, "sync"))
+         } else {
+             #[cfg(target_vendor = "apple")]
+@@ -510,7 +627,7 @@ impl File for UnixFile {
+     #[instrument(err, skip_all, level = Level::TRACE)]
+     fn size(&self) -> Result<u64> {
+         Ok(self
+-            .file
++            .descriptor()
+             .metadata()
+             .map_err(|e| io_error(e, "metadata"))?
+             .len())
+@@ -518,9 +635,12 @@ impl File for UnixFile {
+ 
+     #[instrument(err, skip_all, level = Level::DEBUG)]
+     fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+-        let result = self.file.set_len(len);
++        let result = self.syscall(
++            || ScratchMutation::Truncate { len },
++            || self.descriptor().set_len(len).map(|()| 0),
++        )?;
+         match result {
+-            Ok(()) => {
++            Ok(_) => {
+                 trace!("file truncated to len=({})", len);
+                 c.complete(0);
+                 Ok(c)
+@@ -535,7 +655,14 @@ impl File for UnixFile {
+         exclusive: bool,
+         kind: SharedWalLockKind,
+     ) -> Result<()> {
+-        unix_shared_wal_lock_byte(self.file.as_raw_fd(), offset, exclusive, true, kind).map(|_| ())
++        unix_shared_wal_lock_byte(
++            self.require_shared_wal_descriptor()?,
++            offset,
++            exclusive,
++            true,
++            kind,
++        )
++        .map(|_| ())
+     }
+ 
+     fn shared_wal_try_lock_byte(
+@@ -544,21 +671,28 @@ impl File for UnixFile {
+         exclusive: bool,
+         kind: SharedWalLockKind,
+     ) -> Result<bool> {
+-        unix_shared_wal_lock_byte(self.file.as_raw_fd(), offset, exclusive, false, kind)
++        unix_shared_wal_lock_byte(
++            self.require_shared_wal_descriptor()?,
++            offset,
++            exclusive,
++            false,
++            kind,
++        )
+     }
+ 
+     fn shared_wal_unlock_byte(&self, offset: u64, kind: SharedWalLockKind) -> Result<()> {
+-        unix_shared_wal_unlock_byte(self.file.as_raw_fd(), offset, kind)
++        unix_shared_wal_unlock_byte(self.require_shared_wal_descriptor()?, offset, kind)
+     }
+ 
+     fn shared_wal_set_len(&self, len: u64) -> Result<()> {
+-        self.file
++        self.require_shared_wal_descriptor()?;
++        self.descriptor()
+             .set_len(len)
+             .map_err(|err| io_error(err, "resize shared WAL coordination file"))
+     }
+ 
+     fn shared_wal_map(&self, offset: u64, len: usize) -> Result<Box<dyn SharedWalMappedRegion>> {
+-        unix_shared_wal_map(offset, len, self.file.as_raw_fd())
++        unix_shared_wal_map(offset, len, self.require_shared_wal_descriptor()?)
+     }
+ }
+ 
+@@ -600,6 +734,15 @@ fn trim_iovecs(iov: &mut Vec<libc::iovec>, mut n: usize) {
+ 
+ impl Drop for UnixFile {
+     fn drop(&mut self) {
++        #[cfg(target_os = "linux")]
++        if let Some(policy) = self.scratch.take() {
++            // An exclusive scratch descriptor needs no explicit unlock before
++            // close. In particular, an unlock error must not skip settlement.
++            let file = Arc::into_inner(self.file.take().expect("live scratch descriptor"))
++                .expect("scratch descriptor cannot escape UnixFile");
++            policy.close(file);
++            return;
++        }
+         self.unlock_file().expect("Failed to unlock file");
+     }
+ }
+@@ -609,6 +752,129 @@ mod tests {
+     use super::*;
+     use std::io::Write;
+ 
++    #[cfg(target_os = "linux")]
++    mod scratch {
++        use super::*;
++        use crate::Buffer;
++        use std::sync::Mutex;
++
++        #[derive(Default)]
++        struct Policy {
++            calls: Mutex<Vec<(ScratchMutation, u64, u64)>>,
++            closed: Mutex<Vec<u64>>,
++            refuse_offset: Option<u64>,
++        }
++
++        impl ScratchFilePolicy for Policy {
++            fn mutate(
++                &self,
++                file: &std::fs::File,
++                op: ScratchMutation,
++                syscall: &mut dyn FnMut() -> std::io::Result<isize>,
++            ) -> Result<std::io::Result<isize>> {
++                if matches!(op, ScratchMutation::Writev { offset, .. } if Some(offset) == self.refuse_offset)
++                {
++                    return Err(LimboError::InvalidArgument("scratch policy refused".into()));
++                }
++                let mut calls = self.calls.lock().unwrap();
++                let before = file.metadata().unwrap().len();
++                let result = syscall();
++                calls.push((op, before, file.metadata().unwrap().len()));
++                Ok(result)
++            }
++
++            fn close(&self, file: std::fs::File) {
++                let before = file.metadata().unwrap().len();
++                drop(file);
++                self.closed.lock().unwrap().push(before);
++            }
++        }
++
++        fn fixture(policy: Arc<Policy>) -> (tempfile::TempDir, Arc<dyn File>) {
++            let dir = tempfile::tempdir().unwrap();
++            let path = dir.path().join("scratch");
++            let file = UnixIO::open_scratch_file(
++                path.to_str().unwrap(),
++                OpenFlags::Create | OpenFlags::NoLock,
++                policy,
++                |opts| opts.open(&path).map_err(|e| io_error(e, "open")),
++            )
++            .unwrap();
++            (dir, file)
++        }
++
++        #[test]
++        fn tsp_scratch_writev_can_refuse_the_second_syscall() {
++            let policy = Arc::new(Policy {
++                refuse_offset: Some(MAX_IOV as u64),
++                ..Policy::default()
++            });
++            let (dir, file) = fixture(policy.clone());
++            let buf = Arc::new(Buffer::new_temporary(1));
++            let result = file.pwritev(0, vec![buf; MAX_IOV + 1], Completion::new_write(|_| {}));
++            assert!(
++                matches!(result, Err(LimboError::InvalidArgument(message)) if message == "scratch policy refused"),
++                "the second writev must be refused before the syscall"
++            );
++            assert_eq!(
++                std::fs::metadata(dir.path().join("scratch")).unwrap().len(),
++                MAX_IOV as u64
++            );
++            assert_eq!(
++                *policy.calls.lock().unwrap(),
++                vec![(
++                    ScratchMutation::Writev {
++                        offset: 0,
++                        len: MAX_IOV
++                    },
++                    0,
++                    MAX_IOV as u64
++                )]
++            );
++        }
++
++        #[test]
++        fn tsp_scratch_write_sync_resize_and_close_keep_the_descriptor_owned() {
++            let policy = Arc::new(Policy::default());
++            let (_dir, file) = fixture(policy.clone());
++            let saved = file.clone();
++            let completion_policy = policy.clone();
++            file.pwrite(
++                0,
++                Arc::new(Buffer::new_temporary(16)),
++                Completion::new_write(move |_| {
++                    assert!(
++                        completion_policy.calls.try_lock().is_ok(),
++                        "completion must run after settlement"
++                    );
++                }),
++            )
++            .unwrap();
++            file.sync(Completion::new_sync(|_| {}), FileSyncType::Fsync)
++                .unwrap();
++            file.truncate(24, Completion::new_trunc(|_| {})).unwrap();
++            file.truncate(8, Completion::new_trunc(|_| {})).unwrap();
++            assert_eq!(
++                *policy.calls.lock().unwrap(),
++                vec![
++                    (ScratchMutation::Write { offset: 0, len: 16 }, 0, 16),
++                    (ScratchMutation::Sync, 16, 16),
++                    (ScratchMutation::Truncate { len: 24 }, 16, 24),
++                    (ScratchMutation::Truncate { len: 8 }, 24, 8),
++                ],
++                "mutation policy must see each syscall"
++            );
++            assert!(file.checkpoint_descriptor().is_none());
++            assert!(file.shared_wal_set_len(8192).is_err());
++            assert!(file.shared_wal_map(0, 8).is_err());
++            assert_eq!(file.size().unwrap(), 8);
++            drop(file);
++            assert!(policy.closed.lock().unwrap().is_empty());
++            drop(saved);
++            assert_eq!(*policy.closed.lock().unwrap(), vec![8]);
++        }
++    }
++
+     #[test]
+     fn test_multiple_processes_cannot_open_file() {
+         common::tests::test_multiple_processes_cannot_open_file(UnixIO::new);
+@@ -648,6 +914,9 @@ mod tests {
+         assert_eq!(mapped.len(), 81920);
+         let slice = unsafe { std::slice::from_raw_parts(mapped.ptr().as_ptr(), mapped.len()) };
+         assert_eq!(&slice[..128], &bytes[4096..4096 + 128]);
+-        assert_eq!(&slice[mapped.len() - 128..], &bytes[4096 + 81920 - 128..4096 + 81920]);
++        assert_eq!(
++            &slice[mapped.len() - 128..],
++            &bytes[4096 + 81920 - 128..4096 + 81920]
++        );
+     }
+ }
+diff --git a/core/translate/emitter/mod.rs b/core/translate/emitter/mod.rs
+index 9a6e59ff4ccae6c23a325ed61102f817adcbc80b..cc552f9407234b15f851d6ade1c4bbe7bd2ba5fe 100644
+--- a/core/translate/emitter/mod.rs
++++ b/core/translate/emitter/mod.rs
+@@ -1830,6 +1830,7 @@ pub fn emit_cdc_explicit_commit_insns(
+         db: crate::MAIN_DB_ID,
+         tx_mode: TransactionMode::Write,
+         schema_cookie: schema.schema_version,
++        temp_if_open: false,
+     });
+ 
+     // A COMMIT record has no associated table, so pass `None` (no self-exclusion check).
+diff --git a/core/translate/transaction.rs b/core/translate/transaction.rs
+index 57f863a3d1c46a93ec903005a64aa37d3d4956dc..15602359d6336fb32526f336199c4e8f6f6324b6 100644
+--- a/core/translate/transaction.rs
++++ b/core/translate/transaction.rs
+@@ -28,20 +28,20 @@ pub fn translate_tx_begin(
+             });
+         }
+         TransactionType::Immediate | TransactionType::Exclusive => {
+-            // SQLite emits Transaction for every open database (main, temp, each attached)
+-            // on BEGIN IMMEDIATE / EXCLUSIVE. We match that exactly. For temp, this may
+-            // trigger lazy initialization via `ensure_temp_database` in op_transaction:
+-            // an acceptable one-time cost that keeps the opcode sequence identical to SQLite.
++            // Enlist the main, TEMP and attached databases. For a managed
++            // backend, defer unopened TEMP to the first statement that uses it.
+             program.emit_insn(Insn::Transaction {
+                 db: crate::MAIN_DB_ID,
+                 tx_mode: TransactionMode::Write,
+                 schema_cookie: schema.schema_version,
++                temp_if_open: false,
+             });
+             let temp_schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
+             program.emit_insn(Insn::Transaction {
+                 db: crate::TEMP_DB_ID,
+                 tx_mode: TransactionMode::Write,
+                 schema_cookie: temp_schema_cookie,
++                temp_if_open: true,
+             });
+             for db_id in resolver.attached_database_ids_in_search_order()? {
+                 let cookie = resolver.with_schema(db_id, |s| s.schema_version);
+@@ -49,6 +49,7 @@ pub fn translate_tx_begin(
+                     db: db_id,
+                     tx_mode: TransactionMode::Write,
+                     schema_cookie: cookie,
++                    temp_if_open: false,
+                 });
+             }
+             program.emit_insn(Insn::AutoCommit {
+@@ -61,6 +62,7 @@ pub fn translate_tx_begin(
+                 db: crate::MAIN_DB_ID,
+                 tx_mode: TransactionMode::Concurrent,
+                 schema_cookie: schema.schema_version,
++                temp_if_open: false,
+             });
+             // Temp has no MVCC, so it uses a plain write lock even in
+             // Concurrent mode. The op_transaction handler detects this via
+@@ -70,6 +72,7 @@ pub fn translate_tx_begin(
+                 db: crate::TEMP_DB_ID,
+                 tx_mode: TransactionMode::Write,
+                 schema_cookie: temp_schema_cookie,
++                temp_if_open: true,
+             });
+             for db_id in resolver.attached_database_ids_in_search_order()? {
+                 let cookie = resolver.with_schema(db_id, |s| s.schema_version);
+@@ -77,6 +80,7 @@ pub fn translate_tx_begin(
+                     db: db_id,
+                     tx_mode: TransactionMode::Write,
+                     schema_cookie: cookie,
++                    temp_if_open: false,
+                 });
+             }
+             program.emit_insn(Insn::AutoCommit {
+diff --git a/core/vdbe/builder.rs b/core/vdbe/builder.rs
+index 7ad3165aab5f647bd6785bbb3270a3cae91f19ca..ce12828100e1876866f34e0b164aa56508ea1e72 100644
+--- a/core/vdbe/builder.rs
++++ b/core/vdbe/builder.rs
+@@ -2063,6 +2063,7 @@ impl ProgramBuilder {
+                         db: db_id,
+                         tx_mode: self.txn_mode,
+                         schema_cookie,
++                        temp_if_open: false,
+                     });
+                 }
+                 // Emit Transaction for each non-main database that only needs a read
+@@ -2079,6 +2080,7 @@ impl ProgramBuilder {
+                             db: db_id,
+                             tx_mode: TransactionMode::Read,
+                             schema_cookie,
++                            temp_if_open: false,
+                         });
+                     }
+                 }
+diff --git a/core/vdbe/execute.rs b/core/vdbe/execute.rs
+index a789d5ef98a4a9b2ca13a128fde16eedb6bb722a..b2346ea218f5a878f029c0409a8cbcdc3d7d7b23 100644
+--- a/core/vdbe/execute.rs
++++ b/core/vdbe/execute.rs
+@@ -4606,6 +4606,7 @@ pub fn op_transaction_inner(
+             db,
+             tx_mode,
+             schema_cookie,
++            temp_if_open,
+         },
+         insn
+     );
+@@ -4615,6 +4616,10 @@ pub fn op_transaction_inner(
+         );
+     }
+     if *db == crate::TEMP_DB_ID {
++        if *temp_if_open && program.connection.skip_unopened_temp_transaction() {
++            state.pc += 1;
++            return Ok(InsnFunctionStepResult::Step);
++        }
+         program.connection.ensure_temp_database()?;
+     }
+     let pager = pager_for_db(program, pager, *db)?;
+diff --git a/core/vdbe/explain.rs b/core/vdbe/explain.rs
+index 872ac98cbd6c4e475f143f9282333231f03268f3..dcebe4d158c374a5095b9c8b8868d5868c3baf51 100644
+--- a/core/vdbe/explain.rs
++++ b/core/vdbe/explain.rs
+@@ -1032,7 +1032,7 @@ pub fn insn_to_row(
+                 0,
+                 "".to_string(),
+             ),
+-            Insn::Transaction { db, tx_mode, schema_cookie} => (
++            Insn::Transaction { db, tx_mode, schema_cookie, .. } => (
+                 "Transaction",
+                 *db as i64,
+                 *tx_mode as i64,
+diff --git a/core/vdbe/insn.rs b/core/vdbe/insn.rs
+index 5885ff4cf85be748971bec891c7dce5dc4f84d58..f0c06e329e31b6f3ededf2731b1f9c7aee22c974 100644
+--- a/core/vdbe/insn.rs
++++ b/core/vdbe/insn.rs
+@@ -1000,6 +1000,7 @@ pub enum Insn {
+         db: usize,                // p1
+         tx_mode: TransactionMode, // p2
+         schema_cookie: u32,       // p3
++        temp_if_open: bool,
+     },
+ 
+     /// Set database auto-commit mode and potentially rollback.
+diff --git a/core/vdbe/vacuum.rs b/core/vdbe/vacuum.rs
+index fd990c1a6dfc5d2536c438c74312816d7763640f..ff2dd344a96a5decccc3522d32f99522dc18b692 100644
+--- a/core/vdbe/vacuum.rs
++++ b/core/vdbe/vacuum.rs
+@@ -249,7 +249,7 @@ pub(crate) struct VacuumTempDb {
+     #[cfg(test)]
+     path: String,
+     #[cfg(not(target_family = "wasm"))]
+-    _temp_dir: tempfile::TempDir,
++    _temp_dir: Option<tempfile::TempDir>,
+ }
+ 
+ #[cfg(not(target_family = "wasm"))]
+@@ -278,13 +278,21 @@ pub(crate) fn open_vacuum_temp_db(
+     page_size: u32,
+     reserved_space: u8,
+ ) -> Result<VacuumTempDb> {
+-    let temp_dir = source_conn.create_tempdir()?;
++    #[cfg(feature = "fs")]
++    let scratch = source_db.io.create_sync_scratch()?;
++    #[cfg(feature = "fs")]
++    let (dir, io, temp_dir) = match scratch {
++        Some(scratch) => (scratch.path, scratch.io, None),
++        None => default_vacuum_scratch(source_conn, source_db)?,
++    };
++    #[cfg(not(feature = "fs"))]
++    let (dir, io, temp_dir) = default_vacuum_scratch(source_conn, source_db)?;
+     let source_db_name = std::path::Path::new(&source_db.path)
+         .file_name()
+         .and_then(|name| name.to_str())
+         .unwrap_or("tursodb_vacuum_temp.db");
+     // all temp files we will prefix with `etilqs_` as an homage to SQLite's lore
+-    let path = temp_dir.path().join(format!("etilqs_{source_db_name}"));
++    let path = dir.join(format!("etilqs_{source_db_name}"));
+     let path = path
+         .to_str()
+         .ok_or_else(|| LimboError::InternalError("vacuum temp path is not valid UTF-8".into()))?
+@@ -296,7 +304,7 @@ pub(crate) fn open_vacuum_temp_db(
+     let page_codec = source_conn.pager.load().page_codec_external();
+     let db = match &page_codec {
+         Some(codec) => Database::open(
+-            source_db.io.clone(),
++            io,
+             &path,
+             crate::OpenOptions::new(source_db.dialect())
+                 .flags(OpenFlags::Create)
+@@ -305,7 +313,7 @@ pub(crate) fn open_vacuum_temp_db(
+                 .page_codec(codec.clone()),
+         )?,
+         None => Database::open_file_with_flags(
+-            source_db.io.clone(),
++            io,
+             &path,
+             OpenFlags::Create,
+             vacuum_target_opts_from_source(source_db),
+@@ -330,6 +338,15 @@ pub(crate) fn open_vacuum_temp_db(
+     })
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
++fn default_vacuum_scratch(
++    source_conn: &Connection,
++    source_db: &Database,
++) -> Result<(std::path::PathBuf, Arc<dyn crate::IO>, Option<tempfile::TempDir>)> {
++    let dir = source_conn.create_tempdir()?;
++    Ok((dir.path().to_owned(), source_db.io.clone(), Some(dir)))
++}
++
+ #[cfg(target_family = "wasm")]
+ pub(crate) fn open_vacuum_temp_db(
+     _source_conn: &Arc<Connection>,

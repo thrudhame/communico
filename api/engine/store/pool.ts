@@ -186,6 +186,7 @@ export class Pool {
     providers: Partial<Record<FileKind, SchemaProvider>> = {},
     private readonly admission?: Admission,
     private readonly capacity?: import('./capacity.ts').Capacity,
+    private readonly scratchOwner?: number,
   ) {
     this.providers = {
       rooms: providers.rooms ?? EMPTY_SCHEMA,
@@ -276,6 +277,8 @@ export class Pool {
         this.options.checkpointlogbytes,
         this.admission,
         this.capacity,
+        false,
+        this.scratchOwner,
       );
       const rows = await db.query('SELECT value FROM id');
       if (
@@ -395,6 +398,8 @@ export class Pool {
             this.options.checkpointlogbytes,
             this.admission,
             this.capacity,
+            false,
+            this.scratchOwner,
           );
         } catch (error) {
           if (error instanceof Deno.errors.NotFound) continue;
@@ -460,6 +465,7 @@ export class Pool {
     await createDatabase(this.ffi, parent, key, {
       checkpointlogbytes: this.options.checkpointlogbytes,
       capacity: this.capacity,
+      scratchOwner: this.scratchOwner,
       discardOnFailure: true,
       publication: this.admission,
       schema: async (db) => {
@@ -669,6 +675,7 @@ export class Pool {
       await createDatabase(this.ffi, parent, key, {
         checkpointlogbytes: this.options.checkpointlogbytes,
         capacity: this.capacity,
+        scratchOwner: this.scratchOwner,
         publication: this.admission,
         schema: async (db) => {
           await recordId(db, id);
@@ -686,6 +693,8 @@ export class Pool {
       this.options.checkpointlogbytes,
       this.admission,
       this.capacity,
+      false,
+      this.scratchOwner,
     );
     try {
       await checkId(db, id);

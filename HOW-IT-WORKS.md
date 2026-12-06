@@ -1380,6 +1380,29 @@ the needed sidecar. Identity and schema checks still run, and bootstrap for
 new files, migrations, and other startup writes still require space admission.
 (`api/engine/store/{index,ownership}.ts`, `native/turso-ffi/src/lib.rs`)
 
+Each managed Linux Store binds a scratch owner to its exclusive lock before
+opening any files, including private creation and in-root snapshot export.
+Disk TEMP lasts through the connection; spills last through their last file
+reference. A synchronous callback admits allocation on qualified geometry
+against the shared Capacity ledger and physical headroom. Native serialization
+makes the allocated-block peak a simultaneous sum across managed owners, not
+a sum of independent maxima. Store shutdown drains all callbacks before
+unlocking. Unqualified geometry keeps the Linux owner in best-effort mode;
+unmanaged opens retain the engine's existing defaults.
+On ext4, a Store keeps the tightest verified allocation bound for its pinned
+scratch directory. Project-quota-clamped counters do not qualify geometry;
+a same-filesystem ancestor can supply an unclamped count without changing
+the quota headroom sampled at the scratch root for admission.
+Publication samples the destination asynchronously; if same-device scratch
+invalidates that sample, publication returns retryable storage pressure.
+Scratch startup checks for durable Store ownership markers before removing
+abandoned entries; locks exclude a live nested Store in either startup order.
+A status sample invalidated by ongoing scratch mutations can report unknown
+physical headroom (`freeBytes` and `freeInodes` are `null`) rather than wait
+for the mutations to stop. It marks scratch accounting uncertain and does not
+relax write admission.
+(`api/engine/store/{index,scratch,capacity,ffi}.ts`, `native/turso-ffi/src/scratch.rs`)
+
 The internal offline restore lifecycle shares that lock, rejects symlink or
 overlapping roots and refuses nonempty store or media targets without explicit
 replacement. Private candidates live beside each target, even when the two roots

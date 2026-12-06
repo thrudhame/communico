@@ -30,6 +30,30 @@ export async function ownershipPath(root: string): Promise<string> {
   return join(parent, '.' + basename(root) + '.communico.lock');
 }
 
+// Under the outer Store lock, a nested owner cannot enter the subtree. Look
+// for retained ownership markers as well: an offline Store is durable too.
+export async function assertNoScratchStore(scratch: string): Promise<void> {
+  const reject = () => new Error('Store ownership marker inside scratch');
+  try {
+    await Deno.lstat(await ownershipPath(scratch));
+    throw reject();
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  const pending = [scratch];
+  while (pending.length) {
+    const path = pending.pop()!;
+    for await (const entry of Deno.readDir(path)) {
+      if (
+        entry.name.startsWith('.') && entry.name.endsWith('.communico.lock')
+      ) {
+        throw reject();
+      }
+      if (entry.isDirectory) pending.push(join(path, entry.name));
+    }
+  }
+}
+
 export function promotionPath(root: string): string {
   root = resolve(root);
   return join(dirname(root), '.' + basename(root) + '.communico-restore.json');

@@ -37,6 +37,7 @@ export async function exportSnapshot(
   destination: string,
   capacity?: Capacity,
   root = dirname(destination),
+  scratchOwner?: number,
 ): Promise<void> {
   let checkpointBytes = 0;
   for (;;) {
@@ -49,6 +50,7 @@ export async function exportSnapshot(
         root,
         capacity,
         checkpointBytes,
+        scratchOwner,
       );
     } catch (error) {
       if (!(error instanceof GrowCheckpoint)) throw storageFailure(error);
@@ -65,6 +67,7 @@ async function exportStage(
   root: string,
   capacity: Capacity | undefined,
   checkpointBytes: number,
+  scratchOwner?: number,
 ): Promise<void> {
   const staging = join(root, `.logical-${crypto.randomUUID()}.new`);
   const makeStage = () => Deno.mkdir(staging, { mode: 0o700 });
@@ -124,7 +127,7 @@ async function exportStage(
         .close();
     if (capacity) await capacity.withMetadata(path, 1, create);
     else await create();
-    file = await openNative(ffi, path, capacity);
+    file = await openNative(ffi, path, capacity, scratchOwner);
     writer = await ffi.connect(file, !!capacity);
     if (!capacity) {
       await ffi.query(writer, 'PRAGMA mvcc_checkpoint_threshold=-1');

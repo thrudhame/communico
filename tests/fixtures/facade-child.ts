@@ -42,16 +42,18 @@ const encoder = new TextEncoder();
 observeFixtureListeners();
 const probeScratch = Deno.env.get('FACADE_TEST_PROBE_SCRATCH');
 if (probeScratch) {
-  const open = Turso.prototype.open;
-  Turso.prototype.open = async function (path, ceiling) {
-    Turso.prototype.open = open;
+  const open = Turso.prototype.openStoreFile;
+  const temp = Deno.env.get('TURSO_TMPDIR');
+  const tmp = Deno.env.get('TMPDIR');
+  Turso.prototype.openStoreFile = async function (owner, path, ceiling) {
+    Turso.prototype.openStoreFile = open;
     if (
-      Deno.env.get('TURSO_TMPDIR') !== probeScratch ||
-      Deno.env.get('TMPDIR') !== probeScratch
+      Deno.env.get('TURSO_TMPDIR') !== temp ||
+      Deno.env.get('TMPDIR') !== tmp
     ) {
-      throw new Error('scratch was not routed before the first native open');
+      throw new Error('managed Store changed the process temp defaults');
     }
-    const file = await open.call(this, path, ceiling);
+    const file = await open.call(this, owner, path, ceiling);
     try {
       const connection = await this.connect(file);
       try {
@@ -72,6 +74,8 @@ if (probeScratch) {
       }
       const bounded = await this.connect(file, true);
       try {
+        await this.query(bounded, 'PRAGMA temp_store=FILE');
+        await this.query(bounded, 'PRAGMA cache_size=-800');
         // A read-only query has no native DB growth grant. Its sorter must
         // nevertheless use the configured scratch tree and return all rows.
         const result = await this.query(
@@ -95,7 +99,7 @@ if (probeScratch) {
       }
       return file;
     } catch (error) {
-      await this.closeFile(file);
+      await this.closeFile(file, true);
       throw error;
     }
   };

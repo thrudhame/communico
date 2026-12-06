@@ -30,10 +30,10 @@ import {
 } from '#engine/store/db.ts';
 import type { FileKind } from '#engine/store/layout.ts';
 import { type GateStats } from '#engine/store/gate.ts';
-import { Turso } from '#engine/store/ffi.ts';
+import { type CheckpointFilesystem, Turso } from '#engine/store/ffi.ts';
 import { databaseFiles, serverDirectory } from '#engine/store/layout.ts';
 import { type Lease, Pool, type SnapshotSource } from '#engine/store/pool.ts';
-import { routeStoreScratch } from '#engine/store/scratch.ts';
+import { prepareStoreScratch } from '#engine/store/scratch.ts';
 import {
   ensureWatermarks,
   startupHooks,
@@ -84,7 +84,7 @@ export class Store implements StartupStore {
     private readonly ownership: number,
     private readonly admission: Admission,
     readonly capacity?: import('./capacity.ts').Capacity,
-    private readonly restoreScratch?: () => void,
+    private readonly releaseScratch?: () => void,
   ) {
     this.serverOperations = operations(
       (fn, options) => this.run(() => this.serverDb.tx(fn, options)),
@@ -433,27 +433,34 @@ export class Store implements StartupStore {
       await this.pool.close();
       await this.serverDb.close();
       await this.ffi.unlockStore(this.ownership);
+      this.releaseScratch?.();
+      this.capacity?.releaseCheckpointFilesystem(this.ffi);
       this.ffi.close();
-      this.restoreScratch?.();
       if (failure !== undefined) throw failure;
     })());
   }
 }
 
-// Product decision pending: keep a capability miss advisory until the facade
-// policy for existing stores without an in-place backend is decided. A
-// deferred probe is capacity pressure, not evidence of filesystem support.
-function decideUnavailableCheckpointFilesystem(
-  result: import('./ffi.ts').CheckpointFilesystem,
-): void {
-  if ('deferred' in result) return;
-  if ('unavailable' in result) {
-    console.warn(`Managed Store checkpoint filesystem: ${result.unavailable}`);
-  } else if (!result.inPlace) {
-    console.warn(
-      'Managed Store checkpoint filesystem: overwrite was not in place',
-    );
+// A deferred probe is pressure, not a permanent capability miss. Scratch
+// geometry does not depend on whether checkpoint overwrites are in place.
+export function decideUnavailableCheckpointFilesystem(
+  checkpoint: CheckpointFilesystem,
+  scratch: string | null,
+  policy: 'advisory' | 'refuse' = 'advisory',
+): { boundedScratch: boolean } {
+  const misses: string[] = [];
+  if ('unavailable' in checkpoint) {
+    misses.push(`checkpoint filesystem: ${checkpoint.unavailable}`);
+  } else if ('inPlace' in checkpoint && !checkpoint.inPlace) {
+    misses.push('checkpoint filesystem: overwrite was not in place');
   }
+  if (scratch !== null) misses.push(`scratch filesystem: ${scratch}`);
+  if (misses.length) {
+    const message = `Managed Store ${misses.join('; ')}`;
+    if (policy === 'refuse') throw new Error(message);
+    console.warn(message);
+  }
+  return { boundedScratch: scratch === null };
 }
 
 export async function openStore(
@@ -468,7 +475,8 @@ export async function openStore(
   let serverDb: Db | undefined;
   let pool: Pool | undefined;
   let ownership: number | undefined;
-  let restoreScratch: (() => void) | undefined;
+  let releaseScratch: (() => void) | undefined;
+  let scratchOwner: number | undefined;
   const admission = new Admission();
   try {
     checkBuildInfo(await ffi.buildInfo());
@@ -486,17 +494,30 @@ export async function openStore(
     await sweep(join(config.dir, 'tenants'), options.capacityOwner);
     if (options.capacityOwner) {
       await options.capacityOwner.ensureDirectory(config.dir, 0o700);
-      decideUnavailableCheckpointFilesystem(
-        await options.capacityOwner.prepareCheckpointFilesystem(
+      const checkpoint = await options.capacityOwner
+        .prepareCheckpointFilesystem(
           config.dir,
           ffi,
           ownership,
-        ),
-      );
-      restoreScratch = await routeStoreScratch(
+        );
+      const scratch = await prepareStoreScratch(
         config.dir,
         options.capacityOwner,
       );
+      const { boundedScratch } = decideUnavailableCheckpointFilesystem(
+        checkpoint,
+        await ffi.scratchGeometry(ownership),
+      );
+      if (Deno.build.os === 'linux') {
+        const registration = await options.capacityOwner.registerScratchRoot(
+          scratch,
+          ffi.scratchRuntime(),
+          boundedScratch,
+        );
+        releaseScratch = registration.release;
+        await ffi.attachScratch(ownership, registration.notify, boundedScratch);
+        scratchOwner = ownership;
+      } else options.capacityOwner.markScratchBestEffort();
     } else await Deno.mkdir(config.dir, { recursive: true, mode: 0o700 });
     const serverProvider: SchemaProvider = {
       version: (options.schemas?.server ?? EMPTY_SCHEMA).version,
@@ -517,6 +538,7 @@ export async function openStore(
       await createDatabase(ffi, config.dir, 'server', {
         checkpointlogbytes: config.checkpointlogbytes,
         capacity: options.capacityOwner,
+        scratchOwner,
         schema: (db) => applySchema(db, serverProvider),
         verify: (db) => checkSchema(db, serverProvider),
       });
@@ -527,6 +549,8 @@ export async function openStore(
       config.checkpointlogbytes,
       admission,
       options.capacityOwner,
+      false,
+      scratchOwner,
     );
     await ensureSchema(serverDb, serverProvider);
     pool = new Pool(
@@ -543,6 +567,7 @@ export async function openStore(
       },
       admission,
       options.capacityOwner,
+      scratchOwner,
     );
     const store = new Store(
       ffi,
@@ -551,7 +576,7 @@ export async function openStore(
       ownership,
       admission,
       options.capacityOwner,
-      restoreScratch,
+      releaseScratch,
     );
     // The composition root binds runtime authority before a recovery hook may
     // project data or schedule owner-specific intents. Failure unwinds the pool.
@@ -563,8 +588,9 @@ export async function openStore(
       await pool?.close();
       await serverDb?.close();
       if (ownership !== undefined) await ffi.unlockStore(ownership);
+      releaseScratch?.();
+      options.capacityOwner?.releaseCheckpointFilesystem(ffi);
       ffi.close();
-      restoreScratch?.();
     } catch {
       // Unwinding must not mask the startup error thrown below.
     }
