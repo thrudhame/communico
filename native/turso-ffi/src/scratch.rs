@@ -65,10 +65,16 @@ struct Usage {
     inodes: i64,
 }
 
+enum Geometry {
+    Advisory,
+    Provisional(Ext4Capability),
+    Measured(Ext4Capability),
+}
+
 pub(crate) struct Owner {
     path: PathBuf,
     root: File,
-    geometry: Mutex<Option<Ext4Capability>>,
+    geometry: Mutex<Geometry>,
     healthy: AtomicBool, // false after loss of measurement/authority
     notify: Box<Notify>,
 }
@@ -110,9 +116,16 @@ impl Owner {
         notify: Box<Notify>,
     ) -> io::Result<Arc<Self>> {
         let root = directory(&path)?;
-        let geometry = bounded
-            .then(|| Ext4Capability::scratch(&root, measured))
-            .transpose()?;
+        let geometry = if bounded {
+            let pinned = Ext4Capability::scratch(&root, measured)?;
+            if measured.is_some_and(|capability| pinned.matches_geometry(capability)) {
+                Geometry::Measured(pinned)
+            } else {
+                Geometry::Provisional(pinned)
+            }
+        } else {
+            Geometry::Advisory
+        };
         Ok(Arc::new(Self {
             path,
             root,
@@ -122,15 +135,33 @@ impl Owner {
         }))
     }
 
-    fn bound(&self, calculate: impl FnOnce(Ext4Capability) -> u64) -> u64 {
-        let geometry = *self.geometry.lock().unwrap();
-        geometry.map_or(0, calculate)
+    // Runs inside the mutation bracket, before admission or an allocating
+    // syscall. A statfs-derived upper bound changes with free blocks and
+    // cannot use a different mount's checkpoint measurement.
+    fn bound(&self, calculate: impl FnOnce(Ext4Capability) -> u64) -> Result<u64> {
+        match *self.geometry.lock().unwrap() {
+            Geometry::Advisory => Ok(0),
+            Geometry::Measured(measured) => Ok(calculate(measured)),
+            Geometry::Provisional(pinned) => {
+                let current = Ext4Capability::scratch(&self.root, None)
+                    .map_err(|e| io_error(e, "refresh scratch geometry"))?;
+                if !current.matches_geometry(pinned) {
+                    return Err(io_error(changed(), "refresh scratch geometry"));
+                }
+                Ok(calculate(current))
+            }
+        }
     }
 
     pub(crate) fn qualify(&self, measured: Ext4Capability) {
         let mut geometry = self.geometry.lock().unwrap();
-        if geometry.is_some_and(|pinned| pinned.matches_geometry(measured)) {
-            *geometry = Some(measured);
+        match *geometry {
+            Geometry::Provisional(pinned) | Geometry::Measured(pinned)
+                if pinned.matches_geometry(measured) =>
+            {
+                *geometry = Geometry::Measured(measured);
+            }
+            _ => {}
         }
     }
 
@@ -203,48 +234,45 @@ impl Owner {
         pin: impl FnOnce(&Path) -> io::Result<File>,
     ) -> Result<ScratchDirectory> {
         let mut created = None;
-        let subtree = self
-            .mutate(
-                self.bound(|fs| fs.scratch_create_bound(true)),
-                1,
-                false,
-                |delta| {
-                    let mut before = None;
-                    let output = (|| {
-                        same_entry(&self.path, &self.root)?;
-                        before = Some(bytes(&self.root.metadata()?));
-                        let (name, anchored) = loop {
-                            let mut random = [0u8; 16];
-                            UnixIO::new()
-                                .map_err(io::Error::other)?
-                                .fill_bytes(&mut random);
-                            let name = format!("turso-{:032x}", u128::from_ne_bytes(random));
-                            let anchored = proc_entry(&self.root).join(&name);
-                            match DirBuilder::new().mode(0o700).create(&anchored) {
-                                Ok(()) => break (name, anchored),
-                                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                                Err(e) => return Err(e),
-                            }
-                        };
-                        delta.inodes += 1;
-                        created = Some((anchored, None));
-                        Ok(self.path.join(name))
-                    })();
-                    let sampled = (|| {
-                        if let Some((anchored, entry)) = &mut created {
-                            let metadata = fs::symlink_metadata(anchored)?;
-                            delta.scratch = bytes(&metadata);
-                            *entry = Some(metadata);
+        let subtree = with_mutation(|| {
+            let bound = self.bound(|fs| fs.scratch_create_bound(true))?;
+            self.mutate_locked(bound, 1, false, |delta| {
+                let mut before = None;
+                let output = (|| {
+                    same_entry(&self.path, &self.root)?;
+                    before = Some(bytes(&self.root.metadata()?));
+                    let (name, anchored) = loop {
+                        let mut random = [0u8; 16];
+                        UnixIO::new()
+                            .map_err(io::Error::other)?
+                            .fill_bytes(&mut random);
+                        let name = format!("turso-{:032x}", u128::from_ne_bytes(random));
+                        let anchored = proc_entry(&self.root).join(&name);
+                        match DirBuilder::new().mode(0o700).create(&anchored) {
+                            Ok(()) => break (name, anchored),
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                            Err(e) => return Err(e),
                         }
-                        if let Some(before) = before {
-                            delta.root = bytes(&self.root.metadata()?) - before;
-                        }
-                        Ok(())
-                    })();
-                    (output, sampled)
-                },
-            )
-            .and_then(|result| result.map_err(|e| io_error(e, "mkdir scratch")));
+                    };
+                    delta.inodes += 1;
+                    created = Some((anchored, None));
+                    Ok(self.path.join(name))
+                })();
+                let sampled = (|| {
+                    if let Some((anchored, entry)) = &mut created {
+                        let metadata = fs::symlink_metadata(anchored)?;
+                        delta.scratch = bytes(&metadata);
+                        *entry = Some(metadata);
+                    }
+                    if let Some(before) = before {
+                        delta.root = bytes(&self.root.metadata()?) - before;
+                    }
+                    Ok(())
+                })();
+                (output, sampled)
+            })
+            .and_then(|result| result.map_err(|e| io_error(e, "mkdir scratch")))
+        });
         let Some((anchored, Some(entry))) = created else {
             return Err(subtree.expect_err("successful scratch mkdir records its entry"));
         };
@@ -365,11 +393,6 @@ impl Subtree {
         create: bool,
         key: &Mutex<Option<Identity>>,
     ) -> Result<File> {
-        let bound = if create {
-            self.owner.bound(|fs| fs.scratch_create_bound(false))
-        } else {
-            0
-        };
         // Lookups, creations, unlink and close all use the same lock. Do not
         // spend a create grant when opening an existing sidecar.
         same_entry(&self.anchored, self.pinned())
@@ -440,6 +463,7 @@ impl Subtree {
             (output, sampled)
         };
         let opened = if new {
+            let bound = self.owner.bound(|fs| fs.scratch_create_bound(false))?;
             self.owner.mutate_locked(bound, 1, false, action)?
         } else {
             // A non-creating open has no capacity claim. Still check that we
@@ -583,19 +607,28 @@ impl Descriptor {
     ) -> Result<io::Result<isize>> {
         let owner = &self.subtree.owner;
         let (bound, cleanup) = match op {
+            ScratchMutation::Write { len: 0, .. } | ScratchMutation::Writev { len: 0, .. } => {
+                (0, false)
+            }
             ScratchMutation::Write { offset, len } | ScratchMutation::Writev { offset, len } => (
-                owner.bound(|fs| fs.scratch_write_bound(offset, len as u64)),
+                owner.bound(|fs| fs.scratch_write_bound(offset, len as u64))?,
                 false,
             ),
             // Extension can zero the tail of the existing end block. Shrink
             // can split an extent but must remain available to reclaim space.
-            ScratchMutation::Truncate { len } => (
-                owner.bound(Ext4Capability::allocation_bound),
-                len <= file
-                    .metadata()
-                    .map_err(|e| io_error(e, "scratch truncate size"))?
-                    .len(),
-            ),
+            ScratchMutation::Truncate { len } => {
+                let cleanup = len
+                    <= file
+                        .metadata()
+                        .map_err(|e| io_error(e, "scratch truncate size"))?
+                        .len();
+                let bound = if cleanup {
+                    0
+                } else {
+                    owner.bound(Ext4Capability::allocation_bound)?
+                };
+                (bound, cleanup)
+            }
             // O_SYNC makes regular writes settle data allocation in the write
             // call. Still bracket and sample explicit sync, including errors.
             ScratchMutation::Sync => (0, false),
@@ -790,6 +823,33 @@ mod tests {
             scratch.create().is_ok(),
             "later qualification releases the provisional bound"
         );
+    }
+
+    #[test]
+    fn tsp_scratch_provisional_bound_recovers_without_a_checkpoint_probe() {
+        let root = Root::new("scratch-provisional");
+        let path = root.0.join(".scratch");
+        fs::create_dir(&path).unwrap();
+        let scratch_dir = directory(&path).unwrap();
+        let provisional = Ext4Capability::scratch(&scratch_dir, None).unwrap();
+        // A deliberately pessimistic test sample exceeds even the largest
+        // cluster ext4 can report. Actual statfs on this descriptor fits.
+        let bound = provisional
+            .with_test_cluster(1 << 30)
+            .scratch_create_bound(true);
+        let stale = provisional.with_test_cluster(1 << 31);
+        let scratch = Owner::new(
+            path,
+            None,
+            true,
+            Box::new(move |event| !matches!(event, Event::Begin { bytes, .. } if bytes > bound)),
+        )
+        .unwrap();
+        *scratch.geometry.lock().unwrap() = Geometry::Provisional(stale);
+        let _subtree = scratch
+            .create()
+            .expect("fresh bound allows scratch creation");
+        assert_eq!(fs::read_dir(&scratch.path).unwrap().count(), 1);
     }
 
     #[test]

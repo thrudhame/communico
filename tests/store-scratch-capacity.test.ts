@@ -519,3 +519,52 @@ Deno.test('status joins a scan invalidated before its own call by the last scrat
     assertEquals((await next).filesystems[0].freeBytes, freeBytes);
   });
 });
+
+Deno.test('status reports scratch and filesystem usage from one turn', async function statusProjectsOneSnapshot() {
+  await withScratchLedger(async (root, scratch) => {
+    let onSample: (() => void) | undefined;
+    const capacity = new Capacity([root], null, function observe() {
+      onSample?.();
+      return space;
+    });
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    const before = await capacity.status();
+    let live = 0;
+    // Settle at each stage from an already resolved statfs through status
+    // delivery. Regardless of which side sees the settlement, both views
+    // must agree; none of these cases depends on a wall clock.
+    for (let turns = 0; turns < 8; turns++) {
+      let samples = 0;
+      const done = Promise.withResolvers<void>();
+      onSample = function scheduleSettlement() {
+        if (++samples !== 2) return;
+        let remaining = turns;
+        queueMicrotask(function settleAfterTurns() {
+          if (remaining-- > 0) {
+            queueMicrotask(settleAfterTurns);
+            return;
+          }
+          assert(notify({ kind: 'cleanup' }));
+          assert(
+            notify({
+              kind: 'settle',
+              scratch: BigInt(block),
+              root: 0n,
+              inodes: 0n,
+            }),
+          );
+          live += block;
+          done.resolve();
+        });
+      };
+      const status = await capacity.status();
+      await done.promise;
+      assertEquals(
+        status.filesystems[0].usedBytes,
+        before.filesystems[0].usedBytes + status.scratch.currentBytes,
+      );
+    }
+    onSample = undefined;
+    assertEquals((await capacity.status()).scratch.currentBytes, live);
+  });
+});
