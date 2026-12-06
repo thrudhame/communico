@@ -750,16 +750,7 @@ export class DirectoryReplicas {
     observe?.(pairing, scope);
     const held = await this.heldScopeAt(conn, pairing, scope);
     if (scope.startsWith('membership:')) {
-      // Membership's exact application receipt precedes journal completion; it
-      // has no facade_scopes row. An absent stream proves only declared zero.
-      if (!held && required === 0) return 'ready';
-      if (
-        held && Number(held.applied) >= (required ?? 0) &&
-        held.received === held.applied &&
-        held.received_hash === held.applied_hash
-      ) {
-        return 'ready';
-      }
+      if (membershipPrefixReady(held, required, access)) return 'ready';
       if (held || required !== undefined) {
         if (
           pendingSuffix(held) || Number(held?.applied ?? 0) < (required ?? 0)
@@ -906,6 +897,20 @@ export class DirectoryReplicas {
         }),
     );
   }
+}
+
+function membershipPrefixReady(
+  held: Record<string, unknown> | undefined,
+  required: number | undefined,
+  access: ScopeAccess,
+) {
+  // Membership's exact receipt precedes journal completion; it has no scope
+  // row. An absent stream proves only declared zero, not an undeclared cut.
+  if (!held) return required === 0;
+  if (Number(held.applied) < (required ?? 0)) return false;
+  if (access === 'applied' && required !== undefined) return true;
+  return held.received === held.applied &&
+    held.received_hash === held.applied_hash;
 }
 
 function appliedRoomReady(held: Record<string, unknown> | undefined) {
