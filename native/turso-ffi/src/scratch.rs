@@ -797,6 +797,7 @@ mod tests {
         let root = Root::new("scratch-runtime");
         let (entered, started) = std::sync::mpsc::channel();
         let (release, resume) = std::sync::mpsc::channel();
+        let (complete, read_finished) = std::sync::mpsc::channel();
         let resume = Mutex::new(resume);
         let scratch = Owner::new(
             root.0.clone(),
@@ -805,7 +806,9 @@ mod tests {
             Box::new(move |event| {
                 if matches!(event, Event::Begin { .. }) {
                     entered.send(()).unwrap();
-                    resume.lock().unwrap().recv().unwrap();
+                    // Dropping the test's sender also releases the callback
+                    // if the fixture fails before it reaches the read.
+                    let _ = resume.lock().unwrap().recv();
                 }
                 true
             }),
@@ -818,18 +821,24 @@ mod tests {
         let (db, _) = observed_db(&root.0.join("unrelated.db"), scratch.clone());
         let conn = db.connect().unwrap();
         let write = runtime.spawn(async move { drop(scratch.create().unwrap()) });
-        started.recv().unwrap();
+        if let Err(error) = started.recv_timeout(crate::FIXTURE_SIGNAL_WAIT) {
+            let _ = release.send(());
+            panic!("scratch did not enter the controlled mutation: {error}");
+        }
         // An actual scalar read runs on the runtime before the controlled
         // scratch syscall is released, without an elapsed-time assertion.
         let query = runtime.spawn(async move {
             let mut statement = conn.prepare("SELECT 19").unwrap();
             assert!(matches!(statement.step().unwrap(), StepResult::Row));
-            release.send(()).unwrap();
+            let _ = complete.send(());
         });
+        let finished_before_release = read_finished.recv_timeout(crate::FIXTURE_SIGNAL_WAIT);
+        release.send(()).unwrap();
         runtime.block_on(async {
             query.await.unwrap();
             write.await.unwrap();
         });
+        finished_before_release.expect("scalar read must finish while scratch is still blocked");
     }
 
     fn open(scratch: &ScratchDirectory, name: &str) -> (String, Arc<dyn turso_core::io::File>) {

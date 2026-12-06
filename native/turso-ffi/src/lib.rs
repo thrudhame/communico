@@ -129,6 +129,9 @@ impl Drop for Connecting {
 type SharedConnection = Arc<tokio::sync::Mutex<Connection>>;
 type ConnectionLimit = Option<Arc<checkpoint::Grant>>;
 
+#[cfg(test)]
+const FIXTURE_SIGNAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 struct StoreLock {
     _file: std::fs::File,
     _scratch_ancestors: Vec<std::fs::File>,
@@ -849,7 +852,7 @@ mod registry_tests {
                 },
             )
         });
-        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        ready.recv_timeout(FIXTURE_SIGNAL_WAIT).unwrap();
         let (completed, result) = mpsc::channel();
         let fast = std::thread::spawn(move || {
             let outcome = open_file(
@@ -887,7 +890,7 @@ mod registry_tests {
                 },
             )
         });
-        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        ready.recv_timeout(FIXTURE_SIGNAL_WAIT).unwrap();
         let (entered_second, second_ready) = mpsc::channel();
         let second = std::thread::spawn(move || {
             open_file(
@@ -905,7 +908,7 @@ mod registry_tests {
         assert!(first.join().unwrap().is_err());
         assert!(second.join().unwrap().is_err());
         assert!(premature.is_err(), "same path initialized concurrently");
-        second_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        second_ready.recv_timeout(FIXTURE_SIGNAL_WAIT).unwrap();
         assert!(!handles()
             .unwrap()
             .opening
@@ -930,7 +933,7 @@ mod registry_tests {
                 Ok(connection)
             })
         });
-        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        ready.recv_timeout(FIXTURE_SIGNAL_WAIT).unwrap();
         let (completed, result) = mpsc::channel();
         let closing = std::thread::spawn(move || {
             let pointer = ffi_close(handle, 0, false);

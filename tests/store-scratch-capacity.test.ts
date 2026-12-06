@@ -377,3 +377,72 @@ Deno.test('a guarded grant resamples after scratch settles during its physical p
     assertEquals(invalidate, false);
   });
 });
+
+Deno.test('checkpoint reserves explicit budget without waiting for another device scratch operation', async function checkpointDoesNotWaitForOtherDevice() {
+  await withScratchLedger(async (root, scratch) => {
+    const db = `${root}/data.db`;
+    const engine = { ...space, device: 'database-test' };
+    const budget = 64 * block;
+    const capacity = new Capacity(
+      [root],
+      budget,
+      (path) => path === db ? engine : space,
+      () => space,
+    );
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    const accounted = capacity.accountedBytes();
+    assert(notify({ kind: 'admit', bytes: BigInt(block), inodes: 1 }));
+    try {
+      const checkpoint = await capacity.tryCheckpoint(db);
+      assert(checkpoint);
+      try {
+        assertEquals(checkpoint.bytes, budget - accounted - block);
+      } finally {
+        checkpoint.finish('completed');
+      }
+    } finally {
+      assert(notify({ kind: 'settle', scratch: 0n, root: 0n, inodes: 0n }));
+    }
+  });
+});
+
+Deno.test('overlapping capacity status calls return independent filesystem snapshots', async function statusKeepsItsSnapshot() {
+  await withScratchLedger(async (root, scratch) => {
+    const capacity = new Capacity([root], null, () => space, () => space);
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    const probingQuota = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<boolean>();
+    const first = capacity.status();
+    const second = capacity.status(function holdQuota() {
+      probingQuota.resolve();
+      return resume.promise;
+    });
+    await probingQuota.promise;
+    const before = await first;
+    const initial = structuredClone(before);
+    try {
+      assert(notify({ kind: 'admit', bytes: BigInt(block), inodes: 1 }));
+      assert(
+        notify({
+          kind: 'settle',
+          scratch: BigInt(block),
+          root: 0n,
+          inodes: 1n,
+        }),
+      );
+    } finally {
+      resume.resolve(true);
+    }
+    const after = await second;
+    assertEquals(after.scratch.currentBytes, block);
+    assertEquals(
+      after.filesystems[0].usedBytes,
+      initial.filesystems[0].usedBytes + block,
+    );
+    assertEquals(after.filesystems[0].quotaBackstop, true);
+    assertEquals(before, initial);
+    assert(
+      before.filesystems[0].checkpoint !== after.filesystems[0].checkpoint,
+    );
+  });
+});

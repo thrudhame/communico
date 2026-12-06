@@ -616,13 +616,6 @@ export class Capacity {
     );
   }
 
-  private async sampleEpoch(signal?: AbortSignal) {
-    while (!this.scratchIdle()) {
-      await this.waitForRelease(this.released.promise, signal);
-    }
-    return this.scratchEpoch;
-  }
-
   private stableScratchSample(epoch: number, device: string): boolean {
     return this.scratchIdle(device) &&
       (this.scratchDeviceEpochs.get(device) ?? 0) <= epoch;
@@ -1240,11 +1233,13 @@ export class Capacity {
         let space: Space;
         let reclaimed = false;
         for (;;) {
-          const epoch = await this.sampleEpoch();
+          const epoch = this.scratchEpoch;
           space = await this.space(location);
           const device = String(space.device);
-          if (!this.stableScratchSample(epoch, device)) continue;
           this.requireSettledAllocation(device);
+          // This lane already holds the database gate. Defer instead of
+          // waiting for a scratch operation or chasing unstable samples.
+          if (!this.stableScratchSample(epoch, device)) return;
           if (
             reclaimed ||
             !this.reclaimAfterCheckpointPressure(database, device)
@@ -1263,15 +1258,15 @@ export class Capacity {
             total + (this.ledger.paths.get(this.path(file))?.bytes ?? 0),
           0,
         );
-        const used = typeof this.budget === 'number'
-          ? this.accountedBytes()
-          : this.used(device);
+        const explicit = typeof this.budget === 'number';
+        const used = explicit ? this.accountedBytes() : this.used(device);
+        const pending = explicit ? this.scratchReserved().bytes : 0;
         if ((space.freeInodes ?? Infinity) === 0) {
           this.checkpointFailures.set(database, { device, outcome: 'refused' });
           return;
         }
         active.bytes = Math.floor(
-          Math.max(0, Math.min(space.freeBytes, budget - used)),
+          Math.max(0, Math.min(space.freeBytes, budget - used - pending)),
         );
         const walMetadata = nativeFootprint(1, 0, false).metadataBlocks *
           space.blockSize;
@@ -1487,7 +1482,12 @@ export class Capacity {
 
   async status(probeQuota?: QuotaProbe) {
     const started = this.scratchEpoch;
-    const { filesystems, paths } = await this.reconcile();
+    const fresh = await this.reconcile();
+    // The inventory scan is shared, but status enrichment is request local.
+    const filesystems = fresh.filesystems.map(function copyFilesystem(disk) {
+      return { ...disk, checkpoint: { ...disk.checkpoint } };
+    });
+    const paths = fresh.filesystems.map((disk) => fresh.paths.get(disk)!);
     if (probeQuota) {
       await Promise.all(filesystems.map(async (disk) => {
         const path = [...this.ledger.paths].find(([, entry]) =>
@@ -1525,13 +1525,11 @@ export class Capacity {
 
   private async sampleStatusSpace(
     filesystems: FilesystemCapacity[],
-    paths: Map<FilesystemCapacity, string>,
+    paths: string[],
   ): Promise<boolean> {
     const epoch = this.scratchEpoch;
     const spaces = await Promise.all(
-      filesystems.map(async (disk) =>
-        await this.space(await ancestor(paths.get(disk)!))
-      ),
+      paths.map(async (path) => await this.space(await ancestor(path))),
     );
     let certain = true;
     for (const [i, disk] of filesystems.entries()) {
