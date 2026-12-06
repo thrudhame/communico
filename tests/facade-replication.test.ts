@@ -135,6 +135,8 @@ import { stageSnapshotEvidence } from '#engine/room/snapshot-install.ts';
 import { verifySnapshot } from '#engine/room/snapshot.ts';
 import { exportReplicaRoom } from '#engine/room/replica-export.ts';
 import { canonicalJson } from '#engine/canonical.ts';
+import { upsertDevice } from '#engine/tenant/devices.ts';
+import { insertUser } from '#engine/tenant/users.ts';
 import { redact } from '#engine/eventid.ts';
 import { b64encodeStd } from '#engine/signing-primitives.js';
 import { ingestRemote } from '#engine/room/remote.ts';
@@ -4622,6 +4624,50 @@ Deno.test('a received newer user scope is unavailable rather than absent before 
     assertEquals(error.status, 503);
     assert(await (await f.publicOwner()).apply(journal, user));
     await owner.requireScope('public:@alice:logical.test');
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('public reads use the completed zero cut while a newer snapshot is held', async function publicZeroCutRead() {
+  const f = await fixture();
+  try {
+    // Start from an existing account without a tenant publication counter.
+    await (await f.home.tenant('logical.test')).tx((conn) =>
+      insertUser(conn, 'alice', 'Alice')
+    );
+    const directory = await f.directoryExport();
+    const initial = await f.publicExport();
+    assert(directory && initial);
+    assertEquals((initial.payload as { view: { cut: number } }).view.cut, 0);
+    const journal = await f.journal();
+    const scopes = await f.directoryOwner();
+    const snapshots = await f.publicOwner();
+    const scope = initial.stream;
+    await journal.receive('home', [directory]);
+    await journal.receive('home', [initial]);
+    assert(await scopes.apply(journal, directory));
+    await assertRejects(() => scopes.requireReadScope(scope), MatrixError);
+    assert(await snapshots.apply(journal, initial));
+
+    await upsertDevice(f.tenant, 'alice', 'LAN', 'Home');
+    const suffix = await f.publicExport();
+    assert(suffix);
+    await journal.receive('home', [suffix]);
+    await scopes.requireReadScope(scope);
+    await assertRejects(() => scopes.requireScope(scope), MatrixError);
+    assertEquals(
+      (await journal.heads('home', 'in', suffix)).applied.sequence,
+      initial.sequence,
+    );
+
+    const newerDirectory = await f.directoryExport();
+    assert(newerDirectory);
+    await journal.receive('home', [newerDirectory]);
+    assert(await scopes.apply(journal, newerDirectory));
+    await assertRejects(() => scopes.requireReadScope(scope), MatrixError);
+    assert(await snapshots.apply(journal, suffix));
+    await scopes.requireReadScope(scope);
   } finally {
     await f.close();
   }

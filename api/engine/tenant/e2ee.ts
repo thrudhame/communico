@@ -507,41 +507,48 @@ export async function coversDevicePublication(
   if (!user) return false;
   const replica = await readPublicReplica(conn, localpart);
   if (replica) return Number(replica.devices.stream_id) >= streamId;
-  const snapshot = await deviceSnapshot(conn, localpart, owner, config().e2ee);
-  const stream = Number(snapshot.stream_id);
   // Zero is the initial invalidation-only reset, not a publication in an
   // F2 author's DAG. Any complete, servable snapshot answers that reset.
-  if (streamId === 0) return true;
-  const [publication] = await conn.query(
-    'SELECT operation_id FROM device_stream_publications WHERE localpart=? AND stream_id=?',
-    [localpart, streamId],
-  );
-  // A predecessor edge can arrive before its source fact. A home checkpoint
-  // used for a reset additionally needs the complete applied home declaration:
-  // its F2 edges cannot name the serial material that the reset replaces.
   if (
-    !publication ||
-    !await coversHomeDeviceCheckpoint(
-      conn,
-      localpart,
-      String(publication.operation_id),
-    )
-  ) return false;
+    streamId !== 0 && !await appliedDevicePublication(conn, localpart, streamId)
+  ) {
+    return false;
+  }
+  const snapshot = await deviceSnapshot(conn, localpart, owner, config().e2ee);
+  if (streamId === 0) return true;
   return (await conn.query(
     'WITH RECURSIVE ancestors(id) AS (SELECT ? UNION SELECT p.previous_id FROM device_stream_predecessors p JOIN ancestors a ON p.stream_id=a.id WHERE p.localpart=?) SELECT 1 FROM ancestors WHERE id=? LIMIT 1',
-    [stream, localpart, streamId],
+    [Number(snapshot.stream_id), localpart, streamId],
   )).length > 0;
 }
 
-async function coversHomeDeviceCheckpoint(
+async function appliedDevicePublication(
   conn: Conn,
   localpart: string,
-  operation: string,
+  streamId: number,
 ) {
+  const [publication] = await conn.query(
+    'SELECT operation_id,source,incarnation FROM device_stream_publications WHERE localpart=? AND stream_id=?',
+    [localpart, streamId],
+  );
+  // An edge alone may arrive before its predecessor. The independent
+  // publication record itself can also arrive before its semantic material.
+  if (!publication) return false;
+  const identity = await tenantAuthority(conn);
   if (
-    !operation.startsWith('["device-checkpoint","home",') ||
-    (await tenantAuthority(conn))?.node === 'home'
+    identity?.node === publication.source &&
+    identity?.incarnation === publication.incarnation
   ) return true;
+  const operation = publication.operation_id;
+  if (
+    (await conn.query(
+      'SELECT 1 FROM device_operations WHERE localpart=? AND operation_id=?',
+      [localpart, operation],
+    )).length
+  ) return true;
+  // Standalone publications (including signature overlays and checkpoints)
+  // have no device operation to match. The applied home manifest attests the
+  // complete material, including serial history outside the F2 DAG.
   return (await conn.query(
     "SELECT 1 FROM key_bootstrap_publications b, json_each(b.declaration_json,'$.manifest.device-publication') fact WHERE b.localpart=? AND json_extract(fact.value,'$.operationId')=?",
     [localpart, operation],

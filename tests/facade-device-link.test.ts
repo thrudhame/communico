@@ -617,6 +617,52 @@ Deno.test('complete-view checkpoints: retained full snapshots join imported lowe
   }
 });
 
+Deno.test('egress waits for a device change, not just its independent wire fact', async function exactDeviceEgressCut() {
+  const f = await fixture();
+  const user = '@alice:logical.test';
+  try {
+    const apply = async function applyKeyFact(record: LinkRecord) {
+      const before = await f.ej.heads('home', 'in', record);
+      if (before.applied.sequence >= record.sequence) return;
+      await f.ej.receive('home', [record]);
+      assert(await f.es.apply(f.ej, record));
+    };
+    for (const record of await f.hs.bootstrap('alice', f.bundle.id)) {
+      await apply(record);
+    }
+    await updateDeviceName(f.ht, 'alice', 'LAN', 'renamed by home');
+    const changes = await f.hs.export('alice', f.bundle.id);
+    const change = changes.at(-1)!;
+    const id = (change.payload as { body: DeviceView }).body.operation.wire!
+      .streamId;
+    await updateDeviceName(f.ht, 'alice', 'LAN', 'renamed again');
+    const suffix = (await f.hs.export('alice', f.bundle.id)).at(-1)!;
+    const next = (suffix.payload as { body: DeviceView }).body.operation.wire!
+      .streamId;
+    for (const record of await f.hs.exportPublications('alice', f.bundle.id)) {
+      await apply(record);
+    }
+    const covered = function covered(streamId: number) {
+      return f.et.tx((tx) =>
+        tx.e2ee.coversDevicePublication('alice', user, streamId)
+      );
+    };
+    await f.ej.receive('home', [change, suffix]);
+    assertEquals(await covered(id), false);
+    assert(await f.es.apply(f.ej, change));
+    assertEquals(await covered(id), true);
+    assertEquals(await covered(next), false);
+    assertEquals(
+      (await f.ej.heads('home', 'in', suffix)).applied.sequence,
+      change.sequence,
+    );
+    assert(await f.es.apply(f.ej, suffix));
+    assertEquals(await covered(next), true);
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('complete-view checkpoints: exact full response includes public signing material and changes cut when only that material changes', async () => {
   const f = await fixture();
   const user = '@alice:logical.test';

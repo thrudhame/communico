@@ -770,7 +770,12 @@ export class DirectoryReplicas {
     // Pending application does not erase the prior completed source cut. Room
     // transactions publish semantic steps through the ordinary completion owner;
     // this does not mark the suffix complete or advance the journal's ACK.
-    if (access === 'applied' && appliedRoomReady(held)) return 'ready';
+    if (
+      access === 'applied' &&
+      (scope.startsWith('public:')
+        ? appliedPublicReady(held, required)
+        : appliedRoomReady(held))
+    ) return 'ready';
     if (
       held && Number(held.ready) === 1 &&
       Number(held.received) === Number(held.applied) &&
@@ -915,5 +920,16 @@ function membershipPrefixReady(
 
 function appliedRoomReady(held: Record<string, unknown> | undefined) {
   return !!held && Number(held.applied) > 0 && Number(held.source_cut) > 0 &&
+    (Number(held.ready) === 1 || held.pending_hash !== null);
+}
+
+function appliedPublicReady(
+  held: Record<string, unknown> | undefined,
+  required: number | undefined,
+) {
+  // The journal proves a zero source cut was actually installed, not just
+  // declared. A pending successor does not remove that completed prefix.
+  return !!held && Number(held.applied) > 0 &&
+    Number(held.source_cut) >= (required ?? 0) &&
     (Number(held.ready) === 1 || held.pending_hash !== null);
 }
