@@ -1,6 +1,6 @@
 //! Synchronous SQL scratch, isolated from durable file grants. The Store
 //! makes admission decisions; this owner only brackets actual mutations.
-use crate::checkpoint_fs::{directory, Ext4Capability};
+use crate::checkpoint_fs::{directory, Ext4Capability, ScratchBound};
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io;
@@ -65,16 +65,10 @@ struct Usage {
     inodes: i64,
 }
 
-enum Geometry {
-    Advisory,
-    Provisional(Ext4Capability),
-    Measured(Ext4Capability),
-}
-
 pub(crate) struct Owner {
     path: PathBuf,
     root: File,
-    geometry: Mutex<Geometry>,
+    geometry: Mutex<Option<ScratchBound>>,
     healthy: AtomicBool, // false after loss of measurement/authority
     notify: Box<Notify>,
 }
@@ -106,7 +100,7 @@ fn same_entry(path: &Path, pinned: &File) -> io::Result<()> {
 impl Owner {
     pub(crate) fn check_geometry(path: &Path, measured: Option<Ext4Capability>) -> io::Result<()> {
         let root = directory(path)?;
-        Ext4Capability::scratch(&root, measured).map(|_| ())
+        ScratchBound::new(&root, measured).map(|_| ())
     }
 
     pub(crate) fn new(
@@ -116,16 +110,9 @@ impl Owner {
         notify: Box<Notify>,
     ) -> io::Result<Arc<Self>> {
         let root = directory(&path)?;
-        let geometry = if bounded {
-            let pinned = Ext4Capability::scratch(&root, measured)?;
-            if measured.is_some_and(|capability| pinned.matches_geometry(capability)) {
-                Geometry::Measured(pinned)
-            } else {
-                Geometry::Provisional(pinned)
-            }
-        } else {
-            Geometry::Advisory
-        };
+        let geometry = bounded
+            .then(|| ScratchBound::new(&root, measured))
+            .transpose()?;
         Ok(Arc::new(Self {
             path,
             root,
@@ -139,29 +126,18 @@ impl Owner {
     // syscall. A statfs-derived upper bound changes with free blocks and
     // cannot use a different mount's checkpoint measurement.
     fn bound(&self, calculate: impl FnOnce(Ext4Capability) -> u64) -> Result<u64> {
-        match *self.geometry.lock().unwrap() {
-            Geometry::Advisory => Ok(0),
-            Geometry::Measured(measured) => Ok(calculate(measured)),
-            Geometry::Provisional(pinned) => {
-                let current = Ext4Capability::scratch(&self.root, None)
-                    .map_err(|e| io_error(e, "refresh scratch geometry"))?;
-                if !current.matches_geometry(pinned) {
-                    return Err(io_error(changed(), "refresh scratch geometry"));
-                }
-                Ok(calculate(current))
-            }
+        match self.geometry.lock().unwrap().as_mut() {
+            None => Ok(0),
+            Some(bound) => bound
+                .refresh(&self.root)
+                .map(calculate)
+                .map_err(|e| io_error(e, "refresh scratch geometry")),
         }
     }
 
     pub(crate) fn qualify(&self, measured: Ext4Capability) {
-        let mut geometry = self.geometry.lock().unwrap();
-        match *geometry {
-            Geometry::Provisional(pinned) | Geometry::Measured(pinned)
-                if pinned.matches_geometry(measured) =>
-            {
-                *geometry = Geometry::Measured(measured);
-            }
-            _ => {}
+        if let Some(bound) = self.geometry.lock().unwrap().as_mut() {
+            bound.qualify(measured);
         }
     }
 
@@ -846,13 +822,14 @@ mod tests {
         let path = root.0.join(".scratch");
         fs::create_dir(&path).unwrap();
         let scratch_dir = directory(&path).unwrap();
-        let provisional = Ext4Capability::scratch(&scratch_dir, None).unwrap();
+        let mut provisional = ScratchBound::new(&scratch_dir, None).unwrap();
         // A deliberately pessimistic test sample exceeds even the largest
         // cluster ext4 can report. Actual statfs on this descriptor fits.
         let bound = provisional
+            .refresh(&scratch_dir)
+            .unwrap()
             .with_test_cluster(1 << 30)
             .scratch_create_bound(true);
-        let stale = provisional.with_test_cluster(1 << 31);
         let scratch = Owner::new(
             path,
             None,
@@ -860,11 +837,119 @@ mod tests {
             Box::new(move |event| !matches!(event, Event::Begin { bytes, .. } if bytes > bound)),
         )
         .unwrap();
-        *scratch.geometry.lock().unwrap() = Geometry::Provisional(stale);
+        scratch
+            .geometry
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .set_test_cluster(1 << 31);
         let _subtree = scratch
             .create()
             .expect("fresh bound allows scratch creation");
         assert_eq!(fs::read_dir(&scratch.path).unwrap().count(), 1);
+    }
+
+    thread_local! {
+        static GEOMETRY_FIXTURE: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+    }
+
+    fn scratch_fixture_sample(_dev: u64, inode: u64) -> Option<(u64, u64, bool)> {
+        GEOMETRY_FIXTURE.with(|fixture| {
+            let (scratch, ancestor, blocks) = fixture.get();
+            if inode == scratch && ancestor != 0 {
+                // New ext4 kernels clamp these independently. The odd
+                // free count is not evidence of a one-block cluster.
+                Some((257, 256, true))
+            } else if inode == scratch || inode == ancestor {
+                Some((blocks, blocks - 1, false))
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn tsp_scratch_project_quota_uses_unclamped_same_filesystem_geometry() {
+        let root = Root::new("scratch-project");
+        let path = root.0.join(".scratch");
+        fs::create_dir(&path).unwrap();
+        let dir = directory(&path).unwrap();
+        let block =
+            crate::checkpoint_fs::filesystem_block(&crate::checkpoint_fs::statfs(&dir).unwrap())
+                .unwrap();
+        let scratch_inode = dir.metadata().unwrap().ino();
+        let ancestor_inode = fs::metadata(&root.0).unwrap().ino();
+        let mut plain = ScratchBound::new(&dir, None).unwrap();
+        let four_blocks = plain.refresh(&dir).unwrap().with_test_cluster(4 * block);
+        let limit = four_blocks.scratch_create_bound(true);
+        GEOMETRY_FIXTURE.set((scratch_inode, ancestor_inode, 260));
+        crate::checkpoint_fs::SCRATCH_SAMPLE.set(Some(scratch_fixture_sample));
+        let scratch = Owner::new(
+            path,
+            None,
+            true,
+            Box::new(move |event| !matches!(event, Event::Begin { bytes, .. } if bytes > limit)),
+        )
+        .unwrap();
+        assert_eq!(
+            scratch.bound(Ext4Capability::allocation_bound).unwrap(),
+            four_blocks.allocation_bound()
+        );
+        let _subtree = scratch
+            .create()
+            .expect("quota root can use its admitted scratch space");
+    }
+
+    #[test]
+    fn tsp_scratch_tight_bound_survives_later_aligned_samples() {
+        let root = Root::new("scratch-aligned");
+        let dir = directory(&root.0).unwrap();
+        let inode = dir.metadata().unwrap().ino();
+        GEOMETRY_FIXTURE.set((inode, 0, 264));
+        crate::checkpoint_fs::SCRATCH_SAMPLE.set(Some(scratch_fixture_sample));
+        let scratch = Owner::new(root.0.clone(), None, true, Box::new(|_| true)).unwrap();
+        let initial = scratch.bound(Ext4Capability::allocation_bound).unwrap();
+        GEOMETRY_FIXTURE.set((inode, 0, 260));
+        let tight = scratch.bound(Ext4Capability::allocation_bound).unwrap();
+        assert_eq!(tight * 2, initial);
+        GEOMETRY_FIXTURE.set((inode, 0, 272));
+        assert_eq!(
+            scratch.bound(Ext4Capability::allocation_bound).unwrap(),
+            tight
+        );
+        let resolved = scratch
+            .geometry
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .refresh(&dir)
+            .unwrap();
+        scratch.qualify(resolved.with_test_cluster(tight));
+        assert_eq!(
+            scratch.bound(Ext4Capability::allocation_bound).unwrap(),
+            tight
+        );
+    }
+
+    fn quota_clamped_sample(_dev: u64, _inode: u64) -> Option<(u64, u64, bool)> {
+        Some((257, 257, true))
+    }
+
+    #[test]
+    fn tsp_scratch_quota_without_unclamped_geometry_stays_advisory() {
+        let root = Root::new("scratch-no-unclamped-sample");
+        crate::checkpoint_fs::SCRATCH_SAMPLE.set(Some(quota_clamped_sample));
+        assert_eq!(
+            Owner::check_geometry(&root.0, None).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        let scratch = Owner::new(root.0.clone(), None, false, Box::new(|_| true)).unwrap();
+        let _subtree = scratch
+            .create()
+            .expect("unqualified quota root can still use advisory scratch");
+        assert_eq!(scratch.bound(Ext4Capability::allocation_bound).unwrap(), 0);
     }
 
     #[test]

@@ -147,6 +147,7 @@ type FilesystemCapacity = {
 };
 
 const STALE_ALLOCATION_SAMPLE = Symbol('stale allocation sample');
+const STALE_SCRATCH_SAMPLE = Symbol('stale scratch sample');
 
 /** Unlike a durable claim, this syscall can settle without any caller hold. */
 class ScratchBusyError extends StorageBusyError {}
@@ -909,7 +910,7 @@ export class Capacity {
     hold: () => () => void,
     signal?: AbortSignal,
   ): Promise<NativeReservation> {
-    let resample = false;
+    let syncScratchRetry = false;
     for (;;) {
       try {
         return await this.claimOnce(
@@ -919,18 +920,30 @@ export class Capacity {
           hold,
           signal,
           'ordinary',
-          resample,
+          syncScratchRetry,
         );
       } catch (error) {
+        const scratch = error === STALE_SCRATCH_SAMPLE ||
+          error instanceof ScratchBusyError;
+        if (publication && scratch) {
+          // An async destination probe cannot validate through same-device
+          // scratch churn. Let the operator retry instead of spinning or
+          // falling back to a blocking read on an external mount.
+          throw new StoragePressureError(
+            error,
+            'Publication headroom changed during sampling',
+          );
+        }
         if (error instanceof ScratchBusyError) {
           // The bracket does not depend on callers releasing transactions
           // or grants. Even guarded claims can await it outside the lane.
           await abortable(signal, () => error.released);
-        } else if (error !== STALE_ALLOCATION_SAMPLE) throw error;
+        } else if (!scratch && error !== STALE_ALLOCATION_SAMPLE) throw error;
         // Take a new turn behind other claims with a fresh physical sample.
-        // Read it synchronously on that turn: another async read could keep
-        // overlapping arriving native scratch callbacks and never settle.
-        resample = !this.probe || !!this.probeSpaceSync;
+        // Only managed scratch contention needs a synchronous read to avoid
+        // overlapping native callbacks again. Publication probes can hit
+        // an operator's external mount and must never block the JS thread.
+        syncScratchRetry = scratch && (!this.probe || !!this.probeSpaceSync);
       }
     }
   }
@@ -942,7 +955,7 @@ export class Capacity {
     hold: () => () => void,
     signal?: AbortSignal,
     mode: ClaimMode = 'ordinary',
-    resample = false,
+    syncScratchRetry = false,
   ): Promise<NativeReservation> {
     const startup = this.startup.getStore();
     const result = this.lane.then(async () => {
@@ -975,19 +988,21 @@ export class Capacity {
       const location = at
         ? { path: at.path, device: at.allocation.device }
         : (root && this.locations.get(root)) || await ancestor(path);
-      const sample = () => {
-        const scratchEpoch = this.scratchEpoch;
-        const epoch = this.allocationEpoch;
-        const space = resample
-          ? this.probeSpaceSync?.(path) ?? spaceFromStat(
-            statfsSync(location.path, { bigint: true }),
-            location.device,
-          )
-          : this.probe?.(path) ?? physicalSpace(location.path, location.device);
-        return { space, epoch, scratchEpoch };
-      };
+      function sampleEpoch(capacity: Capacity) {
+        return {
+          scratchEpoch: capacity.scratchEpoch,
+          epoch: capacity.allocationEpoch,
+        };
+      }
+      const readSync = () =>
+        this.probeSpaceSync?.(path) ?? spaceFromStat(
+          statfsSync(location.path, { bigint: true }),
+          location.device,
+        );
+      const readAsync = () =>
+        this.probe?.(path) ?? physicalSpace(location.path, location.device);
       const validate = (
-        sampled: ReturnType<typeof sample>,
+        sampled: ReturnType<typeof sampleEpoch>,
         space: Space,
       ): void => {
         signal?.throwIfAborted();
@@ -999,21 +1014,20 @@ export class Capacity {
         this.requireSettledAllocation(device);
         const scratch = this.activeScratch(device);
         if (scratch) throw new ScratchBusyError(scratch);
-        if (
-          sampled.epoch !== this.allocationEpoch ||
-          !this.stableScratchSample(sampled.scratchEpoch, device)
-        ) {
+        const scratchChanged = !this.stableScratchSample(
+          sampled.scratchEpoch,
+          device,
+        );
+        if (sampled.epoch !== this.allocationEpoch || scratchChanged) {
           if (mode !== 'ordinary') throw busy();
-          throw STALE_ALLOCATION_SAMPLE;
+          throw scratchChanged ? STALE_SCRATCH_SAMPLE : STALE_ALLOCATION_SAMPLE;
         }
       };
       const explicit = typeof this.budget === 'number';
       // Releases may change both free space and unsettled claims during a
       // probe. Compare its epoch in the same turn that decides admission.
-      let observed = sample();
-      let space = observed.space instanceof Promise
-        ? await observed.space
-        : observed.space;
+      let observed = sampleEpoch(this);
+      let space = syncScratchRetry ? readSync() : await readAsync();
       validate(observed, space);
       const { blockSize } = space;
       const device = String(space.device);
@@ -1081,10 +1095,8 @@ export class Capacity {
           if (explicit || entry.device === device) software -= entry.bytes;
           if (physical <= 0 && software <= 0 && inodes <= 0) break;
         }
-        observed = sample();
-        space = observed.space instanceof Promise
-          ? await observed.space
-          : observed.space;
+        observed = sampleEpoch(this);
+        space = syncScratchRetry ? readSync() : await readAsync();
         validate(observed, space);
         if (String(space.device) !== device) throw new StoragePressureError();
         local = this.claimsByDevice.get(device);
@@ -1466,9 +1478,12 @@ export class Capacity {
   private async inventory(quotaPaths?: Map<FilesystemCapacity, string>) {
     const ledger = new CapacityLedger();
     const filesystems = new Map<string, FilesystemCapacity>();
-    const paths = new Map<FilesystemCapacity, string>();
+    const targets = new Map<FilesystemCapacity, string>();
     const seen = new Set<string>();
-    const filesystem = (space: Space, path: string) => {
+    const filesystem = (
+      space: Space,
+      at: Awaited<ReturnType<typeof ancestor>>,
+    ) => {
       const device = String(space.device);
       const known = filesystems.get(device);
       if (known) return known;
@@ -1496,8 +1511,8 @@ export class Capacity {
         },
       };
       filesystems.set(device, disk);
-      paths.set(disk, path);
-      quotaPaths?.set(disk, path);
+      targets.set(disk, at.target);
+      quotaPaths?.set(disk, at.path);
       return disk;
     };
     const visit = async (
@@ -1513,12 +1528,10 @@ export class Capacity {
         const identity = `${device}:${entry.ino}`;
         // Never follow entries that link out of a managed root. The inode's
         // allocation belongs to the parent even when its target is elsewhere.
+        const at = { path, device, original: path, target: path };
         const disk = entry.isSymbolicLink() || device === parentDevice
           ? parent
-          : filesystem(
-            await this.space({ path, device, original: path, target: path }),
-            path,
-          );
+          : filesystem(await this.space(at), at);
         if (owner) {
           ledger.set(path, { ...owner.allocation });
           return;
@@ -1543,12 +1556,12 @@ export class Capacity {
     };
     for (const root of this.roots) {
       const at = await ancestor(root);
-      const disk = filesystem(await this.space(at), at.path);
+      const disk = filesystem(await this.space(at), at);
       // A missing root may allocate on its ancestor's filesystem, but does
       // not include the ancestor's existing data in the facade inventory.
       if (at.original === resolve(root)) await visit(at.path, disk, at.device);
     }
-    return { filesystems: [...filesystems.values()], ledger, paths };
+    return { filesystems: [...filesystems.values()], ledger, targets };
   }
 
   async status(probeQuota?: QuotaProbe) {
@@ -1557,7 +1570,7 @@ export class Capacity {
     const filesystems = fresh.filesystems.map(function copyFilesystem(disk) {
       return { ...disk, checkpoint: { ...disk.checkpoint } };
     });
-    const paths = fresh.filesystems.map((disk) => fresh.paths.get(disk)!);
+    const targets = fresh.filesystems.map((disk) => fresh.targets.get(disk)!);
     if (probeQuota) {
       await Promise.all(filesystems.map(async (disk) => {
         const path = [...this.ledger.paths].find(([, entry]) =>
@@ -1568,7 +1581,7 @@ export class Capacity {
     }
     const sampled = this.scratchOwners.size > 0 ||
         this.scratchEpoch !== fresh.scratchEpoch
-      ? await this.sampleStatusSpace(paths)
+      ? await this.sampleStatusSpace(targets)
       : undefined;
     const uncertainSpace = this.projectStatusSpace(filesystems, sampled);
     // Final capacity fields and scratch totals share one synchronous turn.
@@ -1598,10 +1611,10 @@ export class Capacity {
     };
   }
 
-  private async sampleStatusSpace(paths: string[]) {
+  private async sampleStatusSpace(targets: string[]) {
     const epoch = this.scratchEpoch;
     const spaces = await Promise.all(
-      paths.map(async (path) => await this.space(await ancestor(path))),
+      targets.map(async (target) => await this.space(await ancestor(target))),
     );
     return { epoch, spaces };
   }

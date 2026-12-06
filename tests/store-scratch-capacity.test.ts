@@ -13,6 +13,107 @@ const space = {
   blockSize: block,
 };
 
+Deno.test('publication retries keep probing the external destination asynchronously', async function publicationRetriesAsync() {
+  await withScratchLedger(async (root) => {
+    const managed = `${root}/store`;
+    await Deno.mkdir(managed);
+    const destination = `${root}/external`;
+    const external = { ...space, device: 'external' };
+    const sampling = Promise.withResolvers<void>();
+    let pending: PromiseWithResolvers<typeof external> | undefined;
+    let publicationProbes = 0;
+    let syncProbes = 0;
+    const capacity = new Capacity([managed], null, function probe(path) {
+      if (path !== destination) return space;
+      publicationProbes++;
+      sampling.resolve();
+      return pending?.promise ?? { ...external, freeBytes: 0 };
+    }, function probeSync() {
+      syncProbes++;
+      return external;
+    });
+    const ordinary = await capacity.reserve(`${managed}/stage`, {
+      bytes: block,
+      inodes: 1,
+      metadataBlocks: 0,
+    });
+    const observation = Promise.withResolvers<typeof external>();
+    pending = observation;
+    // The first observation has started before the ordinary grant is released.
+    const publication = capacity.reservePublication(destination, 1, [block]);
+    await Promise.race([sampling.promise, publication]);
+    pending = undefined;
+    ordinary.release();
+    observation.resolve(external);
+    await assertRejects(async function retryPublication() {
+      (await publication).release();
+    }, StoragePressureError);
+    assertEquals(publicationProbes, 2);
+    assertEquals(syncProbes, 0);
+  });
+});
+
+Deno.test('reservation assimilates a promise-like async probe before admission', async function reservationAwaitsProbe() {
+  await withScratchLedger(async (root) => {
+    const stage = `${root}/stage`;
+    const refused = Promise.resolve({ ...space, freeBytes: 0 });
+    // Promise subclasses/foreign realms need not pass instanceof Promise.
+    const foreign = { then: refused.then.bind(refused) } as Promise<
+      typeof space
+    >;
+    const capacity = new Capacity([root], null, function probe(path) {
+      return path === stage ? foreign : space;
+    });
+    await assertRejects(async function reserve() {
+      (await capacity.reserve(stage, {
+        bytes: block,
+        inodes: 1,
+        metadataBlocks: 0,
+      })).release();
+    }, StoragePressureError);
+    assertEquals((await capacity.status()).filesystems[0].reservedBytes, 0);
+  });
+});
+
+Deno.test('publication returns retryable pressure when its async sample overlaps same-device scratch', async function publicationRefusesStaleScratchSample() {
+  await withScratchLedger(async (root, scratch) => {
+    const destination = `${root}-external`;
+    let mutate = false;
+    const capacity = new Capacity([root], null, async function probe(path) {
+      if (path === destination && mutate) {
+        mutate = false;
+        assert(notify({ kind: 'cleanup' }));
+        assert(notify({ kind: 'settle', scratch: 0n, root: 0n, inodes: 0n }));
+      }
+      return await Promise.resolve(space);
+    }, () => space);
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    mutate = true;
+    await assertRejects(async function overlappingPublication() {
+      (await capacity.reservePublication(destination, 1, [block])).release();
+    }, StoragePressureError);
+    const fresh = await capacity.reservePublication(destination, 1, [block]);
+    fresh.release();
+  });
+});
+
+Deno.test('status reprobes a missing root using its original logical target', async function statusRetainsProbeTarget() {
+  await withScratchLedger(async (root, scratch) => {
+    const missing = `${root}/missing`;
+    const other = { ...space, device: 'missing-root' };
+    const capacity = new Capacity([root, missing], null, function probe(path) {
+      return path === missing ? other : space;
+    });
+    await capacity.registerScratchRoot(scratch, 1n);
+    const disk = (await capacity.status()).filesystems.find((disk) =>
+      disk.device === other.device
+    );
+    assert(disk);
+    assertEquals(disk.freeBytes, other.freeBytes);
+    assertEquals(disk.freeInodes, other.freeInodes);
+  });
+});
+
 async function withScratchLedger(
   test: (root: string, scratch: string) => Promise<void>,
 ) {

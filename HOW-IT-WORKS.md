@@ -1389,11 +1389,18 @@ makes the allocated-block peak a simultaneous sum across managed owners, not
 a sum of independent maxima. Store shutdown drains all callbacks before
 unlocking. Unqualified geometry keeps the Linux owner in best-effort mode;
 unmanaged opens retain the engine's existing defaults.
+On ext4, a Store keeps the tightest verified allocation bound for its pinned
+scratch directory. Project-quota-clamped counters do not qualify geometry;
+a same-filesystem ancestor can supply an unclamped count without changing
+the quota headroom sampled at the scratch root for admission.
+Publication samples the destination asynchronously; if same-device scratch
+invalidates that sample, publication returns retryable storage pressure.
 Scratch startup checks for durable Store ownership markers before removing
 abandoned entries; locks exclude a live nested Store in either startup order.
 A status sample invalidated by ongoing scratch mutations can report unknown
 physical headroom (`freeBytes` and `freeInodes` are `null`) rather than wait
-for the mutations to stop. This does not relax write admission.
+for the mutations to stop. It marks scratch accounting uncertain and does not
+relax write admission.
 (`api/engine/store/{index,scratch,capacity,ffi}.ts`, `native/turso-ffi/src/scratch.rs`)
 
 The internal offline restore lifecycle shares that lock, rejects symlink or
