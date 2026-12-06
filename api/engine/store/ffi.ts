@@ -59,10 +59,69 @@ export type CheckpointFilesystem =
 
 type CheckpointFilesystemPlan = { bytes: number; plan: string };
 
+export type ScratchEvent =
+  | { kind: 'admit'; bytes: bigint; inodes: number }
+  | { kind: 'settle'; scratch: bigint; root: bigint; inodes: bigint }
+  | { kind: 'uncertain' }
+  | { kind: 'cleanup' };
+type ScratchNotify = (event: ScratchEvent) => boolean;
+type OpenCeiling = { blockSize: number; bytes: number; creates?: number };
+
+const scratchCallback = {
+  parameters: ['u32', 'u64', 'u32', 'i64', 'i64', 'i64'],
+  result: 'bool',
+} as const;
+
+function notifyScratch(notify: ScratchNotify) {
+  return (
+    phase: number,
+    bytes: bigint,
+    inodes: number,
+    scratch: bigint,
+    root: bigint,
+    delta: bigint,
+  ) => {
+    try {
+      switch (phase) {
+        case 0:
+          return notify({ kind: 'admit', bytes, inodes });
+        case 1:
+          return notify({ kind: 'settle', scratch, root, inodes: delta });
+        case 2:
+          return notify({ kind: 'uncertain' });
+        case 3:
+          return notify({ kind: 'cleanup' });
+        default:
+          return false;
+      }
+    } catch {
+      // Never unwind across the ABI. Native turns denial into typed pressure,
+      // and follows a failed settlement with an uncertainty notification.
+      return false;
+    }
+  };
+}
+
 const definitions = {
   ffi_open: { parameters: ['buffer'], result: 'pointer', nonblocking: true },
+  ffi_open_store: {
+    parameters: ['buffer', 'u64', 'u64', 'u32', 'u32', 'bool'],
+    result: 'pointer',
+    nonblocking: true,
+  },
+  ffi_store_scratch: {
+    parameters: ['u32', 'function', 'bool'],
+    result: 'pointer',
+    nonblocking: true,
+  },
+  ffi_store_scratch_geometry: {
+    parameters: ['u32'],
+    result: 'pointer',
+    nonblocking: true,
+  },
+  ffi_store_scratch_runtime: { parameters: [], result: 'u64' },
   ffi_open_existing: {
-    parameters: ['buffer', 'buffer'],
+    parameters: ['buffer'],
     result: 'pointer',
     nonblocking: true,
   },
@@ -82,7 +141,7 @@ const definitions = {
     nonblocking: true,
   },
   ffi_open_bounded: {
-    parameters: ['buffer', 'u64', 'u64', 'u32', 'buffer'],
+    parameters: ['buffer', 'u64', 'u64', 'u32'],
     result: 'pointer',
     nonblocking: true,
   },
@@ -186,6 +245,13 @@ function parameters(values: readonly Value[]): Uint8Array {
 }
 
 export class Turso {
+  // A failed unlock must not make the native function pointer collectible,
+  // even if the Store constructor threw and no Store object was published.
+  private static readonly scratchLibraries = new Set<Turso>();
+  private readonly scratch = new Map<number, {
+    callback: Deno.UnsafeCallback<typeof scratchCallback>;
+    pending: boolean;
+  }>();
   private readonly library: Deno.DynamicLibrary<typeof definitions>;
   private files = 0;
   private calls = 0;
@@ -226,13 +292,13 @@ export class Turso {
 
   async open(
     path: string,
-    ceiling?: {
-      blockSize: number;
-      bytes: number;
-      creates?: number;
-      scratchRoot?: string;
-    },
+    ceiling?: OpenCeiling,
+    scratchOwner?: number,
   ): Promise<number> {
+    if (scratchOwner !== undefined) {
+      if (!ceiling) throw new Error('Store bootstrap requires a grant');
+      return await this.openStoreFile(scratchOwner, path, ceiling);
+    }
     const handle = await this.value<number>(() =>
       ceiling
         ? this.library.symbols.ffi_open_bounded(
@@ -240,7 +306,6 @@ export class Turso {
           BigInt(ceiling.blockSize),
           BigInt(ceiling.bytes),
           ceiling.creates ?? 0,
-          ceiling.scratchRoot === undefined ? null : bytes(ceiling.scratchRoot),
         )
         : this.library.symbols.ffi_open(bytes(path))
     );
@@ -256,11 +321,30 @@ export class Turso {
     );
   }
 
-  async openExisting(path: string, scratchRoot?: string): Promise<number> {
+  async openExisting(path: string, scratchOwner?: number): Promise<number> {
+    if (scratchOwner !== undefined) {
+      return await this.openStoreFile(scratchOwner, path);
+    }
     const handle = await this.value<number>(() =>
-      this.library.symbols.ffi_open_existing(
+      this.library.symbols.ffi_open_existing(bytes(path))
+    );
+    this.files++;
+    return handle;
+  }
+
+  async openStoreFile(
+    owner: number,
+    path: string,
+    ceiling?: OpenCeiling,
+  ): Promise<number> {
+    const handle = await this.value<number>(() =>
+      this.library.symbols.ffi_open_store(
         bytes(path),
-        scratchRoot === undefined ? null : bytes(scratchRoot),
+        BigInt(ceiling?.blockSize ?? 1),
+        BigInt(ceiling?.bytes ?? 0),
+        ceiling?.creates ?? 0,
+        owner,
+        ceiling === undefined,
       )
     );
     this.files++;
@@ -328,8 +412,58 @@ export class Turso {
     return handle;
   }
 
+  scratchGeometry(handle: number): Promise<string | null> {
+    return this.value(() =>
+      this.library.symbols.ffi_store_scratch_geometry(handle)
+    );
+  }
+
+  scratchRuntime(): bigint {
+    return this.library.symbols.ffi_store_scratch_runtime();
+  }
+
+  async attachScratch(
+    handle: number,
+    notify: ScratchNotify,
+    bounded = true,
+  ): Promise<void> {
+    if (this.scratch.has(handle)) {
+      throw new Error('Store already has a scratch callback');
+    }
+    const callback = Deno.UnsafeCallback.threadSafe(
+      scratchCallback,
+      notifyScratch(notify),
+    );
+    const entry = { callback, pending: true };
+    this.scratch.set(handle, entry);
+    Turso.scratchLibraries.add(this);
+    try {
+      await this.value(() =>
+        this.library.symbols.ffi_store_scratch(
+          handle,
+          callback.pointer,
+          bounded,
+        )
+      );
+      entry.pending = false;
+    } catch (error) {
+      this.releaseScratch(handle);
+      throw error;
+    }
+  }
+
+  private releaseScratch(handle: number): void {
+    this.scratch.get(handle)?.callback.close();
+    this.scratch.delete(handle);
+    if (!this.scratch.size) Turso.scratchLibraries.delete(this);
+  }
+
   async unlockStore(handle: number): Promise<void> {
+    if (this.scratch.get(handle)?.pending) {
+      throw new Error('Store scratch registration is in progress');
+    }
     await this.value(() => this.library.symbols.ffi_close(handle, 2, false));
+    this.releaseScratch(handle);
     this.files--;
   }
 

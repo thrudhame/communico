@@ -1,20 +1,23 @@
-import { Capacity } from '#engine/store/capacity.ts';
+import { Capacity, type CapacityProbe } from '#engine/store/capacity.ts';
 import { Db } from '#engine/store/db.ts';
 import { StoreError, Turso } from '#engine/store/ffi.ts';
 import { StoragePressureError } from '#engine/store/pressure.ts';
 import { assert, assertEquals, assertRejects } from '@std/assert';
+import { dirname } from '@std/path';
 
 const MiB = 1024 * 1024;
 
 async function fixture(
   test: (db: Db, ffi: Turso, capacity: Capacity) => Promise<void>,
+  probe?: CapacityProbe,
 ) {
-  const root = await Deno.makeTempDir();
+  const root = await Deno.realPath(await Deno.makeTempDir());
   const ffi = new Turso('./.native/libturso_ffi.so');
-  const capacity = new Capacity([root], 64 * MiB);
+  const capacity = new Capacity([root], 64 * MiB, probe);
   let db: Db | undefined;
   try {
-    db = await Db.open(ffi, `${root}/data.db`, MiB, undefined, capacity);
+    await Deno.mkdir(`${root}/source`);
+    db = await Db.open(ffi, `${root}/source/data.db`, MiB, undefined, capacity);
     await db.exec('CREATE TABLE records(n INTEGER PRIMARY KEY)');
     await test(db, ffi, capacity);
   } finally {
@@ -23,6 +26,122 @@ async function fixture(
     await Deno.remove(root, { recursive: true });
   }
 }
+
+const space = {
+  device: 'native-test',
+  totalBytes: 128 * MiB,
+  freeBytes: 128 * MiB,
+  freeInodes: 1024,
+  blockSize: 4096,
+};
+
+Deno.test('a live transaction rolls back before resampling storage after scratch settles', async function settledScratchDefersTheLiveWrite() {
+  let observe: CapacityProbe = () => space;
+  await fixture(async (db, ffi, capacity) => {
+    const scratch = `${dirname(dirname(db.path))}/.scratch`;
+    await Deno.mkdir(scratch);
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    const order: string[] = [];
+    const rollback = ffi.rollback.bind(ffi);
+    ffi.rollback = async function observeRollback(handle) {
+      await rollback(handle);
+      order.push('rollback');
+    };
+    observe = function invalidateFirstWrite(path) {
+      if (path === db.path) {
+        order.push('sample');
+        if (order.length === 1) {
+          assert(notify({ kind: 'cleanup' }));
+          assert(notify({ kind: 'settle', scratch: 0n, root: 0n, inodes: 0n }));
+          return { ...space, freeBytes: 0 };
+        }
+      }
+      return space;
+    };
+    await db.tx((conn) => conn.execute('INSERT INTO records VALUES (1)'));
+    assertEquals(order, ['sample', 'rollback', 'sample']);
+    assertEquals(await db.query('SELECT n FROM records'), [{ n: 1 }]);
+  }, (path) => observe(path));
+});
+
+Deno.test('guarded snapshot export waits for native scratch settlement without holding the lane', async function exportWaitsOnlyForScratch() {
+  let observe: CapacityProbe = () => space;
+  await fixture(async (db, ffi, capacity) => {
+    const root = dirname(dirname(db.path));
+    const scratch = `${root}/.scratch`;
+    const independent = `${root}/independent`;
+    const output = `${root}/snapshot/data.db`;
+    await Deno.mkdir(scratch);
+    await Deno.mkdir(dirname(output));
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    await db.exec('INSERT INTO records VALUES (7)');
+    const snapshot = await db.readSnapshot();
+    const later = await db.readSnapshot();
+    const entered = Promise.withResolvers<void>();
+    const sampled = Promise.withResolvers<typeof space>();
+    const order: string[] = [];
+    const state: { phase: 'initial' | 'pending' | 'settled' | 'full' } = {
+      phase: 'initial',
+    };
+    observe = function exportProbe(path) {
+      if (path === independent) return { ...space, device: 'independent' };
+      if (path.includes('/.logical-')) {
+        if (state.phase === 'full') return { ...space, freeBytes: 0 };
+        if (state.phase === 'initial') {
+          state.phase = 'pending';
+          assert(notify({ kind: 'cleanup' }));
+          entered.resolve();
+          return sampled.promise;
+        }
+        order.push(state.phase);
+      }
+      return space;
+    };
+    const exported = snapshot.export(output);
+    const observed = exported.then(function published() {
+      order.push('published');
+    }, function rejected(error) {
+      order.push('rejected');
+      return error;
+    });
+    try {
+      await Promise.race([entered.promise, exported]);
+      sampled.resolve(space);
+      const other = await capacity.reserve(independent, {
+        bytes: 4096,
+        metadataBlocks: 0,
+        inodes: 1,
+      });
+      try {
+        assertEquals(order, []);
+        state.phase = 'settled';
+        assert(notify({ kind: 'settle', scratch: 0n, root: 0n, inodes: 0n }));
+        await exported;
+      } finally {
+        other.release();
+      }
+      assertEquals(order.at(-1), 'published');
+      const copy = await Db.open(ffi, output, MiB);
+      try {
+        assertEquals(await copy.query('SELECT n FROM records'), [{ n: 7 }]);
+      } finally {
+        await copy.close();
+      }
+      state.phase = 'full';
+      const refused = `${root}/refused.db`;
+      await assertRejects(() => later.export(refused), StoragePressureError);
+      await assertRejects(() => Deno.stat(refused), Deno.errors.NotFound);
+    } finally {
+      sampled.resolve(space);
+      if (!order.includes('published')) {
+        notify({ kind: 'settle', scratch: 0n, root: 0n, inodes: 0n });
+      }
+      await observed;
+      await later.release();
+      await snapshot.release();
+    }
+  }, (path) => observe(path));
+});
 
 Deno.test('managed SQL: actual reads require no write admission', async () => {
   await fixture(async (db, _, capacity) => {

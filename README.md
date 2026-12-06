@@ -997,13 +997,18 @@ is available. Free space on the affected filesystem or increase the configured
 budget as appropriate, then retry. Do not delete database or recovery sidecar
 files.
 
-Native temporary files live in `.scratch` under the facade store.
-`capacity.scratch.currentBytes` is sampled on status reads.
-`capacity.scratch.observedPeakBytes` is the largest sample taken at a checkpoint
-or status read. The observed peak can miss spills between samples. Scratch is
-not fenced: it can use physical space reserved for another write. If that
-fills the filesystem, the affected write fails with a retryable storage error;
-retry once space is available. Confirmed data is not lost.
+On Linux, managed SQL temporary files live in private directories under the
+Store's `.scratch`. On qualified ext4, allocation competes for both budget and
+physical space with ordinary reservations. A refused allocation reports
+retryable storage pressure; queries that do not need new space can still run.
+`capacity.scratch.currentBytes` reports scratch file and directory blocks still
+allocated. `peakBytes` reports the largest simultaneous allocation, including
+spills reclaimed before the query returns.
+`observedPeakBytes` is an alias for `peakBytes`. With unqualified filesystem
+geometry, Linux still isolates and observes scratch but lets the filesystem
+enforce available space; other platforms retain native temp defaults.
+`capacity.scratch.accountingUncertain` indicates best-effort or incomplete
+accounting, not an exact peak.
 
 ### Content reports
 

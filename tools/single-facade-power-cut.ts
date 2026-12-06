@@ -153,6 +153,10 @@ async function run() {
       const [disk] = status.filesystems;
       assertEquals(disk.budgetBytes, null);
       assertEquals(disk.quotaBackstop, true);
+      assert(
+        disk.freeBytes !== null,
+        'pressure proof requires sampled free space',
+      );
       assert((arg === 'quota') === (disk.freeBytes > large));
       await assertRejects(() => upload(3, large), StoragePressureError);
       assertEquals((await getMedia(tenant, mediaId(3)))?.state, 'pending');

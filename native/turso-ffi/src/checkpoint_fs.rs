@@ -69,7 +69,7 @@ fn first_extent(file: &File, start: u64, length: u64) -> io::Result<Option<Exten
     Ok((query.header.mapped == 1).then_some(query.result))
 }
 
-fn statfs(file: &File) -> io::Result<libc::statfs> {
+pub(crate) fn statfs(file: &File) -> io::Result<libc::statfs> {
     let mut result = MaybeUninit::uninit();
     if unsafe { libc::fstatfs(file.as_raw_fd(), result.as_mut_ptr()) } == -1 {
         return Err(io::Error::last_os_error());
@@ -77,7 +77,7 @@ fn statfs(file: &File) -> io::Result<libc::statfs> {
     Ok(unsafe { result.assume_init() })
 }
 
-fn directory(path: &Path) -> io::Result<File> {
+pub(crate) fn directory(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -164,6 +164,15 @@ pub(crate) struct Ext4Capability {
 }
 
 impl Ext4Capability {
+    pub(crate) fn matches_geometry(self, other: Self) -> bool {
+        (self.device, self.block) == (other.device, other.block)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_cluster(self, cluster: u64) -> Self {
+        Self { cluster, ..self }
+    }
+
     fn validate(self, file: &File, entry: &fs::Metadata) -> io::Result<()> {
         validate_random_write_descriptor(file)?;
         let geometry = statfs(file)?;
@@ -182,7 +191,7 @@ impl Ext4Capability {
         Ok(())
     }
 
-    fn allocation_bound(self) -> u64 {
+    pub(crate) fn allocation_bound(self) -> u64 {
         // Only one dirty filesystem block can be new per writeback, so at most
         // one data cluster is committed (mballoc speculative preallocations
         // are in-memory only). An allocation inserts one extent and the
@@ -558,26 +567,182 @@ impl ProbePlan {
     }
 }
 
-fn filesystem_block(geometry: &libc::statfs) -> io::Result<u64> {
+pub(crate) fn filesystem_block(geometry: &libc::statfs) -> io::Result<u64> {
     u64::try_from(geometry.f_bsize)
         .ok()
         .filter(|bytes| bytes.is_power_of_two())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid filesystem block size"))
 }
 
-fn ext4_probe_bytes(block: u64, free_blocks: u64, project_inherit: bool) -> u64 {
+fn ext4_probe_bytes(block: u64, unclamped_free_blocks: Option<u64>) -> u64 {
     // EXT4_MAX_CLUSTER_LOG_SIZE in fs/ext4/ext4.h. A project quota can clamp
     // f_bfree in filesystem blocks rather than clusters. Without that clamp,
     // ext4_statfs reports a multiple of its (power of two) cluster ratio.
     // The lowest set bit is an upper bound, not the measured allocation unit.
     const MAX_CLUSTER: u64 = 1 << 30;
-    if project_inherit || free_blocks == 0 {
-        MAX_CLUSTER
-    } else {
-        (free_blocks & free_blocks.wrapping_neg())
+    match unclamped_free_blocks {
+        Some(free) if free != 0 => (free & free.wrapping_neg())
             .saturating_mul(block)
-            .min(MAX_CLUSTER)
+            .min(MAX_CLUSTER),
+        _ => MAX_CLUSTER,
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct ScratchBound {
+    best: Ext4Capability,
+    measured: bool,
+}
+
+impl ScratchBound {
+    pub(crate) fn new(dir: &File, measured: Option<Ext4Capability>) -> io::Result<Self> {
+        let pinned = scratch_filesystem(dir)?;
+        if let Some(best) = measured.filter(|m| pinned.matches_geometry(*m)) {
+            return Ok(Self {
+                best,
+                measured: true,
+            });
+        }
+        let cluster = scratch_cluster_bound(dir, pinned)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no unclamped ext4 scratch geometry",
+            )
+        })?;
+        Ok(Self {
+            best: Ext4Capability { cluster, ..pinned },
+            measured: false,
+        })
+    }
+
+    pub(crate) fn refresh(&mut self, dir: &File) -> io::Result<Ext4Capability> {
+        if !self.measured && self.best.cluster > self.best.block {
+            let pinned = scratch_filesystem(dir)?;
+            if !self.best.matches_geometry(pinned) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "scratch geometry changed",
+                ));
+            }
+            if let Some(cluster) = scratch_cluster_bound(dir, pinned)? {
+                self.best.cluster = self.best.cluster.min(cluster);
+            }
+        }
+        Ok(self.best)
+    }
+
+    pub(crate) fn qualify(&mut self, measured: Ext4Capability) {
+        if self.best.matches_geometry(measured) && measured.cluster <= self.best.cluster {
+            self.best = measured;
+            self.measured = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_cluster(&mut self, cluster: u64) {
+        self.best.cluster = cluster;
+    }
+}
+
+fn scratch_filesystem(dir: &File) -> io::Result<Ext4Capability> {
+    let geometry = statfs(dir)?;
+    let block = filesystem_block(&geometry)?;
+    if geometry.f_type != libc::EXT4_SUPER_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unqualified scratch allocation geometry",
+        ));
+    }
+    Ok(Ext4Capability {
+        device: dir.metadata()?.dev(),
+        block,
+        cluster: 0,
+    })
+}
+
+fn scratch_cluster_bound(dir: &File, pinned: Ext4Capability) -> io::Result<Option<u64>> {
+    if let Some(free) = unclamped_ext4_free_blocks(dir)? {
+        return Ok(Some(ext4_probe_bytes(pinned.block, Some(free))));
+    }
+    // The cluster ratio belongs to the filesystem, not the project. Walk
+    // from the pinned directory, never using a different device. This is
+    // read-only; actual byte/inode admission still samples the scratch root.
+    let mut current = dir.try_clone()?;
+    loop {
+        let fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                c"..".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd == -1 {
+            return Ok(None);
+        }
+        let parent = unsafe { File::from_raw_fd(fd) };
+        let here = current.metadata()?;
+        let entry = parent.metadata()?;
+        if entry.dev() != pinned.device || entry.ino() == here.ino() {
+            return Ok(None);
+        }
+        if !scratch_filesystem(&parent)?.matches_geometry(pinned) {
+            return Ok(None);
+        }
+        if let Some(free) = unclamped_ext4_free_blocks(&parent)? {
+            if free != 0 {
+                return Ok(Some(ext4_probe_bytes(pinned.block, Some(free))));
+            }
+        }
+        current = parent;
+    }
+}
+
+fn unclamped_ext4_free_blocks(dir: &File) -> io::Result<Option<u64>> {
+    #[cfg(test)]
+    if let Some((free, _available, project)) = scratch_observation(dir)? {
+        return Ok((!project).then_some(free));
+    }
+    // ext4_statfs_project can clamp f_bfree and f_bavail independently;
+    // neither their values nor their difference can qualify geometry.
+    if inode_flags(dir.as_raw_fd())? & FS_PROJINHERIT_FL != 0 {
+        return Ok(None);
+    }
+    let free = statfs(dir)?.f_bfree;
+    Ok((inode_flags(dir.as_raw_fd())? & FS_PROJINHERIT_FL == 0).then_some(free))
+}
+
+impl Ext4Capability {
+    pub(crate) fn scratch_write_bound(self, offset: u64, len: u64) -> u64 {
+        if len == 0 {
+            return 0;
+        }
+        (offset % self.block)
+            .saturating_add(len)
+            .div_ceil(self.block)
+            .saturating_mul(self.allocation_bound())
+    }
+
+    pub(crate) fn scratch_create_bound(self, mkdir: bool) -> u64 {
+        // ext4's large_dir htree has at most three interior levels. An
+        // insertion can split one leaf and each level, and on conversion
+        // from a linear directory it can add both an index and a data block.
+        // Also cover the new directory's first block and inherited xattrs.
+        const DX_MAX_LEVELS: u64 = 3;
+        (DX_MAX_LEVELS + 2 + u64::from(mkdir) + 1) * self.allocation_bound()
+    }
+}
+
+#[cfg(test)]
+fn scratch_observation(dir: &File) -> io::Result<Option<(u64, u64, bool)>> {
+    let entry = dir.metadata()?;
+    Ok(SCRATCH_SAMPLE.with(|sample| sample.get().and_then(|fake| fake(entry.dev(), entry.ino()))))
+}
+
+#[cfg(test)]
+type ScratchSample = fn(u64, u64) -> Option<(u64, u64, bool)>;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCRATCH_SAMPLE: std::cell::Cell<Option<ScratchSample>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) fn checkpoint_probe_plan(path: &Path) -> io::Result<ProbePlan> {
@@ -585,11 +750,7 @@ pub(crate) fn checkpoint_probe_plan(path: &Path) -> io::Result<ProbePlan> {
     let geometry = statfs(&dir)?;
     let block = filesystem_block(&geometry)?;
     let bytes = match geometry.f_type {
-        libc::EXT4_SUPER_MAGIC => ext4_probe_bytes(
-            block,
-            geometry.f_bfree,
-            inode_flags(dir.as_raw_fd())? & FS_PROJINHERIT_FL != 0,
-        ),
+        libc::EXT4_SUPER_MAGIC => ext4_probe_bytes(block, unclamped_ext4_free_blocks(&dir)?),
         // The sentinel writes at most one sector of a fresh inode. Btrfs
         // reports its sector size as f_bsize; this is not a guarantee about
         // its private metadata pools or live overwrite behavior.
@@ -766,11 +927,11 @@ pub(crate) mod tests {
 
     #[test]
     fn tsp_checkpoint_bootstrap_ext4_bound_uses_clusters_not_statfs_blocks() {
-        assert_eq!(ext4_probe_bytes(4096, 16 * 5, false), 65536);
-        assert_eq!(ext4_probe_bytes(4096, 16 * 4, false), 262144);
-        assert_eq!(ext4_probe_bytes(4096, 33, false), 4096);
-        assert_eq!(ext4_probe_bytes(4096, 33, true), 1 << 30);
-        assert_eq!(ext4_probe_bytes(4096, 0, false), 1 << 30);
+        assert_eq!(ext4_probe_bytes(4096, Some(16 * 5)), 65536);
+        assert_eq!(ext4_probe_bytes(4096, Some(16 * 4)), 262144);
+        assert_eq!(ext4_probe_bytes(4096, Some(33)), 4096);
+        assert_eq!(ext4_probe_bytes(4096, None), 1 << 30);
+        assert_eq!(ext4_probe_bytes(4096, Some(0)), 1 << 30);
     }
 
     #[test]

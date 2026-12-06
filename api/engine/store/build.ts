@@ -15,6 +15,7 @@ export const EXPECTED_BUILD = {
     'b43a81770cea76ced953309175aef06027d65cde27b2e09aeff48d352fb2012d',
     'e3687866abd87551b2d24e93d9a9aade673c6e6cadc37819ca4c7929a58b75ed',
     '7de50a6ea3a78b16eab33862f098372597b984503e3b1d80ace8a3e2a6200fb8',
+    '9d9d38e524b1828e04fc73f14cb8897014fff32eebf71b35ee7ee2b7532b3be5',
   ],
 } as const;
 
