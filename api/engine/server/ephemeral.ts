@@ -645,30 +645,59 @@ export async function importPresenceStatus(
 ) {
   const change = await server.tx(async (tx) => {
     await check(tx);
-    const value = await acceptPresenceStatus(tx, operation, pairing, history);
-    if (!value.available) return null;
-    const [current] = await tx.query('SELECT * FROM presence WHERE user_id=?', [
-      value.user,
-    ]);
-    if (current && current.status_msg === value.status) return null;
-    const seq = await next(tx, 'presence');
-    await tx.execute(
-      `INSERT INTO presence(user_id,presence,status_msg,last_active_ms,seq,remote_received_ms) VALUES(?,'offline',?,0,?,NULL)
-      ON CONFLICT(user_id) DO UPDATE SET status_msg=excluded.status_msg,seq=excluded.seq,remote_received_ms=NULL`,
-      [value.user, value.status, seq],
-    );
-    return {
-      userId: value.user,
-      row: presenceRow(
-        current ? { ...current, status_msg: value.status, seq } : {
-          presence: 'offline',
-          status_msg: value.status,
-          last_active_ms: 0,
-          seq,
-        },
-      ),
-    };
+    return await applyPresenceStatus(tx, operation, pairing, history);
   });
+  publishPresenceChange(server, change);
+}
+
+export async function applyPresenceStatus(
+  tx: Conn,
+  operation: RegisterOperation,
+  pairing: string,
+  history?: DomainHistoryProof,
+  publishProof = false,
+) {
+  const value = await acceptPresenceStatus(tx, operation, pairing, history);
+  if (!value.available) return null;
+  const [current] = await tx.query('SELECT * FROM presence WHERE user_id=?', [
+    value.user,
+  ]);
+  // A newly applied fact can restore disclosure even if the winning string
+  // is unchanged. This publication must follow the cursor that saw redaction.
+  if (current?.status_msg === value.status) {
+    return publishProof ? await republishProvedStatus(tx, value.user) : null;
+  }
+  const seq = await next(tx, 'presence');
+  await tx.execute(
+    `INSERT INTO presence(user_id,presence,status_msg,last_active_ms,seq,remote_received_ms) VALUES(?,'offline',?,0,?,NULL)
+    ON CONFLICT(user_id) DO UPDATE SET status_msg=excluded.status_msg,seq=excluded.seq,remote_received_ms=NULL`,
+    [value.user, value.status, seq],
+  );
+  return {
+    userId: value.user,
+    row: presenceRow({
+      ...(current ?? { presence: 'offline', last_active_ms: 0 }),
+      status_msg: value.status,
+      seq,
+    }),
+  };
+}
+
+export async function republishProvedStatus(tx: Conn, userId: string) {
+  const [row] = await tx.query(
+    'SELECT * FROM presence WHERE user_id=? AND status_msg IS NOT NULL',
+    [userId],
+  );
+  if (!row) return null;
+  const seq = await next(tx, 'presence');
+  await tx.execute('UPDATE presence SET seq=? WHERE user_id=?', [seq, userId]);
+  return { userId, row: presenceRow({ ...row, seq }) };
+}
+
+export function publishPresenceChange(
+  server: Db,
+  change: { userId: string; row: PresenceRow } | null,
+) {
   if (change) notify(server, { kind: 'presence', ...change });
 }
 
@@ -686,11 +715,16 @@ export async function capturePresence(
   const visible = new Set([userId, ...await sharedUsers(tx, userId)]);
   for (const user of subjects ?? visible) {
     if (!visible.has(user)) continue;
-    // A bulk snapshot may omit an unproved co-member status; an explicit
-    // subject read or the observer's own status must still fail closed.
-    const strict = subjects !== undefined || user === userId;
-    if (strict) await requirePresenceStatus(tx, user);
-    const statusReady = strict || await presenceStatusReady(tx, user);
+    // Bulk consumers carry activity even when an explicit status is not yet
+    // proved, including for the observer. A subject read needs the fact itself.
+    const statusReady = await presenceStatusReady(tx, user);
+    if (!statusReady && subjects !== undefined) {
+      throw new MatrixError(
+        503,
+        'M_UNAVAILABLE',
+        'presence status unavailable',
+      );
+    }
     const value = await normalizePresence(tx, user, server);
     const row = statusReady ? value.row : { ...value.row, statusMsg: null };
     rows.set(user, row);

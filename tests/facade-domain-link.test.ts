@@ -1178,10 +1178,12 @@ Deno.test('domain presence status: completeness, concurrent losers, observed cle
       [user, '!status:logical.test'],
     );
     await assertRejects(
-      () => edge.tx((conn) => capturePresence(conn, user, edge)),
+      () => edge.tx((conn) => capturePresence(conn, user, edge, [user])),
       MatrixError,
       'presence status unavailable',
     );
+    const bulk = await edge.tx((conn) => capturePresence(conn, user, edge));
+    assertEquals(bulk.rows.get(user)?.statusMsg, null);
     await f.toEdge(await f.hs.bootstrap('alice', f.bundle.id));
     assertEquals((await getPresence(edge, user)).statusMsg, null);
     await setPresence(home, user, 'online', 'concurrent home');
@@ -4667,6 +4669,10 @@ Deno.test('domain feature reads: private consumers retain applied values without
     );
     const bootstrap = await f.hs.bootstrap('alice', f.bundle.id);
     await f.toEdge(bootstrap);
+    const { roomId } = await createRoom(f.edge, {
+      creator: '@alice:logical.test',
+    }, f.node.signer());
+    await project(f.edge, roomId);
     const authority = new FacadeAuth(
       await f.edge.server(),
       f.fp,
@@ -4725,6 +4731,18 @@ Deno.test('domain feature reads: private consumers retain applied values without
           '@alice:logical.test',
         ),
     };
+    const sync = async function requestSync(since?: string) {
+      const params = new URLSearchParams({ timeout: '0' });
+      if (since) params.set('since', since);
+      const response = await fetch(
+        `http://127.0.0.1:${http!.addr.port}/_matrix/client/v3/sync?${params}`,
+        { headers: { authorization: 'Bearer ' + token } },
+      );
+      const result = await response.json();
+      assertEquals(response.status, 200, JSON.stringify(result));
+      return result;
+    };
+    const initial = await sync();
     const baseline = new Map<string, unknown>();
     for (const [name, read] of Object.entries(reads)) {
       baseline.set(name, await read());
@@ -4740,6 +4758,13 @@ Deno.test('domain feature reads: private consumers retain applied values without
     await putAccountData(f.ht, 'alice', '', 'm.pending-feature-tail', {
       pending: true,
     });
+    await f.hs.export('alice', f.bundle.id);
+    await setPresence(
+      await f.home.server(),
+      '@alice:logical.test',
+      'online',
+      'after reconnect',
+    );
     const suffix = (await f.hs.export('alice', f.bundle.id)).filter((record) =>
       record.sequence > bootstrap.at(-1)!.sequence
     );
@@ -4792,6 +4817,25 @@ Deno.test('domain feature reads: private consumers retain applied values without
     );
     assertEquals(await f.ej.heads('home', 'in', suffix[0]), before);
     assertEquals(await f.et.tx((tx) => tx.streams.heads()), news);
+    const { eventId } = await sendLocal(await openRoom(f.edge, roomId), {
+      type: 'm.room.message',
+      sender: '@alice:logical.test',
+      content: { msgtype: 'm.text', body: 'held while home catches up' },
+    }, f.node.signer());
+    await project(f.edge, roomId);
+    const during = await sync(initial.next_batch);
+    assert(typeof during.next_batch === 'string');
+    assert(during.rooms.join[roomId].timeline.events.some(
+      (event: { event_id: string }) => event.event_id === eventId,
+    ));
+    assert(!JSON.stringify(during.presence).includes('after reconnect'));
+    assertEquals(await f.ej.heads('home', 'in', suffix[0]), before);
+    await f.toEdge(suffix);
+    const after = await sync(during.next_batch);
+    assertEquals(
+      after.presence.events[0]?.content.status_msg,
+      'after reconnect',
+    );
   } finally {
     await drainResources([
       () => http?.shutdown(),
