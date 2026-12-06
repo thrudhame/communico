@@ -125,7 +125,7 @@ type CheckpointClaim = {
 type FilesystemCapacity = {
   device: string;
   totalBytes: number;
-  freeBytes: number;
+  freeBytes: number | null;
   freeInodes: number | null;
   budgetBytes: number | null;
   usedBytes: number;
@@ -173,6 +173,7 @@ export class Capacity {
   private settlementFailure?: { cause: unknown };
   private readonly cache = new Map<string, RegisteredBlob>();
   private released = Promise.withResolvers<void>();
+  private allocationEpoch = 0;
   private checkpointActive?: {
     device?: string;
     bytes: number;
@@ -188,6 +189,7 @@ export class Capacity {
   }>();
   private readonly scratchOwners = new Map<string, ScratchRoot>();
   private scratchEpoch = 0;
+  private readonly scratchDeviceEpochs = new Map<string, number>();
   private scratchPeakBytes = 0;
   private scratchPeakUncertain = false;
   private readonly checkpointStores = new Map<Turso, CheckpointStore>();
@@ -348,7 +350,8 @@ export class Capacity {
     })());
   }
 
-  private notifyRelease(): void {
+  private notifyRelease(scratch = false): void {
+    if (!scratch) ++this.allocationEpoch;
     this.released.resolve();
     this.released = Promise.withResolvers<void>();
     for (const wake of this.releaseWaiters) wake();
@@ -420,7 +423,7 @@ export class Capacity {
     };
     if (!bounded) this.markScratchBestEffort();
     this.scratchOwners.set(path, root);
-    ++this.scratchEpoch;
+    this.advanceScratchEpoch(root);
     this.changes?.add(path);
     this.ledger.set(path, { ...root.allocation });
     for (const known of this.ledger.paths.keys()) {
@@ -441,7 +444,7 @@ export class Capacity {
 
   private scratchUncertain(device: string): boolean {
     return [...this.scratchOwners.values()].some((root) =>
-      root.uncertain &&
+      root.bounded && root.uncertain &&
       (typeof this.budget === 'number' || root.allocation.device === device)
     );
   }
@@ -457,8 +460,8 @@ export class Capacity {
     if (!root.bytes && !root.inodes && !root.pending && !root.uncertain) {
       this.scratchOwners.delete(root.path);
     }
-    ++this.scratchEpoch;
-    this.notifyRelease();
+    this.advanceScratchEpoch(root);
+    this.notifyRelease(true);
   }
 
   private scratchOwnerAt(path: string): ScratchRoot | undefined {
@@ -551,12 +554,12 @@ export class Capacity {
         if (!this.scratchAdmission(root, bytes, event.inodes)) return false;
         if (root.bounded) root.pending = { bytes, inodes: event.inodes };
         root.active = true;
-        ++this.scratchEpoch;
+        this.advanceScratchEpoch(root);
         return true;
       }
       case 'cleanup':
         root.active = true;
-        ++this.scratchEpoch;
+        this.advanceScratchEpoch(root);
         return true;
       case 'uncertain':
         this.uncertainScratch(root);
@@ -570,8 +573,8 @@ export class Capacity {
         break;
       }
     }
-    ++this.scratchEpoch;
-    this.notifyRelease();
+    this.advanceScratchEpoch(root);
+    this.notifyRelease(true);
     return settled;
   }
 
@@ -603,8 +606,14 @@ export class Capacity {
         creations <= pending.inodes);
   }
 
-  private scratchIdle(): boolean {
-    return ![...this.scratchOwners.values()].some((root) => root.active);
+  private advanceScratchEpoch(root: ScratchRoot): void {
+    this.scratchDeviceEpochs.set(root.allocation.device, ++this.scratchEpoch);
+  }
+
+  private scratchIdle(device?: string): boolean {
+    return ![...this.scratchOwners.values()].some((root) =>
+      root.active && (device === undefined || root.allocation.device === device)
+    );
   }
 
   private async sampleEpoch(signal?: AbortSignal) {
@@ -614,8 +623,9 @@ export class Capacity {
     return this.scratchEpoch;
   }
 
-  private stableScratchSample(epoch: number): boolean {
-    return this.scratchIdle() && epoch === this.scratchEpoch;
+  private stableScratchSample(epoch: number, device: string): boolean {
+    return this.scratchIdle(device) &&
+      (this.scratchDeviceEpochs.get(device) ?? 0) <= epoch;
   }
 
   /** The cache owner registers committed, replaceable blobs, never staging. */
@@ -912,29 +922,37 @@ export class Capacity {
       const location = at
         ? { path: at.path, device: at.allocation.device }
         : (root && this.locations.get(root)) || await ancestor(path);
-      const sample = async () => {
-        const scratchEpoch = await this.sampleEpoch(signal);
-        const epoch = this.released;
-        const result = await (this.probe?.(path) ??
-          physicalSpace(location.path, location.device));
+      const sample = () => {
+        const scratchEpoch = this.scratchEpoch;
+        const epoch = this.allocationEpoch;
+        const space = this.probe?.(path) ??
+          physicalSpace(location.path, location.device);
+        return { space, epoch, scratchEpoch };
+      };
+      const validate = (
+        sampled: ReturnType<typeof sample>,
+        space: Space,
+      ): boolean => {
         signal?.throwIfAborted();
         if (
           this.checkpointActive ||
           (mode === 'checkpoint-probe' && this.claims.size !== 0)
         ) throw busy();
-        this.requireSettledAllocation(String(result.device));
-        return { space: result, epoch, scratchEpoch };
+        const device = String(space.device);
+        this.requireSettledAllocation(device);
+        if (!this.scratchIdle(device)) throw busy();
+        return sampled.epoch === this.allocationEpoch &&
+          this.stableScratchSample(sampled.scratchEpoch, device);
       };
-      const stable = (sampled: Awaited<ReturnType<typeof sample>>) =>
-        sampled.epoch === this.released &&
-        this.stableScratchSample(sampled.scratchEpoch);
       const explicit = typeof this.budget === 'number';
       // Releases may change both free space and unsettled claims during a
       // probe. Compare its epoch in the same turn that decides admission.
-      let observed = await sample();
-      while (!stable(observed)) observed = await sample();
-      signal?.throwIfAborted();
-      let { space } = observed;
+      let observed = sample();
+      let space = await observed.space;
+      while (!validate(observed, space)) {
+        observed = sample();
+        space = await observed.space;
+      }
       const { blockSize } = space;
       const device = String(space.device);
       const metadata = footprint.metadataBlocks * blockSize;
@@ -998,10 +1016,13 @@ export class Capacity {
           if (explicit || entry.device === device) software -= entry.bytes;
           if (physical <= 0 && software <= 0 && inodes <= 0) break;
         }
-        observed = await sample();
-        while (!stable(observed)) observed = await sample();
-        signal?.throwIfAborted();
-        space = observed.space;
+        observed = sample();
+        space = await observed.space;
+        while (!validate(observed, space)) {
+          observed = sample();
+          space = await observed.space;
+        }
+        if (String(space.device) !== device) throw new StoragePressureError();
         local = this.claimsByDevice.get(device);
         budgetLeft = budgetRemaining();
         inodesLeft = space.freeInodes ?? Infinity;
@@ -1020,7 +1041,10 @@ export class Capacity {
       }
       const available = Math.min(
         space.freeBytes - (local?.bytes ?? 0),
-        budgetLeft - (explicit ? this.reserved : local?.bytes ?? 0),
+        budgetLeft -
+          (explicit
+            ? this.reserved + this.scratchReserved().bytes
+            : local?.bytes ?? 0),
       );
       if (
         this.checkpointActive || needs > available ||
@@ -1218,10 +1242,12 @@ export class Capacity {
         for (;;) {
           const epoch = await this.sampleEpoch();
           space = await this.space(location);
-          if (!this.stableScratchSample(epoch)) continue;
+          const device = String(space.device);
+          if (!this.stableScratchSample(epoch, device)) continue;
+          this.requireSettledAllocation(device);
           if (
             reclaimed ||
-            !this.reclaimAfterCheckpointPressure(database, String(space.device))
+            !this.reclaimAfterCheckpointPressure(database, device)
           ) break;
           reclaimed = true;
           this.notifyRelease();
@@ -1470,27 +1496,9 @@ export class Capacity {
         disk.quotaBackstop = await probeQuota(path);
       }));
     }
-    if (this.scratchOwners.size || this.scratchEpoch !== started) {
-      for (;;) {
-        const epoch = await this.sampleEpoch();
-        const spaces = await Promise.all(
-          filesystems.map(async (disk) =>
-            await this.space(await ancestor(paths.get(disk)!))
-          ),
-        );
-        if (!this.stableScratchSample(epoch)) continue;
-        for (const [i, disk] of filesystems.entries()) {
-          const space = spaces[i];
-          if (String(space.device) !== disk.device) continue;
-          disk.freeBytes = space.freeBytes;
-          disk.freeInodes = space.freeInodes;
-          disk.filesystemFull = space.freeBytes === 0 || space.freeInodes === 0;
-        }
-        this.observeUsage(filesystems);
-        this.observeCheckpointStatus({ filesystems, ledger: this.ledger });
-        break;
-      }
-    }
+    const uncertainSpace = (this.scratchOwners.size > 0 ||
+      this.scratchEpoch !== started) &&
+      !await this.sampleStatusSpace(filesystems, paths);
     return {
       filesystems,
       overBudgetBytes: typeof this.budget === 'number'
@@ -1508,9 +1516,37 @@ export class Capacity {
         currentBytes: this.scratchUsed(),
         peakBytes: this.scratchPeakBytes,
         observedPeakBytes: this.scratchPeakBytes,
-        ...(this.scratchPeakUncertain ? { accountingUncertain: true } : {}),
+        ...(this.scratchPeakUncertain || uncertainSpace
+          ? { accountingUncertain: true }
+          : {}),
       },
     };
+  }
+
+  private async sampleStatusSpace(
+    filesystems: FilesystemCapacity[],
+    paths: Map<FilesystemCapacity, string>,
+  ): Promise<boolean> {
+    const epoch = this.scratchEpoch;
+    const spaces = await Promise.all(
+      filesystems.map(async (disk) =>
+        await this.space(await ancestor(paths.get(disk)!))
+      ),
+    );
+    let certain = true;
+    for (const [i, disk] of filesystems.entries()) {
+      const space = spaces[i];
+      const stable = String(space.device) === disk.device &&
+        this.stableScratchSample(epoch, disk.device);
+      certain &&= stable;
+      disk.freeBytes = stable ? space.freeBytes : null;
+      disk.freeInodes = stable ? space.freeInodes : null;
+      disk.filesystemFull = stable &&
+        (space.freeBytes === 0 || space.freeInodes === 0);
+    }
+    this.observeUsage(filesystems);
+    this.observeCheckpointStatus({ filesystems, ledger: this.ledger });
+    return certain;
   }
 }
 

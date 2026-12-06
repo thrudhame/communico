@@ -470,6 +470,7 @@ pub(crate) mod owned {
         let observer = Arc::new(Observer::new(db.to_str().unwrap()));
         let capability = run_probe(&root.0).unwrap().capability.unwrap();
         let lock = Arc::new(crate::StoreLock {
+            _scratch_ancestors: Vec::new(),
             _file: fs::File::open(&db).unwrap(),
             root: root.0.clone(),
             checkpoint: Mutex::new(Some(capability)),

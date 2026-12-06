@@ -38,6 +38,22 @@ type Identity = (u64, u64);
 // Only native workers take this lock; callbacks and ordinary reads never do.
 static MUTATION: Mutex<()> = Mutex::new(());
 
+fn with_mutation<T>(action: impl FnOnce() -> T) -> T {
+    let locked = || {
+        let _mutation = MUTATION.lock().unwrap();
+        action()
+    };
+    // Both waiting for the mutex and running the synchronous action can
+    // block. Yield this worker's core before either, without moving work or
+    // relaxing the shared mutation/settlement boundary.
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(locked)
+        }
+        _ => locked(),
+    }
+}
+
 pub(crate) fn runtime_id() -> u64 {
     std::ptr::addr_of!(MUTATION) as usize as u64
 }
@@ -52,7 +68,7 @@ struct Usage {
 pub(crate) struct Owner {
     path: PathBuf,
     root: File,
-    geometry: Option<Ext4Capability>,
+    geometry: Mutex<Option<Ext4Capability>>,
     healthy: AtomicBool, // false after loss of measurement/authority
     notify: Box<Notify>,
 }
@@ -100,14 +116,22 @@ impl Owner {
         Ok(Arc::new(Self {
             path,
             root,
-            geometry,
+            geometry: Mutex::new(geometry),
             healthy: AtomicBool::new(true),
             notify,
         }))
     }
 
     fn bound(&self, calculate: impl FnOnce(Ext4Capability) -> u64) -> u64 {
-        self.geometry.map_or(0, calculate)
+        let geometry = *self.geometry.lock().unwrap();
+        geometry.map_or(0, calculate)
+    }
+
+    pub(crate) fn qualify(&self, measured: Ext4Capability) {
+        let mut geometry = self.geometry.lock().unwrap();
+        if geometry.is_some_and(|pinned| pinned.matches_geometry(measured)) {
+            *geometry = Some(measured);
+        }
     }
 
     fn begin(&self, bytes: u64, inodes: u32) -> Result<()> {
@@ -130,8 +154,7 @@ impl Owner {
         cleanup: bool,
         action: impl FnOnce(&mut Usage) -> (io::Result<T>, io::Result<()>),
     ) -> Result<io::Result<T>> {
-        let _mutation = MUTATION.lock().unwrap();
-        self.mutate_locked(bytes, inodes, cleanup, action)
+        with_mutation(|| self.mutate_locked(bytes, inodes, cleanup, action))
     }
 
     fn mutate_locked<T>(
@@ -332,6 +355,16 @@ impl Subtree {
         create: bool,
         key: &Mutex<Option<Identity>>,
     ) -> Result<File> {
+        with_mutation(|| self.open_locked(path, options, create, key))
+    }
+
+    fn open_locked(
+        &self,
+        path: &Path,
+        options: OpenOptions,
+        create: bool,
+        key: &Mutex<Option<Identity>>,
+    ) -> Result<File> {
         let bound = if create {
             self.owner.bound(|fs| fs.scratch_create_bound(false))
         } else {
@@ -339,7 +372,6 @@ impl Subtree {
         };
         // Lookups, creations, unlink and close all use the same lock. Do not
         // spend a create grant when opening an existing sidecar.
-        let _mutation = MUTATION.lock().unwrap();
         same_entry(&self.anchored, self.pinned())
             .map_err(|e| io_error(e, "scratch directory identity"))?;
         let old = match fs::symlink_metadata(path) {
@@ -542,15 +574,14 @@ impl Descriptor {
     }
 }
 
-impl ScratchFilePolicy for Descriptor {
-    fn mutate(
+impl Descriptor {
+    fn mutate_locked(
         &self,
         file: &File,
         op: ScratchMutation,
         syscall: &mut dyn FnMut() -> io::Result<isize>,
     ) -> Result<io::Result<isize>> {
         let owner = &self.subtree.owner;
-        let _mutation = MUTATION.lock().unwrap();
         let (bound, cleanup) = match op {
             ScratchMutation::Write { offset, len } | ScratchMutation::Writev { offset, len } => (
                 owner.bound(|fs| fs.scratch_write_bound(offset, len as u64)),
@@ -578,6 +609,17 @@ impl ScratchFilePolicy for Descriptor {
                 let sampled = self.sample(file, entry, delta);
                 (output, sampled)
             })
+    }
+}
+
+impl ScratchFilePolicy for Descriptor {
+    fn mutate(
+        &self,
+        file: &File,
+        op: ScratchMutation,
+        syscall: &mut dyn FnMut() -> io::Result<isize>,
+    ) -> Result<io::Result<isize>> {
+        with_mutation(|| self.mutate_locked(file, op, syscall))
     }
 
     fn close(&self, file: File) {
@@ -716,6 +758,78 @@ mod tests {
         )
         .unwrap();
         (root, owner, events)
+    }
+
+    #[test]
+    fn tsp_scratch_deferred_probe_updates_the_attached_owner() {
+        let root = Root::new("scratch-deferred");
+        let path = root.0.join(".scratch");
+        fs::create_dir(&path).unwrap();
+        let probe = run_probe(&root.0).unwrap();
+        let measured = probe.capability.unwrap().filesystem;
+        let bound = measured.scratch_create_bound(true);
+        let scratch = Owner::new(
+            path,
+            Some(measured.with_test_cluster(bound)),
+            true,
+            Box::new(move |event| !matches!(event, Event::Begin { bytes, .. } if bytes > bound)),
+        )
+        .unwrap();
+        let owner = crate::StoreLock {
+            _file: directory(&root.0).unwrap(),
+            _scratch_ancestors: Vec::new(),
+            root: root.0.clone(),
+            checkpoint: Mutex::default(),
+            scratch: Mutex::new(Some(scratch.clone())),
+        };
+        assert!(matches!(scratch.create(), Err(LimboError::DatabaseFull)));
+        let plan = crate::checkpoint_fs::checkpoint_probe_plan(&root.0).unwrap();
+        let result = crate::checkpoint_filesystem(&owner, &plan.encode());
+        assert_eq!(result["inPlace"], true);
+        assert!(
+            scratch.create().is_ok(),
+            "later qualification releases the provisional bound"
+        );
+    }
+
+    #[test]
+    fn tsp_scratch_stalled_mutation_leaves_runtime_available() {
+        let root = Root::new("scratch-runtime");
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let resume = Mutex::new(resume);
+        let scratch = Owner::new(
+            root.0.clone(),
+            None,
+            false,
+            Box::new(move |event| {
+                if matches!(event, Event::Begin { .. }) {
+                    entered.send(()).unwrap();
+                    resume.lock().unwrap().recv().unwrap();
+                }
+                true
+            }),
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (db, _) = observed_db(&root.0.join("unrelated.db"), scratch.clone());
+        let conn = db.connect().unwrap();
+        let write = runtime.spawn(async move { drop(scratch.create().unwrap()) });
+        started.recv().unwrap();
+        // An actual scalar read runs on the runtime before the controlled
+        // scratch syscall is released, without an elapsed-time assertion.
+        let query = runtime.spawn(async move {
+            let mut statement = conn.prepare("SELECT 19").unwrap();
+            assert!(matches!(statement.step().unwrap(), StepResult::Row));
+            release.send(()).unwrap();
+        });
+        runtime.block_on(async {
+            query.await.unwrap();
+            write.await.unwrap();
+        });
     }
 
     fn open(scratch: &ScratchDirectory, name: &str) -> (String, Arc<dyn turso_core::io::File>) {

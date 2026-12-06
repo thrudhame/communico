@@ -164,6 +164,15 @@ pub(crate) struct Ext4Capability {
 }
 
 impl Ext4Capability {
+    pub(crate) fn matches_geometry(self, other: Self) -> bool {
+        (self.device, self.block) == (other.device, other.block)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_cluster(self, cluster: u64) -> Self {
+        Self { cluster, ..self }
+    }
+
     fn validate(self, file: &File, entry: &fs::Metadata) -> io::Result<()> {
         validate_random_write_descriptor(file)?;
         let geometry = statfs(file)?;

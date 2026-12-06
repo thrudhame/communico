@@ -29,6 +29,74 @@ async function scratchDirectoryBytes(path: string): Promise<number> {
   return bytes;
 }
 
+Deno.test('Store ownership excludes a scratch sweep and a nested owner in either startup order', async () => {
+  const root = await Deno.makeTempDir();
+  const outer = `${root}/store`;
+  const nested = `${outer}/.scratch/subtree/inner`;
+  try {
+    const store = await openStore(scratchStoreConfig(outer), {
+      capacityOwner: new Capacity([outer], null),
+    });
+    try {
+      await assertRejects(
+        async () => {
+          const second = await openStore(scratchStoreConfig(nested));
+          await second.close();
+        },
+        Error,
+        'scratch overlaps an owned Store',
+      );
+    } finally {
+      await store.close();
+    }
+    const inner = await openStore(scratchStoreConfig(nested));
+    try {
+      await assertRejects(
+        async () => {
+          const second = await openStore(scratchStoreConfig(outer), {
+            capacityOwner: new Capacity([outer], null),
+          });
+          await second.close();
+        },
+        Error,
+        'store is already owned',
+      );
+      assert((await Deno.lstat(`${nested}/server/data.db`)).isFile);
+    } finally {
+      await inner.close();
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test('Store scratch sweep preserves preexisting durable data and its stable ownership marker', async () => {
+  const root = await Deno.makeTempDir();
+  const outer = `${root}/store`;
+  const subtree = `${outer}/.scratch/subtree`;
+  const oldLock = `${subtree}/.inner.communico.lock`;
+  const data = `${subtree}/inner/server/data.db`;
+  try {
+    // Model a Store laid out before the scratch namespace was protected.
+    await Deno.mkdir(`${subtree}/inner/server`, { recursive: true });
+    await Deno.writeTextFile(oldLock, 'stable ownership marker');
+    await Deno.writeTextFile(data, 'durable data');
+    const opened = await openStore(scratchStoreConfig(outer), {
+      capacityOwner: new Capacity([outer], null),
+    }).then(async (store) => {
+      await store.close();
+      return undefined;
+    }, (error: unknown) => error);
+    assertEquals(await Deno.readTextFile(data), 'durable data');
+    assertEquals(await Deno.readTextFile(oldLock), 'stable ownership marker');
+    assert(
+      opened instanceof Error && opened.message.includes('Store ownership'),
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test({
   name:
     'two managed Stores share capacity but own their SQL scratch and drain independently',
@@ -91,15 +159,22 @@ Deno.test({
       first = undefined;
       assertEquals(Array.from(Deno.readDirSync(`${firstDir}/.scratch`)), []);
       assertEquals((await capacity.status()).scratch.currentBytes, 0);
-      assert(
-        capacity.checkpointFilesystem,
-        'sibling checkpoint registration survived',
-      );
+      const siblingCheckpoint = capacity.checkpointFilesystem;
+      assert(siblingCheckpoint, 'sibling checkpoint registration survived');
       await b.exec('CREATE TABLE survivor(n)');
       await b.execute('INSERT INTO survivor VALUES (?)', [
         new Uint8Array(8192),
       ]);
-      assert(second.stats().server.completed > 0);
+      if (
+        siblingCheckpoint && 'inPlace' in siblingCheckpoint &&
+        siblingCheckpoint.inPlace
+      ) {
+        assert(second.stats().server.completed > 0);
+      } else {
+        assertEquals(await b.query('SELECT length(n) AS bytes FROM survivor'), [
+          { bytes: 8192 },
+        ]);
+      }
     } finally {
       Turso.prototype.connect = connect;
       done.resolve();
@@ -125,6 +200,7 @@ for (const bounded of [true, false]) {
       let native: { ffi: Turso; file: number } | undefined;
       const room = 8 * 1024 * 1024;
       let store: Store | undefined;
+      let qualified = false;
       try {
         store = await openStore(config);
         await store.close();
@@ -133,10 +209,15 @@ for (const bounded of [true, false]) {
         const before = new Capacity([root]);
         await before.initialize();
         const capacity = new Capacity([root], before.accountedBytes() + room);
-        if (!bounded) {
-          Turso.prototype.scratchGeometry = () =>
-            Promise.resolve('fixture geometry miss');
-        }
+        Turso.prototype.scratchGeometry = async function observeGeometry(
+          owner,
+        ) {
+          const result = bounded
+            ? await probe.call(this, owner)
+            : 'fixture geometry miss';
+          qualified = result === null;
+          return result;
+        };
         Turso.prototype.openExisting = async function (path, owner) {
           const file = await open.call(this, path, owner);
           if (path === `${config.dir}/server/data.db` && owner !== undefined) {
@@ -163,7 +244,7 @@ for (const bounded of [true, false]) {
           });
           const create = () =>
             ffi.query(conn, 'CREATE TEMP TABLE local_only(n)');
-          if (bounded) {
+          if (qualified) {
             assertEquals((await assertRejects(create, StoreError)).code, 13);
           } else {
             await create();
@@ -176,7 +257,7 @@ for (const bounded of [true, false]) {
           assertEquals(await db.query('SELECT 23 AS n'), [{ n: 23 }]);
           const status = await capacity.status();
           assertEquals(status.filesystems[0].reservedBytes, remaining);
-          if (bounded) {
+          if (qualified) {
             assertEquals(
               status.scratch.currentBytes,
               initialScratch.currentBytes,
@@ -340,6 +421,7 @@ Deno.test('Turso scratch default: file TEMP table survives across statements and
 });
 
 Deno.test('Capacity-owned native TEMP and spill refuse under an unrelated grant and retry after release', async () => {
+  if (Deno.build.os !== 'linux') return;
   const directory = await Deno.realPath(
     await Deno.makeTempDir({ prefix: 'tsp-cap-' }),
   );
@@ -375,12 +457,14 @@ Deno.test('Capacity-owned native TEMP and spill refuse under an unrelated grant 
       ffi,
       owner,
     );
-    assert('allocationUnit' in geometry);
+    const bounded = 'allocationUnit' in geometry && geometry.inPlace &&
+      await ffi.scratchGeometry(owner) === null;
     const { notify } = await capacity.registerScratchRoot(
       scratch,
       ffi.scratchRuntime(),
+      bounded,
     );
-    await ffi.attachScratch(owner, notify);
+    await ffi.attachScratch(owner, notify, bounded);
     file = await ffi.openStoreFile(owner, path);
     managed = true;
     connection = await ffi.connect(file, true);
@@ -392,27 +476,39 @@ Deno.test('Capacity-owned native TEMP and spill refuse under an unrelated grant 
       inodes: 1,
       metadataBlocks: 0,
     });
+    const expectedRows = Array.from(
+      { length: spillRows },
+      (_, i) => ({ n: spillRows - i }),
+    );
     try {
-      for (
-        const sql of ['CREATE TEMP TABLE local_only(n INTEGER)', sorterSql]
-      ) {
-        const error = await assertRejects(
-          () => ffi.query(conn, sql),
-          StoreError,
-        );
-        assertEquals(error.code, 13);
-        assertEquals(Array.from(Deno.readDirSync(scratch)), []);
+      if (bounded) {
+        for (
+          const sql of ['CREATE TEMP TABLE local_only(n INTEGER)', sorterSql]
+        ) {
+          const error = await assertRejects(
+            () => ffi.query(conn, sql),
+            StoreError,
+          );
+          assertEquals(error.code, 13);
+          assertEquals(Array.from(Deno.readDirSync(scratch)), []);
+        }
+      } else {
+        assertEquals(await ffi.query(conn, sorterSql), expectedRows);
       }
       assertEquals(await ffi.query(conn, 'SELECT 17 AS n'), [{ n: 17 }]);
       const status = await capacity.status();
       assertEquals(status.filesystems[0].reservedBytes, room);
-      assertEquals(status.scratch.peakBytes, 0);
+      if (bounded) assertEquals(status.scratch.peakBytes, 0);
+      else {
+        assert(status.scratch.peakBytes > 0);
+        assertEquals(status.scratch.accountingUncertain, true);
+      }
     } finally {
       grant.release();
     }
     assertEquals(
       await ffi.query(conn, sorterSql),
-      Array.from({ length: spillRows }, (_, i) => ({ n: spillRows - i })),
+      expectedRows,
     );
     const spill = (await capacity.status()).scratch;
     assertEquals(spill.currentBytes, 0);

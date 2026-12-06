@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { Capacity, type CapacityProbe } from '#engine/store/capacity.ts';
 import { StoragePressureError } from '#engine/store/pressure.ts';
+import { withStorageHold } from '#engine/store/holds.ts';
 
 const block = 4096;
 const space = {
@@ -241,5 +242,138 @@ Deno.test('uncertain scratch keeps its pending charge but does not strand grant 
     assert(
       event({ kind: 'settle', scratch: BigInt(-block), root: 0n, inodes: -1n }),
     );
+  });
+});
+
+Deno.test('advisory scratch measurement failure does not fence durable writes', async function advisoryScratchDoesNotFence() {
+  await withScratchLedger(async (root, scratch) => {
+    const other = `${root}/other`;
+    await Deno.mkdir(other);
+    const capacity = new Capacity(
+      [root],
+      128 * block,
+      (path) => path.startsWith(other) ? { ...space, device: 'other' } : space,
+    );
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n, false);
+    assert(notify({ kind: 'admit', bytes: 0n, inodes: 1 }));
+    assert(notify({ kind: 'uncertain' }));
+    assertEquals((await capacity.status()).scratch.accountingUncertain, true);
+    for (const path of [`${root}/stage`, `${other}/stage`]) {
+      const grant = await capacity.reserve(path, {
+        bytes: block,
+        inodes: 1,
+        metadataBlocks: 0,
+      });
+      grant.release();
+    }
+  });
+});
+
+Deno.test('physical admission accepts a sample while unrelated scratch mutates', async function scratchEpochIsDeviceLocal() {
+  await withScratchLedger(async (root, scratch) => {
+    const path = `${root}/other`;
+    const other = { ...space, device: 'other' };
+    let armed = false;
+    let probes = 0;
+    const capacity = new Capacity([root], null, (target) => {
+      if (target !== path) return space;
+      if (++probes === 1) {
+        if (armed) mutate();
+        return other;
+      }
+      // A second probe sees unrelated physical pressure that arrived later.
+      return { ...other, freeBytes: 0 };
+    });
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    function mutate() {
+      assert(notify({ kind: 'cleanup' }));
+      assert(notify({ kind: 'settle', scratch: 0n, root: 0n, inodes: 0n }));
+    }
+    armed = true;
+    const grant = await capacity.reserve(path, {
+      bytes: block,
+      inodes: 1,
+      metadataBlocks: 0,
+    });
+    grant.release();
+  });
+});
+
+Deno.test('scratch uncertainty prevents cache eviction on a refused checkpoint retry', async function checkpointPreservesCacheWithoutAccounting() {
+  await withScratchLedger(async (root, scratch) => {
+    const database = `${root}/data.db`;
+    const blob = `${root}/blob`;
+    await Deno.writeFile(blob, new Uint8Array(block));
+    const capacity = new Capacity([root], null, () => space);
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    capacity.registerCacheBlob(blob, {
+      accessedMs: 0,
+      unleased: () => true,
+      removed: () => {},
+    });
+    const first = await capacity.tryCheckpoint(database);
+    assert(first);
+    first.finish('refused');
+    assert(notify({ kind: 'uncertain' }));
+    await assertRejects(
+      () => capacity.tryCheckpoint(database),
+      StoragePressureError,
+    );
+    assertEquals((await Deno.stat(blob)).size, block);
+  });
+});
+
+Deno.test('status identifies an unavailable physical sample during scratch churn', async function statusReportsUnstableSpace() {
+  await withScratchLedger(async (root, scratch) => {
+    let armed = false;
+    let samples = 0;
+    let sawStableSample = false;
+    const capacity = new Capacity([root], null, () => {
+      if (armed) {
+        // End the fixture's churn eventually so the old loop fails by its
+        // returned result, not by a performance timer or a hung test.
+        if (++samples < 64) mutate();
+        else sawStableSample = true;
+      }
+      return space;
+    });
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    function mutate() {
+      assert(notify({ kind: 'cleanup' }));
+      assert(notify({ kind: 'settle', scratch: 0n, root: 0n, inodes: 0n }));
+    }
+    armed = true;
+    const status = await capacity.status();
+    assertEquals(status.scratch.accountingUncertain, true);
+    assertEquals(status.filesystems[0].freeBytes, null);
+    assertEquals(status.filesystems[0].freeInodes, null);
+    assertEquals(sawStableSample, false);
+  });
+});
+
+Deno.test('a guarded grant resamples after scratch settles during its physical probe', async function guardedGrantResamplesSettledScratch() {
+  await withScratchLedger(async (root, scratch) => {
+    const path = `${root}/stage`;
+    let invalidate = false;
+    const capacity = new Capacity([root], null, function probe(target) {
+      if (target === path && invalidate) {
+        invalidate = false;
+        assert(notify({ kind: 'cleanup' }));
+        assert(notify({ kind: 'settle', scratch: 0n, root: 0n, inodes: 0n }));
+        return { ...space, freeBytes: 0 };
+      }
+      return space;
+    });
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    invalidate = true;
+    await withStorageHold(async () => {
+      const grant = await capacity.reserve(path, {
+        bytes: block,
+        inodes: 1,
+        metadataBlocks: 0,
+      });
+      grant.release();
+    });
+    assertEquals(invalidate, false);
   });
 });

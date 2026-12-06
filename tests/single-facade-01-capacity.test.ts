@@ -99,7 +99,9 @@ Deno.test('facade capacity: local status exposes the default budget before pairi
       );
       assertEquals(capacity.filesystems.length, 1);
       const [disk] = capacity.filesystems;
-      assert(disk.totalBytes > 0 && disk.freeBytes >= 0);
+      assert(
+        disk.totalBytes > 0 && disk.freeBytes !== null && disk.freeBytes >= 0,
+      );
       assertEquals(disk.budgetBytes, Math.floor(disk.totalBytes * 0.99));
       assertEquals(disk.usedBytes, disk.protectedBytes + disk.reclaimableBytes);
       assertEquals(disk.reclaimableBytes, cachedBytes);
@@ -117,7 +119,12 @@ Deno.test('facade capacity: local status exposes the default budget before pairi
         (await adminCall(socket, 'facade/status')).body.result.capacity.scratch;
       const baseline = await scratch();
       assert(baseline.currentBytes <= baseline.peakBytes);
-      assert(baseline.peakBytes > 0, 'completed native TEMP and sorter peak');
+      if (Deno.build.os === 'linux') {
+        assert(baseline.peakBytes > 0, 'completed native TEMP and sorter peak');
+      } else {
+        assertEquals(baseline.peakBytes, 0);
+        assertEquals(baseline.accountingUncertain, true);
+      }
       assertEquals(baseline.observedPeakBytes, baseline.peakBytes);
       assertEquals(await scratch(), baseline);
     } finally {
@@ -3003,7 +3010,10 @@ Deno.test('facade capacity: cold over-budget facade serves reads and refuses sig
           'local status must report capacity on restart',
         );
         assertEquals(disks[0].budgetBytes, budget);
-        assert(disks[0].usedBytes >= budget && disks[0].freeBytes > budget);
+        assert(
+          disks[0].usedBytes >= budget && disks[0].freeBytes !== null &&
+            disks[0].freeBytes > budget,
+        );
         assertEquals(capacity.overBudgetBytes, disks[0].usedBytes - budget);
         assert(capacity.overBudgetBytes > 0);
         assertEquals(disks[0].filesystemFull, false);

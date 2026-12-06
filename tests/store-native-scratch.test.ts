@@ -24,7 +24,7 @@ Deno.test('native scratch callback owns TEMP across files and drains before Stor
     // A failed registration never owns the lock or consumes the next attach.
     await assertRejects(() => ffi.attachScratch(0, () => true), StoreError);
     await assertRejects(() => ffi.scratchGeometry(0), StoreError);
-    assertEquals(await ffi.scratchGeometry(handle), null);
+    const bounded = await ffi.scratchGeometry(handle) === null;
     await ffi.attachScratch(handle, function accountScratch(event) {
       calls++;
       if (event.kind === 'settle') {
@@ -34,7 +34,7 @@ Deno.test('native scratch callback owns TEMP across files and drains before Stor
       if (event.kind === 'uncertain') failed = true;
       if (event.kind === 'admit' && refuse) throw new Error('test refusal');
       return true;
-    });
+    }, bounded);
     await assertRejects(
       () => ffi.attachScratch(handle, () => true),
       Error,

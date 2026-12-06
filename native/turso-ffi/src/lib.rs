@@ -131,6 +131,7 @@ type ConnectionLimit = Option<Arc<checkpoint::Grant>>;
 
 struct StoreLock {
     _file: std::fs::File,
+    _scratch_ancestors: Vec<std::fs::File>,
     root: PathBuf,
     #[cfg(target_os = "linux")]
     checkpoint: Mutex<Option<checkpoint_fs::RootCapability>>,
@@ -405,6 +406,12 @@ fn checkpoint_filesystem(_owner: &StoreLock, _plan: &str) -> Json {
         return match checkpoint_fs::probe_checkpoint_directory(&_owner.root, plan) {
             Ok(probe) => {
                 *capability = probe.capability;
+                drop(capability);
+                if let Some(measured) = probe.capability {
+                    if let Some(scratch) = _owner.scratch.lock().unwrap().as_ref() {
+                        scratch.qualify(measured.filesystem);
+                    }
+                }
                 json!({"allocationUnit": probe.allocation_unit,
                     "inPlace": probe.in_place, "preparedNoCow": probe.prepared_nocow})
             }
@@ -1087,11 +1094,62 @@ fn publication_failure(error: std::io::Error) -> Result<Json> {
     })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn ffi_lock_store(path: *const c_char, root: *const c_char) -> *mut c_char {
+fn lock_store_file(path: &Path, shared: bool) -> Result<std::fs::File> {
     unsafe extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
     }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(0o400000)
+        .open(path)
+        .map_err(|error| Failure::binding(format!("store ownership lock: {error}")))?;
+    if !file
+        .metadata()
+        .map_err(|error| Failure::binding(error.to_string()))?
+        .is_file()
+    {
+        return Err(Failure::binding("store ownership lock must be a regular file"));
+    }
+    if unsafe { flock(file.as_raw_fd(), (if shared { 1 } else { 2 }) | 4) } != 0 {
+        let message = if shared {
+            "scratch overlaps an owned Store"
+        } else {
+            "store is already owned"
+        };
+        return Err(Failure::binding(format!(
+            "{message}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(file)
+}
+
+// A Store under another root's .scratch must prevent that root from taking
+// exclusive ownership and sweeping it, including from a different process.
+fn lock_scratch_ancestors(root: &Path) -> Result<Vec<std::fs::File>> {
+    let mut guards = Vec::new();
+    for scratch in root
+        .ancestors()
+        .filter(|p| p.file_name() == Some(".scratch".as_ref()))
+    {
+        let Some(outer) = scratch.parent() else {
+            continue;
+        };
+        if let Some((parent, name)) = outer.parent().zip(outer.file_name()) {
+            let mut lock = std::ffi::OsString::from(".");
+            lock.push(name);
+            lock.push(".communico.lock");
+            guards.push(lock_store_file(&parent.join(lock), true)?);
+        }
+    }
+    Ok(guards)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ffi_lock_store(path: *const c_char, root: *const c_char) -> *mut c_char {
     reply(|| {
         let path = text(path)?;
         let root = PathBuf::from(text(root)?);
@@ -1108,35 +1166,15 @@ pub unsafe extern "C" fn ffi_lock_store(path: *const c_char, root: *const c_char
         {
             return Err(Failure::binding("ownership lock does not match Store root"));
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(0o400000)
-            .open(path)
-            .map_err(|error| Failure::binding(format!("store ownership lock: {error}")))?;
-        if !file
-            .metadata()
-            .map_err(|error| Failure::binding(error.to_string()))?
-            .is_file()
-        {
-            return Err(Failure::binding(
-                "store ownership lock must be a regular file",
-            ));
-        }
-        if flock(file.as_raw_fd(), 2 | 4) != 0 {
-            return Err(Failure::binding(format!(
-                "store is already owned: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+        let scratch_ancestors = lock_scratch_ancestors(&root)?;
+        let file = lock_store_file(Path::new(&path), false)?;
         let mut handles = handles()?;
         let id = handles.id()?;
         handles.locks.insert(
             id,
             Arc::new(StoreLock {
                 _file: file,
+                _scratch_ancestors: scratch_ancestors,
                 root,
                 #[cfg(target_os = "linux")]
                 checkpoint: Mutex::default(),
