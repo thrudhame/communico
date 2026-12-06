@@ -63,6 +63,81 @@ Deno.test('PAIR503: only consulted dependencies can invalidate a read', async ()
   assertEquals(reads, 1);
 });
 
+Deno.test('PAIR503: a cut discovered by a stale refusal is rechecked before rejecting delivery', async () => {
+  const readiness = new ReplicaReadiness(health);
+  let applied = false;
+  const result = await readiness.wait(async function readCut() {
+    await Promise.resolve();
+    if (applied) return 'applied';
+    const stale = new ReplicaCutPending(pairing, stream, true, 0);
+    applied = true;
+    readiness.applied(pairing, stream);
+    throw stale;
+  }, new AbortController().signal);
+  assertEquals(result, 'applied');
+});
+
+Deno.test('PAIR503: a refusal subscribes to its alternative cuts even without an observer', async () => {
+  const armed = Promise.withResolvers<void>();
+  const clock = new AbortController();
+  const alternate = 'device-publication:target';
+  let applied = false;
+  const readiness = new ReplicaReadiness({
+    canDeliver: () => true,
+    onDeliveryLoss: () => {
+      armed.resolve();
+      return () => {};
+    },
+  });
+  const waiting = readiness.wait(async function readCut() {
+    await Promise.resolve();
+    if (applied) return 'applied';
+    throw new ReplicaCutPending(pairing, stream, true, 0, [[{
+      stream: alternate,
+      after: 0,
+    }]]);
+  }, clock.signal);
+  await armed.promise;
+  applied = true;
+  readiness.applied(pairing, alternate);
+  // The signal fires after the ordered continuation of the publication wake.
+  const cancel = setTimeout(() => clock.abort(), 0);
+  try {
+    assertEquals(await waiting, 'applied');
+  } finally {
+    clearTimeout(cancel);
+  }
+});
+
+Deno.test('PAIR503: delivery lost during registration does not strand a waiter', async () => {
+  let connected = true;
+  let removed = false;
+  const readiness = new ReplicaReadiness({
+    canDeliver: () => connected,
+    onDeliveryLoss: () => {
+      connected = false;
+      return () => {
+        removed = true;
+      };
+    },
+  });
+  const request = new AbortController();
+  const cancel = setTimeout(() => request.abort(), 0);
+  try {
+    await assertRejects(
+      () =>
+        readiness.wait(async function readCut() {
+          await Promise.resolve();
+          throw new ReplicaCutPending(pairing, stream, true, 0);
+        }, request.signal),
+      ReplicaCutPending,
+    );
+    assertEquals(removed, true);
+  } finally {
+    clearTimeout(cancel);
+  }
+});
+
 Deno.test('PAIR503: alternate consulted dependency can settle an admission', async () => {
   const readiness = new ReplicaReadiness(health);
   const waiting = Promise.withResolvers<void>();
