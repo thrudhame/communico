@@ -61,9 +61,10 @@ async function remove(
 ): Promise<number | null> {
   for (;;) {
     const result = await withRoomLock(roomId, async () => {
+      const lease = app.store.roomLease(roomId);
       let room;
       try {
-        room = await openRoom(app.store, roomId);
+        room = await openRoom(app.store, roomId, { lease });
       } catch (error) {
         if (!(error instanceof Deno.errors.NotFound)) throw error;
         if (cutoff !== null) return null;
@@ -81,6 +82,7 @@ async function remove(
             roomId,
             { why, intents },
             null,
+            lease,
           );
         });
       }
@@ -108,7 +110,13 @@ async function remove(
         const position = await room.tx((tx) =>
           tx.changes.append('drop', null, removal)
         );
-        return await finishRoomRemoval(app.store, roomId, removal, position);
+        return await finishRoomRemoval(
+          app.store,
+          roomId,
+          removal,
+          position,
+          room.lease,
+        );
       });
     });
     if (result !== null && typeof result === 'object') {

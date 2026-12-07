@@ -62,7 +62,9 @@ import {
 
 // The watermark source naming a room's change log (storage plan's
 // sources() enumerates these; tests already use this shape).
-export function sourceOf(roomId: string): string {
+export function sourceOf(
+  roomId: string | import('#engine/store/generation.ts').RoomLease,
+): string {
   return roomSource('room', roomId);
 }
 
@@ -111,6 +113,7 @@ async function captureChanges(room: Room, mark: number, head: number) {
 type PublicationTurn = {
   store: Store;
   roomId: string;
+  lease: Room['lease'];
   prepare: () => Promise<Prepared[] | null>;
   finish: (ready: Prepared[] | null) => Promise<TurnOutcome>;
   resolve: (value: TurnOutcome) => void;
@@ -199,9 +202,10 @@ class PublicationService {
           a.value!.head >= b.value!.head ? a : b
         ).value!;
         const notify = async (result: PublicationResult) => {
-          const mark = result.removed
-            ? selected.head
-            : await get(await this.store.server(), sourceOf(roomId));
+          const mark = result.removed ? selected.head : await get(
+            await this.store.server(),
+            sourceOf(selected.room.lease),
+          );
           // Also release a later smaller fixed-cut waiter already covered by the
           // commit. It shares facts, never this worker's subsequent preparation.
           for (const request of state.requests.slice()) {
@@ -442,9 +446,10 @@ export function publishThrough(
   store: Store,
   target: CompletionCut | CompletionTarget,
   progress: () => Promise<void>,
+  lease = store.roomLease(target.roomId),
 ): Promise<void> {
   const admitted = (async () => {
-    const room = await openRoom(store, target.roomId);
+    const room = await openRoom(store, target.roomId, { lease });
     await room.tx((tx) => tx.completion.validate(target));
     return {
       room,
@@ -466,6 +471,7 @@ function completionKey(target: CompletionCut | CompletionTarget): string {
 export function completePublished(
   store: Store,
   target: CompletionCut | CompletionTarget,
+  lease = store.roomLease(target.roomId),
 ): Promise<void> {
   let active = completing.get(store);
   if (active === undefined) completing.set(store, active = new Map());
@@ -474,12 +480,14 @@ export function completePublished(
   if (existing !== undefined) {
     // Sharing callback ownership cannot share authority: validate each exact
     // receipt even if another event/cut caller already owns these callbacks.
-    return openRoom(store, target.roomId).then(async (room) => {
+    return openRoom(store, target.roomId, { lease }).then(async (room) => {
       await room.tx((tx) => tx.completion.validate(target));
       await existing;
     });
   }
-  const task = Promise.resolve().then(() => finishPublished(store, target));
+  const task = Promise.resolve().then(() =>
+    finishPublished(store, target, lease)
+  );
   active.set(key, task);
   const release = () => {
     if (active.get(key) === task) active.delete(key);
@@ -491,14 +499,15 @@ export function completePublished(
 async function finishPublished(
   store: Store,
   target: CompletionCut | CompletionTarget,
+  lease: Room['lease'],
 ): Promise<void> {
-  const room = await openRoom(store, target.roomId);
+  const room = await openRoom(store, target.roomId, { lease });
   const completed = await room.tx(async (tx) => {
     await tx.completion.validate(target);
     return (await tx.completion.state()).completedThrough;
   });
   if (
-    await get(await store.server(), sourceOf(target.roomId)) < target.through
+    await get(await store.server(), sourceOf(lease)) < target.through
   ) {
     throw new Error('E_COMPLETION_UNPUBLISHED: ' + target.roomId);
   }
@@ -542,9 +551,12 @@ async function projectRoom(
 ): Promise<void> {
   const server = await store.server();
   capture: for (;;) {
-    let mark = await get(server, sourceOf(roomId));
-    let contextMark = await get(server, roomSource('push-context', roomId));
-    let receiptMark = await get(server, roomSource('receipt-graph', roomId));
+    let mark = await get(server, sourceOf(room.lease));
+    let contextMark = await get(server, roomSource('push-context', room.lease));
+    let receiptMark = await get(
+      server,
+      roomSource('receipt-graph', room.lease),
+    );
     const localServers = await store.tenants();
     // Upgrade cursors are independent, but their immutable room capture shares
     // the same outside-writer preparation and fair complete-prefix publication.
@@ -566,7 +578,11 @@ async function projectRoom(
       // Replayed retirement completes the already published prefix BEFORE the
       // global writer/removal turn. Callbacks may themselves need that writer.
       const cut = await room.tx((tx) => tx.completion.capture());
-      await completePublished(store, { ...cut, through: batch[0].pos - 1 });
+      await completePublished(
+        store,
+        { ...cut, through: batch[0].pos - 1 },
+        room.lease,
+      );
     }
     const current = async () => {
       // This logical handle fences retirement and the storage incarnation.
@@ -577,9 +593,9 @@ async function projectRoom(
       const [currentMark, currentContext, currentReceipt] = await getAll(
         server,
         [
-          sourceOf(roomId),
-          roomSource('push-context', roomId),
-          roomSource('receipt-graph', roomId),
+          sourceOf(room.lease),
+          roomSource('push-context', room.lease),
+          roomSource('receipt-graph', room.lease),
         ],
       );
       return currentMark === mark && currentContext === contextMark &&
@@ -592,7 +608,12 @@ async function projectRoom(
       do {
         const applied = await withProjectionLock(store, async () => {
           if (!await current()) return false;
-          return await applyHistoricalRelations(server, roomId, seed, index);
+          return await applyHistoricalRelations(
+            server,
+            room.lease,
+            seed,
+            index,
+          );
         });
         if (applied === false) continue capture;
         index = applied.end;
@@ -630,6 +651,7 @@ async function projectRoom(
             roomId,
             JSON.parse(batch[0].data) as Removal,
             batch[0].pos,
+            room.lease,
           );
         }
         if (drop !== 0 && index < prepared.length) {
@@ -653,6 +675,7 @@ async function projectRoom(
             work: {
               store,
               roomId,
+              lease: room.lease,
               localServers,
               resolve,
               reject,
@@ -853,9 +876,9 @@ async function publishGroup(group: PublicationTurn[]): Promise<void> {
         await reconcileReceiptMarks(tx, work.roomId);
         await reconcileNotificationReads(tx, work.roomId, now);
         const pos = ready.at(-1)!.change.pos;
-        await advance(tx, sourceOf(work.roomId), pos);
-        await advance(tx, roomSource('push-context', work.roomId), pos);
-        await advance(tx, roomSource('receipt-graph', work.roomId), pos);
+        await advance(tx, sourceOf(work.lease), pos);
+        await advance(tx, roomSource('push-context', work.lease), pos);
+        await advance(tx, roomSource('receipt-graph', work.lease), pos);
       }
     };
     await eventStreamTx(server, withPublicationReceiptMode(applyGroup));
@@ -1012,9 +1035,9 @@ async function applyIndependentPublications(
     tx,
     units.flatMap(({ work, ready }) =>
       [
-        sourceOf(work.roomId),
-        roomSource('push-context', work.roomId),
-        roomSource('receipt-graph', work.roomId),
+        sourceOf(work.lease),
+        roomSource('push-context', work.lease),
+        roomSource('receipt-graph', work.lease),
       ].map((source): [string, number] => [source, ready.at(-1)!.change.pos])
     ),
   );
@@ -1113,10 +1136,11 @@ async function captureHistoricalRelations(
 
 async function applyHistoricalRelations(
   server: Awaited<ReturnType<Store['server']>>,
-  roomId: string,
+  lease: Room['lease'],
   seed: HistoricalSeed,
   start: number,
 ): Promise<{ end: number; cursor: number }> {
+  const { roomId } = lease;
   const now = Date.now();
   return await eventStreamTx(server, async (tx) => {
     let end = start;
@@ -1145,8 +1169,8 @@ async function applyHistoricalRelations(
     const cursor = end === seed.edges.length
       ? seed.cursor
       : seed.edges[end - 1].pos;
-    await advance(tx, roomSource('push-context', roomId), cursor);
-    await advance(tx, roomSource('receipt-graph', roomId), cursor);
+    await advance(tx, roomSource('push-context', lease), cursor);
+    await advance(tx, roomSource('receipt-graph', lease), cursor);
     return { end, cursor };
   });
 }

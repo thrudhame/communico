@@ -310,6 +310,7 @@ export type RoomTx = ReturnType<typeof bind>;
 
 export type Room = {
   readonly id: string;
+  readonly lease: import('#engine/store/generation.ts').RoomLease;
   // The opening store — the server stage's projection hook reaches the
   // server file through it (room/hooks.ts).
   readonly store: Store;
@@ -368,12 +369,15 @@ async function roomTransaction<T>(
 export async function openRoom(
   store: Store,
   roomId: string,
-  options: { create?: boolean; admit?: CommitCheck } = {},
+  options: { create?: boolean; admit?: CommitCheck; lease?: Room['lease'] } =
+    {},
 ): Promise<Room> {
   options.admit?.();
-  const db: Database = await store.room(roomId, options);
+  const lease = options.lease ?? store.roomLease(roomId);
+  const db: Database = await store.room(roomId, { ...options, lease });
   return {
     id: roomId,
+    lease,
     store,
     tx: (fn) =>
       roomTransaction(store, roomId, fn, (body) => db.tx(body), options.admit),

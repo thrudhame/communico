@@ -12,6 +12,7 @@ import {
 } from '#engine/store/ownership.ts';
 import { type BuildInfo, checkBuildInfo } from '#engine/store/build.ts';
 import { Admission } from '#engine/store/admission.ts';
+import { currentGeneration, type RoomLease } from '#engine/store/generation.ts';
 import type { ReadSnapshot } from '#engine/store/export.ts';
 import {
   applySchema,
@@ -179,9 +180,15 @@ export class Store implements StartupStore {
 
   async room(
     id: string,
-    options: { create?: boolean } = {},
+    options: { create?: boolean; lease?: RoomLease } = {},
   ): Promise<Database> {
-    return await this.database('rooms', id, options);
+    const lease = options.lease ?? this.roomLease(id);
+    if (lease.roomId !== id) throw new TypeError('wrong room lease');
+    return await this.database('rooms', lease.fileId, options);
+  }
+
+  roomLease(id: string): RoomLease {
+    return currentGeneration(this).room(id);
   }
 
   async tenant(
@@ -204,7 +211,8 @@ export class Store implements StartupStore {
     id: string,
     options: { create?: boolean } = {},
   ): Promise<Lease> {
-    const acquire = () => this.pool.acquire('rooms', id, options);
+    const { fileId } = this.roomLease(id);
+    const acquire = () => this.pool.acquire('rooms', fileId, options);
     const lease =
       await (options.create ? this.create(acquire) : this.run(acquire));
     return {
@@ -242,7 +250,10 @@ export class Store implements StartupStore {
 
   // The room ids recorded on disk (the server stage's startup discovery).
   rooms(): Promise<string[]> {
-    return this.run(() => this.pool.list('rooms'));
+    return this.run(async () => {
+      const generation = currentGeneration(this);
+      return generation.rooms(await this.pool.list('rooms'));
+    });
   }
 
   tenants(): Promise<string[]> {
@@ -250,25 +261,34 @@ export class Store implements StartupStore {
   }
 
   /** The engine owns deletion intent/projection; storage owns file retirement. */
-  retireRoom(id: string): Promise<void> {
-    return this.run(() => this.pool.retire('rooms', id));
+  retireRoom(id: string, lease = this.roomLease(id)): Promise<void> {
+    return this.run(() => this.pool.retire('rooms', lease.fileId));
   }
 
   roomRetired(id: string): Promise<boolean> {
-    return this.run(() => this.pool.isRetired('rooms', id));
+    const { fileId } = this.roomLease(id);
+    return this.run(() => this.pool.isRetired('rooms', fileId));
   }
 
-  removeRoom(id: string): Promise<void> {
+  removeRoom(id: string, lease = this.roomLease(id)): Promise<void> {
     if (this.stopped) throw new Error('store is closed');
     // Lease/backup retention waits must not remain admitted: the next common
     // cut needs to drain admission before its readers can finish and release.
     return this.maintain(
-      this.pool.remove('rooms', id, (fn) => this.admission.run(fn)),
+      this.pool.remove(
+        'rooms',
+        lease.fileId,
+        (fn) => this.admission.run(fn),
+      ),
     );
   }
 
-  initializeRoom<T>(id: string, fn: (db: Database) => Promise<T>): Promise<T> {
-    return this.create(() => this.pool.initialize('rooms', id, fn));
+  initializeRoom<T>(
+    id: string,
+    fn: (db: Database) => Promise<T>,
+  ): Promise<T> {
+    const { fileId } = this.roomLease(id);
+    return this.create(() => this.pool.initialize('rooms', fileId, fn));
   }
 
   // One crash-consistent cut for every file, including inactive rooms/tenants.

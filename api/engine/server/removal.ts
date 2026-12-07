@@ -2,6 +2,7 @@
 // Server cleanup commits before unlinking that source. Startup replay is safe
 // at every intermediate point and never resurrects a dropped room's projection.
 import type { Store } from '#engine/store/index.ts';
+import type { RoomLease } from '#engine/store/generation.ts';
 import { recordRefusal } from '#engine/federation/sender.ts';
 import { listRejectIntents } from '#engine/federation/invites.ts';
 import type { ReviewIntent } from '#engine/federation/sender.ts';
@@ -24,14 +25,19 @@ export async function finishRoomRemoval(
   roomId: string,
   removal: Removal,
   position: number | null,
+  lease: RoomLease = store.roomLease(roomId),
 ): Promise<number> {
+  const current = store.roomLease(roomId);
+  if (lease.roomId !== roomId || current.projectionId !== lease.projectionId) {
+    throw new Error('room removal does not own the selected projection');
+  }
   let completed = null;
   try {
-    const room = await openRoom(store, roomId);
+    const room = await openRoom(store, roomId, { lease });
     const state = await room.tx((tx) => tx.completion.state());
     const published = await get(
       await store.server(),
-      roomSource('room', roomId),
+      roomSource('room', lease),
     );
     completed = {
       roomId,
@@ -48,7 +54,7 @@ export async function finishRoomRemoval(
       reconcileRoomCompletions(tx, roomId, completed)
     );
   }
-  await store.retireRoom(roomId);
+  await store.retireRoom(roomId, lease);
   const db = await store.server();
   const localServers = await store.tenants();
   const settled = await db.tx(async (tx) => {
@@ -66,7 +72,7 @@ export async function finishRoomRemoval(
     for (const { prefix, dropReplay } of Object.values(roomProjectionSources)) {
       if (!dropReplay) {
         await tx.execute('DELETE FROM watermarks WHERE source=?', [
-          prefix + roomId,
+          prefix + lease.projectionId,
         ]);
       }
     }
@@ -151,14 +157,14 @@ export async function finishRoomRemoval(
     }
     // Keep the drop as the next replay item until its source file is gone.
     if (position !== null) {
-      await advance(tx, roomSource('room', roomId), position - 1);
+      await advance(tx, roomSource('room', lease), position - 1);
     }
     return count;
   });
-  await store.removeRoom(roomId);
+  await store.removeRoom(roomId, lease);
   roomEdges.forgetOwner(store);
   await db.execute('DELETE FROM watermarks WHERE source = ?', [
-    roomSource('room', roomId),
+    roomSource('room', lease),
   ]);
   return settled;
 }

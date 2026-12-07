@@ -217,7 +217,7 @@ export class RoomCompletion {
     const state = await demand.room.tx((tx) => tx.completion.state());
     const published = await get(
       await this.store.server(),
-      sourceOf(demand.room.id),
+      sourceOf(demand.room.lease),
     );
     for (const waiter of [...demand.waiters]) {
       if (waiter.target.generation !== state.generation) {
@@ -247,7 +247,7 @@ export class RoomCompletion {
   private callbacks(demand: Demand, target: Target): Promise<void> {
     const existing = demand.callbacks.get(target.through);
     if (existing !== undefined) return existing;
-    const task = completePublished(this.store, target).then(
+    const task = completePublished(this.store, target, demand.room.lease).then(
       () => this.refresh(demand),
       (error) => {
         this.fail(demand, target, 'completion', error);
@@ -284,7 +284,12 @@ export class RoomCompletion {
         if (demand.failure === failure) demand.failure = undefined;
         return;
       }
-      await publishThrough(this.store, target, () => this.refresh(demand));
+      await publishThrough(
+        this.store,
+        target,
+        () => this.refresh(demand),
+        demand.room.lease,
+      );
       phase = 'completion';
       await this.callbacks(demand, target);
       await this.refresh(demand);

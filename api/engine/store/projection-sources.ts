@@ -1,5 +1,7 @@
 // Shared naming and lifecycle contract for cross-file projection cursors.
 // Producers, backup audit and room retirement all use this vocabulary.
+import type { RoomLease } from '#engine/store/generation.ts';
+
 export const roomProjectionSources = {
   room: { prefix: 'room:', dropReplay: true },
   'push-context': { prefix: 'push-context:', dropReplay: false },
@@ -9,9 +11,10 @@ export const roomProjectionSources = {
 
 export function roomSource(
   kind: keyof typeof roomProjectionSources,
-  room: string,
+  room: string | RoomLease,
 ): string {
-  return roomProjectionSources[kind].prefix + room;
+  return roomProjectionSources[kind].prefix +
+    (typeof room === 'string' ? room : room.projectionId);
 }
 
 export const tenantProjectionSources = {
