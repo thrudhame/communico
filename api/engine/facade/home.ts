@@ -15,7 +15,6 @@ import { RoomReplicas, startRoomExports } from './replication.ts';
 import { startPublicExports } from './public.ts';
 import { startDirectoryExports } from './directory.ts';
 import { splitId } from '#engine/ids.ts';
-import { MatrixError } from '#engine/matrix-error.ts';
 import { HomeIngress } from './drain.ts';
 import { HomeEgress } from './home-egress.ts';
 import { dispatchBatch } from '#engine/federation/sender.ts';
@@ -179,19 +178,11 @@ export async function startHomeLinks(
       settings.phase !== 'f2' || !user.startsWith('@') || !localpart ||
       server !== app.tenant.serverName
     ) return null;
-    try {
-      const reset = await app.tenant.tx((tx) =>
-        tx.e2ee.replacementDeviceCut(localpart, user, ids)
-      );
-      if (reset) keyExports.get(pairing)?.wake();
-      return reset;
-    } catch (error) {
-      // A recoverable snapshot failure must not keep unrelated work frozen.
-      if (
-        error instanceof MatrixError && [404, 413, 503].includes(error.status)
-      ) return null;
-      throw error;
-    }
+    const reset = await app.tenant.tx(function captureDeviceCut(tx) {
+      return tx.e2ee.replacementDeviceCut(localpart, user, ids);
+    });
+    if (reset) keyExports.get(pairing)?.wake();
+    return reset;
   }
   const egress = new HomeEgress(
     app.server,

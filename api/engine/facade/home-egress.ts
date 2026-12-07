@@ -2,7 +2,11 @@
 // dispatch/result loss can only retry that envelope, never select a new owner.
 import { canonicalJson } from '#engine/canonical.ts';
 import { sendVerdicts } from '#engine/federation/responses.ts';
-import type { Database } from '#engine/store/db.ts';
+import { splitId } from '#engine/ids.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
+import { workerFailure } from '#engine/request-diagnostics.ts';
+import { type Database, StoreConflictError } from '#engine/store/db.ts';
+import { isStoragePressure } from '#engine/store/pressure.ts';
 import {
   devicePublication,
   type EgressEnvelope,
@@ -42,7 +46,7 @@ type PrepareDeviceReset = (
 ) => Promise<{ streamId: number; replaced: number[] } | null>;
 
 function offeredPublications(edus: unknown) {
-  const offered = new Map<string, Map<number, Record<string, unknown>>>();
+  const offered = new Map<string, Map<number, Record<string, unknown>[]>>();
   if (!Array.isArray(edus)) return offered;
   for (const raw of edus) {
     const edu = object(raw);
@@ -51,9 +55,35 @@ function offeredPublications(edus: unknown) {
     const { user, id } = publication;
     let updates = offered.get(user);
     if (!updates) offered.set(user, updates = new Map());
-    updates.set(id, object(edu.content));
+    let payloads = updates.get(id);
+    if (!payloads) updates.set(id, payloads = []);
+    payloads.push(object(edu.content));
   }
   return offered;
+}
+
+async function prepareOptionalDeviceReset(
+  prepare: PrepareDeviceReset,
+  pairing: string,
+  user: string,
+  ids: readonly number[],
+) {
+  try {
+    return await prepare(pairing, user, ids);
+  } catch (error) {
+    if (
+      !(error instanceof MatrixError &&
+        [404, 413, 503].includes(error.status)) &&
+      !(error instanceof StoreConflictError) && !isStoragePressure(error)
+    ) throw error;
+    // A failed tenant transaction cannot transfer any source rows, but it need
+    // not keep unrelated work frozen once this exact batch was never granted.
+    workerFailure({
+      owner: 'facade egress reset',
+      server: splitId(user).server ?? '',
+    }, error);
+    return null;
+  }
 }
 
 export class HomeEgress {
@@ -144,14 +174,19 @@ export class HomeEgress {
     const resets: DeviceCutReset[] = [];
     for (const user of subjects) {
       const updates = offered.get(user)!;
-      const cut = await this.prepareDeviceReset(pairing, user, [
-        ...updates.keys(),
-      ]);
+      const cut = await prepareOptionalDeviceReset(
+        this.prepareDeviceReset,
+        pairing,
+        user,
+        [...updates.keys()],
+      );
       if (!cut) continue;
       resets.push({
         user,
         streamId: cut.streamId,
-        replaced: cut.replaced.map((id) => updates.get(id)!),
+        replaced: cut.replaced.flatMap(function offeredPayloads(id) {
+          return updates.get(id) ?? [];
+        }),
       });
     }
     return resets;

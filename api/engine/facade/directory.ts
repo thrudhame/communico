@@ -773,7 +773,7 @@ export class DirectoryReplicas {
     if (
       access === 'applied' &&
       (scope.startsWith('public:')
-        ? appliedPublicReady(held, required)
+        ? appliedPublicReady(held)
         : appliedRoomReady(held))
     ) return 'ready';
     if (
@@ -925,11 +925,11 @@ function appliedRoomReady(held: Record<string, unknown> | undefined) {
 
 function appliedPublicReady(
   held: Record<string, unknown> | undefined,
-  required: number | undefined,
 ) {
-  // The journal proves a zero source cut was actually installed, not just
-  // declared. A pending successor does not remove that completed prefix.
+  // Inventory's public cut is tenant-wide, not proof that this subject changed.
+  // The subject journal proves the held cut (even zero) was installed. Callers
+  // needing a particular fact, such as device egress, prove it in its owner.
   return !!held && Number(held.applied) > 0 &&
-    Number(held.source_cut) >= (required ?? 0) &&
+    held.source_cut != null &&
     (Number(held.ready) === 1 || held.pending_hash !== null);
 }

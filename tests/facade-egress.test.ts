@@ -5,6 +5,7 @@ import {
   freezeBatch,
   frozenBatch,
   pendingEdus,
+  retireUngrantableBatch,
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -44,6 +45,7 @@ import { genesis } from './fixtures/genesis.ts';
 import { startFakeServer } from './federation/fake-server.ts';
 import { fixture as f2Fixture } from './support/facade-device-link-fixture.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { StoragePressureError } from '#engine/store/pressure.ts';
 
 function localDispatch(owner: EgressOwner): Dispatch {
   const dispatch = Reflect.get(owner, 'dispatchLocal');
@@ -55,7 +57,7 @@ function localDispatch(owner: EgressOwner): Dispatch {
   return dispatch.bind(owner);
 }
 
-Deno.test('home egress requeues a never-granted serial device delta as a proved F2 reset', async () => {
+Deno.test('home egress requeues a never-granted serial device delta as a proved F2 reset', async function requeueSerialDelta() {
   const f = await f2Fixture(true, 2);
   try {
     const user = '@alice:logical.test', destination = 'remote.test';
@@ -67,6 +69,17 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
     await projectTenant(f.home, 'logical.test');
     const legacy = (await pendingEdus(homeDb, destination, 10)).at(-1)!;
     assertEquals(legacy.content.device_display_name, 'legacy home 1');
+    // The retirement boundary preserves distinct offered payloads even when
+    // the tenant owner identifies them by the same publication ID.
+    const sameCut = {
+      ...legacy.content,
+      device_id: '',
+      prev_id: [],
+      deleted: true,
+    };
+    await homeDb.tx((tx) =>
+      enqueueEdu(tx, 'same-cut', destination, legacy.edu_type, sameCut)
+    );
     const other = {
       sender: user,
       message_id: 'frozen-message',
@@ -207,7 +220,9 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
     await assertRejects(() => home.dispatch(original), UnattemptedBatch);
     assertEquals(await frozenBatch(homeDb, destination, true), null);
     const pending = await pendingEdus(homeDb, destination, 10);
-    const reset = pending.find((edu) => edu.content.device_id === '');
+    const reset = pending.find((edu) =>
+      edu.source.startsWith('device-cut-reset:')
+    );
     assert(
       reset,
       'the retired serial publication must be requeued, not selected unchanged',
@@ -293,6 +308,63 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
     );
     assertEquals(await pendingEdus(homeDb, destination, 10), []);
     assertEquals(await pendingEdus(homeDb, 'other.test', 10), [legacy]);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('a refused device cut reset is selected before a later same-subject update', async function selectDeviceCutResetFirst() {
+  const f = await fixture();
+  try {
+    const db = await f.home.server();
+    const destination = f.envelope.destination;
+    const user = '@alice:logical.test';
+    const kind = 'm.device_list_update';
+    const legacy = { user_id: user, device_id: 'DEVICE', stream_id: 7 };
+    const later = { user_id: user, device_id: 'DEVICE', stream_id: 12 };
+    await db.tx((tx) => enqueueEdu(tx, 'legacy', destination, kind, legacy));
+    const batch = {
+      destination,
+      txnId: 'refused',
+      body: JSON.stringify({ edus: [{ edu_type: kind, content: legacy }] }),
+      rows: [],
+      sources: ['legacy'],
+    };
+    assert(await freezeBatch(db, destination, batch));
+    await db.tx(async function queueSuffix(tx) {
+      await enqueueEdu(tx, 'later', destination, kind, later);
+      await enqueueEdu(tx, 'message', destination, 'm.direct_to_device', {});
+    });
+    assert(
+      await db.tx((tx) =>
+        retireUngrantableBatch(tx, batch, [
+          { user, streamId: 11, replaced: [legacy] },
+        ])
+      ),
+    );
+    const first = await pendingEdus(db, destination, 10);
+    assertEquals(first.map((edu) => edu.edu_type), [
+      kind,
+      'm.direct_to_device',
+    ]);
+    assertEquals(first[0].content, {
+      user_id: user,
+      device_id: '',
+      stream_id: 11,
+      deleted: true,
+      prev_id: [],
+    });
+    const selected = {
+      ...batch,
+      txnId: 'reset',
+      body: JSON.stringify({ edus: first }),
+      sources: first.map((edu) => edu.source),
+    };
+    assert(await freezeBatch(db, destination, selected));
+    await db.tx((tx) => completeBatch(tx, destination, selected));
+    assertEquals(await pendingEdus(db, destination, 10), [
+      { source: 'later', edu_type: kind, content: later },
+    ]);
   } finally {
     await f.close();
   }
@@ -1754,17 +1826,21 @@ Deno.test('home egress puts a mixed batch PDU on the wire before the blocked dev
   }
 });
 
-Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost ACK cannot turn a never-granted ID into a grant', async () => {
+Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost ACK cannot turn a never-granted ID into a grant', async function coldRefusalWithResetPressure() {
   const f = await fixture(historicalServerSchema(63));
   try {
     let db = await f.home.server();
     const user = '@alice:logical.test';
     const content = { user_id: user, device_id: 'DEVICE', stream_id: 42 };
+    const message = { message_id: 'still-pending' };
     const envelope = {
       ...f.envelope,
       body: JSON.stringify({
         ...JSON.parse(f.envelope.body),
-        edus: [{ edu_type: 'm.device_list_update', content }],
+        edus: [
+          { edu_type: 'm.device_list_update', content },
+          { edu_type: 'm.direct_to_device', content: message },
+        ],
       }),
     };
     const stream = {
@@ -1776,6 +1852,7 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
     let direct = 0;
     let hp = f.hp;
     let journal = new Journal(db, LINK_CAPABILITIES);
+    let attempts = 0;
     const home = (supportsRefusal = false) =>
       new HomeEgress(
         db,
@@ -1789,6 +1866,10 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
         },
         () => {},
         () => supportsRefusal,
+        function prepareUnderPressure() {
+          attempts++;
+          return Promise.reject(new StoragePressureError());
+        },
       );
     await db.tx((tx) =>
       enqueueEdu(
@@ -1799,7 +1880,16 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
         content,
       )
     );
-    const batch = { ...envelope, rows: [], sources: ['held'] };
+    await db.tx((tx) =>
+      enqueueEdu(
+        tx,
+        'message',
+        envelope.destination,
+        'm.direct_to_device',
+        message,
+      )
+    );
+    const batch = { ...envelope, rows: [], sources: ['held', 'message'] };
     assert(await freezeBatch(db, envelope.destination, batch));
     await assertRejects(() => home().dispatch(envelope), Error, 'awaits');
     const v1 = await journal.page(f.node.node, 'out', stream, 0, limits);
@@ -1878,9 +1968,12 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
     );
     await assertRejects(() => home().dispatch(envelope), UnattemptedBatch);
     assertEquals(await frozenBatch(db, envelope.destination, true), null);
+    assertEquals(attempts, 1);
     assertEquals(
-      await db.query("SELECT source FROM edu_outbox WHERE state='pending'"),
-      [{ source: 'held' }],
+      await db.query(
+        "SELECT source FROM edu_outbox WHERE state='pending' ORDER BY enqueue_pos",
+      ),
+      [{ source: 'held' }, { source: 'message' }],
     );
     const deferrals = 'SELECT * FROM facade_egress_device_deferrals';
     const deferred = await db.query(deferrals);

@@ -30,6 +30,22 @@ export type EduAdmission = (edu: ReliableEdu) => {
  * may signal that it is safe to select a new envelope. */
 export class UnattemptedBatch extends Error {}
 
+const DEVICE_CUT_RESET = 'device-cut-reset:';
+
+function selectDevicePrefix(edu: ReliableEdu, selected: Map<string, boolean>) {
+  const user = edu.content.user_id;
+  if (edu.edu_type !== 'm.device_list_update' || typeof user !== 'string') {
+    return true;
+  }
+  const earlier = selected.get(user);
+  if (earlier === true) return false;
+  const reset = edu.source.startsWith(DEVICE_CUT_RESET);
+  selected.set(user, reset);
+  // End this user's selection at the reset. It must stand on its own for
+  // this user, regardless of which other subjects are ready in this envelope.
+  return !reset || earlier === undefined;
+}
+
 export async function enqueueEdu(
   tx: Conn,
   source: string,
@@ -63,16 +79,15 @@ export async function pendingEdus(
 ): Promise<ReliableEdu[]> {
   const ready: ReliableEdu[] = [];
   const deferred = new Set<string>();
+  const devicePrefixes = new Map<string, boolean>();
   // Bound one scan to the work already visible here. Wakes latch concurrent
   // appends, even when every row in this scan was deferred.
-  const through = admission
-    ? Number(
-      (await server.query(
-        "SELECT MAX(enqueue_pos) AS pos FROM edu_outbox WHERE destination=? AND state='pending'",
-        [destination],
-      ))[0].pos ?? 0,
-    )
-    : Number.MAX_SAFE_INTEGER;
+  const through = Number(
+    (await server.query(
+      "SELECT MAX(enqueue_pos) AS pos FROM edu_outbox WHERE destination=? AND state='pending'",
+      [destination],
+    ))[0].pos ?? 0,
+  );
   let after = 0;
   while (ready.length < limit) {
     const page = await server.query(
@@ -93,6 +108,7 @@ export async function pendingEdus(
           continue;
         }
       }
+      if (!selectDevicePrefix(edu, devicePrefixes)) continue;
       ready.push(edu);
       if (ready.length === limit) return ready;
     }
@@ -207,7 +223,7 @@ async function requeueDeviceSnapshots(
 ): Promise<void> {
   const { destination, txnId, body } = envelope;
   const rows = await tx.query(
-    "SELECT e.source,e.payload FROM federation_batches b JOIN json_each(b.edu_sources) s JOIN edu_outbox e ON e.destination=b.destination AND e.source=s.value WHERE b.destination=? AND b.txn_id=? AND b.body=? AND e.edu_type='m.device_list_update' AND e.state='pending'",
+    "SELECT e.source,e.payload FROM federation_batches b JOIN json_each(b.edu_sources) s JOIN edu_outbox e ON e.destination=b.destination AND e.source=s.value WHERE b.destination=? AND b.txn_id=? AND b.body=? AND e.edu_type='m.device_list_update' AND e.state='pending' ORDER BY e.enqueue_pos",
     [destination, txnId, body],
   );
   for (const { user, streamId, replaced } of resets) {
@@ -215,21 +231,26 @@ async function requeueDeviceSnapshots(
     const matching = rows.filter((row) =>
       bytes.has(canonicalJson(JSON.parse(String(row.payload))))
     );
-    if (!matching.length) continue;
-    await enqueueEdu(
-      tx,
-      'device-cut-reset:' + canonicalJson([txnId, user]),
-      destination,
-      'm.device_list_update',
-      {
-        user_id: user,
-        stream_id: streamId,
-        prev_id: [],
-        device_id: '',
-        deleted: true,
-      },
+    const [first, ...rest] = matching;
+    if (!first) continue;
+    // The reset replaces the earliest obligation at its original queue
+    // position. A later publication must not run ahead of it.
+    await tx.execute(
+      'UPDATE edu_outbox SET source=?,payload=? WHERE source=? AND destination=?',
+      [
+        DEVICE_CUT_RESET + canonicalJson([txnId, user]),
+        JSON.stringify({
+          user_id: user,
+          stream_id: streamId,
+          prev_id: [],
+          device_id: '',
+          deleted: true,
+        }),
+        first.source,
+        destination,
+      ],
     );
-    for (const row of matching) {
+    for (const row of rest) {
       await tx.execute(
         'DELETE FROM edu_outbox WHERE source=? AND destination=?',
         [row.source, destination],

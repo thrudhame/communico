@@ -4665,7 +4665,8 @@ Deno.test('public reads use the completed zero cut while a newer snapshot is hel
     assert(newerDirectory);
     await journal.receive('home', [newerDirectory]);
     assert(await scopes.apply(journal, newerDirectory));
-    await assertRejects(() => scopes.requireReadScope(scope), MatrixError);
+    await scopes.requireReadScope(scope);
+    await assertRejects(() => scopes.requireScope(scope), MatrixError);
     assert(await snapshots.apply(journal, suffix));
     await scopes.requireReadScope(scope);
   } finally {
@@ -6306,183 +6307,195 @@ Deno.test('directory and peer policy exports use the published server cut withou
   }
 });
 
-Deno.test('PAIR503: public federation reads serve the applied publication', async (t) => {
-  const f = await fixture();
-  let http: Deno.HttpServer<Deno.NetAddr> | undefined;
-  setConfigForTests({
-    server: { name: 'logical.test' },
-    federation: { enabled: true, mode: 'open', publicrooms: false },
-  });
-  try {
-    await f.tenant.tx(async (tx) => {
-      await tx.users.insert('alice', 'Alice');
-      await tx.profiles.set('alice', 'displayname', 'Linked Alice');
-    });
-    await registerAlias(
-      await f.home.server(),
-      '#linked:logical.test',
-      f.source.roomId,
-      '@alice:logical.test',
-    );
-    await setVisibility(await f.home.server(), f.source.roomId, 'public');
-    const inventory = await f.directoryExport();
-    assert(inventory);
-    const journal = await f.journal(), directory = await f.directoryOwner();
-    await journal.receive('home', [inventory]);
-    assert(await directory.apply(journal, inventory));
-    await seedServer(await f.edgeServer(), f.signing);
-    setConfigForTests({
-      server: { name: 'logical.test', role: 'facade' },
-      federation: { enabled: true, mode: 'closed', publicrooms: true },
-    });
-    await openReplicaApp(f.edgeStore(), await f.edgeTenant(), {
-      requireReadScope: (scope, absent) =>
-        directory.requireReadScope(scope, absent),
-      prepareReadRoomScope: (id, absent) =>
-        directory.prepareReadRoomScope(id, absent),
-      requireScope: (scope, allowAbsent) =>
-        directory.requireScope(scope, allowAbsent),
-      prepareRoomScope: (roomId, allowAbsent) =>
-        directory.prepareRoomScope(roomId, allowAbsent),
-      keyDocument: () =>
-        Promise.reject(new Error('unused key-document callback')),
-      keys: keyStore(await f.edgeServer(), { signer: f.node.signer() }),
-      signer: f.node.signer(),
-      publicRooms: async () =>
-        (await directory.snapshot('applied'))!.publicRooms,
-    });
-    http = Deno.serve(
-      { hostname: '127.0.0.1', port: 0, onListen: () => {} },
-      await pathfinder({ roots: ['api/endpoints/matrix/'] }),
-    );
-    const base = `http://127.0.0.1:${http.addr.port}`;
-    const call = fedCaller((request) => {
-      const url = new URL(request.url);
-      return fetch(new Request(base + url.pathname + url.search, request));
-    }, f.signing);
-    const p = '/_matrix/federation/v1/';
-    const alias = p + 'query/directory?room_alias=' +
-      encodeURIComponent('#linked:logical.test');
-    const profile = p + 'query/profile?user_id=' +
-      encodeURIComponent('@alice:logical.test');
-    const devices = p + 'user/devices/' +
-      encodeURIComponent('@alice:logical.test');
-    const query = { device_keys: { '@alice:logical.test': [] } };
-    for (const path of [alias, profile, devices]) {
-      assertEquals((await call('GET', path)).status, 503);
-    }
-    assertEquals(
-      (await call('POST', p + 'user/keys/query', query)).status,
-      503,
-    );
-    assertEquals((await call('GET', p + 'publicRooms')).status, 403);
-    assertEquals(
-      (await call('POST', p + 'user/keys/query', {
-        device_keys: { '@absent:logical.test': [] },
-      })).status,
-      200,
-    );
-    assertEquals(
-      (await call(
-        'GET',
-        p + 'query/profile?user_id=' +
-          encodeURIComponent('@absent:logical.test'),
-      )).status,
-      404,
-    );
-    const room = await f.exports(), user = await f.publicExport();
-    assert(room && user);
-    await journal.receive('home', [room]);
-    await journal.receive('home', [user]);
-    assert(await (await f.replicas()).apply(journal, room));
-    assert(await (await f.publicOwner()).apply(journal, user));
-    assertEquals(await call('GET', alias), {
-      status: 200,
-      body: { room_id: f.source.roomId, servers: ['logical.test'] },
-    });
-    assertEquals(await call('GET', profile), {
-      status: 200,
-      body: { displayname: 'Linked Alice' },
-    });
-    assertEquals((await call('GET', devices)).status, 200);
-    assertEquals(
-      (await call('POST', p + 'user/keys/query', query)).status,
-      200,
-    );
-    setConfigForTests({
-      server: { name: 'logical.test' },
-      federation: { enabled: true, mode: 'open', publicrooms: true },
-    });
-    const next = await f.directoryExport();
-    assert(next);
-    await journal.receive('home', [next]);
-    assert(await directory.apply(journal, next));
-    await f.tenant.tx((tx) =>
-      tx.profiles.set('alice', 'displayname', 'New Alice')
-    );
-    const newUser = await f.publicExport();
-    assert(newUser);
+Deno.test(
+  'PAIR503: public federation reads serve the applied publication',
+  async function federationReadsAppliedPublications(t) {
+    const f = await fixture();
+    let http: Deno.HttpServer<Deno.NetAddr> | undefined;
     setConfigForTests({
       server: { name: 'logical.test' },
       federation: { enabled: true, mode: 'open', publicrooms: false },
     });
-    const newInventory = await f.directoryExport();
-    assert(newInventory);
-    await journal.receive('home', [newUser]);
-    await journal.receive('home', [newInventory]);
-    const readers = [
-      { name: 'profile', get: () => call('GET', profile) },
-      { name: 'alias', get: () => call('GET', alias) },
-      { name: 'devices', get: () => call('GET', devices) },
-      {
-        name: 'keys query',
-        get: () => call('POST', p + 'user/keys/query', query),
-      },
-    ];
-    for (const { name, get } of readers) {
-      await t.step(name, async () => {
-        const result = await get();
-        assertEquals(result.status, 200, JSON.stringify(result.body));
-        if (name === 'profile') {
-          assertEquals(result.body, { displayname: 'Linked Alice' });
-        } else if (name === 'alias') {
-          assertEquals(result.body, {
-            room_id: f.source.roomId,
-            servers: ['logical.test'],
-          });
-        }
+    try {
+      await f.tenant.tx(async (tx) => {
+        await tx.users.insert('alice', 'Alice');
+        await tx.profiles.set('alice', 'displayname', 'Linked Alice');
       });
-    }
-    for (const method of ['GET', 'POST'] as const) {
-      await t.step(method + ' publicRooms', async () => {
-        const result = await call(
-          method,
-          p + 'publicRooms',
-          method === 'POST' ? {} : undefined,
-        );
-        assertEquals(result.status, 200, JSON.stringify(result.body));
-        assertEquals(
-          (result.body.chunk as { room_id: string }[]).map((room) =>
-            room.room_id
-          ),
-          [f.source.roomId],
-        );
+      await registerAlias(
+        await f.home.server(),
+        '#linked:logical.test',
+        f.source.roomId,
+        '@alice:logical.test',
+      );
+      await setVisibility(await f.home.server(), f.source.roomId, 'public');
+      const inventory = await f.directoryExport();
+      assert(inventory);
+      const journal = await f.journal(), directory = await f.directoryOwner();
+      await journal.receive('home', [inventory]);
+      assert(await directory.apply(journal, inventory));
+      await seedServer(await f.edgeServer(), f.signing);
+      setConfigForTests({
+        server: { name: 'logical.test', role: 'facade' },
+        federation: { enabled: true, mode: 'closed', publicrooms: true },
       });
+      await openReplicaApp(f.edgeStore(), await f.edgeTenant(), {
+        requireReadScope: (scope, absent) =>
+          directory.requireReadScope(scope, absent),
+        prepareReadRoomScope: (id, absent) =>
+          directory.prepareReadRoomScope(id, absent),
+        requireScope: (scope, allowAbsent) =>
+          directory.requireScope(scope, allowAbsent),
+        prepareRoomScope: (roomId, allowAbsent) =>
+          directory.prepareRoomScope(roomId, allowAbsent),
+        keyDocument: () =>
+          Promise.reject(new Error('unused key-document callback')),
+        keys: keyStore(await f.edgeServer(), { signer: f.node.signer() }),
+        signer: f.node.signer(),
+        publicRooms: async () =>
+          (await directory.snapshot('applied'))!.publicRooms,
+      });
+      http = Deno.serve(
+        { hostname: '127.0.0.1', port: 0, onListen: () => {} },
+        await pathfinder({ roots: ['api/endpoints/matrix/'] }),
+      );
+      const base = `http://127.0.0.1:${http.addr.port}`;
+      const call = fedCaller((request) => {
+        const url = new URL(request.url);
+        return fetch(new Request(base + url.pathname + url.search, request));
+      }, f.signing);
+      const p = '/_matrix/federation/v1/';
+      const alias = p + 'query/directory?room_alias=' +
+        encodeURIComponent('#linked:logical.test');
+      const profile = p + 'query/profile?user_id=' +
+        encodeURIComponent('@alice:logical.test');
+      const devices = p + 'user/devices/' +
+        encodeURIComponent('@alice:logical.test');
+      const query = { device_keys: { '@alice:logical.test': [] } };
+      for (const path of [alias, profile, devices]) {
+        assertEquals((await call('GET', path)).status, 503);
+      }
+      assertEquals(
+        (await call('POST', p + 'user/keys/query', query)).status,
+        503,
+      );
+      assertEquals((await call('GET', p + 'publicRooms')).status, 403);
+      assertEquals(
+        (await call('POST', p + 'user/keys/query', {
+          device_keys: { '@absent:logical.test': [] },
+        })).status,
+        200,
+      );
+      assertEquals(
+        (await call(
+          'GET',
+          p + 'query/profile?user_id=' +
+            encodeURIComponent('@absent:logical.test'),
+        )).status,
+        404,
+      );
+      const room = await f.exports(), user = await f.publicExport();
+      assert(room && user);
+      await journal.receive('home', [room]);
+      await journal.receive('home', [user]);
+      assert(await (await f.replicas()).apply(journal, room));
+      assert(await (await f.publicOwner()).apply(journal, user));
+      assertEquals(await call('GET', alias), {
+        status: 200,
+        body: { room_id: f.source.roomId, servers: ['logical.test'] },
+      });
+      assertEquals(await call('GET', profile), {
+        status: 200,
+        body: { displayname: 'Linked Alice' },
+      });
+      assertEquals((await call('GET', devices)).status, 200);
+      assertEquals(
+        (await call('POST', p + 'user/keys/query', query)).status,
+        200,
+      );
+      setConfigForTests({
+        server: { name: 'logical.test' },
+        federation: { enabled: true, mode: 'open', publicrooms: true },
+      });
+      await f.tenant.tx((tx) => tx.users.insert('bob', 'Bob'));
+      const next = await f.directoryExport();
+      assert(next);
+      await journal.receive('home', [next]);
+      assert(await directory.apply(journal, next));
+      assertEquals(await call('GET', profile), {
+        status: 200,
+        body: { displayname: 'Linked Alice' },
+      });
+      await assertRejects(
+        () => directory.requireScope(user.stream),
+        MatrixError,
+      );
+      await f.tenant.tx((tx) =>
+        tx.profiles.set('alice', 'displayname', 'New Alice')
+      );
+      const newUser = await f.publicExport();
+      assert(newUser);
+      setConfigForTests({
+        server: { name: 'logical.test' },
+        federation: { enabled: true, mode: 'open', publicrooms: false },
+      });
+      const newInventory = await f.directoryExport();
+      assert(newInventory);
+      await journal.receive('home', [newUser]);
+      await journal.receive('home', [newInventory]);
+      const readers = [
+        { name: 'profile', get: () => call('GET', profile) },
+        { name: 'alias', get: () => call('GET', alias) },
+        { name: 'devices', get: () => call('GET', devices) },
+        {
+          name: 'keys query',
+          get: () => call('POST', p + 'user/keys/query', query),
+        },
+      ];
+      for (const { name, get } of readers) {
+        await t.step(name, async () => {
+          const result = await get();
+          assertEquals(result.status, 200, JSON.stringify(result.body));
+          if (name === 'profile') {
+            assertEquals(result.body, { displayname: 'Linked Alice' });
+          } else if (name === 'alias') {
+            assertEquals(result.body, {
+              room_id: f.source.roomId,
+              servers: ['logical.test'],
+            });
+          }
+        });
+      }
+      for (const method of ['GET', 'POST'] as const) {
+        await t.step(method + ' publicRooms', async () => {
+          const result = await call(
+            method,
+            p + 'publicRooms',
+            method === 'POST' ? {} : undefined,
+          );
+          assertEquals(result.status, 200, JSON.stringify(result.body));
+          assertEquals(
+            (result.body.chunk as { room_id: string }[]).map((room) =>
+              room.room_id
+            ),
+            [f.source.roomId],
+          );
+        });
+      }
+      assert(await directory.apply(journal, newInventory));
+      assert(await (await f.publicOwner()).apply(journal, newUser));
+      assertEquals((await call('GET', p + 'publicRooms')).status, 403);
+      assertEquals(await call('GET', profile), {
+        status: 200,
+        body: { displayname: 'New Alice' },
+      });
+    } finally {
+      await http?.shutdown();
+      await closeApp();
+      setConfigForTests({});
+      await f.close();
     }
-    assert(await directory.apply(journal, newInventory));
-    assert(await (await f.publicOwner()).apply(journal, newUser));
-    assertEquals((await call('GET', p + 'publicRooms')).status, 403);
-    assertEquals(await call('GET', profile), {
-      status: 200,
-      body: { displayname: 'New Alice' },
-    });
-  } finally {
-    await http?.shutdown();
-    await closeApp();
-    setConfigForTests({});
-    await f.close();
-  }
-});
+  },
+);
 
 Deno.test('CHECKLISTSLOW: only a returned unapplied directory room waits', async () => {
   const f = await fixture();
