@@ -420,7 +420,7 @@ Deno.test('Turso scratch default: file TEMP table survives across statements and
   });
 });
 
-Deno.test('Capacity-owned native TEMP and spill refuse under an unrelated grant and retry after release', async () => {
+Deno.test('Capacity-owned native TEMP and spill respect live pressure but admit startup recovery', async (t) => {
   if (Deno.build.os !== 'linux') return;
   const directory = await Deno.realPath(
     await Deno.makeTempDir({ prefix: 'tsp-cap-' }),
@@ -428,7 +428,10 @@ Deno.test('Capacity-owned native TEMP and spill refuse under an unrelated grant 
   const root = `${directory}/store`;
   const scratch = `${root}/.scratch`;
   const path = `${root}/data.db`;
-  const ffi = new Turso('./.native/libturso_ffi.so');
+  let capacity: Capacity | undefined;
+  const ffi = new Turso('./.native/libturso_ffi.so', function startupPermit() {
+    return capacity?.startupPermit();
+  });
   let owner: number | undefined;
   let file: number | undefined;
   let connection: number | undefined;
@@ -448,7 +451,10 @@ Deno.test('Capacity-owned native TEMP and spill refuse under an unrelated grant 
     await before.initialize();
     const room = 64 * 1024 * 1024;
     owner = await ffi.lockStore(await ownershipPath(root), root);
-    const capacity = new Capacity([root], before.accountedBytes() + room);
+    const ownerCapacity = capacity = new Capacity(
+      [root],
+      before.accountedBytes() + room,
+    );
     // Match managed startup: measure ext4's allocation unit before using a
     // fixed test budget. The fallback geometry is only an upper bound and can
     // vary with the free cluster count even on the same test filesystem.
@@ -502,6 +508,46 @@ Deno.test('Capacity-owned native TEMP and spill refuse under an unrelated grant 
       else {
         assert(status.scratch.peakBytes > 0);
         assertEquals(status.scratch.accountingUncertain, true);
+      }
+      await t.step(
+        'startup sorter spills under the same software pressure',
+        () =>
+          ownerCapacity.duringStartup(async function recoverBySorting() {
+            assertEquals(await ffi.query(conn, sorterSql), expectedRows);
+            assertEquals(
+              (await ownerCapacity.status()).scratch.currentBytes,
+              0,
+            );
+          }),
+      );
+      await t.step(
+        'startup file TEMP allocates under the same software pressure',
+        () =>
+          ownerCapacity.duringStartup(async function recoverWithTemp() {
+            const temp = await ffi.connect(file!, true);
+            try {
+              await ffi.query(temp, 'PRAGMA temp_store=FILE');
+              await ffi.query(temp, 'CREATE TEMP TABLE recovery(n INTEGER)');
+              await ffi.query(temp, 'INSERT INTO recovery VALUES (23)');
+              assertEquals(await ffi.query(temp, 'SELECT n FROM recovery'), [
+                { n: 23 },
+              ]);
+              assert((await ownerCapacity.status()).scratch.currentBytes > 0);
+            } finally {
+              await ffi.closeConnection(temp);
+            }
+            assertEquals(
+              (await ownerCapacity.status()).scratch.currentBytes,
+              0,
+            );
+          }),
+      );
+      if (bounded) {
+        const error = await assertRejects(
+          () => ffi.query(conn, sorterSql),
+          StoreError,
+        );
+        assertEquals(error.code, 13, 'startup permit was revoked');
       }
     } finally {
       grant.release();
