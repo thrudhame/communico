@@ -379,12 +379,16 @@ type ProjectionRequest = {
 // while awaiting observers. One listener cannot suppress another's wake.
 // `through` is a room change position, not a snapshot: a listener reading the
 // live server file may see later commits and must bound any per-cut work.
-const projectedListeners:
-  ((store: Store, roomId: string, through: number) => void | Promise<void>)[] =
-    [];
+type ProjectedListener = (
+  store: Store,
+  roomId: string,
+  through: number,
+  lease: Room['lease'],
+) => void | Promise<void>;
+const projectedListeners: ProjectedListener[] = [];
 
 export function onProjected(
-  fn: (store: Store, roomId: string, through: number) => void | Promise<void>,
+  fn: ProjectedListener,
 ): () => void {
   projectedListeners.push(fn);
   return () => {
@@ -395,7 +399,7 @@ export function onProjected(
 
 async function dispatchProjected(
   store: Store,
-  roomId: string,
+  lease: Room['lease'],
   through: number,
   audience: ReadonlyArray<(typeof projectedListeners)[number]> = [
     ...projectedListeners,
@@ -403,7 +407,7 @@ async function dispatchProjected(
 ): Promise<unknown[]> {
   const results = await Promise.allSettled(
     audience.map((fn) =>
-      Promise.resolve().then(() => fn(store, roomId, through))
+      Promise.resolve().then(() => fn(store, lease.roomId, through, lease))
     ),
   );
   return results.flatMap((result) =>
@@ -512,7 +516,7 @@ async function finishPublished(
     throw new Error('E_COMPLETION_UNPUBLISHED: ' + target.roomId);
   }
   if (completed >= target.through) return;
-  const errors = await dispatchProjected(store, target.roomId, target.through);
+  const errors = await dispatchProjected(store, lease, target.through);
   if (errors.length) {
     throw new AggregateError(errors, 'E_COMPLETION_CALLBACK: ' + target.roomId);
   }
@@ -746,8 +750,8 @@ async function finishProjection(
         // This pass owns its new hint audience independently, while still
         // retaining the original completion until its real settlement.
         const failures = (await Promise.all([
-          dispatchProjected(store, roomId, head, outcome.listeners),
-          completePublished(store, cut).then(
+          dispatchProjected(store, room.lease, head, outcome.listeners),
+          completePublished(store, cut, room.lease).then(
             () => [],
             (error) => [error],
           ),
@@ -759,7 +763,7 @@ async function finishProjection(
           );
         }
       } else {
-        await completePublished(store, cut);
+        await completePublished(store, cut, room.lease);
       }
     } catch (error) {
       if (target !== undefined) throw error;
@@ -771,7 +775,7 @@ async function finishProjection(
   // same-room ordering without blocking independent publication writers.
   const failures = await dispatchProjected(
     store,
-    roomId,
+    room.lease,
     head,
     outcome.listeners,
   );
@@ -868,7 +872,7 @@ async function publishGroup(group: PublicationTurn[]): Promise<void> {
         if (await applyIndependentPublications(tx, wave, now)) continue;
         for (const { work, ready } of wave) {
           for (const item of ready) {
-            await apply(tx, work.roomId, item, now, work.localServers);
+            await apply(tx, work.lease, item, now, work.localServers);
           }
         }
       }
@@ -1059,7 +1063,7 @@ async function captureDevicePublication(
   ) {
     const cut = await server.query(
       'SELECT stay,pos FROM feed WHERE room=? AND pos<=? ORDER BY pos DESC LIMIT 1',
-      [room.id, mark],
+      [room.lease.projectionId, mark],
     );
     if (cut.length) {
       const publication = await room.tx(async (tx) => {
@@ -1107,7 +1111,7 @@ async function captureHistoricalRelations(
   const page = await server.query(
     `SELECT event,pos,seq FROM event_index WHERE room=? AND pos>? AND pos<=?
       AND standing='accepted' AND grounding='grounded' ORDER BY pos LIMIT ?`,
-    [room.id, contextMark, mark, BATCH],
+    [room.lease.projectionId, contextMark, mark, BATCH],
   );
   const edges = await room.tx(async (tx) => {
     const out = [];
@@ -1358,7 +1362,7 @@ async function prepare(
     const server = await store.server();
     const rows = await server.query(
       'SELECT pos, stay FROM feed WHERE room = ? AND event = ?',
-      [roomId, change.event],
+      [room.lease.projectionId, change.event],
     );
     if (rows.length > 0) {
       inBatch.set(change.event, {
@@ -1690,11 +1694,12 @@ function topicTextOf(content: Record<string, unknown>): string | null {
 
 async function apply(
   tx: Conn,
-  roomId: string,
+  lease: Room['lease'],
   item: Prepared,
   addedMs: number,
   localServers: string[],
 ): Promise<void> {
+  const { roomId, projectionId } = lease;
   const { change } = item;
   switch (item.kind) {
     case 'rejoin-observation':
@@ -1715,7 +1720,7 @@ async function apply(
       if (!item.current) return;
       await tx.execute(
         'UPDATE event_index SET local_join_user=? WHERE room=? AND event=? AND local_join_user IS NOT ?',
-        [item.user, roomId, change.event, item.user],
+        [item.user, projectionId, change.event, item.user],
       );
       return;
     // Signature evidence is export intent, never a new event, feed row, push,
@@ -1728,7 +1733,7 @@ async function apply(
          VALUES(?,?,?,?,?,?,?,?,NULL) ON CONFLICT(event) DO NOTHING`,
         [
           change.event,
-          roomId,
+          projectionId,
           change.pos,
           item.payload.standing,
           item.payload.grounding,
@@ -1738,11 +1743,11 @@ async function apply(
         ],
       );
       await applyReceiptGraph(tx, roomId, item);
-      if (isLive(item.payload)) await applyLive(tx, roomId, item, addedMs);
+      if (isLive(item.payload)) await applyLive(tx, lease, item, addedMs);
       else await reconcileNotificationEvent(tx, roomId, change.event!, addedMs);
       await applyPublication(
         tx,
-        roomId,
+        lease,
         item.payload.stay,
         change.pos,
         item.publication,
@@ -1770,7 +1775,7 @@ async function apply(
         }`,
         [
           change.event,
-          roomId,
+          projectionId,
           change.pos,
           item.payload.standing,
           item.payload.grounding,
@@ -1780,11 +1785,11 @@ async function apply(
         ],
       );
       await applyReceiptGraph(tx, roomId, item);
-      if (isLive(item.payload)) await applyLive(tx, roomId, item, addedMs);
+      if (isLive(item.payload)) await applyLive(tx, lease, item, addedMs);
       else await reconcileNotificationEvent(tx, roomId, change.event!, addedMs);
       await applyPublication(
         tx,
-        roomId,
+        lease,
         item.payload.stay,
         change.pos,
         item.publication,
@@ -1814,7 +1819,7 @@ async function apply(
         }`,
         [
           change.event,
-          roomId,
+          projectionId,
           change.pos,
           item.payload.standing,
           item.payload.grounding,
@@ -1823,7 +1828,7 @@ async function apply(
           item.payload.origin,
         ],
       );
-      await applyRelation(tx, roomId, item);
+      await applyRelation(tx, lease, item);
       await applyReceiptGraph(tx, roomId, item);
       await reconcileNotificationEvent(tx, roomId, change.event!, addedMs);
       return;
@@ -1844,8 +1849,8 @@ async function apply(
       // trigger's. (change.event is guaranteed — prepare rejects a
       // membership change without it.)
       const eventId = item.toId ?? change.event!;
-      const seq = (await seqOf(tx, roomId, eventId)) ??
-        (await feedSeqOf(tx, roomId, change.event!));
+      const seq = (await seqOf(tx, projectionId, eventId)) ??
+        (await feedSeqOf(tx, projectionId, change.event!));
       await applyMember(
         tx,
         roomId,
@@ -1923,13 +1928,14 @@ async function applyReceiptGraph(
 // publication changes retain the existing own-event/trigger seq contract.
 async function applyPublication(
   tx: Conn,
-  roomId: string,
+  lease: Room['lease'],
   stay: number | null,
   pos: number,
   publication: Publication | null,
   localServers: string[],
 ): Promise<void> {
   if (publication === null || stay === null) return;
+  const { roomId, projectionId } = lease;
   const members = publication.members;
   const current = new Map((await tx.query(
     'SELECT user, membership, event FROM memberships WHERE room = ?',
@@ -1945,20 +1951,22 @@ async function applyPublication(
       await queueBadge(tx, user);
     }
   }
-  const cut = await feedSeqAtPos(tx, roomId, pos);
+  const cut = await feedSeqAtPos(tx, projectionId, pos);
   if (cut === null) {
     throw new Error(`publication at pos ${pos} without a feed row`);
   }
   const first = (await tx.query(
     'SELECT 1 FROM feed WHERE room = ? AND stay = ? AND pos < ? LIMIT 1',
-    [roomId, stay, pos],
+    [projectionId, stay, pos],
   )).length === 0;
   for (const member of members) {
     const prior = current.get(member.user);
     if (prior?.event === member.toId && prior.membership === member.to) {
       continue;
     }
-    const seq = first ? cut : (await seqOf(tx, roomId, member.toId)) ?? cut;
+    const seq = first
+      ? cut
+      : (await seqOf(tx, projectionId, member.toId)) ?? cut;
     await applyMember(
       tx,
       roomId,
@@ -2042,23 +2050,30 @@ async function feedSeqAtPos(
 // the event's own seq, exactly the old "seq IS NOT NULL" rule.
 async function applyLive(
   tx: Conn,
-  roomId: string,
+  lease: Room['lease'],
   item: Prepared & { kind: 'event' | 'transition' | 'history' },
   addedMs: number,
 ): Promise<void> {
-  const existing = await feedSeqAtPos(tx, roomId, item.change.pos);
+  const { roomId, projectionId } = lease;
+  const existing = await feedSeqAtPos(tx, projectionId, item.change.pos);
   const seq = existing ?? await nextEventSeq(tx);
   if (existing === null) {
     await tx.execute(
       'INSERT INTO feed(seq, room, pos, event, stay) VALUES(?,?,?,?,?)',
-      [seq, roomId, item.change.pos, item.change.event, item.payload.stay],
+      [
+        seq,
+        projectionId,
+        item.change.pos,
+        item.change.event,
+        item.payload.stay,
+      ],
     );
   }
   await tx.execute(
     'UPDATE event_index SET seq=? WHERE event=? AND seq IS NOT ?',
     [seq, item.change.event, seq],
   );
-  await applyRelation(tx, roomId, item);
+  await applyRelation(tx, lease, item);
   await reconcileNotificationEvent(tx, roomId, item.change.event!, addedMs);
   if (item.search !== null) {
     await tx.execute(
@@ -2068,7 +2083,7 @@ async function applyLive(
       [
         item.change.event,
         roomId,
-        roomId,
+        projectionId,
         item.change.event,
         item.search.key,
         item.payload.sender,
@@ -2092,7 +2107,7 @@ async function applyLive(
 
 async function applyRelation(
   tx: Conn,
-  roomId: string,
+  lease: Room['lease'],
   item: Prepared & { kind: 'event' | 'transition' | 'history' },
 ): Promise<void> {
   if (item.relation !== null) {
@@ -2105,8 +2120,8 @@ async function applyRelation(
         item.change.event,
         item.relation.relatesTo,
         item.relation.relType,
-        roomId,
-        roomId,
+        lease.roomId,
+        lease.projectionId,
         item.change.event,
       ],
     );

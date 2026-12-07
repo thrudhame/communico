@@ -11,11 +11,12 @@ export async function registerRoom(
   store: Store,
   roomId: string,
 ): Promise<boolean> {
+  const lease = store.roomLease(roomId);
   const server = await store.server();
   const written = await server.execute(
     `INSERT INTO rooms(room_id, file_key, created_ms) VALUES(?,?,?)
      ON CONFLICT(room_id) DO NOTHING`,
-    [roomId, await keyFor(roomId), Date.now()],
+    [roomId, await keyFor(lease.fileId), Date.now()],
   );
   return written > 0;
 }

@@ -1,4 +1,4 @@
-import { assertEquals, assertStrictEquals } from '@std/assert';
+import { assertEquals, assertNotMatch, assertStrictEquals } from '@std/assert';
 import {
   currentGeneration,
   storedRoomLease,
@@ -16,6 +16,8 @@ Deno.test('currentGeneration selects original native room leases on main', () =>
   });
   assertEquals(generation.rooms([roomId]), [roomId]);
   assertEquals(generation.rooms([]), []);
+  assertEquals(generation.projectedRooms([roomId]), [generation.room(roomId)]);
+  assertEquals(generation.projectedRooms([]), []);
   assertEquals(storedRoomLease(roomId), generation.room(roomId));
 });
 
@@ -26,4 +28,18 @@ Deno.test('equal room positions in distinct leases have distinct sources', () =>
   assertEquals(roomSource('room', other), 'room:other');
   assertEquals(roomSource('push-context', other), 'push-context:other');
   assertEquals(roomSource('receipt-graph', other), 'receipt-graph:other');
+});
+
+Deno.test('client consumers leave native publication SQL to the server owner', async () => {
+  for (const area of ['client', 'sliding-sync']) {
+    const directory = new URL(`../api/engine/${area}/`, import.meta.url);
+    for await (const entry of Deno.readDir(directory)) {
+      if (!entry.isFile || !entry.name.endsWith('.ts')) continue;
+      assertNotMatch(
+        await Deno.readTextFile(new URL(entry.name, directory)),
+        /\b(?:FROM|JOIN)\s+(?:feed|event_index)\b/i,
+        `${area}/${entry.name} must use the publication read owner`,
+      );
+    }
+  }
 });

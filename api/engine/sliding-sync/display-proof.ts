@@ -34,18 +34,24 @@ async function observeDisplayInputs(
   if (!joined.length) return noProof;
   const serverCut = store.serverRevision();
   if (serverCut === undefined) return noProof;
+  const leases = joined.map((id) => store.roomLease(id));
   const [room, projections, erasure] = await Promise.all([
-    store.revisionProbe('rooms', joined),
-    getAll(server, joined.map((id) => roomSource('room', id))),
+    store.revisionProbe('rooms', leases.map((lease) => lease.fileId)),
+    getAll(server, leases.map((lease) => roomSource('room', lease))),
     captureErasureInputs(store, viewer.tenant.serverName),
   ]);
   if (erasure === undefined) return noProof;
   const ignored = JSON.stringify([...await ignoredSenders(viewer)].sort());
-  const projection = new Map(joined.map((id, i) => [id, projections[i]]));
+  const projection = new Map(leases.map((lease, i) => [lease.roomId, {
+    fileId: lease.fileId,
+    mark: projections[i],
+  }]));
   return (id: string): DisplayProof | undefined => {
-    const roomRevision = room(id), mark = projection.get(id);
+    const selected = projection.get(id);
+    if (selected === undefined) return;
+    const roomRevision = room(selected.fileId), mark = selected.mark;
     if (
-      roomRevision === undefined || mark === undefined || mark <= 0 ||
+      roomRevision === undefined || mark <= 0 ||
       store.serverRevision() !== serverCut || !erasure.stable()
     ) return;
     return { roomRevision, projection: mark, ignored, erasure: erasure.hash };

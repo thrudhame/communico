@@ -8,6 +8,7 @@ import { listRooms } from '#engine/server/registry.ts';
 import { advance, get } from '#engine/store/watermark.ts';
 import { roomSource } from '#engine/store/projection-sources.ts';
 import type { Store } from '#engine/store/index.ts';
+import type { RoomLease } from '#engine/store/generation.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import { migrateRoomRules } from '#engine/tenant/pushrules.ts';
 export async function reconcileRoomRules(
@@ -15,10 +16,11 @@ export async function reconcileRoomRules(
   tenant: Tenant,
   roomId: string,
   target?: number,
+  lease?: RoomLease,
 ) {
-  const room = await openRoom(store, roomId),
+  const room = await openRoom(store, roomId, { lease }),
     server = await store.server(),
-    source = roomSource('client-room-rules', roomId);
+    source = roomSource('client-room-rules', room.lease);
   const through = target ?? await room.tx((tx) => tx.changes.head());
   for (;;) {
     const mark = await get(server, source),
@@ -81,9 +83,9 @@ export async function reconcileRoomRules(
   }
 }
 export async function installRuleMigration(store: Store, tenant: Tenant) {
-  const dispose = onProjected((owner, room, through) =>
+  const dispose = onProjected((owner, room, through, lease) =>
     owner === store
-      ? reconcileRoomRules(store, tenant, room, through)
+      ? reconcileRoomRules(store, tenant, room, through, lease)
       : undefined
   );
   try {

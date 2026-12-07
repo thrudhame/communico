@@ -59,12 +59,24 @@ export async function recoverServer(store: StartupStore): Promise<void> {
   installJoinAdmission(concrete);
   await discover(concrete);
   // A completed unlink can precede deletion of its now-orphaned watermark.
-  for (const { prefix } of Object.values(roomProjectionSources)) {
-    await server.execute(
-      'DELETE FROM watermarks WHERE substr(source,1,?)=? AND NOT EXISTS (SELECT 1 FROM rooms WHERE room_id=substr(watermarks.source,?))',
-      [prefix.length, prefix, prefix.length + 1],
-    );
-  }
+  // A physical source can still be retained without a current registry row.
+  const retained = new Set(
+    (await concrete.retainedRoomLeases()).map((lease) => lease.projectionId),
+  );
+  await server.tx(async (tx) => {
+    for (const { prefix } of Object.values(roomProjectionSources)) {
+      const orphans = await tx.query(
+        'SELECT source FROM watermarks WHERE substr(source,1,?)=? AND NOT EXISTS (SELECT 1 FROM rooms WHERE room_id=substr(watermarks.source,?))',
+        [prefix.length, prefix, prefix.length + 1],
+      );
+      for (const row of orphans) {
+        const source = String(row.source);
+        if (!retained.has(source.slice(prefix.length))) {
+          await tx.execute('DELETE FROM watermarks WHERE source=?', [source]);
+        }
+      }
+    }
+  });
   for (const roomId of await listRooms(concrete)) {
     await project(concrete, roomId);
   }

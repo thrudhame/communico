@@ -12,7 +12,11 @@ import {
 } from '#engine/store/ownership.ts';
 import { type BuildInfo, checkBuildInfo } from '#engine/store/build.ts';
 import { Admission } from '#engine/store/admission.ts';
-import { currentGeneration, type RoomLease } from '#engine/store/generation.ts';
+import {
+  currentGeneration,
+  type RoomLease,
+  storedRoomLease,
+} from '#engine/store/generation.ts';
 import type { ReadSnapshot } from '#engine/store/export.ts';
 import {
   applySchema,
@@ -254,6 +258,13 @@ export class Store implements StartupStore {
       const generation = currentGeneration(this);
       return generation.rooms(await this.pool.list('rooms'));
     });
+  }
+
+  /** Exact retained sources, including ones not in the ordinary room view. */
+  retainedRoomLeases(): Promise<RoomLease[]> {
+    return this.run(async () =>
+      (await this.pool.list('rooms')).map(storedRoomLease)
+    );
   }
 
   tenants(): Promise<string[]> {

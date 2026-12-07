@@ -5,6 +5,8 @@ import { validRoomId } from '#engine/room/identity.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
+import { currentGeneration } from '#engine/store/generation.ts';
+import { roomProjectionSources } from '#engine/store/projection-sources.ts';
 import { setRankedVisibility } from './directory-rank.ts';
 
 export type DirectoryFacts = {
@@ -21,10 +23,15 @@ export type DirectoryFacts = {
  * projected source cut. Inventory never opens unrelated room files, so a room
  * failure cannot hold directory or policy replication behind its own stream. */
 export async function publishedRoomScopes(conn: Conn) {
-  return (await conn.query(
-    "SELECT DISTINCT f.room,w.position FROM feed f JOIN watermarks w ON w.source='room:' || f.room ORDER BY f.room",
-  ))
-    .map((row) => ({ id: String(row.room), cut: Number(row.position) }));
+  const generation = currentGeneration(conn);
+  const cuts = new Map((await conn.query(
+    'SELECT DISTINCT f.room,w.position FROM feed f JOIN watermarks w ON w.source=? || f.room ORDER BY f.room',
+    [roomProjectionSources.room.prefix],
+  )).map((row) => [String(row.room), Number(row.position)]));
+  return generation.projectedRooms([...cuts.keys()]).map((lease) => ({
+    id: lease.roomId,
+    cut: cuts.get(lease.projectionId)!,
+  }));
 }
 
 function bad(): never {

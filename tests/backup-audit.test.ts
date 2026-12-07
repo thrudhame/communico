@@ -440,6 +440,11 @@ Deno.test('backup audit: every room cursor uses the captured cut and startup cle
   const f = await fixture();
   try {
     const server = await f.app.store.server();
+    assertEquals(await f.app.store.retainedRoomLeases(), [{
+      roomId: f.room,
+      fileId: f.room,
+      projectionId: f.room,
+    }]);
     for (const { prefix } of Object.values(roomProjectionSources)) {
       await server.execute(
         'INSERT INTO watermarks VALUES(?,999999) ON CONFLICT(source) DO UPDATE SET position=999999',

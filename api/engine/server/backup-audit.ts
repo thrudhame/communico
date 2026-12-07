@@ -10,8 +10,10 @@ import {
 import type { Manifest } from '#engine/backup/manifest.ts';
 import { receiptMembership } from '#engine/server/receipt-frontier.ts';
 import { registerJson } from '#engine/facade/registers.ts';
+import { storedRoomLease } from '#engine/store/generation.ts';
 import {
   roomProjectionSources,
+  roomSource,
   tenantProjectionSources,
   tenantSource,
 } from '#engine/store/projection-sources.ts';
@@ -213,7 +215,7 @@ export async function auditServer(
         );
         const [mark] = await db.query(
           'SELECT position FROM watermarks WHERE source=?',
-          ['room:' + room.id],
+          [roomSource('room', storedRoomLease(room.id!))],
         );
         if (Number(state.completed_through) > Number(mark?.position ?? 0)) {
           auditFailure('completion progress past publication');
