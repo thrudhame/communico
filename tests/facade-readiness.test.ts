@@ -4,6 +4,7 @@ import {
   ReplicaCutPending,
   ReplicaReadiness,
 } from '#engine/facade/readiness.ts';
+import { bounded } from './helpers/server-process.ts';
 
 const pairing = 'pair';
 const stream = 'room:target';
@@ -77,7 +78,7 @@ Deno.test('PAIR503: a cut discovered by a stale refusal is rechecked before reje
   assertEquals(result, 'applied');
 });
 
-Deno.test('PAIR503: a refusal subscribes to its alternative cuts even without an observer', async () => {
+Deno.test('PAIR503: a refusal subscribes to its alternative cuts even without an observer', async function waitForAlternativeCut() {
   const armed = Promise.withResolvers<void>();
   const clock = new AbortController();
   const alternate = 'device-publication:target';
@@ -85,6 +86,7 @@ Deno.test('PAIR503: a refusal subscribes to its alternative cuts even without an
   const readiness = new ReplicaReadiness({
     canDeliver: () => true,
     onDeliveryLoss: () => {
+      // The waiter registers refusal prerequisites before the delivery hook.
       armed.resolve();
       return () => {};
     },
@@ -97,15 +99,21 @@ Deno.test('PAIR503: a refusal subscribes to its alternative cuts even without an
       after: 0,
     }]]);
   }, clock.signal);
-  await armed.promise;
-  applied = true;
-  readiness.applied(pairing, alternate);
-  // The signal fires after the ordered continuation of the publication wake.
-  const cancel = setTimeout(() => clock.abort(), 0);
+  let cancel: ReturnType<typeof setTimeout> | undefined;
   try {
+    assertEquals(
+      await bounded(Promise.race([armed.promise, waiting])),
+      undefined,
+    );
+    applied = true;
+    readiness.applied(pairing, alternate);
+    // Preserve the cancellation guard after the ordered publication wake.
+    cancel = setTimeout(() => clock.abort(), 0);
     assertEquals(await waiting, 'applied');
   } finally {
     clearTimeout(cancel);
+    clock.abort();
+    await waiting.catch(() => {});
   }
 });
 

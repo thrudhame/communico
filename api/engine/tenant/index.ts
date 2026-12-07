@@ -483,6 +483,11 @@ function bind(
         owner: string,
         ids: readonly number[],
       ) => e2ee.replacementDeviceCut(conn, localpart, owner, ids),
+      deviceCutPublications: (
+        localpart: string,
+        cut: { streamId: number; through: number },
+        ids: readonly number[],
+      ) => e2ee.deviceCutPublications(conn, localpart, cut, ids),
     },
     erasure: {
       mark: (localpart: string, cuts: Record<string, ErasureCut>) =>

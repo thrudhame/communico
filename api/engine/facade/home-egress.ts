@@ -16,9 +16,13 @@ import {
   type DeviceCutReset,
   type Dispatch,
   type EduAdmission,
+  pendingDeviceChanges,
   retireUngrantableBatch,
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
+import { projectDeviceChangesThrough } from '#engine/server/project-tenant.ts';
+import type { Store } from '#engine/store/index.ts';
+import type { Tenant } from '#engine/tenant/index.ts';
 import type { Journal } from './journal.ts';
 import type { Pairings } from './pairing.ts';
 import {
@@ -43,7 +47,52 @@ type PrepareDeviceReset = (
   pairing: string,
   user: string,
   ids: readonly number[],
-) => Promise<{ streamId: number; replaced: number[] } | null>;
+  destination: string,
+) => Promise<
+  {
+    streamId: number;
+    replaced: number[];
+    coveredSources: readonly string[];
+  } | null
+>;
+
+export async function prepareHomeDeviceReset(
+  store: Store,
+  tenant: Tenant,
+  user: string,
+  ids: readonly number[],
+  destination: string,
+) {
+  const { localpart, server } = splitId(user);
+  if (!user.startsWith('@') || !localpart || server !== tenant.serverName) {
+    return null;
+  }
+  const cut = await tenant.tx(function captureDeviceCut(tx) {
+    return tx.e2ee.replacementDeviceCut(localpart, user, ids);
+  });
+  if (!cut) return null;
+  // Project through the snapshot's capture before taking candidates; the
+  // normal watermark prevents covered work from being enqueued after retirement.
+  await projectDeviceChangesThrough(store, server, cut.through);
+  const pending = await pendingDeviceChanges(
+    await store.server(),
+    user,
+    destination,
+  );
+  const covered = new Set(
+    await tenant.tx(function proveCoveredChanges(tx) {
+      return tx.e2ee.deviceCutPublications(
+        localpart,
+        cut,
+        pending.map(({ streamId }) => streamId),
+      );
+    }, { readOnly: true }),
+  );
+  const coveredSources = pending.filter(function coveredChange(change) {
+    return covered.has(change.streamId);
+  }).map(({ source }) => source);
+  return { streamId: cut.streamId, replaced: cut.replaced, coveredSources };
+}
 
 function offeredPublications(edus: unknown) {
   const offered = new Map<string, Map<number, Record<string, unknown>[]>>();
@@ -67,9 +116,10 @@ async function prepareOptionalDeviceReset(
   pairing: string,
   user: string,
   ids: readonly number[],
+  destination: string,
 ) {
   try {
-    return await prepare(pairing, user, ids);
+    return await prepare(pairing, user, ids, destination);
   } catch (error) {
     if (
       !(error instanceof MatrixError &&
@@ -139,7 +189,12 @@ export class HomeEgress {
         'never-granted outcome names a different device stream',
       );
     }
-    const resets = await this.deviceResets(pairing, subjects, offered);
+    const resets = await this.deviceResets(
+      pairing,
+      subjects,
+      offered,
+      envelope.destination,
+    );
     await this.db.tx(async (conn) => {
       // The exact batch and the per-subject deferral move together. A crash
       // before this transaction merely replays the same retained result.
@@ -169,6 +224,7 @@ export class HomeEgress {
     pairing: string,
     subjects: Set<string>,
     offered: ReturnType<typeof offeredPublications>,
+    destination: string,
   ): Promise<DeviceCutReset[]> {
     if (!this.prepareDeviceReset) return [];
     const resets: DeviceCutReset[] = [];
@@ -179,11 +235,13 @@ export class HomeEgress {
         pairing,
         user,
         [...updates.keys()],
+        destination,
       );
       if (!cut) continue;
       resets.push({
         user,
         streamId: cut.streamId,
+        coveredSources: cut.coveredSources,
         replaced: cut.replaced.flatMap(function offeredPayloads(id) {
           return updates.get(id) ?? [];
         }),

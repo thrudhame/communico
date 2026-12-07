@@ -32,18 +32,55 @@ export class UnattemptedBatch extends Error {}
 
 const DEVICE_CUT_RESET = 'device-cut-reset:';
 
-function selectDevicePrefix(edu: ReliableEdu, selected: Map<string, boolean>) {
+function deviceUpdateSubject(edu: ReliableEdu): string | undefined {
   const user = edu.content.user_id;
-  if (edu.edu_type !== 'm.device_list_update' || typeof user !== 'string') {
+  if (edu.edu_type === 'm.device_list_update' && typeof user === 'string') {
+    return user;
+  }
+}
+
+/** A cut reset stands on its own for its subject. Keep looking for other
+ * work, but do not offer this subject's suffix to admission in this batch. */
+class DevicePrefixes {
+  readonly #closed = new Set<string>();
+  readonly #selected = new Set<string>();
+
+  blocks(subject: string | undefined): boolean {
+    return subject !== undefined && this.#closed.has(subject);
+  }
+
+  select(subject: string | undefined, source: string): boolean {
+    if (subject === undefined) return true;
+    if (source.startsWith(DEVICE_CUT_RESET)) {
+      this.#closed.add(subject);
+      return !this.#selected.has(subject);
+    }
+    this.#selected.add(subject);
     return true;
   }
-  const earlier = selected.get(user);
-  if (earlier === true) return false;
-  const reset = edu.source.startsWith(DEVICE_CUT_RESET);
-  selected.set(user, reset);
-  // End this user's selection at the reset. It must stand on its own for
-  // this user, regardless of which other subjects are ready in this envelope.
-  return !reset || earlier === undefined;
+
+  page(
+    db: Database,
+    destination: string,
+    after: number,
+    through: number,
+    limit: number,
+  ) {
+    const subjectFilter = this.#closed.size
+      ? "AND NOT (edu_type='m.device_list_update' AND COALESCE(json_extract(payload,'$.user_id') IN (SELECT value FROM json_each(?)),0)) "
+      : '';
+    return db.query(
+      "SELECT source,edu_type,payload,enqueue_pos FROM edu_outbox WHERE destination=? AND state='pending' AND enqueue_pos>? AND enqueue_pos<=? " +
+        subjectFilter + 'ORDER BY enqueue_pos LIMIT ?',
+      [
+        destination,
+        after,
+        through,
+        ...(subjectFilter ? [JSON.stringify([...this.#closed])] : []),
+        limit,
+      ],
+    );
+  }
 }
 
 export async function enqueueEdu(
@@ -79,7 +116,7 @@ export async function pendingEdus(
 ): Promise<ReliableEdu[]> {
   const ready: ReliableEdu[] = [];
   const deferred = new Set<string>();
-  const devicePrefixes = new Map<string, boolean>();
+  const devicePrefixes = new DevicePrefixes();
   // Bound one scan to the work already visible here. Wakes latch concurrent
   // appends, even when every row in this scan was deferred.
   const through = Number(
@@ -90,9 +127,12 @@ export async function pendingEdus(
   );
   let after = 0;
   while (ready.length < limit) {
-    const page = await server.query(
-      "SELECT source,edu_type,payload,enqueue_pos FROM edu_outbox WHERE destination=? AND state='pending' AND enqueue_pos>? AND enqueue_pos<=? ORDER BY enqueue_pos LIMIT ?",
-      [destination, after, through, limit],
+    const page = await devicePrefixes.page(
+      server,
+      destination,
+      after,
+      through,
+      limit,
     );
     for (const row of page) {
       const edu = {
@@ -100,6 +140,8 @@ export async function pendingEdus(
         edu_type: String(row.edu_type),
         content: JSON.parse(String(row.payload)),
       };
+      const subject = deviceUpdateSubject(edu);
+      if (devicePrefixes.blocks(subject)) continue;
       const dependency = admission?.(edu);
       if (dependency) {
         if (deferred.has(dependency.stream)) continue;
@@ -108,7 +150,7 @@ export async function pendingEdus(
           continue;
         }
       }
-      if (!selectDevicePrefix(edu, devicePrefixes)) continue;
+      if (!devicePrefixes.select(subject, edu.source)) continue;
       ready.push(edu);
       if (ready.length === limit) return ready;
     }
@@ -211,10 +253,26 @@ export type DeviceCutReset = {
   user: string;
   streamId: number;
   replaced: readonly Record<string, unknown>[];
+  coveredSources: readonly string[];
 };
 
-/** Transfer only the pending source rows belonging to the refused bytes to
- * an equivalent snapshot invalidation. Neither refusal nor transfer records
+/** Select only ordinary projected updates, not subscription/restore resets. */
+export async function pendingDeviceChanges(
+  db: Database,
+  user: string,
+  destination: string,
+): Promise<{ source: string; streamId: number }[]> {
+  const rows = await db.query(
+    "SELECT p.source,p.stream_id FROM device_publications p JOIN edu_outbox e ON e.destination=p.destination AND e.source=p.source WHERE p.subject=? AND p.destination=? AND p.source LIKE 'device-change:%' AND e.edu_type='m.device_list_update' AND e.state='pending'",
+    [user, destination],
+  );
+  return rows.map(function pendingPublication(row) {
+    return { source: String(row.source), streamId: Number(row.stream_id) };
+  });
+}
+
+/** Transfer the refused bytes and exactly covered pending work to an
+ * equivalent snapshot invalidation. Neither refusal nor transfer records
  * success or advances a subscription. Other destinations are not consulted. */
 async function requeueDeviceSnapshots(
   tx: Conn,
@@ -226,7 +284,7 @@ async function requeueDeviceSnapshots(
     "SELECT e.source,e.payload FROM federation_batches b JOIN json_each(b.edu_sources) s JOIN edu_outbox e ON e.destination=b.destination AND e.source=s.value WHERE b.destination=? AND b.txn_id=? AND b.body=? AND e.edu_type='m.device_list_update' AND e.state='pending' ORDER BY e.enqueue_pos",
     [destination, txnId, body],
   );
-  for (const { user, streamId, replaced } of resets) {
+  for (const { user, streamId, replaced, coveredSources } of resets) {
     const bytes = new Set(replaced.map(canonicalJson));
     const matching = rows.filter((row) =>
       bytes.has(canonicalJson(JSON.parse(String(row.payload))))
@@ -250,12 +308,13 @@ async function requeueDeviceSnapshots(
         destination,
       ],
     );
-    for (const row of rest) {
-      await tx.execute(
-        'DELETE FROM edu_outbox WHERE source=? AND destination=?',
-        [row.source, destination],
-      );
-    }
+    await tx.execute(
+      "DELETE FROM edu_outbox WHERE destination=? AND state='pending' AND edu_type='m.device_list_update' AND source IN (SELECT value FROM json_each(?))",
+      [
+        destination,
+        JSON.stringify([...rest.map((row) => row.source), ...coveredSources]),
+      ],
+    );
   }
 }
 

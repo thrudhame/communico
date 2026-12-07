@@ -14,9 +14,8 @@ import { Pairings } from './pairing.ts';
 import { RoomReplicas, startRoomExports } from './replication.ts';
 import { startPublicExports } from './public.ts';
 import { startDirectoryExports } from './directory.ts';
-import { splitId } from '#engine/ids.ts';
 import { HomeIngress } from './drain.ts';
-import { HomeEgress } from './home-egress.ts';
+import { HomeEgress, prepareHomeDeviceReset } from './home-egress.ts';
 import { dispatchBatch } from '#engine/federation/sender.ts';
 import { transactionDependencies } from '#engine/federation/dependencies.ts';
 import {
@@ -172,15 +171,16 @@ export async function startHomeLinks(
     pairing: string,
     user: string,
     ids: readonly number[],
+    destination: string,
   ) {
-    const { localpart, server } = splitId(user);
-    if (
-      settings.phase !== 'f2' || !user.startsWith('@') || !localpart ||
-      server !== app.tenant.serverName
-    ) return null;
-    const reset = await app.tenant.tx(function captureDeviceCut(tx) {
-      return tx.e2ee.replacementDeviceCut(localpart, user, ids);
-    });
+    if (settings.phase !== 'f2') return null;
+    const reset = await prepareHomeDeviceReset(
+      app.store,
+      app.tenant,
+      user,
+      ids,
+      destination,
+    );
     if (reset) keyExports.get(pairing)?.wake();
     return reset;
   }

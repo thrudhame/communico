@@ -522,6 +522,24 @@ export async function coversDevicePublication(
   )).length > 0;
 }
 
+/** A replacement can cover known wire facts with material in its captured
+ * projection prefix. An edge alone or a fact applied later is not proof. */
+export async function deviceCutPublications(
+  conn: Conn,
+  localpart: string,
+  cut: { streamId: number; through: number },
+  ids: readonly number[],
+): Promise<number[]> {
+  if (!ids.length) return [];
+  const rows = await conn.query(
+    "WITH RECURSIVE ancestors(id) AS (SELECT ? UNION SELECT p.previous_id FROM device_stream_predecessors p JOIN ancestors a ON p.stream_id=a.id WHERE p.localpart=?) SELECT DISTINCT c.stream_id AS id FROM e2ee_changes c JOIN ancestors a ON a.id=c.stream_id JOIN device_stream_publications p ON p.localpart=c.localpart AND p.stream_id=a.id WHERE c.localpart=? AND c.pos<=? AND json_extract(c.payload,'$.wire.streamId')=a.id AND a.id IN (SELECT value FROM json_each(?))",
+    [cut.streamId, localpart, localpart, cut.through, JSON.stringify(ids)],
+  );
+  return rows.map(function publicationId(row) {
+    return Number(row.id);
+  });
+}
+
 async function appliedDevicePublication(
   conn: Conn,
   localpart: string,
@@ -562,7 +580,7 @@ export async function replacementDeviceCut(
   localpart: string,
   owner: string,
   ids: readonly number[],
-): Promise<{ streamId: number; replaced: number[] } | null> {
+): Promise<{ streamId: number; replaced: number[]; through: number } | null> {
   const replaced: number[] = [];
   for (const id of ids) {
     if (id === 0) continue;
@@ -578,7 +596,12 @@ export async function replacementDeviceCut(
     !await allocateDeviceWire(conn, localpart, 0)
   ) return null;
   const snapshot = await deviceSnapshot(conn, localpart, owner, config().e2ee);
-  return { streamId: Number(snapshot.stream_id), replaced };
+  const [change] = await conn.query('SELECT MAX(pos) AS pos FROM e2ee_changes');
+  return {
+    streamId: Number(snapshot.stream_id),
+    replaced,
+    through: Number(change.pos ?? 0),
+  };
 }
 
 /** Shared consuming primitive for C-S and federation; empty means exhaustion. */

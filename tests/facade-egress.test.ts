@@ -23,7 +23,10 @@ import {
 } from '#engine/facade/egress.ts';
 import { LINK_CAPABILITIES, LINK_SUPPORTED } from '#engine/facade/protocol.ts';
 import type { Database } from '#engine/store/db.ts';
-import { HomeEgress } from '#engine/facade/home-egress.ts';
+import {
+  HomeEgress,
+  prepareHomeDeviceReset,
+} from '#engine/facade/home-egress.ts';
 import type { Dispatch } from '#engine/server/delivery.ts';
 import {
   dispatchBatch,
@@ -46,6 +49,12 @@ import { startFakeServer } from './federation/fake-server.ts';
 import { fixture as f2Fixture } from './support/facade-device-link-fixture.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { StoragePressureError } from '#engine/store/pressure.ts';
+import { deviceDelta, remoteDeviceSnapshot } from '#engine/e2ee-remote.ts';
+import {
+  acceptDeviceDelta,
+  installDeviceSnapshot,
+  recoveryCut,
+} from '#engine/server/remote-devices.ts';
 
 function localDispatch(owner: EgressOwner): Dispatch {
   const dispatch = Reflect.get(owner, 'dispatchLocal');
@@ -59,7 +68,9 @@ function localDispatch(owner: EgressOwner): Dispatch {
 
 Deno.test('home egress requeues a never-granted serial device delta as a proved F2 reset', async function requeueSerialDelta() {
   const f = await f2Fixture(true, 2);
+  let remote: Awaited<ReturnType<typeof f.open>> | undefined;
   try {
+    remote = await f.open('remote');
     const user = '@alice:logical.test', destination = 'remote.test';
     const homeDb = await f.home.server();
     await homeDb.execute(
@@ -123,6 +134,14 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
       'frozen-before-f2',
       await pendingEdus(homeDb, destination, 10),
     );
+    await updateDeviceName(f.ht, 'alice', 'LAN', 'covered update');
+    await projectTenant(f.home, 'logical.test');
+    const covered = (await pendingEdus(homeDb, destination, 10)).at(-1)!;
+    assertEquals(covered.content.device_display_name, 'covered update');
+    assert(!original.sources.includes(covered.source));
+    // This ancestor is durable on the tenant but the server projector has not
+    // reached it yet. It must not reappear in the queue behind the reset.
+    await updateDeviceName(f.ht, 'alice', 'LAN', 'covered projection lag');
     const sent: EgressEnvelope[] = [];
     const owner = new EgressOwner(await f.edge.server(), f.fp, (envelope) => {
       sent.push({ ...envelope, mode: 'facade' });
@@ -148,8 +167,8 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
       },
       () => {},
       () => true,
-      (_pairing, owner, ids) =>
-        f.ht.tx((tx) => tx.e2ee.replacementDeviceCut('alice', owner, ids)),
+      (_pairing, owner, ids, destination) =>
+        prepareHomeDeviceReset(f.home, f.ht, owner, ids, destination),
     );
     const limits = { maxItems: 100, maxBytes: 1000000 };
     const stream = {
@@ -298,6 +317,39 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
     await pump(replacement);
     assertEquals(await home.dispatch(replacement), { pdus: {} });
     await homeDb.tx((tx) => completeBatch(tx, destination, replacement));
+    const peer = await remote.server(), keyLimits = config().e2ee;
+    const snapshot = remoteDeviceSnapshot(
+      await f.ht.tx((tx) => tx.e2ee.snapshot('alice', user, keyLimits)),
+      user,
+      keyLimits,
+    );
+    assertEquals(snapshot.stream, String(reset.content.stream_id));
+    await acceptDeviceDelta(
+      peer,
+      deviceDelta(reset.content, keyLimits),
+      keyLimits,
+    );
+    const cut = await recoveryCut(peer, user);
+    assert(cut);
+    assert(await installDeviceSnapshot(peer, cut, snapshot, keyLimits));
+    await projectTenant(f.home, 'logical.test');
+    // Deliver whatever the sender would select next. Before the fix a covered
+    // delta invalidates the installed snapshot and the same cut cannot recover.
+    for (const edu of await pendingEdus(homeDb, destination, 10)) {
+      await acceptDeviceDelta(
+        peer,
+        deviceDelta(edu.content, keyLimits),
+        keyLimits,
+      );
+    }
+    const stalled = await recoveryCut(peer, user);
+    if (stalled) {
+      assert(
+        await installDeviceSnapshot(peer, stalled, snapshot, keyLimits),
+        'a queued update already represented in the reset stranded the peer on the same snapshot',
+      );
+    }
+    assertEquals(await recoveryCut(peer, user), null);
     assertEquals(
       sent.map(({ destination, txnId, body }) => ({
         destination,
@@ -308,8 +360,26 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
     );
     assertEquals(await pendingEdus(homeDb, destination, 10), []);
     assertEquals(await pendingEdus(homeDb, 'other.test', 10), [legacy]);
+    await updateDeviceName(f.ht, 'alice', 'LAN', 'outside replacement cut');
+    await projectTenant(f.home, 'logical.test');
+    const suffix = await pendingEdus(homeDb, destination, 10);
+    assertEquals(suffix.map(({ content }) => content.device_display_name), [
+      'outside replacement cut',
+    ]);
+    for (const edu of suffix) {
+      await acceptDeviceDelta(
+        peer,
+        deviceDelta(edu.content, keyLimits),
+        keyLimits,
+      );
+    }
+    assertEquals(await recoveryCut(peer, user), null);
   } finally {
-    await f.close();
+    try {
+      await remote?.close();
+    } finally {
+      await f.close();
+    }
   }
 });
 
@@ -321,7 +391,9 @@ Deno.test('a refused device cut reset is selected before a later same-subject up
     const user = '@alice:logical.test';
     const kind = 'm.device_list_update';
     const legacy = { user_id: user, device_id: 'DEVICE', stream_id: 7 };
-    const later = { user_id: user, device_id: 'DEVICE', stream_id: 12 };
+    const later = [12, 13, 14].map(function suffixUpdate(stream_id) {
+      return { user_id: user, device_id: 'DEVICE', stream_id };
+    });
     await db.tx((tx) => enqueueEdu(tx, 'legacy', destination, kind, legacy));
     const batch = {
       destination,
@@ -332,17 +404,35 @@ Deno.test('a refused device cut reset is selected before a later same-subject up
     };
     assert(await freezeBatch(db, destination, batch));
     await db.tx(async function queueSuffix(tx) {
-      await enqueueEdu(tx, 'later', destination, kind, later);
+      for (const content of later) {
+        await enqueueEdu(
+          tx,
+          `later:${content.stream_id}`,
+          destination,
+          kind,
+          content,
+        );
+      }
       await enqueueEdu(tx, 'message', destination, 'm.direct_to_device', {});
     });
     assert(
       await db.tx((tx) =>
         retireUngrantableBatch(tx, batch, [
-          { user, streamId: 11, replaced: [legacy] },
+          { user, streamId: 11, replaced: [legacy], coveredSources: [] },
         ])
       ),
     );
-    const first = await pendingEdus(db, destination, 10);
+    const consulted: string[] = [];
+    const first = await pendingEdus(
+      db,
+      destination,
+      2,
+      function inspectAdmission(edu) {
+        consulted.push(edu.source);
+        return null;
+      },
+    );
+    assertEquals(consulted, first.map(({ source }) => source));
     assertEquals(first.map((edu) => edu.edu_type), [
       kind,
       'm.direct_to_device',
@@ -362,9 +452,16 @@ Deno.test('a refused device cut reset is selected before a later same-subject up
     };
     assert(await freezeBatch(db, destination, selected));
     await db.tx((tx) => completeBatch(tx, destination, selected));
-    assertEquals(await pendingEdus(db, destination, 10), [
-      { source: 'later', edu_type: kind, content: later },
-    ]);
+    assertEquals(
+      await pendingEdus(db, destination, 10),
+      later.map(function pendingSuffix(content) {
+        return {
+          source: `later:${content.stream_id}`,
+          edu_type: kind,
+          content,
+        };
+      }),
+    );
   } finally {
     await f.close();
   }
