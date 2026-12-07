@@ -2,6 +2,7 @@
 // the durable grant, not the most recent socket or an untrusted hello.
 import { canonicalJson } from '#engine/canonical.ts';
 import type { KeyDoc } from '#engine/federation/keys.ts';
+import { currentGeneration } from '#engine/store/generation.ts';
 import type {
   Acknowledgement,
   Heads,
@@ -141,6 +142,7 @@ export async function openJournalClient(
 }
 
 export class JournalClient {
+  readonly placement;
   private activityRequest?: string;
   #domainReaderVersion?: DomainReaderVersion;
   #deviceFallback = false;
@@ -171,7 +173,14 @@ export class JournalClient {
     private readonly authorized: () => Promise<void>,
     private readonly managedBinding?: TlsBinding,
     private readonly readers: readonly Capability[] = LINK_SUPPORTED,
-  ) {}
+  ) {
+    this.placement = currentGeneration(peer).linkPlacement({
+      side: 'home',
+      pairing: peer.pairing,
+      node: peer.node,
+      nodeIncarnation: peer.incarnation,
+    });
+  }
 
   private envelope() {
     return {

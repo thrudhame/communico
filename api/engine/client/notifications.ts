@@ -5,6 +5,7 @@ import { renderEvent, renderInviteNotification } from './render.ts';
 import { notificationHistoryCutoff } from '#engine/server/notification-history.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import { visiblePrejoin } from '#engine/server/prejoin.ts';
+import { currentGeneration } from '#engine/store/generation.ts';
 import { completionAudience, roomCompletion } from './completion.ts';
 import { bindPaginationToken, localPaginationToken } from './positions.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
@@ -71,8 +72,10 @@ export async function notificationsFor(
       : await renderEvent(room, eventId, viewer, { omitRoomId: true });
     if (event === null) {
       const invite = (await app.server.query(
-        `SELECT event_json,invite_room_state FROM prejoin_memberships p WHERE room_id=? AND user_id=? AND event_id=? AND status='pending' AND kind='invite' AND ${
-          visiblePrejoin('p')
+        `SELECT event_json,invite_room_state FROM ${
+          currentGeneration(app.server).server.prejoin
+        } p WHERE room_id=? AND user_id=? AND event_id=? AND status='pending' AND kind='invite' AND ${
+          visiblePrejoin(app.server, 'p')
         }`,
         [roomId, userId, eventId],
       ))[0];

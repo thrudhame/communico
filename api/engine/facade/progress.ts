@@ -1,6 +1,7 @@
 // Read-only operator projection. Never invoke an exporter to inspect lag: some
 // snapshot source cuts are allocated by export itself, not by client acceptance.
 import type { Conn } from '#engine/store/db.ts';
+import { currentGeneration } from '#engine/store/generation.ts';
 import type { Store } from '#engine/store/index.ts';
 import { openRoom } from '#engine/room/index.ts';
 import { publicInventory } from '#engine/tenant/public-replica.ts';
@@ -54,24 +55,32 @@ export async function replicationProgress(
     }
   }
   const streams = await (await store.server()).tx(async (conn) => {
+    const generation = currentGeneration(conn);
+    const { publicationDomain, facadeNode, pairings } = generation.server;
     // OOB heads belong to the current local source, not retained foreign or
     // historical operations. Bind the capture to its current transport too.
     for (
       const row of await conn.query(
         'WITH local_identity AS (' + (role === 'home'
-          ? 'SELECT node,incarnation FROM publication_domain WHERE singleton=1'
-          : 'SELECT node_id AS node,incarnation FROM facade_node WHERE singleton=1') +
-          ") SELECT o.stream AS scope,MAX(o.sequence) AS cut,p.node,p.incarnation,b.id FROM domain_operations o JOIN local_identity p ON o.source=p.node AND o.incarnation=p.incarnation JOIN facade_pairings b ON b.side=? AND b.state='paired' WHERE o.kind='membership' GROUP BY o.stream,p.node,p.incarnation,b.id",
+          ? `SELECT node,incarnation FROM ${publicationDomain} WHERE singleton=1`
+          : `SELECT node_id AS node,incarnation FROM ${facadeNode} WHERE singleton=1`) +
+          `) SELECT o.stream AS scope,MAX(o.sequence) AS cut,p.node,p.incarnation,b.id,b.node AS peer FROM domain_operations o JOIN local_identity p ON o.source=p.node AND o.incarnation=p.incarnation JOIN ${pairings} b ON b.side=? AND b.state='paired' WHERE o.kind='membership' GROUP BY o.stream,p.node,p.incarnation,b.id`,
         [role],
       )
     ) {
       const scope = String(row.scope);
       if (selected(scope)) {
+        const { outbound } = generation.linkPlacement({
+          side: role,
+          pairing: String(row.id),
+          node: String(role === 'home' ? row.peer : row.node),
+          nodeIncarnation: String(row.incarnation),
+        });
         sources.push({
           scope,
           cut: Number(row.cut),
           source: String(row.node),
-          incarnation: String(role === 'home' ? row.id : row.incarnation),
+          incarnation: outbound.incarnation,
         });
       }
     }

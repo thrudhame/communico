@@ -94,7 +94,7 @@ Deno.test('sync relevance: seeks past the cut without walking retained feed hist
            SELECT f.seq FROM feed f JOIN memberships m ON m.room=f.room WHERE m.user=?
            UNION ALL SELECT seq FROM prejoin_memberships p WHERE user_id=?
            AND status NOT IN ('attempting','failed-attempt') AND ${
-            visiblePrejoin('p')
+            visiblePrejoin(db, 'p')
           })`,
           [user, user],
         );

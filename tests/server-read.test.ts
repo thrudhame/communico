@@ -22,6 +22,7 @@ import {
   roomsFor,
   SEARCH_KEYS,
   searchCandidates,
+  slidingListSnapshot,
 } from '#engine/server/read.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { installServerHooks } from '#engine/server/startup.ts';
@@ -55,6 +56,31 @@ async function withStore(
     await Deno.remove(dir, { recursive: true });
   }
 }
+
+Deno.test('read: a newer prejoin invite wins until the room projection catches up', async () => {
+  await withStore(async (_store, server) => {
+    const room = '!pending:test';
+    const user = '@alice:test';
+    await server.execute(
+      "INSERT INTO memberships(user,room,membership,event,seq) VALUES(?,?,'leave','$leave',1)",
+      [user, room],
+    );
+    await server.execute(
+      "INSERT INTO prejoin_memberships(room_id,user_id,event_id,room_version,event_json,invite_room_state,origin,received_ms,status,seq) VALUES(?,?,'$invite','11','{}','[]','test',0,'pending',2)",
+      [room, user],
+    );
+    const before = await slidingListSnapshot(server, user);
+    assertEquals(before.memberships, []);
+    assertEquals(before.prejoin.map((row) => row.event_id), ['$invite']);
+    await server.execute(
+      "UPDATE memberships SET membership='join',event='$join',seq=2 WHERE room=? AND user=?",
+      [room, user],
+    );
+    const after = await slidingListSnapshot(server, user);
+    assertEquals(after.memberships.map((row) => row.membership), ['join']);
+    assertEquals(after.prejoin, []);
+  });
+});
 
 Deno.test('read: the feed window and its maximum', async () => {
   await withStore(async (store, server) => {

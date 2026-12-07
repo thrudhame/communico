@@ -20,7 +20,9 @@ import {
 
 async function authority(conn: Pick<Conn, 'query'>, pairing?: string) {
   const [row] = await conn.query(
-    'SELECT c.signed_json,p.node FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision CROSS JOIN publication_domain p WHERE p.singleton=1 AND (? IS NULL OR a.pairing=?)',
+    `SELECT c.signed_json,p.node FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision CROSS JOIN ${
+      currentGeneration(conn).server.publicationDomain
+    } p WHERE p.singleton=1 AND (? IS NULL OR a.pairing=?)`,
     [pairing ?? null, pairing ?? null],
   );
   if (!row) return null;
@@ -167,3 +169,4 @@ export async function acceptPresenceStatus(
     available: winner !== null,
   };
 }
+import { currentGeneration } from '#engine/store/generation.ts';

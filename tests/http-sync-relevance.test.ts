@@ -45,7 +45,7 @@ suite.test('indexed relevance preserves the complete incremental response', asyn
            SELECT f.seq FROM feed f JOIN memberships m ON m.room=f.room WHERE m.user=?
            UNION ALL SELECT seq FROM prejoin_memberships p WHERE user_id=?
            AND status NOT IN ('attempting','failed-attempt') AND ${
-            visiblePrejoin('p')
+            visiblePrejoin(app.server, 'p')
           })`,
           [values![0], values![0]],
         );

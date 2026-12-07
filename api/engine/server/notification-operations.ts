@@ -45,7 +45,9 @@ function key(value: Pick<SavedNotification, 'user' | 'room' | 'event'>) {
 
 export async function notificationAuthority(conn: Pick<Conn, 'query'>) {
   const [row] = await conn.query(
-    'SELECT c.signed_json,p.node FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision CROSS JOIN publication_domain p WHERE p.singleton=1',
+    `SELECT c.signed_json,p.node FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision CROSS JOIN ${
+      currentGeneration(conn).server.publicationDomain
+    } p WHERE p.singleton=1`,
   );
   if (!row) return null;
   const body = JSON.parse(String(row.signed_json)).body;
@@ -279,3 +281,4 @@ export async function selectedNotificationOperation(
   return ready.find((op) => op.operationId === native?.operation_id) ??
     ready.filter((op) => op.source === 'home').at(-1) ?? ready.at(-1) ?? null;
 }
+import { currentGeneration } from '#engine/store/generation.ts';

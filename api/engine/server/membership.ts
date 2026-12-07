@@ -1,4 +1,5 @@
 import type { Conn, Database } from '#engine/store/db.ts';
+import { currentGeneration } from '#engine/store/generation.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { domainOf, localpartOf } from '#engine/ids.ts';
 import {
@@ -18,14 +19,15 @@ import type { LocalJoinObservation } from '#engine/room/hooks.ts';
 import { receivedFence } from '#engine/facade/journal.ts';
 
 async function authority(conn: Pick<Conn, 'query'>) {
+  const { publicationDomain } = currentGeneration(conn).server;
   const [row] = await conn.query(
-    'SELECT c.signed_json,p.node FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision CROSS JOIN publication_domain p WHERE p.singleton=1',
+    `SELECT c.signed_json,p.node FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision CROSS JOIN ${publicationDomain} p WHERE p.singleton=1`,
   );
   if (!row) {
     // Standalone home writes already have a boot-independent publication
     // identity. Enrollment later signs that same incarnation, not a new writer.
     const [home] = await conn.query(
-      "SELECT p.node,p.incarnation,r.server_name FROM publication_domain p JOIN runtime_identity r ON r.singleton=1 AND r.role='home' WHERE p.singleton=1",
+      `SELECT p.node,p.incarnation,r.server_name FROM ${publicationDomain} p JOIN runtime_identity r ON r.singleton=1 AND r.role='home' WHERE p.singleton=1`,
     );
     if (!home) return null;
     return {

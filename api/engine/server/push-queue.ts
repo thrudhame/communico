@@ -2,6 +2,7 @@
 // Queue lifetime never determines notification counts or listing membership.
 import type { Conn } from '#engine/store/db.ts';
 import { visiblePrejoin, visibleRoomMembership } from './prejoin.ts';
+import { currentGeneration } from '#engine/store/generation.ts';
 import {
   insertPublicationRows,
   reservePublicationCounter,
@@ -152,17 +153,18 @@ export async function cancelPushTarget(
 /** Joined-room notification totals include every thread. Invites contribute once
  * per pending invited room, independently of rule matches, without OOB/held dupes. */
 export async function badgeCount(tx: Conn, user: string): Promise<number> {
+  const { memberships, prejoin } = currentGeneration(tx).server;
   const joined = (await tx.query(
-    `SELECT COALESCE(SUM(n.unread),0) AS n FROM notification_counts n JOIN memberships m ON m.user=n.user AND m.room=n.room WHERE n.user=? AND m.membership='join' AND ${
-      visibleRoomMembership('m')
+    `SELECT COALESCE(SUM(n.unread),0) AS n FROM notification_counts n JOIN ${memberships} m ON m.user=n.user AND m.room=n.room WHERE n.user=? AND m.membership='join' AND ${
+      visibleRoomMembership(tx, 'm')
     }`,
     [user],
   ))[0];
   const invites = (await tx.query(
-    `SELECT COUNT(*) AS n FROM (SELECT room FROM memberships m WHERE user=? AND membership='invite' AND ${
-      visibleRoomMembership('m')
-    } UNION SELECT room_id FROM prejoin_memberships p WHERE user_id=? AND status='pending' AND kind='invite' AND ${
-      visiblePrejoin('p')
+    `SELECT COUNT(*) AS n FROM (SELECT room FROM ${memberships} m WHERE user=? AND membership='invite' AND ${
+      visibleRoomMembership(tx, 'm')
+    } UNION SELECT room_id FROM ${prejoin} p WHERE user_id=? AND status='pending' AND kind='invite' AND ${
+      visiblePrejoin(tx, 'p')
     })`,
     [user, user],
   ))[0];

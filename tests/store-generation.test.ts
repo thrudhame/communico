@@ -62,7 +62,7 @@ Deno.test('client consumers leave native publication SQL to the server owner', a
       if (!entry.isFile || !entry.name.endsWith('.ts')) continue;
       assertNotMatch(
         await Deno.readTextFile(new URL(entry.name, directory)),
-        /\b(?:FROM|JOIN)\s+(?:feed|event_index)\b/i,
+        /\b(?:FROM|JOIN)\s+(?:feed|event_index|memberships|prejoin_memberships|presence|presence_observations)\b/i,
         `${area}/${entry.name} must use the publication read owner`,
       );
     }

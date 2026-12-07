@@ -65,7 +65,7 @@ export async function relevantFeedChanged(
       currentGeneration(db).server.prejoin
     } p WHERE user_id=? AND seq>?
        AND status NOT IN ('attempting','failed-attempt') AND ${
-      visiblePrejoin('p')
+      visiblePrejoin(db, 'p')
     }
      ) AS changed`,
     [userId, since, userId, since],
@@ -279,7 +279,7 @@ export async function slidingListSnapshot(
   const eventCut = counters.get('events') ?? 0;
   const rows = await db.query(
     `${membershipSelect(db)}
-    WHERE m.user=? AND ${visibleRoomMembership('m')}`,
+    WHERE m.user=? AND ${visibleRoomMembership(db, 'm')}`,
     [userId],
   );
   const memberships = rows.map(membershipRowOf);
@@ -301,7 +301,7 @@ export async function slidingListSnapshot(
   )).map((r) => String(r.room_id)));
   const prejoin = await db.query(
     `SELECT * FROM ${currentGeneration(db).server.prejoin} p
-    WHERE user_id=? AND ${visiblePrejoin('p')} ORDER BY seq`,
+    WHERE user_id=? AND ${visiblePrejoin(db, 'p')} ORDER BY seq`,
     [userId],
   );
   return { counters, eventCut, memberships, activities, purgeable, prejoin };

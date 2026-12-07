@@ -40,6 +40,14 @@ Deno.test('typed client refuses forged response identity, stream ownership and m
     peer,
     () => Promise.resolve(),
   );
+  assertEquals(client.placement, {
+    inbound: {
+      peer: peer.node,
+      source: peer.node,
+      incarnation: peer.incarnation,
+    },
+    outbound: { source: 'home', incarnation: peer.pairing },
+  });
   assertEquals((await client.hello()).revision, 2);
   for (
     const patch of [

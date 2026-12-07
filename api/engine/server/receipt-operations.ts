@@ -158,7 +158,9 @@ export async function receiptOperations(conn: Conn, userId: string) {
 
 async function control(conn: Conn) {
   const [row] = await conn.query(
-    'SELECT c.signed_json,p.node FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision CROSS JOIN publication_domain p WHERE p.singleton=1',
+    `SELECT c.signed_json,p.node FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision CROSS JOIN ${
+      currentGeneration(conn).server.publicationDomain
+    } p WHERE p.singleton=1`,
   );
   if (!row) return null;
   const body = JSON.parse(String(row.signed_json)).body;
@@ -374,3 +376,4 @@ export async function pendingReceiptOperations(conn: Conn, roomId?: string) {
     roomId === undefined ? [] : [roomId],
   )).map(fromRow);
 }
+import { currentGeneration } from '#engine/store/generation.ts';

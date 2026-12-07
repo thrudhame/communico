@@ -40,6 +40,7 @@ import { FacadeMediaWants } from './media-wants.ts';
 import { ActivityExchange } from './activity.ts';
 import { NoticeHub } from './notices.ts';
 import { Pairings, pairingStatus } from './pairing.ts';
+import { currentGeneration } from '#engine/store/generation.ts';
 import { RoomReplicas, startRoomExports } from './replication.ts';
 import { replicationProgress } from './progress.ts';
 import { PublicReplicas } from './public.ts';
@@ -994,8 +995,10 @@ export async function openFacadeRuntime(
         !tenant || settings.phase !== 'f2' || !settings.replicatecredentials
       ) return false;
       await (await pairings()).active();
-      const rows = await (await store.tenant(identity.server)).query(
-        'SELECT 1 FROM account_auth_snapshots a JOIN credentials c ON c.localpart=a.localpart JOIN users u ON u.localpart=a.localpart WHERE a.credentials=1 AND u.deactivated=0 LIMIT 1',
+      const db = await store.tenant(identity.server);
+      const { accountSnapshots, users } = currentGeneration(db).tenant;
+      const rows = await db.query(
+        `SELECT 1 FROM ${accountSnapshots} a JOIN credentials c ON c.localpart=a.localpart JOIN ${users} u ON u.localpart=a.localpart WHERE a.credentials=1 AND u.deactivated=0 LIMIT 1`,
       );
       return rows.length !== 0;
     },

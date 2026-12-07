@@ -10,6 +10,7 @@ import { hierarchyResponse } from '#engine/federation/discovery-response.ts';
 import { recoverableUpstream } from '#engine/net/upstream-error.ts';
 import { joinedAllowedRoom } from '#engine/room/restricted.ts';
 import { membershipOf } from '#engine/server/read.ts';
+import { currentGeneration } from '#engine/store/generation.ts';
 import { resolveAlias } from './directory.ts';
 import { lookupRoom } from './room.ts';
 import { heldRoomSummary } from './summary.ts';
@@ -49,15 +50,16 @@ export async function summaryAccessible(
     ) return true;
     users.push(principal.user);
   } else {
+    const { memberships } = currentGeneration(app.server).server;
     const members = await app.server.query(
-      "SELECT user FROM memberships WHERE room=? AND membership IN ('join','invite')",
+      `SELECT user FROM ${memberships} WHERE room=? AND membership IN ('join','invite')`,
       [id],
     );
     if (
       members.some((row) => domainOf(String(row.user)) === principal.origin)
     ) return true;
     const joined = await app.server.query(
-      "SELECT DISTINCT user FROM memberships WHERE membership='join' AND substr(user,instr(user,':')+1)=?",
+      `SELECT DISTINCT user FROM ${memberships} WHERE membership='join' AND substr(user,instr(user,':')+1)=?`,
       [principal.origin],
     );
     users.push(

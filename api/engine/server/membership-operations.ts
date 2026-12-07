@@ -140,7 +140,9 @@ export async function recordMembershipOperation(
   userId: string,
 ) {
   const [control] = await conn.query(
-    'SELECT c.signed_json,p.node FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision CROSS JOIN publication_domain p WHERE p.singleton=1',
+    `SELECT c.signed_json,p.node FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision CROSS JOIN ${
+      currentGeneration(conn).server.publicationDomain
+    } p WHERE p.singleton=1`,
   );
   if (!control) return;
   const body = JSON.parse(String(control.signed_json)).body;
@@ -326,3 +328,4 @@ async function appendMembershipFact(
     payload,
   };
 }
+import { currentGeneration } from '#engine/store/generation.ts';

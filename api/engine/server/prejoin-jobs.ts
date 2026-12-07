@@ -5,6 +5,7 @@ import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import { nextEventSeq } from './stream.ts';
 import { visiblePrejoin } from './prejoin.ts';
+import { currentGeneration } from '#engine/store/generation.ts';
 import {
   appendMembershipSuccessor,
   type MembershipOperation,
@@ -154,7 +155,9 @@ export async function createPrejoinJob(
   if (await prejoinJob(conn, id)) return id;
   const [selected] = preparedSource === undefined
     ? await conn.query(
-      "SELECT o.* FROM domain_frontiers f JOIN domain_operations o ON o.operation_id=f.operation_id CROSS JOIN publication_domain p WHERE f.semantic_key=? AND o.kind='membership' AND o.source=p.node AND p.singleton=1",
+      `SELECT o.* FROM domain_frontiers f JOIN domain_operations o ON o.operation_id=f.operation_id CROSS JOIN ${
+        currentGeneration(conn).server.publicationDomain
+      } p WHERE f.semantic_key=? AND o.kind='membership' AND o.source=p.node AND p.singleton=1`,
       [canonicalJson(['membership', work.roomId, work.userId])],
     )
     : [];
@@ -258,7 +261,7 @@ export async function updatePrejoinJob(
   ) return null;
   const [display] = await conn.query(
     `SELECT *, (${
-      visiblePrejoin('p')
+      visiblePrejoin(conn, 'p')
     }) AS visible FROM prejoin_memberships p WHERE room_id=? AND user_id=? AND event_id=? AND revision=?`,
     [held.work.roomId, held.work.userId, held.work.eventId, held.work.revision],
   );

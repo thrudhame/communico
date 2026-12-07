@@ -587,9 +587,12 @@ function presenceRow(r: Row | undefined): PresenceRow {
 }
 
 async function normalizePresence(tx: Conn, userId: string, server?: Db) {
-  const [current] = await tx.query('SELECT * FROM presence WHERE user_id=?', [
-    userId,
-  ]);
+  const [current] = await tx.query(
+    `SELECT * FROM ${currentGeneration(tx).server.presence} WHERE user_id=?`,
+    [
+      userId,
+    ],
+  );
   const projected = await projectedPresence(tx, userId, current, server);
   if (
     !current ||

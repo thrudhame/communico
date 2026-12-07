@@ -19,7 +19,7 @@ import {
 type Peer =
   & Pick<
     JournalClient,
-    'peer' | 'hello' | 'pull' | 'push' | 'ack' | 'notices'
+    'peer' | 'placement' | 'hello' | 'pull' | 'push' | 'ack' | 'notices'
   >
   & Partial<Pick<JournalClient, 'activity'>>;
 const ACTIVITY_DEADLINE_MS = 1000;
@@ -96,16 +96,18 @@ export class JournalReconciler {
       throw error;
     });
     const { client, journal } = this.options;
-    const outgoing = (await journal.streams(client.peer.node, 'out')).filter((
+    const { inbound, outbound } = client.placement;
+    const outgoing = (await journal.streams(inbound.peer, 'out')).filter((
       stream,
     ) =>
-      stream.source === 'home' && stream.incarnation === client.peer.pairing
+      stream.source === outbound.source &&
+      stream.incarnation === outbound.incarnation
     );
-    const incoming = (await journal.streams(client.peer.node, 'in')).filter((
+    const incoming = (await journal.streams(inbound.peer, 'in')).filter((
       stream,
     ) =>
-      stream.source === client.peer.node &&
-      stream.incarnation === client.peer.incarnation
+      stream.source === inbound.source &&
+      stream.incarnation === inbound.incarnation
     );
     const remoteOut = new Map(
       hello.outgoing.map((stream) => [key(stream), stream]),
@@ -345,13 +347,13 @@ export function startHomeLinkWorker(
       streams: async (peer, direction) =>
         (await options.journal.streams(peer, direction)).filter((stream) =>
           isRoamingStream(stream) &&
-          stream.source === options.client.peer.node &&
-          stream.incarnation === options.client.peer.incarnation
+          stream.source === options.client.placement.inbound.source &&
+          stream.incarnation === options.client.placement.inbound.incarnation
         ),
       heads: (peer, direction, stream) =>
         options.journal.heads(peer, direction, stream),
     },
-    peer: options.client.peer.node,
+    peer: options.client.placement.inbound.peer,
     pollseconds: options.pollseconds,
     apply: options.apply,
     changed: wake,

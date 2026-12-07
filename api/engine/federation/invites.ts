@@ -588,9 +588,9 @@ export async function prejoinSnapshot(
   deps: InviteDeps,
 ): Promise<{ row: StoredInvite | null; visible: boolean }> {
   const rows = await deps.server.query(
-    `SELECT *, (${
-      visiblePrejoin('p')
-    }) AS visible FROM prejoin_memberships p WHERE room_id = ? AND user_id = ?`,
+    `SELECT *, (${visiblePrejoin(deps.server, 'p')}) AS visible FROM ${
+      currentGeneration(deps.server).server.prejoin
+    } p WHERE room_id = ? AND user_id = ?`,
     [roomId, userId],
   );
   return {
@@ -605,8 +605,10 @@ export async function invitesOf(
   deps: Pick<InviteDeps, 'server'>,
 ): Promise<StoredInvite[]> {
   const rows = await deps.server.query(
-    `SELECT * FROM prejoin_memberships p WHERE user_id = ? AND ${
-      visiblePrejoin('p')
+    `SELECT * FROM ${
+      currentGeneration(deps.server).server.prejoin
+    } p WHERE user_id = ? AND ${
+      visiblePrejoin(deps.server, 'p')
     } ORDER BY received_ms`,
     [userId],
   );
@@ -1642,3 +1644,4 @@ export async function markInviteJoined(
     await recordMembershipOperation(tx, roomId, userId);
   });
 }
+import { currentGeneration } from '#engine/store/generation.ts';

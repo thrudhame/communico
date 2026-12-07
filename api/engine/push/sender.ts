@@ -9,6 +9,7 @@ import { openRoom } from '#engine/room/index.ts';
 import { projectTenant } from '#engine/server/project-tenant.ts';
 import { cancelPushTarget } from '#engine/server/push-queue.ts';
 import { visiblePrejoin } from '#engine/server/prejoin.ts';
+import { currentGeneration } from '#engine/store/generation.ts';
 import {
   cancelPushEvent,
   finishPushWork,
@@ -61,8 +62,10 @@ async function rendered(
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
   const invite = (await server.query(
-    `SELECT event_json,invite_room_state FROM prejoin_memberships p WHERE room_id=? AND user_id=? AND event_id=? AND status='pending' AND kind='invite' AND ${
-      visiblePrejoin('p')
+    `SELECT event_json,invite_room_state FROM ${
+      currentGeneration(server).server.prejoin
+    } p WHERE room_id=? AND user_id=? AND event_id=? AND status='pending' AND kind='invite' AND ${
+      visiblePrejoin(server, 'p')
     }`,
     [roomId, target.user, eventId],
   ))[0];

@@ -1805,6 +1805,14 @@ Deno.test('reconciliation retries the same durable auth export after a legacy re
       apply: () => Promise.resolve(false),
       failed: (error) => errors.push(error),
       client: {
+        placement: {
+          inbound: {
+            peer: 'edge_a',
+            source: 'edge_a',
+            incarnation: f.node.incarnation,
+          },
+          outbound: { source: 'home', incarnation: f.bundle.id },
+        },
         peer: {
           server: 'logical.test',
           node: 'edge_a',

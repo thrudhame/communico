@@ -19,6 +19,7 @@ type Generation = Readonly<{
     presence: string;
     presenceObservations: string;
     publicationDomain: string;
+    facadeNode: string;
     pairings: string;
   }>;
   tenant: Readonly<{
@@ -87,6 +88,7 @@ const primary: Generation = Object.freeze({
     presence: 'presence',
     presenceObservations: 'presence_observations',
     publicationDomain: 'publication_domain',
+    facadeNode: 'facade_node',
     pairings: 'facade_pairings',
   }),
   tenant: Object.freeze({

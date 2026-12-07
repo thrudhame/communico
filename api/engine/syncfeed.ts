@@ -412,7 +412,9 @@ async function assembleSyncView(
       : new Set<string>();
     const purgeable = i.since === null || i.fullState
       ? new Set((await tx.query(
-        `SELECT m.room FROM memberships m JOIN directory d ON d.room_id=m.room
+        `SELECT m.room FROM ${
+          currentGeneration(tx).server.memberships
+        } m JOIN ${currentGeneration(tx).server.directory} d ON d.room_id=m.room
          WHERE m.user=? AND m.membership IN ('leave','ban') AND d.purgeable_ms IS NOT NULL`,
         [i.userId],
       )).map((r) => String(r.room)))
@@ -423,12 +425,13 @@ async function assembleSyncView(
       i.since?.nSeq ?? 0,
     );
     const receipts = await receiptSnapshot(tx, i.userId, i.since?.rSeq ?? 0);
+    const selected = currentGeneration(tx).server;
     const members = new Map<string, Row[]>();
     for (
       const row of await tx.query(
-        `SELECT m.room,m.user,m.membership,m.seq FROM memberships m
+        `SELECT m.room,m.user,m.membership,m.seq FROM ${selected.memberships} m
       WHERE m.membership IN ('join','invite') AND EXISTS (
-        SELECT 1 FROM memberships mine WHERE mine.user=? AND mine.room=m.room AND mine.membership='join'
+        SELECT 1 FROM ${selected.memberships} mine WHERE mine.user=? AND mine.room=m.room AND mine.membership='join'
       ) ORDER BY m.room,CASE m.membership WHEN 'join' THEN 0 ELSE 1 END,m.user`,
         [i.userId],
       )
@@ -438,8 +441,8 @@ async function assembleSyncView(
       members.get(room)!.push(row);
     }
     const oob = await tx.query(
-      `SELECT * FROM prejoin_memberships p WHERE user_id=? AND ${
-        visiblePrejoin('p')
+      `SELECT * FROM ${selected.prejoin} p WHERE user_id=? AND ${
+        visiblePrejoin(tx, 'p')
       } ORDER BY seq`,
       [i.userId],
     );
@@ -698,3 +701,4 @@ async function assembleSyncView(
     device_unused_fallback_key_types: delivery.pools.unused,
   };
 }
+import { currentGeneration } from '#engine/store/generation.ts';
