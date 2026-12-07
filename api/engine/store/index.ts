@@ -471,7 +471,7 @@ export async function openStore(
     beforeStartup?(store: Store): Promise<unknown>;
   } = {},
 ): Promise<Store> {
-  const ffi = new Turso(config.library);
+  const ffi = new Turso(config.library, options.capacityOwner?.startupPermit);
   let serverDb: Db | undefined;
   let pool: Pool | undefined;
   let ownership: number | undefined;

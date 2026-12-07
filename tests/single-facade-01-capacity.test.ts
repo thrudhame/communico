@@ -2841,7 +2841,10 @@ Deno.test('facade capacity: authenticated mTLS admission preserves both cuts and
   }
 });
 
-Deno.test('facade capacity: cold over-budget facade serves reads and refuses signed writes until recovery', async (t) => {
+async function checkColdOverBudgetFacade(
+  t: Deno.TestContext,
+  removeEmptyWal: boolean,
+) {
   const tls = await facadeTls();
   const previousServer = config().server;
   setConfigForTests({ server: { name: 'logical.test' } });
@@ -2871,7 +2874,9 @@ Deno.test('facade capacity: cold over-budget facade serves reads and refuses sig
         `key="${tls.dir}/${
           home ? 'home' : 'facade'
         }.key"\ncacerts=["${tls.dir}/ca.crt"]\n` +
-        `[facade]\nnodeid="edge_a"\nurl="https://127.0.0.1:${port}"\nlinkport=${port}\n` +
+        `[facade]\nphase="${
+          removeEmptyWal ? 'f1' : 'f2'
+        }"\nnodeid="edge_a"\nurl="https://127.0.0.1:${port}"\nlinkport=${port}\n` +
         `linkcert="${tls.dir}/${
           home ? 'home' : 'facade'
         }.crt"\nlinkkey="${tls.dir}/${home ? 'home' : 'facade'}.key"\n` +
@@ -2944,7 +2949,9 @@ Deno.test('facade capacity: cold over-budget facade serves reads and refuses sig
       origin: remote.name,
       origin_server_ts: 1,
       pdus: [],
-      edus: [{
+      // An empty signed transaction still owns a durable ingress record in
+      // F2; it does not depend on a selected account or a replicated room.
+      edus: !removeEmptyWal ? [] : [{
         edu_type: 'm.direct_to_device',
         content: {
           sender: '@sender:remote.test',
@@ -2981,14 +2988,33 @@ Deno.test('facade capacity: cold over-budget facade serves reads and refuses sig
     edge = undefined;
     const saved = await readCuts();
     assertEquals(saved.received.sequence, 1, 'signed ingress owns this cut');
-    await Deno.writeFile(filler, new Uint8Array(budget).fill(1));
     const wal = databaseFiles(serverDirectory(storePath)).wal;
     assertEquals((await Deno.stat(wal)).size, 0);
-    await Deno.remove(wal);
-    await writeConfig('edge', linkPort);
+    if (removeEmptyWal) {
+      await Deno.writeFile(filler, new Uint8Array(budget).fill(1));
+      await Deno.remove(wal);
+    }
+    const stopped = await new Capacity([storePath, `${tls.dir}/edge-media`])
+      .status();
+    assertEquals(stopped.filesystems.length, 1);
+    const [disk] = stopped.filesystems;
+    const cap = removeEmptyWal ? budget : disk.usedBytes - 4096;
+    assertEquals(disk.reclaimableBytes, 0);
+    assert(
+      disk.usedBytes > cap && cap > 0 && disk.freeBytes !== null &&
+        disk.freeBytes > disk.usedBytes,
+    );
+    await writeConfig('edge', linkPort, false, cap);
     edge = await facadeProcess(facadeConfig, 'facade: link/local admin ready');
     port = await edge.port('client');
-    await assertRejects(() => Deno.stat(wal), Deno.errors.NotFound);
+    if (removeEmptyWal) {
+      await assertRejects(() => Deno.stat(wal), Deno.errors.NotFound);
+    }
+    const versions = await fetch(
+      `http://127.0.0.1:${port}/_matrix/client/versions`,
+    );
+    assertEquals(versions.status, 200);
+    assert(Array.isArray((await versions.json()).versions));
     assertEquals(await read(), directory);
     const rejected = await call('PUT', path + 'retry', body);
     assertEquals(
@@ -2997,7 +3023,9 @@ Deno.test('facade capacity: cold over-budget facade serves reads and refuses sig
       'signed federation pressure must be retryable',
     );
     assertEquals(rejected.body.errcode, 'M_UNAVAILABLE');
-    await assertRejects(() => Deno.stat(wal), Deno.errors.NotFound);
+    if (removeEmptyWal) {
+      await assertRejects(() => Deno.stat(wal), Deno.errors.NotFound);
+    }
     await t.step(
       'local status shows software budget exhaustion with physical space free',
       async () => {
@@ -3009,12 +3037,12 @@ Deno.test('facade capacity: cold over-budget facade serves reads and refuses sig
           disks?.[0],
           'local status must report capacity on restart',
         );
-        assertEquals(disks[0].budgetBytes, budget);
+        assertEquals(disks[0].budgetBytes, cap);
         assert(
-          disks[0].usedBytes >= budget && disks[0].freeBytes !== null &&
-            disks[0].freeBytes > budget,
+          disks[0].usedBytes >= cap && disks[0].freeBytes !== null &&
+            disks[0].freeBytes > cap,
         );
-        assertEquals(capacity.overBudgetBytes, disks[0].usedBytes - budget);
+        assertEquals(capacity.overBudgetBytes, disks[0].usedBytes - cap);
         assert(capacity.overBudgetBytes > 0);
         assertEquals(disks[0].filesystemFull, false);
       },
@@ -3056,5 +3084,11 @@ Deno.test('facade capacity: cold over-budget facade serves reads and refuses sig
     setConfigForTests({ server: previousServer });
     await tls.close();
   }
-});
+}
+
+Deno.test('facade capacity: cold over-budget facade serves reads and refuses signed writes until recovery', (t) =>
+  checkColdOverBudgetFacade(t, true));
+
+Deno.test('facade capacity: cold over-budget facade starts 4 KiB below stopped usage', (t) =>
+  checkColdOverBudgetFacade(t, false));
 import { checkpointFilesystemReady } from '#tests/helpers/checkpoint-filesystem.ts';
