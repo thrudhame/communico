@@ -1,5 +1,6 @@
 // Home-signed first-ingress ownership policy. Per-file activation is durable;
 // the journal apply ACK follows BOTH files, never merely a received policy.
+import { currentGeneration } from '#engine/store/generation.ts';
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
@@ -85,7 +86,9 @@ export async function readPublicationIdentity(
   db: Pick<Database, 'query'>,
 ): Promise<PublicationIdentity | null> {
   const [held] = await db.query(
-    'SELECT node,incarnation,domain FROM publication_domain WHERE singleton=1',
+    `SELECT node,incarnation,domain FROM ${
+      currentGeneration(db).server.publicationDomain
+    } WHERE singleton=1`,
   );
   return held
     ? {

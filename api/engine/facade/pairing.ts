@@ -1,6 +1,7 @@
 // Enrollment is explicit local administration plus a home-initiated handshake.
 // All network/crypto preparation is outside retryable store transactions. The
 // registry retains the secret's digest, never the enrollment credential itself.
+import { currentGeneration } from '#engine/store/generation.ts';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Signer } from '#engine/room/signer.ts';
@@ -98,6 +99,7 @@ class SelectedBinding {
   readonly inbound: Readonly<
     { peer: string; source: string; incarnation: string }
   >;
+  readonly outbound: Readonly<{ source: string; incarnation: string }>;
 
   constructor(
     readonly side: 'home' | 'facade',
@@ -105,7 +107,6 @@ class SelectedBinding {
     db: Database,
   ) {
     const { context, incarnation } = grant.body.transcript.body;
-    const peer = side === 'home' ? context.node : 'home';
     this.id = context.id;
     this.server = context.server;
     this.revision = grant.body.revision;
@@ -114,11 +115,14 @@ class SelectedBinding {
     this.#db = db;
     this.#grant = canonicalJson(grant);
     this.fingerprint = hash(grant);
-    this.inbound = Object.freeze({
-      peer,
-      source: peer,
-      incarnation: side === 'home' ? incarnation : context.id,
+    const placement = currentGeneration(db).linkPlacement({
+      side,
+      pairing: context.id,
+      node: context.node,
+      nodeIncarnation: incarnation,
     });
+    this.inbound = placement.inbound;
+    this.outbound = placement.outbound;
     Object.freeze(this);
   }
 
@@ -610,7 +614,9 @@ export class Pairings {
     // Selection and authority material belong to one committed read cut. A
     // later retirement must not replace only the selected row's revision.
     const rows = await this.db.query(
-      "SELECT * FROM facade_pairings WHERE side='facade' AND state='paired'",
+      `SELECT * FROM ${
+        currentGeneration(this.db).server.pairings
+      } WHERE side='facade' AND state='paired'`,
     );
     if (rows.length !== 1) {
       throw new LinkError('LINK_UNPAIRED', 'facade not enrolled', 503);

@@ -2,6 +2,7 @@
 // media table; the bytes live on disk under the media root (the serving
 // half is the endpoints' — stage 5).
 import type { Conn } from '#engine/store/db.ts';
+import { currentGeneration } from '#engine/store/generation.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 
 /** One row of the tenant's media table. */
@@ -134,7 +135,9 @@ export async function backedMedia(
   issuer: string,
 ) {
   const rows = await conn.query(
-    `SELECT m.*, b.fingerprint FROM media m JOIN media_backing b USING(media_id)
+    `SELECT m.*, b.fingerprint FROM ${
+      currentGeneration(conn).tenant.media
+    } m JOIN ${currentGeneration(conn).tenant.mediaBacking} b USING(media_id)
      WHERE b.pairing = ? AND m.state = 'uploaded'
      AND NOT EXISTS (SELECT 1 FROM media_wants w WHERE w.media_id = m.media_id)
      UNION
@@ -332,9 +335,13 @@ export async function insertMedia(
 export async function mediaById(
   conn: Conn,
   mediaId: string,
+  view: 'stored' | 'current' = 'stored',
 ): Promise<MediaRow | null> {
+  const relation = view === 'current'
+    ? currentGeneration(conn).tenant.media
+    : 'media';
   const rows = await conn.query(
-    'SELECT media_id, localpart, state, content_type, filename, size_bytes, created_ms, uploaded_ms FROM media WHERE media_id = ?',
+    `SELECT media_id, localpart, state, content_type, filename, size_bytes, created_ms, uploaded_ms FROM ${relation} WHERE media_id = ?`,
     [mediaId],
   );
   if (rows.length === 0) return null;

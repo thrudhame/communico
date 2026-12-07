@@ -1,5 +1,6 @@
 // Facade admission composes grant, applied account cut and link health before
 // the tenant transaction; only the tenant owner may confirm/mint session state.
+import { currentGeneration } from '#engine/store/generation.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Database } from '#engine/store/db.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
@@ -332,7 +333,9 @@ export class FacadeAuth {
           // Bootstrap completeness is independent of password replication and
           // link freshness. Recheck its account/control binding in this file.
           const [selected] = await conn.query(
-            'SELECT pairing,grant_revision,owner_revision FROM account_auth_snapshots WHERE localpart=?',
+            `SELECT pairing,grant_revision,owner_revision FROM ${
+              currentGeneration(conn).tenant.accountSnapshots
+            } WHERE localpart=?`,
             [localpart],
           );
           if (

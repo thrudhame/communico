@@ -5,6 +5,7 @@
 // evidence: syncfeed.ts's window query and roomsFor/membershipOf
 // (room.ts), relations.ts's relationRows, search.ts's candidates +
 // matchTokens/rankOf, federation/outbox.ts's eventBatchFor.
+import { currentGeneration } from '#engine/store/generation.ts';
 import type { Database as Db } from '#engine/store/db.ts';
 import type { Row } from '#engine/store/ffi.ts';
 import { type RoomLease, storedRoomLease } from '#engine/store/generation.ts';
@@ -54,11 +55,15 @@ export async function relevantFeedChanged(
     // Relevance asks for one fact after the cut, not the retained maximum.
     // Memberships drive room/seq seeks, including retained leave/ban rows.
     `SELECT EXISTS (
-       SELECT 1 FROM memberships m WHERE m.user=? AND EXISTS (
+       SELECT 1 FROM ${
+      currentGeneration(db).server.memberships
+    } m WHERE m.user=? AND EXISTS (
          SELECT 1 FROM feed f WHERE f.room=m.room AND f.seq>?
        )
      ) OR EXISTS (
-       SELECT 1 FROM prejoin_memberships p WHERE user_id=? AND seq>?
+       SELECT 1 FROM ${
+      currentGeneration(db).server.prejoin
+    } p WHERE user_id=? AND seq>?
        AND status NOT IN ('attempting','failed-attempt') AND ${
       visiblePrejoin('p')
     }
@@ -78,7 +83,9 @@ export async function changedJoinedRooms(
 ): Promise<Set<string>> {
   if (since >= through) return new Set();
   const rows = await db.query(
-    `SELECT m.room FROM memberships m WHERE m.user=? AND m.membership='join'
+    `SELECT m.room FROM ${
+      currentGeneration(db).server.memberships
+    } m WHERE m.user=? AND m.membership='join'
        AND EXISTS (SELECT 1 FROM feed f WHERE f.room=m.room AND f.seq>? AND f.seq<=?)`,
     [userId, since, through],
   );
@@ -239,10 +246,11 @@ function membershipRowOf(row: Row): MembershipRow {
   };
 }
 
-const MEMBERSHIP_SELECT =
-  `SELECT m.room, m.membership, m.event, m.seq, (f.user IS NOT NULL) AS forgotten
-   FROM memberships m
+function membershipSelect(db: Pick<Db, 'query'>) {
+  return `SELECT m.room, m.membership, m.event, m.seq, (f.user IS NOT NULL) AS forgotten
+   FROM ${currentGeneration(db).server.memberships} m
    LEFT JOIN forgotten f ON f.user = m.user AND f.room = m.room`;
+}
 
 // Every room the user has a membership row in, any value (the old
 // roomsFor; the forgotten flag rides along, stage 5 decides its read
@@ -253,7 +261,7 @@ export async function roomsFor(
   access: ForgetAccess = 'read',
 ): Promise<MembershipRow[]> {
   await requireForgetKnowledge(db, userId, access);
-  const rows = await db.query(`${MEMBERSHIP_SELECT} WHERE m.user = ?`, [
+  const rows = await db.query(`${membershipSelect(db)} WHERE m.user = ?`, [
     userId,
   ]);
   return rows.map(membershipRowOf);
@@ -270,7 +278,7 @@ export async function slidingListSnapshot(
     .map((r) => [String(r.name), Number(r.value)]));
   const eventCut = counters.get('events') ?? 0;
   const rows = await db.query(
-    `${MEMBERSHIP_SELECT}
+    `${membershipSelect(db)}
     WHERE m.user=? AND ${visibleRoomMembership('m')}`,
     [userId],
   );
@@ -278,17 +286,21 @@ export async function slidingListSnapshot(
   const activities = new Map((await db.query(
     `
     SELECT f.room,MAX(f.seq) AS activity FROM feed f
-    JOIN memberships m ON m.room=f.room AND m.user=?
+    JOIN ${
+      currentGeneration(db).server.memberships
+    } m ON m.room=f.room AND m.user=?
     WHERE f.seq<=? AND (m.membership='join' OR f.seq<=m.seq)
     GROUP BY f.room`,
     [userId, eventCut],
   ))
     .map((r) => [String(r.room), Number(r.activity)]));
   const purgeable = new Set((await db.query(
-    'SELECT room_id FROM directory WHERE purgeable_ms IS NOT NULL',
+    `SELECT room_id FROM ${
+      currentGeneration(db).server.directory
+    } WHERE purgeable_ms IS NOT NULL`,
   )).map((r) => String(r.room_id)));
   const prejoin = await db.query(
-    `SELECT * FROM prejoin_memberships p
+    `SELECT * FROM ${currentGeneration(db).server.prejoin} p
     WHERE user_id=? AND ${visiblePrejoin('p')} ORDER BY seq`,
     [userId],
   );
@@ -305,7 +317,7 @@ export async function membershipOf(
 ): Promise<MembershipRow | null> {
   await requireForgetKnowledge(db, userId, access);
   const rows = await db.query(
-    `${MEMBERSHIP_SELECT} WHERE m.room = ? AND m.user = ?`,
+    `${membershipSelect(db)} WHERE m.room = ? AND m.user = ?`,
     [roomId, userId],
   );
   return rows.length === 0 ? null : membershipRowOf(rows[0]);
@@ -321,7 +333,9 @@ export async function isJoined(
   userId: string,
 ): Promise<boolean> {
   return (await db.query(
-    "SELECT 1 FROM memberships WHERE room=? AND user=? AND membership='join'",
+    `SELECT 1 FROM ${
+      currentGeneration(db).server.memberships
+    } WHERE room=? AND user=? AND membership='join'`,
     [roomId, userId],
   )).length !== 0;
 }

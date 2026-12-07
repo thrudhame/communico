@@ -445,14 +445,16 @@ export function linkHandler(options: {
           : value,
       );
     // Retention spans enrollment lifetimes; the active wire view does not.
-    const activeStreams = async (direction: 'in' | 'out') =>
-      (await journal.streams('home', direction)).filter((stream) =>
+    const activeStreams = async (direction: 'in' | 'out') => {
+      const placement = direction === 'in' ? binding.inbound : binding.outbound;
+      return (await journal.streams(binding.inbound.peer, direction)).filter((
+        stream,
+      ) =>
         (!isRoamingStream(stream) || roaming) &&
-        (direction === 'in'
-          ? stream.source === 'home' && stream.incarnation === id
-          : stream.source === options.node &&
-            stream.incarnation === options.incarnation)
+        stream.source === placement.source &&
+        stream.incarnation === placement.incarnation
       );
+    };
     if (route === 'notices') {
       const read = async () => {
         await (await options.pairings()).authorizedHome(id, pin);
@@ -512,8 +514,8 @@ export function linkHandler(options: {
     if (request.method === 'GET') {
       const stream = checkedStream(
         json(url.searchParams.get('stream')),
-        options.node,
-        options.incarnation,
+        binding.outbound.source,
+        binding.outbound.incarnation,
       );
       const after = integer(Number(text(url.searchParams.get('after'))));
       return recordResponse(stream, {
@@ -523,8 +525,8 @@ export function linkHandler(options: {
     if (route === 'ack') {
       const stream = checkedStream(
         body.stream,
-        options.node,
-        options.incarnation,
+        binding.outbound.source,
+        binding.outbound.incarnation,
       );
       if (!Array.isArray(body.results)) {
         throw new LinkError(
@@ -543,13 +545,19 @@ export function linkHandler(options: {
         ),
       });
     }
-    const stream = checkedStream(body.stream, 'home', id);
+    const { source: inboundSource, incarnation: inboundIncarnation } =
+      binding.inbound;
+    const stream = checkedStream(
+      body.stream,
+      inboundSource,
+      inboundIncarnation,
+    );
     if (!Array.isArray(body.records)) {
       throw new LinkError('LINK_BAD_RECORD', 'records must be an array', 400);
     }
     const records = body.records.map((raw) => {
       const record = recordOf(raw);
-      const source = checkedStream(record, 'home', id);
+      const source = checkedStream(record, inboundSource, inboundIncarnation);
       if (source.stream !== stream.stream) {
         throw new LinkError(
           'LINK_BAD_RECORD',

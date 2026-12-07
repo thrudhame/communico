@@ -131,7 +131,7 @@ export class FacadeMediaWants {
               if (await this.apply(pairing, manifest) === 'published') return;
               // Recovery reset the cut, not the demand. Wait for new bytes.
             }
-            const row = await this.tenant.tx((tx) => tx.media.byId(id));
+            const row = await this.tenant.tx((tx) => tx.media.currentById(id));
             if (row?.state === 'uploaded' && !manifest) {
               using lease = await this.cache.openOriginal(id);
               if (lease) return;

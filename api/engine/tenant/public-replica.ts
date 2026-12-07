@@ -1,6 +1,7 @@
 // An explicit public projection, not a copied tenant or a second device writer.
 // Snapshot and frontier share the source transaction; the receiver has no login,
 // device incarnation, consuming pool, private signing view or home identity.
+import { currentGeneration } from '#engine/store/generation.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { config } from '#engine/config.ts';
 import { splitId } from '#engine/ids.ts';
@@ -29,7 +30,11 @@ export type PublicUserReplica = {
 };
 
 export async function publicUsers(conn: Conn): Promise<string[]> {
-  return (await conn.query('SELECT localpart FROM users ORDER BY localpart'))
+  return (await conn.query(
+    `SELECT localpart FROM ${
+      currentGeneration(conn).tenant.users
+    } ORDER BY localpart`,
+  ))
     .map((row) => String(row.localpart));
 }
 
@@ -59,7 +64,9 @@ export async function readPublicReplica(
   // A read-only snapshot is not authority to undo a locally committed lifecycle
   // tombstone. Fall through to the cleared owning rows, not stale keys/profiles.
   const [user] = await conn.query(
-    'SELECT deactivated FROM users WHERE localpart=?',
+    `SELECT deactivated FROM ${
+      currentGeneration(conn).tenant.users
+    } WHERE localpart=?`,
     [localpart],
   );
   if (user?.deactivated === 1) return null;

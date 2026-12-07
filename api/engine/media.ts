@@ -385,7 +385,7 @@ export async function serveMedia(
   const app = theApp();
   const lookup = () =>
     app.tenant.tx(async (tx) => {
-      const row = await tx.media.byId(mediaId);
+      const row = await tx.media.currentById(mediaId);
       if (
         row === null && config().server.role === 'home' &&
         mediaId.startsWith('n1_') && await tx.media.homeCopy(mediaId)

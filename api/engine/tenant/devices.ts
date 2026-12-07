@@ -1,6 +1,7 @@
 // api/engine/tenant/devices.ts — device rows and their cascade: deleting
 // devices removes their tokens (and those tokens' pushers and refresh
 // rows) with them.
+import { currentGeneration } from '#engine/store/generation.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { nextCounter } from '#engine/tenant/accountdata.ts';
@@ -78,7 +79,9 @@ export async function deviceById(
   localpart: string,
 ): Promise<DeviceRow | null> {
   const rows = await conn.query(
-    'SELECT device_id, generation, display_name FROM devices WHERE device_id = ? AND localpart = ?',
+    `SELECT device_id, generation, display_name FROM ${
+      currentGeneration(conn).tenant.devices
+    } WHERE device_id = ? AND localpart = ?`,
     [deviceId, localpart],
   );
   return rows.length === 0 ? null : deviceRow(rows[0]);
@@ -89,7 +92,9 @@ export async function devicesOfUser(
   localpart: string,
 ): Promise<DeviceRow[]> {
   const rows = await conn.query(
-    'SELECT device_id, generation, display_name FROM devices WHERE localpart = ? ORDER BY device_id',
+    `SELECT device_id, generation, display_name FROM ${
+      currentGeneration(conn).tenant.devices
+    } WHERE localpart = ? ORDER BY device_id`,
     [localpart],
   );
   return rows.map(deviceRow);

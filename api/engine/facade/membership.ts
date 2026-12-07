@@ -1,4 +1,5 @@
 // Membership source export is separate from room-DAG replication and admission.
+import { currentGeneration } from '#engine/store/generation.ts';
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
@@ -716,7 +717,9 @@ export class MembershipOperations {
       const userId = '@' + localpart + ':' + binding.server;
       for (
         const row of await conn.query(
-          'SELECT room_id FROM prejoin_memberships WHERE user_id=?',
+          `SELECT room_id FROM ${
+            currentGeneration(conn).server.prejoin
+          } WHERE user_id=?`,
           [userId],
         )
       ) {

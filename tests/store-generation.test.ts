@@ -30,6 +30,31 @@ Deno.test('equal room positions in distinct leases have distinct sources', () =>
   assertEquals(roomSource('receipt-graph', other), 'receipt-graph:other');
 });
 
+Deno.test('native link placement keeps pairing and node incarnation distinct', () => {
+  const generation = currentGeneration({});
+  const identity = {
+    pairing: 'enrollment',
+    node: 'edge',
+    nodeIncarnation: 'edge-boot-independent',
+  };
+  const facade = generation.linkPlacement({ ...identity, side: 'facade' });
+  const home = generation.linkPlacement({ ...identity, side: 'home' });
+  assertEquals(facade.inbound, {
+    peer: 'home',
+    source: 'home',
+    incarnation: identity.pairing,
+  });
+  assertEquals(home.inbound, { peer: 'edge', ...facade.outbound });
+  assertEquals(home.outbound, {
+    source: 'home',
+    incarnation: identity.pairing,
+  });
+  assertEquals(facade.outbound, {
+    source: 'edge',
+    incarnation: identity.nodeIncarnation,
+  });
+});
+
 Deno.test('client consumers leave native publication SQL to the server owner', async () => {
   for (const area of ['client', 'sliding-sync']) {
     const directory = new URL(`../api/engine/${area}/`, import.meta.url);

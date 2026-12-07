@@ -1,6 +1,7 @@
 // Signed semantic intents over the existing enrolled journal. Each value is
 // interpreted and materialized by its original tenant/server owner, not SQL
 // replication. Imported operations never acquire this node's authorship.
+import { currentGeneration } from '#engine/store/generation.ts';
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import {
@@ -716,7 +717,9 @@ export class DomainOperations {
       async (conn) => {
         await requireDomainControl(conn, binding);
         const [user] = await conn.query(
-          'SELECT deactivated FROM users WHERE localpart=?',
+          `SELECT deactivated FROM ${
+            currentGeneration(conn).tenant.users
+          } WHERE localpart=?`,
           [localpart],
         );
         if (!user) mismatch('domain account unavailable');

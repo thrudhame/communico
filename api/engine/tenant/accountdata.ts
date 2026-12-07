@@ -5,6 +5,7 @@
 // sequence is the 'account_data' row of `counters`, advanced inside the
 // same tenant transaction as the write it stamps; the push-rule stream
 // marker rides the same counter.
+import { currentGeneration } from '#engine/store/generation.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { Tenant, TenantTx } from '#engine/tenant/index.ts';
 import { rulesetAt } from '#engine/tenant/pushrules.ts';
@@ -400,7 +401,9 @@ export async function accountDataRow(
   type: string,
 ): Promise<string | null> {
   const rows = await conn.query(
-    'SELECT content FROM account_data WHERE localpart = ? AND room_id = ? AND type = ?',
+    `SELECT content FROM ${
+      currentGeneration(conn).tenant.accountData
+    } WHERE localpart = ? AND room_id = ? AND type = ?`,
     [localpart, roomId, type],
   );
   return rows.length === 0 ? null : String(rows[0].content);
@@ -419,7 +422,9 @@ export async function accountDataSnapshot(
   type: string,
 ): Promise<{ content: unknown; seq: number } | null> {
   const rows = await conn.query(
-    'SELECT content,seq FROM account_data WHERE localpart=? AND room_id=? AND type=?',
+    `SELECT content,seq FROM ${
+      currentGeneration(conn).tenant.accountData
+    } WHERE localpart=? AND room_id=? AND type=?`,
     [localpart, roomId, type],
   );
   return rows.length
@@ -438,7 +443,9 @@ export async function listSelectionSnapshot(conn: Conn, localpart: string) {
     'm.ignored_user_list',
   );
   const tags = new Map((await conn.query(
-    "SELECT room_id,content FROM account_data WHERE localpart=? AND type='m.tag' AND room_id<>''",
+    `SELECT room_id,content FROM ${
+      currentGeneration(conn).tenant.accountData
+    } WHERE localpart=? AND type='m.tag' AND room_id<>''`,
     [localpart],
   )).map((r) => [String(r.room_id), JSON.parse(String(r.content)) as unknown]));
   return {
@@ -467,7 +474,9 @@ export async function accountDataOfRoom(
 ): Promise<AccountDataRow[]> {
   return toAccountDataRows(
     await conn.query(
-      'SELECT type,content FROM account_data WHERE localpart=? AND room_id=? AND seq>? AND seq<=? ORDER BY seq',
+      `SELECT type,content FROM ${
+        currentGeneration(conn).tenant.accountData
+      } WHERE localpart=? AND room_id=? AND seq>? AND seq<=? ORDER BY seq`,
       [localpart, roomId, since, until],
     ),
   );
@@ -486,7 +495,9 @@ export async function accountDataMaxSeq(
   localpart: string,
 ): Promise<number> {
   const rows = await conn.query(
-    'SELECT MAX(seq) AS m FROM account_data WHERE localpart = ?',
+    `SELECT MAX(seq) AS m FROM ${
+      currentGeneration(conn).tenant.accountData
+    } WHERE localpart = ?`,
     [localpart],
   );
   return rows[0].m == null ? 0 : Number(rows[0].m);
@@ -499,7 +510,9 @@ export async function roomAccountDataSince(
   until: number,
 ): Promise<Map<string, AccountDataRow[]>> {
   const rows = await conn.query(
-    "SELECT room_id,type,content FROM account_data WHERE localpart=? AND room_id<>'' AND seq>? AND seq<=? ORDER BY seq",
+    `SELECT room_id,type,content FROM ${
+      currentGeneration(conn).tenant.accountData
+    } WHERE localpart=? AND room_id<>'' AND seq>? AND seq<=? ORDER BY seq`,
     [localpart, since, until],
   );
   const rooms = new Map<string, AccountDataRow[]>();

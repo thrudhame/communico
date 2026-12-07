@@ -3,6 +3,7 @@
 // encodes algorithm+params+salt in-band), registration, profiles,
 // password change and deactivation. The old registerUser also wrote the
 // presence row; presence lives in the server file — stage 4b.
+import { currentGeneration } from '#engine/store/generation.ts';
 import {
   hash as argonHash,
   verify as argonVerify,
@@ -83,7 +84,9 @@ export async function userExists(
   localpart: string,
 ): Promise<boolean> {
   const rows = await conn.query(
-    'SELECT localpart FROM users WHERE localpart = ?',
+    `SELECT localpart FROM ${
+      currentGeneration(conn).tenant.users
+    } WHERE localpart = ?`,
     [localpart],
   );
   return rows.length > 0;
@@ -111,7 +114,9 @@ export async function userByLocalpart(
   localpart: string,
 ): Promise<ProfileRow | null> {
   const rows = await conn.query(
-    'SELECT display_name, avatar_url, deactivated FROM users WHERE localpart = ?',
+    `SELECT display_name, avatar_url, deactivated FROM ${
+      currentGeneration(conn).tenant.users
+    } WHERE localpart = ?`,
     [localpart],
   );
   if (rows.length === 0) return null;

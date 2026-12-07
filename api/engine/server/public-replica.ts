@@ -112,10 +112,20 @@ export async function exportDirectoryFacts(
   self: string,
 ): Promise<DirectoryFacts> {
   const aliases = await conn.query(
-    'SELECT alias,room_id,creator FROM aliases ORDER BY alias',
+    `SELECT alias,room_id,creator FROM ${
+      currentGeneration(conn).server.aliases
+    } ORDER BY alias`,
   );
   const publication = await conn.query(
-    "SELECT r.room_id,COALESCE(v.visibility,'private') AS visibility,d.purgeable_ms FROM (SELECT room_id FROM visibility UNION SELECT room_id FROM directory) r LEFT JOIN visibility v ON v.room_id=r.room_id LEFT JOIN directory d ON d.room_id=r.room_id ORDER BY r.room_id",
+    `SELECT r.room_id,COALESCE(v.visibility,'private') AS visibility,d.purgeable_ms FROM (SELECT room_id FROM ${
+      currentGeneration(conn).server.visibility
+    } UNION SELECT room_id FROM ${
+      currentGeneration(conn).server.directory
+    }) r LEFT JOIN ${
+      currentGeneration(conn).server.visibility
+    } v ON v.room_id=r.room_id LEFT JOIN ${
+      currentGeneration(conn).server.directory
+    } d ON d.room_id=r.room_id ORDER BY r.room_id`,
   );
   const forgotten = await conn.query(
     'SELECT user,room FROM forgotten ORDER BY user,room',

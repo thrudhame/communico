@@ -1,4 +1,5 @@
 // Alias storage lives in the server file; no endpoint talks SQL.
+import { currentGeneration } from '#engine/store/generation.ts';
 import type { Database as Db } from '#engine/store/db.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 
@@ -6,9 +7,12 @@ export async function lookupAlias(
   db: Db,
   alias: string,
 ): Promise<string | null> {
-  const rows = await db.query('SELECT room_id FROM aliases WHERE alias = ?', [
-    alias,
-  ]);
+  const rows = await db.query(
+    `SELECT room_id FROM ${
+      currentGeneration(db).server.aliases
+    } WHERE alias = ?`,
+    [alias],
+  );
   return rows.length === 0 ? null : String(rows[0].room_id);
 }
 
@@ -64,7 +68,9 @@ export async function validateCanonicalAliasContent(
 
 export async function aliasRecord(db: Db, alias: string) {
   const rows = await db.query(
-    'SELECT room_id,creator FROM aliases WHERE alias=?',
+    `SELECT room_id,creator FROM ${
+      currentGeneration(db).server.aliases
+    } WHERE alias=?`,
     [alias],
   );
   return rows.length === 0 ? null : {
@@ -74,7 +80,9 @@ export async function aliasRecord(db: Db, alias: string) {
 }
 export async function roomAliases(db: Db, roomId: string) {
   return (await db.query(
-    'SELECT alias FROM aliases WHERE room_id=? ORDER BY alias',
+    `SELECT alias FROM ${
+      currentGeneration(db).server.aliases
+    } WHERE room_id=? ORDER BY alias`,
     [roomId],
   )).map((r) => String(r.alias));
 }

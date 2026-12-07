@@ -943,6 +943,8 @@ function bind(
         meta: media.MediaMeta,
       ) => media.insertMedia(conn, localpart, mediaId, state, meta),
       byId: (mediaId: string) => media.mediaById(conn, mediaId),
+      currentById: (mediaId: string) =>
+        media.mediaById(conn, mediaId, 'current'),
       markUploaded: (mediaId: string, meta: media.MediaMeta) =>
         media.markMediaUploaded(conn, mediaId, meta),
       recordExport: (mediaId: string, issuer: string, sha256: string) =>

@@ -1,5 +1,6 @@
 // Durable presence and receipt streams, shared by client writes and inbound EDUs.
 // Counters and rows commit together; notifications only follow a commit.
+import { currentGeneration } from '#engine/store/generation.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { domainOf } from '#engine/ids.ts';
 import type { Conn, Database as Db } from '#engine/store/db.ts';
@@ -371,7 +372,9 @@ async function projectedPresence(
   }
   const source = await localPresenceIdentity(tx);
   const rows = await tx.query(
-    "SELECT * FROM presence_observations WHERE user_id=? AND ((node=? AND incarnation=?) OR (node<>? AND node<>''))",
+    `SELECT * FROM ${
+      currentGeneration(tx).server.presenceObservations
+    } WHERE user_id=? AND ((node=? AND incarnation=?) OR (node<>? AND node<>''))`,
     [userId, source.node, source.incarnation, source.node],
   );
   let presence = 'offline', lastActiveMs = Number(current?.last_active_ms ?? 0);
@@ -617,7 +620,9 @@ export async function getPresence(
 ): Promise<PresenceRow> {
   await requirePresenceStatus(server, userId);
   const [current] = await server.query(
-    'SELECT * FROM presence WHERE user_id=?',
+    `SELECT * FROM ${
+      currentGeneration(server).server.presence
+    } WHERE user_id=?`,
     [userId],
   );
   if (!current) return presenceRow(current);
@@ -715,7 +720,9 @@ export async function sharedUsers(
   userId: string,
 ): Promise<string[]> {
   const rows = await server.query(
-    `SELECT DISTINCT b.user FROM memberships a JOIN memberships b ON a.room=b.room
+    `SELECT DISTINCT b.user FROM ${
+      currentGeneration(server).server.memberships
+    } a JOIN ${currentGeneration(server).server.memberships} b ON a.room=b.room
     WHERE a.user=? AND a.membership='join' AND b.membership='join' ORDER BY b.user`,
     [userId],
   );
