@@ -2,6 +2,7 @@
 // immutable waiter; room truth owns work after disconnect, lost wake or failure.
 import type { Store } from '#engine/store/index.ts';
 import { openRoom, type Room } from '#engine/room/index.ts';
+import { storedRoomLease } from '#engine/store/generation.ts';
 import type {
   CompletionCut,
   CompletionTarget,
@@ -134,7 +135,9 @@ export class RoomCompletion {
     signal?.throwIfAborted();
     let room: Room;
     try {
-      room = await openRoom(this.store, target.roomId);
+      room = await openRoom(this.store, target.roomId, {
+        lease: storedRoomLease(target.roomId),
+      });
       // Revalidate the persisted generation AND this runtime room capability even
       // when its numeric publication position has already been satisfied.
       await room.tx((tx) => tx.completion.validate(target));

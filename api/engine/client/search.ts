@@ -1,6 +1,7 @@
 import { theApp } from '#engine/app.ts';
 import { isIgnoredEvent } from './ignored.ts';
 import {
+  indexedFeedSequence,
   matchTokens,
   rankOf,
   type SearchCandidate,
@@ -191,11 +192,8 @@ export async function search(
         let atSeq = hit.seq;
         if (a.chunk.length > 0) {
           const last = a.chunk[a.chunk.length - 1].event_id;
-          const seq = await theApp().server.query(
-            'SELECT seq FROM feed WHERE event=?',
-            [String(last)],
-          );
-          if (seq.length > 0) atSeq = Number(seq[0].seq);
+          atSeq = await indexedFeedSequence(theApp().server, String(last)) ??
+            atSeq;
         }
         const admission = await admitState(await requireRoom(hit.roomId), {
           userId,

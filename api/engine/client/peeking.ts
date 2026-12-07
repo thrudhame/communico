@@ -185,7 +185,7 @@ export async function roomEvents(
         const snapshot = await previewCut(roomId, user);
         const rows = await feedAfter(
           app.server,
-          roomId,
+          snapshot.room.lease,
           from,
           config().peeking.maxevents,
           snapshot.cut,

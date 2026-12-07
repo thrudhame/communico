@@ -10,6 +10,7 @@ import { openRoom } from '#engine/room/index.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import { onProjected } from '#engine/server/project.ts';
 import { outboxDue, type OutboxDueRow } from '#engine/server/read.ts';
+import type { RoomLease } from '#engine/store/generation.ts';
 import type { Conn, Database as Db } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import {
@@ -446,11 +447,11 @@ export function startSender(
   // The PDU of an outbox row: the room file's verbatim event (the old
   // canonical_json read) in wire form — no event_id, no unsigned.
   async function pduOf(
-    roomId: string,
+    lease: RoomLease,
     eventId: string,
   ): Promise<Record<string, unknown> | null> {
     try {
-      const room = await openRoom(deps.store, roomId);
+      const room = await openRoom(deps.store, lease.roomId, { lease });
       const pdu = await room.tx(async (tx) => {
         const row = await tx.events.get(eventId);
         return row === null ? null : (JSON.parse(row.pdu) as Pdu);
@@ -536,7 +537,7 @@ export function startSender(
           for (const family of eduFirst ? ['edu', 'pdu'] : ['pdu', 'edu']) {
             if (family === 'pdu' && i < candidates.length) {
               const row = candidates[i];
-              const pdu = await pduOf(row.room, row.event);
+              const pdu = await pduOf(row.lease, row.event);
               if (pdu !== null) pdus.push(pdu);
               if (new TextEncoder().encode(encode()).length <= maxBytes) {
                 rows.push(row);

@@ -11,7 +11,9 @@ type Generation = Readonly<{
   rooms(fileIds: readonly string[]): string[];
 }>;
 
-function primaryRoom(roomId: string): RoomLease {
+/** Decode the original on-disk locator. Unlike currentGeneration, this only
+ * serves work already recorded against that physical source. */
+export function storedRoomLease(roomId: string): RoomLease {
   return { roomId, fileId: roomId, projectionId: roomId };
 }
 
@@ -20,7 +22,7 @@ function primaryRooms(fileIds: readonly string[]): string[] {
 }
 
 const primary: Generation = Object.freeze({
-  room: primaryRoom,
+  room: storedRoomLease,
   rooms: primaryRooms,
 });
 

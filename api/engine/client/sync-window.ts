@@ -29,7 +29,7 @@ export async function syncWindow(
   while (more && !gap && eligible.length <= input.limit) {
     const page = await feedBefore(
       theApp().server,
-      room.id,
+      room.lease,
       input.since,
       cursor,
       32,

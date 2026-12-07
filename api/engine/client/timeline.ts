@@ -12,7 +12,7 @@ import {
   type WalkCursor,
   type WalkStep,
 } from '#engine/room/index.ts';
-import { membershipOf } from '#engine/server/read.ts';
+import { membershipOf, publicationAt } from '#engine/server/read.ts';
 import {
   eventMatchesRoomEventFilter,
   type RoomEventFilter,
@@ -61,14 +61,9 @@ async function cursorForSeq(
   seq: number,
   dir: 'b' | 'f',
 ): Promise<WalkCursor | null> {
-  const rows = await theApp().server.query(
-    'SELECT event FROM feed WHERE room = ? AND seq <= ? ORDER BY seq DESC LIMIT 1',
-    [room.id, seq],
-  );
-  if (rows.length === 0) return null;
-  const position = await room.tx((tx) =>
-    tx.segments.positionOf(String(rows[0].event))
-  );
+  const cut = await publicationAt(theApp().server, room.lease, { seq });
+  if (cut === null) return null;
+  const position = await room.tx((tx) => tx.segments.positionOf(cut.event));
   return position === null ? null : {
     segment: position.segment,
     offset: position.offset,

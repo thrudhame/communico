@@ -2,6 +2,7 @@
 // retain their stateless snapshot-delta contract; issued sliding positions own
 // their per-room selection and member coverage. Neither inherits stripped hints.
 import { theApp } from '#engine/app.ts';
+import { publicationPair } from '#engine/server/read.ts';
 import type { Room } from '#engine/room/index.ts';
 import { filterEvents, type RoomFilter } from '#engine/tenant/filters.ts';
 import { admitState, type StateAdmission } from './state-admission.ts';
@@ -121,18 +122,20 @@ export class StateDelivery {
     if (baseline.form === 'full') {
       // Translate the baseline and payload cuts together. In particular, never
       // substitute a new stay's imported opening for the old global since cut.
-      const cuts = await theApp().server.query(
-        'SELECT seq,pos,stay FROM feed WHERE room=? AND seq IN ((SELECT MAX(seq) FROM feed WHERE room=? AND seq<=?), (SELECT MAX(seq) FROM feed WHERE room=? AND seq<=?)) ORDER BY seq',
-        [room.id, room.id, baseline.cut, room.id, end],
+      const cuts = await publicationPair(
+        theApp().server,
+        room.lease,
+        baseline.cut,
+        end,
       );
-      const a = cuts.find((row) => Number(row.seq) <= baseline.cut);
+      const a = cuts.find((row) => row.seq <= baseline.cut);
       const b = cuts.at(-1);
       reason = await room.tx(async (tx): Promise<StateDelivery['reason']> => {
         if (!a || !b) return 'nonjoined';
         if (source.protocol === 'sliding' && baseline.cut === end) {
           return 'continuous';
         }
-        const group = await tx.state.publishedAt(Number(a.stay), Number(a.pos));
+        const group = await tx.state.publishedAt(a.stay, a.pos);
         const member = group === null
           ? null
           : await tx.state.groupKey(group, 'm.room.member', userId);
@@ -140,12 +143,12 @@ export class StateDelivery {
         if (
           event === null || JSON.parse(event.pdu).content?.membership !== 'join'
         ) return 'nonjoined';
-        if (Number(a.stay) !== Number(b.stay)) return 'interrupted';
+        if (a.stay !== b.stay) return 'interrupted';
         // The final departure closes an interval; it does not itself prove a
         // *new* participation interval. Earlier departures/missing membership do.
         const target = await tx.state.publishedAt(
-          Number(b.stay),
-          Number(b.pos),
+          b.stay,
+          b.pos,
         );
         const targetId = target === null
           ? null
@@ -157,8 +160,8 @@ export class StateDelivery {
           JSON.parse(targetEvent.pdu).content?.membership === 'join';
         return await tx.state.membershipInterrupted(
             userId,
-            Number(a.pos),
-            Number(b.pos) - (joined ? 0 : 1),
+            a.pos,
+            b.pos - (joined ? 0 : 1),
           )
           ? 'interrupted'
           : 'continuous';

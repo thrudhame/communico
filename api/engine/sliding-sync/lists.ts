@@ -14,6 +14,7 @@ import type { Pdu } from '#engine/pdu.ts';
 import type { Room } from '#engine/room/index.ts';
 import {
   type MembershipRow,
+  publicationAt,
   slidingListSnapshot,
 } from '#engine/server/read.ts';
 import type { ListFilters, RoomConfig, SlidingRequest } from './types.ts';
@@ -137,14 +138,11 @@ export async function selectLists(
         !options.previousRooms?.has(m.roomId)
       ) unlisted.add(m.roomId);
       if (m.membership === 'ban') {
-        const feed = await app.server.query(
-          'SELECT pos FROM feed WHERE room=? AND seq<=? ORDER BY seq DESC LIMIT 1',
-          [m.roomId, m.seq],
-        );
-        const joined = feed.length !== 0 &&
-          await room.tx((tx) =>
-            tx.state.hasJoinedBefore(userId, Number(feed[0].pos))
-          );
+        const feed = await publicationAt(app.server, room.lease, {
+          seq: m.seq,
+        });
+        const joined = feed !== null &&
+          await room.tx((tx) => tx.state.hasJoinedBefore(userId, feed.pos));
         if (!joined) continue;
       }
     }

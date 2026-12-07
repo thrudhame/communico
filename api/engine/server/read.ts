@@ -7,6 +7,7 @@
 // matchTokens/rankOf, federation/outbox.ts's eventBatchFor.
 import type { Database as Db } from '#engine/store/db.ts';
 import type { Row } from '#engine/store/ffi.ts';
+import { type RoomLease, storedRoomLease } from '#engine/store/generation.ts';
 import { visiblePrejoin, visibleRoomMembership } from './prejoin.ts';
 import { type ForgetAccess, requireForgetKnowledge } from './membership.ts';
 
@@ -92,6 +93,80 @@ export type FeedRow = {
   stay: number;
 };
 
+export type PublicationCut = {
+  readonly lease: RoomLease;
+  readonly seq: number;
+  readonly pos: number;
+  readonly stay: number;
+  readonly event: string;
+};
+
+function publicationCut(lease: RoomLease, row: Row): PublicationCut {
+  return {
+    lease,
+    seq: Number(row.seq),
+    pos: Number(row.pos),
+    stay: Number(row.stay),
+    event: String(row.event),
+  };
+}
+
+/** Capture a cut for the same projection as the already-open room. A stream
+ * sequence bounds the read; a physical position belongs only to this lease. */
+export async function publicationAt(
+  db: Pick<Db, 'query'>,
+  lease: RoomLease,
+  bound: { seq: number } | { pos: number },
+): Promise<PublicationCut | null> {
+  const rows = 'seq' in bound
+    ? await db.query(
+      'SELECT seq,pos,stay,event FROM feed WHERE room=? AND seq<=? ORDER BY seq DESC LIMIT 1',
+      [lease.projectionId, bound.seq],
+    )
+    : await db.query(
+      'SELECT seq,pos,stay,event FROM feed WHERE room=? AND pos<=? ORDER BY pos DESC LIMIT 1',
+      [lease.projectionId, bound.pos],
+    );
+  return rows.length ? publicationCut(lease, rows[0]) : null;
+}
+
+/** Both delivery cuts must come from one server snapshot. */
+export async function publicationPair(
+  db: Pick<Db, 'query'>,
+  lease: RoomLease,
+  since: number,
+  end: number,
+): Promise<PublicationCut[]> {
+  const id = lease.projectionId;
+  const rows = await db.query(
+    'SELECT seq,pos,stay,event FROM feed WHERE room=? AND seq IN ((SELECT MAX(seq) FROM feed WHERE room=? AND seq<=?), (SELECT MAX(seq) FROM feed WHERE room=? AND seq<=?)) ORDER BY seq',
+    [id, id, since, id, end],
+  );
+  return rows.map((row) => publicationCut(lease, row));
+}
+
+export async function publicationSequence(
+  db: Pick<Db, 'query'>,
+  lease: RoomLease,
+  eventId: string,
+): Promise<number | null> {
+  const rows = await db.query(
+    'SELECT seq FROM feed WHERE room=? AND event=? LIMIT 1',
+    [lease.projectionId, eventId],
+  );
+  return rows.length ? Number(rows[0].seq) : null;
+}
+
+/** Search already holds an exact result event. Preserve the global event
+ * index lookup, not a second selection of the current room. */
+export async function indexedFeedSequence(
+  db: Pick<Db, 'query'>,
+  eventId: string,
+): Promise<number | null> {
+  const rows = await db.query('SELECT seq FROM feed WHERE event=?', [eventId]);
+  return rows.length ? Number(rows[0].seq) : null;
+}
+
 function feedRowOf(row: Row): FeedRow {
   return {
     seq: Number(row.seq),
@@ -108,7 +183,7 @@ function feedRowOf(row: Row): FeedRow {
 // filter has no rows to remove here.
 export async function feedAfter(
   db: Db,
-  roomId: string,
+  lease: RoomLease,
   sinceSeq: number,
   limit: number,
   endSeq = Number.MAX_SAFE_INTEGER,
@@ -116,7 +191,7 @@ export async function feedAfter(
   const rows = await db.query(
     `SELECT seq, room, pos, event, stay FROM feed
      WHERE room = ? AND seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?`,
-    [roomId, sinceSeq, endSeq, limit],
+    [lease.projectionId, sinceSeq, endSeq, limit],
   );
   return rows.map(feedRowOf);
 }
@@ -125,7 +200,7 @@ export async function feedAfter(
 // without hydrating the entire room history on every initial request.
 export async function feedBefore(
   db: Db,
-  roomId: string,
+  lease: RoomLease,
   sinceSeq: number,
   endSeq: number,
   limit: number,
@@ -133,7 +208,7 @@ export async function feedBefore(
   const rows = await db.query(
     `SELECT seq, room, pos, event, stay FROM feed
      WHERE room = ? AND seq > ? AND seq <= ? ORDER BY seq DESC LIMIT ?`,
-    [roomId, sinceSeq, endSeq, limit],
+    [lease.projectionId, sinceSeq, endSeq, limit],
   );
   return rows.map(feedRowOf);
 }
@@ -279,7 +354,7 @@ export async function outboxDue(
   destination: string,
   nowMs: number,
   limit: number,
-): Promise<OutboxDueRow[]> {
+): Promise<(OutboxDueRow & { lease: RoomLease })[]> {
   const rows = await db.query(
     `SELECT o.room, o.pos, o.destination, o.event, o.attempts, o.added_ms, f.seq
      FROM outbox o JOIN feed f ON f.room = o.room AND f.event = o.event
@@ -289,6 +364,7 @@ export async function outboxDue(
   );
   return rows.map((row) => ({
     room: String(row.room),
+    lease: storedRoomLease(String(row.room)),
     pos: Number(row.pos),
     destination: String(row.destination),
     event: String(row.event),

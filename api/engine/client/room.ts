@@ -5,7 +5,11 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import { roomVersionOf } from '#engine/room/build.ts';
 import { openRoom, parseCursor, type Room } from '#engine/room/index.ts';
-import { membershipOf } from '#engine/server/read.ts';
+import {
+  membershipOf,
+  publicationAt,
+  publicationSequence,
+} from '#engine/server/read.ts';
 import { localPaginationToken, parseLocalStreamToken } from './positions.ts';
 import { admitState } from './state-admission.ts';
 
@@ -114,18 +118,19 @@ export async function stateSeqAtToken(
       const event = position[0]?.offset === cursor.offset
         ? position[0].event
         : null;
-      const rows = event === null ? [] : await theApp().server.query(
-        'SELECT seq FROM feed WHERE room=? AND event=? LIMIT 1',
-        [roomId, event],
+      const cut = event === null ? null : await publicationSequence(
+        theApp().server,
+        room.lease,
+        event,
       );
-      if (rows.length === 0) {
+      if (cut === null) {
         throw new MatrixError(
           400,
           'M_INVALID_PARAM',
           'unknown sync state token',
         );
       }
-      requested = Number(rows[0].seq) - 1;
+      requested = cut - 1;
     }
     seq = leaveAt === null ? requested : Math.min(requested, leaveAt);
   }
@@ -141,17 +146,18 @@ export async function stateAtSeq(
   const room = access === 'read'
     ? await requireRoom(roomId)
     : await requireRoomForAdmission(roomId);
-  const feed = seq === null ? [] : await theApp().server.query(
-    'SELECT stay, pos FROM feed WHERE room = ? AND seq <= ? ORDER BY seq DESC LIMIT 1',
-    [roomId, seq],
+  const feed = seq === null ? null : await publicationAt(
+    theApp().server,
+    room.lease,
+    { seq },
   );
   return await room.tx(async (tx) => {
     const stay = seq === null ? await tx.segments.latestStay() : null;
     const group = seq === null
       ? stay === null ? null : await tx.state.current(stay.id)
-      : feed.length === 0
+      : feed === null
       ? null
-      : await tx.state.publishedAt(Number(feed[0].stay), Number(feed[0].pos));
+      : await tx.state.publishedAt(feed.stay, feed.pos);
     if (group === null) return [];
     const rows: StateRow[] = [];
     const entries = keys === undefined

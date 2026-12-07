@@ -134,7 +134,7 @@ async function roomTimeline(
     if (delivery.participationReset) {
       // A global since token does not mean this newly joined client has seen
       // the room's earlier history. Keep that real discontinuity paginatable.
-      joinGap = (await feedBefore(app.server, room.id, 0, since, 1))
+      joinGap = (await feedBefore(app.server, room.lease, 0, since, 1))
         .length > 0;
     }
   }

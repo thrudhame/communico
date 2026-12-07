@@ -7,10 +7,15 @@ import { redactEvent, sendLocal } from '#engine/room/ingest.ts';
 import { roomSchema } from '#engine/room/index.ts';
 import {
   feedAfter,
+  feedBefore,
   feedMax,
+  indexedFeedSequence,
   matchTokens,
   membershipOf,
   outboxDue,
+  publicationAt,
+  publicationPair,
+  publicationSequence,
   rankOf,
   relationsOf,
   roomOf,
@@ -67,16 +72,52 @@ Deno.test('read: the feed window and its maximum', async () => {
     }
     const max = await feedMax(server);
     assertEquals(max, 10); // 5 genesis + 5 messages
-    const window = await feedAfter(server, g.roomId, 5, 3);
+    const window = await feedAfter(server, g.room.lease, 5, 3);
     assertEquals(window.length, 3);
     assertEquals(
       window.map((row) => row.event),
       ids.slice(0, 3),
     );
     assert(window[0].seq < window[1].seq && window[1].seq < window[2].seq);
-    const rest = await feedAfter(server, g.roomId, window[2].seq, 100);
+    const rest = await feedAfter(server, g.room.lease, window[2].seq, 100);
     assertEquals(rest.map((row) => row.event), ids.slice(3));
-    assertEquals(await feedAfter(server, g.roomId, max, 100), []);
+    assertEquals(await feedAfter(server, g.room.lease, max, 100), []);
+  });
+});
+
+Deno.test('read: publication cursors and equal native positions are lease-qualified', async () => {
+  await withStore(async (store, server) => {
+    const primary = store.roomLease('!r:test');
+    const other = { ...primary, fileId: 'other-file', projectionId: 'other' };
+    await server.execute(
+      'INSERT INTO feed(seq,room,pos,event,stay) VALUES (1,?,4,?,1),(2,?,4,?,1),(3,?,9,?,1)',
+      [
+        primary.projectionId,
+        '$old',
+        other.projectionId,
+        '$other',
+        primary.projectionId,
+        '$new',
+      ],
+    );
+    const old = { lease: primary, seq: 1, pos: 4, event: '$old', stay: 1 };
+    const next = { lease: other, seq: 2, pos: 4, event: '$other', stay: 1 };
+    assertEquals(await publicationAt(server, primary, { seq: 2 }), old);
+    assertEquals(await publicationAt(server, other, { seq: 1 }), null);
+    assertEquals(await publicationAt(server, other, { pos: 4 }), next);
+    assertEquals(await publicationPair(server, primary, 2, 3), [
+      old,
+      { ...old, seq: 3, pos: 9, event: '$new' },
+    ]);
+    assertEquals(await publicationPair(server, other, 2, 3), [next]);
+    assertEquals(await publicationSequence(server, primary, '$other'), null);
+    assertEquals(await publicationSequence(server, other, '$other'), 2);
+    assertEquals(await indexedFeedSequence(server, '$other'), 2);
+    assertEquals(await indexedFeedSequence(server, '$absent'), null);
+    assertEquals(
+      (await feedBefore(server, other, 0, 3, 4)).map((row) => row.event),
+      ['$other'],
+    );
   });
 });
 
@@ -154,6 +195,7 @@ Deno.test('read: the due outbox, in send order, pending and due only', async () 
     assertEquals(due.length, 5);
     assertEquals(due.map((row) => row.event).slice(2), ids);
     for (const row of due) {
+      assertEquals(row.lease, g.room.lease);
       assertEquals(row.destination, 'remote.test');
       assertEquals(row.attempts, 0);
     }

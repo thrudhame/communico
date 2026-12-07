@@ -1,5 +1,8 @@
 import { assertEquals, assertStrictEquals } from '@std/assert';
-import { currentGeneration } from '#engine/store/generation.ts';
+import {
+  currentGeneration,
+  storedRoomLease,
+} from '#engine/store/generation.ts';
 import { roomSource } from '#engine/store/projection-sources.ts';
 
 Deno.test('currentGeneration selects original native room leases on main', () => {
@@ -13,6 +16,7 @@ Deno.test('currentGeneration selects original native room leases on main', () =>
   });
   assertEquals(generation.rooms([roomId]), [roomId]);
   assertEquals(generation.rooms([]), []);
+  assertEquals(storedRoomLease(roomId), generation.room(roomId));
 });
 
 Deno.test('equal room positions in distinct leases have distinct sources', () => {

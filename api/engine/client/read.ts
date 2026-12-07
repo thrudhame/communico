@@ -3,6 +3,7 @@
 import { theApp } from '#engine/app.ts';
 import { openRoom, type Room } from '#engine/room/index.ts';
 import type { Pdu } from '#engine/pdu.ts';
+import { publicationAt } from '#engine/server/read.ts';
 
 export type StateRow = {
   type: string;
@@ -19,16 +20,11 @@ export async function stateAtSeq(
   stay?: number,
   keys?: readonly (readonly [string, string])[],
 ): Promise<StateRow[]> {
-  const rows = await theApp().server.query(
-    'SELECT pos, stay FROM feed WHERE room = ? AND seq <= ? ORDER BY seq DESC LIMIT 1',
-    [room.id, seq],
-  );
+  const cut = await publicationAt(theApp().server, room.lease, { seq });
   return await room.tx(async (tx) => {
-    const selected = stay ?? (rows.length ? Number(rows[0].stay) : null);
+    const selected = stay ?? cut?.stay ?? null;
     if (selected === null) return [];
-    const pos = rows.length && Number(rows[0].stay) === selected
-      ? Number(rows[0].pos)
-      : 0;
+    const pos = cut?.stay === selected ? cut.pos : 0;
     const group = await tx.state.publishedAt(selected, pos);
     if (group === null) return [];
     const map = keys === undefined || keys.some((k) => k.includes('*'))
