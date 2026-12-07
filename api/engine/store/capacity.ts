@@ -9,6 +9,7 @@ import { type BigIntStats, lstatSync, statfsSync } from 'node:fs';
 import { dirname, join, relative, resolve, SEPARATOR } from '@std/path';
 import { abortable } from '#engine/net/abort.ts';
 import type { CheckpointFilesystem, ScratchEvent, Turso } from './ffi.ts';
+import type { StartupPermit } from './scratch-call-scope.ts';
 import {
   type Allocation,
   CapacityLedger,
@@ -223,6 +224,11 @@ export class Capacity {
       permit.active = false;
     }
   }
+
+  readonly startupPermit = (): StartupPermit | undefined => {
+    const permit = this.startup.getStore();
+    return permit?.active ? permit : undefined;
+  };
 
   initialize(): Promise<void> {
     return this.initialized ??= (async () => {
@@ -443,7 +449,8 @@ export class Capacity {
       }
     }
     return {
-      notify: (event: ScratchEvent) => this.scratchEvent(root, event),
+      notify: (event: ScratchEvent, startup = false) =>
+        this.scratchEvent(root, event, startup),
       release: () => this.releaseScratchRoot(root),
     };
   }
@@ -507,7 +514,24 @@ export class Capacity {
     return { bytes, inodes };
   }
 
-  private scratchAdmission(root: ScratchRoot, bytes: number, inodes: number) {
+  private budgetRemaining(
+    space: Space,
+    device: string,
+    startup: boolean,
+  ): number {
+    if (startup || this.budget === null) return Infinity;
+    if (typeof this.budget === 'number') {
+      return this.budget - this.accountedBytes();
+    }
+    return Math.floor(space.totalBytes * 0.99) - this.used(device);
+  }
+
+  private scratchAdmission(
+    root: ScratchRoot,
+    bytes: number,
+    inodes: number,
+    startup: boolean,
+  ) {
     if (root.active || root.uncertain || !nonnegative(bytes, inodes)) {
       return false;
     }
@@ -539,27 +563,29 @@ export class Capacity {
       return false;
     }
     const explicit = typeof this.budget === 'number';
-    const budget = this.budget === null
-      ? Infinity
-      : this.budget ?? Math.floor(space.totalBytes * 0.99);
-    const used = explicit ? this.accountedBytes() : this.used(device);
     const reserved = explicit
       ? this.reserved + this.scratchReserved().bytes + (checkpoint?.bytes ?? 0)
       : (local?.bytes ?? 0) + scratch.bytes + (sameDevice?.bytes ?? 0);
-    return bytes <= budget - used - reserved &&
+    return bytes <= this.budgetRemaining(space, device, startup) - reserved &&
       bytes <= space.freeBytes - (local?.bytes ?? 0) - scratch.bytes -
           (sameDevice?.bytes ?? 0) &&
       inodes <= (space.freeInodes ?? Infinity) - (local?.inodes ?? 0) -
           scratch.inodes - (sameDevice?.inodes ?? 0);
   }
 
-  private scratchEvent(root: ScratchRoot, event: ScratchEvent): boolean {
+  private scratchEvent(
+    root: ScratchRoot,
+    event: ScratchEvent,
+    startup: boolean,
+  ): boolean {
     if (root.retired) return false;
     let settled = true;
     switch (event.kind) {
       case 'admit': {
         const bytes = Number(event.bytes);
-        if (!this.scratchAdmission(root, bytes, event.inodes)) return false;
+        if (!this.scratchAdmission(root, bytes, event.inodes, startup)) {
+          return false;
+        }
         if (root.bounded) root.pending = { bytes, inodes: event.inodes };
         root.active = Promise.withResolvers<void>();
         this.advanceScratchEpoch(root);
@@ -1044,19 +1070,13 @@ export class Capacity {
       const undoBytes = footprint.undo ? work : 0;
       const data = work + undoBytes;
       const needs = data + metadata;
-      const budgetRemaining = () => {
-        if (
-          startup?.active && !publication &&
-          (mode === 'ordinary' || mode === 'live')
-        ) {
-          return Infinity;
-        }
-        const used = explicit ? this.accountedBytes() : this.used(device);
-        const budget = this.budget === null
-          ? Infinity
-          : this.budget ?? Math.floor(space.totalBytes * 0.99);
-        return budget - used;
-      };
+      const budgetRemaining = () =>
+        this.budgetRemaining(
+          space,
+          device,
+          startup?.active === true && !publication &&
+            (mode === 'ordinary' || mode === 'live'),
+        );
       let budgetLeft = budgetRemaining();
       let inodesLeft = space.freeInodes ?? Infinity;
       let inodes = footprint.inodes - inodesLeft;

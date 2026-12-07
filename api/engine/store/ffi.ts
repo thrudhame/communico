@@ -1,6 +1,7 @@
 // api/engine/store/ffi.ts — the sole native boundary. Replies are owned JSON;
 // every call (including free) runs off the JavaScript thread.
 import type { BuildInfo } from '#engine/store/build.ts';
+import { ScratchCallScope, type StartupPermit } from './scratch-call-scope.ts';
 
 export type Value = null | string | number | Uint8Array;
 export type Row = Record<string, Value>;
@@ -64,7 +65,7 @@ export type ScratchEvent =
   | { kind: 'settle'; scratch: bigint; root: bigint; inodes: bigint }
   | { kind: 'uncertain' }
   | { kind: 'cleanup' };
-type ScratchNotify = (event: ScratchEvent) => boolean;
+type ScratchNotify = (event: ScratchEvent, startup?: boolean) => boolean;
 type OpenCeiling = { blockSize: number; bytes: number; creates?: number };
 
 const scratchCallback = {
@@ -253,11 +254,15 @@ export class Turso {
     pending: boolean;
   }>();
   private readonly library: Deno.DynamicLibrary<typeof definitions>;
+  private readonly scratchCalls = new ScratchCallScope();
   private files = 0;
   private calls = 0;
   private closed = false;
 
-  constructor(path: string) {
+  constructor(
+    path: string,
+    private readonly startupPermit?: () => StartupPermit | undefined,
+  ) {
     this.library = Deno.dlopen(path, definitions);
   }
 
@@ -265,8 +270,12 @@ export class Turso {
     if (this.closed) throw new Error('native library is closed');
     this.calls++;
     try {
-      const pointer = await call();
-      if (pointer === null) throw new Error('native call returned no reply');
+      const pointer = await (this.startupPermit
+        ? this.scratchCalls.dispatch(this.startupPermit(), call)
+        : call());
+      if (pointer === null) {
+        throw new Error('native call returned no reply');
+      }
       try {
         const reply = JSON.parse(
           new Deno.UnsafePointerView(pointer).getCString(),
@@ -432,7 +441,7 @@ export class Turso {
     }
     const callback = Deno.UnsafeCallback.threadSafe(
       scratchCallback,
-      notifyScratch(notify),
+      notifyScratch((event) => notify(event, this.scratchCalls.startupActive)),
     );
     const entry = { callback, pending: true };
     this.scratch.set(handle, entry);

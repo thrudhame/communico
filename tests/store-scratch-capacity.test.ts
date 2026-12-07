@@ -127,6 +127,32 @@ async function withScratchLedger(
   }
 }
 
+Deno.test('scratch ledger bypasses only the explicit software cap during startup', async () => {
+  await withScratchLedger(async (root, scratch) => {
+    const before =
+      (await new Capacity([root]).status()).filesystems[0].usedBytes;
+    const free = { ...space, freeBytes: block, freeInodes: 1 };
+    const capacity = new Capacity([root], before - 1, () => free, () => free);
+    const { notify } = await capacity.registerScratchRoot(scratch, 1n);
+    const request = { kind: 'admit' as const, bytes: BigInt(block), inodes: 1 };
+    assertEquals(notify(request), false);
+    await capacity.duringStartup(async () => {
+      const permit = capacity.startupPermit();
+      assert(permit?.active);
+      assertEquals(
+        notify({ ...request, bytes: BigInt(block + 1) }, true),
+        false,
+      );
+      assertEquals(notify({ ...request, inodes: 2 }, true), false);
+      assert(notify(request, true));
+      assert(notify({ kind: 'settle', scratch: 0n, root: 0n, inodes: 0n }));
+      await Promise.resolve();
+    });
+    assertEquals(capacity.startupPermit(), undefined);
+    assertEquals(notify(request), false);
+  });
+});
+
 Deno.test('scratch ledger spends software headroom and never charges allocated blocks twice', async () => {
   await withScratchLedger(async (root, scratch) => {
     const before =
