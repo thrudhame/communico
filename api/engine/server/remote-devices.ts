@@ -158,6 +158,7 @@ type State = {
   pending: Pending[];
   seen: string[];
   retired: string[];
+  settled: string[];
 };
 /** A relationship boundary also invalidates any in-flight snapshot generation. */
 export async function invalidateDeviceCache(
@@ -181,7 +182,7 @@ async function state(tx: Conn, user: string): Promise<State | null> {
   // Keep the current cut as top-level IDs. Older readers of this private cache
   // can still match them, but cannot mistake the nested history for ancestors.
   const history: (string | string[])[] = JSON.parse(String(r.seen));
-  const retired = history[0];
+  const [retired, settled] = history;
   return {
     anchor: r.anchor === null ? null : String(r.anchor),
     stale: Number(r.stale) === 1,
@@ -189,6 +190,7 @@ async function state(tx: Conn, user: string): Promise<State | null> {
     pending: JSON.parse(String(r.pending)),
     seen: history.filter((id): id is string => typeof id === 'string'),
     retired: Array.isArray(retired) ? retired : [],
+    settled: Array.isArray(retired) && Array.isArray(settled) ? settled : [],
   };
 }
 async function writeState(tx: Conn, user: string, s: State): Promise<void> {
@@ -199,7 +201,13 @@ async function writeState(tx: Conn, user: string, s: State): Promise<void> {
       s.stale ? 1 : 0,
       s.revision,
       JSON.stringify(s.pending),
-      JSON.stringify(s.retired.length ? [s.retired, ...s.seen] : s.seen),
+      JSON.stringify(
+        s.settled.length
+          ? [s.retired, s.settled, ...s.seen]
+          : s.retired.length
+          ? [s.retired, ...s.seen]
+          : s.seen,
+      ),
       user,
     ],
   );
@@ -258,6 +266,18 @@ function compatible(d: DeviceDelta, seen: string[]): boolean {
   return d.prev.length > 0 && d.prev.every((p) => seen.includes(p));
 }
 
+function knownDeviceDelta(s: State, d: DeviceDelta): boolean {
+  // An empty predecessor list asks for a fresh list, not a device mutation.
+  // A new subscription can reuse a previously observed publication ID.
+  return d.prev.length > 0 && (
+    s.seen.includes(d.stream) || s.retired.includes(d.stream) ||
+    s.settled.includes(d.stream) ||
+    s.pending.some(({ delta }) =>
+      delta.prev.length > 0 && delta.stream === d.stream
+    )
+  );
+}
+
 // An authoritative replacement resets the proof used to apply later updates,
 // not duplicate detection. Bound both windows without promoting retired IDs
 // to valid predecessors of the replacement cut.
@@ -290,11 +310,7 @@ export async function acceptDeviceDelta(
       [d.user],
     );
     const s = (await state(tx, d.user))!;
-    if (
-      s.seen.includes(d.stream) ||
-      s.retired.includes(d.stream) ||
-      s.pending.some((p) => p.delta.stream === d.stream)
-    ) return;
+    if (knownDeviceDelta(s, d)) return;
     s.revision++;
     if (!s.stale && compatible(d, s.seen)) {
       // Cache overflow is invalidation, never a truncated authoritative list.
@@ -367,6 +383,70 @@ export async function recoveryCut(
   });
 }
 
+/** A request made after a hint can settle it against the origin's current
+ * device list, even when the list's ID is unchanged. Facade egress already
+ * fences announced publications against that public reader. An exact edge
+ * can still prove this response is behind. Inputs after the request starts
+ * must have causal proof or be observed by a new request. */
+function settleDeviceSnapshot(s: State, cut: RecoveryCut, stream: string) {
+  const newer = s.pending.filter(({ revision }) => revision > cut.revision);
+  if (
+    s.revision - cut.revision !== newer.length ||
+    newer.some((p, i) => p.revision !== cut.revision + i + 1) ||
+    newer.some(({ delta }) => !delta.prev.length)
+  ) return null;
+  const updates = s.pending.filter(({ delta }) => delta.prev.length > 0);
+  // Follow known ancestors without turning them into valid replay bases.
+  const covered = new Set([stream]);
+  const byStream = new Map(updates.map(({ delta }) => [delta.stream, delta]));
+  const visit = [stream];
+  while (visit.length) {
+    const d = byStream.get(visit.pop()!);
+    if (!d) continue;
+    for (const predecessor of d.prev) {
+      if (covered.has(predecessor)) continue;
+      covered.add(predecessor);
+      visit.push(predecessor);
+    }
+  }
+  // Find every known descendant, including a join of the snapshot and a
+  // missing branch. Its edge is proof the snapshot alone does not suffice.
+  const after = new Set<string>();
+  const children = new Map<string, string[]>();
+  for (const { delta } of updates) {
+    for (const parent of delta.prev) {
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent)!.push(delta.stream);
+    }
+  }
+  visit.push(stream);
+  while (visit.length) {
+    for (const child of children.get(visit.pop()!) ?? []) {
+      if (after.has(child) || covered.has(child)) continue;
+      after.add(child);
+      visit.push(child);
+    }
+  }
+  const seen = [stream], replay: DeviceDelta[] = [];
+  const settled: string[] = [];
+  const remaining: DeviceDelta[] = [];
+  for (const { revision, delta } of updates) {
+    if (
+      !covered.has(delta.stream) &&
+      (revision > cut.revision || after.has(delta.stream))
+    ) remaining.push(delta);
+    else if (delta.stream !== stream) settled.push(delta.stream);
+  }
+  while (remaining.length) {
+    const i = remaining.findIndex((d) => compatible(d, seen));
+    if (i < 0) return null;
+    const d = remaining.splice(i, 1)[0];
+    replay.push(d);
+    seen.push(d.stream);
+  }
+  return { seen, replay, settled };
+}
+
 /** Commit an authoritative cut, replaying only causally linked concurrent deltas. */
 export async function installDeviceSnapshot(
   db: Database,
@@ -402,53 +482,14 @@ export async function installDeviceSnapshot(
         ) {
           return false;
         }
-        const newer = s.pending.filter((p) => p.revision > cut.revision);
-        if (
-          s.revision - cut.revision !== newer.length ||
-          newer.some((p, i) => p.revision !== cut.revision + i + 1)
-        ) return false;
-        const seen = [snapshot.stream];
-        // Walk known ancestry, not numeric stream ordering. If this snapshot
-        // repeats a held cut or is an ancestor of a pending update, even hints
-        // received before the fetch may not be represented in it. Require
-        // replay through those hints rather than clearing them on install.
-        const covered = new Set([snapshot.stream]);
-        const byStream = new Map(
-          s.pending.map((p) => [p.delta.stream, p.delta]),
-        );
-        const visit = [snapshot.stream];
-        while (visit.length) {
-          const d = byStream.get(visit.pop()!);
-          if (!d) continue;
-          for (const predecessor of d.prev) {
-            if (covered.has(predecessor)) continue;
-            covered.add(predecessor);
-            visit.push(predecessor);
-          }
-        }
-        const knownEarlier = snapshot.stream === s.anchor ||
-          s.pending.some(({ revision, delta }) =>
-            revision <= cut.revision && delta.prev.includes(snapshot.stream)
-          );
-        // For an unfamiliar cut, keep the normal authoritative resync on a
-        // gap: the peer may have included updates whose links we never saw.
-        const remaining = (knownEarlier ? s.pending : newer).filter((p) =>
-          !covered.has(p.delta.stream)
-        );
-        const ordered: DeviceDelta[] = [];
-        while (remaining.length) {
-          const i = remaining.findIndex((p) => compatible(p.delta, seen));
-          if (i < 0) return false;
-          const d = remaining.splice(i, 1)[0].delta;
-          ordered.push(d);
-          seen.push(d.stream);
-        }
+        const plan = settleDeviceSnapshot(s, cut, snapshot.stream);
+        if (!plan) return false;
         const keys = new Map(
           snapshot.devices.filter((d) => d.key !== null).map((
             d,
           ) => [d.id, d.key!]),
         );
-        for (const d of ordered) {
+        for (const d of plan.replay) {
           if (d.deleted || d.key === null) keys.delete(d.id);
           else keys.set(d.id, d.key);
         }
@@ -475,7 +516,12 @@ export async function installDeviceSnapshot(
         for (const [id, key] of keys) {
           await writeDeviceKey(tx, cut.user, id, key, previous.get(id));
         }
-        advanceDeviceCut(s, seen, limits.maxkeys);
+        advanceDeviceCut(s, plan.seen, limits.maxkeys);
+        // Snapshot settlement is durable deduplication, not ancestry and not
+        // evidence that this input was ever an authoritative snapshot cut.
+        s.settled = [...new Set([...s.settled, ...plan.settled])].slice(
+          -limits.maxkeys,
+        );
         s.stale = false;
         s.pending = [];
         await writeState(tx, cut.user, s);

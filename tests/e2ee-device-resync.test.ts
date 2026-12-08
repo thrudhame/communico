@@ -221,12 +221,12 @@ Deno.test('PAIR503: recovery cannot publish a snapshot behind a held device rena
       user,
       limits(),
     );
-  const rename = (stream: number, prev: number, name: string) =>
+  const rename = (stream: number, prev: number[], name: string) =>
     deviceDelta({
       user_id: user,
       device_id: 'D',
       stream_id: stream,
-      prev_id: [prev],
+      prev_id: prev,
       device_display_name: name,
       keys: key('D'),
     }, limits());
@@ -246,11 +246,12 @@ Deno.test('PAIR503: recovery cannot publish a snapshot behind a held device rena
     const initial = await recoveryCut(db, user);
     assert(initial);
     assert(await installDeviceSnapshot(db, initial, named(2, 'Old'), limits()));
-    // The sender is ahead of the facade serving the snapshot. Hold the
-    // missing predecessor 3, and finish recovery only after receiving 5.
-    await acceptDeviceDelta(db, rename(5, 3, 'New'), limits());
+    // Hold a snapshot request open across the rename. The missing
+    // predecessor 3 prevents the receiver from replaying 5 over cut 2.
+    await acceptDeviceDelta(db, delta(1, []), limits());
     const cut = await recoveryCut(db, user);
     assert(cut);
+    await acceptDeviceDelta(db, rename(5, [3], 'New'), limits());
     assertEquals(
       await installDeviceSnapshot(db, cut, named(2, 'Old'), limits()),
       false,
@@ -264,11 +265,16 @@ Deno.test('PAIR503: recovery cannot publish a snapshot behind a held device rena
     assert(await installDeviceSnapshot(db, cut, named(3, 'Old'), limits()));
     assertEquals(await name(), { device_display_name: 'New' });
 
-    await acceptDeviceDelta(db, rename(8, 7, 'Newest'), limits());
+    await acceptDeviceDelta(db, rename(8, [5, 7], 'Newest'), limits());
     const gap = await recoveryCut(db, user);
     assert(gap);
     assertEquals(
       await installDeviceSnapshot(db, gap, named(3, 'Old'), limits()),
+      false,
+    );
+    // Even a fresh request cannot settle against a *proved* older snapshot.
+    assertEquals(
+      await installDeviceSnapshot(db, gap, named(5, 'New'), limits()),
       false,
     );
     // Unfamiliar stream IDs can be authoritative after a gap, even if their
@@ -329,7 +335,16 @@ Deno.test('a replaced device cut remembers applied deltas without using them as 
     assertEquals(await cachedDeviceKeys(db, user, [], observer), null);
     assertEquals(await recover(20, ['OLD']), false);
     assertEquals(await cachedDeviceKeys(db, user, [], observer), null);
-    assertEquals(await recover(40, ['D']), false);
+    assert(await recover(40, ['D']));
+    assertEquals(
+      Object.keys((await cachedDeviceKeys(db, user, [], observer))!),
+      [
+        'D',
+      ],
+    );
+    // Settlement isn't a causal predecessor, including after another gap.
+    await acceptDeviceDelta(db, delta(27, [25], 'OLD'), limits());
+    assertEquals(await cachedDeviceKeys(db, user, [], observer), null);
     // An unfamiliar cut can still be authoritative, regardless of its order.
     assert(await recover(5, ['D']));
     assertEquals(
@@ -338,6 +353,77 @@ Deno.test('a replaced device cut remembers applied deltas without using them as 
         'D',
       ],
     );
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('a fresh repeat of a device snapshot settles a superseded delta and a reused reset ID', async function settleDeviceHints() {
+  const dir = await Deno.makeTempDir();
+  let store = await openStore(options(dir), {
+    schemas: { server: serverSchema },
+  });
+  try {
+    let db = await store.server();
+    const held = snapshot(50);
+    await acceptDeviceDelta(db, delta(10, []), limits());
+    assert(
+      await installDeviceSnapshot(
+        db,
+        (await recoveryCut(db, user))!,
+        held,
+        limits(),
+      ),
+    );
+    const baseline = await cachedDeviceKeys(db, user, [], observer);
+    const notices = await deviceStreamMax(db);
+    const late = delta(20, [10], 'REMOVED');
+    await acceptDeviceDelta(db, late, limits());
+    const beforeReset = await recoveryCut(db, user);
+    assert(beforeReset);
+    await acceptDeviceDelta(db, delta(50, [], 'REMOVED', true), limits());
+    assertEquals(
+      await installDeviceSnapshot(db, beforeReset, held, limits()),
+      false,
+      'an overlapping reset must fence even a response with the same stream ID',
+    );
+    assertEquals(await cachedDeviceKeys(db, user, [], observer), null);
+    const fresh = await recoveryCut(db, user);
+    assert(fresh);
+    assert(await installDeviceSnapshot(db, fresh, held, limits()));
+    assertEquals(await cachedDeviceKeys(db, user, [], observer), baseline);
+    assertEquals(await deviceStreamMax(db), notices);
+    assertEquals(
+      await db.query('SELECT user_id FROM device_recovery_requests'),
+      [],
+    );
+    await store.close();
+    store = await openStore(options(dir), {
+      schemas: { server: serverSchema },
+    });
+    db = await store.server();
+    await acceptDeviceDelta(db, late, limits());
+    assertEquals(
+      await recoveryCut(db, user),
+      null,
+      'the settled delta is deduplicated',
+    );
+
+    await acceptDeviceDelta(db, delta(50, [], 'REMOVED', true), limits());
+    assertEquals(await cachedDeviceKeys(db, user, [], observer), null);
+    const afterReset = await recoveryCut(db, user);
+    assert(afterReset);
+    await acceptDeviceDelta(db, delta(60, [50], 'NEW'), limits());
+    assert(await installDeviceSnapshot(db, afterReset, held, limits()));
+    assertEquals(
+      Object.keys((await cachedDeviceKeys(db, user, [], observer))!),
+      [
+        'D',
+        'NEW',
+      ],
+    );
+    assertEquals(await deviceStreamMax(db), notices + 1);
   } finally {
     await store.close();
     await Deno.remove(dir, { recursive: true });

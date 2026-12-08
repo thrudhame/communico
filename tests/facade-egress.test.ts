@@ -52,9 +52,11 @@ import { StoragePressureError } from '#engine/store/pressure.ts';
 import { deviceDelta, remoteDeviceSnapshot } from '#engine/e2ee-remote.ts';
 import {
   acceptDeviceDelta,
+  cachedDeviceKeys,
   installDeviceSnapshot,
   recoveryCut,
 } from '#engine/server/remote-devices.ts';
+import { reconcileDeviceRoom } from '#engine/server/e2ee.ts';
 
 function localDispatch(owner: EgressOwner): Dispatch {
   const dispatch = Reflect.get(owner, 'dispatchLocal');
@@ -66,7 +68,7 @@ function localDispatch(owner: EgressOwner): Dispatch {
   return dispatch.bind(owner);
 }
 
-Deno.test('home egress requeues a never-granted serial device delta as a proved F2 reset', async function requeueSerialDelta() {
+async function requeueSerialDelta(t: Deno.TestContext) {
   const f = await f2Fixture(true, 2);
   let remote: Awaited<ReturnType<typeof f.open>> | undefined;
   try {
@@ -134,6 +136,27 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
       'frozen-before-f2',
       await pendingEdus(homeDb, destination, 10),
     );
+    const device = await deviceIdentity(f.ht, 'alice', 'LAN');
+    assert(device);
+    await f.ht.tx((tx) =>
+      tx.e2ee.upload(
+        device,
+        validateUpload(
+          {
+            device_keys: {
+              user_id: user,
+              device_id: 'LAN',
+              algorithms: [],
+              keys: {},
+              signatures: {},
+            },
+          },
+          user,
+          'LAN',
+          config().e2ee,
+        ),
+      )
+    );
     await updateDeviceName(f.ht, 'alice', 'LAN', 'covered update');
     await projectTenant(f.home, 'logical.test');
     const covered = (await pendingEdus(homeDb, destination, 10)).at(-1)!;
@@ -152,7 +175,9 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
           tx.e2ee.coversDevicePublication('alice', user, id)
         );
       } catch (error) {
-        if (error instanceof MatrixError && error.status === 503) return false;
+        if (error instanceof MatrixError && error.status === 503) {
+          return false;
+        }
         throw error;
       }
     });
@@ -191,7 +216,9 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
         limits,
       );
       await f.ej.receive('home', page.records);
-      while (await owner.apply(f.ej, stream)) { /* drain the egress prefix */ }
+      while (await owner.apply(f.ej, stream)) {
+        /* drain the egress prefix */
+      }
       const before = await f.hj.acknowledged(f.node.node, stream);
       const ack = await f.ej.acknowledgement(
         'home',
@@ -318,6 +345,13 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
     assertEquals(await home.dispatch(replacement), { pdus: {} });
     await homeDb.tx((tx) => completeBatch(tx, destination, replacement));
     const peer = await remote.server(), keyLimits = config().e2ee;
+    const fetchSnapshot = async function fetchSnapshot() {
+      return remoteDeviceSnapshot(
+        await f.et.tx((tx) => tx.e2ee.snapshot('alice', user, keyLimits)),
+        user,
+        keyLimits,
+      );
+    };
     const snapshot = remoteDeviceSnapshot(
       await f.ht.tx((tx) => tx.e2ee.snapshot('alice', user, keyLimits)),
       user,
@@ -333,8 +367,8 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
     assert(cut);
     assert(await installDeviceSnapshot(peer, cut, snapshot, keyLimits));
     await projectTenant(f.home, 'logical.test');
-    // Deliver whatever the sender would select next. Before the fix a covered
-    // delta invalidates the installed snapshot and the same cut cannot recover.
+    // Keep the sender guarantee independently of receiver recovery: covered
+    // ordinary deltas should not be selected again after the replacement.
     for (const edu of await pendingEdus(homeDb, destination, 10)) {
       await acceptDeviceDelta(
         peer,
@@ -366,14 +400,166 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
     assertEquals(suffix.map(({ content }) => content.device_display_name), [
       'outside replacement cut',
     ]);
-    for (const edu of suffix) {
-      await acceptDeviceDelta(
-        peer,
-        deviceDelta(edu.content, keyLimits),
-        keyLimits,
-      );
-    }
-    assertEquals(await recoveryCut(peer, user), null);
+    const successor = deviceDelta(suffix[0].content, keyLimits);
+    await t.step(
+      'reset snapshot first, then a live successor',
+      async function receiveSuccessorAfterReset() {
+        await acceptDeviceDelta(peer, successor, keyLimits);
+        assertEquals(await recoveryCut(peer, user), null);
+        assertEquals(
+          ((await cachedDeviceKeys(peer, user, [], ''))?.LAN as {
+            unsigned: unknown;
+          })?.unsigned,
+          {
+            device_display_name: 'outside replacement cut',
+          },
+        );
+      },
+    );
+    await t.step(
+      'a delayed subscription reset settles against the current snapshot',
+      async function receiveSubscriptionReset() {
+        const second = await f.open('subscription-remote');
+        try {
+          const receiver = await second.server();
+          // Generate a reset from a real subscription epoch, not an arbitrary
+          // empty-predecessor payload. Hold its delivery until after recovery.
+          await homeDb.tx(async (tx) => {
+            await reconcileDeviceRoom(
+              tx,
+              '!return:logical.test',
+              [user, '@late:subscription.test'],
+              false,
+              null,
+              1,
+              ['logical.test'],
+            );
+          });
+          const [subscriptionReset] = await pendingEdus(
+            homeDb,
+            'subscription.test',
+            10,
+          );
+          assert(subscriptionReset?.source.startsWith('device-reset:'));
+          assertEquals(subscriptionReset.content.prev_id, []);
+          assert(
+            String(subscriptionReset.content.stream_id) !== snapshot.stream,
+          );
+          await applyBootstrap();
+          assert(
+            await f.et.tx((tx) =>
+              tx.e2ee.coversDevicePublication(
+                'alice',
+                user,
+                Number(subscriptionReset.content.stream_id),
+              )
+            ),
+          );
+          await acceptDeviceDelta(
+            receiver,
+            deviceDelta(reset.content, keyLimits),
+            keyLimits,
+          );
+          const first = await recoveryCut(receiver, user);
+          assert(first);
+          const latest = await fetchSnapshot();
+          assert(
+            latest.stream !== String(subscriptionReset.content.stream_id),
+          );
+          assert(
+            await installDeviceSnapshot(receiver, first, latest, keyLimits),
+          );
+          const heldKeys = await cachedDeviceKeys(receiver, user, [], '');
+          await acceptDeviceDelta(
+            receiver,
+            deviceDelta(subscriptionReset.content, keyLimits),
+            keyLimits,
+          );
+          assertEquals(await cachedDeviceKeys(receiver, user, [], ''), null);
+          const retry = await recoveryCut(receiver, user);
+          assert(retry);
+          const repeated = await fetchSnapshot();
+          assertEquals(repeated, latest);
+          assert(
+            await installDeviceSnapshot(receiver, retry, repeated, keyLimits),
+            'late subscription reset stranded the peer on the same snapshot',
+          );
+          assertEquals(
+            await cachedDeviceKeys(receiver, user, [], ''),
+            heldKeys,
+          );
+          assertEquals(await recoveryCut(receiver, user), null);
+        } finally {
+          await second.close();
+        }
+      },
+    );
+    await t.step(
+      'newer snapshot first, then a superseded successor',
+      async function receiveSupersededSuccessor() {
+        const second = await f.open('second-remote');
+        try {
+          const receiver = await second.server();
+          await updateDeviceName(f.ht, 'alice', 'LAN', 'superseding rename');
+          await applyBootstrap();
+          assert(
+            await f.et.tx((tx) =>
+              tx.e2ee.coversDevicePublication(
+                'alice',
+                user,
+                Number(successor.stream),
+              )
+            ),
+          );
+          await acceptDeviceDelta(
+            receiver,
+            deviceDelta(reset.content, keyLimits),
+            keyLimits,
+          );
+          const firstCut = await recoveryCut(receiver, user);
+          assert(firstCut);
+          const latest = await fetchSnapshot();
+          assert(
+            latest.stream !== snapshot.stream &&
+              latest.stream !== successor.stream,
+          );
+          assert(
+            await installDeviceSnapshot(
+              receiver,
+              firstCut,
+              latest,
+              keyLimits,
+            ),
+          );
+          await acceptDeviceDelta(receiver, successor, keyLimits);
+          assertEquals(await cachedDeviceKeys(receiver, user, [], ''), null);
+          const retryCut = await recoveryCut(receiver, user);
+          assert(retryCut);
+          const repeated = await fetchSnapshot();
+          assertEquals(repeated, latest);
+          assert(
+            await installDeviceSnapshot(
+              receiver,
+              retryCut,
+              repeated,
+              keyLimits,
+            ),
+            'late delta stranded the peer on the same snapshot',
+          );
+          assertEquals(
+            ((await cachedDeviceKeys(receiver, user, [], ''))?.LAN as {
+              unsigned: unknown;
+            })?.unsigned,
+            {
+              device_display_name: 'superseding rename',
+            },
+          );
+          assertEquals(await recoveryCut(receiver, user), null);
+        } finally {
+          await second.close();
+        }
+      },
+    );
   } finally {
     try {
       await remote?.close();
@@ -381,7 +567,12 @@ Deno.test('home egress requeues a never-granted serial device delta as a proved 
       await f.close();
     }
   }
-});
+}
+
+Deno.test(
+  'home egress requeues a never-granted serial device delta as a proved F2 reset',
+  requeueSerialDelta,
+);
 
 Deno.test('a refused device cut reset is selected before a later same-subject update', async function selectDeviceCutResetFirst() {
   const f = await fixture();
