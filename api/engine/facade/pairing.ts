@@ -396,11 +396,14 @@ export class Pairings {
     }, this.supported);
     if (context.expires <= now) refused('pairing expired', 401);
     await this.db.tx(async (conn) => {
-      const existing = await conn.query(
-        "SELECT id FROM facade_pairings WHERE node=? AND state<>'revoked'",
+      const [existing] = await conn.query(
+        "SELECT state FROM facade_pairings WHERE node=? AND (state<>'revoked' OR revocation_json IS NULL) ORDER BY (state='revoked') LIMIT 1",
         [context.node],
       );
-      if (existing.length) refused('node already has a pairing', 409);
+      if (existing?.state === 'revoked') {
+        refused('node awaits signed retirement', 409);
+      }
+      if (existing) refused('node already has a pairing', 409);
       await conn.execute(
         "INSERT INTO facade_pairings(id,side,node,state,context_json) VALUES(?,'home',?,'pending',?)",
         [context.id, context.node, canonicalJson(context)],

@@ -26,7 +26,7 @@ const cfg = (dir: string) => ({
   maxopenfiles: 8,
   idleseconds: 300,
 });
-async function fixture(seedServer = serverSchema) {
+async function fixture(seedServer = serverSchema, beforeHomeSign?: () => void) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-pairing-' });
   const open = (name: string, schema = serverSchema) =>
     openStore(cfg(dir + '/' + name), {
@@ -40,9 +40,16 @@ async function fixture(seedServer = serverSchema) {
     'logical.test',
     'edge_a',
   );
+  const signer = tenant.signer();
   let hp = new Pairings(
     await home.server(),
-    tenant.signer(),
+    {
+      ...signer,
+      async sign(bytes) {
+        beforeHomeSign?.();
+        return await signer.sign(bytes);
+      },
+    },
     tenant.publicB64,
     homePin,
   );
@@ -100,6 +107,32 @@ async function fixture(seedServer = serverSchema) {
     },
   };
 }
+
+Deno.test('replacement enrollment waits for a durable signed retirement', async function testIncompleteRetirement() {
+  let fail = false;
+  const f = await fixture(serverSchema, () => {
+    if (fail) throw new Error('signing unavailable');
+  });
+  try {
+    const prior = await f.create();
+    fail = true;
+    await assertRejects(
+      () => f.hp.revoke(prior.id),
+      Error,
+      'signing unavailable',
+    );
+    await assertRejects(
+      () => f.create(),
+      LinkError,
+      'awaits signed retirement',
+    );
+    fail = false;
+    await f.hp.revoke(prior.id);
+    assert((await f.create()).id !== prior.id);
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('enrollment consumes once and replays exact challenge, grant and receipt across reopen', async () => {
   const f = await fixture();

@@ -74,7 +74,9 @@ Deno.test('completion owner: accepted work outlives the writer admission fence',
     const target = await committed({ ...g, room: writer }, 'old authority');
     assert(enrollCompletion(writer, g.signer.serverName, target));
     current = false;
-    let completion: string;
+    let completion: string | undefined;
+    let fencedFailure: unknown;
+    let drainFailure: unknown;
     try {
       await assertRejects(
         () => writer.tx((tx) => tx.completion.state()),
@@ -92,6 +94,8 @@ Deno.test('completion owner: accepted work outlives the writer admission fence',
           (error: Error) => String(error.cause ?? error),
         ),
       );
+    } catch (error) {
+      fencedFailure = error;
     } finally {
       current = true;
       // Release the pre-fix owner too, without letting its drain mask the
@@ -103,9 +107,13 @@ Deno.test('completion owner: accepted work outlives the writer admission fence',
           undefined,
           g.signer.serverName,
         ),
-      );
+      ).catch((error: unknown) => {
+        drainFailure = error;
+      });
     }
+    if (fencedFailure !== undefined) throw fencedFailure;
     assertEquals(completion, 'completed', 'exact committed cut must finish');
+    if (drainFailure !== undefined) throw drainFailure;
     assertEquals(
       (await g.room.tx((tx) => tx.completion.state())).completedThrough,
       target.through,

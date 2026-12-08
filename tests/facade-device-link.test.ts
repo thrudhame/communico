@@ -20,6 +20,7 @@ import {
   startPublicExports,
 } from '#engine/facade/public.ts';
 import { bounded } from './helpers/server-process.ts';
+import { watchdog } from './support/ordering.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
   LINK_CAPABILITIES,
@@ -801,12 +802,15 @@ Deno.test('key export cannot report an empty cut after signed retirement', async
     };
     const pending = exportSignatures();
     settled = pending.then(() => {}, () => {});
-    await Promise.race([
-      entered.promise,
-      pending.then(() => {
-        throw new Error('export settled before capturing keys');
-      }),
-    ]);
+    await watchdog(
+      Promise.race([
+        entered.promise,
+        pending.then(() => {
+          throw new Error('export settled before capturing keys');
+        }),
+      ]),
+      'key export capture',
+    );
     f.home.tenant = tenant;
     const db = await f.home.server();
     await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
@@ -822,8 +826,11 @@ Deno.test('key export cannot report an empty cut after signed retirement', async
   } finally {
     f.home.tenant = tenant;
     release.resolve();
-    await settled;
-    await f.close();
+    try {
+      if (settled) await watchdog(settled, 'key export drain');
+    } finally {
+      await f.close();
+    }
   }
 });
 
@@ -861,12 +868,15 @@ Deno.test('public replica export cannot report an unchanged cut after signed ret
     };
     const pending = exportAlice();
     settled = pending.then(() => {}, () => {});
-    await Promise.race([
-      entered.promise,
-      pending.then(function earlyExport() {
-        throw new Error('export settled before capturing public state');
-      }),
-    ]);
+    await watchdog(
+      Promise.race([
+        entered.promise,
+        pending.then(function earlyExport() {
+          throw new Error('export settled before capturing public state');
+        }),
+      ]),
+      'public export capture',
+    );
     f.ht.tx = tx;
     await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
     release.resolve();
@@ -891,8 +901,11 @@ Deno.test('public replica export cannot report an unchanged cut after signed ret
   } finally {
     f.ht.tx = tx;
     release.resolve();
-    await settled;
-    await f.close();
+    try {
+      if (settled) await watchdog(settled, 'public export drain');
+    } finally {
+      await f.close();
+    }
   }
 });
 

@@ -275,13 +275,20 @@ async function install(
  * can be the predecessor of the active home control. */
 async function retiredEdgeIncarnations(conn: Conn, control: OwnerControl) {
   const rows = await conn.query(
-    `SELECT c.signed_json FROM facade_pairings p
+    `SELECT c.signed_json,p.revocation_json FROM facade_pairings p
      JOIN facade_owner_activation a ON a.pairing=p.id
      JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision AND c.body_hash=a.body_hash
      WHERE p.side='home' AND p.node=? AND p.state='revoked'
-       AND p.revocation_json IS NOT NULL AND p.revision<?`,
+        AND p.revision<?`,
     [control.nodes[1].node, control.grantRevision],
   );
+  if (rows.some((row) => !row.revocation_json)) {
+    throw new LinkError(
+      'LINK_UNAVAILABLE',
+      'node awaits signed retirement',
+      503,
+    );
+  }
   return new Set(
     rows.map((row) =>
       (JSON.parse(String(row.signed_json)) as Signed<OwnerControl>).body

@@ -353,7 +353,7 @@ async function membershipRuntime(kind: 'invite' | 'knock') {
         if (record.hash === target.hash) completed.resolve(result);
         return result;
       } catch (error) {
-        if (record.stream === target.stream) completed.reject(error);
+        if (record.stream === target.stream) completed.resolve(false);
         throw error;
       }
     };

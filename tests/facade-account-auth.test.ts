@@ -2447,6 +2447,12 @@ Deno.test('fresh account bootstrap retains retired device, issuer and barrier fa
       await publicHome.apply(f.destination, record, f.bundle.id);
     }
     const retired = await f.capture();
+    const oldDb = await f.home.tenant('logical.test');
+    const originalWire = await oldDb.query(
+      'SELECT operation_id,wire_json FROM device_stream_publications WHERE localpart=? AND incarnation=? ORDER BY operation_id',
+      ['alice', f.node.incarnation],
+    );
+    assertEquals(originalWire.length > 0, true);
     assertEquals(retired.facts.some((fact) => fact.kind === 'barrier'), true);
     assertEquals(retired.facts.some((fact) => fact.kind === 'device'), true);
     assertEquals(retired.sessions.length > 0, true);
@@ -2529,12 +2535,12 @@ Deno.test('fresh account bootstrap retains retired device, issuer and barrier fa
         await publicFresh.apply(journal, record);
       }
       const retiredWire = await db.query(
-        'SELECT stream_id FROM device_stream_publications WHERE localpart=? AND incarnation=?',
+        'SELECT operation_id,wire_json FROM device_stream_publications WHERE localpart=? AND incarnation=? ORDER BY operation_id',
         ['alice', f.node.incarnation],
       );
       assertEquals(
-        retiredWire.length > 0,
-        true,
+        retiredWire,
+        originalWire,
         'key history must keep the original retired wire identities',
       );
       await assertRejects(

@@ -729,8 +729,9 @@ Deno.test('fresh wire reservation survives signing failure and retirement', asyn
 
 Deno.test('federation device checkpoints track the active frontier and key query survives exhausted wire IDs', async function testFederationDeviceCheckpoint() {
   setConfigForTests({ server: { name: 'logical.test' } });
-  const http = await startHttp();
+  let http: Awaited<ReturnType<typeof startHttp>> | undefined;
   try {
+    http = await startHttp();
     const f = await fixture(http.app);
     try {
       await f.emit();
@@ -817,8 +818,11 @@ Deno.test('federation device checkpoints track the active frontier and key query
       await f.close();
     }
   } finally {
-    await http.close();
-    setConfigForTests({});
+    try {
+      await http?.close();
+    } finally {
+      setConfigForTests({});
+    }
   }
 });
 
