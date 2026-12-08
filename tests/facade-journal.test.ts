@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects, assertThrows } from '@std/assert';
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import {
   fenceRestoredFallbackReceipts,
   Journal,
@@ -13,6 +13,8 @@ import {
   recordOf,
 } from '#engine/facade/protocol.ts';
 import { serverSchema } from '#engine/server/schema.ts';
+import { tenantSchema } from '#engine/tenant/schema.ts';
+import { commitLinkApplication } from '#engine/tenant/link-applications.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
 import { Turso } from '#engine/store/ffi.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
@@ -34,7 +36,7 @@ const cfg = (dir: string) => ({
 async function fixture(fn: (store: Store, journal: Journal) => Promise<void>) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-journal-' });
   const store = await openStore(cfg(dir), {
-    schemas: { server: serverSchema },
+    schemas: { server: serverSchema, tenant: tenantSchema },
   });
   try {
     await fn(store, new Journal(await store.server(), capabilities));
@@ -311,6 +313,69 @@ Deno.test('journal receipt is not application; holes and changed replay roll bac
       LinkError,
     );
     assertEquals(await journal.next('home', stream), two);
+  });
+});
+
+Deno.test('journal tenant stage rejects another owner or hash and applies only after projection', async () => {
+  await fixture(async (store, journal) => {
+    const one = await journal.append('edge', input('first'));
+    const two = await journal.append('edge', input('second'));
+    assertEquals(await journal.nextTenantStage('home', stream), null);
+    await journal.receive('home', [one, two]);
+    const stage = await journal.nextTenantStage('home', stream);
+    assert(stage);
+    const tenant = await store.tenant('logical.test', { create: true });
+    const other = await store.tenant('different.test', { create: true });
+    const project = (
+      application: { result: unknown; projectionRevision: number },
+    ) => {
+      assertEquals(application.projectionRevision, 7);
+      return Promise.resolve(application.result);
+    };
+    const effect = () =>
+      Promise.resolve({ result: { saved: true }, projectionRevision: 7 });
+    const receipt = await commitLinkApplication(tenant, 'home', one, effect);
+    const otherHash = await commitLinkApplication(other, 'home', {
+      ...one,
+      hash: 'f'.repeat(64),
+    }, effect);
+    await assertRejects(
+      () => journal.finishTenantStage(stage, other, receipt, project),
+      LinkError,
+    );
+    await assertRejects(
+      () => journal.finishTenantStage(stage, other, otherHash, project),
+      LinkError,
+    );
+    await assertRejects(
+      () =>
+        journal.finishTenantStage(
+          stage,
+          tenant,
+          receipt,
+          function interrupted() {
+            return Promise.reject(new Error('projection interrupted'));
+          },
+        ),
+      Error,
+      'projection interrupted',
+    );
+    assertEquals(
+      (await journal.heads('home', 'in', stream)).applied,
+      EMPTY_CUT,
+    );
+    assertEquals(
+      await journal.finishTenantStage(stage, tenant, receipt, project),
+      true,
+    );
+    assertEquals((await journal.heads('home', 'in', stream)).applied, cut(one));
+    const next = await journal.nextTenantStage('home', stream);
+    assert(next);
+    assertEquals(next.record, two);
+    await assertRejects(
+      () => journal.finishTenantStage(next, tenant, receipt, project),
+      LinkError,
+    );
   });
 });
 

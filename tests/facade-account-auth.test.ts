@@ -2415,7 +2415,7 @@ Deno.test('facade exporter retains only its own digest recovery and cross-ingres
   }
 });
 
-Deno.test('reverse authority retries a committed tenant cut after cold reopen without an early journal ACK', async () => {
+Deno.test('exact tenant receipt: reverse authority finishes after revocation and cold reopen', async () => {
   const f = await reverseFixture();
   let cold: Awaited<ReturnType<typeof f.open>> | undefined;
   try {
@@ -2429,7 +2429,7 @@ Deno.test('reverse authority retries a committed tenant cut after cold reopen wi
     const record = await f.reverseEmit();
     const interrupted = new Proxy(f.destination, {
       get(journal, key) {
-        if (key === 'apply') {
+        if (key === 'apply' || key === 'finishTenantStage') {
           return () => Promise.reject(new Error('after tenant commit'));
         }
         const value = Reflect.get(journal, key);
@@ -2445,6 +2445,7 @@ Deno.test('reverse authority retries a committed tenant cut after cold reopen wi
       (await f.destination.heads(f.node.node, 'in', record)).applied.sequence,
       0,
     );
+    await f.hp.revoke(f.bundle.id);
     await f.home.close();
     cold = await f.open('home');
     const tenant = await openTenant(cold, 'logical.test');
@@ -2461,10 +2462,14 @@ Deno.test('reverse authority retries a committed tenant cut after cold reopen wi
       MatrixError,
       'session authority revoked',
     );
-    assertEquals(
-      await receiver.applyFromFacade(journal, f.bundle.id, record),
-      true,
-    );
+    try {
+      assertEquals(
+        await receiver.applyFromFacade(journal, f.bundle.id, record),
+        true,
+      );
+    } catch (cause) {
+      throw new Error('the exact tenant receipt must finish', { cause });
+    }
     assertEquals(
       (await journal.heads(f.node.node, 'in', record)).applied.sequence,
       record.sequence,
@@ -2473,6 +2478,82 @@ Deno.test('reverse authority retries a committed tenant cut after cold reopen wi
       "SELECT id FROM authority_facts WHERE kind='barrier'",
     );
     assertEquals(facts.length, 1);
+  } finally {
+    await cold?.close();
+    await f.close();
+  }
+});
+
+Deno.test('exact tenant receipt: committed account prefix settles without live ownership', async () => {
+  const f = await fixture();
+  let cold: Awaited<ReturnType<typeof f.open>> | undefined;
+  try {
+    const first = await f.emit();
+    await revokeAllTokens(f.ht, 'alice');
+    const last = await f.emit();
+    assertEquals(last.sequence, first.sequence + 1);
+    await f.journal.receive('home', [first, last]);
+    const interrupted = new Proxy(f.journal, {
+      get(journal, key) {
+        if (key === 'applyStaged') {
+          return () => Promise.reject(new Error('account prefix ACK lost'));
+        }
+        const value = Reflect.get(journal, key);
+        return typeof value === 'function' ? value.bind(journal) : value;
+      },
+    });
+    await assertRejects(
+      () => f.receiver.apply(interrupted, first),
+      Error,
+      'account prefix ACK lost',
+    );
+    const db = await f.edge.server();
+    const args = [f.bundle.id, first.stream];
+    const scope = ' FROM facade_scopes WHERE incarnation=? AND scope=?';
+    assertEquals(
+      await db.query('SELECT pending_hash,pending_stage' + scope, args),
+      [
+        { pending_hash: last.hash, pending_stage: null },
+      ],
+    );
+    assertEquals(
+      (await f.journal.heads('home', 'in', first)).applied.sequence,
+      0,
+    );
+    const revocation = await f.hp.revoke(f.bundle.id);
+    await f.fp.retire(revocation, 'a'.repeat(64));
+    await f.edge.close();
+    cold = await f.open('edge');
+    const server = await cold.server();
+    const journal = new Journal(server, LINK_SUPPORTED);
+    const pairings = new Pairings(
+      server,
+      f.node.signer(),
+      f.node.publicKey,
+      'b'.repeat(64),
+      f.node,
+    );
+    const receiver = new AccountSnapshots(
+      cold,
+      await openTenant(cold, 'logical.test'),
+      pairings,
+    );
+    try {
+      assertEquals(await receiver.apply(journal, first), true);
+    } catch (cause) {
+      throw new Error('the exact tenant receipt must finish', { cause });
+    }
+    assertEquals(
+      (await journal.heads('home', 'in', first)).applied.hash,
+      last.hash,
+    );
+    assertEquals(
+      await server.query('SELECT ready,pending_hash' + scope, args),
+      [
+        { ready: 0, pending_hash: null },
+      ],
+    );
+    assertEquals(await receiver.apply(journal, first), false);
   } finally {
     await cold?.close();
     await f.close();

@@ -9,6 +9,10 @@ import {
 } from '#engine/room/replica-applications.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
+import {
+  matchLinkApplication,
+  type TenantLinkReceipt,
+} from '#engine/tenant/link-applications.ts';
 import type { Journal } from './journal.ts';
 import type { Pairings, SelectedBinding } from './pairing.ts';
 import {
@@ -144,12 +148,12 @@ export function requireStagedRecord(stage: StagedRecord, path: string): void {
 }
 
 async function prepareReplicaStage(
-  options: ReplicaScope | RoomScope,
+  options: ReplicaScope | ApplyTenantPrefix | RoomScope,
   room?: { held: RoomStage | null; generation: string | null },
 ) {
   const { db, stream, record, scope, after, cut } = options;
   const binding = await options.pairings.captureReplicaBinding(options.pairing);
-  const superseded = 'apply' in options ? options.superseded : undefined;
+  const superseded = 'roomId' in options ? undefined : options.superseded;
   const prefix = [
     ...(superseded ?? []).map(({ record }) => record),
     record,
@@ -207,8 +211,10 @@ async function prepareReplicaStage(
       );
     }
     let exact: RoomStage | null = null;
-    if ('roomId' in options && room) {
+    if ('tenant' in options || room) {
       await options.journal.matchStagedPrefix(conn, stage);
+    }
+    if ('roomId' in options && room) {
       exact = room.held ?? {
         ...roomPlacement(options),
         pairing: binding.id,
@@ -298,6 +304,113 @@ export async function applyReplicaScope(
     admission,
     prior,
     result,
+  );
+}
+
+type TenantPrefix =
+  & Pick<ReplicaScope, 'db' | 'journal' | 'stream' | 'ready'>
+  & {
+    peer: string;
+    tenant: Database;
+    prefix: readonly LinkRecord[];
+    after: number;
+    cut: number;
+    result(record: LinkRecord): unknown;
+  };
+
+/** Main's account stage stores the terminal hash and preceding owner cut.
+ * Each journal digest commits to its predecessor, so no new compatibility
+ * format is needed. Only the terminal tenant commit can settle this prefix. */
+export async function finishTenantPrefix<T>(
+  options: TenantPrefix,
+  receipt: TenantLinkReceipt<T>,
+  project: (
+    application: { result: T; projectionRevision: number },
+  ) => Promise<void>,
+): Promise<boolean> {
+  const { db, journal, stream, peer, tenant, prefix, after, cut } = options;
+  const terminal = prefix.at(-1);
+  if (
+    !terminal || prefix.some(function differsFromStream(record) {
+      return record.stream !== stream.stream ||
+        record.source !== stream.source ||
+        record.incarnation !== stream.incarnation;
+    })
+  ) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'tenant receipt differs from staged prefix',
+    );
+  }
+  const application = matchLinkApplication(tenant, peer, terminal, receipt);
+  await project(application);
+  const stage = new StagedRecord(db.path, peer, stream, prefix, after, cut);
+  return await journal.applyStaged(
+    stage,
+    undefined,
+    async function settleTenantRecord(conn, record) {
+      if (record.hash === terminal.hash) {
+        const ready = await options.ready?.(conn) ?? true;
+        const changed = await conn.execute(
+          'UPDATE facade_scopes SET source_cut=?,ready=?,pending_hash=NULL WHERE incarnation=? AND scope=? AND source_cut=? AND pending_hash=? AND pending_stage IS NULL',
+          [
+            cut,
+            ready ? 1 : 0,
+            stream.incarnation,
+            stream.stream,
+            after,
+            terminal.hash,
+          ],
+        );
+        if (changed !== 1) {
+          throw new LinkError(
+            'LINK_DIVERGED',
+            'tenant receipt lost its pending prefix',
+          );
+        }
+      }
+      return options.result(record);
+    },
+  );
+}
+
+type ApplyTenantPrefix = Omit<ReplicaScope, 'apply'> & {
+  tenant: Database;
+};
+
+export async function applyTenantPrefix<T>(
+  options: ApplyTenantPrefix,
+  apply: (admission: CurrentAdmission) => Promise<TenantLinkReceipt<T>>,
+  project: (
+    application: { result: T; projectionRevision: number },
+  ) => Promise<void>,
+  terminalResult: unknown,
+): Promise<boolean> {
+  const { admission, stage, prior } = await prepareReplicaStage(options);
+  const binding = admission.binding;
+  const receipt = await apply(admission);
+  return await finishTenantPrefix(
+    {
+      ...options,
+      peer: stage.peer,
+      prefix: [
+        ...(options.superseded ?? []).map(function supersededRecord(entry) {
+          return entry.record;
+        }),
+        options.record,
+      ],
+      async ready(conn) {
+        return await binding.matches(conn, 'exact') &&
+          (await options.ready?.(conn) ?? true);
+      },
+      result(record) {
+        return record.hash === stage.terminal.hash
+          ? terminalResult
+          : prior.get(record.sequence);
+      },
+    },
+    receipt,
+    project,
   );
 }
 

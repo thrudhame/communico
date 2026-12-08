@@ -3,6 +3,10 @@
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
+import {
+  matchLinkApplication,
+  type TenantLinkReceipt,
+} from '#engine/tenant/link-applications.ts';
 import { requireStagedRecord, type StagedRecord } from './scopes.ts';
 import {
   assertCapability,
@@ -207,6 +211,22 @@ export async function appendRecord(
   return record;
 }
 
+class TenantRecordStage {
+  readonly #owner: Database;
+  readonly record: Readonly<LinkRecord>;
+
+  constructor(owner: Database, readonly peer: string, record: LinkRecord) {
+    this.#owner = owner;
+    this.record = Object.freeze(record);
+    Object.freeze(this);
+  }
+
+  static belongsTo(stage: TenantRecordStage, owner: Database): boolean {
+    return typeof stage === 'object' && stage !== null && #owner in stage &&
+      stage.#owner === owner;
+  }
+}
+
 export class Journal {
   constructor(
     private readonly db: Database,
@@ -382,6 +402,34 @@ export class Journal {
         heads.applied.sequence + 1,
       ))?.record ?? null;
     });
+  }
+
+  /** The received envelope already binds the exact single-record stage. */
+  async nextTenantStage(
+    peer: string,
+    stream: Stream,
+  ): Promise<TenantRecordStage | null> {
+    const record = await this.next(peer, stream);
+    return record && new TenantRecordStage(this.db, peer, record);
+  }
+
+  /** Projection can fail independently; the original receipt still owes its
+   * ACK. This entry point can neither run effects nor admit a new record. */
+  async finishTenantStage<T>(
+    stage: TenantRecordStage,
+    tenant: Database,
+    receipt: TenantLinkReceipt<T>,
+    project: (
+      application: { result: T; projectionRevision: number },
+    ) => Promise<unknown>,
+  ): Promise<boolean> {
+    if (!TenantRecordStage.belongsTo(stage, this.db)) {
+      diverged('missing exact tenant journal stage');
+    }
+    const { peer, record } = stage;
+    const application = matchLinkApplication(tenant, peer, record, receipt);
+    await this.complete(peer, record, record, await project(application));
+    return true;
   }
 
   /** Capture a finite received prefix for a snapshot domain. Receipt/ordering
