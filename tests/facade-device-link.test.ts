@@ -778,6 +778,75 @@ Deno.test('complete-view checkpoints: snapshot rollback leaves allocator frontie
   }
 });
 
+Deno.test('public replica export cannot report an unchanged cut after signed retirement', async function testPinnedPublicExport() {
+  const f = await fixture();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const tx = f.ht.tx.bind(f.ht);
+  let settled: Promise<void> | undefined;
+  function exportAlice() {
+    return exportPublicReplica(f.home, f.ht, 'alice', 'edge_a', f.bundle.id);
+  }
+  try {
+    const db = await f.home.server();
+    const selection = await Pairings.captureHomeExportBinding(
+      db,
+      'edge_a',
+      f.bundle.id,
+    );
+    assertEquals(selection.inbound.peer, 'edge_a');
+    await assertRejects(
+      () => Pairings.captureHomeExportBinding(db, 'other_edge', f.bundle.id),
+      Error,
+      'active pairing',
+    );
+    const initial = await exportAlice();
+    assert(initial);
+    assertEquals(await exportAlice(), null);
+    f.ht.tx = function holdPublicCapture(action, options) {
+      return tx(action, options).then(async function holdCapturedCut(value) {
+        entered.resolve();
+        await release.promise;
+        return value;
+      });
+    };
+    const pending = exportAlice();
+    settled = pending.then(() => {}, () => {});
+    await Promise.race([
+      entered.promise,
+      pending.then(function earlyExport() {
+        throw new Error('export settled before capturing public state');
+      }),
+    ]);
+    f.ht.tx = tx;
+    await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
+    release.resolve();
+    const retired = await assertRejects(
+      () => pending,
+      Error,
+      undefined,
+      'retired export must not report unchanged',
+    );
+    assert('code' in retired && 'status' in retired);
+    assertEquals([retired.code, retired.status], ['LINK_UNAVAILABLE', 503]);
+    await assertRejects(
+      () => Pairings.captureHomeExportBinding(db, 'edge_a', f.bundle.id),
+      Error,
+      'active pairing',
+    );
+    const journal = new Journal(db, LINK_SUPPORTED);
+    assertEquals(
+      (await journal.heads('edge_a', 'out', initial)).received.hash,
+      initial.hash,
+    );
+  } finally {
+    f.ht.tx = tx;
+    release.resolve();
+    await settled;
+    await f.close();
+  }
+});
+
 Deno.test('public replica: exact public effect finishes after signed retirement', async function testPublicCutCompletion() {
   const f = await fixture();
   let cold: Store | undefined;

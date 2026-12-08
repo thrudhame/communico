@@ -336,6 +336,30 @@ async function nextRevision(conn: Conn): Promise<number> {
 }
 
 export class Pairings {
+  /** Resolve the ordinary home export destination without widening it to a
+   * newer grant for the same node slot. */
+  static async captureHomeExportBinding(
+    db: Database,
+    peer: string,
+    id: string,
+  ): Promise<SelectedBinding> {
+    const [row] = await db.query('SELECT * FROM facade_pairings WHERE id=?', [
+      id,
+    ]);
+    if (row?.side !== 'home' || row.node !== peer || row.state !== 'paired') {
+      throw new LinkError(
+        'LINK_UNPAIRED',
+        'export requires active pairing',
+        403,
+      );
+    }
+    const grant = entryFromRow(row).grant;
+    if (!grant || grant.body.revision !== Number(row.revision)) {
+      throw new LinkError('LINK_UNPAIRED', 'export requires active grant', 403);
+    }
+    return new SelectedBinding('home', grant, db);
+  }
+
   private readonly key: PublicKey;
   constructor(
     private readonly db: Database,

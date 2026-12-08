@@ -13,7 +13,7 @@ import {
 } from '#engine/tenant/link-applications.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { appendRecord, type Journal } from './journal.ts';
-import type { Pairings } from './pairing.ts';
+import { Pairings } from './pairing.ts';
 import {
   integer,
   LinkError,
@@ -31,6 +31,8 @@ export async function exportPublicReplica(
   pairing: string,
 ): Promise<LinkRecord | null> {
   const db = await store.server();
+  const binding = await Pairings.captureHomeExportBinding(db, peer, pairing);
+  const unchanged = binding.verificationCheck();
   const scope = 'public:@' + localpart + ':' + tenant.serverName;
   for (;;) {
     const [prior] = await db.query(
@@ -41,27 +43,27 @@ export async function exportPublicReplica(
     const view = await tenant.tx((tx) =>
       tx.publicReplica.export(localpart, tenant.serverName)
     );
-    if (prior && view.cut === after) return null;
-    if (view.cut < after) {
-      throw new LinkError('LINK_DIVERGED', 'public source cut regressed');
-    }
-    const record = await db.tx(async (conn) => {
-      const [binding] = await conn.query(
-        "SELECT node,state FROM facade_pairings WHERE id=? AND side='home'",
-        [pairing],
-      );
-      if (binding?.node !== peer || binding.state !== 'paired') {
+    const record = await db.tx(async function finishPublicExport(conn) {
+      conn.admit(unchanged);
+      if (!await binding.matches(conn, 'exact')) {
         throw new LinkError(
-          'LINK_UNPAIRED',
-          'public export requires active pairing',
-          403,
+          'LINK_UNAVAILABLE',
+          'public export binding changed',
+          503,
         );
       }
       const [current] = await conn.query(
         'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
         [peer, pairing, scope],
       );
-      if ((current ? Number(current.source_cut) : 0) !== after) return null;
+      if (
+        !!prior !== !!current ||
+        (current && Number(current.source_cut) !== after)
+      ) return undefined;
+      if (prior && view.cut === after) return null;
+      if (view.cut < after) {
+        throw new LinkError('LINK_DIVERGED', 'public source cut regressed');
+      }
       const record = await appendRecord(conn, peer, {
         source: 'home',
         incarnation: pairing,
@@ -77,7 +79,7 @@ export async function exportPublicReplica(
       );
       return record;
     });
-    if (record) return record;
+    if (record !== undefined) return record;
   }
 }
 
