@@ -366,6 +366,12 @@ export class ToDeviceOperations {
       [peer, context.id, scope],
     );
     const after = exported ? Number(exported.source_cut) : 0;
+    const selected = this.selected.bind(this);
+    async function admitExport(conn: Conn) {
+      await selected(conn, grant, localpart);
+      await requireDomainControl(conn, binding, 'exact');
+      conn.admit(unchanged);
+    }
     const application = await (await this.store.tenant(binding.server)).tx(
       async (conn) => {
         conn.admit(unchanged);
@@ -407,6 +413,11 @@ export class ToDeviceOperations {
       application.inboxChanged,
       'replica',
     );
+    if (application.result.operations.length === 0) {
+      // A no-op is also a statement about the captured selection.
+      await server.tx(admitExport);
+      return [];
+    }
     const records = [];
     for (const operation of application.result.operations) {
       const view = viewOf({ ...binding, kind: 'to-device', operation });
@@ -417,8 +428,7 @@ export class ToDeviceOperations {
         ),
       };
       const record = await server.tx(async (conn) => {
-        await this.selected(conn, grant, localpart);
-        await requireDomainControl(conn, view);
+        await admitExport(conn);
         const [current] = await conn.query(
           'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
           [peer, context.id, scope],

@@ -5454,6 +5454,75 @@ Deno.test('facade authorship captures room permits and never exposes the raw ten
   }
 });
 
+Deno.test('key roster export cannot publish after its grant is retired', async function testRetiredKeyRoster() {
+  const f = await fixture();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const signerOf = f.tenant.signer;
+  let pending: Promise<unknown> | undefined;
+  try {
+    const owner = new FacadeKeys(
+      await f.edgeServer(),
+      f.node.signer(),
+      f.node.publicKey,
+      await f.edgePairings(),
+    );
+    const emitRoster = function emitRoster() {
+      return exportKeyRoster(
+        f.home,
+        f.tenant,
+        f.node.node,
+        f.bundle.id,
+        (_key, document) => owner.cosign(document),
+      );
+    };
+    const original = await emitRoster();
+    const journal = new Journal(await f.home.server(), LINK_SUPPORTED);
+    const heads = await journal.heads(f.node.node, 'out', original);
+    f.tenant.signer = function heldRosterSigner() {
+      const signer = signerOf();
+      return {
+        ...signer,
+        async sign(bytes) {
+          const signature = await signer.sign(bytes);
+          if (Array.isArray(JSON.parse(bytes).keys)) {
+            entered.resolve();
+            await release.promise;
+          }
+          return signature;
+        },
+      };
+    };
+    const attempt = pending = emitRoster().catch((error: unknown) => error);
+    await Promise.race([
+      entered.promise,
+      attempt.then(function requireRosterSignature(outcome) {
+        if (outcome instanceof Error) throw outcome;
+        throw new Error('key export settled before signing the roster');
+      }),
+    ]);
+    f.tenant.signer = signerOf;
+    await f.homePairings.revoke(f.bundle.id);
+    const replacement = await f.replaceFacade();
+    release.resolve();
+    assert(await attempt instanceof LinkError);
+    assertEquals(await journal.heads(f.node.node, 'out', original), heads);
+    const successor = { ...original, incarnation: replacement };
+    assertEquals(
+      (await journal.heads(f.node.node, 'out', successor)).received,
+      {
+        sequence: 0,
+        hash: '',
+      },
+    );
+  } finally {
+    f.tenant.signer = signerOf;
+    release.resolve();
+    await pending;
+    await f.close();
+  }
+});
+
 Deno.test('client room dependencies preserve the App approved logical-server key owner', async () => {
   const f = await fixture();
   try {

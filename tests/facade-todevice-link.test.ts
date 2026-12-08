@@ -197,6 +197,56 @@ function rehash(record: LinkRecord): LinkRecord {
   return { ...body, hash: recordHash(body) };
 }
 
+Deno.test('to-device export refuses an empty capture from a retired grant', async function testRetiredEmptyExport() {
+  const f = await fixture();
+  const tenant = f.home.tenant.bind(f.home);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let pending: Promise<unknown> | undefined;
+  try {
+    assertEquals(await f.hs.export('alice', f.bundle.id), []);
+    f.home.tenant = async function holdToDeviceCapture(...args) {
+      const db = await tenant(...args);
+      return {
+        ...db,
+        async tx(fn, options) {
+          const result = await db.tx(fn, options);
+          entered.resolve();
+          await release.promise;
+          return result;
+        },
+      };
+    };
+    const attempt = pending = f.hs.export('alice', f.bundle.id).catch((
+      error: unknown,
+    ) => error);
+    await Promise.race([
+      entered.promise,
+      attempt.then(function requireToDeviceCapture(outcome) {
+        if (outcome instanceof Error) throw outcome;
+        throw new Error('to-device export settled before its owner capture');
+      }),
+    ]);
+    f.home.tenant = tenant;
+    await f.hp.revoke(f.bundle.id);
+    release.resolve();
+    const stale = await attempt;
+    assert(stale instanceof LinkError, 'retired export must not report idle');
+    const db = await f.home.server();
+    assertEquals(
+      await db.query(
+        "SELECT source_cut FROM facade_exports WHERE scope LIKE 'to-device-export:%'",
+      ),
+      [],
+    );
+  } finally {
+    f.home.tenant = tenant;
+    release.resolve();
+    await pending;
+    await f.close();
+  }
+});
+
 Deno.test('review capture: legacy projection debt cannot freeze an empty export before later to-device delivery', async () => {
   const f = await fixture();
   try {
