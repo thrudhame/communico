@@ -643,33 +643,49 @@ export async function importPresenceStatus(
   check: (conn: Conn) => Promise<void>,
   history?: DomainHistoryProof,
 ) {
-  const change = await server.tx(async (tx) => {
+  const publish = await server.tx(async (tx) => {
     await check(tx);
-    const value = await acceptPresenceStatus(tx, operation, pairing, history);
-    if (!value.available) return null;
-    const [current] = await tx.query('SELECT * FROM presence WHERE user_id=?', [
-      value.user,
-    ]);
-    if (current && current.status_msg === value.status) return null;
-    const seq = await next(tx, 'presence');
-    await tx.execute(
-      `INSERT INTO presence(user_id,presence,status_msg,last_active_ms,seq,remote_received_ms) VALUES(?,'offline',?,0,?,NULL)
-      ON CONFLICT(user_id) DO UPDATE SET status_msg=excluded.status_msg,seq=excluded.seq,remote_received_ms=NULL`,
-      [value.user, value.status, seq],
+    return await importPresenceStatusInTx(
+      tx,
+      server,
+      operation,
+      pairing,
+      history,
     );
-    return {
-      userId: value.user,
-      row: presenceRow(
-        current ? { ...current, status_msg: value.status, seq } : {
-          presence: 'offline',
-          status_msg: value.status,
-          last_active_ms: 0,
-          seq,
-        },
-      ),
-    };
   });
-  if (change) notify(server, { kind: 'presence', ...change });
+  publish?.();
+}
+
+export async function importPresenceStatusInTx(
+  tx: Conn,
+  server: Db,
+  operation: RegisterOperation,
+  pairing: string,
+  history?: DomainHistoryProof,
+): Promise<(() => void) | undefined> {
+  const value = await acceptPresenceStatus(tx, operation, pairing, history);
+  if (!value.available) return;
+  const [current] = await tx.query('SELECT * FROM presence WHERE user_id=?', [
+    value.user,
+  ]);
+  if (current && current.status_msg === value.status) return;
+  const seq = await next(tx, 'presence');
+  await tx.execute(
+    `INSERT INTO presence(user_id,presence,status_msg,last_active_ms,seq,remote_received_ms) VALUES(?,'offline',?,0,?,NULL)
+      ON CONFLICT(user_id) DO UPDATE SET status_msg=excluded.status_msg,seq=excluded.seq,remote_received_ms=NULL`,
+    [value.user, value.status, seq],
+  );
+  const row = presenceRow(
+    current ? { ...current, status_msg: value.status, seq } : {
+      presence: 'offline',
+      status_msg: value.status,
+      last_active_ms: 0,
+      seq,
+    },
+  );
+  return function publishPresenceStatus() {
+    notify(server, { kind: 'presence', userId: value.user, row });
+  };
 }
 
 /** Capture the exact presence view in the sync owner's existing server
@@ -947,23 +963,42 @@ export async function importReceiptOperation(
   authorize?: (conn: Conn) => Promise<void>,
   history?: import('#engine/facade/domain-control.ts').DomainHistoryProof,
 ): Promise<void> {
+  const publish = await eventStreamTx(server, async (tx) => {
+    await authorize?.(tx);
+    return await importReceiptOperationInTx(
+      tx,
+      server,
+      operation,
+      authenticated,
+      history,
+    );
+  });
+  publish();
+}
+
+export async function importReceiptOperationInTx(
+  tx: Conn,
+  server: Db,
+  operation: ReceiptOperation,
+  authenticated: { source: string; incarnation: string; userId: string },
+  history?: DomainHistoryProof,
+): Promise<() => void> {
   const mark = receiptOperationMark(operation);
   if (mark.userId !== authenticated.userId) {
     throw new Error('receipt account not selected');
   }
-  const rows = await eventStreamTx(server, async (tx) => {
-    await authorize?.(tx);
-    await acceptReceiptOperation(tx, operation, authenticated, history);
-    return await projectPendingReceipts(tx, mark.roomId);
-  });
-  for (const row of rows) {
-    notify(server, {
-      kind: 'receipt',
-      roomId: mark.roomId,
-      receiptType: row.receiptType,
-      row,
-    });
-  }
+  await acceptReceiptOperation(tx, operation, authenticated, history);
+  const rows = await projectPendingReceipts(tx, mark.roomId);
+  return function publishImportedReceipts() {
+    for (const row of rows) {
+      notify(server, {
+        kind: 'receipt',
+        roomId: mark.roomId,
+        receiptType: row.receiptType,
+        row,
+      });
+    }
+  };
 }
 
 async function projectPendingReceipts(tx: Conn, roomId: string) {

@@ -53,6 +53,53 @@ function rewrite(record: LinkRecord, patch: Partial<LinkRecord>) {
   return { ...body, hash: recordHash(body) };
 }
 
+Deno.test('journal applies and publishes only the next exact record at its owning server', async function testApplyServerRecord() {
+  await fixture(async function checkExactApplication(store, journal) {
+    const server = await store.server();
+    const tenant = await store.tenant('logical.test', { create: true });
+    const first = await journal.append('edge', input('one'));
+    const second = await journal.append('edge', input('two'));
+    await journal.receive('home', [first, second]);
+    const news: number[] = [];
+    function effect() {
+      return Promise.resolve({
+        result: { accepted: true },
+        publish: function publishResult() {
+          news.push(first.sequence);
+        },
+      });
+    }
+    await assertRejects(
+      () => journal.applyServerRecord(tenant, 'home', first, effect),
+      LinkError,
+      'owner differs',
+    );
+    await assertRejects(
+      () => journal.applyServerRecord(server, 'home', second, effect),
+      LinkError,
+      'server application raced',
+    );
+    assertEquals(
+      (await journal.heads('home', 'in', stream)).applied,
+      EMPTY_CUT,
+    );
+    assertEquals(news, []);
+    assertEquals(
+      await journal.applyServerRecord(server, 'home', first, effect),
+      true,
+    );
+    assertEquals(
+      await journal.applyServerRecord(server, 'home', first, effect),
+      false,
+    );
+    assertEquals(
+      (await journal.heads('home', 'in', stream)).applied,
+      cut(first),
+    );
+    assertEquals(news, [first.sequence]);
+  });
+});
+
 Deno.test('journal restore distinguishes archived fallback receipts from a new home suffix', async () => {
   await fixture(async (store, journal) => {
     const fallback = { ...stream, stream: 'device-fallback:@alice:home.test' };

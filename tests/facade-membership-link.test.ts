@@ -1135,11 +1135,11 @@ for (const side of ['home', 'edge'] as const) {
         assertEquals(error.body, error.responseBody());
       }
       const held = Promise.withResolvers<void>();
-      const complete = journal.complete.bind(journal);
-      journal.complete = async (...args) => {
+      const applyServerRecord = journal.applyServerRecord.bind(journal);
+      journal.applyServerRecord = async function holdMembershipStage(...args) {
         held.resolve();
         await release.promise;
-        return complete(...args);
+        return await applyServerRecord(...args);
       };
       applying = lifecycleApplication(side === 'home' ? f.es : f.hs)(
         journal,
@@ -1147,7 +1147,12 @@ for (const side of ['home', 'edge'] as const) {
         fact.keys,
         side === 'home' ? undefined : f.bundle.id,
       );
-      await held.promise;
+      await Promise.race([
+        held.promise,
+        applying.then(function unexpectedEarlyApplication() {
+          throw new Error('membership application settled before the hold');
+        }),
+      ]);
       assertEquals((await inspect()).applied.sourceCut, null);
       assertEquals((await inspect()).ready, false);
       release.resolve();
@@ -1178,8 +1183,11 @@ for (const side of ['home', 'edge'] as const) {
       assertEquals((await inspect()).applied.sourceCut, null);
     } finally {
       release.resolve();
-      await applying;
-      await f.close();
+      try {
+        await applying;
+      } finally {
+        await f.close();
+      }
     }
   });
 }
@@ -1592,15 +1600,37 @@ Deno.test('membership application: an owner-committed cold retry finishes its ex
       version: 1,
     }]);
     await journal.receive(record.source, [record]);
-    journal.complete = () =>
-      Promise.reject(new Error('lost journal completion'));
-    await assertRejects(
-      () => lifecycleApplication(f.hs)(journal, record, keys, f.bundle.id),
-      Error,
-      'lost journal completion',
+    const before = (await journal.heads(record.source, 'in', record)).applied;
+    assertEquals(
+      await lifecycleApplication(f.hs)(journal, record, keys, f.bundle.id),
+      true,
     );
     const displayed = await invitesOf(state.userId, { server: db });
     assertEquals(displayed.length, 1);
+    const applied = (await journal.heads(record.source, 'in', record)).applied;
+    assertEquals(applied.hash, record.hash);
+    const journalKey = [
+      record.source,
+      'in',
+      record.source,
+      record.incarnation,
+      record.stream,
+    ];
+    const receipts = await db.query('SELECT * FROM membership_operations');
+    assertEquals(receipts.length, 1);
+    assertEquals(receipts[0].input_hash, record.hash);
+    // Recreate the old two-transaction crash image: keep the committed owner
+    // effect/receipt and received envelope, but not the separate journal ACK.
+    await db.tx(async function interruptLegacyMembershipAck(conn) {
+      await conn.execute(
+        'UPDATE facade_records SET result_json=NULL WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence=?',
+        [...journalKey, record.sequence],
+      );
+      await conn.execute(
+        'UPDATE facade_streams SET applied=?,applied_hash=? WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=?',
+        [before.sequence, before.hash, ...journalKey],
+      );
+    });
     assertEquals(
       (await journal.heads(record.source, 'in', record)).applied.sequence,
       0,
@@ -1626,8 +1656,12 @@ Deno.test('membership application: an owner-committed cold retry finishes its ex
       true,
     );
     assertEquals(
-      (await journal.heads(record.source, 'in', record)).applied.sequence,
-      record.sequence,
+      (await journal.heads(record.source, 'in', record)).applied,
+      applied,
+    );
+    assertEquals(
+      await db.query('SELECT * FROM membership_operations'),
+      receipts,
     );
     assertEquals(await invitesOf(state.userId, { server: db }), displayed);
     assertEquals(
@@ -1669,6 +1703,46 @@ Deno.test('membership application: authenticated retention without a receipt can
       (await journal.heads(record.source, 'in', record)).applied.sequence,
       0,
     );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('membership application: failure writing the ACK rolls back the server display and receipt', async function testAtomicMembershipAck() {
+  const f = await fixture();
+  try {
+    const { record, state, keys } = await incoming(f);
+    const db = await f.home.server();
+    const journal = new Journal(db, [...LINK_SUPPORTED, {
+      type: 'membership-operation',
+      version: 1,
+    }]);
+    await journal.receive(record.source, [record]);
+    const before = await invitesOf(state.userId, { server: db });
+    assertEquals(before, []);
+    await db.exec(
+      "CREATE TRIGGER fail_membership_ack BEFORE UPDATE OF result_json ON facade_records BEGIN SELECT RAISE(ABORT,'membership ACK rollback'); END",
+    );
+    await assertRejects(
+      () => lifecycleApplication(f.hs)(journal, record, keys, f.bundle.id),
+      Error,
+      'membership ACK rollback',
+    );
+    const held = await journal.heads(record.source, 'in', record);
+    assertEquals(held.received.hash, record.hash);
+    assertEquals(held.applied.sequence, 0);
+    assertEquals(await invitesOf(state.userId, { server: db }), before);
+    assertEquals(await db.query('SELECT * FROM membership_operations'), []);
+    await db.exec('DROP TRIGGER fail_membership_ack');
+    assertEquals(
+      await lifecycleApplication(f.hs)(journal, record, keys, f.bundle.id),
+      true,
+    );
+    assertEquals(
+      (await journal.heads(record.source, 'in', record)).applied.hash,
+      record.hash,
+    );
+    assertEquals((await invitesOf(state.userId, { server: db })).length, 1);
   } finally {
     await f.close();
   }

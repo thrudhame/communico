@@ -1,6 +1,7 @@
 // Immutable record exchange. Received and applied are different durable facts.
 // This owner never runs a network call or a second-file transaction in db.tx.
 import { canonicalJson } from '#engine/canonical.ts';
+import { eventStreamTx } from '#engine/server/stream.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
 import {
@@ -473,6 +474,35 @@ export class Journal {
     );
   }
 
+  /** Commit the owner's exact next effect and ACK on one connection. Only
+   * the successful transaction attempt may publish its consumer news. */
+  async applyServerRecord(
+    server: Database,
+    peer: string,
+    record: LinkRecord,
+    effect: (conn: Conn) => Promise<{ result: unknown; publish?: () => void }>,
+    transaction: 'server' | 'event-stream' = 'server',
+  ): Promise<boolean> {
+    if (server.path !== this.db.path) {
+      diverged('server application owner differs');
+    }
+    let publish: (() => void) | undefined;
+    const applied = await this.apply(
+      peer,
+      record,
+      async function applyExactServerEffect(conn, current) {
+        if (current.hash !== record.hash) diverged('server application raced');
+        const outcome = await effect(conn);
+        publish = outcome.publish;
+        return outcome.result;
+      },
+      record,
+      transaction,
+    );
+    if (applied) publish?.();
+    return applied;
+  }
+
   private async finish(
     conn: Conn,
     peer: string,
@@ -552,8 +582,10 @@ export class Journal {
     stream: Stream,
     handler: (conn: Conn, record: LinkRecord) => Promise<unknown>,
     through?: Cut,
+    transaction: 'server' | 'event-stream' = 'server',
   ): Promise<boolean> {
-    return this.db.tx(async (conn) => {
+    const finish = this.finish.bind(this);
+    async function applyReceivedPrefix(conn: Conn) {
       const heads = await headsInTx(conn, peer, 'in', stream);
       const end = through ? cutOf(through) : undefined;
       if (end) {
@@ -578,13 +610,16 @@ export class Journal {
           diverged('application prefix omitted a received record');
         }
         const result = await handler(conn, next.record);
-        await this.finish(conn, peer, stream, {
+        await finish(conn, peer, stream, {
           sequence: next.record.sequence,
           hash: next.record.hash,
         }, canonicalJson(result));
       }
       return true;
-    });
+    }
+    return transaction === 'event-stream'
+      ? eventStreamTx(this.db, applyReceivedPrefix)
+      : this.db.tx(applyReceivedPrefix);
   }
 
   async ack(

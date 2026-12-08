@@ -84,6 +84,7 @@ import { notificationOperations } from '#engine/server/notification-operations.t
 import {
   capturePresence,
   getPresence,
+  onEphemeral,
   setPresence,
   setPresenceValue,
 } from '#engine/server/ephemeral.ts';
@@ -4841,6 +4842,77 @@ Deno.test('domain applied reads: account and control bindings remain mandatory',
         await f.close();
       }
     });
+  }
+});
+
+Deno.test('domain link: server presence effect and exact ACK roll back together', async function testServerDomainCompletion() {
+  const f = await fixture();
+  let stopObserving = () => {};
+  try {
+    const user = '@alice:logical.test';
+    const edge = await f.edge.server();
+    await setPresence(await f.home.server(), user, 'online', 'baseline');
+    await f.toEdge(await f.hs.bootstrap('alice', f.bundle.id));
+    await setPresence(await f.home.server(), user, 'online', 'atomic status');
+    const records = await f.hs.export('alice', f.bundle.id);
+    const index = records.findLastIndex((item) =>
+      (item.payload as { body: { operation: { kind: string } } }).body
+        .operation.kind === 'presence-status'
+    );
+    assert(index >= 0);
+    const record = records[index];
+    await f.toEdge(records.slice(0, index));
+    assertEquals((await getPresence(edge, user)).statusMsg, 'baseline');
+    const readEffect = function readPresenceEffect() {
+      return edge.query('SELECT status_msg,seq FROM presence WHERE user_id=?', [
+        user,
+      ]);
+    };
+    const before = await readEffect();
+    await f.ej.receive('home', [record]);
+    const ready = await f.ej.heads('home', 'in', record);
+    assertEquals(ready.received.hash, record.hash);
+    assertEquals(ready.applied.sequence + 1, record.sequence);
+    const statuses: (string | null)[] = [];
+    stopObserving = onEphemeral(function collectImportedStatus(db, change) {
+      if (
+        db.path === edge.path && change.kind === 'presence' &&
+        change.userId === user
+      ) {
+        statuses.push(change.row.statusMsg);
+      }
+    });
+    await edge.exec(
+      "CREATE TRIGGER fail_domain_ack BEFORE UPDATE OF result_json ON facade_records BEGIN SELECT RAISE(ABORT,'domain ACK rollback'); END",
+    );
+    await assertRejects(
+      () => f.es.apply(f.ej, record),
+      Error,
+      'domain ACK rollback',
+    );
+    const held = await f.ej.heads('home', 'in', record);
+    assertEquals(held.received.hash, record.hash);
+    assertEquals(held.applied, ready.applied);
+    assertEquals(
+      await readEffect(),
+      before,
+      'presence must roll back with its ACK',
+    );
+    assertEquals(statuses, []);
+    await edge.exec('DROP TRIGGER fail_domain_ack');
+    assertEquals(await f.es.apply(f.ej, record), true);
+    assertEquals(
+      (await f.ej.heads('home', 'in', record)).applied.hash,
+      record.hash,
+    );
+    const committed = await getPresence(edge, user);
+    assertEquals(committed.statusMsg, 'atomic status');
+    assertEquals(await f.es.apply(f.ej, record), false);
+    assertEquals(await getPresence(edge, user), committed);
+    assertEquals(statuses, ['atomic status']);
+  } finally {
+    stopObserving();
+    await f.close();
   }
 });
 

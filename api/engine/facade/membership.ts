@@ -25,7 +25,7 @@ import {
 import { prejoinResult, savePrejoinResult } from '#engine/server/prejoin.ts';
 import { withProjectionLock } from '#engine/server/project.ts';
 import { prepareInvitePush } from '#engine/server/push-project.ts';
-import { eventStreamTx, onEventStream } from '#engine/server/stream.ts';
+import { onEventStream } from '#engine/server/stream.ts';
 import {
   checkedMembershipOperation,
   retainMembershipOperation,
@@ -455,7 +455,7 @@ export class MembershipOperations {
     return prepared.state;
   }
 
-  /** Semantic completion precedes journal ACK. The exact saved record can
+  /** New display and ACK share one attempt. An exact old receipt can still
    * finish after retirement; retained evidence alone cannot grant new work. */
   async apply(
     journal: Journal,
@@ -482,10 +482,22 @@ export class MembershipOperations {
     ) mismatch('membership completion differs from local scope');
     const server = await this.store.server();
     const application = applicationId(peer, record);
-    const prior = await prejoinResult(server, application, record.hash);
-    if (prior !== null) {
-      await journal.complete(peer, stream, record, prior);
-      return true;
+    if (await prejoinResult(server, application, record.hash) !== null) {
+      return await journal.applyServerRecord(
+        server,
+        peer,
+        record,
+        async function finishLegacyMembership(conn) {
+          const result = await prejoinResult(conn, application, record.hash);
+          if (result === null) {
+            throw new LinkError(
+              'LINK_DIVERGED',
+              'membership receipt disappeared',
+            );
+          }
+          return { result };
+        },
+      );
     }
     const unchanged = signingFence(server);
     await this.retain(record, keys, pairing);
@@ -573,7 +585,8 @@ export class MembershipOperations {
       !selection.frontier.some((op) =>
         op.operationId === view.operation.operationId
       );
-    const result = await withRoomLock(
+    const selectedMembership = this.selected.bind(this);
+    return await withRoomLock(
       state.roomId,
       () =>
         withProjectionLock(this.store, async () => {
@@ -597,62 +610,66 @@ export class MembershipOperations {
               503,
             );
           }
-          return await eventStreamTx(server, async (conn) => {
-            const retained = await prejoinResult(
-              conn,
-              application,
-              record.hash,
-            );
-            if (retained !== null) return retained;
-            conn.admit(unchanged);
-            await this.selected(conn, grant, view.localpart);
-            await requireDomainControl(conn, view);
-            const [published] = await conn.query(
-              'SELECT event FROM memberships WHERE room=? AND user=?',
-              [state.roomId, state.userId],
-            );
-            // A new receiver position cannot make old OOB evidence overtake a
-            // newer normal publication or replace a held room's DAG authority.
-            if (
-              !held && publication !== null &&
-              (!published ||
-                normalized.every((value) =>
-                  value.state.publication?.eventId === published.event &&
-                  value.state.publication.follows
-                ))
-            ) {
-              await materializeMembershipDisplay(
+          return await journal.applyServerRecord(
+            server,
+            peer,
+            record,
+            async function applyMembershipDisplay(conn) {
+              const retained = await prejoinResult(
                 conn,
-                selection.display,
-                state,
-                evidence,
-                publication,
-                Date.now(),
+                application,
+                record.hash,
               );
-            }
-            if (!held && publication === null) {
-              await withdrawCompletedMembershipDisplay(
+              if (retained !== null) return { result: retained };
+              conn.admit(unchanged);
+              await selectedMembership(conn, grant, view.localpart);
+              await requireDomainControl(conn, view);
+              const [published] = await conn.query(
+                'SELECT event FROM memberships WHERE room=? AND user=?',
+                [state.roomId, state.userId],
+              );
+              // A new receiver position cannot make old OOB evidence overtake a
+              // newer normal publication or replace a held room's DAG authority.
+              if (
+                !held && publication !== null &&
+                (!published ||
+                  normalized.every((value) =>
+                    value.state.publication?.eventId === published.event &&
+                    value.state.publication.follows
+                  ))
+              ) {
+                await materializeMembershipDisplay(
+                  conn,
+                  selection.display,
+                  state,
+                  evidence,
+                  publication,
+                  Date.now(),
+                );
+              }
+              if (!held && publication === null) {
+                await withdrawCompletedMembershipDisplay(
+                  conn,
+                  view.operation.semanticKey,
+                );
+              }
+              await conn.execute(
+                "UPDATE domain_operations SET applied=1 WHERE operation_id=? AND kind='membership'",
+                [view.operation.operationId],
+              );
+              const result = await savePrejoinResult(
                 conn,
-                view.operation.semanticKey,
+                application,
+                state.roomId,
+                record.hash,
+                { operationId: view.operation.operationId },
               );
-            }
-            await conn.execute(
-              "UPDATE domain_operations SET applied=1 WHERE operation_id=? AND kind='membership'",
-              [view.operation.operationId],
-            );
-            const result = await savePrejoinResult(
-              conn,
-              application,
-              state.roomId,
-              record.hash,
-              { operationId: view.operation.operationId },
-            );
-            return result;
-          });
+              return { result };
+            },
+            'event-stream',
+          );
         }),
     );
-    await journal.complete(peer, stream, record, result);
-    return true;
   }
 
   private async exportBinding(localpart: string, pairing?: string) {

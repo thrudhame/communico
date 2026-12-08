@@ -316,6 +316,17 @@ export async function importForgetOperation(
   check: (conn: Conn) => Promise<void>,
   history?: DomainHistoryProof,
 ) {
+  await db.tx(async function applyForgetOperation(conn) {
+    await check(conn);
+    await importForgetOperationInTx(conn, operation, history);
+  });
+}
+
+export async function importForgetOperationInTx(
+  conn: Conn,
+  operation: RegisterOperation,
+  history?: DomainHistoryProof,
+) {
   let key: unknown;
   try {
     key = JSON.parse(operation.semanticKey);
@@ -330,44 +341,41 @@ export async function importForgetOperation(
   ) throw new Error('invalid forget fact');
   valueOf(operation);
   const name = key[1], room = key[2];
-  await db.tx(async (conn) => {
-    await check(conn);
-    const source = await authority(conn);
-    if (!source) throw new Error('forget source unavailable');
-    await requireDomainSources(
-      conn,
-      operation,
-      source.nodes.map((node) => ({
-        source: node.node,
-        incarnation: node.incarnation,
-      })),
-      name,
-      history,
-    );
-    if (
-      source.source === 'home' &&
-      (await conn.query('SELECT 1 FROM forgotten WHERE user=? AND room=?', [
-        '@' + name + ':' + source.server,
-        room,
-      ])).length
-    ) {
-      await captureRegisterBaseline(
-        conn,
-        source,
-        operation.semanticKey,
-        'forget',
-        JSON.stringify({ action: 'forget' }),
-        operation,
-      );
-    }
-    await importRegisterOperation(conn, operation);
-    await materialize(
-      conn,
+  const source = await authority(conn);
+  if (!source) throw new Error('forget source unavailable');
+  await requireDomainSources(
+    conn,
+    operation,
+    source.nodes.map((node) => ({
+      source: node.node,
+      incarnation: node.incarnation,
+    })),
+    name,
+    history,
+  );
+  if (
+    source.source === 'home' &&
+    (await conn.query('SELECT 1 FROM forgotten WHERE user=? AND room=?', [
       '@' + name + ':' + source.server,
       room,
-      source.server,
+    ])).length
+  ) {
+    await captureRegisterBaseline(
+      conn,
+      source,
+      operation.semanticKey,
+      'forget',
+      JSON.stringify({ action: 'forget' }),
+      operation,
     );
-  });
+  }
+  await importRegisterOperation(conn, operation);
+  await materialize(
+    conn,
+    '@' + name + ':' + source.server,
+    room,
+    source.server,
+  );
 }
 
 /** Bootstrap reconciles an earlier F1 display snapshot, including an empty set. */

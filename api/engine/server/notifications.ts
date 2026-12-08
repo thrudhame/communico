@@ -14,7 +14,6 @@ import {
 } from './notification-operations.ts';
 import type { PublicationDecision } from './push-project.ts';
 import type { PushKind } from '#engine/push/defaults.ts';
-import { eventStreamTx } from './stream.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
   graphNotificationRead,
@@ -1049,20 +1048,6 @@ export async function importNotificationOperation(
 ) {
   const value = await acceptNotificationOperation(tx, operation, history);
   await reconcileNotificationEvent(tx, value.room, value.event, now);
-}
-
-/** The existing server stream owns post-commit consumer wakes, as for imported
- * receipts. Authorization and all retained/projection facts share its attempt. */
-export async function receiveNotificationOperation(
-  server: Database,
-  operation: RegisterOperation,
-  authorize: (conn: Conn) => Promise<void>,
-  history?: DomainHistoryProof,
-) {
-  await eventStreamTx(server, async (conn) => {
-    await authorize(conn);
-    await importNotificationOperation(conn, operation, Date.now(), history);
-  });
 }
 
 /** Inventory presence cannot prove an empty public history while the selected
