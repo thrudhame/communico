@@ -1063,13 +1063,24 @@ Deno.test('egress refuses a second unresolved ID, changed body, invalid response
   }
 });
 
-Deno.test('facade dispatch loss retries the identical owner envelope after restart, then retains one result', async () => {
+Deno.test('facade dispatch loss retries the identical owner envelope after restart, then retains one result', async function testIssuedGrantOutlivesReadiness() {
   const f = await fixture();
   try {
     const proposal = await f.append({
       kind: 'propose',
       ...f.envelope,
       mode: 'facade',
+      body: JSON.stringify({
+        ...JSON.parse(f.envelope.body),
+        edus: [{
+          edu_type: 'm.device_list_update',
+          content: {
+            user_id: '@alice:logical.test',
+            device_id: 'PHONE',
+            stream_id: 42,
+          },
+        }],
+      }),
     });
     f.fail(true);
     await assertRejects(
@@ -1084,8 +1095,14 @@ Deno.test('facade dispatch loss retries the identical owner envelope after resta
     );
     await f.reopen();
     f.fail(false);
+    const resumed = await f.owner(() => Promise.resolve(false));
+    const journal = await f.journal();
     assertEquals(
-      await (await f.owner()).apply(await f.journal(), proposal),
+      await resumed.apply(journal, proposal).catch((cause) => {
+        throw new Error('an issued grant must outlive device readiness', {
+          cause,
+        });
+      }),
       true,
     );
     assertEquals(f.sent[0], f.sent[1]);
