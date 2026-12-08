@@ -1238,18 +1238,52 @@ Deno.test('distributed frozen batch survives local selection retirement and cold
   }
 });
 
-Deno.test('home egress persists completion before ACK, resumes original mode, and never promotes a replacement owner', async () => {
+Deno.test('home egress persists completion before ACK, resumes original mode, and never promotes a replacement owner', async function testHomeDispatchCustody() {
   const f = await fixture();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let settled: Promise<void> | undefined;
+  let peer: Awaited<ReturnType<typeof startFakeServer>> | undefined;
+  const cacerts = config().federation.cacerts;
   try {
-    const db = await f.home.server();
-    const journal = new Journal(db, LINK_CAPABILITIES);
+    let db = await f.home.server();
+    let pairings = f.hp;
+    let journal = new Journal(db, LINK_CAPABILITIES);
     let calls = 0;
+    const wire: { origin: string; body: string }[] = [];
+    const signer = f.tenant.signer();
+    setConfigForTests({
+      federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
+    });
+    resetCaCertsForTests();
+    peer = await startFakeServer({
+      ourKeyDoc: () =>
+        Promise.resolve({
+          server_name: signer.serverName,
+          verify_keys: { [signer.keyId]: { key: f.tenant.publicB64 } },
+        }),
+      handlers: (req) => {
+        if (!req.path.endsWith('/send/late')) return null;
+        assert(req.verified && req.origin && req.body);
+        wire.push({
+          origin: req.origin,
+          body: new TextDecoder().decode(req.body),
+        });
+        entered.resolve();
+        return release.promise.then(() =>
+          Response.json({ pdus: { '$late': {} } })
+        );
+      },
+    });
     const home = (
       mode: 'direct' | 'facade' = 'direct',
       nodes = [f.node.node],
     ) =>
-      new HomeEgress(db, f.hp, journal, nodes, mode, () => {
+      new HomeEgress(db, pairings, journal, nodes, mode, (candidate) => {
         calls++;
+        if (candidate.txnId === 'late') {
+          return dispatchBatch(db, signer, candidate);
+        }
         return Promise.resolve({ pdus: {} });
       }, () => {});
     const pump = async () => {
@@ -1320,7 +1354,62 @@ Deno.test('home egress persists completion before ACK, resumes original mode, an
       (await journal.streams(f.node.node, 'out'))[0].received.sequence,
       2,
     );
+    const late = { ...f.envelope, txnId: 'late', destination: peer.name };
+    await assertRejects(() => home().dispatch(late), Error, 'awaits');
+    await pump();
+    const pending = home().dispatch(late);
+    settled = pending.then(() => {}, () => {});
+    await bounded(
+      Promise.race([
+        entered.promise,
+        pending.then(() => {
+          throw new Error('direct dispatch did not enter the wire boundary');
+        }),
+      ]),
+      5000,
+    );
+    const unknown = { ...f.envelope, txnId: 'unknown-grant' };
+    await assertRejects(
+      () => home('facade').dispatch(unknown),
+      Error,
+      'awaits',
+    );
+    await (await f.edgePairings()).retire(
+      await f.hp.revoke(f.bundle.id),
+      'a'.repeat(64),
+    );
+    release.resolve();
+    await settled;
+    pairings = await f.reopenHome();
+    db = await f.home.server();
+    journal = new Journal(db, LINK_CAPABILITIES);
+    const verdict = await home('facade').dispatch(late).catch((cause) => {
+      throw new Error(
+        'the exact late direct verdict must settle after retirement',
+        { cause },
+      );
+    });
+    assertEquals(verdict, { pdus: { '$late': {} } });
+    assertEquals(wire, [{ origin: signer.serverName, body: late.body }]);
+    assertEquals(calls, 2);
+    await assertRejects(
+      () => home('facade').dispatch({ ...late, body: f.envelope.body + ' ' }),
+      Error,
+      'changed home egress candidate',
+    );
+    await assertRejects(
+      () => home('facade').dispatch({ ...late, txnId: 'unissued' }),
+      Error,
+      'awaits',
+    );
+    await assertRejects(() => home().dispatch(unknown), Error, 'awaits');
+    assertEquals(calls, 2);
   } finally {
+    release.resolve();
+    await settled;
+    await peer?.close();
+    setConfigForTests({ federation: { cacerts } });
+    resetCaCertsForTests();
     await f.close();
   }
 });
