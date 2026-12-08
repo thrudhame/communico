@@ -319,7 +319,7 @@ Deno.test('server hot-path work: authoritative snapshots and causal deltas write
     assertEquals(delta.remote_device_keys ?? 0, 0);
   }));
 
-Deno.test('server hot-path work: admitting a device update writes only its own pending payload', async function appendOneDeviceUpdate() {
+Deno.test('server hot-path work: a stale device list records identities without writing EDU payloads', async function appendOneDeviceUpdate() {
   await withDb(async function exerciseDeviceQueue(db) {
     const user = '@remote:elsewhere.test';
     const limits = config().e2ee;
@@ -350,8 +350,8 @@ Deno.test('server hot-path work: admitting a device update writes only its own p
       for (const value of args[2] ?? []) {
         if (typeof value === 'string') {
           assert(
-            !value.includes('earlier-device'),
-            'appending a delta must not rewrite earlier pending payloads',
+            !value.includes('earlier-device') && !value.includes('new-device'),
+            'stale admission must not persist device payloads',
           );
         }
       }
@@ -366,11 +366,11 @@ Deno.test('server hot-path work: admitting a device update writes only its own p
       'repeat pending device update',
       () => acceptDeviceDelta(db, next, limits),
     );
-    assertEquals(duplicate.remote_device_pending ?? 0, 0);
+    assertEquals(duplicate.remote_device_stream_history ?? 0, 0);
     const appended = await measure(
       'append pending device update',
       () => acceptDeviceDelta(db, update(21, 'last-device'), limits),
     );
-    assertEquals(appended.remote_device_pending, 1);
+    assertEquals(appended.remote_device_stream_history, 1);
   });
 });

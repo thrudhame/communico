@@ -227,10 +227,13 @@ Deno.test('restore remote devices: stale cache and causal memory cannot answer q
     assertEquals(state.stale, 1);
     assertEquals(
       await f.db.query(
-        'SELECT stream,removed_device FROM remote_device_pending WHERE user_id=?',
+        'SELECT stream,observed,superseded FROM remote_device_stream_history WHERE user_id=? ORDER BY stream',
         [bob],
       ),
-      [{ stream: '14', removed_device: 'REMOTE' }],
+      [
+        { stream: '13', observed: 0, superseded: 1 },
+        { stream: '14', observed: 1, superseded: 0 },
+      ],
     );
     assertEquals(state.seen, '[]');
     assertEquals(state.failures, 0);

@@ -23,8 +23,8 @@ import { admit } from '#engine/federation/gate.ts';
 import { abortable } from '#engine/net/abort.ts';
 import { publicDeviceKey } from '#engine/e2ee-remote.ts';
 import {
-  cachedKeyQuery,
-  requireUndeletedRemoteKeys,
+  remoteKeyCut,
+  requireCurrentRemoteKeyCuts,
   withRemoteSigningState,
 } from '#engine/server/remote-devices.ts';
 import {
@@ -256,42 +256,61 @@ async function composed(
             }
             const cached: Json = Object.create(null), cachedSigning: Json = {};
             const missing: Requests = [];
+            let awaitingSnapshot = false;
             const revisions = new Map<string, number>();
             const deviceCuts = new Map<
               string,
-              Awaited<ReturnType<typeof cachedKeyQuery>>
+              Awaited<ReturnType<typeof remoteKeyCut>>
             >();
             for (const entry of requests) {
               await abortable(
                 deadline.signal,
                 () => app.deviceLists.recover(entry[0], deadline.signal),
               );
-              revisions.set(
-                entry[0],
-                await abortable(deadline.signal, () =>
-                  withRemoteSigningState(
-                    app.server,
-                    entry[0],
-                    (state) => Promise.resolve(state.revision),
-                  )),
-              );
-              const cut = claim
-                ? null
-                : await abortable(deadline.signal, () =>
-                  cachedKeyQuery(
-                    app.server,
-                    entry[0],
-                    entry[1] as string[],
-                    requester,
-                  ));
-              if (cut !== null) deviceCuts.set(entry[0], cut);
-              const keys = cut?.cached ?? null;
+              if (!claim) {
+                revisions.set(
+                  entry[0],
+                  await abortable(deadline.signal, () =>
+                    withRemoteSigningState(
+                      app.server,
+                      entry[0],
+                      (state) => Promise.resolve(state.revision),
+                    )),
+                );
+              }
+              const cut = await abortable(deadline.signal, () =>
+                remoteKeyCut(
+                  app.server,
+                  entry[0],
+                  claim ? null : entry[1] as string[],
+                  requester,
+                ));
+              if (cut.mode === 'stale') {
+                // An unanchored POST cannot substitute for full recovery.
+                awaitingSnapshot = true;
+                continue;
+              }
+              deviceCuts.set(entry[0], cut);
+              const keys = cut.cached;
               if (keys === null) missing.push(entry);
               else {
                 cached[entry[0]] = (keys.device_keys as Json)[entry[0]];
                 const { device_keys: _devices, ...views } = keys;
                 mergeViews(cachedSigning, views);
               }
+            }
+            if (claim && missing.length) {
+              // A claim does not read cached material. Check the batch before
+              // consuming keys; a later cache change cannot undo that POST.
+              await abortable(
+                deadline.signal,
+                () =>
+                  requireCurrentRemoteKeyCuts(
+                    app.server,
+                    requester,
+                    deviceCuts,
+                  ),
+              );
             }
             const res = missing.length
               ? await federationRequest(
@@ -348,27 +367,25 @@ async function composed(
                     ),
                 );
               }
+              await abortable(
+                deadline.signal,
+                () =>
+                  requireCurrentRemoteKeyCuts(
+                    app.server,
+                    requester,
+                    deviceCuts,
+                  ),
+              );
             }
             answer.count += Object.values(cachedSigning).reduce(
               (n: number, users) => n + Object.keys(users as Json).length,
               0,
             );
-            if (!claim) {
-              await abortable(
-                deadline.signal,
-                () =>
-                  requireUndeletedRemoteKeys(
-                    app.server,
-                    answer.keys,
-                    deviceCuts,
-                  ),
-              );
-            }
             deadline.signal.throwIfAborted();
             wire.limitEntries(count + answer.count, limits.maxkeys);
             const merged = { ...(response[field] as Json), ...answer.keys };
             const remaining = { ...failures };
-            delete remaining[origin];
+            if (!awaitingSnapshot) delete remaining[origin];
             const next: Json = {
               ...response,
               [field]: merged,
@@ -382,7 +399,7 @@ async function composed(
             // No await between budget validation and publication.
             response[field] = merged;
             for (const f of Object.keys(answer.signing)) response[f] = next[f];
-            delete failures[origin];
+            if (!awaitingSnapshot) delete failures[origin];
             count += answer.count;
           } catch (error) {
             if (!recoverableUpstream(error, deadline.signal)) {

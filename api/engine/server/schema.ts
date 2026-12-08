@@ -11,7 +11,7 @@
 import type { SchemaProvider } from '#engine/store/create.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { DeviceDelta } from '#engine/e2ee-remote.ts';
-import { insertPendingDeviceUpdate } from './remote-device-effect.ts';
+import { classifyDeviceDelta } from './remote-device-effect.ts';
 import {
   DIRECTORY_RANK_SQL,
   initDirectoryRankState,
@@ -530,7 +530,18 @@ async function migratePendingDeviceUpdates(conn: Conn): Promise<void> {
         if (delta.user !== row.user_id) {
           throw new Error('pending device update owner mismatch');
         }
-        await insertPendingDeviceUpdate(conn, delta, revision);
+        const effect = classifyDeviceDelta(delta);
+        await conn.execute(
+          'INSERT INTO remote_device_pending VALUES(?,?,?,?,?,?)',
+          [
+            delta.user,
+            revision,
+            revision,
+            effect.kind === 'reset' ? null : delta.stream,
+            effect.removedDevice,
+            JSON.stringify(delta),
+          ],
+        );
       }
     }
     after = String(rows.at(-1)!.user_id);
@@ -538,8 +549,42 @@ async function migratePendingDeviceUpdates(conn: Conn): Promise<void> {
   await conn.exec('ALTER TABLE remote_device_users DROP COLUMN pending');
 }
 
+const REMOTE_DEVICE_STREAM_HISTORY_SQL = `
+CREATE TABLE remote_device_stream_history(user_id TEXT NOT NULL,stream TEXT NOT NULL,observed INTEGER NOT NULL CHECK(observed IN (0,1)),superseded INTEGER NOT NULL CHECK(superseded IN (0,1)),PRIMARY KEY(user_id,stream));
+`;
+
+/** Replace replay payloads with durable invalidations and exact ID evidence. */
+async function migrateDeviceSnapshotRecovery(conn: Conn): Promise<void> {
+  await conn.exec(REMOTE_DEVICE_STREAM_HISTORY_SQL);
+  await conn.exec(`
+    INSERT INTO remote_device_stream_history
+    SELECT user_id,stream,1,0 FROM remote_device_pending WHERE stream IS NOT NULL
+    ON CONFLICT DO NOTHING;
+    INSERT INTO remote_device_stream_history
+    SELECT p.user_id,j.value,0,1 FROM remote_device_pending p, json_each(p.delta,'$.prev') j
+    WHERE j.value!=p.stream
+    ON CONFLICT(user_id,stream) DO UPDATE SET superseded=1;
+    INSERT INTO remote_device_stream_history
+    SELECT u.user_id,id.value,1,CASE WHEN history.key=0 THEN 1 ELSE 0 END
+    FROM remote_device_users u, json_each(u.seen) history, json_each(history.value) id
+    WHERE history.type='array' AND id.type='text'
+    ON CONFLICT(user_id,stream) DO UPDATE SET observed=1,superseded=max(superseded,excluded.superseded);
+    INSERT INTO remote_device_stream_history
+    SELECT u.user_id,id.value,1,0 FROM remote_device_users u, json_each(u.seen) id
+    WHERE id.type='text'
+    ON CONFLICT(user_id,stream) DO UPDATE SET observed=1;
+    UPDATE remote_device_users AS u SET seen=coalesce((
+      SELECT json_group_array(value) FROM json_each(u.seen) WHERE type='text'
+    ),'[]');
+    UPDATE remote_device_users SET stale=1,revision=revision+1,retry_at=0
+    WHERE user_id IN (SELECT user_id FROM remote_device_pending);
+    INSERT INTO device_recovery_requests SELECT user_id FROM remote_device_pending WHERE 1 ON CONFLICT DO NOTHING;
+    DROP TABLE remote_device_pending;
+  `);
+}
+
 export const serverSchema: SchemaProvider = {
-  version: 67,
+  version: 68,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -612,8 +657,8 @@ export const serverSchema: SchemaProvider = {
     await db.exec(FACADE_HOME_ADDRESSES_SQL);
     await db.exec(FACADE_TLS_SQL);
     await db.exec(FACADE_ACME_SQL);
-    await db.exec(REMOTE_DEVICE_PENDING_SQL);
     await db.exec('ALTER TABLE remote_device_users DROP COLUMN pending');
+    await db.exec(REMOTE_DEVICE_STREAM_HISTORY_SQL);
     await initDirectoryRankState(db, true);
   },
   migrations: {
@@ -723,5 +768,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     64: (conn) => conn.exec(FACADE_TLS_SQL),
     65: (conn) => conn.exec(FACADE_ACME_SQL),
     66: migratePendingDeviceUpdates,
+    67: migrateDeviceSnapshotRecovery,
   },
 };
