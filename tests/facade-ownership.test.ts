@@ -22,6 +22,7 @@ import { historicalTenantSchema } from './fixtures/tenant-schema-history.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
+import { tenantAuthority } from '#engine/tenant/session-authority.ts';
 
 async function fixture() {
   const dir = await Deno.makeTempDir({ prefix: 'facade-ownership-' });
@@ -34,9 +35,10 @@ async function fixture() {
       idleseconds: 300,
     }, { schemas: { server: serverSchema, tenant: tenantSchema } });
   const home = await open('home');
-  let edge = await open('edge');
+  let edgePath = 'edge';
+  let edge = await open(edgePath);
   const tenant = await openTenant(home, 'logical.test', { create: true });
-  const node = await initializeNode(
+  let node = await initializeNode(
     await edge.server(),
     'logical.test',
     'edge_a',
@@ -104,13 +106,31 @@ async function fixture() {
       await (await journal()).receive('home', [record]);
       return record;
     },
-    async reenroll() {
+    async reenroll(fresh = false) {
       await fp.retire(await hp.revoke(binding.id), 'a'.repeat(64));
+      if (fresh) {
+        await edge.close();
+        edgePath = 'fresh-edge';
+        edge = await open(edgePath);
+        node = await initializeNode(
+          await edge.server(),
+          'logical.test',
+          'edge_a',
+        );
+        fp = new Pairings(
+          await edge.server(),
+          node.signer(),
+          node.publicKey,
+          'b'.repeat(64),
+          node,
+        );
+      }
       binding = await enroll();
+      if (fresh) await enrolledTenant(edge, fp, 'logical.test', 'edge_a');
     },
     async reopen() {
       await edge.close();
-      edge = await open('edge');
+      edge = await open(edgePath);
       fp = new Pairings(
         await edge.server(),
         node.signer(),
@@ -531,6 +551,52 @@ Deno.test('re-enrollment fences old ownership control and preserves independent 
     );
     const server = await f.edge().server();
     await assertRejects(() => publicationIdentity(server, 'other'), LinkError);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('home selects fresh facade ownership only after retirement', async function testFreshFacadeOwnerControl() {
+  const f = await fixture();
+  try {
+    const old = await f.receive();
+    await (await f.owner()).apply(await f.journal(), old);
+    const home = await f.home.tenant('logical.test');
+    const identity = await home.tx(tenantAuthority);
+    assert(identity);
+    await assertRejects(
+      () =>
+        f.hp.create({
+          node: 'edge_a',
+          url: 'https://facade.test',
+          facadePin: 'b'.repeat(64),
+          expires: Date.now() + 60000,
+          required: [...LINK_CAPABILITIES],
+        }),
+      LinkError,
+      'node already has a pairing',
+    );
+    await f.reenroll(true);
+    const fresh = await f.receive().catch((cause) => {
+      throw new Error('home must install control for the fresh facade', {
+        cause,
+      });
+    });
+    await (await f.owner()).apply(await f.journal(), fresh);
+    const [, author] = (await (await f.owner()).ready()).nodes;
+    assert(author.incarnation !== identity.edgeIncarnation);
+    assertEquals(await home.tx(tenantAuthority), {
+      ...identity,
+      edgeIncarnation: author.incarnation,
+    });
+    await f.reopen();
+    assertEquals(await f.emit(), fresh);
+    assertEquals((await (await f.owner()).ready()).pairing, fresh.incarnation);
+    await assertRejects(
+      () => exportOwnerControl(f.home, f.tenant, f.hp, old.incarnation),
+      LinkError,
+      'ownership export requires paired home',
+    );
   } finally {
     await f.close();
   }

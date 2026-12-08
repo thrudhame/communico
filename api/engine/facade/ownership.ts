@@ -3,7 +3,10 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { VerificationUnavailable } from './signing-authority.ts';
+import {
+  verificationFence,
+  VerificationUnavailable,
+} from './signing-authority.ts';
 import {
   importPublicKeyFromRaw,
   matrixBase64,
@@ -228,6 +231,26 @@ async function install(
   );
 }
 
+/** Only a control installed under an explicitly retired grant for this slot
+ * can be the predecessor of the active home control. */
+async function retiredEdgeIncarnations(conn: Conn, control: OwnerControl) {
+  const rows = await conn.query(
+    `SELECT c.signed_json FROM facade_pairings p
+     JOIN facade_owner_activation a ON a.pairing=p.id
+     JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision AND c.body_hash=a.body_hash
+     WHERE p.side='home' AND p.node=? AND p.state='revoked'
+       AND p.revocation_json IS NOT NULL AND p.revision<?`,
+    [control.nodes[1].node, control.grantRevision],
+  );
+  return new Set(
+    rows.map((row) =>
+      (JSON.parse(String(row.signed_json)) as Signed<OwnerControl>).body
+        .nodes[1]
+        .incarnation
+    ),
+  );
+}
+
 /** Export only from a completed home pairing. Existing F1 enrollments remain
  * valid: an old destination refuses this typed page without receiving/ACKing it. */
 export async function exportOwnerControl(
@@ -271,10 +294,12 @@ export async function exportOwnerControl(
     signature: await tenant.signer().sign(canonicalJson(body)),
   };
   // Recheck binding in the source transaction after asynchronous preparation.
-  const record = await server.tx(async (conn) => {
+  const admit = verificationFence(server);
+  const { record, retired } = await server.tx(async (conn) => {
     await assertGrant(conn, grant, 'home');
+    const retired = await retiredEdgeIncarnations(conn, body);
     await install(conn, signed);
-    return await appendRecord(conn, connection.context.node, {
+    const record = await appendRecord(conn, connection.context.node, {
       source: 'home',
       incarnation: pairing,
       stream: 'owner-control',
@@ -283,19 +308,26 @@ export async function exportOwnerControl(
       operationId: `owner-control:${pairing}:1`,
       payload: signed,
     });
-  });
+    return { record, retired };
+  }, { admit });
   await withTenantAuthorityActivation(
     server,
     await store.tenant(tenant.serverName),
     async (conn, remoteCuts) => {
+      conn.admit(admit);
       await install(conn, signed);
-      await activateTenantAuthority(conn, {
-        node: 'home',
-        incarnation: body.nodes[0].incarnation,
-        homeIncarnation: body.nodes[0].incarnation,
-        edgeNode: body.nodes[1].node,
-        edgeIncarnation: body.nodes[1].incarnation,
-      }, remoteCuts);
+      await activateTenantAuthority(
+        conn,
+        {
+          node: 'home',
+          incarnation: body.nodes[0].incarnation,
+          homeIncarnation: body.nodes[0].incarnation,
+          edgeNode: body.nodes[1].node,
+          edgeIncarnation: body.nodes[1].incarnation,
+        },
+        remoteCuts,
+        retired,
+      );
     },
   );
   return record;
