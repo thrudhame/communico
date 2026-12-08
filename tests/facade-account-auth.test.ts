@@ -8,6 +8,7 @@ import {
   startAccountExports,
 } from '#engine/facade/accounts.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
+import { DeviceOperations } from '#engine/facade/devices.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import {
   exportOwnerControl,
@@ -2410,6 +2411,158 @@ Deno.test('facade exporter retains only its own digest recovery and cross-ingres
       'session authority revoked',
     );
     assertEquals(await f.ht.tx((tx) => tx.devices.byId('lan', 'alice')), null);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('fresh account bootstrap retains retired device, issuer and barrier facts without reviving the issuer', async function testRetiredAccountBootstrap() {
+  const f = await reverseFixture();
+  try {
+    const options = {
+      localpart: 'alice',
+      password: 'pw',
+      deviceId: 'retired-phone',
+      refresh: true,
+    };
+    const old = await loginUser(f.et, options);
+    await revokeAllTokens(f.et, 'alice');
+    const blocked = await loginUser(f.et, options);
+    const published = await exportSessionAuthority(
+      f.edge,
+      f.et,
+      f.fp,
+      f.owners,
+      f.node,
+      'alice',
+    );
+    await f.destination.receive(f.node.node, [published]);
+    await f.reverse.applyFromFacade(f.destination, f.bundle.id, published);
+    const publicHome = new DeviceOperations(f.home, f.ht, f.hp);
+    const publicOld = new DeviceOperations(f.edge, f.et, f.fp, f.node);
+    const oldRecords = await publicOld.export('alice');
+    assertEquals(oldRecords.length > 0, true);
+    for (const record of oldRecords) {
+      await f.destination.receive(f.node.node, [record]);
+      await publicHome.apply(f.destination, record, f.bundle.id);
+    }
+    const retired = await f.capture();
+    assertEquals(retired.facts.some((fact) => fact.kind === 'barrier'), true);
+    assertEquals(retired.facts.some((fact) => fact.kind === 'device'), true);
+    assertEquals(retired.sessions.length > 0, true);
+    await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
+    const edge = await f.open('replacement');
+    try {
+      const server = await edge.server();
+      const node = await initializeNode(server, 'logical.test', 'edge_a');
+      const fp = new Pairings(
+        server,
+        node.signer(),
+        node.publicKey,
+        'b'.repeat(64),
+        node,
+      );
+      const bundle = await f.hp.create({
+        node: node.node,
+        url: 'https://facade.test',
+        facadePin: 'b'.repeat(64),
+        expires: Date.now() + 60000,
+        required: [...LINK_CAPABILITIES],
+      });
+      await fp.accept(bundle);
+      const challenge = await fp.challenge(
+        bundle.id,
+        bundle.secret,
+        'a'.repeat(64),
+      );
+      await f.hp.confirm(
+        bundle.id,
+        await fp.complete(
+          bundle.id,
+          await f.hp.grant(bundle.id, challenge),
+          'a'.repeat(64),
+        ),
+      );
+      const tenant = await enrolledTenant(edge, fp, 'logical.test', node.node);
+      const db = await edge.tenant('logical.test');
+      const journal = new Journal(server, LINK_SUPPORTED);
+      const owners = new OwnerControls(server, db, fp, node);
+      const control = await exportOwnerControl(f.home, f.ht, f.hp, bundle.id);
+      await journal.receive('home', [control]);
+      await owners.apply(journal, control);
+      const record = await exportAccountAuth(
+        f.home,
+        f.ht,
+        f.hp,
+        bundle.id,
+        'alice',
+        true,
+      );
+      await journal.receive('home', [record]);
+      const receiver = new AccountSnapshots(edge, tenant, fp, owners);
+      try {
+        assertEquals(await receiver.apply(journal, record), true);
+      } catch (cause) {
+        throw new Error(
+          'fresh bootstrap must apply complete historical account facts',
+          { cause },
+        );
+      }
+      const captured = await db.tx((conn) =>
+        captureSessionAuthority(conn, 'alice')
+      );
+      assertEquals(
+        captured.facts.filter((fact) =>
+          fact.incarnation === f.node.incarnation
+        ),
+        retired.facts,
+      );
+      assertEquals(
+        captured.sessions.filter((session) =>
+          session.incarnation === f.node.incarnation
+        ),
+        retired.sessions,
+      );
+      const publicFresh = new DeviceOperations(edge, tenant, fp, node);
+      for (const record of await publicHome.bootstrap('alice', bundle.id)) {
+        await journal.receive('home', [record]);
+        await publicFresh.apply(journal, record);
+      }
+      const retiredWire = await db.query(
+        'SELECT stream_id FROM device_stream_publications WHERE localpart=? AND incarnation=?',
+        ['alice', f.node.incarnation],
+      );
+      assertEquals(
+        retiredWire.length > 0,
+        true,
+        'key history must keep the original retired wire identities',
+      );
+      await assertRejects(
+        () => lookupToken(tenant, old.accessToken),
+        MatrixError,
+        'session authority revoked',
+      );
+      await assertRejects(
+        () => lookupToken(tenant, blocked.accessToken),
+        MatrixError,
+        'operation owner unavailable',
+      );
+      await assertRejects(
+        () => loginUser(tenant, options),
+        MatrixError,
+        'operation owner unavailable',
+      );
+      const fresh = await loginUser(tenant, {
+        ...options,
+        deviceId: 'new-phone',
+      });
+      assertEquals(
+        (await lookupToken(tenant, fresh.accessToken))?.device_id,
+        'new-phone',
+      );
+    } finally {
+      await edge.close();
+    }
   } finally {
     await f.close();
   }

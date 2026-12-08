@@ -62,6 +62,7 @@ export type OwnerControl = {
     incarnation: string;
     lane: DeviceLane;
   }[];
+  retiredEdgeIncarnations?: string[];
   required: { type: string; version: number }[];
 };
 
@@ -200,6 +201,9 @@ function controlOf(raw: unknown): OwnerControl {
   if (nodes[0].node !== 'home' || nodes[1].node === 'home') {
     mismatch('invalid ownership nodes');
   }
+  const retired = Object.hasOwn(row, 'retiredEdgeIncarnations')
+    ? retiredSourcesOf(row.retiredEdgeIncarnations, nodes[1].incarnation)
+    : undefined;
   return {
     kind: 'owner-control',
     server,
@@ -209,8 +213,23 @@ function controlOf(raw: unknown): OwnerControl {
     policy: 'first-ingress',
     collision: 'home-wins',
     nodes,
+    ...(retired ? { retiredEdgeIncarnations: retired } : {}),
     required,
   };
+}
+
+function retiredSourcesOf(raw: unknown, current: string): string[] {
+  if (!Array.isArray(raw) || !raw.length) {
+    mismatch('invalid historical ownership sources');
+  }
+  const sources = raw.map((source) => text(source));
+  if (
+    sources.includes(current) ||
+    canonicalJson(sources) !== canonicalJson([...new Set(sources)].sort())
+  ) {
+    mismatch('invalid historical ownership sources');
+  }
+  return sources;
 }
 
 async function install(
@@ -317,6 +336,9 @@ export async function exportOwnerControl(
     return await retiredEdgeIncarnations(conn, body);
   }, { admit, readOnly: true });
   const edge = body.nodes[1];
+  const history = [...retired].filter((source) => source !== edge.incarnation)
+    .sort();
+  if (history.length) body.retiredEdgeIncarnations = history;
   if (retired.size && !retired.has(edge.incarnation)) {
     edge.lane = await db.tx(async function reserveFreshEdgeLane(conn) {
       // Control published before the first tenant install could not launch

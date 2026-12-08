@@ -34,7 +34,7 @@ import {
   readLinkApplication,
 } from '#engine/tenant/link-applications.ts';
 import { appendRecord, type Journal } from './journal.ts';
-import type { OwnerControls } from './ownership.ts';
+import type { OwnerControl, OwnerControls } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import type { NodeIdentity } from './identity.ts';
 import {
@@ -265,7 +265,7 @@ export async function exportSessionAuthority(
 
 function accountAuthOf(
   raw: unknown,
-  sources: readonly { node: string; incarnation: string }[],
+  owner: OwnerControl,
 ): AccountAuth {
   const row = object(raw);
   const localpart = text(row.localpart);
@@ -300,7 +300,13 @@ function accountAuthOf(
       ? { deviceStreamFloor: integer(row.deviceStreamFloor) }
       : {}),
     authority: authorityCutOf(row.authority, localpart, {
-      sources,
+      sources: [
+        ...owner.nodes,
+        ...(owner.retiredEdgeIncarnations ?? []).map((incarnation) => ({
+          node: owner.nodes[1].node,
+          incarnation,
+        })),
+      ],
       complete: true,
     }),
   };
@@ -685,7 +691,7 @@ export class AccountSnapshots {
         throw new LinkError('LINK_CAPABILITY_MISMATCH', 'not account auth');
       }
       const payload = object(record.payload), signed = object(payload.signed);
-      const view = accountAuthOf(signed.body, owner.nodes);
+      const view = accountAuthOf(signed.body, owner);
       if (
         view.server !== this.tenant.serverName ||
         view.server !== context.server || view.pairing !== context.id ||
@@ -809,6 +815,7 @@ export class AccountSnapshots {
                 view,
                 record,
                 cuts,
+                owner.retiredEdgeIncarnations,
               );
             }
             return {

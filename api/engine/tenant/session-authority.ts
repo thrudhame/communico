@@ -728,6 +728,7 @@ export async function installSessionAuthority(
   localpart: string,
   view: { facts: AuthorityFact[]; sessions: SessionFact[] },
   erasureCuts?: Record<string, ErasureCut>,
+  retiredEdgeIncarnations: readonly string[] = [],
 ): Promise<void> {
   const identity = await tenantAuthority(conn);
   if (!identity) ownerUnavailable();
@@ -735,6 +736,12 @@ export async function installSessionAuthority(
     sources: [
       { node: 'home', incarnation: identity.homeIncarnation },
       { node: identity.edgeNode, incarnation: identity.edgeIncarnation },
+      // Only authenticated complete home account snapshots can supply these.
+      // Reverse admission and token/device ownership use the active identity.
+      ...retiredEdgeIncarnations.map((incarnation) => ({
+        node: identity.edgeNode,
+        incarnation,
+      })),
     ],
   });
   const [beforeNews] = await conn.query(
