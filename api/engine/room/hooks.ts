@@ -15,12 +15,12 @@ export type RoomHooks = {
   project: (store: Store, roomId: string) => Promise<void>;
   register: (store: Store, roomId: string) => Promise<unknown>;
   enroll?: (
-    room: Room,
+    store: Store,
     self: string,
     target: CompletionCut | CompletionTarget,
   ) => void;
   complete?: (
-    room: Room,
+    store: Store,
     self: string,
     target: CompletionCut | CompletionTarget,
     signal?: AbortSignal,
@@ -176,7 +176,7 @@ export function enrollCompletion(
   target: CompletionCut | CompletionTarget,
 ): boolean {
   if (hooks?.enroll === undefined) return false;
-  hooks.enroll(room, self, target);
+  hooks.enroll(room.store, self, target);
   return true;
 }
 
@@ -203,7 +203,7 @@ export function completeRoomWrite(
       // The committed obligation belongs to the store even if this caller's
       // signal was already cancelled before its completion wait is admitted.
       enrollCompletion(room, self, target);
-      await complete(room, self, target, signal);
+      await complete(room.store, self, target, signal);
       return target;
     },
   );

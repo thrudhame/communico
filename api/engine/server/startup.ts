@@ -31,10 +31,10 @@ export function installServerHooks(): void {
   setRoomHooks({
     project,
     register: registerRoom,
-    enroll: (room, self, target) =>
-      completionService(room.store).enroll(room, self, target),
-    complete: (room, self, target, signal) =>
-      completionService(room.store).complete(room, self, target, signal),
+    enroll: (store, self, target) =>
+      completionService(store).enroll(self, target),
+    complete: (store, self, target, signal) =>
+      completionService(store).complete(self, target, signal),
   });
   setTenantProjector(projectTenant);
   onStartup(recoverServer);

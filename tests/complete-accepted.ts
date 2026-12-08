@@ -29,5 +29,5 @@ export async function completeRoomCut(
   if (target === null) {
     throw new Error('accepted fixture event has no completion receipt');
   }
-  await completionService(store).complete(room, self, target);
+  await completionService(store).complete(self, target);
 }

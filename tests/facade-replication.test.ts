@@ -3714,7 +3714,8 @@ Deno.test('room replica forwards the final cut from the injected completion owne
   const previous = setRoomHooks({
     project: () => Promise.resolve(),
     register: registerRoom,
-    complete: async function completeSeenCut(room, _self, cut) {
+    complete: async function completeSeenCut(store, _self, cut) {
+      const room = await openRoom(store, cut.roomId);
       await room.tx((tx) => tx.completion.validate(cut));
       completed.push(cut);
     },

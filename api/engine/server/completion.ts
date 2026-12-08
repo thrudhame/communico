@@ -21,7 +21,7 @@ type Waiter = {
   reject(error: unknown): void;
 };
 type Demand = {
-  room: Room;
+  room?: Promise<Room>;
   self: string;
   target: Target;
   running?: Promise<void>;
@@ -64,12 +64,11 @@ export class RoomCompletion {
   // This shares the worker's drain; ordinary publication waiters keep their
   // original fixed cut and never inherit this dependent-composition tail.
   async complete(
-    room: Room,
     self: string,
     target: Target,
     signal?: AbortSignal,
   ): Promise<void> {
-    const demand = this.enroll(room, self, target);
+    const demand = this.enroll(self, target);
     signal?.throwIfAborted();
     let tail: CompletionCut;
     try {
@@ -81,15 +80,28 @@ export class RoomCompletion {
     // A shared readiness pass may have captured before this caller committed.
     // Include its dependent tail without replacing the caller's own obligation.
     const required = tail.through < target.through ? target : tail;
-    this.enroll(room, self, required);
+    this.enroll(self, required);
     await this.wait(required, 'completion', signal, self);
+  }
+
+  private openCommittedRoom(demand: Demand): Promise<Room> {
+    // Open against the owning store, not the admission that accepted the
+    // write. A failed open can be retried without replacing the exact cut.
+    return demand.room ??= openRoom(this.store, demand.target.roomId).catch(
+      function retryCommittedRoomOpen(error) {
+        demand.room = undefined;
+        throw error;
+      },
+    );
   }
 
   private ready(demand: Demand): Promise<CompletionCut> {
     if (demand.ready !== undefined) return demand.ready;
     const task = Promise.resolve().then(async () => {
-      await resumeWaits(demand.room, { self: demand.self }, []);
-      return await demand.room.tx((tx) => tx.completion.capture());
+      const room = await this.openCommittedRoom(demand);
+      await room.tx((tx) => tx.completion.validate(demand.target));
+      await resumeWaits(room, { self: demand.self }, []);
+      return await room.tx((tx) => tx.completion.capture());
     });
     demand.ready = task;
     const release = () => {
@@ -100,7 +112,7 @@ export class RoomCompletion {
     return task;
   }
 
-  enroll(room: Room, self: string, target: Target): Demand {
+  enroll(self: string, target: Target): Demand {
     if (this.closing) {
       throw new CompletionFailure(
         target,
@@ -108,10 +120,10 @@ export class RoomCompletion {
         new Error('E_COMPLETION_OWNER_CLOSED'),
       );
     }
-    let demand = this.rooms.get(room.id);
+    let demand = this.rooms.get(target.roomId);
     if (demand === undefined) {
-      demand = { room, self, target, callbacks: new Map(), waiters: new Set() };
-      this.rooms.set(room.id, demand);
+      demand = { self, target, callbacks: new Map(), waiters: new Set() };
+      this.rooms.set(target.roomId, demand);
     } else if (demand.target.generation !== target.generation) {
       throw new CompletionFailure(
         target,
@@ -144,7 +156,6 @@ export class RoomCompletion {
     }
     signal?.throwIfAborted();
     const demand = this.enroll(
-      room,
       self ?? (await this.store.tenants())[0] ?? '',
       target,
     );
@@ -176,11 +187,11 @@ export class RoomCompletion {
 
   private releaseIdle(demand: Demand): void {
     if (
-      this.rooms.get(demand.room.id) === demand &&
+      this.rooms.get(demand.target.roomId) === demand &&
       demand.running === undefined && demand.ready === undefined &&
       demand.waiters.size === 0 && demand.callbacks.size === 0 &&
       demand.failure === undefined
-    ) this.rooms.delete(demand.room.id);
+    ) this.rooms.delete(demand.target.roomId);
   }
 
   private fail(
@@ -214,10 +225,11 @@ export class RoomCompletion {
   }
 
   private async refresh(demand: Demand): Promise<void> {
-    const state = await demand.room.tx((tx) => tx.completion.state());
+    const room = await this.openCommittedRoom(demand);
+    const state = await room.tx((tx) => tx.completion.state());
     const published = await get(
       await this.store.server(),
-      sourceOf(demand.room.id),
+      sourceOf(room.id),
     );
     for (const waiter of [...demand.waiters]) {
       if (waiter.target.generation !== state.generation) {
@@ -275,7 +287,8 @@ export class RoomCompletion {
     const run = Promise.resolve().then(async () => {
       const tail = await this.ready(demand);
       if (tail.through > demand.target.through) demand.target = tail;
-      const state = await demand.room.tx((tx) => tx.completion.state());
+      const room = await this.openCommittedRoom(demand);
+      const state = await room.tx((tx) => tx.completion.state());
       if (
         state.completedThrough >= target.through &&
         failure?.phase !== 'completion'
