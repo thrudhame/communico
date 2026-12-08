@@ -25,6 +25,7 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import {
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
+  LinkError,
   recordHash,
 } from '#engine/facade/protocol.ts';
 import { openTenant } from '#engine/tenant/index.ts';
@@ -816,11 +817,14 @@ Deno.test('key export cannot report an empty cut after signed retirement', async
     await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
     const records = await db.query('SELECT * FROM facade_records');
     release.resolve();
-    await assertRejects(
-      () => pending,
-      Error,
-      undefined,
-      'retired key export must not report idle',
+    await watchdog(
+      assertRejects(
+        () => pending,
+        LinkError,
+        'device exchange grant changed',
+        'retired key export must not report idle',
+      ),
+      'retired key export',
     );
     assertEquals(await db.query('SELECT * FROM facade_records'), records);
   } finally {
@@ -880,11 +884,14 @@ Deno.test('public replica export cannot report an unchanged cut after signed ret
     f.ht.tx = tx;
     await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
     release.resolve();
-    const retired = await assertRejects(
-      () => pending,
-      Error,
-      undefined,
-      'retired export must not report unchanged',
+    const retired = await watchdog(
+      assertRejects(
+        () => pending,
+        Error,
+        undefined,
+        'retired export must not report unchanged',
+      ),
+      'retired public export',
     );
     assert('code' in retired && 'status' in retired);
     assertEquals([retired.code, retired.status], ['LINK_UNAVAILABLE', 503]);

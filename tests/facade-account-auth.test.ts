@@ -2646,10 +2646,21 @@ Deno.test('exact tenant receipt: reverse authority finishes after revocation and
 Deno.test('exact tenant receipt: committed account prefix settles without live ownership', async () => {
   const f = await fixture();
   let cold: Awaited<ReturnType<typeof f.open>> | undefined;
+  function readBarriers(db: Awaited<ReturnType<typeof f.edge.tenant>>) {
+    return db.query(
+      "SELECT id FROM authority_facts WHERE localpart='alice' AND kind='barrier' ORDER BY id",
+    );
+  }
   try {
     const first = await f.emit();
+    const tenant = await f.edge.tenant('logical.test');
+    assertEquals(await readBarriers(tenant), []);
     await revokeAllTokens(f.ht, 'alice');
     const last = await f.emit();
+    const expectedBarriers = await readBarriers(
+      await f.home.tenant('logical.test'),
+    );
+    assertEquals(expectedBarriers.length, 1);
     assertEquals(last.sequence, first.sequence + 1);
     await f.journal.receive('home', [first, last]);
     const interrupted = new Proxy(f.journal, {
@@ -2666,6 +2677,7 @@ Deno.test('exact tenant receipt: committed account prefix settles without live o
       Error,
       'account prefix ACK lost',
     );
+    assertEquals(await readBarriers(tenant), expectedBarriers);
     const db = await f.edge.server();
     const args = [f.bundle.id, first.stream];
     const scope = ' FROM facade_scopes WHERE incarnation=? AND scope=?';
@@ -2702,6 +2714,10 @@ Deno.test('exact tenant receipt: committed account prefix settles without live o
     } catch (cause) {
       throw new Error('the exact tenant receipt must finish', { cause });
     }
+    assertEquals(
+      await readBarriers(await cold.tenant('logical.test')),
+      expectedBarriers,
+    );
     assertEquals(
       (await journal.heads('home', 'in', first)).applied.hash,
       last.hash,

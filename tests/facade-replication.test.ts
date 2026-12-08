@@ -365,7 +365,7 @@ async function fixture(
           node: node.node,
           url: bundle.url,
           facadePin,
-          expires: bundle.expires,
+          expires: Date.now() + 60000,
           required: [...LINK_CAPABILITIES],
         });
         await pairing.accept(next);
@@ -390,6 +390,45 @@ async function fixture(
     },
   };
 }
+
+Deno.test('first owner control can install before the exact room receipt finishes', async function testFirstControlDuringRoomImport() {
+  const f = await fixture();
+  try {
+    await f.edgeTenant();
+    const journal = new Journal(await f.edgeServer(), LINK_SUPPORTED);
+    const replicas = await f.replicas();
+    const record = await f.exports();
+    assert(record);
+    await journal.receive('home', [record]);
+    const finish = journal.applyStaged.bind(journal);
+    journal.applyStaged = async function installControlBeforeRoomAck(...args) {
+      const control = await exportOwnerControl(
+        f.home,
+        f.tenant,
+        f.homePairings,
+        f.bundle.id,
+      );
+      await journal.receive('home', [control]);
+      assert(
+        await new OwnerControls(
+          await f.edgeServer(),
+          await f.edgeStore().tenant(f.tenant.serverName),
+          await f.edgePairings(),
+          f.node,
+        ).apply(journal, control),
+      );
+      return await finish(...args);
+    };
+    assert(await replicas.apply(journal, record));
+    await f.reopen();
+    const status = await (await f.replicas()).status(f.source.roomId);
+    assert(status?.ready, 'room is ready after first owner control installs');
+    assertEquals(status.pending, null);
+    assertEquals(await f.exports(), null);
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('operator replication progress distinguishes exact source, publication, receipt and application cuts without writing', async () => {
   const f = await fixture();

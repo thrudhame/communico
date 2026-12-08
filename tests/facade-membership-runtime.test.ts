@@ -348,14 +348,9 @@ async function membershipRuntime(kind: 'invite' | 'knock') {
       ...args
     ) {
       const record = args[2];
-      try {
-        const result = await apply(...args);
-        if (record.hash === target.hash) completed.resolve(result);
-        return result;
-      } catch (error) {
-        if (record.stream === target.stream) completed.resolve(false);
-        throw error;
-      }
+      const result = await apply(...args);
+      if (record.hash === target.hash && result) completed.resolve(true);
+      return result;
     };
     const deliver = async (pending: LinkRecord[]) => {
       assert(pending.length);

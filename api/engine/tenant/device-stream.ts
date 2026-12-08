@@ -14,7 +14,7 @@ export type DeviceWire = { streamId: number; prevIds: number[] };
 export type DeviceLane = { offset: number; stride: number; last?: number };
 
 export const DEVICE_WIRE_RANGE_SQL = `
-CREATE TABLE device_wire_ranges(source TEXT NOT NULL,incarnation TEXT NOT NULL,first_id INTEGER NOT NULL UNIQUE,last_id INTEGER NOT NULL,PRIMARY KEY(source,incarnation));
+CREATE TABLE device_wire_ranges(source TEXT NOT NULL,incarnation TEXT NOT NULL,first_id INTEGER NOT NULL UNIQUE,last_id INTEGER NOT NULL,restore_held INTEGER NOT NULL DEFAULT 0 CHECK(restore_held IN (0,1)),PRIMARY KEY(source,incarnation));
 `;
 
 // #184's reservation width in the odd lane; allocation within it is per user.
@@ -56,12 +56,26 @@ export async function installDeviceWireLane(
       [lane.last, lane.offset],
     )).length
   ) collision();
-  await conn.execute('INSERT INTO device_wire_ranges VALUES(?,?,?,?)', [
-    source,
-    incarnation,
-    lane.offset,
-    lane.last,
-  ]);
+  await conn.execute(
+    'INSERT INTO device_wire_ranges(source,incarnation,first_id,last_id) VALUES(?,?,?,?)',
+    [
+      source,
+      incarnation,
+      lane.offset,
+      lane.last,
+    ],
+  );
+}
+
+/** A rolled-back facade cannot tell which IDs in its signed range it issued
+ * after the backup, including for accounts absent in the archive. */
+export async function withholdRestoredDeviceLane(conn: Conn): Promise<void> {
+  const identity = await tenantAuthority(conn);
+  if (!identity || identity.node === 'home') return;
+  await conn.execute(
+    'UPDATE device_wire_ranges SET restore_held=1 WHERE source=? AND incarnation=? AND restore_held=0',
+    [identity.node, identity.incarnation],
+  );
 }
 
 /** Reservations commit in the same file as all home device and snapshot
@@ -344,6 +358,14 @@ export async function allocateDeviceWire(
     );
   }
   const lane = lanes[0];
+  if (lane.last !== undefined) {
+    const [range] = await conn.query(
+      'SELECT restore_held FROM device_wire_ranges WHERE source=? AND incarnation=?',
+      [identity.node, identity.incarnation],
+    );
+    if (!range) wireUnavailable();
+    if (Number(range.restore_held)) return 'held';
+  }
   const [baseline] = await conn.query(
     'SELECT floor FROM device_stream_baselines WHERE localpart=?',
     [localpart],

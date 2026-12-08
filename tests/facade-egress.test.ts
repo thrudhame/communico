@@ -30,6 +30,7 @@ import {
 } from '#engine/federation/sender.ts';
 import { resetCaCertsForTests } from '#engine/federation/client.ts';
 import { bounded } from './helpers/server-process.ts';
+import { watchdog } from './support/ordering.ts';
 import { config, setConfigForTests } from '#engine/config.ts';
 import { updateDeviceName, upsertDevice } from '#engine/tenant/devices.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
@@ -1369,17 +1370,16 @@ Deno.test('home egress persists completion before ACK, resumes original mode, an
       5000,
     );
     const unknown = { ...f.envelope, txnId: 'unknown-grant' };
-    await assertRejects(
-      () => home('facade').dispatch(unknown),
-      Error,
-      'awaits',
+    await watchdog(
+      assertRejects(() => home('facade').dispatch(unknown), Error, 'awaits'),
+      'unissued dispatch while another response is held',
     );
     await (await f.edgePairings()).retire(
       await f.hp.revoke(f.bundle.id),
       'a'.repeat(64),
     );
     release.resolve();
-    await settled;
+    await watchdog(settled, 'late direct dispatch settlement');
     pairings = await f.reopenHome();
     db = await f.home.server();
     journal = new Journal(db, LINK_CAPABILITIES);
@@ -1406,11 +1406,17 @@ Deno.test('home egress persists completion before ACK, resumes original mode, an
     assertEquals(calls, 2);
   } finally {
     release.resolve();
-    await settled;
-    await peer?.close();
-    setConfigForTests({ federation: { cacerts } });
-    resetCaCertsForTests();
-    await f.close();
+    try {
+      if (settled) await watchdog(settled, 'late direct dispatch drain');
+    } finally {
+      try {
+        await peer?.close();
+      } finally {
+        setConfigForTests({ federation: { cacerts } });
+        resetCaCertsForTests();
+        await f.close();
+      }
+    }
   }
 });
 

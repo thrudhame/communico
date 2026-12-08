@@ -40,6 +40,7 @@ import {
   negotiate,
   object,
   OWNER_CONTROL_CAPABILITY,
+  OWNER_REPLACEMENT_CAPABILITY,
   type Stream,
   text,
 } from './protocol.ts';
@@ -180,16 +181,6 @@ function controlOf(raw: unknown): OwnerControl {
     server,
     LINK_SUPPORTED,
   ).required;
-  if (
-    !required.some((item) =>
-      item.type === OWNER_CONTROL_CAPABILITY.type && item.version === 1
-    )
-  ) {
-    throw new LinkError(
-      'LINK_CAPABILITY_MISMATCH',
-      'ownership reader must be required',
-    );
-  }
   const nodes = row.nodes.map((raw, index) => {
     const node = object(raw);
     return {
@@ -204,6 +195,19 @@ function controlOf(raw: unknown): OwnerControl {
   const retired = Object.hasOwn(row, 'retiredEdgeIncarnations')
     ? retiredSourcesOf(row.retiredEdgeIncarnations, nodes[1].incarnation)
     : undefined;
+  const reader = retired || nodes[1].lane.last !== undefined
+    ? OWNER_REPLACEMENT_CAPABILITY
+    : OWNER_CONTROL_CAPABILITY;
+  if (
+    !required.some((item) =>
+      item.type === reader.type && item.version === reader.version
+    )
+  ) {
+    throw new LinkError(
+      'LINK_CAPABILITY_MISMATCH',
+      'ownership reader must be required',
+    );
+  }
   return {
     kind: 'owner-control',
     server,
@@ -298,6 +302,26 @@ async function retiredEdgeIncarnations(conn: Conn, control: OwnerControl) {
   );
 }
 
+/** A revision is immutable once home installed and appended it. */
+async function readExportedOwnerControl(conn: Conn, control: OwnerControl) {
+  const [row] = await conn.query(
+    'SELECT signed_json FROM facade_owner_controls WHERE pairing=? AND revision=?',
+    [control.pairing, control.revision],
+  );
+  if (!row) return undefined;
+  const signed = JSON.parse(String(row.signed_json)) as Signed<OwnerControl>;
+  if (
+    signed.body.pairing !== control.pairing ||
+    signed.body.grantRevision !== control.grantRevision ||
+    signed.body.server !== control.server ||
+    signed.body.nodes.some(function differsFromGrant(author, index) {
+      return author.node !== control.nodes[index].node ||
+        author.incarnation !== control.nodes[index].incarnation;
+    })
+  ) mismatch('published ownership control differs from current grant');
+  return signed;
+}
+
 /** Export only from a completed home pairing. Existing F1 enrollments remain
  * valid: an old destination refuses this typed page without receiving/ACKing it. */
 export async function exportOwnerControl(
@@ -338,15 +362,21 @@ export async function exportOwnerControl(
     required: [OWNER_CONTROL_CAPABILITY],
   };
   const admit = verificationFence(server);
-  const retired = await server.tx(async function captureRetiredEdge(conn) {
-    await assertGrant(conn, grant, 'home');
-    return await retiredEdgeIncarnations(conn, body);
-  }, { admit, readOnly: true });
+  const { retired, existing } = await server.tx(
+    async function captureOwnerExport(conn) {
+      await assertGrant(conn, grant, 'home');
+      return {
+        retired: await retiredEdgeIncarnations(conn, body),
+        existing: await readExportedOwnerControl(conn, body),
+      };
+    },
+    { admit, readOnly: true },
+  );
   const edge = body.nodes[1];
   const history = [...retired].filter((source) => source !== edge.incarnation)
     .sort();
-  if (history.length) body.retiredEdgeIncarnations = history;
-  if (retired.size && !retired.has(edge.incarnation)) {
+  if (!existing && history.length) body.retiredEdgeIncarnations = history;
+  if (!existing && retired.size && !retired.has(edge.incarnation)) {
     edge.lane = await db.tx(async function reserveFreshEdgeLane(conn) {
       // Control published before the first tenant install could not launch
       // an allocator: home could not have signed any account wire floor.
@@ -354,48 +384,59 @@ export async function exportOwnerControl(
       if (!await tenantAuthority(conn)) return edge.lane;
       return await reserveDeviceWireLane(conn, edge.node, edge.incarnation);
     }, { admit });
-  } else if (retired.has(edge.incarnation)) {
+  } else if (!existing && retired.has(edge.incarnation)) {
     // Same-store re-enrollment preserves its original lane, bounded or not.
     edge.lane = await db.tx(async function readReenrolledEdgeLane(conn) {
       return await installedDeviceWireLane(conn, edge.node, edge.incarnation) ??
         edge.lane;
     }, { admit, readOnly: true });
   }
-  const signed = {
+  if (history.length || edge.lane.last !== undefined) {
+    body.required = [OWNER_REPLACEMENT_CAPABILITY];
+  }
+  const proposed = existing ?? {
     body,
     signature: await tenant.signer().sign(canonicalJson(body)),
   };
   // Recheck binding in the source transaction after asynchronous preparation.
-  const record = await server.tx(async (conn) => {
-    await assertGrant(conn, grant, 'home');
-    await install(conn, signed);
-    return await appendRecord(conn, connection.context.node, {
-      source: 'home',
-      incarnation: pairing,
-      stream: 'owner-control',
-      type: 'owner-control',
-      version: 1,
-      operationId: `owner-control:${pairing}:1`,
-      payload: signed,
-    });
-  }, { admit });
+  const { signed, record } = await server.tx(
+    async function publishOwnerControl(conn) {
+      await assertGrant(conn, grant, 'home');
+      const signed = await readExportedOwnerControl(conn, body) ?? proposed;
+      await install(conn, signed);
+      const record = await appendRecord(conn, connection.context.node, {
+        source: 'home',
+        incarnation: pairing,
+        stream: 'owner-control',
+        type: 'owner-control',
+        version: signed.body.required[0].version,
+        operationId: `owner-control:${pairing}:1`,
+        payload: signed,
+      });
+      return { signed, record };
+    },
+    { admit },
+  );
   await withTenantAuthorityActivation(
     server,
     db,
     async (conn, remoteCuts) => {
       conn.admit(admit);
+      const [home, edge] = signed.body.nodes;
       await install(conn, signed);
       await activateTenantAuthority(
         conn,
         {
           node: 'home',
-          incarnation: body.nodes[0].incarnation,
-          homeIncarnation: body.nodes[0].incarnation,
-          edgeNode: body.nodes[1].node,
-          edgeIncarnation: body.nodes[1].incarnation,
+          incarnation: home.incarnation,
+          homeIncarnation: home.incarnation,
+          edgeNode: edge.node,
+          edgeIncarnation: edge.incarnation,
         },
         remoteCuts,
-        retired,
+        // An already-published legacy control can retry the same install, but
+        // its default even lane is not evidence of a safe writer replacement.
+        edge.lane.last === undefined ? undefined : retired,
       );
     },
   );
@@ -494,13 +535,24 @@ export class OwnerControls {
     const record = await journal.next('home', stream);
     if (!record) return false;
     if (
-      record.type !== 'owner-control' || record.version !== 1 ||
+      record.type !== 'owner-control' ||
+      (record.version !== 1 && record.version !== 2) ||
       stream.stream !== 'owner-control'
     ) {
       throw new LinkError('LINK_CAPABILITY_MISMATCH', 'not ownership control');
     }
     const grant = await this.pairings.active();
     const signed = await this.verified(record.payload, grant);
+    if (
+      !signed.body.required.some(function matchesOwnerReader(reader) {
+        return reader.type === record.type && reader.version === record.version;
+      })
+    ) {
+      throw new LinkError(
+        'LINK_CAPABILITY_MISMATCH',
+        'ownership record differs from signed reader',
+      );
+    }
     if (
       record.source !== 'home' || record.incarnation !== signed.body.pairing
     ) mismatch('wrong ownership source');

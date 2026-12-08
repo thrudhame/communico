@@ -13,7 +13,7 @@ import {
   allocateDeviceWire,
   type DeviceWire,
   retainDeviceWire,
-  wireUnavailable,
+  withholdRestoredDeviceLane,
 } from '#engine/tenant/device-stream.ts';
 import { tenantAuthority } from '#engine/tenant/session-authority.ts';
 import { recordTenantProjection } from '#engine/tenant/hooks.ts';
@@ -164,6 +164,7 @@ function deviceWireFields(wire: DeviceWire | null, wirePending: boolean) {
 export async function rebaseRestoredDeviceStreams(
   conn: Conn,
 ): Promise<{ users: number; floor: number }> {
+  await withholdRestoredDeviceLane(conn);
   const [{ head }] = await conn.query(
     'SELECT COALESCE(MAX(value),0) AS head FROM user_device_stream',
   );
@@ -187,12 +188,12 @@ export async function rebaseRestoredDeviceStreams(
     for (const row of rows) {
       const localpart = String(row.localpart);
       const allocated = await allocateDeviceWire(conn, localpart, floor - 1);
-      if (allocated === 'held') wireUnavailable();
-      const wire = allocated ? { ...allocated, prevIds: [] } : null;
-      const stream = wire?.streamId ?? floor;
+      const held = allocated === 'held';
+      const wire = allocated && !held ? { ...allocated, prevIds: [] } : null;
+      const stream = held ? 0 : wire?.streamId ?? floor;
       await conn.execute(
         'INSERT INTO user_device_stream VALUES(?,?) ON CONFLICT(localpart) DO UPDATE SET value=excluded.value',
-        [localpart, stream],
+        [localpart, wire?.streamId ?? floor],
       );
       await retainDeviceChange(
         conn,
@@ -203,7 +204,7 @@ export async function rebaseRestoredDeviceStreams(
           kind: 'restore_reset',
           device_id: '',
           deleted: true,
-          ...(wire ? { wire } : {}),
+          ...deviceWireFields(wire, held),
         },
       );
       users++;

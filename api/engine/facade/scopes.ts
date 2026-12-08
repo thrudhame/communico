@@ -471,7 +471,10 @@ async function roomStageReady(
   }
   if (
     held.state !== 'paired' || Number(held.revision) !== stage.revision ||
-    await installedOwnerRevision(conn, stage.pairing) !== stage.control
+    // Forward room application needs the grant, not owner control. A first
+    // installation under that same grant cannot supersede a captured control.
+    ((options.pairing !== undefined || stage.control !== 0) &&
+      await installedOwnerRevision(conn, stage.pairing) !== stage.control)
   ) return false;
   try {
     await options.authorize?.(conn);
