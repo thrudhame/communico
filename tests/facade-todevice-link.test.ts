@@ -454,6 +454,84 @@ Deno.test('to-device link: export cut rolls back with journal append and later s
   }
 });
 
+Deno.test('to-device link: an ordinary backlog and its suffix reach every issued inbox page', async function testBacklogAndSuffix() {
+  const f = await fixture();
+  try {
+    const sender = await deviceIdentity(f.ht, 'alice', 'LAN');
+    const recipient = await deviceIdentity(f.et, 'alice', 'PHONE');
+    const firstCut = 513;
+    const end = firstCut + 17;
+    const expected = Array.from({ length: end }, (_, i) => ({
+      sender: '@alice:logical.test',
+      type: 'm.room_key_request',
+      content: { request_id: `backlog-${i}` },
+    }));
+    let cursor = 0;
+    const transfer = async function transferCut(start: number, cut: number) {
+      await f.ht.tx(async (tx) => {
+        for (const event of expected.slice(start, cut)) {
+          await tx.toDevice.send(
+            sender,
+            'logical.test',
+            event.type,
+            event.content.request_id,
+            event.content.request_id,
+            [{ user: event.sender, id: 'PHONE', content: event.content }],
+            config().e2ee,
+            { enabled: true, maxBytes: 1048576 },
+          );
+        }
+      });
+      const records = await f.hs.export('alice', f.bundle.id);
+      assert(records.length > 0);
+      assertEquals(records[0].sequence, cursor + 1);
+      let deliveredRecords = 0;
+      const last = records[records.length - 1].sequence;
+      while (cursor < last) {
+        const page = await f.hj.page('edge_a', 'out', records[0], cursor, {
+          maxBytes: 1048576,
+          maxItems: 64,
+        });
+        assert(page.records.length > 0);
+        await f.ej.receive('home', page.records);
+        for (const record of page.records) {
+          assertEquals(await f.es.apply(f.ej, record), true);
+          cursor = record.sequence;
+          deliveredRecords++;
+        }
+      }
+      assertEquals(deliveredRecords, records.length);
+      assertEquals(await f.hs.export('alice', f.bundle.id), []);
+    };
+
+    await transfer(0, firstCut);
+    await transfer(firstCut, end);
+    const events = [];
+    while (true) {
+      const page = await f.et.tx(async (tx) => {
+        const page = await tx.toDevice.deliverSliding(
+          recipient,
+          'backlog',
+          100,
+          config().e2ee,
+        );
+        await tx.toDevice.acknowledgeSliding(
+          recipient,
+          'backlog',
+          page.nextBatch,
+        );
+        return page;
+      });
+      if (!page.events.length) break;
+      for (const event of page.events) events.push(event);
+      assert(events.length <= end, 'issued pages must not repeat an event');
+    }
+    assertEquals(events, expected);
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('to-device crypto: owner-claimed fresh Olm key carries a Megolm session across cold home drain and back', async () => {
   await Olm.init();
   const alice = new Olm.Account(), bob = new Olm.Account();

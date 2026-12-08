@@ -778,6 +778,55 @@ Deno.test('complete-view checkpoints: snapshot rollback leaves allocator frontie
   }
 });
 
+Deno.test('key export cannot report an empty cut after signed retirement', async function testPinnedEmptyKeyExport() {
+  const f = await fixture();
+  const tenant = f.home.tenant.bind(f.home);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let settled: Promise<void> | undefined;
+  try {
+    const exportSignatures = () => f.hs.exportSignatures('alice', f.bundle.id);
+    assertEquals(await exportSignatures(), []);
+    f.home.tenant = async function holdKeyCapture(...args) {
+      const db = await tenant(...args);
+      return {
+        ...db,
+        async tx(action, options) {
+          const result = await db.tx(action, options);
+          entered.resolve();
+          await release.promise;
+          return result;
+        },
+      };
+    };
+    const pending = exportSignatures();
+    settled = pending.then(() => {}, () => {});
+    await Promise.race([
+      entered.promise,
+      pending.then(() => {
+        throw new Error('export settled before capturing keys');
+      }),
+    ]);
+    f.home.tenant = tenant;
+    const db = await f.home.server();
+    await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
+    const records = await db.query('SELECT * FROM facade_records');
+    release.resolve();
+    await assertRejects(
+      () => pending,
+      Error,
+      undefined,
+      'retired key export must not report idle',
+    );
+    assertEquals(await db.query('SELECT * FROM facade_records'), records);
+  } finally {
+    f.home.tenant = tenant;
+    release.resolve();
+    await settled;
+    await f.close();
+  }
+});
+
 Deno.test('public replica export cannot report an unchanged cut after signed retirement', async function testPinnedPublicExport() {
   const f = await fixture();
   const entered = Promise.withResolvers<void>();
