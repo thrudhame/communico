@@ -199,14 +199,24 @@ export function completeRoomWrite(
   const complete = hooks?.complete;
   if (complete === undefined) return undefined;
   return room.tx((tx) => tx.completion.capture()).then(
-    async function completeCapturedRoomCut(target) {
-      // The committed obligation belongs to the store even if this caller's
-      // signal was already cancelled before its completion wait is admitted.
-      enrollCompletion(room, self, target);
-      await complete(room.store, self, target, signal);
+    async function completeCurrentRoomCut(target) {
+      await completeCapturedRoomCut(room, self, target, signal);
       return target;
     },
   );
+}
+
+export function completeCapturedRoomCut(
+  room: Room,
+  self: string,
+  target: CompletionCut,
+  signal?: AbortSignal,
+): Promise<void> | undefined {
+  const complete = hooks?.complete;
+  if (complete === undefined) return undefined;
+  // Enroll the durable obligation even when the caller aborts its own wait.
+  enrollCompletion(room, self, target);
+  return complete(room.store, self, target, signal);
 }
 
 // After a successful room write: project. A projection failure is logged

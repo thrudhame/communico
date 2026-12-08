@@ -504,8 +504,11 @@ const FACADE_HOME_ADDRESSES_SQL = `
 CREATE TABLE facade_home_addresses(address TEXT PRIMARY KEY NOT NULL);
 `;
 
+const REPLICA_STAGE_SQL =
+  'ALTER TABLE facade_scopes ADD COLUMN pending_stage TEXT';
+
 export const serverSchema: SchemaProvider = {
-  version: 66,
+  version: 67,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -578,6 +581,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(FACADE_HOME_ADDRESSES_SQL);
     await db.exec(FACADE_TLS_SQL);
     await db.exec(FACADE_ACME_SQL);
+    await db.exec(REPLICA_STAGE_SQL);
     await initDirectoryRankState(db, true);
   },
   migrations: {
@@ -686,5 +690,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     63: (conn) => conn.exec(EGRESS_NEVER_GRANTED_SQL),
     64: (conn) => conn.exec(FACADE_TLS_SQL),
     65: (conn) => conn.exec(FACADE_ACME_SQL),
+    66: (conn) => conn.exec(REPLICA_STAGE_SQL),
   },
 };

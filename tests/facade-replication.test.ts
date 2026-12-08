@@ -126,6 +126,12 @@ import type { Pdu } from '#engine/pdu.ts';
 import { openRoom, roomSchema } from '#engine/room/index.ts';
 import { restrictedKnowledge, setRoomHooks } from '#engine/room/hooks.ts';
 import {
+  provesRoomReplicaStage,
+  readRoomReplicaApplication,
+  recordReplicaPhase,
+  replicaPhaseDone,
+} from '#engine/room/replica-applications.ts';
+import {
   importReplicaBoundary,
   importReplicaGenesis,
 } from '#engine/room/replica.ts';
@@ -339,6 +345,43 @@ async function fixture(
         tenant.publicB64,
         'a'.repeat(64),
       );
+    },
+    async replaceFacade() {
+      const sibling = await open('sibling');
+      try {
+        const replacement = await initializeNode(
+          await sibling.server(),
+          tenant.serverName,
+          node.node,
+        );
+        const pairing = new Pairings(
+          await sibling.server(),
+          replacement.signer(),
+          replacement.publicKey,
+          facadePin,
+          replacement,
+        );
+        const next = await hp.create({
+          node: node.node,
+          url: bundle.url,
+          facadePin,
+          expires: bundle.expires,
+          required: [...LINK_CAPABILITIES],
+        });
+        await pairing.accept(next);
+        const grant = await hp.grant(
+          next.id,
+          await pairing.challenge(next.id, next.secret, homePin),
+        );
+        await hp.confirm(
+          next.id,
+          await pairing.complete(next.id, grant, homePin),
+        );
+        assert(replacement.incarnation !== node.incarnation);
+        return next.id;
+      } finally {
+        await sibling.close();
+      }
     },
     async close() {
       await home.close();
@@ -3508,6 +3551,250 @@ Deno.test('reverse room bootstrap requires selected authentic participation and 
     await f.close();
   }
 });
+
+async function proveReverseRoomSuffix(
+  failure: 'ack' | 'projection' | 'partial' | 'hash' | 'recreated',
+) {
+  const f = await fixture();
+  let previous: ReturnType<typeof setRoomHooks> | undefined;
+  try {
+    const baseline = await f.exports();
+    assert(baseline);
+    const edgeJournal = await f.journal();
+    await edgeJournal.receive('home', [baseline]);
+    assert(await (await f.replicas()).apply(edgeJournal, baseline));
+    const replica = await f.replica();
+    const reverseExport = function reverseExport() {
+      return exportRoomReplica(
+        f.edgeStore(),
+        replica,
+        f.signing.name,
+        'home',
+        f.bundle.id,
+      );
+    };
+    const keys = fakeKeyResolver(f.signing);
+    const first = await reverseExport();
+    assert(first);
+    const journal = new Journal(await f.home.server(), LINK_SUPPORTED);
+    await journal.receive(f.node.node, [first]);
+    const owner = new RoomReplicas(
+      f.home,
+      f.homePairings,
+      f.signing.name,
+      keys,
+    );
+    assert(await owner.apply(journal, first, f.bundle.id));
+
+    const message = await f.source.addEvent({
+      type: 'm.room.message',
+      content: { body: 'facade suffix before revocation' },
+    });
+    await ingestRemote(replica, [message], f.signing.name, {
+      keys,
+      self: f.signing.name,
+      fetcher: fakeFetcher({}).fetcher,
+      limits: { waitMs: 0, limit: 100, budgetMs: 1000 },
+      ungroundedMs: 3600000,
+    });
+    const suffix = await reverseExport();
+    assert(suffix);
+    const { manifest } = suffix.payload as {
+      manifest: Parameters<typeof importReplicaRoom>[1];
+    };
+    assert(manifest.after > 0);
+    const openings = new Set(
+      manifest.stays.map((stay) => stay.opening.eventId),
+    );
+    assert(!manifest.steps.some((step) => openings.has(step.eventId)));
+    await journal.receive(f.node.node, [suffix]);
+    const interrupted = `room suffix interrupted at ${failure}`;
+    let projectedThrough: number | undefined;
+    if (failure === 'projection' || failure === 'partial') {
+      previous = setRoomHooks({
+        project: () => Promise.resolve(),
+        register: registerRoom,
+        complete: async function interruptRoomSuffix(store, _self, cut) {
+          const [application] = await (await store.room(cut.roomId)).query(
+            "SELECT through,phases FROM replica_applications WHERE json_extract(stage,'$.hash')=?",
+            [suffix.hash],
+          );
+          if (
+            (failure === 'projection' && application?.through != null) ||
+            (failure === 'partial' && application?.through === null &&
+              String(application.phases).includes('live:'))
+          ) {
+            projectedThrough = cut.through;
+            throw new Error(interrupted);
+          }
+        },
+      });
+    } else {
+      journal.applyStaged = function loseRoomSuffixAck() {
+        return Promise.reject(new Error(interrupted));
+      };
+    }
+    await assertRejects(
+      () => owner.apply(journal, suffix, f.bundle.id),
+      Error,
+      interrupted,
+    );
+    const accepted = await f.room.tx(async function acceptedRoomCut(tx) {
+      assertEquals(
+        (await tx.events.getStatus(String(message.event_id)))?.standing,
+        'accepted',
+      );
+      return await tx.changes.head();
+    });
+    assertEquals(
+      (await journal.heads(f.node.node, 'in', suffix)).applied.hash,
+      first.hash,
+    );
+
+    await f.homePairings.revoke(f.bundle.id);
+    const replacement = await f.replaceFacade();
+    await f.reopenHome();
+    const reopened = new Journal(await f.home.server(), LINK_SUPPORTED);
+    const resumed = new RoomReplicas(
+      f.home,
+      f.homePairings,
+      f.signing.name,
+      keys,
+    );
+    assertEquals(await resumed.scopes(replacement), []);
+    if (
+      failure === 'partial' || failure === 'hash' || failure === 'recreated'
+    ) {
+      let expected = 'replica requires paired source';
+      if (failure === 'hash') {
+        await (await f.home.server()).execute(
+          'UPDATE facade_scopes SET pending_hash=? WHERE pending_hash=?',
+          [first.hash, suffix.hash],
+        );
+        expected = 'room receipt does not match its pending stage';
+      } else if (failure === 'recreated') {
+        await f.home.removeRoom(manifest.roomId);
+        await openRoom(f.home, manifest.roomId, { create: true });
+        expected = 'E_REPLICA_ROOM_INCARNATION';
+      }
+      await assertRejects(
+        () => resumed.apply(reopened, suffix, f.bundle.id),
+        Error,
+        expected,
+      );
+      assertEquals(
+        (await reopened.heads(f.node.node, 'in', suffix)).applied.hash,
+        first.hash,
+      );
+      assertEquals(
+        await reopened.result(f.node.node, 'in', suffix, suffix),
+        null,
+      );
+      assertEquals(await resumed.scopes(replacement), []);
+      return;
+    }
+    const replays: number[] = [];
+    const room = await openRoom(f.home, manifest.roomId);
+    let head = accepted;
+    if (failure === 'projection') {
+      setRoomHooks({
+        project: () => Promise.resolve(),
+        register: registerRoom,
+        complete: function recordRoomProjection(_store, _self, cut) {
+          replays.push(cut.through);
+          return Promise.resolve();
+        },
+      });
+      const later = await f.source.addEvent({
+        type: 'm.room.message',
+        content: { body: 'later cut must not replace the owed cut' },
+      });
+      await ingestRemote(room, [later], f.signing.name, {
+        keys,
+        self: f.signing.name,
+        fetcher: fakeFetcher({}).fetcher,
+        limits: { waitMs: 0, limit: 100, budgetMs: 1000 },
+        ungroundedMs: 3600000,
+      });
+      head = await room.tx((tx) => tx.changes.head());
+      assert(typeof projectedThrough === 'number' && head > projectedThrough);
+      replays.length = 0;
+    }
+    assert(
+      await resumed.apply(reopened, suffix, f.bundle.id).catch((error) => {
+        throw new Error('the exact committed room suffix must finish', {
+          cause: error,
+        });
+      }),
+    );
+    if (failure === 'projection') assertEquals(replays, [projectedThrough]);
+    assertEquals(await reopened.result(f.node.node, 'in', suffix, suffix), {
+      result: { roomId: manifest.roomId, cut: manifest.cut },
+    });
+    assertEquals(await resumed.apply(reopened, suffix, f.bundle.id), false);
+    assertEquals(await room.tx((tx) => tx.changes.head()), head);
+    assertEquals(await resumed.scopes(f.bundle.id), [{
+      scope: suffix.stream,
+      cut: manifest.cut,
+      pending: null,
+      ready: false,
+    }]);
+    assertEquals(await resumed.scopes(replacement), []);
+  } finally {
+    if (previous !== undefined) setRoomHooks(previous);
+    await f.close();
+  }
+}
+
+Deno.test('room replica phases and terminal proof belong to the exact stage and room cut', async () => {
+  const f = await fixture();
+  try {
+    const owner = await readRoomReplicaApplication(f.home, f.room.id);
+    assert(owner.generation);
+    const attempt = { stage: 'record A', generation: owner.generation };
+    const other = { ...attempt, stage: 'record B' };
+    const live = { attempt, name: 'live:0' };
+    await f.room.tx(async function commitPhase(tx) {
+      assert(!await replicaPhaseDone(tx, live));
+      await recordReplicaPhase(tx, live);
+    });
+    assertEquals(
+      (await readRoomReplicaApplication(f.home, f.room.id, attempt)).receipt,
+      null,
+    );
+    const cut = await f.room.tx(async function commitTerminal(tx) {
+      assert(await replicaPhaseDone(tx, live));
+      assert(!await replicaPhaseDone(tx, { ...live, attempt: other }));
+      await tx.replicaApplications.finish(attempt);
+      return await tx.completion.capture();
+    });
+    const { receipt } = await readRoomReplicaApplication(
+      f.home,
+      f.room.id,
+      attempt,
+    );
+    assert(receipt && provesRoomReplicaStage(receipt, attempt.stage));
+    assert(!provesRoomReplicaStage(receipt, other.stage));
+    assertEquals(receipt.projection, cut);
+    assertEquals(
+      (await readRoomReplicaApplication(f.home, f.room.id, other)).receipt,
+      null,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('reverse room suffix finishes its exact receipt after revocation and cold reopen', () =>
+  proveReverseRoomSuffix('ack'));
+Deno.test('reverse room suffix replays the exact projection, not the later head', () =>
+  proveReverseRoomSuffix('projection'));
+Deno.test('reverse room suffix cannot finish a partial application', () =>
+  proveReverseRoomSuffix('partial'));
+Deno.test('reverse room suffix cannot finish a changed pending hash', () =>
+  proveReverseRoomSuffix('hash'));
+Deno.test('reverse room suffix cannot finish against a recreated room', () =>
+  proveReverseRoomSuffix('recreated'));
 
 Deno.test('room readiness waits for missing and held verification authority without refusing its consumer or moving its cut', async () => {
   const f = await fixture();

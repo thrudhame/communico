@@ -456,11 +456,30 @@ export class Journal {
     return { ...heads, applied: cut };
   }
 
-  /** Only the scope owner can present a prepared stage. For main's legacy
-   * composition the transaction reauthorizes before matching each record. */
+  async matchStagedPrefix(conn: Conn, stage: StagedRecord): Promise<void> {
+    requireStagedRecord(stage, this.db.path);
+    const heads = await headsInTx(conn, stage.peer, 'in', stage.stream);
+    if (stage.prefix[0].sequence !== heads.applied.sequence + 1) {
+      diverged('replica stage does not follow applied record');
+    }
+    for (const cut of stage.prefix) {
+      const held = await recordInTx(
+        conn,
+        stage.peer,
+        'in',
+        stage.stream,
+        cut.sequence,
+      );
+      if (held?.record.hash !== cut.hash) {
+        diverged('replica stage has no matching received record');
+      }
+    }
+  }
+
+  /** Scope owners may either authorize legacy work or settle an exact receipt. */
   applyStaged(
     stage: StagedRecord,
-    beforeMatch: (conn: Conn) => Promise<void>,
+    beforeMatch: ((conn: Conn) => Promise<void>) | undefined,
     settle: (conn: Conn, record: LinkRecord) => Promise<unknown>,
   ): Promise<boolean> {
     requireStagedRecord(stage, this.db.path);
@@ -469,12 +488,14 @@ export class Journal {
       stage.peer,
       stage.stream,
       async function finishStagedRecord(conn, record) {
-        await beforeMatch(conn);
+        await beforeMatch?.(conn);
         const held = stage.prefix[record.sequence - first];
         if (record.hash !== held?.hash) diverged('replica application raced');
         return await settle(conn, record);
       },
-      stage.prefix.length > 1 ? stage.terminal : undefined,
+      beforeMatch === undefined || stage.prefix.length > 1
+        ? stage.terminal
+        : undefined,
     );
   }
 

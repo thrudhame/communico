@@ -37,7 +37,11 @@ import {
   type KeyResolver,
 } from '#engine/room/deps.ts';
 import { afterRoomCommit } from '#engine/room/ingest.ts';
-import type { Room } from '#engine/room/index.ts';
+import type { Room, RoomTx } from '#engine/room/index.ts';
+import {
+  recordReplicaPhase,
+  type ReplicaPhase,
+} from './replica-applications.ts';
 import { withRoomLock } from '#engine/room/lock.ts';
 import { orderEvents } from '#engine/room/order.ts';
 import { mapEntries } from '#engine/room/state.ts';
@@ -263,6 +267,22 @@ export async function bridgeForwardAnchor(
   return progress;
 }
 
+async function recordReplicaHistory(
+  tx: RoomTx,
+  from: readonly string[],
+  phase?: ReplicaPhase,
+): Promise<void> {
+  if (!phase) return;
+  for (const id of from) {
+    if (await tx.state.eventStateAfter(id) === null) {
+      // Evidence and positioned events can land before the whole group grounds.
+      await recordReplicaPhase(tx, { ...phase, name: phase.name + ':partial' });
+      return;
+    }
+  }
+  await recordReplicaPhase(tx, phase);
+}
+
 export async function backfill(
   room: Room,
   args: {
@@ -275,6 +295,7 @@ export async function backfill(
     // A missing edge inside a live stay needs its own history anchor, not the
     // stay's pre-join history prefix. First-owner prev edges reconnect it.
     isolated?: boolean;
+    replicaPhase?: ReplicaPhase;
   },
   deps: BackfillDeps,
 ): Promise<BackfillResult> {
@@ -384,6 +405,11 @@ export async function backfill(
   const ordered = orderedAll.filter((item) => !dropped.has(item.eventId));
   if (ordered.length === 0) {
     // the page is entirely behind held events: the overlap itself
+    if (args.replicaPhase) {
+      await room.tx((tx) =>
+        recordReplicaHistory(tx, args.from, args.replicaPhase)
+      );
+    }
     return { outcome: 'complete', segment: null, positioned: [] };
   }
 
@@ -762,12 +788,14 @@ export async function backfill(
         }
         if (!spend(budget, 0)) throw new HistoryExhausted();
         if (history === null) {
+          await recordReplicaHistory(tx, args.from, args.replicaPhase);
           return complete
             ? { outcome: 'complete' as const, segment: null, positioned }
             : empty;
         }
         if (complete) await tx.segments.close(history.id);
         if (!spend(budget, 0)) throw new HistoryExhausted();
+        await recordReplicaHistory(tx, args.from, args.replicaPhase);
         return {
           outcome: complete
             ? 'complete'

@@ -147,6 +147,11 @@ export async function auditRoom(
   ) throw new Error('backup audit: completion receipt bounds');
   await absent(
     db,
+    `SELECT 1 FROM replica_applications a, completion_state c WHERE a.generation<>c.generation OR (a.through IS NOT NULL AND (typeof(a.through)<>'integer' OR a.through>(SELECT coalesce(MAX(pos),0) FROM changes))) LIMIT 1`,
+    'replica application incarnation or cut',
+  );
+  await absent(
+    db,
     `SELECT 1 FROM completion_receipts r WHERE NOT EXISTS(SELECT 1 FROM changes c WHERE c.event=r.event AND c.pos<=r.through) LIMIT 1`,
     'completion receipt before event',
   );

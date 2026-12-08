@@ -119,10 +119,10 @@ Deno.test('facade receipts: admission runs on the actual queued writer cut befor
       let writing: Promise<boolean> | undefined;
       try {
         await activateReceiptSource(f);
-        await f.db.execute('INSERT INTO facade_scopes VALUES(?,?,1,1,NULL)', [
-          'receipt-test',
-          'room:' + f.g.roomId,
-        ]);
+        await f.db.execute(
+          'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,1,1,NULL)',
+          ['receipt-test', 'room:' + f.g.roomId],
+        );
         const opts = {
           threadId: null,
           authorize: async (conn: import('#engine/store/db.ts').Conn) => {

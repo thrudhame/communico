@@ -1,5 +1,12 @@
 // Cross-file replica completion. A domain commits independently and idempotently;
 // readiness, its terminal result and contiguous journal application commit once.
+import { createHash } from 'node:crypto';
+import { canonicalJson } from '#engine/canonical.ts';
+import {
+  provesRoomReplicaStage,
+  type RoomReplicaAttempt,
+  type RoomReplicaReceipt,
+} from '#engine/room/replica-applications.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
 import type { Journal } from './journal.ts';
@@ -35,6 +42,46 @@ type ReplicaScope = {
   ready?(conn: Conn): Promise<boolean>;
 };
 
+type RoomScope = Omit<ReplicaScope, 'apply' | 'superseded'> & {
+  peer: string;
+  roomId: string;
+  readOwner(attempt?: RoomReplicaAttempt): Promise<{
+    generation: string | null;
+    receipt: RoomReplicaReceipt | null;
+  }>;
+  applyOwner(
+    admission: CurrentAdmission,
+    attempt: RoomReplicaAttempt,
+  ): Promise<void>;
+  projectOwner(receipt: RoomReplicaReceipt): Promise<void>;
+};
+
+function roomPlacement(options: RoomScope) {
+  const { source, incarnation, stream, hash, sequence } = options.record;
+  return {
+    peer: options.peer,
+    source,
+    incarnation,
+    stream,
+    hash,
+    sequence,
+    roomId: options.roomId,
+    server: options.self,
+    after: options.after,
+    cut: options.cut,
+  };
+}
+
+type RoomStage = Readonly<
+  ReturnType<typeof roomPlacement> & {
+    pairing: string;
+    fingerprint: string;
+    revision: number;
+    control: number;
+    generation: string | null;
+  }
+>;
+
 class CurrentAdmission {
   readonly #binding: SelectedBinding;
   constructor(
@@ -61,10 +108,9 @@ class StagedRecord {
   readonly #path: string;
   readonly prefix: readonly Readonly<Cut>[];
   readonly stream: Readonly<Stream>;
-  readonly peer: string;
   constructor(
     path: string,
-    readonly admission: CurrentAdmission,
+    readonly peer: string,
     stream: Stream,
     prefix: readonly LinkRecord[],
     readonly after: number,
@@ -76,7 +122,6 @@ class StagedRecord {
       incarnation: stream.incarnation,
       stream: stream.stream,
     });
-    this.peer = admission.binding.inbound.peer;
     this.prefix = Object.freeze(prefix.map(function describeRecord(record) {
       return Object.freeze({ sequence: record.sequence, hash: record.hash });
     }));
@@ -98,18 +143,19 @@ export function requireStagedRecord(stage: StagedRecord, path: string): void {
   }
 }
 
-async function prepareReplicaStage(options: ReplicaScope): Promise<{
-  stage: StagedRecord;
-  prior: ReadonlyMap<number, unknown>;
-}> {
+async function prepareReplicaStage(
+  options: ReplicaScope | RoomScope,
+  room?: { held: RoomStage | null; generation: string | null },
+) {
   const { db, stream, record, scope, after, cut } = options;
   const binding = await options.pairings.captureReplicaBinding(options.pairing);
+  const superseded = 'apply' in options ? options.superseded : undefined;
   const prefix = [
-    ...(options.superseded ?? []).map(({ record }) => record),
+    ...(superseded ?? []).map(({ record }) => record),
     record,
   ];
   const prior = new Map(
-    options.superseded?.map(({ record, result }) => [record.sequence, result]),
+    superseded?.map(({ record, result }) => [record.sequence, result]),
   );
   const { source, incarnation } = binding.inbound;
   if (
@@ -121,7 +167,8 @@ async function prepareReplicaStage(options: ReplicaScope): Promise<{
       (index > 0 &&
         entry.sequence !== prefix[index - 1].sequence + 1)
     ) ||
-    binding.server !== options.self || scope !== stream.stream
+    binding.server !== options.self || scope !== stream.stream ||
+    ('peer' in options && options.peer !== binding.inbound.peer)
   ) {
     throw new LinkError(
       'LINK_IDENTITY_MISMATCH',
@@ -134,12 +181,20 @@ async function prepareReplicaStage(options: ReplicaScope): Promise<{
     scope,
     binding.verificationCheck(),
   );
-  await db.tx(async (conn) => {
+  const stage = new StagedRecord(
+    db.path,
+    binding.inbound.peer,
+    stream,
+    prefix,
+    after,
+    cut,
+  );
+  const identity = await db.tx(async function stageReplicaRecord(conn) {
     conn.admit(admission.nativeCheck);
     await admission.assertSelected(conn);
     await options.authorize?.(conn);
     const [prior] = await conn.query(
-      'SELECT source_cut,pending_hash FROM facade_scopes WHERE incarnation=? AND scope=?',
+      'SELECT source_cut,pending_hash,pending_stage FROM facade_scopes WHERE incarnation=? AND scope=?',
       [binding.id, scope],
     );
     if (
@@ -151,16 +206,44 @@ async function prepareReplicaStage(options: ReplicaScope): Promise<{
         'replica suffix does not follow applied source cut',
       );
     }
+    let exact: RoomStage | null = null;
+    if ('roomId' in options && room) {
+      await options.journal.matchStagedPrefix(conn, stage);
+      exact = room.held ?? {
+        ...roomPlacement(options),
+        pairing: binding.id,
+        fingerprint: binding.fingerprint,
+        revision: binding.revision,
+        control: await installedOwnerRevision(conn, binding.id),
+        generation: room.generation,
+      };
+      if (
+        exact.fingerprint !== binding.fingerprint ||
+        exact.revision !== binding.revision
+      ) {
+        throw new LinkError(
+          'LINK_DIVERGED',
+          'room stage belongs to another grant',
+        );
+      }
+    }
+    const encoded = exact ? canonicalJson(exact) : null;
+    if (prior?.pending_stage != null && prior.pending_stage !== encoded) {
+      throw new LinkError('LINK_DIVERGED', 'replica stage identity changed');
+    }
     await conn.execute(
-      'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,0,?) ON CONFLICT(incarnation,scope) DO UPDATE SET ready=0,pending_hash=excluded.pending_hash WHERE ' +
-        changedColumns('facade_scopes', 'ready', 'pending_hash'),
-      [binding.id, scope, after, record.hash],
+      'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash,pending_stage) VALUES(?,?,?,0,?,?) ON CONFLICT(incarnation,scope) DO UPDATE SET ready=0,pending_hash=excluded.pending_hash,pending_stage=excluded.pending_stage WHERE ' +
+        changedColumns(
+          'facade_scopes',
+          'ready',
+          'pending_hash',
+          'pending_stage',
+        ),
+      [binding.id, scope, after, record.hash, encoded],
     );
+    return exact;
   });
-  return {
-    stage: new StagedRecord(db.path, admission, stream, prefix, after, cut),
-    prior,
-  };
+  return { stage, prior, admission, identity };
 }
 
 // PR 1 keeps main's reauthorization order. The ordinary owner return is
@@ -168,10 +251,11 @@ async function prepareReplicaStage(options: ReplicaScope): Promise<{
 async function finishLegacyReplicaStage(
   options: ReplicaScope,
   stage: StagedRecord,
+  admission: CurrentAdmission,
   prior: ReadonlyMap<number, unknown>,
   result: unknown,
 ): Promise<boolean> {
-  const { admission, after, cut, terminal } = stage;
+  const { after, cut, terminal } = stage;
   return await options.journal.applyStaged(
     stage,
     async function reauthorizeLegacyStage(conn) {
@@ -206,7 +290,161 @@ async function finishLegacyReplicaStage(
 export async function applyReplicaScope(
   options: ReplicaScope,
 ): Promise<boolean> {
-  const { stage, prior } = await prepareReplicaStage(options);
-  const result = await options.apply(stage.admission);
-  return await finishLegacyReplicaStage(options, stage, prior, result);
+  const { stage, prior, admission } = await prepareReplicaStage(options);
+  const result = await options.apply(admission);
+  return await finishLegacyReplicaStage(
+    options,
+    stage,
+    admission,
+    prior,
+    result,
+  );
+}
+
+async function installedOwnerRevision(
+  conn: Conn,
+  pairing: string,
+): Promise<number> {
+  const [held] = await conn.query(
+    'SELECT revision FROM facade_owner_activation WHERE pairing=?',
+    [pairing],
+  );
+  return Number(held?.revision ?? 0);
+}
+
+async function readRoomStage(options: RoomScope): Promise<RoomStage | null> {
+  const pairing = options.pairing ?? options.record.incarnation;
+  const [row] = await options.db.query(
+    'SELECT source_cut,pending_hash,pending_stage FROM facade_scopes WHERE incarnation=? AND scope=?',
+    [pairing, options.scope],
+  );
+  if (row?.pending_stage == null) return null;
+  const stage: RoomStage = JSON.parse(String(row.pending_stage));
+  if (
+    stage.pairing !== pairing || stage.after !== Number(row.source_cut) ||
+    stage.hash !== row.pending_hash || stage.stream !== options.stream.stream ||
+    Object.entries(roomPlacement(options)).some(
+      function placementChanged([key, value]) {
+        return stage[key as keyof RoomStage] !== value;
+      },
+    )
+  ) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'room receipt does not match its pending stage',
+    );
+  }
+  return Object.freeze(stage);
+}
+
+async function roomStageReady(
+  conn: Conn,
+  options: RoomScope,
+  stage: RoomStage,
+): Promise<boolean> {
+  const [held] = await conn.query(
+    'SELECT state,revision,grant_json FROM facade_pairings WHERE id=? AND side=?',
+    [stage.pairing, options.pairing === undefined ? 'facade' : 'home'],
+  );
+  if (
+    !held?.grant_json ||
+    createHash('sha256').update(String(held.grant_json)).digest('hex') !==
+      stage.fingerprint
+  ) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'room stage has no matching retained grant',
+    );
+  }
+  if (
+    held.state !== 'paired' || Number(held.revision) !== stage.revision ||
+    await installedOwnerRevision(conn, stage.pairing) !== stage.control
+  ) return false;
+  try {
+    await options.authorize?.(conn);
+  } catch (error) {
+    if (
+      error instanceof LinkError && (error.code === 'LINK_UNAVAILABLE' ||
+        error.code === 'LINK_IDENTITY_MISMATCH')
+    ) return false;
+    throw error;
+  }
+  return options.ready ? await options.ready(conn) : true;
+}
+
+async function finishRoomStage(
+  options: RoomScope,
+  identity: RoomStage,
+  receipt: RoomReplicaReceipt,
+) {
+  const encoded = canonicalJson(identity);
+  if (!provesRoomReplicaStage(receipt, encoded)) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'room owner receipt differs from staged record',
+    );
+  }
+  await options.projectOwner(receipt);
+  const stage = new StagedRecord(
+    options.db.path,
+    identity.peer,
+    options.stream,
+    [options.record],
+    identity.after,
+    identity.cut,
+  );
+  return await options.journal.applyStaged(
+    stage,
+    undefined,
+    async function finishCommittedRoom(conn) {
+      const ready = await roomStageReady(conn, options, identity);
+      const changed = await conn.execute(
+        'UPDATE facade_scopes SET source_cut=?,ready=?,pending_hash=NULL,pending_stage=NULL WHERE incarnation=? AND scope=? AND source_cut=? AND pending_hash=? AND pending_stage=?',
+        [
+          identity.cut,
+          ready ? 1 : 0,
+          identity.pairing,
+          identity.stream,
+          identity.after,
+          identity.hash,
+          encoded,
+        ],
+      );
+      if (changed !== 1) {
+        throw new LinkError(
+          'LINK_DIVERGED',
+          'replica completion lost its pending identity',
+        );
+      }
+      return { roomId: identity.roomId, cut: identity.cut };
+    },
+  );
+}
+
+export async function applyExactRoomScope(
+  options: RoomScope,
+): Promise<boolean> {
+  const held = await readRoomStage(options);
+  const owner = await options.readOwner(
+    held
+      ? { stage: canonicalJson(held), generation: held.generation }
+      : undefined,
+  );
+  if (held && owner.receipt) {
+    return await finishRoomStage(options, held, owner.receipt);
+  }
+
+  const { admission, identity } = await prepareReplicaStage(options, {
+    held,
+    generation: owner.generation,
+  });
+  if (!identity) throw new Error('E_REPLICA_STAGE_IDENTITY_MISSING');
+  const attempt = Object.freeze({
+    stage: canonicalJson(identity),
+    generation: identity.generation,
+  });
+  await options.applyOwner(admission, attempt);
+  const { receipt } = await options.readOwner(attempt);
+  if (!receipt) throw new Error('E_REPLICA_ROOM_RECEIPT_MISSING');
+  return await finishRoomStage(options, identity, receipt);
 }

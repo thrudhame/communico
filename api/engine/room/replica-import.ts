@@ -10,10 +10,17 @@ import { roomCreateId, roomVersionOf } from './build.ts';
 import type { CompletionCut } from './completion.ts';
 import type { Fetcher, KeyResolver } from './deps.ts';
 import { backfill } from './history.ts';
+import { completeCapturedRoomCut } from './hooks.ts';
 import { afterRoomCommit, ingestInTx } from './ingest.ts';
 import { openRoom } from './index.ts';
 import { withRoomLock } from './lock.ts';
 import { importReplicaBoundary, importReplicaGenesis } from './replica.ts';
+import {
+  recordReplicaPhase,
+  type ReplicaPhase,
+  replicaPhaseDone,
+  type RoomReplicaAttempt,
+} from './replica-applications.ts';
 import type { ReplicaRoom } from './replica-export.ts';
 import { stageSnapshotEvidence } from './snapshot-install.ts';
 import { verifySnapshot } from './snapshot.ts';
@@ -38,6 +45,7 @@ export async function importReplicaRoom(
     signatureUnion?: boolean;
     home?: boolean;
     admit?: CommitCheck;
+    attempt?: RoomReplicaAttempt;
   },
 ): Promise<CompletionCut | undefined> {
   if (manifest.version !== 1) {
@@ -45,6 +53,9 @@ export async function importReplicaRoom(
   }
   const roomHandle = () =>
     openRoom(store, manifest.roomId, { admit: input.admit });
+  function phase(name: string): ReplicaPhase | undefined {
+    return input.attempt ? { attempt: input.attempt, name } : undefined;
+  }
   if (manifest.after > 0) await roomHandle();
   const residents = new Map(Object.entries(manifest.residents));
   const pack = new Map<string, Pdu>();
@@ -230,8 +241,10 @@ export async function importReplicaRoom(
   // material comparison as live steps. Validate them before bootstrap writes.
   if (packEvidence && (await store.rooms()).includes(manifest.roomId)) {
     const room = await roomHandle();
+    const merge = phase('signatures');
     await withRoomLock(room.id, () =>
       room.tx(async (tx) => {
+        if (await replicaPhaseDone(tx, merge)) return;
         const stay = await tx.segments.latestStay();
         if (stay && await roomCreateId(tx, stay.id) !== packEvidence.createId) {
           throw new MatrixError(
@@ -244,6 +257,7 @@ export async function importReplicaRoom(
         for (const evidence of signatures.values()) {
           await tx.events.mergeSignatures(evidence, input.home);
         }
+        await recordReplicaPhase(tx, merge);
       }));
   }
   const ensure = async (id: string) => {
@@ -258,6 +272,7 @@ export async function importReplicaRoom(
         roomVersion: manifest.roomVersion,
         create: event(opening.createId),
         join: event(id),
+        phase: phase('opening:' + id),
       });
     } else {
       await importReplicaBoundary(store, {
@@ -266,12 +281,14 @@ export async function importReplicaRoom(
         roomVersion: manifest.roomVersion,
         join: event(id),
         reconcile: input.signatureUnion,
+        phase: phase('opening:' + id),
         ...snapshot(id),
       });
     }
     initialized.add(id);
   };
   for (let i = 0; i < manifest.steps.length;) {
+    const index = i;
     input.signal?.throwIfAborted();
     const step = manifest.steps[i];
     await ensure(step.stay);
@@ -296,6 +313,10 @@ export async function importReplicaRoom(
             : held.opened_by === step.stay)
         );
       });
+      const history = phase('history:' + index);
+      if (history && await room.tx((tx) => replicaPhaseDone(tx, history))) {
+        continue;
+      }
       if (!stay) unavailable('replica history has no participation');
       // Closed local bytes need no network request/work/time quota. Cancellation
       // belongs to the caller; normal history verification and auth still run.
@@ -306,6 +327,7 @@ export async function importReplicaRoom(
         via: step.origin,
         stay: stay.id,
         isolated: step.anchor !== null,
+        replicaPhase: history,
       }, {
         self: input.self,
         keys: input.keys,
@@ -326,6 +348,8 @@ export async function importReplicaRoom(
       continue;
     }
     i++;
+    const live = phase('live:' + index);
+    if (live && await room.tx((tx) => replicaPhaseDone(tx, live))) continue;
     if (
       input.signatureUnion &&
       await room.tx((tx) => tx.segments.openStay()) === null &&
@@ -357,6 +381,7 @@ export async function importReplicaRoom(
         roomVersion: manifest.roomVersion,
         join: event(candidate.eventId),
         reconcile: true,
+        phase: phase('reconcile:' + index + ':' + candidate.eventId),
         ...snapshot(candidate.eventId),
       });
     }
@@ -374,6 +399,7 @@ export async function importReplicaRoom(
       : undefined;
     await withRoomLock(room.id, () =>
       room.tx(async (tx) => {
+        if (await replicaPhaseDone(tx, live)) return;
         if (input.signatureUnion) {
           await tx.events.mergeSignatures(
             signatures.get(step.eventId)!,
@@ -395,7 +421,7 @@ export async function importReplicaRoom(
         }
         if (
           (await tx.events.getStatus(step.eventId))?.grounding === 'grounded'
-        ) return;
+        ) return await recordReplicaPhase(tx, live);
         const stay = await tx.segments.openStay();
         if (
           !stay || await roomVersionOf(tx, stay.id) !== manifest.roomVersion
@@ -424,6 +450,7 @@ export async function importReplicaRoom(
         if (result.grounding !== 'grounded') {
           unavailable('replica live event did not ground');
         }
+        await recordReplicaPhase(tx, live);
       }));
     await afterRoomCommit(room, input.self);
   }
@@ -452,6 +479,11 @@ export async function importReplicaRoom(
   const room = await roomHandle();
   await withRoomLock(room.id, () =>
     room.tx(async (tx) => {
+      if (
+        input.attempt && await tx.replicaApplications.receipt(input.attempt)
+      ) {
+        return;
+      }
       const stay = await tx.segments.latestStay();
       if (!stay || await roomCreateId(tx, stay.id) !== evidence.createId) {
         throw new MatrixError(
@@ -461,7 +493,9 @@ export async function importReplicaRoom(
         );
       }
       await stageSnapshotEvidence(tx, evidence, evidence.createId);
+      if (input.attempt) await tx.replicaApplications.finish(input.attempt);
     }));
+  if (input.attempt) return;
   // Forward the existing completion owner's exact projection target. This
   // is neither proof of which manifest ran nor an import receipt for the link.
   let completed: CompletionCut | undefined;
@@ -476,4 +510,16 @@ export async function importReplicaRoom(
     },
   );
   return completed;
+}
+
+export async function projectRoomReplica(
+  store: Store,
+  self: string,
+  cut: CompletionCut,
+): Promise<void> {
+  const room = await openRoom(store, cut.roomId);
+  await room.tx((tx) => tx.completion.validate(cut));
+  const completion = completeCapturedRoomCut(room, self, cut);
+  if (completion !== undefined) await completion;
+  else await afterRoomCommit(room, self);
 }

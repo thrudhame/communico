@@ -118,7 +118,7 @@ export async function restoredServerWork(db: CapturedQuery) {
       scopes: await inventoryRows(
         db,
         'facade_scopes',
-        'incarnation,scope,source_cut,ready,pending_hash',
+        'incarnation,scope,source_cut,ready,pending_hash,pending_stage',
       ),
       ingress: await inventoryRows(
         db,

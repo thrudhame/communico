@@ -11,6 +11,11 @@ import type { KeyResolver } from './deps.ts';
 import { registerCreatedRoom } from './hooks.ts';
 import { initializeRoom, openRoom, type Room } from './index.ts';
 import { afterRoomCommit, ingestInTx } from './ingest.ts';
+import {
+  recordReplicaPhase,
+  type ReplicaPhase,
+  replicaPhaseDone,
+} from './replica-applications.ts';
 import { withRoomLock } from './lock.ts';
 import {
   authorizeSnapshotEvent,
@@ -24,7 +29,7 @@ import {
 import { oversizedOf, verify } from './verify.ts';
 
 export { exportReplicaRoom, type ReplicaRoom } from './replica-export.ts';
-export { importReplicaRoom } from './replica-import.ts';
+export { importReplicaRoom, projectRoomReplica } from './replica-import.ts';
 
 export type ReplicaBoundary = {
   roomId: string;
@@ -121,6 +126,7 @@ export async function importReplicaBoundary(
     join: Pdu;
     reconcile?: boolean;
     admit?: () => void;
+    phase?: ReplicaPhase;
   },
 ): Promise<{ roomId: string; eventId: string }> {
   const verified = await verifySnapshot(input);
@@ -151,6 +157,7 @@ export async function importReplicaBoundary(
   });
   await withRoomLock(input.roomId, () =>
     room.tx(async (tx) => {
+      if (await replicaPhaseDone(tx, input.phase)) return;
       const existing = await tx.events.getStatus(admitted.eventId);
       const stays = (await tx.segments.list()).filter((segment) =>
         segment.kind === 'stay'
@@ -158,7 +165,7 @@ export async function importReplicaBoundary(
       if (
         stays.some((stay) => stay.opened_by === admitted.eventId) &&
         existing?.standing === 'accepted' && existing.grounding === 'grounded'
-      ) return;
+      ) return await recordReplicaPhase(tx, input.phase);
       const active = await tx.segments.openStay();
       if (active !== null && !input.reconcile) {
         throw new MatrixError(
@@ -180,7 +187,9 @@ export async function importReplicaBoundary(
       }
       // A previously grounded join is retained history, not permission to
       // reopen again after a later local departure.
-      if (input.reconcile && existing?.grounding === 'grounded') return;
+      if (input.reconcile && existing?.grounding === 'grounded') {
+        return await recordReplicaPhase(tx, input.phase);
+      }
       if (active !== null) {
         // A source's new stay is not a new receiver stay. Verify its evidence,
         // then let ordinary ingest retain and resolve this branch locally.
@@ -202,7 +211,7 @@ export async function importReplicaBoundary(
             'replica join did not ground',
           );
         }
-        return;
+        return await recordReplicaPhase(tx, input.phase);
       }
       await installSnapshotBoundary(tx, {
         roomId: input.roomId,
@@ -214,6 +223,7 @@ export async function importReplicaBoundary(
         previousStay: previous?.id ?? null,
         preserveFrontier: input.reconcile,
       });
+      await recordReplicaPhase(tx, input.phase);
     }));
   await registerCreatedRoom(store, input.roomId);
   await afterRoomCommit(room, input.self);
@@ -231,6 +241,7 @@ export async function importReplicaGenesis(store: Store, input: {
   create: Pdu;
   join: Pdu;
   admit?: () => void;
+  phase?: ReplicaPhase;
 }): Promise<{ roomId: string; eventId: string }> {
   const verified = await verifySnapshot({
     ...input,
@@ -265,12 +276,14 @@ export async function importReplicaGenesis(store: Store, input: {
     }
     if (existing) {
       const same = await existing.tx(async (tx) => {
+        if (await replicaPhaseDone(tx, input.phase)) return true;
         for (const eventId of [verified.createId, admitted.eventId]) {
           const status = await tx.events.getStatus(eventId);
           if (
             status?.standing !== 'accepted' || status.grounding !== 'grounded'
           ) return false;
         }
+        await recordReplicaPhase(tx, input.phase);
         return true;
       });
       if (!same) {
@@ -303,6 +316,7 @@ export async function importReplicaGenesis(store: Store, input: {
           );
         }
       }
+      await recordReplicaPhase(tx, input.phase);
     }, input.admit);
   });
   await registerCreatedRoom(store, input.roomId);
