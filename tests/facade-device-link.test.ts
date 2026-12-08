@@ -778,6 +778,82 @@ Deno.test('complete-view checkpoints: snapshot rollback leaves allocator frontie
   }
 });
 
+Deno.test('public replica: exact public effect finishes after signed retirement', async function testPublicCutCompletion() {
+  const f = await fixture();
+  let cold: Store | undefined;
+  try {
+    const record = await exportPublicReplica(
+      f.home,
+      f.ht,
+      'alice',
+      'edge_a',
+      f.bundle.id,
+    );
+    assert(record);
+    await f.ej.receive('home', [record]);
+    const replicas = new PublicReplicas(f.edge, f.et, f.fp);
+    const applyStaged = f.ej.applyStaged.bind(f.ej);
+    f.ej.applyStaged = function losePublicAck() {
+      return Promise.reject(new Error('lost public ACK after tenant commit'));
+    };
+    await assertRejects(
+      () => replicas.apply(f.ej, record),
+      Error,
+      'lost public ACK after tenant commit',
+    );
+    f.ej.applyStaged = applyStaged;
+    const tenant = await f.edge.tenant('logical.test');
+    const accounts =
+      "SELECT * FROM public_user_replicas WHERE localpart='alice'";
+    const snapshots = await tenant.query(accounts);
+    assertEquals(snapshots.length, 1);
+    await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
+    await f.edge.close();
+    cold = await f.open('edge');
+    const server = await cold.server();
+    const journal = new Journal(server, LINK_SUPPORTED);
+    const pairings = new Pairings(
+      server,
+      f.node.signer(),
+      f.node.publicKey,
+      'b'.repeat(64),
+      f.node,
+    );
+    const receiver = new PublicReplicas(
+      cold,
+      await openTenant(cold, 'logical.test'),
+      pairings,
+    );
+    assertEquals(
+      (await journal.heads('home', 'in', record)).applied.sequence,
+      0,
+    );
+    try {
+      assertEquals(await receiver.apply(journal, record), true);
+    } catch (cause) {
+      throw new Error('the exact public receipt must finish', { cause });
+    }
+    assertEquals(
+      (await journal.heads('home', 'in', record)).applied.hash,
+      record.hash,
+    );
+    assertEquals(
+      await (await cold.tenant('logical.test')).query(accounts),
+      snapshots,
+    );
+    assertEquals(
+      await server.query(
+        'SELECT ready,pending_hash FROM facade_scopes WHERE incarnation=? AND scope=?',
+        [record.incarnation, record.stream],
+      ),
+      [{ ready: 0, pending_hash: null }],
+    );
+  } finally {
+    await cold?.close();
+    await f.close();
+  }
+});
+
 async function observePublicImport(
   f: Awaited<ReturnType<typeof fixture>>,
   mutate: () => Promise<void>,
