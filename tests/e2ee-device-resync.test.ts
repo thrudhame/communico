@@ -2,6 +2,7 @@ import { assert, assertEquals, assertThrows } from '@std/assert';
 import { SERVER_V13 } from '#tests/fixtures/server-v13.ts';
 import { config } from '#engine/config.ts';
 import { wireKey } from '#tests/fixtures/e2ee-wire.ts';
+import { classifyDeviceDelta } from '#engine/server/remote-device-effect.ts';
 import {
   deviceDelta,
   deviceStreamId,
@@ -10,6 +11,7 @@ import {
 import {
   acceptDeviceDelta,
   cachedDeviceKeys,
+  cachedKeyQuery,
   installDeviceSnapshot,
   recoveryCut,
 } from '#engine/server/remote-devices.ts';
@@ -750,7 +752,197 @@ Deno.test('snapshot race replays only provably subsequent deltas and never overw
   }
 });
 
-Deno.test('pending and cache overflow stay bounded and stale; supported v7 upgrade preserves reliable delivery', async () => {
+Deno.test('recovery does not settle an unlinked deletion while replaying a newer device update', async function recoverMixedDeviceUpdates() {
+  const dir = await Deno.makeTempDir();
+  const store = await openStore(options(dir), {
+    schemas: { server: serverSchema },
+  });
+  try {
+    const db = await store.server();
+    await acceptDeviceDelta(db, delta(10, []), limits());
+    const held = snapshot(10, ['OLD']);
+    assert(
+      await installDeviceSnapshot(
+        db,
+        (await recoveryCut(db, user))!,
+        held,
+        limits(),
+      ),
+    );
+    assertEquals(
+      Object.keys((await cachedDeviceKeys(db, user, [], observer))!),
+      [
+        'OLD',
+      ],
+    );
+    const removed = delta(30, [15], 'OLD', true);
+    await acceptDeviceDelta(db, removed, limits());
+    await acceptDeviceDelta(db, delta(20, [10], 'NEW'), limits());
+    const mixed = (await recoveryCut(db, user))!;
+    const installed = await installDeviceSnapshot(db, mixed, held, limits());
+    assertEquals(
+      (await cachedKeyQuery(db, user, [], observer)).cached,
+      null,
+      'replaying NEW must not publish OLD while its deletion is unresolved',
+    );
+    assertEquals(installed, false);
+    assertEquals(await recoveryCut(db, user), mixed);
+
+    // Even without a known descendant, an opaque cut carrying OLD cannot
+    // settle the deletion. A redelivery also fences an in-flight opaque cut.
+    assertEquals(
+      await installDeviceSnapshot(
+        db,
+        mixed,
+        snapshot(40, ['OLD', 'NEW']),
+        limits(),
+      ),
+      false,
+    );
+    await acceptDeviceDelta(db, removed, limits());
+    assertEquals(
+      await installDeviceSnapshot(db, mixed, snapshot(40, ['NEW']), limits()),
+      false,
+    );
+    assertEquals(await cachedDeviceKeys(db, user, ['OLD'], observer), null);
+
+    // This time the complete snapshot is at the exact predecessor of the
+    // redelivered deletion and proves it covers 20. Replay 30; a later update
+    // can build on its ID.
+    await acceptDeviceDelta(db, delta(15, [20], 'BRIDGE'), limits());
+    const retry = (await recoveryCut(db, user))!;
+    assert(
+      await installDeviceSnapshot(
+        db,
+        retry,
+        snapshot(15, ['OLD', 'NEW', 'BRIDGE']),
+        limits(),
+      ),
+    );
+    assertEquals(await recoveryCut(db, user), null);
+    const result = (await cachedDeviceKeys(db, user, [], observer))!;
+    assertEquals(Object.keys(result), ['BRIDGE', 'NEW']);
+    await acceptDeviceDelta(db, delta(50, [30], 'NEXT'), limits());
+    assertEquals(
+      Object.keys((await cachedDeviceKeys(db, user, [], observer))!),
+      [
+        'BRIDGE',
+        'NEW',
+        'NEXT',
+      ],
+    );
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('redelivered deletion does not displace an already accepted recreation', async function recoverSiblingDeviceRecreation() {
+  const dir = await Deno.makeTempDir();
+  const store = await openStore(options(dir), {
+    schemas: { server: serverSchema },
+  });
+  try {
+    const db = await store.server();
+    await acceptDeviceDelta(db, delta(10, []), limits());
+    const held = snapshot(10, ['D']);
+    assert(
+      await installDeviceSnapshot(
+        db,
+        (await recoveryCut(db, user))!,
+        held,
+        limits(),
+      ),
+    );
+    await acceptDeviceDelta(db, delta(11, []), limits());
+    const removed = delta(20, [10], 'D', true);
+    await acceptDeviceDelta(db, removed, limits());
+    await acceptDeviceDelta(db, delta(30, [10], 'D'), limits());
+    const cut = (await recoveryCut(db, user))!;
+    await acceptDeviceDelta(db, removed, limits());
+    assert(await installDeviceSnapshot(db, cut, held, limits()));
+    const served = await cachedDeviceKeys(db, user, [], observer);
+    assert(served);
+    assertEquals((served.D as { keys: unknown } | undefined)?.keys, {
+      'ed25519:D': wireKey('30'),
+    }, 'redelivery must not change the replay order or remove recreated D');
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('device recovery visits each pending update a bounded number of times', async function recoverReverseDeviceChain() {
+  const dir = await Deno.makeTempDir();
+  const store = await openStore(options(dir), {
+    schemas: { server: serverSchema },
+  });
+  try {
+    const db = await store.server();
+    const last = 40;
+    for (let stream = last; stream >= 2; stream--) {
+      await acceptDeviceDelta(db, delta(stream, [stream - 1]), limits());
+    }
+    const cut = (await recoveryCut(db, user))!;
+    const held = snapshot(1);
+    const reads = new Map<string, number>();
+    const parse = JSON.parse;
+    JSON.parse = function trackPendingPredecessors(...args) {
+      const value = parse(...args);
+      if (value?.user !== user || !Array.isArray(value.prev)) return value;
+      const prev = value.prev;
+      reads.set(value.stream, 0);
+      return Object.defineProperty(value, 'prev', {
+        get: function countPredecessorVisit() {
+          reads.set(value.stream, reads.get(value.stream)! + 1);
+          return prev;
+        },
+      });
+    };
+    try {
+      assert(await installDeviceSnapshot(db, cut, held, limits()));
+    } finally {
+      JSON.parse = parse;
+    }
+    assertEquals(reads.size, last - 1);
+    for (const [stream, count] of reads) {
+      assert(count <= 8, `examined predecessors of ${stream} ${count} times`);
+    }
+    const result = (await cachedDeviceKeys(db, user, [], observer))!;
+    assertEquals((result.D as { keys: unknown }).keys, {
+      'ed25519:D': wireKey(String(last)),
+    });
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('device replay uses first acceptance to break ties even when a join becomes ready later', async function recoverOrderedDeviceJoin() {
+  const dir = await Deno.makeTempDir();
+  const store = await openStore(options(dir), {
+    schemas: { server: serverSchema },
+  });
+  try {
+    const db = await store.server();
+    await acceptDeviceDelta(db, delta(8, [2, 3]), limits());
+    for (let stream = 2; stream <= 5; stream++) {
+      await acceptDeviceDelta(db, delta(stream, [1]), limits());
+    }
+    const cut = (await recoveryCut(db, user))!;
+    assert(await installDeviceSnapshot(db, cut, snapshot(1), limits()));
+    const result = (await cachedDeviceKeys(db, user, [], observer))!;
+    // After 2 and 3, the already accepted join is ahead of 4 and 5.
+    assertEquals((result.D as { keys: unknown }).keys, {
+      'ed25519:D': wireKey('5'),
+    });
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('pending updates survive beyond the key limit; supported v7 upgrade preserves reliable delivery', async function retainDeviceRecoveryUpdates() {
   const dir = await Deno.makeTempDir();
   let store = await openStore(options(dir), {
     schemas: {
@@ -773,7 +965,7 @@ Deno.test('pending and cache overflow stay bounded and stale; supported v7 upgra
     store = await openStore(options(dir), {
       schemas: { server: serverSchema },
     });
-    const db = await store.server();
+    let db = await store.server();
     assertEquals(
       (await db.query("SELECT v FROM meta WHERE k='schema_version'"))[0].v,
       String(serverSchema.version),
@@ -786,16 +978,162 @@ Deno.test('pending and cache overflow stay bounded and stale; supported v7 upgra
     for (let i = 1; i <= 5; i++) {
       await acceptDeviceDelta(db, delta(i, []), small);
     }
-    const row =
-      (await db.query('SELECT pending,stale FROM remote_device_users'))[0];
-    assert(JSON.parse(String(row.pending)).length <= 2);
+    await store.close();
+    store = await openStore(options(dir), {
+      schemas: { server: serverSchema },
+    });
+    db = await store.server();
+    const row = (await db.query('SELECT stale FROM remote_device_users'))[0];
+    assertEquals(
+      (await db.query(
+        "SELECT json_extract(delta,'$.stream') AS stream FROM remote_device_pending ORDER BY accepted_revision",
+      )).map(({ stream }) => stream),
+      ['1', '2', '3', '4', '5'],
+    );
     assertEquals(row.stale, 1);
     const cut = (await recoveryCut(db, user))!;
     assert(
       await installDeviceSnapshot(db, cut, snapshot(5, ['A', 'B']), small),
     );
+    assertEquals(await db.query('SELECT 1 FROM remote_device_pending'), []);
     await acceptDeviceDelta(db, delta(6, [5], 'C'), small);
     assertEquals(await cachedDeviceKeys(db, user, [], observer), null);
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('remote key effects distinguish reset, create, replace, no change and both forms of removal', function classifyRemoteKeyEffects() {
+  const create = delta(2, [1]);
+  const omitted = { ...create, key: null };
+  assertEquals(classifyDeviceDelta(create).kind, 'create');
+  assertEquals(classifyDeviceDelta(delta(3, [2]), create.key!), {
+    kind: 'replace',
+    key: delta(3, [2]).key!,
+    removedDevice: null,
+  });
+  assertEquals(classifyDeviceDelta(create, create.key!), {
+    kind: 'unchanged',
+    removedDevice: null,
+  });
+  assertEquals(classifyDeviceDelta(omitted, create.key!), {
+    kind: 'remove-by-omission',
+    removedDevice: 'D',
+  });
+  assertEquals(classifyDeviceDelta(delta(4, [3], 'D', true)), {
+    kind: 'explicit-delete',
+    removedDevice: 'D',
+  });
+  assertEquals(classifyDeviceDelta({ ...omitted, deleted: true, prev: [] }), {
+    kind: 'reset',
+    removedDevice: null,
+  });
+});
+
+Deno.test('server v67 migration keeps ordinary updates and reused reset IDs in recovery order', async function migratePendingDeviceUpdates() {
+  const dir = await Deno.makeTempDir();
+  const oldSchema = {
+    version: 66,
+    async apply(db: Parameters<typeof serverSchema.apply>[0]) {
+      await serverSchema.apply(db);
+      await db.exec(
+        "DROP TABLE remote_device_pending; ALTER TABLE remote_device_users ADD COLUMN pending TEXT NOT NULL DEFAULT '[]';",
+      );
+    },
+  };
+  let store = await openStore(options(dir), { schemas: { server: oldSchema } });
+  try {
+    const db = await store.server();
+    const removed = delta(30, [15], 'OLD', true);
+    const omitted = { ...delta(35, [15], 'KEYLESS'), key: null };
+    const reset = delta(30, []);
+    await db.execute(
+      "INSERT INTO remote_device_users(user_id,anchor,stale,revision,retry_at,failures,seen,pending) VALUES(?,'10',1,4,0,0,'[\"10\"]',?)",
+      [
+        user,
+        JSON.stringify([
+          { revision: 1, delta: removed },
+          { revision: 2, delta: reset },
+          { revision: 3, delta: reset },
+          { revision: 4, delta: omitted },
+        ]),
+      ],
+    );
+    await store.close();
+    store = await openStore(options(dir), {
+      schemas: { server: serverSchema },
+    });
+    const migrated = await store.server();
+    const rows = await migrated.query(
+      'SELECT accepted_revision,observed_revision,stream,removed_device,delta FROM remote_device_pending WHERE user_id=? ORDER BY accepted_revision',
+      [user],
+    );
+    assertEquals(
+      rows.map((
+        { accepted_revision, observed_revision, stream, removed_device, delta },
+      ) => ({
+        accepted_revision,
+        observed_revision,
+        stream,
+        removed_device,
+        delta: JSON.parse(String(delta)),
+      })),
+      [
+        {
+          accepted_revision: 1,
+          observed_revision: 1,
+          stream: '30',
+          removed_device: 'OLD',
+          delta: removed,
+        },
+        {
+          accepted_revision: 2,
+          observed_revision: 2,
+          stream: null,
+          removed_device: null,
+          delta: reset,
+        },
+        {
+          accepted_revision: 3,
+          observed_revision: 3,
+          stream: null,
+          removed_device: null,
+          delta: reset,
+        },
+        {
+          accepted_revision: 4,
+          observed_revision: 4,
+          stream: '35',
+          removed_device: 'KEYLESS',
+          delta: omitted,
+        },
+      ],
+    );
+    const cut = await recoveryCut(migrated, user);
+    assert(cut);
+    assertEquals(
+      await installDeviceSnapshot(
+        migrated,
+        cut,
+        snapshot(10, ['KEYLESS']),
+        limits(),
+      ),
+      false,
+    );
+    assert(
+      await installDeviceSnapshot(
+        migrated,
+        cut,
+        snapshot(15, ['OLD', 'KEYLESS']),
+        limits(),
+      ),
+    );
+    assertEquals(await cachedDeviceKeys(migrated, user, [], observer), {});
+    assertEquals(
+      await migrated.query('SELECT 1 FROM remote_device_pending'),
+      [],
+    );
   } finally {
     await store.close();
     await Deno.remove(dir, { recursive: true });

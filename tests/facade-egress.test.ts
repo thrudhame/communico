@@ -343,7 +343,6 @@ async function requeueSerialDelta(t: Deno.TestContext) {
     ]);
     await pump(replacement);
     assertEquals(await home.dispatch(replacement), { pdus: {} });
-    await homeDb.tx((tx) => completeBatch(tx, destination, replacement));
     const peer = await remote.server(), keyLimits = config().e2ee;
     const fetchSnapshot = async function fetchSnapshot() {
       return remoteDeviceSnapshot(
@@ -352,6 +351,18 @@ async function requeueSerialDelta(t: Deno.TestContext) {
         keyLimits,
       );
     };
+    // Check the actual facade response as soon as it grants the reset. Its
+    // lane can name a different checkpoint for the same public material.
+    const served = await fetchSnapshot();
+    assertEquals(served.devices.find(({ id }) => id === 'LAN')?.key, {
+      user_id: user,
+      device_id: 'LAN',
+      algorithms: [],
+      keys: {},
+      signatures: {},
+      unsigned: { device_display_name: 'covered projection lag' },
+    });
+    await homeDb.tx((tx) => completeBatch(tx, destination, replacement));
     const snapshot = remoteDeviceSnapshot(
       await f.ht.tx((tx) => tx.e2ee.snapshot('alice', user, keyLimits)),
       user,

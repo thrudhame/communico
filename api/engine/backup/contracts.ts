@@ -228,6 +228,8 @@ export const tableContracts = {
       'device_publication_predecessors',
       'device_publication_frontier',
       'device_recovery_requests',
+      // Accepted remote updates survive cache invalidation and recovery retry.
+      'remote_device_pending',
       'public_signing_keys',
       'remote_signing_keys',
       'federation_batches',

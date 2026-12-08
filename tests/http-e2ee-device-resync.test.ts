@@ -10,8 +10,10 @@ import { startFakeServer } from '#tests/federation/fake-server.ts';
 import {
   acceptDeviceDelta,
   cachedDeviceKeys,
+  installDeviceSnapshot,
+  recoveryCut,
 } from '#engine/server/remote-devices.ts';
-import { deviceDelta } from '#engine/e2ee-remote.ts';
+import { deviceDelta, remoteDeviceSnapshot } from '#engine/e2ee-remote.ts';
 import { deviceListService } from '#engine/federation/device-lists.ts';
 
 const suite = httpSuite('HTTP causal device cache');
@@ -233,12 +235,23 @@ suite.test('a device-list gap invalidates the shared peer without a premature sy
   assertEquals(spoof.device_lists.changed, []);
 });
 
-Deno.test('PAIR503: querying a stale device list attempts recovery and reports an unavailable origin', async () => {
+Deno.test('PAIR503: querying a stale device list attempts recovery and never returns a pending deletion', async function queryStaleDeviceList() {
   const previous = config().federation;
   setConfigForTests({ federation: { cacerts: ['tests/fixtures/tls/ca.crt'] } });
   resetCaCertsForTests();
   const http = await startHttp();
-  let user = '', available = true, snapshots = 0, queries = 0;
+  let user = '', available = true, fallback = false, snapshots = 0, queries = 0;
+  let snapshotStream = 2, includeOld = true;
+  let beforeFallback: (() => Promise<void>) | undefined;
+  function oldKey() {
+    return {
+      user_id: user,
+      device_id: 'D',
+      algorithms: [],
+      keys: { 'ed25519:D': wireKey('old') },
+      signatures: {},
+    };
+  }
   const unavailable = () =>
     Response.json({ errcode: 'M_UNAVAILABLE' }, { status: 503 });
   const fake = await startFakeServer({
@@ -255,18 +268,14 @@ Deno.test('PAIR503: querying a stale device list attempts recovery and reports a
         return available
           ? Response.json({
             user_id: user,
-            stream_id: 2,
-            devices: [{
-              device_id: 'D',
-              device_display_name: 'Old',
-              keys: {
-                user_id: user,
+            stream_id: snapshotStream,
+            devices: includeOld
+              ? [{
                 device_id: 'D',
-                algorithms: [],
-                keys: { 'ed25519:D': wireKey('old') },
-                signatures: {},
-              },
-            }],
+                device_display_name: 'Old',
+                keys: oldKey(),
+              }]
+              : [],
           })
           : unavailable();
       }
@@ -276,7 +285,13 @@ Deno.test('PAIR503: querying a stale device list attempts recovery and reports a
           'demand must attempt recovery before falling back',
         );
         queries++;
-        return unavailable();
+        if (!fallback) return unavailable();
+        const held = Response.json({
+          device_keys: { [user]: { D: oldKey() } },
+        });
+        return beforeFallback === undefined
+          ? held
+          : beforeFallback().then(() => held);
       }
       return null;
     },
@@ -346,6 +361,107 @@ Deno.test('PAIR503: querying a stale device list attempts recovery and reports a
       ),
       [{ stale: 1 }],
     );
+    await acceptDeviceDelta(
+      http.app.server,
+      deviceDelta({
+        user_id: user,
+        device_id: 'D',
+        stream_id: 6,
+        prev_id: [5],
+        deleted: true,
+      }, config().e2ee),
+      config().e2ee,
+    );
+    // A successful but unanchored fallback must not serve the deleted device.
+    fallback = true;
+    const contradicted = await query();
+    assertEquals(contradicted.device_keys, {});
+    assertEquals(contradicted.failures[fake.name].errcode, 'M_UNAVAILABLE');
+    assertEquals([snapshots, queries], [3, 2]);
+
+    beforeFallback = async function recoverBeforeReturningOldKeys() {
+      const db = http.app.server;
+      const cut = await recoveryCut(db, user);
+      assert(cut);
+      const limits = config().e2ee;
+      const recovered = remoteDeviceSnapshot(
+        {
+          user_id: user,
+          stream_id: 6,
+          devices: [],
+        },
+        user,
+        limits,
+      );
+      assert(await installDeviceSnapshot(db, cut, recovered, limits));
+    };
+    const overlapped = await query();
+    assertEquals(overlapped.device_keys, {});
+    assertEquals(overlapped.failures[fake.name].errcode, 'M_UNAVAILABLE');
+    assertEquals([snapshots, queries], [4, 3]);
+    const recovered = await query();
+    assertEquals(recovered.device_keys, { [user]: {} });
+    assertEquals(recovered.failures, {});
+    assertEquals([snapshots, queries], [4, 3]);
+
+    // Recreate D on a linked cut, then deliver more pending changes than
+    // the device-key limit. A keyless update removes D's old key just as an
+    // explicit deletion does, even though the device itself may still exist.
+    beforeFallback = undefined;
+    const db = http.app.server;
+    const limits = config().e2ee;
+    const small = { ...limits, maxkeys: 1 };
+    await acceptDeviceDelta(
+      db,
+      deviceDelta({
+        user_id: user,
+        device_id: 'D',
+        stream_id: 7,
+        prev_id: [6],
+        keys: oldKey(),
+      }, limits),
+      limits,
+    );
+    assertEquals(
+      Object.keys((await cachedDeviceKeys(db, user, [], local.user_id))!),
+      ['D'],
+    );
+    await acceptDeviceDelta(
+      db,
+      deviceDelta({
+        user_id: user,
+        device_id: 'D',
+        stream_id: 9,
+        prev_id: [8],
+      }, limits),
+      small,
+    );
+    await acceptDeviceDelta(
+      db,
+      deviceDelta({
+        user_id: user,
+        device_id: 'OTHER',
+        stream_id: 10,
+        prev_id: [7],
+      }, limits),
+      small,
+    );
+    const overflow = await query();
+    assertEquals(
+      overflow.device_keys,
+      {},
+      'fallback must not return a pending key removal by omission',
+    );
+    assertEquals(overflow.failures[fake.name].errcode, 'M_UNAVAILABLE');
+    assertEquals([snapshots, queries], [5, 4]);
+
+    available = true;
+    snapshotStream = 10;
+    includeOld = false;
+    const complete = await query();
+    assertEquals(complete.device_keys, { [user]: {} });
+    assertEquals(complete.failures, {});
+    assertEquals([snapshots, queries], [6, 4]);
   } finally {
     await demand?.stop();
     await http.close();

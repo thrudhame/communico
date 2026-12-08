@@ -46,6 +46,7 @@ const TABLES = [
   'edu_outbox',
   'federation_batches',
   'remote_device_users',
+  'remote_device_pending',
   'remote_device_keys',
   'device_subscriptions',
   'device_recovery_requests',
@@ -60,6 +61,8 @@ const INDEXES = [
   'relations_parent',
   'search_room',
   'outbox_due',
+  'remote_device_pending_stream',
+  'remote_device_pending_removal',
 ];
 
 Deno.test('server schema: tables and indexes land on create, version recorded', async () => {

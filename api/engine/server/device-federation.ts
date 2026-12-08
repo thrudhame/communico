@@ -173,7 +173,7 @@ export async function reconcileDeviceSubscriptions(
       if (domain === null || !localServers.includes(domain)) {
         if (peers.some((p) => localServers.includes(domainOf(p)!))) {
           await tx.execute(
-            "INSERT INTO remote_device_users VALUES(?,NULL,1,0,0,0,'[]','[]') ON CONFLICT DO NOTHING",
+            "INSERT INTO remote_device_users VALUES(?,NULL,1,0,0,0,'[]') ON CONFLICT DO NOTHING",
             [subject],
           );
         }

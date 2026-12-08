@@ -24,6 +24,7 @@ import { abortable } from '#engine/net/abort.ts';
 import { publicDeviceKey } from '#engine/e2ee-remote.ts';
 import {
   cachedKeyQuery,
+  requireUndeletedRemoteKeys,
   withRemoteSigningState,
 } from '#engine/server/remote-devices.ts';
 import {
@@ -256,6 +257,10 @@ async function composed(
             const cached: Json = Object.create(null), cachedSigning: Json = {};
             const missing: Requests = [];
             const revisions = new Map<string, number>();
+            const deviceCuts = new Map<
+              string,
+              Awaited<ReturnType<typeof cachedKeyQuery>>
+            >();
             for (const entry of requests) {
               await abortable(
                 deadline.signal,
@@ -270,7 +275,7 @@ async function composed(
                     (state) => Promise.resolve(state.revision),
                   )),
               );
-              const keys = claim
+              const cut = claim
                 ? null
                 : await abortable(deadline.signal, () =>
                   cachedKeyQuery(
@@ -279,6 +284,8 @@ async function composed(
                     entry[1] as string[],
                     requester,
                   ));
+              if (cut !== null) deviceCuts.set(entry[0], cut);
+              const keys = cut?.cached ?? null;
               if (keys === null) missing.push(entry);
               else {
                 cached[entry[0]] = (keys.device_keys as Json)[entry[0]];
@@ -346,6 +353,17 @@ async function composed(
               (n: number, users) => n + Object.keys(users as Json).length,
               0,
             );
+            if (!claim) {
+              await abortable(
+                deadline.signal,
+                () =>
+                  requireUndeletedRemoteKeys(
+                    app.server,
+                    answer.keys,
+                    deviceCuts,
+                  ),
+              );
+            }
             deadline.signal.throwIfAborted();
             wire.limitEntries(count + answer.count, limits.maxkeys);
             const merged = { ...(response[field] as Json), ...answer.keys };

@@ -9,6 +9,9 @@
 // the transaction they stamp (no sequences). The store owns the id row,
 // the meta table and the watermarks; this provider owns everything else.
 import type { SchemaProvider } from '#engine/store/create.ts';
+import type { Conn } from '#engine/store/db.ts';
+import type { DeviceDelta } from '#engine/e2ee-remote.ts';
+import { insertPendingDeviceUpdate } from './remote-device-effect.ts';
 import {
   DIRECTORY_RANK_SQL,
   initDirectoryRankState,
@@ -504,8 +507,39 @@ const FACADE_HOME_ADDRESSES_SQL = `
 CREATE TABLE facade_home_addresses(address TEXT PRIMARY KEY NOT NULL);
 `;
 
+// Only ordinary updates have a dedup identity: resets may reuse a stream ID.
+const REMOTE_DEVICE_PENDING_SQL = `
+CREATE TABLE remote_device_pending(user_id TEXT NOT NULL,accepted_revision INTEGER NOT NULL,observed_revision INTEGER NOT NULL CHECK(observed_revision>=accepted_revision),stream TEXT,removed_device TEXT,delta TEXT NOT NULL,PRIMARY KEY(user_id,accepted_revision));
+CREATE UNIQUE INDEX remote_device_pending_stream ON remote_device_pending(user_id,stream) WHERE stream IS NOT NULL;
+CREATE INDEX remote_device_pending_removal ON remote_device_pending(user_id,removed_device) WHERE removed_device IS NOT NULL;
+`;
+
+async function migratePendingDeviceUpdates(conn: Conn): Promise<void> {
+  await conn.exec(REMOTE_DEVICE_PENDING_SQL);
+  for (let after = '';;) {
+    const rows = await conn.query(
+      "SELECT user_id,pending FROM remote_device_users WHERE user_id>? AND pending!='[]' ORDER BY user_id LIMIT 128",
+      [after],
+    );
+    if (rows.length === 0) break;
+    for (const row of rows) {
+      const items: { revision: number; delta: DeviceDelta }[] = JSON.parse(
+        String(row.pending),
+      );
+      for (const { revision, delta } of items) {
+        if (delta.user !== row.user_id) {
+          throw new Error('pending device update owner mismatch');
+        }
+        await insertPendingDeviceUpdate(conn, delta, revision);
+      }
+    }
+    after = String(rows.at(-1)!.user_id);
+  }
+  await conn.exec('ALTER TABLE remote_device_users DROP COLUMN pending');
+}
+
 export const serverSchema: SchemaProvider = {
-  version: 66,
+  version: 67,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -578,6 +612,8 @@ export const serverSchema: SchemaProvider = {
     await db.exec(FACADE_HOME_ADDRESSES_SQL);
     await db.exec(FACADE_TLS_SQL);
     await db.exec(FACADE_ACME_SQL);
+    await db.exec(REMOTE_DEVICE_PENDING_SQL);
+    await db.exec('ALTER TABLE remote_device_users DROP COLUMN pending');
     await initDirectoryRankState(db, true);
   },
   migrations: {
@@ -686,5 +722,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     63: (conn) => conn.exec(EGRESS_NEVER_GRANTED_SQL),
     64: (conn) => conn.exec(FACADE_TLS_SQL),
     65: (conn) => conn.exec(FACADE_ACME_SQL),
+    66: migratePendingDeviceUpdates,
   },
 };
