@@ -135,6 +135,7 @@ export const tableContracts = {
       'device_stream_frontier',
       'device_stream_baselines',
       'device_stream_checkpoints',
+      'device_wire_ranges',
       // Accepted routed sends, frozen incarnations and their ACK/cancellation
       // dispositions remain durable across backup and owner-local recovery.
       'to_device_admissions',

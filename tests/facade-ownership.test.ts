@@ -21,10 +21,29 @@ import { historicalServerSchema } from './fixtures/server-schema-history.ts';
 import { historicalTenantSchema } from './fixtures/tenant-schema-history.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
+import {
+  allocateDeviceWire,
+  installDeviceStreamFloor,
+  retainDeviceWire,
+} from '#engine/tenant/device-stream.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { tenantAuthority } from '#engine/tenant/session-authority.ts';
+import { type App } from '#engine/app.ts';
+import { config, setConfigForTests } from '#engine/config.ts';
+import { startHttp } from './http-app.ts';
+import { fedCaller, remoteServer } from './http-federation.ts';
+import { loginUser } from '#engine/tenant/users.ts';
+import { updateDeviceName } from '#engine/tenant/devices.ts';
+import { deviceIdentity } from '#engine/tenant/txns.ts';
+import { validateUpload } from '#engine/tenant/e2ee.ts';
+import {
+  b64encodeStd,
+  exportPublicKeyRaw,
+  generateSigningKeypair,
+  signJson,
+} from '#engine/signing-primitives.js';
 
-async function fixture() {
+async function fixture(app?: App) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-ownership-' });
   const open = (name: string) =>
     openStore({
@@ -34,10 +53,11 @@ async function fixture() {
       maxopenfiles: 8,
       idleseconds: 300,
     }, { schemas: { server: serverSchema, tenant: tenantSchema } });
-  const home = await open('home');
+  const home = app?.store ?? await open('home');
   let edgePath = 'edge';
   let edge = await open(edgePath);
-  const tenant = await openTenant(home, 'logical.test', { create: true });
+  const tenant = app?.tenant ??
+    await openTenant(home, 'logical.test', { create: true });
   let node = await initializeNode(
     await edge.server(),
     'logical.test',
@@ -110,7 +130,7 @@ async function fixture() {
       await fp.retire(await hp.revoke(binding.id), 'a'.repeat(64));
       if (fresh) {
         await edge.close();
-        edgePath = 'fresh-edge';
+        edgePath = 'fresh-' + binding.id;
         edge = await open(edgePath);
         node = await initializeNode(
           await edge.server(),
@@ -155,7 +175,7 @@ async function fixture() {
       );
     },
     async close() {
-      await home.close();
+      if (!app) await home.close();
       await edge.close();
       await Deno.remove(dir, { recursive: true });
     },
@@ -599,6 +619,206 @@ Deno.test('home selects fresh facade ownership only after retirement', async fun
     );
   } finally {
     await f.close();
+  }
+});
+
+Deno.test('fresh facade wire issuance never reuses an unreplicated predecessor ID', async function testFreshFacadeWireIssuance() {
+  const f = await fixture();
+  try {
+    const issue = async function issueWire(operation: string) {
+      const record = await f.receive();
+      const owner = await f.owner();
+      await owner.apply(await f.journal(), record);
+      const [, author] = (await owner.ready()).nodes;
+      const tenant = await f.edge().tenant('logical.test');
+      return await tenant.tx(async (conn) => {
+        // Same unchanged complete home account floor at both facades: the
+        // predecessor's private publication has not been sent to home.
+        await installDeviceStreamFloor(conn, 'alice', 0);
+        const wire = await allocateDeviceWire(conn, 'alice', 0);
+        assert(wire && wire !== 'held');
+        await retainDeviceWire(
+          conn,
+          'alice',
+          operation,
+          author.node,
+          author.incarnation,
+          wire,
+        );
+        return { wire, incarnation: author.incarnation, record };
+      });
+    };
+    const old = await issue('old-operation');
+    await f.reenroll(true);
+    const fresh = await issue('fresh-operation');
+    assert(old.incarnation !== fresh.incarnation);
+    await f.reopen();
+    assertEquals(
+      await f.emit(),
+      fresh.record,
+      'enrollment retry changed ID range',
+    );
+    assert(
+      fresh.wire.streamId !== old.wire.streamId,
+      'fresh facade wire issuance reused the predecessor stream ID',
+    );
+    const home = await f.home.tenant('logical.test');
+    const lane = (await (await f.owner()).ready()).nodes[1].lane;
+    assert(lane.last !== undefined);
+    assertEquals(fresh.wire.streamId, lane.offset);
+    assertEquals(
+      await home.tx((conn) =>
+        allocateDeviceWire(conn, 'alice', lane.offset - 1)
+      ),
+      {
+        streamId: lane.last + 2,
+        prevIds: [],
+      },
+    );
+    await f.reenroll();
+    const sameStore = await f.receive();
+    const owner = await f.owner();
+    await owner.apply(await f.journal(), sameStore);
+    assertEquals((await owner.ready()).nodes[1].lane, lane);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('fresh wire reservation survives signing failure and retirement', async function testBurnUnpublishedDeviceWireRange() {
+  const f = await fixture();
+  try {
+    await f.emit();
+    await f.reenroll(true);
+    const signer = f.tenant.signer;
+    const original = signer.call(f.tenant);
+    const rollback = new Error('stop before publishing owner control');
+    f.tenant.signer = () => ({
+      ...original,
+      sign: () => Promise.reject(rollback),
+    });
+    try {
+      await assertRejects(f.emit, Error, rollback.message);
+    } finally {
+      f.tenant.signer = signer;
+    }
+    const home = await f.home.tenant('logical.test');
+    const [burned] = await home.query(
+      'SELECT first_id,last_id FROM device_wire_ranges',
+    );
+    assert(burned, 'the range must be durable before signing');
+    await f.reenroll(true);
+    const record = await f.receive();
+    const owner = await f.owner();
+    await owner.apply(await f.journal(), record);
+    const successor = (await owner.ready()).nodes[1].lane;
+    assert(successor.offset > Number(burned.last_id));
+    assertEquals(
+      await home.tx((conn) =>
+        allocateDeviceWire(conn, 'alice', Number(burned.first_id) - 1)
+      ),
+      {
+        streamId: successor.last! + 2,
+        prevIds: [],
+      },
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('federation device checkpoints track the active frontier and key query survives exhausted wire IDs', async function testFederationDeviceCheckpoint() {
+  setConfigForTests({ server: { name: 'logical.test' } });
+  const http = await startHttp();
+  try {
+    const f = await fixture(http.app);
+    try {
+      await f.emit();
+      const { user_id: user } = await http.registerTestUser('alice', 'pw');
+      const pair = await generateSigningKeypair() as CryptoKeyPair;
+      const id = b64encodeStd(await exportPublicKeyRaw(pair.publicKey));
+      await loginUser(f.tenant, {
+        localpart: 'alice',
+        password: 'pw',
+        deviceId: id,
+        refresh: false,
+      });
+      const device = await deviceIdentity(f.tenant, 'alice', id);
+      assert(device);
+      await f.tenant.tx(async function uploadTestDevice(tx) {
+        const keys = await signJson(
+          {
+            user_id: user,
+            device_id: id,
+            algorithms: [],
+            keys: { ['ed25519:' + id]: id },
+          },
+          user,
+          'ed25519:' + id,
+          pair.privateKey,
+        );
+        await tx.e2ee.upload(
+          device,
+          validateUpload({ device_keys: keys }, user, id, config().e2ee),
+        );
+      });
+      const fed = fedCaller(http.matrix, await remoteServer());
+      const devices = () =>
+        fed(
+          'GET',
+          '/_matrix/federation/v1/user/devices/' + encodeURIComponent(user),
+        );
+      const rename = (name: string) =>
+        updateDeviceName(f.tenant, 'alice', id, name);
+      await rename('A');
+      const a = await devices();
+      assertEquals(a.status, 200);
+      assertEquals(await devices(), a);
+      await rename('B');
+      const b = await devices();
+      assertEquals(b.status, 200);
+      await rename('A');
+      const back = await devices();
+      assertEquals(back.status, 200);
+      assertEquals(back.body.devices, a.body.devices);
+      assertEquals(
+        new Set([a.body.stream_id, b.body.stream_id, back.body.stream_id]).size,
+        3,
+      );
+      const db = await f.home.tenant('logical.test');
+      await db.execute(
+        'UPDATE user_device_stream SET value=? WHERE localpart=?',
+        [Number.MAX_SAFE_INTEGER, 'alice'],
+      );
+      assertEquals(
+        await devices(),
+        back,
+        'the unchanged active checkpoint needs no new ID',
+      );
+      await rename('C');
+      assertEquals((await devices()).status, 503);
+      const query = await fed(
+        'POST',
+        '/_matrix/federation/v1/user/keys/query',
+        { device_keys: { [user]: [] } },
+      );
+      assertEquals(query.status, 200);
+      const keys = query.body.device_keys as Record<
+        string,
+        Record<string, { unsigned: { device_display_name: string } }>
+      >;
+      assertEquals(keys[user][id].unsigned.device_display_name, 'C');
+      const [held] = await db.query(
+        "SELECT payload FROM e2ee_changes WHERE localpart=? AND stream_id=0 AND json_extract(payload,'$.wirePending')=1 ORDER BY pos DESC LIMIT 1",
+        ['alice'],
+      );
+      assertEquals(JSON.parse(String(held.payload)).device_display_name, 'C');
+    } finally {
+      await f.close();
+    }
+  } finally {
+    await http.close();
+    setConfigForTests({});
   }
 });
 

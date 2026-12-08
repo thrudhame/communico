@@ -230,6 +230,9 @@ export async function fanoutDeviceChange(
   raw: string,
 ): Promise<void> {
   const payload = JSON.parse(raw);
+  // The tenant retained the local invalidation and semantic fact, not a wire
+  // identity. Stream zero here would masquerade as an issued reset.
+  if (payload.wirePending === true) return;
   const reset = payload.kind === 'restore_reset' ||
     payload.kind === 'semantic_reset';
   const subscriptions = await tx.query(

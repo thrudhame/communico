@@ -14,7 +14,16 @@ import {
 import type { Conn, Database } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
-import { activateTenantAuthority } from '#engine/tenant/session-authority.ts';
+import {
+  activateTenantAuthority,
+  tenantAuthority,
+} from '#engine/tenant/session-authority.ts';
+import {
+  type DeviceLane,
+  installDeviceWireLane,
+  installedDeviceWireLane,
+  reserveDeviceWireLane,
+} from '#engine/tenant/device-stream.ts';
 import { domainOf } from '#engine/ids.ts';
 import { withRemoteSigningStates } from '#engine/server/remote-devices.ts';
 import {
@@ -51,7 +60,7 @@ export type OwnerControl = {
   nodes: {
     node: string;
     incarnation: string;
-    lane: { offset: number; stride: number };
+    lane: DeviceLane;
   }[];
   required: { type: string; version: number }[];
 };
@@ -127,6 +136,28 @@ export async function publicationIdentity(
   });
 }
 
+function deviceLaneOf(raw: unknown, index: number): DeviceLane {
+  const lane = object(raw);
+  const offset = integer(lane.offset, 1);
+  const stride = integer(lane.stride, 1);
+  const last = Object.hasOwn(lane, 'last')
+    ? integer(lane.last, offset)
+    : undefined;
+  if (
+    stride !== 2 ||
+    (last === undefined
+      ? offset !== index + 1
+      : index !== 1 || offset % 2 !== 1 || last % 2 !== 1)
+  ) {
+    throw new LinkError(
+      'LINK_BAD_RECORD',
+      'invalid disjoint device-stream lane',
+      400,
+    );
+  }
+  return { offset, stride, ...(last === undefined ? {} : { last }) };
+}
+
 function controlOf(raw: unknown): OwnerControl {
   const row = object(raw);
   if (
@@ -160,20 +191,10 @@ function controlOf(raw: unknown): OwnerControl {
   }
   const nodes = row.nodes.map((raw, index) => {
     const node = object(raw);
-    const lane = object(node.lane);
-    if (
-      integer(lane.offset, 1) !== index + 1 || integer(lane.stride, 1) !== 2
-    ) {
-      throw new LinkError(
-        'LINK_BAD_RECORD',
-        'invalid disjoint device-stream lane',
-        400,
-      );
-    }
     return {
       node: text(node.node),
       incarnation: text(node.incarnation),
-      lane: { offset: index + 1, stride: 2 },
+      lane: deviceLaneOf(node.lane, index),
     };
   });
   if (nodes[0].node !== 'home' || nodes[1].node === 'home') {
@@ -267,6 +288,7 @@ export async function exportOwnerControl(
   const transcript = grant.body.transcript.body;
   const server = await store.server();
   const identity = await publicationIdentity(server, 'home');
+  const db = await store.tenant(tenant.serverName);
   const body: OwnerControl = {
     kind: 'owner-control',
     server: tenant.serverName,
@@ -289,17 +311,36 @@ export async function exportOwnerControl(
     ],
     required: [OWNER_CONTROL_CAPABILITY],
   };
+  const admit = verificationFence(server);
+  const retired = await server.tx(async function captureRetiredEdge(conn) {
+    await assertGrant(conn, grant, 'home');
+    return await retiredEdgeIncarnations(conn, body);
+  }, { admit, readOnly: true });
+  const edge = body.nodes[1];
+  if (retired.size && !retired.has(edge.incarnation)) {
+    edge.lane = await db.tx(async function reserveFreshEdgeLane(conn) {
+      // Control published before the first tenant install could not launch
+      // an allocator: home could not have signed any account wire floor.
+      // Until then home is still in serial mode, not yet in the odd lane.
+      if (!await tenantAuthority(conn)) return edge.lane;
+      return await reserveDeviceWireLane(conn, edge.node, edge.incarnation);
+    }, { admit });
+  } else if (retired.has(edge.incarnation)) {
+    // Same-store re-enrollment preserves its original lane, bounded or not.
+    edge.lane = await db.tx(async function readReenrolledEdgeLane(conn) {
+      return await installedDeviceWireLane(conn, edge.node, edge.incarnation) ??
+        edge.lane;
+    }, { admit, readOnly: true });
+  }
   const signed = {
     body,
     signature: await tenant.signer().sign(canonicalJson(body)),
   };
   // Recheck binding in the source transaction after asynchronous preparation.
-  const admit = verificationFence(server);
-  const { record, retired } = await server.tx(async (conn) => {
+  const record = await server.tx(async (conn) => {
     await assertGrant(conn, grant, 'home');
-    const retired = await retiredEdgeIncarnations(conn, body);
     await install(conn, signed);
-    const record = await appendRecord(conn, connection.context.node, {
+    return await appendRecord(conn, connection.context.node, {
       source: 'home',
       incarnation: pairing,
       stream: 'owner-control',
@@ -308,11 +349,10 @@ export async function exportOwnerControl(
       operationId: `owner-control:${pairing}:1`,
       payload: signed,
     });
-    return { record, retired };
   }, { admit });
   await withTenantAuthorityActivation(
     server,
-    await store.tenant(tenant.serverName),
+    db,
     async (conn, remoteCuts) => {
       conn.admit(admit);
       await install(conn, signed);
@@ -440,6 +480,8 @@ export class OwnerControls {
       await install(conn, signed);
     });
     await this.tenant.tx(async (conn) => {
+      const edge = signed.body.nodes[1];
+      await installDeviceWireLane(conn, edge.node, edge.incarnation, edge.lane);
       await install(conn, signed);
       await activateTenantAuthority(conn, {
         node: this.node.node,
