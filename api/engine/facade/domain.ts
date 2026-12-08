@@ -10,6 +10,12 @@ import {
 import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
+import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
+import {
+  readLinkApplication,
+  type TenantLinkReceipt,
+} from '#engine/tenant/link-applications.ts';
+import { signingFence } from './signing-authority.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
 import {
   captureReceiptOperations,
@@ -849,11 +855,13 @@ export class DomainOperations {
     stream: Stream,
     pairing?: string,
   ): Promise<boolean> {
-    const grant = await this.binding(pairing),
-      context = grant.body.transcript.body.context;
-    const peer = this.node ? 'home' : context.node;
-    const record = await journal.next(peer, stream);
-    if (!record) return false;
+    if (!this.node && !pairing) {
+      mismatch('home domain exchange requires pairing');
+    }
+    const peer = this.node ? 'home' : stream.source;
+    const stage = await journal.nextTenantStage(peer, stream);
+    if (!stage) return false;
+    const { record } = stage;
     if (
       record.type !== 'domain-operation' ||
       (record.version !== 1 && record.version !== 2 && record.version !== 3)
@@ -870,6 +878,36 @@ export class DomainOperations {
         'domain operation requires status reader',
       );
     }
+    const store = this.store, serverName = this.tenant.serverName;
+    if (view.server !== serverName || (pairing && view.pairing !== pairing)) {
+      mismatch('domain completion differs from local scope');
+    }
+    const tenant = await store.tenant(serverName);
+    const exactStage = stage;
+    async function finishDomainOperation(receipt: TenantLinkReceipt) {
+      return await journal.finishTenantStage(
+        exactStage,
+        tenant,
+        receipt,
+        async function publishDomainOperation(application) {
+          const { result, changed } = object(application.result);
+          await tenantChangesCommitted(
+            store,
+            serverName,
+            application.projectionRevision,
+            changed === true,
+          );
+          return result;
+        },
+      );
+    }
+    if (view.kind !== 'domain-bootstrap') {
+      const prior = await readLinkApplication(tenant, peer, record);
+      if (prior) return await finishDomainOperation(prior);
+    }
+    const server = await store.server(), unchanged = signingFence(server);
+    const grant = await this.binding(pairing),
+      context = grant.body.transcript.body.context;
     const sender = this.node ? 'home' : context.node;
     if (
       view.server !== context.server || view.pairing !== context.id ||
@@ -905,7 +943,7 @@ export class DomainOperations {
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
     };
-    await (await this.store.server()).tx(check);
+    await server.tx(check);
     if (view.kind === 'domain-bootstrap') {
       if (!this.node) mismatch('facade cannot declare domain bootstrap');
       await (await this.store.tenant(view.server)).tx(async (conn) => {
@@ -1078,35 +1116,48 @@ export class DomainOperations {
         history,
       );
     } else {
-      await this.tenant.tx(async (tx) => {
-        await tx.domains.authorize(
-          view,
-          this.node
-            ? { pairing: context.id, revision: grant.body.revision }
-            : undefined,
+      const selected = this.node
+        ? { pairing: context.id, revision: grant.body.revision }
+        : undefined;
+      await this.tenant.commitReplicaApplication(
+        peer,
+        record,
+        async function applyDomainOperation(tx) {
+          tx.admit(unchanged);
+          await tx.domains.authorize(view, selected);
+          if (view.operation.kind === 'profile') {
+            await tx.profiles.import(view.operation, history);
+          } else if (view.operation.kind === 'push-rules') {
+            await tx.pushRules.import(view.operation, history);
+          } else if (view.operation.kind === 'filter') {
+            await tx.filters.import(view.operation, history);
+          } else if (view.operation.kind === 'openid') {
+            await tx.openid.import(view.operation, history);
+          } else if (
+            view.operation.kind === 'backup' ||
+            view.operation.kind === BACKUP_DELTA_KIND
+          ) {
+            await tx.keyBackup.import(view.operation, history);
+          } else if (
+            ['pusher', 'pusher-choice'].includes(view.operation.kind)
+          ) {
+            await tx.pushers.import(view.operation, history);
+          } else if (view.operation.kind === 'delayed-event') {
+            await tx.delayedEvents.import(view.operation, history);
+          } else await tx.accountData.import(view.operation, history);
+          return { operationId: view.operation.operationId };
+        },
+      );
+      const receipt = await readLinkApplication(tenant, peer, record);
+      if (!receipt) {
+        throw new LinkError(
+          'LINK_DIVERGED',
+          'missing committed domain receipt',
         );
-        if (view.operation.kind === 'profile') {
-          await tx.profiles.import(view.operation, history);
-        } else if (view.operation.kind === 'push-rules') {
-          await tx.pushRules.import(view.operation, history);
-        } else if (view.operation.kind === 'filter') {
-          await tx.filters.import(view.operation, history);
-        } else if (view.operation.kind === 'openid') {
-          await tx.openid.import(view.operation, history);
-        } else if (
-          view.operation.kind === 'backup' ||
-          view.operation.kind === BACKUP_DELTA_KIND
-        ) {
-          await tx.keyBackup.import(view.operation, history);
-        } else if (['pusher', 'pusher-choice'].includes(view.operation.kind)) {
-          await tx.pushers.import(view.operation, history);
-        } else if (view.operation.kind === 'delayed-event') {
-          await tx.delayedEvents.import(view.operation, history);
-        } else await tx.accountData.import(view.operation, history);
-      });
+      }
+      return await finishDomainOperation(receipt);
     }
-    // Cross-file crash replay is safe: the semantic owner deduplicates before
-    // any new local stream news, and only then does the journal applied cut move.
+    // Server-owned effects are deduplicated before advancing the ACK.
     return await journal.apply(peer, stream, async (conn, current) => {
       await check(conn);
       if (current.hash !== record.hash) {

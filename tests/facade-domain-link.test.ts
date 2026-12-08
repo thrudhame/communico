@@ -131,7 +131,7 @@ import {
 } from './fixtures/remote.ts';
 import { makeFakeRoom } from './fixtures/remote-room.ts';
 import { testRemoteServer, testSigner } from './fixtures/signer.ts';
-import { openStore } from '#engine/store/index.ts';
+import { openStore, type Store } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import {
   accountDataMax,
@@ -4563,11 +4563,11 @@ Deno.test('domain applied reads: every register owner serves HTTP during suffix 
         );
         assertEquals(await f.et.tx((tx) => tx.streams.heads()), news);
         assertEquals(await f.ej.heads('home', 'in', suffix[0]), before);
-        const apply = f.ej.apply.bind(f.ej);
-        f.ej.apply = async (...args) => {
+        const complete = f.ej.complete.bind(f.ej);
+        f.ej.complete = async (...args) => {
           entered.resolve();
           await release.promise;
-          return await apply(...args);
+          return await complete(...args);
         };
         application = f.es.apply(f.ej, suffix[0]);
         void application.then(
@@ -4627,7 +4627,7 @@ Deno.test('domain applied reads: every register owner serves HTTP during suffix 
         assertEquals(await f.ej.heads('home', 'in', suffix[0]), before);
         release.resolve();
         await application;
-        f.ej.apply = apply;
+        f.ej.complete = complete;
         for (const record of suffix.slice(1)) await f.es.apply(f.ej, record);
         assertEquals(await request(path), { status: 200, body: applied });
       } finally {
@@ -4841,6 +4841,65 @@ Deno.test('domain applied reads: account and control bindings remain mandatory',
         await f.close();
       }
     });
+  }
+});
+
+Deno.test('domain link: exact tenant domain effect finishes after signed retirement', async function testTenantDomainReceipt() {
+  const f = await fixture();
+  let cold: Store | undefined;
+  try {
+    const value = { ciphertext: 'exact committed value' };
+    await putAccountData(f.ht, 'alice', '', 'm.secret_storage.key', value);
+    await f.capture();
+    const [record] = await f.hs.export('alice', f.bundle.id);
+    await f.ej.receive('home', [record]);
+    const loseDomainAck = function loseDomainAck(): Promise<never> {
+      return Promise.reject(new Error('lost domain ACK after tenant commit'));
+    };
+    f.ej.apply = loseDomainAck;
+    f.ej.complete = loseDomainAck;
+    await assertRejects(
+      () => f.es.apply(f.ej, record),
+      Error,
+      'lost domain ACK after tenant commit',
+    );
+    assertEquals(
+      await getAccountData(f.et, 'alice', '', 'm.secret_storage.key'),
+      value,
+    );
+    const news = await f.et.tx((tx) => tx.streams.heads());
+    assertEquals((await f.ej.heads('home', 'in', record)).applied.sequence, 0);
+    await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
+    await f.edge.close();
+    cold = await f.open('edge');
+    const db = await cold.server(),
+      tenant = await openTenant(cold, 'logical.test');
+    const journal = new Journal(db, LINK_SUPPORTED);
+    const pairings = new Pairings(
+      db,
+      f.node.signer(),
+      f.node.publicKey,
+      'b'.repeat(64),
+      f.node,
+    );
+    const receiver = new DomainOperations(cold, tenant, pairings, f.node);
+    try {
+      assertEquals(await receiver.apply(journal, record), true);
+    } catch (cause) {
+      throw new Error('the exact tenant domain receipt must finish', { cause });
+    }
+    assertEquals(
+      (await journal.heads('home', 'in', record)).applied.hash,
+      record.hash,
+    );
+    assertEquals(await tenant.tx((tx) => tx.streams.heads()), news);
+    assertEquals(
+      await getAccountData(tenant, 'alice', '', 'm.secret_storage.key'),
+      value,
+    );
+  } finally {
+    await cold?.close();
+    await f.close();
   }
 });
 

@@ -41,7 +41,6 @@ import {
 } from '#engine/tenant/signature-operations.ts';
 import {
   commitLinkApplication,
-  matchLinkApplication,
   readLinkApplication,
   type TenantLinkReceipt,
 } from '#engine/tenant/link-applications.ts';
@@ -716,8 +715,9 @@ export class DeviceOperations {
       mismatch('home device exchange requires pairing');
     }
     const peer = this.node ? 'home' : stream.source;
-    const record = await journal.next(peer, stream);
-    if (!record) return false;
+    const stage = await journal.nextTenantStage(peer, stream);
+    if (!stage) return false;
+    const { record } = stage;
     const { view, signature } = decodeKeyRecord(record);
     if (
       view.kind !== record.type || view.server !== this.tenant.serverName ||
@@ -729,22 +729,29 @@ export class DeviceOperations {
     const prior = await readLinkApplication(tenant, peer, record);
     // Both fresh commits and exact receipt replays publish the local effects;
     // these hints are not part of the journal result sent to the peer.
-    const complete = async (receipt: TenantLinkReceipt) => {
-      const application = matchLinkApplication(tenant, peer, record, receipt);
-      const { keyPoolChanged, publicKeysChanged, ...result } = object(
-        application.result,
+    const store = this.store, serverName = this.tenant.serverName;
+    const exactStage = stage;
+    function complete(receipt: TenantLinkReceipt) {
+      return journal.finishTenantStage(
+        exactStage,
+        tenant,
+        receipt,
+        async function projectDevices(application) {
+          const { keyPoolChanged, publicKeysChanged, ...result } = object(
+            application.result,
+          );
+          await tenantChangesCommitted(
+            store,
+            serverName,
+            application.projectionRevision,
+            keyPoolChanged === true,
+            'replica',
+            publicKeysChanged === true,
+          );
+          return result;
+        },
       );
-      await tenantChangesCommitted(
-        this.store,
-        this.tenant.serverName,
-        application.projectionRevision,
-        keyPoolChanged === true,
-        'replica',
-        publicKeysChanged === true,
-      );
-      await journal.complete(peer, stream, record, result);
-      return true;
-    };
+    }
     if (prior) return await complete(prior);
     const server = await this.store.server();
     const unchanged = signingFence(server);

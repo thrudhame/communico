@@ -11,7 +11,6 @@ import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import {
   commitLinkApplication,
-  matchLinkApplication,
   readLinkApplication,
 } from '#engine/tenant/link-applications.ts';
 import { tenantAuthority } from '#engine/tenant/session-authority.ts';
@@ -437,20 +436,23 @@ export class RoamingCuts {
     pairing: string,
   ): Promise<boolean> {
     const peer = this.node ? 'home' : stream.source;
-    const record = await journal.next(peer, stream);
-    if (!record) return false;
+    const stage = await journal.nextTenantStage(peer, stream);
+    if (!stage) return false;
+    const { record } = stage;
     const tenant = await this.store.tenant(this.tenant.serverName);
     const prior = await readLinkApplication(tenant, peer, record);
+    function roamingResult(application: { result: unknown }) {
+      return Promise.resolve(application.result);
+    }
     // Replay only the exact committed result. Current authority governs new
     // semantic effects, not completion of this earlier transaction.
     if (prior) {
-      await journal.complete(
-        peer,
-        stream,
-        record,
-        matchLinkApplication(tenant, peer, record, prior).result,
+      return await journal.finishTenantStage(
+        stage,
+        tenant,
+        prior,
+        roamingResult,
       );
-      return true;
     }
     const server = await this.store.server(), unchanged = signingFence(server);
     const grant = await this.grant(pairing);
@@ -506,13 +508,12 @@ export class RoamingCuts {
         },
       },
     );
-    await journal.complete(
-      peer,
-      stream,
-      record,
-      matchLinkApplication(tenant, peer, record, receipt).result,
+    return await journal.finishTenantStage(
+      stage,
+      tenant,
+      receipt,
+      roamingResult,
     );
-    return true;
   }
 
   /** Distinguish durable receipt from missing wire work. Only the requested

@@ -12,6 +12,7 @@ import type { Conn } from '#engine/store/db.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
 import type { SchemaProvider } from '#engine/store/create.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
+import { openTenant } from '#engine/tenant/index.ts';
 import {
   captureLinkApplication,
   commitLinkApplication,
@@ -131,6 +132,42 @@ for (const phase of ['open', 'close'] as const) {
     await assertRejects(() => Deno.stat(path), Deno.errors.NotFound);
   });
 }
+
+Deno.test('a bound tenant replica stores its exact effect and projection debt together', async function testBoundTenantReplica() {
+  await withReceiptStore('bound-replica-', tenantSchema, async (store) => {
+    const name = 'logical.test';
+    const tenant = await openTenant(store, name, { create: true });
+    const db = await store.tenant(name);
+    const record = {
+      source: 'home',
+      incarnation: 'first',
+      stream: 'domain',
+      sequence: 1,
+      hash: 'original',
+    };
+    await tenant.commitReplicaApplication(
+      'home',
+      record,
+      async function insertFirstUser(tx) {
+        await tx.users.insert('alice', 'Alice');
+        return { operationId: 'first' };
+      },
+    );
+    const receipt = await readLinkApplication(db, 'home', record);
+    assert(receipt);
+    const application = matchLinkApplication(db, 'home', record, receipt);
+    assert(application.projectionRevision > 0);
+    assertEquals(application.result, {
+      result: { operationId: 'first' },
+      changed: false,
+    });
+    await tenant.tx((tx) => tx.users.insert('bob', 'Bob'));
+    assertEquals(await tenant.tx((tx) => tx.users.exists('alice')), true);
+    const replay = await readLinkApplication(db, 'home', record);
+    assert(replay);
+    assertEquals(matchLinkApplication(db, 'home', record, replay), application);
+  });
+});
 
 Deno.test('tenant receipt capability requires exact committed owner evidence', async () => {
   const api = applications as Record<string, unknown>;
