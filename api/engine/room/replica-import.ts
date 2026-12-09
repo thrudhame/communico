@@ -16,6 +16,7 @@ import { openRoom } from './index.ts';
 import { withRoomLock } from './lock.ts';
 import { importReplicaBoundary, importReplicaGenesis } from './replica.ts';
 import {
+  readRoomReplicaApplication,
   recordReplicaPhase,
   type ReplicaPhase,
   replicaPhaseDone,
@@ -51,6 +52,11 @@ export async function importReplicaRoom(
   if (manifest.version !== 1) {
     throw new MatrixError(400, 'M_BAD_JSON', 'replica manifest version');
   }
+  if (
+    input.attempt &&
+    (await readRoomReplicaApplication(store, manifest.roomId, input.attempt))
+      .receipt
+  ) return;
   const roomHandle = () =>
     openRoom(store, manifest.roomId, { admit: input.admit });
   function phase(name: string): ReplicaPhase | undefined {

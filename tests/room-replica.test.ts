@@ -10,6 +10,7 @@ import {
   type ReplicaRoom,
 } from '#engine/room/replica.ts';
 import { openRoom, roomSchema } from '#engine/room/index.ts';
+import { readRoomReplicaApplication } from '#engine/room/replica-applications.ts';
 import { backfill } from '#engine/room/history.ts';
 import { ingestRemote } from '#engine/room/remote.ts';
 import { ingestInTx } from '#engine/room/ingest.ts';
@@ -129,6 +130,58 @@ async function fixture(
     },
   };
 }
+
+Deno.test('direct replica import retries its saved receipt after the stay closes', async function testReplicaReceiptAfterStayClose() {
+  const f = await fixture();
+  const dir = await Deno.makeTempDir({ prefix: 'replica-stay-receipt-' });
+  const destination = await openStore({
+    dir,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  }, { schemas: { room: roomSchema } });
+  try {
+    await importReplicaBoundary(f.store, f.input);
+    const source = await openRoom(f.store, f.source.roomId);
+    const manifest = await exportReplicaRoom(source, f.input.self);
+    const attempt = { stage: 'original import', generation: null };
+    await importReplicaRoom(destination, manifest, { ...f.input, attempt });
+    const { receipt } = await readRoomReplicaApplication(
+      destination,
+      source.id,
+      attempt,
+    );
+    assert(receipt);
+    const replica = await openRoom(destination, source.id);
+    assert(await replica.tx((tx) => tx.segments.openStay()));
+    const kicked = await f.source.addEvent({
+      type: 'm.room.member',
+      state_key: '@alice:logical.test',
+      content: { membership: 'leave' },
+    });
+    await ingestRemote(replica, [kicked], f.input.resident, {
+      ...f.input,
+      fetcher: fakeFetcher({}).fetcher,
+      limits: { waitMs: 0, limit: 100, budgetMs: 1000 },
+      ungroundedMs: 3600000,
+    });
+    assertEquals(await replica.tx((tx) => tx.segments.openStay()), null);
+    const head = await replica.tx((tx) => tx.changes.head());
+    await importReplicaRoom(destination, manifest, { ...f.input, attempt });
+    assertEquals(await replica.tx((tx) => tx.segments.openStay()), null);
+    assertEquals(await replica.tx((tx) => tx.changes.head()), head);
+    assertEquals(
+      (await readRoomReplicaApplication(destination, source.id, attempt))
+        .receipt?.projection,
+      receipt.projection,
+    );
+  } finally {
+    await destination.close();
+    await Deno.remove(dir, { recursive: true });
+    await f.close();
+  }
+});
 
 Deno.test('replica imports the authentic local participation boundary without minting a new join or copying state IDs', async () => {
   const f = await fixture();
