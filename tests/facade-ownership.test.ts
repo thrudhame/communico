@@ -6,6 +6,7 @@ import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { appendRecord, Journal } from '#engine/facade/journal.ts';
 import {
   exportOwnerControl,
+  type OwnerControl,
   OwnerControls,
   publicationIdentity,
 } from '#engine/facade/ownership.ts';
@@ -15,6 +16,7 @@ import {
   LINK_SUPPORTED,
   LinkError,
   OWNER_CONTROL_CAPABILITY,
+  OWNER_REPLACEMENT_CAPABILITY,
 } from '#engine/facade/protocol.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { VerificationUnavailable } from '#engine/facade/signing-authority.ts';
@@ -637,6 +639,95 @@ Deno.test('home selects fresh facade ownership only after retirement', async fun
       () => exportOwnerControl(f.home, f.tenant, f.hp, old.incarnation),
       LinkError,
       'ownership export requires paired home',
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+async function signedDualReaderControl(f: Awaited<ReturnType<typeof fixture>>) {
+  const grant = await f.pairings().active();
+  const edge = grant.body.transcript.body;
+  const home = await publicationIdentity(await f.home.server(), 'home');
+  const body: OwnerControl = {
+    kind: 'owner-control',
+    server: f.tenant.serverName,
+    pairing: edge.context.id,
+    revision: 1,
+    grantRevision: grant.body.revision,
+    policy: 'first-ingress',
+    collision: 'home-wins',
+    nodes: [
+      {
+        node: 'home',
+        incarnation: home.incarnation,
+        lane: { offset: 1, stride: 2 },
+      },
+      {
+        node: edge.context.node,
+        incarnation: edge.incarnation,
+        lane: { offset: 3, stride: 2, last: 5 },
+      },
+    ],
+    required: [OWNER_CONTROL_CAPABILITY, OWNER_REPLACEMENT_CAPABILITY],
+  };
+  return { body, signature: await f.tenant.signer().sign(canonicalJson(body)) };
+}
+
+Deno.test('home refuses to publish a bounded owner control on v1', async function testBoundedOwnerPublication() {
+  const f = await fixture();
+  try {
+    const signed = await signedDualReaderControl(f);
+    const server = await f.home.server();
+    const digest = createHash('sha256').update(canonicalJson(signed.body))
+      .digest('hex');
+    await server.execute('INSERT INTO facade_owner_controls VALUES(?,?,?,?)', [
+      signed.body.pairing,
+      1,
+      digest,
+      canonicalJson(signed),
+    ]);
+    await assertRejects(
+      f.emit,
+      LinkError,
+      'ownership record differs from signed reader',
+    );
+    const journal = new Journal(server, LINK_SUPPORTED);
+    const heads = await journal.heads('edge_a', 'out', {
+      source: 'home',
+      incarnation: signed.body.pairing,
+      stream: 'owner-control',
+    });
+    assertEquals(heads.received.sequence, 0);
+    assertEquals(
+      await (await f.home.tenant(f.tenant.serverName)).tx(tenantAuthority),
+      null,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('facade refuses to activate a bounded owner control on v1', async function testBoundedOwnerActivation() {
+  const f = await fixture();
+  try {
+    const signed = await signedDualReaderControl(f);
+    const record = await f.changed(signed, 'dual-reader-owner-control');
+    const journal = await f.journal();
+    await journal.receive('home', [record]);
+    const owner = await f.owner();
+    await assertRejects(
+      () => owner.apply(journal, record),
+      LinkError,
+      'ownership record differs from signed reader',
+    );
+    assertEquals(
+      await (await f.edge().tenant(f.tenant.serverName)).tx(tenantAuthority),
+      null,
+    );
+    assertEquals(
+      (await journal.heads('home', 'in', record)).applied.sequence,
+      0,
     );
   } finally {
     await f.close();

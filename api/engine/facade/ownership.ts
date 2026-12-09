@@ -162,6 +162,30 @@ function deviceLaneOf(raw: unknown, index: number): DeviceLane {
   return { offset, stride, ...(last === undefined ? {} : { last }) };
 }
 
+function ownerControlReader(
+  nodes: OwnerControl['nodes'],
+  retired?: OwnerControl['retiredEdgeIncarnations'],
+) {
+  return retired || nodes[1].lane.last !== undefined
+    ? OWNER_REPLACEMENT_CAPABILITY
+    : OWNER_CONTROL_CAPABILITY;
+}
+
+function requireOwnerControlReader(body: OwnerControl, version: number) {
+  const reader = ownerControlReader(body.nodes, body.retiredEdgeIncarnations);
+  if (
+    version !== reader.version ||
+    !body.required.some(function advertisesOwnerReader(item) {
+      return item.type === reader.type && item.version === version;
+    })
+  ) {
+    throw new LinkError(
+      'LINK_CAPABILITY_MISMATCH',
+      'ownership record differs from signed reader',
+    );
+  }
+}
+
 function controlOf(raw: unknown): OwnerControl {
   const row = object(raw);
   if (
@@ -197,9 +221,7 @@ function controlOf(raw: unknown): OwnerControl {
   const retired = Object.hasOwn(row, 'retiredEdgeIncarnations')
     ? retiredSourcesOf(row.retiredEdgeIncarnations, nodes[1].incarnation)
     : undefined;
-  const reader = retired || nodes[1].lane.last !== undefined
-    ? OWNER_REPLACEMENT_CAPABILITY
-    : OWNER_CONTROL_CAPABILITY;
+  const reader = ownerControlReader(nodes, retired);
   if (
     !required.some((item) =>
       item.type === reader.type && item.version === reader.version
@@ -420,10 +442,13 @@ async function publishHomeOwnerControl(
         edge.lane;
     }, { admit, readOnly: true });
   }
-  if (history.length || edge.lane.last !== undefined) {
-    body.required = [OWNER_REPLACEMENT_CAPABILITY];
-  }
-  const [home, selected] = (existing?.body ?? body).nodes;
+  body.required = [
+    ownerControlReader(body.nodes, body.retiredEdgeIncarnations),
+  ];
+  const admittedBody = existing?.body ?? body;
+  const version = admittedBody.required[0].version;
+  requireOwnerControlReader(admittedBody, version);
+  const [home, selected] = admittedBody.nodes;
   const authority = {
     node: 'home',
     incarnation: home.incarnation,
@@ -463,7 +488,7 @@ async function publishHomeOwnerControl(
         incarnation: pairing,
         stream: 'owner-control',
         type: 'owner-control',
-        version: signed.body.required[0].version,
+        version,
         operationId: `owner-control:${pairing}:1`,
         payload: signed,
       });
@@ -588,16 +613,7 @@ export class OwnerControls {
     }
     const grant = await this.pairings.active();
     const signed = await this.verified(record.payload, grant);
-    if (
-      !signed.body.required.some(function matchesOwnerReader(reader) {
-        return reader.type === record.type && reader.version === record.version;
-      })
-    ) {
-      throw new LinkError(
-        'LINK_CAPABILITY_MISMATCH',
-        'ownership record differs from signed reader',
-      );
-    }
+    requireOwnerControlReader(signed.body, record.version);
     if (
       record.source !== 'home' || record.incarnation !== signed.body.pairing
     ) mismatch('wrong ownership source');
