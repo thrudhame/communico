@@ -23,6 +23,7 @@ import {
   LINK_SUPPORTED,
   LinkError,
   object,
+  RETAINED_REPLAY_READERS,
   ROAMING_CAPABILITY,
   type Stream,
   text,
@@ -51,6 +52,14 @@ export async function startHomeLinks(
   apply: (peer: string, stream: Stream) => Promise<boolean> = () =>
     Promise.resolve(false),
   managedTlsPolicy?: ManagedTlsPolicy,
+  restoreIngress?: (
+    pairing: string,
+  ) => Pick<
+    ConstructorParameters<typeof HomeIngress>[1],
+    | 'readRetainedIngress'
+    | 'readRetainedDeviceView'
+    | 'readRetainedDeviceRouting'
+  >,
 ) {
   const settings = config().facade;
   const media = new HomeMediaCopies(app.tenant, config().media.root);
@@ -105,7 +114,10 @@ export async function startHomeLinks(
     pairings,
     storeDir: config().store.dir,
   });
-  const readers = LINK_SUPPORTED.filter((entry) =>
+  const readers = [
+    ...LINK_SUPPORTED,
+    ...(restoreIngress ? RETAINED_REPLAY_READERS : []),
+  ].filter((entry) =>
     settings.phase === 'f2' || entry.type !== ROAMING_CAPABILITY.type
   );
   const journal = new Journal(app.server, readers);
@@ -283,12 +295,16 @@ export async function startHomeLinks(
       await exportOwnerControl(app.store, app.tenant, pairings, id);
     }
     const ingress = new HomeIngress(app.server, {
+      ...restoreIngress?.(id),
       peer: node,
       pairing: id,
       pairings,
       transaction: transactionDependencies(app),
       toDevice: (origin, raw, receipt) =>
         toDevice.ingress(origin, raw, receipt, id),
+      routeRetainedDevice: restoreIngress &&
+        ((origin, raw, view, routing) =>
+          toDevice.ingress(origin, raw, undefined, id, view, routing)),
     });
     clients.set(id, client);
     workers.set(
@@ -457,7 +473,8 @@ export async function startHomeLinks(
           tenant: app.tenant,
           pollseconds: settings.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
-          emit: (localpart) => toDevice.export(localpart, id),
+          emit: (localpart) =>
+            toDevice.export(localpart, id, client.retainedReplay),
           changed: () => workers.get(id)?.wake(),
           failed: (error) => failed(node, error),
         }),

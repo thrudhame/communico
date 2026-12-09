@@ -24,7 +24,11 @@ import { tenantSchema } from '#engine/tenant/schema.ts';
 import { auditSnapshot } from './audit.ts';
 import { describePayload } from './manifest.ts';
 import { type RestoreReport, writeRestoreReport } from './report.ts';
-import { unpackRestoreBundle, verifyRestoreBundle } from './restore.ts';
+import {
+  type RestoreBundle,
+  unpackRestoreBundle,
+  verifyRestoreBundle,
+} from './restore.ts';
 import { inventoryArchivePrefix } from './work.ts';
 import { verifiedArchivePayloads } from './archive-payloads.ts';
 
@@ -68,60 +72,11 @@ export async function prepareFacadeLogRestore(
       });
       let report: RestoreReport;
       try {
-        await unpackRestoreBundle(source, settings, unpack);
-        const effective = manifest.deployment.find((file) =>
-          file.node === 'config.effective'
-        )!;
-        const archived = parse(
-          await Deno.readTextFile(
-            join(unpack, 'deployment', basename(effective.path)),
-          ),
-        );
-        if (
-          (archived.server as { role?: unknown } | undefined)?.role !== 'facade'
-        ) {
-          throw new Error('restore source is not a facade archive');
-        }
-        const files = manifest.databases.map((file) => ({
-          kind: file.kind,
-          id: file.id,
-          path: file.path.slice('store/'.length),
-        }));
-        const archivedStore = join(unpack, 'store');
-        const audit = await auditSnapshot(
-          config.store,
-          archivedStore,
-          files,
-          manifest.serverName,
+        const { audit, files, archivedStore } = await auditFacadeArchive(
+          source,
+          settings,
           unpack,
         );
-        const archivedSchemas = new Map(
-          manifest.databases.map((f) => [f.path, f.schemaVersion]),
-        );
-        if (
-          audit.databases.some((f) =>
-            archivedSchemas.get(f.path) !== f.schemaVersion
-          )
-        ) {
-          throw new Error('restore database schema does not match manifest');
-        }
-        if (
-          JSON.stringify(audit.tenants) !== JSON.stringify(manifest.tenants)
-        ) {
-          throw new Error('restore signing identity does not match manifest');
-        }
-        const byMedia = new Set(
-          manifest.media.map((m) => JSON.stringify([m.tenant, m.id, m.path])),
-        );
-        const sizes = new Map(manifest.payloads.map((p) => [p.path, p.size]));
-        if (
-          audit.media.length !== byMedia.size ||
-          audit.media.some((m) =>
-            !byMedia.has(JSON.stringify([m.tenant, m.id, m.path])) ||
-            sizes.get(m.path) !== m.size
-          )
-        ) throw new Error('restore uploaded media inventory mismatch');
-        verifiedArchivePayloads(manifest, audit.archive);
         const { log, entries } = await inspectSnapshot(
           config.store,
           archivedStore,
@@ -249,9 +204,65 @@ export async function prepareFacadeLogRestore(
   );
 }
 
-async function captureArchivePrefix(
+/** Verify both archive consumers against the same physical identities, schema,
+ * retention inventory and media cut before they admit any native facts. */
+export async function auditFacadeArchive(
+  source: RestoreBundle,
+  settings: LoadedConfig,
+  unpack: string,
+) {
+  const { manifest } = source;
+  await unpackRestoreBundle(source, settings, unpack);
+  const effective = manifest.deployment.find((f) =>
+    f.node === 'config.effective'
+  )!;
+  const archived = parse(
+    await Deno.readTextFile(
+      join(unpack, 'deployment', basename(effective.path)),
+    ),
+  );
+  if ((archived.server as { role?: unknown } | undefined)?.role !== 'facade') {
+    throw new Error('restore source is not a facade archive');
+  }
+  const files = manifest.databases.map((file) => ({
+    kind: file.kind,
+    id: file.id,
+    path: file.path.slice('store/'.length),
+  }));
+  const archivedStore = join(unpack, 'store');
+  const audit = await auditSnapshot(
+    settings.config.store,
+    archivedStore,
+    files,
+    manifest.serverName,
+    unpack,
+  );
+  const archivedSchemas = new Map(
+    manifest.databases.map((f) => [f.path, f.schemaVersion]),
+  );
+  if (
+    audit.databases.some((f) => archivedSchemas.get(f.path) !== f.schemaVersion)
+  ) throw new Error('restore database schema does not match manifest');
+  if (JSON.stringify(audit.tenants) !== JSON.stringify(manifest.tenants)) {
+    throw new Error('restore signing identity does not match manifest');
+  }
+  const byMedia = new Set(
+    manifest.media.map((m) => JSON.stringify([m.tenant, m.id, m.path])),
+  );
+  const sizes = new Map(manifest.payloads.map((p) => [p.path, p.size]));
+  if (
+    audit.media.length !== byMedia.size ||
+    audit.media.some((m) =>
+      !byMedia.has(JSON.stringify([m.tenant, m.id, m.path])) ||
+      sizes.get(m.path) !== m.size
+    )
+  ) throw new Error('restore uploaded media inventory mismatch');
+  verifiedArchivePayloads(manifest, audit.archive);
+  return { audit, files, archivedStore };
+}
+
+export async function readFacadeArchiveBinding(
   snapshot: CapturedStore,
-  archiveDigest: string,
   serverName: string,
   tenants: readonly { id: string; keyId: string; publicKey: string }[],
 ) {
@@ -270,6 +281,17 @@ async function captureArchivePrefix(
       'restore facade signing identity does not match archived enrollment',
     );
   }
+  return binding;
+}
+
+async function captureArchivePrefix(
+  snapshot: CapturedStore,
+  archiveDigest: string,
+  serverName: string,
+  tenants: readonly { id: string; keyId: string; publicKey: string }[],
+) {
+  const binding = await readFacadeArchiveBinding(snapshot, serverName, tenants);
+  const server = snapshot.files.find((file) => file.kind === 'server')!;
   const log: LogIdentity = {
     id: crypto.randomUUID(),
     archiveDigest,

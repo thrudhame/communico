@@ -209,7 +209,7 @@ export async function restoreBackup(
   );
 }
 
-type RestoreBundle = { root: string; manifest: Manifest };
+export type RestoreBundle = { root: string; manifest: Manifest };
 
 export async function verifyRestoreBundle(
   bundle: string,

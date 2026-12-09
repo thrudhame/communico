@@ -1,4 +1,38 @@
 import type { CapturedQuery } from '#engine/store/inspect.ts';
+import { localpartOf } from '#engine/ids.ts';
+import { registryDevice } from './session-authority.ts';
+
+/** Empty and not-captured are different. Use the proved account cut and
+ * exact device creation associations, not display IDs or wall time. */
+export async function archivedDeviceView(
+  db: CapturedQuery,
+  user: string,
+): Promise<string[] | null> {
+  const localpart = localpartOf(user);
+  const [captured] = await db.query(
+    'SELECT 1 FROM account_auth_snapshots WHERE localpart=?',
+    [localpart],
+  );
+  if (!captured) return null;
+  const rows = await db.query(
+    "SELECT kind,payload FROM authority_facts WHERE localpart=? AND kind IN ('device','delete','deactivate')",
+    [localpart],
+  );
+  if (rows.some((row) => row.kind === 'deactivate')) return [];
+  const deleted = new Set<string>();
+  const ids = new Set<string>();
+  for (const row of rows) {
+    const fact = JSON.parse(String(row.payload));
+    if (row.kind === 'device') ids.add(fact.deviceId);
+    else deleted.add(fact.target);
+  }
+  const creations = [];
+  for (const id of ids) {
+    const creation = await registryDevice(db, localpart, id);
+    if (creation && !deleted.has(creation.id)) creations.push(creation.id);
+  }
+  return creations.sort();
+}
 import { inventoryRows, scan } from '#engine/backup/checks.ts';
 import { mediaIssuedBy } from '#engine/media.ts';
 import type { ArchiveFact } from '#engine/facade/restore-log.ts';

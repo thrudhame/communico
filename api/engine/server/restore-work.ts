@@ -2,33 +2,60 @@ import { createHash } from 'node:crypto';
 import type { CapturedQuery } from '#engine/store/inspect.ts';
 import { inventoryRows, scan } from '#engine/backup/checks.ts';
 import type { ArchiveFact } from '#engine/facade/restore-log.ts';
+import type { Grant } from '#engine/facade/pairing.ts';
+import { canonicalJson } from '#engine/canonical.ts';
+
+/** The native acceptance, original evidence and already settled children
+ * travel together. Export placement is a locator, not the original fact. */
+export async function readArchivedIngress(
+  db: CapturedQuery,
+  grant: Grant,
+  origin: string,
+  txnId: string,
+): Promise<string | null> {
+  const { context, incarnation } = grant.body.transcript.body;
+  const [row] = await db.query(
+    'SELECT input_hash,evidence_json,ingress_phase,response_json FROM facade_ingress WHERE origin=? AND txn_id=? AND pairing=? AND source=? AND incarnation=? AND revision=?',
+    [origin, txnId, context.id, context.node, incarnation, grant.body.revision],
+  );
+  if (!row) return null;
+  const children = await db.query(
+    'SELECT kind,child_key,result_json FROM facade_ingress_children WHERE origin=? AND txn_id=? ORDER BY kind,child_key',
+    [origin, txnId],
+  );
+  return canonicalJson({ origin, txnId, ...row, children });
+}
 
 /** The mailbox row is the acceptance boundary, even when no outgoing link
  * record had yet been produced. The dispatch row proves an issued fence,
  * unlike a copied delivery projection or a proposed transaction body. */
 export async function archivedServerFacts(
   db: CapturedQuery,
-  pairing: string,
-  source: string,
-  incarnation: string,
+  grant: Grant,
 ): Promise<ArchiveFact[]> {
+  const { context, incarnation } = grant.body.transcript.body;
   const result: ArchiveFact[] = [];
   for await (
     const row of scan(
       db,
       'facade_ingress',
-      'origin,txn_id,evidence_json',
-      'pairing=? AND source=? AND incarnation=?',
-      [pairing, source, incarnation],
+      'origin,txn_id',
+      'pairing=? AND source=? AND incarnation=? AND revision=?',
+      [context.id, context.node, incarnation, grant.body.revision],
     )
   ) {
-    const key = [String(row.origin), String(row.txn_id)];
+    const origin = String(row.origin), txnId = String(row.txn_id);
+    const key = [origin, txnId];
+    const bytes = await readArchivedIngress(db, grant, origin, txnId);
+    if (bytes === null) {
+      throw new Error('archived ingress acceptance disappeared');
+    }
     result.push({
       id: 'ingress:' + JSON.stringify(key),
       family: 'ingress',
       resource: key[0],
       key: ['facade_ingress', ...key],
-      bytes: String(row.evidence_json),
+      bytes,
     });
   }
   for await (
@@ -37,7 +64,7 @@ export async function archivedServerFacts(
       'facade_egress',
       'destination,txn_id,body,mode,fence',
       'pairing=?',
-      [pairing],
+      [context.id],
     )
   ) {
     const key = [String(row.destination), String(row.txn_id)];

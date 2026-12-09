@@ -142,6 +142,12 @@ export async function loadArchiveFile<T>(
 
 export type StoredReplayEntry = ArchiveInput & { result: ReplayResult | null };
 
+export type ArchiveClaim = {
+  archive: string;
+  retired: string;
+  oldBinding: string;
+};
+
 export async function restoredReplayEntries(
   db: CapturedQuery,
 ): Promise<StoredReplayEntry[]> {
@@ -284,5 +290,14 @@ CREATE TABLE facade_restore_entries(
   digest TEXT NOT NULL,
   dependencies_json TEXT NOT NULL,
   result_json TEXT
+);
+`;
+
+export const RESTORE_BINDINGS_SQL = `
+CREATE TABLE facade_restore_bindings(
+  replacement TEXT PRIMARY KEY,
+  archive TEXT NOT NULL,
+  retired TEXT NOT NULL,
+  old_binding TEXT NOT NULL
 );
 `;

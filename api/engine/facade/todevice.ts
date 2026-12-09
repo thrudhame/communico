@@ -13,8 +13,11 @@ import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import {
+  type ArchiveDeviceView,
+  type ArchivedIngressRouting,
   captureIngressToDevice,
   captureToDeviceOperations,
+  completeArchivedIngressRouting,
   completeIngressToDevice,
   importToDeviceOperation,
   type ToDeviceIngressReceipt,
@@ -43,7 +46,14 @@ import type { NodeIdentity } from './identity.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
-import { integer, LinkError, object, type Stream, text } from './protocol.ts';
+import {
+  integer,
+  LinkError,
+  object,
+  RETAINED_TO_DEVICE_CAPABILITY,
+  type Stream,
+  text,
+} from './protocol.ts';
 import { signingFence } from './signing-authority.ts';
 import { receiveMessages } from '#engine/tenant/todevice.ts';
 
@@ -77,6 +87,10 @@ function viewOf(raw: unknown): ToDeviceView {
     view.operation.incarnation !== view.incarnation
   ) mismatch('to-device operation differs from signed source or account');
   return view;
+}
+
+function retainedDeviceRoute(operation: ToDeviceOperation): boolean {
+  return operation.kind === 'route' && operation.value.creations !== undefined;
 }
 
 function operationId(view: ToDeviceView) {
@@ -186,6 +200,8 @@ export class ToDeviceOperations {
     raw: unknown,
     receipt?: ToDeviceIngressReceipt,
     pairing?: string,
+    archived?: ArchiveDeviceView,
+    originalRouting?: ArchivedIngressRouting,
   ) {
     const input = decodeToDevice(origin, this.tenant.serverName, raw);
     const grant = await this.binding(pairing),
@@ -242,7 +258,20 @@ export class ToDeviceOperations {
         );
         // Completion witnesses do not replace the tenant's input/manifest
         // validation. Replays still pass the original admission owner first.
-        if (receipt) {
+        let retainedReceipt: ToDeviceIngressReceipt | undefined;
+        if (originalRouting && archived) {
+          retainedReceipt = await completeArchivedIngressRouting(
+            conn,
+            origin,
+            input.id,
+            input.sender,
+            input.type,
+            context.server,
+            input.messages,
+            originalRouting,
+            archived,
+          );
+        } else if (receipt) {
           await completeIngressToDevice(
             conn,
             origin,
@@ -268,6 +297,8 @@ export class ToDeviceOperations {
               context.server,
               input.messages,
               config().e2ee,
+              undefined,
+              archived,
             );
           }
         }
@@ -286,7 +317,7 @@ export class ToDeviceOperations {
             ),
           ),
           async () => {
-            const result = receipt ??
+            const result = retainedReceipt ?? receipt ??
               await captureIngressToDevice(
                 conn,
                 origin,
@@ -324,7 +355,7 @@ export class ToDeviceOperations {
     return application.result.receipt;
   }
 
-  async export(localpart: string, pairing?: string) {
+  async export(localpart: string, pairing?: string, retainedReader = false) {
     const grant = await this.binding(pairing),
       context = grant.body.transcript.body.context;
     const server = await this.store.server();
@@ -420,6 +451,10 @@ export class ToDeviceOperations {
     }
     const records = [];
     for (const operation of application.result.operations) {
+      const retained = retainedDeviceRoute(operation);
+      // A reader without the retained contract must not expand even an empty
+      // archived selector; keep the entire source suffix for an exact retry.
+      if (retained && !retainedReader) break;
       const view = viewOf({ ...binding, kind: 'to-device', operation });
       const signed = {
         body: view,
@@ -441,7 +476,7 @@ export class ToDeviceOperations {
           incarnation: this.node ? view.incarnation : context.id,
           stream: streamName(localpart, view.server),
           type: 'to-device',
-          version: 1,
+          version: retained ? RETAINED_TO_DEVICE_CAPABILITY.version : 1,
           operationId: operationId(view),
           payload: signed,
         });
@@ -469,13 +504,25 @@ export class ToDeviceOperations {
     const stage = await journal.nextTenantStage(peer, stream);
     if (!stage) return false;
     const { record } = stage;
-    if (record.type !== 'to-device' || record.version !== 1) {
+    if (
+      record.type !== 'to-device' ||
+      ![1, RETAINED_TO_DEVICE_CAPABILITY.version].includes(record.version)
+    ) {
       throw new LinkError(
         'LINK_CAPABILITY_MISMATCH',
         'not to-device operation',
       );
     }
     const signed = object(record.payload), view = viewOf(signed.body);
+    if (
+      retainedDeviceRoute(view.operation) !==
+        (record.version === RETAINED_TO_DEVICE_CAPABILITY.version)
+    ) {
+      throw new LinkError(
+        'LINK_CAPABILITY_MISMATCH',
+        'retained device route differs from reader',
+      );
+    }
     if (
       view.server !== this.tenant.serverName ||
       (!this.node && view.pairing !== pairing)

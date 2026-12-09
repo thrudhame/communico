@@ -50,6 +50,7 @@ import {
   isRoamingStream,
   LINK_SUPPORTED,
   LinkError,
+  RETAINED_REPLAY_READERS,
   ROAMING_CAPABILITY,
 } from './protocol.ts';
 import { RoamingCuts } from './roaming.ts';
@@ -114,6 +115,7 @@ export async function openFacadeRuntime(
   apply: (journal: Journal, stream: Stream) => Promise<boolean> = () =>
     Promise.resolve(false),
   managedTlsPolicy?: ManagedTlsPolicy,
+  retainedReplay = false,
 ) {
   const settings = config().facade;
   const caps = capabilities(config().server.role, settings.phase);
@@ -210,9 +212,10 @@ export async function openFacadeRuntime(
   const { binding, server, mediaCache, homeAddresses } = prepared;
   const journal = new Journal(
     server,
-    LINK_SUPPORTED.filter((entry) =>
-      settings.phase === 'f2' || entry.type !== ROAMING_CAPABILITY.type
-    ),
+    [...LINK_SUPPORTED, ...(retainedReplay ? RETAINED_REPLAY_READERS : [])]
+      .filter((entry) =>
+        settings.phase === 'f2' || entry.type !== ROAMING_CAPABILITY.type
+      ),
     (peer, stream) =>
       peer === 'home' && stream.source === 'home'
         ? readiness.receiving(stream.incarnation, stream.stream)

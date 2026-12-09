@@ -59,12 +59,20 @@ export type ToDeviceRoute = {
   sender: string;
   type: string;
   selectors: { id: string; content: Json }[];
+  /** Only a retained request carries an exact archive/live creation cut. */
+  creations?: string[];
 };
+export type ArchiveDeviceView = ReadonlyMap<string, readonly string[] | null>;
 export type ToDeviceIngressReceipt = {
   policy: 'legacy' | 'routed';
   messageId: string;
   messageHash: string;
   routes: ToDeviceRoute[];
+  outcomes?: ToDeviceOperation[];
+};
+export type ArchivedIngressRouting = {
+  receipt: ToDeviceIngressReceipt;
+  outcomes: ToDeviceOperation[];
 };
 export type ToDeviceTarget = {
   targetId: string;
@@ -195,7 +203,7 @@ export async function checkToDeviceReplay(
 /** A mailbox child references the exact semantic routes committed by the
  * receiving registry. A partial import is not a new expansion authority. */
 export async function captureIngressToDevice(
-  conn: Conn,
+  conn: Pick<Conn, 'query'>,
   origin: string,
   id: string,
   sender: string,
@@ -244,6 +252,147 @@ export async function captureIngressToDevice(
     }
   }
   return receipt;
+}
+
+async function routeOutcomes(conn: Pick<Conn, 'query'>, route: ToDeviceRoute) {
+  return (await conn.query(
+    "SELECT payload_json FROM to_device_operations WHERE source=? AND incarnation=? AND localpart=? AND kind<>'route' AND json_extract(payload_json,'$.value.routeId')=? ORDER BY sequence",
+    [route.owner, route.ownerIncarnation, route.localpart, route.routeId],
+  )).map((row) => JSON.parse(String(row.payload_json)) as ToDeviceOperation);
+}
+
+/** An archived admission is distinct from an unevaluated envelope, including
+ * when the server mailbox has not yet recorded its independently saved child. */
+export async function archivedIngressRouting(
+  conn: Pick<Conn, 'query'>,
+  predecessor: { node: string; incarnation: string },
+  origin: string,
+  id: string,
+  sender: string,
+  type: string,
+  server: string,
+  messages: Message[],
+): Promise<ArchivedIngressRouting | null> {
+  const [admission] = await conn.query(
+    "SELECT 1 FROM to_device_admissions WHERE kind='federation' AND origin=? AND message_id=?",
+    [origin, id],
+  );
+  if (!admission) return null;
+  const identity = await tenantAuthority(conn);
+  if (
+    identity?.node !== predecessor.node ||
+    identity.incarnation !== predecessor.incarnation
+  ) collision();
+  const receipt = await captureIngressToDevice(
+    conn,
+    origin,
+    id,
+    sender,
+    type,
+    server,
+    messages,
+  );
+  const outcomes: ToDeviceOperation[] = [];
+  for (const route of receipt.routes) {
+    if (
+      route.owner === 'home'
+        ? route.ownerIncarnation !== identity.homeIncarnation
+        : route.owner !== identity.node ||
+          route.ownerIncarnation !== identity.incarnation
+    ) collision();
+    const facts = await routeOutcomes(conn, route);
+    if (
+      route.owner !== 'home' && !facts.some((fact) => fact.kind === 'expansion')
+    ) {
+      pending('original facade expansion');
+    }
+    outcomes.push(...facts);
+  }
+  return { receipt, outcomes };
+}
+
+/** The original facade's outcomes are evidence, not new delivery work. Only
+ * the existing home route may run its first expansion, in this transaction. */
+export async function completeArchivedIngressRouting(
+  conn: Conn,
+  origin: string,
+  id: string,
+  sender: string,
+  type: string,
+  server: string,
+  messages: Message[],
+  proof: ArchivedIngressRouting,
+  archive: ArchiveDeviceView,
+): Promise<ToDeviceIngressReceipt> {
+  const { receipt, outcomes } = proof;
+  validateIngressToDevice(origin, id, sender, type, server, messages, receipt);
+  const identity = await tenantAuthority(conn);
+  if (!identity || identity.node !== 'home') pending('home owner authority');
+  if (receipt.policy !== 'routed') collision();
+  const admission = await admit(
+    conn,
+    { kind: 'federation', origin, id },
+    receipt.messageHash,
+    'routed',
+  );
+  if (admission.policy === 'legacy') return { ...receipt, outcomes };
+  const results: ToDeviceOperation[] = [];
+  for (const route of receipt.routes) {
+    const archived = outcomes.filter((fact) =>
+      fact.value.routeId === route.routeId
+    );
+    if (route.owner !== 'home') {
+      // Do not install this selector as a route of the current facade writer.
+      results.push(...archived);
+      continue;
+    }
+    if (route.ownerIncarnation !== identity.incarnation) collision();
+    const encoded = canonicalJson(route);
+    const [held] = await conn.query(
+      'SELECT payload_json,expanded FROM to_device_routes WHERE route_id=?',
+      [route.routeId],
+    );
+    if (held && held.payload_json !== encoded) collision();
+    if (Number(held?.expanded) !== 1) {
+      if (archived.some((fact) => fact.kind === 'expansion')) {
+        pending('original home expansion');
+      }
+      if (!held) {
+        await conn.execute('INSERT INTO to_device_routes VALUES(?,?,?,0)', [
+          route.routeId,
+          route.localpart,
+          encoded,
+        ]);
+      }
+      const constrained = {
+        ...route,
+        creations: await intersectDeviceCreations(
+          conn,
+          route.recipient,
+          archive,
+        ),
+      };
+      // Publish the constrained recipe before its expansion on the home
+      // source. The native route still has the original selector and ID.
+      await appendOperation(conn, identity, route.localpart, {
+        kind: 'route',
+        value: constrained,
+      });
+      await expandRoute(conn, identity, constrained);
+    }
+    const current = await routeOutcomes(conn, route);
+    if (
+      archived.some((fact) =>
+        !current.some((held) => canonicalJson(held) === canonicalJson(fact))
+      )
+    ) collision();
+    results.push(...current);
+  }
+  await conn.execute(
+    'INSERT INTO inbound_to_device VALUES(?,?) ON CONFLICT(origin,message_id) DO NOTHING',
+    [origin, id],
+  );
+  return { ...receipt, outcomes: results };
 }
 
 /** Home validates the frozen manifest against original authenticated input.
@@ -465,6 +614,7 @@ async function expandRoute(
           !creation || creation.node !== identity.node ||
           creation.incarnation !== identity.incarnation
         ) continue;
+        if (route.creations && !route.creations.includes(creation.id)) continue;
         if (
           (await conn.query(
             "SELECT 1 FROM authority_facts WHERE localpart=? AND kind='delete' AND json_extract(payload,'$.target')=?",
@@ -536,6 +686,7 @@ export async function routeToDeviceMessages(
   limits: KeyLimits,
   sourceLocalpart?: string,
   policy?: 'legacy',
+  archived?: ArchiveDeviceView,
 ): Promise<boolean> {
   const identity = await tenantAuthority(conn);
   const admissionHash = toDeviceMessageHash(sender, type, server, messages);
@@ -590,6 +741,8 @@ export async function routeToDeviceMessages(
   }
   for (const [recipient, selected] of users) {
     const localpart = sourceLocalpart ?? localpartOf(recipient);
+    const eligible = archived &&
+      await intersectDeviceCreations(conn, recipient, archived);
     for (
       const owner of [
         { node: 'home', incarnation: identity.homeIncarnation },
@@ -608,6 +761,7 @@ export async function routeToDeviceMessages(
         type,
         selectors: selected.map(({ id, content }) => ({ id, content }))
           .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+        ...(eligible ? { creations: eligible } : {}),
       };
       const encoded = canonicalJson(route);
       const [held] = await conn.query(
@@ -631,6 +785,33 @@ export async function routeToDeviceMessages(
     }
   }
   return true;
+}
+
+async function intersectDeviceCreations(
+  conn: Conn,
+  recipient: string,
+  archive: ArchiveDeviceView,
+): Promise<string[]> {
+  const prior = archive.get(recipient);
+  if (!prior?.length) return [];
+  const localpart = localpartOf(recipient);
+  const [user] = await conn.query(
+    'SELECT deactivated FROM users WHERE localpart=?',
+    [localpart],
+  );
+  if (!user || Number(user.deactivated) !== 0) return [];
+  const archived = new Set(prior);
+  const current = new Set<string>();
+  for (const device of await devicesOfUser(conn, localpart)) {
+    const creation = await registryDevice(conn, localpart, device.device_id);
+    if (!creation || !archived.has(creation.id)) continue;
+    const [mapping] = await conn.query(
+      'SELECT incarnation FROM authority_devices WHERE localpart=? AND device_id=? AND generation=?',
+      [localpart, device.device_id, device.generation],
+    );
+    if (mapping?.incarnation === creation.id) current.add(creation.id);
+  }
+  return [...current].sort();
 }
 
 export async function captureToDeviceOperations(
@@ -812,6 +993,14 @@ function operationOf(raw: unknown, server: string): ToDeviceOperation {
     if (new Set(selectors.map(({ id }) => id)).size !== selectors.length) {
       collision();
     }
+    if (
+      input.creations !== undefined && (
+        origin.kind !== 'federation' || !Array.isArray(input.creations) ||
+        input.creations.some((item) => typeof item !== 'string') ||
+        canonicalJson(input.creations) !==
+          canonicalJson([...new Set(input.creations)].sort())
+      )
+    ) collision();
     const value: ToDeviceRoute = {
       routeId: requiredText(input.routeId),
       origin: {
@@ -827,6 +1016,9 @@ function operationOf(raw: unknown, server: string): ToDeviceOperation {
       sender: requiredText(input.sender),
       type: requiredText(input.type),
       selectors,
+      ...(Array.isArray(input.creations)
+        ? { creations: input.creations as string[] }
+        : {}),
     };
     if (
       !/^[a-f0-9]{64}$/.test(value.admissionHash) ||

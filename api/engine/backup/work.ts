@@ -51,11 +51,24 @@ export async function inventoryArchivePrefix(
       for (
         const fact of await snapshot.read(
           file,
-          (db) =>
-            archivedServerFacts(db, context.id, context.node, incarnation),
+          (db) => archivedServerFacts(db, grant),
         )
       ) {
-        result.push(archiveInput(archive, 'store/' + file.path, fact));
+        const tenant = fact.family === 'ingress' && snapshot.files.find(
+          (file) => file.kind === 'tenants' && file.id === context.server,
+        );
+        result.push(
+          archiveInput(
+            archive,
+            'store/' + file.path,
+            tenant
+              ? {
+                ...fact,
+                files: [...(fact.files ?? []), 'store/' + tenant.path],
+              }
+              : fact,
+          ),
+        );
       }
     }
   }

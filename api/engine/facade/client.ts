@@ -33,9 +33,11 @@ import {
   negotiate,
   object,
   recordOf,
+  RETAINED_REPLAY_READERS,
   ROAMING_CAPABILITY,
   type Stream,
   streamOf,
+  supportsRetainedReplay,
   supportsRoaming,
   text,
 } from './protocol.ts';
@@ -145,6 +147,7 @@ export class JournalClient {
   #domainReaderVersion?: DomainReaderVersion;
   #deviceFallback = false;
   #egressNeverGranted = false;
+  #retainedReplay = false;
   #managedTls?: TlsProfile;
 
   get egressNeverGranted(): boolean {
@@ -153,6 +156,10 @@ export class JournalClient {
 
   get deviceFallback(): boolean {
     return this.#deviceFallback;
+  }
+
+  get retainedReplay(): boolean {
+    return this.#retainedReplay;
   }
 
   get domainReaderVersion(): DomainReaderVersion | undefined {
@@ -187,11 +194,13 @@ export class JournalClient {
   // A link-wide envelope is shared with strict subprotocols (such as managed
   // TLS). Optional journal negotiation belongs only on journal exchanges.
   private journalEnvelope() {
+    const supported = [
+      ...(supportsRoaming(this.readers) ? [ROAMING_CAPABILITY] : []),
+      ...(supportsRetainedReplay(this.readers) ? RETAINED_REPLAY_READERS : []),
+    ];
     return {
       ...this.envelope(),
-      ...(supportsRoaming(this.readers)
-        ? { supported: [ROAMING_CAPABILITY] }
-        : {}),
+      ...(supported.length ? { supported } : {}),
     };
   }
 
@@ -387,6 +396,8 @@ export class JournalClient {
       return { type: text(entry.type), version: integer(entry.version, 1) };
     });
     const roaming = supportsRoaming(this.readers) && supportsRoaming(readers);
+    this.#retainedReplay = supportsRetainedReplay(this.readers) &&
+      supportsRetainedReplay(readers);
     // A rolled-back listener may enumerate retained optional journals. Do
     // not let an unavailable reader disable unrelated authenticated streams.
     const negotiatedHeads = (raw: unknown, home: boolean) =>

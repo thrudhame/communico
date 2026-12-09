@@ -259,6 +259,7 @@ export const tableContracts = {
       'facade_restore_log',
       'facade_restore_entries',
       'facade_restore_archive_files',
+      'facade_restore_bindings',
       'facade_node',
       'facade_streams',
       'facade_records',

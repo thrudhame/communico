@@ -733,6 +733,32 @@ export class Pairings {
     return new SelectedBinding('home', connection.grant, this.db);
   }
 
+  /** Called on the home server connection that will install the immutable
+   * archive binding. Retirement establishes lineage, not archive admission. */
+  async checkArchiveReplacement(conn: Conn, grant: Grant, replacement: string) {
+    const origin = grant.body.transcript.body;
+    const prior = await entry(conn, origin.context.id);
+    const fresh = await entry(conn, replacement);
+    const current = fresh.grant?.body.transcript.body;
+    if (
+      this.node || prior.side !== 'home' || fresh.side !== 'home' ||
+      prior.state !== 'revoked' || !prior.revocation || !prior.receipt ||
+      !equal(prior.grant, grant) || !equal(origin.context.home, this.key) ||
+      fresh.state !== 'paired' || !fresh.receipt || !current ||
+      !equal(fresh.context.home, this.key) ||
+      fresh.context.node !== origin.context.node ||
+      fresh.context.server !== origin.context.server ||
+      fresh.revision <= prior.revision ||
+      current.incarnation === origin.incarnation ||
+      equal(current.key, origin.key)
+    ) refused('archive requires its signed retirement and fresh replacement');
+    return {
+      retired: prior.id,
+      fingerprint: hash(grant),
+      replacement,
+    };
+  }
+
   async revoke(id: string, now = Date.now()): Promise<Revocation> {
     if (this.node) refused('facade cannot revoke home authority');
     const reserved = await changeSigningAuthority(

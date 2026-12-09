@@ -76,7 +76,7 @@ function invalid(soft = false): never {
   });
 }
 export async function tenantAuthority(
-  conn: Conn,
+  conn: Pick<Conn, 'query'>,
 ): Promise<AuthorityIdentity | null> {
   const [row] = await conn.query(
     'SELECT * FROM tenant_authority WHERE singleton=1',
@@ -230,7 +230,7 @@ async function append(
 }
 
 export async function registryDevice(
-  conn: Conn,
+  conn: Pick<Conn, 'query'>,
   localpart: string,
   deviceId: string,
 ): Promise<AuthorityFact | null> {

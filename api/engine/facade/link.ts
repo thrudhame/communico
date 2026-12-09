@@ -20,9 +20,11 @@ import {
   negotiate,
   object,
   recordOf,
+  RETAINED_REPLAY_READERS,
   ROAMING_CAPABILITY,
   type Stream,
   streamOf,
+  supportsRetainedReplay,
   supportsRoaming,
   text,
 } from './protocol.ts';
@@ -417,6 +419,8 @@ export function linkHandler(options: {
     const journal = options.journal;
     const roaming = supportsRoaming(journal.supported) &&
       supportsRoaming(body.supported);
+    const retainedReplay = supportsRetainedReplay(journal.supported) &&
+      supportsRetainedReplay(body.supported);
     const checkedStream = (
       raw: unknown,
       source: string,
@@ -497,6 +501,10 @@ export function linkHandler(options: {
           (entry.type !== MEDIA_WANTS_CAPABILITY.type ||
             options.mediaWants?.() !== undefined) &&
           (entry.type !== ROAMING_CAPABILITY.type || roaming) &&
+          (retainedReplay ||
+            !RETAINED_REPLAY_READERS.some((reader) =>
+              reader.type === entry.type && reader.version === entry.version
+            )) &&
           entry.type !== MANAGED_TLS_CAPABILITY.type
         ).concat(tls ? [MANAGED_TLS_CAPABILITY] : []),
         ...(tls && { managedTls: tls }),

@@ -1,15 +1,47 @@
-import { assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects } from '@std/assert';
 import { join } from '@std/path';
 import { createBackup } from '#engine/backup/bundle.ts';
 import { prepareFacadeLogRestore } from '#engine/backup/facade-archive.ts';
+import {
+  bindReplacementArchive,
+  readBoundArchiveOwner,
+  readBoundIngressRouting,
+} from '#engine/backup/home-archive.ts';
 import { describePayload, readManifest } from '#engine/backup/manifest.ts';
 import { restoreArchiveRoot } from '#engine/store/restore-archive.ts';
 import { assertRestoreReport } from '#engine/backup/report.ts';
 import { type LoadedConfig, loadedConfig } from '#engine/config.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
-import { Pairings } from '#engine/facade/pairing.ts';
-import { LINK_CAPABILITIES } from '#engine/facade/protocol.ts';
+import { archivedFacadeBinding, Pairings } from '#engine/facade/pairing.ts';
+import { Mailbox } from '#engine/facade/mailbox.ts';
+import { HomeIngress } from '#engine/facade/drain.ts';
+import { Journal } from '#engine/facade/journal.ts';
 import {
+  AccountSnapshots,
+  exportAccountAuth,
+} from '#engine/facade/accounts.ts';
+import { exportOwnerControl, OwnerControls } from '#engine/facade/ownership.ts';
+import { bindRole } from '#engine/facade/role.ts';
+import { ToDeviceOperations } from '#engine/facade/todevice.ts';
+import { keyStore } from '#engine/federation/keys.ts';
+import { eduEnvelope } from '#engine/federation/peer-json.ts';
+import { captureRequestEvidence } from '#engine/federation/request-evidence.ts';
+import { requestCanonical } from '#engine/federation/request-signature.ts';
+import { readArchivedIngress } from '#engine/server/restore-work.ts';
+import { signJson } from '#engine/signing-primitives.js';
+import { directOnly, makeDoc } from './federation/doc-helper.ts';
+import {
+  fakeFetcher,
+  fakeKeyResolver,
+  makeRemoteServer,
+} from './fixtures/remote.ts';
+import {
+  LINK_CAPABILITIES,
+  LINK_SUPPORTED,
+  RETAINED_INGRESS_CAPABILITY,
+} from '#engine/facade/protocol.ts';
+import {
+  type ArchiveClaim,
   loadArchiveFile,
   nextReplayBatch,
   recordRestoreResult,
@@ -21,10 +53,13 @@ import {
 import { createRoom } from '#engine/room/create.ts';
 import { roomSchema } from '#engine/room/schema.ts';
 import { serverSchema } from '#engine/server/schema.ts';
-import { openStore } from '#engine/store/index.ts';
+import { openStore, type Store } from '#engine/store/index.ts';
 import { inspectSnapshot } from '#engine/store/inspect.ts';
+import { keyFor } from '#engine/store/layout.ts';
 import { openTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
+import { deleteDevices, upsertDevice } from '#engine/tenant/devices.ts';
+import { archivedDeviceView } from '#engine/tenant/restore-work.ts';
 
 async function enrollArchiveFixture(
   home: Pairings,
@@ -53,6 +88,596 @@ async function enrollArchiveFixture(
   );
   return input.id;
 }
+
+Deno.test('restore log: surviving home binds one verified archive to its replacement', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
+  const base = loadedConfig();
+  const self = 'retained-archive.test', slot = 'retained_edge';
+  const schemas = {
+    room: roomSchema,
+    tenant: tenantSchema,
+    server: serverSchema,
+  };
+  function settings(role: 'home' | 'facade', name: string): LoadedConfig {
+    return {
+      ...base,
+      configPath: null,
+      config: {
+        ...base.config,
+        server: { ...base.config.server, name: self, role },
+        facade: {
+          ...base.config.facade,
+          nodeid: slot,
+          linkcert: '',
+          linkkey: '',
+          linkcacerts: [],
+          pairfile: '',
+        },
+        federation: {
+          ...base.config.federation,
+          enabled: false,
+          cert: '',
+          key: '',
+        },
+        store: { ...base.config.store, dir: join(root, name) },
+        media: { ...base.config.media, root: join(root, name + '-media') },
+      },
+    };
+  }
+  const homeSettings = settings('home', 'home');
+  const edgeSettings = settings('facade', 'edge');
+  const freshSettings = settings('facade', 'fresh');
+  const bundle = join(root, 'backup');
+  const otherBundle = join(root, 'other-backup');
+  const stores: Store[] = [];
+  async function fixtureStore(config: LoadedConfig) {
+    const store = await openStore(config.config.store, { schemas });
+    stores.push(store);
+    return store;
+  }
+  try {
+    const home = await fixtureStore(homeSettings);
+    const edge = await fixtureStore(edgeSettings);
+    const fresh = await fixtureStore(freshSettings);
+    await bindRole(home, { role: 'home', server: self, node: '' });
+    await bindRole(edge, { role: 'facade', server: self, node: slot });
+    await bindRole(fresh, { role: 'facade', server: self, node: slot });
+    const tenant = await openTenant(home, self, { create: true });
+    await tenant.tx(async (tx) => {
+      await tx.users.insert('alice', 'Alice');
+      await tx.users.insert('bob', 'Bob');
+    });
+    for (const id of ['KEEP', 'DELETE', 'RECREATE']) {
+      await upsertDevice(tenant, 'alice', id);
+    }
+    const hp = new Pairings(
+      await home.server(),
+      tenant.signer(),
+      tenant.publicB64,
+      'a'.repeat(64),
+    );
+    const oldNode = await initializeNode(await edge.server(), self, slot);
+    const fp = new Pairings(
+      await edge.server(),
+      oldNode.signer(),
+      oldNode.publicKey,
+      'b'.repeat(64),
+      oldNode,
+    );
+    const retired = await enrollArchiveFixture(hp, fp, slot);
+    const oldTenant = await enrolledTenant(edge, fp, self, slot);
+    const oldJournal = new Journal(await edge.server(), LINK_SUPPORTED);
+    const owners = new OwnerControls(
+      await edge.server(),
+      await edge.tenant(self),
+      fp,
+      oldNode,
+    );
+    const control = await exportOwnerControl(home, tenant, hp, retired);
+    await oldJournal.receive('home', [control]);
+    await owners.apply(oldJournal, control);
+    const auth = await exportAccountAuth(
+      home,
+      tenant,
+      hp,
+      retired,
+      'alice',
+      false,
+    );
+    await oldJournal.receive('home', [auth]);
+    await new AccountSnapshots(edge, oldTenant, fp, owners).apply(
+      oldJournal,
+      auth,
+    );
+    const origin = await makeRemoteServer('original.test');
+    const txnId = 'admitted-not-exported';
+    const edgeDB = await edge.server();
+    const keys = keyStore(edgeDB, { deps: directOnly(await makeDoc(origin)) });
+    const signedEvidence = async function signedEvidence(
+      id: string,
+      edus: unknown[],
+    ) {
+      const request = {
+        method: 'PUT',
+        uri: '/_matrix/federation/v1/send/' + id,
+        authorization: '',
+        body: new TextEncoder().encode(JSON.stringify({
+          origin: origin.name,
+          origin_server_ts: 1,
+          pdus: [],
+          edus,
+        })),
+      };
+      const signed = JSON.parse(requestCanonical(self, request, origin.name));
+      await signJson(signed, origin.name, origin.keyId, origin.kp.privateKey);
+      request.authorization =
+        `X-Matrix origin="${origin.name}",destination="${self}",key="${origin.keyId}",sig="${
+          signed.signatures[origin.name][origin.keyId]
+        }"`;
+      return await captureRequestEvidence(keys, self, request, {
+        origin: origin.name,
+        keyId: origin.keyId,
+        publicKey: await keys.getVerifyKey(
+          origin.name,
+          origin.keyId,
+          Date.now(),
+          'request',
+        ),
+      });
+    };
+    const mailbox = new Mailbox(edgeDB, {
+      self,
+      node: oldNode,
+      pairings: fp,
+      phase: 'f2',
+      transaction: {
+        self,
+        store: edge,
+        keys: fakeKeyResolver(origin),
+        fetcher: fakeFetcher({}).fetcher,
+        edus: { dispatch: () => Promise.resolve() },
+      },
+      scopeState: () => Promise.resolve('ready'),
+      acceptEdu: () =>
+        Promise.reject(new Error('an admission must not dispatch a child')),
+      changed() {},
+    });
+    await mailbox.stage(
+      txnId,
+      await signedEvidence(txnId, [{
+        edu_type: 'm.test',
+        content: { retained: true },
+      }]),
+    );
+    const wildcard = function wildcard(id: string, user: string) {
+      return {
+        edu_type: 'm.direct_to_device',
+        content: {
+          sender: '@peer:' + origin.name,
+          type: 'm.room.encrypted',
+          message_id: id,
+          messages: { ['@' + user + ':' + self]: { '*': { ciphertext: id } } },
+        },
+      };
+    };
+    for (
+      const [id, user] of [['first-wildcard', 'alice'], ['no-view', 'bob'], [
+        'next-wildcard',
+        'alice',
+      ]]
+    ) {
+      await mailbox.stage(id, await signedEvidence(id, [wildcard(id, user)]));
+    }
+    const lostChildId = 'tenant-committed-child-lost';
+    const lostChildEdu = wildcard(lostChildId, 'alice');
+    await mailbox.stage(
+      lostChildId,
+      await signedEvidence(lostChildId, [lostChildEdu]),
+    );
+    // Same tenant commit that Mailbox.process uses before its server child.
+    const savedTenantReceipt = await new ToDeviceOperations(
+      edge,
+      oldTenant,
+      fp,
+      oldNode,
+    )
+      .ingress(origin.name, lostChildEdu.content);
+    assertEquals(savedTenantReceipt.routes.length, 2);
+    assertEquals(savedTenantReceipt.routes.map((route) => route.creations), [
+      undefined,
+      undefined,
+    ]);
+    const oldTenantDB = await edge.tenant(self);
+    const [homeRoute] = savedTenantReceipt.routes.filter((route) =>
+      route.owner === 'home'
+    );
+    const [edgeRoute] = savedTenantReceipt.routes.filter((route) =>
+      route.owner === slot
+    );
+    assertEquals(
+      await oldTenantDB.query(
+        'SELECT expanded FROM to_device_routes WHERE route_id=?',
+        [homeRoute.routeId],
+      ),
+      [{ expanded: 0 }],
+    );
+    assertEquals(
+      await oldTenantDB.query(
+        "SELECT json_extract(payload_json,'$.value.targets') AS targets FROM to_device_operations WHERE kind='expansion' AND json_extract(payload_json,'$.value.routeId')=?",
+        [edgeRoute.routeId],
+      ),
+      [{ targets: '[]' }],
+    );
+    assertEquals(
+      await edgeDB.query(
+        'SELECT kind FROM facade_ingress_children WHERE txn_id=?',
+        [lostChildId],
+      ),
+      [],
+    );
+    const old = await archivedFacadeBinding(edgeDB, self);
+    const original = await readArchivedIngress(
+      edgeDB,
+      old.grant,
+      origin.name,
+      txnId,
+    );
+    assert(original !== null);
+    assertEquals(
+      await edgeDB.query(
+        "SELECT operation_id FROM facade_records WHERE direction='out'",
+      ),
+      [],
+    );
+    await createBackup(edge, bundle, edgeSettings);
+    await createBackup(edge, otherBundle, edgeSettings);
+    await hp.revoke(retired);
+    await deleteDevices(tenant, 'alice', ['DELETE', 'RECREATE']);
+    await upsertDevice(tenant, 'alice', 'RECREATE');
+    await upsertDevice(tenant, 'alice', 'POSTBACKUP');
+    const node = await initializeNode(await fresh.server(), self, slot);
+    const replacement = new Pairings(
+      await fresh.server(),
+      node.signer(),
+      node.publicKey,
+      'b'.repeat(64),
+      node,
+    );
+    const freshPairing = await enrollArchiveFixture(hp, replacement, slot);
+    await exportOwnerControl(home, tenant, hp, freshPairing);
+    for (const user of ['alice', 'bob']) {
+      await exportAccountAuth(home, tenant, hp, freshPairing, user, false);
+    }
+    const tenantPath = `tenants/${await keyFor(self)}/data.db`;
+    const toDevice = new ToDeviceOperations(home, tenant, hp);
+    const digest = await bindReplacementArchive(
+      bundle,
+      homeSettings,
+      home,
+      hp,
+      retired,
+      freshPairing,
+    );
+    assertEquals(
+      digest,
+      (await describePayload(bundle, 'manifest.json')).sha256,
+      'surviving home must bind the verified facade archive without replacing its live roots',
+    );
+    await assertRejects(
+      () =>
+        bindReplacementArchive(
+          otherBundle,
+          homeSettings,
+          home,
+          hp,
+          retired,
+          freshPairing,
+        ),
+      Error,
+      'replacement already has a bound archive',
+    );
+    const db = await home.server();
+    assertEquals(
+      await db.query(
+        'SELECT replacement,archive,retired FROM facade_restore_bindings',
+      ),
+      [{ replacement: freshPairing, archive: digest, retired }],
+    );
+    const [held] = await retainedArchiveFiles(db);
+    const copy = await describePayload(
+      restoreArchiveRoot(home.directory),
+      held.sha256,
+    );
+    assertEquals(copy.sha256, held.sha256);
+    assertEquals(
+      (await Deno.stat(join(restoreArchiveRoot(home.directory), held.sha256)))
+        .mode! & 0o777,
+      0o400,
+    );
+    assert((await hp.connection(freshPairing)).state === 'paired');
+    const claim: ArchiveClaim = {
+      archive: digest,
+      retired,
+      oldBinding: old.fingerprint,
+    };
+    const readProof = function readProof(pairing: string, txnId: string) {
+      return readBoundArchiveOwner(
+        homeSettings.config.store,
+        home,
+        pairing,
+        self,
+        claim,
+        { kind: 'server', id: null, path: 'server/data.db' },
+        (db, grant) => readArchivedIngress(db, grant, origin.name, txnId),
+      );
+    };
+    assertEquals(await readProof(freshPairing, txnId), original);
+    assertEquals(await readProof(freshPairing, 'absent-at-cut'), null);
+    assertEquals(await readProof(retired, txnId), null);
+    const readers = [...LINK_CAPABILITIES, RETAINED_INGRESS_CAPABILITY];
+    const journal = new Journal(db, readers);
+    const sender = new Journal(await fresh.server(), readers);
+    const delivered: string[] = [];
+    let loseChildReceipt = false;
+    const openDrain = function openDrain(bound: boolean) {
+      return new HomeIngress(db, {
+        peer: slot,
+        pairing: freshPairing,
+        pairings: hp,
+        readRetainedIngress: bound
+          ? (input, from, transaction) =>
+            readBoundArchiveOwner(
+              homeSettings.config.store,
+              home,
+              freshPairing,
+              self,
+              input,
+              { kind: 'server', id: null, path: 'server/data.db' },
+              (db, grant) => readArchivedIngress(db, grant, from, transaction),
+            )
+          : undefined,
+        async readRetainedDeviceView(input, users) {
+          return await readBoundArchiveOwner(
+            homeSettings.config.store,
+            home,
+            freshPairing,
+            self,
+            input,
+            { kind: 'tenants', id: self, path: tenantPath },
+            async function readArchivedViews(db) {
+              const views = new Map<string, string[] | null>();
+              for (const user of users) {
+                views.set(user, await archivedDeviceView(db, user));
+              }
+              return views;
+            },
+          ) ?? new Map();
+        },
+        readRetainedDeviceRouting: (input, from, raw) =>
+          readBoundIngressRouting(
+            homeSettings.config.store,
+            home,
+            freshPairing,
+            self,
+            input,
+            from,
+            raw,
+          ),
+        async routeRetainedDevice(origin, raw, view, routing) {
+          const result = await toDevice.ingress(
+            origin,
+            raw,
+            undefined,
+            freshPairing,
+            view,
+            routing,
+          );
+          if (loseChildReceipt) {
+            loseChildReceipt = false;
+            throw new Error('retained ingress lost after tenant commit');
+          }
+          return result;
+        },
+        transaction: {
+          self,
+          store: home,
+          keys: fakeKeyResolver(origin),
+          fetcher: fakeFetcher({}).fetcher,
+          edus: {
+            dispatch: (_origin, raw) => {
+              delivered.push(eduEnvelope(raw).type);
+              return Promise.resolve();
+            },
+          },
+        },
+      });
+    };
+    const present = async function present(
+      operationId: string,
+      transaction: string,
+      bytes: string,
+      bound = true,
+    ) {
+      const record = await sender.append('home', {
+        source: slot,
+        incarnation: node.incarnation,
+        stream: 'ingress:' + origin.name,
+        type: 'ingress',
+        version: 4,
+        operationId,
+        payload: {
+          kind: 'retained-ingress',
+          claim,
+          origin: origin.name,
+          txnId: transaction,
+          bytes,
+        },
+      });
+      await journal.receive(slot, [record]);
+      const drain = openDrain(bound);
+      assertEquals(await drain.apply(journal, record), true);
+      assertEquals(await drain.apply(journal, record), false);
+      return (await journal.result(slot, 'in', record, record))?.result;
+    };
+    assertEquals(await present('not-bound', txnId, original, false), {
+      disposition: 'refused',
+      receipt: { reason: 'archive acceptance is not bound or is absent' },
+    });
+    assertEquals(await present('absent', 'absent-at-cut', original), {
+      disposition: 'refused',
+      receipt: { reason: 'archive acceptance is not bound or is absent' },
+    });
+    assertEquals(await present('changed', txnId, original + ' '), {
+      disposition: 'refused',
+      receipt: { reason: 'archive acceptance bytes differ' },
+    });
+    assertEquals(delivered, []);
+    const receipt = {
+      kind: 'ingress',
+      origin: origin.name,
+      txnId,
+      rooms: [],
+      edus: [{ index: 0, kind: 'processed', type: 'm.test' }],
+    };
+    assertEquals(await present('original', txnId, original), {
+      disposition: 'applied',
+      receipt,
+    });
+    assertEquals(await present('duplicate', txnId, original), {
+      disposition: 'known',
+      receipt,
+    });
+    assertEquals(delivered, ['m.test']);
+    const presentWildcard = async function presentWildcard(id: string) {
+      const bytes = await readArchivedIngress(
+        edgeDB,
+        old.grant,
+        origin.name,
+        id,
+      );
+      assert(bytes !== null);
+      return await present(id, id, bytes).catch((error: unknown) => error);
+    };
+    loseChildReceipt = true;
+    const lost = await presentWildcard('first-wildcard');
+    assertEquals(
+      (lost as Error).message,
+      'retained ingress lost after tenant commit',
+    );
+    const homeTenant = await home.tenant(self);
+    const initialInbox = await homeTenant.query(
+      'SELECT device_id,source_id FROM to_device_inbox',
+    );
+    assertEquals(initialInbox.map((row) => row.device_id), ['KEEP']);
+    const first = await presentWildcard('first-wildcard');
+    assert(
+      !(first instanceof Error),
+      `retained wildcard must finish the owed routing to the archive/live intersection: ${first}`,
+    );
+    assertEquals(
+      await homeTenant.query('SELECT device_id,source_id FROM to_device_inbox'),
+      initialInbox,
+    );
+    const { receipt: { edus: [{ receipt: frozen }] } } = first as {
+      receipt: { edus: [{ receipt: { routes: { creations?: string[] }[] } }] };
+    };
+    const [keep] = await homeTenant.query(
+      "SELECT incarnation FROM authority_devices WHERE localpart='alice' AND device_id='KEEP'",
+    );
+    assert(typeof keep.incarnation === 'string');
+    assertEquals(frozen.routes.map((route) => route.creations), [[
+      keep.incarnation,
+    ], [keep.incarnation]]);
+    const terminal = await presentWildcard('no-view');
+    assertEquals((terminal as { disposition: string }).disposition, 'terminal');
+    assert(JSON.stringify(terminal).includes('no archived device view'));
+    const next = await presentWildcard('next-wildcard');
+    assertEquals((next as { disposition: string }).disposition, 'applied');
+    assertEquals(
+      await homeTenant.query(
+        'SELECT device_id FROM to_device_inbox ORDER BY msg_pos',
+      ),
+      [{ device_id: 'KEEP' }, { device_id: 'KEEP' }],
+    );
+    assertEquals(
+      await toDevice.export('alice', freshPairing),
+      [],
+      'ordinary device reader must never receive the retained creation cut',
+    );
+    const retainedRecords = await toDevice.export('alice', freshPairing, true);
+    assert(retainedRecords.length > 0);
+    for (const record of retainedRecords) {
+      const payload = record.payload as {
+        body: { operation: { kind: string; value: { creations?: string[] } } };
+      };
+      const operation = payload.body.operation;
+      if (operation.kind === 'route') {
+        assertEquals(record.version, 2);
+        assertEquals(operation.value.creations, [keep.incarnation]);
+      } else assertEquals(record.version, 1);
+    }
+    await assertRejects(
+      () =>
+        toDevice.ingress(
+          origin.name,
+          lostChildEdu.content,
+          savedTenantReceipt,
+          freshPairing,
+        ),
+      Error,
+      'signed semantic routes',
+    );
+    loseChildReceipt = true;
+    assertEquals(
+      (await presentWildcard(lostChildId) as Error).message,
+      'retained ingress lost after tenant commit',
+    );
+    const afterExpansion = await homeTenant.query(
+      'SELECT device_id,source_id FROM to_device_inbox ORDER BY msg_pos',
+    );
+    assertEquals(afterExpansion.map((row) => row.device_id), [
+      'KEEP',
+      'KEEP',
+      'KEEP',
+    ]);
+    const recoveredChild = await presentWildcard(lostChildId);
+    assert(
+      !(recoveredChild instanceof Error),
+      `retained ingress must recover the committed tenant receipt: ${recoveredChild}`,
+    );
+    const recovered = (recoveredChild as {
+      receipt: {
+        edus: [{ receipt: Awaited<ReturnType<typeof toDevice.ingress>> }];
+      };
+    }).receipt.edus[0].receipt;
+    assertEquals(
+      recovered.routes,
+      savedTenantReceipt.routes,
+      'a committed historical wildcard selector must not be reclassified as never routed',
+    );
+    assertEquals(
+      recovered.outcomes?.map((fact) =>
+        fact.kind === 'expansion' &&
+        [
+          fact.value.routeId,
+          fact.value.targets.map((target) => target.deviceId),
+        ]
+      ),
+      savedTenantReceipt.routes.map((
+        route,
+      ) => [route.routeId, route.owner === 'home' ? ['KEEP'] : []]),
+    );
+    assertEquals(
+      await homeTenant.query(
+        'SELECT device_id,source_id FROM to_device_inbox ORDER BY msg_pos',
+      ),
+      afterExpansion,
+    );
+  } finally {
+    await Promise.all(stores.map((store) => store.close()));
+    await Deno.remove(root, { recursive: true });
+  }
+});
 
 Deno.test('restore log: scratch archive inspection is query-only', async () => {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });

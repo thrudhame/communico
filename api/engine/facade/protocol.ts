@@ -138,10 +138,31 @@ export const TO_DEVICE_CAPABILITY: Capability = {
   type: 'to-device',
   version: 1,
 };
+export const RETAINED_TO_DEVICE_CAPABILITY: Capability = {
+  type: 'to-device',
+  version: 2,
+};
 export const SYMMETRIC_ROOM_CAPABILITY: Capability = {
   type: 'room-replica',
   version: 2,
 };
+export const RETAINED_INGRESS_CAPABILITY: Capability = {
+  type: 'ingress',
+  version: 4,
+};
+export const RETAINED_REPLAY_READERS: readonly Capability[] = [
+  RETAINED_INGRESS_CAPABILITY,
+  RETAINED_TO_DEVICE_CAPABILITY,
+];
+
+export function supportsRetainedReplay(raw: unknown): boolean {
+  return Array.isArray(raw) &&
+    RETAINED_REPLAY_READERS.every((cap) =>
+      raw.some((reader) =>
+        reader?.type === cap.type && reader?.version === cap.version
+      )
+    );
+}
 export const MEMBERSHIP_DIRECTORY_CAPABILITY: Capability = {
   type: 'directory-replica',
   version: 2,
