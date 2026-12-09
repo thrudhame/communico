@@ -151,7 +151,13 @@ import {
   membershipOf as projectedMembershipOf,
   roomOf,
 } from '#engine/server/read.ts';
-import { installServerHooks, recoverServer } from '#engine/server/startup.ts';
+import {
+  installServerHooks,
+  recoverServer,
+  serverRoomHooks,
+} from '#engine/server/startup.ts';
+import { onProjected } from '#engine/server/project.ts';
+import { latch, watchdog } from './support/ordering.ts';
 import { registerRoom } from '#engine/server/registry.ts';
 import { directoryFactsOf } from '#engine/server/public-replica.ts';
 import { project } from '#engine/server/project.ts';
@@ -3593,7 +3599,14 @@ Deno.test('reverse room bootstrap requires selected authentic participation and 
 });
 
 async function proveReverseRoomSuffix(
-  failure: 'ack' | 'projection' | 'partial' | 'hash' | 'recreated' | 'drop',
+  failure:
+    | 'ack'
+    | 'projection'
+    | 'exact'
+    | 'partial'
+    | 'hash'
+    | 'recreated'
+    | 'drop',
 ) {
   const f = await fixture();
   let previous: ReturnType<typeof setRoomHooks> | undefined;
@@ -3650,7 +3663,8 @@ async function proveReverseRoomSuffix(
     await journal.receive(f.node.node, [suffix]);
     const interrupted = `room suffix interrupted at ${failure}`;
     let projectedThrough: number | undefined;
-    if (failure === 'projection' || failure === 'partial') {
+    const interruptsTerminal = failure === 'projection' || failure === 'exact';
+    if (interruptsTerminal || failure === 'partial') {
       previous = setRoomHooks({
         project: () => Promise.resolve(),
         register: registerRoom,
@@ -3661,7 +3675,7 @@ async function proveReverseRoomSuffix(
             [suffix.hash],
           );
           if (
-            (failure === 'projection' && application?.through != null) ||
+            (interruptsTerminal && application?.through != null) ||
             (failure === 'partial' && !application && (await db.query(
                   "SELECT 1 FROM replica_application_phases WHERE json_extract(stage,'$.hash')=? AND phase LIKE 'live:%' LIMIT 1",
                   [suffix.hash],
@@ -3696,8 +3710,7 @@ async function proveReverseRoomSuffix(
 
     if (failure === 'drop') {
       const { roomId } = manifest;
-      previous = setRoomHooks(null);
-      installServerHooks();
+      previous = setRoomHooks(serverRoomHooks);
       await dropOperatorRoom({
         store: f.home,
         server: await f.home.server(),
@@ -3806,7 +3819,7 @@ async function proveReverseRoomSuffix(
     const replays: number[] = [];
     const room = await openRoom(f.home, manifest.roomId);
     let head = accepted;
-    if (failure === 'projection') {
+    if (interruptsTerminal) {
       setRoomHooks({
         project: () => Promise.resolve(),
         register: registerRoom,
@@ -3830,13 +3843,44 @@ async function proveReverseRoomSuffix(
       assert(typeof projectedThrough === 'number' && head > projectedThrough);
       replays.length = 0;
     }
-    assert(
-      await resumed.apply(reopened, suffix, f.bundle.id).catch((error) => {
+    const retryReceipt = function retryReceipt(record: typeof suffix) {
+      return resumed.apply(reopened, record, f.bundle.id).catch((error) => {
         throw new Error('the exact committed room suffix must finish', {
           cause: error,
         });
-      }),
-    );
+      });
+    };
+    if (failure === 'exact') {
+      const laterEntered = latch(), releaseLater = latch();
+      setRoomHooks(serverRoomHooks);
+      const off = onProjected(
+        async function holdLaterHead(store, roomId, through) {
+          if (store !== f.home || roomId !== room.id || through !== head) {
+            return;
+          }
+          laterEntered.release();
+          await releaseLater.wait;
+        },
+      );
+      const retry = retryReceipt(suffix);
+      void retry.catch(() => {});
+      try {
+        await watchdog(laterEntered.wait, 'real owner started later room cut');
+        assert(
+          await watchdog(retry, 'receipt finishes while later head is held'),
+        );
+        assertEquals(
+          (await room.tx((tx) => tx.completion.state())).completedThrough,
+          projectedThrough,
+        );
+      } finally {
+        releaseLater.release();
+        off();
+        await watchdog(retry.catch(() => {}), 'drain room receipt retry');
+      }
+    } else {
+      assert(await retryReceipt(suffix));
+    }
     if (failure === 'projection') assertEquals(replays, [projectedThrough]);
     assertEquals(await reopened.result(f.node.node, 'in', suffix, suffix), {
       result: { roomId: manifest.roomId, cut: manifest.cut },
@@ -3899,6 +3943,8 @@ Deno.test('reverse room suffix finishes its exact receipt after revocation and c
   proveReverseRoomSuffix('ack'));
 Deno.test('reverse room suffix replays the exact projection, not the later head', () =>
   proveReverseRoomSuffix('projection'));
+Deno.test('reverse room suffix receipt finishes while the real later completion is held', () =>
+  proveReverseRoomSuffix('exact'));
 Deno.test('reverse room suffix cannot finish a partial application', () =>
   proveReverseRoomSuffix('partial'));
 Deno.test('reverse room suffix cannot finish a changed pending hash', () =>

@@ -25,6 +25,7 @@ export type RoomHooks = {
     target: CompletionCut | CompletionTarget,
     signal?: AbortSignal,
   ) => Promise<void>;
+  completeExact?: RoomHooks['complete'];
 };
 
 let hooks: RoomHooks | null = null;
@@ -200,7 +201,9 @@ export function completeRoomWrite(
   if (complete === undefined) return undefined;
   return room.tx((tx) => tx.completion.capture()).then(
     async function completeCurrentRoomCut(target) {
-      await completeCapturedRoomCut(room, self, target, signal);
+      // Ordinary arrivals include the dependent work their arrival grounds.
+      enrollCompletion(room, self, target);
+      await complete(room.store, self, target, signal);
       return target;
     },
   );
@@ -212,7 +215,7 @@ export function completeCapturedRoomCut(
   target: CompletionCut,
   signal?: AbortSignal,
 ): Promise<void> | undefined {
-  const complete = hooks?.complete;
+  const complete = hooks?.completeExact ?? hooks?.complete;
   if (complete === undefined) return undefined;
   // Enroll the durable obligation even when the caller aborts its own wait.
   enrollCompletion(room, self, target);
