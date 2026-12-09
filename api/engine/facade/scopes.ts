@@ -13,7 +13,7 @@ import {
   matchLinkApplication,
   type TenantLinkReceipt,
 } from '#engine/tenant/link-applications.ts';
-import type { Journal } from './journal.ts';
+import { Journal } from './journal.ts';
 import type { Pairings, SelectedBinding } from './pairing.ts';
 import {
   type Cut,
@@ -49,6 +49,7 @@ type ReplicaScope = {
 type RoomScope = Omit<ReplicaScope, 'apply' | 'superseded'> & {
   peer: string;
   roomId: string;
+  withLifecycle<T>(operation: () => Promise<T>): Promise<T>;
   readOwner(attempt?: RoomReplicaAttempt): Promise<{
     generation: string | null;
     receipt: RoomReplicaReceipt | null;
@@ -514,52 +515,98 @@ async function finishRoomStage(
     undefined,
     async function finishCommittedRoom(conn) {
       const ready = await roomStageReady(conn, options, identity);
-      const changed = await conn.execute(
-        'UPDATE facade_scopes SET source_cut=?,ready=?,pending_hash=NULL,pending_stage=NULL WHERE incarnation=? AND scope=? AND source_cut=? AND pending_hash=? AND pending_stage=?',
-        [
-          identity.cut,
-          ready ? 1 : 0,
-          identity.pairing,
-          identity.stream,
-          identity.after,
-          identity.hash,
-          encoded,
-        ],
-      );
-      if (changed !== 1) {
-        throw new LinkError(
-          'LINK_DIVERGED',
-          'replica completion lost its pending identity',
-        );
-      }
+      await clearRoomStage(conn, identity, encoded, ready);
       return { roomId: identity.roomId, cut: identity.cut };
     },
   );
 }
 
+async function clearRoomStage(
+  conn: Conn,
+  identity: RoomStage,
+  encoded: string,
+  ready: boolean,
+): Promise<void> {
+  const changed = await conn.execute(
+    'UPDATE facade_scopes SET source_cut=?,ready=?,pending_hash=NULL,pending_stage=NULL WHERE incarnation=? AND scope=? AND source_cut=? AND pending_hash=? AND pending_stage=?',
+    [
+      identity.cut,
+      ready ? 1 : 0,
+      identity.pairing,
+      identity.stream,
+      identity.after,
+      identity.hash,
+      encoded,
+    ],
+  );
+  if (changed !== 1) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'replica completion lost its pending identity',
+    );
+  }
+}
+
+/** The lifecycle owner has committed to removal, not successful import. */
+export async function settleDroppedRoomStages(conn: Conn, roomId: string) {
+  const scope = 'room:' + roomId;
+  const rows = await conn.query(
+    'SELECT incarnation,pending_stage FROM facade_scopes WHERE scope=? AND pending_stage IS NOT NULL',
+    [scope],
+  );
+  for (const row of rows) {
+    const encoded = String(row.pending_stage);
+    const identity: RoomStage = JSON.parse(encoded);
+    if (
+      identity.roomId !== roomId || identity.stream !== scope ||
+      identity.pairing !== row.incarnation
+    ) {
+      throw new LinkError('LINK_DIVERGED', 'drop does not match room stage');
+    }
+    await clearRoomStage(conn, identity, encoded, false);
+    await Journal.finishReceivedRecord(
+      conn,
+      identity.peer,
+      identity,
+      identity,
+      {
+        roomId,
+        cut: identity.cut,
+        disposition: 'room-dropped',
+      },
+    );
+  }
+}
+
 export async function applyExactRoomScope(
   options: RoomScope,
 ): Promise<boolean> {
-  const held = await readRoomStage(options);
-  const owner = await options.readOwner(
-    held
-      ? { stage: canonicalJson(held), generation: held.generation }
-      : undefined,
-  );
-  if (held && owner.receipt) {
-    return await finishRoomStage(options, held, owner.receipt);
-  }
-
-  const { admission, identity } = await prepareReplicaStage(options, {
-    held,
-    generation: owner.generation,
+  const prepared = await options.withLifecycle(async function stageForRoom() {
+    const held = await readRoomStage(options);
+    const owner = await options.readOwner(
+      held
+        ? { stage: canonicalJson(held), generation: held.generation }
+        : undefined,
+    );
+    if (held && owner.receipt) {
+      return { identity: held, receipt: owner.receipt } as const;
+    }
+    const next = await prepareReplicaStage(options, {
+      held,
+      generation: owner.generation,
+    });
+    if (!next.identity) throw new Error('E_REPLICA_STAGE_IDENTITY_MISSING');
+    return { identity: next.identity, admission: next.admission } as const;
   });
-  if (!identity) throw new Error('E_REPLICA_STAGE_IDENTITY_MISSING');
+  const { identity } = prepared;
+  if (prepared.receipt) {
+    return await finishRoomStage(options, identity, prepared.receipt);
+  }
   const attempt = Object.freeze({
     stage: canonicalJson(identity),
     generation: identity.generation,
   });
-  await options.applyOwner(admission, attempt);
+  await options.applyOwner(prepared.admission, attempt);
   const { receipt } = await options.readOwner(attempt);
   if (!receipt) throw new Error('E_REPLICA_ROOM_RECEIPT_MISSING');
   return await finishRoomStage(options, identity, receipt);

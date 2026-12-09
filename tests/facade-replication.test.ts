@@ -124,6 +124,7 @@ import {
 import { bounded } from './helpers/server-process.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import { openRoom, roomSchema } from '#engine/room/index.ts';
+import { dropOperatorRoom } from '#engine/room/operator.ts';
 import { restrictedKnowledge, setRoomHooks } from '#engine/room/hooks.ts';
 import {
   provesRoomReplicaStage,
@@ -3592,7 +3593,7 @@ Deno.test('reverse room bootstrap requires selected authentic participation and 
 });
 
 async function proveReverseRoomSuffix(
-  failure: 'ack' | 'projection' | 'partial' | 'hash' | 'recreated',
+  failure: 'ack' | 'projection' | 'partial' | 'hash' | 'recreated' | 'drop',
 ) {
   const f = await fixture();
   let previous: ReturnType<typeof setRoomHooks> | undefined;
@@ -3689,6 +3690,73 @@ async function proveReverseRoomSuffix(
       (await journal.heads(f.node.node, 'in', suffix)).applied.hash,
       first.hash,
     );
+
+    if (failure === 'drop') {
+      const { roomId } = manifest;
+      previous = setRoomHooks(null);
+      installServerHooks();
+      await dropOperatorRoom({
+        store: f.home,
+        server: await f.home.server(),
+        tenant: f.tenant,
+        sender: null,
+      }, roomId);
+      await assertRejects(() => openRoom(f.home, roomId), Deno.errors.NotFound);
+      assertEquals(await journal.result(f.node.node, 'in', suffix, suffix), {
+        result: { roomId, cut: manifest.cut, disposition: 'room-dropped' },
+      });
+      assertEquals(
+        (await journal.heads(f.node.node, 'in', suffix)).applied.hash,
+        suffix.hash,
+      );
+      assertEquals(await owner.scopes(f.bundle.id), [{
+        scope: suffix.stream,
+        cut: manifest.cut,
+        pending: null,
+        ready: false,
+      }]);
+
+      // Independently re-establish the old ancestry in a new room generation.
+      // A nonzero suffix cannot create a room or supply its missing prefix.
+      const exported =
+        (first.payload as { manifest: typeof manifest }).manifest;
+      for (const part of [exported, manifest]) {
+        await importReplicaRoom(f.home, part, {
+          self: f.signing.name,
+          keys,
+          signatureUnion: true,
+        });
+      }
+      const nextMessage = await f.source.addEvent({
+        type: 'm.room.message',
+        content: { body: 'same stream after operator drop' },
+      });
+      await ingestRemote(replica, [nextMessage], f.signing.name, {
+        keys,
+        self: f.signing.name,
+        fetcher: fakeFetcher({}).fetcher,
+        limits: { waitMs: 0, limit: 100, budgetMs: 1000 },
+        ungroundedMs: 3600000,
+      });
+      const next = await reverseExport();
+      assert(next);
+      await journal.receive(f.node.node, [next]);
+      const resumed = new Journal(await f.home.server(), LINK_SUPPORTED);
+      assert(await owner.apply(resumed, next, f.bundle.id));
+      assertEquals(
+        (await resumed.heads(f.node.node, 'in', next)).applied.hash,
+        next.hash,
+      );
+      const recreated = await openRoom(f.home, roomId);
+      assertEquals(
+        await recreated.tx(async function nextStanding(tx) {
+          return (await tx.events.getStatus(String(nextMessage.event_id)))
+            ?.standing;
+        }),
+        'accepted',
+      );
+      return;
+    }
 
     await f.homePairings.revoke(f.bundle.id);
     const replacement = await f.replaceFacade();
@@ -3834,6 +3902,8 @@ Deno.test('reverse room suffix cannot finish a changed pending hash', () =>
   proveReverseRoomSuffix('hash'));
 Deno.test('reverse room suffix cannot finish against a recreated room', () =>
   proveReverseRoomSuffix('recreated'));
+Deno.test('reverse room suffix settles when the operator drops its room', () =>
+  proveReverseRoomSuffix('drop'));
 
 Deno.test('room readiness waits for missing and held verification authority without refusing its consumer or moving its cut', async () => {
   const f = await fixture();

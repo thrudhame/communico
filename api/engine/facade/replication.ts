@@ -15,6 +15,7 @@ import { onProjected } from '#engine/server/project.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import { applyExactRoomScope } from './scopes.ts';
+import { withProjectionLock } from '#engine/server/project.ts';
 import { readRoomReplicaApplication } from '#engine/room/replica-applications.ts';
 import { requireSelectionReady } from './domain-control.ts';
 import {
@@ -305,6 +306,11 @@ export class RoomReplicas {
       record,
       peer,
       roomId: manifest.roomId,
+      // Publication and drop share this lifecycle turn. Import and projection
+      // run outside it; only capture of the generation and stage insert pair.
+      withLifecycle: function withRoomReplicaLifecycle(operation) {
+        return withProjectionLock(store, operation);
+      },
       scope,
       after: manifest.after,
       cut: manifest.cut,

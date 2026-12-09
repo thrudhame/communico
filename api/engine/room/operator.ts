@@ -54,7 +54,7 @@ export async function listOperatorRooms(
 }
 
 async function remove(
-  app: App,
+  app: Pick<App, 'store' | 'server' | 'tenant' | 'sender'>,
   roomId: string,
   why: string,
   cutoff: number | null,
@@ -126,7 +126,10 @@ async function remove(
   }
 }
 
-export async function dropOperatorRoom(app: App, roomId: string) {
+export async function dropOperatorRoom(
+  app: Parameters<typeof remove>[0],
+  roomId: string,
+) {
   return {
     room_id: roomId,
     settled: await remove(

@@ -470,7 +470,7 @@ export class Journal {
     result: unknown,
   ): Promise<Heads> {
     return await this.db.tx((conn) =>
-      this.finish(conn, peer, stream, cut, canonicalJson(result))
+      Journal.finishReceivedRecord(conn, peer, stream, cut, result)
     );
   }
 
@@ -503,14 +503,16 @@ export class Journal {
     return applied;
   }
 
-  private async finish(
+  /** Finish one exact received record inside its server-side owner's tx. */
+  static async finishReceivedRecord(
     conn: Conn,
     peer: string,
     stream: Stream,
     rawCut: Cut,
-    encoded: string,
+    result: unknown,
   ): Promise<Heads> {
     const cut = cutOf(rawCut);
+    const encoded = canonicalJson(result);
     const heads = await headsInTx(conn, peer, 'in', stream);
     const held = await recordInTx(conn, peer, 'in', stream, cut.sequence);
     if (!held || held.record.hash !== cut.hash) {
@@ -584,7 +586,6 @@ export class Journal {
     through?: Cut,
     transaction: 'server' | 'event-stream' = 'server',
   ): Promise<boolean> {
-    const finish = this.finish.bind(this);
     async function applyReceivedPrefix(conn: Conn) {
       const heads = await headsInTx(conn, peer, 'in', stream);
       const end = through ? cutOf(through) : undefined;
@@ -610,10 +611,10 @@ export class Journal {
           diverged('application prefix omitted a received record');
         }
         const result = await handler(conn, next.record);
-        await finish(conn, peer, stream, {
+        await Journal.finishReceivedRecord(conn, peer, stream, {
           sequence: next.record.sequence,
           hash: next.record.hash,
-        }, canonicalJson(result));
+        }, result);
       }
       return true;
     }

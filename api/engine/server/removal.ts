@@ -12,6 +12,7 @@ import { removeNotificationFacts } from '#engine/server/notifications.ts';
 import { openRoom } from '#engine/room/index.ts';
 import { get } from '#engine/store/watermark.ts';
 import { reconcileRoomCompletions } from '#engine/tenant/completion.ts';
+import { settleDroppedRoomStages } from '#engine/facade/scopes.ts';
 import {
   roomProjectionSources,
   roomSource,
@@ -52,6 +53,7 @@ export async function finishRoomRemoval(
   const db = await store.server();
   const localServers = await store.tenants();
   const settled = await db.tx(async (tx) => {
+    await settleDroppedRoomStages(tx, roomId);
     await reconcileDeviceRoom(
       tx,
       roomId,
