@@ -529,6 +529,42 @@ export async function requireCurrentRemoteKeyCuts(
   });
 }
 
+/** A consumed claim is never retried. If its captured revision changed, only
+ * the current complete view can establish that the claimed device remains. */
+export async function filterRemoteClaimKeys(
+  db: Database,
+  cuts: ReadonlyMap<string, RemoteKeyCut>,
+  claimed: Json,
+): Promise<{ keys: Json; count: number }> {
+  return await db.tx(async (tx) => {
+    const keys: Json = Object.create(null);
+    let count = 0;
+    for (const [user, devices] of Object.entries(claimed)) {
+      const current = await state(tx, user);
+      if ((current?.revision ?? null) === cuts.get(user)!.revision) {
+        keys[user] = devices;
+        count += Object.keys(devices as Json).length;
+        continue;
+      }
+      if (!current || current.stale) continue;
+      const kept: Json = Object.create(null);
+      for (
+        const { device_id } of await tx.query(
+          'SELECT device_id FROM remote_device_keys WHERE user_id=?',
+          [user],
+        )
+      ) {
+        const id = String(device_id);
+        if (!Object.hasOwn(devices as Json, id)) continue;
+        kept[id] = (devices as Json)[id];
+        count++;
+      }
+      if (Object.keys(kept).length) keys[user] = kept;
+    }
+    return { keys, count };
+  });
+}
+
 /** Capture the device cut for queries and consuming claims. A claim (null
  * query IDs) must come from the origin, but cannot bypass the stale fence. */
 export async function remoteKeyCut(

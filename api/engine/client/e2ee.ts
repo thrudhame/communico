@@ -23,6 +23,7 @@ import { admit } from '#engine/federation/gate.ts';
 import { abortable } from '#engine/net/abort.ts';
 import { publicDeviceKey } from '#engine/e2ee-remote.ts';
 import {
+  filterRemoteClaimKeys,
   remoteKeyCut,
   requireCurrentRemoteKeyCuts,
   withRemoteSigningState,
@@ -300,8 +301,7 @@ async function composed(
               }
             }
             if (claim && missing.length) {
-              // A claim does not read cached material. Check the batch before
-              // consuming keys; a later cache change cannot undo that POST.
+              // Check the whole batch before starting the consuming request.
               await abortable(
                 deadline.signal,
                 () =>
@@ -333,6 +333,20 @@ async function composed(
             const answer = res === null
               ? { keys: {}, signing: {}, count: 0 }
               : await remoteKeys(res.json, missing, claim, requester);
+            if (claim && res !== null) {
+              // A revision may have changed during discovery or the claim.
+              // Recover any now-stale view once; never repeat the claim.
+              for (const user of Object.keys(answer.keys)) {
+                await app.deviceLists.recover(user, deadline.signal);
+              }
+              const filtered = await abortable(
+                deadline.signal,
+                () =>
+                  filterRemoteClaimKeys(app.server, deviceCuts, answer.keys),
+              );
+              answer.keys = filtered.keys;
+              answer.count = filtered.count;
+            }
             answer.keys = { ...cached, ...answer.keys };
             answer.count += Object.values(cached).reduce<number>(
               (n, keys) => n + Object.keys(keys as Json).length,

@@ -11,6 +11,7 @@ import {
 import {
   acceptDeviceDelta,
   cachedDeviceKeys,
+  filterRemoteClaimKeys,
   installDeviceSnapshot,
   isProvablyNextDeviceUpdate,
   recoveryCut,
@@ -165,6 +166,60 @@ Deno.test('a key answer cannot cross a tracking or device freshness change', asy
     await assertRejects(() =>
       requireCurrentRemoteKeyCuts(db, observer, new Map([[user, fresh]]))
     );
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('remote claim publication intersects a changed revision with the current complete list', async function filterClaimsAtCurrentRevision() {
+  const dir = await Deno.makeTempDir();
+  const store = await openStore(options(dir), {
+    schemas: { server: serverSchema },
+  });
+  try {
+    const db = await store.server();
+    const claimed = { [user]: { D: { once: 'old' }, KEEP: { once: 'keep' } } };
+    const direct = await remoteKeyCut(db, user, null, observer);
+    assertEquals(
+      await filterRemoteClaimKeys(db, new Map([[user, direct]]), claimed),
+      {
+        keys: claimed,
+        count: 2,
+      },
+    );
+    await acceptDeviceDelta(db, delta(10, []), limits());
+    assert(
+      await installDeviceSnapshot(
+        db,
+        (await recoveryCut(db, user))!,
+        snapshot(10, ['D', 'KEEP']),
+        limits(),
+      ),
+    );
+    const fresh = await remoteKeyCut(db, user, null, observer);
+    const cuts = new Map([[user, fresh]]);
+    assertEquals(await filterRemoteClaimKeys(db, cuts, claimed), {
+      keys: claimed,
+      count: 2,
+    });
+    await acceptDeviceDelta(db, delta(12, [11], 'D', true), limits());
+    assertEquals(await filterRemoteClaimKeys(db, cuts, claimed), {
+      keys: {},
+      count: 0,
+    });
+    assert(
+      await installDeviceSnapshot(
+        db,
+        (await recoveryCut(db, user))!,
+        snapshot(12, ['KEEP', 'NEW']),
+        limits(),
+      ),
+    );
+    assertEquals(await filterRemoteClaimKeys(db, cuts, claimed), {
+      keys: { [user]: { KEEP: claimed[user].KEEP } },
+      count: 1,
+    });
   } finally {
     await store.close();
     await Deno.remove(dir, { recursive: true });

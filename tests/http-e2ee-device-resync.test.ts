@@ -442,24 +442,83 @@ Deno.test('PAIR503: querying a stale device list attempts recovery and never ret
   }
 });
 
-Deno.test('a stale remote key claim waits for the rebuilt device list', async function claimAfterDeviceRecovery() {
+type ClaimHttp = Awaited<ReturnType<typeof startHttp>>;
+
+async function withClaimHttp(run: (http: ClaimHttp) => Promise<void>) {
   const previous = config().federation;
-  setConfigForTests({ federation: { cacerts: ['tests/fixtures/tls/ca.crt'] } });
-  resetCaCertsForTests();
-  const http = await startHttp();
+  let http: ClaimHttp | undefined;
+  try {
+    setConfigForTests({
+      federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
+    });
+    resetCaCertsForTests();
+    http = await startHttp();
+    await run(http);
+  } finally {
+    try {
+      await http?.close();
+    } finally {
+      setConfigForTests({ federation: previous });
+      resetCaCertsForTests();
+    }
+  }
+}
+
+Deno.test('failed remote claim fixture setup closes the app and restores federation config', async function cleanFailedClaimSetup() {
+  const previous = config().federation;
+  const setupError = new Error('fake server setup failed');
+  let opened: ClaimHttp | undefined;
+  try {
+    const error = await assertRejects(() =>
+      withClaimHttp(function failFakeServerSetup(http) {
+        opened = http;
+        assert(theApp() === http.app);
+        return Promise.reject(setupError);
+      })
+    );
+    assertEquals(error, setupError);
+    assertEquals(
+      { federation: config().federation, appClosed: appIsClosed() },
+      { federation: previous, appClosed: true },
+    );
+  } finally {
+    if (!appIsClosed()) await opened?.close();
+    setConfigForTests({ federation: previous });
+    resetCaCertsForTests();
+  }
+
+  function appIsClosed() {
+    try {
+      theApp();
+      return false;
+    } catch (error) {
+      if (error instanceof Error && error.message === 'theApp: no app open') {
+        return true;
+      }
+      throw error;
+    }
+  }
+});
+
+Deno.test('a stale remote key claim waits for the rebuilt device list', function exerciseClaimFixture() {
+  return withClaimHttp(claimAfterDeviceRecovery);
+});
+
+async function claimAfterDeviceRecovery(http: ClaimHttp) {
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const events: string[] = [];
   let user = '', requester = '', stream = 1, unavailable = false;
+  let removed = false;
   const claimed = {
     'signed_curve25519:once': { key: wireKey('once'), signatures: {} },
   };
-  function keyAtStream() {
+  function keyAtStream(id = 'D') {
     return {
       user_id: user,
-      device_id: 'D',
+      device_id: id,
       algorithms: [],
-      keys: { 'ed25519:D': wireKey('stream-' + stream) },
+      keys: { ['ed25519:' + id]: wireKey('stream-' + stream) },
       signatures: {},
     };
   }
@@ -487,12 +546,21 @@ Deno.test('a stale remote key claim waits for the rebuilt device list', async fu
           return Response.json({
             user_id: user,
             stream_id: stream,
-            devices: [{ device_id: 'D', keys: keyAtStream() }],
+            devices: (removed ? ['KEEP'] : ['D', 'KEEP']).map((id) => ({
+              device_id: id,
+              keys: keyAtStream(id),
+            })),
           });
         })();
       }
       if (req.path.endsWith('/user/keys/claim')) {
         return (async function sendClaim() {
+          if (removed) {
+            events.push('claim returned both keys');
+            return Response.json({
+              one_time_keys: { [user]: { D: claimed, KEEP: claimed } },
+            });
+          }
           const keys = await cachedDeviceKeys(
             http.app.server,
             user,
@@ -526,13 +594,15 @@ Deno.test('a stale remote key claim waits for the rebuilt device list', async fu
     user = '@bob:' + fake.name;
     const local = await http.registerTestUser('stale-claim', 'pw');
     requester = local.user_id;
-    const claim = async function claimRemoteKey() {
+    const claim = async function claimRemoteKey(
+      ids = { D: 'signed_curve25519' } as Record<string, string>,
+    ) {
       const response = await http.matrix(
         new Request('http://x/_matrix/client/v3/keys/claim', {
           method: 'POST',
           headers: { authorization: 'Bearer ' + local.access_token },
           body: JSON.stringify({
-            one_time_keys: { [user]: { D: 'signed_curve25519' } },
+            one_time_keys: { [user]: ids },
           }),
         }),
       );
@@ -602,16 +672,67 @@ Deno.test('a stale remote key claim waits for the rebuilt device list', async fu
       'claim after rebuild',
       'linked device update before claim reply',
     ]);
+
+    events.length = 0;
+    const discovery = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const server = http.app.server, query = server.query;
+    let peerReads = 0;
+    server.query = async function holdClaimDiscovery(sql, values) {
+      if (
+        sql.includes('FROM federation_peers WHERE name = ?') &&
+        values?.[0] === fake.name && ++peerReads === 2
+      ) {
+        discovery.resolve();
+        await resume.promise;
+      }
+      return await query.call(this, sql, values);
+    };
+    const inFlight = claim({
+      D: 'signed_curve25519',
+      KEEP: 'signed_curve25519',
+    });
+    pending = inFlight;
+    try {
+      await Promise.race([discovery.promise, inFlight]);
+      assertEquals(peerReads, 2);
+      assertEquals(events, []);
+      removed = true;
+      stream = 9;
+      await acceptDeviceDelta(
+        server,
+        deviceDelta({
+          user_id: user,
+          device_id: 'D',
+          stream_id: stream,
+          prev_id: [8],
+          deleted: true,
+        }, limits),
+        limits,
+      );
+      assertEquals(await cachedDeviceKeys(server, user, [], requester), null);
+      resume.resolve();
+      assertEquals(await inFlight, {
+        one_time_keys: { [user]: { KEEP: claimed } },
+        failures: {},
+      });
+      assertEquals(events, [
+        'claim returned both keys',
+        'snapshot requested',
+        'snapshot released',
+      ]);
+    } finally {
+      resume.resolve();
+      await Promise.allSettled([inFlight]);
+      server.query = query;
+    }
   } finally {
     release.resolve();
     await Promise.allSettled(pending ? [pending] : []);
     await demand?.stop();
-    await http.close();
     await fake.close();
-    setConfigForTests({ federation: previous });
-    resetCaCertsForTests();
   }
-});
+}
 
 Deno.test('lazy device recovery: membership is dormant; query demand and an EDU gap each fetch once', async () => {
   const previous = config().federation;
