@@ -50,6 +50,8 @@ import { captureRequestEvidence } from '#engine/federation/request-evidence.ts';
 import { keyStore } from '#engine/federation/keys.ts';
 import { signJson } from '#engine/signing-primitives.js';
 import { canonicalJson } from '#engine/canonical.ts';
+import { latch, watchdog } from './support/ordering.ts';
+import { controlledTimeouts } from './support/timers.ts';
 import {
   captureDeviceStreamFloor,
   installDeviceStreamFloor,
@@ -197,16 +199,21 @@ function rehash(record: LinkRecord): LinkRecord {
   return { ...body, hash: recordHash(body) };
 }
 
-Deno.test('to-device export refuses an empty capture from a retired grant', async function testRetiredEmptyExport() {
-  const f = await fixture();
-  const tenant = f.home.tenant.bind(f.home);
+async function proveRetiredEmptyExport(f: Awaited<ReturnType<typeof fixture>>) {
+  const tenant = f.home.tenant;
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let pending: Promise<unknown> | undefined;
   try {
-    assertEquals(await f.hs.export('alice', f.bundle.id), []);
+    assertEquals(
+      await watchdog(
+        f.hs.export('alice', f.bundle.id),
+        'baseline to-device export',
+      ),
+      [],
+    );
     f.home.tenant = async function holdToDeviceCapture(...args) {
-      const db = await tenant(...args);
+      const db = await tenant.apply(f.home, args);
       return {
         ...db,
         async tx(fn, options) {
@@ -217,18 +224,26 @@ Deno.test('to-device export refuses an empty capture from a retired grant', asyn
         },
       };
     };
-    const attempt = pending = f.hs.export('alice', f.bundle.id).catch((
-      error: unknown,
-    ) => error);
-    await Promise.race([
-      entered.promise,
-      attempt.then(function requireToDeviceCapture(outcome) {
-        if (outcome instanceof Error) throw outcome;
-        throw new Error('to-device export settled before its owner capture');
-      }),
-    ]);
+    const attempt = pending = watchdog(
+      f.hs.export('alice', f.bundle.id).catch(
+        function captureExportOutcome(error: unknown) {
+          return error;
+        },
+      ),
+      'retired to-device export',
+    );
+    await watchdog(
+      Promise.race([
+        entered.promise,
+        attempt.then(function requireToDeviceCapture(outcome) {
+          if (outcome instanceof Error) throw outcome;
+          throw new Error('to-device export settled before its owner capture');
+        }),
+      ]),
+      'to-device export capture',
+    );
     f.home.tenant = tenant;
-    await f.hp.revoke(f.bundle.id);
+    await watchdog(f.hp.revoke(f.bundle.id), 'retire to-device grant');
     release.resolve();
     const stale = await attempt;
     assert(stale instanceof LinkError, 'retired export must not report idle');
@@ -242,8 +257,56 @@ Deno.test('to-device export refuses an empty capture from a retired grant', asyn
   } finally {
     f.home.tenant = tenant;
     release.resolve();
-    await pending;
-    await f.close();
+    try {
+      // The very same watchdog bounds the drain, even on failure before capture.
+      if (pending) await Promise.allSettled([pending]);
+    } finally {
+      await f.close();
+    }
+  }
+}
+
+Deno.test('to-device export refuses an empty capture from a retired grant', async function testRetiredEmptyExport() {
+  await proveRetiredEmptyExport(await fixture());
+});
+
+Deno.test('to-device retirement watchdog closes the fixture even when export never settles', async function testRetirementWatchdog() {
+  const f = await fixture();
+  const tenant = f.home.tenant;
+  const close = f.close;
+  const started = latch();
+  const held = Promise.withResolvers<LinkRecord[]>();
+  let closed = false;
+  let exports = 0;
+  f.hs.export = function stallToDeviceCapture() {
+    if (++exports === 1) return Promise.resolve([]);
+    started.release();
+    return held.promise;
+  };
+  f.close = async function observeToDeviceCleanup() {
+    await close();
+    closed = true;
+  };
+  const entered = watchdog(started.wait, 'stalled to-device export starts');
+  const clock = controlledTimeouts(30000);
+  const trial = proveRetiredEmptyExport(f);
+  void trial.catch(() => {});
+  try {
+    await entered;
+    const settlement = clock.timers.find((timer) => timer.active);
+    assert(settlement, 'held export must have a fixture watchdog');
+    settlement.fire();
+    await assertRejects(
+      () => trial,
+      Error,
+      'ordering watchdog: retired to-device export',
+    );
+    assertEquals(f.home.tenant, tenant);
+    assert(closed, 'the timed-out fixture must close before rejecting');
+  } finally {
+    clock.restore();
+    held.resolve([]);
+    await watchdog(trial.catch(() => {}), 'drain watchdog test');
   }
 });
 
