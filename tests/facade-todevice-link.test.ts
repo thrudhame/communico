@@ -270,12 +270,16 @@ Deno.test('to-device export refuses an empty capture from a retired grant', asyn
   await proveRetiredEmptyExport(await fixture());
 });
 
-Deno.test('to-device retirement watchdog closes the fixture even when export never settles', async function testRetirementWatchdog() {
-  const f = await fixture();
+async function verifyRetirementWatchdog(
+  f: Awaited<ReturnType<typeof fixture>>,
+  held: PromiseWithResolvers<LinkRecord[]>,
+  fire: (
+    timer: ReturnType<typeof controlledTimeouts>['timers'][number],
+  ) => void,
+) {
   const tenant = f.home.tenant;
   const close = f.close;
   const started = latch();
-  const held = Promise.withResolvers<LinkRecord[]>();
   let closed = false;
   let exports = 0;
   f.hs.export = function stallToDeviceCapture() {
@@ -292,21 +296,76 @@ Deno.test('to-device retirement watchdog closes the fixture even when export nev
   const trial = proveRetiredEmptyExport(f);
   void trial.catch(() => {});
   try {
-    await entered;
-    const settlement = clock.timers.find((timer) => timer.active);
-    assert(settlement, 'held export must have a fixture watchdog');
-    settlement.fire();
-    await assertRejects(
-      () => trial,
-      Error,
-      'ordering watchdog: retired to-device export',
+    try {
+      await entered;
+      const settlement = clock.timers.find((timer) => timer.active);
+      assert(settlement, 'held export must have a fixture watchdog');
+      fire(settlement);
+    } finally {
+      // The self-test's watchdog and drain must run outside the trial clock.
+      clock.restore();
+    }
+    await watchdog(
+      assertRejects(
+        () => trial,
+        Error,
+        'ordering watchdog: retired to-device export',
+      ),
+      'to-device watchdog self-test',
     );
     assertEquals(f.home.tenant, tenant);
     assert(closed, 'the timed-out fixture must close before rejecting');
   } finally {
-    clock.restore();
     held.resolve([]);
     await watchdog(trial.catch(() => {}), 'drain watchdog test');
+  }
+}
+
+Deno.test('to-device retirement watchdog closes the fixture even when export never settles', async function testRetirementWatchdog() {
+  await verifyRetirementWatchdog(
+    await fixture(),
+    Promise.withResolvers<LinkRecord[]>(),
+    function fireExportWatchdog(timer) {
+      timer.fire();
+    },
+  );
+});
+
+Deno.test('a non-rejecting controlled timer fails the retirement watchdog self-test after cleanup', async function testNonRejectingWatchdog() {
+  const f = await fixture();
+  const tenant = f.home.tenant;
+  const close = f.close;
+  let closed = false;
+  f.close = async function observeFailedSelfTestCleanup() {
+    await close();
+    closed = true;
+  };
+  const held = Promise.withResolvers<LinkRecord[]>();
+  const fired = latch();
+  const clock = controlledTimeouts(30000);
+  const trial = verifyRetirementWatchdog(f, held, function ignoreDeadline() {
+    fired.release();
+  });
+  void trial.catch(() => {});
+  try {
+    await Promise.race([fired.wait, trial]);
+    const independent = clock.timers.find((timer) => timer.active);
+    assert(independent, 'the self-test must have an independent watchdog');
+    independent.fire();
+    await assertRejects(
+      () => trial,
+      Error,
+      'ordering watchdog: to-device watchdog self-test',
+    );
+    assertEquals(f.home.tenant, tenant);
+    assert(closed, 'the failed self-test must close before rejecting');
+  } finally {
+    held.resolve([]);
+    try {
+      await Promise.allSettled([trial]);
+    } finally {
+      clock.restore();
+    }
   }
 });
 
