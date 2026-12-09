@@ -92,6 +92,19 @@ export async function tenantAuthority(
     : null;
 }
 
+export function acceptsTenantAuthority(
+  held: AuthorityIdentity | null,
+  identity: AuthorityIdentity,
+  retiredEdgeIncarnations?: ReadonlySet<string>,
+): boolean {
+  return !held || canonicalJson(held) === canonicalJson(identity) ||
+    (identity.node === 'home' && held.node === identity.node &&
+      held.incarnation === identity.incarnation &&
+      held.homeIncarnation === identity.homeIncarnation &&
+      held.edgeNode === identity.edgeNode &&
+      retiredEdgeIncarnations?.has(held.edgeIncarnation) === true);
+}
+
 export async function activateTenantAuthority(
   conn: Conn,
   identity: AuthorityIdentity,
@@ -99,14 +112,10 @@ export async function activateTenantAuthority(
   retiredEdgeIncarnations?: ReadonlySet<string>,
 ): Promise<void> {
   const held = await tenantAuthority(conn);
+  if (!acceptsTenantAuthority(held, identity, retiredEdgeIncarnations)) {
+    ownerUnavailable();
+  }
   if (held && canonicalJson(held) !== canonicalJson(identity)) {
-    if (
-      identity.node !== 'home' || held.node !== identity.node ||
-      held.incarnation !== identity.incarnation ||
-      held.homeIncarnation !== identity.homeIncarnation ||
-      held.edgeNode !== identity.edgeNode ||
-      !retiredEdgeIncarnations?.has(held.edgeIncarnation)
-    ) ownerUnavailable();
     // This selects the active remote writer, not a new device creation or
     // session issuer. All previously committed authority facts stay intact.
     await conn.execute(

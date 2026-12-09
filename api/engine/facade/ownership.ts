@@ -15,7 +15,9 @@ import type { Conn, Database } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import {
+  acceptsTenantAuthority,
   activateTenantAuthority,
+  ownerUnavailable,
   tenantAuthority,
 } from '#engine/tenant/session-authority.ts';
 import {
@@ -330,13 +332,40 @@ export async function exportOwnerControl(
   pairings: Pairings,
   pairing: string,
 ) {
+  const server = await store.server();
+  const previous = ownerControlWriters.get(server.path) ?? Promise.resolve();
+  const run = previous.then(function exportSelectedOwnerControl() {
+    return publishHomeOwnerControl(store, server, tenant, pairings, pairing);
+  });
+  const settled = run.then(() => undefined, () => undefined);
+  ownerControlWriters.set(server.path, settled);
+  try {
+    return await run;
+  } finally {
+    if (ownerControlWriters.get(server.path) === settled) {
+      ownerControlWriters.delete(server.path);
+    }
+  }
+}
+
+// The process owns the store. Serialize home publishers across the two files
+// so a previous grant's pending activation cannot invalidate admission after
+// a later grant checks it. Neither database transaction nests the other.
+const ownerControlWriters = new Map<string, Promise<void>>();
+
+async function publishHomeOwnerControl(
+  store: Store,
+  server: Database,
+  tenant: Tenant,
+  pairings: Pairings,
+  pairing: string,
+) {
   const connection = await pairings.connection(pairing);
   if (connection.state !== 'paired' || !connection.grant) {
     mismatch('ownership export requires paired home');
   }
   const grant = connection.grant;
   const transcript = grant.body.transcript.body;
-  const server = await store.server();
   const identity = await publicationIdentity(server, 'home');
   const db = await store.tenant(tenant.serverName);
   const body: OwnerControl = {
@@ -394,6 +423,28 @@ export async function exportOwnerControl(
   if (history.length || edge.lane.last !== undefined) {
     body.required = [OWNER_REPLACEMENT_CAPABILITY];
   }
+  const [home, selected] = (existing?.body ?? body).nodes;
+  const authority = {
+    node: 'home',
+    incarnation: home.incarnation,
+    homeIncarnation: home.incarnation,
+    edgeNode: selected.node,
+    edgeIncarnation: selected.incarnation,
+  };
+  // An already-published legacy control can retry the same install, but
+  // its default even lane is not evidence of a safe writer replacement.
+  const replacementProof = selected.lane.last === undefined
+    ? undefined
+    : retired;
+  await db.tx(async function admitOwnerControl(conn) {
+    if (
+      !acceptsTenantAuthority(
+        await tenantAuthority(conn),
+        authority,
+        replacementProof,
+      )
+    ) ownerUnavailable();
+  }, { admit, readOnly: true });
   const proposed = existing ?? {
     body,
     signature: await tenant.signer().sign(canonicalJson(body)),
@@ -403,6 +454,9 @@ export async function exportOwnerControl(
     async function publishOwnerControl(conn) {
       await assertGrant(conn, grant, 'home');
       const signed = await readExportedOwnerControl(conn, body) ?? proposed;
+      if (hash(signed.body) !== hash(proposed.body)) {
+        mismatch('ownership publication differs from admitted control');
+      }
       await install(conn, signed);
       const record = await appendRecord(conn, connection.context.node, {
         source: 'home',
@@ -422,21 +476,12 @@ export async function exportOwnerControl(
     db,
     async (conn, remoteCuts) => {
       conn.admit(admit);
-      const [home, edge] = signed.body.nodes;
       await install(conn, signed);
       await activateTenantAuthority(
         conn,
-        {
-          node: 'home',
-          incarnation: home.incarnation,
-          homeIncarnation: home.incarnation,
-          edgeNode: edge.node,
-          edgeIncarnation: edge.incarnation,
-        },
+        authority,
         remoteCuts,
-        // An already-published legacy control can retry the same install, but
-        // its default even lane is not evidence of a safe writer replacement.
-        edge.lane.last === undefined ? undefined : retired,
+        replacementProof,
       );
     },
   );

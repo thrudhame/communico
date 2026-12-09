@@ -30,7 +30,10 @@ import {
 } from '#engine/tenant/device-stream.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { rebaseRestoredDeviceStreams } from '#engine/tenant/changes.ts';
-import { tenantAuthority } from '#engine/tenant/session-authority.ts';
+import {
+  acceptsTenantAuthority,
+  tenantAuthority,
+} from '#engine/tenant/session-authority.ts';
 import { type App } from '#engine/app.ts';
 import { config, setConfigForTests } from '#engine/config.ts';
 import { startHttp } from './http-app.ts';
@@ -129,11 +132,11 @@ async function fixture(app?: App) {
       await (await journal()).receive('home', [record]);
       return record;
     },
-    async reenroll(fresh = false) {
+    async reenroll(replacement: boolean | 'legacy' = false) {
       await fp.retire(await hp.revoke(binding.id), 'a'.repeat(64));
-      if (fresh) {
+      if (replacement) {
         await edge.close();
-        edgePath = 'fresh-' + binding.id;
+        edgePath = replacement === 'legacy' ? 'edge' : 'fresh-' + binding.id;
         edge = await open(edgePath);
         node = await initializeNode(
           await edge.server(),
@@ -149,7 +152,7 @@ async function fixture(app?: App) {
         );
       }
       binding = await enroll();
-      if (fresh) await enrolledTenant(edge, fp, 'logical.test', 'edge_a');
+      if (replacement) await enrolledTenant(edge, fp, 'logical.test', 'edge_a');
     },
     async reopen() {
       await edge.close();
@@ -648,9 +651,13 @@ Deno.test('owner control already published by main is retried without adding his
     // The predecessor published on the server, but never installed on the
     // home tenant and so could not launch its even-lane allocator.
     f.home.tenant = async function failOwnerInstall(...args) {
+      const db = await open(...args);
       return {
-        ...await open(...args),
-        tx: () => Promise.reject(new Error('stop before tenant install')),
+        ...db,
+        tx: (fn, options) =>
+          options?.readOnly
+            ? db.tx(fn, options)
+            : Promise.reject(new Error('stop before tenant install')),
       };
     };
     await assertRejects(f.emit, Error, 'stop before tenant install');
@@ -732,6 +739,75 @@ Deno.test('owner control already published by main is retried without adding his
     f.home.tenant = open;
     await f.close();
   }
+});
+
+Deno.test('home does not publish an owner control that its tenant would refuse', async function testLegacyWriterReenrollmentAdmission() {
+  const f = await fixture();
+  try {
+    const old = await f.receive();
+    await (await f.owner()).apply(await f.journal(), old);
+    await f.reenroll(true);
+    const fresh = await f.receive();
+    const owner = await f.owner();
+    assertEquals(await owner.apply(await f.journal(), fresh), true);
+    const [, successor] = (await owner.ready()).nodes;
+    assert(successor.lane.last !== undefined);
+    const tenant = await f.home.tenant(f.tenant.serverName);
+    const held = await tenant.tx(tenantAuthority);
+    assertEquals(held?.edgeIncarnation, successor.incarnation);
+
+    await f.reenroll('legacy');
+    const grant = await f.pairings().active();
+    const journal = new Journal(await f.home.server(), LINK_SUPPORTED);
+    const legacyStream = {
+      source: 'home',
+      incarnation: grant.body.transcript.body.context.id,
+      stream: 'owner-control',
+    };
+    await assertRejects(f.emit, MatrixError, 'operation owner unavailable');
+    assertEquals(
+      (await journal.heads('edge_a', 'out', legacyStream)).received.sequence,
+      0,
+      'a control rejected by the tenant must not enter the outbound stream',
+    );
+    assertEquals(await tenant.tx(tenantAuthority), held);
+
+    await f.reenroll(true);
+    const accepted = await f.receive();
+    const replacement = await f.owner();
+    assertEquals(await replacement.apply(await f.journal(), accepted), true);
+    const active = await replacement.ready();
+    assertEquals(active.pairing, accepted.incarnation);
+    assertEquals(
+      (await tenant.tx(tenantAuthority))?.edgeIncarnation,
+      active.nodes[1].incarnation,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('tenant authority admits an exact retry or a proved same-slot home replacement', function testAcceptsTenantAuthority() {
+  const held = {
+    node: 'home',
+    incarnation: 'home-incarnation',
+    homeIncarnation: 'home-incarnation',
+    edgeNode: 'edge_a',
+    edgeIncarnation: 'old',
+  };
+  const next = { ...held, edgeIncarnation: 'new' };
+  const retired = new Set(['old']);
+  assert(acceptsTenantAuthority(null, held));
+  assert(acceptsTenantAuthority(held, { ...held }));
+  assert(!acceptsTenantAuthority(held, next));
+  assert(!acceptsTenantAuthority(held, next, new Set(['unrelated'])));
+  assert(acceptsTenantAuthority(held, next, retired));
+  assert(!acceptsTenantAuthority(held, { ...next, edgeNode: 'b' }, retired));
+  assert(!acceptsTenantAuthority(held, { ...next, node: 'edge_a' }, retired));
+  assert(!acceptsTenantAuthority(held, { ...next, incarnation: 'h' }, retired));
+  assert(
+    !acceptsTenantAuthority(held, { ...next, homeIncarnation: 'h' }, retired),
+  );
 });
 
 Deno.test('fresh facade wire issuance never reuses an unreplicated predecessor ID', async function testFreshFacadeWireIssuance() {
