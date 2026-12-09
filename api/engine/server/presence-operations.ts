@@ -55,11 +55,10 @@ export async function presenceStatusReady(
   if (!binding || domainOf(user) !== binding.server_name) return true;
   const [cut] = await conn.query(
     `SELECT f.ready,f.pending_hash,EXISTS(
-      SELECT 1 FROM facade_records r INDEXED BY facade_records_sequence CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=s.peer AND r.direction=s.direction
+      SELECT 1 FROM facade_records r INDEXED BY facade_records_pending_status WHERE r.peer=s.peer AND r.direction=s.direction
         AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream
         AND r.sequence>s.applied AND r.sequence<=s.received
-        AND (json_extract(p.record_json,'$.payload.body.kind')='domain-bootstrap'
-          OR json_extract(p.record_json,'$.payload.body.operation.kind')='presence-status')
+        AND r.affects_presence_status=1
     ) AS pending_status FROM facade_streams s JOIN facade_scopes f ON f.incarnation=s.incarnation AND f.scope=?
     WHERE s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? AND s.stream=?`,
     ['presence-status:' + user, binding.pairing, 'domain:' + user],

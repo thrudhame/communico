@@ -1,5 +1,6 @@
 import {
   FACADE_LEGACY_RECORDS_SQL,
+  FACADE_PENDING_STATUS_SQL,
   FACADE_RECORD_PAYLOADS_SQL,
 } from '#engine/server/facade-schema.ts';
 import type { Store } from '#engine/store/index.ts';
@@ -7,7 +8,10 @@ import type { Store } from '#engine/store/index.ts';
 /** Seed through today's producers while all non-journal tables are historical. */
 export async function openHistoricalJournalForSeed(store: Store) {
   await (await store.server()).tx(
-    (conn) => conn.exec(FACADE_RECORD_PAYLOADS_SQL),
+    async (conn) => {
+      await conn.exec(FACADE_RECORD_PAYLOADS_SQL);
+      await conn.exec(FACADE_PENDING_STATUS_SQL);
+    },
     {
       mode: 'deferred',
     },

@@ -129,6 +129,22 @@ async function ensureStream(
     key(peer, direction, stream),
   );
 }
+/** Match the retained domain journal predicate, not all domain operations. */
+function affectsPresenceStatus(
+  peer: string,
+  direction: Direction,
+  record: LinkRecord,
+) {
+  if (
+    peer !== 'home' || direction !== 'in' || record.source !== 'home' ||
+    !record.stream.startsWith('domain:')
+  ) return false;
+  const payload = record.payload as {
+    body?: { kind?: unknown; operation?: { kind?: unknown } };
+  } | null;
+  return payload?.body?.kind === 'domain-bootstrap' ||
+    payload?.body?.operation?.kind === 'presence-status';
+}
 async function insert(
   conn: Conn,
   peer: string,
@@ -137,13 +153,14 @@ async function insert(
   encoded: string,
 ) {
   const [row] = await conn.query(
-    'INSERT INTO facade_records(peer,direction,source,incarnation,stream,sequence,operation_id,hash,bytes) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id',
+    'INSERT INTO facade_records(peer,direction,source,incarnation,stream,sequence,operation_id,hash,bytes,affects_presence_status) VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id',
     [
       ...key(peer, direction, record),
       record.sequence,
       record.operationId,
       record.hash,
       new TextEncoder().encode(encoded).byteLength,
+      Number(affectsPresenceStatus(peer, direction, record)),
     ],
   );
   await conn.execute(

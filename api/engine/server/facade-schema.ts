@@ -31,6 +31,18 @@ CREATE UNIQUE INDEX facade_records_sequence ON facade_records(peer,direction,sou
 CREATE UNIQUE INDEX facade_records_operation ON facade_records(peer,direction,source,incarnation,operation_id);
 `;
 
+export const FACADE_PENDING_STATUS_SQL = `
+ALTER TABLE facade_records ADD COLUMN affects_presence_status INTEGER NOT NULL DEFAULT 0;
+UPDATE facade_records SET affects_presence_status=1 WHERE peer='home' AND direction='in' AND source='home'
+  AND stream GLOB 'domain:*' AND id IN (
+    SELECT id FROM facade_record_payloads
+    WHERE json_extract(record_json,'$.payload.body.kind')='domain-bootstrap'
+       OR json_extract(record_json,'$.payload.body.operation.kind')='presence-status'
+  );
+CREATE INDEX facade_records_pending_status ON facade_records(peer,direction,source,incarnation,stream,sequence)
+  WHERE affects_presence_status=1;
+`;
+
 export const FACADE_PAIRING_SQL = `
 CREATE TABLE facade_control(singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton=1),revision INTEGER NOT NULL);
 INSERT INTO facade_control(singleton,revision) VALUES(1,0);

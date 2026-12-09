@@ -93,6 +93,7 @@ import {
   setPresenceValue,
 } from '#engine/server/ephemeral.ts';
 import { onEventStream } from '#engine/server/stream.ts';
+import { presenceStatusReady } from '#engine/server/presence-operations.ts';
 import { DelayedEvents } from '#engine/delayed-events.ts';
 import { startPushSender } from '#engine/push/sender.ts';
 import { drainResources } from '#engine/lifetime.ts';
@@ -1310,6 +1311,30 @@ Deno.test('domain presence status: received but unapplied suffix refuses without
     await setPresence(home, user, 'online', 'awaited status');
     const records = await f.hs.export('alice', f.bundle.id);
     await f.ej.receive('home', records);
+    const plans: string[] = [];
+    assertEquals(
+      await presenceStatusReady({
+        async query(sql, values) {
+          if (sql.includes(' AS pending_status')) {
+            plans.push(
+              ...(await edge.query('EXPLAIN QUERY PLAN ' + sql, values))
+                .map((row) => String(row.detail)),
+            );
+          }
+          return await edge.query(sql, values);
+        },
+      }, user),
+      false,
+    );
+    assert(
+      plans.some((line) =>
+        line.includes('facade_records_pending_status') &&
+        line.includes(
+          '(peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence>? AND sequence<=?)',
+        )
+      ),
+      plans.join('\n'),
+    );
     await assertRejects(
       () => getPresence(edge, user),
       MatrixError,
