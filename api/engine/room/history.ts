@@ -41,8 +41,8 @@ import type { Room, RoomTx } from '#engine/room/index.ts';
 import {
   recordReplicaPhase,
   type ReplicaPhase,
+  withRoomReplicaCommit,
 } from './replica-applications.ts';
-import { withRoomLock } from '#engine/room/lock.ts';
 import { orderEvents } from '#engine/room/order.ts';
 import { mapEntries } from '#engine/room/state.ts';
 import { verify } from '#engine/room/verify.ts';
@@ -460,8 +460,11 @@ export async function backfill(
 
   if (!spend(budget, 0)) return empty;
   let written: BackfillResult;
+  function commitPage(commit: () => Promise<BackfillResult>) {
+    return withRoomReplicaCommit(room.id, args.replicaPhase?.attempt, commit);
+  }
   try {
-    written = await withRoomLock(room.id, () =>
+    written = await commitPage(() =>
       room.tx(async (tx) => {
         // Revalidation (G8): the fetch phase ran unlocked.
         if (!spend(budget, 0)) return empty;
@@ -805,7 +808,8 @@ export async function backfill(
           segment: history.id,
           positioned,
         } satisfies BackfillResult;
-      }));
+      })
+    );
   } catch (error) {
     if (error instanceof HistoryExhausted) return empty;
     throw error;

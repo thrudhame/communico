@@ -7,6 +7,7 @@ import {
   validateCompletionCut,
 } from './completion.ts';
 import { openRoom, type RoomTx } from './index.ts';
+import { withRoomLock } from './lock.ts';
 
 export const REPLICA_APPLICATIONS_SQL = `
 CREATE TABLE replica_applications(
@@ -49,7 +50,30 @@ export function provesRoomReplicaStage(
 export type RoomReplicaAttempt = Readonly<{
   stage: string;
   generation: string | null;
+  readTerminal?(): Promise<RoomReplicaTerminal | null>;
 }>;
+
+export type RoomReplicaTerminal = { result: unknown };
+
+export class SettledRoomReplica extends Error {
+  constructor(readonly terminal: RoomReplicaTerminal) {
+    super('room replica stage already settled');
+  }
+}
+
+/** Check on the server connection before opening a room write transaction.
+ * Removal and terminal acknowledgement use this same room mutex. */
+export function withRoomReplicaCommit<T>(
+  roomId: string,
+  attempt: RoomReplicaAttempt | undefined,
+  commit: () => Promise<T>,
+): Promise<T> {
+  return withRoomLock(roomId, async function commitPendingRoomReplica() {
+    const terminal = await attempt?.readTerminal?.();
+    if (terminal) throw new SettledRoomReplica(terminal);
+    return await commit();
+  });
+}
 
 function assertGeneration(
   attempt: RoomReplicaAttempt,

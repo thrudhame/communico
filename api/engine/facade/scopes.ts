@@ -6,7 +6,9 @@ import {
   provesRoomReplicaStage,
   type RoomReplicaAttempt,
   type RoomReplicaReceipt,
+  type RoomReplicaTerminal,
 } from '#engine/room/replica-applications.ts';
+import { withRoomLock } from '#engine/room/lock.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
 import {
@@ -57,7 +59,7 @@ type RoomScope = Omit<ReplicaScope, 'apply' | 'superseded'> & {
   applyOwner(
     admission: CurrentAdmission,
     attempt: RoomReplicaAttempt,
-  ): Promise<void>;
+  ): Promise<RoomReplicaTerminal | undefined>;
   projectOwner(receipt: RoomReplicaReceipt): Promise<void>;
 };
 
@@ -510,15 +512,16 @@ async function finishRoomStage(
     identity.after,
     identity.cut,
   );
-  return await options.journal.applyStaged(
-    stage,
-    undefined,
-    async function finishCommittedRoom(conn) {
-      const ready = await roomStageReady(conn, options, identity);
-      await clearRoomStage(conn, identity, encoded, ready);
-      return { roomId: identity.roomId, cut: identity.cut };
-    },
-  );
+  return await withRoomLock(options.roomId, () =>
+    options.journal.applyStaged(
+      stage,
+      undefined,
+      async function finishCommittedRoom(conn) {
+        const ready = await roomStageReady(conn, options, identity);
+        await clearRoomStage(conn, identity, encoded, ready);
+        return { roomId: identity.roomId, cut: identity.cut };
+      },
+    ));
 }
 
 async function clearRoomStage(
@@ -581,11 +584,24 @@ export async function settleDroppedRoomStages(conn: Conn, roomId: string) {
 export async function applyExactRoomScope(
   options: RoomScope,
 ): Promise<boolean> {
+  function readTerminal() {
+    return options.journal.result(
+      options.peer,
+      'in',
+      options.stream,
+      options.record,
+    );
+  }
   const prepared = await options.withLifecycle(async function stageForRoom() {
+    if (await readTerminal()) return null;
     const held = await readRoomStage(options);
     const owner = await options.readOwner(
       held
-        ? { stage: canonicalJson(held), generation: held.generation }
+        ? {
+          stage: canonicalJson(held),
+          generation: held.generation,
+          readTerminal,
+        }
         : undefined,
     );
     if (held && owner.receipt) {
@@ -598,16 +614,24 @@ export async function applyExactRoomScope(
     if (!next.identity) throw new Error('E_REPLICA_STAGE_IDENTITY_MISSING');
     return { identity: next.identity, admission: next.admission } as const;
   });
+  if (!prepared) return false;
   const { identity } = prepared;
-  if (prepared.receipt) {
-    return await finishRoomStage(options, identity, prepared.receipt);
+  try {
+    if (prepared.receipt) {
+      return await finishRoomStage(options, identity, prepared.receipt);
+    }
+    const attempt = Object.freeze({
+      stage: canonicalJson(identity),
+      generation: identity.generation,
+      readTerminal,
+    });
+    if (await options.applyOwner(prepared.admission, attempt)) return false;
+    const { receipt } = await options.readOwner(attempt);
+    if (!receipt) throw new Error('E_REPLICA_ROOM_RECEIPT_MISSING');
+    return await finishRoomStage(options, identity, receipt);
+  } catch (error) {
+    // Drop can remove the owner while a committed receipt projects unlocked.
+    if (await withRoomLock(options.roomId, readTerminal)) return false;
+    throw error;
   }
-  const attempt = Object.freeze({
-    stage: canonicalJson(identity),
-    generation: identity.generation,
-  });
-  await options.applyOwner(prepared.admission, attempt);
-  const { receipt } = await options.readOwner(attempt);
-  if (!receipt) throw new Error('E_REPLICA_ROOM_RECEIPT_MISSING');
-  return await finishRoomStage(options, identity, receipt);
 }

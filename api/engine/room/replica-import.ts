@@ -21,6 +21,9 @@ import {
   type ReplicaPhase,
   replicaPhaseDone,
   type RoomReplicaAttempt,
+  type RoomReplicaTerminal,
+  SettledRoomReplica,
+  withRoomReplicaCommit,
 } from './replica-applications.ts';
 import type { ReplicaRoom } from './replica-export.ts';
 import { stageSnapshotEvidence } from './snapshot-install.ts';
@@ -36,18 +39,48 @@ function unavailable(message: string): never {
   throw new MatrixError(503, 'M_UNAVAILABLE', message);
 }
 
+type RoomReplicaInput = {
+  self: string;
+  keys: KeyResolver;
+  signal?: AbortSignal;
+  signatureUnion?: boolean;
+  home?: boolean;
+  admit?: CommitCheck;
+  attempt?: RoomReplicaAttempt;
+};
+
+export function importReplicaRoom(
+  store: Store,
+  manifest: ReplicaRoom,
+  input: RoomReplicaInput & { attempt?: undefined },
+): Promise<CompletionCut | undefined>;
+export function importReplicaRoom(
+  store: Store,
+  manifest: ReplicaRoom,
+  input: RoomReplicaInput,
+): Promise<CompletionCut | RoomReplicaTerminal | undefined>;
 export async function importReplicaRoom(
   store: Store,
   manifest: ReplicaRoom,
-  input: {
-    self: string;
-    keys: KeyResolver;
-    signal?: AbortSignal;
-    signatureUnion?: boolean;
-    home?: boolean;
-    admit?: CommitCheck;
-    attempt?: RoomReplicaAttempt;
-  },
+  input: RoomReplicaInput,
+): Promise<CompletionCut | RoomReplicaTerminal | undefined> {
+  try {
+    return await importRoomManifest(store, manifest, input);
+  } catch (error) {
+    if (error instanceof SettledRoomReplica) return error.terminal;
+    // Preparation and post-commit projection run unlocked and can encounter
+    // a retired handle. Only an exact terminal journal result supersedes that.
+    const reader = input.attempt?.readTerminal;
+    const terminal = reader && await withRoomLock(manifest.roomId, reader);
+    if (terminal) return terminal;
+    throw error;
+  }
+}
+
+async function importRoomManifest(
+  store: Store,
+  manifest: ReplicaRoom,
+  input: RoomReplicaInput,
 ): Promise<CompletionCut | undefined> {
   if (manifest.version !== 1) {
     throw new MatrixError(400, 'M_BAD_JSON', 'replica manifest version');
@@ -61,6 +94,9 @@ export async function importReplicaRoom(
     openRoom(store, manifest.roomId, { admit: input.admit });
   function phase(name: string): ReplicaPhase | undefined {
     return input.attempt ? { attempt: input.attempt, name } : undefined;
+  }
+  function commit(operation: () => Promise<void>) {
+    return withRoomReplicaCommit(manifest.roomId, input.attempt, operation);
   }
   if (manifest.after > 0) await roomHandle();
   const residents = new Map(Object.entries(manifest.residents));
@@ -248,7 +284,7 @@ export async function importReplicaRoom(
   if (packEvidence && (await store.rooms()).includes(manifest.roomId)) {
     const room = await roomHandle();
     const merge = phase('signatures');
-    await withRoomLock(room.id, () =>
+    await commit(() =>
       room.tx(async (tx) => {
         if (await replicaPhaseDone(tx, merge)) return;
         const stay = await tx.segments.latestStay();
@@ -264,7 +300,8 @@ export async function importReplicaRoom(
           await tx.events.mergeSignatures(evidence, input.home);
         }
         await recordReplicaPhase(tx, merge);
-      }));
+      })
+    );
   }
   const ensure = async (id: string) => {
     if (initialized.has(id)) return;
@@ -403,7 +440,7 @@ export async function importReplicaRoom(
         ...snapshot(step.eventId),
       })
       : undefined;
-    await withRoomLock(room.id, () =>
+    await commit(() =>
       room.tx(async (tx) => {
         if (await replicaPhaseDone(tx, live)) return;
         if (input.signatureUnion) {
@@ -457,7 +494,8 @@ export async function importReplicaRoom(
           unavailable('replica live event did not ground');
         }
         await recordReplicaPhase(tx, live);
-      }));
+      })
+    );
     await afterRoomCommit(room, input.self);
   }
   for (const [id, expected] of stays) {
@@ -483,7 +521,7 @@ export async function importReplicaRoom(
   // ground them normally. This also works after the final stay has closed.
   const evidence = packEvidence ?? await verifyPack();
   const room = await roomHandle();
-  await withRoomLock(room.id, () =>
+  await commit(() =>
     room.tx(async (tx) => {
       if (
         input.attempt && await tx.replicaApplications.receipt(input.attempt)
@@ -500,7 +538,8 @@ export async function importReplicaRoom(
       }
       await stageSnapshotEvidence(tx, evidence, evidence.createId);
       if (input.attempt) await tx.replicaApplications.finish(input.attempt);
-    }));
+    })
+  );
   if (input.attempt) return;
   // Forward the existing completion owner's exact projection target. This
   // is neither proof of which manifest ran nor an import receipt for the link.

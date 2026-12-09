@@ -364,7 +364,7 @@ export class RoomReplicas {
         return projectRoomReplica(store, self, receipt.projection);
       },
       applyOwner: async function applyRoomReplica(admission, attempt) {
-        await importReplicaRoom(store, manifest, {
+        const outcome = await importReplicaRoom(store, manifest, {
           self,
           keys,
           signatureUnion: record.version === 2,
@@ -372,6 +372,7 @@ export class RoomReplicas {
           admit: admission.nativeCheck,
           attempt,
         });
+        return outcome && 'result' in outcome ? outcome : undefined;
       },
     });
   }

@@ -36,6 +36,7 @@ import {
   insertPublicationRows,
 } from './publication-rows.ts';
 import { finishRoomRemoval, type Removal } from '#engine/server/removal.ts';
+import { withRoomLock } from '#engine/room/lock.ts';
 import { reconcileDeviceRoom } from '#engine/server/e2ee.ts';
 import { reconcileTyping } from '#engine/typing.ts';
 import {
@@ -678,6 +679,10 @@ async function projectRoom(
             },
           });
         })
+        : drop === 0
+        // Same order as operator removal; never queue a room mutex from the
+        // projection writer, which an operator holding that mutex can await.
+        ? await withRoomLock(roomId, () => withProjectionLock(store, lifecycle))
         : await withProjectionLock(store, lifecycle);
       if (outcome.kind === 'retry') continue capture;
       await progress({

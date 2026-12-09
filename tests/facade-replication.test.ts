@@ -131,6 +131,8 @@ import {
   readRoomReplicaApplication,
   recordReplicaPhase,
   replicaPhaseDone,
+  SettledRoomReplica,
+  withRoomReplicaCommit,
 } from '#engine/room/replica-applications.ts';
 import {
   importReplicaBoundary,
@@ -3594,6 +3596,179 @@ Deno.test('reverse room bootstrap requires selected authentic participation and 
       'accepted',
     );
   } finally {
+    await f.close();
+  }
+});
+
+Deno.test('room drop order: commit boundary returns any exact terminal result without writing', async () => {
+  const roomId = '!replica-commit:logical.test';
+  const events: string[] = [];
+  let terminal: { result: unknown } | null = null;
+  const attempt = {
+    stage: 'exact-stage',
+    generation: null,
+    readTerminal: () => {
+      events.push('read');
+      return Promise.resolve(terminal);
+    },
+  };
+  const commit = () => {
+    events.push('commit');
+    return Promise.resolve('committed');
+  };
+  assertEquals(
+    await withRoomReplicaCommit(roomId, attempt, commit),
+    'committed',
+  );
+  for (
+    const result of [{ disposition: 'room-dropped' }, { roomId, cut: 1 }, null]
+  ) {
+    terminal = { result };
+    const settled = await assertRejects(
+      () => withRoomReplicaCommit(roomId, attempt, commit),
+      SettledRoomReplica,
+    );
+    assert(settled.terminal === terminal);
+  }
+  assertEquals(events, ['read', 'commit', 'read', 'read', 'read']);
+});
+
+async function proveRoomDropOrder(order: 'drop-first' | 'import-first') {
+  const f = await fixture();
+  const entered = latch();
+  const release = latch();
+  const events: string[] = [];
+  const keys = fakeKeyResolver(f.signing);
+  const store = f.edgeStore();
+  const initialize = store.initializeRoom.bind(store);
+  const retire = store.retireRoom.bind(store);
+  const previous = setRoomHooks(serverRoomHooks);
+  let applying: Promise<boolean> | undefined;
+  let dropping: ReturnType<typeof dropOperatorRoom> | undefined;
+  try {
+    const record = await f.exports();
+    assert(record);
+    const { manifest } = record.payload as {
+      manifest: Parameters<typeof importReplicaRoom>[1];
+    };
+    const { roomId, cut } = manifest;
+    const journal = await f.journal();
+    await journal.receive('home', [record]);
+    const owner = new RoomReplicas(
+      store,
+      await f.edgePairings(),
+      f.signing.name,
+      {
+        async verifyEventSignature(args) {
+          if (order === 'drop-first' && !entered.released) {
+            entered.release();
+            await release.wait;
+          }
+          return await keys.verifyEventSignature(args);
+        },
+      },
+    );
+    store.initializeRoom = async function holdGenesis(id, body) {
+      if (order === 'import-first') {
+        entered.release();
+        await release.wait;
+      }
+      const value = await initialize(id, body);
+      events.push('room committed');
+      return value;
+    };
+    store.retireRoom = async function observeDrop(id) {
+      events.push('drop reached retirement');
+      await retire(id);
+    };
+    const operator = {
+      store,
+      server: await store.server(),
+      tenant: f.tenant,
+      sender: null,
+    };
+    applying = owner.apply(journal, record);
+    void applying.catch(() => {});
+    await watchdog(entered.wait, 'the staged import reaches its hold');
+    assertEquals(await journal.result('home', 'in', record, record), null);
+    events.push('drop requested');
+    dropping = dropOperatorRoom(operator, roomId);
+    void dropping.catch(() => {});
+    if (order === 'import-first') release.release();
+    await watchdog(dropping, 'operator drop settles');
+    const dropped = { result: { roomId, cut, disposition: 'room-dropped' } };
+    assertEquals(await journal.result('home', 'in', record, record), dropped);
+    assertEquals(
+      (await journal.heads('home', 'in', record)).applied.hash,
+      record.hash,
+    );
+    release.release();
+    const outcome = await watchdog(
+      applying.then(
+        (value) => ({ value }),
+        (error) => ({ error: String(error) }),
+      ),
+      'the held import settles',
+    );
+    assertEquals(
+      await store.rooms(),
+      [],
+      'a settled drop must not leave or recreate the room',
+    );
+    assertEquals(await operator.server.query('SELECT room_id FROM rooms'), []);
+    assertEquals(outcome, { value: false }, 'the import observes the drop');
+    assertEquals(
+      events,
+      order === 'import-first'
+        ? ['drop requested', 'room committed', 'drop reached retirement']
+        : ['drop requested', 'drop reached retirement'],
+    );
+    assertEquals(await owner.apply(journal, record), false);
+    assertEquals(await journal.result('home', 'in', record, record), dropped);
+    assertEquals(await store.rooms(), [], 'a retry after drop writes nothing');
+  } finally {
+    release.release();
+    try {
+      await watchdog(
+        Promise.allSettled([applying, dropping]),
+        'drain drop race',
+      );
+    } finally {
+      store.initializeRoom = initialize;
+      store.retireRoom = retire;
+      setRoomHooks(previous);
+      await f.close();
+    }
+  }
+}
+
+Deno.test('room drop order: drop wins before the staged genesis commit', () =>
+  proveRoomDropOrder('drop-first'));
+
+Deno.test('room drop order: drop waits for the held genesis commit', () =>
+  proveRoomDropOrder('import-first'));
+
+Deno.test('room drop order: operator retry can wait for replay of a durable drop', async () => {
+  const f = await fixture();
+  const previous = setRoomHooks(serverRoomHooks);
+  try {
+    const roomId = f.room.id;
+    await project(f.home, roomId);
+    await f.room.tx((tx) =>
+      tx.changes.append('drop', null, { why: 'interrupted drop', intents: [] })
+    );
+    await watchdog(
+      dropOperatorRoom({
+        store: f.home,
+        server: await f.home.server(),
+        tenant: f.tenant,
+        sender: null,
+      }, roomId),
+      'operator retry can replay the prior drop',
+    );
+    assertEquals(await f.home.rooms(), []);
+  } finally {
+    setRoomHooks(previous);
     await f.close();
   }
 });
