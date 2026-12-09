@@ -5010,7 +5010,7 @@ Deno.test('domain link: server presence effect and exact ACK roll back together'
       }
     });
     await edge.exec(
-      "CREATE TRIGGER fail_domain_ack BEFORE UPDATE OF result_json ON facade_records BEGIN SELECT RAISE(ABORT,'domain ACK rollback'); END",
+      "CREATE TRIGGER fail_domain_ack BEFORE UPDATE OF result_json ON facade_record_payloads BEGIN SELECT RAISE(ABORT,'domain ACK rollback'); END",
     );
     await assertRejects(
       () => f.es.apply(f.ej, record),
@@ -5182,10 +5182,16 @@ Deno.test('domain link: signed owner operations reconcile both directions withou
       "UPDATE facade_streams SET applied=0,applied_hash='' WHERE direction='in' AND stream=?",
       [sent[0].stream],
     );
-    await (await f.edge.server()).execute(
-      "UPDATE facade_records SET result_json=NULL WHERE direction='in' AND stream=?",
-      [sent[0].stream],
-    );
+    await (await f.edge.server()).tx(async (conn) => {
+      await conn.execute(
+        "UPDATE facade_record_payloads SET result_json=NULL WHERE id IN (SELECT id FROM facade_records WHERE direction='in' AND stream=?)",
+        [sent[0].stream],
+      );
+      await conn.execute(
+        "UPDATE facade_records SET result_bytes=NULL WHERE direction='in' AND stream=?",
+        [sent[0].stream],
+      );
+    });
     for (const record of sent) {
       assertEquals(await f.es.apply(f.ej, record), true);
     }

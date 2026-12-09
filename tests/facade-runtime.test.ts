@@ -577,7 +577,7 @@ Deno.test('cold roles expose only granted phase-honest Matrix replica routes wit
       assertEquals(proof.origin, remote.name);
       assertEquals(proof.request.uri, sendPath);
       const [obligation] = await server.query(
-        "SELECT record_json FROM facade_records WHERE stream='ingress:remote.test'",
+        "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream='ingress:remote.test'",
       );
       const retained = JSON.parse(String(obligation.record_json)).payload;
       assertEquals(retained.evidence, proof);
@@ -592,7 +592,7 @@ Deno.test('cold roles expose only granted phase-honest Matrix replica routes wit
         0,
       );
       const [drained] = await server.query(
-        "SELECT result_json FROM facade_records WHERE stream='ingress:remote.test'",
+        "SELECT result_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream='ingress:remote.test'",
       );
       assert(
         drained.result_json !== null,
@@ -2795,7 +2795,7 @@ Deno.test('cold F2 link workers export account cuts and recover facade authority
       );
       assert(Number(received.applied) > 0);
       const [ack] = await (await closedEdge.server()).query(
-        "SELECT result_json FROM facade_records WHERE direction='out' AND stream='authority:@outside:logical.test' AND result_json IS NOT NULL LIMIT 1",
+        "SELECT result_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE direction='out' AND stream='authority:@outside:logical.test' AND result_json IS NOT NULL LIMIT 1",
       );
       assert(ack);
       const tenant = await openTenant(closedEdge, 'logical.test');

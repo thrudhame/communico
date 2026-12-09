@@ -151,7 +151,7 @@ export async function replicationProgress(
         }
       }
       const [declared] = await conn.query(
-        "SELECT c.value AS cut FROM facade_streams s JOIN facade_records r ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied JOIN json_each(json_extract(r.record_json,'$.payload.view.cuts')) c ON c.key=? WHERE s.peer=? AND s.direction='in' AND s.source=? AND s.incarnation=? AND s.stream='directory'",
+        "SELECT c.value AS cut FROM facade_streams s CROSS JOIN facade_records r INDEXED BY facade_records_sequence ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied CROSS JOIN facade_record_payloads p ON p.id=r.id JOIN json_each(json_extract(p.record_json,'$.payload.view.cuts')) c ON c.key=? WHERE s.peer=? AND s.direction='in' AND s.source=? AND s.incarnation=? AND s.stream='directory'",
         [scope, row.peer, row.source, row.incarnation],
       );
       if (membership && row.direction === 'in' && role === 'facade') {
@@ -160,7 +160,7 @@ export async function replicationProgress(
         const position = Math.min(applied.sequence, Number(declared?.cut ?? 0));
         const [record] = position
           ? await conn.query(
-            'SELECT hash FROM facade_records WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence=?',
+            'SELECT hash FROM facade_records INDEXED BY facade_records_sequence WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence=?',
             [...identity, position] as (string | number)[],
           )
           : [];
@@ -247,7 +247,7 @@ async function semanticCut(
   if (membership) {
     if (sourceIncarnation === null) return null;
     const [row] = await conn.query(
-      "SELECT MAX(json_extract(record_json,'$.payload.body.operation.sequence')) AS cut FROM facade_records WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence<=? AND json_extract(record_json,'$.payload.body.kind')='membership-operation' AND json_extract(record_json,'$.payload.body.source')=source AND json_extract(record_json,'$.payload.body.incarnation')=? AND json_extract(record_json,'$.payload.body.operation.source')=source AND json_extract(record_json,'$.payload.body.operation.incarnation')=?",
+      "SELECT MAX(json_extract(p.record_json,'$.payload.body.operation.sequence')) AS cut FROM facade_records r INDEXED BY facade_records_sequence CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=? AND r.direction=? AND r.source=? AND r.incarnation=? AND r.stream=? AND r.sequence<=? AND json_extract(p.record_json,'$.payload.body.kind')='membership-operation' AND json_extract(p.record_json,'$.payload.body.source')=r.source AND json_extract(p.record_json,'$.payload.body.incarnation')=? AND json_extract(p.record_json,'$.payload.body.operation.source')=r.source AND json_extract(p.record_json,'$.payload.body.operation.incarnation')=?",
       [
         ...identity,
         sequence,
@@ -260,7 +260,7 @@ async function semanticCut(
   // Explicit scalar allowlist: credentials, bodies, keys and arbitrary record
   // payloads never cross this inspection boundary (including account-auth).
   const [row] = await conn.query(
-    "SELECT COALESCE(json_extract(record_json,'$.payload.manifest.cut'),json_extract(record_json,'$.payload.signed.body.sourceCut'),json_extract(record_json,'$.payload.view.cut'),json_extract(record_json,'$.payload.cut')) AS cut FROM facade_records WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence=?",
+    "SELECT COALESCE(json_extract(p.record_json,'$.payload.manifest.cut'),json_extract(p.record_json,'$.payload.signed.body.sourceCut'),json_extract(p.record_json,'$.payload.view.cut'),json_extract(p.record_json,'$.payload.cut')) AS cut FROM facade_records r INDEXED BY facade_records_sequence CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=? AND r.direction=? AND r.source=? AND r.incarnation=? AND r.stream=? AND r.sequence=?",
     [...identity, sequence] as (string | number)[],
   );
   return typeof row?.cut === 'number' && Number.isSafeInteger(row.cut) &&

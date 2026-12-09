@@ -46,6 +46,7 @@ import {
   FACADE_KEY_RETIREMENT_SQL,
   FACADE_KEY_ROSTER_SQL,
   FACADE_PAIRING_SQL,
+  FACADE_RECORD_PAYLOADS_SQL,
   FACADE_SCOPES_SQL,
   FACADE_TLS_SQL,
   RUNTIME_IDENTITY_SQL,
@@ -587,7 +588,7 @@ const REPLICA_STAGE_SQL =
   'ALTER TABLE facade_scopes ADD COLUMN pending_stage TEXT';
 
 export const serverSchema: SchemaProvider = {
-  version: 69,
+  version: 70,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -615,6 +616,7 @@ export const serverSchema: SchemaProvider = {
     );
     await db.exec(RECEIPT_EXTREMITIES_SQL);
     await db.exec(FACADE_JOURNAL_SQL);
+    await db.exec(FACADE_RECORD_PAYLOADS_SQL);
     await db.exec(FALLBACK_RESTORE_CUT_SQL);
     await db.exec(FACADE_PAIRING_SQL);
     await db.exec(RUNTIME_IDENTITY_SQL);
@@ -774,5 +776,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     66: migratePendingDeviceUpdates,
     67: migrateDeviceSnapshotRecovery,
     68: (conn) => conn.exec(REPLICA_STAGE_SQL),
+    69: (conn) => conn.exec(FACADE_RECORD_PAYLOADS_SQL),
   },
 };

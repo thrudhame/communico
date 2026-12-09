@@ -10,6 +10,10 @@ import {
 } from '#engine/server/delivery.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
+import {
+  openHistoricalJournalForSeed,
+  sealHistoricalJournalSeed,
+} from './fixtures/historical-journal.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
@@ -686,6 +690,12 @@ async function fixture(seedServer = serverSchema) {
     });
   let home = await open('home', seedServer);
   let edge = await open('edge', seedServer);
+  let homeSeed = seedServer.version === 63;
+  let edgeSeed = homeSeed;
+  if (homeSeed) {
+    await openHistoricalJournalForSeed(home);
+    await openHistoricalJournalForSeed(edge);
+  }
   const tenant = await openTenant(home, 'logical.test', { create: true });
   const node = await initializeNode(
     await edge.server(),
@@ -734,7 +744,6 @@ async function fixture(seedServer = serverSchema) {
     }, devicePublished);
   const journal = async () =>
     new Journal(await edge.server(), LINK_CAPABILITIES);
-  const hj = new Journal(await home.server(), LINK_CAPABILITIES);
   const envelope: EgressEnvelope = {
     destination: 'remote.test',
     txnId: 'one',
@@ -751,6 +760,7 @@ async function fixture(seedServer = serverSchema) {
     incarnation = bundle.id,
     destination = 'remote.test',
   ) => {
+    const hj = new Journal(await home.server(), LINK_CAPABILITIES);
     const record = await hj.append(node.node, {
       source: 'home',
       incarnation,
@@ -784,10 +794,18 @@ async function fixture(seedServer = serverSchema) {
       failure = value;
     },
     async reopen() {
+      if (edgeSeed) {
+        await sealHistoricalJournalSeed(edge);
+        edgeSeed = false;
+      }
       await edge.close();
       edge = await open('edge');
     },
     async reopenHome() {
+      if (homeSeed) {
+        await sealHistoricalJournalSeed(home);
+        homeSeed = false;
+      }
       await home.close();
       home = await open('home');
       return new Pairings(
@@ -1747,6 +1765,7 @@ Deno.test('egress migration upgrades v34 without losing frozen bytes', async () 
       await tx.execute("UPDATE meta SET v='34' WHERE k='schema_version'");
     }, { mode: 'deferred' });
     await f.reopen();
+    await f.reopenHome();
     const record = await f.append({ kind: 'propose', ...f.envelope });
     assertEquals(
       await (await f.owner()).apply(await f.journal(), record),
@@ -1789,7 +1808,9 @@ Deno.test('facade completed dispatch is not repeated after journal completion in
                     args: Parameters<typeof conn.execute>[1],
                   ) => {
                     if (
-                      sql.startsWith('UPDATE facade_records SET result_json')
+                      sql.startsWith(
+                        'UPDATE facade_record_payloads SET result_json',
+                      )
                     ) throw new Error('interrupted journal completion');
                     return conn.execute(sql, args);
                   };

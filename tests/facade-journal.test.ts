@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import {
+  appendRecord,
   fenceRestoredFallbackReceipts,
   Journal,
   receivedFence,
@@ -16,6 +17,7 @@ import { serverSchema } from '#engine/server/schema.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { commitLinkApplication } from '#engine/tenant/link-applications.ts';
 import type { Conn } from '#engine/store/db.ts';
+import { inspectSnapshot } from '#engine/store/inspect.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
 import { Turso } from '#engine/store/ffi.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
@@ -132,6 +134,145 @@ Deno.test('journal applies and publishes only the next exact record at its ownin
     );
     assertEquals(news, [first.sequence]);
   });
+});
+
+Deno.test('journal point reads seek the full record or operation identity', async () => {
+  await fixture(async (store, journal) => {
+    const large = { message: 'x'.repeat(20_000) };
+    const db = await store.server();
+    const records = await db.tx(async (conn) => {
+      const records: LinkRecord[] = [];
+      for (let i = 0; i < 128; i++) {
+        records.push(
+          await appendRecord(conn, 'edge', input('wide-' + i, large)),
+        );
+      }
+      return records;
+    });
+    await journal.receive('home', records);
+    await journal.complete('home', stream, cut(records[0]), { retained: true });
+    const plans: string[][] = [];
+    const query = Turso.prototype.query;
+    Turso.prototype.query = async function (...args) {
+      if (
+        args[1].includes('FROM facade_records') &&
+        args[1].includes('record_json')
+      ) {
+        plans.push(
+          (await query.call(
+            this,
+            args[0],
+            'EXPLAIN QUERY PLAN ' + args[1],
+            args[2],
+          ))
+            .map((row) => String(row.detail)),
+        );
+      }
+      return await query.apply(this, args);
+    };
+    try {
+      assertEquals(
+        await journal.result('home', 'in', stream, cut(records[0])),
+        {
+          result: { retained: true },
+        },
+      );
+      assertEquals(await journal.next('home', stream), records[1]);
+      assertEquals(
+        await journal.append('edge', input('wide-127', large)),
+        records[127],
+      );
+    } finally {
+      Turso.prototype.query = query;
+    }
+    assertEquals(plans.length, 3);
+    for (
+      const [i, terms] of [
+        ['peer', 'direction', 'source', 'incarnation', 'stream', 'sequence'],
+        ['peer', 'direction', 'source', 'incarnation', 'stream', 'sequence'],
+        ['peer', 'direction', 'source', 'incarnation', 'operation_id'],
+      ].entries()
+    ) {
+      assert(
+        plans[i].some((line) =>
+          line.startsWith('SEARCH ') &&
+          terms.every((term) => line.includes(`${term}=?`))
+        ),
+        plans[i].join('\n'),
+      );
+    }
+  });
+});
+
+Deno.test('journal v69 upgrade and backup preserve payload bytes and results', async () => {
+  const dir = await Deno.makeTempDir({ prefix: 'facade-journal-upgrade-' });
+  const config = cfg(`${dir}/store`);
+  const schemas = { server: serverSchema };
+  const archive = `${dir}/archive`;
+  const expected = [
+    { id: 11, record_json: '{ "text": "é" }\n', result_json: null },
+    {
+      id: 17,
+      record_json: JSON.stringify('x'.repeat(24_000)),
+      result_json: ' { "yes": true } ',
+    },
+  ];
+  try {
+    const legacy = await openStore(config, {
+      schemas: { server: historicalServerSchema(69) },
+    });
+    try {
+      const db = await legacy.server();
+      for (const row of expected) {
+        await db.execute(
+          `INSERT INTO facade_records(rowid,peer,direction,source,incarnation,stream,sequence,operation_id,hash,record_json,bytes,result_json)
+           VALUES(?,'peer','in','home','era','control',?,?,?, ?,?,?)`,
+          [
+            row.id,
+            row.id,
+            `op-${row.id}`,
+            `hash-${row.id}`,
+            row.record_json,
+            new TextEncoder().encode(row.record_json).length,
+            row.result_json,
+          ],
+        );
+      }
+    } finally {
+      await legacy.close();
+    }
+    const store = await openStore(config, { schemas });
+    try {
+      const sql =
+        'SELECT id,record_json,result_json FROM facade_records JOIN facade_record_payloads USING(id) ORDER BY id';
+      const db = await store.server();
+      assertEquals(await db.query(sql), expected);
+      assertEquals(
+        await db.query('SELECT sequence FROM facade_records ORDER BY id'),
+        [{ sequence: 11 }, { sequence: 17 }],
+      );
+      const cut = await store.snapshot(archive);
+      await inspectSnapshot(
+        config,
+        archive,
+        cut.files,
+        dir,
+        schemas,
+        async (snapshot) => {
+          const file = snapshot.files.find((file) => file.kind === 'server');
+          assert(file);
+          assertEquals(
+            await snapshot.read(file, (conn) => conn.query(sql)),
+            expected,
+          );
+        },
+      );
+    } finally {
+      await store.close();
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
 });
 
 Deno.test('journal restore distinguishes archived fallback receipts from a new home suffix', async () => {

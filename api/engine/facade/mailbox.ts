@@ -299,7 +299,7 @@ export class Mailbox {
       const max = config().facade.mailboxmaxbytes;
       if (max) {
         const [usage] = await conn.query(
-          "SELECT (SELECT COALESCE(SUM(i.bytes),0) FROM facade_ingress i WHERE i.record_hash IS NULL OR NOT EXISTS (SELECT 1 FROM facade_records r WHERE r.peer='home' AND r.direction='out' AND r.source=i.source AND r.incarnation=i.incarnation AND r.hash=i.record_hash AND r.result_json IS NOT NULL)) + (SELECT COALESCE(SUM(length(CAST(evidence_json AS BLOB))),0) FROM facade_ingress_collisions) AS bytes",
+          "SELECT (SELECT COALESCE(SUM(i.bytes),0) FROM facade_ingress i WHERE i.record_hash IS NULL OR NOT EXISTS (SELECT 1 FROM facade_records r WHERE r.peer='home' AND r.direction='out' AND r.source=i.source AND r.incarnation=i.incarnation AND r.hash=i.record_hash AND r.result_bytes IS NOT NULL)) + (SELECT COALESCE(SUM(length(CAST(evidence_json AS BLOB))),0) FROM facade_ingress_collisions) AS bytes",
         );
         if (Number(usage.bytes) + bytes > max) {
           throw new MatrixError(

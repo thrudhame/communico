@@ -108,7 +108,7 @@ export async function restoredServerWork(db: CapturedQuery) {
       records: await inventoryRows(
         db,
         'facade_records',
-        'peer,direction,source,incarnation,stream,sequence,operation_id,hash,bytes,(result_json IS NOT NULL) AS completed',
+        'peer,direction,source,incarnation,stream,sequence,operation_id,hash,bytes,(result_bytes IS NOT NULL) AS completed',
       ),
       exports: await inventoryRows(
         db,

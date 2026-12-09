@@ -166,7 +166,7 @@ export async function exportDirectoryReplica(
       publicRooms: config().federation.publicrooms,
     };
     const [prior] = await conn.query(
-      "SELECT record_json FROM facade_records WHERE peer=? AND direction='out' AND source='home' AND incarnation=? AND stream='directory' ORDER BY sequence DESC LIMIT 1",
+      "SELECT p.record_json FROM facade_records r INDEXED BY facade_records_sequence CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=? AND r.direction='out' AND r.source='home' AND r.incarnation=? AND r.stream='directory' ORDER BY r.sequence DESC LIMIT 1",
       [peer, pairing],
     );
     const previousRecord = prior ? JSON.parse(String(prior.record_json)) : null;
@@ -424,7 +424,7 @@ export class DirectoryReplicas {
     db: Pick<Conn, 'query'> = this.db,
   ) {
     const [row] = await db.query(
-      "SELECT s.received,s.applied,v.ready,r.record_json FROM facade_streams s LEFT JOIN facade_records r ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied LEFT JOIN facade_scopes v ON v.incarnation=s.incarnation AND v.scope=s.stream WHERE s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? AND s.stream='directory'",
+      "SELECT s.received,s.applied,v.ready,p.record_json FROM facade_streams s LEFT JOIN facade_records r INDEXED BY facade_records_sequence ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied LEFT JOIN facade_record_payloads p ON p.id=r.id LEFT JOIN facade_scopes v ON v.incarnation=s.incarnation AND v.scope=s.stream WHERE s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? AND s.stream='directory'",
       [pairing],
     );
     if (access === 'current' && pendingSuffix(row)) {
@@ -654,7 +654,7 @@ export class DirectoryReplicas {
       if (!await binding.matches(conn, 'legacy-grant')) unavailable();
       if (localUser !== undefined) {
         const [account] = await conn.query(
-          "SELECT ? AS local_join_user,s.stream,s.received,s.received_hash,s.applied,s.applied_hash,v.source_cut,v.ready,v.pending_hash,r.record_json,a.revision AS owner_revision,c.received AS owner_received,c.applied AS owner_applied,c.received_hash AS owner_received_hash,c.applied_hash AS owner_applied_hash FROM facade_streams s LEFT JOIN facade_scopes v ON v.incarnation=s.incarnation AND v.scope=s.stream LEFT JOIN facade_records r ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied LEFT JOIN facade_owner_activation a ON a.pairing=s.incarnation LEFT JOIN facade_streams c ON c.peer=s.peer AND c.direction=s.direction AND c.source=s.source AND c.incarnation=s.incarnation AND c.stream='owner-control' WHERE s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? AND s.stream=?",
+          "SELECT ? AS local_join_user,s.stream,s.received,s.received_hash,s.applied,s.applied_hash,v.source_cut,v.ready,v.pending_hash,p.record_json,a.revision AS owner_revision,c.received AS owner_received,c.applied AS owner_applied,c.received_hash AS owner_received_hash,c.applied_hash AS owner_applied_hash FROM facade_streams s LEFT JOIN facade_scopes v ON v.incarnation=s.incarnation AND v.scope=s.stream LEFT JOIN facade_records r INDEXED BY facade_records_sequence ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied LEFT JOIN facade_record_payloads p ON p.id=r.id LEFT JOIN facade_owner_activation a ON a.pairing=s.incarnation LEFT JOIN facade_streams c ON c.peer=s.peer AND c.direction=s.direction AND c.source=s.source AND c.incarnation=s.incarnation AND c.stream='owner-control' WHERE s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? AND s.stream=?",
           [localUser, pairing, 'auth:' + localUser],
         );
         if (
@@ -723,7 +723,7 @@ export class DirectoryReplicas {
   private async localScopesAt(conn: Conn, pairing: string, roomId?: string) {
     if (config().facade.phase !== 'f2') return [];
     return await conn.query(
-      "SELECT DISTINCT e.room,e.local_join_user,s.stream,s.received,s.received_hash,s.applied,s.applied_hash,v.source_cut,v.ready,v.pending_hash,r.record_json,a.revision AS owner_revision,c.received AS owner_received,c.applied AS owner_applied,c.received_hash AS owner_received_hash,c.applied_hash AS owner_applied_hash FROM event_index e JOIN facade_streams s ON s.stream='auth:'||e.local_join_user AND s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? LEFT JOIN facade_scopes v ON v.incarnation=s.incarnation AND v.scope=s.stream LEFT JOIN facade_records r ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied LEFT JOIN facade_owner_activation a ON a.pairing=s.incarnation LEFT JOIN facade_streams c ON c.peer=s.peer AND c.direction=s.direction AND c.source=s.source AND c.incarnation=s.incarnation AND c.stream='owner-control' WHERE e.local_join_user IS NOT NULL AND e.standing='accepted' AND e.grounding='grounded'" +
+      "SELECT DISTINCT e.room,e.local_join_user,s.stream,s.received,s.received_hash,s.applied,s.applied_hash,v.source_cut,v.ready,v.pending_hash,p.record_json,a.revision AS owner_revision,c.received AS owner_received,c.applied AS owner_applied,c.received_hash AS owner_received_hash,c.applied_hash AS owner_applied_hash FROM event_index e JOIN facade_streams s ON s.stream='auth:'||e.local_join_user AND s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? LEFT JOIN facade_scopes v ON v.incarnation=s.incarnation AND v.scope=s.stream LEFT JOIN facade_records r INDEXED BY facade_records_sequence ON r.peer=s.peer AND r.direction=s.direction AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream AND r.sequence=s.applied LEFT JOIN facade_record_payloads p ON p.id=r.id LEFT JOIN facade_owner_activation a ON a.pairing=s.incarnation LEFT JOIN facade_streams c ON c.peer=s.peer AND c.direction=s.direction AND c.source=s.source AND c.incarnation=s.incarnation AND c.stream='owner-control' WHERE e.local_join_user IS NOT NULL AND e.standing='accepted' AND e.grounding='grounded'" +
         (roomId === undefined ? '' : ' AND e.room=?'),
       roomId === undefined ? [pairing] : [pairing, roomId],
     );

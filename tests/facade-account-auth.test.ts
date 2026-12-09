@@ -1737,7 +1737,7 @@ Deno.test('signed account auth crosses the negotiated journal and applies before
       record.sequence,
     );
     const rows = await (await f.edge.server()).query(
-      'SELECT result_json FROM facade_records WHERE stream=?',
+      'SELECT result_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream=?',
       [record.stream],
     );
     assertEquals(canonicalJson(rows).includes('$argon2'), false);

@@ -1,10 +1,34 @@
 // Server-owned protocol continuity. Payloads do not expire with federation_txns.
+export const FACADE_LEGACY_RECORDS_SQL = `
+CREATE TABLE facade_records(peer TEXT NOT NULL,direction TEXT NOT NULL,source TEXT NOT NULL,incarnation TEXT NOT NULL,stream TEXT NOT NULL,sequence INTEGER NOT NULL,operation_id TEXT NOT NULL,hash TEXT NOT NULL,record_json TEXT NOT NULL,bytes INTEGER NOT NULL,result_json TEXT,PRIMARY KEY(peer,direction,source,incarnation,stream,sequence),UNIQUE(peer,direction,source,incarnation,operation_id));
+CREATE INDEX facade_records_pending ON facade_records(peer,direction,source,incarnation,stream,sequence);
+`;
+
 export const FACADE_JOURNAL_SQL = `
 CREATE TABLE facade_node(singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton=1),server_name TEXT NOT NULL,node_id TEXT NOT NULL,incarnation TEXT NOT NULL,key_id TEXT NOT NULL,public_key TEXT NOT NULL,private_key TEXT NOT NULL,created_ms INTEGER NOT NULL);
 CREATE TABLE facade_streams(peer TEXT NOT NULL,direction TEXT NOT NULL CHECK(direction IN ('in','out')),source TEXT NOT NULL,incarnation TEXT NOT NULL,stream TEXT NOT NULL,received INTEGER NOT NULL DEFAULT 0,received_hash TEXT NOT NULL DEFAULT '',applied INTEGER NOT NULL DEFAULT 0,applied_hash TEXT NOT NULL DEFAULT '',PRIMARY KEY(peer,direction,source,incarnation,stream));
-CREATE TABLE facade_records(peer TEXT NOT NULL,direction TEXT NOT NULL,source TEXT NOT NULL,incarnation TEXT NOT NULL,stream TEXT NOT NULL,sequence INTEGER NOT NULL,operation_id TEXT NOT NULL,hash TEXT NOT NULL,record_json TEXT NOT NULL,bytes INTEGER NOT NULL,result_json TEXT,PRIMARY KEY(peer,direction,source,incarnation,stream,sequence),UNIQUE(peer,direction,source,incarnation,operation_id));
-CREATE INDEX facade_records_pending ON facade_records(peer,direction,source,incarnation,stream,sequence);
+${FACADE_LEGACY_RECORDS_SQL}
 CREATE TABLE facade_export_acks(peer TEXT NOT NULL,source TEXT NOT NULL,incarnation TEXT NOT NULL,stream TEXT NOT NULL,received INTEGER NOT NULL,received_hash TEXT NOT NULL,applied INTEGER NOT NULL,applied_hash TEXT NOT NULL,PRIMARY KEY(peer,source,incarnation,stream));
+`;
+
+const FACADE_RECORD_METADATA =
+  `(id INTEGER PRIMARY KEY,peer TEXT NOT NULL,direction TEXT NOT NULL,source TEXT NOT NULL,incarnation TEXT NOT NULL,stream TEXT NOT NULL,sequence INTEGER NOT NULL,operation_id TEXT NOT NULL,hash TEXT NOT NULL,bytes INTEGER NOT NULL,result_bytes INTEGER)`;
+
+// Stage the narrow keys within the migration transaction. A table rename
+// would also reserialize unrelated triggers in the native schema catalog.
+export const FACADE_RECORD_PAYLOADS_SQL = `
+CREATE TABLE facade_record_payloads(id INTEGER PRIMARY KEY,record_json TEXT NOT NULL,result_json TEXT);
+CREATE TABLE facade_records_narrow${FACADE_RECORD_METADATA};
+INSERT INTO facade_record_payloads(id,record_json,result_json)
+  SELECT rowid,record_json,result_json FROM facade_records;
+INSERT INTO facade_records_narrow(id,peer,direction,source,incarnation,stream,sequence,operation_id,hash,bytes,result_bytes)
+  SELECT rowid,peer,direction,source,incarnation,stream,sequence,operation_id,hash,bytes,length(CAST(result_json AS BLOB)) FROM facade_records;
+DROP TABLE facade_records;
+CREATE TABLE facade_records${FACADE_RECORD_METADATA};
+INSERT INTO facade_records SELECT * FROM facade_records_narrow;
+DROP TABLE facade_records_narrow;
+CREATE UNIQUE INDEX facade_records_sequence ON facade_records(peer,direction,source,incarnation,stream,sequence);
+CREATE UNIQUE INDEX facade_records_operation ON facade_records(peer,direction,source,incarnation,operation_id);
 `;
 
 export const FACADE_PAIRING_SQL = `

@@ -65,6 +65,10 @@ import {
   importPublicKeyFromRaw,
   matrixBase64,
 } from '#engine/signing-primitives.js';
+import {
+  openHistoricalJournalForSeed,
+  sealHistoricalJournalSeed,
+} from './fixtures/historical-journal.ts';
 
 async function fixture(historicalHome = false, applyAccount = true) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-membership-link-' });
@@ -91,6 +95,7 @@ async function fixture(historicalHome = false, applyAccount = true) {
     await legacy.close();
   }
   let home = await open('home', historicalHome ? 51 : serverSchema.version);
+  if (historicalHome) await openHistoricalJournalForSeed(home);
   const edge = await open('edge');
   await bindRole(home, { role: 'home', server: 'logical.test', node: '' });
   await bindRole(edge, {
@@ -173,6 +178,10 @@ async function fixture(historicalHome = false, applyAccount = true) {
     owners,
     auth,
     reopenHome: async () => {
+      if (historicalHome) {
+        await sealHistoricalJournalSeed(home);
+        historicalHome = false;
+      }
       await home.close();
       home = await open('home');
       const tenant = await openTenant(home, 'logical.test');
@@ -465,7 +474,7 @@ Deno.test('membership export: append failure cannot advance its source cut, and 
               if (property === 'execute') {
                 return (...args: Parameters<typeof conn.execute>) => {
                   if (
-                    args[0].includes('INSERT INTO facade_records')
+                    args[0].includes('INSERT INTO facade_record_payloads')
                   ) throw new Error('membership append failed');
                   return target.execute(...args);
                 };
@@ -714,7 +723,7 @@ Deno.test('membership export: authority retirement while signing rolls back appe
     );
     assertEquals(
       await db.query(
-        "SELECT * FROM facade_records WHERE json_extract(record_json,'$.type')='membership-operation'",
+        "SELECT * FROM facade_records JOIN facade_record_payloads USING(id) WHERE json_extract(record_json,'$.type')='membership-operation'",
       ),
       [],
     );
@@ -1649,7 +1658,11 @@ Deno.test('membership application: an owner-committed cold retry finishes its ex
     // effect/receipt and received envelope, but not the separate journal ACK.
     await db.tx(async function interruptLegacyMembershipAck(conn) {
       await conn.execute(
-        'UPDATE facade_records SET result_json=NULL WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence=?',
+        'UPDATE facade_record_payloads SET result_json=NULL WHERE id IN (SELECT id FROM facade_records WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence=?)',
+        [...journalKey, record.sequence],
+      );
+      await conn.execute(
+        'UPDATE facade_records SET result_bytes=NULL WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence=?',
         [...journalKey, record.sequence],
       );
       await conn.execute(
@@ -1747,7 +1760,7 @@ Deno.test('membership application: failure writing the ACK rolls back the server
     const before = await invitesOf(state.userId, { server: db });
     assertEquals(before, []);
     await db.exec(
-      "CREATE TRIGGER fail_membership_ack BEFORE UPDATE OF result_json ON facade_records BEGIN SELECT RAISE(ABORT,'membership ACK rollback'); END",
+      "CREATE TRIGGER fail_membership_ack BEFORE UPDATE OF result_json ON facade_record_payloads BEGIN SELECT RAISE(ABORT,'membership ACK rollback'); END",
     );
     await assertRejects(
       () => lifecycleApplication(f.hs)(journal, record, keys, f.bundle.id),
@@ -3306,7 +3319,7 @@ Deno.test('membership export: completed home attestation discharges retired-home
     assertEquals(body.kind, 'membership-operation');
     assertEquals(body.operation, successor);
     const records = await edge.query(
-      "SELECT record_json FROM facade_records WHERE peer='home' AND direction='out' AND stream=?",
+      "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE peer='home' AND direction='out' AND stream=?",
       [successor.stream],
     );
     assertEquals(
@@ -3398,7 +3411,7 @@ Deno.test('membership bootstrap scheduling: historical predecessors precede curr
     assertEquals(records.map((record) => record.sequence), [1, 2]);
     assertEquals(records[1].previous, records[0].hash);
     const actual = await home.query(
-      "SELECT record_json FROM facade_records WHERE direction='out' AND stream=? ORDER BY sequence",
+      "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE direction='out' AND stream=? ORDER BY sequence",
       [successor.stream],
     );
     assertEquals(
@@ -3440,9 +3453,12 @@ Deno.test('membership bootstrap scheduling: missing historical closure appends n
     );
     await assertRejects(() => f.hs.bootstrap('alice', f.bundle.id));
     assertEquals(
-      await home.query('SELECT * FROM facade_records WHERE stream=?', [
-        operation.stream,
-      ]),
+      await home.query(
+        'SELECT * FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream=?',
+        [
+          operation.stream,
+        ],
+      ),
       [],
     );
     assertEquals(
@@ -3556,9 +3572,12 @@ Deno.test('membership export scheduling: ordinary export cannot bypass historica
     );
     await assertRejects(() => f.hs.export('alice', f.bundle.id));
     assertEquals(
-      await home.query('SELECT * FROM facade_records WHERE stream=?', [
-        successor.stream,
-      ]),
+      await home.query(
+        'SELECT * FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream=?',
+        [
+          successor.stream,
+        ],
+      ),
       [],
     );
     assertEquals(
@@ -3713,7 +3732,7 @@ Deno.test('membership history: facade cannot declare bootstrap and home cannot e
     await assertRejects(() => f.hs.bootstrap('bob', f.bundle.id));
     assertEquals(
       await (await f.home.server()).query(
-        "SELECT * FROM facade_records WHERE stream LIKE 'membership:%'",
+        "SELECT * FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream LIKE 'membership:%'",
       ),
       [],
     );
@@ -3742,7 +3761,7 @@ Deno.test('membership history: source retirement during home attestation cannot 
     assertEquals(signed, true);
     assertEquals(
       await (await f.home.server()).query(
-        "SELECT * FROM facade_records WHERE stream LIKE 'membership:%'",
+        "SELECT * FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream LIKE 'membership:%'",
       ),
       [],
     );
