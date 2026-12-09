@@ -4,6 +4,9 @@ import { Turso } from '#engine/store/ffi.ts';
 import type { SchemaProvider } from '#engine/store/create.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { serverSchema } from '#engine/server/schema.ts';
+import { roomSchema } from '#engine/room/schema.ts';
+import { completionState } from '#engine/room/completion.ts';
+import { replicaApplications } from '#engine/room/replica-applications.ts';
 import { installPublicUser } from '#engine/tenant/public-replica.ts';
 import { profileRow } from '#engine/tenant/profiles.ts';
 import {
@@ -50,6 +53,43 @@ async function measure(db: Db, owner: string, fn: () => Promise<void>) {
   );
   return writes;
 }
+
+Deno.test('replica work: append one row for each room phase without rewriting the stage', () =>
+  fixture(roomSchema, async function provePhaseAppend(db) {
+    const roomId = '!room:logical.test';
+    const { generation } = await db.tx(completionState);
+    const attempt = { stage: 'room stage', generation };
+    await db.tx((tx) => replicaApplications(tx, roomId).record(attempt, 'z'));
+    for (const phase of ['b', 'a']) {
+      assertEquals(
+        await measure(
+          db,
+          'room phase ' + phase,
+          () =>
+            db.tx((tx) =>
+              replicaApplications(tx, roomId).record(attempt, phase)
+            ),
+        ),
+        { replica_application_phases: 1 },
+      );
+    }
+    assertEquals(
+      await measure(
+        db,
+        'room phase retry',
+        () =>
+          db.tx((tx) => replicaApplications(tx, roomId).record(attempt, 'b')),
+      ),
+      { replica_application_phases: 0 },
+    );
+    assertEquals(
+      await db.query(
+        'SELECT phase FROM replica_application_phases WHERE stage=? ORDER BY ordinal',
+        [attempt.stage],
+      ),
+      [{ phase: 'z' }, { phase: 'b' }, { phase: 'a' }],
+    );
+  }));
 
 Deno.test('replica work: public user cut progress does not replace equal profile and erasure material', () =>
   fixture(tenantSchema, async (db) => {

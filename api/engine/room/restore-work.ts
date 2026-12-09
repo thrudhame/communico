@@ -24,7 +24,12 @@ export async function restoredRoomWork(db: CapturedQuery, position: number) {
   const replicaApplications = await inventoryRows(
     db,
     'replica_applications',
-    'stage,generation,phases,through',
+    'stage,generation,through',
+  );
+  const replicaApplicationPhases = await inventoryRows(
+    db,
+    'replica_application_phases',
+    'stage,ordinal,generation,phase',
   );
   return {
     position,
@@ -32,6 +37,7 @@ export async function restoredRoomWork(db: CapturedQuery, position: number) {
     unprojectedChanges: Number(count),
     deliveries,
     replicaApplications,
+    replicaApplicationPhases,
     completion: {
       generation: String(completion.generation),
       legacyThrough: Number(completion.legacy_through),

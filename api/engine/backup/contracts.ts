@@ -45,6 +45,7 @@ export const tableContracts = {
       'local_join_observations',
       'membership_receipt_wires',
       'replica_applications',
+      'replica_application_phases',
     ],
     // Room identity/exact acceptance cuts: auditRoom; completed progress is also
     // checked against server publication by auditServer.

@@ -3655,14 +3655,17 @@ async function proveReverseRoomSuffix(
         project: () => Promise.resolve(),
         register: registerRoom,
         complete: async function interruptRoomSuffix(store, _self, cut) {
-          const [application] = await (await store.room(cut.roomId)).query(
-            "SELECT through,phases FROM replica_applications WHERE json_extract(stage,'$.hash')=?",
+          const db = await store.room(cut.roomId);
+          const [application] = await db.query(
+            "SELECT through FROM replica_applications WHERE json_extract(stage,'$.hash')=?",
             [suffix.hash],
           );
           if (
             (failure === 'projection' && application?.through != null) ||
-            (failure === 'partial' && application?.through === null &&
-              String(application.phases).includes('live:'))
+            (failure === 'partial' && !application && (await db.query(
+                  "SELECT 1 FROM replica_application_phases WHERE json_extract(stage,'$.hash')=? AND phase LIKE 'live:%' LIMIT 1",
+                  [suffix.hash],
+                )).length > 0)
           ) {
             projectedThrough = cut.through;
             throw new Error(interrupted);

@@ -12,8 +12,15 @@ export const REPLICA_APPLICATIONS_SQL = `
 CREATE TABLE replica_applications(
   stage TEXT PRIMARY KEY,
   generation TEXT NOT NULL,
-  phases TEXT NOT NULL CHECK(json_valid(phases) AND json_type(phases)='array'),
-  through INTEGER CHECK(through>=0)
+  through INTEGER NOT NULL CHECK(through>=0)
+);
+CREATE TABLE replica_application_phases(
+  stage TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  ordinal INTEGER NOT NULL CHECK(ordinal>=1),
+  PRIMARY KEY(stage,phase),
+  UNIQUE(stage,ordinal)
 );`;
 
 // A terminal row, unlike a grounded event or a partial log, proves that the
@@ -57,12 +64,17 @@ function assertGeneration(
 
 async function application(conn: Conn, attempt: RoomReplicaAttempt) {
   const [held] = await conn.query(
-    'SELECT generation,phases,through FROM replica_applications WHERE stage=?',
+    'SELECT generation,through FROM replica_applications WHERE stage=?',
     [attempt.stage],
   );
   const { generation } = await completionState(conn);
   assertGeneration(attempt, generation, held?.generation);
-  return { held, generation };
+  const [tail] = held ? [] : await conn.query(
+    'SELECT generation,ordinal FROM replica_application_phases WHERE stage=? ORDER BY ordinal DESC LIMIT 1',
+    [attempt.stage],
+  );
+  assertGeneration(attempt, generation, tail?.generation);
+  return { held, generation, tail };
 }
 
 export function replicaApplications(conn: Conn, roomId: string) {
@@ -71,7 +83,7 @@ export function replicaApplications(conn: Conn, roomId: string) {
       attempt: RoomReplicaAttempt,
     ): Promise<RoomReplicaReceipt | null> {
       const { held, generation } = await application(conn, attempt);
-      if (!held || held.through === null) return null;
+      if (!held) return null;
       const cut = Object.freeze({
         roomId,
         generation,
@@ -82,26 +94,25 @@ export function replicaApplications(conn: Conn, roomId: string) {
     },
     async has(attempt: RoomReplicaAttempt, phase: string): Promise<boolean> {
       const { held } = await application(conn, attempt);
-      return !!held && (held.through !== null ||
-        (JSON.parse(String(held.phases)) as string[]).includes(phase));
+      return !!held || (await conn.query(
+            'SELECT 1 FROM replica_application_phases WHERE stage=? AND phase=?',
+            [attempt.stage, phase],
+          )).length > 0;
     },
     async record(attempt: RoomReplicaAttempt, phase: string): Promise<void> {
-      const { held, generation } = await application(conn, attempt);
-      const phases: string[] = held ? JSON.parse(String(held.phases)) : [];
-      if (held?.through !== null && held !== undefined) return;
-      if (phases.includes(phase)) return;
-      phases.push(phase);
+      const { held, generation, tail } = await application(conn, attempt);
+      if (held) return;
       await conn.execute(
-        'INSERT INTO replica_applications(stage,generation,phases) VALUES(?,?,?) ON CONFLICT(stage) DO UPDATE SET phases=excluded.phases',
-        [attempt.stage, generation, JSON.stringify(phases)],
+        'INSERT INTO replica_application_phases(stage,generation,phase,ordinal) VALUES(?,?,?,?) ON CONFLICT(stage,phase) DO NOTHING',
+        [attempt.stage, generation, phase, Number(tail?.ordinal ?? 0) + 1],
       );
     },
     async finish(attempt: RoomReplicaAttempt): Promise<void> {
       const { held } = await application(conn, attempt);
-      if (held && held.through !== null) return;
+      if (held) return;
       const cut = await captureCompletionCut(conn, roomId);
       await conn.execute(
-        "INSERT INTO replica_applications VALUES(?,?,'[]',?) ON CONFLICT(stage) DO UPDATE SET through=excluded.through",
+        'INSERT INTO replica_applications(stage,generation,through) VALUES(?,?,?)',
         [attempt.stage, cut.generation, cut.through],
       );
     },

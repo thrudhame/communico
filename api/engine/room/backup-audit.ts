@@ -152,6 +152,11 @@ export async function auditRoom(
   );
   await absent(
     db,
+    `SELECT 1 FROM replica_application_phases p, completion_state c WHERE p.generation<>c.generation OR typeof(p.ordinal)<>'integer' LIMIT 1`,
+    'replica application phase incarnation or ordinal',
+  );
+  await absent(
+    db,
     `SELECT 1 FROM completion_receipts r WHERE NOT EXISTS(SELECT 1 FROM changes c WHERE c.event=r.event AND c.pos<=r.through) LIMIT 1`,
     'completion receipt before event',
   );
