@@ -1,6 +1,56 @@
 import { createHash } from 'node:crypto';
 import type { CapturedQuery } from '#engine/store/inspect.ts';
-import { inventoryRows } from '#engine/backup/checks.ts';
+import { inventoryRows, scan } from '#engine/backup/checks.ts';
+import type { ArchiveFact } from '#engine/facade/restore-log.ts';
+
+/** The mailbox row is the acceptance boundary, even when no outgoing link
+ * record had yet been produced. The dispatch row proves an issued fence,
+ * unlike a copied delivery projection or a proposed transaction body. */
+export async function archivedServerFacts(
+  db: CapturedQuery,
+  pairing: string,
+  source: string,
+  incarnation: string,
+): Promise<ArchiveFact[]> {
+  const result: ArchiveFact[] = [];
+  for await (
+    const row of scan(
+      db,
+      'facade_ingress',
+      'origin,txn_id,evidence_json',
+      'pairing=? AND source=? AND incarnation=?',
+      [pairing, source, incarnation],
+    )
+  ) {
+    const key = [String(row.origin), String(row.txn_id)];
+    result.push({
+      id: 'ingress:' + JSON.stringify(key),
+      family: 'ingress',
+      resource: key[0],
+      key: ['facade_ingress', ...key],
+      bytes: String(row.evidence_json),
+    });
+  }
+  for await (
+    const row of scan(
+      db,
+      'facade_egress',
+      'destination,txn_id,body,mode,fence',
+      'pairing=?',
+      [pairing],
+    )
+  ) {
+    const key = [String(row.destination), String(row.txn_id)];
+    result.push({
+      id: 'egress:' + JSON.stringify(key),
+      family: 'egress',
+      resource: key[0],
+      key: ['facade_egress', ...key],
+      bytes: JSON.stringify([row.mode, row.fence, row.body]),
+    });
+  }
+  return result;
+}
 
 /** Inspect delivery truth, never sender APIs: no network/ack/prune side effects. */
 export async function restoredServerWork(db: CapturedQuery) {

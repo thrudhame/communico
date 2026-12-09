@@ -1,7 +1,70 @@
 import type { CapturedStore } from '#engine/store/inspect.ts';
-import { restoredServerWork } from '#engine/server/restore-work.ts';
-import { restoredTenantWork } from '#engine/tenant/restore-work.ts';
-import { restoredRoomWork } from '#engine/room/restore-work.ts';
+import {
+  archivedServerFacts,
+  restoredServerWork,
+} from '#engine/server/restore-work.ts';
+import {
+  archivedTenantFacts,
+  restoredTenantWork,
+} from '#engine/tenant/restore-work.ts';
+import {
+  archivedRoomFacts,
+  restoredRoomWork,
+} from '#engine/room/restore-work.ts';
+import {
+  type ArchiveInput,
+  archiveInput,
+  restoredReplayEntries,
+} from '#engine/facade/restore-log.ts';
+import type { Grant } from '#engine/facade/pairing.ts';
+import { archivedRegisterFacts } from '#engine/facade/registers.ts';
+
+export async function inventoryArchivePrefix(
+  snapshot: CapturedStore,
+  archive: string,
+  grant: Grant,
+): Promise<ArchiveInput[]> {
+  const { context, key, incarnation } = grant.body.transcript.body;
+  const result: ArchiveInput[] = [];
+  for (const file of snapshot.files) {
+    const facts = await snapshot.read(
+      file,
+      (db) =>
+        file.kind === 'rooms'
+          ? archivedRoomFacts(db, file.id!, context.server, key.keyId)
+          : archivedRegisterFacts(db, context.node, incarnation),
+    );
+    for (const fact of facts) {
+      result.push(archiveInput(archive, 'store/' + file.path, fact));
+    }
+    if (file.kind === 'tenants' && file.id === context.server) {
+      for (
+        const fact of await snapshot.read(
+          file,
+          (db) => archivedTenantFacts(db, file.id!, context.node, incarnation),
+        )
+      ) {
+        result.push(archiveInput(archive, 'store/' + file.path, fact));
+      }
+    }
+    if (file.kind === 'server') {
+      for (
+        const fact of await snapshot.read(
+          file,
+          (db) =>
+            archivedServerFacts(db, context.id, context.node, incarnation),
+        )
+      ) {
+        result.push(archiveInput(archive, 'store/' + file.path, fact));
+      }
+    }
+  }
+  const ids = new Set(result.map((entry) => entry.id));
+  return result.map((entry) => ({
+    ...entry,
+    dependencies: entry.dependencies.filter((id) => ids.has(id)),
+  }));
+}
 
 export async function inventoryRestoredWork(
   snapshot: CapturedStore,
@@ -17,6 +80,15 @@ export async function inventoryRestoredWork(
     ) => [String(row.source), Number(row.position)]),
   );
   const work = await snapshot.read(server, restoredServerWork);
+  const restoreLog = (await snapshot.read(server, restoredReplayEntries)).map((
+    entry,
+  ) => ({
+    id: entry.id,
+    family: entry.family,
+    resource: entry.resource,
+    digest: entry.digest,
+    disposition: entry.result?.disposition ?? null,
+  }));
   const tenants = [], rooms = [];
   for (const file of snapshot.files) {
     if (file.kind === 'tenants') {
@@ -38,7 +110,7 @@ export async function inventoryRestoredWork(
       });
     }
   }
-  return { ...work, tenants, rooms };
+  return { ...work, tenants, rooms, restoreLog };
 }
 
 export function restoreWarnings(externalSecrets: readonly string[]): string[] {

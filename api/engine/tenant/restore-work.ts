@@ -1,9 +1,137 @@
 import type { CapturedQuery } from '#engine/store/inspect.ts';
-import { inventoryRows } from '#engine/backup/checks.ts';
+import { inventoryRows, scan } from '#engine/backup/checks.ts';
+import { mediaIssuedBy } from '#engine/media.ts';
+import type { ArchiveFact } from '#engine/facade/restore-log.ts';
 import {
   tenantProjectionSources,
   tenantSource,
 } from '#engine/store/projection-sources.ts';
+
+/** Read source-owned operations, never copied target projections or pools. A
+ * media reservation is the native accepted pending row, bound to the issuing
+ * node by the original MXC namespace. Completed bytes require export intent. */
+export async function archivedTenantFacts(
+  db: CapturedQuery,
+  tenant: string,
+  source: string,
+  incarnation: string,
+): Promise<ArchiveFact[]> {
+  const facts: ArchiveFact[] = [];
+  for (
+    const [table, family, subject] of [
+      ['device_operations', 'device', 'device_id'],
+      ['signing_operations', 'device', 'localpart'],
+      ['signature_operations', 'device', 'target_key'],
+      [
+        'to_device_operations',
+        'todevice',
+        "json_extract(payload_json,'$.value.routeId')",
+      ],
+    ] as const
+  ) {
+    let cursor = 0;
+    for (;;) {
+      const rows = await db.query(
+        `SELECT sequence,operation_id,localpart,${subject} AS subject,payload_json FROM ${table}
+         WHERE source=? AND incarnation=? AND sequence>? ORDER BY sequence LIMIT 256`,
+        [source, incarnation, cursor],
+      );
+      if (!rows.length) break;
+      for (const row of rows) {
+        cursor = Number(row.sequence);
+        const id = String(row.operation_id);
+        facts.push({
+          id: family + ':' + table + ':' + id,
+          family,
+          resource: JSON.stringify([tenant, row.localpart, row.subject]),
+          key: [table, id],
+          bytes: String(row.payload_json),
+        });
+      }
+    }
+  }
+  for await (const row of scan(db, 'media', '*', "state='pending'")) {
+    const id = String(row.media_id);
+    if (!mediaIssuedBy(id, source)) continue;
+    const { audit_rowid: _, ...reservation } = row;
+    facts.push({
+      id: 'media:reservation:' + id,
+      family: 'media',
+      resource: id,
+      key: ['reservation', id],
+      bytes: JSON.stringify(reservation),
+    });
+  }
+  for await (
+    const row of scan(db, 'media_exports', 'media_id,sha256', 'issuer=?', [
+      source,
+    ])
+  ) {
+    const id = String(row.media_id);
+    facts.push({
+      id: 'media:upload:' + id,
+      family: 'media',
+      resource: id,
+      key: ['upload', id],
+      bytes: String(row.sha256),
+      files: ['media/' + id],
+    });
+  }
+  for await (const row of scan(db, 'key_consumptions', '*')) {
+    const { audit_rowid: _, ...consumption } = row;
+    const subject = [tenant, String(row.localpart), String(row.device_id)];
+    const key = [
+      String(row.localpart),
+      String(row.device_id),
+      String(row.generation),
+      String(row.algorithm),
+      String(row.key_id),
+    ];
+    facts.push({
+      id: 'device:consumption:' + JSON.stringify([tenant, ...key]),
+      family: 'device',
+      resource: JSON.stringify(subject),
+      key: ['key_consumptions', ...key],
+      bytes: JSON.stringify(consumption),
+    });
+  }
+  for await (
+    const row of scan(db, 'fallback_use_intents', '*', 'edge_incarnation=?', [
+      incarnation,
+    ])
+  ) {
+    facts.push({
+      id: 'device:fallback-use:' + String(row.identity),
+      family: 'device',
+      resource: JSON.stringify([tenant, row.localpart]),
+      key: ['fallback_use_intents', String(row.identity)],
+      bytes: String(row.payload),
+    });
+  }
+  for await (
+    const row of scan(
+      db,
+      'device_stream_publications',
+      '*',
+      'source=? AND incarnation=?',
+      [source, incarnation],
+    )
+  ) {
+    facts.push({
+      id: 'device:wire:' +
+        JSON.stringify([tenant, row.localpart, row.stream_id]),
+      family: 'device',
+      resource: JSON.stringify([tenant, row.localpart]),
+      key: [
+        'device_stream_publications',
+        String(row.localpart),
+        String(row.stream_id),
+      ],
+      bytes: String(row.wire_json),
+    });
+  }
+  return facts;
+}
 
 /** Every retained command, including completed reconciliation work, is visible. */
 export async function restoredTenantWork(

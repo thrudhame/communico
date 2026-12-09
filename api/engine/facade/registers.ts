@@ -2,6 +2,7 @@
 // imports and materialize the returned winner in this SAME owning transaction.
 // No row cloning, foreign stream positions, wall clocks or owner side effects.
 import { createHash } from 'node:crypto';
+import { canonicalJson } from '#engine/canonical.ts';
 import type { Conn } from '#engine/store/db.ts';
 
 export type RegisterSource = { source: string; incarnation: string };
@@ -148,6 +149,37 @@ export function registerOperationFromRow(
     payloadHash: String(row.payload_hash),
     payload: String(row.payload_json),
   };
+}
+
+/** Native operations, not register winners or imported projections. */
+export async function archivedRegisterFacts(
+  db: import('#engine/store/inspect.ts').CapturedQuery,
+  source: string,
+  incarnation: string,
+): Promise<import('#engine/facade/restore-log.ts').ArchiveFact[]> {
+  const result: import('#engine/facade/restore-log.ts').ArchiveFact[] = [];
+  let stream = '', sequence = 0;
+  for (;;) {
+    const rows = await db.query(
+      `SELECT * FROM domain_operations WHERE source=? AND incarnation=?
+       AND (stream>? OR (stream=? AND sequence>?)) ORDER BY stream,sequence LIMIT 256`,
+      [source, incarnation, stream, stream, sequence],
+    );
+    if (!rows.length) return result;
+    for (const row of rows) {
+      const op = registerOperationFromRow(row);
+      stream = op.stream;
+      sequence = op.sequence;
+      result.push({
+        id: op.operationId,
+        family: op.kind === 'membership' ? 'membership' : 'domain',
+        resource: op.stream,
+        key: ['domain-operation', op.operationId],
+        bytes: canonicalJson(op),
+        dependencies: op.context.map((dot) => identity(dot, op.stream)),
+      });
+    }
+  }
 }
 
 export async function registerOperations(

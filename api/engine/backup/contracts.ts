@@ -256,6 +256,9 @@ export const tableContracts = {
       // Its immutable submission/resolution facts are retained in causal below.
       'reports',
       'restore_state',
+      'facade_restore_log',
+      'facade_restore_entries',
+      'facade_restore_archive_files',
       'facade_node',
       'facade_streams',
       'facade_records',

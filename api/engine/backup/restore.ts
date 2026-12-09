@@ -1,6 +1,7 @@
 import { basename, dirname, join, resolve } from '@std/path';
 import { type LoadedConfig, loadedConfig } from '#engine/config.ts';
 import { withRestoreTarget } from '#engine/store/restore.ts';
+import { restoreArchiveRoot } from '#engine/store/restore-archive.ts';
 import { withCandidateStore } from '#engine/store/candidate.ts';
 import { copyPrivate, removeOwned } from '#engine/store/files.ts';
 import { checkBuildInfo } from '#engine/store/build.ts';
@@ -16,6 +17,7 @@ import { auditSnapshot } from './audit.ts';
 import {
   assertCompatible,
   describePayload,
+  type Manifest,
   readManifest,
   rootDirectory,
 } from './manifest.ts';
@@ -23,6 +25,10 @@ import { openCipher } from './encryption.ts';
 import { type RestoreReport, writeRestoreReport } from './report.ts';
 import { inventoryRestoredWork, restoreWarnings } from './work.ts';
 import { restoreDeployment } from './deployment.ts';
+import {
+  unpackArchivePayloads,
+  verifiedArchivePayloads,
+} from './archive-payloads.ts';
 
 export type RestoreResult = {
   path: string;
@@ -38,53 +44,22 @@ export async function restoreBackup(
   options: { replace?: boolean } = {},
   settings: LoadedConfig = loadedConfig(),
 ): Promise<RestoreResult> {
-  bundle = await rootDirectory(bundle);
+  const source = await verifyRestoreBundle(bundle, settings);
+  const manifest = source.manifest;
   const storeRoot = resolve(settings.config.store.dir),
     mediaRoot = resolve(settings.config.media.root);
-  for (const path of [storeRoot, mediaRoot]) {
-    if (
-      path === bundle || path.startsWith(bundle + '/') ||
-      bundle.startsWith(path + '/')
-    ) throw new Error('restore archive and target roots overlap');
-  }
-  const manifest = await readManifest(bundle);
-  checkBuildInfo(manifest.native);
-  assertCompatible(manifest, {
-    rooms: roomSchema.version,
-    tenants: tenantSchema.version,
-    server: serverSchema.version,
-  });
   return await withRestoreTarget(
     settings.config.store,
     mediaRoot,
-    options,
+    { ...options, archive: !!manifest.archive?.length },
     async (target) => {
       const unpack = await Deno.makeTempDir({
         dir: target.store,
         prefix: '.unpack-',
       });
-      const cipher = await openCipher({
-        ...settings.config.backup,
-        encrypt: manifest.encryption !== 'none',
-      }, unpack);
-      try {
-        for (const payload of manifest.payloads) {
-          const destination = join(unpack, payload.path);
-          await Deno.mkdir(dirname(destination), {
-            recursive: true,
-            mode: 0o700,
-          });
-          if (cipher) await cipher.decrypt(bundle, payload, unpack);
-          else {
-            await copyPrivate(join(bundle, payload.path), destination);
-            const copied = await describePayload(unpack, payload.path);
-            if (
-              copied.sha256 !== payload.sha256 || copied.size !== payload.size
-            ) throw new Error('restore plaintext digest mismatch');
-          }
-        }
-      } finally {
-        await cipher?.close();
+      await unpackRestoreBundle(source, settings, unpack);
+      if (target.archive !== null) {
+        await unpackArchivePayloads(manifest, unpack, target.archive);
       }
       for (const file of manifest.databases) {
         const path = file.path.slice('store/'.length);
@@ -153,6 +128,7 @@ export async function restoreBackup(
               manifest.payloads.find((p) => p.path === m.path)?.size !== m.size
             )
           ) throw new Error('restore uploaded media inventory mismatch');
+          verifiedArchivePayloads(manifest, audit.archive);
           const sanitation = [];
           for (
             const file of candidate.files.filter((f) => f.kind === 'tenants')
@@ -231,4 +207,65 @@ export async function restoreBackup(
       };
     },
   );
+}
+
+type RestoreBundle = { root: string; manifest: Manifest };
+
+export async function verifyRestoreBundle(
+  bundle: string,
+  settings: LoadedConfig,
+  requireArchiveRoot = false,
+): Promise<RestoreBundle> {
+  bundle = await rootDirectory(bundle);
+  for (const path of [settings.config.store.dir, settings.config.media.root]) {
+    const target = resolve(path);
+    if (
+      target === bundle || target.startsWith(bundle + '/') ||
+      bundle.startsWith(target + '/')
+    ) throw new Error('restore archive and target roots overlap');
+  }
+  const manifest = await readManifest(bundle);
+  if (requireArchiveRoot || manifest.archive?.length) {
+    const target = restoreArchiveRoot(resolve(settings.config.store.dir));
+    if (
+      target === bundle || target.startsWith(bundle + '/') ||
+      bundle.startsWith(target + '/')
+    ) {
+      throw new Error('restore archive and target roots overlap');
+    }
+  }
+  checkBuildInfo(manifest.native);
+  assertCompatible(manifest, {
+    rooms: roomSchema.version,
+    tenants: tenantSchema.version,
+    server: serverSchema.version,
+  });
+  return { root: bundle, manifest };
+}
+
+export async function unpackRestoreBundle(
+  { root, manifest }: RestoreBundle,
+  settings: LoadedConfig,
+  unpack: string,
+): Promise<void> {
+  const cipher = await openCipher({
+    ...settings.config.backup,
+    encrypt: manifest.encryption !== 'none',
+  }, unpack);
+  try {
+    for (const payload of manifest.payloads) {
+      const destination = join(unpack, payload.path);
+      await Deno.mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+      if (cipher) await cipher.decrypt(root, payload, unpack);
+      else {
+        await copyPrivate(join(root, payload.path), destination);
+        const copied = await describePayload(unpack, payload.path);
+        if (copied.sha256 !== payload.sha256 || copied.size !== payload.size) {
+          throw new Error('restore plaintext digest mismatch');
+        }
+      }
+    }
+  } finally {
+    await cipher?.close();
+  }
 }

@@ -1,0 +1,294 @@
+import { parse } from '@std/toml';
+import { basename, join, resolve } from '@std/path';
+import type { LoadedConfig } from '#engine/config.ts';
+import { archivedFacadeBinding } from '#engine/facade/pairing.ts';
+import {
+  type LogIdentity,
+  recordRetainedArchiveFile,
+  restoredReplayEntries,
+  writeArchivePrefix,
+} from '#engine/facade/restore-log.ts';
+import { roomSchema } from '#engine/room/schema.ts';
+import { beginRecovery } from '#engine/server/recovery.ts';
+import { serverSchema } from '#engine/server/schema.ts';
+import { withCandidateStore } from '#engine/store/candidate.ts';
+import { removeOwned } from '#engine/store/files.ts';
+import { openStore, type SnapshotFile } from '#engine/store/index.ts';
+import { type CapturedStore, inspectSnapshot } from '#engine/store/inspect.ts';
+import { withRestoreTarget } from '#engine/store/restore.ts';
+import {
+  archiveBlobName,
+  stageArchiveBlob,
+} from '#engine/store/restore-archive.ts';
+import { tenantSchema } from '#engine/tenant/schema.ts';
+import { auditSnapshot } from './audit.ts';
+import { describePayload } from './manifest.ts';
+import { type RestoreReport, writeRestoreReport } from './report.ts';
+import { unpackRestoreBundle, verifyRestoreBundle } from './restore.ts';
+import { inventoryArchivePrefix } from './work.ts';
+import { verifiedArchivePayloads } from './archive-payloads.ts';
+
+const schemas = {
+  room: roomSchema,
+  tenant: tenantSchema,
+  server: serverSchema,
+};
+const emptyFiles: SnapshotFile[] = [{
+  kind: 'server',
+  id: null,
+  path: 'server/data.db',
+}];
+
+/** Test composition only. The live roots begin empty; no archive capability
+ * or private signing identity is admitted into the new facade store. */
+export async function prepareFacadeLogRestore(
+  bundle: string,
+  settings: LoadedConfig,
+): Promise<{ path: string; media: string; report: RestoreReport }> {
+  const source = await verifyRestoreBundle(bundle, settings, true);
+  const { manifest } = source;
+  const { config } = settings;
+  if (
+    config.server.role !== 'facade' ||
+    config.server.name !== manifest.serverName
+  ) {
+    throw new Error('restore requires the same logical facade server');
+  }
+  const manifestFile = await describePayload(source.root, 'manifest.json');
+  const archiveDigest = manifestFile.sha256;
+  const path = resolve(config.store.dir), media = resolve(config.media.root);
+  return await withRestoreTarget(
+    config.store,
+    media,
+    { archive: true },
+    async (target) => {
+      const unpack = await Deno.makeTempDir({
+        dir: target.store,
+        prefix: '.archive-',
+      });
+      let report: RestoreReport;
+      try {
+        await unpackRestoreBundle(source, settings, unpack);
+        const effective = manifest.deployment.find((file) =>
+          file.node === 'config.effective'
+        )!;
+        const archived = parse(
+          await Deno.readTextFile(
+            join(unpack, 'deployment', basename(effective.path)),
+          ),
+        );
+        if (
+          (archived.server as { role?: unknown } | undefined)?.role !== 'facade'
+        ) {
+          throw new Error('restore source is not a facade archive');
+        }
+        const files = manifest.databases.map((file) => ({
+          kind: file.kind,
+          id: file.id,
+          path: file.path.slice('store/'.length),
+        }));
+        const archivedStore = join(unpack, 'store');
+        const audit = await auditSnapshot(
+          config.store,
+          archivedStore,
+          files,
+          manifest.serverName,
+          unpack,
+        );
+        const archivedSchemas = new Map(
+          manifest.databases.map((f) => [f.path, f.schemaVersion]),
+        );
+        if (
+          audit.databases.some((f) =>
+            archivedSchemas.get(f.path) !== f.schemaVersion
+          )
+        ) {
+          throw new Error('restore database schema does not match manifest');
+        }
+        if (
+          JSON.stringify(audit.tenants) !== JSON.stringify(manifest.tenants)
+        ) {
+          throw new Error('restore signing identity does not match manifest');
+        }
+        const byMedia = new Set(
+          manifest.media.map((m) => JSON.stringify([m.tenant, m.id, m.path])),
+        );
+        const sizes = new Map(manifest.payloads.map((p) => [p.path, p.size]));
+        if (
+          audit.media.length !== byMedia.size ||
+          audit.media.some((m) =>
+            !byMedia.has(JSON.stringify([m.tenant, m.id, m.path])) ||
+            sizes.get(m.path) !== m.size
+          )
+        ) throw new Error('restore uploaded media inventory mismatch');
+        verifiedArchivePayloads(manifest, audit.archive);
+        const { log, entries } = await inspectSnapshot(
+          config.store,
+          archivedStore,
+          files,
+          unpack,
+          schemas,
+          (snapshot) =>
+            captureArchivePrefix(
+              snapshot,
+              archiveDigest,
+              manifest.serverName,
+              audit.tenants,
+            ),
+        );
+        const byArchive = new Map<
+          string,
+          Map<string, { path: string; size: number; sha256: string }>
+        >();
+        byArchive.set(
+          archiveDigest,
+          new Map(manifest.payloads.map((file) => [file.path, file])),
+        );
+        for (const file of audit.archive) {
+          if (!byArchive.has(file.archive)) {
+            byArchive.set(
+              file.archive,
+              new Map(),
+            );
+          }
+          byArchive.get(file.archive)!.set(file.path, file);
+        }
+        const retained = new Map<
+          string,
+          { archive: string; path: string; size: number; sha256: string }
+        >();
+        for (const { locator } of entries) {
+          for (const path of locator.files) {
+            const key = JSON.stringify([locator.archive, path]);
+            if (retained.has(key)) continue;
+            const file = byArchive.get(locator.archive)?.get(path);
+            if (!file) {
+              throw new Error(
+                'restore entry references a missing archive payload',
+              );
+            }
+            const digest = archiveBlobName(file.sha256);
+            const input = locator.archive === archiveDigest
+              ? path
+              : 'archive/' + digest;
+            await stageArchiveBlob(
+              join(unpack, input),
+              join(target.archive!, digest),
+              file,
+            );
+            retained.set(key, { ...file, archive: locator.archive });
+          }
+        }
+        const store = await openStore({ ...config.store, dir: target.store }, {
+          schemas,
+        });
+        await store.close();
+        report = await withCandidateStore(
+          config.store,
+          target.store,
+          emptyFiles,
+          schemas,
+          async (candidate) => {
+            const [server] = candidate.files;
+            const recovery = await candidate.tx(server, async (conn) => {
+              for (
+                const file of retained.values()
+              ) await recordRetainedArchiveFile(conn, file.archive, file);
+              await writeArchivePrefix(conn, log, entries);
+              return await beginRecovery(conn);
+            });
+            const report: RestoreReport = {
+              format: 1,
+              id: recovery.reportId,
+              epoch: recovery.epoch,
+              backupId: manifest.backupId,
+              cut: {
+                started: manifest.cut.startedAt,
+                completed: manifest.cut.endedAt,
+              },
+              restoredAt: new Date().toISOString(),
+              audits: {
+                databases: audit.databases,
+                historicalUnheldReceipts: audit.historicalUnheldReceipts,
+              },
+              migrations: audit.databases.map((f) => ({
+                kind: f.kind,
+                id: f.id,
+                from: f.schemaVersion,
+                to: f.kind === 'rooms'
+                  ? roomSchema.version
+                  : f.kind === 'tenants'
+                  ? tenantSchema.version
+                  : serverSchema.version,
+              })),
+              sanitation: {
+                archivedCredentialsNotInstalled: true,
+                archivedClaimableKeysNotInstalled: true,
+              },
+              pendingWork: entries.map(({ id, family, resource, digest }) => ({
+                id,
+                family,
+                resource,
+                digest,
+              })),
+              warnings: [
+                'The archive cut is the recovery limit. Writes absent from both the archive and home cannot be recovered.',
+              ],
+              facadeLog: log,
+            };
+            await writeRestoreReport(candidate, target.store, report);
+            return report;
+          },
+        );
+      } finally {
+        await removeOwned(unpack);
+      }
+      await target.promote();
+      return { path, media, report };
+    },
+  );
+}
+
+async function captureArchivePrefix(
+  snapshot: CapturedStore,
+  archiveDigest: string,
+  serverName: string,
+  tenants: readonly { id: string; keyId: string; publicKey: string }[],
+) {
+  const server = snapshot.files.find((file) => file.kind === 'server')!;
+  const binding = await snapshot.read(
+    server,
+    (db) => archivedFacadeBinding(db, serverName),
+  );
+  const author = binding.grant.body.transcript.body;
+  const identity = tenants.find((tenant) => tenant.id === serverName);
+  if (
+    !identity || identity.keyId !== author.key.keyId ||
+    identity.publicKey !== author.key.publicKey
+  ) {
+    throw new Error(
+      'restore facade signing identity does not match archived enrollment',
+    );
+  }
+  const log: LogIdentity = {
+    id: crypto.randomUUID(),
+    archiveDigest,
+    oldBinding: binding.fingerprint,
+  };
+  const held = await snapshot.read(server, restoredReplayEntries);
+  const byId = new Map(held.map((entry) => [entry.id, entry]));
+  for (
+    const entry of await inventoryArchivePrefix(
+      snapshot,
+      archiveDigest,
+      binding.grant,
+    )
+  ) {
+    const prior = byId.get(entry.id);
+    if (!prior) byId.set(entry.id, { ...entry, result: null });
+    else if (prior.digest !== entry.digest) {
+      throw new Error('restore archive changes an inherited work identity');
+    }
+  }
+  return { log, entries: [...byId.values()] };
+}

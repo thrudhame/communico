@@ -29,6 +29,7 @@ import {
   PUBLICATION_DOMAIN_SQL,
 } from '#engine/facade/schema.ts';
 import { RECOVERY_SQL } from '#engine/server/recovery.ts';
+import { RESTORE_LOG_SQL } from '#engine/facade/restore-log.ts';
 import { MEMBERSHIP_OPERATIONS_SQL } from '#engine/server/prejoin.ts';
 import {
   migratePrejoinJobs,
@@ -609,7 +610,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 72,
+  version: 73,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -643,6 +644,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(FACADE_PAIRING_SQL);
     await db.exec(RUNTIME_IDENTITY_SQL);
     await db.exec(RECOVERY_SQL);
+    await db.exec(RESTORE_LOG_SQL);
     await db.exec(FACADE_KEY_RETIREMENT_SQL);
     await db.exec(FACADE_KEY_ROSTER_SQL);
     await db.exec(FACADE_SCOPES_SQL);
@@ -801,5 +803,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     69: (conn) => conn.exec(FACADE_RECORD_PAYLOADS_SQL),
     70: (conn) => conn.exec(FACADE_PENDING_STATUS_SQL),
     71: repairServerCounterCeilings,
+    72: (conn) => conn.exec(RESTORE_LOG_SQL),
   },
 };

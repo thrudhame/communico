@@ -1,5 +1,47 @@
 import type { CapturedQuery } from '#engine/store/inspect.ts';
 import { inventoryRows } from '#engine/backup/checks.ts';
+import type { ArchiveFact } from '#engine/facade/restore-log.ts';
+
+/** A locally committed receipt and the original signing key are separate
+ * witnesses: a copied PDU or an uncommitted tenant draft is neither. */
+export async function archivedRoomFacts(
+  db: CapturedQuery,
+  room: string,
+  server: string,
+  keyId: string,
+): Promise<ArchiveFact[]> {
+  const facts: ArchiveFact[] = [];
+  let after = 0;
+  for (;;) {
+    const rows = await db.query(
+      `SELECT c.pos AS cursor,e.id,e.pdu FROM changes c
+       JOIN events e ON e.id=c.event
+       WHERE c.pos>? AND c.kind='event'
+       AND json_extract(c.data,'$.origin') IS NULL
+       AND (EXISTS(SELECT 1 FROM completion_receipts r WHERE r.event=e.id)
+         OR c.pos<=(SELECT legacy_through FROM completion_state))
+       ORDER BY c.pos LIMIT 256`,
+      [after],
+    );
+    for (const row of rows) {
+      after = Number(row.cursor);
+      const id = String(row.id), bytes = String(row.pdu);
+      const pdu = JSON.parse(bytes);
+      if (typeof pdu.signatures?.[server]?.[keyId] !== 'string') continue;
+      facts.push({
+        id: `room:${room}:${id}`,
+        family: 'room',
+        resource: room,
+        key: [id],
+        bytes,
+        dependencies: [...pdu.prev_events, ...pdu.auth_events].map((parent) =>
+          `room:${room}:${parent}`
+        ),
+      });
+    }
+    if (!rows.length) return facts;
+  }
+}
 
 export async function restoredRoomWork(db: CapturedQuery, position: number) {
   const deliveries = await inventoryRows(
