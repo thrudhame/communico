@@ -1,5 +1,6 @@
 // Local/public adapter composition stays outside engine domain owners.
 import { adminSocket } from '#engine/config.ts';
+import { facadeAuthRequest } from '#engine/facade/auth.ts';
 import { openFacadeRuntime } from '#engine/facade/runtime.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
 import { facadeOperations } from './admin/facade.ts';
@@ -88,7 +89,7 @@ export async function startFacade(
         runtime.capabilities,
         (method, path) => matrix.lookup(method, path).kind === 'match',
       );
-      const handle: Deno.ServeHandler = async (request, info) => {
+      const handle = facadeAuthRequest<Deno.NetAddr>(async (request, info) => {
         let required: Scope | undefined;
         const blocked = runtime.capabilities.gate(request, (scope) => {
           required = scope;
@@ -150,7 +151,7 @@ export async function startFacade(
           }
           throw error;
         }
-      };
+      });
       servers.push(
         Deno.serve(
           {

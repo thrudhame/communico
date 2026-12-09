@@ -29,7 +29,11 @@ import {
   initializeNode,
   loadNode,
 } from '#engine/facade/identity.ts';
-import { AuthLinkHealth, FacadeAuth } from '#engine/facade/auth.ts';
+import {
+  AuthLinkHealth,
+  FacadeAuth,
+  facadeAuthRequest,
+} from '#engine/facade/auth.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
   clearPurgeable,
@@ -4740,12 +4744,32 @@ Deno.test('domain feature reads: private consumers retain applied values without
     );
     const bootstrap = await f.hs.bootstrap('alice', f.bundle.id);
     await f.toEdge(bootstrap);
+    const directory = await exportDirectoryReplica(
+      f.home,
+      f.ht,
+      f.node.node,
+      f.bundle.id,
+    );
+    assert(directory);
+    const server = await f.edge.server();
+    await f.ej.receive('home', [directory]);
+    await new DirectoryReplicas(server, f.fp, 'logical.test')
+      .apply(f.ej, directory);
     const { roomId } = await createRoom(f.edge, {
       creator: '@alice:logical.test',
     }, f.node.signer());
     await project(f.edge, roomId);
+    let snapshots = 0;
     const authority = new FacadeAuth(
-      await f.edge.server(),
+      {
+        ...server,
+        query(sql, values) {
+          if (sql.startsWith('SELECT s.received,s.applied,v.ready,')) {
+            snapshots++;
+          }
+          return server.query(sql, values);
+        },
+      },
       f.fp,
       f.node,
       new AuthLinkHealth({ notify: 'websocket', pollseconds: 1 }),
@@ -4776,7 +4800,7 @@ Deno.test('domain feature reads: private consumers retain applied values without
     });
     http = Deno.serve(
       { hostname: '127.0.0.1', port: 0, onListen: () => {} },
-      await pathfinder({ roots: ['api/endpoints/matrix/'] }),
+      facadeAuthRequest(await pathfinder({ roots: ['api/endpoints/matrix/'] })),
     );
     const notifications = async () => {
       const response = await fetch(
@@ -4803,6 +4827,7 @@ Deno.test('domain feature reads: private consumers retain applied values without
         ),
     };
     const sync = async function requestSync(since?: string) {
+      const before = snapshots;
       const params = new URLSearchParams({ timeout: '0' });
       if (since) params.set('since', since);
       const response = await fetch(
@@ -4811,6 +4836,7 @@ Deno.test('domain feature reads: private consumers retain applied values without
       );
       const result = await response.json();
       assertEquals(response.status, 200, JSON.stringify(result));
+      assertEquals(snapshots - before, 1, 'directory reads in one sync');
       return result;
     };
     const initial = await sync();

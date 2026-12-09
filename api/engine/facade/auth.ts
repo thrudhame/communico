@@ -1,5 +1,6 @@
 // Facade admission composes grant, applied account cut and link health before
 // the tenant transaction; only the tenant owner may confirm/mint session state.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Database } from '#engine/store/db.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
@@ -11,7 +12,7 @@ import {
 import type { PreparedIngressAuthority } from '#engine/tenant/ingress.ts';
 import { requireSessionAuthority } from '#engine/tenant/session-authority.ts';
 import { localpartOf } from '#engine/tenant/auth.ts';
-import { DirectoryReplicas } from './directory.ts';
+import { type DirectoryReplica, DirectoryReplicas } from './directory.ts';
 import type { NodeIdentity } from './identity.ts';
 import { receivedFence } from './journal.ts';
 import { noticeHeads } from './notices.ts';
@@ -202,6 +203,35 @@ export class AuthLinkHealth {
   }
 }
 
+type RequestInventory = {
+  pairing: string;
+  revision: number;
+  view: Promise<DirectoryReplica | null>;
+  current: () => boolean;
+};
+
+type AuthRequest = {
+  inventories?: WeakMap<FacadeAuth, RequestInventory>;
+};
+const authRequest = new AsyncLocalStorage<AuthRequest>();
+
+export function facadeAuthRequest<A extends Deno.Addr>(
+  handle: Deno.ServeHandler<A>,
+): Deno.ServeHandler<A> {
+  return function handleAuthRequest(request, info) {
+    // Authentication middleware and endpoint work share one request, but
+    // detached work must not retain its inventory past handler completion.
+    const scope: AuthRequest = { inventories: new WeakMap() };
+    return authRequest.run(scope, async () => {
+      try {
+        return await handle(request, info);
+      } finally {
+        scope.inventories = undefined;
+      }
+    });
+  };
+}
+
 export class FacadeAuth {
   constructor(
     private readonly server: Database,
@@ -219,7 +249,7 @@ export class FacadeAuth {
     // Passive replication reads still work before activation. Explicit auth or
     // user-domain intents consume admission; unknown tokens keep their normal401.
     const received = receivedFence(this.server);
-    const admission = await this.capture().catch(() => null);
+    const admission = await this.capture(received).catch(() => null);
     const prepared: PreparedIngressAuthority = {
       check: async (conn, intent) => {
         const domain = intent.kind === 'domain' ||
@@ -242,12 +272,7 @@ export class FacadeAuth {
           );
           // A missing legacy digest is known absent only after the selected
           // inventories are complete. The bearer is never a client session.
-          const inventoryCurrent = () =>
-            received('home', {
-              source: 'home',
-              incarnation: admission.pairing,
-              stream: 'directory',
-            });
+          const inventoryCurrent = admission.inventoryCurrent;
           if (!held.length && (!admission.inventory || !inventoryCurrent())) {
             unavailable();
           }
@@ -381,18 +406,46 @@ export class FacadeAuth {
     return prepared;
   }
 
-  private async capture() {
-    const grant = await this.pairings.active();
-    const pairing = grant.body.transcript.body.context.id;
+  private directoryInventory(
+    pairing: string,
+    revision: number,
+    received: ReturnType<typeof receivedFence>,
+  ): RequestInventory {
+    const inventories = authRequest.getStore()?.inventories;
+    const existing = inventories?.get(this);
+    if (existing?.pairing === pairing && existing.revision === revision) {
+      return existing;
+    }
     // The directory owner proves the complete selected user set. Imported auth
     // rows alone cannot prove absence: another user's private stream may lag.
     // Missing inventory affects only OpenID absence, not independent auth work.
-    const inventory = await new DirectoryReplicas(
-      this.server,
-      this.pairings,
-      this.node.server,
-    )
-      .snapshot().catch(() => null);
+    const inventory = {
+      pairing,
+      revision,
+      view: new DirectoryReplicas(this.server, this.pairings, this.node.server)
+        .pairedSnapshot(pairing).catch(() => null),
+      // Keep the fence captured for this read, not a later tenant transaction's
+      // fence. A newly received directory invalidates the older absence proof.
+      current: () =>
+        received('home', {
+          source: 'home',
+          incarnation: pairing,
+          stream: 'directory',
+        }),
+    };
+    inventories?.set(this, inventory);
+    return inventory;
+  }
+
+  private async capture(received: ReturnType<typeof receivedFence>) {
+    const grant = await this.pairings.active();
+    const pairing = grant.body.transcript.body.context.id;
+    const directory = this.directoryInventory(
+      pairing,
+      grant.body.revision,
+      received,
+    );
+    const inventory = await directory.view;
     return await this.server.tx(async (conn) => {
       const [binding] = await conn.query(
         "SELECT state,grant_json FROM facade_pairings WHERE id=? AND side='facade'",
@@ -423,6 +476,7 @@ export class FacadeAuth {
         control,
         scopes,
         inventory,
+        inventoryCurrent: directory.current,
       };
     });
   }

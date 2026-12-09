@@ -453,6 +453,13 @@ export class DirectoryReplicas {
   ): Promise<DirectoryReplica | null> {
     const pairing =
       (await this.pairings.active()).body.transcript.body.context.id;
+    return await this.pairedSnapshot(pairing, access);
+  }
+
+  async pairedSnapshot(
+    pairing: string,
+    access: ScopeAccess = 'current',
+  ): Promise<DirectoryReplica | null> {
     try {
       return (await this.snapshotAt(pairing, access)).view;
     } catch (error) {
