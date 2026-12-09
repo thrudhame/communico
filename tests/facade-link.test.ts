@@ -20,6 +20,11 @@ import { Journal } from '#engine/facade/journal.ts';
 import { NoticeHub, sseMessages } from '#engine/facade/notices.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import {
+  archiveInput,
+  restoredReplayEntries,
+  writeArchivePrefix,
+} from '#engine/facade/restore-log.ts';
+import {
   EGRESS_NEVER_GRANTED_CAPABILITY,
   EMPTY_CUT,
   LINK_CAPABILITIES,
@@ -27,6 +32,8 @@ import {
   LINK_VERSION,
   LinkError,
   recordHash,
+  RETAINED_INGRESS_CAPABILITY,
+  RETAINED_REPLAY_READERS,
 } from '#engine/facade/protocol.ts';
 import { LinkClient, startLinkTransport } from '#engine/facade/transport.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -116,6 +123,188 @@ Deno.test('hello reads all active export ACK cuts in one transaction', async () 
     ]);
     assertEquals(reads.length, 1);
     assert(reads[0].startsWith('SELECT '));
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('retained journal reader leaves the retained cut unacknowledged without blocking an independent stream', async () => {
+  const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+  const f = await fixture(readers);
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const ordinary = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const upgraded = await openJournalClient(
+      f.hp,
+      bundle.id,
+      f.tls.home,
+      readers,
+    );
+    const scope = {
+      source: upgraded.peer.node,
+      incarnation: upgraded.peer.incarnation,
+      stream: 'ingress:peer.test',
+    };
+    const first = await f.fj.append('home', {
+      ...scope,
+      type: 'ingress',
+      version: 1,
+      operationId: 'ordinary',
+      payload: { body: 'ordinary' },
+    });
+    const retained = await f.fj.append('home', {
+      ...scope,
+      ...RETAINED_INGRESS_CAPABILITY,
+      operationId: 'retained',
+      payload: { kind: 'retained-ingress' },
+    });
+    const independent = await f.fj.append('home', {
+      ...scope,
+      stream: 'ingress:other.test',
+      type: 'ingress',
+      version: 1,
+      operationId: 'independent',
+      payload: { body: 'unchanged' },
+    });
+    await ordinary.hello();
+    assertEquals(ordinary.retainedReplay, false);
+    assertEquals(
+      (await ordinary.pull(scope, 0)).records,
+      [first],
+      'ordinary reader must stop before the retained record',
+    );
+    const firstCut = { sequence: first.sequence, hash: first.hash };
+    const retainedCut = { sequence: retained.sequence, hash: retained.hash };
+    await ordinary.ack(scope, {
+      received: firstCut,
+      applied: EMPTY_CUT,
+      results: [],
+    });
+    await assertRejects(() =>
+      ordinary.ack(scope, {
+        received: retainedCut,
+        applied: EMPTY_CUT,
+        results: [],
+      }), LinkError);
+    assertEquals((await f.fj.acknowledged('home', scope)).received, firstCut);
+    await assertRejects(
+      () => ordinary.pull(scope, retained.sequence),
+      LinkError,
+    );
+    assertEquals((await ordinary.pull(independent, 0)).records, [independent]);
+
+    await upgraded.hello();
+    assertEquals(upgraded.retainedReplay, true);
+    assertEquals((await upgraded.pull(scope, first.sequence)).records, [
+      retained,
+    ]);
+    await upgraded.ack(scope, {
+      received: retainedCut,
+      applied: EMPTY_CUT,
+      results: [],
+    });
+    assertEquals(
+      (await f.fj.acknowledged('home', scope)).received,
+      retainedCut,
+    );
+    // A rolled-back home may have retained the record before restarting with
+    // an older reader. It still cannot acknowledge an application of it.
+    await assertRejects(() =>
+      ordinary.ack(scope, {
+        received: retainedCut,
+        applied: retainedCut,
+        results: [
+          { ...firstCut, result: {} },
+          { ...retainedCut, result: {} },
+        ],
+      }), LinkError);
+    assertEquals((await f.fj.acknowledged('home', scope)).applied, EMPTY_CUT);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('retained journal ACK settles the exact restore entry with its owner result', async () => {
+  const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+  const f = await fixture(readers);
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(
+      f.hp,
+      bundle.id,
+      f.tls.home,
+      readers,
+    );
+    const entry = archiveInput('archive', 'store/server/data.db', {
+      id: 'ingress:one',
+      family: 'ingress',
+      resource: 'peer.test',
+      key: ['one'],
+      bytes: '{}',
+    });
+    const db = await f.facade().server();
+    await db.tx((conn) =>
+      writeArchivePrefix(conn, {
+        id: 'log',
+        archiveDigest: 'archive',
+        oldBinding: 'historical',
+      }, [entry])
+    );
+    const record = await f.fj.append('home', {
+      source: client.peer.node,
+      incarnation: client.peer.incarnation,
+      stream: 'ingress:peer.test',
+      ...RETAINED_INGRESS_CAPABILITY,
+      operationId: 'restore-log:' + entry.id,
+      payload: {
+        kind: 'retained-ingress',
+        restore: { id: entry.id, digest: entry.digest },
+      },
+    });
+    await client.hello();
+    assertEquals((await client.pull(record, 0)).records, [record]);
+    await f.hj.receive(client.peer.node, [record]);
+    const receipt = {
+      disposition: 'applied',
+      receipt: { original: 'one' },
+    } as const;
+    await f.hj.complete(client.peer.node, record, record, receipt);
+    const ack = await f.hj.acknowledgement(
+      client.peer.node,
+      record,
+      EMPTY_CUT,
+      {
+        maxBytes: 10000,
+        maxItems: 10,
+      },
+    );
+    assertEquals((await restoredReplayEntries(db))[0].result, null);
+    await assertRejects(() =>
+      client.ack(record, {
+        ...ack,
+        results: ack.results.map((result) => ({
+          ...result,
+          result: { disposition: 'waiting', receipt: 'not final' },
+        })),
+      }), LinkError);
+    assertEquals((await f.fj.acknowledged('home', record)).applied, EMPTY_CUT);
+    f.loseNextAck();
+    await assertRejects(() => client.ack(record, ack), LinkError);
+    assertEquals(
+      (await restoredReplayEntries(db))[0].result,
+      receipt,
+      'ordinary applied ACK must durably record the exact restore result',
+    );
+    await f.reopen();
+    const retry = await openJournalClient(f.hp, bundle.id, f.tls.home, readers);
+    await retry.hello();
+    await retry.ack(record, ack);
+    const reopened = await f.facade().server();
+    assertEquals((await restoredReplayEntries(reopened))[0].result, receipt);
   } finally {
     await f.close();
   }
@@ -382,6 +571,7 @@ async function fixture(
     node,
   );
   let dropReceipt = false;
+  let dropAck = false;
   let hj = new Journal(await home.server(), supported);
   let fj = new Journal(await facade.server(), supported);
   let changes = 0;
@@ -423,14 +613,21 @@ async function fixture(
         dropReceipt = false;
         throw new Error('receipt response lost after durable completion');
       }
+      if (dropAck && response.ok && request.url.endsWith('/ack')) {
+        dropAck = false;
+        throw new Error('ACK response lost after durable completion');
+      }
       return response;
     },
   });
   return {
     tls,
     notices,
-    facade: () => facade,
     home: () => home,
+    facade: () => facade,
+    loseNextAck() {
+      dropAck = true;
+    },
     tenant: () => tenant,
     ownership: async () => {
       await enrolledTenant(facade, fp, 'logical.test', 'edge_a');

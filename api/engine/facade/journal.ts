@@ -17,11 +17,13 @@ import {
   cutOf,
   EMPTY_CUT,
   integer,
+  isRetainedReplayRecord,
   LinkError,
   type LinkRecord,
   object,
   recordHash,
   recordOf,
+  RETAINED_REPLAY_READERS,
   type Stream,
   streamOf,
   text,
@@ -71,6 +73,37 @@ export function receivedFence(db: Database) {
 
 export type Page = { records: LinkRecord[]; head: Cut };
 export type PageLimits = { maxBytes: number; maxItems: number };
+
+async function requireOrdinaryPrefix(
+  conn: Conn,
+  peer: string,
+  direction: Direction,
+  stream: Stream,
+  after: number,
+  through: number,
+) {
+  if (after >= through) return;
+  const clauses = RETAINED_REPLAY_READERS.map(() =>
+    "(json_extract(p.record_json,'$.type')=? AND json_extract(p.record_json,'$.version')=?)"
+  ).join(' OR ');
+  const [held] = await conn.query(
+    `SELECT r.sequence FROM facade_records r INDEXED BY facade_records_sequence CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=? AND r.direction=? AND r.source=? AND r.incarnation=? AND r.stream=? AND r.sequence>? AND r.sequence<=? AND (${clauses}) LIMIT 1`,
+    [
+      ...key(peer, direction, stream),
+      after,
+      through,
+      ...RETAINED_REPLAY_READERS.flatMap((
+        { type, version },
+      ) => [type, version]),
+    ],
+  );
+  if (held) retainedReaderRequired();
+}
+
+function retainedReaderRequired(): never {
+  throw new LinkError('LINK_CAPABILITY_MISMATCH', 'retained reader required');
+}
+
 export type TerminalResult = Cut & { result: unknown };
 export type Acknowledgement = {
   received: Cut;
@@ -407,6 +440,7 @@ export class Journal {
     stream: Stream,
     after: number,
     limits: PageLimits,
+    retainedReplay = true,
   ): Promise<Page> {
     integer(after);
     integer(limits.maxBytes, 1);
@@ -414,6 +448,20 @@ export class Journal {
     return await this.db.tx(async (conn) => {
       const head = (await headsInTx(conn, peer, direction, stream)).received;
       if (after > head.sequence) diverged('page cursor is ahead of source');
+      if (!retainedReplay) {
+        const [settled] = await conn.query(
+          'SELECT applied FROM facade_export_acks WHERE peer=? AND source=? AND incarnation=? AND stream=?',
+          [peer, stream.source, stream.incarnation, stream.stream],
+        );
+        await requireOrdinaryPrefix(
+          conn,
+          peer,
+          direction,
+          stream,
+          Number(settled?.applied ?? 0),
+          after,
+        );
+      }
       // Select byte metadata first; do not hydrate maxItems oversized payloads.
       const candidates = await conn.query(
         'SELECT sequence,bytes FROM facade_records INDEXED BY facade_records_sequence WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence>? ORDER BY sequence LIMIT ?',
@@ -432,6 +480,10 @@ export class Journal {
           Number(row.sequence),
         );
         if (!entry) diverged('missing retained source record');
+        if (!retainedReplay && isRetainedReplayRecord(entry.record)) {
+          if (!records.length) retainedReaderRequired();
+          break;
+        }
         records.push(entry.record);
         bytes += size;
       }
@@ -679,6 +731,12 @@ export class Journal {
     rawReceived: Cut,
     rawApplied: Cut,
     rawResults: readonly unknown[] = [],
+    retainedReplay = true,
+    settled?: (
+      conn: Conn,
+      record: LinkRecord,
+      result: unknown,
+    ) => Promise<void>,
   ): Promise<{ received: Cut; applied: Cut }> {
     const received = cutOf(rawReceived);
     const applied = cutOf(rawApplied);
@@ -694,7 +752,11 @@ export class Journal {
       ) {
         diverged('terminal result is outside applied ACK');
       }
-      return { ...cut, encoded: canonicalJson(value.result) };
+      return {
+        ...cut,
+        result: value.result,
+        encoded: canonicalJson(value.result),
+      };
     });
     if (
       new Set(results.map((result) => result.sequence)).size !== results.length
@@ -726,6 +788,18 @@ export class Journal {
       ) {
         diverged('ACK regression');
       }
+      if (!retainedReplay) {
+        // An earlier negotiated receipt can survive a downgrade. Ordinary
+        // readers may not settle any of that outstanding retained prefix.
+        await requireOrdinaryPrefix(
+          conn,
+          peer,
+          'out',
+          stream,
+          Number(rows[0]?.applied ?? 0),
+          received.sequence,
+        );
+      }
       for (const result of results) {
         const held = await recordInTx(
           conn,
@@ -737,10 +811,14 @@ export class Journal {
         if (!held || held.record.hash !== result.hash) {
           diverged('terminal result does not name outgoing record');
         }
+        if (!retainedReplay && isRetainedReplayRecord(held.record)) {
+          retainedReaderRequired();
+        }
         if (held.result !== null && held.result !== result.encoded) {
           diverged('changed remote terminal result');
         }
         if (held.result !== null) continue;
+        await settled?.(conn, held.record, result.result);
         await writeResult(conn, held.id, result.encoded);
       }
       const previous = rows.length ? Number(rows[0].applied) : 0;

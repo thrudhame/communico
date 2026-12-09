@@ -9,6 +9,13 @@ import {
   withVerifiedArchiveFile,
 } from '#engine/store/restore-archive.ts';
 import type { FileHandle } from 'node:fs/promises';
+import {
+  isRetainedReplayRecord,
+  LinkError,
+  type LinkRecord,
+  object,
+  text,
+} from './protocol.ts';
 
 export type ReplayFamily =
   | 'room'
@@ -229,6 +236,41 @@ export async function recordRestoreResult(
     'UPDATE facade_restore_entries SET result_json=? WHERE id=?',
     [value, entry.id],
   );
+}
+
+export const RESTORE_OPERATION_PREFIX = 'restore-log:';
+
+/** Enlisted by the authenticated source ACK in the same server transaction as
+ * the exact outgoing result and cut. A receipt-only ACK changes neither. */
+export async function recordRestoreAck(
+  conn: Conn,
+  record: LinkRecord,
+  raw: unknown,
+) {
+  if (
+    !isRetainedReplayRecord(record) ||
+    !record.operationId.startsWith(RESTORE_OPERATION_PREFIX)
+  ) return;
+  const key = object(object(record.payload).restore);
+  const id = text(key.id), digest = text(key.digest);
+  const result = object(raw);
+  const disposition = result.disposition;
+  if (
+    record.operationId !== RESTORE_OPERATION_PREFIX + id ||
+    (disposition !== 'known' && disposition !== 'applied' &&
+      disposition !== 'terminal' && disposition !== 'refused') ||
+    !Object.hasOwn(result, 'receipt')
+  ) {
+    throw new LinkError(
+      'LINK_BAD_RECORD',
+      'expected exact final restore receipt',
+      400,
+    );
+  }
+  await recordRestoreResult(conn, { id, digest }, {
+    disposition,
+    receipt: result.receipt,
+  });
 }
 
 export async function restoreLogIdentity(

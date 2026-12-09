@@ -155,6 +155,12 @@ export const RETAINED_REPLAY_READERS: readonly Capability[] = [
   RETAINED_TO_DEVICE_CAPABILITY,
 ];
 
+export function isRetainedReplayRecord(record: Capability): boolean {
+  return RETAINED_REPLAY_READERS.some(({ type, version }) =>
+    record.type === type && record.version === version
+  );
+}
+
 export function supportsRetainedReplay(raw: unknown): boolean {
   return Array.isArray(raw) &&
     RETAINED_REPLAY_READERS.every((cap) =>

@@ -7,6 +7,7 @@ import { NoticeHub } from './notices.ts';
 import {
   cutOf,
   integer,
+  isRetainedReplayRecord,
   isRoamingStream,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
@@ -41,6 +42,7 @@ import { LINK_PREFIX, LinkClient, type LinkTls } from './transport.ts';
 import { type FacadeMediaExports, isMediaCopyRoute } from './media-copy.ts';
 import { type FacadeMediaWants, isMediaWantRoute } from './media-wants.ts';
 import { verifyRoamingRecord } from './roaming.ts';
+import { recordRestoreAck } from './restore-log.ts';
 
 async function message(request: Request): Promise<Record<string, unknown>> {
   try {
@@ -270,7 +272,15 @@ export function linkHandler(options: {
       : route === TLS_EXCHANGE
       ? object(await tlsJson(request))
       : await message(request);
-    const { required } = negotiate(body, options.server, LINK_SUPPORTED);
+    const retainedReplay = supportsRetainedReplay(options.journal.supported) &&
+      supportsRetainedReplay(body.supported);
+    const { required } = negotiate(
+      body,
+      options.server,
+      retainedReplay
+        ? [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS]
+        : LINK_SUPPORTED,
+    );
     const id = text(body.pairing);
     if (body.source !== 'home' || body.incarnation !== id) {
       throw new LinkError('LINK_IDENTITY_MISMATCH', 'wrong link source', 403);
@@ -419,8 +429,6 @@ export function linkHandler(options: {
     const journal = options.journal;
     const roaming = supportsRoaming(journal.supported) &&
       supportsRoaming(body.supported);
-    const retainedReplay = supportsRetainedReplay(journal.supported) &&
-      supportsRetainedReplay(body.supported);
     const checkedStream = (
       raw: unknown,
       source: string,
@@ -502,9 +510,7 @@ export function linkHandler(options: {
             options.mediaWants?.() !== undefined) &&
           (entry.type !== ROAMING_CAPABILITY.type || roaming) &&
           (retainedReplay ||
-            !RETAINED_REPLAY_READERS.some((reader) =>
-              reader.type === entry.type && reader.version === entry.version
-            )) &&
+            !isRetainedReplayRecord(entry)) &&
           entry.type !== MANAGED_TLS_CAPABILITY.type
         ).concat(tls ? [MANAGED_TLS_CAPABILITY] : []),
         ...(tls && { managedTls: tls }),
@@ -522,7 +528,14 @@ export function linkHandler(options: {
       );
       const after = integer(Number(text(url.searchParams.get('after'))));
       return recordResponse(stream, {
-        page: await journal.page('home', 'out', stream, after, options.limits),
+        page: await journal.page(
+          'home',
+          'out',
+          stream,
+          after,
+          options.limits,
+          retainedReplay,
+        ),
       });
     }
     if (route === 'ack') {
@@ -545,6 +558,8 @@ export function linkHandler(options: {
           cutOf(body.received),
           cutOf(body.applied),
           body.results,
+          retainedReplay,
+          retainedReplay ? recordRestoreAck : undefined,
         ),
       });
     }
@@ -554,6 +569,12 @@ export function linkHandler(options: {
     }
     const records = body.records.map((raw) => {
       const record = recordOf(raw);
+      if (!retainedReplay && isRetainedReplayRecord(record)) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'retained reader required',
+        );
+      }
       const source = checkedStream(record, 'home', id);
       if (source.stream !== stream.stream) {
         throw new LinkError(

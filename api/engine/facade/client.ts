@@ -20,6 +20,7 @@ import {
   type DomainReaderVersion,
   EGRESS_NEVER_GRANTED_CAPABILITY,
   integer,
+  isRetainedReplayRecord,
   isRoamingStream,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
@@ -241,12 +242,14 @@ export class JournalClient {
     fields: Record<string, unknown> | undefined,
     signal?: AbortSignal,
     stream?: Stream,
+    retained = false,
   ) {
     await this.authorized();
     const roaming = stream !== undefined && isRoamingStream(stream);
-    const envelope = roaming || route === 'hello' || route === 'notices'
-      ? this.journalEnvelope()
-      : this.envelope();
+    const envelope =
+      retained || roaming || route === 'hello' || route === 'notices'
+        ? this.journalEnvelope()
+        : this.envelope();
     if (roaming) {
       if (!supportsRoaming(this.readers)) {
         throw new LinkError(
@@ -290,6 +293,31 @@ export class JournalClient {
       );
     }
     return value;
+  }
+
+  /** The ordinary request stays byte-identical. Only a lane held at a
+   * retained variant needs the negotiated envelope. */
+  private async callReplayLane(
+    route: string,
+    fields: Record<string, unknown> | undefined,
+    signal: AbortSignal | undefined,
+    stream: Stream,
+  ) {
+    try {
+      return {
+        value: await this.call(route, fields, signal, stream),
+        retained: false,
+      };
+    } catch (error) {
+      if (
+        !this.retainedReplay || !(error instanceof LinkError) ||
+        error.code !== 'LINK_CAPABILITY_MISMATCH'
+      ) throw error;
+      return {
+        value: await this.call(route, fields, signal, stream, true),
+        retained: true,
+      };
+    }
   }
 
   async exchangeTls(
@@ -587,7 +615,7 @@ export class JournalClient {
     signal?: AbortSignal,
   ): Promise<Page> {
     this.stream(stream, false);
-    const value = await this.call(
+    const { value, retained } = await this.callReplayLane(
       'records?stream=' + encodeURIComponent(canonicalJson(streamOf(stream))) +
         '&after=' + integer(after),
       undefined,
@@ -597,6 +625,12 @@ export class JournalClient {
     const page = object(value.page);
     const records = list(page.records).map((raw) => {
       const record = recordOf(raw);
+      if (!retained && isRetainedReplayRecord(record)) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'retained reader required',
+        );
+      }
       if (
         canonicalJson(this.stream(record, false)) !==
           canonicalJson(streamOf(stream))
@@ -627,16 +661,24 @@ export class JournalClient {
     head?: Cut,
   ): Promise<Acknowledgement> {
     this.stream(stream, true);
+    const capabilities = records.map(recordOf).map(({ type, version }) => ({
+      type,
+      version,
+    }));
+    const retained = capabilities.some(isRetainedReplayRecord);
+    if (retained && !this.retainedReplay) {
+      throw new LinkError(
+        'LINK_CAPABILITY_MISMATCH',
+        'retained reader required',
+      );
+    }
     const value = await this.call(
       'records',
       {
         required: [...new Map([
           ...LINK_CAPABILITIES,
           ...(isRoamingStream(stream) ? [ROAMING_CAPABILITY] : []),
-          ...records.map(recordOf).map(({ type, version }) => ({
-            type,
-            version,
-          })),
+          ...capabilities,
         ].map((item) => [`${item.type}/${item.version}`, item])).values()],
         stream: streamOf(stream),
         records,
@@ -645,6 +687,7 @@ export class JournalClient {
       },
       signal,
       stream,
+      retained,
     );
     return acknowledgement(value.ack);
   }
@@ -655,7 +698,7 @@ export class JournalClient {
     signal?: AbortSignal,
   ): Promise<Cuts> {
     this.stream(stream, false);
-    const value = await this.call(
+    const { value } = await this.callReplayLane(
       'ack',
       { stream: streamOf(stream), ...ack },
       signal,
