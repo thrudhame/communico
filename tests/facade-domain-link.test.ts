@@ -4916,6 +4916,43 @@ Deno.test('domain link: server presence effect and exact ACK roll back together'
   }
 });
 
+async function closeDomainReceiptFixture(
+  f: Pick<Awaited<ReturnType<typeof fixture>>, 'close'>,
+  cold?: Pick<Store, 'close'>,
+) {
+  try {
+    await cold?.close();
+  } finally {
+    await f.close();
+  }
+}
+
+Deno.test('domain receipt fixture reports a reopened store close failure after fixture cleanup', async function testDomainReceiptCleanup() {
+  const failure = new Error('reopened store close failed');
+  let closed = false;
+  const f = {
+    async close() {
+      await Promise.resolve();
+      closed = true;
+    },
+  };
+  const cold = {
+    close() {
+      return Promise.reject(failure);
+    },
+  };
+  const reported = await assertRejects(
+    () => closeDomainReceiptFixture(f, cold),
+    Error,
+    failure.message,
+  );
+  assert(reported === failure);
+  assert(
+    closed,
+    'fixture cleanup must finish before reporting the close failure',
+  );
+});
+
 Deno.test('domain link: exact tenant domain effect finishes after signed retirement', async function testTenantDomainReceipt() {
   const f = await fixture();
   let cold: Store | undefined;
@@ -4970,8 +5007,7 @@ Deno.test('domain link: exact tenant domain effect finishes after signed retirem
       value,
     );
   } finally {
-    await cold?.close();
-    await f.close();
+    await closeDomainReceiptFixture(f, cold);
   }
 });
 
