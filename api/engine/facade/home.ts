@@ -15,7 +15,7 @@ import { RoomReplicas, startRoomExports } from './replication.ts';
 import { startPublicExports } from './public.ts';
 import { startDirectoryExports } from './directory.ts';
 import { HomeIngress } from './drain.ts';
-import { HomeEgress } from './home-egress.ts';
+import { HomeEgress, prepareHomeDeviceReset } from './home-egress.ts';
 import { dispatchBatch } from '#engine/federation/sender.ts';
 import { transactionDependencies } from '#engine/federation/dependencies.ts';
 import {
@@ -167,6 +167,23 @@ export async function startHomeLinks(
     ReturnType<typeof startDirectoryExports>
   >();
   const clients = new Map<string, JournalClient>();
+  async function prepareDeviceReset(
+    pairing: string,
+    user: string,
+    ids: readonly number[],
+    destination: string,
+  ) {
+    if (settings.phase !== 'f2') return null;
+    const reset = await prepareHomeDeviceReset(
+      app.store,
+      app.tenant,
+      user,
+      ids,
+      destination,
+    );
+    if (reset) keyExports.get(pairing)?.wake();
+    return reset;
+  }
   const egress = new HomeEgress(
     app.server,
     pairings,
@@ -178,6 +195,7 @@ export async function startHomeLinks(
       for (const worker of workers.values()) worker.wake();
     },
     (pairing) => clients.get(pairing)?.egressNeverGranted === true,
+    prepareDeviceReset,
   );
   const failed = (node: string, error: unknown) => {
     if (!controller.signal.aborted) {

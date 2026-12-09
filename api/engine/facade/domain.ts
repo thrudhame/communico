@@ -47,8 +47,11 @@ import {
 import {
   importPresenceStatusInTx,
   importReceiptOperationInTx,
+  projectReplicaPresenceStatus,
+  publishPresenceChange,
 } from '#engine/server/ephemeral.ts';
 import {
+  acceptPresenceStatus,
   capturePresenceStatus,
   presenceStatusOperations,
 } from '#engine/server/presence-operations.ts';
@@ -946,6 +949,14 @@ export class DomainOperations {
       await requireDomainControl(conn, view);
     }
     await server.tx(check);
+    let presence: Awaited<ReturnType<typeof projectReplicaPresenceStatus>> =
+      null;
+    async function projectSettledStatus(conn: Conn) {
+      presence = await projectReplicaPresenceStatus(
+        conn,
+        '@' + view.localpart + ':' + view.server,
+      );
+    }
     if (view.kind === 'domain-bootstrap') {
       if (!this.node) mismatch('facade cannot declare domain bootstrap');
       await (await this.store.tenant(view.server)).tx(async (conn) => {
@@ -965,7 +976,7 @@ export class DomainOperations {
           await requirePusherChoices(conn, view.localpart);
         }
       });
-      return await journal.applyServerRecord(
+      const applied = await journal.applyServerRecord(
         server,
         peer,
         record,
@@ -1065,7 +1076,11 @@ export class DomainOperations {
             result: { kind: 'domain-bootstrap', localpart: view.localpart },
           };
         },
+        'server',
+        projectSettledStatus,
       );
+      if (applied) publishPresenceChange(server, presence);
+      return applied;
     }
     const history = view.kind === 'domain-history'
       ? await DomainHistoryProof.verify(
@@ -1081,7 +1096,8 @@ export class DomainOperations {
       operation.kind === 'forget' || operation.kind === 'receipt' ||
       operation.kind === 'report' || operation.kind === 'report-resolution'
     ) {
-      return await journal.applyServerRecord(
+      const replicaPresence = this.node && operation.kind === 'presence-status';
+      const applied = await journal.applyServerRecord(
         server,
         peer,
         record,
@@ -1090,6 +1106,15 @@ export class DomainOperations {
           const result = { operationId: operation.operationId };
           switch (operation.kind) {
             case 'presence-status':
+              if (replicaPresence) {
+                await acceptPresenceStatus(
+                  conn,
+                  operation,
+                  view.pairing,
+                  history,
+                );
+                return { result };
+              }
               return {
                 result,
                 publish: await importPresenceStatusInTx(
@@ -1136,7 +1161,10 @@ export class DomainOperations {
         operation.kind === 'notification' || operation.kind === 'receipt'
           ? 'event-stream'
           : 'server',
+        replicaPresence ? projectSettledStatus : undefined,
       );
+      if (applied) publishPresenceChange(server, presence);
+      return applied;
     } else {
       const selected = this.node
         ? { pairing: context.id, revision: grant.body.revision }

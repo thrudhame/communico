@@ -482,6 +482,7 @@ export class Journal {
     record: LinkRecord,
     effect: (conn: Conn) => Promise<{ result: unknown; publish?: () => void }>,
     transaction: 'server' | 'event-stream' = 'server',
+    settled?: (conn: Conn, record: LinkRecord) => Promise<void>,
   ): Promise<boolean> {
     if (server.path !== this.db.path) {
       diverged('server application owner differs');
@@ -498,6 +499,7 @@ export class Journal {
       },
       record,
       transaction,
+      settled,
     );
     if (applied) publish?.();
     return applied;
@@ -585,6 +587,9 @@ export class Journal {
     handler: (conn: Conn, record: LinkRecord) => Promise<unknown>,
     through?: Cut,
     transaction: 'server' | 'event-stream' = 'server',
+    // Projections which depend on their own applied cut can see it here,
+    // without making the receipt visible before the projection commits.
+    settled?: (conn: Conn, record: LinkRecord) => Promise<void>,
   ): Promise<boolean> {
     async function applyReceivedPrefix(conn: Conn) {
       const heads = await headsInTx(conn, peer, 'in', stream);
@@ -615,6 +620,7 @@ export class Journal {
           sequence: next.record.sequence,
           hash: next.record.hash,
         }, result);
+        await settled?.(conn, next.record);
       }
       return true;
     }

@@ -12,6 +12,7 @@ import { advanceNotificationRead } from '#engine/server/notifications.ts';
 import {
   acceptPresenceStatus,
   presenceStatusReady,
+  provedPresenceStatus,
   recordPresenceStatus,
   requirePresenceStatus,
 } from '#engine/server/presence-operations.ts';
@@ -518,14 +519,17 @@ async function writePresence(
         server,
       );
     const status = skipUnchanged
-      ? current?.status_msg == null ? null : String(current.status_msg)
+      ? !(await presenceStatusReady(tx, userId)) || current?.status_msg == null
+        ? null
+        : String(current.status_msg)
       : statusMsg;
     if (!opts.remote && !skipUnchanged) {
       await recordPresenceStatus(tx, userId, status ?? null);
     }
     if (
       skipUnchanged && current?.presence === projected.presence &&
-      Number(current.last_active_ms) === projected.lastActiveMs
+      Number(current.last_active_ms) === projected.lastActiveMs &&
+      current.status_msg === status
     ) return null;
     const seq = await next(tx, 'presence');
     await tx.execute(
@@ -583,28 +587,38 @@ function presenceRow(r: Row | undefined): PresenceRow {
     };
 }
 
-async function normalizePresence(tx: Conn, userId: string, server?: Db) {
+async function normalizePresence(
+  tx: Conn,
+  userId: string,
+  server?: Db,
+  statusReady?: boolean,
+) {
   const [current] = await tx.query('SELECT * FROM presence WHERE user_id=?', [
     userId,
   ]);
   const projected = await projectedPresence(tx, userId, current, server);
+  const status = (statusReady ?? await presenceStatusReady(tx, userId))
+    ? current?.status_msg ?? null
+    : null;
   if (
     !current ||
     (projected.presence === current.presence &&
-      projected.lastActiveMs === Number(current.last_active_ms))
+      projected.lastActiveMs === Number(current.last_active_ms) &&
+      current.status_msg === status)
   ) {
     return { row: presenceRow(current), changed: false };
   }
   const seq = await next(tx, 'presence');
   await tx.execute(
-    'UPDATE presence SET presence=?,last_active_ms=?,seq=? WHERE user_id=?',
-    [projected.presence, projected.lastActiveMs, seq, userId],
+    'UPDATE presence SET presence=?,last_active_ms=?,status_msg=?,seq=? WHERE user_id=?',
+    [projected.presence, projected.lastActiveMs, status, seq, userId],
   );
   return {
     row: presenceRow({
       ...current,
       presence: projected.presence,
       last_active_ms: projected.lastActiveMs,
+      status_msg: status,
       seq,
     }),
     changed: true,
@@ -656,6 +670,17 @@ export async function importPresenceStatus(
   publish?.();
 }
 
+async function applyPresenceStatus(
+  tx: Conn,
+  operation: RegisterOperation,
+  pairing: string,
+  history?: DomainHistoryProof,
+) {
+  const value = await acceptPresenceStatus(tx, operation, pairing, history);
+  if (!value.available) return null;
+  return await materializePresenceStatus(tx, value.user, value.status);
+}
+
 export async function importPresenceStatusInTx(
   tx: Conn,
   server: Db,
@@ -663,29 +688,61 @@ export async function importPresenceStatusInTx(
   pairing: string,
   history?: DomainHistoryProof,
 ): Promise<(() => void) | undefined> {
-  const value = await acceptPresenceStatus(tx, operation, pairing, history);
-  if (!value.available) return;
+  const change = await applyPresenceStatus(tx, operation, pairing, history);
+  if (change) {
+    return function publishPresenceStatus() {
+      publishPresenceChange(server, change);
+    };
+  }
+}
+
+/** Journal settlement makes the cut visible to this transaction before it
+ * projects the register. A held newer fact never leaks through the notifier. */
+export async function projectReplicaPresenceStatus(tx: Conn, userId: string) {
+  const status = await provedPresenceStatus(tx, userId);
+  // An unproved or empty bootstrap does not create an offline observation.
+  return await materializePresenceStatus(
+    tx,
+    userId,
+    status,
+    false,
+  );
+}
+
+async function materializePresenceStatus(
+  tx: Conn,
+  userId: string,
+  status: string | null,
+  publishInitialClear = true,
+) {
   const [current] = await tx.query('SELECT * FROM presence WHERE user_id=?', [
-    value.user,
+    userId,
   ]);
-  if (current && current.status_msg === value.status) return;
+  if (
+    current?.status_msg === status ||
+    (!current && !publishInitialClear && status === null)
+  ) return null;
   const seq = await next(tx, 'presence');
   await tx.execute(
     `INSERT INTO presence(user_id,presence,status_msg,last_active_ms,seq,remote_received_ms) VALUES(?,'offline',?,0,?,NULL)
-      ON CONFLICT(user_id) DO UPDATE SET status_msg=excluded.status_msg,seq=excluded.seq,remote_received_ms=NULL`,
-    [value.user, value.status, seq],
+    ON CONFLICT(user_id) DO UPDATE SET status_msg=excluded.status_msg,seq=excluded.seq,remote_received_ms=NULL`,
+    [userId, status, seq],
   );
-  const row = presenceRow(
-    current ? { ...current, status_msg: value.status, seq } : {
-      presence: 'offline',
-      status_msg: value.status,
-      last_active_ms: 0,
+  return {
+    userId,
+    row: presenceRow({
+      ...(current ?? { presence: 'offline', last_active_ms: 0 }),
+      status_msg: status,
       seq,
-    },
-  );
-  return function publishPresenceStatus() {
-    notify(server, { kind: 'presence', userId: value.user, row });
+    }),
   };
+}
+
+export function publishPresenceChange(
+  server: Db,
+  change: { userId: string; row: PresenceRow } | null,
+) {
+  if (change) notify(server, { kind: 'presence', ...change });
 }
 
 /** Capture the exact presence view in the sync owner's existing server
@@ -702,15 +759,19 @@ export async function capturePresence(
   const visible = new Set([userId, ...await sharedUsers(tx, userId)]);
   for (const user of subjects ?? visible) {
     if (!visible.has(user)) continue;
-    // A bulk snapshot may omit an unproved co-member status; an explicit
-    // subject read or the observer's own status must still fail closed.
-    const strict = subjects !== undefined || user === userId;
-    if (strict) await requirePresenceStatus(tx, user);
-    const statusReady = strict || await presenceStatusReady(tx, user);
-    const value = await normalizePresence(tx, user, server);
-    const row = statusReady ? value.row : { ...value.row, statusMsg: null };
-    rows.set(user, row);
-    if (value.changed) changes.push({ userId: user, row });
+    // Bulk consumers carry activity even when an explicit status is not yet
+    // proved, including for the observer. A subject read needs the fact itself.
+    const statusReady = await presenceStatusReady(tx, user);
+    if (!statusReady && subjects !== undefined) {
+      throw new MatrixError(
+        503,
+        'M_UNAVAILABLE',
+        'presence status unavailable',
+      );
+    }
+    const value = await normalizePresence(tx, user, server, statusReady);
+    rows.set(user, value.row);
+    if (value.changed) changes.push({ userId: user, row: value.row });
   }
   return { rows, changes };
 }

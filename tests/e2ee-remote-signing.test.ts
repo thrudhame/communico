@@ -7,9 +7,9 @@ import { deviceStreamMax, reconcileDeviceRoom } from '#engine/server/e2ee.ts';
 import {
   acceptDeviceDelta,
   acceptSigningUpdate,
-  cachedKeyQuery,
   installDeviceSnapshot,
   recoveryCut,
+  remoteKeyCut,
 } from '#engine/server/remote-devices.ts';
 import { deviceDelta, remoteDeviceSnapshot } from '#engine/e2ee-remote.ts';
 import { publicSigning } from '#engine/e2ee-public-signing.ts';
@@ -104,7 +104,7 @@ Deno.test('remote signing revision rejects a late device snapshot over rotation;
     );
     const current = (await recoveryCut(db, user))!;
     assert(await installDeviceSnapshot(db, current, snapshot(second), limits));
-    const expected = await cachedKeyQuery(db, user, [], observer);
+    const expected = (await remoteKeyCut(db, user, [], observer)).cached;
     assertEquals((expected!.master_keys as Record<string, unknown>)[user], {
       ...second,
       signatures: {},
@@ -121,7 +121,10 @@ Deno.test('remote signing revision rejects a late device snapshot over rotation;
     await store.close();
     store = await openStore(options, { schemas: { server: serverSchema } });
     db = await store.server();
-    assertEquals(await cachedKeyQuery(db, user, [], observer), expected);
+    assertEquals(
+      (await remoteKeyCut(db, user, [], observer)).cached,
+      expected,
+    );
     // A malformed authoritative subordinate cannot replace the complete view.
     await assertRejects(() =>
       installDeviceSnapshot(db, current, {
@@ -129,7 +132,10 @@ Deno.test('remote signing revision rejects a late device snapshot over rotation;
         signing: { self_signing_key: first },
       }, limits)
     );
-    assertEquals(await cachedKeyQuery(db, user, [], observer), expected);
+    assertEquals(
+      (await remoteKeyCut(db, user, [], observer)).cached,
+      expected,
+    );
     await acceptDeviceDelta(
       db,
       deviceDelta({
@@ -149,7 +155,7 @@ Deno.test('remote signing revision rejects a late device snapshot over rotation;
         limits,
       ),
     );
-    assertEquals(await cachedKeyQuery(db, user, [], observer), {
+    assertEquals((await remoteKeyCut(db, user, [], observer)).cached, {
       device_keys: { [user]: {} },
     });
     assert(

@@ -1,8 +1,11 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import {
+  completeBatch,
   enqueueEdu,
   freezeBatch,
   frozenBatch,
+  pendingEdus,
+  retireUngrantableBatch,
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -20,7 +23,10 @@ import {
 } from '#engine/facade/egress.ts';
 import { LINK_CAPABILITIES, LINK_SUPPORTED } from '#engine/facade/protocol.ts';
 import type { Database } from '#engine/store/db.ts';
-import { HomeEgress } from '#engine/facade/home-egress.ts';
+import {
+  HomeEgress,
+  prepareHomeDeviceReset,
+} from '#engine/facade/home-egress.ts';
 import type { Dispatch } from '#engine/server/delivery.ts';
 import {
   dispatchBatch,
@@ -41,6 +47,17 @@ import { roomSchema } from '#engine/room/index.ts';
 import { sendLocal } from '#engine/room/ingest.ts';
 import { genesis } from './fixtures/genesis.ts';
 import { startFakeServer } from './federation/fake-server.ts';
+import { fixture as f2Fixture } from './support/facade-device-link-fixture.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
+import { StoragePressureError } from '#engine/store/pressure.ts';
+import { deviceDelta, remoteDeviceSnapshot } from '#engine/e2ee-remote.ts';
+import {
+  acceptDeviceDelta,
+  cachedDeviceKeys,
+  installDeviceSnapshot,
+  recoveryCut,
+} from '#engine/server/remote-devices.ts';
+import { reconcileDeviceRoom } from '#engine/server/e2ee.ts';
 
 function localDispatch(owner: EgressOwner): Dispatch {
   const dispatch = Reflect.get(owner, 'dispatchLocal');
@@ -51,6 +68,607 @@ function localDispatch(owner: EgressOwner): Dispatch {
   );
   return dispatch.bind(owner);
 }
+
+async function requeueSerialDelta(t: Deno.TestContext) {
+  const f = await f2Fixture(true, 2);
+  let remote: Awaited<ReturnType<typeof f.open>> | undefined;
+  try {
+    remote = await f.open('remote');
+    const user = '@alice:logical.test', destination = 'remote.test';
+    const homeDb = await f.home.server();
+    await homeDb.execute(
+      'INSERT INTO device_subscriptions VALUES(?,?,1,1,0,NULL)',
+      [user, destination],
+    );
+    await projectTenant(f.home, 'logical.test');
+    const legacy = (await pendingEdus(homeDb, destination, 10)).at(-1)!;
+    assertEquals(legacy.content.device_display_name, 'legacy home 1');
+    // The retirement boundary preserves distinct offered payloads even when
+    // the tenant owner identifies them by the same publication ID.
+    const sameCut = {
+      ...legacy.content,
+      device_id: '',
+      prev_id: [],
+      deleted: true,
+    };
+    await homeDb.tx((tx) =>
+      enqueueEdu(tx, 'same-cut', destination, legacy.edu_type, sameCut)
+    );
+    const other = {
+      sender: user,
+      message_id: 'frozen-message',
+      type: 'm.test',
+      messages: { '@bob:remote.test': { PHONE: { exact: 1 } } },
+    };
+    await homeDb.tx((tx) =>
+      enqueueEdu(tx, 'other', destination, 'm.direct_to_device', other)
+    );
+    await homeDb.tx((tx) =>
+      enqueueEdu(
+        tx,
+        legacy.source,
+        'other.test',
+        legacy.edu_type,
+        legacy.content,
+      )
+    );
+    const freeze = async function freeze(
+      txnId: string,
+      reliable: Awaited<ReturnType<typeof pendingEdus>>,
+    ) {
+      const batch = {
+        txnId,
+        body: JSON.stringify({
+          origin: 'logical.test',
+          origin_server_ts: 1,
+          pdus: [],
+          edus: reliable.map(({ edu_type, content }) => ({
+            edu_type,
+            content,
+          })),
+        }),
+        rows: [],
+        sources: reliable.map(({ source }) => source),
+      };
+      assert(await freezeBatch(homeDb, destination, batch));
+      return { ...batch, destination };
+    };
+    const original = await freeze(
+      'frozen-before-f2',
+      await pendingEdus(homeDb, destination, 10),
+    );
+    const device = await deviceIdentity(f.ht, 'alice', 'LAN');
+    assert(device);
+    await f.ht.tx((tx) =>
+      tx.e2ee.upload(
+        device,
+        validateUpload(
+          {
+            device_keys: {
+              user_id: user,
+              device_id: 'LAN',
+              algorithms: [],
+              keys: {},
+              signatures: {},
+            },
+          },
+          user,
+          'LAN',
+          config().e2ee,
+        ),
+      )
+    );
+    await updateDeviceName(f.ht, 'alice', 'LAN', 'covered update');
+    await projectTenant(f.home, 'logical.test');
+    const covered = (await pendingEdus(homeDb, destination, 10)).at(-1)!;
+    assertEquals(covered.content.device_display_name, 'covered update');
+    assert(!original.sources.includes(covered.source));
+    // This ancestor is durable on the tenant but the server projector has not
+    // reached it yet. It must not reappear in the queue behind the reset.
+    await updateDeviceName(f.ht, 'alice', 'LAN', 'covered projection lag');
+    const sent: EgressEnvelope[] = [];
+    const owner = new EgressOwner(await f.edge.server(), f.fp, (envelope) => {
+      sent.push({ ...envelope, mode: 'facade' });
+      return Promise.resolve({ pdus: {} });
+    }, async (user, id) => {
+      try {
+        return await f.et.tx((tx) =>
+          tx.e2ee.coversDevicePublication('alice', user, id)
+        );
+      } catch (error) {
+        if (error instanceof MatrixError && error.status === 503) {
+          return false;
+        }
+        throw error;
+      }
+    });
+    const home = new HomeEgress(
+      homeDb,
+      f.hp,
+      f.hj,
+      [f.node.node],
+      'facade',
+      () => {
+        throw new Error('unexpected home dispatch');
+      },
+      () => {},
+      () => true,
+      (_pairing, owner, ids, destination) =>
+        prepareHomeDeviceReset(f.home, f.ht, owner, ids, destination),
+    );
+    const limits = { maxItems: 100, maxBytes: 1000000 };
+    const stream = {
+      source: 'home',
+      incarnation: f.bundle.id,
+      stream: 'egress:' + destination,
+    };
+    const pump = async function pump(envelope: typeof original) {
+      await assertRejects(
+        () => home.dispatch(envelope),
+        Error,
+        'awaits its destination owner',
+      );
+      const head = await f.ej.heads('home', 'in', stream);
+      const page = await f.hj.page(
+        f.node.node,
+        'out',
+        stream,
+        head.received.sequence,
+        limits,
+      );
+      await f.ej.receive('home', page.records);
+      while (await owner.apply(f.ej, stream)) {
+        /* drain the egress prefix */
+      }
+      const before = await f.hj.acknowledged(f.node.node, stream);
+      const ack = await f.ej.acknowledgement(
+        'home',
+        stream,
+        before.applied,
+        limits,
+      );
+      await f.hj.ack(
+        f.node.node,
+        stream,
+        ack.received,
+        ack.applied,
+        ack.results,
+      );
+    };
+    const applyBootstrap = async function applyBootstrap() {
+      for (const fact of await f.hs.bootstrap('alice', f.bundle.id)) {
+        await f.ej.receive('home', [fact]);
+        await f.es.apply(f.ej, fact);
+      }
+    };
+    await applyBootstrap();
+    const view = await f.et.tx((tx) =>
+      tx.e2ee.snapshot('alice', user, config().e2ee)
+    );
+    assert(Number(view.stream_id) > Number(legacy.content.stream_id));
+    assertEquals(
+      await f.et.tx((tx) =>
+        tx.e2ee.coversDevicePublication(
+          'alice',
+          user,
+          Number(legacy.content.stream_id),
+        )
+      ),
+      false,
+    );
+    await pump(original);
+    assertEquals(sent, []);
+    assertEquals(await frozenBatch(homeDb, destination, true), {
+      txnId: original.txnId,
+      body: original.body,
+      rows: original.rows,
+      sources: original.sources,
+    });
+    await assertRejects(() => home.dispatch(original), UnattemptedBatch);
+    assertEquals(await frozenBatch(homeDb, destination, true), null);
+    const pending = await pendingEdus(homeDb, destination, 10);
+    const reset = pending.find((edu) =>
+      edu.source.startsWith('device-cut-reset:')
+    );
+    assert(
+      reset,
+      'the retired serial publication must be requeued, not selected unchanged',
+    );
+    assertEquals(
+      pending.length,
+      2,
+      'one reset covers the serial bytes for this destination',
+    );
+    assertEquals(
+      await homeDb.query(
+        'SELECT 1 FROM device_publications WHERE destination=? AND sent=1',
+        [destination],
+      ),
+      [],
+    );
+    await assertRejects(() => home.dispatch(original), UnattemptedBatch);
+    assertEquals(await pendingEdus(homeDb, destination, 10), pending);
+    assertEquals(reset.content, {
+      user_id: user,
+      device_id: '',
+      deleted: true,
+      stream_id: reset.content.stream_id,
+      prev_id: [],
+    });
+    assertEquals(await pendingEdus(homeDb, 'other.test', 10), [legacy]);
+    assertEquals(
+      pending.find(({ source }) => source === 'other')?.content,
+      other,
+    );
+    assertEquals(
+      await f.et.tx((tx) =>
+        tx.e2ee.coversDevicePublication(
+          'alice',
+          user,
+          Number(reset.content.stream_id),
+        )
+      ),
+      false,
+    );
+    for (
+      const publication of await f.hs.exportPublications('alice', f.bundle.id)
+    ) {
+      await f.ej.receive('home', [publication]);
+      await f.es.apply(f.ej, publication);
+    }
+    // The DAG identity alone doesn't attest historical serial material.
+    assertEquals(
+      await f.et.tx((tx) =>
+        tx.e2ee.coversDevicePublication(
+          'alice',
+          user,
+          Number(reset.content.stream_id),
+        )
+      ),
+      false,
+    );
+    await applyBootstrap();
+    assertEquals(
+      await f.et.tx((tx) =>
+        tx.e2ee.coversDevicePublication(
+          'alice',
+          user,
+          Number(reset.content.stream_id),
+        )
+      ),
+      true,
+    );
+    const replacement = await freeze('f2-replacement', [
+      reset,
+      pending.find(({ source }) => source === 'other')!,
+    ]);
+    await pump(replacement);
+    assertEquals(await home.dispatch(replacement), { pdus: {} });
+    const peer = await remote.server(), keyLimits = config().e2ee;
+    const fetchSnapshot = async function fetchSnapshot() {
+      return remoteDeviceSnapshot(
+        await f.et.tx((tx) => tx.e2ee.snapshot('alice', user, keyLimits)),
+        user,
+        keyLimits,
+      );
+    };
+    // Check the actual facade response as soon as it grants the reset. Its
+    // lane can name a different checkpoint for the same public material.
+    const served = await fetchSnapshot();
+    assertEquals(served.devices.find(({ id }) => id === 'LAN')?.key, {
+      user_id: user,
+      device_id: 'LAN',
+      algorithms: [],
+      keys: {},
+      signatures: {},
+      unsigned: { device_display_name: 'covered projection lag' },
+    });
+    await homeDb.tx((tx) => completeBatch(tx, destination, replacement));
+    const snapshot = remoteDeviceSnapshot(
+      await f.ht.tx((tx) => tx.e2ee.snapshot('alice', user, keyLimits)),
+      user,
+      keyLimits,
+    );
+    assertEquals(snapshot.stream, String(reset.content.stream_id));
+    await acceptDeviceDelta(
+      peer,
+      deviceDelta(reset.content, keyLimits),
+      keyLimits,
+    );
+    const cut = await recoveryCut(peer, user);
+    assert(cut);
+    assert(await installDeviceSnapshot(peer, cut, snapshot, keyLimits));
+    await projectTenant(f.home, 'logical.test');
+    // Keep the sender guarantee independently of receiver recovery: covered
+    // ordinary deltas should not be selected again after the replacement.
+    for (const edu of await pendingEdus(homeDb, destination, 10)) {
+      await acceptDeviceDelta(
+        peer,
+        deviceDelta(edu.content, keyLimits),
+        keyLimits,
+      );
+    }
+    const stalled = await recoveryCut(peer, user);
+    if (stalled) {
+      assert(
+        await installDeviceSnapshot(peer, stalled, snapshot, keyLimits),
+        'a queued update already represented in the reset stranded the peer on the same snapshot',
+      );
+    }
+    assertEquals(await recoveryCut(peer, user), null);
+    assertEquals(
+      sent.map(({ destination, txnId, body }) => ({
+        destination,
+        txnId,
+        body,
+      })),
+      [{ destination, txnId: replacement.txnId, body: replacement.body }],
+    );
+    assertEquals(await pendingEdus(homeDb, destination, 10), []);
+    assertEquals(await pendingEdus(homeDb, 'other.test', 10), [legacy]);
+    await updateDeviceName(f.ht, 'alice', 'LAN', 'outside replacement cut');
+    await projectTenant(f.home, 'logical.test');
+    const suffix = await pendingEdus(homeDb, destination, 10);
+    assertEquals(suffix.map(({ content }) => content.device_display_name), [
+      'outside replacement cut',
+    ]);
+    const successor = deviceDelta(suffix[0].content, keyLimits);
+    await t.step(
+      'reset snapshot first, then a live successor',
+      async function receiveSuccessorAfterReset() {
+        await acceptDeviceDelta(peer, successor, keyLimits);
+        assertEquals(await recoveryCut(peer, user), null);
+        assertEquals(
+          ((await cachedDeviceKeys(peer, user, [], ''))?.LAN as {
+            unsigned: unknown;
+          })?.unsigned,
+          {
+            device_display_name: 'outside replacement cut',
+          },
+        );
+      },
+    );
+    await t.step(
+      'a delayed subscription reset settles against the current snapshot',
+      async function receiveSubscriptionReset() {
+        const second = await f.open('subscription-remote');
+        try {
+          const receiver = await second.server();
+          // Generate a reset from a real subscription epoch, not an arbitrary
+          // empty-predecessor payload. Hold its delivery until after recovery.
+          await homeDb.tx(async (tx) => {
+            await reconcileDeviceRoom(
+              tx,
+              '!return:logical.test',
+              [user, '@late:subscription.test'],
+              false,
+              null,
+              1,
+              ['logical.test'],
+            );
+          });
+          const [subscriptionReset] = await pendingEdus(
+            homeDb,
+            'subscription.test',
+            10,
+          );
+          assert(subscriptionReset?.source.startsWith('device-reset:'));
+          assertEquals(subscriptionReset.content.prev_id, []);
+          assert(
+            String(subscriptionReset.content.stream_id) !== snapshot.stream,
+          );
+          await applyBootstrap();
+          assert(
+            await f.et.tx((tx) =>
+              tx.e2ee.coversDevicePublication(
+                'alice',
+                user,
+                Number(subscriptionReset.content.stream_id),
+              )
+            ),
+          );
+          await acceptDeviceDelta(
+            receiver,
+            deviceDelta(reset.content, keyLimits),
+            keyLimits,
+          );
+          const first = await recoveryCut(receiver, user);
+          assert(first);
+          const latest = await fetchSnapshot();
+          assert(
+            latest.stream !== String(subscriptionReset.content.stream_id),
+          );
+          assert(
+            await installDeviceSnapshot(receiver, first, latest, keyLimits),
+          );
+          const heldKeys = await cachedDeviceKeys(receiver, user, [], '');
+          await acceptDeviceDelta(
+            receiver,
+            deviceDelta(subscriptionReset.content, keyLimits),
+            keyLimits,
+          );
+          assertEquals(await cachedDeviceKeys(receiver, user, [], ''), null);
+          const retry = await recoveryCut(receiver, user);
+          assert(retry);
+          const repeated = await fetchSnapshot();
+          assertEquals(repeated, latest);
+          assert(
+            await installDeviceSnapshot(receiver, retry, repeated, keyLimits),
+            'late subscription reset stranded the peer on the same snapshot',
+          );
+          assertEquals(
+            await cachedDeviceKeys(receiver, user, [], ''),
+            heldKeys,
+          );
+          assertEquals(await recoveryCut(receiver, user), null);
+        } finally {
+          await second.close();
+        }
+      },
+    );
+    await t.step(
+      'newer snapshot first, then a superseded successor',
+      async function receiveSupersededSuccessor() {
+        const second = await f.open('second-remote');
+        try {
+          const receiver = await second.server();
+          await updateDeviceName(f.ht, 'alice', 'LAN', 'superseding rename');
+          await applyBootstrap();
+          assert(
+            await f.et.tx((tx) =>
+              tx.e2ee.coversDevicePublication(
+                'alice',
+                user,
+                Number(successor.stream),
+              )
+            ),
+          );
+          await acceptDeviceDelta(
+            receiver,
+            deviceDelta(reset.content, keyLimits),
+            keyLimits,
+          );
+          const firstCut = await recoveryCut(receiver, user);
+          assert(firstCut);
+          const latest = await fetchSnapshot();
+          assert(
+            latest.stream !== snapshot.stream &&
+              latest.stream !== successor.stream,
+          );
+          assert(
+            await installDeviceSnapshot(
+              receiver,
+              firstCut,
+              latest,
+              keyLimits,
+            ),
+          );
+          await acceptDeviceDelta(receiver, successor, keyLimits);
+          assertEquals(await cachedDeviceKeys(receiver, user, [], ''), null);
+          const retryCut = await recoveryCut(receiver, user);
+          assert(retryCut);
+          const repeated = await fetchSnapshot();
+          assertEquals(repeated, latest);
+          assert(
+            await installDeviceSnapshot(
+              receiver,
+              retryCut,
+              repeated,
+              keyLimits,
+            ),
+            'late delta stranded the peer on the same snapshot',
+          );
+          assertEquals(
+            ((await cachedDeviceKeys(receiver, user, [], ''))?.LAN as {
+              unsigned: unknown;
+            })?.unsigned,
+            {
+              device_display_name: 'superseding rename',
+            },
+          );
+          assertEquals(await recoveryCut(receiver, user), null);
+        } finally {
+          await second.close();
+        }
+      },
+    );
+  } finally {
+    try {
+      await remote?.close();
+    } finally {
+      await f.close();
+    }
+  }
+}
+
+Deno.test(
+  'home egress requeues a never-granted serial device delta as a proved F2 reset',
+  requeueSerialDelta,
+);
+
+Deno.test('a refused device cut reset is selected before a later same-subject update', async function selectDeviceCutResetFirst() {
+  const f = await fixture();
+  try {
+    const db = await f.home.server();
+    const destination = f.envelope.destination;
+    const user = '@alice:logical.test';
+    const kind = 'm.device_list_update';
+    const legacy = { user_id: user, device_id: 'DEVICE', stream_id: 7 };
+    const later = [12, 13, 14].map(function suffixUpdate(stream_id) {
+      return { user_id: user, device_id: 'DEVICE', stream_id };
+    });
+    await db.tx((tx) => enqueueEdu(tx, 'legacy', destination, kind, legacy));
+    const batch = {
+      destination,
+      txnId: 'refused',
+      body: JSON.stringify({ edus: [{ edu_type: kind, content: legacy }] }),
+      rows: [],
+      sources: ['legacy'],
+    };
+    assert(await freezeBatch(db, destination, batch));
+    await db.tx(async function queueSuffix(tx) {
+      for (const content of later) {
+        await enqueueEdu(
+          tx,
+          `later:${content.stream_id}`,
+          destination,
+          kind,
+          content,
+        );
+      }
+      await enqueueEdu(tx, 'message', destination, 'm.direct_to_device', {});
+    });
+    assert(
+      await db.tx((tx) =>
+        retireUngrantableBatch(tx, batch, [
+          { user, streamId: 11, replaced: [legacy], coveredSources: [] },
+        ])
+      ),
+    );
+    const consulted: string[] = [];
+    const first = await pendingEdus(
+      db,
+      destination,
+      2,
+      function inspectAdmission(edu) {
+        consulted.push(edu.source);
+        return null;
+      },
+    );
+    assertEquals(consulted, first.map(({ source }) => source));
+    assertEquals(first.map((edu) => edu.edu_type), [
+      kind,
+      'm.direct_to_device',
+    ]);
+    assertEquals(first[0].content, {
+      user_id: user,
+      device_id: '',
+      stream_id: 11,
+      deleted: true,
+      prev_id: [],
+    });
+    const selected = {
+      ...batch,
+      txnId: 'reset',
+      body: JSON.stringify({ edus: first }),
+      sources: first.map((edu) => edu.source),
+    };
+    assert(await freezeBatch(db, destination, selected));
+    await db.tx((tx) => completeBatch(tx, destination, selected));
+    assertEquals(
+      await pendingEdus(db, destination, 10),
+      later.map(function pendingSuffix(content) {
+        return {
+          source: `later:${content.stream_id}`,
+          edu_type: kind,
+          content,
+        };
+      }),
+    );
+  } finally {
+    await f.close();
+  }
+});
 
 const settings = (dir: string) => ({
   dir,
@@ -1619,17 +2237,21 @@ Deno.test('home egress puts a mixed batch PDU on the wire before the blocked dev
   }
 });
 
-Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost ACK cannot turn a never-granted ID into a grant', async () => {
+Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost ACK cannot turn a never-granted ID into a grant', async function coldRefusalWithResetPressure() {
   const f = await fixture(historicalServerSchema(63));
   try {
     let db = await f.home.server();
     const user = '@alice:logical.test';
     const content = { user_id: user, device_id: 'DEVICE', stream_id: 42 };
+    const message = { message_id: 'still-pending' };
     const envelope = {
       ...f.envelope,
       body: JSON.stringify({
         ...JSON.parse(f.envelope.body),
-        edus: [{ edu_type: 'm.device_list_update', content }],
+        edus: [
+          { edu_type: 'm.device_list_update', content },
+          { edu_type: 'm.direct_to_device', content: message },
+        ],
       }),
     };
     const stream = {
@@ -1641,6 +2263,7 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
     let direct = 0;
     let hp = f.hp;
     let journal = new Journal(db, LINK_CAPABILITIES);
+    let attempts = 0;
     const home = (supportsRefusal = false) =>
       new HomeEgress(
         db,
@@ -1654,6 +2277,10 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
         },
         () => {},
         () => supportsRefusal,
+        function prepareUnderPressure() {
+          attempts++;
+          return Promise.reject(new StoragePressureError());
+        },
       );
     await db.tx((tx) =>
       enqueueEdu(
@@ -1664,7 +2291,16 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
         content,
       )
     );
-    const batch = { ...envelope, rows: [], sources: ['held'] };
+    await db.tx((tx) =>
+      enqueueEdu(
+        tx,
+        'message',
+        envelope.destination,
+        'm.direct_to_device',
+        message,
+      )
+    );
+    const batch = { ...envelope, rows: [], sources: ['held', 'message'] };
     assert(await freezeBatch(db, envelope.destination, batch));
     await assertRejects(() => home().dispatch(envelope), Error, 'awaits');
     const v1 = await journal.page(f.node.node, 'out', stream, 0, limits);
@@ -1743,9 +2379,12 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
     );
     await assertRejects(() => home().dispatch(envelope), UnattemptedBatch);
     assertEquals(await frozenBatch(db, envelope.destination, true), null);
+    assertEquals(attempts, 1);
     assertEquals(
-      await db.query("SELECT source FROM edu_outbox WHERE state='pending'"),
-      [{ source: 'held' }],
+      await db.query(
+        "SELECT source FROM edu_outbox WHERE state='pending' ORDER BY enqueue_pos",
+      ),
+      [{ source: 'held' }, { source: 'message' }],
     );
     const deferrals = 'SELECT * FROM facade_egress_device_deferrals';
     const deferred = await db.query(deferrals);

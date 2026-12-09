@@ -750,16 +750,7 @@ export class DirectoryReplicas {
     observe?.(pairing, scope);
     const held = await this.heldScopeAt(conn, pairing, scope);
     if (scope.startsWith('membership:')) {
-      // Membership's exact application receipt precedes journal completion; it
-      // has no facade_scopes row. An absent stream proves only declared zero.
-      if (!held && required === 0) return 'ready';
-      if (
-        held && Number(held.applied) >= (required ?? 0) &&
-        held.received === held.applied &&
-        held.received_hash === held.applied_hash
-      ) {
-        return 'ready';
-      }
+      if (membershipPrefixReady(held, required, access)) return 'ready';
       if (held || required !== undefined) {
         if (
           pendingSuffix(held) || Number(held?.applied ?? 0) < (required ?? 0)
@@ -779,7 +770,12 @@ export class DirectoryReplicas {
     // Pending application does not erase the prior completed source cut. Room
     // transactions publish semantic steps through the ordinary completion owner;
     // this does not mark the suffix complete or advance the journal's ACK.
-    if (access === 'applied' && appliedRoomReady(held)) return 'ready';
+    if (
+      access === 'applied' &&
+      (scope.startsWith('public:')
+        ? appliedPublicReady(held)
+        : appliedRoomReady(held))
+    ) return 'ready';
     if (
       held && Number(held.ready) === 1 &&
       Number(held.received) === Number(held.applied) &&
@@ -908,7 +904,32 @@ export class DirectoryReplicas {
   }
 }
 
+function membershipPrefixReady(
+  held: Record<string, unknown> | undefined,
+  required: number | undefined,
+  access: ScopeAccess,
+) {
+  // Membership's exact receipt precedes journal completion; it has no scope
+  // row. An absent stream proves only declared zero, not an undeclared cut.
+  if (!held) return required === 0;
+  if (Number(held.applied) < (required ?? 0)) return false;
+  if (access === 'applied' && required !== undefined) return true;
+  return held.received === held.applied &&
+    held.received_hash === held.applied_hash;
+}
+
 function appliedRoomReady(held: Record<string, unknown> | undefined) {
   return !!held && Number(held.applied) > 0 && Number(held.source_cut) > 0 &&
+    (Number(held.ready) === 1 || held.pending_hash !== null);
+}
+
+function appliedPublicReady(
+  held: Record<string, unknown> | undefined,
+) {
+  // Inventory's public cut is tenant-wide, not proof that this subject changed.
+  // The subject journal proves the held cut (even zero) was installed. Callers
+  // needing a particular fact, such as device egress, prove it in its owner.
+  return !!held && Number(held.applied) > 0 &&
+    held.source_cut != null &&
     (Number(held.ready) === 1 || held.pending_hash !== null);
 }

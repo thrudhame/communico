@@ -246,7 +246,7 @@ Deno.test('server hot-path work: authoritative snapshots and causal deltas write
       );
     const ids = Array.from({ length: 32 }, (_, i) => 'D' + i);
     await db.execute(
-      "INSERT INTO remote_device_users VALUES(?,NULL,1,0,0,0,'[]','[]')",
+      "INSERT INTO remote_device_users VALUES(?,NULL,1,0,0,0,'[]')",
       [user],
     );
     assert(
@@ -318,3 +318,59 @@ Deno.test('server hot-path work: authoritative snapshots and causal deltas write
     assertEquals(changed.remote_device_keys, 3);
     assertEquals(delta.remote_device_keys ?? 0, 0);
   }));
+
+Deno.test('server hot-path work: a stale device list records identities without writing EDU payloads', async function appendOneDeviceUpdate() {
+  await withDb(async function exerciseDeviceQueue(db) {
+    const user = '@remote:elsewhere.test';
+    const limits = config().e2ee;
+    function update(stream_id: number, device_id: string) {
+      return deviceDelta(
+        {
+          user_id: user,
+          stream_id,
+          device_id,
+          prev_id: [1],
+          keys: {
+            user_id: user,
+            device_id,
+            algorithms: [],
+            keys: {},
+            signatures: {},
+          },
+        },
+        limits,
+      );
+    }
+    for (let stream = 10; stream < 20; stream++) {
+      await acceptDeviceDelta(db, update(stream, 'earlier-device'), limits);
+    }
+    const next = update(20, 'new-device');
+    const execute = Turso.prototype.execute;
+    Turso.prototype.execute = function observePayload(...args) {
+      for (const value of args[2] ?? []) {
+        if (typeof value === 'string') {
+          assert(
+            !value.includes('earlier-device') && !value.includes('new-device'),
+            'stale admission must not persist device payloads',
+          );
+        }
+      }
+      return execute.apply(this, args);
+    };
+    try {
+      await acceptDeviceDelta(db, next, limits);
+    } finally {
+      Turso.prototype.execute = execute;
+    }
+    const duplicate = await measure(
+      'repeat pending device update',
+      () => acceptDeviceDelta(db, next, limits),
+    );
+    assertEquals(duplicate.remote_device_stream_history ?? 0, 0);
+    const appended = await measure(
+      'append pending device update',
+      () => acceptDeviceDelta(db, update(21, 'last-device'), limits),
+    );
+    assertEquals(appended.remote_device_stream_history, 1);
+  });
+});

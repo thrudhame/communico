@@ -1,6 +1,7 @@
 // Durable EDU work and frozen mixed envelopes are server-owned delivery truth.
 import type { Conn, Database } from '#engine/store/db.ts';
 import type { OutboxDueRow } from '#engine/server/read.ts';
+import { canonicalJson } from '#engine/canonical.ts';
 
 export type ReliableEdu = {
   source: string;
@@ -28,6 +29,59 @@ export type EduAdmission = (edu: ReliableEdu) => {
 /** Only a dispatch owner that atomically retired an ungranted frozen batch
  * may signal that it is safe to select a new envelope. */
 export class UnattemptedBatch extends Error {}
+
+const DEVICE_CUT_RESET = 'device-cut-reset:';
+
+function deviceUpdateSubject(edu: ReliableEdu): string | undefined {
+  const user = edu.content.user_id;
+  if (edu.edu_type === 'm.device_list_update' && typeof user === 'string') {
+    return user;
+  }
+}
+
+/** A cut reset stands on its own for its subject. Keep looking for other
+ * work, but do not offer this subject's suffix to admission in this batch. */
+class DevicePrefixes {
+  readonly #closed = new Set<string>();
+  readonly #selected = new Set<string>();
+
+  blocks(subject: string | undefined): boolean {
+    return subject !== undefined && this.#closed.has(subject);
+  }
+
+  select(subject: string | undefined, source: string): boolean {
+    if (subject === undefined) return true;
+    if (source.startsWith(DEVICE_CUT_RESET)) {
+      this.#closed.add(subject);
+      return !this.#selected.has(subject);
+    }
+    this.#selected.add(subject);
+    return true;
+  }
+
+  page(
+    db: Database,
+    destination: string,
+    after: number,
+    through: number,
+    limit: number,
+  ) {
+    const subjectFilter = this.#closed.size
+      ? "AND NOT (edu_type='m.device_list_update' AND COALESCE(json_extract(payload,'$.user_id') IN (SELECT value FROM json_each(?)),0)) "
+      : '';
+    return db.query(
+      "SELECT source,edu_type,payload,enqueue_pos FROM edu_outbox WHERE destination=? AND state='pending' AND enqueue_pos>? AND enqueue_pos<=? " +
+        subjectFilter + 'ORDER BY enqueue_pos LIMIT ?',
+      [
+        destination,
+        after,
+        through,
+        ...(subjectFilter ? [JSON.stringify([...this.#closed])] : []),
+        limit,
+      ],
+    );
+  }
+}
 
 export async function enqueueEdu(
   tx: Conn,
@@ -62,21 +116,23 @@ export async function pendingEdus(
 ): Promise<ReliableEdu[]> {
   const ready: ReliableEdu[] = [];
   const deferred = new Set<string>();
+  const devicePrefixes = new DevicePrefixes();
   // Bound one scan to the work already visible here. Wakes latch concurrent
   // appends, even when every row in this scan was deferred.
-  const through = admission
-    ? Number(
-      (await server.query(
-        "SELECT MAX(enqueue_pos) AS pos FROM edu_outbox WHERE destination=? AND state='pending'",
-        [destination],
-      ))[0].pos ?? 0,
-    )
-    : Number.MAX_SAFE_INTEGER;
+  const through = Number(
+    (await server.query(
+      "SELECT MAX(enqueue_pos) AS pos FROM edu_outbox WHERE destination=? AND state='pending'",
+      [destination],
+    ))[0].pos ?? 0,
+  );
   let after = 0;
   while (ready.length < limit) {
-    const page = await server.query(
-      "SELECT source,edu_type,payload,enqueue_pos FROM edu_outbox WHERE destination=? AND state='pending' AND enqueue_pos>? AND enqueue_pos<=? ORDER BY enqueue_pos LIMIT ?",
-      [destination, after, through, limit],
+    const page = await devicePrefixes.page(
+      server,
+      destination,
+      after,
+      through,
+      limit,
     );
     for (const row of page) {
       const edu = {
@@ -84,6 +140,8 @@ export async function pendingEdus(
         edu_type: String(row.edu_type),
         content: JSON.parse(String(row.payload)),
       };
+      const subject = deviceUpdateSubject(edu);
+      if (devicePrefixes.blocks(subject)) continue;
       const dependency = admission?.(edu);
       if (dependency) {
         if (deferred.has(dependency.stream)) continue;
@@ -92,6 +150,7 @@ export async function pendingEdus(
           continue;
         }
       }
+      if (!devicePrefixes.select(subject, edu.source)) continue;
       ready.push(edu);
       if (ready.length === limit) return ready;
     }
@@ -181,11 +240,82 @@ export async function freezeBatch(
 export async function retireUngrantableBatch(
   tx: Conn,
   envelope: DispatchEnvelope,
+  resets: readonly DeviceCutReset[] = [],
 ): Promise<boolean> {
+  if (resets.length) await requeueDeviceSnapshots(tx, envelope, resets);
   return await tx.execute(
     'DELETE FROM federation_batches WHERE destination=? AND txn_id=? AND body=?',
     [envelope.destination, envelope.txnId, envelope.body],
   ) === 1;
+}
+
+export type DeviceCutReset = {
+  user: string;
+  streamId: number;
+  replaced: readonly Record<string, unknown>[];
+  coveredSources: readonly string[];
+};
+
+/** Select only ordinary projected updates, not subscription/restore resets. */
+export async function pendingDeviceChanges(
+  db: Database,
+  user: string,
+  destination: string,
+): Promise<{ source: string; streamId: number }[]> {
+  const rows = await db.query(
+    "SELECT p.source,p.stream_id FROM device_publications p JOIN edu_outbox e ON e.destination=p.destination AND e.source=p.source WHERE p.subject=? AND p.destination=? AND p.source LIKE 'device-change:%' AND e.edu_type='m.device_list_update' AND e.state='pending'",
+    [user, destination],
+  );
+  return rows.map(function pendingPublication(row) {
+    return { source: String(row.source), streamId: Number(row.stream_id) };
+  });
+}
+
+/** Transfer the refused bytes and exactly covered pending work to an
+ * equivalent snapshot invalidation. Neither refusal nor transfer records
+ * success or advances a subscription. Other destinations are not consulted. */
+async function requeueDeviceSnapshots(
+  tx: Conn,
+  envelope: DispatchEnvelope,
+  resets: readonly DeviceCutReset[],
+): Promise<void> {
+  const { destination, txnId, body } = envelope;
+  const rows = await tx.query(
+    "SELECT e.source,e.payload FROM federation_batches b JOIN json_each(b.edu_sources) s JOIN edu_outbox e ON e.destination=b.destination AND e.source=s.value WHERE b.destination=? AND b.txn_id=? AND b.body=? AND e.edu_type='m.device_list_update' AND e.state='pending' ORDER BY e.enqueue_pos",
+    [destination, txnId, body],
+  );
+  for (const { user, streamId, replaced, coveredSources } of resets) {
+    const bytes = new Set(replaced.map(canonicalJson));
+    const matching = rows.filter((row) =>
+      bytes.has(canonicalJson(JSON.parse(String(row.payload))))
+    );
+    const [first, ...rest] = matching;
+    if (!first) continue;
+    // The reset replaces the earliest obligation at its original queue
+    // position. A later publication must not run ahead of it.
+    await tx.execute(
+      'UPDATE edu_outbox SET source=?,payload=? WHERE source=? AND destination=?',
+      [
+        DEVICE_CUT_RESET + canonicalJson([txnId, user]),
+        JSON.stringify({
+          user_id: user,
+          stream_id: streamId,
+          prev_id: [],
+          device_id: '',
+          deleted: true,
+        }),
+        first.source,
+        destination,
+      ],
+    );
+    await tx.execute(
+      "DELETE FROM edu_outbox WHERE destination=? AND state='pending' AND edu_type='m.device_list_update' AND source IN (SELECT value FROM json_each(?))",
+      [
+        destination,
+        JSON.stringify([...rest.map((row) => row.source), ...coveredSources]),
+      ],
+    );
+  }
 }
 
 export async function deliveryTurn(

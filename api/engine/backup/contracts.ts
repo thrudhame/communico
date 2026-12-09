@@ -231,6 +231,8 @@ export const tableContracts = {
       'device_publication_predecessors',
       'device_publication_frontier',
       'device_recovery_requests',
+      // Accepted remote updates survive cache invalidation and recovery retry.
+      'remote_device_stream_history',
       'public_signing_keys',
       'remote_signing_keys',
       'federation_batches',
@@ -286,8 +288,9 @@ export const tableContracts = {
     // Cache metadata is preserved; existing restore/startup owners invalidate
     // remote keys and reconcile disposable media bytes, not accepted work.
     restored: ['remote_device_users', 'remote_device_keys', 'media_cache'],
-    // Upgrades from server v3 through v19 convert this to prejoin_memberships.
-    retired: ['federation_invites'],
+    // Old invites become prejoin memberships. Old device payloads become
+    // stale marks and compact stream evidence, not replayable backup state.
+    retired: ['federation_invites', 'remote_device_pending'],
   },
 } as const;
 

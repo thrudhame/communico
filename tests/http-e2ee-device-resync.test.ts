@@ -233,12 +233,22 @@ suite.test('a device-list gap invalidates the shared peer without a premature sy
   assertEquals(spoof.device_lists.changed, []);
 });
 
-Deno.test('PAIR503: querying a stale device list attempts recovery and reports an unavailable origin', async () => {
+Deno.test('PAIR503: querying a stale device list attempts recovery and never returns a pending deletion', async function queryStaleDeviceList() {
   const previous = config().federation;
   setConfigForTests({ federation: { cacerts: ['tests/fixtures/tls/ca.crt'] } });
   resetCaCertsForTests();
   const http = await startHttp();
   let user = '', available = true, snapshots = 0, queries = 0;
+  let snapshotStream = 2, includeOld = true;
+  function oldKey() {
+    return {
+      user_id: user,
+      device_id: 'D',
+      algorithms: [],
+      keys: { 'ed25519:D': wireKey('old') },
+      signatures: {},
+    };
+  }
   const unavailable = () =>
     Response.json({ errcode: 'M_UNAVAILABLE' }, { status: 503 });
   const fake = await startFakeServer({
@@ -255,28 +265,22 @@ Deno.test('PAIR503: querying a stale device list attempts recovery and reports a
         return available
           ? Response.json({
             user_id: user,
-            stream_id: 2,
-            devices: [{
-              device_id: 'D',
-              device_display_name: 'Old',
-              keys: {
-                user_id: user,
+            stream_id: snapshotStream,
+            devices: includeOld
+              ? [{
                 device_id: 'D',
-                algorithms: [],
-                keys: { 'ed25519:D': wireKey('old') },
-                signatures: {},
-              },
-            }],
+                device_display_name: 'Old',
+                keys: oldKey(),
+              }]
+              : [],
           })
           : unavailable();
       }
       if (req.path.endsWith('/user/keys/query')) {
-        assert(
-          snapshots >= 2,
-          'demand must attempt recovery before falling back',
-        );
         queries++;
-        return unavailable();
+        return Response.json({
+          device_keys: { [user]: { D: oldKey() } },
+        });
       }
       return null;
     },
@@ -334,7 +338,7 @@ Deno.test('PAIR503: querying a stale device list attempts recovery and reports a
     const result = await query();
     assertEquals(result.device_keys, {});
     assertEquals(result.failures[fake.name].errcode, 'M_UNAVAILABLE');
-    assertEquals([snapshots, queries], [2, 1]);
+    assertEquals([snapshots, queries], [2, 0]);
     assertEquals(
       await cachedDeviceKeys(http.app.server, user, [], local.user_id),
       null,
@@ -346,6 +350,89 @@ Deno.test('PAIR503: querying a stale device list attempts recovery and reports a
       ),
       [{ stale: 1 }],
     );
+    await acceptDeviceDelta(
+      http.app.server,
+      deviceDelta({
+        user_id: user,
+        device_id: 'D',
+        stream_id: 6,
+        prev_id: [5],
+        deleted: true,
+      }, config().e2ee),
+      config().e2ee,
+    );
+    // A successful but unanchored fallback must not even be requested.
+    const contradicted = await query();
+    assertEquals(contradicted.device_keys, {});
+    assertEquals(contradicted.failures[fake.name].errcode, 'M_UNAVAILABLE');
+    assertEquals([snapshots, queries], [3, 0]);
+
+    available = true;
+    snapshotStream = 6;
+    includeOld = false;
+    const recovered = await query();
+    assertEquals(recovered.device_keys, { [user]: {} });
+    assertEquals(recovered.failures, {});
+    assertEquals([snapshots, queries], [4, 0]);
+
+    // Recreate D on a linked cut, then deliver more pending changes than
+    // the device-key limit. A keyless update removes D's old key just as an
+    // explicit deletion does, even though the device itself may still exist.
+    available = false;
+    const db = http.app.server;
+    const limits = config().e2ee;
+    const small = { ...limits, maxkeys: 1 };
+    await acceptDeviceDelta(
+      db,
+      deviceDelta({
+        user_id: user,
+        device_id: 'D',
+        stream_id: 7,
+        prev_id: [6],
+        keys: oldKey(),
+      }, limits),
+      limits,
+    );
+    assertEquals(
+      Object.keys((await cachedDeviceKeys(db, user, [], local.user_id))!),
+      ['D'],
+    );
+    await acceptDeviceDelta(
+      db,
+      deviceDelta({
+        user_id: user,
+        device_id: 'D',
+        stream_id: 9,
+        prev_id: [8],
+      }, limits),
+      small,
+    );
+    await acceptDeviceDelta(
+      db,
+      deviceDelta({
+        user_id: user,
+        device_id: 'OTHER',
+        stream_id: 10,
+        prev_id: [7],
+      }, limits),
+      small,
+    );
+    const overflow = await query();
+    assertEquals(
+      overflow.device_keys,
+      {},
+      'fallback must not return a pending key removal by omission',
+    );
+    assertEquals(overflow.failures[fake.name].errcode, 'M_UNAVAILABLE');
+    assertEquals([snapshots, queries], [5, 0]);
+
+    available = true;
+    snapshotStream = 10;
+    includeOld = false;
+    const complete = await query();
+    assertEquals(complete.device_keys, { [user]: {} });
+    assertEquals(complete.failures, {});
+    assertEquals([snapshots, queries], [6, 0]);
   } finally {
     await demand?.stop();
     await http.close();
@@ -354,6 +441,298 @@ Deno.test('PAIR503: querying a stale device list attempts recovery and reports a
     resetCaCertsForTests();
   }
 });
+
+type ClaimHttp = Awaited<ReturnType<typeof startHttp>>;
+
+async function withClaimHttp(run: (http: ClaimHttp) => Promise<void>) {
+  const previous = config().federation;
+  let http: ClaimHttp | undefined;
+  try {
+    setConfigForTests({
+      federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
+    });
+    resetCaCertsForTests();
+    http = await startHttp();
+    await run(http);
+  } finally {
+    try {
+      await http?.close();
+    } finally {
+      setConfigForTests({ federation: previous });
+      resetCaCertsForTests();
+    }
+  }
+}
+
+Deno.test('failed remote claim fixture setup closes the app and restores federation config', async function cleanFailedClaimSetup() {
+  const previous = config().federation;
+  const setupError = new Error('fake server setup failed');
+  let opened: ClaimHttp | undefined;
+  try {
+    const error = await assertRejects(() =>
+      withClaimHttp(function failFakeServerSetup(http) {
+        opened = http;
+        assert(theApp() === http.app);
+        return Promise.reject(setupError);
+      })
+    );
+    assertEquals(error, setupError);
+    assertEquals(
+      { federation: config().federation, appClosed: appIsClosed() },
+      { federation: previous, appClosed: true },
+    );
+  } finally {
+    if (!appIsClosed()) await opened?.close();
+    setConfigForTests({ federation: previous });
+    resetCaCertsForTests();
+  }
+
+  function appIsClosed() {
+    try {
+      theApp();
+      return false;
+    } catch (error) {
+      if (error instanceof Error && error.message === 'theApp: no app open') {
+        return true;
+      }
+      throw error;
+    }
+  }
+});
+
+Deno.test('a stale remote key claim waits for the rebuilt device list', function exerciseClaimFixture() {
+  return withClaimHttp(claimAfterDeviceRecovery);
+});
+
+async function claimAfterDeviceRecovery(http: ClaimHttp) {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const events: string[] = [];
+  let user = '', requester = '', stream = 1, unavailable = false;
+  let removed = false;
+  const claimed = {
+    'signed_curve25519:once': { key: wireKey('once'), signatures: {} },
+  };
+  function keyAtStream(id = 'D') {
+    return {
+      user_id: user,
+      device_id: id,
+      algorithms: [],
+      keys: { ['ed25519:' + id]: wireKey('stream-' + stream) },
+      signatures: {},
+    };
+  }
+  const fake = await startFakeServer({
+    ourKeyDoc: () =>
+      Promise.resolve({
+        server_name: http.app.tenant.serverName,
+        verify_keys: {
+          [http.app.tenant.keyId]: { key: http.app.tenant.publicB64 },
+        },
+      }),
+    handlers(req) {
+      if (req.path.includes('/user/devices/')) {
+        if (unavailable) {
+          events.push('snapshot unavailable');
+          return Response.json({ errcode: 'M_UNAVAILABLE' }, { status: 503 });
+        }
+        return (async function sendClaimSnapshot() {
+          if (stream !== 1) {
+            events.push('snapshot requested');
+            entered.resolve();
+            await release.promise;
+            events.push('snapshot released');
+          }
+          return Response.json({
+            user_id: user,
+            stream_id: stream,
+            devices: (removed ? ['KEEP'] : ['D', 'KEEP']).map((id) => ({
+              device_id: id,
+              keys: keyAtStream(id),
+            })),
+          });
+        })();
+      }
+      if (req.path.endsWith('/user/keys/claim')) {
+        return (async function sendClaim() {
+          if (removed) {
+            events.push('claim returned both keys');
+            return Response.json({
+              one_time_keys: { [user]: { D: claimed, KEEP: claimed } },
+            });
+          }
+          const keys = await cachedDeviceKeys(
+            http.app.server,
+            user,
+            [],
+            requester,
+          );
+          events.push(keys?.D ? 'claim after rebuild' : 'claim while stale');
+          if (keys?.D) {
+            const limits = config().e2ee;
+            await acceptDeviceDelta(
+              http.app.server,
+              deviceDelta({
+                user_id: user,
+                device_id: 'OTHER',
+                stream_id: stream + 1,
+                prev_id: [stream],
+              }, limits),
+              limits,
+            );
+            events.push('linked device update before claim reply');
+          }
+          return Response.json({ one_time_keys: { [user]: { D: claimed } } });
+        })();
+      }
+      return null;
+    },
+  });
+  let demand: ReturnType<typeof deviceListService> | undefined;
+  let pending: Promise<unknown> | undefined;
+  try {
+    user = '@bob:' + fake.name;
+    const local = await http.registerTestUser('stale-claim', 'pw');
+    requester = local.user_id;
+    const claim = async function claimRemoteKey(
+      ids = { D: 'signed_curve25519' } as Record<string, string>,
+    ) {
+      const response = await http.matrix(
+        new Request('http://x/_matrix/client/v3/keys/claim', {
+          method: 'POST',
+          headers: { authorization: 'Bearer ' + local.access_token },
+          body: JSON.stringify({
+            one_time_keys: { [user]: ids },
+          }),
+        }),
+      );
+      assertEquals(response.status, 200);
+      return await response.json();
+    };
+    await http.app.deviceLists.stop();
+    demand = deviceListService(
+      http.app.server,
+      http.app.tenant,
+      http.app.federationEdus,
+    );
+    http.app.deviceLists.recover = demand.recover;
+    await http.app.server.tx((tx) =>
+      reconcileDeviceRoom(
+        tx,
+        '!stale-claim:local',
+        [requester, user],
+        false,
+        null,
+        1,
+        [
+          http.app.tenant.serverName,
+        ],
+      )
+    );
+    await demand.recover(user);
+    assert((await cachedDeviceKeys(http.app.server, user, [], requester))?.D);
+    stream = 5;
+    const limits = config().e2ee;
+    await acceptDeviceDelta(
+      http.app.server,
+      deviceDelta({
+        user_id: user,
+        device_id: 'D',
+        stream_id: stream,
+        prev_id: [4],
+        keys: keyAtStream(),
+      }, limits),
+      limits,
+    );
+
+    unavailable = true;
+    const blocked = await claim();
+    assertEquals(events, ['snapshot unavailable']);
+    assertEquals(blocked.one_time_keys, {});
+    assertEquals(blocked.failures[fake.name].errcode, 'M_UNAVAILABLE');
+
+    unavailable = false;
+    const result = claim();
+    pending = result;
+    await Promise.race([entered.promise, result]);
+    assertEquals(events, ['snapshot unavailable', 'snapshot requested']);
+    assertEquals(
+      await cachedDeviceKeys(http.app.server, user, [], requester),
+      null,
+    );
+    release.resolve();
+    assertEquals(await result, {
+      one_time_keys: { [user]: { D: claimed } },
+      failures: {},
+    });
+    assertEquals(events, [
+      'snapshot unavailable',
+      'snapshot requested',
+      'snapshot released',
+      'claim after rebuild',
+      'linked device update before claim reply',
+    ]);
+
+    events.length = 0;
+    const discovery = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const server = http.app.server, query = server.query;
+    let peerReads = 0;
+    server.query = async function holdClaimDiscovery(sql, values) {
+      if (
+        sql.includes('FROM federation_peers WHERE name = ?') &&
+        values?.[0] === fake.name && ++peerReads === 2
+      ) {
+        discovery.resolve();
+        await resume.promise;
+      }
+      return await query.call(this, sql, values);
+    };
+    const inFlight = claim({
+      D: 'signed_curve25519',
+      KEEP: 'signed_curve25519',
+    });
+    pending = inFlight;
+    try {
+      await Promise.race([discovery.promise, inFlight]);
+      assertEquals(peerReads, 2);
+      assertEquals(events, []);
+      removed = true;
+      stream = 9;
+      await acceptDeviceDelta(
+        server,
+        deviceDelta({
+          user_id: user,
+          device_id: 'D',
+          stream_id: stream,
+          prev_id: [8],
+          deleted: true,
+        }, limits),
+        limits,
+      );
+      assertEquals(await cachedDeviceKeys(server, user, [], requester), null);
+      resume.resolve();
+      assertEquals(await inFlight, {
+        one_time_keys: { [user]: { KEEP: claimed } },
+        failures: {},
+      });
+      assertEquals(events, [
+        'claim returned both keys',
+        'snapshot requested',
+        'snapshot released',
+      ]);
+    } finally {
+      resume.resolve();
+      await Promise.allSettled([inFlight]);
+      server.query = query;
+    }
+  } finally {
+    release.resolve();
+    await Promise.allSettled(pending ? [pending] : []);
+    await demand?.stop();
+    await fake.close();
+  }
+}
 
 Deno.test('lazy device recovery: membership is dormant; query demand and an EDU gap each fetch once', async () => {
   const previous = config().federation;
@@ -650,8 +1029,18 @@ suite.test('single-flight signed snapshot reaches C-S query; malformed and overs
         const response = {
           user_id: user,
           // The healthy retry serves a fresh cut, not the old race snapshot.
-          stream_id: mode === 'covered' ? 50 : mode === 'good' ? 80 : 10,
-          devices: [{ device_id: 'D', keys: key('D') }],
+          stream_id: mode === 'covered'
+            ? 50
+            : mode === 'good'
+            ? 80
+            : mode === 'first-fresh'
+            ? 20
+            : mode === 'second-fresh'
+            ? 60
+            : 10,
+          devices: (mode.endsWith('-fresh') ? ['D', 'NEW'] : ['D']).map(
+            (id) => ({ device_id: id, keys: key(id) }),
+          ),
         };
         if (mode === 'race' || mode === 'covered') {
           return (async () => {
@@ -750,7 +1139,8 @@ suite.test('single-flight signed snapshot reaches C-S query; malformed and overs
     ))[0];
     assertEquals(retry.failures, 1);
     assert(Number(retry.retry_at) > Date.now());
-    assertEquals(Object.keys(await query()), ['FALLBACK']);
+    assertEquals(await query(), undefined);
+    assertEquals(queries, 0);
     mode = 'oversize';
     await theApp().deviceLists.recover(user);
     assertEquals(
@@ -766,12 +1156,17 @@ suite.test('single-flight signed snapshot reaches C-S query; malformed and overs
     await send(20, [10], 'NEW');
     release!();
     await recovery;
+    assertEquals(
+      await cachedDeviceKeys(theApp().server, user, [], a.user_id),
+      null,
+    );
+    mode = 'first-fresh';
     const cached = await query();
     assertEquals(Object.keys(cached).sort(), ['D', 'NEW']);
     assertEquals(cached.NEW.keys, { 'ed25519:NEW': wireKey('origin-NEW') });
     assertEquals(
       queries,
-      1,
+      0,
       'complete cache must serve the C-S consumer without a query dial',
     );
     await send(30, [999]);
@@ -786,10 +1181,15 @@ suite.test('single-flight signed snapshot reaches C-S query; malformed and overs
     await send(60, [50], 'NEW');
     release!();
     await coveredRecovery;
+    assertEquals(
+      await cachedDeviceKeys(theApp().server, user, [], a.user_id),
+      null,
+    );
+    mode = 'second-fresh';
     assertEquals(Object.keys(await query()).sort(), ['D', 'NEW']);
     assertEquals(
       queries,
-      1,
+      0,
       'covered updates must not force an origin-query fallback',
     );
     // A missing predecessor durably invalidates and periodic recovery resumes it.
@@ -808,7 +1208,24 @@ suite.test('single-flight signed snapshot reaches C-S query; malformed and overs
       await new Promise((r) => setTimeout(r, 20));
     }
     assertEquals(Object.keys(await query()), ['D']);
-    assertEquals(queries, 1);
+    assertEquals(queries, 0);
+    await theApp().server.tx((tx) =>
+      reconcileDeviceRoom(
+        tx,
+        '!query-cache:local',
+        [a.user_id],
+        false,
+        null,
+        2,
+        [theApp().tenant.serverName],
+      )
+    );
+    assertEquals(Object.keys(await query()), ['FALLBACK']);
+    assertEquals(
+      queries,
+      1,
+      'an untracked user queries the origin, never their dormant cache',
+    );
   } finally {
     release?.();
     await theApp().deviceLists.stop();

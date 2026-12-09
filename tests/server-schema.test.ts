@@ -46,6 +46,7 @@ const TABLES = [
   'edu_outbox',
   'federation_batches',
   'remote_device_users',
+  'remote_device_stream_history',
   'remote_device_keys',
   'device_subscriptions',
   'device_recovery_requests',

@@ -15,6 +15,7 @@ import {
 import { serverSchema } from '#engine/server/schema.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { commitLinkApplication } from '#engine/tenant/link-applications.ts';
+import type { Conn } from '#engine/store/db.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
 import { Turso } from '#engine/store/ffi.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
@@ -69,6 +70,15 @@ Deno.test('journal applies and publishes only the next exact record at its ownin
         },
       });
     }
+    async function checkSettledCut(conn: Conn, current: LinkRecord) {
+      assertEquals(current.hash, first.hash);
+      const [head] = await conn.query(
+        "SELECT applied,applied_hash FROM facade_streams WHERE peer='home' AND direction='in' AND stream='control'",
+      );
+      assertEquals(Number(head.applied), first.sequence);
+      assertEquals(head.applied_hash, first.hash);
+      assertEquals(news, []);
+    }
     await assertRejects(
       () => journal.applyServerRecord(tenant, 'home', first, effect),
       LinkError,
@@ -79,13 +89,37 @@ Deno.test('journal applies and publishes only the next exact record at its ownin
       LinkError,
       'server application raced',
     );
+    await assertRejects(
+      () =>
+        journal.applyServerRecord(
+          server,
+          'home',
+          first,
+          effect,
+          'server',
+          async function rejectProjection(conn, current) {
+            await checkSettledCut(conn, current);
+            throw new Error('settled projection failed');
+          },
+        ),
+      Error,
+      'settled projection failed',
+    );
     assertEquals(
       (await journal.heads('home', 'in', stream)).applied,
       EMPTY_CUT,
     );
     assertEquals(news, []);
+    assertEquals(await journal.result('home', 'in', stream, first), null);
     assertEquals(
-      await journal.applyServerRecord(server, 'home', first, effect),
+      await journal.applyServerRecord(
+        server,
+        'home',
+        first,
+        effect,
+        'server',
+        checkSettledCut,
+      ),
       true,
     );
     assertEquals(
