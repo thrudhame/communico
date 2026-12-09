@@ -977,6 +977,32 @@ Deno.test('membership directory: received suffix blocks even an explicit zero in
   }
 });
 
+Deno.test('membership directory: applied reads need the declared prefix, not the received head', async () => {
+  const f = await fixture();
+  try {
+    const d = await directoryFixture(f);
+    await d.bootstrap();
+    await d.publish();
+    const fact = await incoming(f, 'home');
+    const scope = fact.operation.stream;
+    await d.journal.receive('home', [fact.record]);
+    assertEquals(
+      (await d.journal.heads('home', 'in', fact.record)).applied.sequence,
+      0,
+    );
+    await d.owner.requireReadScope(scope);
+    await assertRejects(() => d.owner.scopeState(scope), MatrixError);
+
+    // The same held record becomes required once a new inventory names it.
+    await d.publish();
+    await assertRejects(() => d.owner.requireReadScope(scope), MatrixError);
+    await lifecycleApplication(f.es)(d.journal, fact.record, fact.keys);
+    await d.owner.requireReadScope(scope);
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('membership directory: a failed historical bootstrap cannot reuse an earlier empty declaration', async () => {
   const f = await fixture();
   try {

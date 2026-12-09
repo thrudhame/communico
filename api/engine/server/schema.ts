@@ -9,6 +9,9 @@
 // the transaction they stamp (no sequences). The store owns the id row,
 // the meta table and the watermarks; this provider owns everything else.
 import type { SchemaProvider } from '#engine/store/create.ts';
+import type { Conn } from '#engine/store/db.ts';
+import type { DeviceDelta } from '#engine/e2ee-remote.ts';
+import { classifyDeviceDelta } from './remote-device-effect.ts';
 import {
   DIRECTORY_RANK_SQL,
   initDirectoryRankState,
@@ -504,8 +507,84 @@ const FACADE_HOME_ADDRESSES_SQL = `
 CREATE TABLE facade_home_addresses(address TEXT PRIMARY KEY NOT NULL);
 `;
 
+// Only ordinary updates have a dedup identity: resets may reuse a stream ID.
+const REMOTE_DEVICE_PENDING_SQL = `
+CREATE TABLE remote_device_pending(user_id TEXT NOT NULL,accepted_revision INTEGER NOT NULL,observed_revision INTEGER NOT NULL CHECK(observed_revision>=accepted_revision),stream TEXT,removed_device TEXT,delta TEXT NOT NULL,PRIMARY KEY(user_id,accepted_revision));
+CREATE UNIQUE INDEX remote_device_pending_stream ON remote_device_pending(user_id,stream) WHERE stream IS NOT NULL;
+CREATE INDEX remote_device_pending_removal ON remote_device_pending(user_id,removed_device) WHERE removed_device IS NOT NULL;
+`;
+
+async function migratePendingDeviceUpdates(conn: Conn): Promise<void> {
+  await conn.exec(REMOTE_DEVICE_PENDING_SQL);
+  for (let after = '';;) {
+    const rows = await conn.query(
+      "SELECT user_id,pending FROM remote_device_users WHERE user_id>? AND pending!='[]' ORDER BY user_id LIMIT 128",
+      [after],
+    );
+    if (rows.length === 0) break;
+    for (const row of rows) {
+      const items: { revision: number; delta: DeviceDelta }[] = JSON.parse(
+        String(row.pending),
+      );
+      for (const { revision, delta } of items) {
+        if (delta.user !== row.user_id) {
+          throw new Error('pending device update owner mismatch');
+        }
+        const effect = classifyDeviceDelta(delta);
+        await conn.execute(
+          'INSERT INTO remote_device_pending VALUES(?,?,?,?,?,?)',
+          [
+            delta.user,
+            revision,
+            revision,
+            effect.kind === 'reset' ? null : delta.stream,
+            effect.removedDevice,
+            JSON.stringify(delta),
+          ],
+        );
+      }
+    }
+    after = String(rows.at(-1)!.user_id);
+  }
+  await conn.exec('ALTER TABLE remote_device_users DROP COLUMN pending');
+}
+
+const REMOTE_DEVICE_STREAM_HISTORY_SQL = `
+CREATE TABLE remote_device_stream_history(user_id TEXT NOT NULL,stream TEXT NOT NULL,observed INTEGER NOT NULL CHECK(observed IN (0,1)),superseded INTEGER NOT NULL CHECK(superseded IN (0,1)),PRIMARY KEY(user_id,stream));
+`;
+
+/** Replace replay payloads with durable invalidations and exact ID evidence. */
+async function migrateDeviceSnapshotRecovery(conn: Conn): Promise<void> {
+  await conn.exec(REMOTE_DEVICE_STREAM_HISTORY_SQL);
+  await conn.exec(`
+    INSERT INTO remote_device_stream_history
+    SELECT user_id,stream,1,0 FROM remote_device_pending WHERE stream IS NOT NULL
+    ON CONFLICT DO NOTHING;
+    INSERT INTO remote_device_stream_history
+    SELECT p.user_id,j.value,0,1 FROM remote_device_pending p, json_each(p.delta,'$.prev') j
+    WHERE j.value!=p.stream
+    ON CONFLICT(user_id,stream) DO UPDATE SET superseded=1;
+    INSERT INTO remote_device_stream_history
+    SELECT u.user_id,id.value,1,CASE WHEN history.key=0 THEN 1 ELSE 0 END
+    FROM remote_device_users u, json_each(u.seen) history, json_each(history.value) id
+    WHERE history.type='array' AND id.type='text'
+    ON CONFLICT(user_id,stream) DO UPDATE SET observed=1,superseded=max(superseded,excluded.superseded);
+    INSERT INTO remote_device_stream_history
+    SELECT u.user_id,id.value,1,0 FROM remote_device_users u, json_each(u.seen) id
+    WHERE id.type='text'
+    ON CONFLICT(user_id,stream) DO UPDATE SET observed=1;
+    UPDATE remote_device_users AS u SET seen=coalesce((
+      SELECT json_group_array(value) FROM json_each(u.seen) WHERE type='text'
+    ),'[]');
+    UPDATE remote_device_users SET stale=1,revision=revision+1,retry_at=0
+    WHERE user_id IN (SELECT user_id FROM remote_device_pending);
+    INSERT INTO device_recovery_requests SELECT user_id FROM remote_device_pending WHERE 1 ON CONFLICT DO NOTHING;
+    DROP TABLE remote_device_pending;
+  `);
+}
+
 export const serverSchema: SchemaProvider = {
-  version: 66,
+  version: 68,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -578,6 +657,8 @@ export const serverSchema: SchemaProvider = {
     await db.exec(FACADE_HOME_ADDRESSES_SQL);
     await db.exec(FACADE_TLS_SQL);
     await db.exec(FACADE_ACME_SQL);
+    await db.exec('ALTER TABLE remote_device_users DROP COLUMN pending');
+    await db.exec(REMOTE_DEVICE_STREAM_HISTORY_SQL);
     await initDirectoryRankState(db, true);
   },
   migrations: {
@@ -686,5 +767,7 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     63: (conn) => conn.exec(EGRESS_NEVER_GRANTED_SQL),
     64: (conn) => conn.exec(FACADE_TLS_SQL),
     65: (conn) => conn.exec(FACADE_ACME_SQL),
+    66: migratePendingDeviceUpdates,
+    67: migrateDeviceSnapshotRecovery,
   },
 };

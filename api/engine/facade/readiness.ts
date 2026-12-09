@@ -74,10 +74,12 @@ export class ReplicaReadiness {
   readonly #receiving = new Map<string, number>();
   readonly #refused = new Map<string, number>();
   readonly #closed = new AbortController();
+  #publication = 0;
 
   constructor(private readonly health: DeliveryHealth) {}
 
   #publish(id: string): void {
+    this.#publication++;
     for (const wake of this.#waiting.get(id) ?? []) wake();
   }
 
@@ -132,23 +134,35 @@ export class ReplicaReadiness {
     remoteDeadline?: AbortSignal,
   ): Promise<T> {
     const signal = AbortSignal.any([request, this.#closed.signal]);
+    let discovered: ReplicaCutIdentity[] = [];
     while (true) {
       signal.throwIfAborted();
+      const publication = this.#publication;
       const { promise, resolve } = Promise.withResolvers<void>();
       const observed = new Set<string>();
+      const watched = new Set<string>();
       let changed = false;
-      const wake = () => {
+      const wake = function wakeRead() {
         changed = true;
         resolve();
       };
-      const observe: ObserveCut = (pairing, stream) => {
+      const waiting = this.#waiting;
+      const watch = function watchCut(pairing: string, stream: string) {
         const id = key(pairing, stream);
-        if (observed.has(id)) return;
-        observed.add(id);
-        const waiters = this.#waiting.get(id) ?? new Set();
+        if (watched.has(id)) return;
+        watched.add(id);
+        const waiters = waiting.get(id) ?? new Set();
         waiters.add(wake);
-        this.#waiting.set(id, waiters);
+        waiting.set(id, waiters);
       };
+      const observe: ObserveCut = function observeCut(pairing, stream) {
+        observed.add(key(pairing, stream));
+        watch(pairing, stream);
+      };
+      for (const { incarnation, stream } of discovered) {
+        watch(incarnation, stream);
+      }
+      discovered = [];
       const receiving = () =>
         [...observed].some((id) => this.#receiving.has(id));
       this.#bindings.add(wake);
@@ -170,7 +184,26 @@ export class ReplicaReadiness {
           if (!(error instanceof ReplicaCutPending)) throw error;
           const { cut, delivery, needsHome, prerequisites } = error;
           const { incarnation, stream, after } = cut;
-          observe(incarnation, stream);
+          const dependencies = [
+            cut,
+            ...prerequisites.flat().map((source) => ({
+              incarnation,
+              ...source,
+            })),
+          ];
+          // A refusal can name dependencies its read didn't observe. If a
+          // publication could have passed before registration, re-read with
+          // those watches already armed. Only consulted keys park the read.
+          if (
+            this.#publication !== publication &&
+            dependencies.some((cut) =>
+              !watched.has(key(cut.incarnation, cut.stream))
+            )
+          ) {
+            discovered = dependencies;
+            continue;
+          }
+          for (const cut of dependencies) observe(cut.incarnation, cut.stream);
           if (
             (after !== undefined &&
               this.#refused.get(key(incarnation, stream)) === after) ||
@@ -198,6 +231,10 @@ export class ReplicaReadiness {
               stopDeliveryObserver();
               remoteDeadline?.removeEventListener('abort', wake);
             };
+            if (
+              remoteDeadline?.aborted ||
+              !this.health.canDeliver(delivery.pairing)
+            ) continue;
           }
         }
         await promise;
@@ -205,7 +242,7 @@ export class ReplicaReadiness {
         off?.();
         signal.removeEventListener('abort', wake);
         this.#bindings.delete(wake);
-        for (const id of observed) {
+        for (const id of watched) {
           const waiters = this.#waiting.get(id)!;
           waiters.delete(wake);
           if (!waiters.size) this.#waiting.delete(id);

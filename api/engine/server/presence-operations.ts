@@ -40,6 +40,8 @@ function key(user: string) {
   return JSON.stringify(['presence-status', user.slice(1, user.indexOf(':'))]);
 }
 
+/** The domain journal multiplexes owners; only status facts and declarations
+ * can change the status proof. A declaration may also withdraw completeness. */
 export async function presenceStatusReady(
   conn: Pick<Conn, 'query'>,
   user: string,
@@ -52,11 +54,18 @@ export async function presenceStatusReady(
   );
   if (!binding || domainOf(user) !== binding.server_name) return true;
   const [cut] = await conn.query(
-    "SELECT s.received,s.received_hash,s.applied,s.applied_hash,f.ready,f.pending_hash FROM facade_streams s JOIN facade_scopes f ON f.incarnation=s.incarnation AND f.scope=? WHERE s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? AND s.stream=?",
+    `SELECT f.ready,f.pending_hash,EXISTS(
+      SELECT 1 FROM facade_records r WHERE r.peer=s.peer AND r.direction=s.direction
+        AND r.source=s.source AND r.incarnation=s.incarnation AND r.stream=s.stream
+        AND r.sequence>s.applied AND r.sequence<=s.received
+        AND (json_extract(r.record_json,'$.payload.body.kind')='domain-bootstrap'
+          OR json_extract(r.record_json,'$.payload.body.operation.kind')='presence-status')
+    ) AS pending_status FROM facade_streams s JOIN facade_scopes f ON f.incarnation=s.incarnation AND f.scope=?
+    WHERE s.peer='home' AND s.direction='in' AND s.source='home' AND s.incarnation=? AND s.stream=?`,
     ['presence-status:' + user, binding.pairing, 'domain:' + user],
   );
   return !!cut && cut.ready === 1 && cut.pending_hash === null &&
-    cut.received === cut.applied && cut.received_hash === cut.applied_hash &&
+    cut.pending_status === 0 &&
     (!current ||
       current('home', {
         source: 'home',
@@ -76,6 +85,12 @@ export async function requirePresenceStatus(
 
 export async function presenceStatusOperations(conn: Conn, user: string) {
   return await registerOperations(conn, key(user));
+}
+
+export async function provedPresenceStatus(conn: Conn, user: string) {
+  if (!await presenceStatusReady(conn, user)) return null;
+  const { winner } = await readRegister(conn, key(user));
+  return winner ? JSON.parse(winner.payload).status as string | null : null;
 }
 
 export async function recordPresenceStatus(

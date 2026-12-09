@@ -16,6 +16,8 @@ import { eventStreamTx } from '#engine/server/stream.ts';
 import { keyView } from '#engine/e2ee-key-view.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { changedColumns } from '#engine/store/changed.ts';
+import { classifyDeviceDelta } from '#engine/server/remote-device-effect.ts';
+import { domainOf } from '#engine/ids.ts';
 import {
   type PublicSigning,
   signingViews,
@@ -131,8 +133,6 @@ export async function acceptSigningUpdate(
     }));
 }
 
-type Pending = { revision: number; delta: DeviceDelta };
-
 /** Invalidate learned device completeness in a private restore candidate. */
 export async function invalidateRestoredDeviceCaches(
   tx: Conn,
@@ -143,7 +143,7 @@ export async function invalidateRestoredDeviceCaches(
   // Learned keys remain for comparison/trust continuity but cannot answer a
   // query until a fresh authoritative snapshot establishes completeness.
   await tx.execute(
-    "UPDATE remote_device_users SET anchor=NULL,stale=1,revision=revision+1,pending='[]',seen='[]',retry_at=0,failures=0",
+    "UPDATE remote_device_users SET anchor=NULL,stale=1,revision=revision+1,seen='[]',retry_at=0,failures=0",
   );
   await tx.execute(
     'INSERT INTO device_recovery_requests SELECT user_id FROM remote_device_users WHERE 1 ON CONFLICT DO NOTHING',
@@ -155,9 +155,7 @@ type State = {
   anchor: string | null;
   stale: boolean;
   revision: number;
-  pending: Pending[];
   seen: string[];
-  retired: string[];
 };
 /** A relationship boundary also invalidates any in-flight snapshot generation. */
 export async function invalidateDeviceCache(
@@ -168,7 +166,7 @@ export async function invalidateDeviceCache(
     user,
   ]);
   await tx.execute(
-    "UPDATE remote_device_users SET stale=1,revision=revision+1,pending='[]',seen='[]',retry_at=0 WHERE user_id=?",
+    'UPDATE remote_device_users SET stale=1,revision=revision+1,retry_at=0 WHERE user_id=?',
     [user],
   );
 }
@@ -178,28 +176,21 @@ async function state(tx: Conn, user: string): Promise<State | null> {
       user,
     ]))[0];
   if (!r) return null;
-  // Keep the current cut as top-level IDs. Older readers of this private cache
-  // can still match them, but cannot mistake the nested history for ancestors.
-  const history: (string | string[])[] = JSON.parse(String(r.seen));
-  const retired = history[0];
   return {
     anchor: r.anchor === null ? null : String(r.anchor),
     stale: Number(r.stale) === 1,
     revision: Number(r.revision),
-    pending: JSON.parse(String(r.pending)),
-    seen: history.filter((id): id is string => typeof id === 'string'),
-    retired: Array.isArray(retired) ? retired : [],
+    seen: JSON.parse(String(r.seen)),
   };
 }
 async function writeState(tx: Conn, user: string, s: State): Promise<void> {
   await tx.execute(
-    'UPDATE remote_device_users SET anchor=?,stale=?,revision=?,pending=?,seen=? WHERE user_id=?',
+    'UPDATE remote_device_users SET anchor=?,stale=?,revision=?,seen=? WHERE user_id=?',
     [
       s.anchor,
       s.stale ? 1 : 0,
       s.revision,
-      JSON.stringify(s.pending),
-      JSON.stringify(s.retired.length ? [s.retired, ...s.seen] : s.seen),
+      JSON.stringify(s.seen),
       user,
     ],
   );
@@ -237,38 +228,61 @@ async function applyDeviceDelta(
     [d.user],
   )).map((r) => [String(r.device_id), JSON.parse(String(r.key_json))]));
   const previous = keys.get(d.id);
-  if (d.deleted || d.key === null) keys.delete(d.id);
-  else keys.set(d.id, d.key);
+  const effect = applyDeviceEffect(keys, d);
   const signing = (await signingState(tx, d.user)).keys;
   limitEntries(keys.size + Object.keys(signing).length, limits.maxkeys);
   bounded({ devices: [...keys.values()], signing }, limits.maxrequestbytes);
 
   // Persist only a publishable view. On overflow, recovery still compares
   // against the material clients could query before the cache became stale.
-  if (d.deleted || d.key === null) {
+  if (effect.removedDevice !== null) {
     await tx.execute(
       'DELETE FROM remote_device_keys WHERE user_id=? AND device_id=?',
-      [d.user, d.id],
+      [d.user, effect.removedDevice],
     );
-  } else {
-    await writeDeviceKey(tx, d.user, d.id, d.key, previous);
+  } else if ('key' in effect) {
+    await writeDeviceKey(tx, d.user, d.id, effect.key, previous);
   }
 }
-function compatible(d: DeviceDelta, seen: string[]): boolean {
-  return d.prev.length > 0 && d.prev.every((p) => seen.includes(p));
+/** Only predecessors applied to this complete view establish continuity. */
+export function isProvablyNextDeviceUpdate(
+  s: Pick<State, 'stale' | 'seen'>,
+  d: Pick<DeviceDelta, 'prev' | 'stream'>,
+  superseded: boolean,
+): boolean {
+  return !s.stale && !superseded && d.prev.length > 0 &&
+    d.prev.every((p) => p !== d.stream && s.seen.includes(p));
 }
 
-// An authoritative replacement resets the proof used to apply later updates,
-// not duplicate detection. Bound both windows without promoting retired IDs
-// to valid predecessors of the replacement cut.
-function advanceDeviceCut(s: State, next: string[], max: number): void {
-  const seen = next.slice(-max);
-  const current = new Set(seen);
-  s.retired = [...new Set([...s.retired, ...s.seen, ...next])].filter((id) =>
-    !current.has(id)
-  ).slice(-max);
-  s.anchor = next.at(-1)!;
-  s.seen = seen;
+function applyDeviceEffect(keys: Map<string, Json>, d: DeviceDelta) {
+  const effect = classifyDeviceDelta(d, keys.get(d.id));
+  if (effect.removedDevice !== null) keys.delete(effect.removedDevice);
+  else if ('key' in effect) keys.set(d.id, effect.key);
+  return effect;
+}
+
+/** Store exact identities, not replayable EDUs. A predecessor is evidence
+ * against a snapshot at that ID, never evidence for applying a delta. */
+async function observeDeviceStream(
+  tx: Conn,
+  user: string,
+  stream: string,
+  superseded: boolean,
+): Promise<void> {
+  await tx.execute(
+    `INSERT INTO remote_device_stream_history VALUES(?,?,?,?)
+     ON CONFLICT(user_id,stream) DO UPDATE SET
+       observed=max(observed,excluded.observed), superseded=max(superseded,excluded.superseded)
+     WHERE observed<excluded.observed OR superseded<excluded.superseded`,
+    [user, stream, superseded ? 0 : 1, superseded ? 1 : 0],
+  );
+}
+
+async function deviceStreamHistory(tx: Conn, user: string, stream: string) {
+  return (await tx.query(
+    'SELECT observed,superseded FROM remote_device_stream_history WHERE user_id=? AND stream=?',
+    [user, stream],
+  ))[0];
 }
 
 /** The caller has already checked origin and the current all-room subscription. */
@@ -286,21 +300,38 @@ export async function acceptDeviceDelta(
       )).length
     ) return;
     await tx.execute(
-      "INSERT INTO remote_device_users VALUES(?,NULL,1,0,0,0,'[]','[]') ON CONFLICT DO NOTHING",
+      "INSERT INTO remote_device_users VALUES(?,NULL,1,0,0,0,'[]') ON CONFLICT DO NOTHING",
       [d.user],
     );
     const s = (await state(tx, d.user))!;
+    const history = d.prev.length
+      ? await deviceStreamHistory(tx, d.user, d.stream)
+      : undefined;
+    // Empty predecessors always invalidate, even when they reuse an ID. A
+    // redelivery while stale also fences an overlapping fetch.
     if (
-      s.seen.includes(d.stream) ||
-      s.retired.includes(d.stream) ||
-      s.pending.some((p) => p.delta.stream === d.stream)
+      !s.stale && d.prev.length &&
+      (history?.observed || s.seen.includes(d.stream))
     ) return;
+    if (d.prev.length) {
+      await observeDeviceStream(tx, d.user, d.stream, false);
+      for (const prev of d.prev) {
+        if (prev !== d.stream) {
+          await observeDeviceStream(tx, d.user, prev, true);
+        }
+      }
+    }
     s.revision++;
-    if (!s.stale && compatible(d, s.seen)) {
+    if (isProvablyNextDeviceUpdate(s, d, Boolean(history?.superseded))) {
       // Cache overflow is invalidation, never a truncated authoritative list.
       try {
         await applyDeviceDelta(tx, d, limits);
-        advanceDeviceCut(s, [...s.seen, d.stream], limits.maxkeys);
+        const next = [...s.seen, d.stream];
+        for (const superseded of next.slice(0, -limits.maxkeys)) {
+          await observeDeviceStream(tx, d.user, superseded, true);
+        }
+        s.anchor = d.stream;
+        s.seen = next.slice(-limits.maxkeys);
       } catch (error) {
         if (!(error instanceof UpstreamError && error.context.resourceLimit)) {
           throw error;
@@ -313,18 +344,6 @@ export async function acceptDeviceDelta(
         'INSERT INTO device_recovery_requests VALUES(?) ON CONFLICT DO NOTHING',
         [d.user],
       );
-      s.pending.push({ revision: s.revision, delta: d });
-      try {
-        limitEntries(s.pending.length, limits.maxkeys);
-        bounded(s.pending, limits.maxrequestbytes);
-      } catch (error) {
-        if (!(error instanceof UpstreamError && error.context.resourceLimit)) {
-          throw error;
-        }
-        // Losing cache hints is safe only with a durable invalidation. Revision
-        // still rejects an older in-flight snapshot which cannot replay them.
-        s.pending = [];
-      }
     }
     await writeState(tx, d.user, s);
     // A gapped update only invalidates the cache. Recovery publishes changed
@@ -367,7 +386,26 @@ export async function recoveryCut(
   });
 }
 
-/** Commit an authoritative cut, replaying only causally linked concurrent deltas. */
+/** A complete origin response started after all observations is the new base.
+ * Stream IDs are opaque: exact earlier cuts disqualify a response, but an
+ * unfamiliar ID (or the same current ID after a late hint) need not increase. */
+async function isCurrentDeviceSnapshot(
+  tx: Conn,
+  s: State,
+  cut: RecoveryCut,
+  snapshot: DeviceSnapshot,
+): Promise<boolean> {
+  if (
+    !s.stale || s.revision !== cut.revision || snapshot.user !== cut.user ||
+    (s.anchor !== snapshot.stream && s.seen.includes(snapshot.stream))
+  ) return false;
+  const history = await deviceStreamHistory(tx, cut.user, snapshot.stream);
+  // Signing EDUs have an independent revision and must not be overwritten.
+  return !history?.superseded &&
+    (await signingState(tx, cut.user)).revision === cut.signingRevision;
+}
+
+/** Atomically replace the view; a stale response never becomes a replay base. */
 export async function installDeviceSnapshot(
   db: Database,
   cut: RecoveryCut,
@@ -385,73 +423,14 @@ export async function installDeviceSnapshot(
     () =>
       eventStreamTx(db, async (tx) => {
         const s = await state(tx, cut.user);
-        if (!s?.stale || snapshot.user !== cut.user) return false;
-        // This view predates some already applied deltas. Only pending deltas
-        // are retained for replay, so rebuilding from it would lose that work.
         if (
-          snapshot.stream !== s.anchor &&
-          (s.seen.includes(snapshot.stream) ||
-            s.retired.includes(snapshot.stream))
-        ) {
-          return false;
-        }
-        // Signing EDUs have no causal stream IDs. Reject the old whole snapshot
-        // rather than let it overwrite an independently committed key rotation.
-        if (
-          (await signingState(tx, cut.user)).revision !== cut.signingRevision
-        ) {
-          return false;
-        }
-        const newer = s.pending.filter((p) => p.revision > cut.revision);
-        if (
-          s.revision - cut.revision !== newer.length ||
-          newer.some((p, i) => p.revision !== cut.revision + i + 1)
+          !s || !await isCurrentDeviceSnapshot(tx, s, cut, snapshot)
         ) return false;
-        const seen = [snapshot.stream];
-        // Walk known ancestry, not numeric stream ordering. If this snapshot
-        // repeats a held cut or is an ancestor of a pending update, even hints
-        // received before the fetch may not be represented in it. Require
-        // replay through those hints rather than clearing them on install.
-        const covered = new Set([snapshot.stream]);
-        const byStream = new Map(
-          s.pending.map((p) => [p.delta.stream, p.delta]),
-        );
-        const visit = [snapshot.stream];
-        while (visit.length) {
-          const d = byStream.get(visit.pop()!);
-          if (!d) continue;
-          for (const predecessor of d.prev) {
-            if (covered.has(predecessor)) continue;
-            covered.add(predecessor);
-            visit.push(predecessor);
-          }
-        }
-        const knownEarlier = snapshot.stream === s.anchor ||
-          s.pending.some(({ revision, delta }) =>
-            revision <= cut.revision && delta.prev.includes(snapshot.stream)
-          );
-        // For an unfamiliar cut, keep the normal authoritative resync on a
-        // gap: the peer may have included updates whose links we never saw.
-        const remaining = (knownEarlier ? s.pending : newer).filter((p) =>
-          !covered.has(p.delta.stream)
-        );
-        const ordered: DeviceDelta[] = [];
-        while (remaining.length) {
-          const i = remaining.findIndex((p) => compatible(p.delta, seen));
-          if (i < 0) return false;
-          const d = remaining.splice(i, 1)[0].delta;
-          ordered.push(d);
-          seen.push(d.stream);
-        }
         const keys = new Map(
           snapshot.devices.filter((d) => d.key !== null).map((
             d,
           ) => [d.id, d.key!]),
         );
-        for (const d of ordered) {
-          if (d.deleted || d.key === null) keys.delete(d.id);
-          else keys.set(d.id, d.key);
-        }
         limitEntries(keys.size + Object.keys(signing).length, limits.maxkeys);
         bounded(
           { devices: Object.fromEntries(keys), signing },
@@ -475,9 +454,15 @@ export async function installDeviceSnapshot(
         for (const [id, key] of keys) {
           await writeDeviceKey(tx, cut.user, id, key, previous.get(id));
         }
-        advanceDeviceCut(s, seen, limits.maxkeys);
+        for (const older of s.seen) {
+          if (older !== snapshot.stream) {
+            await observeDeviceStream(tx, cut.user, older, true);
+          }
+        }
+        await observeDeviceStream(tx, cut.user, snapshot.stream, false);
+        s.anchor = snapshot.stream;
+        s.seen = [snapshot.stream];
         s.stale = false;
-        s.pending = [];
         await writeState(tx, cut.user, s);
         await tx.execute(
           'DELETE FROM device_recovery_requests WHERE user_id=?',
@@ -489,27 +474,120 @@ export async function installDeviceSnapshot(
           'UPDATE remote_device_users SET retry_at=0,failures=0 WHERE user_id=? AND (retry_at!=0 OR failures!=0)',
           [cut.user],
         );
-        if (changed) await notify(tx, cut.user);
+        if (changed) {
+          await notify(tx, cut.user);
+        }
         return true;
       }),
   );
 }
 
-/** Device completeness is required before any snapshot signing view is served. */
-export async function cachedKeyQuery(
+type RemoteKeyCut = {
+  revision: number | null;
+  cached: Json | null;
+  mode: 'stale' | 'direct' | 'cached';
+};
+
+async function remoteKeyMode(
+  tx: Conn,
+  user: string,
+  requester: string,
+  s: State | null,
+): Promise<RemoteKeyCut['mode']> {
+  if (!s) return 'direct';
+  if (!s.stale) return 'cached';
+  const tracked = await tx.query(
+    "SELECT 1 FROM device_tracking WHERE subject=? AND scope='keys' AND end_seq IS NULL AND substr(observer,instr(observer,':')+1)=? LIMIT 1",
+    [user, domainOf(requester)],
+  );
+  // Leaving the last shared room retires the cache. A direct query in that
+  // case reads the origin, not the dormant (still invalidated) view.
+  return tracked.length ? 'stale' : 'direct';
+}
+
+/** Recheck after origin/overlay reads. A direct query may only answer for an
+ * untracked user and a cached answer must still have the observed fresh cut. */
+export async function requireCurrentRemoteKeyCuts(
+  db: Database,
+  requester: string,
+  cuts: ReadonlyMap<string, RemoteKeyCut>,
+): Promise<void> {
+  await db.tx(async (tx) => {
+    for (const [user, cut] of cuts) {
+      const s = await state(tx, user);
+      if (
+        (s?.revision ?? null) !== cut.revision ||
+        cut.mode === 'stale' ||
+        await remoteKeyMode(tx, user, requester, s) !== cut.mode
+      ) {
+        throw new UpstreamError('validation', {
+          phase: 'e2ee-device-recovery',
+          reason: 'device list changed or is stale',
+        });
+      }
+    }
+  });
+}
+
+/** A consumed claim is never retried. If its captured revision changed, only
+ * the current complete view can establish that the claimed device remains. */
+export async function filterRemoteClaimKeys(
+  db: Database,
+  cuts: ReadonlyMap<string, RemoteKeyCut>,
+  claimed: Json,
+): Promise<{ keys: Json; count: number }> {
+  return await db.tx(async (tx) => {
+    const keys: Json = Object.create(null);
+    let count = 0;
+    for (const [user, devices] of Object.entries(claimed)) {
+      const current = await state(tx, user);
+      if ((current?.revision ?? null) === cuts.get(user)!.revision) {
+        keys[user] = devices;
+        count += Object.keys(devices as Json).length;
+        continue;
+      }
+      if (!current || current.stale) continue;
+      const kept: Json = Object.create(null);
+      for (
+        const { device_id } of await tx.query(
+          'SELECT device_id FROM remote_device_keys WHERE user_id=?',
+          [user],
+        )
+      ) {
+        const id = String(device_id);
+        if (!Object.hasOwn(devices as Json, id)) continue;
+        kept[id] = (devices as Json)[id];
+        count++;
+      }
+      if (Object.keys(kept).length) keys[user] = kept;
+    }
+    return { keys, count };
+  });
+}
+
+/** Capture the device cut for queries and consuming claims. A claim (null
+ * query IDs) must come from the origin, but cannot bypass the stale fence. */
+export async function remoteKeyCut(
   db: Database,
   user: string,
-  ids: string[],
+  queryIds: string[] | null,
   requester: string,
-): Promise<Json | null> {
+): Promise<RemoteKeyCut> {
   return await db.tx(async (tx) => {
     const s = await state(tx, user);
-    if (s === null || s.stale) return null;
-    const keys = await deviceKeys(tx, user, ids, requester);
+    const mode = await remoteKeyMode(tx, user, requester, s);
+    if (s === null || mode !== 'cached' || queryIds === null) {
+      return { revision: s?.revision ?? null, cached: null, mode };
+    }
+    const keys = await deviceKeys(tx, user, queryIds, requester);
     const signing = await signingState(tx, user);
     return {
-      device_keys: { [user]: keys },
-      ...signingViews(signing.keys, user, requester),
+      revision: s.revision,
+      mode,
+      cached: {
+        device_keys: { [user]: keys },
+        ...signingViews(signing.keys, user, requester),
+      },
     };
   });
 }

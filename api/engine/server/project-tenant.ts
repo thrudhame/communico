@@ -1,5 +1,6 @@
 // Tenant-first E2EE roll-forward, serialized with room publication projection.
 import type { Store } from '#engine/store/index.ts';
+import type { Database } from '#engine/store/db.ts';
 import { withProjectionLock } from '#engine/server/project.ts';
 import { advance, get } from '#engine/store/watermark.ts';
 import { tenantSource } from '#engine/store/projection-sources.ts';
@@ -16,6 +17,23 @@ import {
   fanoutDeviceChange,
   fanoutSigningChange,
 } from '#engine/server/device-federation.ts';
+
+/** Bring device delivery through a captured cut before replacing its work.
+ * Use the normal projection owner and watermark, without draining a new suffix. */
+export function projectDeviceChangesThrough(
+  store: Store,
+  tenant: string,
+  through: number,
+): Promise<void> {
+  return withProjectionLock(store, async function projectCapturedDeviceCut() {
+    await projectDeviceChanges(
+      await store.server(),
+      await store.tenant(tenant),
+      tenant,
+      through,
+    );
+  });
+}
 
 export async function projectTenant(
   store: Store,
@@ -55,64 +73,7 @@ export async function projectTenant(
         await advance(conn, accountSource, Number(rows.at(-1)!.pos));
       });
     }
-    const source = tenantSource('e2ee', tenant);
-    for (;;) {
-      const mark = await get(server, source);
-      const rows = await db.query(
-        'SELECT * FROM e2ee_changes WHERE pos>? ORDER BY pos LIMIT 500',
-        [mark],
-      );
-      if (!rows.length) break;
-      await server.tx(async (conn) => {
-        for (const row of rows) {
-          const payload = JSON.parse(String(row.payload));
-          const subject = '@' + row.localpart + ':' + tenant;
-          if (
-            payload.kind === 'public_signing' ||
-            payload.kind === 'private_signing' ||
-            payload.kind === 'imported_keys'
-          ) {
-            const seq = await nextDeviceSeq(conn);
-            if (payload.kind === 'public_signing' || payload.public === true) {
-              await publishDeviceChange(conn, seq, subject);
-            } else {for (const scope of ['sync', 'keys']) {
-                await conn.execute(
-                  'INSERT INTO device_notices VALUES(?,?,?,?,?)',
-                  [seq, subject, payload.subject ?? subject, scope, 'private'],
-                );
-              }}
-            continue;
-          }
-          const old = await conn.query(
-            'SELECT seq FROM device_changes WHERE source=? AND source_pos=?',
-            [source, row.pos],
-          );
-          if (old.length) continue;
-          const seq = await nextDeviceSeq(conn);
-          await conn.execute(
-            'INSERT INTO device_changes VALUES(?,?,?,?,?,?,?,?)',
-            [
-              seq,
-              source,
-              row.pos,
-              subject,
-              row.device_id,
-              row.generation,
-              row.stream_id,
-              row.payload,
-            ],
-          );
-          await publishDeviceChange(conn, seq, subject);
-          await fanoutDeviceChange(
-            conn,
-            subject,
-            Number(row.stream_id),
-            String(row.payload),
-          );
-        }
-        await advance(conn, source, Number(rows[rows.length - 1].pos));
-      });
-    }
+    await projectDeviceChanges(server, db, tenant);
     // E4 public-signing intents predate federation support. A distinct durable
     // cursor replays them even if the notification watermark already advanced.
     const signingSource = tenantSource('public-signing', tenant);
@@ -199,4 +160,76 @@ export async function projectTenant(
     }
     await completeTenantProjection(store, tenant, db, pending);
   });
+}
+
+async function projectDeviceChanges(
+  server: Database,
+  db: Database,
+  tenant: string,
+  through?: number,
+): Promise<void> {
+  const source = tenantSource('e2ee', tenant);
+  for (;;) {
+    const mark = await get(server, source);
+    if (through !== undefined && mark >= through) break;
+    const rows = through === undefined
+      ? await db.query(
+        'SELECT * FROM e2ee_changes WHERE pos>? ORDER BY pos LIMIT 500',
+        [mark],
+      )
+      : await db.query(
+        'SELECT * FROM e2ee_changes WHERE pos>? AND pos<=? ORDER BY pos LIMIT 500',
+        [mark, through],
+      );
+    if (!rows.length) break;
+    await server.tx(async function projectDevicePage(conn) {
+      for (const row of rows) {
+        const payload = JSON.parse(String(row.payload));
+        const subject = '@' + row.localpart + ':' + tenant;
+        if (
+          payload.kind === 'public_signing' ||
+          payload.kind === 'private_signing' ||
+          payload.kind === 'imported_keys'
+        ) {
+          const seq = await nextDeviceSeq(conn);
+          if (payload.kind === 'public_signing' || payload.public === true) {
+            await publishDeviceChange(conn, seq, subject);
+          } else {for (const scope of ['sync', 'keys']) {
+              await conn.execute(
+                'INSERT INTO device_notices VALUES(?,?,?,?,?)',
+                [seq, subject, payload.subject ?? subject, scope, 'private'],
+              );
+            }}
+          continue;
+        }
+        const old = await conn.query(
+          'SELECT seq FROM device_changes WHERE source=? AND source_pos=?',
+          [source, row.pos],
+        );
+        if (old.length) continue;
+        const seq = await nextDeviceSeq(conn);
+        await conn.execute(
+          'INSERT INTO device_changes VALUES(?,?,?,?,?,?,?,?)',
+          [
+            seq,
+            source,
+            row.pos,
+            subject,
+            row.device_id,
+            row.generation,
+            row.stream_id,
+            row.payload,
+          ],
+        );
+        await publishDeviceChange(conn, seq, subject);
+        await fanoutDeviceChange(
+          conn,
+          subject,
+          Number(row.stream_id),
+          String(row.payload),
+        );
+      }
+      await advance(conn, source, Number(rows[rows.length - 1].pos));
+    });
+  }
 }

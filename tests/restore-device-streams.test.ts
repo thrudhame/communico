@@ -14,9 +14,11 @@ import {
   pendingEdus,
 } from '#engine/server/delivery.ts';
 import {
+  acceptDeviceDelta,
   cachedDeviceKeys,
   invalidateRestoredDeviceCaches,
 } from '#engine/server/remote-devices.ts';
+import { deviceDelta } from '#engine/e2ee-remote.ts';
 import { deviceSnapshot } from '#engine/tenant/e2ee.ts';
 
 const alice = '@alice:restore.test', bob = '@bob:peer.test';
@@ -193,7 +195,7 @@ Deno.test('restore remote devices: stale cache and causal memory cannot answer q
   const f = await fixture();
   try {
     await f.db.execute(
-      "UPDATE remote_device_users SET stale=0,anchor='12',seen='[\"12\"]',pending='[]',failures=4,retry_at=999999 WHERE user_id=?",
+      "UPDATE remote_device_users SET stale=0,anchor='12',seen='[\"12\"]',failures=4,retry_at=999999 WHERE user_id=?",
       [bob],
     );
     await f.db.execute('INSERT INTO remote_device_keys VALUES(?,?,?)', [
@@ -203,6 +205,18 @@ Deno.test('restore remote devices: stale cache and causal memory cannot answer q
     ]);
     const before = await f.db.query('SELECT * FROM edu_outbox');
     assert(await cachedDeviceKeys(f.db, bob, [], alice));
+    const limits = config().e2ee;
+    await acceptDeviceDelta(
+      f.db,
+      deviceDelta({
+        user_id: bob,
+        stream_id: 14,
+        prev_id: [13],
+        device_id: 'REMOTE',
+        deleted: true,
+      }, limits),
+      limits,
+    );
     assertEquals(await f.db.tx(invalidateRestoredDeviceCaches), 1);
     assertEquals(await cachedDeviceKeys(f.db, bob, [], alice), null);
     const [state] = await f.db.query(
@@ -211,7 +225,16 @@ Deno.test('restore remote devices: stale cache and causal memory cannot answer q
     );
     assertEquals(state.anchor, null);
     assertEquals(state.stale, 1);
-    assertEquals(state.pending, '[]');
+    assertEquals(
+      await f.db.query(
+        'SELECT stream,observed,superseded FROM remote_device_stream_history WHERE user_id=? ORDER BY stream',
+        [bob],
+      ),
+      [
+        { stream: '13', observed: 0, superseded: 1 },
+        { stream: '14', observed: 1, superseded: 0 },
+      ],
+    );
     assertEquals(state.seen, '[]');
     assertEquals(state.failures, 0);
     assertEquals(state.retry_at, 0);

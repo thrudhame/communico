@@ -39,10 +39,13 @@ import {
   reportOperations,
 } from '#engine/server/reports.ts';
 import {
-  importPresenceStatus,
+  applyPresenceStatus,
   importReceiptOperation,
+  projectReplicaPresenceStatus,
+  publishPresenceChange,
 } from '#engine/server/ephemeral.ts';
 import {
+  acceptPresenceStatus,
   capturePresenceStatus,
   presenceStatusOperations,
 } from '#engine/server/presence-operations.ts';
@@ -925,106 +928,121 @@ export class DomainOperations {
           await requirePusherChoices(conn, view.localpart);
         }
       });
-      return await journal.apply(peer, stream, async (conn, current) => {
-        await check(conn);
-        if (current.hash !== record.hash) {
-          throw new LinkError(
-            'LINK_DIVERGED',
-            'domain bootstrap application raced',
+      let presence: Awaited<ReturnType<typeof projectReplicaPresenceStatus>> =
+        null;
+      const applied = await journal.apply(
+        peer,
+        stream,
+        async (conn, current) => {
+          await check(conn);
+          if (current.hash !== record.hash) {
+            throw new LinkError(
+              'LINK_DIVERGED',
+              'domain bootstrap application raced',
+            );
+          }
+          await requireFacts(conn, view, 'receipts');
+          await requireFacts(conn, view, 'reports');
+          await requireFacts(conn, view, 'forget');
+          await requireFacts(conn, view, 'notifications');
+          await requireFacts(conn, view, 'presenceStatus');
+          await conn.execute(
+            'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
+            [
+              view.pairing,
+              'presence-status:@' + view.localpart + ':' + view.server,
+              record.sequence,
+              view.presenceStatus !== undefined ? 1 : 0,
+            ],
           );
-        }
-        await requireFacts(conn, view, 'receipts');
-        await requireFacts(conn, view, 'reports');
-        await requireFacts(conn, view, 'forget');
-        await requireFacts(conn, view, 'notifications');
-        await requireFacts(conn, view, 'presenceStatus');
-        await conn.execute(
-          'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
-          [
-            view.pairing,
-            'presence-status:@' + view.localpart + ':' + view.server,
-            record.sequence,
-            view.presenceStatus !== undefined ? 1 : 0,
-          ],
-        );
-        await conn.execute(
-          'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
-          [
-            view.pairing,
-            'notifications:@' + view.localpart + ':' + view.server,
-            record.sequence,
-            view.notifications !== undefined ? 1 : 0,
-          ],
-        );
-        if (view.forget !== undefined) {
-          await installForgetInventory(
+          await conn.execute(
+            'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
+            [
+              view.pairing,
+              'notifications:@' + view.localpart + ':' + view.server,
+              record.sequence,
+              view.notifications !== undefined ? 1 : 0,
+            ],
+          );
+          if (view.forget !== undefined) {
+            await installForgetInventory(
+              conn,
+              '@' + view.localpart + ':' + view.server,
+              view.server,
+            );
+          }
+          await conn.execute(
+            'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
+            [
+              view.pairing,
+              'forget:@' + view.localpart + ':' + view.server,
+              record.sequence,
+              view.forget !== undefined ? 1 : 0,
+            ],
+          );
+          await conn.execute(
+            'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,1,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=1,pending_hash=NULL',
+            [view.pairing, record.stream, record.sequence],
+          );
+          await conn.execute(
+            'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
+            [
+              view.pairing,
+              'filters:@' + view.localpart + ':' + view.server,
+              record.sequence,
+              view.filters !== undefined ? 1 : 0,
+            ],
+          );
+          await conn.execute(
+            'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
+            [
+              view.pairing,
+              'openid:@' + view.localpart + ':' + view.server,
+              record.sequence,
+              view.openid !== undefined ? 1 : 0,
+            ],
+          );
+          await conn.execute(
+            'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
+            [
+              view.pairing,
+              'backups:@' + view.localpart + ':' + view.server,
+              record.sequence,
+              view.backups !== undefined ? 1 : 0,
+            ],
+          );
+          await conn.execute(
+            'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
+            [
+              view.pairing,
+              'pushers:@' + view.localpart + ':' + view.server,
+              record.sequence,
+              view.pushers !== undefined && view.pusherChoices !== undefined
+                ? 1
+                : 0,
+            ],
+          );
+          await conn.execute(
+            'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
+            [
+              view.pairing,
+              'schedules:@' + view.localpart + ':' + view.server,
+              record.sequence,
+              view.schedules !== undefined ? 1 : 0,
+            ],
+          );
+          return { kind: 'domain-bootstrap', localpart: view.localpart };
+        },
+        undefined,
+        async function projectBootstrapStatus(conn) {
+          presence = await projectReplicaPresenceStatus(
             conn,
             '@' + view.localpart + ':' + view.server,
-            view.server,
           );
-        }
-        await conn.execute(
-          'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
-          [
-            view.pairing,
-            'forget:@' + view.localpart + ':' + view.server,
-            record.sequence,
-            view.forget !== undefined ? 1 : 0,
-          ],
-        );
-        await conn.execute(
-          'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,1,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=1,pending_hash=NULL',
-          [view.pairing, record.stream, record.sequence],
-        );
-        await conn.execute(
-          'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
-          [
-            view.pairing,
-            'filters:@' + view.localpart + ':' + view.server,
-            record.sequence,
-            view.filters !== undefined ? 1 : 0,
-          ],
-        );
-        await conn.execute(
-          'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
-          [
-            view.pairing,
-            'openid:@' + view.localpart + ':' + view.server,
-            record.sequence,
-            view.openid !== undefined ? 1 : 0,
-          ],
-        );
-        await conn.execute(
-          'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
-          [
-            view.pairing,
-            'backups:@' + view.localpart + ':' + view.server,
-            record.sequence,
-            view.backups !== undefined ? 1 : 0,
-          ],
-        );
-        await conn.execute(
-          'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
-          [
-            view.pairing,
-            'pushers:@' + view.localpart + ':' + view.server,
-            record.sequence,
-            view.pushers !== undefined && view.pusherChoices !== undefined
-              ? 1
-              : 0,
-          ],
-        );
-        await conn.execute(
-          'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash) VALUES(?,?,?,?,NULL) ON CONFLICT(incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut,ready=excluded.ready,pending_hash=NULL',
-          [
-            view.pairing,
-            'schedules:@' + view.localpart + ':' + view.server,
-            record.sequence,
-            view.schedules !== undefined ? 1 : 0,
-          ],
-        );
-        return { kind: 'domain-bootstrap', localpart: view.localpart };
-      });
+        },
+      );
+      if (applied) publishPresenceChange(await this.store.server(), presence);
+      return applied;
     }
     const history = view.kind === 'domain-history'
       ? await DomainHistoryProof.verify(
@@ -1034,13 +1052,44 @@ export class DomainOperations {
       )
       : undefined;
     if (view.operation.kind === 'presence-status') {
-      await importPresenceStatus(
-        await this.store.server(),
-        view.operation,
-        view.pairing,
-        check,
-        history,
+      let presence: Awaited<ReturnType<typeof applyPresenceStatus>> = null;
+      const applied = await journal.apply(
+        peer,
+        stream,
+        async (conn, current) => {
+          await check(conn);
+          if (current.hash !== record.hash) {
+            throw new LinkError('LINK_DIVERGED', 'domain application raced');
+          }
+          if (this.node) {
+            await acceptPresenceStatus(
+              conn,
+              view.operation,
+              view.pairing,
+              history,
+            );
+          } else {
+            presence = await applyPresenceStatus(
+              conn,
+              view.operation,
+              view.pairing,
+              history,
+            );
+          }
+          return { operationId: view.operation.operationId };
+        },
+        undefined,
+        this.node
+          ? async function projectSettledStatus(conn) {
+            presence = await projectReplicaPresenceStatus(
+              conn,
+              '@' + view.localpart + ':' + view.server,
+            );
+          }
+          : undefined,
       );
+      if (applied) publishPresenceChange(await this.store.server(), presence);
+      return applied;
     } else if (view.operation.kind === 'notification') {
       await receiveNotificationOperation(
         await this.store.server(),

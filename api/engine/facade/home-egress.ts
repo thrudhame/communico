@@ -2,18 +2,27 @@
 // dispatch/result loss can only retry that envelope, never select a new owner.
 import { canonicalJson } from '#engine/canonical.ts';
 import { sendVerdicts } from '#engine/federation/responses.ts';
-import type { Database } from '#engine/store/db.ts';
+import { splitId } from '#engine/ids.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
+import { workerFailure } from '#engine/request-diagnostics.ts';
+import { type Database, StoreConflictError } from '#engine/store/db.ts';
+import { isStoragePressure } from '#engine/store/pressure.ts';
 import {
   devicePublication,
   type EgressEnvelope,
   neverGrantedId,
 } from './egress.ts';
 import {
+  type DeviceCutReset,
   type Dispatch,
   type EduAdmission,
+  pendingDeviceChanges,
   retireUngrantableBatch,
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
+import { projectDeviceChangesThrough } from '#engine/server/project-tenant.ts';
+import type { Store } from '#engine/store/index.ts';
+import type { Tenant } from '#engine/tenant/index.ts';
 import type { Journal } from './journal.ts';
 import type { Pairings } from './pairing.ts';
 import {
@@ -34,6 +43,99 @@ function responseOf(raw: unknown) {
   return { pdus: sendVerdicts(raw) };
 }
 
+type PrepareDeviceReset = (
+  pairing: string,
+  user: string,
+  ids: readonly number[],
+  destination: string,
+) => Promise<
+  {
+    streamId: number;
+    replaced: number[];
+    coveredSources: readonly string[];
+  } | null
+>;
+
+export async function prepareHomeDeviceReset(
+  store: Store,
+  tenant: Tenant,
+  user: string,
+  ids: readonly number[],
+  destination: string,
+) {
+  const { localpart, server } = splitId(user);
+  if (!user.startsWith('@') || !localpart || server !== tenant.serverName) {
+    return null;
+  }
+  const cut = await tenant.tx(function captureDeviceCut(tx) {
+    return tx.e2ee.replacementDeviceCut(localpart, user, ids);
+  });
+  if (!cut) return null;
+  // Project through the snapshot's capture before taking candidates; the
+  // normal watermark prevents covered work from being enqueued after retirement.
+  await projectDeviceChangesThrough(store, server, cut.through);
+  const pending = await pendingDeviceChanges(
+    await store.server(),
+    user,
+    destination,
+  );
+  const covered = new Set(
+    await tenant.tx(function proveCoveredChanges(tx) {
+      return tx.e2ee.deviceCutPublications(
+        localpart,
+        cut,
+        pending.map(({ streamId }) => streamId),
+      );
+    }, { readOnly: true }),
+  );
+  const coveredSources = pending.filter(function coveredChange(change) {
+    return covered.has(change.streamId);
+  }).map(({ source }) => source);
+  return { streamId: cut.streamId, replaced: cut.replaced, coveredSources };
+}
+
+function offeredPublications(edus: unknown) {
+  const offered = new Map<string, Map<number, Record<string, unknown>[]>>();
+  if (!Array.isArray(edus)) return offered;
+  for (const raw of edus) {
+    const edu = object(raw);
+    const publication = devicePublication(edu);
+    if (!publication) continue;
+    const { user, id } = publication;
+    let updates = offered.get(user);
+    if (!updates) offered.set(user, updates = new Map());
+    let payloads = updates.get(id);
+    if (!payloads) updates.set(id, payloads = []);
+    payloads.push(object(edu.content));
+  }
+  return offered;
+}
+
+async function prepareOptionalDeviceReset(
+  prepare: PrepareDeviceReset,
+  pairing: string,
+  user: string,
+  ids: readonly number[],
+  destination: string,
+) {
+  try {
+    return await prepare(pairing, user, ids, destination);
+  } catch (error) {
+    if (
+      !(error instanceof MatrixError &&
+        [404, 413, 503].includes(error.status)) &&
+      !(error instanceof StoreConflictError) && !isStoragePressure(error)
+    ) throw error;
+    // A failed tenant transaction cannot transfer any source rows, but it need
+    // not keep unrelated work frozen once this exact batch was never granted.
+    workerFailure({
+      owner: 'facade egress reset',
+      server: splitId(user).server ?? '',
+    }, error);
+    return null;
+  }
+}
+
 export class HomeEgress {
   constructor(
     private readonly db: Database,
@@ -45,6 +147,7 @@ export class HomeEgress {
     private readonly changed: (peer: string) => void,
     private readonly supportsRefusal: (pairing: string) => boolean = () =>
       false,
+    private readonly prepareDeviceReset?: PrepareDeviceReset,
   ) {}
 
   async selectEdus(destination: string) {
@@ -65,9 +168,10 @@ export class HomeEgress {
   }
 
   private async retire(
+    pairing: string,
     envelope: EgressEnvelope,
     raw: unknown,
-    offered: ReadonlySet<string>,
+    offered: ReturnType<typeof offeredPublications>,
   ): Promise<never> {
     if (!Array.isArray(raw) || !raw.length) {
       throw new LinkError(
@@ -85,10 +189,16 @@ export class HomeEgress {
         'never-granted outcome names a different device stream',
       );
     }
+    const resets = await this.deviceResets(
+      pairing,
+      subjects,
+      offered,
+      envelope.destination,
+    );
     await this.db.tx(async (conn) => {
       // The exact batch and the per-subject deferral move together. A crash
       // before this transaction merely replays the same retained result.
-      if (!await retireUngrantableBatch(conn, envelope)) return;
+      if (!await retireUngrantableBatch(conn, envelope, resets)) return;
       const now = Date.now();
       for (const subject of subjects) {
         const [prior] = await conn.query(
@@ -108,6 +218,36 @@ export class HomeEgress {
       }
     });
     throw new UnattemptedBatch('egress requires a new selection');
+  }
+
+  private async deviceResets(
+    pairing: string,
+    subjects: Set<string>,
+    offered: ReturnType<typeof offeredPublications>,
+    destination: string,
+  ): Promise<DeviceCutReset[]> {
+    if (!this.prepareDeviceReset) return [];
+    const resets: DeviceCutReset[] = [];
+    for (const user of subjects) {
+      const updates = offered.get(user)!;
+      const cut = await prepareOptionalDeviceReset(
+        this.prepareDeviceReset,
+        pairing,
+        user,
+        [...updates.keys()],
+        destination,
+      );
+      if (!cut) continue;
+      resets.push({
+        user,
+        streamId: cut.streamId,
+        coveredSources: cut.coveredSources,
+        replaced: cut.replaced.flatMap(function offeredPayloads(id) {
+          return updates.get(id) ?? [];
+        }),
+      });
+    }
+    return resets;
   }
 
   private async route(destination: string) {
@@ -175,14 +315,9 @@ export class HomeEgress {
       payload: { kind: 'propose', ...envelope },
     });
     const accepted = await this.journal.result(peer, 'out', proposal, proposal);
-    const body = object(JSON.parse(envelope.body));
-    const subjects = new Set<string>();
-    if (Array.isArray(body.edus)) {
-      for (const raw of body.edus) {
-        const publication = devicePublication(object(raw));
-        if (publication) subjects.add(publication.user);
-      }
-    }
+    const subjects = offeredPublications(
+      object(JSON.parse(envelope.body)).edus,
+    );
     const optIn = neverGrantedId(proposal);
     if (!accepted && subjects.size && this.supportsRefusal(pairing)) {
       await this.journal.append(peer, {
@@ -203,12 +338,12 @@ export class HomeEgress {
           'never-granted egress outcome without opt-in',
         );
       }
-      await this.retire(envelope, grant.subjects, subjects);
+      await this.retire(pairing, envelope, grant.subjects, subjects);
     }
     const fence = text(grant.fence);
     if (subjects.size) {
       await this.db.tx(async (conn) => {
-        for (const subject of subjects) {
+        for (const subject of subjects.keys()) {
           await conn.execute(
             'DELETE FROM facade_egress_device_deferrals WHERE destination=? AND subject=?',
             [envelope.destination, subject],
