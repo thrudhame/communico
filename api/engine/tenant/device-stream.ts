@@ -11,6 +11,94 @@ import type { DeviceOperation } from '#engine/tenant/device-source.ts';
 import type { Json } from '#engine/tenant/e2ee.ts';
 
 export type DeviceWire = { streamId: number; prevIds: number[] };
+export type DeviceLane = { offset: number; stride: number; last?: number };
+
+export const DEVICE_WIRE_RANGE_SQL = `
+CREATE TABLE device_wire_ranges(source TEXT NOT NULL,incarnation TEXT NOT NULL,first_id INTEGER NOT NULL UNIQUE,last_id INTEGER NOT NULL,restore_held INTEGER NOT NULL DEFAULT 0 CHECK(restore_held IN (0,1)),PRIMARY KEY(source,incarnation));
+`;
+
+// #184's reservation width in the odd lane; allocation within it is per user.
+const WIRE_RANGE_SPAN = 2 ** 32;
+
+export async function installedDeviceWireLane(
+  conn: Conn,
+  source: string,
+  incarnation: string,
+): Promise<DeviceLane | undefined> {
+  const [prior] = await conn.query(
+    'SELECT first_id,last_id FROM device_wire_ranges WHERE source=? AND incarnation=?',
+    [source, incarnation],
+  );
+  if (prior) {
+    return {
+      offset: Number(prior.first_id),
+      stride: 2,
+      last: Number(prior.last_id),
+    };
+  }
+}
+
+export async function installDeviceWireLane(
+  conn: Conn,
+  source: string,
+  incarnation: string,
+  lane: DeviceLane,
+): Promise<void> {
+  const prior = await installedDeviceWireLane(conn, source, incarnation);
+  if (prior) {
+    if (canonicalJson(prior) !== canonicalJson(lane)) collision();
+    return;
+  }
+  if (lane.last === undefined) return;
+  if (
+    (await conn.query(
+      'SELECT 1 FROM device_wire_ranges WHERE first_id<=? AND last_id>=? LIMIT 1',
+      [lane.last, lane.offset],
+    )).length
+  ) collision();
+  await conn.execute(
+    'INSERT INTO device_wire_ranges(source,incarnation,first_id,last_id) VALUES(?,?,?,?)',
+    [
+      source,
+      incarnation,
+      lane.offset,
+      lane.last,
+    ],
+  );
+}
+
+/** A rolled-back facade cannot tell which IDs in its signed range it issued
+ * after the backup, including for accounts absent in the archive. */
+export async function withholdRestoredDeviceLane(conn: Conn): Promise<void> {
+  const identity = await tenantAuthority(conn);
+  if (!identity || identity.node === 'home') return;
+  await conn.execute(
+    'UPDATE device_wire_ranges SET restore_held=1 WHERE source=? AND incarnation=? AND restore_held=0',
+    [identity.node, identity.incarnation],
+  );
+}
+
+/** Reservations commit in the same file as all home device and snapshot
+ * allocations, before the declaration can be signed or published. Never
+ * delete a reservation, including for a grant retired before installation. */
+export async function reserveDeviceWireLane(
+  conn: Conn,
+  source: string,
+  incarnation: string,
+): Promise<DeviceLane> {
+  const prior = await installedDeviceWireLane(conn, source, incarnation);
+  if (prior) return prior;
+  const [{ floor }] = await conn.query(
+    'SELECT MAX(COALESCE((SELECT MAX(value) FROM user_device_stream),0),COALESCE((SELECT MAX(floor) FROM device_stream_baselines),0),COALESCE((SELECT MAX(stream_id) FROM device_stream_publications),0),COALESCE((SELECT MAX(last_id) FROM device_wire_ranges),0)) AS floor',
+  );
+  const offset = nextLaneId(Number(floor), { offset: 1, stride: 2 });
+  if (offset === undefined) wireUnavailable();
+  const last = offset + WIRE_RANGE_SPAN - 2;
+  if (!Number.isSafeInteger(last)) wireUnavailable();
+  const lane = { offset, stride: 2, last };
+  await installDeviceWireLane(conn, source, incarnation, lane);
+  return lane;
+}
 
 /** Exact publication evidence, independent of device execution authority. Some
  * publications only join a signature overlay or a complete snapshot frontier. */
@@ -109,16 +197,11 @@ export async function checkpointDeviceSnapshot(
   localpart: string,
   snapshot: Json,
 ): Promise<Json> {
-  const wire = await allocateDeviceWire(
-    conn,
-    localpart,
-    Number(snapshot.stream_id),
-  );
-  if (!wire) return snapshot;
-  if (wire.prevIds.length === 1) {
+  const prevIds = await deviceFrontier(conn, localpart);
+  if (prevIds.length === 1) {
     const [held] = await conn.query(
       'SELECT snapshot_json FROM device_stream_checkpoints WHERE localpart=? AND stream_id=?',
-      [localpart, wire.prevIds[0]],
+      [localpart, prevIds[0]],
     );
     if (held) {
       const previous = JSON.parse(String(held.snapshot_json)) as Json;
@@ -130,6 +213,13 @@ export async function checkpointDeviceSnapshot(
       }
     }
   }
+  const wire = await allocateDeviceWire(
+    conn,
+    localpart,
+    Number(snapshot.stream_id),
+  );
+  if (wire === 'held') wireUnavailable();
+  if (!wire) return snapshot;
   const identity = await tenantAuthority(conn);
   if (!identity) throw new Error('device checkpoint lost authority');
   const complete = { ...snapshot, stream_id: wire.streamId };
@@ -162,6 +252,43 @@ export async function checkpointDeviceSnapshot(
 
 function collision(): never {
   throw new MatrixError(409, 'M_UNKNOWN', 'device wire publication collision');
+}
+
+export function wireUnavailable(): never {
+  throw new MatrixError(
+    503,
+    'M_UNAVAILABLE',
+    'device stream has no safe wire ID',
+  );
+}
+
+function nextLaneId(after: number, { offset, stride, last }: DeviceLane) {
+  const id = after < offset
+    ? offset
+    : offset + (Math.floor((after - offset) / stride) + 1) * stride;
+  return Number.isSafeInteger(id) && id > after &&
+      id <= (last ?? Number.MAX_SAFE_INTEGER)
+    ? id
+    : undefined;
+}
+
+async function reservedWireAt(conn: Conn, id: number) {
+  if (id % 2 === 0) return undefined;
+  const [row] = await conn.query(
+    'SELECT source,incarnation,last_id FROM device_wire_ranges WHERE first_id<=? ORDER BY first_id DESC LIMIT 1',
+    [id],
+  );
+  return row && Number(row.last_id) >= id ? row : undefined;
+}
+
+async function deviceFrontier(
+  conn: Conn,
+  localpart: string,
+): Promise<number[]> {
+  return (await conn.query(
+    'SELECT stream_id FROM device_stream_frontier WHERE localpart=? ORDER BY stream_id',
+    [localpart],
+  )).map((row) => Number(row.stream_id));
 }
 
 export function deviceWireOf(raw: unknown): DeviceWire {
@@ -210,7 +337,7 @@ export async function allocateDeviceWire(
   conn: Conn,
   localpart: string,
   previous: number,
-): Promise<DeviceWire | null> {
+): Promise<DeviceWire | 'held' | null> {
   const identity = await tenantAuthority(conn);
   if (!identity) return null;
   const installed = await controls(conn, true);
@@ -230,7 +357,15 @@ export async function allocateDeviceWire(
       'device stream awaits ownership control',
     );
   }
-  const { offset, stride } = lanes[0];
+  const lane = lanes[0];
+  if (lane.last !== undefined) {
+    const [range] = await conn.query(
+      'SELECT restore_held FROM device_wire_ranges WHERE source=? AND incarnation=?',
+      [identity.node, identity.incarnation],
+    );
+    if (!range) wireUnavailable();
+    if (Number(range.restore_held)) return 'held';
+  }
   const [baseline] = await conn.query(
     'SELECT floor FROM device_stream_baselines WHERE localpart=?',
     [localpart],
@@ -242,18 +377,24 @@ export async function allocateDeviceWire(
       'device stream awaits home allocation baseline',
     );
   }
-  const after = Math.max(previous, baseline ? Number(baseline.floor) : 0);
-  const streamId = after < offset
-    ? offset
-    : offset + (Math.floor((after - offset) / stride) + 1) * stride;
-  if (!Number.isSafeInteger(streamId) || streamId <= after) {
-    throw new MatrixError(503, 'M_UNAVAILABLE', 'device stream exhausted');
+  // Only the legacy unbounded facade lane needs to clear old serial IDs.
+  // A reserved interval already cleared them at home; a later home floor
+  // can exceed the interval even for a never-before-used local account.
+  const after = Math.max(
+    previous,
+    lane.last === undefined && baseline ? Number(baseline.floor) : 0,
+  );
+  let streamId = nextLaneId(after, lane);
+  if (identity.node === 'home') {
+    while (streamId !== undefined) {
+      const reservation = await reservedWireAt(conn, streamId);
+      if (!reservation) break;
+      streamId = nextLaneId(Number(reservation.last_id), lane);
+    }
   }
-  const prevIds = (await conn.query(
-    'SELECT stream_id FROM device_stream_frontier WHERE localpart=? ORDER BY stream_id',
-    [localpart],
-  )).map((row) => Number(row.stream_id));
-  return { streamId, prevIds };
+  return streamId === undefined
+    ? 'held'
+    : { streamId, prevIds: await deviceFrontier(conn, localpart) };
 }
 
 /** Home captures this once, after its source has entered the signed odd lane.
@@ -320,7 +461,7 @@ export async function retainDeviceWire(
 ): Promise<void> {
   const wire = deviceWireOf(raw);
   const installed = await controls(conn, false);
-  let lanes = installed.flatMap((control) =>
+  const lanes = installed.flatMap((control) =>
     control.nodes.filter((node) =>
       node.node === source && node.incarnation === incarnation
     )
@@ -340,17 +481,18 @@ export async function retainDeviceWire(
       history.kind ?? 'device-operation',
       history.operation,
     );
-    // A fresh receiver need not hold the retired pairing's control. Home's
-    // exact-history signature attests that original source. F2's signed control
-    // fixes the same role lanes for every incarnation; this is not a new grant.
-    lanes = installed.map((control) =>
-      control.nodes[source === 'home' ? 0 : 1].lane
-    );
   }
+  const reservation = await reservedWireAt(conn, wire.streamId);
   if (
-    !lanes.length ||
-    lanes.some(({ offset, stride }) =>
-      wire.streamId < offset || (wire.streamId - offset) % stride !== 0
+    (reservation &&
+      (reservation.source !== source ||
+        reservation.incarnation !== incarnation)) ||
+    // The signed complete home cut attests the exact original publication
+    // when this fresh receiver has no control for a predecessor incarnation.
+    (!lanes.length && (!history || !installed.length)) ||
+    lanes.some(({ offset, stride, last }) =>
+      wire.streamId < offset || (wire.streamId - offset) % stride !== 0 ||
+      (last !== undefined && wire.streamId > last)
     )
   ) collision();
   const encoded = canonicalJson(wire);

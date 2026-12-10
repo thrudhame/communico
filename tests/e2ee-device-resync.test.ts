@@ -2,6 +2,7 @@ import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { SERVER_V13 } from '#tests/fixtures/server-v13.ts';
 import { config } from '#engine/config.ts';
 import { wireKey } from '#tests/fixtures/e2ee-wire.ts';
+import { historicalServerSchema } from '#tests/fixtures/server-schema-history.ts';
 import { classifyDeviceDelta } from '#engine/server/remote-device-effect.ts';
 import {
   deviceDelta,
@@ -1312,16 +1313,9 @@ Deno.test('remote key effects distinguish reset, create, replace, no change and 
 
 Deno.test('legacy device recovery migration keeps the invalidation and only exact stream evidence', async function migrateDeviceSnapshotRecovery() {
   const dir = await Deno.makeTempDir();
-  const oldSchema = {
-    version: 66,
-    async apply(db: Parameters<typeof serverSchema.apply>[0]) {
-      await serverSchema.apply(db);
-      await db.exec(
-        "DROP TABLE remote_device_stream_history; ALTER TABLE remote_device_users ADD COLUMN pending TEXT NOT NULL DEFAULT '[]';",
-      );
-    },
-  };
-  let store = await openStore(options(dir), { schemas: { server: oldSchema } });
+  let store = await openStore(options(dir), {
+    schemas: { server: historicalServerSchema(66) },
+  });
   try {
     const db = await store.server();
     const removed = delta(30, [15], 'OLD', true);

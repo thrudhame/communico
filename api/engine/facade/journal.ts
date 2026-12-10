@@ -1,8 +1,13 @@
 // Immutable record exchange. Received and applied are different durable facts.
 // This owner never runs a network call or a second-file transaction in db.tx.
 import { canonicalJson } from '#engine/canonical.ts';
+import { eventStreamTx } from '#engine/server/stream.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
+import {
+  matchLinkApplication,
+  type TenantLinkReceipt,
+} from '#engine/tenant/link-applications.ts';
 import { requireStagedRecord, type StagedRecord } from './scopes.ts';
 import {
   assertCapability,
@@ -207,6 +212,22 @@ export async function appendRecord(
   return record;
 }
 
+class TenantRecordStage {
+  readonly #owner: Database;
+  readonly record: Readonly<LinkRecord>;
+
+  constructor(owner: Database, readonly peer: string, record: LinkRecord) {
+    this.#owner = owner;
+    this.record = Object.freeze(record);
+    Object.freeze(this);
+  }
+
+  static belongsTo(stage: TenantRecordStage, owner: Database): boolean {
+    return typeof stage === 'object' && stage !== null && #owner in stage &&
+      stage.#owner === owner;
+  }
+}
+
 export class Journal {
   constructor(
     private readonly db: Database,
@@ -384,6 +405,34 @@ export class Journal {
     });
   }
 
+  /** The received envelope already binds the exact single-record stage. */
+  async nextTenantStage(
+    peer: string,
+    stream: Stream,
+  ): Promise<TenantRecordStage | null> {
+    const record = await this.next(peer, stream);
+    return record && new TenantRecordStage(this.db, peer, record);
+  }
+
+  /** Projection can fail independently; the original receipt still owes its
+   * ACK. This entry point can neither run effects nor admit a new record. */
+  async finishTenantStage<T>(
+    stage: TenantRecordStage,
+    tenant: Database,
+    receipt: TenantLinkReceipt<T>,
+    project: (
+      application: { result: T; projectionRevision: number },
+    ) => Promise<unknown>,
+  ): Promise<boolean> {
+    if (!TenantRecordStage.belongsTo(stage, this.db)) {
+      diverged('missing exact tenant journal stage');
+    }
+    const { peer, record } = stage;
+    const application = matchLinkApplication(tenant, peer, record, receipt);
+    await this.complete(peer, record, record, await project(application));
+    return true;
+  }
+
   /** Capture a finite received prefix for a snapshot domain. Receipt/ordering
    * remains journal-owned; only that domain can decide semantic supersession. */
   async pending(peer: string, stream: Stream): Promise<LinkRecord[]> {
@@ -421,18 +470,51 @@ export class Journal {
     result: unknown,
   ): Promise<Heads> {
     return await this.db.tx((conn) =>
-      this.finish(conn, peer, stream, cut, canonicalJson(result))
+      Journal.finishReceivedRecord(conn, peer, stream, cut, result)
     );
   }
 
-  private async finish(
+  /** Commit the owner's exact next effect and ACK on one connection. Only
+   * the successful transaction attempt may publish its consumer news. */
+  async applyServerRecord(
+    server: Database,
+    peer: string,
+    record: LinkRecord,
+    effect: (conn: Conn) => Promise<{ result: unknown; publish?: () => void }>,
+    transaction: 'server' | 'event-stream' = 'server',
+    settled?: (conn: Conn, record: LinkRecord) => Promise<void>,
+  ): Promise<boolean> {
+    if (server.path !== this.db.path) {
+      diverged('server application owner differs');
+    }
+    let publish: (() => void) | undefined;
+    const applied = await this.apply(
+      peer,
+      record,
+      async function applyExactServerEffect(conn, current) {
+        if (current.hash !== record.hash) diverged('server application raced');
+        const outcome = await effect(conn);
+        publish = outcome.publish;
+        return outcome.result;
+      },
+      record,
+      transaction,
+      settled,
+    );
+    if (applied) publish?.();
+    return applied;
+  }
+
+  /** Finish one exact received record inside its server-side owner's tx. */
+  static async finishReceivedRecord(
     conn: Conn,
     peer: string,
     stream: Stream,
     rawCut: Cut,
-    encoded: string,
+    result: unknown,
   ): Promise<Heads> {
     const cut = cutOf(rawCut);
+    const encoded = canonicalJson(result);
     const heads = await headsInTx(conn, peer, 'in', stream);
     const held = await recordInTx(conn, peer, 'in', stream, cut.sequence);
     if (!held || held.record.hash !== cut.hash) {
@@ -456,11 +538,30 @@ export class Journal {
     return { ...heads, applied: cut };
   }
 
-  /** Only the scope owner can present a prepared stage. For main's legacy
-   * composition the transaction reauthorizes before matching each record. */
+  async matchStagedPrefix(conn: Conn, stage: StagedRecord): Promise<void> {
+    requireStagedRecord(stage, this.db.path);
+    const heads = await headsInTx(conn, stage.peer, 'in', stage.stream);
+    if (stage.prefix[0].sequence !== heads.applied.sequence + 1) {
+      diverged('replica stage does not follow applied record');
+    }
+    for (const cut of stage.prefix) {
+      const held = await recordInTx(
+        conn,
+        stage.peer,
+        'in',
+        stage.stream,
+        cut.sequence,
+      );
+      if (held?.record.hash !== cut.hash) {
+        diverged('replica stage has no matching received record');
+      }
+    }
+  }
+
+  /** Scope owners may either authorize legacy work or settle an exact receipt. */
   applyStaged(
     stage: StagedRecord,
-    beforeMatch: (conn: Conn) => Promise<void>,
+    beforeMatch: ((conn: Conn) => Promise<void>) | undefined,
     settle: (conn: Conn, record: LinkRecord) => Promise<unknown>,
   ): Promise<boolean> {
     requireStagedRecord(stage, this.db.path);
@@ -469,12 +570,14 @@ export class Journal {
       stage.peer,
       stage.stream,
       async function finishStagedRecord(conn, record) {
-        await beforeMatch(conn);
+        await beforeMatch?.(conn);
         const held = stage.prefix[record.sequence - first];
         if (record.hash !== held?.hash) diverged('replica application raced');
         return await settle(conn, record);
       },
-      stage.prefix.length > 1 ? stage.terminal : undefined,
+      beforeMatch === undefined || stage.prefix.length > 1
+        ? stage.terminal
+        : undefined,
     );
   }
 
@@ -483,11 +586,12 @@ export class Journal {
     stream: Stream,
     handler: (conn: Conn, record: LinkRecord) => Promise<unknown>,
     through?: Cut,
+    transaction: 'server' | 'event-stream' = 'server',
     // Projections which depend on their own applied cut can see it here,
     // without making the receipt visible before the projection commits.
     settled?: (conn: Conn, record: LinkRecord) => Promise<void>,
   ): Promise<boolean> {
-    return this.db.tx(async (conn) => {
+    async function applyReceivedPrefix(conn: Conn) {
       const heads = await headsInTx(conn, peer, 'in', stream);
       const end = through ? cutOf(through) : undefined;
       if (end) {
@@ -512,14 +616,17 @@ export class Journal {
           diverged('application prefix omitted a received record');
         }
         const result = await handler(conn, next.record);
-        await this.finish(conn, peer, stream, {
+        await Journal.finishReceivedRecord(conn, peer, stream, {
           sequence: next.record.sequence,
           hash: next.record.hash,
-        }, canonicalJson(result));
+        }, result);
         await settled?.(conn, next.record);
       }
       return true;
-    });
+    }
+    return transaction === 'event-stream'
+      ? eventStreamTx(this.db, applyReceivedPrefix)
+      : this.db.tx(applyReceivedPrefix);
   }
 
   async ack(

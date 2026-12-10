@@ -69,33 +69,37 @@ Deno.test('completion boundary: a shared older ready capture cannot replace the 
         )
       )).completion!;
     const first = await committed('older shared ready capture');
-    const transaction = g.room.tx.bind(g.room);
     let captured = false;
-    g.room.tx = async (fn) => {
-      let selected = false;
-      const result = await transaction((tx) => {
-        const capture = tx.completion.capture.bind(tx.completion);
-        tx.completion.capture = async () => {
-          const cut = await capture();
-          if (!captured) {
+    const originalRoom = store.room.bind(store);
+    store.room = async function observeOwnerOpen(...args) {
+      const db = await originalRoom(...args);
+      if (args[0] !== g.roomId) return db;
+      // Observe the completion owner's open, not the client's writer handle.
+      restore();
+      return {
+        ...db,
+        tx: async function holdOwnerCapture(fn, options) {
+          const value = await db.tx(fn, options);
+          const result = value && typeof value === 'object' && 'result' in value
+            ? value.result
+            : null;
+          if (
+            !captured && result && typeof result === 'object' &&
+            'generation' in result && 'through' in result && 'roomId' in result
+          ) {
             captured = true;
-            selected = true;
+            ready.resolve();
+            await releaseReady.promise;
           }
-          return cut;
-        };
-        return fn(tx);
-      });
-      if (selected) {
-        ready.resolve();
-        await releaseReady.promise;
-      }
-      return result;
+          return value;
+        },
+      };
     };
     restore = () => {
-      g.room.tx = transaction;
+      store.room = originalRoom;
     };
     const owner = completionService(store);
-    owner.enroll(g.room, g.signer.serverName, first);
+    owner.enroll(g.signer.serverName, first);
     await guard(ready.promise);
     const own = await committed('the concurrent caller owns this newer cut');
     assert(own.through > first.through);
@@ -112,7 +116,7 @@ Deno.test('completion boundary: a shared older ready capture cannot replace the 
       return await wait(...args);
     };
     let returned = false;
-    helper = owner.complete(g.room, g.signer.serverName, own).then(() => {
+    helper = owner.complete(g.signer.serverName, own).then(() => {
       returned = true;
     });
     releaseReady.resolve();
@@ -182,7 +186,6 @@ Deno.test('completion boundary: intentional retirement preserves audited receipt
       }, 'retired-receipt'),
     );
     await completionService(store).complete(
-      room,
       tenant.serverName,
       result.completion!,
     );
@@ -209,7 +212,6 @@ Deno.test('completion boundary: intentional retirement preserves audited receipt
     );
     assert(generation.generation !== result.completion!.generation);
     await completionService(store).complete(
-      replacement.room,
       tenant.serverName,
       generation,
     );

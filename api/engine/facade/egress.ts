@@ -233,7 +233,7 @@ export class EgressOwner {
     const blocked = new Set<string>();
     let allowRefusal = false;
     if (
-      prior?.result_json == null && Array.isArray(body.edus) &&
+      !prior && Array.isArray(body.edus) &&
       !await rejected(this.db, envelope)
     ) {
       for (const raw of body.edus) {
@@ -271,14 +271,13 @@ export class EgressOwner {
         ) {
           diverged('changed egress proposal');
         }
-        if (!blocked.size || prior.result_json !== null) {
-          return {
-            fence: String(prior.fence),
-            response: prior.result_json === null
-              ? null
-              : JSON.parse(String(prior.result_json)),
-          };
-        }
+        // Readiness controls new grants, not retries of exact issued bytes.
+        return {
+          fence: String(prior.fence),
+          response: prior.result_json === null
+            ? null
+            : JSON.parse(String(prior.result_json)),
+        };
       }
       if (blocked.size) {
         // The sender may have frozen an inadmissible envelope before an

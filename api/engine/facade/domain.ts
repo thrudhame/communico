@@ -10,6 +10,12 @@ import {
 import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
+import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
+import {
+  readLinkApplication,
+  type TenantLinkReceipt,
+} from '#engine/tenant/link-applications.ts';
+import { signingFence } from './signing-authority.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
 import {
   captureReceiptOperations,
@@ -35,12 +41,12 @@ import {
 } from '#engine/tenant/pushers.ts';
 import {
   captureReportOperations,
-  importReportOperation,
+  importReportOperationInTx,
   reportOperations,
 } from '#engine/server/reports.ts';
 import {
-  applyPresenceStatus,
-  importReceiptOperation,
+  importPresenceStatusInTx,
+  importReceiptOperationInTx,
   projectReplicaPresenceStatus,
   publishPresenceChange,
 } from '#engine/server/ephemeral.ts';
@@ -53,11 +59,11 @@ import {
   captureNotificationOperations,
   notificationOperations,
 } from '#engine/server/notification-operations.ts';
-import { receiveNotificationOperation } from '#engine/server/notifications.ts';
+import { importNotificationOperation } from '#engine/server/notifications.ts';
 import {
   captureForgetOperations,
   forgetOperations,
-  importForgetOperation,
+  importForgetOperationInTx,
   installForgetInventory,
 } from '#engine/server/membership.ts';
 import type { NodeIdentity } from './identity.ts';
@@ -852,11 +858,13 @@ export class DomainOperations {
     stream: Stream,
     pairing?: string,
   ): Promise<boolean> {
-    const grant = await this.binding(pairing),
-      context = grant.body.transcript.body.context;
-    const peer = this.node ? 'home' : context.node;
-    const record = await journal.next(peer, stream);
-    if (!record) return false;
+    if (!this.node && !pairing) {
+      mismatch('home domain exchange requires pairing');
+    }
+    const peer = this.node ? 'home' : stream.source;
+    const stage = await journal.nextTenantStage(peer, stream);
+    if (!stage) return false;
+    const { record } = stage;
     if (
       record.type !== 'domain-operation' ||
       (record.version !== 1 && record.version !== 2 && record.version !== 3)
@@ -873,6 +881,36 @@ export class DomainOperations {
         'domain operation requires status reader',
       );
     }
+    const store = this.store, serverName = this.tenant.serverName;
+    if (view.server !== serverName || (pairing && view.pairing !== pairing)) {
+      mismatch('domain completion differs from local scope');
+    }
+    const tenant = await store.tenant(serverName);
+    const exactStage = stage;
+    async function finishDomainOperation(receipt: TenantLinkReceipt) {
+      return await journal.finishTenantStage(
+        exactStage,
+        tenant,
+        receipt,
+        async function publishDomainOperation(application) {
+          const { result, changed } = object(application.result);
+          await tenantChangesCommitted(
+            store,
+            serverName,
+            application.projectionRevision,
+            changed === true,
+          );
+          return result;
+        },
+      );
+    }
+    if (view.kind !== 'domain-bootstrap') {
+      const prior = await readLinkApplication(tenant, peer, record);
+      if (prior) return await finishDomainOperation(prior);
+    }
+    const server = await store.server(), unchanged = signingFence(server);
+    const grant = await this.binding(pairing),
+      context = grant.body.transcript.body.context;
     const sender = this.node ? 'home' : context.node;
     if (
       view.server !== context.server || view.pairing !== context.id ||
@@ -904,11 +942,21 @@ export class DomainOperations {
       mismatch('only home may attest domain history');
     }
     await this.tenantSelected(view.localpart, grant);
-    const check = async (conn: Conn) => {
-      await this.selected(conn, grant, view.localpart);
+    const selectedDomain = this.selected.bind(this);
+    async function check(conn: Conn) {
+      conn.admit(unchanged);
+      await selectedDomain(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
-    };
-    await (await this.store.server()).tx(check);
+    }
+    await server.tx(check);
+    let presence: Awaited<ReturnType<typeof projectReplicaPresenceStatus>> =
+      null;
+    async function projectSettledStatus(conn: Conn) {
+      presence = await projectReplicaPresenceStatus(
+        conn,
+        '@' + view.localpart + ':' + view.server,
+      );
+    }
     if (view.kind === 'domain-bootstrap') {
       if (!this.node) mismatch('facade cannot declare domain bootstrap');
       await (await this.store.tenant(view.server)).tx(async (conn) => {
@@ -928,19 +976,12 @@ export class DomainOperations {
           await requirePusherChoices(conn, view.localpart);
         }
       });
-      let presence: Awaited<ReturnType<typeof projectReplicaPresenceStatus>> =
-        null;
-      const applied = await journal.apply(
+      const applied = await journal.applyServerRecord(
+        server,
         peer,
-        stream,
-        async (conn, current) => {
+        record,
+        async function applyBootstrap(conn) {
           await check(conn);
-          if (current.hash !== record.hash) {
-            throw new LinkError(
-              'LINK_DIVERGED',
-              'domain bootstrap application raced',
-            );
-          }
           await requireFacts(conn, view, 'receipts');
           await requireFacts(conn, view, 'reports');
           await requireFacts(conn, view, 'forget');
@@ -1031,17 +1072,14 @@ export class DomainOperations {
               view.schedules !== undefined ? 1 : 0,
             ],
           );
-          return { kind: 'domain-bootstrap', localpart: view.localpart };
+          return {
+            result: { kind: 'domain-bootstrap', localpart: view.localpart },
+          };
         },
-        undefined,
-        async function projectBootstrapStatus(conn) {
-          presence = await projectReplicaPresenceStatus(
-            conn,
-            '@' + view.localpart + ':' + view.server,
-          );
-        },
+        'server',
+        projectSettledStatus,
       );
-      if (applied) publishPresenceChange(await this.store.server(), presence);
+      if (applied) publishPresenceChange(server, presence);
       return applied;
     }
     const history = view.kind === 'domain-history'
@@ -1051,117 +1089,123 @@ export class DomainOperations {
         context.home.publicKey,
       )
       : undefined;
-    if (view.operation.kind === 'presence-status') {
-      let presence: Awaited<ReturnType<typeof applyPresenceStatus>> = null;
-      const applied = await journal.apply(
+    const operation = view.operation;
+    if (
+      operation.kind === 'presence-status' ||
+      operation.kind === 'notification' ||
+      operation.kind === 'forget' || operation.kind === 'receipt' ||
+      operation.kind === 'report' || operation.kind === 'report-resolution'
+    ) {
+      const replicaPresence = this.node && operation.kind === 'presence-status';
+      const applied = await journal.applyServerRecord(
+        server,
         peer,
-        stream,
-        async (conn, current) => {
+        record,
+        async function applyServerDomainEffect(conn) {
           await check(conn);
-          if (current.hash !== record.hash) {
-            throw new LinkError('LINK_DIVERGED', 'domain application raced');
+          const result = { operationId: operation.operationId };
+          switch (operation.kind) {
+            case 'presence-status':
+              if (replicaPresence) {
+                await acceptPresenceStatus(
+                  conn,
+                  operation,
+                  view.pairing,
+                  history,
+                );
+                return { result };
+              }
+              return {
+                result,
+                publish: await importPresenceStatusInTx(
+                  conn,
+                  server,
+                  operation,
+                  view.pairing,
+                  history,
+                ),
+              };
+            case 'receipt':
+              return {
+                result,
+                publish: await importReceiptOperationInTx(
+                  conn,
+                  server,
+                  operation as RegisterOperation & { kind: 'receipt' },
+                  {
+                    source: history ? operation.source : view.source,
+                    incarnation: history
+                      ? operation.incarnation
+                      : view.incarnation,
+                    userId: '@' + view.localpart + ':' + view.server,
+                  },
+                  history,
+                ),
+              };
+            case 'notification':
+              await importNotificationOperation(
+                conn,
+                operation,
+                Date.now(),
+                history,
+              );
+              break;
+            case 'forget':
+              await importForgetOperationInTx(conn, operation, history);
+              break;
+            default:
+              await importReportOperationInTx(conn, operation, history);
           }
-          if (this.node) {
-            await acceptPresenceStatus(
-              conn,
-              view.operation,
-              view.pairing,
-              history,
-            );
-          } else {
-            presence = await applyPresenceStatus(
-              conn,
-              view.operation,
-              view.pairing,
-              history,
-            );
-          }
+          return { result };
+        },
+        operation.kind === 'notification' || operation.kind === 'receipt'
+          ? 'event-stream'
+          : 'server',
+        replicaPresence ? projectSettledStatus : undefined,
+      );
+      if (applied) publishPresenceChange(server, presence);
+      return applied;
+    } else {
+      const selected = this.node
+        ? { pairing: context.id, revision: grant.body.revision }
+        : undefined;
+      await this.tenant.commitReplicaApplication(
+        peer,
+        record,
+        async function applyDomainOperation(tx) {
+          tx.admit(unchanged);
+          await tx.domains.authorize(view, selected);
+          if (view.operation.kind === 'profile') {
+            await tx.profiles.import(view.operation, history);
+          } else if (view.operation.kind === 'push-rules') {
+            await tx.pushRules.import(view.operation, history);
+          } else if (view.operation.kind === 'filter') {
+            await tx.filters.import(view.operation, history);
+          } else if (view.operation.kind === 'openid') {
+            await tx.openid.import(view.operation, history);
+          } else if (
+            view.operation.kind === 'backup' ||
+            view.operation.kind === BACKUP_DELTA_KIND
+          ) {
+            await tx.keyBackup.import(view.operation, history);
+          } else if (
+            ['pusher', 'pusher-choice'].includes(view.operation.kind)
+          ) {
+            await tx.pushers.import(view.operation, history);
+          } else if (view.operation.kind === 'delayed-event') {
+            await tx.delayedEvents.import(view.operation, history);
+          } else await tx.accountData.import(view.operation, history);
           return { operationId: view.operation.operationId };
         },
-        undefined,
-        this.node
-          ? async function projectSettledStatus(conn) {
-            presence = await projectReplicaPresenceStatus(
-              conn,
-              '@' + view.localpart + ':' + view.server,
-            );
-          }
-          : undefined,
       );
-      if (applied) publishPresenceChange(await this.store.server(), presence);
-      return applied;
-    } else if (view.operation.kind === 'notification') {
-      await receiveNotificationOperation(
-        await this.store.server(),
-        view.operation,
-        check,
-        history,
-      );
-    } else if (view.operation.kind === 'forget') {
-      await importForgetOperation(
-        await this.store.server(),
-        view.operation,
-        check,
-        history,
-      );
-    } else if (view.operation.kind === 'receipt') {
-      await importReceiptOperation(
-        await this.store.server(),
-        view.operation as RegisterOperation & { kind: 'receipt' },
-        {
-          source: history ? view.operation.source : view.source,
-          incarnation: history ? view.operation.incarnation : view.incarnation,
-          userId: '@' + view.localpart + ':' + view.server,
-        },
-        check,
-        history,
-      );
-    } else if (
-      view.operation.kind === 'report' ||
-      view.operation.kind === 'report-resolution'
-    ) {
-      await importReportOperation(
-        await this.store.server(),
-        view.operation,
-        check,
-        history,
-      );
-    } else {
-      await this.tenant.tx(async (tx) => {
-        await tx.domains.authorize(
-          view,
-          this.node
-            ? { pairing: context.id, revision: grant.body.revision }
-            : undefined,
+      const receipt = await readLinkApplication(tenant, peer, record);
+      if (!receipt) {
+        throw new LinkError(
+          'LINK_DIVERGED',
+          'missing committed domain receipt',
         );
-        if (view.operation.kind === 'profile') {
-          await tx.profiles.import(view.operation, history);
-        } else if (view.operation.kind === 'push-rules') {
-          await tx.pushRules.import(view.operation, history);
-        } else if (view.operation.kind === 'filter') {
-          await tx.filters.import(view.operation, history);
-        } else if (view.operation.kind === 'openid') {
-          await tx.openid.import(view.operation, history);
-        } else if (
-          view.operation.kind === 'backup' ||
-          view.operation.kind === BACKUP_DELTA_KIND
-        ) {
-          await tx.keyBackup.import(view.operation, history);
-        } else if (['pusher', 'pusher-choice'].includes(view.operation.kind)) {
-          await tx.pushers.import(view.operation, history);
-        } else if (view.operation.kind === 'delayed-event') {
-          await tx.delayedEvents.import(view.operation, history);
-        } else await tx.accountData.import(view.operation, history);
-      });
-    }
-    // Cross-file crash replay is safe: the semantic owner deduplicates before
-    // any new local stream news, and only then does the journal applied cut move.
-    return await journal.apply(peer, stream, async (conn, current) => {
-      await check(conn);
-      if (current.hash !== record.hash) {
-        throw new LinkError('LINK_DIVERGED', 'domain application raced');
       }
-      return { operationId: view.operation.operationId };
-    });
+      return await finishDomainOperation(receipt);
+    }
   }
 }

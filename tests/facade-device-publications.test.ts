@@ -90,6 +90,52 @@ Deno.test('F2 device publication retains lower concurrent IDs and joins every pr
   }
 });
 
+Deno.test('new subscriptions do not publish a held device row as wire stream zero', async function testHeldDeviceSubscription() {
+  const f = await fixture();
+  try {
+    await f.db.tx(async (conn) => {
+      await conn.execute('INSERT INTO device_changes VALUES(?,?,?,?,?,?,?,?)', [
+        1,
+        'tenant-e2ee',
+        1,
+        subject,
+        'PHONE',
+        1,
+        0,
+        JSON.stringify({
+          device_id: 'PHONE',
+          deleted: true,
+          wirePending: true,
+        }),
+      ]);
+      await reconcileDeviceRoom(
+        conn,
+        '!next:logical.test',
+        [subject, '@carol:other.test'],
+        false,
+        null,
+        2,
+        ['logical.test'],
+      );
+    });
+    assertEquals(
+      await f.db.query(
+        "SELECT active FROM device_subscriptions WHERE destination='other.test'",
+      ),
+      [{ active: 1 }],
+    );
+    assertEquals(
+      await f.db.query(
+        "SELECT payload FROM edu_outbox WHERE destination='other.test' AND edu_type='m.device_list_update'",
+      ),
+      [],
+      'a held row has no wire ID for a subscriber reset',
+    );
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('F2 device publication treats a delayed known predecessor as an ancestor, not a new frontier tip', async () => {
   const f = await fixture();
   try {

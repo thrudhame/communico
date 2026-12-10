@@ -25,7 +25,6 @@ import {
   captureLinkApplication,
   commitLinkApplication,
   type LinkApplicationIdentity,
-  matchLinkApplication,
   readLinkApplication,
   type TenantLinkReceipt,
 } from '#engine/tenant/link-applications.ts';
@@ -367,6 +366,12 @@ export class ToDeviceOperations {
       [peer, context.id, scope],
     );
     const after = exported ? Number(exported.source_cut) : 0;
+    const selected = this.selected.bind(this);
+    async function admitExport(conn: Conn) {
+      await selected(conn, grant, localpart);
+      await requireDomainControl(conn, binding, 'exact');
+      conn.admit(unchanged);
+    }
     const application = await (await this.store.tenant(binding.server)).tx(
       async (conn) => {
         conn.admit(unchanged);
@@ -408,6 +413,11 @@ export class ToDeviceOperations {
       application.inboxChanged,
       'replica',
     );
+    if (application.result.operations.length === 0) {
+      // A no-op is also a statement about the captured selection.
+      await server.tx(admitExport);
+      return [];
+    }
     const records = [];
     for (const operation of application.result.operations) {
       const view = viewOf({ ...binding, kind: 'to-device', operation });
@@ -418,8 +428,7 @@ export class ToDeviceOperations {
         ),
       };
       const record = await server.tx(async (conn) => {
-        await this.selected(conn, grant, localpart);
-        await requireDomainControl(conn, view);
+        await admitExport(conn);
         const [current] = await conn.query(
           'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
           [peer, context.id, scope],
@@ -457,8 +466,9 @@ export class ToDeviceOperations {
       mismatch('home to-device exchange requires pairing');
     }
     const peer = this.node ? 'home' : stream.source;
-    const record = await journal.next(peer, stream);
-    if (!record) return false;
+    const stage = await journal.nextTenantStage(peer, stream);
+    if (!stage) return false;
+    const { record } = stage;
     if (record.type !== 'to-device' || record.version !== 1) {
       throw new LinkError(
         'LINK_CAPABILITY_MISMATCH',
@@ -472,19 +482,26 @@ export class ToDeviceOperations {
     ) mismatch('to-device completion differs from local scope');
     const tenant = await this.store.tenant(this.tenant.serverName);
     const prior = await readLinkApplication(tenant, peer, record);
-    const complete = async (receipt: TenantLinkReceipt) => {
-      const application = matchLinkApplication(tenant, peer, record, receipt);
-      const { inboxChanged, ...result } = object(application.result);
-      await tenantChangesCommitted(
-        this.store,
-        this.tenant.serverName,
-        application.projectionRevision,
-        inboxChanged === true,
-        'replica',
+    const store = this.store, serverName = this.tenant.serverName;
+    const exactStage = stage;
+    function complete(receipt: TenantLinkReceipt) {
+      return journal.finishTenantStage(
+        exactStage,
+        tenant,
+        receipt,
+        async function projectInbox(application) {
+          const { inboxChanged, ...result } = object(application.result);
+          await tenantChangesCommitted(
+            store,
+            serverName,
+            application.projectionRevision,
+            inboxChanged === true,
+            'replica',
+          );
+          return result;
+        },
       );
-      await journal.complete(peer, stream, record, result);
-      return true;
-    };
+    }
     if (prior) return await complete(prior);
     const server = await this.store.server(), unchanged = signingFence(server);
     const grant = await this.binding(pairing),
@@ -545,17 +562,6 @@ export class ToDeviceOperations {
         },
       },
     );
-    const application = matchLinkApplication(tenant, peer, record, receipt);
-    // Preserve the fresh completion's publication hint handling.
-    const { inboxChanged, ...result } = application.result;
-    await tenantChangesCommitted(
-      this.store,
-      this.tenant.serverName,
-      application.projectionRevision,
-      inboxChanged,
-      'replica',
-    );
-    await journal.complete(peer, stream, record, result);
-    return true;
+    return await complete(receipt);
   }
 }

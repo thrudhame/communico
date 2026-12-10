@@ -3,9 +3,17 @@
 import type { Store } from '#engine/store/index.ts';
 import { onTenantStream } from '#engine/tenant/streams.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
-import { publicUserOf } from '#engine/tenant/public-replica.ts';
+import {
+  installPublicUser,
+  publicUserOf,
+} from '#engine/tenant/public-replica.ts';
+import {
+  commitLinkApplication,
+  readLinkApplication,
+} from '#engine/tenant/link-applications.ts';
+import type { Conn } from '#engine/store/db.ts';
 import { appendRecord, type Journal } from './journal.ts';
-import type { Pairings } from './pairing.ts';
+import { Pairings } from './pairing.ts';
 import {
   integer,
   LinkError,
@@ -13,7 +21,7 @@ import {
   object,
   type Stream,
 } from './protocol.ts';
-import { applyReplicaScope } from './scopes.ts';
+import { applyTenantPrefix, finishTenantPrefix } from './scopes.ts';
 
 export async function exportPublicReplica(
   store: Store,
@@ -23,6 +31,8 @@ export async function exportPublicReplica(
   pairing: string,
 ): Promise<LinkRecord | null> {
   const db = await store.server();
+  const binding = await Pairings.captureHomeExportBinding(db, peer, pairing);
+  const unchanged = binding.verificationCheck();
   const scope = 'public:@' + localpart + ':' + tenant.serverName;
   for (;;) {
     const [prior] = await db.query(
@@ -33,27 +43,27 @@ export async function exportPublicReplica(
     const view = await tenant.tx((tx) =>
       tx.publicReplica.export(localpart, tenant.serverName)
     );
-    if (prior && view.cut === after) return null;
-    if (view.cut < after) {
-      throw new LinkError('LINK_DIVERGED', 'public source cut regressed');
-    }
-    const record = await db.tx(async (conn) => {
-      const [binding] = await conn.query(
-        "SELECT node,state FROM facade_pairings WHERE id=? AND side='home'",
-        [pairing],
-      );
-      if (binding?.node !== peer || binding.state !== 'paired') {
+    const record = await db.tx(async function finishPublicExport(conn) {
+      conn.admit(unchanged);
+      if (!await binding.matches(conn, 'exact')) {
         throw new LinkError(
-          'LINK_UNPAIRED',
-          'public export requires active pairing',
-          403,
+          'LINK_UNAVAILABLE',
+          'public export binding changed',
+          503,
         );
       }
       const [current] = await conn.query(
         'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
         [peer, pairing, scope],
       );
-      if ((current ? Number(current.source_cut) : 0) !== after) return null;
+      if (
+        !!prior !== !!current ||
+        (current && Number(current.source_cut) !== after)
+      ) return undefined;
+      if (prior && view.cut === after) return null;
+      if (view.cut < after) {
+        throw new LinkError('LINK_DIVERGED', 'public source cut regressed');
+      }
       const record = await appendRecord(conn, peer, {
         source: 'home',
         incarnation: pairing,
@@ -69,7 +79,7 @@ export async function exportPublicReplica(
       );
       return record;
     });
-    if (record) return record;
+    if (record !== undefined) return record;
   }
 }
 
@@ -81,8 +91,9 @@ export class PublicReplicas {
   ) {}
 
   async apply(journal: Journal, stream: Stream): Promise<boolean> {
-    const record = await journal.next('home', stream);
-    if (!record) return false;
+    const next = await journal.next('home', stream);
+    if (!next) return false;
+    const record = next;
     if (record.type !== 'public-replica' || record.version !== 1) {
       throw new LinkError('LINK_CAPABILITY_MISMATCH', 'not a public replica');
     }
@@ -95,23 +106,92 @@ export class PublicReplicas {
     if (view.cut < after) {
       throw new LinkError('LINK_DIVERGED', 'public source cut regressed');
     }
-    return await applyReplicaScope({
-      db: await this.store.server(),
-      pairings: this.pairings,
-      self: this.tenant.serverName,
+    const self = this.tenant.serverName;
+    const scope = 'public:' + view.userId;
+    if (record.source !== 'home' || record.stream !== scope) {
+      throw new LinkError(
+        'LINK_IDENTITY_MISMATCH',
+        'public replica differs from scope',
+        403,
+      );
+    }
+    const db = await this.store.server();
+    const tenant = await this.store.tenant(self);
+    const result = { userId: view.userId, cut: view.cut };
+    const stage = {
+      db,
       journal,
       stream,
-      record,
-      scope: 'public:' + view.userId,
+      tenant,
       after,
       cut: view.cut,
-      apply: async () => {
-        await this.tenant.tx((tx) =>
-          tx.publicReplica.install(view, this.tenant.serverName)
+    };
+    function validatePublicResult(application: { result: unknown }) {
+      const saved = object(application.result);
+      if (saved.userId !== result.userId || saved.cut !== result.cut) {
+        throw new LinkError(
+          'LINK_DIVERGED',
+          'public receipt differs from source cut',
         );
-        return { userId: view.userId, cut: view.cut };
+      }
+      return Promise.resolve();
+    }
+    const [pending] = await db.query(
+      'SELECT pending_hash FROM facade_scopes WHERE incarnation=? AND scope=?',
+      [record.incarnation, scope],
+    );
+    if (pending?.pending_hash === record.hash) {
+      const receipt = await readLinkApplication(tenant, 'home', record);
+      if (receipt) {
+        return await finishTenantPrefix(
+          {
+            ...stage,
+            peer: 'home',
+            prefix: [record],
+            async ready(conn: Conn) {
+              const [current] = await conn.query(
+                "SELECT 1 FROM facade_pairings WHERE id=? AND side='facade' AND state='paired'",
+                [record.incarnation],
+              );
+              return current !== undefined;
+            },
+            result: function publicResult() {
+              return result;
+            },
+          },
+          receipt,
+          validatePublicResult,
+        );
+      }
+    }
+    return await applyTenantPrefix(
+      {
+        ...stage,
+        pairings: this.pairings,
+        self,
+        record,
+        scope,
       },
-    });
+      function applyPublicStage(admission) {
+        return commitLinkApplication(
+          tenant,
+          'home',
+          record,
+          async function commitPublicSnapshot(conn) {
+            await installPublicUser(conn, view, self);
+            return { result, projectionRevision: 0 };
+          },
+          {
+            admit: function admitPublicStage(conn) {
+              conn.admit(admission.nativeCheck);
+              return Promise.resolve();
+            },
+          },
+        );
+      },
+      validatePublicResult,
+      result,
+    );
   }
 }
 

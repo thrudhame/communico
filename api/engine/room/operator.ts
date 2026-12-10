@@ -7,6 +7,7 @@ import { withRoomLock } from '#engine/room/lock.ts';
 import { project, withProjectionLock } from '#engine/server/project.ts';
 import { finishRoomRemoval, removalIntents } from '#engine/server/removal.ts';
 import { completionService } from '#engine/server/completion.ts';
+import type { CompletionCut } from './completion.ts';
 
 export type OperatorRoom = {
   room_id: string;
@@ -54,11 +55,12 @@ export async function listOperatorRooms(
 }
 
 async function remove(
-  app: App,
+  app: Pick<App, 'store' | 'server' | 'tenant' | 'sender'>,
   roomId: string,
   why: string,
   cutoff: number | null,
 ): Promise<number | null> {
+  let projected: CompletionCut | undefined;
   for (;;) {
     const result = await withRoomLock(roomId, async () => {
       let room;
@@ -84,10 +86,21 @@ async function remove(
           );
         });
       }
-      const target = await room.tx((tx) => tx.completion.capture());
-      const state = await room.tx((tx) => tx.completion.state());
-      if (state.completedThrough < target.through) return { target };
-      await project(app.store, roomId);
+      const { target, completed, dropping } = await room.tx(async (tx) => {
+        const target = await tx.completion.capture();
+        return {
+          target,
+          completed: (await tx.completion.state()).completedThrough,
+          dropping: (await tx.changes.after(target.through - 1, 1))[0]?.kind ===
+            'drop',
+        };
+      });
+      if (dropping) return { projection: target };
+      if (completed < target.through) return { target };
+      if (
+        projected?.generation !== target.generation ||
+        projected.through !== target.through
+      ) return { projection: target };
       if (cutoff !== null) {
         const offered = await app.server.query(
           'SELECT purgeable_ms FROM directory WHERE room_id=? AND purgeable_ms IS NOT NULL AND purgeable_ms<=?',
@@ -112,6 +125,17 @@ async function remove(
       });
     });
     if (result !== null && typeof result === 'object') {
+      if (result.projection) {
+        // Projection can replay a prior removal under the room mutex.
+        // Project unlocked, then revalidate the exact room cut under the lock.
+        try {
+          await project(app.store, roomId);
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+        }
+        projected = result.projection;
+        continue;
+      }
       // Dependency completion can reacquire the room lock. Never wait under it;
       // recheck the completed prefix after reacquiring lifecycle serialization.
       await completionService(app.store).wait(
@@ -126,7 +150,10 @@ async function remove(
   }
 }
 
-export async function dropOperatorRoom(app: App, roomId: string) {
+export async function dropOperatorRoom(
+  app: Parameters<typeof remove>[0],
+  roomId: string,
+) {
   return {
     room_id: roomId,
     settled: await remove(

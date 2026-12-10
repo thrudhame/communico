@@ -31,10 +31,10 @@ import { captureErasureCuts } from '#engine/tenant/erasure.ts';
 import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
 import {
   commitLinkApplication,
-  matchLinkApplication,
+  readLinkApplication,
 } from '#engine/tenant/link-applications.ts';
 import { appendRecord, type Journal } from './journal.ts';
-import type { OwnerControls } from './ownership.ts';
+import type { OwnerControl, OwnerControls } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import type { NodeIdentity } from './identity.ts';
 import {
@@ -45,7 +45,7 @@ import {
   type Stream,
   text,
 } from './protocol.ts';
-import { applyReplicaScope } from './scopes.ts';
+import { applyTenantPrefix, finishTenantPrefix } from './scopes.ts';
 import { readOwnerScopeRevision } from './ownership.ts';
 import { onTenantStream, syncStreamHeads } from '#engine/tenant/streams.ts';
 import {
@@ -265,7 +265,7 @@ export async function exportSessionAuthority(
 
 function accountAuthOf(
   raw: unknown,
-  sources: readonly { node: string; incarnation: string }[],
+  owner: OwnerControl,
 ): AccountAuth {
   const row = object(raw);
   const localpart = text(row.localpart);
@@ -300,7 +300,13 @@ function accountAuthOf(
       ? { deviceStreamFloor: integer(row.deviceStreamFloor) }
       : {}),
     authority: authorityCutOf(row.authority, localpart, {
-      sources,
+      sources: [
+        ...owner.nodes,
+        ...(owner.retiredEdgeIncarnations ?? []).map((incarnation) => ({
+          node: owner.nodes[1].node,
+          incarnation,
+        })),
+      ],
       complete: true,
     }),
   };
@@ -312,6 +318,65 @@ function accountAuthOf(
     );
   }
   return view;
+}
+
+function committedAccountPrefix(
+  prefix: readonly LinkRecord[],
+  server: string,
+  after: number,
+) {
+  let previousCut = after;
+  const entries = prefix.map(function describeCommittedAccount(record) {
+    const payload = object(record.payload);
+    const body = object(object(payload.signed).body);
+    const localpart = accountLocalpart(text(body.localpart));
+    const cut = integer(body.sourceCut, 1);
+    if (
+      record.type !== 'account-auth' || record.version !== 1 ||
+      record.source !== 'home' || record.incarnation !== body.pairing ||
+      body.server !== server || body.kind !== 'account-auth' ||
+      record.stream !== 'auth:@' + localpart + ':' + server ||
+      integer(payload.after) !== previousCut
+    ) {
+      mismatch('committed account prefix differs from retained scope');
+    }
+    previousCut = cut;
+    return {
+      localpart,
+      cut,
+      revision: integer(body.revision, 1),
+      ownerRevision: integer(body.ownerRevision, 1),
+      grantRevision: integer(body.grantRevision, 1),
+    };
+  });
+  const terminal = entries.at(-1)!;
+  const last = prefix.at(-1)!;
+  return {
+    terminal,
+    async ready(conn: Conn): Promise<boolean> {
+      const [binding] = await conn.query(
+        "SELECT revision FROM facade_pairings WHERE id=? AND side='facade' AND state='paired'",
+        [last.incarnation],
+      );
+      if (Number(binding?.revision) !== terminal.grantRevision) return false;
+      const activation = await readOwnerScopeRevision(
+        conn,
+        last.incarnation,
+        last.stream,
+      );
+      return activation?.revision === terminal.ownerRevision;
+    },
+    result(record: LinkRecord) {
+      const { localpart, cut, revision } =
+        entries[record.sequence - prefix[0].sequence];
+      return {
+        localpart,
+        cut,
+        revision,
+        ...(record.hash === last.hash ? {} : { supersededBy: last.sequence }),
+      };
+    },
+  };
 }
 
 export async function exportAccountAuth(
@@ -417,12 +482,13 @@ export class AccountSnapshots {
   ): Promise<boolean> {
     const connection = await this.pairings.connection(pairing);
     const grant = connection.grant;
-    if (connection.state !== 'paired' || !grant) {
+    if (!grant) {
       mismatch('session authority requires paired home');
     }
     const context = connection.context, transcript = grant.body.transcript.body;
-    const record = await journal.next(context.node, stream);
-    if (!record) return false;
+    const stage = await journal.nextTenantStage(context.node, stream);
+    if (!stage) return false;
+    const { record } = stage;
     if (record.type !== 'account-auth' || record.version !== 1) {
       throw new LinkError('LINK_CAPABILITY_MISMATCH', 'not session authority');
     }
@@ -440,6 +506,40 @@ export class AccountSnapshots {
     ) {
       mismatch('session authority differs from enrolled source or scope');
     }
+    const tenant = await this.store.tenant(view.server);
+    const store = this.store;
+    async function projectSessionReceipt(application: {
+      result: unknown;
+      projectionRevision: number;
+    }) {
+      const result = object(application.result);
+      if (result.localpart !== view.localpart) {
+        mismatch('session receipt account differs');
+      }
+      await tenantChangesCommitted(
+        store,
+        view.server,
+        application.projectionRevision,
+        false,
+        'replica',
+        result.publicKeysChanged === true,
+      );
+      return { localpart: view.localpart };
+    }
+    const held = await readLinkApplication(tenant, context.node, record);
+    if (held) {
+      return await journal.finishTenantStage(
+        stage,
+        tenant,
+        held,
+        projectSessionReceipt,
+      );
+    }
+    if (connection.state !== 'paired') {
+      mismatch('session authority requires paired home');
+    }
+    const binding = await this.pairings.captureReplicaBinding(pairing);
+    const nativeCheck = binding.verificationCheck();
     let valid = false;
     try {
       valid = await crypto.subtle.verify(
@@ -469,7 +569,6 @@ export class AccountSnapshots {
         )
         ? await captureErasureCuts(this.store)
         : undefined;
-    const tenant = await this.store.tenant(view.server);
     const receipt = await commitLinkApplication(
       tenant,
       context.node,
@@ -491,6 +590,7 @@ export class AccountSnapshots {
       },
       {
         admit: async (conn) => {
+          conn.admit(nativeCheck);
           await requireControl(conn, view);
           const identity = await tenantAuthority(conn);
           if (
@@ -502,36 +602,86 @@ export class AccountSnapshots {
         legacyCapture: true,
       },
     );
-    const application = matchLinkApplication(
+    return await journal.finishTenantStage(
+      stage,
       tenant,
-      context.node,
-      record,
       receipt,
+      projectSessionReceipt,
     );
-    await tenantChangesCommitted(
-      this.store,
-      view.server,
-      application.projectionRevision,
-      false,
-      'replica',
-      application.result.publicKeysChanged,
-    );
-    return await journal.apply(context.node, stream, async (conn, current) => {
-      await check(conn);
-      if (current.hash !== record.hash) {
-        throw new LinkError(
-          'LINK_DIVERGED',
-          'session authority application raced',
-        );
-      }
-      return { localpart: view.localpart };
-    });
   }
 
   async apply(journal: Journal, stream: Stream): Promise<boolean> {
     const pending = await journal.pending('home', stream);
     const first = pending[0];
     if (!first) return false;
+    const store = this.store;
+    const self = this.tenant.serverName;
+    const db = await store.server();
+    const [scope] = await db.query(
+      'SELECT source_cut,pending_hash,pending_stage FROM facade_scopes WHERE incarnation=? AND scope=?',
+      [stream.incarnation, stream.stream],
+    );
+    async function projectAccountReceipt(application: {
+      result: unknown;
+      projectionRevision: number;
+    }) {
+      const result = object(application.result);
+      await tenantChangesCommitted(
+        store,
+        self,
+        application.projectionRevision,
+        result.inboxChanged === true,
+        'replica',
+        result.publicKeysChanged === true,
+      );
+    }
+    // This cut may be older than current ownership. Its committed application
+    // proves the exact terminal digest, not authority for a new snapshot.
+    const end = scope?.pending_hash
+      ? pending.findIndex((record) => record.hash === scope.pending_hash)
+      : pending.length - 1;
+    if (end < 0 || scope?.pending_stage != null) {
+      throw new LinkError(
+        'LINK_DIVERGED',
+        'pending auth snapshot is not retained',
+      );
+    }
+    if (scope?.pending_hash) {
+      const terminal = pending[end];
+      const tenant = await store.tenant(self);
+      const receipt = await readLinkApplication(tenant, 'home', terminal);
+      if (receipt) {
+        const after = Number(scope.source_cut);
+        const prefix = pending.slice(0, end + 1);
+        const held = committedAccountPrefix(prefix, self, after);
+        return await finishTenantPrefix(
+          {
+            db,
+            journal,
+            stream,
+            peer: 'home',
+            tenant,
+            prefix,
+            after,
+            cut: held.terminal.cut,
+            ready: held.ready,
+            result: held.result,
+          },
+          receipt,
+          async function projectCommittedAccount(application) {
+            const { localpart, cut, revision } = held.terminal;
+            const result = object(application.result);
+            if (
+              result.localpart !== localpart || result.cut !== cut ||
+              result.revision !== revision
+            ) {
+              mismatch('account receipt result differs from staged cut');
+            }
+            await projectAccountReceipt(application);
+          },
+        );
+      }
+    }
     const grant = await this.pairings.active();
     if (!this.owners) mismatch('account snapshots require facade ownership');
     const owner = await this.owners.ready();
@@ -541,7 +691,7 @@ export class AccountSnapshots {
         throw new LinkError('LINK_CAPABILITY_MISMATCH', 'not account auth');
       }
       const payload = object(record.payload), signed = object(payload.signed);
-      const view = accountAuthOf(signed.body, owner.nodes);
+      const view = accountAuthOf(signed.body, owner);
       if (
         view.server !== this.tenant.serverName ||
         view.server !== context.server || view.pairing !== context.id ||
@@ -574,22 +724,6 @@ export class AccountSnapshots {
       }
       return { record, view, after: integer(payload.after) };
     };
-    const db = await this.store.server();
-    const [scope] = await db.query(
-      'SELECT pending_hash FROM facade_scopes WHERE incarnation=? AND scope=?',
-      [context.id, stream.stream],
-    );
-    // An interrupted cross-file application resumes its originally admitted
-    // finite prefix, even if receipt continued while it was being installed.
-    const end = scope?.pending_hash
-      ? pending.findIndex((record) => record.hash === scope.pending_hash)
-      : pending.length - 1;
-    if (end < 0) {
-      throw new LinkError(
-        'LINK_DIVERGED',
-        'pending auth snapshot is not retained',
-      );
-    }
     let selected = await verify(first);
     const superseded: typeof selected[] = [];
     for (const candidate of pending.slice(1, end + 1)) {
@@ -610,6 +744,12 @@ export class AccountSnapshots {
       selected = next;
     }
     const { record, view } = selected;
+    if (scope?.pending_hash && scope.pending_hash !== record.hash) {
+      throw new LinkError(
+        'LINK_DIVERGED',
+        'auth snapshot differs from pending prefix',
+      );
+    }
     // Control and auth streams progress independently. Only authenticated old
     // snapshots can be retired; future snapshots wait for their control. Repeat
     // in each owning transaction so an asynchronous control advance cannot
@@ -630,34 +770,38 @@ export class AccountSnapshots {
       }
       return activation.revision === view.ownerRevision;
     };
-    return await applyReplicaScope({
-      db,
-      pairings: this.pairings,
-      self: this.tenant.serverName,
-      journal,
-      stream,
-      record,
-      scope: selectedScope,
-      after: superseded[0]?.after ?? selected.after,
-      cut: view.sourceCut,
-      superseded: superseded.map((entry) => ({
-        record: entry.record,
-        result: {
-          localpart: entry.view.localpart,
-          cut: entry.view.sourceCut,
-          revision: entry.view.revision,
-          supersededBy: record.sequence,
-        },
-      })),
-      ready: current,
-      apply: async () => {
-        const cuts = view.authority.facts.some((fact) =>
-            fact.kind === 'deactivate' && fact.erase
-          )
-          ? await captureErasureCuts(this.store)
-          : undefined;
-        const tenant = await this.store.tenant(view.server);
-        const receipt = await commitLinkApplication(
+    const tenant = await store.tenant(view.server);
+    return await applyTenantPrefix(
+      {
+        db,
+        tenant,
+        pairings: this.pairings,
+        self: this.tenant.serverName,
+        journal,
+        stream,
+        record,
+        scope: selectedScope,
+        after: superseded[0]?.after ?? selected.after,
+        cut: view.sourceCut,
+        superseded: superseded.map((entry) => ({
+          record: entry.record,
+          result: {
+            localpart: entry.view.localpart,
+            cut: entry.view.sourceCut,
+            revision: entry.view.revision,
+            supersededBy: record.sequence,
+          },
+        })),
+        ready: current,
+      },
+      async function commitAccountPrefix(admission) {
+        const cuts =
+          view.authority.facts.some((fact) =>
+              fact.kind === 'deactivate' && fact.erase
+            )
+            ? await captureErasureCuts(store)
+            : undefined;
+        return await commitLinkApplication(
           tenant,
           'home',
           record,
@@ -671,6 +815,7 @@ export class AccountSnapshots {
                 view,
                 record,
                 cuts,
+                owner.retiredEdgeIncarnations,
               );
             }
             return {
@@ -688,28 +833,21 @@ export class AccountSnapshots {
               },
             };
           },
+          {
+            admit: function admitAccountPrefix(conn) {
+              conn.admit(admission.nativeCheck);
+              return Promise.resolve();
+            },
+          },
         );
-        const application = matchLinkApplication(
-          tenant,
-          'home',
-          record,
-          receipt,
-        );
-        await tenantChangesCommitted(
-          this.store,
-          view.server,
-          application.projectionRevision,
-          application.result.inboxChanged,
-          'replica',
-          application.result.publicKeysChanged,
-        );
-        return {
-          localpart: view.localpart,
-          cut: view.sourceCut,
-          revision: view.revision,
-        };
       },
-    });
+      projectAccountReceipt,
+      {
+        localpart: view.localpart,
+        cut: view.sourceCut,
+        revision: view.revision,
+      },
+    );
   }
 }
 

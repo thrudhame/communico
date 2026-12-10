@@ -1,10 +1,12 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
+import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { capabilities } from '#engine/facade/capabilities.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
-import { Journal } from '#engine/facade/journal.ts';
+import { appendRecord, Journal } from '#engine/facade/journal.ts';
 import {
   exportOwnerControl,
+  type OwnerControl,
   OwnerControls,
   publicationIdentity,
 } from '#engine/facade/ownership.ts';
@@ -13,6 +15,8 @@ import {
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
   LinkError,
+  OWNER_CONTROL_CAPABILITY,
+  OWNER_REPLACEMENT_CAPABILITY,
 } from '#engine/facade/protocol.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { VerificationUnavailable } from '#engine/facade/signing-authority.ts';
@@ -21,9 +25,33 @@ import { historicalServerSchema } from './fixtures/server-schema-history.ts';
 import { historicalTenantSchema } from './fixtures/tenant-schema-history.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
+import {
+  allocateDeviceWire,
+  installDeviceStreamFloor,
+  retainDeviceWire,
+} from '#engine/tenant/device-stream.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
+import { rebaseRestoredDeviceStreams } from '#engine/tenant/changes.ts';
+import {
+  acceptsTenantAuthority,
+  tenantAuthority,
+} from '#engine/tenant/session-authority.ts';
+import { type App } from '#engine/app.ts';
+import { config, setConfigForTests } from '#engine/config.ts';
+import { startHttp } from './http-app.ts';
+import { fedCaller, remoteServer } from './http-federation.ts';
+import { loginUser } from '#engine/tenant/users.ts';
+import { updateDeviceName } from '#engine/tenant/devices.ts';
+import { deviceIdentity } from '#engine/tenant/txns.ts';
+import { validateUpload } from '#engine/tenant/e2ee.ts';
+import {
+  b64encodeStd,
+  exportPublicKeyRaw,
+  generateSigningKeypair,
+  signJson,
+} from '#engine/signing-primitives.js';
 
-async function fixture() {
+async function fixture(app?: App) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-ownership-' });
   const open = (name: string) =>
     openStore({
@@ -33,10 +61,12 @@ async function fixture() {
       maxopenfiles: 8,
       idleseconds: 300,
     }, { schemas: { server: serverSchema, tenant: tenantSchema } });
-  const home = await open('home');
-  let edge = await open('edge');
-  const tenant = await openTenant(home, 'logical.test', { create: true });
-  const node = await initializeNode(
+  const home = app?.store ?? await open('home');
+  let edgePath = 'edge';
+  let edge = await open(edgePath);
+  const tenant = app?.tenant ??
+    await openTenant(home, 'logical.test', { create: true });
+  let node = await initializeNode(
     await edge.server(),
     'logical.test',
     'edge_a',
@@ -104,13 +134,31 @@ async function fixture() {
       await (await journal()).receive('home', [record]);
       return record;
     },
-    async reenroll() {
+    async reenroll(replacement: boolean | 'legacy' = false) {
       await fp.retire(await hp.revoke(binding.id), 'a'.repeat(64));
+      if (replacement) {
+        await edge.close();
+        edgePath = replacement === 'legacy' ? 'edge' : 'fresh-' + binding.id;
+        edge = await open(edgePath);
+        node = await initializeNode(
+          await edge.server(),
+          'logical.test',
+          'edge_a',
+        );
+        fp = new Pairings(
+          await edge.server(),
+          node.signer(),
+          node.publicKey,
+          'b'.repeat(64),
+          node,
+        );
+      }
       binding = await enroll();
+      if (replacement) await enrolledTenant(edge, fp, 'logical.test', 'edge_a');
     },
     async reopen() {
       await edge.close();
-      edge = await open('edge');
+      edge = await open(edgePath);
       fp = new Pairings(
         await edge.server(),
         node.signer(),
@@ -135,7 +183,7 @@ async function fixture() {
       );
     },
     async close() {
-      await home.close();
+      if (!app) await home.close();
       await edge.close();
       await Deno.remove(dir, { recursive: true });
     },
@@ -533,6 +581,579 @@ Deno.test('re-enrollment fences old ownership control and preserves independent 
     await assertRejects(() => publicationIdentity(server, 'other'), LinkError);
   } finally {
     await f.close();
+  }
+});
+
+Deno.test('home selects fresh facade ownership only after retirement', async function testFreshFacadeOwnerControl() {
+  const f = await fixture();
+  try {
+    const old = await f.receive();
+    await (await f.owner()).apply(await f.journal(), old);
+    const home = await f.home.tenant('logical.test');
+    const identity = await home.tx(tenantAuthority);
+    assert(identity);
+    await assertRejects(
+      () =>
+        f.hp.create({
+          node: 'edge_a',
+          url: 'https://facade.test',
+          facadePin: 'b'.repeat(64),
+          expires: Date.now() + 60000,
+          required: [...LINK_CAPABILITIES],
+        }),
+      LinkError,
+      'node already has a pairing',
+    );
+    await f.reenroll(true);
+    const fresh = await f.emit().catch((cause) => {
+      throw new Error('home must install control for the fresh facade', {
+        cause,
+      });
+    });
+    const oldReader = await f.journal(
+      LINK_SUPPORTED.filter((cap) =>
+        cap.type !== 'owner-control' || cap.version === 1
+      ),
+    );
+    await assertRejects(
+      () => oldReader.receive('home', [fresh]),
+      LinkError,
+      'unsupported record type',
+    );
+    assertEquals(
+      (await oldReader.heads('home', 'in', fresh)).received.sequence,
+      0,
+    );
+    assertEquals(await f.receive(), fresh);
+    await (await f.owner()).apply(await f.journal(), fresh);
+    const [, author] = (await (await f.owner()).ready()).nodes;
+    assert(author.incarnation !== identity.edgeIncarnation);
+    assertEquals(await home.tx(tenantAuthority), {
+      ...identity,
+      edgeIncarnation: author.incarnation,
+    });
+    await f.reopen();
+    assertEquals(await f.emit(), fresh);
+    assertEquals((await (await f.owner()).ready()).pairing, fresh.incarnation);
+    await assertRejects(
+      () => exportOwnerControl(f.home, f.tenant, f.hp, old.incarnation),
+      LinkError,
+      'ownership export requires paired home',
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+async function signedDualReaderControl(f: Awaited<ReturnType<typeof fixture>>) {
+  const grant = await f.pairings().active();
+  const edge = grant.body.transcript.body;
+  const home = await publicationIdentity(await f.home.server(), 'home');
+  const body: OwnerControl = {
+    kind: 'owner-control',
+    server: f.tenant.serverName,
+    pairing: edge.context.id,
+    revision: 1,
+    grantRevision: grant.body.revision,
+    policy: 'first-ingress',
+    collision: 'home-wins',
+    nodes: [
+      {
+        node: 'home',
+        incarnation: home.incarnation,
+        lane: { offset: 1, stride: 2 },
+      },
+      {
+        node: edge.context.node,
+        incarnation: edge.incarnation,
+        lane: { offset: 3, stride: 2, last: 5 },
+      },
+    ],
+    required: [OWNER_CONTROL_CAPABILITY, OWNER_REPLACEMENT_CAPABILITY],
+  };
+  return { body, signature: await f.tenant.signer().sign(canonicalJson(body)) };
+}
+
+Deno.test('home refuses to publish a bounded owner control on v1', async function testBoundedOwnerPublication() {
+  const f = await fixture();
+  try {
+    const signed = await signedDualReaderControl(f);
+    const server = await f.home.server();
+    const digest = createHash('sha256').update(canonicalJson(signed.body))
+      .digest('hex');
+    await server.execute('INSERT INTO facade_owner_controls VALUES(?,?,?,?)', [
+      signed.body.pairing,
+      1,
+      digest,
+      canonicalJson(signed),
+    ]);
+    await assertRejects(
+      f.emit,
+      LinkError,
+      'ownership record differs from signed reader',
+    );
+    const journal = new Journal(server, LINK_SUPPORTED);
+    const heads = await journal.heads('edge_a', 'out', {
+      source: 'home',
+      incarnation: signed.body.pairing,
+      stream: 'owner-control',
+    });
+    assertEquals(heads.received.sequence, 0);
+    assertEquals(
+      await (await f.home.tenant(f.tenant.serverName)).tx(tenantAuthority),
+      null,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('facade refuses to activate a bounded owner control on v1', async function testBoundedOwnerActivation() {
+  const f = await fixture();
+  try {
+    const signed = await signedDualReaderControl(f);
+    const record = await f.changed(signed, 'dual-reader-owner-control');
+    const journal = await f.journal();
+    await journal.receive('home', [record]);
+    const owner = await f.owner();
+    await assertRejects(
+      () => owner.apply(journal, record),
+      LinkError,
+      'ownership record differs from signed reader',
+    );
+    assertEquals(
+      await (await f.edge().tenant(f.tenant.serverName)).tx(tenantAuthority),
+      null,
+    );
+    assertEquals(
+      (await journal.heads('home', 'in', record)).applied.sequence,
+      0,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('owner control already published by main is retried without adding history', async function testLegacyOwnerControlRetry() {
+  const f = await fixture();
+  const db = await f.home.tenant(f.tenant.serverName);
+  const open = f.home.tenant.bind(f.home);
+  try {
+    // The predecessor published on the server, but never installed on the
+    // home tenant and so could not launch its even-lane allocator.
+    f.home.tenant = async function failOwnerInstall(...args) {
+      const db = await open(...args);
+      return {
+        ...db,
+        tx: (fn, options) =>
+          options?.readOnly
+            ? db.tx(fn, options)
+            : Promise.reject(new Error('stop before tenant install')),
+      };
+    };
+    await assertRejects(f.emit, Error, 'stop before tenant install');
+    f.home.tenant = open;
+    assertEquals(await db.tx(tenantAuthority), null);
+    await f.reenroll(true);
+    const grant = await f.pairings().active();
+    const pairing = grant.body.transcript.body.context.id;
+    const server = await f.home.server();
+    const home = await publicationIdentity(server, 'home');
+    const node = grant.body.transcript.body;
+    // Exact origin/main body and atomic publication, interrupted before the
+    // tenant install. The old record must be reused, never reconstructed.
+    const body = {
+      kind: 'owner-control',
+      server: f.tenant.serverName,
+      pairing,
+      revision: 1,
+      grantRevision: grant.body.revision,
+      policy: 'first-ingress',
+      collision: 'home-wins',
+      nodes: [
+        {
+          node: 'home',
+          incarnation: home.incarnation,
+          lane: { offset: 1, stride: 2 },
+        },
+        {
+          node: node.context.node,
+          incarnation: node.incarnation,
+          lane: { offset: 2, stride: 2 },
+        },
+      ],
+      required: [OWNER_CONTROL_CAPABILITY],
+    };
+    const signed = {
+      body,
+      signature: await f.tenant.signer().sign(canonicalJson(body)),
+    };
+    const digest = createHash('sha256').update(canonicalJson(body)).digest(
+      'hex',
+    );
+    const record = await server.tx(async function publishLegacyControl(conn) {
+      await conn.execute('INSERT INTO facade_owner_controls VALUES(?,?,?,?)', [
+        pairing,
+        1,
+        digest,
+        canonicalJson(signed),
+      ]);
+      await conn.execute('INSERT INTO facade_owner_activation VALUES(?,?,?)', [
+        pairing,
+        1,
+        digest,
+      ]);
+      return await appendRecord(conn, node.context.node, {
+        source: 'home',
+        incarnation: pairing,
+        stream: 'owner-control',
+        type: 'owner-control',
+        version: 1,
+        operationId: `owner-control:${pairing}:1`,
+        payload: signed,
+      });
+    });
+    const retried = await f.receive().catch(function legacyRetryFailure(cause) {
+      throw new Error('legacy control retry must finish tenant activation', {
+        cause,
+      });
+    });
+    assertEquals(retried, record);
+    assertEquals(
+      (await db.tx(tenantAuthority))?.edgeIncarnation,
+      node.incarnation,
+    );
+    await (await f.owner()).apply(await f.journal(), retried);
+    await f.reopen();
+    assertEquals(await f.emit(), record);
+  } finally {
+    f.home.tenant = open;
+    await f.close();
+  }
+});
+
+Deno.test('home does not publish an owner control that its tenant would refuse', async function testLegacyWriterReenrollmentAdmission() {
+  const f = await fixture();
+  try {
+    const old = await f.receive();
+    await (await f.owner()).apply(await f.journal(), old);
+    await f.reenroll(true);
+    const fresh = await f.receive();
+    const owner = await f.owner();
+    assertEquals(await owner.apply(await f.journal(), fresh), true);
+    const [, successor] = (await owner.ready()).nodes;
+    assert(successor.lane.last !== undefined);
+    const tenant = await f.home.tenant(f.tenant.serverName);
+    const held = await tenant.tx(tenantAuthority);
+    assertEquals(held?.edgeIncarnation, successor.incarnation);
+
+    await f.reenroll('legacy');
+    const grant = await f.pairings().active();
+    const journal = new Journal(await f.home.server(), LINK_SUPPORTED);
+    const legacyStream = {
+      source: 'home',
+      incarnation: grant.body.transcript.body.context.id,
+      stream: 'owner-control',
+    };
+    await assertRejects(f.emit, MatrixError, 'operation owner unavailable');
+    assertEquals(
+      (await journal.heads('edge_a', 'out', legacyStream)).received.sequence,
+      0,
+      'a control rejected by the tenant must not enter the outbound stream',
+    );
+    assertEquals(await tenant.tx(tenantAuthority), held);
+
+    await f.reenroll(true);
+    const accepted = await f.receive();
+    const replacement = await f.owner();
+    assertEquals(await replacement.apply(await f.journal(), accepted), true);
+    const active = await replacement.ready();
+    assertEquals(active.pairing, accepted.incarnation);
+    assertEquals(
+      (await tenant.tx(tenantAuthority))?.edgeIncarnation,
+      active.nodes[1].incarnation,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('tenant authority admits an exact retry or a proved same-slot home replacement', function testAcceptsTenantAuthority() {
+  const held = {
+    node: 'home',
+    incarnation: 'home-incarnation',
+    homeIncarnation: 'home-incarnation',
+    edgeNode: 'edge_a',
+    edgeIncarnation: 'old',
+  };
+  const next = { ...held, edgeIncarnation: 'new' };
+  const retired = new Set(['old']);
+  assert(acceptsTenantAuthority(null, held));
+  assert(acceptsTenantAuthority(held, { ...held }));
+  assert(!acceptsTenantAuthority(held, next));
+  assert(!acceptsTenantAuthority(held, next, new Set(['unrelated'])));
+  assert(acceptsTenantAuthority(held, next, retired));
+  assert(!acceptsTenantAuthority(held, { ...next, edgeNode: 'b' }, retired));
+  assert(!acceptsTenantAuthority(held, { ...next, node: 'edge_a' }, retired));
+  assert(!acceptsTenantAuthority(held, { ...next, incarnation: 'h' }, retired));
+  assert(
+    !acceptsTenantAuthority(held, { ...next, homeIncarnation: 'h' }, retired),
+  );
+});
+
+Deno.test('fresh facade wire issuance never reuses an unreplicated predecessor ID', async function testFreshFacadeWireIssuance() {
+  const f = await fixture();
+  try {
+    const issue = async function issueWire(operation: string) {
+      const record = await f.receive();
+      const owner = await f.owner();
+      await owner.apply(await f.journal(), record);
+      const [, author] = (await owner.ready()).nodes;
+      const tenant = await f.edge().tenant('logical.test');
+      return await tenant.tx(async (conn) => {
+        // Same unchanged complete home account floor at both facades: the
+        // predecessor's private publication has not been sent to home.
+        await installDeviceStreamFloor(conn, 'alice', 0);
+        const wire = await allocateDeviceWire(conn, 'alice', 0);
+        assert(wire && wire !== 'held');
+        await retainDeviceWire(
+          conn,
+          'alice',
+          operation,
+          author.node,
+          author.incarnation,
+          wire,
+        );
+        return { wire, incarnation: author.incarnation, record };
+      });
+    };
+    const old = await issue('old-operation');
+    await f.reenroll(true);
+    const fresh = await issue('fresh-operation');
+    assert(old.incarnation !== fresh.incarnation);
+    await f.reopen();
+    assertEquals(
+      await f.emit(),
+      fresh.record,
+      'enrollment retry changed ID range',
+    );
+    assert(
+      fresh.wire.streamId !== old.wire.streamId,
+      'fresh facade wire issuance reused the predecessor stream ID',
+    );
+    const home = await f.home.tenant('logical.test');
+    const lane = (await (await f.owner()).ready()).nodes[1].lane;
+    assert(lane.last !== undefined);
+    assertEquals(fresh.wire.streamId, lane.offset);
+    assertEquals(
+      await home.tx((conn) =>
+        allocateDeviceWire(conn, 'alice', lane.offset - 1)
+      ),
+      {
+        streamId: lane.last + 2,
+        prevIds: [],
+      },
+    );
+    await f.reenroll();
+    const sameStore = await f.receive();
+    const owner = await f.owner();
+    await owner.apply(await f.journal(), sameStore);
+    assertEquals((await owner.ready()).nodes[1].lane, lane);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('a restored bounded lane holds reset notifications and cannot reuse its tail', async function testRestoredBoundedLane() {
+  const f = await fixture();
+  try {
+    await f.emit();
+    await f.reenroll(true);
+    const record = await f.receive();
+    const owner = await f.owner();
+    await owner.apply(await f.journal(), record);
+    const edge = f.edge();
+    const db = await edge.tenant(f.tenant.serverName);
+    const tenant = await enrolledTenant(
+      edge,
+      f.pairings(),
+      f.tenant.serverName,
+      'edge_a',
+    );
+    await tenant.tx((tx) => tx.users.insert('alice', 'Alice'));
+    await db.tx(async (conn) => {
+      await installDeviceStreamFloor(conn, 'alice', 0);
+      await installDeviceStreamFloor(conn, 'later', 0);
+      assert(await allocateDeviceWire(conn, 'later', 0) !== 'held');
+    });
+    const report = await db.tx(rebaseRestoredDeviceStreams).catch(
+      function rejectedRestore(cause) {
+        throw new Error(
+          'bounded restore must retain the reset without issuing a wire',
+          { cause },
+        );
+      },
+    );
+    assertEquals(report.users, 1);
+    await f.reopen();
+    const reopened = await f.edge().tenant(f.tenant.serverName);
+    assertEquals(
+      await reopened.tx((conn) => allocateDeviceWire(conn, 'later', 0)),
+      'held',
+    );
+    const [reset] = await reopened.query(
+      "SELECT stream_id,payload FROM e2ee_changes WHERE localpart='alice'",
+    );
+    assertEquals(reset.stream_id, 0);
+    assertEquals(JSON.parse(String(reset.payload)), {
+      kind: 'restore_reset',
+      device_id: '',
+      deleted: true,
+      wirePending: true,
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('fresh wire reservation survives signing failure and retirement', async function testBurnUnpublishedDeviceWireRange() {
+  const f = await fixture();
+  try {
+    await f.emit();
+    await f.reenroll(true);
+    const signer = f.tenant.signer;
+    const original = signer.call(f.tenant);
+    const rollback = new Error('stop before publishing owner control');
+    f.tenant.signer = () => ({
+      ...original,
+      sign: () => Promise.reject(rollback),
+    });
+    try {
+      await assertRejects(f.emit, Error, rollback.message);
+    } finally {
+      f.tenant.signer = signer;
+    }
+    const home = await f.home.tenant('logical.test');
+    const [burned] = await home.query(
+      'SELECT first_id,last_id FROM device_wire_ranges',
+    );
+    assert(burned, 'the range must be durable before signing');
+    await f.reenroll(true);
+    const record = await f.receive();
+    const owner = await f.owner();
+    await owner.apply(await f.journal(), record);
+    const successor = (await owner.ready()).nodes[1].lane;
+    assert(successor.offset > Number(burned.last_id));
+    assertEquals(
+      await home.tx((conn) =>
+        allocateDeviceWire(conn, 'alice', Number(burned.first_id) - 1)
+      ),
+      {
+        streamId: successor.last! + 2,
+        prevIds: [],
+      },
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('federation device checkpoints track the active frontier and key query survives exhausted wire IDs', async function testFederationDeviceCheckpoint() {
+  setConfigForTests({ server: { name: 'logical.test' } });
+  let http: Awaited<ReturnType<typeof startHttp>> | undefined;
+  try {
+    http = await startHttp();
+    const f = await fixture(http.app);
+    try {
+      await f.emit();
+      const { user_id: user } = await http.registerTestUser('alice', 'pw');
+      const pair = await generateSigningKeypair() as CryptoKeyPair;
+      const id = b64encodeStd(await exportPublicKeyRaw(pair.publicKey));
+      await loginUser(f.tenant, {
+        localpart: 'alice',
+        password: 'pw',
+        deviceId: id,
+        refresh: false,
+      });
+      const device = await deviceIdentity(f.tenant, 'alice', id);
+      assert(device);
+      await f.tenant.tx(async function uploadTestDevice(tx) {
+        const keys = await signJson(
+          {
+            user_id: user,
+            device_id: id,
+            algorithms: [],
+            keys: { ['ed25519:' + id]: id },
+          },
+          user,
+          'ed25519:' + id,
+          pair.privateKey,
+        );
+        await tx.e2ee.upload(
+          device,
+          validateUpload({ device_keys: keys }, user, id, config().e2ee),
+        );
+      });
+      const fed = fedCaller(http.matrix, await remoteServer());
+      const devices = () =>
+        fed(
+          'GET',
+          '/_matrix/federation/v1/user/devices/' + encodeURIComponent(user),
+        );
+      const rename = (name: string) =>
+        updateDeviceName(f.tenant, 'alice', id, name);
+      await rename('A');
+      const a = await devices();
+      assertEquals(a.status, 200);
+      assertEquals(await devices(), a);
+      await rename('B');
+      const b = await devices();
+      assertEquals(b.status, 200);
+      await rename('A');
+      const back = await devices();
+      assertEquals(back.status, 200);
+      assertEquals(back.body.devices, a.body.devices);
+      assertEquals(
+        new Set([a.body.stream_id, b.body.stream_id, back.body.stream_id]).size,
+        3,
+      );
+      const db = await f.home.tenant('logical.test');
+      await db.execute(
+        'UPDATE user_device_stream SET value=? WHERE localpart=?',
+        [Number.MAX_SAFE_INTEGER, 'alice'],
+      );
+      assertEquals(
+        await devices(),
+        back,
+        'the unchanged active checkpoint needs no new ID',
+      );
+      await rename('C');
+      assertEquals((await devices()).status, 503);
+      const query = await fed(
+        'POST',
+        '/_matrix/federation/v1/user/keys/query',
+        { device_keys: { [user]: [] } },
+      );
+      assertEquals(query.status, 200);
+      const keys = query.body.device_keys as Record<
+        string,
+        Record<string, { unsigned: { device_display_name: string } }>
+      >;
+      assertEquals(keys[user][id].unsigned.device_display_name, 'C');
+      const [held] = await db.query(
+        "SELECT payload FROM e2ee_changes WHERE localpart=? AND stream_id=0 AND json_extract(payload,'$.wirePending')=1 ORDER BY pos DESC LIMIT 1",
+        ['alice'],
+      );
+      assertEquals(JSON.parse(String(held.payload)).device_display_name, 'C');
+    } finally {
+      await f.close();
+    }
+  } finally {
+    try {
+      await http?.close();
+    } finally {
+      setConfigForTests({});
+    }
   }
 });
 

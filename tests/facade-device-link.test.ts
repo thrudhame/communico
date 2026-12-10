@@ -20,10 +20,12 @@ import {
   startPublicExports,
 } from '#engine/facade/public.ts';
 import { bounded } from './helpers/server-process.ts';
+import { watchdog } from './support/ordering.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
+  LinkError,
   recordHash,
 } from '#engine/facade/protocol.ts';
 import { openTenant } from '#engine/tenant/index.ts';
@@ -820,6 +822,218 @@ Deno.test('complete-view checkpoints: snapshot rollback leaves allocator frontie
     );
     assertEquals(await db.query('SELECT * FROM device_stream_checkpoints'), []);
   } finally {
+    await f.close();
+  }
+});
+
+Deno.test('key export cannot report an empty cut after signed retirement', async function testPinnedEmptyKeyExport() {
+  const f = await fixture();
+  const tenant = f.home.tenant.bind(f.home);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let settled: Promise<void> | undefined;
+  try {
+    const exportSignatures = () => f.hs.exportSignatures('alice', f.bundle.id);
+    assertEquals(await exportSignatures(), []);
+    f.home.tenant = async function holdKeyCapture(...args) {
+      const db = await tenant(...args);
+      return {
+        ...db,
+        async tx(action, options) {
+          const result = await db.tx(action, options);
+          entered.resolve();
+          await release.promise;
+          return result;
+        },
+      };
+    };
+    const pending = exportSignatures();
+    settled = pending.then(() => {}, () => {});
+    await watchdog(
+      Promise.race([
+        entered.promise,
+        pending.then(() => {
+          throw new Error('export settled before capturing keys');
+        }),
+      ]),
+      'key export capture',
+    );
+    f.home.tenant = tenant;
+    const db = await f.home.server();
+    await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
+    const records = await db.query('SELECT * FROM facade_records');
+    release.resolve();
+    await watchdog(
+      assertRejects(
+        () => pending,
+        LinkError,
+        'device exchange grant changed',
+        'retired key export must not report idle',
+      ),
+      'retired key export',
+    );
+    assertEquals(await db.query('SELECT * FROM facade_records'), records);
+  } finally {
+    f.home.tenant = tenant;
+    release.resolve();
+    try {
+      if (settled) await watchdog(settled, 'key export drain');
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+Deno.test('public replica export cannot report an unchanged cut after signed retirement', async function testPinnedPublicExport() {
+  const f = await fixture();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const tx = f.ht.tx.bind(f.ht);
+  let settled: Promise<void> | undefined;
+  function exportAlice() {
+    return exportPublicReplica(f.home, f.ht, 'alice', 'edge_a', f.bundle.id);
+  }
+  try {
+    const db = await f.home.server();
+    const selection = await Pairings.captureHomeExportBinding(
+      db,
+      'edge_a',
+      f.bundle.id,
+    );
+    assertEquals(selection.inbound.peer, 'edge_a');
+    await assertRejects(
+      () => Pairings.captureHomeExportBinding(db, 'other_edge', f.bundle.id),
+      Error,
+      'active pairing',
+    );
+    const initial = await exportAlice();
+    assert(initial);
+    assertEquals(await exportAlice(), null);
+    f.ht.tx = function holdPublicCapture(action, options) {
+      return tx(action, options).then(async function holdCapturedCut(value) {
+        entered.resolve();
+        await release.promise;
+        return value;
+      });
+    };
+    const pending = exportAlice();
+    settled = pending.then(() => {}, () => {});
+    await watchdog(
+      Promise.race([
+        entered.promise,
+        pending.then(function earlyExport() {
+          throw new Error('export settled before capturing public state');
+        }),
+      ]),
+      'public export capture',
+    );
+    f.ht.tx = tx;
+    await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
+    release.resolve();
+    const retired = await watchdog(
+      assertRejects(
+        () => pending,
+        Error,
+        undefined,
+        'retired export must not report unchanged',
+      ),
+      'retired public export',
+    );
+    assert('code' in retired && 'status' in retired);
+    assertEquals([retired.code, retired.status], ['LINK_UNAVAILABLE', 503]);
+    await assertRejects(
+      () => Pairings.captureHomeExportBinding(db, 'edge_a', f.bundle.id),
+      Error,
+      'active pairing',
+    );
+    const journal = new Journal(db, LINK_SUPPORTED);
+    assertEquals(
+      (await journal.heads('edge_a', 'out', initial)).received.hash,
+      initial.hash,
+    );
+  } finally {
+    f.ht.tx = tx;
+    release.resolve();
+    try {
+      if (settled) await watchdog(settled, 'public export drain');
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+Deno.test('public replica: exact public effect finishes after signed retirement', async function testPublicCutCompletion() {
+  const f = await fixture();
+  let cold: Store | undefined;
+  try {
+    const record = await exportPublicReplica(
+      f.home,
+      f.ht,
+      'alice',
+      'edge_a',
+      f.bundle.id,
+    );
+    assert(record);
+    await f.ej.receive('home', [record]);
+    const replicas = new PublicReplicas(f.edge, f.et, f.fp);
+    const applyStaged = f.ej.applyStaged.bind(f.ej);
+    f.ej.applyStaged = function losePublicAck() {
+      return Promise.reject(new Error('lost public ACK after tenant commit'));
+    };
+    await assertRejects(
+      () => replicas.apply(f.ej, record),
+      Error,
+      'lost public ACK after tenant commit',
+    );
+    f.ej.applyStaged = applyStaged;
+    const tenant = await f.edge.tenant('logical.test');
+    const accounts =
+      "SELECT * FROM public_user_replicas WHERE localpart='alice'";
+    const snapshots = await tenant.query(accounts);
+    assertEquals(snapshots.length, 1);
+    await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
+    await f.edge.close();
+    cold = await f.open('edge');
+    const server = await cold.server();
+    const journal = new Journal(server, LINK_SUPPORTED);
+    const pairings = new Pairings(
+      server,
+      f.node.signer(),
+      f.node.publicKey,
+      'b'.repeat(64),
+      f.node,
+    );
+    const receiver = new PublicReplicas(
+      cold,
+      await openTenant(cold, 'logical.test'),
+      pairings,
+    );
+    assertEquals(
+      (await journal.heads('home', 'in', record)).applied.sequence,
+      0,
+    );
+    try {
+      assertEquals(await receiver.apply(journal, record), true);
+    } catch (cause) {
+      throw new Error('the exact public receipt must finish', { cause });
+    }
+    assertEquals(
+      (await journal.heads('home', 'in', record)).applied.hash,
+      record.hash,
+    );
+    assertEquals(
+      await (await cold.tenant('logical.test')).query(accounts),
+      snapshots,
+    );
+    assertEquals(
+      await server.query(
+        'SELECT ready,pending_hash FROM facade_scopes WHERE incarnation=? AND scope=?',
+        [record.incarnation, record.stream],
+      ),
+      [{ ready: 0, pending_hash: null }],
+    );
+  } finally {
+    await cold?.close();
     await f.close();
   }
 });

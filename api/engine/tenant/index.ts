@@ -38,6 +38,10 @@ import {
   tenantChangesCommitted,
 } from '#engine/tenant/hooks.ts';
 import * as filters from '#engine/tenant/filters.ts';
+import {
+  commitLinkApplication,
+  type LinkApplicationIdentity,
+} from '#engine/tenant/link-applications.ts';
 import * as media from '#engine/tenant/media.ts';
 import * as pushers from '#engine/tenant/pushers.ts';
 import * as pushrules from '#engine/tenant/pushrules.ts';
@@ -125,6 +129,11 @@ export type Tenant = {
     fn: (tenant: TenantTx) => Promise<T>,
     options?: TenantTransactionOptions,
   ): Promise<T>;
+  commitReplicaApplication<T>(
+    peer: string,
+    record: LinkApplicationIdentity,
+    apply: (tenant: TenantTx) => Promise<T>,
+  ): Promise<void>;
 };
 
 type IdentityRow = {
@@ -1263,8 +1272,54 @@ export async function openTenant(
     serverName,
     await pendingTenantProjection(db),
   );
+  async function prepareIngress() {
+    const ingress = options.ingress;
+    return ingress &&
+      ('prepare' in ingress ? await ingress.prepare() : ingress);
+  }
+
+  async function runTenantAttempt<T>(
+    conn: Conn,
+    ingress: Awaited<ReturnType<typeof prepareIngress>>,
+    fn: (tenant: TenantTx) => Promise<T>,
+  ) {
+    let changed = false;
+    let projectionChanged = false;
+    const result = await fn(bind(conn, serverName, () => {
+      changed = true;
+    }, () => {
+      projectionChanged = true;
+    }, ingress));
+    const projectionRevision = projectionChanged
+      ? await recordTenantProjection(conn)
+      : 0;
+    return { result, changed, projectionRevision };
+  }
+
+  async function commitReplicaApplication<T>(
+    peer: string,
+    record: LinkApplicationIdentity,
+    apply: (tenant: TenantTx) => Promise<T>,
+  ) {
+    const ingress = await prepareIngress();
+    await commitLinkApplication(
+      db,
+      peer,
+      record,
+      async function applyInTenant(conn) {
+        const { result, changed, projectionRevision } = await runTenantAttempt(
+          conn,
+          ingress,
+          apply,
+        );
+        return { result: { result, changed }, projectionRevision };
+      },
+    );
+  }
+
   return {
     ingress: options.ingress,
+    commitReplicaApplication,
     serverName,
     nativeName: String(row.native_name),
     keyId: 'ed25519:' + String(row.key_id),
@@ -1286,24 +1341,9 @@ export async function openTenant(
     tx: async (fn, transaction) => {
       // Authority capture can consult other owners; it must precede Db
       // admission. The prepared capability revalidates against the attempt.
-      const ingress = options.ingress &&
-        ('prepare' in options.ingress
-          ? await options.ingress.prepare()
-          : options.ingress);
+      const ingress = await prepareIngress();
       const { result, changed, projectionRevision } = await db.tx(
-        async (conn) => {
-          let changed = false;
-          let projectionChanged = false;
-          const result = await fn(bind(conn, serverName, () => {
-            changed = true;
-          }, () => {
-            projectionChanged = true;
-          }, ingress));
-          const projectionRevision = projectionChanged
-            ? await recordTenantProjection(conn)
-            : 0;
-          return { result, changed, projectionRevision };
-        },
+        (conn) => runTenantAttempt(conn, ingress, fn),
         transaction,
       );
       await tenantChangesCommitted(

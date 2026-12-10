@@ -5,6 +5,7 @@ import { openRoom, type Room } from '#engine/room/index.ts';
 import {
   exportReplicaRoom,
   importReplicaRoom,
+  projectRoomReplica,
   type ReplicaRoom,
 } from '#engine/room/replica.ts';
 import type { Store } from '#engine/store/index.ts';
@@ -13,7 +14,9 @@ import { domainOf } from '#engine/ids.ts';
 import { onProjected } from '#engine/server/project.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import type { Grant, Pairings } from './pairing.ts';
-import { applyReplicaScope } from './scopes.ts';
+import { applyExactRoomScope } from './scopes.ts';
+import { withProjectionLock } from '#engine/server/project.ts';
+import { readRoomReplicaApplication } from '#engine/room/replica-applications.ts';
 import { requireSelectionReady } from './domain-control.ts';
 import {
   integer,
@@ -294,13 +297,20 @@ export class RoomReplicas {
     const manifest = manifestOf(payload.manifest);
     const scope = 'room:' + manifest.roomId;
     const { store, keys, self } = this;
-    return await applyReplicaScope({
+    return await applyExactRoomScope({
       db: await this.store.server(),
       pairings: this.pairings,
       self: this.self,
       journal,
       stream,
       record,
+      peer,
+      roomId: manifest.roomId,
+      // Publication and drop share this lifecycle turn. Import and projection
+      // run outside it; only capture of the generation and stage insert pair.
+      withLifecycle: function withRoomReplicaLifecycle(operation) {
+        return withProjectionLock(store, operation);
+      },
       scope,
       after: manifest.after,
       cut: manifest.cut,
@@ -347,15 +357,22 @@ export class RoomReplicas {
           );
         }
         : undefined,
-      apply: async function applyRoomReplica(admission) {
-        await importReplicaRoom(store, manifest, {
+      readOwner: function readApplication(attempt) {
+        return readRoomReplicaApplication(store, manifest.roomId, attempt);
+      },
+      projectOwner: function projectApplication(receipt) {
+        return projectRoomReplica(store, self, receipt.projection);
+      },
+      applyOwner: async function applyRoomReplica(admission, attempt) {
+        const outcome = await importReplicaRoom(store, manifest, {
           self,
           keys,
           signatureUnion: record.version === 2,
           home: !connection,
           admit: admission.nativeCheck,
+          attempt,
         });
-        return { roomId: manifest.roomId, cut: manifest.cut };
+        return outcome && 'result' in outcome ? outcome : undefined;
       },
     });
   }

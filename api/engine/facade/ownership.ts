@@ -3,7 +3,10 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { VerificationUnavailable } from './signing-authority.ts';
+import {
+  verificationFence,
+  VerificationUnavailable,
+} from './signing-authority.ts';
 import {
   importPublicKeyFromRaw,
   matrixBase64,
@@ -11,7 +14,18 @@ import {
 import type { Conn, Database } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
-import { activateTenantAuthority } from '#engine/tenant/session-authority.ts';
+import {
+  acceptsTenantAuthority,
+  activateTenantAuthority,
+  ownerUnavailable,
+  tenantAuthority,
+} from '#engine/tenant/session-authority.ts';
+import {
+  type DeviceLane,
+  installDeviceWireLane,
+  installedDeviceWireLane,
+  reserveDeviceWireLane,
+} from '#engine/tenant/device-stream.ts';
 import { domainOf } from '#engine/ids.ts';
 import { withRemoteSigningStates } from '#engine/server/remote-devices.ts';
 import {
@@ -28,6 +42,7 @@ import {
   negotiate,
   object,
   OWNER_CONTROL_CAPABILITY,
+  OWNER_REPLACEMENT_CAPABILITY,
   type Stream,
   text,
 } from './protocol.ts';
@@ -48,8 +63,9 @@ export type OwnerControl = {
   nodes: {
     node: string;
     incarnation: string;
-    lane: { offset: number; stride: number };
+    lane: DeviceLane;
   }[];
+  retiredEdgeIncarnations?: string[];
   required: { type: string; version: number }[];
 };
 
@@ -124,6 +140,52 @@ export async function publicationIdentity(
   });
 }
 
+function deviceLaneOf(raw: unknown, index: number): DeviceLane {
+  const lane = object(raw);
+  const offset = integer(lane.offset, 1);
+  const stride = integer(lane.stride, 1);
+  const last = Object.hasOwn(lane, 'last')
+    ? integer(lane.last, offset)
+    : undefined;
+  if (
+    stride !== 2 ||
+    (last === undefined
+      ? offset !== index + 1
+      : index !== 1 || offset % 2 !== 1 || last % 2 !== 1)
+  ) {
+    throw new LinkError(
+      'LINK_BAD_RECORD',
+      'invalid disjoint device-stream lane',
+      400,
+    );
+  }
+  return { offset, stride, ...(last === undefined ? {} : { last }) };
+}
+
+function ownerControlReader(
+  nodes: OwnerControl['nodes'],
+  retired?: OwnerControl['retiredEdgeIncarnations'],
+) {
+  return retired || nodes[1].lane.last !== undefined
+    ? OWNER_REPLACEMENT_CAPABILITY
+    : OWNER_CONTROL_CAPABILITY;
+}
+
+function requireOwnerControlReader(body: OwnerControl, version: number) {
+  const reader = ownerControlReader(body.nodes, body.retiredEdgeIncarnations);
+  if (
+    version !== reader.version ||
+    !body.required.some(function advertisesOwnerReader(item) {
+      return item.type === reader.type && item.version === version;
+    })
+  ) {
+    throw new LinkError(
+      'LINK_CAPABILITY_MISMATCH',
+      'ownership record differs from signed reader',
+    );
+  }
+}
+
 function controlOf(raw: unknown): OwnerControl {
   const row = object(raw);
   if (
@@ -145,36 +207,30 @@ function controlOf(raw: unknown): OwnerControl {
     server,
     LINK_SUPPORTED,
   ).required;
+  const nodes = row.nodes.map((raw, index) => {
+    const node = object(raw);
+    return {
+      node: text(node.node),
+      incarnation: text(node.incarnation),
+      lane: deviceLaneOf(node.lane, index),
+    };
+  });
+  if (nodes[0].node !== 'home' || nodes[1].node === 'home') {
+    mismatch('invalid ownership nodes');
+  }
+  const retired = Object.hasOwn(row, 'retiredEdgeIncarnations')
+    ? retiredSourcesOf(row.retiredEdgeIncarnations, nodes[1].incarnation)
+    : undefined;
+  const reader = ownerControlReader(nodes, retired);
   if (
     !required.some((item) =>
-      item.type === OWNER_CONTROL_CAPABILITY.type && item.version === 1
+      item.type === reader.type && item.version === reader.version
     )
   ) {
     throw new LinkError(
       'LINK_CAPABILITY_MISMATCH',
       'ownership reader must be required',
     );
-  }
-  const nodes = row.nodes.map((raw, index) => {
-    const node = object(raw);
-    const lane = object(node.lane);
-    if (
-      integer(lane.offset, 1) !== index + 1 || integer(lane.stride, 1) !== 2
-    ) {
-      throw new LinkError(
-        'LINK_BAD_RECORD',
-        'invalid disjoint device-stream lane',
-        400,
-      );
-    }
-    return {
-      node: text(node.node),
-      incarnation: text(node.incarnation),
-      lane: { offset: index + 1, stride: 2 },
-    };
-  });
-  if (nodes[0].node !== 'home' || nodes[1].node === 'home') {
-    mismatch('invalid ownership nodes');
   }
   return {
     kind: 'owner-control',
@@ -185,8 +241,23 @@ function controlOf(raw: unknown): OwnerControl {
     policy: 'first-ingress',
     collision: 'home-wins',
     nodes,
+    ...(retired ? { retiredEdgeIncarnations: retired } : {}),
     required,
   };
+}
+
+function retiredSourcesOf(raw: unknown, current: string): string[] {
+  if (!Array.isArray(raw) || !raw.length) {
+    mismatch('invalid historical ownership sources');
+  }
+  const sources = raw.map((source) => text(source));
+  if (
+    sources.includes(current) ||
+    canonicalJson(sources) !== canonicalJson([...new Set(sources)].sort())
+  ) {
+    mismatch('invalid historical ownership sources');
+  }
+  return sources;
 }
 
 async function install(
@@ -228,10 +299,85 @@ async function install(
   );
 }
 
+/** Only a control installed under an explicitly retired grant for this slot
+ * can be the predecessor of the active home control. */
+async function retiredEdgeIncarnations(conn: Conn, control: OwnerControl) {
+  const rows = await conn.query(
+    `SELECT c.signed_json,p.revocation_json FROM facade_pairings p
+     JOIN facade_owner_activation a ON a.pairing=p.id
+     JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision AND c.body_hash=a.body_hash
+     WHERE p.side='home' AND p.node=? AND p.state='revoked'
+        AND p.revision<?`,
+    [control.nodes[1].node, control.grantRevision],
+  );
+  if (rows.some((row) => !row.revocation_json)) {
+    throw new LinkError(
+      'LINK_UNAVAILABLE',
+      'node awaits signed retirement',
+      503,
+    );
+  }
+  return new Set(
+    rows.map((row) =>
+      (JSON.parse(String(row.signed_json)) as Signed<OwnerControl>).body
+        .nodes[1]
+        .incarnation
+    ),
+  );
+}
+
+/** A revision is immutable once home installed and appended it. */
+async function readExportedOwnerControl(conn: Conn, control: OwnerControl) {
+  const [row] = await conn.query(
+    'SELECT signed_json FROM facade_owner_controls WHERE pairing=? AND revision=?',
+    [control.pairing, control.revision],
+  );
+  if (!row) return undefined;
+  const signed = JSON.parse(String(row.signed_json)) as Signed<OwnerControl>;
+  if (
+    signed.body.pairing !== control.pairing ||
+    signed.body.grantRevision !== control.grantRevision ||
+    signed.body.server !== control.server ||
+    signed.body.nodes.some(function differsFromGrant(author, index) {
+      return author.node !== control.nodes[index].node ||
+        author.incarnation !== control.nodes[index].incarnation;
+    })
+  ) mismatch('published ownership control differs from current grant');
+  return signed;
+}
+
 /** Export only from a completed home pairing. Existing F1 enrollments remain
  * valid: an old destination refuses this typed page without receiving/ACKing it. */
 export async function exportOwnerControl(
   store: Store,
+  tenant: Tenant,
+  pairings: Pairings,
+  pairing: string,
+) {
+  const server = await store.server();
+  const previous = ownerControlWriters.get(server.path) ?? Promise.resolve();
+  const run = previous.then(function exportSelectedOwnerControl() {
+    return publishHomeOwnerControl(store, server, tenant, pairings, pairing);
+  });
+  const settled = run.then(() => undefined, () => undefined);
+  ownerControlWriters.set(server.path, settled);
+  try {
+    return await run;
+  } finally {
+    if (ownerControlWriters.get(server.path) === settled) {
+      ownerControlWriters.delete(server.path);
+    }
+  }
+}
+
+// The process owns the store. Serialize home publishers across the two files
+// so a previous grant's pending activation cannot invalidate admission after
+// a later grant checks it. Neither database transaction nests the other.
+const ownerControlWriters = new Map<string, Promise<void>>();
+
+async function publishHomeOwnerControl(
+  store: Store,
+  server: Database,
   tenant: Tenant,
   pairings: Pairings,
   pairing: string,
@@ -242,8 +388,8 @@ export async function exportOwnerControl(
   }
   const grant = connection.grant;
   const transcript = grant.body.transcript.body;
-  const server = await store.server();
   const identity = await publicationIdentity(server, 'home');
+  const db = await store.tenant(tenant.serverName);
   const body: OwnerControl = {
     kind: 'owner-control',
     server: tenant.serverName,
@@ -266,36 +412,102 @@ export async function exportOwnerControl(
     ],
     required: [OWNER_CONTROL_CAPABILITY],
   };
-  const signed = {
+  const admit = verificationFence(server);
+  const { retired, existing } = await server.tx(
+    async function captureOwnerExport(conn) {
+      await assertGrant(conn, grant, 'home');
+      return {
+        retired: await retiredEdgeIncarnations(conn, body),
+        existing: await readExportedOwnerControl(conn, body),
+      };
+    },
+    { admit, readOnly: true },
+  );
+  const edge = body.nodes[1];
+  const history = [...retired].filter((source) => source !== edge.incarnation)
+    .sort();
+  if (!existing && history.length) body.retiredEdgeIncarnations = history;
+  if (!existing && retired.size && !retired.has(edge.incarnation)) {
+    edge.lane = await db.tx(async function reserveFreshEdgeLane(conn) {
+      // Control published before the first tenant install could not launch
+      // an allocator: home could not have signed any account wire floor.
+      // Until then home is still in serial mode, not yet in the odd lane.
+      if (!await tenantAuthority(conn)) return edge.lane;
+      return await reserveDeviceWireLane(conn, edge.node, edge.incarnation);
+    }, { admit });
+  } else if (!existing && retired.has(edge.incarnation)) {
+    // Same-store re-enrollment preserves its original lane, bounded or not.
+    edge.lane = await db.tx(async function readReenrolledEdgeLane(conn) {
+      return await installedDeviceWireLane(conn, edge.node, edge.incarnation) ??
+        edge.lane;
+    }, { admit, readOnly: true });
+  }
+  body.required = [
+    ownerControlReader(body.nodes, body.retiredEdgeIncarnations),
+  ];
+  const admittedBody = existing?.body ?? body;
+  const version = admittedBody.required[0].version;
+  requireOwnerControlReader(admittedBody, version);
+  const [home, selected] = admittedBody.nodes;
+  const authority = {
+    node: 'home',
+    incarnation: home.incarnation,
+    homeIncarnation: home.incarnation,
+    edgeNode: selected.node,
+    edgeIncarnation: selected.incarnation,
+  };
+  // An already-published legacy control can retry the same install, but
+  // its default even lane is not evidence of a safe writer replacement.
+  const replacementProof = selected.lane.last === undefined
+    ? undefined
+    : retired;
+  await db.tx(async function admitOwnerControl(conn) {
+    if (
+      !acceptsTenantAuthority(
+        await tenantAuthority(conn),
+        authority,
+        replacementProof,
+      )
+    ) ownerUnavailable();
+  }, { admit, readOnly: true });
+  const proposed = existing ?? {
     body,
     signature: await tenant.signer().sign(canonicalJson(body)),
   };
   // Recheck binding in the source transaction after asynchronous preparation.
-  const record = await server.tx(async (conn) => {
-    await assertGrant(conn, grant, 'home');
-    await install(conn, signed);
-    return await appendRecord(conn, connection.context.node, {
-      source: 'home',
-      incarnation: pairing,
-      stream: 'owner-control',
-      type: 'owner-control',
-      version: 1,
-      operationId: `owner-control:${pairing}:1`,
-      payload: signed,
-    });
-  });
+  const { signed, record } = await server.tx(
+    async function publishOwnerControl(conn) {
+      await assertGrant(conn, grant, 'home');
+      const signed = await readExportedOwnerControl(conn, body) ?? proposed;
+      if (hash(signed.body) !== hash(proposed.body)) {
+        mismatch('ownership publication differs from admitted control');
+      }
+      await install(conn, signed);
+      const record = await appendRecord(conn, connection.context.node, {
+        source: 'home',
+        incarnation: pairing,
+        stream: 'owner-control',
+        type: 'owner-control',
+        version,
+        operationId: `owner-control:${pairing}:1`,
+        payload: signed,
+      });
+      return { signed, record };
+    },
+    { admit },
+  );
   await withTenantAuthorityActivation(
     server,
-    await store.tenant(tenant.serverName),
+    db,
     async (conn, remoteCuts) => {
+      conn.admit(admit);
       await install(conn, signed);
-      await activateTenantAuthority(conn, {
-        node: 'home',
-        incarnation: body.nodes[0].incarnation,
-        homeIncarnation: body.nodes[0].incarnation,
-        edgeNode: body.nodes[1].node,
-        edgeIncarnation: body.nodes[1].incarnation,
-      }, remoteCuts);
+      await activateTenantAuthority(
+        conn,
+        authority,
+        remoteCuts,
+        replacementProof,
+      );
     },
   );
   return record;
@@ -393,13 +605,15 @@ export class OwnerControls {
     const record = await journal.next('home', stream);
     if (!record) return false;
     if (
-      record.type !== 'owner-control' || record.version !== 1 ||
+      record.type !== 'owner-control' ||
+      (record.version !== 1 && record.version !== 2) ||
       stream.stream !== 'owner-control'
     ) {
       throw new LinkError('LINK_CAPABILITY_MISMATCH', 'not ownership control');
     }
     const grant = await this.pairings.active();
     const signed = await this.verified(record.payload, grant);
+    requireOwnerControlReader(signed.body, record.version);
     if (
       record.source !== 'home' || record.incarnation !== signed.body.pairing
     ) mismatch('wrong ownership source');
@@ -408,6 +622,8 @@ export class OwnerControls {
       await install(conn, signed);
     });
     await this.tenant.tx(async (conn) => {
+      const edge = signed.body.nodes[1];
+      await installDeviceWireLane(conn, edge.node, edge.incarnation, edge.lane);
       await install(conn, signed);
       await activateTenantAuthority(conn, {
         node: this.node.node,

@@ -21,6 +21,7 @@ import * as joinObservations from '#engine/room/join-observations.ts';
 import * as creationReceipt from '#engine/room/creation-receipt.ts';
 import type { LocalJoinObservation } from '#engine/room/hooks.ts';
 import * as completion from '#engine/room/completion.ts';
+import { replicaApplications } from './replica-applications.ts';
 import type { RemoteOutcome } from '#engine/room/remote.ts';
 import { orderKeys } from '#engine/room/topology.ts';
 
@@ -46,6 +47,7 @@ function bind(
   return {
     admit: (check: CommitCheck) => conn.admit(check),
     diagnostics: { resolutions: 0 },
+    replicaApplications: replicaApplications(conn, roomId),
     creationReceipt: {
       require: (identity: string) =>
         creationReceipt.requireCreationReceipt(conn, identity),

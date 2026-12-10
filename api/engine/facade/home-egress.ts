@@ -273,13 +273,16 @@ export class HomeEgress {
         ))[0];
       });
     }
-    const peer = text(held.peer), pairing = text(held.pairing);
+    return { peer: text(held.peer), pairing: text(held.pairing) };
+  }
+
+  private async routeState(peer: string, pairing: string) {
     const binding = await this.pairings.connection(pairing);
-    if (
-      !this.nodes.includes(peer) || binding.context.node !== peer ||
-      binding.state !== 'paired' || !binding.grant
-    ) pending();
-    return { peer, pairing };
+    if (binding.context.node !== peer || !binding.grant) pending();
+    if (binding.state === 'revoked') return 'retired';
+    return this.nodes.includes(peer) && binding.state === 'paired'
+      ? 'live'
+      : 'unavailable';
   }
 
   async dispatch(candidate: Parameters<Dispatch>[0]): Promise<unknown> {
@@ -307,7 +310,9 @@ export class HomeEgress {
     ) {
       throw new LinkError('LINK_DIVERGED', 'changed home egress candidate');
     }
-    const proposal = await this.journal.append(peer, {
+    const state = await this.routeState(peer, pairing);
+    if (!prior && state !== 'live') pending();
+    const proposal = prior?.record ?? await this.journal.append(peer, {
       ...stream,
       type: 'egress',
       version: 1,
@@ -319,7 +324,10 @@ export class HomeEgress {
       object(JSON.parse(envelope.body)).edus,
     );
     const optIn = neverGrantedId(proposal);
-    if (!accepted && subjects.size && this.supportsRefusal(pairing)) {
+    if (
+      state === 'live' && !accepted && subjects.size &&
+      this.supportsRefusal(pairing)
+    ) {
       await this.journal.append(peer, {
         ...stream,
         ...EGRESS_NEVER_GRANTED_CAPABILITY,
@@ -327,7 +335,7 @@ export class HomeEgress {
         payload: {},
       });
     }
-    this.changed(peer);
+    if (state === 'live') this.changed(peer);
     if (!accepted) pending();
     const grant = object(accepted.result);
     if (grant.kind === 'never-granted') {
@@ -341,7 +349,7 @@ export class HomeEgress {
       await this.retire(pairing, envelope, grant.subjects, subjects);
     }
     const fence = text(grant.fence);
-    if (subjects.size) {
+    if (state === 'live' && subjects.size) {
       await this.db.tx(async (conn) => {
         for (const subject of subjects.keys()) {
           await conn.execute(
@@ -361,7 +369,11 @@ export class HomeEgress {
     const completionId = 'egress:complete:' + identity;
     let completed = await this.journal.outgoing(peer, stream, completionId);
     if (!completed) {
-      const response = responseOf(await this.direct(candidate));
+      if (await this.routeState(peer, pairing) !== 'live') pending();
+      const response = responseOf(await this.direct(envelope));
+      // Persist the HTTP verdict against the original grant's exact fence,
+      // even if that grant retired while HTTP was in flight. This is the
+      // original immutable completion, never an ACK in a successor stream.
       const record = await this.journal.append(peer, {
         ...stream,
         type: 'egress',
@@ -374,6 +386,7 @@ export class HomeEgress {
     }
     const saved = object(completed.record.payload);
     if (
+      saved.kind !== 'complete' || saved.mode !== envelope.mode ||
       saved.fence !== fence || saved.body !== candidate.body ||
       saved.txnId !== candidate.txnId ||
       saved.destination !== candidate.destination
@@ -386,7 +399,12 @@ export class HomeEgress {
       completed.record,
       completed.record,
     );
-    if (!ack) pending();
+    if (!ack) {
+      if (await this.routeState(peer, pairing) === 'retired') {
+        return responseOf(saved.response);
+      }
+      pending();
+    }
     const result = object(ack.result);
     if (
       result.fence !== fence ||

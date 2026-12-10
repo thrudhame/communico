@@ -3,7 +3,7 @@
 // every held room through its captured publication/callback cut. installServerHooks is
 // explicit: the composition root (stage 5) and the tests call it; without
 // it the room writes stand alone and a later startup catches up.
-import { setRoomHooks } from '#engine/room/hooks.ts';
+import { type RoomHooks, setRoomHooks } from '#engine/room/hooks.ts';
 import { project } from '#engine/server/project.ts';
 import { discover, listRooms, registerRoom } from '#engine/server/registry.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -27,15 +27,25 @@ export async function recoverRoomWaits(
   await completionService(store).discover(self);
 }
 
+export const serverRoomHooks: RoomHooks = {
+  project,
+  register: registerRoom,
+  enroll: (store, self, target) =>
+    completionService(store).enroll(self, target),
+  complete: (store, self, target, signal) =>
+    completionService(store).complete(self, target, signal),
+  completeExact: function completeExactRoomReceipt(
+    store,
+    self,
+    target,
+    signal,
+  ) {
+    return completionService(store).wait(target, 'completion', signal, self);
+  },
+};
+
 export function installServerHooks(): void {
-  setRoomHooks({
-    project,
-    register: registerRoom,
-    enroll: (room, self, target) =>
-      completionService(room.store).enroll(room, self, target),
-    complete: (room, self, target, signal) =>
-      completionService(room.store).complete(room, self, target, signal),
-  });
+  setRoomHooks(serverRoomHooks);
   setTenantProjector(projectTenant);
   onStartup(recoverServer);
 }

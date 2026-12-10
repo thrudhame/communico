@@ -33,6 +33,7 @@ import { DEVICE_OPERATIONS_SQL } from '#engine/tenant/device-operations.ts';
 import {
   DEVICE_CHECKPOINT_SQL,
   DEVICE_STREAM_SQL,
+  DEVICE_WIRE_RANGE_SQL,
 } from '#engine/tenant/device-stream.ts';
 import { SIGNING_OPERATIONS_SQL } from '#engine/tenant/signing-operations.ts';
 import {
@@ -321,7 +322,7 @@ INSERT INTO deactivation_work SELECT localpart,EXISTS(SELECT 1 FROM erased_users
 `;
 
 export const tenantSchema: SchemaProvider = {
-  version: 52,
+  version: 53,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -372,8 +373,10 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(FALLBACK_PUBLICATIONS_SQL);
     await db.exec(FALLBACK_CONFIRMATION_SQL);
     await db.exec(ROAMING_CUT_SQL);
+    await db.exec(DEVICE_WIRE_RANGE_SQL);
   },
   migrations: {
+    52: (conn) => conn.exec(DEVICE_WIRE_RANGE_SQL),
     51: (conn) => conn.exec(ROAMING_CUT_SQL),
     50: (conn) => conn.exec(FALLBACK_CONFIRMATION_SQL),
     49: (conn) => conn.exec(FALLBACK_PUBLICATIONS_SQL),

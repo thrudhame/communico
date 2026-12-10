@@ -92,14 +92,36 @@ export async function tenantAuthority(
     : null;
 }
 
+export function acceptsTenantAuthority(
+  held: AuthorityIdentity | null,
+  identity: AuthorityIdentity,
+  retiredEdgeIncarnations?: ReadonlySet<string>,
+): boolean {
+  return !held || canonicalJson(held) === canonicalJson(identity) ||
+    (identity.node === 'home' && held.node === identity.node &&
+      held.incarnation === identity.incarnation &&
+      held.homeIncarnation === identity.homeIncarnation &&
+      held.edgeNode === identity.edgeNode &&
+      retiredEdgeIncarnations?.has(held.edgeIncarnation) === true);
+}
+
 export async function activateTenantAuthority(
   conn: Conn,
   identity: AuthorityIdentity,
   remoteSignatureCuts?: RemoteSignatureCuts,
+  retiredEdgeIncarnations?: ReadonlySet<string>,
 ): Promise<void> {
   const held = await tenantAuthority(conn);
-  if (held && canonicalJson(held) !== canonicalJson(identity)) {
+  if (!acceptsTenantAuthority(held, identity, retiredEdgeIncarnations)) {
     ownerUnavailable();
+  }
+  if (held && canonicalJson(held) !== canonicalJson(identity)) {
+    // This selects the active remote writer, not a new device creation or
+    // session issuer. All previously committed authority facts stay intact.
+    await conn.execute(
+      'UPDATE tenant_authority SET edge_incarnation=? WHERE singleton=1',
+      [identity.edgeIncarnation],
+    );
   }
   if (!held) {
     const signatures = identity.node === 'home'
@@ -715,6 +737,7 @@ export async function installSessionAuthority(
   localpart: string,
   view: { facts: AuthorityFact[]; sessions: SessionFact[] },
   erasureCuts?: Record<string, ErasureCut>,
+  retiredEdgeIncarnations: readonly string[] = [],
 ): Promise<void> {
   const identity = await tenantAuthority(conn);
   if (!identity) ownerUnavailable();
@@ -722,6 +745,12 @@ export async function installSessionAuthority(
     sources: [
       { node: 'home', incarnation: identity.homeIncarnation },
       { node: identity.edgeNode, incarnation: identity.edgeIncarnation },
+      // Only authenticated complete home account snapshots can supply these.
+      // Reverse admission and token/device ownership use the active identity.
+      ...retiredEdgeIncarnations.map((incarnation) => ({
+        node: identity.edgeNode,
+        incarnation,
+      })),
     ],
   });
   const [beforeNews] = await conn.query(

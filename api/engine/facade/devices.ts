@@ -41,7 +41,6 @@ import {
 } from '#engine/tenant/signature-operations.ts';
 import {
   commitLinkApplication,
-  matchLinkApplication,
   readLinkApplication,
   type TenantLinkReceipt,
 } from '#engine/tenant/link-applications.ts';
@@ -529,25 +528,22 @@ export class DeviceOperations {
     const records = [];
     for (const result of results) {
       if (result.status === 'rejected') throw result.reason;
-      records.push(...result.value);
+      for (const record of result.value) records.push(record);
     }
     return records;
   }
 
   private async exportFallbacks(localpart: string, pairing?: string) {
-    const { grant, binding } = await this.accountBinding(localpart, pairing);
-    const facts = await (await this.store.tenant(binding.server)).tx(
-      async (conn) => {
-        await this.tenantSelected(conn, binding);
-        return await captureFallbackFacts(conn, localpart);
-      },
+    const { binding, value: facts, publish } = await this.captureKeyExport(
+      localpart,
+      pairing,
+      (conn) => captureFallbackFacts(conn, localpart),
     );
     const records = [];
     for (const fact of facts) {
       records.push(
-        await this.publish(
+        await publish(
           viewOf({ ...binding, kind: 'device-fallback', fact }),
-          grant,
         ),
       );
     }
@@ -566,12 +562,10 @@ export class DeviceOperations {
    * keeps its own stream. A separate declaration can wait without blocking them. */
   async bootstrap(localpart: string, pairing: string) {
     if (this.node) mismatch('only home may declare key bootstrap');
-    const { grant, binding } = await this.accountBinding(localpart, pairing);
-    const history = await (await this.store.tenant(binding.server)).tx(
-      async (conn) => {
-        await this.tenantSelected(conn, binding);
-        return await captureKeyHistory(conn, localpart);
-      },
+    const { binding, value: history, publish } = await this.captureKeyExport(
+      localpart,
+      pairing,
+      (conn) => captureKeyHistory(conn, localpart),
     );
     const records = [];
     const manifest = {} as KeyManifest;
@@ -597,52 +591,28 @@ export class DeviceOperations {
               }
               : {}),
           });
-        records.push(await this.publish(view, grant));
+        records.push(await publish(view));
       }
     }
     records.push(
-      await this.publish(
+      await publish(
         viewOf({ ...binding, kind: 'key-bootstrap', manifest }),
-        grant,
       ),
     );
     return records;
   }
 
-  private async publish(view: KeyEnvelope, grant: Grant) {
-    const context = grant.body.transcript.body.context;
-    const signed = {
-      body: view,
-      signature: await (this.node?.signer() ?? this.tenant.signer()).sign(
-        canonicalJson(view),
-      ),
-    };
-    return await (await this.store.server()).tx(async (conn) => {
-      await this.selected(conn, grant, view.localpart);
-      await requireDomainControl(conn, view);
-      return await appendRecord(conn, this.node ? 'home' : context.node, {
-        source: view.source,
-        incarnation: this.node ? view.incarnation : context.id,
-        stream: streamName(view.kind, view.localpart, view.server),
-        type: view.kind,
-        // Existing historical envelopes keep their original immutable record
-        // version. Only the extended manifest/publication history requires v2.
-        version: view.kind === 'key-bootstrap' ||
-            (view.kind === 'key-history' &&
-              view.keyKind === 'device-publication')
-          ? 2
-          : 1,
-        operationId: operationId(view),
-        payload: signed,
-      });
-    });
-  }
-
-  private async accountBinding(localpart: string, pairing?: string) {
+  private async captureKeyExport<T>(
+    localpart: string,
+    pairing: string | undefined,
+    capture: (conn: Conn, binding: DomainBinding) => Promise<T>,
+  ) {
     const grant = await this.binding(pairing),
       context = grant.body.transcript.body.context;
     const server = await this.store.server();
+    const unchanged = signingFence(server);
     const control = await server.tx(async (conn) => {
+      conn.admit(unchanged);
       await this.selected(conn, grant, localpart);
       const [row] = await conn.query(
         'SELECT c.signed_json FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision WHERE a.pairing=?',
@@ -670,7 +640,49 @@ export class DeviceOperations {
       source: source.node,
       incarnation: source.incarnation,
     };
-    return { grant, binding };
+    const selected = this.selected.bind(this);
+    async function admitExport(conn: Conn) {
+      await selected(conn, grant, localpart);
+      await requireDomainControl(conn, binding, 'exact');
+      conn.admit(unchanged);
+    }
+    const value = await (await this.store.tenant(binding.server)).tx(
+      async (conn) => {
+        conn.admit(unchanged);
+        await this.tenantSelected(conn, binding);
+        await requireDomainControl(conn, binding, 'exact');
+        return await capture(conn, binding);
+      },
+    );
+    // An empty capture still claims this exact account and control cut.
+    await server.tx(admitExport);
+    const signer = this.node?.signer() ?? this.tenant.signer();
+    const peer = this.node ? 'home' : context.node;
+    const incarnation = this.node ? binding.incarnation : context.id;
+    async function publish(view: KeyEnvelope) {
+      const signed = {
+        body: view,
+        signature: await signer.sign(canonicalJson(view)),
+      };
+      return await server.tx(async (conn) => {
+        await admitExport(conn);
+        return await appendRecord(conn, peer, {
+          source: binding.source,
+          incarnation,
+          stream: streamName(view.kind, localpart, binding.server),
+          type: view.kind,
+          // Existing historical envelopes keep their immutable version.
+          version: view.kind === 'key-bootstrap' ||
+              (view.kind === 'key-history' &&
+                view.keyKind === 'device-publication')
+            ? 2
+            : 1,
+          operationId: operationId(view),
+          payload: signed,
+        });
+      });
+    }
+    return { binding, value, publish };
   }
 
   private async exportOperations(
@@ -678,10 +690,10 @@ export class DeviceOperations {
     localpart: string,
     pairing?: string,
   ) {
-    const { grant, binding } = await this.accountBinding(localpart, pairing);
-    const operations = await (await this.store.tenant(binding.server)).tx(
-      async (conn) => {
-        await this.tenantSelected(conn, binding);
+    const { binding, value: operations, publish } = await this.captureKeyExport(
+      localpart,
+      pairing,
+      async (conn, binding) => {
         switch (kind) {
           case 'device-operation':
             return await captureDeviceOperations(conn, localpart);
@@ -702,7 +714,7 @@ export class DeviceOperations {
     const records = [];
     for (const operation of operations) {
       const view = viewOf({ ...binding, kind, operation });
-      records.push(await this.publish(view, grant));
+      records.push(await publish(view));
     }
     return records;
   }
@@ -716,8 +728,9 @@ export class DeviceOperations {
       mismatch('home device exchange requires pairing');
     }
     const peer = this.node ? 'home' : stream.source;
-    const record = await journal.next(peer, stream);
-    if (!record) return false;
+    const stage = await journal.nextTenantStage(peer, stream);
+    if (!stage) return false;
+    const { record } = stage;
     const { view, signature } = decodeKeyRecord(record);
     if (
       view.kind !== record.type || view.server !== this.tenant.serverName ||
@@ -729,22 +742,29 @@ export class DeviceOperations {
     const prior = await readLinkApplication(tenant, peer, record);
     // Both fresh commits and exact receipt replays publish the local effects;
     // these hints are not part of the journal result sent to the peer.
-    const complete = async (receipt: TenantLinkReceipt) => {
-      const application = matchLinkApplication(tenant, peer, record, receipt);
-      const { keyPoolChanged, publicKeysChanged, ...result } = object(
-        application.result,
+    const store = this.store, serverName = this.tenant.serverName;
+    const exactStage = stage;
+    function complete(receipt: TenantLinkReceipt) {
+      return journal.finishTenantStage(
+        exactStage,
+        tenant,
+        receipt,
+        async function projectDevices(application) {
+          const { keyPoolChanged, publicKeysChanged, ...result } = object(
+            application.result,
+          );
+          await tenantChangesCommitted(
+            store,
+            serverName,
+            application.projectionRevision,
+            keyPoolChanged === true,
+            'replica',
+            publicKeysChanged === true,
+          );
+          return result;
+        },
       );
-      await tenantChangesCommitted(
-        this.store,
-        this.tenant.serverName,
-        application.projectionRevision,
-        keyPoolChanged === true,
-        'replica',
-        publicKeysChanged === true,
-      );
-      await journal.complete(peer, stream, record, result);
-      return true;
-    };
+    }
     if (prior) return await complete(prior);
     const server = await this.store.server();
     const unchanged = signingFence(server);

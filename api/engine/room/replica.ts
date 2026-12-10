@@ -11,7 +11,12 @@ import type { KeyResolver } from './deps.ts';
 import { registerCreatedRoom } from './hooks.ts';
 import { initializeRoom, openRoom, type Room } from './index.ts';
 import { afterRoomCommit, ingestInTx } from './ingest.ts';
-import { withRoomLock } from './lock.ts';
+import {
+  recordReplicaPhase,
+  type ReplicaPhase,
+  replicaPhaseDone,
+  withRoomReplicaCommit,
+} from './replica-applications.ts';
 import {
   authorizeSnapshotEvent,
   type SnapshotInput,
@@ -24,7 +29,7 @@ import {
 import { oversizedOf, verify } from './verify.ts';
 
 export { exportReplicaRoom, type ReplicaRoom } from './replica-export.ts';
-export { importReplicaRoom } from './replica-import.ts';
+export { importReplicaRoom, projectRoomReplica } from './replica-import.ts';
 
 export type ReplicaBoundary = {
   roomId: string;
@@ -121,6 +126,7 @@ export async function importReplicaBoundary(
     join: Pdu;
     reconcile?: boolean;
     admit?: () => void;
+    phase?: ReplicaPhase;
   },
 ): Promise<{ roomId: string; eventId: string }> {
   const verified = await verifySnapshot(input);
@@ -145,77 +151,87 @@ export async function importReplicaBoundary(
     : verified.pack.get(aclId)?.content ?? {};
   assertServerAllowed(input.self, acl);
   assertServerAllowed(input.resident, acl);
-  const room = await openRoom(store, input.roomId, {
-    create: true,
-    admit: input.admit,
-  });
-  await withRoomLock(input.roomId, () =>
-    room.tx(async (tx) => {
-      const existing = await tx.events.getStatus(admitted.eventId);
-      const stays = (await tx.segments.list()).filter((segment) =>
-        segment.kind === 'stay'
-      );
-      if (
-        stays.some((stay) => stay.opened_by === admitted.eventId) &&
-        existing?.standing === 'accepted' && existing.grounding === 'grounded'
-      ) return;
-      const active = await tx.segments.openStay();
-      if (active !== null && !input.reconcile) {
-        throw new MatrixError(
-          400,
-          'M_BAD_STATE',
-          'replica already has an unrelated active boundary',
+  const room = await withRoomReplicaCommit(
+    input.roomId,
+    input.phase?.attempt,
+    async () => {
+      const room = await openRoom(store, input.roomId, {
+        create: true,
+        admit: input.admit,
+      });
+      await room.tx(async (tx) => {
+        if (await replicaPhaseDone(tx, input.phase)) return;
+        const existing = await tx.events.getStatus(admitted.eventId);
+        const stays = (await tx.segments.list()).filter((segment) =>
+          segment.kind === 'stay'
         );
-      }
-      const previous = stays.at(-1) ?? null;
-      if (
-        previous !== null &&
-        await roomCreateId(tx, previous.id) !== verified.createId
-      ) {
-        throw new MatrixError(
-          400,
-          'M_BAD_JSON',
-          'snapshot replaces the room create',
-        );
-      }
-      // A previously grounded join is retained history, not permission to
-      // reopen again after a later local departure.
-      if (input.reconcile && existing?.grounding === 'grounded') return;
-      if (active !== null) {
-        // A source's new stay is not a new receiver stay. Verify its evidence,
-        // then let ordinary ingest retain and resolve this branch locally.
-        await stageSnapshotEvidence(tx, verified, admitted.eventId);
-        const result = await ingestInTx(tx, input.roomId, join, {
-          remote: {
-            origin: input.resident,
-            self: input.self,
-            oversized: admitted.oversized,
-            ungroundedMs: 0,
-            promoteEvidence: true,
-            boundary: verified.snapshot,
-          },
-        });
-        if (result.grounding !== 'grounded') {
+        if (
+          stays.some((stay) => stay.opened_by === admitted.eventId) &&
+          existing?.standing === 'accepted' && existing.grounding === 'grounded'
+        ) return await recordReplicaPhase(tx, input.phase);
+        const active = await tx.segments.openStay();
+        if (active !== null && !input.reconcile) {
           throw new MatrixError(
-            503,
-            'M_UNAVAILABLE',
-            'replica join did not ground',
+            400,
+            'M_BAD_STATE',
+            'replica already has an unrelated active boundary',
           );
         }
-        return;
-      }
-      await installSnapshotBoundary(tx, {
-        roomId: input.roomId,
-        roomVersion: input.roomVersion,
-        event: join,
-        verified,
-        resident: input.resident,
-        self: input.self,
-        previousStay: previous?.id ?? null,
-        preserveFrontier: input.reconcile,
+        const previous = stays.at(-1) ?? null;
+        if (
+          previous !== null &&
+          await roomCreateId(tx, previous.id) !== verified.createId
+        ) {
+          throw new MatrixError(
+            400,
+            'M_BAD_JSON',
+            'snapshot replaces the room create',
+          );
+        }
+        // A previously grounded join is retained history, not permission to
+        // reopen again after a later local departure.
+        if (input.reconcile && existing?.grounding === 'grounded') {
+          return await recordReplicaPhase(tx, input.phase);
+        }
+        if (active !== null) {
+          // A source's new stay is not a new receiver stay. Verify its evidence,
+          // then let ordinary ingest retain and resolve this branch locally.
+          await stageSnapshotEvidence(tx, verified, admitted.eventId);
+          const result = await ingestInTx(tx, input.roomId, join, {
+            remote: {
+              origin: input.resident,
+              self: input.self,
+              oversized: admitted.oversized,
+              ungroundedMs: 0,
+              promoteEvidence: true,
+              boundary: verified.snapshot,
+            },
+          });
+          if (result.grounding !== 'grounded') {
+            throw new MatrixError(
+              503,
+              'M_UNAVAILABLE',
+              'replica join did not ground',
+            );
+          }
+          return await recordReplicaPhase(tx, input.phase);
+        }
+        await installSnapshotBoundary(tx, {
+          roomId: input.roomId,
+          roomVersion: input.roomVersion,
+          event: join,
+          verified,
+          resident: input.resident,
+          self: input.self,
+          previousStay: previous?.id ?? null,
+          preserveFrontier: input.reconcile,
+        });
+        await recordReplicaPhase(tx, input.phase);
       });
-    }));
-  await registerCreatedRoom(store, input.roomId);
+      await registerCreatedRoom(store, input.roomId);
+      return room;
+    },
+  );
   await afterRoomCommit(room, input.self);
   return { roomId: input.roomId, eventId: admitted.eventId };
 }
@@ -231,6 +247,7 @@ export async function importReplicaGenesis(store: Store, input: {
   create: Pdu;
   join: Pdu;
   admit?: () => void;
+  phase?: ReplicaPhase;
 }): Promise<{ roomId: string; eventId: string }> {
   const verified = await verifySnapshot({
     ...input,
@@ -256,56 +273,67 @@ export async function importReplicaGenesis(store: Store, input: {
     );
   }
   await authorizeSnapshotEvent(join, input.roomVersion, verified);
-  await withRoomLock(input.roomId, async () => {
-    let existing;
-    try {
-      existing = await openRoom(store, input.roomId, { admit: input.admit });
-    } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
-    }
-    if (existing) {
-      const same = await existing.tx(async (tx) => {
-        for (const eventId of [verified.createId, admitted.eventId]) {
-          const status = await tx.events.getStatus(eventId);
-          if (
-            status?.standing !== 'accepted' || status.grounding !== 'grounded'
-          ) return false;
-        }
-        return true;
-      });
-      if (!same) {
-        throw new MatrixError(
-          400,
-          'M_BAD_STATE',
-          'replica already has an unrelated genesis',
-        );
+  const room = await withRoomReplicaCommit(
+    input.roomId,
+    input.phase?.attempt,
+    async () => {
+      let existing;
+      try {
+        existing = await openRoom(store, input.roomId, { admit: input.admit });
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
       }
-      return;
-    }
-    await initializeRoom(store, input.roomId, async (tx) => {
-      const group = await tx.materialize.newGroup(null, []);
-      await tx.segments.create({ kind: 'stay', opening_group: group });
-      for (const pdu of [create, join]) {
-        const result = await ingestInTx(tx, input.roomId, pdu, {
-          remote: {
-            origin: input.self,
-            self: input.self,
-            oversized: oversizedOf(pdu, input.roomVersion),
-            ungroundedMs: 0,
-          },
-          initializing: true,
+      if (existing) {
+        const same = await existing.tx(async (tx) => {
+          if (await replicaPhaseDone(tx, input.phase)) return true;
+          for (const eventId of [verified.createId, admitted.eventId]) {
+            const status = await tx.events.getStatus(eventId);
+            if (
+              status?.standing !== 'accepted' || status.grounding !== 'grounded'
+            ) return false;
+          }
+          await recordReplicaPhase(tx, input.phase);
+          return true;
         });
-        if (result.standing !== 'accepted' || result.grounding !== 'grounded') {
+        if (!same) {
           throw new MatrixError(
             400,
-            'M_BAD_JSON',
-            'replica genesis failed normal ingest',
+            'M_BAD_STATE',
+            'replica already has an unrelated genesis',
           );
         }
+        await registerCreatedRoom(store, input.roomId);
+        return existing;
       }
-    }, input.admit);
-  });
-  await registerCreatedRoom(store, input.roomId);
-  await afterRoomCommit(await openRoom(store, input.roomId), input.self);
+      await initializeRoom(store, input.roomId, async (tx) => {
+        const group = await tx.materialize.newGroup(null, []);
+        await tx.segments.create({ kind: 'stay', opening_group: group });
+        for (const pdu of [create, join]) {
+          const result = await ingestInTx(tx, input.roomId, pdu, {
+            remote: {
+              origin: input.self,
+              self: input.self,
+              oversized: oversizedOf(pdu, input.roomVersion),
+              ungroundedMs: 0,
+            },
+            initializing: true,
+          });
+          if (
+            result.standing !== 'accepted' || result.grounding !== 'grounded'
+          ) {
+            throw new MatrixError(
+              400,
+              'M_BAD_JSON',
+              'replica genesis failed normal ingest',
+            );
+          }
+        }
+        await recordReplicaPhase(tx, input.phase);
+      }, input.admit);
+      await registerCreatedRoom(store, input.roomId);
+      return await openRoom(store, input.roomId);
+    },
+  );
+  await afterRoomCommit(room, input.self);
   return { roomId: input.roomId, eventId: admitted.eventId };
 }

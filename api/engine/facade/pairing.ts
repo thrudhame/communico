@@ -336,6 +336,30 @@ async function nextRevision(conn: Conn): Promise<number> {
 }
 
 export class Pairings {
+  /** Resolve the ordinary home export destination without widening it to a
+   * newer grant for the same node slot. */
+  static async captureHomeExportBinding(
+    db: Database,
+    peer: string,
+    id: string,
+  ): Promise<SelectedBinding> {
+    const [row] = await db.query('SELECT * FROM facade_pairings WHERE id=?', [
+      id,
+    ]);
+    if (row?.side !== 'home' || row.node !== peer || row.state !== 'paired') {
+      throw new LinkError(
+        'LINK_UNPAIRED',
+        'export requires active pairing',
+        403,
+      );
+    }
+    const grant = entryFromRow(row).grant;
+    if (!grant || grant.body.revision !== Number(row.revision)) {
+      throw new LinkError('LINK_UNPAIRED', 'export requires active grant', 403);
+    }
+    return new SelectedBinding('home', grant, db);
+  }
+
   private readonly key: PublicKey;
   constructor(
     private readonly db: Database,
@@ -372,11 +396,14 @@ export class Pairings {
     }, this.supported);
     if (context.expires <= now) refused('pairing expired', 401);
     await this.db.tx(async (conn) => {
-      const existing = await conn.query(
-        "SELECT id FROM facade_pairings WHERE node=? AND state<>'revoked'",
+      const [existing] = await conn.query(
+        "SELECT state FROM facade_pairings WHERE node=? AND (state<>'revoked' OR revocation_json IS NULL) ORDER BY (state='revoked') LIMIT 1",
         [context.node],
       );
-      if (existing.length) refused('node already has a pairing', 409);
+      if (existing?.state === 'revoked') {
+        refused('node awaits signed retirement', 409);
+      }
+      if (existing) refused('node already has a pairing', 409);
       await conn.execute(
         "INSERT INTO facade_pairings(id,side,node,state,context_json) VALUES(?,'home',?,'pending',?)",
         [context.id, context.node, canonicalJson(context)],

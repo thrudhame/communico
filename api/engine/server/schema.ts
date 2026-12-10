@@ -583,8 +583,11 @@ async function migrateDeviceSnapshotRecovery(conn: Conn): Promise<void> {
   `);
 }
 
+const REPLICA_STAGE_SQL =
+  'ALTER TABLE facade_scopes ADD COLUMN pending_stage TEXT';
+
 export const serverSchema: SchemaProvider = {
-  version: 68,
+  version: 69,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -659,6 +662,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(FACADE_ACME_SQL);
     await db.exec('ALTER TABLE remote_device_users DROP COLUMN pending');
     await db.exec(REMOTE_DEVICE_STREAM_HISTORY_SQL);
+    await db.exec(REPLICA_STAGE_SQL);
     await initDirectoryRankState(db, true);
   },
   migrations: {
@@ -769,5 +773,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     65: (conn) => conn.exec(FACADE_ACME_SQL),
     66: migratePendingDeviceUpdates,
     67: migrateDeviceSnapshotRecovery,
+    68: (conn) => conn.exec(REPLICA_STAGE_SQL),
   },
 };

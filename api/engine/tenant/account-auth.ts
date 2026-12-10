@@ -134,6 +134,7 @@ export async function installAccountAuth(
   conn: Conn,
   view: AccountAuth,
   erasureCuts?: Record<string, ErasureCut>,
+  retiredEdgeIncarnations?: readonly string[],
 ): Promise<void> {
   const [old] = await conn.query(
     'SELECT * FROM account_auth_snapshots WHERE localpart=?',
@@ -181,6 +182,7 @@ export async function installAccountAuth(
       view.localpart,
       view.authority,
       erasureCuts,
+      retiredEdgeIncarnations,
     );
     if (view.deviceStreamFloor !== undefined) {
       await installDeviceStreamFloor(
@@ -297,6 +299,7 @@ export async function publishAccountAuth(
   view: AccountAuth,
   cut: { sequence: number; hash: string },
   erasureCuts?: Record<string, ErasureCut>,
+  retiredEdgeIncarnations?: readonly string[],
 ): Promise<number> {
   const [held] = await conn.query(
     'SELECT pairing,source_cut,sequence,hash FROM account_auth_publications WHERE localpart=?',
@@ -310,7 +313,7 @@ export async function publishAccountAuth(
   const replay = held?.pairing === view.pairing &&
     Number(held.source_cut) === view.sourceCut;
   const before = await pendingTenantProjection(conn);
-  await installAccountAuth(conn, view, erasureCuts);
+  await installAccountAuth(conn, view, erasureCuts, retiredEdgeIncarnations);
   await conn.execute(
     'INSERT INTO account_auth_publications(localpart,pairing,grant_revision,owner_revision,source_cut,sequence,hash) VALUES(?,?,?,?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET pairing=excluded.pairing,grant_revision=excluded.grant_revision,owner_revision=excluded.owner_revision,source_cut=excluded.source_cut,sequence=excluded.sequence,hash=excluded.hash',
     [

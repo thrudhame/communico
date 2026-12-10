@@ -152,7 +152,11 @@ export async function requireAccountSelection(
 }
 
 /** Check in the SAME file transaction as the semantic mutation. */
-export async function requireDomainControl(conn: Conn, view: DomainBinding) {
+export async function requireDomainControl(
+  conn: Conn,
+  view: DomainBinding,
+  revision: 'at-least' | 'exact' = 'at-least',
+) {
   const [row] = await conn.query(
     'SELECT a.revision,c.signed_json FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision WHERE a.pairing=?',
     [view.pairing],
@@ -164,6 +168,10 @@ export async function requireDomainControl(conn: Conn, view: DomainBinding) {
       503,
     );
   }
+  requireSelectionReady(
+    revision !== 'exact' || Number(row.revision) === view.ownerRevision,
+    'domain export control changed',
+  );
   const control: OwnerControl = JSON.parse(String(row.signed_json)).body;
   if (
     control.server !== view.server ||

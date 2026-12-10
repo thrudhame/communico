@@ -8,6 +8,7 @@ import {
   startAccountExports,
 } from '#engine/facade/accounts.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
+import { DeviceOperations } from '#engine/facade/devices.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import {
   exportOwnerControl,
@@ -2415,7 +2416,165 @@ Deno.test('facade exporter retains only its own digest recovery and cross-ingres
   }
 });
 
-Deno.test('reverse authority retries a committed tenant cut after cold reopen without an early journal ACK', async () => {
+Deno.test('fresh account bootstrap retains retired device, issuer and barrier facts without reviving the issuer', async function testRetiredAccountBootstrap() {
+  const f = await reverseFixture();
+  try {
+    const options = {
+      localpart: 'alice',
+      password: 'pw',
+      deviceId: 'retired-phone',
+      refresh: true,
+    };
+    const old = await loginUser(f.et, options);
+    await revokeAllTokens(f.et, 'alice');
+    const blocked = await loginUser(f.et, options);
+    const published = await exportSessionAuthority(
+      f.edge,
+      f.et,
+      f.fp,
+      f.owners,
+      f.node,
+      'alice',
+    );
+    await f.destination.receive(f.node.node, [published]);
+    await f.reverse.applyFromFacade(f.destination, f.bundle.id, published);
+    const publicHome = new DeviceOperations(f.home, f.ht, f.hp);
+    const publicOld = new DeviceOperations(f.edge, f.et, f.fp, f.node);
+    const oldRecords = await publicOld.export('alice');
+    assertEquals(oldRecords.length > 0, true);
+    for (const record of oldRecords) {
+      await f.destination.receive(f.node.node, [record]);
+      await publicHome.apply(f.destination, record, f.bundle.id);
+    }
+    const retired = await f.capture();
+    const oldDb = await f.home.tenant('logical.test');
+    const originalWire = await oldDb.query(
+      'SELECT operation_id,wire_json FROM device_stream_publications WHERE localpart=? AND incarnation=? ORDER BY operation_id',
+      ['alice', f.node.incarnation],
+    );
+    assertEquals(originalWire.length > 0, true);
+    assertEquals(retired.facts.some((fact) => fact.kind === 'barrier'), true);
+    assertEquals(retired.facts.some((fact) => fact.kind === 'device'), true);
+    assertEquals(retired.sessions.length > 0, true);
+    await f.fp.retire(await f.hp.revoke(f.bundle.id), 'a'.repeat(64));
+    const edge = await f.open('replacement');
+    try {
+      const server = await edge.server();
+      const node = await initializeNode(server, 'logical.test', 'edge_a');
+      const fp = new Pairings(
+        server,
+        node.signer(),
+        node.publicKey,
+        'b'.repeat(64),
+        node,
+      );
+      const bundle = await f.hp.create({
+        node: node.node,
+        url: 'https://facade.test',
+        facadePin: 'b'.repeat(64),
+        expires: Date.now() + 60000,
+        required: [...LINK_CAPABILITIES],
+      });
+      await fp.accept(bundle);
+      const challenge = await fp.challenge(
+        bundle.id,
+        bundle.secret,
+        'a'.repeat(64),
+      );
+      await f.hp.confirm(
+        bundle.id,
+        await fp.complete(
+          bundle.id,
+          await f.hp.grant(bundle.id, challenge),
+          'a'.repeat(64),
+        ),
+      );
+      const tenant = await enrolledTenant(edge, fp, 'logical.test', node.node);
+      const db = await edge.tenant('logical.test');
+      const journal = new Journal(server, LINK_SUPPORTED);
+      const owners = new OwnerControls(server, db, fp, node);
+      const control = await exportOwnerControl(f.home, f.ht, f.hp, bundle.id);
+      await journal.receive('home', [control]);
+      await owners.apply(journal, control);
+      const record = await exportAccountAuth(
+        f.home,
+        f.ht,
+        f.hp,
+        bundle.id,
+        'alice',
+        true,
+      );
+      await journal.receive('home', [record]);
+      const receiver = new AccountSnapshots(edge, tenant, fp, owners);
+      try {
+        assertEquals(await receiver.apply(journal, record), true);
+      } catch (cause) {
+        throw new Error(
+          'fresh bootstrap must apply complete historical account facts',
+          { cause },
+        );
+      }
+      const captured = await db.tx((conn) =>
+        captureSessionAuthority(conn, 'alice')
+      );
+      assertEquals(
+        captured.facts.filter((fact) =>
+          fact.incarnation === f.node.incarnation
+        ),
+        retired.facts,
+      );
+      assertEquals(
+        captured.sessions.filter((session) =>
+          session.incarnation === f.node.incarnation
+        ),
+        retired.sessions,
+      );
+      const publicFresh = new DeviceOperations(edge, tenant, fp, node);
+      for (const record of await publicHome.bootstrap('alice', bundle.id)) {
+        await journal.receive('home', [record]);
+        await publicFresh.apply(journal, record);
+      }
+      const retiredWire = await db.query(
+        'SELECT operation_id,wire_json FROM device_stream_publications WHERE localpart=? AND incarnation=? ORDER BY operation_id',
+        ['alice', f.node.incarnation],
+      );
+      assertEquals(
+        retiredWire,
+        originalWire,
+        'key history must keep the original retired wire identities',
+      );
+      await assertRejects(
+        () => lookupToken(tenant, old.accessToken),
+        MatrixError,
+        'session authority revoked',
+      );
+      await assertRejects(
+        () => lookupToken(tenant, blocked.accessToken),
+        MatrixError,
+        'operation owner unavailable',
+      );
+      await assertRejects(
+        () => loginUser(tenant, options),
+        MatrixError,
+        'operation owner unavailable',
+      );
+      const fresh = await loginUser(tenant, {
+        ...options,
+        deviceId: 'new-phone',
+      });
+      assertEquals(
+        (await lookupToken(tenant, fresh.accessToken))?.device_id,
+        'new-phone',
+      );
+    } finally {
+      await edge.close();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('exact tenant receipt: reverse authority finishes after revocation and cold reopen', async () => {
   const f = await reverseFixture();
   let cold: Awaited<ReturnType<typeof f.open>> | undefined;
   try {
@@ -2429,7 +2588,7 @@ Deno.test('reverse authority retries a committed tenant cut after cold reopen wi
     const record = await f.reverseEmit();
     const interrupted = new Proxy(f.destination, {
       get(journal, key) {
-        if (key === 'apply') {
+        if (key === 'apply' || key === 'finishTenantStage') {
           return () => Promise.reject(new Error('after tenant commit'));
         }
         const value = Reflect.get(journal, key);
@@ -2445,6 +2604,7 @@ Deno.test('reverse authority retries a committed tenant cut after cold reopen wi
       (await f.destination.heads(f.node.node, 'in', record)).applied.sequence,
       0,
     );
+    await f.hp.revoke(f.bundle.id);
     await f.home.close();
     cold = await f.open('home');
     const tenant = await openTenant(cold, 'logical.test');
@@ -2461,10 +2621,14 @@ Deno.test('reverse authority retries a committed tenant cut after cold reopen wi
       MatrixError,
       'session authority revoked',
     );
-    assertEquals(
-      await receiver.applyFromFacade(journal, f.bundle.id, record),
-      true,
-    );
+    try {
+      assertEquals(
+        await receiver.applyFromFacade(journal, f.bundle.id, record),
+        true,
+      );
+    } catch (cause) {
+      throw new Error('the exact tenant receipt must finish', { cause });
+    }
     assertEquals(
       (await journal.heads(f.node.node, 'in', record)).applied.sequence,
       record.sequence,
@@ -2473,6 +2637,98 @@ Deno.test('reverse authority retries a committed tenant cut after cold reopen wi
       "SELECT id FROM authority_facts WHERE kind='barrier'",
     );
     assertEquals(facts.length, 1);
+  } finally {
+    await cold?.close();
+    await f.close();
+  }
+});
+
+Deno.test('exact tenant receipt: committed account prefix settles without live ownership', async () => {
+  const f = await fixture();
+  let cold: Awaited<ReturnType<typeof f.open>> | undefined;
+  function readBarriers(db: Awaited<ReturnType<typeof f.edge.tenant>>) {
+    return db.query(
+      "SELECT id FROM authority_facts WHERE localpart='alice' AND kind='barrier' ORDER BY id",
+    );
+  }
+  try {
+    const first = await f.emit();
+    const tenant = await f.edge.tenant('logical.test');
+    assertEquals(await readBarriers(tenant), []);
+    await revokeAllTokens(f.ht, 'alice');
+    const last = await f.emit();
+    const expectedBarriers = await readBarriers(
+      await f.home.tenant('logical.test'),
+    );
+    assertEquals(expectedBarriers.length, 1);
+    assertEquals(last.sequence, first.sequence + 1);
+    await f.journal.receive('home', [first, last]);
+    const interrupted = new Proxy(f.journal, {
+      get(journal, key) {
+        if (key === 'applyStaged') {
+          return () => Promise.reject(new Error('account prefix ACK lost'));
+        }
+        const value = Reflect.get(journal, key);
+        return typeof value === 'function' ? value.bind(journal) : value;
+      },
+    });
+    await assertRejects(
+      () => f.receiver.apply(interrupted, first),
+      Error,
+      'account prefix ACK lost',
+    );
+    assertEquals(await readBarriers(tenant), expectedBarriers);
+    const db = await f.edge.server();
+    const args = [f.bundle.id, first.stream];
+    const scope = ' FROM facade_scopes WHERE incarnation=? AND scope=?';
+    assertEquals(
+      await db.query('SELECT pending_hash,pending_stage' + scope, args),
+      [
+        { pending_hash: last.hash, pending_stage: null },
+      ],
+    );
+    assertEquals(
+      (await f.journal.heads('home', 'in', first)).applied.sequence,
+      0,
+    );
+    const revocation = await f.hp.revoke(f.bundle.id);
+    await f.fp.retire(revocation, 'a'.repeat(64));
+    await f.edge.close();
+    cold = await f.open('edge');
+    const server = await cold.server();
+    const journal = new Journal(server, LINK_SUPPORTED);
+    const pairings = new Pairings(
+      server,
+      f.node.signer(),
+      f.node.publicKey,
+      'b'.repeat(64),
+      f.node,
+    );
+    const receiver = new AccountSnapshots(
+      cold,
+      await openTenant(cold, 'logical.test'),
+      pairings,
+    );
+    try {
+      assertEquals(await receiver.apply(journal, first), true);
+    } catch (cause) {
+      throw new Error('the exact tenant receipt must finish', { cause });
+    }
+    assertEquals(
+      await readBarriers(await cold.tenant('logical.test')),
+      expectedBarriers,
+    );
+    assertEquals(
+      (await journal.heads('home', 'in', first)).applied.hash,
+      last.hash,
+    );
+    assertEquals(
+      await server.query('SELECT ready,pending_hash' + scope, args),
+      [
+        { ready: 0, pending_hash: null },
+      ],
+    );
+    assertEquals(await receiver.apply(journal, first), false);
   } finally {
     await cold?.close();
     await f.close();

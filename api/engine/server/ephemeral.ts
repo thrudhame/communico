@@ -657,14 +657,20 @@ export async function importPresenceStatus(
   check: (conn: Conn) => Promise<void>,
   history?: DomainHistoryProof,
 ) {
-  const change = await server.tx(async (tx) => {
+  const publish = await server.tx(async (tx) => {
     await check(tx);
-    return await applyPresenceStatus(tx, operation, pairing, history);
+    return await importPresenceStatusInTx(
+      tx,
+      server,
+      operation,
+      pairing,
+      history,
+    );
   });
-  publishPresenceChange(server, change);
+  publish?.();
 }
 
-export async function applyPresenceStatus(
+async function applyPresenceStatus(
   tx: Conn,
   operation: RegisterOperation,
   pairing: string,
@@ -673,6 +679,21 @@ export async function applyPresenceStatus(
   const value = await acceptPresenceStatus(tx, operation, pairing, history);
   if (!value.available) return null;
   return await materializePresenceStatus(tx, value.user, value.status);
+}
+
+export async function importPresenceStatusInTx(
+  tx: Conn,
+  server: Db,
+  operation: RegisterOperation,
+  pairing: string,
+  history?: DomainHistoryProof,
+): Promise<(() => void) | undefined> {
+  const change = await applyPresenceStatus(tx, operation, pairing, history);
+  if (change) {
+    return function publishPresenceStatus() {
+      publishPresenceChange(server, change);
+    };
+  }
 }
 
 /** Journal settlement makes the cut visible to this transaction before it
@@ -1003,23 +1024,42 @@ export async function importReceiptOperation(
   authorize?: (conn: Conn) => Promise<void>,
   history?: import('#engine/facade/domain-control.ts').DomainHistoryProof,
 ): Promise<void> {
+  const publish = await eventStreamTx(server, async (tx) => {
+    await authorize?.(tx);
+    return await importReceiptOperationInTx(
+      tx,
+      server,
+      operation,
+      authenticated,
+      history,
+    );
+  });
+  publish();
+}
+
+export async function importReceiptOperationInTx(
+  tx: Conn,
+  server: Db,
+  operation: ReceiptOperation,
+  authenticated: { source: string; incarnation: string; userId: string },
+  history?: DomainHistoryProof,
+): Promise<() => void> {
   const mark = receiptOperationMark(operation);
   if (mark.userId !== authenticated.userId) {
     throw new Error('receipt account not selected');
   }
-  const rows = await eventStreamTx(server, async (tx) => {
-    await authorize?.(tx);
-    await acceptReceiptOperation(tx, operation, authenticated, history);
-    return await projectPendingReceipts(tx, mark.roomId);
-  });
-  for (const row of rows) {
-    notify(server, {
-      kind: 'receipt',
-      roomId: mark.roomId,
-      receiptType: row.receiptType,
-      row,
-    });
-  }
+  await acceptReceiptOperation(tx, operation, authenticated, history);
+  const rows = await projectPendingReceipts(tx, mark.roomId);
+  return function publishImportedReceipts() {
+    for (const row of rows) {
+      notify(server, {
+        kind: 'receipt',
+        roomId: mark.roomId,
+        receiptType: row.receiptType,
+        row,
+      });
+    }
+  };
 }
 
 async function projectPendingReceipts(tx: Conn, roomId: string) {

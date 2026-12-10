@@ -62,6 +62,10 @@ export const OWNER_CONTROL_CAPABILITY: Capability = {
   type: 'owner-control',
   version: 1,
 };
+export const OWNER_REPLACEMENT_CAPABILITY: Capability = {
+  type: 'owner-control',
+  version: 2,
+};
 export const ACCOUNT_AUTH_CAPABILITY: Capability = {
   type: 'account-auth',
   version: 1,
@@ -191,6 +195,7 @@ export const LINK_SUPPORTED: readonly Capability[] = [
   ROAMING_CAPABILITY,
   EGRESS_NEVER_GRANTED_CAPABILITY,
   OWNER_CONTROL_CAPABILITY,
+  OWNER_REPLACEMENT_CAPABILITY,
   ACCOUNT_AUTH_CAPABILITY,
   DOMAIN_OPERATION_CAPABILITY,
   DOMAIN_OPERATION_V2_CAPABILITY,

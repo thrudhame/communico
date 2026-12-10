@@ -102,7 +102,7 @@ async function queueDeviceReset(
   subject: string,
   destination: string,
   epoch: number,
-  stream: number,
+  stream: number | null,
   payload: Record<string, unknown>,
 ): Promise<void> {
   const source = 'device-reset:' +
@@ -114,6 +114,7 @@ async function queueDeviceReset(
     prev_id: [],
   };
   if (
+    stream !== null &&
     await retainPublication(tx, subject, destination, epoch, source, content)
   ) {
     await enqueueEdu(tx, source, destination, 'm.device_list_update', content);
@@ -133,7 +134,7 @@ async function queueDeviceReset(
   }
   await tx.execute(
     'INSERT INTO device_subscriptions VALUES(?,?,1,?,?,NULL) ON CONFLICT(subject,destination) DO UPDATE SET active=1,epoch=excluded.epoch,queued_stream=excluded.queued_stream,sent_stream=NULL',
-    [subject, destination, epoch, stream],
+    [subject, destination, epoch, stream ?? 0],
   );
 }
 
@@ -203,7 +204,11 @@ export async function reconcileDeviceSubscriptions(
           'SELECT stream_id,payload FROM device_changes WHERE subject=? ORDER BY seq DESC LIMIT 1',
           [subject],
         ))[0];
-        const stream = latest ? Number(latest.stream_id) : 0;
+        const stream = latest
+          ? JSON.parse(String(latest.payload)).wirePending === true
+            ? null
+            : Number(latest.stream_id)
+          : 0;
         // Empty, deleted ID is an invalidation-only reset, never a real device.
         // Stock receivers resnapshot on prev_id=[], including an empty account.
         const payload = latest
@@ -230,6 +235,9 @@ export async function fanoutDeviceChange(
   raw: string,
 ): Promise<void> {
   const payload = JSON.parse(raw);
+  // The tenant retained the local invalidation and semantic fact, not a wire
+  // identity. Stream zero here would masquerade as an issued reset.
+  if (payload.wirePending === true) return;
   const reset = payload.kind === 'restore_reset' ||
     payload.kind === 'semantic_reset';
   const subscriptions = await tx.query(

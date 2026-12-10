@@ -343,19 +343,14 @@ async function membershipRuntime(kind: 'invite' | 'knock') {
       MatrixError,
       'unavailable',
     );
-    const complete = runtime.journal.complete.bind(runtime.journal);
-    runtime.journal.complete = async (...args) => {
-      try {
-        const result = await complete(...args);
-        if (
-          args[1].stream === target.stream &&
-          args[2].sequence === target.sequence
-        ) completed.resolve(true);
-        return result;
-      } catch (error) {
-        if (args[1].stream === target.stream) completed.reject(error);
-        throw error;
-      }
+    const apply = runtime.journal.applyServerRecord.bind(runtime.journal);
+    runtime.journal.applyServerRecord = async function observeMembershipApply(
+      ...args
+    ) {
+      const record = args[2];
+      const result = await apply(...args);
+      if (record.hash === target.hash && result) completed.resolve(true);
+      return result;
     };
     const deliver = async (pending: LinkRecord[]) => {
       assert(pending.length);
@@ -363,7 +358,10 @@ async function membershipRuntime(kind: 'invite' | 'knock') {
       completed = Promise.withResolvers<boolean>();
       await runtime!.journal.receive('home', pending);
       await runtime!.changed();
-      assertEquals(await completed.promise, true);
+      assertEquals(
+        await watchdog(completed.promise, 'membership applied cut'),
+        true,
+      );
     };
     await deliver(records);
     const displayed = await invitesOf(userId, { server: runtime.server });

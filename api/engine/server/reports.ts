@@ -335,62 +335,70 @@ export async function importReportOperation(
   check: (conn: Conn) => Promise<void>,
   history?: DomainHistoryProof,
 ) {
-  await db.tx(async (conn) => {
+  await db.tx(async function applyReportOperation(conn) {
     await check(conn);
-    const source = await authority(conn);
-    if (!source) throw new Error('report source unavailable');
-    const decoded = decode(operation, source.server);
-    await requireDomainSources(
-      conn,
-      operation,
-      source.nodes.map((n) => ({ source: n.node, incarnation: n.incarnation })),
-      decoded.localpart,
-      history,
-    );
-    const prior = await registerOperations(conn, operation.semanticKey);
-    if (
-      prior.some((fact) =>
-        registerJson(JSON.stringify(fact)) !==
-          registerJson(JSON.stringify(operation))
-      )
-    ) throw new Error('immutable report fact differs');
-    await importRegisterOperation(conn, operation);
-    const id = decoded.value.reportId;
-    const submissions = await registerOperations(
-      conn,
-      reportKey('report', decoded.localpart, id),
-    );
-    if (!submissions.length) return;
-    const submission = decode(submissions[0], source.server)
-      .value as ReportValue;
-    const [held] = await conn.query('SELECT * FROM reports WHERE report_id=?', [
-      id,
-    ]);
-    if (!held) await insert(conn, submission);
-    else {
-      const {
-        id: _id,
-        resolvedMs: _resolved,
-        resolution: _resolution,
-        ...value
-      } = report(held);
-      if (registerJson(JSON.stringify(value)) !== submissions[0].payload) {
-        throw new Error('report materialization differs');
-      }
-    }
-    const resolutions = await registerOperations(
-      conn,
-      reportKey('report-resolution', decoded.localpart, id),
-    );
-    if (resolutions.length) {
-      const resolution = decode(resolutions[0], source.server)
-        .value as ResolutionValue;
-      await conn.execute(
-        'UPDATE reports SET resolved_ms=?,resolution=? WHERE report_id=?',
-        [resolution.resolvedMs, resolution.resolution, id],
-      );
-    }
+    await importReportOperationInTx(conn, operation, history);
   });
+}
+
+export async function importReportOperationInTx(
+  conn: Conn,
+  operation: RegisterOperation,
+  history?: DomainHistoryProof,
+) {
+  const source = await authority(conn);
+  if (!source) throw new Error('report source unavailable');
+  const decoded = decode(operation, source.server);
+  await requireDomainSources(
+    conn,
+    operation,
+    source.nodes.map((n) => ({ source: n.node, incarnation: n.incarnation })),
+    decoded.localpart,
+    history,
+  );
+  const prior = await registerOperations(conn, operation.semanticKey);
+  if (
+    prior.some((fact) =>
+      registerJson(JSON.stringify(fact)) !==
+        registerJson(JSON.stringify(operation))
+    )
+  ) throw new Error('immutable report fact differs');
+  await importRegisterOperation(conn, operation);
+  const id = decoded.value.reportId;
+  const submissions = await registerOperations(
+    conn,
+    reportKey('report', decoded.localpart, id),
+  );
+  if (!submissions.length) return;
+  const submission = decode(submissions[0], source.server)
+    .value as ReportValue;
+  const [held] = await conn.query('SELECT * FROM reports WHERE report_id=?', [
+    id,
+  ]);
+  if (!held) await insert(conn, submission);
+  else {
+    const {
+      id: _id,
+      resolvedMs: _resolved,
+      resolution: _resolution,
+      ...value
+    } = report(held);
+    if (registerJson(JSON.stringify(value)) !== submissions[0].payload) {
+      throw new Error('report materialization differs');
+    }
+  }
+  const resolutions = await registerOperations(
+    conn,
+    reportKey('report-resolution', decoded.localpart, id),
+  );
+  if (resolutions.length) {
+    const resolution = decode(resolutions[0], source.server)
+      .value as ResolutionValue;
+    await conn.execute(
+      'UPDATE reports SET resolved_ms=?,resolution=? WHERE report_id=?',
+      [resolution.resolvedMs, resolution.resolution, id],
+    );
+  }
 }
 
 function report(row: Row) {

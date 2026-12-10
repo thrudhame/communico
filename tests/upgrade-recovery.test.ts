@@ -8,6 +8,9 @@ import { lookupAlias } from '#engine/server/aliases.ts';
 import { join, leave } from '#engine/client/membership.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { withRoomLock } from '#engine/room/lock.ts';
+import { buildInTx } from '#engine/room/build.ts';
+import { afterRoomCommit, ingestInTx } from '#engine/room/ingest.ts';
+import { openRoom, type Room } from '#engine/room/index.ts';
 
 for (const kind of ['tombstone', 'power'] as const) {
   Deno.test(`upgrade conditional ${kind} write preserves a competing state update`, async () => {
@@ -38,6 +41,32 @@ for (const kind of ['tombstone', 'power'] as const) {
       const room = app.store.room.bind(app.store);
       const execute = app.server.execute.bind(app.server);
       let armed = false, opens = 0, injected = false;
+      const competingRoom = await openRoom(app.store, old.roomId);
+      const commitCompetingState = async function commitCompetingState(
+        room: Room,
+        type: string,
+        content: Record<string, unknown>,
+      ) {
+        const signer = app.tenant.signer();
+        const result = await withRoomLock(
+          room.id,
+          () =>
+            room.tx(async (tx) =>
+              ingestInTx(
+                tx,
+                room.id,
+                await buildInTx(tx, room.id, {
+                  type,
+                  state_key: '',
+                  sender: user.user_id,
+                  content,
+                }, signer),
+                { self: signer.serverName },
+              )
+            ),
+        );
+        assertEquals(result.standing, 'accepted');
+      };
       app.server.execute = async (sql, values) => {
         const result = await execute(sql, values);
         if (
@@ -49,16 +78,16 @@ for (const kind of ['tombstone', 'power'] as const) {
       app.store.room = async (id, options) => {
         // The first open starts the conditional action. Its next room open
         // is either a separate stale-read/write gap, or post-commit repair
-        // when the action is atomic. Inject outside either room transaction.
+        // when the action is atomic. Commit outside either room transaction.
+        // This can be the completion owner's own open: do not wait for its
+        // publication from inside it. Publish this competing cut after upgrade.
         if (armed && id === old.roomId && ++opens === 2) {
           armed = false;
           injected = true;
           if (kind === 'tombstone') {
-            await writeStateKey(
-              old.roomId,
-              user.user_id,
+            await commitCompetingState(
+              competingRoom,
               'm.room.tombstone',
-              '',
               {
                 body: 'concurrent authorized replacement',
                 replacement_room: other.roomId,
@@ -69,11 +98,9 @@ for (const kind of ['tombstone', 'power'] as const) {
               'm.room.power_levels',
               '',
             ]]))[0].content;
-            await writeStateKey(
-              old.roomId,
-              user.user_id,
+            await commitCompetingState(
+              competingRoom,
               'm.room.power_levels',
-              '',
               {
                 ...pl,
                 users: { [user.user_id]: 100, [moderator]: 0 },
@@ -94,6 +121,7 @@ for (const kind of ['tombstone', 'power'] as const) {
         app.server.execute = execute;
       }
       assertEquals(injected, true, 'fixture missed the read/write gap');
+      await afterRoomCommit(competingRoom, app.tenant.serverName);
       const state = await stateAtSeq(old.roomId, null);
       if (kind === 'tombstone') {
         assertEquals(

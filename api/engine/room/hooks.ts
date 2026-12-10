@@ -15,16 +15,17 @@ export type RoomHooks = {
   project: (store: Store, roomId: string) => Promise<void>;
   register: (store: Store, roomId: string) => Promise<unknown>;
   enroll?: (
-    room: Room,
+    store: Store,
     self: string,
     target: CompletionCut | CompletionTarget,
   ) => void;
   complete?: (
-    room: Room,
+    store: Store,
     self: string,
     target: CompletionCut | CompletionTarget,
     signal?: AbortSignal,
   ) => Promise<void>;
+  completeExact?: RoomHooks['complete'];
 };
 
 let hooks: RoomHooks | null = null;
@@ -176,7 +177,7 @@ export function enrollCompletion(
   target: CompletionCut | CompletionTarget,
 ): boolean {
   if (hooks?.enroll === undefined) return false;
-  hooks.enroll(room, self, target);
+  hooks.enroll(room.store, self, target);
   return true;
 }
 
@@ -199,14 +200,26 @@ export function completeRoomWrite(
   const complete = hooks?.complete;
   if (complete === undefined) return undefined;
   return room.tx((tx) => tx.completion.capture()).then(
-    async function completeCapturedRoomCut(target) {
-      // The committed obligation belongs to the store even if this caller's
-      // signal was already cancelled before its completion wait is admitted.
+    async function completeCurrentRoomCut(target) {
+      // Ordinary arrivals include the dependent work their arrival grounds.
       enrollCompletion(room, self, target);
-      await complete(room, self, target, signal);
+      await complete(room.store, self, target, signal);
       return target;
     },
   );
+}
+
+export function completeCapturedRoomCut(
+  room: Room,
+  self: string,
+  target: CompletionCut,
+  signal?: AbortSignal,
+): Promise<void> | undefined {
+  const complete = hooks?.completeExact ?? hooks?.complete;
+  if (complete === undefined) return undefined;
+  // Enroll the durable obligation even when the caller aborts its own wait.
+  enrollCompletion(room, self, target);
+  return complete(room.store, self, target, signal);
 }
 
 // After a successful room write: project. A projection failure is logged

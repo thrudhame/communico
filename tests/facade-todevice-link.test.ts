@@ -50,6 +50,8 @@ import { captureRequestEvidence } from '#engine/federation/request-evidence.ts';
 import { keyStore } from '#engine/federation/keys.ts';
 import { signJson } from '#engine/signing-primitives.js';
 import { canonicalJson } from '#engine/canonical.ts';
+import { latch, watchdog } from './support/ordering.ts';
+import { controlledTimeouts } from './support/timers.ts';
 import {
   captureDeviceStreamFloor,
   installDeviceStreamFloor,
@@ -196,6 +198,176 @@ function rehash(record: LinkRecord): LinkRecord {
   const { hash: _hash, ...body } = record;
   return { ...body, hash: recordHash(body) };
 }
+
+async function proveRetiredEmptyExport(f: Awaited<ReturnType<typeof fixture>>) {
+  const tenant = f.home.tenant;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let pending: Promise<unknown> | undefined;
+  try {
+    assertEquals(
+      await watchdog(
+        f.hs.export('alice', f.bundle.id),
+        'baseline to-device export',
+      ),
+      [],
+    );
+    f.home.tenant = async function holdToDeviceCapture(...args) {
+      const db = await tenant.apply(f.home, args);
+      return {
+        ...db,
+        async tx(fn, options) {
+          const result = await db.tx(fn, options);
+          entered.resolve();
+          await release.promise;
+          return result;
+        },
+      };
+    };
+    const attempt = pending = watchdog(
+      f.hs.export('alice', f.bundle.id).catch(
+        function captureExportOutcome(error: unknown) {
+          return error;
+        },
+      ),
+      'retired to-device export',
+    );
+    await watchdog(
+      Promise.race([
+        entered.promise,
+        attempt.then(function requireToDeviceCapture(outcome) {
+          if (outcome instanceof Error) throw outcome;
+          throw new Error('to-device export settled before its owner capture');
+        }),
+      ]),
+      'to-device export capture',
+    );
+    f.home.tenant = tenant;
+    await watchdog(f.hp.revoke(f.bundle.id), 'retire to-device grant');
+    release.resolve();
+    const stale = await attempt;
+    assert(stale instanceof LinkError, 'retired export must not report idle');
+    const db = await f.home.server();
+    assertEquals(
+      await db.query(
+        "SELECT source_cut FROM facade_exports WHERE scope LIKE 'to-device-export:%'",
+      ),
+      [],
+    );
+  } finally {
+    f.home.tenant = tenant;
+    release.resolve();
+    try {
+      // The very same watchdog bounds the drain, even on failure before capture.
+      if (pending) await Promise.allSettled([pending]);
+    } finally {
+      await f.close();
+    }
+  }
+}
+
+Deno.test('to-device export refuses an empty capture from a retired grant', async function testRetiredEmptyExport() {
+  await proveRetiredEmptyExport(await fixture());
+});
+
+async function verifyRetirementWatchdog(
+  f: Awaited<ReturnType<typeof fixture>>,
+  held: PromiseWithResolvers<LinkRecord[]>,
+  fire: (
+    timer: ReturnType<typeof controlledTimeouts>['timers'][number],
+  ) => void,
+) {
+  const tenant = f.home.tenant;
+  const close = f.close;
+  const started = latch();
+  let closed = false;
+  let exports = 0;
+  f.hs.export = function stallToDeviceCapture() {
+    if (++exports === 1) return Promise.resolve([]);
+    started.release();
+    return held.promise;
+  };
+  f.close = async function observeToDeviceCleanup() {
+    await close();
+    closed = true;
+  };
+  const entered = watchdog(started.wait, 'stalled to-device export starts');
+  const clock = controlledTimeouts(30000);
+  const trial = proveRetiredEmptyExport(f);
+  void trial.catch(() => {});
+  try {
+    try {
+      await entered;
+      const settlement = clock.timers.find((timer) => timer.active);
+      assert(settlement, 'held export must have a fixture watchdog');
+      fire(settlement);
+    } finally {
+      // The self-test's watchdog and drain must run outside the trial clock.
+      clock.restore();
+    }
+    await watchdog(
+      assertRejects(
+        () => trial,
+        Error,
+        'ordering watchdog: retired to-device export',
+      ),
+      'to-device watchdog self-test',
+    );
+    assertEquals(f.home.tenant, tenant);
+    assert(closed, 'the timed-out fixture must close before rejecting');
+  } finally {
+    held.resolve([]);
+    await watchdog(trial.catch(() => {}), 'drain watchdog test');
+  }
+}
+
+Deno.test('to-device retirement watchdog closes the fixture even when export never settles', async function testRetirementWatchdog() {
+  await verifyRetirementWatchdog(
+    await fixture(),
+    Promise.withResolvers<LinkRecord[]>(),
+    function fireExportWatchdog(timer) {
+      timer.fire();
+    },
+  );
+});
+
+Deno.test('a non-rejecting controlled timer fails the retirement watchdog self-test after cleanup', async function testNonRejectingWatchdog() {
+  const f = await fixture();
+  const tenant = f.home.tenant;
+  const close = f.close;
+  let closed = false;
+  f.close = async function observeFailedSelfTestCleanup() {
+    await close();
+    closed = true;
+  };
+  const held = Promise.withResolvers<LinkRecord[]>();
+  const fired = latch();
+  const clock = controlledTimeouts(30000);
+  const trial = verifyRetirementWatchdog(f, held, function ignoreDeadline() {
+    fired.release();
+  });
+  void trial.catch(() => {});
+  try {
+    await Promise.race([fired.wait, trial]);
+    const independent = clock.timers.find((timer) => timer.active);
+    assert(independent, 'the self-test must have an independent watchdog');
+    independent.fire();
+    await assertRejects(
+      () => trial,
+      Error,
+      'ordering watchdog: to-device watchdog self-test',
+    );
+    assertEquals(f.home.tenant, tenant);
+    assert(closed, 'the failed self-test must close before rejecting');
+  } finally {
+    held.resolve([]);
+    try {
+      await Promise.allSettled([trial]);
+    } finally {
+      clock.restore();
+    }
+  }
+});
 
 Deno.test('review capture: legacy projection debt cannot freeze an empty export before later to-device delivery', async () => {
   const f = await fixture();
@@ -401,6 +573,84 @@ Deno.test('to-device link: export cut rolls back with journal append and later s
       store.server = original;
       await f.close();
     }
+  }
+});
+
+Deno.test('to-device link: an ordinary backlog and its suffix reach every issued inbox page', async function testBacklogAndSuffix() {
+  const f = await fixture();
+  try {
+    const sender = await deviceIdentity(f.ht, 'alice', 'LAN');
+    const recipient = await deviceIdentity(f.et, 'alice', 'PHONE');
+    const firstCut = 513;
+    const end = firstCut + 17;
+    const expected = Array.from({ length: end }, (_, i) => ({
+      sender: '@alice:logical.test',
+      type: 'm.room_key_request',
+      content: { request_id: `backlog-${i}` },
+    }));
+    let cursor = 0;
+    const transfer = async function transferCut(start: number, cut: number) {
+      await f.ht.tx(async (tx) => {
+        for (const event of expected.slice(start, cut)) {
+          await tx.toDevice.send(
+            sender,
+            'logical.test',
+            event.type,
+            event.content.request_id,
+            event.content.request_id,
+            [{ user: event.sender, id: 'PHONE', content: event.content }],
+            config().e2ee,
+            { enabled: true, maxBytes: 1048576 },
+          );
+        }
+      });
+      const records = await f.hs.export('alice', f.bundle.id);
+      assert(records.length > 0);
+      assertEquals(records[0].sequence, cursor + 1);
+      let deliveredRecords = 0;
+      const last = records[records.length - 1].sequence;
+      while (cursor < last) {
+        const page = await f.hj.page('edge_a', 'out', records[0], cursor, {
+          maxBytes: 1048576,
+          maxItems: 64,
+        });
+        assert(page.records.length > 0);
+        await f.ej.receive('home', page.records);
+        for (const record of page.records) {
+          assertEquals(await f.es.apply(f.ej, record), true);
+          cursor = record.sequence;
+          deliveredRecords++;
+        }
+      }
+      assertEquals(deliveredRecords, records.length);
+      assertEquals(await f.hs.export('alice', f.bundle.id), []);
+    };
+
+    await transfer(0, firstCut);
+    await transfer(firstCut, end);
+    const events = [];
+    while (true) {
+      const page = await f.et.tx(async (tx) => {
+        const page = await tx.toDevice.deliverSliding(
+          recipient,
+          'backlog',
+          100,
+          config().e2ee,
+        );
+        await tx.toDevice.acknowledgeSliding(
+          recipient,
+          'backlog',
+          page.nextBatch,
+        );
+        return page;
+      });
+      if (!page.events.length) break;
+      for (const event of page.events) events.push(event);
+      assert(events.length <= end, 'issued pages must not repeat an event');
+    }
+    assertEquals(events, expected);
+  } finally {
+    await f.close();
   }
 });
 

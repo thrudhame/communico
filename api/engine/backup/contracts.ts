@@ -44,6 +44,8 @@ export const tableContracts = {
       'membership_receipts',
       'local_join_observations',
       'membership_receipt_wires',
+      'replica_applications',
+      'replica_application_phases',
     ],
     // Room identity/exact acceptance cuts: auditRoom; completed progress is also
     // checked against server publication by auditServer.
@@ -134,6 +136,7 @@ export const tableContracts = {
       'device_stream_frontier',
       'device_stream_baselines',
       'device_stream_checkpoints',
+      'device_wire_ranges',
       // Accepted routed sends, frozen incarnations and their ACK/cancellation
       // dispositions remain durable across backup and owner-local recovery.
       'to_device_admissions',
