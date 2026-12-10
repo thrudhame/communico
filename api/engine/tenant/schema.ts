@@ -8,6 +8,8 @@
 // transaction as the write it stamps (no sequences). The store owns the
 // id row and the meta table; this provider owns everything else.
 import type { SchemaProvider } from '#engine/store/create.ts';
+import { repairCounterCeilings } from '#engine/store/counter-repair.ts';
+import type { Conn } from '#engine/store/db.ts';
 import {
   MEDIA_COPIES_SQL,
   MEDIA_EXPORTS_SQL,
@@ -321,8 +323,34 @@ CREATE TABLE deactivation_work(localpart TEXT PRIMARY KEY NOT NULL REFERENCES us
 INSERT INTO deactivation_work SELECT localpart,EXISTS(SELECT 1 FROM erased_users WHERE erased_users.localpart=users.localpart) FROM users WHERE deactivated=1;
 `;
 
+async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
+  // Preserve the audit's choice of the scoped allocator if present, otherwise
+  // the legacy global allocator. Do not give legacy markers new scope owners.
+  await repairCounterCeilings(
+    conn,
+    `
+    SELECT 'account_data' AS name,MAX(seq) AS ceiling FROM account_data
+    UNION ALL SELECT 'account_data',MAX(seq) FROM push_rules
+    UNION ALL SELECT 'account_data',MAX(seq) FROM push_rules_stream
+    UNION ALL SELECT 'account_changes',MAX(pos) FROM account_changes
+    UNION ALL SELECT 'e2ee_changes',MAX(pos) FROM e2ee_changes
+    UNION ALL SELECT 'pusher_changes',MAX(pos) FROM pusher_changes
+    UNION ALL SELECT 'to_device',MAX(msg_pos) FROM to_device_inbox
+    UNION ALL SELECT 'key_upload',MAX(upload_pos) FROM one_time_keys
+    UNION ALL SELECT 'key_pools',MAX(seq) FROM key_pool_updates
+    UNION ALL SELECT 'device_generation',MAX(generation) FROM devices
+    UNION ALL SELECT 'cross_signing',MAX(revision) FROM cross_signing_keys
+    UNION ALL SELECT 'projection_revision',MAX(projection_revision) FROM facade_link_applications
+    UNION ALL SELECT 'projection_revision',value FROM counters WHERE name='facade_projection_legacy'
+    UNION ALL SELECT COALESCE(scoped.name,'client_completion'),cut.revision
+      FROM client_completion_cuts cut LEFT JOIN counters scoped
+        ON scoped.name=json_array('client_completion',cut.localpart,cut.device_id,cut.generation,cut.room_id,cut.room_generation)
+  `,
+  );
+}
+
 export const tenantSchema: SchemaProvider = {
-  version: 53,
+  version: 54,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -376,6 +404,7 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(DEVICE_WIRE_RANGE_SQL);
   },
   migrations: {
+    53: repairTenantCounterCeilings,
     52: (conn) => conn.exec(DEVICE_WIRE_RANGE_SQL),
     51: (conn) => conn.exec(ROAMING_CUT_SQL),
     50: (conn) => conn.exec(FALLBACK_CONFIRMATION_SQL),

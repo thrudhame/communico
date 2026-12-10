@@ -2,7 +2,7 @@ import { assert, assertEquals, assertRejects } from '@std/assert';
 import type { LinkRecord } from '#engine/facade/protocol.ts';
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
-import { config } from '#engine/config.ts';
+import { config, loadedConfig } from '#engine/config.ts';
 import {
   AccountSnapshots,
   exportAccountAuth,
@@ -88,6 +88,7 @@ import {
   signJson,
 } from '#engine/signing-primitives.js';
 import { fixture } from './support/facade-device-link-fixture.ts';
+import { createBackup } from '#engine/backup/bundle.ts';
 
 // Pause the real owner at deterministic cross-file boundaries. Revocation runs
 // in the test task, never as a nested server transaction in the owner callback.
@@ -2589,6 +2590,39 @@ Deno.test('semantic key bootstrap: an empty selected account still has authentic
       () => exporter.bootstrap('unselected', f.bundle.id),
       Error,
       'not selected',
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('signing counters: an ordinary facade signing import can be backed up', async () => {
+  const f = await fixture();
+  try {
+    const input = await signingInput();
+    await f.ht.tx((tx) =>
+      tx.crossSigning.upload('alice', '@alice:logical.test', input, '{}', false)
+    );
+    const records = await f.hs.exportSigning('alice', f.bundle.id);
+    assert(records.length > 0);
+    await f.ej.receive('home', records);
+    for (const record of records) await f.es.apply(f.ej, record);
+    assertEquals(await f.et.tx((tx) => tx.crossSigning.state('alice')), input);
+    const settings = loadedConfig();
+    const { manifest } = await createBackup(f.edge, f.dir + '/backup', {
+      ...settings,
+      config: {
+        ...settings.config,
+        federation: { ...settings.config.federation, enabled: false },
+        server: { ...settings.config.server, name: f.et.serverName },
+        store: { ...settings.config.store, dir: f.edge.directory },
+        media: { ...settings.config.media, root: f.dir + '/edge-media' },
+      },
+    });
+    assertEquals(
+      manifest.databases.find((db) => db.id === f.et.serverName)?.heads
+        .cross_signing,
+      1,
     );
   } finally {
     await f.close();

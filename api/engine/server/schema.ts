@@ -10,6 +10,7 @@
 // the meta table and the watermarks; this provider owns everything else.
 import type { SchemaProvider } from '#engine/store/create.ts';
 import type { Conn } from '#engine/store/db.ts';
+import { repairCounterCeilings } from '#engine/store/counter-repair.ts';
 import type { DeviceDelta } from '#engine/e2ee-remote.ts';
 import { classifyDeviceDelta } from './remote-device-effect.ts';
 import {
@@ -588,8 +589,27 @@ async function migrateDeviceSnapshotRecovery(conn: Conn): Promise<void> {
 const REPLICA_STAGE_SQL =
   'ALTER TABLE facade_scopes ADD COLUMN pending_stage TEXT';
 
+async function repairServerCounterCeilings(conn: Conn): Promise<void> {
+  await repairCounterCeilings(
+    conn,
+    `
+    SELECT 'events' AS name,MAX(seq) AS ceiling FROM feed
+    UNION ALL SELECT 'events',MAX(seq) FROM event_index
+    UNION ALL SELECT 'events',MAX(seq) FROM memberships
+    UNION ALL SELECT 'events',MAX(seq) FROM prejoin_memberships
+    UNION ALL SELECT 'devices',MAX(seq) FROM device_changes
+    UNION ALL SELECT 'devices',MAX(seq) FROM device_notices
+    UNION ALL SELECT 'notifications',MAX(seq) FROM notifications
+    UNION ALL SELECT 'notifications',MAX(seq) FROM notification_changes
+    UNION ALL SELECT 'presence',MAX(seq) FROM presence
+    UNION ALL SELECT 'receipts',MAX(seq) FROM receipts
+    UNION ALL SELECT 'reliable-edus',MAX(enqueue_pos) FROM edu_outbox
+  `,
+  );
+}
+
 export const serverSchema: SchemaProvider = {
-  version: 71,
+  version: 72,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -780,5 +800,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     68: (conn) => conn.exec(REPLICA_STAGE_SQL),
     69: (conn) => conn.exec(FACADE_RECORD_PAYLOADS_SQL),
     70: (conn) => conn.exec(FACADE_PENDING_STATUS_SQL),
+    71: repairServerCounterCeilings,
   },
 };

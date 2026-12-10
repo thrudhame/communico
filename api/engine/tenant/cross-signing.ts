@@ -3,6 +3,7 @@ import type { Conn } from '#engine/store/db.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { nextCounter } from '#engine/tenant/accountdata.ts';
+import { storeSigningRevision } from './signing-revisions.ts';
 import {
   publicSigningPayload,
   type SigningUpload,
@@ -185,24 +186,22 @@ export async function uploadSigningKeys(
       await forgetKeySignatures(conn, user, old[usage]!.public);
     }
   }
-  const revision = await nextCounter(conn, 'cross_signing');
-  await conn.execute('DELETE FROM cross_signing_keys WHERE localpart=?', [
-    localpart,
-  ]);
-  for (const usage of signingUsages) {
-    const key = next[usage];
-    if (key) {
-      await conn.execute('INSERT INTO cross_signing_keys VALUES(?,?,?,?,?)', [
-        localpart,
-        usage,
-        key.id,
-        key.json,
-        old[usage]?.json === key.json
-          ? Number(revisions.find((row) => row.usage === usage)!.revision)
-          : revision,
-      ]);
-    }
-  }
+  await storeSigningRevision(conn, localpart, {
+    kind: 'local',
+    rows: signingUsages.flatMap((usage) => {
+      const key = next[usage];
+      return key
+        ? [{
+          usage,
+          id: key.id,
+          json: key.json,
+          revision: old[usage]?.json === key.json
+            ? Number(revisions.find((row) => row.usage === usage)!.revision)
+            : undefined,
+        }]
+        : [];
+    }),
+  });
   const publicChanged = ['master', 'self_signing'].some((u) =>
     old[u as keyof SigningUpload]?.json !== next[u as keyof SigningUpload]?.json
   );
