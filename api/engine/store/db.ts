@@ -9,7 +9,6 @@ import {
   type Value,
 } from '#engine/store/ffi.ts';
 import { Gate } from '#engine/store/gate.ts';
-import { waitForAvailability } from '#engine/store/availability.ts';
 import { Writers } from '#engine/store/writers.ts';
 import { isReadQuery } from '#engine/store/read-sql.ts';
 import {
@@ -77,6 +76,13 @@ type Attempt<T> =
   | { kind: 'committed'; value: T }
   | { kind: 'retry'; error: StoreError | StoragePressureError }
   | { kind: 'deferred'; bytes: number };
+
+type SlotWaiter = {
+  signal?: AbortSignal;
+  detach(): void;
+  resolve(connection: number): void;
+  reject(error: unknown): void;
+};
 
 export class Conn {
   private active = true;
@@ -255,7 +261,9 @@ export class Db {
   private closed = false;
   private checkpointUnavailable = false;
   private closingTask?: Promise<void>;
-  private waiters: (() => void)[] = [];
+  private readonly waiters: SlotWaiter[] = [];
+  private readonly openings = new Set<Promise<void>>();
+  private usersDrained?: () => void;
   private readonly conflictCounters: ConflictStats = {
     conflicts: 0,
     retries: 0,
@@ -379,7 +387,7 @@ export class Db {
     } finally {
       try {
         if (connection !== undefined) {
-          if (reusable) this.idle.push(connection);
+          if (reusable) this.handoffConnection(connection);
           else {
             await this.discardCheckpointConnection(
               connection,
@@ -388,11 +396,7 @@ export class Db {
           }
         }
       } finally {
-        try {
-          lease?.finish(outcome, backendUnavailable);
-        } finally {
-          this.notify();
-        }
+        lease?.finish(outcome, backendUnavailable);
       }
     }
   }
@@ -401,9 +405,8 @@ export class Db {
     connection: number,
     checkpointFailure?: { cause: unknown },
   ): Promise<void> {
-    this.connections--;
     try {
-      await this.ffi.closeConnection(connection, true);
+      await this.discardConnection(connection, true);
     } catch (discard) {
       if (!checkpointFailure) throw discard;
       throw new AggregateError(
@@ -419,19 +422,14 @@ export class Db {
     lease?: NativeReservation,
   ): Promise<void> {
     if (!reusable) {
-      try {
-        await this.ffi.closeConnection(handle);
-      } finally {
-        this.connections--;
-      }
+      await this.discardConnection(handle);
       return;
     }
     try {
       if (lease) await this.ffi.setLimit(handle, NO_GROWTH, 0);
     } catch (reset) {
-      this.connections--;
       try {
-        await this.ffi.closeConnection(handle);
+        await this.discardConnection(handle);
       } catch (discard) {
         throw new AggregateError(
           [reset, discard],
@@ -440,7 +438,7 @@ export class Db {
       }
       throw reset;
     }
-    this.idle.push(handle);
+    this.handoffConnection(handle);
   }
 
   static async open(
@@ -517,7 +515,7 @@ export class Db {
               );
             }
           } finally {
-            db.idle.push(connection);
+            db.handoffConnection(connection);
           }
           return db;
         } catch (error) {
@@ -539,27 +537,108 @@ export class Db {
     return this.users > 0;
   }
 
-  private notify(): void {
-    for (const wake of this.waiters.splice(0)) wake();
+  private releaseUser(): void {
+    if (--this.users === 0) this.usersDrained?.();
+  }
+
+  private nextSlotWaiter(): SlotWaiter | undefined {
+    let waiter: SlotWaiter | undefined;
+    while ((waiter = this.waiters.shift()) !== undefined) {
+      waiter.detach();
+      if (!waiter.signal?.aborted) return waiter;
+      waiter.reject(waiter.signal.reason);
+    }
+  }
+
+  private handoffConnection(connection: number): void {
+    const waiter = this.nextSlotWaiter();
+    if (waiter) waiter.resolve(connection);
+    else this.idle.push(connection);
+  }
+
+  private async discardConnection(
+    handle: number,
+    checkpoint = false,
+  ): Promise<void> {
+    try {
+      await this.ffi.closeConnection(handle, checkpoint);
+    } finally {
+      this.connections--;
+      this.openVacantSlots();
+    }
+  }
+
+  private async openConnection(): Promise<void> {
+    let connection: number;
+    try {
+      connection = await this.ffi.connect(this.handle, !!this.capacity);
+    } catch (error) {
+      this.connections--;
+      this.nextSlotWaiter()?.reject(error);
+      return;
+    }
+    this.handoffConnection(connection);
+  }
+
+  private finishOpening(opening: Promise<void>): void {
+    this.openings.delete(opening);
+    this.openVacantSlots();
+  }
+
+  private openVacantSlots(): void {
+    while (this.connections < 8 && this.openings.size < this.waiters.length) {
+      this.connections++;
+      const opening = this.openConnection();
+      this.openings.add(opening);
+      void opening.then(() => this.finishOpening(opening));
+    }
+  }
+
+  private queueForConnection(signal?: AbortSignal): Promise<number> {
+    const { promise, resolve, reject } = Promise.withResolvers<number>();
+    const waiter: SlotWaiter = { signal, resolve, reject, detach };
+    const queue = this.waiters;
+    function detach(): void {
+      signal?.removeEventListener('abort', abort);
+    }
+    function abort(): void {
+      const index = queue.indexOf(waiter);
+      if (index < 0) return;
+      queue.splice(index, 1);
+      reject(signal!.reason);
+    }
+    queue.push(waiter);
+    signal?.addEventListener('abort', abort, { once: true });
+    this.openVacantSlots();
+    return promise;
   }
 
   private async acquire(signal?: AbortSignal): Promise<number> {
-    for (;;) {
-      signal?.throwIfAborted();
-      const connection = this.idle.pop();
+    signal?.throwIfAborted();
+    let connection: number | undefined;
+    if (!this.waiters.length) {
+      connection = this.idle.pop();
       if (connection !== undefined) return connection;
       if (this.connections < 8) {
+        // Reserve an unused slot before connecting. This admitted caller is
+        // not waiting for another owner to release a slot.
         this.connections++;
         try {
-          return await this.ffi.connect(this.handle, !!this.capacity);
+          connection = await this.ffi.connect(this.handle, !!this.capacity);
         } catch (error) {
           this.connections--;
-          this.notify();
+          this.openVacantSlots();
           throw error;
         }
       }
-      await waitForAvailability(this.waiters, signal);
     }
+    connection ??= await this.queueForConnection(signal);
+    // Abort can arrive after the grant but before its continuation runs.
+    if (signal?.aborted) {
+      this.handoffConnection(connection);
+      throw signal.reason;
+    }
+    return connection;
   }
 
   conflictStats(): ConflictStats {
@@ -725,8 +804,7 @@ export class Db {
       );
       return committed.value;
     } finally {
-      this.users--;
-      this.notify();
+      this.releaseUser();
     }
   }
 
@@ -872,7 +950,6 @@ export class Db {
           lease?.release();
         } finally {
           // Even failed settlement must release the transaction's gate slot.
-          this.notify();
           await this.gate.leave(committed);
         }
       }
@@ -928,8 +1005,7 @@ export class Db {
           }
         } finally {
           releaseGate?.();
-          this.users--;
-          this.notify();
+          this.releaseUser();
         }
       })();
     try {
@@ -1042,11 +1118,7 @@ export class Db {
           try {
             await this.ffi.rollback(handle);
           } finally {
-            try {
-              await this.ffi.closeConnection(handle);
-            } finally {
-              this.connections--;
-            }
+            await this.discardConnection(handle);
           }
         }
       } finally {
@@ -1059,8 +1131,7 @@ export class Db {
             if (entered) await this.gate.leave(false);
           }
         } finally {
-          this.users--;
-          this.notify();
+          this.releaseUser();
         }
       }
     }
@@ -1079,9 +1150,19 @@ export class Db {
   }
 
   private async shutdown(): Promise<void> {
-    while (this.users) {
-      await new Promise<void>((wake) => this.waiters.push(wake));
+    // Refuse the slot queue, but let admitted work that already owns other
+    // capabilities finish (e.g. a snapshot entering the gate or a checkpoint).
+    const error = new Error('database is closing or closed');
+    for (const waiter of this.waiters.splice(0)) {
+      waiter.detach();
+      waiter.reject(error);
     }
+    if (this.users) {
+      await new Promise<void>((wake) => this.usersDrained = wake);
+      this.usersDrained = undefined;
+    }
+    // An aborted/rejected waiter may have left a native open in flight.
+    await Promise.all(this.openings);
     while (this.idle.length) {
       await this.ffi.closeConnection(this.idle[this.idle.length - 1]);
       this.idle.pop();
