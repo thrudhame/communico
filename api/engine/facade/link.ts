@@ -223,6 +223,9 @@ export function linkHandler(options: {
   journal: Journal;
   limits: PageLimits;
   notices?: NoticeHub;
+  restoreReplay?: ReturnType<
+    typeof import('./restore-replay.ts').startRestoreReplay
+  >;
   changed?(): Promise<void>;
   contacted?(): void;
   reconciled?(pairing: string): void;
@@ -499,6 +502,7 @@ export function linkHandler(options: {
     if (route === 'hello') {
       options.reconciled?.(id);
       if (roaming) options.roamingReconciled?.(id);
+      await options.restoreReplay?.hello(binding, retainedReplay);
       const outgoing = await activeStreams('out');
       const tls = options.managedTlsProfile;
       return response({
@@ -551,17 +555,19 @@ export function linkHandler(options: {
           400,
         );
       }
-      return recordResponse(stream, {
-        ack: await journal.ack(
-          'home',
-          stream,
-          cutOf(body.received),
-          cutOf(body.applied),
-          body.results,
-          retainedReplay,
-          retainedReplay ? recordRestoreAck : undefined,
-        ),
-      });
+      const ack = await journal.ack(
+        'home',
+        stream,
+        cutOf(body.received),
+        cutOf(body.applied),
+        body.results,
+        retainedReplay,
+        retainedReplay ? recordRestoreAck : undefined,
+      );
+      if (retainedReplay && body.results.length) {
+        await options.restoreReplay?.changed();
+      }
+      return recordResponse(stream, { ack });
     }
     const stream = checkedStream(body.stream, 'home', id);
     if (!Array.isArray(body.records)) {

@@ -16,6 +16,13 @@ import { archivedFacadeBinding, Pairings } from '#engine/facade/pairing.ts';
 import { Mailbox } from '#engine/facade/mailbox.ts';
 import { HomeIngress } from '#engine/facade/drain.ts';
 import { Journal } from '#engine/facade/journal.ts';
+import { DirectoryReplicas } from '#engine/facade/directory.ts';
+import { startRestoreReplay } from '#engine/facade/restore-replay.ts';
+import { enrollLink, linkHandler } from '#engine/facade/link.ts';
+import { openJournalClient } from '#engine/facade/client.ts';
+import { startLinkTransport } from '#engine/facade/transport.ts';
+import { JournalReconciler } from '#engine/facade/worker.ts';
+import { facadeTls } from './support/facade-tls.ts';
 import {
   AccountSnapshots,
   exportAccountAuth,
@@ -38,7 +45,7 @@ import {
 import {
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
-  RETAINED_INGRESS_CAPABILITY,
+  RETAINED_REPLAY_READERS,
 } from '#engine/facade/protocol.ts';
 import {
   type ArchiveClaim,
@@ -65,8 +72,9 @@ async function enrollArchiveFixture(
   home: Pairings,
   facade: Pairings,
   node: string,
+  homePin = 'a'.repeat(64),
 ) {
-  const homePin = 'a'.repeat(64), edgePin = 'b'.repeat(64);
+  const edgePin = 'b'.repeat(64);
   const input = await home.create({
     node,
     url: 'https://edge.test',
@@ -91,6 +99,7 @@ async function enrollArchiveFixture(
 
 Deno.test('restore log: surviving home binds one verified archive to its replacement', async () => {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
+  const tls = await facadeTls();
   const base = loadedConfig();
   const self = 'retained-archive.test', slot = 'retained_edge';
   const schemas = {
@@ -130,6 +139,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
   const bundle = join(root, 'backup');
   const otherBundle = join(root, 'other-backup');
   const stores: Store[] = [];
+  let transport: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
   async function fixtureStore(config: LoadedConfig) {
     const store = await openStore(config.config.store, { schemas });
     stores.push(store);
@@ -138,10 +148,8 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
   try {
     const home = await fixtureStore(homeSettings);
     const edge = await fixtureStore(edgeSettings);
-    const fresh = await fixtureStore(freshSettings);
     await bindRole(home, { role: 'home', server: self, node: '' });
     await bindRole(edge, { role: 'facade', server: self, node: slot });
-    await bindRole(fresh, { role: 'facade', server: self, node: slot });
     const tenant = await openTenant(home, self, { create: true });
     await tenant.tx(async (tx) => {
       await tx.users.insert('alice', 'Alice');
@@ -154,7 +162,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       await home.server(),
       tenant.signer(),
       tenant.publicB64,
-      'a'.repeat(64),
+      tls.homePin,
     );
     const oldNode = await initializeNode(await edge.server(), self, slot);
     const fp = new Pairings(
@@ -164,7 +172,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       'b'.repeat(64),
       oldNode,
     );
-    const retired = await enrollArchiveFixture(hp, fp, slot);
+    const retired = await enrollArchiveFixture(hp, fp, slot, tls.homePin);
     const oldTenant = await enrolledTenant(edge, fp, self, slot);
     const oldJournal = new Journal(await edge.server(), LINK_SUPPORTED);
     const owners = new OwnerControls(
@@ -192,34 +200,35 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     const origin = await makeRemoteServer('original.test');
     const txnId = 'admitted-not-exported';
     const edgeDB = await edge.server();
-    const keys = keyStore(edgeDB, { deps: directOnly(await makeDoc(origin)) });
     const signedEvidence = async function signedEvidence(
       id: string,
       edus: unknown[],
+      peer = origin,
     ) {
+      const keys = keyStore(edgeDB, { deps: directOnly(await makeDoc(peer)) });
       const request = {
         method: 'PUT',
         uri: '/_matrix/federation/v1/send/' + id,
         authorization: '',
         body: new TextEncoder().encode(JSON.stringify({
-          origin: origin.name,
+          origin: peer.name,
           origin_server_ts: 1,
           pdus: [],
           edus,
         })),
       };
-      const signed = JSON.parse(requestCanonical(self, request, origin.name));
-      await signJson(signed, origin.name, origin.keyId, origin.kp.privateKey);
+      const signed = JSON.parse(requestCanonical(self, request, peer.name));
+      await signJson(signed, peer.name, peer.keyId, peer.kp.privateKey);
       request.authorization =
-        `X-Matrix origin="${origin.name}",destination="${self}",key="${origin.keyId}",sig="${
-          signed.signatures[origin.name][origin.keyId]
+        `X-Matrix origin="${peer.name}",destination="${self}",key="${peer.keyId}",sig="${
+          signed.signatures[peer.name][peer.keyId]
         }"`;
       return await captureRequestEvidence(keys, self, request, {
-        origin: origin.name,
-        keyId: origin.keyId,
+        origin: peer.name,
+        keyId: peer.keyId,
         publicKey: await keys.getVerifyKey(
-          origin.name,
-          origin.keyId,
+          peer.name,
+          peer.keyId,
           Date.now(),
           'request',
         ),
@@ -248,6 +257,38 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
         edu_type: 'm.test',
         content: { retained: true },
       }]),
+    );
+    const linkTxn = 'z-archive-link';
+    const nextLinkTxn = 'a-archive-link';
+    const linkOrigin = await makeRemoteServer('archive-link.test');
+    const linkMailbox = new Mailbox(edgeDB, {
+      self,
+      node: oldNode,
+      pairings: fp,
+      phase: 'f2',
+      transaction: {
+        self,
+        store: edge,
+        keys: fakeKeyResolver(linkOrigin),
+        fetcher: fakeFetcher({}).fetcher,
+        edus: { dispatch: () => Promise.resolve() },
+      },
+      scopeState: () => Promise.resolve('ready'),
+      acceptEdu: () =>
+        Promise.reject(new Error('an admission must not dispatch a child')),
+      changed() {},
+    });
+    const linkEnvelope = await signedEvidence(linkTxn, [{
+      edu_type: 'm.archive_link',
+      content: {},
+    }], linkOrigin);
+    await linkMailbox.stage(linkTxn, linkEnvelope);
+    await linkMailbox.stage(
+      nextLinkTxn,
+      await signedEvidence(nextLinkTxn, [{
+        edu_type: 'm.archive_link_next',
+        content: {},
+      }], linkOrigin),
     );
     const wildcard = function wildcard(id: string, user: string) {
       return {
@@ -331,6 +372,8 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     );
     await createBackup(edge, bundle, edgeSettings);
     await createBackup(edge, otherBundle, edgeSettings);
+    await prepareFacadeLogRestore(bundle, freshSettings);
+    const fresh = await fixtureStore(freshSettings);
     await hp.revoke(retired);
     await deleteDevices(tenant, 'alice', ['DELETE', 'RECREATE']);
     await upsertDevice(tenant, 'alice', 'RECREATE');
@@ -340,10 +383,49 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       await fresh.server(),
       node.signer(),
       node.publicKey,
-      'b'.repeat(64),
+      tls.facadePin,
       node,
     );
-    const freshPairing = await enrollArchiveFixture(hp, replacement, slot);
+    const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+    const restored = await fresh.server();
+    const sender = new Journal(restored, readers);
+    const limits = { maxBytes: 1024 * 1024, maxItems: 32 };
+    const scopes = new DirectoryReplicas(restored, replacement, self, 'f2');
+    const replayErrors: unknown[] = [];
+    const replay = startRestoreReplay(restored, {
+      store: freshSettings.config.store,
+      directory: fresh.directory,
+      requireScope: (scope, absent) => scopes.requireScope(scope, absent),
+      changed() {},
+      blocked(_entry, error) {
+        replayErrors.push(error);
+      },
+    });
+    transport = await startLinkTransport({
+      hostname: '127.0.0.1',
+      port: 0,
+      tls: tls.facade,
+      authorize: (pin) => replacement.allowsHome(pin),
+      handle: linkHandler({
+        server: self,
+        node: slot,
+        incarnation: node.incarnation,
+        pairings: () => Promise.resolve(replacement),
+        journal: sender,
+        limits,
+        restoreReplay: replay,
+      }),
+    });
+    const enrollment = await hp.create({
+      node: slot,
+      url: transport.url,
+      facadePin: tls.facadePin,
+      expires: Date.now() + 60000,
+      required: [...LINK_CAPABILITIES],
+    });
+    const freshPairing = enrollment.id;
+    await replacement.accept(enrollment);
+    await enrollLink(hp, freshPairing, tls.home, enrollment.secret);
     await exportOwnerControl(home, tenant, hp, freshPairing);
     for (const user of ['alice', 'bob']) {
       await exportAccountAuth(home, tenant, hp, freshPairing, user, false);
@@ -414,9 +496,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     assertEquals(await readProof(freshPairing, txnId), original);
     assertEquals(await readProof(freshPairing, 'absent-at-cut'), null);
     assertEquals(await readProof(retired, txnId), null);
-    const readers = [...LINK_CAPABILITIES, RETAINED_INGRESS_CAPABILITY];
     const journal = new Journal(db, readers);
-    const sender = new Journal(await fresh.server(), readers);
     const delivered: string[] = [];
     let loseChildReceipt = false;
     const openDrain = function openDrain(bound: boolean) {
@@ -481,7 +561,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
         transaction: {
           self,
           store: home,
-          keys: fakeKeyResolver(origin),
+          keys: fakeKeyResolver(origin, linkOrigin),
           fetcher: fakeFetcher({}).fetcher,
           edus: {
             dispatch: (_origin, raw) => {
@@ -673,8 +753,89 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       ),
       afterExpansion,
     );
+    await edge.close();
+    await Deno.rename(edge.directory, join(root, 'retired-store'));
+    const archivedBeforeReplay = await describePayload(bundle, 'manifest.json');
+    const linkInputs = (await restoredReplayEntries(restored)).filter((entry) =>
+      entry.family === 'ingress' && entry.resource === linkOrigin.name
+    );
+    const linkInput = linkInputs.find((entry) =>
+      entry.locator.key[2] === linkTxn
+    );
+    assert(linkInput);
+    await (await openJournalClient(hp, freshPairing, tls.home)).hello();
+    assertEquals(
+      (await sender.streams('home', 'out')).some(({ stream }) =>
+        stream === 'ingress:' + linkOrigin.name
+      ),
+      false,
+      'no retained archive placement without negotiated support',
+    );
+    const client = await openJournalClient(hp, freshPairing, tls.home, readers);
+    const drain = openDrain(true);
+    const reconciler = new JournalReconciler({
+      client,
+      journal,
+      limits,
+      async apply(stream) {
+        const record = await journal.next(slot, stream);
+        return record ? await drain.apply(journal, record) : false;
+      },
+      failed(error) {
+        throw error;
+      },
+    });
+    await reconciler.reconcile();
+    await reconciler.drain();
+    assertEquals(replayErrors, []);
+    const linkStream = {
+      source: slot,
+      incarnation: node.incarnation,
+      stream: 'ingress:' + linkOrigin.name,
+    };
+    assertEquals(
+      (await sender.heads('home', 'out', linkStream)).received.sequence,
+      2,
+      'the final source ACK must wake placement of the next same-origin entry',
+    );
+    await reconciler.reconcile();
+    await reconciler.drain();
+    assertEquals(
+      delivered.filter((type) => type.startsWith('m.archive_link')),
+      ['m.archive_link', 'm.archive_link_next'],
+      'an original mailbox admission must replay before a later admission from the same origin regardless of txn ID sort order',
+    );
+    assertEquals(
+      (await restoredReplayEntries(restored)).find((entry) =>
+        entry.id === linkInput.id
+      )?.result,
+      {
+        disposition: 'applied',
+        receipt: {
+          kind: 'ingress',
+          origin: linkOrigin.name,
+          txnId: linkTxn,
+          rooms: [],
+          edus: [{ index: 0, kind: 'processed', type: 'm.archive_link' }],
+        },
+      },
+      'a verified archive must publish its original ingress through the link and settle the exact HomeIngress result',
+    );
+    assertEquals(
+      (await restoredReplayEntries(restored)).filter(({ id }) =>
+        linkInputs.some((entry) => entry.id === id)
+      ).map((entry) => entry.result?.disposition),
+      ['applied', 'applied'],
+    );
+    assertEquals(
+      await describePayload(bundle, 'manifest.json'),
+      archivedBeforeReplay,
+    );
   } finally {
+    await transport?.close();
     await Promise.all(stores.map((store) => store.close()));
+    await tls.close();
+    await unlockFixtureArchiveRoots(root, ['home', 'fresh']);
     await Deno.remove(root, { recursive: true });
   }
 });
@@ -1012,8 +1173,11 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
   }
 });
 
-async function unlockFixtureArchiveRoots(root: string) {
-  for (const store of ['target', 'next']) {
+async function unlockFixtureArchiveRoots(
+  root: string,
+  stores = ['target', 'next'],
+) {
+  for (const store of stores) {
     try {
       await Deno.chmod(restoreArchiveRoot(join(root, store)), 0o700);
     } catch (error) {
