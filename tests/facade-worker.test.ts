@@ -1,5 +1,5 @@
 import { assertEquals, assertRejects } from '@std/assert';
-import { JournalClient } from '#engine/facade/client.ts';
+import { type Hello, JournalClient } from '#engine/facade/client.ts';
 import {
   EMPTY_CUT,
   LINK_CAPABILITIES,
@@ -8,8 +8,80 @@ import {
   type Stream,
 } from '#engine/facade/protocol.ts';
 import type { LinkClient } from '#engine/facade/transport.ts';
-import { startInboxWorker } from '#engine/facade/worker.ts';
+import { coalesceHello, startInboxWorker } from '#engine/facade/worker.ts';
 import type { Journal } from '#engine/facade/journal.ts';
+
+Deno.test('coalesceHello queues a fresh generation for wakes after send', async function testHelloGenerations() {
+  const firstStarted = Promise.withResolvers<void>();
+  const firstReply = Promise.withResolvers<void>();
+  const secondStarted = Promise.withResolvers<void>();
+  const secondReply = Promise.withResolvers<void>();
+  const stream = { source: 'edge', incarnation: 'store', stream: 'control' };
+  const applied = { sequence: 1, hash: 'a'.repeat(64) };
+  let held = EMPTY_CUT;
+  const starts: number[] = [];
+  const hello = coalesceHello(async () => {
+    const cut = held;
+    starts.push(cut.sequence);
+    if (starts.length === 1) {
+      firstStarted.resolve();
+      await firstReply.promise;
+    } else {
+      secondStarted.resolve();
+      await secondReply.promise;
+    }
+    return {
+      revision: 1,
+      scopes: [],
+      incoming: [],
+      outgoing: [],
+      exportAcks: [{ ...stream, received: cut, applied: cut }],
+    } satisfies Hello;
+  });
+
+  const first = Array.from({ length: 35 }, () => hello());
+  await firstStarted.promise;
+  held = applied; // An ACK lands after the first hello captured its cut.
+  const later = [hello(), hello()];
+  await Promise.resolve();
+  assertEquals(starts, [0]);
+  firstReply.resolve();
+  const cuts = (replies: Hello[]) =>
+    replies.map((h) => h.exportAcks[0].applied);
+  assertEquals(cuts(await Promise.all(first)), first.map(() => EMPTY_CUT));
+  await secondStarted.promise;
+  assertEquals(starts, [0, 1]);
+  secondReply.resolve();
+  assertEquals(cuts(await Promise.all(later)), [applied, applied]);
+});
+
+Deno.test('coalesceHello sends the queued generation after a failed request', async function testHelloFailure() {
+  const started = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<Hello>();
+  const failure = new Error('link unavailable');
+  let calls = 0;
+  const hello = coalesceHello(() => {
+    if (++calls === 1) {
+      started.resolve();
+      return reply.promise;
+    }
+    return Promise.resolve({
+      revision: 2,
+      scopes: [],
+      incoming: [],
+      outgoing: [],
+      exportAcks: [],
+    });
+  });
+  const before = assertRejects(hello, Error, failure.message);
+  await started.promise;
+  const after = hello();
+  assertEquals(calls, 1);
+  reply.reject(failure);
+  await before;
+  assertEquals((await after).revision, 2);
+  assertEquals(calls, 2);
+});
 
 Deno.test('typed client refuses forged response identity, stream ownership and malformed cuts', async () => {
   const peer = {

@@ -77,10 +77,30 @@ class ApplicationDependencies {
   }
 }
 
+/** One queue per pairing. A caller can only join a hello not yet sent. */
+export function coalesceHello(hello: (signal?: AbortSignal) => Promise<Hello>) {
+  let settled = Promise.resolve();
+  let queued: Promise<Hello> | undefined;
+  return function freshHello(signal?: AbortSignal): Promise<Hello> {
+    if (!queued) {
+      queued = settled.then(function sendHello() {
+        queued = undefined;
+        return hello(signal);
+      });
+      // A failed request must not stop the next generation.
+      settled = queued.then(() => {}, () => {});
+    }
+    return queued;
+  };
+}
+
 export class JournalReconciler {
   private readonly running = new Map<string, Promise<void>>();
   private readonly rerun = new Set<string>();
   private readonly dependencies = new ApplicationDependencies();
+  private readonly hello = coalesceHello((signal) =>
+    this.options.client.hello(signal)
+  );
   constructor(
     private readonly options: Options,
     private readonly changed: () => void = () => {},
@@ -88,7 +108,7 @@ export class JournalReconciler {
   ) {}
 
   async reconcile(signal?: AbortSignal): Promise<Hello> {
-    const hello = await this.options.client.hello(signal).then((hello) => {
+    const hello = await this.hello(signal).then((hello) => {
       this.helloHealth?.(true);
       return hello;
     }, (error) => {
@@ -148,7 +168,7 @@ export class JournalReconciler {
           try {
             // A wake received during an admitted pass is retained. Its next pass
             // obtains fresh cuts, never the hello preceding the previous ACK.
-            const current = await this.options.client.hello(signal);
+            const current = await this.hello(signal);
             if (isRoamingStream(stream) && !current.roaming) continue;
             if (direction === 'out') await this.push(stream, current, signal);
             else {
