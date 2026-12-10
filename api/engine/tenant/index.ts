@@ -673,7 +673,8 @@ function bind(
       deleteForUser: (localpart: string) =>
         auth.deleteRefreshTokensOfUser(conn, localpart),
       confirm: (hash: string) => auth.confirmRefreshToken(conn, hash),
-      confirmAccess: (hash: string) => auth.confirmAccessToken(conn, hash),
+      confirmAccess: (hash: string, onRevocation?: () => void) =>
+        auth.confirmAccessToken(conn, hash, onRevocation),
       replace: (hash: string, nextHash: string, accessHash: string) =>
         auth.replaceRefreshToken(conn, hash, nextHash, accessHash),
     },
