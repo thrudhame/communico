@@ -202,6 +202,35 @@ impl Ext4Capability {
         const MAX_EXTENT_DEPTH: u64 = 5;
         self.cluster * (1 + 3 * MAX_EXTENT_DEPTH)
     }
+
+    fn range_allocation_bound(self, blocks: u64) -> Option<u64> {
+        // A map of k new blocks commits at most k clusters (even when
+        // rounded at both ends for bigalloc). Fragmentation can require one
+        // map/extent insertion per block. An unwritten conversion covers at
+        // least one block, with at most two boundary splits per conversion.
+        // Charge each block the full single-block bound, without assuming
+        // adjacent blocks share data or tree allocations. Overflow cannot fit.
+        self.allocation_bound().checked_mul(blocks)
+    }
+}
+
+fn largest_admitted_run(blocks: u64, mut fits: impl FnMut(u64) -> bool) -> u64 {
+    debug_assert!(blocks > 0);
+    if blocks == 1 || fits(blocks) {
+        return blocks;
+    }
+    // Bisect the interval after refusal to find the largest fitting size.
+    // Always leave one block for the real admission to accept or refuse.
+    let (mut low, mut high) = (1, blocks - 1);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
 }
 
 fn validate_random_write_descriptor(file: &File) -> io::Result<()> {
@@ -261,6 +290,10 @@ pub(crate) struct LiveReservation {
     tail: bool,
     needs_sync: bool,
     fresh_probe: bool,
+    #[cfg(test)]
+    backing_syncs: usize,
+    #[cfg(test)]
+    write_override: Option<fn(&File, &[u8], u64) -> io::Result<()>>,
 }
 
 impl LiveReservation {
@@ -275,6 +308,10 @@ impl LiveReservation {
             tail: false,
             needs_sync: false,
             fresh_probe: false,
+            #[cfg(test)]
+            backing_syncs: 0,
+            #[cfg(test)]
+            write_override: None,
         })
     }
 
@@ -308,17 +345,27 @@ impl LiveReservation {
             * 512)
     }
 
-    /// `admit` checks the lease against this file's settled growth and the
-    /// next operation's transient bound. An already written block needs no
-    /// admission. All submitted operations are synchronous and measured only
-    /// after sync, so their unused margin need not be retained indefinitely.
-    pub(crate) fn reserve(
+    #[cfg(test)]
+    fn reserve(
         &mut self,
         ranges: &[Range<u64>],
+        admit: impl FnMut(u64, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.reserve_with_probe(ranges, |_, _| true, admit)
+    }
+
+    /// `fits` is a read-only sizing probe; `admit` checks the chosen run
+    /// against this file's settled growth and its transient bound. Already
+    /// written blocks need no admission. The unused margin is available to
+    /// later runs once the current run is synced and measured.
+    pub(crate) fn reserve_with_probe(
+        &mut self,
+        ranges: &[Range<u64>],
+        mut fits: impl FnMut(u64, u64) -> bool,
         mut admit: impl FnMut(u64, u64) -> io::Result<()>,
     ) -> io::Result<()> {
         let (holes, grows) = self.prepare_ranges(ranges)?;
-        self.back_holes(holes, &mut admit)?;
+        self.back_holes(holes, &mut fits, &mut admit)?;
         // A subsequent authorized external write can grow EOF inside an
         // already written partial block, even when no backing was added.
         self.tail |= grows;
@@ -328,26 +375,38 @@ impl LiveReservation {
     fn back_holes(
         &mut self,
         holes: Vec<Range<u64>>,
+        fits: &mut impl FnMut(u64, u64) -> bool,
         admit: &mut impl FnMut(u64, u64) -> io::Result<()>,
     ) -> io::Result<()> {
         let block = self.capability.block;
         if holes.is_empty() {
             return Ok(());
         }
-        let zeros = vec![0; block as usize];
+        let mut zeros = Vec::new();
         let mut before = self.file.metadata()?.blocks();
         for hole in holes {
-            for offset in (hole.start..hole.end).step_by(zeros.len()) {
-                let end = offset + block;
-                let bound = if self.fresh_probe {
+            let mut offset = hole.start;
+            while offset < hole.end {
+                let growth = before.saturating_sub(self.entry.blocks()) * 512;
+                let (blocks, bound) = if self.fresh_probe {
                     // The first extent of a newly created unlinked inode fits
                     // inside the inode. Conversion of its only block cannot
                     // split it. Never apply this exemption to a live file.
-                    self.capability.cluster
+                    (1, self.capability.cluster)
                 } else {
-                    self.capability.allocation_bound()
+                    let blocks = largest_admitted_run((hole.end - offset) / block, |n| {
+                        self.capability
+                            .range_allocation_bound(n)
+                            .is_some_and(|bound| fits(growth, bound))
+                    });
+                    let bound = self
+                        .capability
+                        .range_allocation_bound(blocks)
+                        .expect("selected bound fits u64");
+                    (blocks, bound)
                 };
-                admit(before.saturating_sub(self.entry.blocks()) * 512, bound)?;
+                let end = offset + blocks * block;
+                admit(growth, bound)?;
                 // A failing allocation or write can still change mappings
                 // and EOF. Restore ownership even if neither call succeeds.
                 self.attempted.push(offset..end);
@@ -357,7 +416,11 @@ impl LiveReservation {
                 // Write only a true hole. Preallocating an unwritten extent
                 // could merge with a neighbor before buffered conversion and
                 // let ext4 zero/convert the neighbor as part of writeback.
-                self.file.write_all_at(&zeros, offset)?;
+                self.write_zero_range(&mut zeros, offset..end)?;
+                #[cfg(test)]
+                {
+                    self.backing_syncs += 1;
+                }
                 self.file.sync_all()?;
                 let after = self.file.metadata()?.blocks();
                 if after.saturating_sub(before) * 512 > bound {
@@ -367,6 +430,7 @@ impl LiveReservation {
                     ));
                 }
                 before = after;
+                offset = end;
             }
             if !live_holes(&self.file, hole, block)?.is_empty() {
                 return Err(io::Error::new(
@@ -376,6 +440,27 @@ impl LiveReservation {
             }
         }
         Ok(())
+    }
+
+    fn write_zero_range(&self, zeros: &mut Vec<u8>, range: Range<u64>) -> io::Result<()> {
+        const MAX_WRITE: u64 = 1024 * 1024;
+        let mut offset = range.start;
+        let chunk = (range.end - offset).min(MAX_WRITE) as usize;
+        zeros.resize(zeros.len().max(chunk), 0);
+        while offset < range.end {
+            let len = (range.end - offset).min(chunk as u64) as usize;
+            self.write_backing(&zeros[..len], offset)?;
+            offset += len as u64;
+        }
+        Ok(())
+    }
+
+    fn write_backing(&self, zeros: &[u8], offset: u64) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(write) = self.write_override {
+            return write(&self.file, zeros, offset);
+        }
+        self.file.write_all_at(zeros, offset)
     }
 
     // Restore data coverage and EOF, not ext4's internal tree shape. A live
@@ -515,7 +600,7 @@ fn probe_overwrite(directory: &File, plan: &ProbePlan) -> io::Result<(u64, bool)
             },
         )?;
         attempt.fresh_probe = true;
-        attempt.reserve(&[0..1], |_, _| Ok(()))?;
+        attempt.reserve_with_probe(&[0..1], |_, _| true, |_, _| Ok(()))?;
         reserved = Some(attempt);
     }
     let unit = (file.metadata()?.blocks().saturating_sub(entry) * 512).max(fs_block);
@@ -865,6 +950,160 @@ pub(crate) mod tests {
 
     pub(crate) fn run_probe(path: &Path) -> io::Result<Probe> {
         probe_checkpoint_directory(path, checkpoint_probe_plan(path)?)
+    }
+
+    fn batch_fixture(root: &Root) -> (Arc<File>, Ext4Capability) {
+        let file = Arc::new(open_probe(&directory(&root.0).unwrap()).unwrap());
+        let capability = run_probe(&root.0).unwrap().capability.unwrap().filesystem;
+        (file, capability)
+    }
+
+    #[test]
+    fn tsp_checkpoint_batch_backs_256_blocks_with_one_sync() {
+        let root = Root::new("batch-syncs");
+        let (file, capability) = batch_fixture(&root);
+        let range = 0..256 * capability.block;
+        let mut reservation = LiveReservation::new(file.clone(), capability).unwrap();
+        reservation
+            .reserve(std::slice::from_ref(&range), |_, _| Ok(()))
+            .unwrap();
+        assert!(live_holes(&file, range, capability.block)
+            .unwrap()
+            .is_empty());
+        assert!(reservation.growth().unwrap() <= 256 * capability.allocation_bound());
+        assert_eq!(reservation.backing_syncs, 1);
+    }
+
+    #[test]
+    fn tsp_checkpoint_range_bound_is_the_sum_and_rejects_overflow() {
+        let capability = Ext4Capability {
+            device: 0,
+            block: 4096,
+            cluster: 65536,
+        };
+        let single = capability.allocation_bound();
+        assert_eq!(capability.range_allocation_bound(1), Some(single));
+        assert_eq!(capability.range_allocation_bound(256), Some(256 * single));
+        assert_eq!(capability.range_allocation_bound(u64::MAX), None);
+    }
+
+    #[test]
+    fn tsp_checkpoint_range_sizing_finds_the_largest_prefix() {
+        for blocks in 1..=32 {
+            for headroom in 0..=blocks {
+                assert_eq!(
+                    largest_admitted_run(blocks, |n| n <= headroom),
+                    headroom.max(1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tsp_checkpoint_batch_shrinks_then_admits_against_settled_growth() {
+        let root = Root::new("batch-headroom");
+        let (file, capability) = batch_fixture(&root);
+        let block = capability.block;
+        let bound = capability.allocation_bound();
+        let range = 0..5 * block;
+        let mut reservation = LiveReservation::new(file.clone(), capability).unwrap();
+        let ceiling = 3 * bound;
+        let fits = |growth: u64, bound: u64| growth + bound <= ceiling;
+        let mut charges = Vec::new();
+        reservation
+            .reserve_with_probe(std::slice::from_ref(&range), fits, |growth, charge| {
+                charges.push((growth, charge));
+                assert!(fits(growth, charge));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(charges[0], (0, 3 * bound));
+        assert_eq!(charges.len(), 2);
+        assert!(charges[1].0 > 0);
+        assert_eq!(charges[1].1, 2 * bound);
+        assert_eq!(reservation.backing_syncs, charges.len());
+        assert!(live_holes(&file, range, block).unwrap().is_empty());
+
+        let more = 5 * block..9 * block;
+        let mut denials = Vec::new();
+        let err = reservation
+            .reserve_with_probe(
+                std::slice::from_ref(&more),
+                |_, _| false,
+                |growth, charge| {
+                    denials.push((growth, charge));
+                    Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "checkpoint lease exhausted",
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(err.to_string(), "checkpoint lease exhausted");
+        assert_eq!(denials, vec![(reservation.growth().unwrap(), bound)]);
+        assert_eq!(reservation.backing_syncs, 2);
+        assert_eq!(file.metadata().unwrap().len(), more.start);
+        assert_eq!(live_holes(&file, more.clone(), block).unwrap(), vec![more]);
+    }
+
+    #[test]
+    fn tsp_checkpoint_batch_rolls_back_a_partial_write() {
+        let root = Root::new("batch-partial");
+        let (file, capability) = batch_fixture(&root);
+        let block = capability.block;
+        let entry_eof = 2 * block;
+        file.set_len(entry_eof).unwrap();
+        file.write_all_at(b"keep", 0).unwrap();
+        file.sync_all().unwrap();
+        let range = block..5 * block;
+        let mut reservation = LiveReservation::new(file.clone(), capability).unwrap();
+        reservation.write_override = Some(|file, zeros, offset| {
+            file.write_all_at(&zeros[..zeros.len() / 2], offset)?;
+            file.sync_all()?;
+            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        });
+        let err = reservation
+            .reserve(std::slice::from_ref(&range), |_, _| Ok(()))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+        let attempted = reservation.attempted.clone();
+        reservation.rollback().unwrap();
+        let mut marker = [0; 4];
+        file.read_exact_at(&mut marker, 0).unwrap();
+        assert_eq!(&marker, b"keep");
+        assert_eq!(file.metadata().unwrap().len(), entry_eof);
+        assert_eq!(
+            live_holes(&file, range.clone(), block).unwrap(),
+            vec![range.clone()]
+        );
+        assert_eq!(attempted, vec![range]);
+    }
+
+    #[test]
+    fn tsp_checkpoint_batch_rolls_back_a_bound_violation() {
+        let root = Root::new("batch-bound");
+        let (file, capability) = batch_fixture(&root);
+        let block = capability.block;
+        let range = 0..2 * block;
+        let mut reservation =
+            LiveReservation::new(file.clone(), capability.with_test_cluster(1)).unwrap();
+        let err = reservation
+            .reserve(std::slice::from_ref(&range), |_, _| Ok(()))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            err.to_string(),
+            "checkpoint allocation exceeded its filesystem bound"
+        );
+        let backed = file.metadata().unwrap().len();
+        reservation.rollback().unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        assert_eq!(
+            live_holes(&file, range.clone(), block).unwrap(),
+            vec![range.clone()]
+        );
+        assert_eq!(backed, range.end);
     }
 
     #[test]
