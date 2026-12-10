@@ -449,8 +449,8 @@ export class Capacity {
       }
     }
     return {
-      notify: (event: ScratchEvent, startup = false) =>
-        this.scratchEvent(root, event, startup),
+      notify: (event: ScratchEvent, softwareBudgetExempt = false) =>
+        this.scratchEvent(root, event, softwareBudgetExempt),
       release: () => this.releaseScratchRoot(root),
     };
   }
@@ -517,9 +517,9 @@ export class Capacity {
   private budgetRemaining(
     space: Space,
     device: string,
-    startup: boolean,
+    softwareBudgetExempt: boolean,
   ): number {
-    if (startup || this.budget === null) return Infinity;
+    if (softwareBudgetExempt || this.budget === null) return Infinity;
     if (typeof this.budget === 'number') {
       return this.budget - this.accountedBytes();
     }
@@ -530,7 +530,7 @@ export class Capacity {
     root: ScratchRoot,
     bytes: number,
     inodes: number,
-    startup: boolean,
+    softwareBudgetExempt: boolean,
   ) {
     if (root.active || root.uncertain || !nonnegative(bytes, inodes)) {
       return false;
@@ -566,7 +566,8 @@ export class Capacity {
     const reserved = explicit
       ? this.reserved + this.scratchReserved().bytes + (checkpoint?.bytes ?? 0)
       : (local?.bytes ?? 0) + scratch.bytes + (sameDevice?.bytes ?? 0);
-    return bytes <= this.budgetRemaining(space, device, startup) - reserved &&
+    return bytes <=
+        this.budgetRemaining(space, device, softwareBudgetExempt) - reserved &&
       bytes <= space.freeBytes - (local?.bytes ?? 0) - scratch.bytes -
           (sameDevice?.bytes ?? 0) &&
       inodes <= (space.freeInodes ?? Infinity) - (local?.inodes ?? 0) -
@@ -576,14 +577,21 @@ export class Capacity {
   private scratchEvent(
     root: ScratchRoot,
     event: ScratchEvent,
-    startup: boolean,
+    softwareBudgetExempt: boolean,
   ): boolean {
     if (root.retired) return false;
     let settled = true;
     switch (event.kind) {
       case 'admit': {
         const bytes = Number(event.bytes);
-        if (!this.scratchAdmission(root, bytes, event.inodes, startup)) {
+        if (
+          !this.scratchAdmission(
+            root,
+            bytes,
+            event.inodes,
+            softwareBudgetExempt,
+          )
+        ) {
           return false;
         }
         if (root.bounded) root.pending = { bytes, inodes: event.inodes };

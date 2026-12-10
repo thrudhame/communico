@@ -1,7 +1,8 @@
 export type StartupPermit = { readonly active: boolean };
+type ScratchPermit = StartupPermit | 'read';
 
 type Batch = {
-  permit: StartupPermit | undefined;
+  permit: ScratchPermit | undefined;
   prior: Promise<void> | undefined;
   drained: PromiseWithResolvers<void>;
   calls: number;
@@ -14,12 +15,13 @@ export class ScratchCallScope {
   private running?: Batch;
   private tail?: Batch;
 
-  get startupActive(): boolean {
-    return this.running?.permit?.active === true;
+  get softwareBudgetExempt(): boolean {
+    const permit = this.running?.permit;
+    return permit === 'read' || permit?.active === true;
   }
 
   async dispatch<T>(
-    permit: StartupPermit | undefined,
+    permit: ScratchPermit | undefined,
     native: () => Promise<T>,
   ): Promise<T> {
     let batch = this.tail;
