@@ -323,8 +323,10 @@ pub(crate) mod owned {
                 .map_err(filesystem_error)?
                 .unwrap_or(0);
             let mut denied = false;
-            let result = owner.backing.reserve(ranges, |growth, bound| {
-                if within_ceiling(self.bytes, other_growth, growth, bound) {
+            // Refused sizing probes must not mark the attempt as refused.
+            let fits = |growth, bound| within_ceiling(self.bytes, other_growth, growth, bound);
+            let result = owner.backing.reserve_with_probe(ranges, fits, |growth, bound| {
+                if fits(growth, bound) {
                     return Ok(());
                 }
                 denied = true;
