@@ -57,6 +57,21 @@ async function withRoom(fn: (room: Room) => Promise<void>) {
   );
 }
 
+function readsEventsById(sql: string): boolean {
+  // The reader binds either one ID or a JSON input set against events.
+  return /^\s*SELECT\b/i.test(sql) && /\b(?:FROM|JOIN)\s+events\b/i.test(sql) &&
+    (/\bWHERE\s+id\s*=\s*\?/i.test(sql) ||
+      /\bjson_each\s*\(\s*\?\s*\)/i.test(sql));
+}
+
+Deno.test('event reader probe identifies scalar and batch ID reads', () => {
+  assert(readsEventsById('select pdu from events where id=?'));
+  assert(readsEventsById(`SELECT rows.id FROM json_each( ? ) AS ids
+    JOIN events AS rows ON rows.id = ids.value`));
+  assert(!readsEventsById('SELECT pdu FROM events WHERE type = ?'));
+  assert(!readsEventsById('SELECT value FROM json_each(?)'));
+});
+
 Deno.test('event receipt: hash-redaction provenance survives repeated verification and atomic insertion, never wire copying or mutation', async () => {
   await withRoom(async (room) => {
     const author = await makeRemoteServer('author.test');
@@ -201,7 +216,7 @@ Deno.test('event reader: internal signature evidence preserves the wire view and
     const original = Conn.prototype.query;
     let reads = 0;
     Conn.prototype.query = function (sql, values) {
-      if (sql.includes('FROM events WHERE id')) reads++;
+      if (readsEventsById(sql)) reads++;
       return original.call(this, sql, values);
     };
     try {
@@ -485,7 +500,7 @@ Deno.test('event reader: scalar and bulk requests share one hydration and return
     const original = Conn.prototype.query;
     let reads = 0;
     Conn.prototype.query = function (sql, values) {
-      if (sql.includes('FROM events WHERE id')) reads++;
+      if (readsEventsById(sql)) reads++;
       return original.call(this, sql, values);
     };
     try {
@@ -554,7 +569,7 @@ Deno.test('event reader: misses, failed reads and mutable status remain fresh', 
       const original = Conn.prototype.query;
       let fail = true;
       Conn.prototype.query = function (sql, values) {
-        if (fail && sql.includes('FROM events WHERE id')) {
+        if (fail && readsEventsById(sql)) {
           fail = false;
           return Promise.reject(new Error('injected event read fault'));
         }

@@ -9,6 +9,8 @@ import { causalOrder } from '#engine/room/order.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { RoomTx } from '#engine/room/index.ts';
 import { canSeeEventAt } from '#engine/client/visibility.ts';
+import { Capacity } from '#engine/store/capacity.ts';
+import { StoragePressureError } from '#engine/store/pressure.ts';
 
 const options = (dir: string) => ({
   dir,
@@ -16,6 +18,54 @@ const options = (dir: string) => ({
   checkpointlogbytes: 65536,
   maxopenfiles: 8,
   idleseconds: 300,
+});
+
+Deno.test('room read costs: batch event lookup needs no disk scratch over budget', async () => {
+  if (Deno.build.os !== 'linux') return;
+  const dir = await Deno.makeTempDir();
+  const root = `${dir}/store`;
+  const id = '!batch-events:test';
+  const capacity = new Capacity([root], 4096);
+  try {
+    const store = await capacity.duringStartup(async () => {
+      const store = await openStore(options(root), {
+        schemas: { room: roomSchema },
+        capacityOwner: capacity,
+      });
+      try {
+        const db = await store.room(id, { create: true });
+        for (const eid of ['$a', '$b']) {
+          await db.execute(
+            "INSERT INTO events(id,pdu,type,sender,depth,origin_ts) VALUES (?, '{}', 'm.room.message', '@u:test', 1, 1)",
+            [eid],
+          );
+        }
+        return store;
+      } catch (error) {
+        await store.close();
+        throw error;
+      }
+    });
+    try {
+      assert((await capacity.status()).overBudgetBytes > 0);
+      const db = await store.room(id);
+      await assertRejects(
+        () => db.execute("DELETE FROM events WHERE id = '$a'"),
+        StoragePressureError,
+      );
+      const room = await openRoom(store, id);
+      const missing = Array.from({ length: 13 }, (_, n) => `$missing${n}`);
+      const batch = await room.tx((tx) =>
+        tx.events.list(['$b', ...missing, '$a', '$b'])
+      );
+      assertEquals([...batch.keys()], ['$b', '$a']);
+      assertEquals(batch.get('$a')?.pdu, '{}');
+    } finally {
+      await store.close();
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
 });
 
 Deno.test('room read costs: existing v2 files upgrade selective JSON and event receipt indexes', async () => {

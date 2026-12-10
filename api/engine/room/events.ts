@@ -205,11 +205,14 @@ export async function getEvents(
   cache?: EdgeOverlay,
 ): Promise<Map<string, EventRow>> {
   const found = new Map<string, EventRow>();
-  for (const chunk of chunks(ids)) {
-    const marks = chunk.map(() => '?').join(',');
+  for (const chunk of chunks([...new Set(ids)])) {
+    // Drive indexed point reads from the IDs without the disk scratch B-tree
+    // Turso uses for an IN list, which can be refused even for a local read.
     const rows = await conn.query(
-      `SELECT *, (SELECT home_pdu FROM event_signatures WHERE event=events.id) AS home_pdu FROM events WHERE id IN (${marks})`,
-      chunk,
+      `SELECT e.*, (SELECT home_pdu FROM event_signatures WHERE event=e.id) AS home_pdu
+       FROM json_each(?) AS i CROSS JOIN events e
+       WHERE e.id = CAST(i.value AS TEXT)`,
+      [JSON.stringify(chunk)],
     );
     for (const row of rows) {
       const event = eventOf(row);
