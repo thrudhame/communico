@@ -66,6 +66,7 @@ import {
   requireAccountSelection,
   requireDomainControl,
 } from '#engine/facade/domain-control.ts';
+import { matchDomainFact } from '#engine/facade/registers.ts';
 import {
   b32encode,
   b64decode,
@@ -181,6 +182,8 @@ function bind(
       conn.admit(check),
     ingress: { check: authorize },
     domains: {
+      match: (operation: Parameters<typeof matchDomainFact>[1]) =>
+        matchDomainFact(conn, operation),
       authorize: async (
         view: DomainBinding,
         selected?: { pairing: string; revision: number },

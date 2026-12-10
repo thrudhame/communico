@@ -4,6 +4,7 @@ import type { App } from '#engine/app.ts';
 import { config, configuredTlsProfile } from '#engine/config.ts';
 import {
   readBoundCredential,
+  readBoundDomain,
   readBoundMembership,
 } from '#engine/backup/home-archive.ts';
 import { workerFailure } from '#engine/request-diagnostics.ts';
@@ -401,7 +402,21 @@ export async function startHomeLinks(
               },
             )
             : settings.phase === 'f2' && stream.stream.startsWith('domain:')
-            ? domains.apply(journal, stream, id)
+            ? domains.apply(
+              journal,
+              stream,
+              id,
+              restoreIngress && function readRetiredDomain(claim, operation) {
+                return readBoundDomain(
+                  config().store,
+                  app.store,
+                  id,
+                  app.tenant.serverName,
+                  claim,
+                  operation,
+                );
+              },
+            )
             : settings.phase === 'f2' && isKeyStream(stream)
             ? devices.apply(journal, stream, id)
             : settings.phase === 'f2' && isRoamingStream(stream)

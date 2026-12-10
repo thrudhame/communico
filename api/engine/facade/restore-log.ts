@@ -1,4 +1,5 @@
 import { canonicalJson } from '#engine/canonical.ts';
+import { deferredResultTransition } from './deferred-results.ts';
 import { createHash } from 'node:crypto';
 import { scan } from '#engine/backup/checks.ts';
 import type { CapturedQuery } from '#engine/store/inspect.ts';
@@ -14,6 +15,7 @@ import {
   LinkError,
   type LinkRecord,
   object,
+  RETAINED_DOMAIN_CAPABILITY,
   text,
 } from './protocol.ts';
 
@@ -236,7 +238,7 @@ export async function recordRestoreResult(
   if (row.result_json === value) return;
   if (
     row.result_json !== null &&
-    JSON.parse(String(row.result_json)).disposition !== 'waiting'
+    !deferredResultTransition(String(row.result_json), result)
   ) {
     throw new Error('restore result conflicts with the durable receipt');
   }
@@ -263,15 +265,19 @@ export async function recordRestoreAck(
   const id = text(key.id), digest = text(key.digest);
   const result = object(raw);
   const disposition = result.disposition;
+  const canWait = record.type === RETAINED_DOMAIN_CAPABILITY.type &&
+    record.version === RETAINED_DOMAIN_CAPABILITY.version &&
+    object(object(record.payload).operation).kind === 'receipt';
   if (
     record.operationId !== RESTORE_OPERATION_PREFIX + id ||
     (disposition !== 'known' && disposition !== 'applied' &&
-      disposition !== 'terminal' && disposition !== 'refused') ||
+      disposition !== 'terminal' && disposition !== 'refused' &&
+      !(disposition === 'waiting' && canWait)) ||
     !Object.hasOwn(result, 'receipt')
   ) {
     throw new LinkError(
       'LINK_BAD_RECORD',
-      'expected exact final restore receipt',
+      'expected exact restore receipt',
       400,
     );
   }

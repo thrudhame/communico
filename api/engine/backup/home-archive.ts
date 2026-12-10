@@ -1,6 +1,11 @@
 import { join } from '@std/path';
 import type { LoadedConfig } from '#engine/config.ts';
 import { decodeToDevice } from '#engine/federation/todevice.ts';
+import { serverDomainKind } from '#engine/facade/domain.ts';
+import {
+  readArchivedRegisterOperation,
+  type RegisterOperation,
+} from '#engine/facade/registers.ts';
 import {
   archivedFacadeBinding,
   type Grant,
@@ -204,6 +209,38 @@ export async function readBoundCredential(
         input.table,
         input.key,
         input.localpart,
+      );
+    },
+  );
+}
+
+export async function readBoundDomain(
+  config: StoreConfig,
+  store: Store,
+  replacement: string,
+  server: string,
+  claim: ArchiveClaim,
+  operation: RegisterOperation,
+) {
+  return await readBoundArchiveOwner(
+    config,
+    store,
+    replacement,
+    server,
+    claim,
+    serverDomainKind(operation.kind) ? archiveServer : {
+      kind: 'tenants',
+      id: server,
+      path: 'tenants/' + await keyFor(server) + '/data.db',
+    },
+    function readDomain(db, grant) {
+      const { context, incarnation } = grant.body.transcript.body;
+      return readArchivedRegisterOperation(
+        db,
+        context.node,
+        incarnation,
+        operation.operationId,
+        operation.kind,
       );
     },
   );

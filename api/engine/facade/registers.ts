@@ -151,19 +151,43 @@ export function registerOperationFromRow(
   };
 }
 
+/** A retained current value is not a native receipt. The original dot and the
+ * immutable contents must match; a stored mark may still owe projection. */
+export async function matchDomainFact(conn: Conn, fact: RegisterOperation) {
+  const rows = await conn.query(
+    'SELECT * FROM domain_operations WHERE operation_id=? OR (source=? AND incarnation=? AND stream=? AND sequence=?)',
+    [
+      fact.operationId,
+      fact.source,
+      fact.incarnation,
+      fact.stream,
+      fact.sequence,
+    ],
+  );
+  if (!rows.length) return 'absent';
+  if (
+    rows.length !== 1 ||
+    canonicalJson(registerOperationFromRow(rows[0])) !== canonicalJson(fact)
+  ) return 'collision';
+  if (fact.kind === 'receipt' && rows[0].applied !== 1) return 'pending';
+  return 'exact';
+}
+
 /** Read one exact authored operation from its captured owner. */
 export async function readArchivedRegisterOperation(
   db: import('#engine/store/inspect.ts').CapturedQuery,
   source: string,
   incarnation: string,
   operationId: string,
-  kind: string,
+  kind?: string,
 ) {
   const [row] = await db.query(
-    'SELECT * FROM domain_operations WHERE operation_id=? AND source=? AND incarnation=? AND kind=?',
-    [operationId, source, incarnation, kind],
+    'SELECT * FROM domain_operations WHERE operation_id=? AND source=? AND incarnation=?',
+    [operationId, source, incarnation],
   );
-  return row ? registerOperationFromRow(row) : null;
+  return row && (kind === undefined || row.kind === kind)
+    ? registerOperationFromRow(row)
+    : null;
 }
 
 /** Native operations, not register winners or imported projections. */
@@ -185,6 +209,9 @@ export async function archivedRegisterFacts(
       const op = registerOperationFromRow(row);
       stream = op.stream;
       sequence = op.sequence;
+      // Notification decisions are derived from original publications, not
+      // independent user admissions. Their delivery owner handles coverage.
+      if (op.kind === 'notification') continue;
       result.push({
         id: op.operationId,
         family: op.kind === 'membership' ? 'membership' : 'domain',

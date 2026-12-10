@@ -362,6 +362,24 @@ export class JournalReconciler {
     }
     signal?.throwIfAborted();
     await acknowledge();
+    if (hello.retainedReplay) {
+      for (;;) {
+        signal?.throwIfAborted();
+        const final = await journal.deferredAcknowledgement(
+          peer,
+          stream,
+          remoteApplied,
+          limits,
+        );
+        if (!final) break;
+        await client.ack(stream, final, signal);
+        await journal.confirmDeferredAcknowledgement(
+          peer,
+          stream,
+          final.results,
+        );
+      }
+    }
   }
 }
 

@@ -7,6 +7,7 @@ import {
   bindReplacementArchive,
   readBoundArchiveOwner,
   readBoundCredential,
+  readBoundDomain,
   readBoundIngressRouting,
   readBoundMembership,
 } from '#engine/backup/home-archive.ts';
@@ -41,6 +42,9 @@ import {
 } from '#engine/facade/egress-custody.ts';
 import { HomeEgress } from '#engine/facade/home-egress.ts';
 import { Journal } from '#engine/facade/journal.ts';
+import { deferredResultTransition } from '#engine/facade/deferred-results.ts';
+import { DomainOperations } from '#engine/facade/domain.ts';
+import { registerOperations } from '#engine/facade/registers.ts';
 import {
   DirectoryReplicas,
   exportDirectoryReplica,
@@ -48,6 +52,10 @@ import {
 import { exportRoomReplica, RoomReplicas } from '#engine/facade/replication.ts';
 import { setRoomHooks } from '#engine/room/hooks.ts';
 import { serverRoomHooks } from '#engine/server/startup.ts';
+import {
+  receiptOperations,
+  recordReceiptOperation,
+} from '#engine/server/receipt-operations.ts';
 import {
   MembershipOperations,
   startMembershipExports,
@@ -1964,6 +1972,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       await tx.users.insert('bob', 'Bob');
       await tx.users.insert('logout', 'Logout');
       await tx.users.insert('known-logout', 'Known logout');
+      await tx.users.insert('domain', 'Domain');
     });
     for (const id of ['KEEP', 'DELETE', 'RECREATE']) {
       await upsertDevice(tenant, 'alice', id);
@@ -2097,6 +2106,48 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       oldJournal,
       auth,
     );
+    const equalValueType = 'org.communico.restore.equal-value';
+    const equalValueKey = JSON.stringify([
+      'account-data',
+      'domain',
+      '',
+      equalValueType,
+    ]);
+    const domainAuth = await exportAccountAuth(
+      home,
+      tenant,
+      hp,
+      retired,
+      'domain',
+      false,
+    );
+    await oldJournal.receive('home', [domainAuth]);
+    assert(await oldAccounts.apply(oldJournal, domainAuth));
+    const writeEqualValue = async function writeEqualValue(
+      owner: typeof tenant,
+    ) {
+      await owner.tx(async function admitEqualValue(tx) {
+        const sequence = await tx.counters.nextStream();
+        await tx.accountData.put(
+          'domain',
+          '',
+          equalValueType,
+          '{"same":true}',
+          sequence,
+        );
+      });
+    };
+    await writeEqualValue(tenant);
+    await writeEqualValue(oldTenant);
+    const [originalValue] = await (await edge.tenant(self)).tx((conn) =>
+      registerOperations(conn, equalValueKey)
+    );
+    assertEquals(originalValue.source, slot);
+    const [homeValue] = await (await home.tenant(self)).tx((conn) =>
+      registerOperations(conn, equalValueKey)
+    );
+    assertEquals(originalValue.payloadHash, homeValue.payloadHash);
+    assert(originalValue.operationId !== homeValue.operationId);
     const archivedRoom = await createRoom(
       edge,
       { creator: '@alice:' + self, preset: 'private_chat' },
@@ -2193,6 +2244,56 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       };
     const knownRoomId = await archiveRoomAlsoKnownAtHome();
     const droppedRoomId = await archiveRoomAlsoKnownAtHome();
+    const receiptUser = '@domain:' + self;
+    const { roomId: receiptRoomId } = await createRoom(edge, {
+      creator: receiptUser,
+      preset: 'private_chat',
+    }, oldTenant.signer());
+    const receiptRoom = await openRoom(edge, receiptRoomId);
+    const receiptPrefix = await exportReplicaRoom(receiptRoom, self, 0, false);
+    await importReplicaRoom(home, receiptPrefix, { self, keys: oldRoomKeys });
+    const receiptJoin = receiptPrefix.events.find((event) =>
+      event.type === 'm.room.member' && event.state_key === receiptUser
+    )!;
+    for (const body of ['first delayed target', 'second delayed target']) {
+      const target = await sendLocal(receiptRoom, {
+        type: 'm.room.message',
+        sender: receiptUser,
+        content: { msgtype: 'm.text', body },
+      }, tenant.signer());
+      await edgeDB.tx((conn) =>
+        recordReceiptOperation(conn, {
+          roomId: receiptRoomId,
+          userId: receiptUser,
+          receiptType: 'm.read.private',
+          threadId: null,
+          eventIds: [target.eventId],
+          ts: 1,
+          admission: { membershipEvent: String(receiptJoin.event_id) },
+        })
+      );
+    }
+    const [firstReceipt, secondReceipt] = await edgeDB.tx((conn) =>
+      receiptOperations(conn, receiptUser)
+    );
+    const receiptSuffix = await exportReplicaRoom(
+      receiptRoom,
+      self,
+      receiptPrefix.cut,
+      false,
+    );
+    const receiptHomeSigningKey = await importPublicKeyFromRaw(
+      matrixBase64(tenant.publicB64, 32),
+    );
+    const receiptRoomKeys = productionKeyResolver({
+      getVerifyKey(server, keyId, floor, purpose, options) {
+        return server === self && keyId === tenant.signer().keyId
+          ? Promise.resolve(receiptHomeSigningKey)
+          : server === self && keyId === oldNode.keyId
+          ? Promise.resolve(oldPublicKey)
+          : homeRoomKeys.getVerifyKey(server, keyId, floor, purpose, options);
+      },
+    });
     const originalKnownRoom = await openRoom(edge, knownRoomId);
     const alice = '@alice:' + self;
     const closureParent = await sendLocal(originalKnownRoom, {
@@ -2427,6 +2528,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     }, droppedRoomId);
     await prepareFacadeLogRestore(bundle, freshSettings);
     const fresh = await fixtureStore(freshSettings);
+    await bindRole(fresh, { role: 'facade', server: self, node: slot });
     await hp.revoke(retired, retirementCut);
     await deleteDevices(tenant, 'alice', ['DELETE', 'RECREATE']);
     await upsertDevice(tenant, 'alice', 'RECREATE');
@@ -2503,7 +2605,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       replacement,
       freshOwners,
     );
-    for (const user of ['logout', 'known-logout']) {
+    for (const user of ['domain', 'logout', 'known-logout']) {
       const freshAuth = await exportAccountAuth(
         home,
         tenant,
@@ -2857,6 +2959,29 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       'no retained archive placement without negotiated support',
     );
     const client = await openJournalClient(hp, freshPairing, tls.home, readers);
+    const sendDomainAck = client.ack.bind(client);
+    const finalAcks: unknown[] = [];
+    const lostDomainFinal = new Error(
+      'home settled before the facade received the final result',
+    );
+    let loseDomainFinal = false;
+    client.ack = async function observeDomainAck(stream, ack, signal) {
+      if (stream.stream === 'domain:' + receiptUser) {
+        const final = ack.results.find(({ result }) => {
+          const outcome = result as {
+            disposition?: string;
+            receipt?: { operationId?: string };
+          };
+          return outcome.disposition === 'applied' &&
+            outcome.receipt?.operationId === firstReceipt.operationId;
+        });
+        if (final) {
+          finalAcks.push(final);
+          if (loseDomainFinal) throw lostDomainFinal;
+        }
+      }
+      return await sendDomainAck(stream, ack, signal);
+    };
     const drain = openDrain(true);
     const roomStream = 'room:' + archivedRoom.roomId;
     const knownStream = 'room:' + knownRoomId;
@@ -2970,6 +3095,29 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       journal,
       limits,
       async apply(stream) {
+        if (stream.stream.startsWith('domain:')) {
+          try {
+            return await new DomainOperations(home, tenant, hp).apply(
+              journal,
+              stream,
+              freshPairing,
+              (claim, operation) =>
+                readBoundDomain(
+                  homeSettings.config.store,
+                  home,
+                  freshPairing,
+                  self,
+                  claim,
+                  operation,
+                ),
+            );
+          } catch (error) {
+            if (
+              error instanceof LinkError && error.code === 'LINK_UNAVAILABLE'
+            ) return false;
+            throw error;
+          }
+        }
         if (stream.stream.startsWith('authority:')) {
           return await new AccountSnapshots(home, tenant, hp).applyFromFacade(
             journal,
@@ -3023,6 +3171,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
         return record ? await drain.apply(journal, record) : false;
       },
       failed(error, stream) {
+        if (error === lostDomainFinal) return;
         if (stream?.stream.startsWith('room:')) {
           roomFailures.push({ stream: stream.stream, error });
           return;
@@ -3411,6 +3560,115 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       ),
       [],
     );
+    const homeDomains = new DomainOperations(home, tenant, hp);
+    const freshDomains = new DomainOperations(
+      fresh,
+      freshTenant,
+      replacement,
+      node,
+    );
+    const domainStream = {
+      source: 'home',
+      incarnation: freshPairing,
+      stream: 'domain:@domain:' + self,
+    };
+    await homeDomains.bootstrap('domain', freshPairing, 3);
+    for (
+      const record of (await journal.page(slot, 'out', domainStream, 0, limits))
+        .records
+    ) {
+      await sender.receive('home', [record]);
+      assert(await freshDomains.apply(sender, domainStream));
+    }
+    await replay.changed();
+    const unrelatedType = 'org.communico.restore.unrelated';
+    await freshTenant.tx(async function writeUnrelatedDomain(tx) {
+      await tx.accountData.put(
+        'domain',
+        '',
+        unrelatedType,
+        '{"value":1}',
+        await tx.counters.nextStream(),
+      );
+    });
+    await freshDomains.export('domain');
+    await reconciler.reconcile();
+    await reconciler.drain();
+    const domainKey = JSON.stringify([
+      'account-data',
+      'domain',
+      '',
+      unrelatedType,
+    ]);
+    assertEquals(
+      (await (await home.tenant(self)).tx((conn) =>
+        registerOperations(conn, domainKey)
+      )).length,
+      1,
+      'a waiting archived receipt must not block a later unrelated account-data write on the same domain stream',
+    );
+    const waitingReceipts = async function archivedReceiptResults() {
+      const entries = await restoredReplayEntries(restored);
+      return [firstReceipt, secondReceipt].map((receipt) =>
+        entries.find(({ id }) => id === receipt.operationId)?.result
+      );
+    };
+    assertEquals(
+      (await waitingReceipts()).map((result) => result?.disposition),
+      ['waiting', undefined],
+    );
+    const heldReceipt = await db.query(
+      'SELECT applied FROM domain_operations WHERE operation_id=?',
+      [firstReceipt.operationId],
+    );
+    assertEquals(heldReceipt, [{ applied: 0 }]);
+    const previousReceiptHooks = setRoomHooks(serverRoomHooks);
+    try {
+      await importReplicaRoom(home, receiptSuffix, {
+        self,
+        keys: receiptRoomKeys,
+      });
+    } finally {
+      setRoomHooks(previousReceiptHooks);
+    }
+    assertEquals((await waitingReceipts())[0]?.disposition, 'waiting');
+    loseDomainFinal = true;
+    await reconciler.reconcile();
+    await reconciler.drain();
+    assertEquals(finalAcks.length, 1);
+    assertEquals((await waitingReceipts())[0]?.disposition, 'waiting');
+    assertEquals(
+      await db.query(
+        'SELECT applied FROM domain_operations WHERE operation_id=?',
+        [firstReceipt.operationId],
+      ),
+      [{ applied: 1 }],
+    );
+    loseDomainFinal = false;
+    await reconciler.reconcile();
+    await reconciler.drain();
+    await replay.changed();
+    await reconciler.reconcile();
+    await reconciler.drain();
+    assertEquals(
+      (await waitingReceipts()).map((result) => result?.disposition),
+      ['applied', 'applied'],
+    );
+    assertEquals(
+      finalAcks,
+      [finalAcks[0], finalAcks[0]],
+      'the same saved final must survive a crash before the facade log write',
+    );
+    assertEquals(
+      (await (await home.tenant(self)).tx((conn) =>
+        registerOperations(conn, equalValueKey)
+      ))
+        .find((operation) =>
+          operation.operationId === originalValue.operationId
+        ),
+      originalValue,
+      'equal current account data must not deduplicate a different archived dot',
+    );
   } finally {
     await transport?.close();
     await Promise.all(stores.map((store) => store.close()));
@@ -3418,6 +3676,21 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     await unlockFixtureArchiveRoots(root, ['home', 'fresh']);
     await Deno.remove(root, { recursive: true });
   }
+});
+
+Deno.test('restore log: only a waiting receipt allows one final transition', function checkDeferredReceiptTransition() {
+  const waiting = canonicalJson({
+    disposition: 'waiting',
+    receipt: 'original',
+  });
+  for (const disposition of ['applied', 'terminal', 'refused']) {
+    const final = { disposition, receipt: 'original' };
+    assert(deferredResultTransition(waiting, final));
+    assert(!deferredResultTransition(canonicalJson(final), final));
+  }
+  assert(!deferredResultTransition(waiting, { disposition: 'waiting' }));
+  assert(!deferredResultTransition(waiting, { disposition: 'known' }));
+  assert(!deferredResultTransition(waiting, null));
 });
 
 Deno.test('restore log: an invite receipt retains its opaque hash and exact scope', () => {

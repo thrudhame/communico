@@ -3,6 +3,7 @@
 // replication. Imported operations never acquire this node's authorship.
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
+import { deferRestoreResult } from './deferred-results.ts';
 import {
   importPublicKeyFromRaw,
   matrixBase64,
@@ -75,14 +76,21 @@ import {
   LinkError,
   type LinkRecord,
   object,
+  RETAINED_DOMAIN_CAPABILITY,
   type Stream,
   text,
 } from './protocol.ts';
 import {
   causalRegisterOrder,
+  matchDomainFact,
   readRegister,
   type RegisterOperation,
 } from './registers.ts';
+import {
+  type ArchiveClaim,
+  type ReplayResult,
+  RESTORE_OPERATION_PREFIX,
+} from './restore-log.ts';
 import {
   type DomainBinding,
   type DomainHistory,
@@ -275,7 +283,7 @@ async function requireFacts(
 function mismatch(message: string): never {
   throw new LinkError('LINK_IDENTITY_MISMATCH', message, 403);
 }
-function streamName(localpart: string, server: string) {
+export function domainStream(localpart: string, server: string) {
   return 'domain:@' + localpart + ':' + server;
 }
 function operationId(view: DomainOperation | DomainHistory | DomainBootstrap) {
@@ -339,14 +347,24 @@ function viewOf(raw: unknown): DomainOperation | DomainHistory {
   ) {
     mismatch('domain operation differs from signed source');
   }
-  // Account selection applies to the semantic key, not an untrusted envelope
-  // label. Leaf owners still validate the complete operation/value contract.
+  if (domainAccount(view.operation, view.server) !== localpart) {
+    mismatch('domain account not selected');
+  }
+  return view;
+}
+
+/** Account selection is native scope, not a transport label. Leaf owners still
+ * validate the complete value contract. */
+export function domainAccount(operation: RegisterOperation, server: string) {
   if (operation.kind === 'receipt') {
-    if (
-      receiptOperationMark(operation as RegisterOperation & { kind: 'receipt' })
-        .userId !==
-        '@' + localpart + ':' + view.server
-    ) mismatch('receipt account not selected');
+    const { userId } = receiptOperationMark(
+      operation as RegisterOperation & { kind: 'receipt' },
+    );
+    const localpart = userId.slice(1, userId.indexOf(':'));
+    if (userId !== '@' + localpart + ':' + server) {
+      mismatch('receipt account not selected');
+    }
+    return localpart;
   } else {
     let key: unknown;
     try {
@@ -378,12 +396,81 @@ function viewOf(raw: unknown): DomainOperation | DomainHistory {
         .includes(
           String(expected),
         ) ||
-      !Array.isArray(key) || key[0] !== expected || key[1] !== localpart
+      !Array.isArray(key) || key[0] !== expected ||
+      typeof key[1] !== 'string' ||
+      checkLocalpart(key[1]) !== key[1]
     ) {
       mismatch('domain account not selected');
     }
+    return key[1];
   }
-  return view;
+}
+
+export function serverDomainKind(kind: string): boolean {
+  return kind === 'presence-status' || kind === 'notification' ||
+    kind === 'forget' || kind === 'receipt' || kind === 'report' ||
+    kind === 'report-resolution';
+}
+
+type ReadRetainedDomain = (
+  claim: ArchiveClaim,
+  operation: RegisterOperation,
+) => Promise<RegisterOperation | null>;
+
+function retainedDomainOf(record: LinkRecord, server: string) {
+  const payload = object(record.payload), restore = object(payload.restore);
+  const input = object(payload.operation) as RegisterOperation;
+  const id = text(restore.id), digest = text(restore.digest);
+  const claim = object(payload.claim);
+  const localpart = domainAccount(input, server);
+  if (
+    payload.kind !== 'retained-domain' || id !== input.operationId ||
+    record.operationId !== RESTORE_OPERATION_PREFIX + id ||
+    record.stream !== domainStream(localpart, server) ||
+    !/^[a-f0-9]{64}$/.test(digest)
+  ) mismatch('retained domain identity differs');
+  return {
+    input,
+    digest,
+    localpart,
+    claim: {
+      archive: text(claim.archive),
+      retired: text(claim.retired),
+      oldBinding: text(claim.oldBinding),
+    },
+  };
+}
+
+function retainedDomainDisposition(
+  history: DomainHistoryProof | undefined,
+  match: Awaited<ReturnType<typeof matchDomainFact>>,
+  operation: RegisterOperation,
+): ReplayResult | undefined {
+  if (!history || match === 'collision') {
+    return {
+      disposition: 'refused',
+      receipt: {
+        reason: history
+          ? 'native domain fact differs'
+          : 'domain archive fact differs',
+      },
+    };
+  }
+  if (match === 'exact') {
+    return {
+      disposition: 'known',
+      receipt: {
+        operationId: operation.operationId,
+        payloadHash: operation.payloadHash,
+      },
+    };
+  }
+  if (operation.kind === 'openid') {
+    return {
+      disposition: 'refused',
+      receipt: { reason: 'revision not provable' },
+    };
+  }
 }
 
 /** Home passes a pairing ID, facade passes its enrolled node identity. This
@@ -477,7 +564,7 @@ export class DomainOperations {
       const record = await appendRecord(conn, peer, {
         source: view.source,
         incarnation: this.node ? view.incarnation : context.id,
-        stream: streamName(view.localpart, context.server),
+        stream: domainStream(view.localpart, context.server),
         type: 'domain-operation',
         version,
         operationId: operationId(view),
@@ -857,6 +944,7 @@ export class DomainOperations {
     journal: Journal,
     stream: Stream,
     pairing?: string,
+    readOriginal?: ReadRetainedDomain,
   ): Promise<boolean> {
     if (!this.node && !pairing) {
       mismatch('home domain exchange requires pairing');
@@ -865,23 +953,40 @@ export class DomainOperations {
     const stage = await journal.nextTenantStage(peer, stream);
     if (!stage) return false;
     const { record } = stage;
+    const retained = record.version === RETAINED_DOMAIN_CAPABILITY.version;
     if (
       record.type !== 'domain-operation' ||
-      (record.version !== 1 && record.version !== 2 && record.version !== 3)
+      (record.version !== 1 && record.version !== 2 && record.version !== 3 &&
+        (!retained || this.node || !readOriginal))
     ) {
       throw new LinkError('LINK_CAPABILITY_MISMATCH', 'not domain operation');
     }
+    const store = this.store, serverName = this.tenant.serverName;
+    const replay = retained ? retainedDomainOf(record, serverName) : undefined;
+    const replayGrant = replay ? await this.binding(pairing) : undefined;
     const signed = object(record.payload);
-    const view = object(signed.body).kind === 'domain-bootstrap'
-      ? bootstrapOf(signed.body)
-      : viewOf(signed.body);
+    const view: DomainOperation | DomainHistory | DomainBootstrap =
+      replay && replayGrant
+        ? {
+          kind: 'domain-history',
+          server: serverName,
+          pairing: replayGrant.body.transcript.body.context.id,
+          grantRevision: replayGrant.body.revision,
+          ownerRevision: 0,
+          localpart: replay.localpart,
+          source: replayGrant.body.transcript.body.context.node,
+          incarnation: replayGrant.body.transcript.body.incarnation,
+          operation: replay.input,
+        }
+        : object(signed.body).kind === 'domain-bootstrap'
+        ? bootstrapOf(signed.body)
+        : viewOf(signed.body);
     if (record.version < recordVersion(view)) {
       throw new LinkError(
         'LINK_CAPABILITY_MISMATCH',
         'domain operation requires status reader',
       );
     }
-    const store = this.store, serverName = this.tenant.serverName;
     if (view.server !== serverName || (pairing && view.pairing !== pairing)) {
       mismatch('domain completion differs from local scope');
     }
@@ -909,7 +1014,7 @@ export class DomainOperations {
       if (prior) return await finishDomainOperation(prior);
     }
     const server = await store.server(), unchanged = signingFence(server);
-    const grant = await this.binding(pairing),
+    const grant = replayGrant ?? await this.binding(pairing),
       context = grant.body.transcript.body.context;
     const sender = this.node ? 'home' : context.node;
     if (
@@ -918,27 +1023,29 @@ export class DomainOperations {
       record.source !== sender ||
       record.incarnation !==
         (this.node ? context.id : grant.body.transcript.body.incarnation) ||
-      record.stream !== streamName(view.localpart, view.server) ||
-      record.operationId !== operationId(view)
+      record.stream !== domainStream(view.localpart, view.server) ||
+      (!replay && record.operationId !== operationId(view))
     ) {
       mismatch('domain record differs from enrolled source or scope');
     }
-    let valid = false;
+    let valid = !!replay;
     try {
-      valid = await crypto.subtle.verify(
-        'Ed25519',
-        await importPublicKeyFromRaw(matrixBase64(
-          this.node
-            ? context.home.publicKey
-            : grant.body.transcript.body.key.publicKey,
-          32,
-        )),
-        matrixBase64(text(signed.signature), 64),
-        new TextEncoder().encode(canonicalJson(view)),
-      );
+      if (!replay) {
+        valid = await crypto.subtle.verify(
+          'Ed25519',
+          await importPublicKeyFromRaw(matrixBase64(
+            this.node
+              ? context.home.publicKey
+              : grant.body.transcript.body.key.publicKey,
+            32,
+          )),
+          matrixBase64(text(signed.signature), 64),
+          new TextEncoder().encode(canonicalJson(view)),
+        );
+      }
     } catch { /* A malformed signature grants no semantic authority. */ }
     if (!valid) mismatch('invalid domain operation signature');
-    if (view.kind === 'domain-history' && !this.node) {
+    if (view.kind === 'domain-history' && !this.node && !replay) {
       mismatch('only home may attest domain history');
     }
     await this.tenantSelected(view.localpart, grant);
@@ -1082,7 +1189,24 @@ export class DomainOperations {
       if (applied) publishPresenceChange(server, presence);
       return applied;
     }
-    const history = view.kind === 'domain-history'
+    const nativeCheck = replay
+      ? (await this.pairings.captureReplicaBinding(context.id))
+        .verificationCheck()
+      : unchanged;
+    const history = replay && view.kind === 'domain-history'
+      ? await DomainHistoryProof.verifyArchive(
+        view,
+        view,
+        async function readExactArchivedDomain() {
+          if (
+            createHash('sha256').update(canonicalJson(replay.input)).digest(
+              'hex',
+            ) !== replay.digest
+          ) return null;
+          return await readOriginal!(replay.claim, replay.input);
+        },
+      ) ?? undefined
+      : view.kind === 'domain-history'
       ? await DomainHistoryProof.verify(
         view,
         text(signed.signature),
@@ -1090,12 +1214,16 @@ export class DomainOperations {
       )
       : undefined;
     const operation = view.operation;
-    if (
-      operation.kind === 'presence-status' ||
-      operation.kind === 'notification' ||
-      operation.kind === 'forget' || operation.kind === 'receipt' ||
-      operation.kind === 'report' || operation.kind === 'report-resolution'
-    ) {
+    const appliedResult: ReplayResult | undefined = replay
+      ? {
+        disposition: 'applied',
+        receipt: {
+          operationId: operation.operationId,
+          payloadHash: operation.payloadHash,
+        },
+      }
+      : undefined;
+    if (serverDomainKind(operation.kind)) {
       const replicaPresence = this.node && operation.kind === 'presence-status';
       const applied = await journal.applyServerRecord(
         server,
@@ -1103,7 +1231,16 @@ export class DomainOperations {
         record,
         async function applyServerDomainEffect(conn) {
           await check(conn);
-          const result = { operationId: operation.operationId };
+          if (replay) {
+            const verdict = retainedDomainDisposition(
+              history,
+              await matchDomainFact(conn, operation),
+              operation,
+            );
+            if (verdict) return { result: verdict };
+          }
+          const result = appliedResult ??
+            { operationId: operation.operationId };
           switch (operation.kind) {
             case 'presence-status':
               if (replicaPresence) {
@@ -1125,23 +1262,37 @@ export class DomainOperations {
                   history,
                 ),
               };
-            case 'receipt':
-              return {
-                result,
-                publish: await importReceiptOperationInTx(
+            case 'receipt': {
+              const publish = await importReceiptOperationInTx(
+                conn,
+                server,
+                operation as RegisterOperation & { kind: 'receipt' },
+                {
+                  source: history ? operation.source : view.source,
+                  incarnation: history
+                    ? operation.incarnation
+                    : view.incarnation,
+                  userId: '@' + view.localpart + ':' + view.server,
+                },
+                history,
+              );
+              if (
+                replay && await matchDomainFact(conn, operation) !== 'exact'
+              ) {
+                await deferRestoreResult(
                   conn,
-                  server,
-                  operation as RegisterOperation & { kind: 'receipt' },
-                  {
-                    source: history ? operation.source : view.source,
-                    incarnation: history
-                      ? operation.incarnation
-                      : view.incarnation,
-                    userId: '@' + view.localpart + ':' + view.server,
-                  },
-                  history,
-                ),
-              };
+                  peer,
+                  record,
+                  'receipt',
+                  operation.operationId,
+                );
+                return {
+                  result: { ...appliedResult!, disposition: 'waiting' },
+                  publish,
+                };
+              }
+              return { result, publish };
+            }
             case 'notification':
               await importNotificationOperation(
                 conn,
@@ -1173,8 +1324,23 @@ export class DomainOperations {
         peer,
         record,
         async function applyDomainOperation(tx) {
-          tx.admit(unchanged);
+          tx.admit(nativeCheck);
           await tx.domains.authorize(view, selected);
+          if (replay) {
+            const verdict = retainedDomainDisposition(
+              history,
+              await tx.domains.match(operation),
+              operation,
+            );
+            if (verdict) return verdict;
+            const user = await tx.users.byLocalpart(view.localpart);
+            if (!user || user.deactivated) {
+              return {
+                disposition: 'terminal',
+                receipt: { reason: 'account inactive' },
+              } satisfies ReplayResult;
+            }
+          }
           if (view.operation.kind === 'profile') {
             await tx.profiles.import(view.operation, history);
           } else if (view.operation.kind === 'push-rules') {
@@ -1195,7 +1361,7 @@ export class DomainOperations {
           } else if (view.operation.kind === 'delayed-event') {
             await tx.delayedEvents.import(view.operation, history);
           } else await tx.accountData.import(view.operation, history);
-          return { operationId: view.operation.operationId };
+          return appliedResult ?? { operationId: view.operation.operationId };
         },
       );
       const receipt = await readLinkApplication(tenant, peer, record);

@@ -58,11 +58,14 @@ export type DomainHistory = DomainBinding & {
   operation: RegisterOperation;
 };
 
-/** A transaction-local import permit can only be constructed from an actual
- * home signature. The key comes from the adapter's authenticated current grant,
- * never from the history payload. Keep its signed material immutable. */
+/** An exact import permit is bound to the current control at native commit.
+ * Ordinary history needs the authenticated home's signature; a replacement
+ * can only replay a fact home verified in its own bound archive. */
 export class DomainHistoryProof {
-  private constructor(private readonly encoded: string) {}
+  private constructor(
+    private readonly encoded: string,
+    private readonly carrier?: DomainBinding,
+  ) {}
 
   static async verify(view: DomainHistory, signature: string, homeKey: string) {
     const encoded = canonicalJson(view);
@@ -82,6 +85,20 @@ export class DomainHistoryProof {
     return new DomainHistoryProof(encoded);
   }
 
+  static async verifyArchive(
+    view: DomainHistory,
+    carrier: DomainBinding,
+    readOriginal: () => Promise<RegisterOperation | null>,
+  ) {
+    const original = await readOriginal();
+    if (
+      !original || canonicalJson(original) !== canonicalJson(view.operation)
+    ) {
+      return null;
+    }
+    return new DomainHistoryProof(canonicalJson(view), { ...carrier });
+  }
+
   async require(conn: Conn, operation: RegisterOperation, localpart: string) {
     const view: DomainHistory = JSON.parse(this.encoded);
     if (
@@ -93,7 +110,7 @@ export class DomainHistoryProof {
         'historical domain fact differs',
       );
     }
-    await requireDomainControl(conn, view);
+    await requireDomainControl(conn, this.carrier ?? view);
   }
 }
 

@@ -162,6 +162,10 @@ export const RETAINED_CREDENTIAL_CAPABILITY: Capability = {
   type: 'account-auth',
   version: 2,
 };
+export const RETAINED_DOMAIN_CAPABILITY: Capability = {
+  type: 'domain-operation',
+  version: 4,
+};
 export const RETAINED_CUSTODY_CAPABILITY: Capability = {
   type: 'owner-control',
   version: 3,
@@ -172,6 +176,7 @@ export const RETAINED_REPLAY_READERS: readonly Capability[] = [
   RETAINED_ROOM_CAPABILITY,
   RETAINED_MEMBERSHIP_CAPABILITY,
   RETAINED_CREDENTIAL_CAPABILITY,
+  RETAINED_DOMAIN_CAPABILITY,
   RETAINED_TO_DEVICE_CAPABILITY,
 ];
 

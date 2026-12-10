@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { canonicalJson } from '#engine/canonical.ts';
 import { join } from '@std/path';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
@@ -26,6 +27,8 @@ import {
 import { transactionRooms } from '#engine/federation/transactions.ts';
 import { verifyIngressRequest } from './mailbox.ts';
 import { appendRecord } from './journal.ts';
+import { domainAccount, domainStream, serverDomainKind } from './domain.ts';
+import { readArchivedRegisterOperation } from './registers.ts';
 import {
   archivedFacadeBinding,
   type Grant,
@@ -35,6 +38,7 @@ import {
   type Capability,
   LinkError,
   RETAINED_CREDENTIAL_CAPABILITY,
+  RETAINED_DOMAIN_CAPABILITY,
   RETAINED_INGRESS_CAPABILITY,
   RETAINED_MEMBERSHIP_CAPABILITY,
   RETAINED_ROOM_CAPABILITY,
@@ -213,6 +217,68 @@ async function publishCredential(
       input,
     },
     ...RETAINED_CREDENTIAL_CAPABILITY,
+  });
+}
+
+async function publishDomain(
+  db: Database,
+  app: ReplayApp,
+  identity: LogIdentity,
+  entry: StoredReplayEntry,
+  binding: SelectedBinding,
+  stillNegotiated: () => boolean,
+) {
+  const [owner, id] = entry.locator.key;
+  const server = entry.locator.owner === 'store/' + serverFile.path;
+  if (
+    owner !== 'domain-operation' || entry.locator.key.length !== 2 ||
+    entry.id !== id
+  ) {
+    throw new Error('retained domain locator differs');
+  }
+  const { claim, original } = await readSourceArchiveOwner(
+    db,
+    app,
+    identity,
+    entry,
+    binding,
+    server ? serverFile : {
+      kind: 'tenants',
+      id: binding.server,
+      path: 'tenants/' + await keyFor(binding.server) + '/data.db',
+    },
+    function readDomain(db, grant) {
+      const { context, incarnation } = grant.body.transcript.body;
+      return readArchivedRegisterOperation(db, context.node, incarnation, id);
+    },
+  );
+  if (
+    !original || original.stream !== entry.resource ||
+    serverDomainKind(original.kind) !== server ||
+    createHash('sha256').update(canonicalJson(original)).digest('hex') !==
+      entry.digest
+  ) throw new Error('retained domain bytes differ');
+  const stream = domainStream(
+    domainAccount(original, binding.server),
+    binding.server,
+  );
+  try {
+    await app.requireScope(stream, false);
+  } catch (error) {
+    // An independent domain bootstrap may not have a stream at all yet.
+    if (error instanceof MatrixError && error.status === 404) return false;
+    throw error;
+  }
+  return await placeRetained(db, binding, stillNegotiated, {
+    stream,
+    operationId: RESTORE_OPERATION_PREFIX + id,
+    payload: {
+      kind: 'retained-domain',
+      restore: { id, digest: entry.digest },
+      claim,
+      operation: original,
+    },
+    ...RETAINED_DOMAIN_CAPABILITY,
   });
 }
 
@@ -511,6 +577,20 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       if (!identity) return;
       const entries = await restoredReplayEntries(log);
       const negotiated = () => selected?.fingerprint === binding.fingerprint;
+      for (const [entry] of nextReplayBatch(entries, 'domain')) {
+        try {
+          if (
+            await publishDomain(log, app, identity, entry, binding, negotiated)
+          ) {
+            app.changed();
+          }
+        } catch (error) {
+          if (
+            !(error instanceof MatrixError && error.status === 503) &&
+            !(error instanceof LinkError && error.code === 'LINK_UNAVAILABLE')
+          ) app.blocked(entry, error);
+        }
+      }
       for (const [entry] of nextReplayBatch(entries, 'credential')) {
         try {
           if (

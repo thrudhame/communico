@@ -1,6 +1,7 @@
 // Immutable record exchange. Received and applied are different durable facts.
 // This owner never runs a network call or a second-file transaction in db.tx.
 import { canonicalJson } from '#engine/canonical.ts';
+import { deferredResultTransition } from './deferred-results.ts';
 import { eventStreamTx } from '#engine/server/stream.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
@@ -817,10 +818,14 @@ export class Journal {
         if (!retainedReplay && isRetainedReplayRecord(held.record)) {
           retainedReaderRequired();
         }
-        if (held.result !== null && held.result !== result.encoded) {
+        if (held.result === result.encoded) continue;
+        if (
+          held.result !== null &&
+          !(retainedReplay && isRetainedReplayRecord(held.record) &&
+            deferredResultTransition(held.result, result.result))
+        ) {
           diverged('changed remote terminal result');
         }
-        if (held.result !== null) continue;
         await settled?.(conn, held.record, result.result);
         await writeResult(conn, held.id, result.encoded);
       }
@@ -911,6 +916,72 @@ export class Journal {
         bytes += size;
       }
       return { received: heads.received, applied, results };
+    });
+  }
+
+  /** Later finals use the existing ACK result list, below its applied cut. */
+  async deferredAcknowledgement(
+    peer: string,
+    stream: Stream,
+    applied: Cut,
+    limits: PageLimits,
+  ): Promise<Acknowledgement | null> {
+    return await this.db.tx(async function takeDeferredResultPage(conn) {
+      const heads = await headsInTx(conn, peer, 'in', stream);
+      const rows = await conn.query(
+        `SELECT sequence,hash,final_json FROM facade_restore_deferred_results
+         WHERE peer=? AND source=? AND incarnation=? AND stream=? AND delivered=0
+         AND final_json IS NOT NULL AND sequence<=? ORDER BY sequence LIMIT ?`,
+        [
+          peer,
+          stream.source,
+          stream.incarnation,
+          stream.stream,
+          applied.sequence,
+          limits.maxItems,
+        ],
+      );
+      if (!rows.length) return null;
+      let bytes = 0;
+      const results: TerminalResult[] = [];
+      for (const row of rows) {
+        const result = {
+          sequence: Number(row.sequence),
+          hash: String(row.hash),
+          result: JSON.parse(String(row.final_json)),
+        };
+        const size = new TextEncoder().encode(canonicalJson(result)).byteLength;
+        if (results.length && bytes + size > limits.maxBytes) break;
+        results.push(result);
+        bytes += size;
+      }
+      return { received: heads.received, applied, results };
+    });
+  }
+
+  /** A lost result, lost response or restart leaves the saved final sendable. */
+  async confirmDeferredAcknowledgement(
+    peer: string,
+    stream: Stream,
+    results: readonly TerminalResult[],
+  ): Promise<void> {
+    await this.db.tx(async function confirmFinalResultPage(conn) {
+      for (const result of results) {
+        const changed = await conn.execute(
+          `UPDATE facade_restore_deferred_results SET delivered=1 WHERE peer=? AND source=? AND incarnation=?
+           AND stream=? AND sequence=? AND hash=? AND final_json=?`,
+          [
+            peer,
+            stream.source,
+            stream.incarnation,
+            stream.stream,
+            result.sequence,
+            result.hash,
+            canonicalJson(result.result),
+          ],
+        );
+        if (!changed) diverged('deferred result confirmation differs');
+      }
     });
   }
 

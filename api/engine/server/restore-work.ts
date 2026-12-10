@@ -287,6 +287,11 @@ export async function restoredServerWork(db: CapturedQuery) {
         'facade_restore_edu_coverage',
         'replacement,destination,txn_id,ordinal,edu_type,subject,identity,coverage',
       ),
+      deferredRestoreResults: await inventoryRows(
+        db,
+        'facade_restore_deferred_results',
+        'peer,source,incarnation,stream,sequence,hash,owner,native_id,(final_json IS NOT NULL) AS completed,delivered',
+      ),
       routes: await inventoryRows(
         db,
         'facade_egress_routes',
