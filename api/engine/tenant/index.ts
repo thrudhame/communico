@@ -457,7 +457,8 @@ function bind(
         d: devices.DeviceIdentity,
         token: StreamToken,
         limits: e2ee.KeyLimits,
-      ) => todevice.deliverMessages(conn, d, token, limits),
+        limit?: number,
+      ) => todevice.deliverMessages(conn, d, token, limits, limit),
       pending: (d: devices.DeviceIdentity) => todevice.pendingMessages(conn, d),
       pendingSliding: (
         d: devices.DeviceIdentity,

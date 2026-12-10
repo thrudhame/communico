@@ -3,9 +3,11 @@
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
+import type { PendingCompletion } from '#engine/tenant/completion.ts';
 import { completionService } from '#engine/server/completion.ts';
 import type { CompletionCut } from '#engine/room/completion.ts';
 import { roomsFor } from '#engine/server/read.ts';
+import { StoragePressureError } from '#engine/store/pressure.ts';
 
 type Owner = { store: Store; tenant: Tenant };
 
@@ -66,6 +68,7 @@ export async function clientCompletion(
   owner: Owner,
   device: DeviceIdentity | null,
   signal?: AbortSignal,
+  mode: 'required' | 'retry-retirement' = 'required',
 ): Promise<{ retire(): Promise<void> }> {
   signal?.throwIfAborted();
   const captured = device === null
@@ -76,14 +79,31 @@ export async function clientCompletion(
     retire: async () => {
       signal?.throwIfAborted();
       if (device !== null && captured.length) {
-        await owner.tenant.tx(async (tx) => {
-          signal?.throwIfAborted();
-          for (const target of captured) {
-            await tx.completion.retire(device, target);
-          }
-          signal?.throwIfAborted();
-        });
+        await retireClientCuts(owner, device, captured, signal, mode);
       }
     },
   };
+}
+
+async function retireClientCuts(
+  owner: Owner,
+  device: DeviceIdentity,
+  captured: readonly PendingCompletion[],
+  signal: AbortSignal | undefined,
+  mode: 'required' | 'retry-retirement',
+) {
+  try {
+    await owner.tenant.tx(async (tx) => {
+      signal?.throwIfAborted();
+      for (const target of captured) {
+        await tx.completion.retire(device, target);
+      }
+      signal?.throwIfAborted();
+    });
+  } catch (error) {
+    if (mode === 'required' || !(error instanceof StoragePressureError)) {
+      throw error;
+    }
+    signal?.throwIfAborted();
+  }
 }
