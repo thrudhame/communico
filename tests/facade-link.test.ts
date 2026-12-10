@@ -60,6 +60,67 @@ Deno.test('polling notices expose only authenticated stream heads', async () => 
   }
 });
 
+Deno.test('hello reads all active export ACK cuts in one transaction', async () => {
+  const f = await fixture();
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const { node: source, incarnation } = client.peer;
+    const append = async (stream: string, store = incarnation) => {
+      return await f.fj.append('home', {
+        source,
+        incarnation: store,
+        stream,
+        type: 'control',
+        version: 1,
+        operationId: stream,
+        payload: 1,
+      });
+    };
+    const one = await append('acked');
+    await append('empty');
+    const old = await append('empty', 'retired-store');
+    const received = { sequence: one.sequence, hash: one.hash };
+    await f.fj.ack('home', one, received, EMPTY_CUT, []);
+    await f.fj.ack(
+      'home',
+      old,
+      {
+        sequence: old.sequence,
+        hash: old.hash,
+      },
+      EMPTY_CUT,
+      [],
+    );
+
+    const db = await f.facade().server();
+    const query = db.query;
+    const reads: string[] = [];
+    // Each Database.query executes its SELECT in a separate read transaction.
+    db.query = (sql, values) => {
+      if (sql.includes('facade_export_acks')) reads.push(sql);
+      return query(sql, values);
+    };
+    const hello = await client.hello().finally(() => db.query = query);
+    assertEquals(hello.exportAcks, [
+      { source, incarnation, stream: 'acked', received, applied: EMPTY_CUT },
+      {
+        source,
+        incarnation,
+        stream: 'empty',
+        received: EMPTY_CUT,
+        applied: EMPTY_CUT,
+      },
+    ]);
+    assertEquals(reads.length, 1);
+    assert(reads[0].startsWith('SELECT '));
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('authenticated HTTP journal exchanges durable records and exact results in both directions', async () => {
   const f = await fixture();
   try {
@@ -366,6 +427,7 @@ async function fixture(
   return {
     tls,
     notices,
+    facade: () => facade,
     home: () => home,
     tenant: () => tenant,
     ownership: async () => {

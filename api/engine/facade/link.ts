@@ -503,10 +503,7 @@ export function linkHandler(options: {
         scopes: [],
         outgoing,
         incoming: await activeStreams('in'),
-        exportAcks: await Promise.all(outgoing.map(async (stream) => ({
-          ...streamOf(stream),
-          ...await journal.acknowledged('home', stream),
-        }))),
+        exportAcks: await journal.acknowledgedAll('home', outgoing),
       });
     }
     if (request.method === 'GET') {

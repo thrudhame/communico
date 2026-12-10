@@ -4,6 +4,7 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { eventStreamTx } from '#engine/server/stream.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
+import type { Row } from '#engine/store/ffi.ts';
 import {
   matchLinkApplication,
   type TenantLinkReceipt,
@@ -92,6 +93,20 @@ function sameStream(a: Stream, b: Stream) {
 }
 function diverged(message: string): never {
   throw new LinkError('LINK_DIVERGED', message);
+}
+function ackCuts(row?: Row): { received: Cut; applied: Cut } {
+  return row?.received != null
+    ? {
+      received: {
+        sequence: Number(row.received),
+        hash: String(row.received_hash),
+      },
+      applied: {
+        sequence: Number(row.applied),
+        hash: String(row.applied_hash),
+      },
+    }
+    : { received: { ...EMPTY_CUT }, applied: { ...EMPTY_CUT } };
 }
 async function headsInTx(
   conn: Conn,
@@ -826,18 +841,35 @@ export class Journal {
       'SELECT received,received_hash,applied,applied_hash FROM facade_export_acks WHERE peer=? AND source=? AND incarnation=? AND stream=?',
       [peer, stream.source, stream.incarnation, stream.stream],
     );
-    return rows.length
-      ? {
-        received: {
-          sequence: Number(rows[0].received),
-          hash: String(rows[0].received_hash),
-        },
-        applied: {
-          sequence: Number(rows[0].applied),
-          hash: String(rows[0].applied_hash),
-        },
-      }
-      : { received: { ...EMPTY_CUT }, applied: { ...EMPTY_CUT } };
+    return ackCuts(rows[0]);
+  }
+
+  /** Read only the requested stream identities, in one read view. */
+  async acknowledgedAll(
+    peer: string,
+    streams: readonly Stream[],
+  ): Promise<Heads[]> {
+    if (!streams.length) return [];
+    const rows = await this.db.query(
+      `SELECT a.received,a.received_hash,a.applied,a.applied_hash
+       FROM json_each(?) AS requested LEFT JOIN facade_export_acks a
+       ON a.peer=? AND a.source=json_extract(requested.value,'$[0]')
+       AND a.incarnation=json_extract(requested.value,'$[1]')
+       AND a.stream=json_extract(requested.value,'$[2]')
+       ORDER BY CAST(requested.key AS INTEGER)`,
+      [
+        JSON.stringify(streams.map(({ source, incarnation, stream }) => [
+          source,
+          incarnation,
+          stream,
+        ])),
+        peer,
+      ],
+    );
+    return streams.map((stream, index) => ({
+      ...streamOf(stream),
+      ...ackCuts(rows[index]),
+    }));
   }
 
   async result(
