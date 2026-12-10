@@ -134,22 +134,19 @@ export function toDeviceMessageHash(
   });
 }
 
-/** One logical receipt owns the hash and expansion policy across direct receive,
- * semantic import and old F1 receipts. A legacy receipt has no recoverable old
- * hash; bind its first retained evidence without ever expanding it again. */
-async function admit(
+/** Compare without admitting: disposition evidence cannot create its route. */
+async function compareToDeviceAdmission(
   conn: Conn,
   origin: Origin,
   hash: string,
-  policy: 'legacy' | 'routed',
-): Promise<{ policy: 'legacy' | 'routed'; fresh: boolean }> {
+): Promise<'legacy' | 'routed' | null> {
   const [held] = await conn.query(
     'SELECT payload_hash,policy FROM to_device_admissions WHERE kind=? AND origin=? AND message_id=?',
     [origin.kind, origin.origin, origin.id],
   );
   if (held) {
     if (held.payload_hash !== hash) collision();
-    return { policy: held.policy as 'legacy' | 'routed', fresh: false };
+    return held.policy as 'legacy' | 'routed';
   }
   // Earlier semantic readers retained route hashes but not the logical receipt.
   // Compare those as well, including routes for a different recipient.
@@ -164,6 +161,20 @@ async function admit(
         hash
     ) collision();
   }
+  return null;
+}
+
+/** One logical receipt owns the hash and expansion policy across direct receive,
+ * semantic import and old F1 receipts. A legacy receipt has no recoverable old
+ * hash; bind its first retained evidence without ever expanding it again. */
+async function admit(
+  conn: Conn,
+  origin: Origin,
+  hash: string,
+  policy: 'legacy' | 'routed',
+): Promise<{ policy: 'legacy' | 'routed'; fresh: boolean }> {
+  const held = await compareToDeviceAdmission(conn, origin, hash);
+  if (held !== null) return { policy: held, fresh: false };
   if (
     origin.kind === 'federation' && (await conn.query(
       'SELECT 1 FROM inbound_to_device WHERE origin=? AND message_id=?',
@@ -259,6 +270,21 @@ async function routeOutcomes(conn: Pick<Conn, 'query'>, route: ToDeviceRoute) {
     "SELECT payload_json FROM to_device_operations WHERE source=? AND incarnation=? AND localpart=? AND kind<>'route' AND json_extract(payload_json,'$.value.routeId')=? ORDER BY sequence",
     [route.owner, route.ownerIncarnation, route.localpart, route.routeId],
   )).map((row) => JSON.parse(String(row.payload_json)) as ToDeviceOperation);
+}
+
+export type ArchivedRouteEvidence = {
+  view: string[] | null;
+  outcomes: ToDeviceOperation[];
+};
+
+export async function archivedRouteEvidence(
+  conn: Pick<Conn, 'query'>,
+  route: ToDeviceRoute,
+  view: string[] | null,
+  homeIncarnation: string,
+): Promise<ArchivedRouteEvidence | undefined> {
+  if (route.ownerIncarnation !== homeIncarnation) return undefined;
+  return { view, outcomes: await routeOutcomes(conn, route) };
 }
 
 /** An archived admission is distinct from an unevaluated envelope, including
@@ -969,7 +995,11 @@ function creationOf(raw: unknown): AuthorityFact {
 
 /** Decode an immutable operation, not a row clone. No local generation or
  * publication position exists on this wire. */
-function operationOf(raw: unknown, server: string): ToDeviceOperation {
+function operationOf(
+  raw: unknown,
+  server: string,
+  retained: boolean,
+): ToDeviceOperation {
   const row = object(raw, 'to-device operation');
   const source = requiredText(row.source),
     incarnation = requiredText(row.incarnation);
@@ -983,11 +1013,11 @@ function operationOf(raw: unknown, server: string): ToDeviceOperation {
     const origin = object(input.origin, 'to-device origin');
     if (origin.kind !== 'client' && origin.kind !== 'federation') collision();
     if (!Array.isArray(input.selectors)) collision();
-    limitEntries(input.selectors.length, config().e2ee.maxkeys);
+    if (!retained) limitEntries(input.selectors.length, config().e2ee.maxkeys);
     const selectors = input.selectors.map((raw) => {
       const selector = object(raw, 'to-device selector');
       const content = object(selector.content, 'to-device content');
-      bounded(content, config().e2ee.maxkeybytes);
+      if (!retained) bounded(content, config().e2ee.maxkeybytes);
       return { id: requiredText(selector.id), content };
     }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     if (new Set(selectors.map(({ id }) => id)).size !== selectors.length) {
@@ -995,7 +1025,8 @@ function operationOf(raw: unknown, server: string): ToDeviceOperation {
     }
     if (
       input.creations !== undefined && (
-        origin.kind !== 'federation' || !Array.isArray(input.creations) ||
+        (!retained && origin.kind !== 'federation') ||
+        !Array.isArray(input.creations) ||
         input.creations.some((item) => typeof item !== 'string') ||
         canonicalJson(input.creations) !==
           canonicalJson([...new Set(input.creations)].sort())
@@ -1103,47 +1134,64 @@ export async function importToDeviceOperation(
   raw: unknown,
   expected: { source: string; incarnation: string; localpart: string },
   server: string,
-): Promise<void> {
-  const fact = operationOf(raw, server), identity = await tenantAuthority(conn);
+  retained?: {
+    kind: 'archive';
+    route?: ArchivedRouteEvidence;
+    dispositionRoute?: ToDeviceRoute;
+  } | { kind: 'signed-cut' },
+): Promise<{
+  disposition: 'applied' | 'known' | 'terminal';
+  receipt: {
+    operationId: string;
+    outcomes?: ToDeviceOperation[];
+    reason?: string;
+  };
+}> {
+  const fact = operationOf(raw, server, retained !== undefined),
+    identity = await tenantAuthority(conn);
   if (!identity) pending('authority');
   const owners = [{ node: 'home', incarnation: identity.homeIncarnation }, {
     node: identity.edgeNode,
     incarnation: identity.edgeIncarnation,
   }];
+  const isArchive = retained?.kind === 'archive';
   if (
     fact.source !== expected.source ||
     fact.incarnation !== expected.incarnation ||
     fact.localpart !== expected.localpart ||
-    !owners.some((owner) =>
-      owner.node === fact.source && owner.incarnation === fact.incarnation
-    )
+    (!isArchive &&
+      !owners.some((owner) =>
+        owner.node === fact.source && owner.incarnation === fact.incarnation
+      ))
   ) collision();
+  const receipt = { operationId: fact.operationId };
   if (fact.kind === 'route') {
     await admit(conn, fact.value.origin, fact.value.admissionHash, 'routed');
   }
   const encoded = canonicalJson(fact);
-  const [held] = await conn.query(
+  const held = await conn.query(
     'SELECT payload_json FROM to_device_operations WHERE operation_id=? OR (source=? AND incarnation=? AND sequence=?)',
     [fact.operationId, fact.source, fact.incarnation, fact.sequence],
   );
-  if (held) {
-    if (held.payload_json !== encoded) collision();
-    return;
-  }
+  if (held.some(({ payload_json }) => payload_json !== encoded)) collision();
+  if (held.length && !isArchive) return { disposition: 'known', receipt };
+  let expanded = false;
   if (fact.kind === 'route') {
     const route = fact.value;
     if (
       !owners.some((owner) =>
         owner.node === route.owner &&
         owner.incarnation === route.ownerIncarnation
-      )
+      ) && !(isArchive && route.owner === fact.source &&
+        route.ownerIncarnation === fact.incarnation)
     ) collision();
     const [prior] = await conn.query(
-      'SELECT payload_json FROM to_device_routes WHERE route_id=?',
+      'SELECT payload_json,expanded FROM to_device_routes WHERE route_id=?',
       [route.routeId],
     );
     if (prior) {
       if (prior.payload_json !== canonicalJson(route)) collision();
+      expanded = Number(prior.expanded) === 1;
     } else {
       await conn.execute('INSERT INTO to_device_routes VALUES(?,?,?,0)', [
         route.routeId,
@@ -1151,13 +1199,27 @@ export async function importToDeviceOperation(
         canonicalJson(route),
       ]);
     }
-  } else {
+  } else if (!held.length) {
+    const originalRoute = isArchive ? retained.dispositionRoute : undefined;
+    if (originalRoute) {
+      if (originalRoute.routeId !== fact.value.routeId) collision();
+      // A refused route is not a missing dependency if the native admission
+      // already proves changed bytes under the same logical message ID.
+      await compareToDeviceAdmission(
+        conn,
+        originalRoute.origin,
+        originalRoute.admissionHash,
+      );
+    }
     const [row] = await conn.query(
       'SELECT payload_json FROM to_device_routes WHERE route_id=?',
       [fact.value.routeId],
     );
     if (!row) pending('route');
     const route: ToDeviceRoute = JSON.parse(String(row.payload_json));
+    if (originalRoute && row.payload_json !== canonicalJson(originalRoute)) {
+      collision();
+    }
     if (
       route.localpart !== fact.localpart || route.owner !== fact.source ||
       route.ownerIncarnation !== fact.incarnation
@@ -1251,20 +1313,66 @@ export async function importToDeviceOperation(
       }
     }
   }
-  await conn.execute(
-    'INSERT INTO to_device_operations VALUES(?,?,?,?,?,?,?,?)',
-    [
-      fact.operationId,
-      fact.source,
-      fact.incarnation,
-      fact.sequence,
-      fact.localpart,
-      fact.kind,
-      fact.payloadHash,
-      encoded,
-    ],
-  );
-  if (fact.kind === 'route') {
-    await expandRoute(conn, identity, fact.value);
+  if (!held.length) {
+    await conn.execute(
+      'INSERT INTO to_device_operations VALUES(?,?,?,?,?,?,?,?)',
+      [
+        fact.operationId,
+        fact.source,
+        fact.incarnation,
+        fact.sequence,
+        fact.localpart,
+        fact.kind,
+        fact.payloadHash,
+        encoded,
+      ],
+    );
   }
+  if (fact.kind === 'route') {
+    const route = fact.value;
+    if (isArchive && route.owner === 'home') {
+      const archive = retained.route;
+      if (identity.node !== 'home' || !archive) collision();
+      const current = await routeOutcomes(conn, route);
+      if (
+        archive.outcomes.some((original) =>
+          !current.some((saved) =>
+            canonicalJson(saved) === canonicalJson(original)
+          )
+        )
+      ) collision();
+      if (expanded) {
+        return {
+          disposition: 'known',
+          receipt: { ...receipt, outcomes: current },
+        };
+      }
+      const recipe = {
+        ...route,
+        creations: await intersectDeviceCreations(
+          conn,
+          route.recipient,
+          new Map([
+            [route.recipient, archive.view],
+          ]),
+        ),
+      };
+      // The retained projection recipe precedes its original-ID expansion.
+      // Keep the unmodified source route as the native comparison witness.
+      await appendOperation(conn, identity, fact.localpart, {
+        kind: 'route',
+        value: recipe,
+      });
+      await expandRoute(conn, identity, recipe);
+      const outcomes = await routeOutcomes(conn, route);
+      return archive.view === null
+        ? {
+          disposition: 'terminal',
+          receipt: { ...receipt, outcomes, reason: 'no archived device view' },
+        }
+        : { disposition: 'applied', receipt: { ...receipt, outcomes } };
+    }
+    await expandRoute(conn, identity, route);
+  }
+  return { disposition: held.length ? 'known' : 'applied', receipt };
 }

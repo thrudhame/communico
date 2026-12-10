@@ -21,6 +21,7 @@ import { roomSchema } from '#engine/room/schema.ts';
 import { archivedEduCoverage } from '#engine/server/restore-edu-coverage.ts';
 import { coversPdu } from '#engine/server/restore-pdu-coverage.ts';
 import { serverSchema } from '#engine/server/schema.ts';
+import { readArchivedToDevice } from '#engine/tenant/restore-work.ts';
 import { readArchivedMembership } from '#engine/server/restore-work.ts';
 import { removeOwned } from '#engine/store/files.ts';
 import type { SnapshotFile, Store, StoreConfig } from '#engine/store/index.ts';
@@ -275,6 +276,32 @@ export async function readBoundKeyConsumption(
         incarnation,
         locator,
       );
+    },
+  );
+}
+
+export async function readBoundToDevice(
+  config: StoreConfig,
+  store: Store,
+  replacement: string,
+  server: string,
+  claim: ArchiveClaim,
+  locator: readonly string[],
+) {
+  return await readBoundArchiveOwner(
+    config,
+    store,
+    replacement,
+    server,
+    claim,
+    {
+      kind: 'tenants',
+      id: server,
+      path: 'tenants/' + await keyFor(server) + '/data.db',
+    },
+    function readToDevice(owner, grant) {
+      const { context, incarnation } = grant.body.transcript.body;
+      return readArchivedToDevice(owner, context.node, incarnation, locator);
     },
   );
 }

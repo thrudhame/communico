@@ -11,6 +11,7 @@ import {
   readBoundIngressRouting,
   readBoundKeyConsumption,
   readBoundMembership,
+  readBoundToDevice,
 } from '#engine/backup/home-archive.ts';
 import { describePayload, readManifest } from '#engine/backup/manifest.ts';
 import { restoreArchiveRoot } from '#engine/store/restore-archive.ts';
@@ -124,6 +125,7 @@ import {
   RETAINED_DOMAIN_CAPABILITY,
   RETAINED_REPLAY_READERS,
   RETAINED_ROOM_CAPABILITY,
+  RETAINED_TO_DEVICE_CAPABILITY,
 } from '#engine/facade/protocol.ts';
 import {
   type ArchiveClaim,
@@ -1933,7 +1935,15 @@ Deno.test('restore log: exact custody on replacement when a facade fence postdat
   }
 });
 
-Deno.test('restore log: surviving home binds one verified archive to its replacement', async function boundArchiveReplay() {
+Deno.test('restore log: surviving home binds one verified archive to its replacement (live receipt for delivery)', function boundDeliveryHistory() {
+  return boundArchiveReplay(false);
+});
+
+Deno.test('restore log: surviving home binds one verified archive to its replacement (live receipt for cancellation)', function boundCancellationHistory() {
+  return boundArchiveReplay(true);
+});
+
+async function boundArchiveReplay(swappedReceipt: boolean) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const tls = await facadeTls();
   const base = loadedConfig();
@@ -2700,6 +2710,109 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       [],
     );
     const old = await archivedFacadeBinding(edgeDB, self);
+    await upsertDevice(oldTenant, 'alice', 'ARCHIVE-SENDER');
+    const archivedSender = await deviceIdentity(
+      oldTenant,
+      'alice',
+      'ARCHIVE-SENDER',
+    );
+    const clientTxn = 'archive-client-txn';
+    const originalMessage = '64d45d61-b258-416a-87a1-6a97bb6c2489';
+    const cancelledMessage = '141c3744-f649-4e28-a3b6-460a71721160';
+    const collisionMessage = '70f66acc-9268-4273-acf7-774bab331e9f';
+    const removedTxn = 'removed-client-txn';
+    await upsertDevice(oldTenant, 'alice', 'ARCHIVE-GONE');
+    const retiredSender = await deviceIdentity(
+      oldTenant,
+      'alice',
+      'ARCHIVE-GONE',
+    );
+    const requestForLive = swappedReceipt ? cancelledMessage : originalMessage;
+    // The two histories perform the same native route writes in the same
+    // order. Only which body was submitted on the surviving client key varies.
+    await oldTenant.tx(async function sendLegacyHistory(tx) {
+      for (
+        const [source, device] of [[cancelledMessage, 'ARCHIVE-GONE'], [
+          originalMessage,
+          'KEEP',
+        ]]
+      ) {
+        const live = source === requestForLive;
+        await tx.toDevice.send(
+          live ? archivedSender : retiredSender,
+          self,
+          'm.room.encrypted',
+          live ? clientTxn : removedTxn,
+          source,
+          [{
+            user: '@alice:' + self,
+            id: device,
+            content: { ciphertext: source },
+          }],
+          config().e2ee,
+          { enabled: true, maxBytes: 1048576 },
+        );
+      }
+    });
+    await deleteDevices(oldTenant, 'alice', ['ARCHIVE-GONE']);
+    assertEquals(
+      await oldTenantDB.query(
+        'SELECT txn_id FROM to_device_transactions WHERE txn_id IN (?,?)',
+        [clientTxn, removedTxn],
+      ),
+      [{ txn_id: clientTxn }],
+    );
+    await oldTenant.tx(function archivedCollisionCandidate(tx) {
+      return tx.toDevice.send(
+        archivedSender,
+        self,
+        'm.room.encrypted',
+        'collision-candidate',
+        collisionMessage,
+        [{
+          user: '@alice:' + self,
+          id: 'ABSENT',
+          content: { ciphertext: collisionMessage },
+        }],
+        config().e2ee,
+        { enabled: true, maxBytes: 1048576 },
+      );
+    });
+    const changedMessage = '21e33f48-9257-4b46-8579-33a5b8688ba8';
+    await upsertDevice(oldTenant, domainControls, 'INBOX-PROBE');
+    const probeSender = await deviceIdentity(
+      oldTenant,
+      domainControls,
+      'INBOX-PROBE',
+    );
+    await oldTenant.tx(function archivedByteControl(tx) {
+      return tx.toDevice.send(
+        probeSender,
+        self,
+        'm.room.encrypted',
+        'changed-candidate',
+        changedMessage,
+        [{
+          user: '@' + domainControls + ':' + self,
+          id: 'ABSENT',
+          content: { ciphertext: changedMessage },
+        }],
+        config().e2ee,
+        { enabled: true, maxBytes: 1048576 },
+      );
+    });
+    const clientRouteIds = async function clientRouteIds(
+      db: typeof oldTenantDB,
+      source = originalMessage,
+    ) {
+      return (await db.query(
+        "SELECT route_id FROM to_device_routes WHERE json_extract(payload_json,'$.origin.id')=? ORDER BY route_id",
+        [source],
+      )).map(({ route_id }) => String(route_id));
+    };
+    const clientRoutes = await clientRouteIds(oldTenantDB);
+    assertEquals(clientRoutes.length, 2);
+    const collidingRoutes = await clientRouteIds(oldTenantDB, collisionMessage);
     const original = await readArchivedIngress(
       edgeDB,
       old.grant,
@@ -2786,9 +2899,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       hp,
       freshPairing,
     );
-    for (const user of ['alice', 'bob']) {
-      await exportAccountAuth(home, tenant, hp, freshPairing, user, false);
-    }
+    await exportAccountAuth(home, tenant, hp, freshPairing, 'bob', false);
     const freshTenant = await enrolledTenant(fresh, replacement, self, slot);
     const freshOwners = new OwnerControls(
       restored,
@@ -2804,7 +2915,9 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       replacement,
       freshOwners,
     );
-    for (const user of ['domain', 'logout', 'known-logout', 'key-case']) {
+    for (
+      const user of ['alice', 'domain', 'logout', 'known-logout', 'key-case']
+    ) {
       const freshAuth = await exportAccountAuth(
         home,
         tenant,
@@ -2912,6 +3025,76 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       digest,
       (await describePayload(bundle, 'manifest.json')).sha256,
       'surviving home must bind the verified facade archive without replacing its live roots',
+    );
+    const readRetiredInbox = async function readRetiredInbox(
+      claim: ArchiveClaim,
+      locator: readonly string[],
+    ) {
+      return await readBoundToDevice(
+        homeSettings.config.store,
+        home,
+        freshPairing,
+        self,
+        claim,
+        locator,
+      );
+    };
+    const probeStream = {
+      ...domainControlStream,
+      stream: 'to-device:@' + domainControls + ':' + self,
+    };
+    const probeRoutes = await clientRouteIds(oldTenantDB, changedMessage);
+    const originalRoute = (await restoredReplayEntries(restored)).find((
+      { resource, locator },
+    ) =>
+      probeRoutes.some((id) => resource.includes(id)) &&
+      locator.key[0] === 'to_device_operations'
+    );
+    assert(originalRoute);
+    const exactRoute = await readRetiredInbox(
+      archiveClaim,
+      originalRoute.locator.key,
+    );
+    assert(exactRoute?.operation?.kind === 'route');
+    const changedBytes = canonicalJson({
+      ...exactRoute.operation,
+      value: { ...exactRoute.operation.value, type: 'm.changed' },
+    });
+    const changedRoute = await domainProbe.append('home', {
+      ...probeStream,
+      ...RETAINED_TO_DEVICE_CAPABILITY,
+      operationId: RESTORE_OPERATION_PREFIX + originalRoute.id,
+      payload: {
+        kind: 'retained-to-device',
+        restore: {
+          id: originalRoute.id,
+          digest: createHash('sha256').update(changedBytes).digest('hex'),
+        },
+        claim: archiveClaim,
+        locator: originalRoute.locator.key,
+        bytes: changedBytes,
+      },
+    });
+    await domainProbe.receive(slot, [changedRoute]);
+    assert(
+      await toDevice.apply(
+        domainProbe,
+        probeStream,
+        freshPairing,
+        readRetiredInbox,
+      ),
+    );
+    assertEquals(
+      (await domainProbe.result(slot, 'in', probeStream, changedRoute))?.result,
+      {
+        disposition: 'refused',
+        receipt: { reason: 'archive to-device bytes not proved' },
+      },
+    );
+    assertEquals(
+      await clientRouteIds(await home.tenant(self), changedMessage),
+      [],
+      'a changed archival operation must not place its route',
     );
     await assertRejects(
       () =>
@@ -3308,6 +3491,40 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     await edge.close();
     await Deno.rename(edge.directory, join(root, 'retired-store'));
     const archivedBeforeReplay = await describePayload(bundle, 'manifest.json');
+    const inboxEntries = (await restoredReplayEntries(restored)).filter((
+      { family },
+    ) => family === 'todevice');
+    const currentSender = await deviceIdentity(tenant, 'alice', 'KEEP');
+    await tenant.tx(function admitNativeInboxCollision(tx) {
+      return tx.toDevice.send(
+        currentSender,
+        self,
+        'm.room.encrypted',
+        'home-collision',
+        collisionMessage,
+        [{
+          user: '@alice:' + self,
+          id: 'ABSENT',
+          content: { ciphertext: 'native collision body' },
+        }],
+        config().e2ee,
+        { enabled: true, maxBytes: 1048576 },
+      );
+    });
+    const collisionAdmission = await homeTenant.query(
+      "SELECT payload_hash FROM to_device_admissions WHERE kind='client' AND message_id=?",
+      [collisionMessage],
+    );
+    assertEquals(collisionAdmission.length, 1);
+    const collisionEntries = inboxEntries.filter(({ resource, locator }) =>
+      locator.key[0] === 'to_device_operations' &&
+      collidingRoutes.some((id) => resource.includes(id))
+    );
+    assertEquals(
+      collisionEntries.length,
+      3,
+      'both colliding routes and the dependent expansion are inventoried',
+    );
     const linkInputs = (await restoredReplayEntries(restored)).filter((entry) =>
       entry.family === 'ingress' && entry.resource === linkOrigin.name
     );
@@ -3330,7 +3547,25 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       'home settled before the facade received the final result',
     );
     let loseDomainFinal = false;
+    let loseInboxOwner = true;
+    const lostInboxOwner = new Error(
+      'replacement interrupted before the home inbox owner commit',
+    );
+    let loseInboxFinal = true;
+    const lostInboxFinal = new Error(
+      'home inbox committed before the facade saved the result',
+    );
+    const inboxAcks: unknown[] = [];
     client.ack = async function observeDomainAck(stream, ack, signal) {
+      if (stream.stream === 'to-device:@alice:' + self) {
+        const final = ack.results.find(({ result }) =>
+          JSON.stringify(result).includes(originalMessage)
+        );
+        if (final) {
+          inboxAcks.push(final);
+          if (loseInboxFinal) throw lostInboxFinal;
+        }
+      }
       if (stream.stream === 'domain:' + receiptUser) {
         const final = ack.results.find(({ result }) => {
           const outcome = result as {
@@ -3516,6 +3751,23 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
             },
           );
         }
+        if (stream.stream.startsWith('to-device:')) {
+          return await toDevice.apply(
+            journal,
+            stream,
+            freshPairing,
+            async function readInboxBeforeOwner(claim, locator) {
+              const original = await readRetiredInbox(claim, locator);
+              if (
+                loseInboxOwner && original?.operation?.kind === 'route' &&
+                original.operation.value.origin.id === originalMessage
+              ) {
+                throw lostInboxOwner;
+              }
+              return original;
+            },
+          );
+        }
         if (stream.stream.startsWith('room:')) {
           return await roomOwner.apply(journal, stream, freshPairing);
         }
@@ -3553,7 +3805,10 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
         return record ? await drain.apply(journal, record) : false;
       },
       failed(error, stream) {
-        if (error === lostDomainFinal) return;
+        if (
+          error === lostDomainFinal || error === lostInboxFinal ||
+          error === lostInboxOwner
+        ) return;
         if (stream?.stream.startsWith('room:')) {
           roomFailures.push({ stream: stream.stream, error });
           return;
@@ -3668,6 +3923,220 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     try {
       await reconciler.reconcile();
       await reconciler.drain();
+      assertEquals(
+        await clientRouteIds(homeTenant),
+        [],
+        'before the inbox owner commits there is no native route',
+      );
+      assertEquals(
+        inboxAcks,
+        [],
+        'before the inbox owner commits there is no final ACK',
+      );
+      loseInboxOwner = false;
+      await reconciler.reconcile();
+      await reconciler.drain();
+      const inboxAfterCommit = await homeTenant.query(
+        "SELECT device_id,source_id FROM to_device_inbox WHERE json_extract(event_json,'$.content.ciphertext')=?",
+        [originalMessage],
+      );
+      assertEquals(
+        inboxAfterCommit.map(({ device_id }) => device_id),
+        ['KEEP'],
+        'a bound archived client route must complete its original home inbox obligation',
+      );
+      assert(
+        inboxAcks.length > 0,
+        'the home inbox receipt must survive before ACK',
+      );
+      const clientEntries = (await restoredReplayEntries(restored)).filter((
+        { family },
+      ) => family === 'todevice');
+      const routesBeforeAck = clientEntries.filter(({ resource }) =>
+        clientRoutes.some((id) => resource.includes(id))
+      );
+      assertEquals(
+        routesBeforeAck.length,
+        3,
+        'the old edge route includes its explicit expansion',
+      );
+      assert(
+        routesBeforeAck.some(({ result }) => result === null),
+        'lost ACK leaves the exact inbox result unresolved',
+      );
+      loseInboxFinal = false;
+      await reconciler.reconcile();
+      await reconciler.drain();
+      assertEquals(
+        inboxAcks.at(-1),
+        inboxAcks[0],
+        'retry returns the same applied receipt',
+      );
+      assertEquals(
+        await clientRouteIds(homeTenant),
+        clientRoutes,
+        'retain both original route IDs',
+      );
+      assertEquals(
+        await homeTenant.query(
+          "SELECT device_id,source_id FROM to_device_inbox WHERE json_extract(event_json,'$.content.ciphertext')=?",
+          [originalMessage],
+        ),
+        inboxAfterCommit,
+        'retry does not enqueue the target again',
+      );
+      assertEquals(
+        await homeTenant.query(
+          "SELECT json_extract(payload_json,'$.value.targets') AS targets FROM to_device_operations WHERE source=? AND incarnation=? AND kind='expansion' AND json_extract(payload_json,'$.value.routeId') IN (?,?)",
+          [slot, oldNode.incarnation, ...clientRoutes],
+        ),
+        [{ targets: '[]' }],
+        'preserve the explicitly empty retired-facade disposition',
+      );
+      const cancelled = await homeTenant.query(
+        "SELECT kind,payload_json FROM to_device_operations WHERE source=? AND incarnation=? AND json_extract(payload_json,'$.value.routeId') IN (SELECT route_id FROM to_device_routes WHERE json_extract(payload_json,'$.origin.id')=?) ORDER BY sequence",
+        [slot, oldNode.incarnation, cancelledMessage],
+      );
+      const cancellation = cancelled.find(({ kind }) => kind === 'cancel');
+      assert(
+        cancellation,
+        'retain a proved old target cancellation, not just its selector',
+      );
+      const expansion = cancelled.find(({ kind, payload_json }) =>
+        kind === 'expansion' && String(payload_json).includes(cancelledMessage)
+      );
+      assert(expansion);
+      assertEquals(
+        JSON.parse(String(cancellation.payload_json)).value.targetIds,
+        JSON.parse(String(expansion.payload_json)).value.targets.map((
+          { targetId }: { targetId: string },
+        ) => targetId),
+      );
+      assertEquals(
+        await homeTenant.query(
+          "SELECT device_id FROM to_device_inbox WHERE json_extract(event_json,'$.content.ciphertext')=?",
+          [cancelledMessage],
+        ),
+        [],
+        'a proved cancelled target must not be enqueued',
+      );
+      const legacy = (await restoredReplayEntries(restored)).find((
+        { locator },
+      ) =>
+        locator.key[0] === 'to_device_transactions' &&
+        locator.key[1].includes(clientTxn)
+      );
+      assertEquals(legacy?.result, {
+        disposition: 'terminal',
+        receipt: { link: 'unprovable' },
+      });
+      assertEquals(
+        await homeTenant.query(
+          'SELECT txn_id FROM to_device_transactions WHERE txn_id=?',
+          [clientTxn],
+        ),
+        [],
+      );
+      const finishedInbox = await restoredReplayEntries(restored);
+      for (const collision of collisionEntries) {
+        assertEquals(
+          finishedInbox.find(({ id }) => id === collision.id)?.result,
+          {
+            disposition: 'refused',
+            receipt: {
+              reason: 'M_BAD_JSON: to-device operation identity changed',
+            },
+          },
+        );
+      }
+      assertEquals(
+        await homeTenant.query(
+          "SELECT payload_hash FROM to_device_admissions WHERE kind='client' AND message_id=?",
+          [collisionMessage],
+        ),
+        collisionAdmission,
+        'the live admission survives a retained same-ID collision',
+      );
+      const retriedMessage = '4d7f8270-ae24-456b-bdf7-81fc6166263f';
+      const retryClientSend = async function retryClientSend(source: string) {
+        await tenant.tx(function sendOnCurrentOwner(tx) {
+          return tx.toDevice.send(
+            currentSender,
+            self,
+            'm.room.encrypted',
+            clientTxn,
+            source,
+            [{
+              user: '@alice:' + self,
+              id: 'KEEP',
+              content: { ciphertext: retriedMessage },
+            }],
+            config().e2ee,
+            { enabled: true, maxBytes: 1048576 },
+          );
+        });
+      };
+      await retryClientSend(retriedMessage);
+      await retryClientSend(crypto.randomUUID());
+      assertEquals(
+        await homeTenant.query(
+          "SELECT device_id FROM to_device_inbox WHERE json_extract(event_json,'$.content.ciphertext')=?",
+          [retriedMessage],
+        ),
+        [{ device_id: 'KEEP' }],
+        'the ordinary retry is a new send, then its new receipt deduplicates',
+      );
+      const [nativeRoute] = await homeTenant.query(
+        "SELECT payload_json FROM to_device_operations WHERE source='home' AND kind='route' AND json_extract(payload_json,'$.value.origin.id')=? AND json_extract(payload_json,'$.value.owner')='home'",
+        [retriedMessage],
+      );
+      const operation = JSON.parse(String(nativeRoute.payload_json));
+      const ordinaryBody = {
+        kind: 'to-device',
+        server: self,
+        pairing: freshPairing,
+        grantRevision: (await replacement.active()).body.revision,
+        ownerRevision:
+          (freshControl.payload as { body: OwnerControl }).body.revision,
+        localpart: 'alice',
+        source: 'home',
+        incarnation: operation.incarnation,
+        operation,
+      };
+      const ordinaryId = 'to-device:' +
+        createHash('sha256').update(canonicalJson([
+          freshPairing,
+          ordinaryBody.grantRevision,
+          ordinaryBody.ownerRevision,
+          operation.operationId,
+        ])).digest('hex');
+      const ordinary = (await toDevice.export('alice', freshPairing, true))
+        .find(({ operationId }) => operationId === ordinaryId);
+      assert(ordinary, 'native send must still publish the existing v1 route');
+      assertEquals(
+        canonicalJson({
+          type: ordinary.type,
+          version: ordinary.version,
+          stream: ordinary.stream,
+          source: ordinary.source,
+          incarnation: ordinary.incarnation,
+          operationId: ordinary.operationId,
+          payload: ordinary.payload,
+        }),
+        canonicalJson({
+          type: 'to-device',
+          version: 1,
+          stream: 'to-device:@alice:' + self,
+          source: 'home',
+          incarnation: freshPairing,
+          operationId: ordinaryId,
+          payload: {
+            body: ordinaryBody,
+            signature: await tenant.signer().sign(canonicalJson(ordinaryBody)),
+          },
+        }),
+        'even with retained support an ordinary route keeps its signed v1 bytes',
+      );
       const genesisFailures = roomFailures.filter(({ stream }) =>
         stream === roomStream
       );
@@ -4142,7 +4611,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     await unlockFixtureArchiveRoots(root, ['home', 'fresh']);
     await Deno.remove(root, { recursive: true });
   }
-});
+}
 
 Deno.test('restore log: native key consumption is known and an exact available key is burned', async function checkNativeConsumption() {
   const dir = await Deno.makeTempDir({ prefix: 'restore-consumption-' });

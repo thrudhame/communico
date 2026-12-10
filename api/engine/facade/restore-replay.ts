@@ -16,6 +16,10 @@ import { type CapturedQuery, inspectSnapshot } from '#engine/store/inspect.ts';
 import { keyFor } from '#engine/store/layout.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import {
+  readArchivedToDevice,
+  toDeviceEntryId,
+} from '#engine/tenant/restore-work.ts';
+import {
   keyConsumptionEntryId,
   readArchivedKeyConsumption,
 } from '#engine/tenant/key-consumption-replay.ts';
@@ -47,6 +51,7 @@ import {
   RETAINED_INGRESS_CAPABILITY,
   RETAINED_MEMBERSHIP_CAPABILITY,
   RETAINED_ROOM_CAPABILITY,
+  RETAINED_TO_DEVICE_CAPABILITY,
 } from './protocol.ts';
 import {
   loadArchiveFile,
@@ -342,6 +347,58 @@ async function publishKeyConsumption(
       input: original,
     },
     ...RETAINED_DEVICE_CAPABILITY,
+  });
+}
+
+async function publishToDevice(
+  db: Database,
+  app: ReplayApp,
+  identity: LogIdentity,
+  entry: StoredReplayEntry,
+  binding: SelectedBinding,
+  stillNegotiated: () => boolean,
+) {
+  const locator = entry.locator.key;
+  if (
+    locator.length !== 2 || entry.id !== toDeviceEntryId(locator[0], locator[1])
+  ) {
+    throw new Error('retained to-device locator differs');
+  }
+  const { claim, original } = await readSourceArchiveOwner(
+    db,
+    app,
+    identity,
+    entry,
+    binding,
+    {
+      kind: 'tenants',
+      id: binding.server,
+      path: 'tenants/' + await keyFor(binding.server) + '/data.db',
+    },
+    function readToDevice(owner, grant) {
+      const { context, incarnation } = grant.body.transcript.body;
+      return readArchivedToDevice(owner, context.node, incarnation, locator);
+    },
+  );
+  if (
+    !original ||
+    createHash('sha256').update(original.bytes).digest('hex') !== entry.digest
+  ) {
+    throw new Error('retained to-device bytes differ');
+  }
+  const suffix = '@' + original.localpart + ':' + binding.server;
+  await app.requireScope('auth:' + suffix, false);
+  return await placeRetained(db, binding, stillNegotiated, {
+    stream: 'to-device:' + suffix,
+    operationId: RESTORE_OPERATION_PREFIX + entry.id,
+    payload: {
+      kind: 'retained-to-device',
+      claim,
+      restore: { id: entry.id, digest: entry.digest },
+      locator,
+      bytes: original.bytes,
+    },
+    ...RETAINED_TO_DEVICE_CAPABILITY,
   });
 }
 
@@ -668,6 +725,25 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
           ) {
             app.changed();
           }
+        } catch (error) {
+          if (
+            !(error instanceof MatrixError && error.status === 503) &&
+            !(error instanceof LinkError && error.code === 'LINK_UNAVAILABLE')
+          ) app.blocked(entry, error);
+        }
+      }
+      for (const [entry] of nextReplayBatch(entries, 'todevice')) {
+        try {
+          if (
+            await publishToDevice(
+              log,
+              app,
+              identity,
+              entry,
+              binding,
+              negotiated,
+            )
+          ) app.changed();
         } catch (error) {
           if (
             !(error instanceof MatrixError && error.status === 503) &&

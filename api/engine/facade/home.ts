@@ -7,6 +7,7 @@ import {
   readBoundDomain,
   readBoundKeyConsumption,
   readBoundMembership,
+  readBoundToDevice,
 } from '#engine/backup/home-archive.ts';
 import { workerFailure } from '#engine/request-diagnostics.ts';
 import { capabilities } from './capabilities.ts';
@@ -438,7 +439,22 @@ export async function startHomeLinks(
             : settings.phase === 'f2' && isRoamingStream(stream)
             ? roaming.apply(journal, stream, id)
             : settings.phase === 'f2' && isToDeviceStream(stream)
-            ? toDevice.apply(journal, stream, id)
+            ? toDevice.apply(
+              journal,
+              stream,
+              id,
+              restoreIngress &&
+                function readRetiredToDevice(claim, locator) {
+                  return readBoundToDevice(
+                    config().store,
+                    app.store,
+                    id,
+                    app.tenant.serverName,
+                    claim,
+                    locator,
+                  );
+                },
+            )
             : settings.phase === 'f2' && stream.stream.startsWith('membership:')
             ? memberships.apply(
               journal,

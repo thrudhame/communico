@@ -1,6 +1,13 @@
 import type { CapturedQuery } from '#engine/store/inspect.ts';
+import { canonicalJson } from '#engine/canonical.ts';
 import { localpartOf } from '#engine/ids.ts';
-import { registryDevice } from './session-authority.ts';
+import { registryDevice, tenantAuthority } from './session-authority.ts';
+import {
+  type ArchivedRouteEvidence,
+  archivedRouteEvidence,
+  type ToDeviceOperation,
+  type ToDeviceRoute,
+} from './todevice-routing.ts';
 
 /** Empty and not-captured are different. Use the proved account cut and
  * exact device creation associations, not display IDs or wall time. */
@@ -91,6 +98,24 @@ export async function archivedTenantFacts(
       }
     }
   }
+  for await (
+    const row of scan(db, 'to_device_transactions', '*')
+  ) {
+    const identity = canonicalJson([
+      row.localpart,
+      row.device_id,
+      row.generation,
+      row.event_type,
+      row.txn_id,
+    ]);
+    facts.push({
+      id: toDeviceEntryId('to_device_transactions', identity),
+      family: 'todevice',
+      resource: identity,
+      key: ['to_device_transactions', identity],
+      bytes: identity,
+    });
+  }
   for await (const row of scan(db, 'media', '*', "state='pending'")) {
     const id = String(row.media_id);
     if (!mediaIssuedBy(id, source)) continue;
@@ -157,6 +182,80 @@ export async function archivedTenantFacts(
     });
   }
   return facts;
+}
+
+export function toDeviceEntryId(table: string, id: string): string {
+  return 'todevice:' + table + ':' + id;
+}
+
+export type ArchivedToDeviceInput = {
+  localpart: string;
+  bytes: string;
+  operation?: ToDeviceOperation;
+  evidence?: ArchivedRouteEvidence;
+  dispositionRoute?: ToDeviceRoute;
+};
+
+/** An unlinked HTTP receipt and a semantic operation are separate facts. No
+ * native column ties the receipt key to the operation's logical message ID. */
+export async function readArchivedToDevice(
+  db: CapturedQuery,
+  source: string,
+  incarnation: string,
+  [table, id]: readonly string[],
+): Promise<ArchivedToDeviceInput | null> {
+  const identity = await tenantAuthority(db);
+  if (identity?.node !== source || identity.incarnation !== incarnation) {
+    return null;
+  }
+  if (table === 'to_device_transactions') {
+    const key = JSON.parse(id);
+    if (
+      !Array.isArray(key) || key.length !== 5 ||
+      typeof key[0] !== 'string' || typeof key[1] !== 'string' ||
+      !Number.isSafeInteger(key[2]) || typeof key[3] !== 'string' ||
+      typeof key[4] !== 'string' || canonicalJson(key) !== id
+    ) return null;
+    const [row] = await db.query(
+      'SELECT 1 FROM to_device_transactions WHERE localpart=? AND device_id=? AND generation=? AND event_type=? AND txn_id=?',
+      key,
+    );
+    return row ? { bytes: id, localpart: key[0] } : null;
+  }
+  if (table !== 'to_device_operations') return null;
+  const [row] = await db.query(
+    'SELECT localpart,payload_json FROM to_device_operations WHERE operation_id=? AND source=? AND incarnation=?',
+    [id, source, incarnation],
+  );
+  if (!row) return null;
+  const bytes = String(row.payload_json);
+  const operation: ToDeviceOperation = JSON.parse(bytes);
+  let evidence: ArchivedRouteEvidence | undefined;
+  let dispositionRoute: ToDeviceRoute | undefined;
+  // Read the device view even when it is explicitly empty. Null is evidence
+  // of an uncaptured view, not permission to select from today's registry.
+  if (operation.kind === 'route' && operation.value.owner === 'home') {
+    const recipient = operation.value.recipient;
+    evidence = await archivedRouteEvidence(
+      db,
+      operation.value,
+      await archivedDeviceView(db, recipient),
+      identity.homeIncarnation,
+    );
+  } else if (operation.kind !== 'route') {
+    const [route] = await db.query(
+      'SELECT payload_json FROM to_device_routes WHERE route_id=?',
+      [operation.value.routeId],
+    );
+    if (route) dispositionRoute = JSON.parse(String(route.payload_json));
+  }
+  return {
+    bytes,
+    localpart: String(row.localpart),
+    operation,
+    evidence,
+    dispositionRoute,
+  };
 }
 
 /** Every retained command, including completed reconciliation work, is visible. */

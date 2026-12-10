@@ -5,6 +5,7 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { config } from '#engine/config.ts';
 import { decodeToDevice } from '#engine/federation/todevice.ts';
 import { domainOf, localpartOf } from '#engine/ids.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 import {
   importPublicKeyFromRaw,
   matrixBase64,
@@ -36,6 +37,10 @@ import { tenantAuthority } from '#engine/tenant/session-authority.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
 import { syncStreamHeads } from '#engine/tenant/streams.ts';
 import {
+  type ArchivedToDeviceInput,
+  toDeviceEntryId,
+} from '#engine/tenant/restore-work.ts';
+import {
   type DomainBinding,
   requireAccountExport,
   requireAccountSelection,
@@ -55,12 +60,22 @@ import {
   text,
 } from './protocol.ts';
 import { signingFence } from './signing-authority.ts';
+import {
+  type ArchiveClaim,
+  type ReplayResult,
+  RESTORE_OPERATION_PREFIX,
+} from './restore-log.ts';
 import { receiveMessages } from '#engine/tenant/todevice.ts';
 
 type ToDeviceView = DomainBinding & {
   kind: 'to-device';
   operation: ToDeviceOperation;
 };
+
+type ReadRetainedToDevice = (
+  claim: ArchiveClaim,
+  locator: readonly string[],
+) => Promise<ArchivedToDeviceInput | null>;
 
 function mismatch(message: string): never {
   throw new LinkError('LINK_IDENTITY_MISMATCH', message, 403);
@@ -496,6 +511,7 @@ export class ToDeviceOperations {
     journal: Journal,
     stream: Stream,
     pairing?: string,
+    readOriginal?: ReadRetainedToDevice,
   ): Promise<boolean> {
     if (!this.node && !pairing) {
       mismatch('home to-device exchange requires pairing');
@@ -512,6 +528,18 @@ export class ToDeviceOperations {
         'LINK_CAPABILITY_MISMATCH',
         'not to-device operation',
       );
+    }
+    if (
+      record.version === RETAINED_TO_DEVICE_CAPABILITY.version &&
+      object(record.payload).kind === 'retained-to-device'
+    ) {
+      if (this.node || !pairing || !readOriginal) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'no retained to-device reader',
+        );
+      }
+      return await this.applyRetained(journal, stage, pairing, readOriginal);
     }
     const signed = object(record.payload), view = viewOf(signed.body);
     if (
@@ -595,6 +623,9 @@ export class ToDeviceOperations {
           view.operation,
           view,
           view.server,
+          retainedDeviceRoute(view.operation)
+            ? { kind: 'signed-cut' }
+            : undefined,
         );
         const result = { operationId: view.operation.operationId };
         const inboxChanged =
@@ -610,5 +641,151 @@ export class ToDeviceOperations {
       },
     );
     return await complete(receipt);
+  }
+
+  private async applyRetained(
+    journal: Journal,
+    stage: NonNullable<Awaited<ReturnType<Journal['nextTenantStage']>>>,
+    pairing: string,
+    readOriginal: ReadRetainedToDevice,
+  ) {
+    const { record } = stage;
+    const store = this.store, serverName = this.tenant.serverName;
+    const tenant = await store.tenant(serverName);
+    function finishToDevice(receipt: TenantLinkReceipt) {
+      return journal.finishTenantStage(
+        stage,
+        tenant,
+        receipt,
+        async function projectToDevice(application) {
+          const { result, inboxChanged } = object(application.result);
+          await tenantChangesCommitted(
+            store,
+            serverName,
+            application.projectionRevision,
+            inboxChanged === true,
+            'replica',
+          );
+          return result;
+        },
+      );
+    }
+    const prior = await readLinkApplication(tenant, record.source, record);
+    if (prior) return await finishToDevice(prior);
+    const server = await store.server(), unchanged = signingFence(server);
+    const grant = await this.binding(pairing);
+    const { context, incarnation } = grant.body.transcript.body;
+    const payload = object(record.payload), restore = object(payload.restore);
+    if (!Array.isArray(payload.locator) || payload.locator.length !== 2) {
+      mismatch('invalid retained to-device locator');
+    }
+    const locator = payload.locator.map(text);
+    const id = toDeviceEntryId(locator[0], locator[1]);
+    const localpart = localpartOf(record.stream.slice('to-device:'.length));
+    if (
+      record.source !== context.node || record.incarnation !== incarnation ||
+      record.stream !== streamName(localpart, serverName) ||
+      restore.id !== id ||
+      record.operationId !== RESTORE_OPERATION_PREFIX + id
+    ) {
+      mismatch('retained to-device differs from enrolled source or scope');
+    }
+    const view: DomainBinding = {
+      server: serverName,
+      pairing,
+      grantRevision: grant.body.revision,
+      ownerRevision: 0,
+      localpart,
+      source: context.node,
+      incarnation,
+    };
+    const selected = this.selected.bind(this);
+    await server.tx(async function checkToDeviceScope(conn) {
+      await selected(conn, grant, localpart);
+      await requireDomainControl(conn, view);
+    });
+    const claim = object(payload.claim);
+    const original = await readOriginal({
+      archive: text(claim.archive),
+      retired: text(claim.retired),
+      oldBinding: text(claim.oldBinding),
+    }, locator);
+    function withoutInbox(result: ReplayResult) {
+      return { result: { result, inboxChanged: false } };
+    }
+    const admission = {
+      async admit(conn: Conn) {
+        conn.admit(unchanged);
+        await requireDomainControl(conn, view);
+      },
+    };
+    const receipt = await commitLinkApplication(
+      tenant,
+      record.source,
+      record,
+      async function applyOriginalToDevice(conn) {
+        if (
+          !original || original.localpart !== localpart ||
+          original.bytes !== payload.bytes ||
+          createHash('sha256').update(original.bytes).digest('hex') !==
+            restore.digest
+        ) {
+          return withoutInbox({
+            disposition: 'refused',
+            receipt: { reason: 'archive to-device bytes not proved' },
+          });
+        }
+        const op = original.operation;
+        if (!op) {
+          return withoutInbox({
+            disposition: 'terminal',
+            receipt: { link: 'unprovable' },
+          });
+        }
+        const [user] = await conn.query(
+          'SELECT deactivated FROM users WHERE localpart=?',
+          [localpart],
+        );
+        if (!user || Number(user.deactivated) !== 0) {
+          return withoutInbox({
+            disposition: 'terminal',
+            receipt: { reason: 'account inactive' },
+          });
+        }
+        const before = await syncStreamHeads(conn);
+        const result = await importToDeviceOperation(conn, op, op, serverName, {
+          kind: 'archive',
+          route: original.evidence,
+          dispositionRoute: original.dispositionRoute,
+        });
+        return {
+          result: {
+            result,
+            inboxChanged: (await syncStreamHeads(conn)).inbox !== before.inbox,
+          },
+        };
+      },
+      admission,
+    ).catch(function refuseToDeviceCollision(error) {
+      if (!(error instanceof MatrixError) || error.errcode !== 'M_BAD_JSON') {
+        throw error;
+      }
+      // The native attempt rolled back, including any admission or route row.
+      return commitLinkApplication(
+        tenant,
+        record.source,
+        record,
+        function recordToDeviceRefusal() {
+          return Promise.resolve(
+            withoutInbox({
+              disposition: 'refused',
+              receipt: { reason: error.message },
+            }),
+          );
+        },
+        admission,
+      );
+    });
+    return await finishToDevice(receipt);
   }
 }
