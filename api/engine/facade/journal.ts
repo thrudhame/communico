@@ -129,6 +129,22 @@ async function ensureStream(
     key(peer, direction, stream),
   );
 }
+/** Match the retained domain journal predicate, not all domain operations. */
+function affectsPresenceStatus(
+  peer: string,
+  direction: Direction,
+  record: LinkRecord,
+) {
+  if (
+    peer !== 'home' || direction !== 'in' || record.source !== 'home' ||
+    !record.stream.startsWith('domain:')
+  ) return false;
+  const payload = record.payload as {
+    body?: { kind?: unknown; operation?: { kind?: unknown } };
+  } | null;
+  return payload?.body?.kind === 'domain-bootstrap' ||
+    payload?.body?.operation?.kind === 'presence-status';
+}
 async function insert(
   conn: Conn,
   peer: string,
@@ -136,16 +152,20 @@ async function insert(
   record: LinkRecord,
   encoded: string,
 ) {
-  await conn.execute(
-    'INSERT INTO facade_records(peer,direction,source,incarnation,stream,sequence,operation_id,hash,record_json,bytes) VALUES(?,?,?,?,?,?,?,?,?,?)',
+  const [row] = await conn.query(
+    'INSERT INTO facade_records(peer,direction,source,incarnation,stream,sequence,operation_id,hash,bytes,affects_presence_status) VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id',
     [
       ...key(peer, direction, record),
       record.sequence,
       record.operationId,
       record.hash,
-      encoded,
       new TextEncoder().encode(encoded).byteLength,
+      Number(affectsPresenceStatus(peer, direction, record)),
     ],
+  );
+  await conn.execute(
+    'INSERT INTO facade_record_payloads(id,record_json) VALUES(?,?)',
+    [row.id, encoded],
   );
 }
 async function recordInTx(
@@ -156,13 +176,25 @@ async function recordInTx(
   sequence: number,
 ) {
   const rows = await conn.query(
-    'SELECT record_json,result_json FROM facade_records WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence=?',
+    'SELECT r.id,p.record_json,p.result_json FROM facade_records r INDEXED BY facade_records_sequence CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=? AND r.direction=? AND r.source=? AND r.incarnation=? AND r.stream=? AND r.sequence=?',
     [...key(peer, direction, stream), sequence],
   );
   return rows.length === 0 ? null : {
+    id: Number(rows[0].id),
     record: recordOf(JSON.parse(String(rows[0].record_json))),
     result: rows[0].result_json === null ? null : String(rows[0].result_json),
   };
+}
+
+async function writeResult(conn: Conn, id: number, encoded: string) {
+  await conn.execute(
+    'UPDATE facade_record_payloads SET result_json=? WHERE id=?',
+    [encoded, id],
+  );
+  await conn.execute('UPDATE facade_records SET result_bytes=? WHERE id=?', [
+    new TextEncoder().encode(encoded).byteLength,
+    id,
+  ]);
 }
 
 /** May be composed into the owning server projection transaction. */
@@ -178,7 +210,7 @@ export async function appendRecord(
   const version = integer(input.version, 1);
   const payload = JSON.parse(canonicalJson(input.payload));
   const held = await conn.query(
-    "SELECT record_json FROM facade_records WHERE peer=? AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
+    "SELECT p.record_json FROM facade_records r INDEXED BY facade_records_operation CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=? AND r.direction='out' AND r.source=? AND r.incarnation=? AND r.operation_id=?",
     [peer, stream.source, stream.incarnation, operationId],
   );
   if (held.length) {
@@ -329,7 +361,7 @@ export class Journal {
             record.previous !== head.hash
           ) diverged('record hole or predecessor mismatch');
           const duplicate = await conn.query(
-            "SELECT 1 FROM facade_records WHERE peer=? AND direction='in' AND source=? AND incarnation=? AND operation_id=?",
+            "SELECT 1 FROM facade_records INDEXED BY facade_records_operation WHERE peer=? AND direction='in' AND source=? AND incarnation=? AND operation_id=?",
             [peer, stream.source, stream.incarnation, record.operationId],
           );
           if (duplicate.length) {
@@ -369,7 +401,7 @@ export class Journal {
       if (after > head.sequence) diverged('page cursor is ahead of source');
       // Select byte metadata first; do not hydrate maxItems oversized payloads.
       const candidates = await conn.query(
-        'SELECT sequence,bytes FROM facade_records WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence>? ORDER BY sequence LIMIT ?',
+        'SELECT sequence,bytes FROM facade_records INDEXED BY facade_records_sequence WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence>? ORDER BY sequence LIMIT ?',
         [...key(peer, direction, stream), after, limits.maxItems],
       );
       let bytes = 0;
@@ -439,7 +471,7 @@ export class Journal {
     return await this.db.tx(async (conn) => {
       const heads = await headsInTx(conn, peer, 'in', stream);
       const rows = await conn.query(
-        'SELECT record_json FROM facade_records WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence>? AND sequence<=? ORDER BY sequence',
+        'SELECT p.record_json FROM facade_records r INDEXED BY facade_records_sequence CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=? AND r.direction=? AND r.source=? AND r.incarnation=? AND r.stream=? AND r.sequence>? AND r.sequence<=? ORDER BY r.sequence',
         [
           ...key(peer, 'in', stream),
           heads.applied.sequence,
@@ -527,10 +559,7 @@ export class Journal {
     if (cut.sequence !== heads.applied.sequence + 1) {
       diverged('completion would skip unapplied record');
     }
-    await conn.execute(
-      'UPDATE facade_records SET result_json=? WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence=?',
-      [encoded, ...key(peer, 'in', stream), cut.sequence],
-    );
+    await writeResult(conn, held.id, encoded);
     await conn.execute(
       'UPDATE facade_streams SET applied=?,applied_hash=? WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=?',
       [cut.sequence, cut.hash, ...key(peer, 'in', stream)],
@@ -697,14 +726,11 @@ export class Journal {
           diverged('changed remote terminal result');
         }
         if (held.result !== null) continue;
-        await conn.execute(
-          'UPDATE facade_records SET result_json=? WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence=?',
-          [result.encoded, ...key(peer, 'out', stream), result.sequence],
-        );
+        await writeResult(conn, held.id, result.encoded);
       }
       const previous = rows.length ? Number(rows[0].applied) : 0;
       const [completed] = await conn.query(
-        'SELECT count(*) AS n FROM facade_records WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence>? AND sequence<=? AND result_json IS NOT NULL',
+        'SELECT count(*) AS n FROM facade_records INDEXED BY facade_records_sequence WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence>? AND sequence<=? AND result_bytes IS NOT NULL',
         [...key(peer, 'out', stream), previous, applied.sequence],
       );
       if (Number(completed.n) !== applied.sequence - previous) {
@@ -758,7 +784,7 @@ export class Journal {
         }
       }
       const candidates = await conn.query(
-        'SELECT sequence,hash,length(CAST(result_json AS BLOB)) AS bytes FROM facade_records WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?',
+        'SELECT sequence,hash,result_bytes AS bytes FROM facade_records INDEXED BY facade_records_sequence WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?',
         [
           ...key(peer, 'in', stream),
           after.sequence,
@@ -845,7 +871,7 @@ export class Journal {
   ): Promise<{ record: LinkRecord; result: unknown | null } | null> {
     return await this.db.tx(async (conn) => {
       const row = (await conn.query(
-        "SELECT sequence FROM facade_records WHERE peer=? AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
+        "SELECT sequence FROM facade_records INDEXED BY facade_records_operation WHERE peer=? AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
         [peer, stream.source, stream.incarnation, operationId],
       ))[0];
       if (!row) return null;

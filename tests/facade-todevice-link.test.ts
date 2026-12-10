@@ -432,14 +432,21 @@ Deno.test('to-device link: idle exports do no retained-history signing or journa
     assert(records.length > 0);
     const first = signatures;
     const db = await f.edge.server();
-    const rows = await db.query('SELECT * FROM facade_records');
+    const rows = await db.query(
+      'SELECT * FROM facade_records JOIN facade_record_payloads USING(id)',
+    );
     await owner.export('alice');
     assertEquals(
       signatures,
       first,
       'an idle scan must not sign retained operations',
     );
-    assertEquals(await db.query('SELECT * FROM facade_records'), rows);
+    assertEquals(
+      await db.query(
+        'SELECT * FROM facade_records JOIN facade_record_payloads USING(id)',
+      ),
+      rows,
+    );
     assertEquals(await owner.export('alice'), []);
     // An independent coordinator after reopening the server file observes the
     // same durable export cut; source history is retained, not destructively read.
@@ -495,7 +502,9 @@ Deno.test('to-device link: export cut rolls back with journal append and later s
     try {
       await send(f, side);
       const db = await original();
-      const recordsBefore = await db.query('SELECT * FROM facade_records');
+      const recordsBefore = await db.query(
+        'SELECT * FROM facade_records JOIN facade_record_payloads USING(id)',
+      );
       const cutsBefore = await db.query('SELECT * FROM facade_exports');
       let faults = 0;
       store.server = () =>
@@ -532,7 +541,9 @@ Deno.test('to-device link: export cut rolls back with journal append and later s
       store.server = original;
       assertEquals(faults, 1);
       assertEquals(
-        await db.query('SELECT * FROM facade_records'),
+        await db.query(
+          'SELECT * FROM facade_records JOIN facade_record_payloads USING(id)',
+        ),
         recordsBefore,
       );
       assertEquals(await db.query('SELECT * FROM facade_exports'), cutsBefore);
@@ -1077,7 +1088,7 @@ Deno.test('to-device ingress: original signed mailbox completion waits for seman
     );
     await box.receive(remote.name, 'mailbox');
     const [saved] = await edgeServer.query(
-      "SELECT record_json FROM facade_records WHERE stream LIKE 'ingress:%'",
+      "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream LIKE 'ingress:%'",
     );
     const record = JSON.parse(String(saved.record_json)) as LinkRecord;
     assertEquals(record.version, 3);

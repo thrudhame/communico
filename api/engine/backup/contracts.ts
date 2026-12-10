@@ -259,6 +259,7 @@ export const tableContracts = {
       'facade_node',
       'facade_streams',
       'facade_records',
+      'facade_record_payloads',
       'facade_export_acks',
       'facade_control',
       'facade_pairings',

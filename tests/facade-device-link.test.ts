@@ -1092,7 +1092,7 @@ async function observePublicImport(
   }
   assertEquals(errors, []);
   const records = (await (await f.home.server()).query(
-    "SELECT record_json FROM facade_records WHERE peer='edge_a' AND direction='out' AND stream='public:@alice:logical.test' ORDER BY sequence",
+    "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE peer='edge_a' AND direction='out' AND stream='public:@alice:logical.test' ORDER BY sequence",
   )).map((row) => JSON.parse(String(row.record_json)) as LinkRecord);
   const latest = records.at(-1)!;
   assert(
@@ -1830,7 +1830,7 @@ Deno.test('fallback use: home publishes a private pool wake on commit and ACK re
     assertEquals(notices, [['replica', false], ['replica', false]]);
     assertEquals(await status(), after);
     const [completion] = await (await f.home.server()).query(
-      "SELECT result_json FROM facade_records WHERE direction='in' AND operation_id=?",
+      "SELECT result_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE direction='in' AND operation_id=?",
       [use.operationId],
     );
     assertEquals(JSON.parse(String(completion.result_json)), {
@@ -1906,7 +1906,7 @@ Deno.test('imported key news: rollback has no intent or wake; committed ACK loss
         'cold completion rediscovers the retained public hint',
       );
       const [completion] = await (await reopened.server()).query(
-        "SELECT result_json FROM facade_records WHERE direction='in' AND operation_id=?",
+        "SELECT result_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE direction='in' AND operation_id=?",
         [record.operationId],
       );
       assertEquals(JSON.parse(String(completion.result_json)), {

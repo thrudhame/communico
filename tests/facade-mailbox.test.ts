@@ -335,7 +335,7 @@ Deno.test('mailbox old pending evidence retains F1 admission across F2 upgrade',
     assertEquals(held.ingress_phase, 'f1');
     assertEquals(JSON.parse(String(held.evidence_json)), proof);
     const [row] = await (await f.edge().server()).query(
-      "SELECT record_json FROM facade_records WHERE direction='out'",
+      "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE direction='out'",
     );
     const record = JSON.parse(String(row.record_json));
     assertEquals(record.version, 1);
@@ -414,7 +414,7 @@ Deno.test('home ingress requires applied reverse bootstrap rather than prior hom
           { pdus: { [String(join.event_id)]: {} } },
         );
         const [row] = await (await f.edge().server()).query(
-          "SELECT record_json FROM facade_records WHERE stream LIKE 'ingress:%'",
+          "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream LIKE 'ingress:%'",
         );
         const ingress = JSON.parse(String(row.record_json));
         const home = await f.home().server();
@@ -533,7 +533,7 @@ Deno.test('mailbox F2 admission survives downgrade and child retry with an addit
     await (await f.mailbox()).receive(f.remote.name, 'after-activation');
     assertEquals(f.acceptedPhases(), ['f2', 'f2']);
     const [row] = await (await f.edge().server()).query(
-      "SELECT record_json FROM facade_records WHERE direction='out'",
+      "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE direction='out'",
     );
     const record = JSON.parse(String(row.record_json));
     assertEquals(record.version, 2);
@@ -686,7 +686,7 @@ Deno.test('mailbox commits the exact complete answer and home obligation atomica
     assertEquals(f.accepted(), 1);
     server = await f.edge().server();
     const [record] = await server.query(
-      "SELECT record_json FROM facade_records WHERE stream LIKE 'ingress:%'",
+      "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream LIKE 'ingress:%'",
     );
     const payload = JSON.parse(String(record.record_json))
       .payload as IngressObligation;
@@ -817,7 +817,7 @@ Deno.test('home drain retimestamped original admission retains its evidence and 
       ],
     );
     const [out] = await (await f.edge().server()).query(
-      "SELECT record_json FROM facade_records WHERE stream='ingress:remote.test'",
+      "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream='ingress:remote.test'",
     );
     const record = JSON.parse(String(out.record_json));
     await f.reopenHome();
@@ -893,7 +893,7 @@ Deno.test('mailbox recovers a room commit before its child checkpoint without lo
     assertEquals(await recovered.tx((tx) => tx.changes.head()), head);
     assertEquals(f.accepted(), 1);
     const [record] = await (await f.edge().server()).query(
-      "SELECT record_json FROM facade_records WHERE stream LIKE 'ingress:%'",
+      "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream LIKE 'ingress:%'",
     );
     const payload = JSON.parse(String(record.record_json))
       .payload as IngressObligation;
@@ -982,7 +982,7 @@ Deno.test('mailbox confirmed absence completes independently of accepted rooms a
     box = await f.mailbox();
     assertEquals(await box.receive(f.remote.name, 'known-absence'), response);
     const [out] = await (await f.edge().server()).query(
-      "SELECT record_json FROM facade_records WHERE stream='ingress:remote.test'",
+      "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream='ingress:remote.test'",
     );
     const record = JSON.parse(String(out.record_json));
     let delivered = 0;
@@ -1107,7 +1107,7 @@ Deno.test('absent-room home drain preserves home-only invite rescinds without fa
       },
     });
     const [out] = await (await f.edge().server()).query(
-      "SELECT record_json FROM facade_records WHERE stream='ingress:remote.test'",
+      "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream='ingress:remote.test'",
     );
     const record = JSON.parse(String(out.record_json));
     let delivered = 0;
@@ -1418,7 +1418,7 @@ Deno.test('home drain reconciles room and reliable EDU commits across child and 
       );
       await box.receive(f.remote.name, 'home-' + cut);
       const [out] = await (await f.edge().server()).query(
-        "SELECT record_json FROM facade_records WHERE stream='ingress:remote.test'",
+        "SELECT record_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream='ingress:remote.test'",
       );
       const record = JSON.parse(String(out.record_json));
       let fail = true;
@@ -1553,7 +1553,7 @@ Deno.test('home drain reconciles room and reliable EDU commits across child and 
       );
       assertEquals(
         (await (await f.edge().server()).query(
-          "SELECT result_json FROM facade_records WHERE stream='ingress:remote.test'",
+          "SELECT result_json FROM facade_records JOIN facade_record_payloads USING(id) WHERE stream='ingress:remote.test'",
         ))[0].result_json !== null,
         true,
       );

@@ -848,7 +848,7 @@ export class MembershipOperations {
           operation: { ...view.operation, operationId: predecessor },
         });
         let sent = owned ? true : (await conn.query(
-          "SELECT 1 FROM facade_records WHERE peer=? AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
+          "SELECT 1 FROM facade_records INDEXED BY facade_records_operation WHERE peer=? AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
           [peer, view.source, this.node ? view.incarnation : context.id, prior],
         )).length > 0;
         if (!sent && this.node && retained.length) {
@@ -857,7 +857,7 @@ export class MembershipOperations {
           // raw receipt/retention alone does not. The facade never authors home
           // history, nor assumes the attestation used today's owner revision.
           const inbound = await conn.query(
-            "SELECT record_json FROM facade_records WHERE peer='home' AND direction='in' AND source='home' AND incarnation=? AND stream=? AND json_extract(record_json,'$.payload.body.operation.operationId')=? AND json_extract(record_json,'$.payload.body.operation.semanticKey')=?",
+            "SELECT p.record_json FROM facade_records r INDEXED BY facade_records_sequence CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer='home' AND r.direction='in' AND r.source='home' AND r.incarnation=? AND r.stream=? AND json_extract(p.record_json,'$.payload.body.operation.operationId')=? AND json_extract(p.record_json,'$.payload.body.operation.semanticKey')=?",
             [
               context.id,
               view.operation.stream,
