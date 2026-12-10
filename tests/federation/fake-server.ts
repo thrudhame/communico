@@ -35,6 +35,7 @@ export type FakeServer = {
   // the fake's own keypair — for redact-then-signing events as this server
   kp: CryptoKeyPair;
   requests: FakeRequest[];
+  trustOurKey: (id: string, publicB64: string) => Promise<void>;
   // sign any JSON object as this server (for building inbound requests)
   sign: (obj: Record<string, unknown>) => Promise<Record<string, unknown>>;
   close: () => Promise<void>;
@@ -78,6 +79,10 @@ export async function startFakeServer(opts: {
       ),
     ),
   );
+
+  async function trustOurKey(id: string, publicB64: string) {
+    ourKeys.set(id, await importPublicKeyFromRaw(b64decode(publicB64)));
+  }
 
   async function keyDoc(): Promise<Record<string, unknown>> {
     const doc: Record<string, unknown> = {
@@ -197,6 +202,7 @@ export async function startFakeServer(opts: {
     publicB64,
     kp,
     requests,
+    trustOurKey,
     sign: async (obj) =>
       (await signJson(obj, selfName, keyId, kp.privateKey)) as Record<
         string,

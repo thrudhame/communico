@@ -285,6 +285,7 @@ export const tableContracts = {
       'facade_ingress_edu_policy',
       'facade_egress',
       'facade_egress_routes',
+      'facade_egress_custody_cuts',
       'facade_egress_never_granted',
       'facade_egress_device_deferrals',
       'publication_domain',

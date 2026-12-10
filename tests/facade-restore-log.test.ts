@@ -14,7 +14,12 @@ import { restoreArchiveRoot } from '#engine/store/restore-archive.ts';
 import { assertRestoreReport } from '#engine/backup/report.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { type LoadedConfig, loadedConfig } from '#engine/config.ts';
+import {
+  config,
+  type LoadedConfig,
+  loadedConfig,
+  setConfigForTests,
+} from '#engine/config.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { archivedFacadeBinding, Pairings } from '#engine/facade/pairing.ts';
 import {
@@ -24,6 +29,8 @@ import {
 } from '#engine/facade/control.ts';
 import { Mailbox } from '#engine/facade/mailbox.ts';
 import { HomeIngress } from '#engine/facade/drain.ts';
+import { EgressOwner } from '#engine/facade/egress.ts';
+import { HomeEgress } from '#engine/facade/home-egress.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import {
   DirectoryReplicas,
@@ -53,6 +60,9 @@ import { ToDeviceOperations } from '#engine/facade/todevice.ts';
 import { keyStore } from '#engine/federation/keys.ts';
 import { receiveInvite } from '#engine/federation/invites.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
+import { resetCaCertsForTests } from '#engine/federation/resolve.ts';
+import { dispatchBatch, startSender } from '#engine/federation/sender.ts';
+import { watchdog } from './support/ordering.ts';
 import { eduEnvelope } from '#engine/federation/peer-json.ts';
 import { captureRequestEvidence } from '#engine/federation/request-evidence.ts';
 import { requestCanonical } from '#engine/federation/request-signature.ts';
@@ -63,6 +73,7 @@ import {
   signJson,
 } from '#engine/signing-primitives.js';
 import { directOnly, makeDoc } from './federation/doc-helper.ts';
+import { startFakeServer } from './federation/fake-server.ts';
 import {
   fakeFetcher,
   fakeKeyResolver,
@@ -97,6 +108,11 @@ import { roomSchema } from '#engine/room/schema.ts';
 import { verifySnapshot } from '#engine/room/snapshot.ts';
 import { stageSnapshotEvidence } from '#engine/room/snapshot-install.ts';
 import { serverSchema } from '#engine/server/schema.ts';
+import {
+  enqueueEdu,
+  freezeBatch,
+  frozenBatch,
+} from '#engine/server/delivery.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
 import { inspectSnapshot } from '#engine/store/inspect.ts';
 import { keyFor } from '#engine/store/layout.ts';
@@ -133,6 +149,485 @@ async function enrollArchiveFixture(
   );
   return input.id;
 }
+
+Deno.test('restore log: exact custody on replacement when a facade fence postdates the backup', async function recoverFacadeFence() {
+  const root = await Deno.makeTempDir({ prefix: 'restore-egress-' });
+  const base = loadedConfig();
+  const self = 'custody.test', slot = 'custody_edge';
+  const homePin = 'a'.repeat(64), edgePin = 'b'.repeat(64);
+  const schemas = {
+    room: roomSchema,
+    tenant: tenantSchema,
+    server: serverSchema,
+  };
+  function settings(role: 'home' | 'facade', name: string): LoadedConfig {
+    return {
+      ...base,
+      configPath: null,
+      config: {
+        ...base.config,
+        server: { ...base.config.server, name: self, role },
+        facade: {
+          ...base.config.facade,
+          nodeid: slot,
+          linkcert: '',
+          linkkey: '',
+          linkcacerts: [],
+          pairfile: '',
+        },
+        federation: {
+          ...base.config.federation,
+          enabled: false,
+          cert: '',
+          key: '',
+        },
+        store: { ...base.config.store, dir: join(root, name) },
+        media: { ...base.config.media, root: join(root, name + '-media') },
+      },
+    };
+  }
+  const homeSettings = settings('home', 'home');
+  const oldSettings = settings('facade', 'old');
+  const freshSettings = settings('facade', 'fresh');
+  const backup = join(root, 'backup');
+  const stores: Store[] = [];
+  async function openFixture(settings: LoadedConfig) {
+    const store = await openStore(settings.config.store, { schemas });
+    stores.push(store);
+    return store;
+  }
+  async function facadePairings(store: Store) {
+    const db = await store.server();
+    const node = await initializeNode(db, self, slot);
+    return new Pairings(db, node.signer(), node.publicKey, edgePin, node);
+  }
+  const cacerts = config().federation.cacerts;
+  let peer: Awaited<ReturnType<typeof startFakeServer>> | undefined;
+  let unaffected: Awaited<ReturnType<typeof startFakeServer>> | undefined;
+  let sender: ReturnType<typeof startSender> | undefined;
+  let localSender: ReturnType<typeof startSender> | undefined;
+  const retryEntered = Promise.withResolvers<void>();
+  const releaseRetry = Promise.withResolvers<void>();
+  try {
+    const home = await openFixture(homeSettings);
+    const old = await openFixture(oldSettings);
+    await bindRole(home, { role: 'home', server: self, node: '' });
+    await bindRole(old, { role: 'facade', server: self, node: slot });
+    const tenant = await openTenant(home, self, { create: true });
+    const homeDB = await home.server(), oldDB = await old.server();
+    const hp = new Pairings(homeDB, tenant.signer(), tenant.publicB64, homePin);
+    const op = await facadePairings(old);
+    const retired = await enrollArchiveFixture(hp, op, slot);
+    const oldTenant = await enrolledTenant(old, op, self, slot);
+    const signer = oldTenant.signer();
+    const homeSigner = tenant.signer();
+    const wire: { origin: string; path: string; body: string }[] = [];
+    const effects = new Map<string, { pdus: Record<string, unknown> }>();
+    setConfigForTests({
+      federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
+    });
+    resetCaCertsForTests();
+    peer = await startFakeServer({
+      ourKeyDoc: () =>
+        Promise.resolve({
+          server_name: self,
+          verify_keys: { [signer.keyId]: { key: oldTenant.publicB64 } },
+        }),
+      handlers: function acceptCustodyProbe(req) {
+        if (!req.path.startsWith('/_matrix/federation/v1/send/')) return null;
+        assert(req.verified && req.origin && req.body);
+        wire.push({
+          origin: req.origin,
+          path: req.path,
+          body: new TextDecoder().decode(req.body),
+        });
+        const id = canonicalJson([req.origin, req.path]);
+        if (!effects.has(id)) effects.set(id, { pdus: {} });
+        if (wire.length === 2 && req.path.endsWith('/send/oldest')) {
+          retryEntered.resolve();
+          return releaseRetry.promise.then(() =>
+            Response.json(effects.get(id))
+          );
+        }
+        return Response.json(effects.get(id));
+      },
+    });
+    const destination = peer.name;
+    const body = `{ "origin": "${self}", "origin_server_ts": 1, "pdus": [] }`;
+    const batch = { txnId: 'oldest', body, rows: [], sources: [] };
+    const candidate = { destination, txnId: batch.txnId, body };
+    assert(await freezeBatch(homeDB, destination, batch));
+    const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+    const homeJournal = new Journal(homeDB, readers);
+    const homeOwner = new HomeEgress(
+      homeDB,
+      hp,
+      homeJournal,
+      [slot],
+      'facade',
+      function rejectDirectDial() {
+        throw new Error('the old mode is facade dispatch');
+      },
+      () => {},
+    );
+    await assertRejects(
+      () => homeOwner.dispatch(candidate),
+      LinkError,
+      'awaits',
+    );
+    const stream = {
+      source: 'home',
+      incarnation: retired,
+      stream: 'egress:' + destination,
+    };
+    const [proposal] = (await homeJournal.page(slot, 'out', stream, 0, {
+      maxItems: 1,
+      maxBytes: 100_000,
+    })).records;
+    const oldJournal = new Journal(oldDB, LINK_SUPPORTED);
+    await oldJournal.receive('home', [proposal]);
+    await createBackup(old, backup, oldSettings);
+    const owner = new EgressOwner(
+      oldDB,
+      op,
+      async function loseVerdict(envelope) {
+        await dispatchBatch(oldDB, signer, envelope);
+        throw new Error('definitive verdict lost before owner commit');
+      },
+      () => Promise.resolve(true),
+    );
+    await assertRejects(
+      () => owner.apply(oldJournal, stream),
+      Error,
+      'definitive verdict lost',
+    );
+    assertEquals(wire, [{
+      origin: self,
+      path: '/_matrix/federation/v1/send/oldest',
+      body,
+    }]);
+    const [grant] = await oldDB.query(
+      'SELECT pairing,mode,body,fence,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
+      [destination, batch.txnId],
+    );
+    assertEquals(grant, {
+      pairing: retired,
+      mode: 'facade',
+      body,
+      fence: grant.fence,
+      result_json: null,
+    });
+    assert(typeof grant.fence === 'string' && grant.fence.length > 0);
+    await old.close();
+    await Deno.rename(oldSettings.config.store.dir, join(root, 'offline'));
+    await hp.revoke(retired);
+    await prepareFacadeLogRestore(backup, freshSettings);
+    const fresh = await openFixture(freshSettings);
+    const fp = await facadePairings(fresh);
+    const replacement = await enrollArchiveFixture(hp, fp, slot);
+    await bindReplacementArchive(
+      backup,
+      homeSettings,
+      home,
+      hp,
+      retired,
+      replacement,
+    );
+    const freshDB = await fresh.server();
+    const freshTenant = await enrolledTenant(fresh, fp, self, slot);
+    const freshSigner = freshTenant.signer();
+    await peer.trustOurKey(freshSigner.keyId, freshTenant.publicB64);
+    assertEquals(
+      (await restoredReplayEntries(freshDB)).filter((entry) =>
+        entry.family === 'egress'
+      ),
+      [],
+    );
+    assertEquals(await frozenBatch(homeDB, destination, true), batch);
+    assertEquals(
+      await homeJournal.result(slot, 'out', proposal, proposal),
+      null,
+    );
+    const settled = Promise.withResolvers<void>();
+    let deliveries = 0;
+    let homeDials = 0;
+    const freshJournal = new Journal(freshDB, readers);
+    const freshStream = { ...stream, incarnation: replacement };
+    const control = { ...freshStream, stream: 'owner-control' };
+    const ordinary = await exportOwnerControl(home, tenant, hp, replacement);
+    await homeOwner.exportCustodyCut(
+      homeSettings.config.store,
+      home,
+      slot,
+      replacement,
+      self,
+    );
+    const controls = new OwnerControls(
+      freshDB,
+      await fresh.tenant(self),
+      fp,
+      await initializeNode(freshDB, self, slot),
+    );
+    const controlLimits = { maxItems: 10, maxBytes: 100_000 };
+    assertEquals(
+      (await homeJournal.page(slot, 'out', control, 0, controlLimits, false))
+        .records.map(canonicalJson),
+      [canonicalJson(ordinary)],
+    );
+    const applyControls = async function applyControls() {
+      const head = await freshJournal.heads('home', 'in', control);
+      const page = await homeJournal.page(
+        slot,
+        'out',
+        control,
+        head.received.sequence,
+        controlLimits,
+      );
+      if (page.records.length) await freshJournal.receive('home', page.records);
+      while (await controls.apply(freshJournal, control)) continue;
+    };
+    const freshOwner = new EgressOwner(
+      freshDB,
+      fp,
+      (envelope) => dispatchBatch(freshDB, freshSigner, envelope),
+      () => Promise.resolve(true),
+    );
+    const localDelivery = freshOwner.localDelivery();
+    const localAttempt = Promise.withResolvers<void>();
+    const localSettled = Promise.withResolvers<void>();
+    await assertRejects(
+      () => freshOwner.dispatchLocal({ ...candidate, txnId: 'without-cut' }),
+      LinkError,
+      'retired destination custody',
+    );
+    await applyControls();
+    const otherWire: string[] = [];
+    unaffected = await startFakeServer({
+      ourKeyDoc: () =>
+        Promise.resolve({
+          server_name: self,
+          verify_keys: { [freshSigner.keyId]: { key: freshTenant.publicB64 } },
+        }),
+      handlers(req) {
+        if (!req.path.startsWith('/_matrix/federation/v1/send/')) return null;
+        assert(req.verified && req.body);
+        otherWire.push(req.path);
+        return Response.json({ pdus: {} });
+      },
+    });
+    await freshOwner.dispatchLocal({
+      ...candidate,
+      destination: unaffected.name,
+      txnId: 'independent',
+    });
+    assertEquals(otherWire, ['/_matrix/federation/v1/send/independent']);
+    await freshDB.tx(function queueLocalSuccessor(tx) {
+      return enqueueEdu(tx, 'local-successor', destination, 'm.test', {
+        sequence: 3,
+      });
+    });
+    localSender = startSender({
+      store: fresh,
+      signer: freshSigner,
+      ...localDelivery,
+      async dispatch(envelope) {
+        try {
+          return await localDelivery.dispatch(envelope);
+        } finally {
+          localAttempt.resolve();
+        }
+      },
+      onDelivered() {
+        localSettled.resolve();
+        return Promise.resolve();
+      },
+    });
+    localSender.wake(destination);
+    await watchdog(localAttempt.promise, 'replacement local dispatch attempt');
+    assertEquals(
+      wire.map(({ path }) => path),
+      ['/_matrix/federation/v1/send/oldest'],
+      "the replacement facade's local sender must not overtake retired custody",
+    );
+    const applyFreshProposals = async function applyFreshProposals() {
+      const head = await freshJournal.heads('home', 'in', freshStream);
+      const page = await homeJournal.page(
+        slot,
+        'out',
+        freshStream,
+        head.received.sequence,
+        {
+          maxItems: 1,
+          maxBytes: 100_000,
+        },
+      );
+      if (!page.records.length) return false;
+      await freshJournal.receive('home', page.records);
+      assert(await freshOwner.apply(freshJournal, freshStream));
+      const ack = await freshJournal.acknowledgement(
+        'home',
+        freshStream,
+        head.applied,
+        {
+          maxItems: 1,
+          maxBytes: 100_000,
+        },
+      );
+      await homeJournal.ack(
+        slot,
+        freshStream,
+        ack.received,
+        ack.applied,
+        ack.results,
+      );
+      return true;
+    };
+    const resumed = new HomeEgress(
+      homeDB,
+      hp,
+      homeJournal,
+      [slot],
+      'facade',
+      function rejectHomeDial() {
+        homeDials++;
+        throw new Error('home must not connect to a peer in facade mode');
+      },
+      () => {},
+    );
+    sender = startSender({
+      store: home,
+      signer: homeSigner,
+      async dispatch(envelope) {
+        try {
+          try {
+            return await resumed.dispatch(envelope);
+          } catch (error) {
+            if (
+              !(error instanceof LinkError) ||
+              error.code !== 'LINK_UNAVAILABLE' || !await applyFreshProposals()
+            ) {
+              throw error;
+            }
+            return await resumed.dispatch(envelope);
+          }
+        } catch (cause) {
+          settled.reject(
+            new Error(
+              'the destination sender must retry the exact retired facade transaction',
+              { cause },
+            ),
+          );
+          throw cause;
+        }
+      },
+      onDelivered() {
+        if (++deliveries === 2) settled.resolve();
+        return Promise.resolve();
+      },
+    });
+    sender.wake(destination);
+    await watchdog(
+      Promise.race([retryEntered.promise, settled.promise]),
+      'replacement dispatch entered',
+    );
+    assertEquals(wire, [wire[0], wire[0]]);
+    const retiredReceipt = {
+      sequence: proposal.sequence,
+      hash: proposal.hash,
+      result: {
+        fence: grant.fence,
+        response: { pdus: { '$different-late-verdict': {} } },
+      },
+    };
+    // Simulate an old response already in flight at retirement. Even if the
+    // link worker durably lands it in that journal, it cannot settle the retry.
+    await homeJournal.ack(slot, stream, retiredReceipt, retiredReceipt, [
+      retiredReceipt,
+    ]);
+    await homeDB.tx(function queueSuccessor(tx) {
+      return enqueueEdu(tx, 'replacement-successor', destination, 'm.test', {
+        sequence: 2,
+      });
+    });
+    sender.wake(destination);
+    assertEquals(await frozenBatch(homeDB, destination, true), batch);
+    assertEquals(
+      await homeDB.query(
+        'SELECT pairing FROM facade_egress_routes WHERE destination=?',
+        [destination],
+      ),
+      [{ pairing: retired }],
+    );
+    releaseRetry.resolve();
+    await watchdog(settled.promise, 'retired custody settlement');
+    assertEquals(homeDials, 0);
+    assertEquals(wire.slice(0, 2), [wire[0], wire[0]]);
+    assertEquals(wire.length, 3);
+    assertEquals(JSON.parse(wire[2].body).edus, [{
+      edu_type: 'm.test',
+      content: { sequence: 2 },
+    }]);
+    assertEquals(effects.size, 2);
+    assertEquals(
+      await homeDB.query(
+        'SELECT pairing FROM facade_egress_routes WHERE destination=?',
+        [destination],
+      ),
+      [{ pairing: replacement }],
+    );
+    assertEquals(await frozenBatch(homeDB, destination, true), null);
+    assertEquals(
+      await homeDB.query(
+        'SELECT pairing,mode,fence,body,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
+        [destination, batch.txnId],
+      ),
+      [{
+        pairing: retired,
+        mode: 'facade',
+        fence: 'retired-unrecoverable',
+        body,
+        result_json: '{"pdus":{}}',
+      }],
+    );
+    const [reissued] = await freshDB.query(
+      'SELECT pairing,mode,fence,body,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
+      [destination, batch.txnId],
+    );
+    assertEquals(reissued, {
+      pairing: replacement,
+      mode: 'facade',
+      fence: reissued.fence,
+      body,
+      result_json: '{"pdus":{}}',
+    });
+    assert(
+      typeof reissued.fence === 'string' && reissued.fence !== grant.fence &&
+        reissued.fence !== 'retired-unrecoverable',
+    );
+    await applyControls();
+    localSender.wakePending();
+    await watchdog(
+      localSettled.promise,
+      'replacement local delivery after applied settlement',
+    );
+    assertEquals(wire.length, 4);
+    assertEquals(JSON.parse(wire[3].body).edus, [{
+      edu_type: 'm.test',
+      content: { sequence: 3 },
+    }]);
+    assertEquals(effects.size, 3);
+  } finally {
+    releaseRetry.resolve();
+    await sender?.stop();
+    await localSender?.stop();
+    await unaffected?.close();
+    await peer?.close();
+    setConfigForTests({ federation: { cacerts } });
+    resetCaCertsForTests();
+    for (const store of stores.reverse()) await store.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
 
 Deno.test('restore log: surviving home binds one verified archive to its replacement', async () => {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });

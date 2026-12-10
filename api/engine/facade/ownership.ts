@@ -33,6 +33,7 @@ import {
   type RemoteSignatureCuts,
 } from '#engine/tenant/signature-bootstrap.ts';
 import type { NodeIdentity } from './identity.ts';
+import { applyCustodyControl } from './egress-custody.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import type { Grant, Pairings, Signed } from './pairing.ts';
 import {
@@ -43,6 +44,7 @@ import {
   object,
   OWNER_CONTROL_CAPABILITY,
   OWNER_REPLACEMENT_CAPABILITY,
+  RETAINED_CUSTODY_CAPABILITY,
   type Stream,
   text,
 } from './protocol.ts';
@@ -604,6 +606,26 @@ export class OwnerControls {
   async apply(journal: Journal, stream: Stream): Promise<boolean> {
     const record = await journal.next('home', stream);
     if (!record) return false;
+    if (
+      record.type === RETAINED_CUSTODY_CAPABILITY.type &&
+      record.version === RETAINED_CUSTODY_CAPABILITY.version &&
+      stream.stream === 'owner-control'
+    ) {
+      const grant = await this.pairings.active();
+      const pairing = grant.body.transcript.body.context.id;
+      if (record.source !== 'home' || record.incarnation !== pairing) {
+        mismatch('wrong custody control source');
+      }
+      return await journal.apply(
+        'home',
+        stream,
+        async function applySelectedCustody(conn) {
+          await assertGrant(conn, grant, 'facade');
+          return await applyCustodyControl(conn, pairing, record.payload);
+        },
+        record,
+      );
+    }
     if (
       record.type !== 'owner-control' ||
       (record.version !== 1 && record.version !== 2) ||

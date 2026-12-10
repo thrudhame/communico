@@ -45,6 +45,41 @@ const archiveServer: SnapshotFile = {
   path: 'server/data.db',
 };
 
+export async function readBoundEgress(
+  config: StoreConfig,
+  store: Store,
+  replacement: string,
+  server: string,
+) {
+  const db = await store.server();
+  const [row] = await db.query(
+    'SELECT archive,retired,old_binding FROM facade_restore_bindings WHERE replacement=?',
+    [replacement],
+  );
+  if (!row) return null;
+  const claim = {
+    archive: String(row.archive),
+    retired: String(row.retired),
+    oldBinding: String(row.old_binding),
+  };
+  const custody = await readBoundArchiveOwner(
+    config,
+    store,
+    replacement,
+    server,
+    claim,
+    archiveServer,
+    function readRetiredEgress(db, grant) {
+      return db.query(
+        'SELECT destination,txn_id,body,mode FROM facade_egress WHERE pairing=?',
+        [grant.body.transcript.body.context.id],
+      );
+    },
+  );
+  if (!custody) throw new Error('bound archive egress evidence missing');
+  return { ...claim, custody };
+}
+
 export async function readBoundMembership(
   config: StoreConfig,
   store: Store,

@@ -2,6 +2,10 @@ import { assert, assertEquals, assertRejects } from '@std/assert';
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { capabilities } from '#engine/facade/capabilities.ts';
+import {
+  publishCustodyCut,
+  requireLocalCustodyCut,
+} from '#engine/facade/egress-custody.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { appendRecord, Journal } from '#engine/facade/journal.ts';
 import {
@@ -17,6 +21,7 @@ import {
   LinkError,
   OWNER_CONTROL_CAPABILITY,
   OWNER_REPLACEMENT_CAPABILITY,
+  RETAINED_REPLAY_READERS,
 } from '#engine/facade/protocol.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { VerificationUnavailable } from '#engine/facade/signing-authority.ts';
@@ -189,6 +194,78 @@ async function fixture(app?: App) {
     },
   };
 }
+
+Deno.test('empty retained owner-control cut releases local admission across reopen', async function testEmptyCustodyCut() {
+  const f = await fixture();
+  try {
+    const retired =
+      (await f.pairings().active()).body.transcript.body.context.id;
+    await f.emit();
+    await f.reenroll(true);
+    const ordinary = await f.emit();
+    const { incarnation: pairing } = ordinary;
+    const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+    const home = await f.home.server();
+    const edge = await f.edge().server();
+    await edge.execute('INSERT INTO facade_restore_log VALUES(1,?,?,?)', [
+      'test-log',
+      'test-archive',
+      'test-binding',
+    ]);
+    const homeJournal = new Journal(home, readers);
+    const journal = await f.journal(readers);
+    const limits = { maxItems: 10, maxBytes: 100_000 };
+    const unextended = await homeJournal.page(
+      'edge_a',
+      'out',
+      ordinary,
+      0,
+      limits,
+      false,
+    );
+    await home.tx((conn) =>
+      publishCustodyCut(conn, 'edge_a', pairing, retired, [], [])
+    );
+    const ordinaryPage = await homeJournal.page(
+      'edge_a',
+      'out',
+      ordinary,
+      0,
+      limits,
+      false,
+    );
+    assertEquals(ordinaryPage.records, unextended.records);
+    const retainedPage = await homeJournal.page(
+      'edge_a',
+      'out',
+      ordinary,
+      0,
+      limits,
+    );
+    assertEquals(retainedPage.records[1].payload, {
+      kind: 'custody-cut',
+      retired,
+      destinations: [],
+    });
+    await journal.receive('home', retainedPage.records);
+    const owner = await f.owner();
+    assert(await owner.apply(journal, ordinary));
+    await assertRejects(
+      () =>
+        edge.tx((conn) => requireLocalCustodyCut(conn, pairing, 'peer.test')),
+      LinkError,
+      'retired destination custody',
+    );
+    assert(await owner.apply(journal, ordinary));
+    await f.reopen();
+    await (await f.edge().server()).tx(async function admitAfterEmptyCut(conn) {
+      await requireLocalCustodyCut(conn, pairing, 'peer.test');
+      await requireLocalCustodyCut(conn, pairing, 'other.test');
+    });
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('F2 ownership control is signed, durable, first-ingress and isolated from F1 capability requirements', async () => {
   const f = await fixture();

@@ -721,7 +721,7 @@ export async function openFacadeRuntime(
         if (stream.stream.startsWith('egress:')) {
           sender?.wake(stream.stream.slice('egress:'.length));
         } else if (
-          stream.stream === 'directory' ||
+          stream.stream === 'directory' || stream.stream === 'owner-control' ||
           stream.stream.startsWith('public:') ||
           stream.stream.startsWith('auth:') || isKeyStream(stream)
         ) sender?.wakePending();

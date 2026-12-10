@@ -158,7 +158,12 @@ export const RETAINED_MEMBERSHIP_CAPABILITY: Capability = {
   type: 'membership-operation',
   version: 2,
 };
+export const RETAINED_CUSTODY_CAPABILITY: Capability = {
+  type: 'owner-control',
+  version: 3,
+};
 export const RETAINED_REPLAY_READERS: readonly Capability[] = [
+  RETAINED_CUSTODY_CAPABILITY,
   RETAINED_INGRESS_CAPABILITY,
   RETAINED_ROOM_CAPABILITY,
   RETAINED_MEMBERSHIP_CAPABILITY,

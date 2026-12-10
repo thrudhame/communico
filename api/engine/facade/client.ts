@@ -70,6 +70,7 @@ export type Hello = {
   mediaCopy?: true;
   mediaWants?: true;
   roaming?: true;
+  retainedReplay?: true;
   managedTls?: TlsProfile;
 };
 export type Cuts = { received: Cut; applied: Cut };
@@ -477,6 +478,7 @@ export class JournalClient {
     return {
       ...hello,
       ...(roaming ? { roaming: true } as const : {}),
+      ...(this.retainedReplay ? { retainedReplay: true } as const : {}),
       ...(managedTls && { managedTls }),
       ...(mediaCopy ? { mediaCopy: true } as const : {}),
       ...(mediaWants ? { mediaWants: true } as const : {}),

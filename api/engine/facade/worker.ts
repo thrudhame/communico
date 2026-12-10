@@ -30,6 +30,7 @@ type Options = {
   // The owning domain chooses Journal.apply for same-file effects, or idempotent
   // domain commit then Journal.complete for cross-file effects. No network in tx.
   apply(stream: Stream): Promise<boolean>;
+  prepareRetainedExports?(): Promise<void>;
   verifyRoaming?(records: readonly LinkRecord[]): Promise<void>;
   roamingReceived?(): void;
   failed(error: unknown, stream?: Stream): void;
@@ -115,6 +116,7 @@ export class JournalReconciler {
       this.helloHealth?.(false);
       throw error;
     });
+    if (hello.retainedReplay) await this.options.prepareRetainedExports?.();
     const { client, journal } = this.options;
     const outgoing = (await journal.streams(client.peer.node, 'out')).filter((
       stream,
@@ -211,15 +213,39 @@ export class JournalReconciler {
     let ack = await journal.acknowledged(peer, stream);
     advance(ack.received, remote?.received ?? EMPTY_CUT);
     advance(ack.applied, remote?.applied ?? EMPTY_CUT);
+    // A legacy reader sees only the ordinary control, including its announced
+    // source head. The retained suffix cannot become its readiness debt.
+    const ordinaryControl =
+      !hello.retainedReplay && stream.stream === 'owner-control'
+        ? (await journal.outgoing(
+          peer,
+          stream,
+          `owner-control:${stream.incarnation}:1`,
+        ))?.record
+        : undefined;
     for (;;) {
       signal?.throwIfAborted();
-      const page = await journal.page(
-        peer,
-        'out',
-        stream,
-        ack.received.sequence,
-        limits,
-      );
+      if (ordinaryControl && ack.applied.sequence >= ordinaryControl.sequence) {
+        return;
+      }
+      const page = ordinaryControl
+        ? {
+          records: ack.received.sequence < ordinaryControl.sequence
+            ? [ordinaryControl]
+            : [],
+          head: {
+            sequence: ordinaryControl.sequence,
+            hash: ordinaryControl.hash,
+          },
+        }
+        : await journal.page(
+          peer,
+          'out',
+          stream,
+          ack.received.sequence,
+          limits,
+          hello.retainedReplay === true,
+        );
       const next = await client.push(
         stream,
         page.records,
@@ -233,6 +259,7 @@ export class JournalReconciler {
         next.received,
         next.applied,
         next.results,
+        hello.retainedReplay === true,
       );
       if (next.applied.sequence > ack.applied.sequence) {
         this.options.acknowledged?.(stream);
