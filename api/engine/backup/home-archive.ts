@@ -71,7 +71,7 @@ export async function readBoundEgress(
     archiveServer,
     function readRetiredEgress(db, grant) {
       return db.query(
-        'SELECT destination,txn_id,body,mode FROM facade_egress WHERE pairing=?',
+        'SELECT destination,txn_id,body,mode,fence,result_json FROM facade_egress WHERE pairing=?',
         [grant.body.transcript.body.context.id],
       );
     },

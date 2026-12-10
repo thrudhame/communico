@@ -150,6 +150,178 @@ async function enrollArchiveFixture(
   return input.id;
 }
 
+Deno.test('restore log: exact custody on replacement settles an archive-only saved verdict before readiness', async function restoreSavedFacadeVerdict() {
+  const root = await Deno.makeTempDir({ prefix: 'restore-saved-egress-' });
+  const base = loadedConfig();
+  const self = 'custody.test', slot = 'custody_edge';
+  const homePin = 'a'.repeat(64), edgePin = 'b'.repeat(64);
+  const schemas = {
+    room: roomSchema,
+    tenant: tenantSchema,
+    server: serverSchema,
+  };
+  const stores: Store[] = [];
+  const cacerts = config().federation.cacerts;
+  let peer: Awaited<ReturnType<typeof startFakeServer>> | undefined;
+  async function openFixture(role: 'home' | 'facade', name: string) {
+    const settings: LoadedConfig = {
+      ...base,
+      configPath: null,
+      config: {
+        ...base.config,
+        server: { ...base.config.server, name: self, role },
+        facade: { ...base.config.facade, nodeid: slot, pairfile: '' },
+        federation: {
+          ...base.config.federation,
+          enabled: false,
+          cert: '',
+          key: '',
+        },
+        store: { ...base.config.store, dir: join(root, name) },
+        media: { ...base.config.media, root: join(root, name + '-media') },
+      },
+    };
+    const store = await openStore(settings.config.store, { schemas });
+    stores.push(store);
+    await bindRole(store, {
+      role,
+      server: self,
+      node: role === 'home' ? '' : slot,
+    });
+    return { settings, store, db: await store.server() };
+  }
+  async function facadePairings(db: Awaited<ReturnType<Store['server']>>) {
+    const node = await initializeNode(db, self, slot);
+    return new Pairings(db, node.signer(), node.publicKey, edgePin, node);
+  }
+  try {
+    const home = await openFixture('home', 'home');
+    const old = await openFixture('facade', 'old');
+    const tenant = await openTenant(home.store, self, { create: true });
+    const hp = new Pairings(
+      home.db,
+      tenant.signer(),
+      tenant.publicB64,
+      homePin,
+    );
+    const op = await facadePairings(old.db);
+    const retired = await enrollArchiveFixture(hp, op, slot);
+    const oldTenant = await enrolledTenant(old.store, op, self, slot);
+    const signer = oldTenant.signer();
+    const body = `{ "origin": "${self}", "origin_server_ts": 1, "pdus": [] }`;
+    const verdict = { pdus: {} };
+    const wire: string[] = [];
+    setConfigForTests({
+      federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
+    });
+    resetCaCertsForTests();
+    peer = await startFakeServer({
+      ourKeyDoc: () =>
+        Promise.resolve({
+          server_name: self,
+          verify_keys: { [signer.keyId]: { key: oldTenant.publicB64 } },
+        }),
+      handlers: function acceptArchiveOnlySend(req) {
+        if (!req.path.startsWith('/_matrix/federation/v1/send/')) return null;
+        assert(req.verified && req.body);
+        assertEquals(new TextDecoder().decode(req.body), body);
+        wire.push(req.path);
+        return Response.json(verdict);
+      },
+    });
+    const destination = peer.name;
+    const oldOwner = new EgressOwner(
+      old.db,
+      op,
+      (envelope) => dispatchBatch(old.db, signer, envelope),
+      () => Promise.resolve(true),
+    );
+    await oldOwner.dispatchLocal({
+      destination,
+      txnId: 'archive-verdict',
+      body,
+    });
+    const [saved] = await old.db.query(
+      'SELECT body,mode,pairing,fence,result_json FROM facade_egress WHERE destination=?',
+      [destination],
+    );
+    assertEquals(saved.result_json, canonicalJson(verdict));
+    assertEquals(await frozenBatch(home.db, destination, true), null);
+    assertEquals(await home.db.query('SELECT * FROM facade_egress_routes'), []);
+    const backup = join(root, 'backup');
+    await createBackup(old.store, backup, old.settings);
+    await old.store.close();
+    await Deno.rename(old.settings.config.store.dir, join(root, 'offline'));
+    await hp.revoke(retired);
+    const fresh = await openFixture('facade', 'fresh');
+    const replacement = await enrollArchiveFixture(
+      hp,
+      await facadePairings(fresh.db),
+      slot,
+    );
+    await bindReplacementArchive(
+      backup,
+      home.settings,
+      home.store,
+      hp,
+      retired,
+      replacement,
+    );
+    const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+    const homeJournal = new Journal(home.db, readers);
+    const owner = new HomeEgress(
+      home.db,
+      hp,
+      homeJournal,
+      [slot],
+      'direct',
+      function unexpectedConnection() {
+        throw new Error(
+          'a verified archive verdict needs no network or readiness',
+        );
+      },
+      () => {},
+    );
+    await exportOwnerControl(home.store, tenant, hp, replacement);
+    await owner.exportCustodyCut(
+      home.settings.config.store,
+      home.store,
+      slot,
+      replacement,
+      self,
+    );
+    assertEquals(
+      await home.db.query(
+        'SELECT body,mode,pairing,fence,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
+        [destination, 'archive-verdict'],
+      ),
+      [saved],
+      'archive-only saved verdict must settle before replacement readiness',
+    );
+    const controls = {
+      source: 'home',
+      incarnation: replacement,
+      stream: 'owner-control',
+    };
+    const cut = (await homeJournal.page(slot, 'out', controls, 0, {
+      maxItems: 10,
+      maxBytes: 100_000,
+    })).records.at(-1);
+    assertEquals(cut?.payload, {
+      kind: 'custody-cut',
+      retired,
+      destinations: [],
+    });
+    assertEquals(wire, ['/_matrix/federation/v1/send/archive-verdict']);
+  } finally {
+    await peer?.close();
+    for (const store of stores.reverse()) await store.close();
+    setConfigForTests({ federation: { cacerts } });
+    resetCaCertsForTests();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test('restore log: exact custody on replacement when a facade fence postdates the backup', async function recoverFacadeFence() {
   const root = await Deno.makeTempDir({ prefix: 'restore-egress-' });
   const base = loadedConfig();

@@ -5,7 +5,11 @@ import { sendVerdicts } from '#engine/federation/responses.ts';
 import { splitId } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { workerFailure } from '#engine/request-diagnostics.ts';
-import { type Database, StoreConflictError } from '#engine/store/db.ts';
+import {
+  type Conn,
+  type Database,
+  StoreConflictError,
+} from '#engine/store/db.ts';
 import { isStoragePressure } from '#engine/store/pressure.ts';
 import {
   devicePublication,
@@ -74,6 +78,33 @@ function retainedEnvelope(candidate: Candidate, raw: unknown): EgressEnvelope {
 }
 
 const RETIRED_UNRECOVERABLE = 'retired-unrecoverable';
+
+/** The bound archive can supply an original verdict without a replacement
+ * proposal. The exact old fence and immutable envelope still own the receipt. */
+async function retainArchiveVerdict(
+  conn: Conn,
+  retired: string,
+  fact: { destination: string; txnId: string; body: string; mode: string },
+  fence: string,
+  result: string,
+) {
+  return await conn.execute(
+    `INSERT INTO facade_egress(destination,txn_id,body,mode,pairing,fence,result_json)
+     VALUES(?,?,?,?,?,?,?) ON CONFLICT(destination,txn_id) DO UPDATE SET result_json=excluded.result_json
+     WHERE facade_egress.pairing=excluded.pairing AND facade_egress.mode=excluded.mode
+       AND facade_egress.body=excluded.body AND facade_egress.fence=excluded.fence
+       AND (facade_egress.result_json IS NULL OR facade_egress.result_json=excluded.result_json)`,
+    [
+      fact.destination,
+      fact.txnId,
+      fact.body,
+      fact.mode,
+      retired,
+      fence,
+      result,
+    ],
+  ) === 1;
+}
 
 type PrepareDeviceReset = (
   pairing: string,
@@ -203,6 +234,39 @@ export class HomeEgress {
         [pairing, bound.retired, bound.archive, bound.oldBinding],
       );
       if (!authorized) pending();
+      const pendingArchive = [];
+      for (const row of bound.custody) {
+        const fact = {
+          destination: text(row.destination),
+          txnId: text(row.txn_id),
+          body: text(row.body),
+          mode: text(row.mode),
+        };
+        if (
+          fact.body && row.result_json !== null &&
+          await retainArchiveVerdict(
+            conn,
+            bound.retired,
+            fact,
+            text(row.fence),
+            text(row.result_json),
+          )
+        ) continue;
+        if (
+          !(await conn.query(
+            'SELECT 1 FROM facade_egress WHERE destination=? AND txn_id=? AND body=? AND mode=? AND pairing=? AND result_json IS NOT NULL',
+            [
+              fact.destination,
+              fact.txnId,
+              fact.body,
+              fact.mode,
+              bound.retired,
+            ],
+          )).length
+        ) {
+          pendingArchive.push(fact);
+        }
+      }
       const home = await conn.query(
         `SELECT destination FROM facade_egress WHERE pairing=? AND result_json IS NULL
          UNION SELECT r.destination FROM facade_egress_routes r JOIN federation_batches b ON b.destination=r.destination
@@ -210,28 +274,6 @@ export class HomeEgress {
           AND NOT EXISTS (SELECT 1 FROM facade_egress e WHERE e.destination=b.destination AND e.txn_id=b.txn_id AND e.pairing=r.pairing AND e.body=b.body AND e.result_json IS NOT NULL)`,
         [bound.retired, bound.retired],
       );
-      const pendingArchive = [];
-      for (const row of bound.custody) {
-        if (
-          !(await conn.query(
-            'SELECT 1 FROM facade_egress WHERE destination=? AND txn_id=? AND body=? AND mode=? AND pairing=? AND result_json IS NOT NULL',
-            [
-              text(row.destination),
-              text(row.txn_id),
-              text(row.body),
-              text(row.mode),
-              bound.retired,
-            ],
-          )).length
-        ) {
-          pendingArchive.push({
-            destination: text(row.destination),
-            txnId: text(row.txn_id),
-            body: text(row.body),
-            mode: text(row.mode),
-          });
-        }
-      }
       await publishCustodyCut(
         conn,
         peer,
