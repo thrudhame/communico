@@ -3,7 +3,51 @@ import type { CapturedQuery } from '#engine/store/inspect.ts';
 import { inventoryRows, scan } from '#engine/backup/checks.ts';
 import type { ArchiveFact } from '#engine/facade/restore-log.ts';
 import type { Grant } from '#engine/facade/pairing.ts';
+import { readArchivedRegisterOperation } from '#engine/facade/registers.ts';
 import { canonicalJson } from '#engine/canonical.ts';
+import { domainOf } from '#engine/ids.ts';
+import { inviteReceiptIdentity, readPrejoinReceipt } from './prejoin.ts';
+
+export async function readArchivedInvite(
+  db: CapturedQuery,
+  grant: Grant,
+  operation: string,
+) {
+  const receipt = await readPrejoinReceipt(db, operation);
+  if (!receipt) return null;
+  const identity = inviteReceiptIdentity(receipt);
+  const { context, key } = grant.body.transcript.body;
+  if (
+    !identity || domainOf(identity.userId) !== context.server ||
+    !identity.event.signatures?.[context.server]?.[key.keyId]
+  ) return null;
+  return {
+    stream: 'membership:' + identity.userId,
+    bytes: canonicalJson(receipt),
+  };
+}
+
+export async function readArchivedMembership(
+  db: CapturedQuery,
+  grant: Grant,
+  kind: 'retained-invite' | 'retained-lifecycle',
+  operation: string,
+) {
+  if (kind === 'retained-invite') {
+    return await readArchivedInvite(db, grant, operation);
+  }
+  const { context, incarnation } = grant.body.transcript.body;
+  const original = await readArchivedRegisterOperation(
+    db,
+    context.node,
+    incarnation,
+    operation,
+    'membership',
+  );
+  return original
+    ? { stream: original.stream, bytes: canonicalJson(original) }
+    : null;
+}
 
 /** The native acceptance, original evidence and already settled children
  * travel together. Export placement is a locator, not the original fact. */
@@ -35,6 +79,26 @@ export async function archivedServerFacts(
 ): Promise<ArchiveFact[]> {
   const { context, incarnation } = grant.body.transcript.body;
   const result: ArchiveFact[] = [];
+  for await (
+    const row of scan(
+      db,
+      'membership_operations',
+      'operation',
+      "json_extract(operation,'$[1]')='invite'",
+    )
+  ) {
+    const operation = String(row.operation);
+    const original = await readArchivedInvite(db, grant, operation);
+    if (original) {
+      result.push({
+        id: 'membership-invite:' + operation,
+        family: 'membership',
+        resource: original.stream,
+        key: ['membership_operations', operation],
+        bytes: original.bytes,
+      });
+    }
+  }
   for await (
     const row of scan(
       db,

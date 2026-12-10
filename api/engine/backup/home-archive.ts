@@ -14,6 +14,7 @@ import {
 } from '#engine/facade/restore-log.ts';
 import { roomSchema } from '#engine/room/schema.ts';
 import { serverSchema } from '#engine/server/schema.ts';
+import { readArchivedMembership } from '#engine/server/restore-work.ts';
 import { removeOwned } from '#engine/store/files.ts';
 import type { SnapshotFile, Store, StoreConfig } from '#engine/store/index.ts';
 import { type CapturedQuery, inspectSnapshot } from '#engine/store/inspect.ts';
@@ -43,6 +44,28 @@ const archiveServer: SnapshotFile = {
   id: null,
   path: 'server/data.db',
 };
+
+export async function readBoundMembership(
+  config: StoreConfig,
+  store: Store,
+  replacement: string,
+  server: string,
+  claim: ArchiveClaim,
+  kind: Parameters<typeof readArchivedMembership>[2],
+  operation: string,
+) {
+  return await readBoundArchiveOwner(
+    config,
+    store,
+    replacement,
+    server,
+    claim,
+    archiveServer,
+    function readMembershipFact(db, grant) {
+      return readArchivedMembership(db, grant, kind, operation);
+    },
+  );
+}
 
 export async function readBoundIngressRouting(
   config: StoreConfig,

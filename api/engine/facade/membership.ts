@@ -8,6 +8,7 @@ import type { Tenant } from '#engine/tenant/index.ts';
 import type { KeyResolver } from '#engine/room/deps.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import { domainOf } from '#engine/ids.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 import { wasHashRedacted } from '#engine/room/verify.ts';
 import {
   compatibleEventMaterial,
@@ -22,12 +23,17 @@ import {
   type MembershipEvidence,
   withdrawCompletedMembershipDisplay,
 } from '#engine/server/membership-application.ts';
-import { prejoinResult, savePrejoinResult } from '#engine/server/prejoin.ts';
+import {
+  prejoinResult,
+  restorePrejoinReceipt,
+  savePrejoinResult,
+} from '#engine/server/prejoin.ts';
 import { withProjectionLock } from '#engine/server/project.ts';
 import { prepareInvitePush } from '#engine/server/push-project.ts';
 import { onEventStream } from '#engine/server/stream.ts';
 import {
   checkedMembershipOperation,
+  MembershipOperationDivergence,
   retainMembershipOperation,
 } from '#engine/server/membership-history.ts';
 import {
@@ -50,6 +56,12 @@ import {
 } from './domain-control.ts';
 import type { NodeIdentity } from './identity.ts';
 import { appendRecord, type Journal } from './journal.ts';
+import {
+  type ReadRetainedMembership,
+  retainedMembershipKeys,
+  retainedMembershipOf,
+  verifyRetainedInvite,
+} from './membership-replay.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import {
@@ -57,6 +69,7 @@ import {
   LinkError,
   type LinkRecord,
   object,
+  RETAINED_MEMBERSHIP_CAPABILITY,
   type Stream,
   text,
 } from './protocol.ts';
@@ -462,6 +475,7 @@ export class MembershipOperations {
     stream: Stream,
     keys: KeyResolver,
     pairing?: string,
+    readRetainedMembership?: ReadRetainedMembership,
   ): Promise<boolean> {
     if (!this.node && !pairing) {
       mismatch('home membership exchange requires pairing');
@@ -469,6 +483,19 @@ export class MembershipOperations {
     const peer = this.node ? 'home' : stream.source;
     const record = await journal.next(peer, stream);
     if (!record) return false;
+    if (
+      !this.node && pairing && readRetainedMembership &&
+      record.type === RETAINED_MEMBERSHIP_CAPABILITY.type &&
+      record.version === RETAINED_MEMBERSHIP_CAPABILITY.version
+    ) {
+      return await this.applyRetainedMembership(
+        journal,
+        record,
+        keys,
+        pairing,
+        readRetainedMembership,
+      );
+    }
     if (record.type !== 'membership-operation' || record.version !== 1) {
       throw new LinkError(
         'LINK_CAPABILITY_MISMATCH',
@@ -502,13 +529,38 @@ export class MembershipOperations {
     const unchanged = signingFence(server);
     await this.retain(record, keys, pairing);
     const grant = await this.binding(pairing);
+    const selected = this.selected.bind(this);
+    return await this.applyMembershipLifecycle(
+      journal,
+      peer,
+      record,
+      keys,
+      view.operation,
+      async function authorizeLiveMembership(conn) {
+        conn.admit(unchanged);
+        await selected(conn, grant, view.localpart);
+        await requireDomainControl(conn, view);
+      },
+      false,
+    );
+  }
+
+  private async applyMembershipLifecycle(
+    journal: Journal,
+    peer: string,
+    record: LinkRecord,
+    keys: KeyResolver,
+    operation: MembershipOperation,
+    authorize: (conn: Conn) => Promise<void>,
+    replay: boolean,
+  ) {
+    const server = await this.store.server();
+    const application = applicationId(peer, record);
     const selection = await server.tx((conn) =>
-      membershipDisplay(conn, view.operation.semanticKey, false)
+      membershipDisplay(conn, operation.semanticKey, false)
     );
     if (
-      !selection.ready.some((op) =>
-        op.operationId === view.operation.operationId
-      )
+      !selection.ready.some((op) => op.operationId === operation.operationId)
     ) {
       throw new LinkError(
         'LINK_UNAVAILABLE',
@@ -540,7 +592,7 @@ export class MembershipOperations {
     // A source lifecycle fact may have no OOB display (notably a completed
     // join). Verified execution intent is retained without client news;
     // source completion and receiver room-DAG authority are separate contracts.
-    const prepared = normalized[0] ?? await preparedState(view.operation, keys);
+    const prepared = normalized[0] ?? await preparedState(operation, keys);
     const state = prepared.state;
     const event = JSON.parse(state.eventJson) as Pdu;
     for (const other of normalized.slice(1)) {
@@ -574,7 +626,7 @@ export class MembershipOperations {
       },
     };
     const publication = selection.display.length
-      ? await prepareInvitePush(this.store, view.server, event)
+      ? await prepareInvitePush(this.store, this.tenant.serverName, event)
       : null;
     const intentOnly = (state.kind === 'knock' &&
       ['attempting', 'failed-attempt'].includes(state.status)) ||
@@ -583,9 +635,8 @@ export class MembershipOperations {
     const sourceOnly = state.status === 'joined' ||
       (state.status === 'pending' && selection.suppressed.has(state.eventId)) ||
       !selection.frontier.some((op) =>
-        op.operationId === view.operation.operationId
+        op.operationId === operation.operationId
       );
-    const selectedMembership = this.selected.bind(this);
     return await withRoomLock(
       state.roomId,
       () =>
@@ -621,9 +672,17 @@ export class MembershipOperations {
                 record.hash,
               );
               if (retained !== null) return { result: retained };
-              conn.admit(unchanged);
-              await selectedMembership(conn, grant, view.localpart);
-              await requireDomainControl(conn, view);
+              await authorize(conn);
+              const receipt = { operationId: operation.operationId };
+              if (replay) {
+                const [exact] = await conn.query(
+                  "SELECT applied FROM domain_operations WHERE operation_id=? AND kind='membership'",
+                  [operation.operationId],
+                );
+                if (exact?.applied === 1) {
+                  return { result: { disposition: 'known', receipt } };
+                }
+              }
               const [published] = await conn.query(
                 'SELECT event FROM memberships WHERE room=? AND user=?',
                 [state.roomId, state.userId],
@@ -650,25 +709,149 @@ export class MembershipOperations {
               if (!held && publication === null) {
                 await withdrawCompletedMembershipDisplay(
                   conn,
-                  view.operation.semanticKey,
+                  operation.semanticKey,
                 );
               }
               await conn.execute(
                 "UPDATE domain_operations SET applied=1 WHERE operation_id=? AND kind='membership'",
-                [view.operation.operationId],
+                [operation.operationId],
               );
+              if (replay) {
+                return { result: { disposition: 'applied', receipt } };
+              }
               const result = await savePrejoinResult(
                 conn,
                 application,
                 state.roomId,
                 record.hash,
-                { operationId: view.operation.operationId },
+                receipt,
               );
               return { result };
             },
             'event-stream',
           );
         }),
+    );
+  }
+
+  private async applyRetainedMembership(
+    journal: Journal,
+    record: LinkRecord,
+    keys: KeyResolver,
+    pairing: string,
+    readOriginal: ReadRetainedMembership,
+  ) {
+    const { tenant, pairings } = this;
+    const server = await this.store.server();
+    const unchanged = signingFence(server);
+    const grant = await this.binding(pairing);
+    const { context, incarnation } = grant.body.transcript.body;
+    if (record.source !== context.node || record.incarnation !== incarnation) {
+      mismatch('retained membership carrier differs');
+    }
+    const fact = retainedMembershipOf(record, tenant.serverName);
+    const { claim, kind, bytes, userId } = fact;
+    const localpart = userId.slice(1, userId.indexOf(':'));
+    const selected = this.selected.bind(this);
+    async function authorizeReplay(conn: Conn) {
+      conn.admit(unchanged);
+      await selected(conn, grant, localpart);
+    }
+    async function refuseMembership(reason: string) {
+      return await journal.applyServerRecord(
+        server,
+        context.node,
+        record,
+        async function recordMembershipRefusal(conn) {
+          await authorizeReplay(conn);
+          return { result: { disposition: 'refused', receipt: { reason } } };
+        },
+      );
+    }
+    const prior = await readOriginal(
+      claim,
+      kind,
+      kind === 'retained-invite'
+        ? fact.receipt.operation
+        : fact.operation.operationId,
+    );
+    if (prior?.bytes !== bytes || prior.stream !== record.stream) {
+      return await refuseMembership('no exact bound archive membership fact');
+    }
+    let retired: Awaited<ReturnType<Pairings['retiredReplayKey']>>;
+    try {
+      retired = await server.tx(function readRetiredMembershipKey(conn) {
+        return pairings.retiredReplayKey(
+          conn,
+          claim.retired,
+          claim.oldBinding,
+          pairing,
+        );
+      });
+    } catch (error) {
+      if (!(error instanceof LinkError)) throw error;
+      return await refuseMembership(error.message);
+    }
+    if (kind === 'retained-lifecycle') {
+      const originalKeys = await retainedMembershipKeys(
+        tenant.serverName,
+        retired,
+        keys,
+      );
+      try {
+        await preparedState(fact.operation, originalKeys);
+      } catch (error) {
+        if (
+          !(error instanceof MatrixError || error instanceof LinkError) ||
+          error.status >= 500
+        ) throw error;
+        return await refuseMembership(error.message);
+      }
+      try {
+        await server.tx(async function retainExactLifecycle(conn) {
+          await authorizeReplay(conn);
+          await retainMembershipOperation(conn, fact.operation);
+        });
+      } catch (error) {
+        if (!(error instanceof MembershipOperationDivergence)) throw error;
+        return await refuseMembership(error.message);
+      }
+      return await this.applyMembershipLifecycle(
+        journal,
+        context.node,
+        record,
+        originalKeys,
+        fact.operation,
+        authorizeReplay,
+        true,
+      );
+    }
+    const { receipt, identity } = fact;
+    if (!await verifyRetainedInvite(identity, tenant.serverName, retired)) {
+      return await refuseMembership(
+        'retained invite signature or reference differs',
+      );
+    }
+    return await journal.applyServerRecord(
+      server,
+      context.node,
+      record,
+      async function reconcileExactInviteReceipt(conn) {
+        await authorizeReplay(conn);
+        const disposition = await restorePrejoinReceipt(conn, receipt);
+        return {
+          result: {
+            disposition,
+            receipt: disposition === 'refused'
+              ? { reason: 'home invite receipt differs' }
+              : {
+                kind: 'invite',
+                operation: receipt.operation,
+                inputHash: receipt.inputHash,
+              },
+          },
+        };
+      },
     );
   }
 

@@ -2,6 +2,7 @@
 // selects node IDs. A stalled peer never serializes another peer's enrollment.
 import type { App } from '#engine/app.ts';
 import { config, configuredTlsProfile } from '#engine/config.ts';
+import { readBoundMembership } from '#engine/backup/home-archive.ts';
 import { workerFailure } from '#engine/request-diagnostics.ts';
 import { capabilities } from './capabilities.ts';
 import { exportKeyRoster, refreshRetiredKeyDocument } from './control.ts';
@@ -378,6 +379,18 @@ export async function startHomeLinks(
               stream,
               productionKeyResolver(app.federationKeys),
               id,
+              restoreIngress &&
+                function readRetiredMembership(claim, kind, operation) {
+                  return readBoundMembership(
+                    config().store,
+                    app.store,
+                    id,
+                    app.tenant.serverName,
+                    claim,
+                    kind,
+                    operation,
+                  );
+                },
             )
             : settings.phase === 'f2' && stream.stream.startsWith('room:')
             ? roomReplicas.apply(journal, stream, id)

@@ -1,14 +1,17 @@
 import { createHash } from 'node:crypto';
 import { join } from '@std/path';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { readArchivedIngress } from '#engine/server/restore-work.ts';
+import {
+  readArchivedIngress,
+  readArchivedMembership,
+} from '#engine/server/restore-work.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { roomSchema } from '#engine/room/schema.ts';
 import { readArchivedRoomInput } from '#engine/room/restore-work.ts';
 import type { Database } from '#engine/store/db.ts';
 import { removeOwned } from '#engine/store/files.ts';
 import type { SnapshotFile, StoreConfig } from '#engine/store/index.ts';
-import { inspectSnapshot } from '#engine/store/inspect.ts';
+import { type CapturedQuery, inspectSnapshot } from '#engine/store/inspect.ts';
 import { keyFor } from '#engine/store/layout.ts';
 import {
   copyVerifiedArchiveDb,
@@ -17,11 +20,16 @@ import {
 import { transactionRooms } from '#engine/federation/transactions.ts';
 import { verifyIngressRequest } from './mailbox.ts';
 import { appendRecord } from './journal.ts';
-import { archivedFacadeBinding, type SelectedBinding } from './pairing.ts';
+import {
+  archivedFacadeBinding,
+  type Grant,
+  type SelectedBinding,
+} from './pairing.ts';
 import {
   type Capability,
   LinkError,
   RETAINED_INGRESS_CAPABILITY,
+  RETAINED_MEMBERSHIP_CAPABILITY,
   RETAINED_ROOM_CAPABILITY,
 } from './protocol.ts';
 import {
@@ -47,6 +55,120 @@ const serverFile: SnapshotFile = {
   id: null,
   path: 'server/data.db',
 };
+
+async function readSourceServerArchive<T>(
+  db: Database,
+  app: ReplayApp,
+  identity: LogIdentity,
+  entry: StoredReplayEntry,
+  binding: SelectedBinding,
+  read: (owner: CapturedQuery, grant: Grant) => Promise<T>,
+) {
+  const path = 'store/' + serverFile.path;
+  if (
+    entry.locator.archive !== identity.archiveDigest ||
+    entry.locator.owner !== path
+  ) {
+    throw new Error('retained server locator differs');
+  }
+  const workspace = await Deno.makeTempDir({
+    dir: app.directory,
+    prefix: '.replay-',
+  });
+  try {
+    await loadArchiveFile(
+      db,
+      restoreArchiveRoot(app.directory),
+      entry,
+      path,
+      (fd) => copyVerifiedArchiveDb(fd, join(workspace, path)),
+    );
+    return await inspectSnapshot(
+      app.store,
+      join(workspace, 'store'),
+      [serverFile],
+      workspace,
+      { server: serverSchema },
+      (snapshot) =>
+        snapshot.read(
+          snapshot.files[0],
+          async function readSourceServer(owner) {
+            const original = await archivedFacadeBinding(owner, binding.server);
+            const { context } = original.grant.body.transcript.body;
+            if (
+              original.fingerprint !== identity.oldBinding ||
+              context.id === binding.id || context.node !== binding.node
+            ) {
+              throw new Error('retained server lineage differs');
+            }
+            return {
+              claim: {
+                archive: entry.locator.archive,
+                retired: context.id,
+                oldBinding: original.fingerprint,
+              },
+              original: await read(owner, original.grant),
+            };
+          },
+        ),
+    );
+  } finally {
+    await removeOwned(workspace);
+  }
+}
+
+async function publishMembership(
+  db: Database,
+  app: ReplayApp,
+  identity: LogIdentity,
+  entry: StoredReplayEntry,
+  binding: SelectedBinding,
+  stillNegotiated: () => boolean,
+) {
+  const [owner, operation] = entry.locator.key;
+  const stream = entry.resource;
+  await app.requireScope(stream, false);
+  const kind = owner === 'membership_operations'
+    ? 'retained-invite'
+    : 'retained-lifecycle';
+  if (
+    (owner !== 'membership_operations' && owner !== 'domain-operation') ||
+    entry.locator.key.length !== 2 ||
+    entry.id !==
+      (kind === 'retained-invite'
+        ? 'membership-invite:' + operation
+        : operation)
+  ) {
+    throw new Error('retained membership locator differs');
+  }
+  const { claim, original } = await readSourceServerArchive(
+    db,
+    app,
+    identity,
+    entry,
+    binding,
+    function readMembership(owner, grant) {
+      return readArchivedMembership(owner, grant, kind, operation);
+    },
+  );
+  if (
+    original?.stream !== stream ||
+    createHash('sha256').update(original.bytes).digest('hex') !== entry.digest
+  ) {
+    throw new Error('retained membership bytes differ');
+  }
+  return await placeRetained(db, binding, stillNegotiated, {
+    stream,
+    operationId: RESTORE_OPERATION_PREFIX + entry.id,
+    payload: {
+      kind,
+      restore: { id: entry.id, digest: entry.digest },
+      claim,
+      bytes: original.bytes,
+    },
+    ...RETAINED_MEMBERSHIP_CAPABILITY,
+  });
+}
 
 async function readIngressInput(
   db: Database,
@@ -290,6 +412,25 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       if (!identity) return;
       const entries = await restoredReplayEntries(log);
       const negotiated = () => selected?.fingerprint === binding.fingerprint;
+      for (const [entry] of nextReplayBatch(entries, 'membership')) {
+        try {
+          if (
+            await publishMembership(
+              log,
+              app,
+              identity,
+              entry,
+              binding,
+              negotiated,
+            )
+          ) app.changed();
+        } catch (error) {
+          if (
+            !(error instanceof MatrixError && error.status === 503) &&
+            !(error instanceof LinkError && error.code === 'LINK_UNAVAILABLE')
+          ) app.blocked(entry, error);
+        }
+      }
       for (const [entry] of nextReplayBatch(entries, 'ingress')) {
         try {
           if (

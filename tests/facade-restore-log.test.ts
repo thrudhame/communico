@@ -1,15 +1,19 @@
-import { assert, assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { join } from '@std/path';
 import { createBackup } from '#engine/backup/bundle.ts';
 import { prepareFacadeLogRestore } from '#engine/backup/facade-archive.ts';
+import { createHash } from 'node:crypto';
 import {
   bindReplacementArchive,
   readBoundArchiveOwner,
   readBoundIngressRouting,
+  readBoundMembership,
 } from '#engine/backup/home-archive.ts';
 import { describePayload, readManifest } from '#engine/backup/manifest.ts';
 import { restoreArchiveRoot } from '#engine/store/restore-archive.ts';
 import { assertRestoreReport } from '#engine/backup/report.ts';
+import { canonicalJson } from '#engine/canonical.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 import { type LoadedConfig, loadedConfig } from '#engine/config.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { archivedFacadeBinding, Pairings } from '#engine/facade/pairing.ts';
@@ -33,6 +37,7 @@ import {
   startMembershipExports,
 } from '#engine/facade/membership.ts';
 import { startRestoreReplay } from '#engine/facade/restore-replay.ts';
+import { retainedMembershipOf } from '#engine/facade/membership-replay.ts';
 import { enrollLink, linkHandler } from '#engine/facade/link.ts';
 import { openJournalClient } from '#engine/facade/client.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
@@ -46,6 +51,7 @@ import { exportOwnerControl, OwnerControls } from '#engine/facade/ownership.ts';
 import { bindRole } from '#engine/facade/role.ts';
 import { ToDeviceOperations } from '#engine/facade/todevice.ts';
 import { keyStore } from '#engine/federation/keys.ts';
+import { receiveInvite } from '#engine/federation/invites.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import { eduEnvelope } from '#engine/federation/peer-json.ts';
 import { captureRequestEvidence } from '#engine/federation/request-evidence.ts';
@@ -61,10 +67,13 @@ import {
   fakeFetcher,
   fakeKeyResolver,
   makeRemoteServer,
+  remoteEvent,
 } from './fixtures/remote.ts';
 import {
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
+  LinkError,
+  type LinkRecord,
   RETAINED_REPLAY_READERS,
 } from '#engine/facade/protocol.ts';
 import {
@@ -73,6 +82,7 @@ import {
   nextReplayBatch,
   recordRestoreResult,
   type ReplayEntry,
+  RESTORE_OPERATION_PREFIX,
   restoredReplayEntries,
   restoreLogIdentity,
   retainedArchiveFiles,
@@ -232,6 +242,50 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     const origin = await makeRemoteServer('original.test');
     const txnId = 'admitted-not-exported';
     const edgeDB = await edge.server();
+    const inviteRoom = '!retained-invite:' + origin.name;
+    const inviteTarget = '@alice:' + self;
+    const invite = await remoteEvent(inviteRoom, origin, '11', {
+      type: 'm.room.member',
+      sender: '@sender:' + origin.name,
+      state_key: inviteTarget,
+      content: { membership: 'invite' },
+      prev_events: [],
+      auth_events: [],
+    });
+    const inviteId = String(invite.event_id);
+    const { event_id: _inviteId, ...wireInvite } = invite;
+    const inviteBody = {
+      room_version: '11',
+      event: wireInvite,
+      invite_room_state: [],
+    };
+    const archivedInvite = await receiveInvite(
+      inviteRoom,
+      inviteId,
+      inviteBody,
+      origin.name,
+      {
+        store: edge,
+        server: edgeDB,
+        signer: oldTenant.signer(),
+        keys: fakeKeyResolver(origin),
+        self,
+        wake() {},
+      },
+    );
+    const inviteOperation = canonicalJson([
+      origin.name,
+      'invite',
+      inviteRoom,
+      inviteId,
+    ]);
+    assertEquals(
+      await edgeDB.query(
+        'SELECT result_json FROM membership_operations WHERE operation=?',
+        [inviteOperation],
+      ),
+      [{ result_json: canonicalJson(archivedInvite) }],
+    );
     const oldPublicKey = await importPublicKeyFromRaw(
       matrixBase64(oldNode.publicKey, 32),
     );
@@ -533,8 +587,8 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       directory: fresh.directory,
       requireScope: (scope, absent) => scopes.requireScope(scope, absent),
       changed() {},
-      blocked(_entry, error) {
-        replayErrors.push(error);
+      blocked(entry, error) {
+        replayErrors.push({ id: entry.id, resource: entry.resource, error });
       },
     });
     transport = await startLinkTransport({
@@ -999,6 +1053,23 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       'retained genesis stopped before projection',
     );
     const roomFailures: { stream: string; error: unknown }[] = [];
+    const membershipEffects: {
+      kind: string;
+      display: unknown;
+      receipt: unknown;
+    }[] = [];
+    const inviteDisplay = async function inviteDisplay() {
+      return await db.query(
+        'SELECT * FROM prejoin_memberships WHERE room_id=?',
+        [inviteRoom],
+      );
+    };
+    const inviteReceiptRows = async function inviteReceiptRows() {
+      return await db.query(
+        'SELECT result_json FROM membership_operations WHERE operation=?',
+        [inviteOperation],
+      );
+    };
     const reconciler = new JournalReconciler({
       client,
       journal,
@@ -1006,6 +1077,36 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       async apply(stream) {
         if (stream.stream.startsWith('room:')) {
           return await roomOwner.apply(journal, stream, freshPairing);
+        }
+        if (stream.stream.startsWith('membership:')) {
+          const record = await journal.next(slot, stream);
+          const applied = await memberships.apply(
+            journal,
+            stream,
+            fakeKeyResolver(origin),
+            freshPairing,
+            function readRetiredMembership(claim, kind, operation) {
+              return readBoundMembership(
+                homeSettings.config.store,
+                home,
+                freshPairing,
+                self,
+                claim,
+                kind,
+                operation,
+              );
+            },
+          );
+          if (
+            applied && record && stream.stream === 'membership:' + inviteTarget
+          ) {
+            membershipEffects.push({
+              kind: (record.payload as { kind: string }).kind,
+              display: await inviteDisplay(),
+              receipt: await inviteReceiptRows(),
+            });
+          }
+          return applied;
         }
         const record = await journal.next(slot, stream);
         return record ? await drain.apply(journal, record) : false;
@@ -1067,9 +1168,34 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       'received directory is not applied readiness',
     );
     assert(await scopes.apply(sender, inventory));
+    const membershipScope = 'membership:' + inviteTarget;
+    assertEquals((await scopes.snapshot())?.cuts[membershipScope], 0);
+    assertEquals(await scopes.scopeState(membershipScope), 'ready');
     assert(await sender.next('home', knownBootstrap));
     assertEquals(await scopes.scopeState(roomStream), 'absent');
     await replay.changed();
+    const memberStream = {
+      source: slot,
+      incarnation: node.incarnation,
+      stream: membershipScope,
+    };
+    const [firstMembership] = await restored.query(
+      "SELECT operation_id FROM facade_records WHERE peer='home' AND direction='out' AND stream=? AND sequence=1",
+      [memberStream.stream],
+    );
+    const originalLifecycle = (await restoredReplayEntries(restored)).find((
+      { family, locator },
+    ) => family === 'membership' && locator.key[0] === 'domain-operation');
+    assert(originalLifecycle);
+    assertEquals(
+      firstMembership?.operation_id,
+      RESTORE_OPERATION_PREFIX + originalLifecycle.id,
+      'applied membership scope must place the original lifecycle dot before its invite receipt',
+    );
+    assertEquals(
+      (await sender.heads('home', 'out', memberStream)).received.sequence,
+      1,
+    );
     assertEquals(replayErrors, []);
     assertEquals(
       await publishedRoom(),
@@ -1249,6 +1375,88 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       await describePayload(bundle, 'manifest.json'),
       archivedBeforeReplay,
     );
+    await reconciler.reconcile();
+    await reconciler.drain();
+    const inviteReceipts = await inviteReceiptRows();
+    assertEquals(
+      inviteReceipts.map(({ result_json }) => JSON.parse(String(result_json))),
+      [archivedInvite],
+      'a facade-only countersignature must settle at home as the exact native invite result',
+    );
+    assertEquals(membershipEffects.map(({ kind }) => kind), [
+      'retained-lifecycle',
+      'retained-invite',
+    ]);
+    const display = await inviteDisplay();
+    assertEquals(display.map(({ event_id, status }) => [event_id, status]), [[
+      inviteId,
+      'pending',
+    ]]);
+    assertEquals(membershipEffects.map((effect) => effect.display), [
+      display,
+      display,
+    ]);
+    assertEquals(membershipEffects.map((effect) => effect.receipt), [
+      [],
+      inviteReceipts,
+    ]);
+    assertEquals(
+      (await restoredReplayEntries(restored)).filter(({ family }) =>
+        family === 'membership'
+      ).map(({ result }) => result?.disposition),
+      ['applied', 'applied'],
+    );
+    const retryDeps = {
+      store: home,
+      server: db,
+      signer: {
+        serverName: self,
+        keyId: tenant.signer().keyId,
+        prepare() {
+          throw new Error('an exact invite retry must not prepare a signer');
+        },
+        sign() {
+          throw new Error('an exact invite retry must not sign');
+        },
+      },
+      keys: fakeKeyResolver(origin),
+      self,
+      wake() {},
+    };
+    assertEquals(
+      await receiveInvite(
+        inviteRoom,
+        inviteId,
+        inviteBody,
+        origin.name,
+        retryDeps,
+      ),
+      archivedInvite,
+      'the ordinary public retry must return the committed signature without signing anew',
+    );
+    const changedInvite = structuredClone(inviteBody);
+    changedInvite.event.content = {
+      ...changedInvite.event.content,
+      reason: 'a different input',
+    };
+    const error = await assertRejects(
+      () =>
+        receiveInvite(
+          inviteRoom,
+          inviteId,
+          changedInvite,
+          origin.name,
+          retryDeps,
+        ),
+      MatrixError,
+      'membership operation material changed',
+    );
+    assertEquals([error.status, error.errcode], [400, 'M_BAD_JSON']);
+    assertEquals(
+      await inviteDisplay(),
+      display,
+      'receipt replay and ordinary retries cannot change the lifecycle display',
+    );
   } finally {
     await transport?.close();
     await Promise.all(stores.map((store) => store.close()));
@@ -1256,6 +1464,68 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     await unlockFixtureArchiveRoots(root, ['home', 'fresh']);
     await Deno.remove(root, { recursive: true });
   }
+});
+
+Deno.test('restore log: an invite receipt retains its opaque hash and exact scope', () => {
+  const roomId = '!invited:peer.test';
+  const userId = '@alice:local.test';
+  const operation = canonicalJson([
+    'peer.test',
+    'invite',
+    roomId,
+    '$reference',
+  ]);
+  const inputHash = 'a'.repeat(64);
+  const receipt = {
+    operation,
+    roomId,
+    inputHash,
+    bytes: canonicalJson({
+      event: {
+        type: 'm.room.member',
+        room_id: roomId,
+        sender: '@bob:peer.test',
+        state_key: userId,
+        content: { membership: 'invite' },
+      },
+    }),
+  };
+  const bytes = canonicalJson(receipt);
+  const id = 'membership-invite:' + operation;
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const record: LinkRecord = {
+    source: 'edge',
+    incarnation: 'new',
+    stream: 'membership:' + userId,
+    type: 'membership-operation',
+    version: 2,
+    sequence: 1,
+    previous: '',
+    hash: '',
+    operationId: RESTORE_OPERATION_PREFIX + id,
+    payload: {
+      kind: 'retained-invite',
+      bytes,
+      restore: { id, digest },
+      claim: {
+        archive: 'archive',
+        retired: 'old',
+        oldBinding: 'binding',
+      },
+    },
+  };
+  const fact = retainedMembershipOf(record, 'local.test');
+  assert(fact.kind === 'retained-invite');
+  assertEquals(fact.receipt, receipt);
+  assertThrows(
+    () =>
+      retainedMembershipOf(
+        { ...record, stream: 'membership:@bob:local.test' },
+        'local.test',
+      ),
+    LinkError,
+    'retained membership differs',
+  );
 });
 
 Deno.test('restore log: scratch archive inspection is query-only', async () => {

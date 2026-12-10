@@ -151,6 +151,21 @@ export function registerOperationFromRow(
   };
 }
 
+/** Read one exact authored operation from its captured owner. */
+export async function readArchivedRegisterOperation(
+  db: import('#engine/store/inspect.ts').CapturedQuery,
+  source: string,
+  incarnation: string,
+  operationId: string,
+  kind: string,
+) {
+  const [row] = await db.query(
+    'SELECT * FROM domain_operations WHERE operation_id=? AND source=? AND incarnation=? AND kind=?',
+    [operationId, source, incarnation, kind],
+  );
+  return row ? registerOperationFromRow(row) : null;
+}
+
 /** Native operations, not register winners or imported projections. */
 export async function archivedRegisterFacts(
   db: import('#engine/store/inspect.ts').CapturedQuery,

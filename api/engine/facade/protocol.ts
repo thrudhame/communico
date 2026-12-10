@@ -154,9 +154,14 @@ export const RETAINED_ROOM_CAPABILITY: Capability = {
   type: 'room-replica',
   version: 3,
 };
+export const RETAINED_MEMBERSHIP_CAPABILITY: Capability = {
+  type: 'membership-operation',
+  version: 2,
+};
 export const RETAINED_REPLAY_READERS: readonly Capability[] = [
   RETAINED_INGRESS_CAPABILITY,
   RETAINED_ROOM_CAPABILITY,
+  RETAINED_MEMBERSHIP_CAPABILITY,
   RETAINED_TO_DEVICE_CAPABILITY,
 ];
 
