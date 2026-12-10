@@ -13,6 +13,12 @@ import { removeOwned } from '#engine/store/files.ts';
 import type { SnapshotFile, StoreConfig } from '#engine/store/index.ts';
 import { type CapturedQuery, inspectSnapshot } from '#engine/store/inspect.ts';
 import { keyFor } from '#engine/store/layout.ts';
+import { tenantSchema } from '#engine/tenant/schema.ts';
+import {
+  credentialEntryId,
+  type CredentialInput,
+  readArchivedCredential,
+} from '#engine/tenant/credential-replay.ts';
 import {
   copyVerifiedArchiveDb,
   restoreArchiveRoot,
@@ -28,6 +34,7 @@ import {
 import {
   type Capability,
   LinkError,
+  RETAINED_CREDENTIAL_CAPABILITY,
   RETAINED_INGRESS_CAPABILITY,
   RETAINED_MEMBERSHIP_CAPABILITY,
   RETAINED_ROOM_CAPABILITY,
@@ -64,7 +71,27 @@ async function readSourceServerArchive<T>(
   binding: SelectedBinding,
   read: (owner: CapturedQuery, grant: Grant) => Promise<T>,
 ) {
-  const path = 'store/' + serverFile.path;
+  return await readSourceArchiveOwner(
+    db,
+    app,
+    identity,
+    entry,
+    binding,
+    serverFile,
+    read,
+  );
+}
+
+async function readSourceArchiveOwner<T>(
+  db: Database,
+  app: ReplayApp,
+  identity: LogIdentity,
+  entry: StoredReplayEntry,
+  binding: SelectedBinding,
+  file: SnapshotFile,
+  read: (owner: CapturedQuery, grant: Grant) => Promise<T>,
+) {
+  const path = 'store/' + file.path;
   if (
     entry.locator.archive !== identity.archiveDigest ||
     entry.locator.owner !== path
@@ -76,45 +103,117 @@ async function readSourceServerArchive<T>(
     prefix: '.replay-',
   });
   try {
-    await loadArchiveFile(
-      db,
-      restoreArchiveRoot(app.directory),
-      entry,
-      path,
-      (fd) => copyVerifiedArchiveDb(fd, join(workspace, path)),
-    );
+    const files = file.kind === 'server' ? [serverFile] : [serverFile, file];
+    for (const { path } of files) {
+      const archived = 'store/' + path;
+      await loadArchiveFile(
+        db,
+        restoreArchiveRoot(app.directory),
+        entry,
+        archived,
+        (fd) => copyVerifiedArchiveDb(fd, join(workspace, archived)),
+      );
+    }
     return await inspectSnapshot(
       app.store,
       join(workspace, 'store'),
-      [serverFile],
+      files,
       workspace,
-      { server: serverSchema },
-      (snapshot) =>
-        snapshot.read(
+      { server: serverSchema, tenant: tenantSchema },
+      async function readSourceOwner(snapshot) {
+        const original = await snapshot.read(
           snapshot.files[0],
-          async function readSourceServer(owner) {
-            const original = await archivedFacadeBinding(owner, binding.server);
-            const { context } = original.grant.body.transcript.body;
-            if (
-              original.fingerprint !== identity.oldBinding ||
-              context.id === binding.id || context.node !== binding.node
-            ) {
-              throw new Error('retained server lineage differs');
-            }
-            return {
-              claim: {
-                archive: entry.locator.archive,
-                retired: context.id,
-                oldBinding: original.fingerprint,
-              },
-              original: await read(owner, original.grant),
-            };
+          (owner) => archivedFacadeBinding(owner, binding.server),
+        );
+        const { context } = original.grant.body.transcript.body;
+        if (
+          original.fingerprint !== identity.oldBinding ||
+          context.id === binding.id || context.node !== binding.node
+        ) {
+          throw new Error('retained server lineage differs');
+        }
+        return {
+          claim: {
+            archive: entry.locator.archive,
+            retired: context.id,
+            oldBinding: original.fingerprint,
           },
-        ),
+          original: await snapshot.read(
+            snapshot.files.at(-1)!,
+            (owner) => read(owner, original.grant),
+          ),
+        };
+      },
     );
   } finally {
     await removeOwned(workspace);
   }
+}
+
+async function publishCredential(
+  db: Database,
+  app: ReplayApp,
+  identity: LogIdentity,
+  entry: StoredReplayEntry,
+  binding: SelectedBinding,
+  stillNegotiated: () => boolean,
+) {
+  const [table, key, localpart] = entry.locator.key;
+  const suffix = '@' + localpart + ':' + binding.server;
+  if (
+    (table !== 'authority_facts' && table !== 'session_authority') ||
+    entry.locator.key.length !== 3 ||
+    entry.resource !== 'authority:' + suffix ||
+    entry.id !== credentialEntryId({ table, key })
+  ) throw new Error('retained credential locator differs');
+  await app.requireScope('auth:' + suffix, false);
+  const file: SnapshotFile = {
+    kind: 'tenants',
+    id: binding.server,
+    path: 'tenants/' + await keyFor(binding.server) + '/data.db',
+  };
+  const { claim, original } = await readSourceArchiveOwner(
+    db,
+    app,
+    identity,
+    entry,
+    binding,
+    file,
+    function readCredential(db, grant) {
+      const { context, incarnation } = grant.body.transcript.body;
+      return readArchivedCredential(
+        db,
+        context.node,
+        incarnation,
+        table,
+        key,
+        localpart,
+      );
+    },
+  );
+  if (
+    !original ||
+    createHash('sha256').update(original.bytes).digest('hex') !== entry.digest
+  ) {
+    throw new Error('retained credential bytes differ');
+  }
+  const input: CredentialInput = {
+    table,
+    key,
+    localpart,
+    bytes: original.bytes,
+  };
+  return await placeRetained(db, binding, stillNegotiated, {
+    stream: entry.resource,
+    operationId: RESTORE_OPERATION_PREFIX + entry.id,
+    payload: {
+      kind: 'retained-credential',
+      restore: { id: entry.id, digest: entry.digest },
+      claim,
+      input,
+    },
+    ...RETAINED_CREDENTIAL_CAPABILITY,
+  });
 }
 
 async function publishMembership(
@@ -412,6 +511,25 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       if (!identity) return;
       const entries = await restoredReplayEntries(log);
       const negotiated = () => selected?.fingerprint === binding.fingerprint;
+      for (const [entry] of nextReplayBatch(entries, 'credential')) {
+        try {
+          if (
+            await publishCredential(
+              log,
+              app,
+              identity,
+              entry,
+              binding,
+              negotiated,
+            )
+          ) app.changed();
+        } catch (error) {
+          if (
+            !(error instanceof MatrixError && error.status === 503) &&
+            !(error instanceof LinkError && error.code === 'LINK_UNAVAILABLE')
+          ) app.blocked(entry, error);
+        }
+      }
       for (const [entry] of nextReplayBatch(entries, 'membership')) {
         try {
           if (

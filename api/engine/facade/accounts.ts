@@ -15,6 +15,12 @@ import {
 import type { Conn } from '#engine/store/db.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import {
+  credentialEntryId,
+  type CredentialInput,
+  type readArchivedCredential,
+  reconcileArchivedCredential,
+} from '#engine/tenant/credential-replay.ts';
+import {
   type AccountAuth,
   accountAuthSupersedes,
   captureAccountAuth,
@@ -42,6 +48,7 @@ import {
   LinkError,
   type LinkRecord,
   object,
+  RETAINED_CREDENTIAL_CAPABILITY,
   type Stream,
   text,
 } from './protocol.ts';
@@ -52,6 +59,11 @@ import {
   requireAccountExport,
   requireAccountSelection,
 } from './domain-control.ts';
+import {
+  type ArchiveClaim,
+  type ReplayResult,
+  RESTORE_OPERATION_PREFIX,
+} from './restore-log.ts';
 
 type AuthorityCut = AccountAuth['authority'];
 type SessionAuthority = {
@@ -177,7 +189,13 @@ async function assertBinding(
   }
 }
 
-async function requireControl(conn: Conn, view: SessionAuthority) {
+async function requireControl(
+  conn: Conn,
+  view: Pick<
+    SessionAuthority,
+    'pairing' | 'grantRevision' | 'ownerRevision' | 'source' | 'incarnation'
+  >,
+) {
   const [control] = await conn.query(
     'SELECT a.revision,c.signed_json FROM facade_owner_activation a JOIN facade_owner_controls c ON c.pairing=a.pairing AND c.revision=a.revision WHERE a.pairing=?',
     [view.pairing],
@@ -197,6 +215,45 @@ async function requireControl(conn: Conn, view: SessionAuthority) {
   ) {
     mismatch('session authority differs from ownership control');
   }
+}
+
+type ReadRetainedCredential = (
+  claim: ArchiveClaim,
+  input: CredentialInput,
+) => ReturnType<typeof readArchivedCredential>;
+
+function retainedCredentialOf(record: LinkRecord, server: string) {
+  const payload = object(record.payload), material = object(payload.input);
+  const table = material.table;
+  if (table !== 'authority_facts' && table !== 'session_authority') {
+    throw new LinkError('LINK_BAD_RECORD', 'unknown credential owner', 400);
+  }
+  const input: CredentialInput = {
+    table,
+    localpart: accountLocalpart(text(material.localpart)),
+    key: text(material.key),
+    bytes: text(material.bytes),
+  };
+  const id = credentialEntryId(input);
+  const replay = object(payload.restore), rawClaim = object(payload.claim);
+  const claim = {
+    archive: text(rawClaim.archive),
+    retired: text(rawClaim.retired),
+    oldBinding: text(rawClaim.oldBinding),
+  };
+  if (
+    payload.kind !== 'retained-credential' ||
+    record.stream !== 'authority:@' + input.localpart + ':' + server ||
+    record.operationId !== RESTORE_OPERATION_PREFIX + id || replay.id !== id ||
+    replay.digest !== createHash('sha256').update(input.bytes).digest('hex')
+  ) {
+    throw new LinkError(
+      'LINK_BAD_RECORD',
+      'retained credential identity differs',
+      400,
+    );
+  }
+  return { claim, input };
 }
 
 /** Digest-only reverse exchange, pulled by home on the existing link. No PHC,
@@ -479,6 +536,7 @@ export class AccountSnapshots {
     journal: Journal,
     pairing: string,
     stream: Stream,
+    readRetainedCredential?: ReadRetainedCredential,
   ): Promise<boolean> {
     const connection = await this.pairings.connection(pairing);
     const grant = connection.grant;
@@ -489,6 +547,18 @@ export class AccountSnapshots {
     const stage = await journal.nextTenantStage(context.node, stream);
     if (!stage) return false;
     const { record } = stage;
+    if (
+      readRetainedCredential &&
+      record.type === RETAINED_CREDENTIAL_CAPABILITY.type &&
+      record.version === RETAINED_CREDENTIAL_CAPABILITY.version
+    ) {
+      return await this.applyRetainedCredential(
+        journal,
+        stage,
+        grant,
+        readRetainedCredential,
+      );
+    }
     if (record.type !== 'account-auth' || record.version !== 1) {
       throw new LinkError('LINK_CAPABILITY_MISMATCH', 'not session authority');
     }
@@ -607,6 +677,119 @@ export class AccountSnapshots {
       tenant,
       receipt,
       projectSessionReceipt,
+    );
+  }
+
+  private async applyRetainedCredential(
+    journal: Journal,
+    stage: NonNullable<Awaited<ReturnType<Journal['nextTenantStage']>>>,
+    grant: Grant,
+    readOriginal: ReadRetainedCredential,
+  ): Promise<boolean> {
+    const { record } = stage;
+    const { context, incarnation } = grant.body.transcript.body;
+    const server = this.tenant.serverName;
+    if (
+      context.server !== server || record.source !== context.node ||
+      record.incarnation !== incarnation
+    ) {
+      mismatch('retained credential carrier differs');
+    }
+    const { claim, input } = retainedCredentialOf(record, server);
+    const store = this.store, tenant = await store.tenant(server);
+    const peer = context.node, pairing = context.id;
+    async function projectCredential(
+      application: { result: unknown; projectionRevision: number },
+    ) {
+      const receipt = object(application.result);
+      await tenantChangesCommitted(
+        store,
+        server,
+        application.projectionRevision,
+        false,
+        'replica',
+        receipt.publicKeysChanged === true,
+      );
+      return receipt.outcome as ReplayResult;
+    }
+    const held = await readLinkApplication(tenant, peer, record);
+    if (held) {
+      return await journal.finishTenantStage(
+        stage,
+        tenant,
+        held,
+        projectCredential,
+      );
+    }
+    const binding = await this.pairings.captureReplicaBinding(pairing);
+    const nativeCheck = binding.verificationCheck();
+    const serverDb = await store.server();
+    const control = await serverDb.tx(
+      async function checkCredentialSelection(conn) {
+        await assertBinding(conn, grant, 'home');
+        const view = {
+          pairing,
+          grantRevision: grant.body.revision,
+          ownerRevision: 0,
+          source: peer,
+          incarnation,
+        };
+        await requireControl(conn, view);
+        await requireAccountExport(conn, {
+          peer,
+          pairing,
+          server,
+          localpart: input.localpart,
+        });
+        return view;
+      },
+    );
+    const proof = await readOriginal(claim, input);
+    const erasureCuts =
+      proof?.revocation?.kind === 'deactivate' && proof.revocation.erase &&
+        proof.bytes === input.bytes
+        ? await captureErasureCuts(store)
+        : undefined;
+    const receipt = await commitLinkApplication(
+      tenant,
+      peer,
+      record,
+      async function commitCredential(conn) {
+        const keyCut = await keyChangesCut(conn);
+        const outcome = await reconcileArchivedCredential(
+          conn,
+          proof,
+          input.bytes,
+          erasureCuts,
+        );
+        return {
+          result: {
+            outcome,
+            publicKeysChanged: await publicKeysChangedAfter(conn, keyCut),
+          },
+        };
+      },
+      {
+        async admit(conn) {
+          conn.admit(nativeCheck);
+          await requireControl(conn, control);
+          const identity = await tenantAuthority(conn);
+          if (
+            identity?.node !== 'home' || identity.edgeNode !== peer ||
+            identity.edgeIncarnation !== incarnation ||
+            !await userByLocalpart(conn, input.localpart)
+          ) {
+            mismatch('retained credential tenant is not the selected home');
+          }
+        },
+        legacyCapture: true,
+      },
+    );
+    return await journal.finishTenantStage(
+      stage,
+      tenant,
+      receipt,
+      projectCredential,
     );
   }
 

@@ -115,6 +115,7 @@ export const tableContracts = {
       'account_auth_publications',
       'tenant_authority',
       'authority_facts',
+      'authority_creation_evidence',
       'authority_devices',
       'session_authority',
       // Device owners retain immutable semantic history, consumption fences and

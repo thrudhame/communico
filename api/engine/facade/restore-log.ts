@@ -22,6 +22,7 @@ export type ReplayFamily =
   | 'membership'
   | 'ingress'
   | 'egress'
+  | 'credential'
   | 'domain'
   | 'device'
   | 'todevice'

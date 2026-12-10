@@ -36,6 +36,7 @@ export async function archivedDeviceView(
 import { inventoryRows, scan } from '#engine/backup/checks.ts';
 import { mediaIssuedBy } from '#engine/media.ts';
 import type { ArchiveFact } from '#engine/facade/restore-log.ts';
+import { archivedCredentialFacts } from '#engine/tenant/credential-replay.ts';
 import {
   tenantProjectionSources,
   tenantSource,
@@ -50,7 +51,12 @@ export async function archivedTenantFacts(
   source: string,
   incarnation: string,
 ): Promise<ArchiveFact[]> {
-  const facts: ArchiveFact[] = [];
+  const facts: ArchiveFact[] = await archivedCredentialFacts(
+    db,
+    tenant,
+    source,
+    incarnation,
+  );
   for (
     const [table, family, subject] of [
       ['device_operations', 'device', 'device_id'],
@@ -244,6 +250,11 @@ export async function restoredTenantWork(
         db,
         'authority_facts',
         'id,node,incarnation,seq,localpart,kind',
+      ),
+      creationEvidence: await inventoryRows(
+        db,
+        'authority_creation_evidence',
+        'id',
       ),
       devices: await inventoryRows(
         db,

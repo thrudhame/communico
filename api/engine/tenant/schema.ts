@@ -21,7 +21,10 @@ import {
   ACCOUNT_AUTH_PUBLICATION_SQL,
   ACCOUNT_AUTH_SQL,
 } from '#engine/tenant/account-auth.ts';
-import { SESSION_AUTHORITY_SQL } from '#engine/tenant/session-authority.ts';
+import {
+  AUTHORITY_CREATION_EVIDENCE_SQL,
+  SESSION_AUTHORITY_SQL,
+} from '#engine/tenant/session-authority.ts';
 import {
   TO_DEVICE_ADMISSION_POLICY_SQL,
   TO_DEVICE_ROUTE_LOOKUPS_SQL,
@@ -350,7 +353,7 @@ async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const tenantSchema: SchemaProvider = {
-  version: 54,
+  version: 55,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -379,6 +382,7 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(OWNER_CONTROL_SQL);
     await db.exec(ACCOUNT_AUTH_SQL);
     await db.exec(SESSION_AUTHORITY_SQL);
+    await db.exec(AUTHORITY_CREATION_EVIDENCE_SQL);
     await db.exec(UIA_BINDING_SQL);
     await db.exec(DEACTIVATION_WORK_SQL);
     await db.exec(PROFILE_FANOUT_SQL);
@@ -404,6 +408,7 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(DEVICE_WIRE_RANGE_SQL);
   },
   migrations: {
+    54: (conn) => conn.exec(AUTHORITY_CREATION_EVIDENCE_SQL),
     53: repairTenantCounterCeilings,
     52: (conn) => conn.exec(DEVICE_WIRE_RANGE_SQL),
     51: (conn) => conn.exec(ROAMING_CUT_SQL),

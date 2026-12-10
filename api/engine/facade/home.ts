@@ -2,7 +2,10 @@
 // selects node IDs. A stalled peer never serializes another peer's enrollment.
 import type { App } from '#engine/app.ts';
 import { config, configuredTlsProfile } from '#engine/config.ts';
-import { readBoundMembership } from '#engine/backup/home-archive.ts';
+import {
+  readBoundCredential,
+  readBoundMembership,
+} from '#engine/backup/home-archive.ts';
 import { workerFailure } from '#engine/request-diagnostics.ts';
 import { capabilities } from './capabilities.ts';
 import { exportKeyRoster, refreshRetiredKeyDocument } from './control.ts';
@@ -382,7 +385,21 @@ export async function startHomeLinks(
           stream.stream.startsWith('ingress:')
             ? ingress.apply(journal, stream)
             : settings.phase === 'f2' && stream.stream.startsWith('authority:')
-            ? accounts.applyFromFacade(journal, id, stream)
+            ? accounts.applyFromFacade(
+              journal,
+              id,
+              stream,
+              restoreIngress && function readRetiredCredential(claim, input) {
+                return readBoundCredential(
+                  config().store,
+                  app.store,
+                  id,
+                  app.tenant.serverName,
+                  claim,
+                  input,
+                );
+              },
+            )
             : settings.phase === 'f2' && stream.stream.startsWith('domain:')
             ? domains.apply(journal, stream, id)
             : settings.phase === 'f2' && isKeyStream(stream)

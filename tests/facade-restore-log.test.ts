@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import {
   bindReplacementArchive,
   readBoundArchiveOwner,
+  readBoundCredential,
   readBoundIngressRouting,
   readBoundMembership,
 } from '#engine/backup/home-archive.ts';
@@ -61,10 +62,16 @@ import { facadeTls } from './support/facade-tls.ts';
 import {
   AccountSnapshots,
   exportAccountAuth,
+  exportSessionAuthority,
 } from '#engine/facade/accounts.ts';
 import { exportOwnerControl, OwnerControls } from '#engine/facade/ownership.ts';
 import { bindRole } from '#engine/facade/role.ts';
 import { ToDeviceOperations } from '#engine/facade/todevice.ts';
+import {
+  hashToken,
+  lookupToken,
+  revokeAllTokens,
+} from '#engine/tenant/auth.ts';
 import { keyStore } from '#engine/federation/keys.ts';
 import { receiveInvite } from '#engine/federation/invites.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
@@ -1898,7 +1905,7 @@ Deno.test('restore log: exact custody on replacement when a facade fence postdat
   }
 });
 
-Deno.test('restore log: surviving home binds one verified archive to its replacement', async () => {
+Deno.test('restore log: surviving home binds one verified archive to its replacement', async function boundArchiveReplay() {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const tls = await facadeTls();
   const base = loadedConfig();
@@ -1955,6 +1962,8 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     await tenant.tx(async (tx) => {
       await tx.users.insert('alice', 'Alice');
       await tx.users.insert('bob', 'Bob');
+      await tx.users.insert('logout', 'Logout');
+      await tx.users.insert('known-logout', 'Known logout');
     });
     for (const id of ['KEEP', 'DELETE', 'RECREATE']) {
       await upsertDevice(tenant, 'alice', id);
@@ -1985,6 +1994,96 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     const control = await exportOwnerControl(home, tenant, hp, retired);
     await oldJournal.receive('home', [control]);
     await owners.apply(oldJournal, control);
+    const logout = 'original-unforwarded-logout';
+    const oldGrantToken = 'unforwarded-legacy-grant';
+    const logoutHash = await hashToken(logout);
+    const grantHash = await hashToken(oldGrantToken);
+    await tenant.tx(async function insertHomeSession(tx) {
+      await tx.tokens.insert(logoutHash, 'logout', null, null);
+    });
+    const oldAccounts = new AccountSnapshots(edge, oldTenant, fp, owners);
+    const logoutAuth = await exportAccountAuth(
+      home,
+      tenant,
+      hp,
+      retired,
+      'logout',
+      false,
+    );
+    await oldJournal.receive('home', [logoutAuth]);
+    assert(await oldAccounts.apply(oldJournal, logoutAuth));
+    await revokeAllTokens(oldTenant, 'logout');
+    await oldTenant.tx((tx) =>
+      tx.tokens.insert(grantHash, 'logout', null, null)
+    );
+    assertEquals((await lookupToken(tenant, logout))?.localpart, 'logout');
+    const knownSession = 'ordinary-forwarded-logout';
+    const knownHash = await hashToken(knownSession);
+    await tenant.tx(async function insertKnownSession(tx) {
+      await tx.tokens.insert(knownHash, 'known-logout', null, null);
+    });
+    const knownAuth = await exportAccountAuth(
+      home,
+      tenant,
+      hp,
+      retired,
+      'known-logout',
+      false,
+    );
+    await oldJournal.receive('home', [knownAuth]);
+    assert(await oldAccounts.apply(oldJournal, knownAuth));
+    await revokeAllTokens(oldTenant, 'known-logout');
+    const ordinaryAuthority = await exportSessionAuthority(
+      edge,
+      oldTenant,
+      fp,
+      owners,
+      oldNode,
+      'known-logout',
+    );
+    const oldAuthorityJournal = new Journal(
+      await home.server(),
+      LINK_SUPPORTED,
+    );
+    const ordinaryBody = {
+      kind: 'session-authority',
+      server: self,
+      pairing: retired,
+      grantRevision: (await fp.active()).body.revision,
+      ownerRevision: (await owners.ready()).revision,
+      localpart: 'known-logout',
+      source: oldNode.node,
+      incarnation: oldNode.incarnation,
+      authority: {
+        facts: (await (await edge.tenant(self)).query(
+          'SELECT payload FROM authority_facts WHERE node=? AND incarnation=? AND localpart=? ORDER BY seq',
+          [oldNode.node, oldNode.incarnation, 'known-logout'],
+        )).map(({ payload }) => JSON.parse(String(payload))),
+        sessions: [],
+      },
+    };
+    assertEquals(ordinaryAuthority.version, 1);
+    assertEquals(
+      canonicalJson(ordinaryAuthority.payload),
+      canonicalJson({
+        body: ordinaryBody,
+        signature: await oldNode.signer().sign(canonicalJson(ordinaryBody)),
+      }),
+      'the ordinary authority reader keeps exactly the ordinary signed bytes',
+    );
+    await oldAuthorityJournal.receive(slot, [ordinaryAuthority]);
+    assert(
+      await new AccountSnapshots(home, tenant, hp).applyFromFacade(
+        oldAuthorityJournal,
+        retired,
+        ordinaryAuthority,
+      ),
+    );
+    await assertRejects(
+      () => lookupToken(tenant, knownSession),
+      MatrixError,
+      'session authority revoked',
+    );
     const auth = await exportAccountAuth(
       home,
       tenant,
@@ -1994,7 +2093,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       false,
     );
     await oldJournal.receive('home', [auth]);
-    await new AccountSnapshots(edge, oldTenant, fp, owners).apply(
+    await oldAccounts.apply(
       oldJournal,
       auth,
     );
@@ -2316,7 +2415,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       await edgeDB.query(
         "SELECT operation_id FROM facade_records WHERE direction='out'",
       ),
-      [],
+      [{ operation_id: ordinaryAuthority.operationId }],
     );
     await createBackup(edge, bundle, edgeSettings);
     await createBackup(edge, otherBundle, edgeSettings);
@@ -2380,9 +2479,41 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     const freshPairing = enrollment.id;
     await replacement.accept(enrollment);
     await enrollLink(hp, freshPairing, tls.home, enrollment.secret);
-    await exportOwnerControl(home, tenant, hp, freshPairing);
+    const freshControl = await exportOwnerControl(
+      home,
+      tenant,
+      hp,
+      freshPairing,
+    );
     for (const user of ['alice', 'bob']) {
       await exportAccountAuth(home, tenant, hp, freshPairing, user, false);
+    }
+    const freshTenant = await enrolledTenant(fresh, replacement, self, slot);
+    const freshOwners = new OwnerControls(
+      restored,
+      await fresh.tenant(self),
+      replacement,
+      node,
+    );
+    await sender.receive('home', [freshControl]);
+    assert(await freshOwners.apply(sender, freshControl));
+    const freshAccounts = new AccountSnapshots(
+      fresh,
+      freshTenant,
+      replacement,
+      freshOwners,
+    );
+    for (const user of ['logout', 'known-logout']) {
+      const freshAuth = await exportAccountAuth(
+        home,
+        tenant,
+        hp,
+        freshPairing,
+        user,
+        false,
+      );
+      await sender.receive('home', [freshAuth]);
+      assert(await freshAccounts.apply(sender, freshAuth));
     }
     const tenantPath = `tenants/${await keyFor(self)}/data.db`;
     const toDevice = new ToDeviceOperations(home, tenant, hp);
@@ -2839,6 +2970,22 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       journal,
       limits,
       async apply(stream) {
+        if (stream.stream.startsWith('authority:')) {
+          return await new AccountSnapshots(home, tenant, hp).applyFromFacade(
+            journal,
+            freshPairing,
+            stream,
+            (claim, input) =>
+              readBoundCredential(
+                homeSettings.config.store,
+                home,
+                freshPairing,
+                self,
+                claim,
+                input,
+              ),
+          );
+        }
         if (stream.stream.startsWith('room:')) {
           return await roomOwner.apply(journal, stream, freshPairing);
         }
@@ -3220,6 +3367,49 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       await inviteDisplay(),
       display,
       'receipt replay and ordinary retries cannot change the lifecycle display',
+    );
+    const logoutStream = 'authority:@logout:' + self;
+    const resultsFor = async function credentialResults(stream: string) {
+      return (await restoredReplayEntries(restored)).filter((entry) =>
+        entry.resource === stream
+      ).map(({ result }) => result);
+    };
+    await replay.changed();
+    for (const expected of ['applied', 'refused']) {
+      await reconciler.reconcile();
+      await reconciler.drain();
+      assert(
+        (await resultsFor(logoutStream)).some((result) =>
+          result?.disposition === expected
+        ),
+        'verified legacy revocations apply, while an unprovable grant is refused: ' +
+          expected,
+      );
+    }
+    assertEquals(
+      (await resultsFor(logoutStream)).find((result) =>
+        result?.disposition === 'refused'
+      )?.receipt,
+      { reason: 'revision not provable' },
+    );
+    assertEquals(
+      (await resultsFor(ordinaryAuthority.stream)).map((result) =>
+        result?.disposition
+      ),
+      ['known'],
+    );
+    await assertRejects(
+      () => lookupToken(tenant, logout),
+      MatrixError,
+      'session authority revoked',
+    );
+    assertEquals(await lookupToken(tenant, oldGrantToken), null);
+    assertEquals(
+      await (await home.tenant(self)).query(
+        'SELECT hash FROM session_authority WHERE hash=?',
+        [grantHash],
+      ),
+      [],
     );
   } finally {
     await transport?.close();

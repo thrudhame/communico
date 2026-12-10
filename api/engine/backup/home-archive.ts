@@ -27,6 +27,10 @@ import {
 } from '#engine/store/restore-archive.ts';
 import { keyFor } from '#engine/store/layout.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
+import {
+  type CredentialInput,
+  readArchivedCredential,
+} from '#engine/tenant/credential-replay.ts';
 import { archivedIngressRouting } from '#engine/tenant/todevice-routing.ts';
 import {
   auditFacadeArchive,
@@ -168,6 +172,39 @@ export async function readBoundMembership(
     archiveServer,
     function readMembershipFact(db, grant) {
       return readArchivedMembership(db, grant, kind, operation);
+    },
+  );
+}
+
+export async function readBoundCredential(
+  config: StoreConfig,
+  store: Store,
+  replacement: string,
+  server: string,
+  claim: ArchiveClaim,
+  input: CredentialInput,
+) {
+  return await readBoundArchiveOwner(
+    config,
+    store,
+    replacement,
+    server,
+    claim,
+    {
+      kind: 'tenants',
+      id: server,
+      path: 'tenants/' + await keyFor(server) + '/data.db',
+    },
+    function readCredential(db, grant) {
+      const { context, incarnation } = grant.body.transcript.body;
+      return readArchivedCredential(
+        db,
+        context.node,
+        incarnation,
+        input.table,
+        input.key,
+        input.localpart,
+      );
     },
   );
 }
