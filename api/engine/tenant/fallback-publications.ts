@@ -335,15 +335,28 @@ export async function importFallbackFact(
     return false;
   }
   if (owner.node !== 'home' || source !== owner.edgeNode) invalid();
-  if (fact.homeIncarnation !== owner.incarnation) return false;
+  return await retainFallbackUse(conn, localpart, fact) === 'applied';
+}
+
+/** Exact prior use is known only after matching the still-current owner spare.
+ * Retired authority has already been checked by the bound-archive reader. */
+export async function retainFallbackUse(
+  conn: Conn,
+  localpart: string,
+  fact: Extract<FallbackFact, { kind: 'used' }>,
+): Promise<'applied' | 'known' | 'terminal'> {
+  const owner = await tenantAuthority(conn);
+  if (owner?.node !== 'home' || fact.homeIncarnation !== owner.incarnation) {
+    return 'terminal';
+  }
   const creation = await registryDevice(conn, localpart, fact.deviceId);
   if (
     creation?.id !== fact.deviceIncarnation || creation.node !== 'home' ||
     creation.incarnation !== owner.incarnation ||
     !await deviceExists(conn, fact.deviceId, localpart)
-  ) return false;
+  ) return 'terminal';
   const device = await deviceById(conn, fact.deviceId, localpart);
-  if (!device) return false;
+  if (!device) return 'terminal';
   const identity = {
     localpart,
     deviceId: fact.deviceId,
@@ -354,13 +367,13 @@ export async function importFallbackFact(
     publication?.revision !== fact.revision ||
     publication.spare?.id !== fact.id ||
     digest(publication.spare) !== fact.hash
-  ) return false;
+  ) return 'terminal';
   const spare = await activeSpare(conn, identity);
-  if (!spare || digest(spare) !== fact.hash) return false;
+  if (!spare || digest(spare) !== fact.hash) return 'terminal';
   const changed = await conn.execute(
     'UPDATE fallback_keys SET used=1 WHERE localpart=? AND device_id=? AND generation=? AND algorithm=? AND used=0',
     [localpart, fact.deviceId, device.generation, algorithm],
   ) > 0;
   if (changed) await poolChanged(conn, identity);
-  return changed;
+  return changed ? 'applied' : 'known';
 }

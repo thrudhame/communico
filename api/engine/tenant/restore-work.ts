@@ -45,6 +45,7 @@ import { mediaIssuedBy } from '#engine/media.ts';
 import type { ArchiveFact } from '#engine/facade/restore-log.ts';
 import { archivedCredentialFacts } from '#engine/tenant/credential-replay.ts';
 import { keyConsumptionArchiveFact } from './key-consumption-replay.ts';
+import { archivedDeviceFacts } from './device-replay.ts';
 import {
   tenantProjectionSources,
   tenantSource,
@@ -67,9 +68,6 @@ export async function archivedTenantFacts(
   );
   for (
     const [table, family, subject] of [
-      ['device_operations', 'device', 'device_id'],
-      ['signing_operations', 'device', 'localpart'],
-      ['signature_operations', 'device', 'target_key'],
       [
         'to_device_operations',
         'todevice',
@@ -146,40 +144,10 @@ export async function archivedTenantFacts(
   for await (const row of scan(db, 'key_consumptions', '*')) {
     facts.push(keyConsumptionArchiveFact(tenant, row));
   }
-  for await (
-    const row of scan(db, 'fallback_use_intents', '*', 'edge_incarnation=?', [
-      incarnation,
-    ])
+  for (
+    const fact of await archivedDeviceFacts(db, tenant, source, incarnation)
   ) {
-    facts.push({
-      id: 'device:fallback-use:' + String(row.identity),
-      family: 'device',
-      resource: JSON.stringify([tenant, row.localpart]),
-      key: ['fallback_use_intents', String(row.identity)],
-      bytes: String(row.payload),
-    });
-  }
-  for await (
-    const row of scan(
-      db,
-      'device_stream_publications',
-      '*',
-      'source=? AND incarnation=?',
-      [source, incarnation],
-    )
-  ) {
-    facts.push({
-      id: 'device:wire:' +
-        JSON.stringify([tenant, row.localpart, row.stream_id]),
-      family: 'device',
-      resource: JSON.stringify([tenant, row.localpart]),
-      key: [
-        'device_stream_publications',
-        String(row.localpart),
-        String(row.stream_id),
-      ],
-      bytes: String(row.wire_json),
-    });
+    facts.push(fact);
   }
   return facts;
 }

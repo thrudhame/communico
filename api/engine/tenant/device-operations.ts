@@ -99,7 +99,7 @@ export async function importDeviceOperation(
   raw: unknown,
   expected: { source: string; incarnation: string; localpart: string },
   history?: KeyHistoryProof,
-): Promise<void> {
+): Promise<boolean> {
   const [tenant] = await conn.query('SELECT server_name FROM tenant');
   const operation = deviceOperationOf(raw, String(tenant.server_name));
   const identity = await tenantAuthority(conn);
@@ -129,7 +129,7 @@ export async function importDeviceOperation(
     [operation.deviceIncarnation, operation.localpart],
   );
   const historicalCreation = history
-    ? await history.retainCreation(conn, operation)
+    ? await history.checkedCreation(conn, operation)
     : undefined;
   const creation = historicalCreation
     ? {
@@ -166,9 +166,10 @@ export async function importDeviceOperation(
   );
   if (old) {
     if (old.payload_json !== encoded) collision();
-    return;
+    if (history) await history.retainCreation(conn, operation);
+    return false;
   }
-  if (operation.wire) {
+  if (operation.wire && !history?.archive) {
     await retainDeviceWire(
       conn,
       operation.localpart,
@@ -179,6 +180,7 @@ export async function importDeviceOperation(
       history ? { proof: history, operation } : undefined,
     );
   }
+  if (history) await history.retainCreation(conn, operation);
   await conn.execute(
     'INSERT INTO device_operations VALUES(?,?,?,?,?,?,?,?,?)',
     [
@@ -201,6 +203,7 @@ export async function importDeviceOperation(
       true,
     );
   }
+  return !local;
 }
 
 /** Source sequences order one incarnation's owner writes only. Registry

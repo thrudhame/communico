@@ -47,6 +47,7 @@ import {
 } from '#engine/tenant/credential-replay.ts';
 import { archivedIngressRouting } from '#engine/tenant/todevice-routing.ts';
 import { readArchivedKeyConsumption } from '#engine/tenant/key-consumption-replay.ts';
+import { readArchivedDevice } from '#engine/tenant/device-replay.ts';
 import {
   auditFacadeArchive,
   readFacadeArchiveBinding,
@@ -256,7 +257,7 @@ export async function readBoundDomain(
   );
 }
 
-export async function readBoundKeyConsumption(
+export async function readBoundDevice(
   config: StoreConfig,
   store: Store,
   replacement: string,
@@ -275,15 +276,17 @@ export async function readBoundKeyConsumption(
       id: server,
       path: 'tenants/' + await keyFor(server) + '/data.db',
     },
-    function readConsumption(db, grant) {
+    async function readDevice(db, grant) {
       const { context, incarnation } = grant.body.transcript.body;
-      return readArchivedKeyConsumption(
-        db,
-        server,
-        context.node,
-        incarnation,
-        locator,
-      );
+      return await (locator[0] === 'key_consumptions'
+        ? readArchivedKeyConsumption(
+          db,
+          server,
+          context.node,
+          incarnation,
+          locator,
+        )
+        : readArchivedDevice(db, context.node, incarnation, locator));
     },
   );
 }

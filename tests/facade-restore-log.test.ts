@@ -7,9 +7,9 @@ import {
   bindReplacementArchive,
   readBoundArchiveOwner,
   readBoundCredential,
+  readBoundDevice,
   readBoundDomain,
   readBoundIngressRouting,
-  readBoundKeyConsumption,
   readBoundMembership,
   readBoundToDevice,
 } from '#engine/backup/home-archive.ts';
@@ -138,6 +138,7 @@ import {
   LINK_SUPPORTED,
   LinkError,
   type LinkRecord,
+  RETAINED_DEVICE_CAPABILITY,
   RETAINED_DOMAIN_CAPABILITY,
   RETAINED_REPLAY_READERS,
   RETAINED_ROOM_CAPABILITY,
@@ -187,13 +188,27 @@ import {
 } from '#engine/server/remote-devices.ts';
 import { deviceDelta, remoteDeviceSnapshot } from '#engine/e2ee-remote.ts';
 import { publicSigning } from '#engine/e2ee-public-signing.ts';
+import { signingUpload } from '#engine/e2ee-signing.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
 import { inspectSnapshot } from '#engine/store/inspect.ts';
 import { keyFor } from '#engine/store/layout.ts';
 import { openTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
-import { deleteDevices, upsertDevice } from '#engine/tenant/devices.ts';
+import {
+  deleteDevices,
+  updateDeviceName,
+  upsertDevice,
+} from '#engine/tenant/devices.ts';
+import {
+  allocateDeviceWire,
+  retainDeviceWire,
+} from '#engine/tenant/device-stream.ts';
+import {
+  archivedDeviceEntryId,
+  readArchivedDevice,
+} from '#engine/tenant/device-replay.ts';
 import { archivedDeviceView } from '#engine/tenant/restore-work.ts';
+import { captureSignatureOperations } from '#engine/tenant/signature-operations.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
 import {
   keyConsumptionArchiveFact,
@@ -1960,6 +1975,34 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
   return boundArchiveReplay(true);
 });
 
+async function seedReceiptProbe(
+  journal: Journal,
+  stream: Pick<LinkRecord, 'source' | 'incarnation' | 'stream'>,
+  capability: Pick<LinkRecord, 'type' | 'version'>,
+  prefixSize: number,
+) {
+  // Independent test journals do not have independent tenant receipts. Move
+  // their synthetic inputs past the positions used by real replay records.
+  const prefix = [];
+  for (let i = 0; i < prefixSize; i++) {
+    prefix.push(
+      await journal.append('home', {
+        ...stream,
+        ...capability,
+        operationId: 'probe-prefix:' + canonicalJson([stream.stream, i]),
+        payload: null,
+      }),
+    );
+  }
+  if (!prefix.length) return;
+  await journal.receive(stream.source, prefix);
+  assert(
+    await journal.apply(stream.source, stream, function skipProbePrefix() {
+      return Promise.resolve(null);
+    }, prefix.at(-1)),
+  );
+}
+
 async function boundArchiveReplay(swappedReceipt: boolean) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const tls = await facadeTls();
@@ -2179,24 +2222,63 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     const sparePublicKey = b64encodeStd(
       await exportPublicKeyRaw(signer.publicKey),
     );
+    const homeDeviceKey = {
+      user_id: spareUser,
+      device_id: spareDevice,
+      algorithms: [],
+      signatures: {},
+      keys: { [signingKey]: sparePublicKey },
+    };
     await tenant.tx(function uploadHomeSpare(tx) {
       return tx.e2ee.upload(
         homeSpareIdentity,
         validateUpload(
           {
-            device_keys: {
-              user_id: spareUser,
-              device_id: spareDevice,
-              algorithms: [],
-              signatures: {},
-              keys: { [signingKey]: sparePublicKey },
-            },
+            device_keys: homeDeviceKey,
             fallback_keys: { [spareName]: spare },
           },
           spareUser,
           spareDevice,
           config().e2ee,
         ),
+      );
+    });
+    const selfSigner = await crypto.subtle.generateKey('Ed25519', true, [
+      'sign',
+      'verify',
+    ]);
+    assert('privateKey' in selfSigner);
+    const selfKey = b64encodeStd(
+      await exportPublicKeyRaw(selfSigner.publicKey),
+    );
+    const overlaySigner = 'ed25519:' + selfKey;
+    const master = {
+      user_id: spareUser,
+      usage: ['master'],
+      keys: { ['ed25519:' + sparePublicKey]: sparePublicKey },
+    };
+    const selfSigning = {
+      user_id: spareUser,
+      usage: ['self_signing'],
+      keys: { [overlaySigner]: selfKey },
+    };
+    await signJson(
+      selfSigning,
+      spareUser,
+      'ed25519:' + sparePublicKey,
+      signer.privateKey,
+    );
+    await tenant.tx(function installHomeSigningBasis(tx) {
+      return tx.crossSigning.upload(
+        'key-case',
+        spareUser,
+        signingUpload(
+          { master_key: master, self_signing_key: selfSigning },
+          spareUser,
+          config().e2ee,
+        ),
+        '{}',
+        false,
       );
     });
     const keyAccount = await exportAccountAuth(
@@ -2211,6 +2293,10 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     assert(await oldAccounts.apply(oldJournal, keyAccount));
     const keyExports = new DeviceOperations(home, tenant, hp);
     const oldKeys = new DeviceOperations(edge, oldTenant, fp, oldNode);
+    for (const record of await keyExports.bootstrap('key-case', retired)) {
+      await oldJournal.receive('home', [record]);
+      assert(await oldKeys.apply(oldJournal, record));
+    }
     const [oldSpare] =
       (await keyExports.exportChanges('key-case', retired, true))
         .filter(({ type }) => type === 'device-fallback');
@@ -2227,6 +2313,60 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     await fallbackJournal.receive('home', [oldSpare]);
     assert(await oldKeys.apply(fallbackJournal, oldSpare));
     const oldKeyDB = await edge.tenant(self);
+    const signedHomeKey = structuredClone(homeDeviceKey);
+    await signJson(
+      signedHomeKey,
+      spareUser,
+      overlaySigner,
+      selfSigner.privateKey,
+    );
+    assertEquals(
+      await oldTenant.tx(function uploadFacadeOverlay(tx) {
+        return tx.keySignatures.upload('key-case', spareUser, [{
+          user: spareUser,
+          id: spareDevice,
+          json: signedHomeKey,
+        }]);
+      }),
+      { failures: {} },
+    );
+    const [originalOverlay] = await oldKeyDB.tx(
+      function readFacadeOverlay(conn) {
+        return captureSignatureOperations(conn, 'key-case');
+      },
+    );
+    assert(
+      originalOverlay,
+      'the facade natively retained the verified signature',
+    );
+    const knownOverlayExports: string[] = [];
+    if (swappedReceipt) {
+      const nativeKeyJournal = new Journal(await home.server(), LINK_SUPPORTED);
+      for (const record of await oldKeys.exportSignatures('key-case')) {
+        await nativeKeyJournal.receive(slot, [record]);
+        assert(await keyExports.apply(nativeKeyJournal, record, retired));
+        knownOverlayExports.push(record.operationId);
+      }
+    }
+    // A home rename invalidates the facade's frozen signature-bearing delta.
+    // Ordinary import creates the reset; its exact old bytes are replay evidence.
+    await updateDeviceName(tenant, 'key-case', spareDevice, 'Home renamed');
+    for (
+      const record
+        of (await keyExports.exportChanges('key-case', retired, false))
+          .filter(({ type }) => type === 'device-operation')
+    ) {
+      await oldJournal.receive('home', [record]);
+      await oldKeys.apply(oldJournal, record);
+    }
+    const [originalReset] = await oldKeyDB.query(
+      "SELECT json_extract(payload,'$.wire.streamId') AS stream_id,payload FROM e2ee_changes WHERE localpart=? AND json_extract(payload,'$.kind')='semantic_reset' ORDER BY pos DESC LIMIT 1",
+      ['key-case'],
+    );
+    assert(
+      originalReset && typeof originalReset.stream_id === 'number',
+      'ordinary reconciliation must freeze a reset',
+    );
     const archivedSpare = () =>
       oldKeyDB.query(
         'SELECT confirmed,spare_json FROM fallback_publications WHERE localpart=? AND device_id=?',
@@ -2235,10 +2375,113 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     const [confirmedSpare] = await archivedSpare();
     assertEquals(confirmedSpare.confirmed, 1);
     assertEquals(JSON.parse(String(confirmedSpare.spare_json)).key, spare);
+    assertEquals(
+      await oldTenant.tx(function claimConfirmedHomeSpare(tx) {
+        return tx.e2ee.claim('key-case', spareDevice, spareAlgorithm);
+      }),
+      { [spareName]: spare },
+    );
+    if (swappedReceipt) {
+      assertEquals(
+        await tenant.tx(function claimAtHomeBeforeReplay(tx) {
+          return tx.e2ee.claim('key-case', spareDevice, spareAlgorithm);
+        }),
+        { [spareName]: spare },
+      );
+    }
     await oldKeyDB.tx(withholdRestoredFallbacks);
     assertEquals(await archivedSpare(), [{ ...confirmedSpare, confirmed: 0 }]);
+    const resetDevice = 'RESET-DEVICE';
+    await upsertDevice(oldTenant, 'key-case', resetDevice);
+    await deleteDevices(oldTenant, 'key-case', [resetDevice]);
+    await upsertDevice(tenant, 'key-case', resetDevice);
+    const resetIdentity = await deviceIdentity(tenant, 'key-case', resetDevice);
+    const resetKeys = {
+      ...homeDeviceKey,
+      device_id: resetDevice,
+      keys: { ['ed25519:' + resetDevice]: sparePublicKey },
+    };
+    await tenant.tx(function uploadReplacementResetTarget(tx) {
+      return tx.e2ee.upload(
+        resetIdentity,
+        validateUpload(
+          { device_keys: resetKeys },
+          spareUser,
+          resetDevice,
+          config().e2ee,
+        ),
+      );
+    });
+    // A new home creation becomes public under the original display ID. The
+    // old facade's frozen tombstone is now stale, so ordinary key import must
+    // keep it and freeze a reset instead of changing its original bytes.
+    const resetAuth = await exportAccountAuth(
+      home,
+      tenant,
+      hp,
+      retired,
+      'key-case',
+      false,
+    );
+    await oldJournal.receive('home', [resetAuth]);
+    assert(await oldAccounts.apply(oldJournal, resetAuth));
+    for (
+      const record
+        of (await keyExports.exportChanges('key-case', retired, false)).filter((
+          { type },
+        ) => type === 'device-operation')
+    ) {
+      await oldJournal.receive('home', [record]);
+      await oldKeys.apply(oldJournal, record);
+    }
+    const [tombstoneReset] = await oldKeyDB.query(
+      "SELECT json_extract(payload,'$.wire.streamId') AS stream_id,payload FROM e2ee_changes WHERE localpart=? AND json_extract(payload,'$.kind')='semantic_reset' ORDER BY pos DESC LIMIT 1",
+      ['key-case'],
+    );
+    assert(
+      tombstoneReset && typeof tombstoneReset.stream_id === 'number',
+      'ordinary reconciliation must freeze a reset',
+    );
+    const legacyDevice = 'LEGACY-SPARE';
+    await upsertDevice(oldTenant, 'key-case', legacyDevice);
+    const legacyIdentity = await deviceIdentity(
+      oldTenant,
+      'key-case',
+      legacyDevice,
+    );
+    const legacyKeys = ['first', 'second', 'last'];
+    for (const id of legacyKeys) {
+      await oldTenant.tx(function rotateLegacySpare(tx) {
+        return tx.e2ee.upload(
+          legacyIdentity,
+          validateUpload(
+            { fallback_keys: { ['curve25519:' + id]: wireKey(id) } },
+            spareUser,
+            legacyDevice,
+            config().e2ee,
+          ),
+        );
+      });
+      if (id === legacyKeys[swappedReceipt ? 1 : 0]) {
+        assertEquals(
+          await oldTenant.tx(function useLegacySpare(tx) {
+            return tx.e2ee.claim('key-case', legacyDevice, 'curve25519');
+          }),
+          { ['curve25519:' + id]: wireKey(id) },
+        );
+      }
+    }
+    const [legacyCreation] = await oldKeyDB.query(
+      "SELECT id FROM authority_facts WHERE localpart=? AND kind='device' AND json_extract(payload,'$.deviceId')=?",
+      ['key-case', legacyDevice],
+    );
+    assert(
+      legacyCreation,
+      'the legacy spare is scoped to its original device creation',
+    );
     for (const { deviceId, groups } of cohortCases) {
       await upsertDevice(oldTenant, 'key-case', deviceId);
+      await updateDeviceName(oldTenant, 'key-case', deviceId, 'Retained name');
       const device = await deviceIdentity(oldTenant, 'key-case', deviceId);
       for (const group of [...groups, 'd']) {
         await oldTenant.tx((tx) =>
@@ -2280,6 +2523,94 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
         );
       }
     }
+    const reused = 'REUSED-DEVICE';
+    await upsertDevice(oldTenant, 'key-case', reused);
+    const reusedIdentity = await deviceIdentity(oldTenant, 'key-case', reused);
+    const oldDeviceKey = {
+      user_id: spareUser,
+      device_id: reused,
+      algorithms: [],
+      keys: { ['ed25519:' + reused]: sparePublicKey },
+      signatures: {},
+    };
+    await oldTenant.tx(function retainOriginalPublicDeviceKey(tx) {
+      return tx.e2ee.upload(
+        reusedIdentity,
+        validateUpload(
+          { device_keys: oldDeviceKey },
+          spareUser,
+          reused,
+          config().e2ee,
+        ),
+      );
+    });
+    for (const name of ['A', 'B', 'A']) {
+      await updateDeviceName(oldTenant, 'key-case', reused, name);
+    }
+    const oldSnapshot = function snapshotAtOldOwner() {
+      return oldTenant.tx(function snapshotOriginalPublicDeviceView(tx) {
+        return tx.e2ee.snapshot('key-case', spareUser, config().e2ee);
+      });
+    };
+    const frozenSnapshot = await oldSnapshot();
+    assertEquals(await oldSnapshot(), frozenSnapshot);
+    const [archivedCheckpoint] = await oldKeyDB.query(
+      "SELECT stream_id,frontier_json,snapshot_json FROM device_stream_checkpoints WHERE localpart='key-case' AND stream_id=?",
+      [Number(frozenSnapshot.stream_id)],
+    );
+    assert(
+      archivedCheckpoint,
+      'the original owner freezes a complete checkpoint',
+    );
+    await deleteDevices(oldTenant, 'key-case', [reused]);
+    const archivedDeviceChanges = await oldKeyDB.query(
+      "SELECT payload FROM e2ee_changes WHERE localpart=? AND device_id=? AND json_type(payload,'$.operation')='object' ORDER BY pos",
+      ['key-case', reused],
+    );
+    assertEquals(
+      archivedDeviceChanges.map(({ payload }) => {
+        const { operation } = JSON.parse(String(payload));
+        return operation.value === null
+          ? 'deleted'
+          : operation.value.displayName;
+      }),
+      [null, null, 'A', 'B', 'A', 'deleted'],
+    );
+    const originalDeviceWire = archivedDeviceChanges.map(({ payload }) => ({
+      stream_id: Number(JSON.parse(String(payload)).wire.streamId),
+      payload,
+    }));
+    assertEquals(
+      new Set(originalDeviceWire.map(({ stream_id }) => stream_id)).size,
+      originalDeviceWire.length,
+    );
+    const metadataOnlyStream = await oldKeyDB.tx(
+      async function retainLegacyPublicationMetadata(conn) {
+        // The ordinary public-history exchange can retain a valid frontier edge
+        // without the original checkpoint or delta body.
+        const wire = await allocateDeviceWire(
+          conn,
+          'key-case',
+          originalDeviceWire.at(-1)!.stream_id,
+        );
+        assert(wire && wire !== 'held');
+        await retainDeviceWire(
+          conn,
+          'key-case',
+          canonicalJson([
+            'device-checkpoint',
+            slot,
+            oldNode.incarnation,
+            'key-case',
+            wire.streamId,
+          ]),
+          slot,
+          oldNode.incarnation,
+          wire,
+        );
+        return wire.streamId;
+      },
+    );
     const equalValueType = 'org.communico.restore.equal-value';
     const equalValueKey = JSON.stringify([
       'account-data',
@@ -2832,9 +3163,11 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     assert(original !== null);
     assertEquals(
       await edgeDB.query(
-        "SELECT operation_id FROM facade_records WHERE direction='out'",
+        "SELECT operation_id FROM facade_records WHERE direction='out' ORDER BY operation_id",
       ),
-      [{ operation_id: ordinaryAuthority.operationId }],
+      [ordinaryAuthority.operationId, ...knownOverlayExports].sort().map(
+        (operation_id) => ({ operation_id }),
+      ),
     );
     const mediaBody = 'original facade upload bytes';
     await Deno.mkdir(edgeSettings.config.media.root, { mode: 0o700 });
@@ -2932,6 +3265,10 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     for (const { deviceId } of cohortCases) {
       await upsertDevice(tenant, 'key-case', deviceId);
     }
+    await upsertDevice(tenant, 'key-case', reused);
+    await updateDeviceName(tenant, 'key-case', reused, 'Replacement');
+    const homeKeyDB = await home.tenant(self);
+    const replacementDevice = await deviceIdentity(tenant, 'key-case', reused);
     const node = await initializeNode(await fresh.server(), self, slot);
     const replacement = new Pairings(
       await fresh.server(),
@@ -2942,6 +3279,9 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     );
     const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
     const restored = await fresh.server();
+    const archivedDeviceEntries = (await restoredReplayEntries(restored))
+      .filter(({ family }) => family === 'device');
+    assert(archivedDeviceEntries.length > 0);
     const sender = new Journal(restored, readers);
     const limits = { maxBytes: 1024 * 1024, maxItems: 32 };
     const scopes = new DirectoryReplicas(restored, replacement, self, 'f2');
@@ -3013,7 +3353,14 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       freshOwners,
     );
     for (
-      const user of ['alice', 'domain', 'logout', 'known-logout', 'key-case']
+      const user of [
+        'alice',
+        'domain',
+        'logout',
+        'known-logout',
+        'key-case',
+        domainControls,
+      ]
     ) {
       const freshAuth = await exportAccountAuth(
         home,
@@ -3042,10 +3389,80 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       incarnation: node.incarnation,
       stream: 'domain:@' + domainControls + ':' + self,
     };
+    // These probes run before replay (one before the archive is bound), so
+    // reserve past the entire backup's potential retained record count.
+    const replayRecordCount = (await restoredReplayEntries(restored)).length;
+    await seedReceiptProbe(
+      domainProbe,
+      domainControlStream,
+      RETAINED_DOMAIN_CAPABILITY,
+      replayRecordCount,
+    );
     const archiveClaim: ArchiveClaim = {
       archive: (await describePayload(bundle, 'manifest.json')).sha256,
       retired,
       oldBinding: old.fingerprint,
+    };
+    const requireRefusedDeviceInput = async function applyChangedDeviceControl(
+      locator: string[],
+      alter: (
+        original: NonNullable<Awaited<ReturnType<typeof readArchivedDevice>>>,
+      ) => unknown,
+    ) {
+      const original = await readBoundDevice(
+        homeSettings.config.store,
+        home,
+        freshPairing,
+        self,
+        archiveClaim,
+        locator,
+      );
+      assert(original && 'localpart' in original);
+      const stream = {
+        source: slot,
+        incarnation: node.incarnation,
+        stream: 'devices:@' + original.localpart + ':' + self,
+      };
+      const id = archivedDeviceEntryId(self, locator);
+      const record = await domainProbe.append('home', {
+        ...stream,
+        ...RETAINED_DEVICE_CAPABILITY,
+        operationId: RESTORE_OPERATION_PREFIX + id,
+        payload: {
+          kind: 'retained-device-fact',
+          restore: {
+            id,
+            digest: createHash('sha256').update(original.bytes).digest('hex'),
+          },
+          claim: archiveClaim,
+          input: alter(original),
+        },
+      });
+      await domainProbe.receive(slot, [record]);
+      assert(
+        await deviceOwner.apply(
+          domainProbe,
+          stream,
+          freshPairing,
+          function readOriginalDevice(claim, key) {
+            return readBoundDevice(
+              homeSettings.config.store,
+              home,
+              freshPairing,
+              self,
+              claim,
+              key,
+            );
+          },
+        ),
+      );
+      assertEquals(
+        (await domainProbe.result(slot, 'in', stream, record))?.result,
+        {
+          disposition: 'refused',
+          receipt: { reason: 'archive device fact not proved' },
+        },
+      );
     };
     const domainCheck = async function applyDomainControl(
       operation: RegisterOperation,
@@ -3140,6 +3557,12 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       ...domainControlStream,
       stream: 'to-device:@' + domainControls + ':' + self,
     };
+    await seedReceiptProbe(
+      domainProbe,
+      probeStream,
+      RETAINED_TO_DEVICE_CAPABILITY,
+      replayRecordCount,
+    );
     const probeRoutes = await clientRouteIds(oldTenantDB, changedMessage);
     const originalRoute = (await restoredReplayEntries(restored)).find((
       { resource, locator },
@@ -4086,7 +4509,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
             stream,
             freshPairing,
             function readOldConsumption(claim, locator) {
-              return readBoundKeyConsumption(
+              return readBoundDevice(
                 homeSettings.config.store,
                 home,
                 freshPairing,
@@ -4211,6 +4634,15 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       'received directory is not applied readiness',
     );
     assert(await scopes.apply(sender, inventory));
+    const inactiveDeviceScope = 'auth:@' + domainControls + ':' + self;
+    const inactiveAuth = await sender.next('home', {
+      source: 'home',
+      incarnation: freshPairing,
+      stream: inactiveDeviceScope,
+    });
+    assert(inactiveAuth, 'the ordinary pull must receive the deactivation');
+    assert(await freshAccounts.apply(sender, inactiveAuth));
+    assertEquals(await scopes.scopeState(inactiveDeviceScope), 'ready');
     const membershipScope = 'membership:' + inviteTarget;
     assertEquals((await scopes.snapshot())?.cuts[membershipScope], 0);
     assertEquals(await scopes.scopeState(membershipScope), 'ready');
@@ -4764,7 +5196,245 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       display,
       'receipt replay and ordinary retries cannot change the lifecycle display',
     );
-    const completedDeviceFacts = await restoredReplayEntries(restored);
+    // This fixture drives hello explicitly. An ACK publishes the next entry
+    // on the same resource, but drain only joins work from the current pass.
+    let completedDeviceFacts = await restoredReplayEntries(restored);
+    for (const _entry of archivedDeviceEntries) {
+      if (!nextReplayBatch(completedDeviceFacts, 'device').length) break;
+      await reconciler.reconcile();
+      await reconciler.drain();
+      completedDeviceFacts = await restoredReplayEntries(restored);
+    }
+    const overlayResults = completedDeviceFacts.filter(({ locator }) =>
+      locator.key[0] === 'signature_operations' &&
+      locator.key[1] === originalOverlay.operationId
+    );
+    assertEquals(overlayResults.map(({ result }) => result), [{
+      disposition: swappedReceipt ? 'known' : 'applied',
+      receipt: { operationId: originalOverlay.operationId },
+    }], 'the original verified overlay must settle exactly once');
+    assertEquals(
+      await homeKeyDB.query(
+        'SELECT payload_json FROM signature_operations WHERE operation_id=?',
+        [originalOverlay.operationId],
+      ),
+      [{ payload_json: canonicalJson(originalOverlay) }],
+    );
+    const homePublicView = await tenant.tx(function queryRetainedOverlay(tx) {
+      return tx.e2ee.query(
+        'key-case',
+        [spareDevice],
+        spareUser,
+        spareUser,
+        config().e2ee.maxkeys,
+      );
+    });
+    assertEquals(homePublicView[spareDevice], {
+      ...signedHomeKey,
+      unsigned: { device_display_name: 'Home renamed' },
+    });
+    assertEquals(
+      await homeKeyDB.query(
+        'SELECT stream_id,payload FROM retained_device_deltas WHERE localpart=? AND stream_id=?',
+        ['key-case', Number(originalReset.stream_id)],
+      ),
+      [originalReset],
+      'the original overlay reset keeps its ID and body',
+    );
+    const archivedDeviceDots = archivedDeviceChanges.map(({ payload }) =>
+      JSON.parse(String(payload)).operation.operationId as string
+    );
+    assertEquals(
+      completedDeviceFacts.filter(({ locator }) =>
+        locator.key[0] === 'device_operations' &&
+        archivedDeviceDots.includes(locator.key[1])
+      ).map(({ locator, result }) => [locator.key[1], result?.disposition]),
+      archivedDeviceDots.map((dot) => [dot, 'applied']),
+      'the original creation, revisions and tombstone must settle in native order',
+    );
+    const [retainedDeviceKey] = await homeKeyDB.query(
+      'SELECT payload_json FROM device_operations WHERE operation_id=?',
+      [archivedDeviceDots[1]],
+    );
+    assertEquals(
+      JSON.parse(String(retainedDeviceKey.payload_json)).value.keys,
+      oldDeviceKey,
+    );
+    const originalWireIds = originalDeviceWire.map(({ stream_id }) =>
+      stream_id
+    );
+    assertEquals(
+      completedDeviceFacts.filter(({ locator }) =>
+        locator.key[0] === 'device_stream_publications' &&
+        originalWireIds.includes(Number(locator.key[2]))
+      ).map((
+        { locator, result },
+      ) => [Number(locator.key[2]), result?.disposition]),
+      originalWireIds.map((wire) => [wire, 'applied' as const]),
+      'each original device wire identity must settle in native order',
+    );
+    assertEquals(
+      (await homeKeyDB.query(
+        "SELECT stream_id,payload FROM retained_device_deltas WHERE localpart='key-case' ORDER BY stream_id",
+      )).filter(({ stream_id }) => originalWireIds.includes(Number(stream_id))),
+      originalDeviceWire,
+      'retained A -> B -> A and tombstone wire batches keep their exact IDs and bytes',
+    );
+    assertEquals(
+      await homeKeyDB.query(
+        'SELECT stream_id,payload FROM retained_device_deltas WHERE localpart=? AND stream_id=?',
+        ['key-case', Number(tombstoneReset.stream_id)],
+      ),
+      [tombstoneReset],
+      'the original reset must keep its stream ID and exact body',
+    );
+    assertEquals(
+      await homeKeyDB.query(
+        "SELECT stream_id,frontier_json,snapshot_json FROM device_stream_checkpoints WHERE localpart='key-case' AND stream_id=?",
+        [Number(frozenSnapshot.stream_id)],
+      ),
+      [archivedCheckpoint],
+      'an unchanged checkpoint keeps its original ID and complete response bytes',
+    );
+    const metadataResults = completedDeviceFacts.filter(({ locator }) =>
+      locator.key[0] === 'device_stream_publications' &&
+      Number(locator.key[2]) === metadataOnlyStream
+    );
+    assertEquals(metadataResults.map(({ result }) => result), [{
+      disposition: 'terminal',
+      receipt: { wire: 'unprovable', streamId: metadataOnlyStream },
+    }], 'metadata alone cannot manufacture an exact old body');
+    assertEquals(
+      await homeKeyDB.query(
+        'SELECT stream_id FROM device_stream_checkpoints WHERE localpart=? AND stream_id=?',
+        ['key-case', metadataOnlyStream],
+      ),
+      [],
+    );
+    assertEquals(
+      await deviceIdentity(tenant, 'key-case', reused),
+      replacementDevice,
+      'the archived tombstone cannot delete the replacement creation',
+    );
+    assertEquals(
+      await homeKeyDB.query(
+        'SELECT display_name FROM devices WHERE localpart=? AND device_id=?',
+        ['key-case', reused],
+      ),
+      [{ display_name: 'Replacement' }],
+    );
+    const fallbackUses = completedDeviceFacts.filter(({ locator }) =>
+      locator.key[0] === 'fallback_use_intents'
+    );
+    assertEquals(
+      completedDeviceFacts.filter(({ family }) => family === 'device')
+        .map(({ id }) => id),
+      archivedDeviceEntries.map(({ id }) => id),
+      'replay must preserve every inventoried device entry',
+    );
+    assertEquals(
+      completedDeviceFacts.filter(({ family, result }) =>
+        family === 'device' && (!result || result.disposition === 'waiting')
+      ),
+      [],
+      'all retained device entries must have a final result',
+    );
+    const inactiveDeviceResults = completedDeviceFacts.filter((
+      { family, resource },
+    ) =>
+      family === 'device' && resource === canonicalJson([self, domainControls])
+    );
+    assert(inactiveDeviceResults.length > 0);
+    for (const { result } of inactiveDeviceResults) {
+      assertEquals(result, {
+        disposition: 'terminal',
+        receipt: { reason: 'account inactive' },
+      });
+    }
+    const deviceProbeStream = {
+      source: slot,
+      incarnation: node.incarnation,
+      stream: 'devices:@key-case:' + self,
+    };
+    const { received: deviceCut } = await journal.heads(
+      slot,
+      'in',
+      deviceProbeStream,
+    );
+    await seedReceiptProbe(
+      domainProbe,
+      deviceProbeStream,
+      RETAINED_DEVICE_CAPABILITY,
+      deviceCut.sequence,
+    );
+    await requireRefusedDeviceInput([
+      'device_operations',
+      archivedDeviceDots[1],
+    ], function changeOriginalPublicKeyBytes(original) {
+      return { ...original, bytes: original.bytes + ' ' };
+    });
+    await requireRefusedDeviceInput([
+      'signature_operations',
+      originalOverlay.operationId,
+    ], function changeOriginalOverlayBytes(original) {
+      return { ...original, bytes: original.bytes + ' ' };
+    });
+    await requireRefusedDeviceInput([
+      'device_operations',
+      archivedDeviceDots[0],
+    ], function changeOriginalCreation(original) {
+      assert(original.kind === 'device-operation' && original.creation);
+      return {
+        ...original,
+        creation: { ...original.creation, id: legacyCreation.id },
+      };
+    });
+    assertEquals(fallbackUses.length, 1, 'the backup retains the original use');
+    assertEquals(
+      fallbackUses[0].result?.disposition,
+      swappedReceipt ? 'known' : 'applied',
+      'the home owner must settle the retained fallback use exactly',
+    );
+    assertEquals(
+      completedDeviceFacts.filter(({ locator }) =>
+        locator.key[0] === 'fallback-history' &&
+        locator.key[1] === legacyCreation.id
+      ).map(({ result }) => result),
+      [{
+        disposition: 'terminal',
+        receipt: { fallbackUse: 'unprovable' },
+      }],
+      'different legacy local claims both settle as unprovable',
+    );
+    const fallbackHistory = completedDeviceFacts.filter((
+      { locator, resource },
+    ) =>
+      locator.key[0] === 'fallback-history' &&
+      resource === canonicalJson([self, 'key-case'])
+    );
+    assertEquals(
+      fallbackHistory.map(({ result }) => result),
+      fallbackHistory.map(() => ({
+        disposition: 'terminal' as const,
+        receipt: { fallbackUse: 'unprovable' },
+      })),
+      'all legacy fallback histories for the active account are unprovable',
+    );
+    await upsertDevice(tenant, 'key-case', legacyDevice);
+    assertEquals(
+      await tenant.tx(function claimWithoutArchivedLegacySpare(tx) {
+        return tx.e2ee.claim('key-case', legacyDevice, 'curve25519');
+      }),
+      null,
+      'replay cannot make a legacy fallback key claimable',
+    );
+    assertEquals(
+      await (await home.tenant(self)).query(
+        'SELECT used FROM fallback_keys WHERE localpart=? AND device_id=? AND algorithm=?',
+        ['key-case', spareDevice, spareAlgorithm],
+      ),
+      [{ used: 1 }],
+    );
     assertEquals(
       await (await fresh.tenant(self)).query(
         'SELECT spare_json FROM fallback_publications WHERE localpart=? AND device_id=?',

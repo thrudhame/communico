@@ -41,6 +41,7 @@ import {
   DEVICE_CHECKPOINT_SQL,
   DEVICE_STREAM_SQL,
   DEVICE_WIRE_RANGE_SQL,
+  RETAINED_DEVICE_WIRE_SQL,
 } from '#engine/tenant/device-stream.ts';
 import { SIGNING_OPERATIONS_SQL } from '#engine/tenant/signing-operations.ts';
 import {
@@ -355,13 +356,14 @@ async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const tenantSchema: SchemaProvider = {
-  version: 57,
+  version: 58,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
     await db.exec(MEDIA_COPIES_SQL);
     await db.exec(MEDIA_WANTS_SQL);
     await db.exec(RETAINED_MEDIA_SQL);
+    await db.exec(RETAINED_DEVICE_WIRE_SQL);
     await db.exec(E2EE_SQL);
     await db.exec(RETAINED_KEY_CONSUMPTIONS_SQL);
     await db.exec(INBOX_SQL);
@@ -412,6 +414,7 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(DEVICE_WIRE_RANGE_SQL);
   },
   migrations: {
+    57: (conn) => conn.exec(RETAINED_DEVICE_WIRE_SQL),
     56: (conn) => conn.exec(RETAINED_MEDIA_SQL),
     55: (conn) => conn.exec(RETAINED_KEY_CONSUMPTIONS_SQL),
     54: (conn) => conn.exec(AUTHORITY_CREATION_EVIDENCE_SQL),

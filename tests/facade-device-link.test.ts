@@ -406,9 +406,10 @@ Deno.test('original wire publication: canonical hashes, original lanes, immutabl
       await edgeDb.query('SELECT * FROM device_stream_publications'),
       [],
     );
-    await edgeDb.tx((conn) =>
-      importDevicePublication(conn, operation, expected)
-    );
+    await edgeDb.tx(function importPublicationWithFullOwnerFact(conn) {
+      // Historical proof can supply the full original fact as the scope.
+      return importDevicePublication(conn, operation, operation);
+    });
     await assertRejects(
       () =>
         edgeDb.tx((conn) =>

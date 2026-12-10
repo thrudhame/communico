@@ -5,8 +5,8 @@ import { config, configuredTlsProfile } from '#engine/config.ts';
 import {
   proveRetainedMedia,
   readBoundCredential,
+  readBoundDevice,
   readBoundDomain,
-  readBoundKeyConsumption,
   readBoundMembership,
   readBoundToDevice,
 } from '#engine/backup/home-archive.ts';
@@ -444,8 +444,8 @@ export async function startHomeLinks(
               stream,
               id,
               restoreIngress &&
-                function readRetiredConsumption(claim, locator) {
-                  return readBoundKeyConsumption(
+                function readRetiredDevice(claim, locator) {
+                  return readBoundDevice(
                     config().store,
                     app.store,
                     id,

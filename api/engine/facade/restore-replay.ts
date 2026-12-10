@@ -25,6 +25,10 @@ import {
   readArchivedKeyConsumption,
 } from '#engine/tenant/key-consumption-replay.ts';
 import {
+  archivedDeviceEntryId,
+  readArchivedDevice,
+} from '#engine/tenant/device-replay.ts';
+import {
   credentialEntryId,
   type CredentialInput,
   readArchivedCredential,
@@ -311,7 +315,7 @@ async function publishDomain(
   });
 }
 
-async function publishKeyConsumption(
+async function publishDevice(
   db: Database,
   app: ReplayApp,
   identity: LogIdentity,
@@ -320,14 +324,15 @@ async function publishKeyConsumption(
   stillNegotiated: () => boolean,
 ) {
   const key = entry.locator.key;
-  if (key[0] !== 'key_consumptions') return false;
-  const suffix = '@' + key[1] + ':' + binding.server;
+  const consumption = key[0] === 'key_consumptions';
   if (
-    key.length !== 6 || entry.id !== keyConsumptionEntryId(binding.server, key)
+    entry.id !==
+      (consumption
+        ? keyConsumptionEntryId(binding.server, key)
+        : archivedDeviceEntryId(binding.server, key))
   ) {
-    throw new Error('retained key consumption locator differs');
+    throw new Error('retained device locator differs');
   }
-  await app.requireScope('auth:' + suffix, false);
   const { claim, original } = await readSourceArchiveOwner(
     db,
     app,
@@ -339,28 +344,33 @@ async function publishKeyConsumption(
       id: binding.server,
       path: 'tenants/' + await keyFor(binding.server) + '/data.db',
     },
-    function readConsumption(owner, grant) {
+    async function readDevice(owner, grant) {
       const { context, incarnation } = grant.body.transcript.body;
-      return readArchivedKeyConsumption(
-        owner,
-        binding.server,
-        context.node,
-        incarnation,
-        key,
-      );
+      return await (consumption
+        ? readArchivedKeyConsumption(
+          owner,
+          binding.server,
+          context.node,
+          incarnation,
+          key,
+        )
+        : readArchivedDevice(owner, context.node, incarnation, key));
     },
   );
   if (
     !original ||
     createHash('sha256').update(original.bytes).digest('hex') !== entry.digest
   ) {
-    throw new Error('retained key consumption bytes differ');
+    throw new Error('retained device bytes differ');
   }
+  const suffix = '@' + ('localpart' in original ? original.localpart : key[1]) +
+    ':' + binding.server;
+  await app.requireScope('auth:' + suffix, false);
   return await placeRetained(db, binding, stillNegotiated, {
     stream: 'devices:' + suffix,
     operationId: RESTORE_OPERATION_PREFIX + entry.id,
     payload: {
-      kind: 'retained-key-consumption',
+      kind: consumption ? 'retained-key-consumption' : 'retained-device-fact',
       restore: { id: entry.id, digest: entry.digest },
       claim,
       input: original,
@@ -912,7 +922,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       for (const [entry] of nextReplayBatch(entries, 'device')) {
         try {
           if (
-            await publishKeyConsumption(
+            await publishDevice(
               log,
               app,
               identity,
