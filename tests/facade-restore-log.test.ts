@@ -44,7 +44,11 @@ import { HomeEgress } from '#engine/facade/home-egress.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import { deferredResultTransition } from '#engine/facade/deferred-results.ts';
 import { DomainOperations } from '#engine/facade/domain.ts';
-import { registerOperations } from '#engine/facade/registers.ts';
+import { DomainHistoryProof } from '#engine/facade/domain-control.ts';
+import {
+  type RegisterOperation,
+  registerOperations,
+} from '#engine/facade/registers.ts';
 import {
   DirectoryReplicas,
   exportDirectoryReplica,
@@ -72,7 +76,11 @@ import {
   exportAccountAuth,
   exportSessionAuthority,
 } from '#engine/facade/accounts.ts';
-import { exportOwnerControl, OwnerControls } from '#engine/facade/ownership.ts';
+import {
+  exportOwnerControl,
+  type OwnerControl,
+  OwnerControls,
+} from '#engine/facade/ownership.ts';
 import { bindRole } from '#engine/facade/role.ts';
 import { ToDeviceOperations } from '#engine/facade/todevice.ts';
 import {
@@ -109,6 +117,7 @@ import {
   LINK_SUPPORTED,
   LinkError,
   type LinkRecord,
+  RETAINED_DOMAIN_CAPABILITY,
   RETAINED_REPLAY_READERS,
   RETAINED_ROOM_CAPABILITY,
 } from '#engine/facade/protocol.ts';
@@ -1973,6 +1982,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       await tx.users.insert('logout', 'Logout');
       await tx.users.insert('known-logout', 'Known logout');
       await tx.users.insert('domain', 'Domain');
+      await tx.users.insert('domain-controls', 'Domain verification');
     });
     for (const id of ['KEEP', 'DELETE', 'RECREATE']) {
       await upsertDevice(tenant, 'alice', id);
@@ -2148,6 +2158,54 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     );
     assertEquals(originalValue.payloadHash, homeValue.payloadHash);
     assert(originalValue.operationId !== homeValue.operationId);
+    const domainControls = 'domain-controls';
+    const domainControlTypes = [
+      'no-bound-archive',
+      'bytes',
+      'binding',
+      'race',
+      'inactive',
+    ];
+    const controlAuth = await exportAccountAuth(
+      home,
+      tenant,
+      hp,
+      retired,
+      domainControls,
+      false,
+    );
+    await oldJournal.receive('home', [controlAuth]);
+    assert(await oldAccounts.apply(oldJournal, controlAuth));
+    const domainControlFacts = new Map<string, RegisterOperation>();
+    const writeArchivedDomain = async function writeArchivedDomain(
+      type: string,
+    ) {
+      await oldTenant.tx(async function admitDomainControl(tx) {
+        await tx.accountData.put(
+          domainControls,
+          '',
+          'org.communico.restore.' + type,
+          '{"original":true}',
+          await tx.counters.nextStream(),
+        );
+      });
+      const [fact] = await (await edge.tenant(self)).tx((conn) =>
+        registerOperations(
+          conn,
+          JSON.stringify([
+            'account-data',
+            domainControls,
+            '',
+            'org.communico.restore.' + type,
+          ]),
+        )
+      );
+      assert(fact);
+      return fact;
+    };
+    for (const type of domainControlTypes) {
+      domainControlFacts.set(type, await writeArchivedDomain(type));
+    }
     const archivedRoom = await createRoom(
       edge,
       { creator: '@alice:' + self, preset: 'private_chat' },
@@ -2520,6 +2578,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     );
     await createBackup(edge, bundle, edgeSettings);
     await createBackup(edge, otherBundle, edgeSettings);
+    const afterCutDomain = await writeArchivedDomain('after-cut');
     await dropOperatorRoom({
       store: home,
       server: await home.server(),
@@ -2619,6 +2678,87 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     }
     const tenantPath = `tenants/${await keyFor(self)}/data.db`;
     const toDevice = new ToDeviceOperations(home, tenant, hp);
+    const db = await home.server();
+    const journal = new Journal(db, readers);
+    const domainOwner = new DomainOperations(home, tenant, hp);
+    // Exercise the home reader on a separate journal: these probes include a
+    // deliberately changed archive digest, which the real recovery log must
+    // not accept as a result for its immutable original entry.
+    const probeStore = await fixtureStore(settings('facade', 'domain-probe'));
+    const domainProbe = new Journal(await probeStore.server(), readers);
+    const domainControlStream = {
+      source: slot,
+      incarnation: node.incarnation,
+      stream: 'domain:@' + domainControls + ':' + self,
+    };
+    const archiveClaim: ArchiveClaim = {
+      archive: (await describePayload(bundle, 'manifest.json')).sha256,
+      retired,
+      oldBinding: old.fingerprint,
+    };
+    const domainCheck = async function applyDomainControl(
+      operation: RegisterOperation,
+      claim: ArchiveClaim,
+      onRead?: (original: RegisterOperation) => Promise<void>,
+    ) {
+      const record = await domainProbe.append('home', {
+        ...domainControlStream,
+        ...RETAINED_DOMAIN_CAPABILITY,
+        operationId: RESTORE_OPERATION_PREFIX + operation.operationId,
+        payload: {
+          kind: 'retained-domain',
+          restore: {
+            id: operation.operationId,
+            digest: createHash('sha256').update(canonicalJson(operation))
+              .digest('hex'),
+          },
+          claim,
+          operation,
+        },
+      });
+      await domainProbe.receive(slot, [record]);
+      assert(
+        await domainOwner.apply(
+          domainProbe,
+          domainControlStream,
+          freshPairing,
+          async function readArchiveControl(claim, operation) {
+            const original = await readBoundDomain(
+              homeSettings.config.store,
+              home,
+              freshPairing,
+              self,
+              claim,
+              operation,
+            );
+            if (original && onRead) await onRead(original);
+            return original;
+          },
+        ),
+      );
+      return (await domainProbe.result(slot, 'in', domainControlStream, record))
+        ?.result;
+    };
+    await exportAccountAuth(
+      home,
+      tenant,
+      hp,
+      freshPairing,
+      domainControls,
+      false,
+    );
+    const refusedArchiveDomain = {
+      disposition: 'refused',
+      receipt: { reason: 'domain archive fact differs' },
+    };
+    assertEquals(
+      await domainCheck(
+        domainControlFacts.get('no-bound-archive')!,
+        archiveClaim,
+      ),
+      refusedArchiveDomain,
+      'without a binding, verified replacement enrollment grants no archived domain authority',
+    );
     const digest = await bindReplacementArchive(
       bundle,
       homeSettings,
@@ -2645,7 +2785,92 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       Error,
       'replacement already has a bound archive',
     );
-    const db = await home.server();
+    const changedDomain = domainControlFacts.get('bytes')!;
+    const alteredPayload = '{"original":false}';
+    assertEquals(
+      await domainCheck({
+        ...changedDomain,
+        payload: alteredPayload,
+        payloadHash: createHash('sha256').update(alteredPayload).digest('hex'),
+      }, archiveClaim),
+      refusedArchiveDomain,
+      'identical domain identity with changed bytes must not be imported',
+    );
+    assertEquals(
+      await domainCheck(domainControlFacts.get('binding')!, {
+        ...archiveClaim,
+        oldBinding: 'c'.repeat(64),
+      }),
+      refusedArchiveDomain,
+      'the correct archive digest does not substitute for the old binding',
+    );
+    const race = domainControlFacts.get('race')!;
+    const domainDB = await home.tenant(self);
+    const raceFacts = () =>
+      domainDB.tx((conn) => registerOperations(conn, race.semanticKey));
+    assertEquals(await raceFacts(), []);
+    assertEquals(
+      await domainCheck(
+        race,
+        archiveClaim,
+        async function commitRace(original) {
+          assertEquals(original, race);
+          const view = {
+            kind: 'domain-history' as const,
+            server: self,
+            pairing: freshPairing,
+            grantRevision: (await replacement.active()).body.revision,
+            ownerRevision: 0,
+            localpart: domainControls,
+            source: slot,
+            incarnation: node.incarnation,
+            operation: original,
+          };
+          const permit = await DomainHistoryProof.verifyArchive(
+            view,
+            view,
+            () => Promise.resolve(original),
+          );
+          assert(permit);
+          await tenant.tx((tx) => tx.accountData.import(original, permit));
+          assertEquals(await raceFacts(), [race]);
+        },
+      ),
+      {
+        disposition: 'known',
+        receipt: {
+          operationId: race.operationId,
+          payloadHash: race.payloadHash,
+        },
+      },
+      'an exact home commit after archive comparison must be known at native apply',
+    );
+    assertEquals(await raceFacts(), [race]);
+    assertEquals(
+      await domainCheck(afterCutDomain, archiveClaim),
+      refusedArchiveDomain,
+      'a real old-node dot after the backup is not in the bound archive',
+    );
+    await tenant.tx((tx) => tx.users.deactivate(domainControls, self));
+    const inactive = domainControlFacts.get('inactive')!;
+    assertEquals(
+      await domainCheck(inactive, archiveClaim),
+      { disposition: 'terminal', receipt: { reason: 'account inactive' } },
+      'a formerly selected account cannot recover data after home deactivation',
+    );
+    assertEquals(
+      await domainDB.query(
+        'SELECT operation_id FROM domain_operations WHERE operation_id IN (?,?,?,?,?)',
+        [
+          ...domainControlTypes.slice(0, 3).map((type) =>
+            domainControlFacts.get(type)!.operationId
+          ),
+          afterCutDomain.operationId,
+          inactive.operationId,
+        ],
+      ),
+      [],
+    );
     assertEquals(
       await db.query(
         'SELECT replacement,archive,retired FROM facade_restore_bindings',
@@ -2683,7 +2908,6 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     assertEquals(await readProof(freshPairing, txnId), original);
     assertEquals(await readProof(freshPairing, 'absent-at-cut'), null);
     assertEquals(await readProof(retired, txnId), null);
-    const journal = new Journal(db, readers);
     const delivered: string[] = [];
     let loseChildReceipt = false;
     const openDrain = function openDrain(bound: boolean) {
@@ -3591,7 +3815,41 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
         await tx.counters.nextStream(),
       );
     });
-    await freshDomains.export('domain');
+    const ordinaryDomain = (await freshDomains.export('domain')).find(
+      (record) => record.type === 'domain-operation' && record.version === 1,
+    );
+    assert(ordinaryDomain);
+    const [ordinaryFact] = await (await fresh.tenant(self)).tx((conn) =>
+      registerOperations(
+        conn,
+        JSON.stringify([
+          'account-data',
+          'domain',
+          '',
+          unrelatedType,
+        ]),
+      )
+    );
+    const ordinaryDomainBody = {
+      kind: 'domain-operation',
+      server: self,
+      pairing: freshPairing,
+      grantRevision: (await replacement.active()).body.revision,
+      ownerRevision:
+        (freshControl.payload as { body: OwnerControl }).body.revision,
+      localpart: 'domain',
+      source: slot,
+      incarnation: node.incarnation,
+      operation: ordinaryFact,
+    };
+    assertEquals(
+      canonicalJson(ordinaryDomain.payload),
+      canonicalJson({
+        body: ordinaryDomainBody,
+        signature: await node.signer().sign(canonicalJson(ordinaryDomainBody)),
+      }),
+      'ordinary domain operations retain the v1 signed bytes',
+    );
     await reconciler.reconcile();
     await reconciler.drain();
     const domainKey = JSON.stringify([
