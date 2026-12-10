@@ -46,6 +46,17 @@ import {
 type Reader = Pick<Database, 'query'>;
 export type Counts = { notification_count: number; highlight_count: number };
 
+export async function roomProjectionRetired(
+  reader: Reader,
+  roomId: string,
+): Promise<boolean> {
+  const [held] = await reader.query(
+    'SELECT 1 FROM notification_retired_rooms WHERE room=?',
+    [roomId],
+  );
+  return held !== undefined;
+}
+
 /** The lifecycle owners retire the complete projection, not just its summaries.
  * Runs in their server transaction so replay cannot retain orphaned read facts. */
 export async function removeNotificationFacts(

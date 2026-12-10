@@ -634,7 +634,10 @@ export class Journal {
     return { ...heads, applied: cut };
   }
 
-  async matchStagedPrefix(conn: Conn, stage: StagedRecord): Promise<void> {
+  async matchStagedPrefix(
+    conn: Conn,
+    stage: StagedRecord<number | null>,
+  ): Promise<void> {
     requireStagedRecord(stage, this.db.path);
     const heads = await headsInTx(conn, stage.peer, 'in', stage.stream);
     if (stage.prefix[0].sequence !== heads.applied.sequence + 1) {
@@ -656,7 +659,7 @@ export class Journal {
 
   /** Scope owners may either authorize legacy work or settle an exact receipt. */
   applyStaged(
-    stage: StagedRecord,
+    stage: StagedRecord<number | null>,
     beforeMatch: ((conn: Conn) => Promise<void>) | undefined,
     settle: (conn: Conn, record: LinkRecord) => Promise<unknown>,
   ): Promise<boolean> {

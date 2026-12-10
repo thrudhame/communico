@@ -9,12 +9,13 @@ import { assertServerAllowed } from './acl.ts';
 import { roomCreateId } from './build.ts';
 import type { KeyResolver } from './deps.ts';
 import { registerCreatedRoom } from './hooks.ts';
-import { initializeRoom, openRoom, type Room } from './index.ts';
+import { initializeRoom, openRoom, type Room, type RoomTx } from './index.ts';
 import { afterRoomCommit, ingestInTx } from './ingest.ts';
 import {
   recordReplicaPhase,
   type ReplicaPhase,
   replicaPhaseDone,
+  type RoomReplicaAttempt,
   withRoomReplicaCommit,
 } from './replica-applications.ts';
 import {
@@ -248,6 +249,11 @@ export async function importReplicaGenesis(store: Store, input: {
   join: Pdu;
   admit?: () => void;
   phase?: ReplicaPhase;
+  retained?: {
+    attempt: RoomReplicaAttempt;
+    authorize(): Promise<void>;
+    finish(tx: RoomTx, known: boolean): Promise<void>;
+  };
 }): Promise<{ roomId: string; eventId: string }> {
   const verified = await verifySnapshot({
     ...input,
@@ -275,8 +281,9 @@ export async function importReplicaGenesis(store: Store, input: {
   await authorizeSnapshotEvent(join, input.roomVersion, verified);
   const room = await withRoomReplicaCommit(
     input.roomId,
-    input.phase?.attempt,
-    async () => {
+    input.retained?.attempt ?? input.phase?.attempt,
+    async function commitReplicaGenesis() {
+      await input.retained?.authorize();
       let existing;
       try {
         existing = await openRoom(store, input.roomId, { admit: input.admit });
@@ -292,6 +299,7 @@ export async function importReplicaGenesis(store: Store, input: {
               status?.standing !== 'accepted' || status.grounding !== 'grounded'
             ) return false;
           }
+          await input.retained?.finish(tx, true);
           await recordReplicaPhase(tx, input.phase);
           return true;
         });
@@ -328,12 +336,13 @@ export async function importReplicaGenesis(store: Store, input: {
             );
           }
         }
+        await input.retained?.finish(tx, false);
         await recordReplicaPhase(tx, input.phase);
       }, input.admit);
       await registerCreatedRoom(store, input.roomId);
       return await openRoom(store, input.roomId);
     },
   );
-  await afterRoomCommit(room, input.self);
+  if (!input.retained) await afterRoomCommit(room, input.self);
   return { roomId: input.roomId, eventId: admitted.eventId };
 }

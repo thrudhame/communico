@@ -1,3 +1,4 @@
+import { canonicalJson } from '#engine/canonical.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import {
@@ -24,11 +25,18 @@ CREATE TABLE replica_application_phases(
   UNIQUE(stage,ordinal)
 );`;
 
+export const REPLICA_RESULT_SQL =
+  'ALTER TABLE replica_applications ADD COLUMN result_json TEXT;';
+
 // A terminal row, unlike a grounded event or a partial log, proves that the
 // exact stage finished. The scope owner supplies the immutable stage key.
 class RoomReplicaReceipt {
   readonly #stage: string;
-  constructor(stage: string, readonly projection: CompletionCut) {
+  constructor(
+    stage: string,
+    readonly projection: CompletionCut,
+    readonly result?: unknown,
+  ) {
     this.#stage = stage;
     Object.freeze(this);
   }
@@ -88,7 +96,7 @@ function assertGeneration(
 
 async function application(conn: Conn, attempt: RoomReplicaAttempt) {
   const [held] = await conn.query(
-    'SELECT generation,through FROM replica_applications WHERE stage=?',
+    'SELECT generation,through,result_json FROM replica_applications WHERE stage=?',
     [attempt.stage],
   );
   const { generation } = await completionState(conn);
@@ -114,7 +122,13 @@ export function replicaApplications(conn: Conn, roomId: string) {
         through: Number(held.through),
       });
       await validateCompletionCut(conn, cut);
-      return new RoomReplicaReceipt(attempt.stage, cut);
+      return new RoomReplicaReceipt(
+        attempt.stage,
+        cut,
+        held.result_json === null
+          ? undefined
+          : JSON.parse(String(held.result_json)),
+      );
     },
     async has(attempt: RoomReplicaAttempt, phase: string): Promise<boolean> {
       const { held } = await application(conn, attempt);
@@ -131,13 +145,18 @@ export function replicaApplications(conn: Conn, roomId: string) {
         [attempt.stage, generation, phase, Number(tail?.ordinal ?? 0) + 1],
       );
     },
-    async finish(attempt: RoomReplicaAttempt): Promise<void> {
+    async finish(attempt: RoomReplicaAttempt, result?: unknown): Promise<void> {
       const { held } = await application(conn, attempt);
       if (held) return;
       const cut = await captureCompletionCut(conn, roomId);
       await conn.execute(
-        'INSERT INTO replica_applications(stage,generation,through) VALUES(?,?,?)',
-        [attempt.stage, cut.generation, cut.through],
+        'INSERT INTO replica_applications(stage,generation,through,result_json) VALUES(?,?,?,?)',
+        [
+          attempt.stage,
+          cut.generation,
+          cut.through,
+          result === undefined ? null : canonicalJson(result),
+        ],
       );
     },
   };

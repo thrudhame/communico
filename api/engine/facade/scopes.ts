@@ -24,6 +24,7 @@ import {
   type Stream,
 } from './protocol.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
+import type { ReplayResult } from './restore-log.ts';
 
 type ReplicaScope = {
   db: Database;
@@ -48,20 +49,24 @@ type ReplicaScope = {
   ready?(conn: Conn): Promise<boolean>;
 };
 
-type RoomScope = Omit<ReplicaScope, 'apply' | 'superseded'> & {
-  peer: string;
-  roomId: string;
-  withLifecycle<T>(operation: () => Promise<T>): Promise<T>;
-  readOwner(attempt?: RoomReplicaAttempt): Promise<{
-    generation: string | null;
-    receipt: RoomReplicaReceipt | null;
-  }>;
-  applyOwner(
-    admission: CurrentAdmission,
-    attempt: RoomReplicaAttempt,
-  ): Promise<RoomReplicaTerminal | undefined>;
-  projectOwner(receipt: RoomReplicaReceipt): Promise<void>;
-};
+type RoomScope =
+  & Omit<ReplicaScope, 'apply' | 'superseded' | 'after' | 'cut'>
+  & {
+    after: number | null;
+    cut: number | null;
+    peer: string;
+    roomId: string;
+    withLifecycle<T>(operation: () => Promise<T>): Promise<T>;
+    readOwner(attempt?: RoomReplicaAttempt): Promise<{
+      generation: string | null;
+      receipt: RoomReplicaReceipt | null;
+    }>;
+    applyOwner(
+      admission: CurrentAdmission,
+      attempt: RoomReplicaAttempt,
+    ): Promise<RoomReplicaTerminal | { refusal: ReplayResult } | undefined>;
+    projectOwner(receipt: RoomReplicaReceipt): Promise<void>;
+  };
 
 function roomPlacement(options: RoomScope) {
   const { source, incarnation, stream, hash, sequence } = options.record;
@@ -111,7 +116,7 @@ class CurrentAdmission {
 }
 export type { CurrentAdmission };
 
-class StagedRecord {
+class StagedRecord<CutValue extends number | null = number> {
   readonly #path: string;
   readonly prefix: readonly Readonly<Cut>[];
   readonly stream: Readonly<Stream>;
@@ -120,8 +125,8 @@ class StagedRecord {
     readonly peer: string,
     stream: Stream,
     prefix: readonly LinkRecord[],
-    readonly after: number,
-    readonly cut: number,
+    readonly after: CutValue,
+    readonly cut: CutValue,
   ) {
     this.#path = path;
     this.stream = Object.freeze({
@@ -134,7 +139,7 @@ class StagedRecord {
     }));
     Object.freeze(this);
   }
-  static belongsTo(stage: StagedRecord, path: string): boolean {
+  static belongsTo(stage: StagedRecord<number | null>, path: string): boolean {
     return typeof stage === 'object' && stage !== null && #path in stage &&
       stage.#path === path;
   }
@@ -144,14 +149,20 @@ class StagedRecord {
 }
 export type { StagedRecord };
 
-export function requireStagedRecord(stage: StagedRecord, path: string): void {
+export function requireStagedRecord(
+  stage: StagedRecord<number | null>,
+  path: string,
+): void {
   if (!StagedRecord.belongsTo(stage, path)) {
     throw new LinkError('LINK_DIVERGED', 'missing validated replica stage');
   }
 }
 
-async function prepareReplicaStage(
-  options: ReplicaScope | ApplyTenantPrefix | RoomScope,
+async function prepareReplicaStage<CutValue extends number | null>(
+  options: (ReplicaScope | ApplyTenantPrefix | RoomScope) & {
+    after: CutValue;
+    cut: CutValue;
+  },
   room?: { held: RoomStage | null; generation: string | null },
 ) {
   const { db, stream, record, scope, after, cut } = options;
@@ -205,7 +216,7 @@ async function prepareReplicaStage(
       [binding.id, scope],
     );
     if (
-      (prior ? Number(prior.source_cut) : 0) !== after ||
+      (after !== null && (prior ? Number(prior.source_cut) : 0) !== after) ||
       (prior?.pending_hash && prior.pending_hash !== record.hash)
     ) {
       throw new LinkError(
@@ -241,14 +252,21 @@ async function prepareReplicaStage(
       throw new LinkError('LINK_DIVERGED', 'replica stage identity changed');
     }
     await conn.execute(
-      'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash,pending_stage) VALUES(?,?,?,0,?,?) ON CONFLICT(incarnation,scope) DO UPDATE SET ready=0,pending_hash=excluded.pending_hash,pending_stage=excluded.pending_stage WHERE ' +
+      'INSERT INTO facade_scopes(incarnation,scope,source_cut,ready,pending_hash,pending_stage) VALUES(?,?,?,0,?,?) ON CONFLICT(incarnation,scope) DO UPDATE SET ready=CASE WHEN ? THEN facade_scopes.ready ELSE 0 END,pending_hash=excluded.pending_hash,pending_stage=excluded.pending_stage WHERE ' +
         changedColumns(
           'facade_scopes',
           'ready',
           'pending_hash',
           'pending_stage',
         ),
-      [binding.id, scope, after, record.hash, encoded],
+      [
+        binding.id,
+        scope,
+        after ?? 0,
+        record.hash,
+        encoded,
+        after === null ? 1 : 0,
+      ],
     );
     return exact;
   });
@@ -437,7 +455,8 @@ async function readRoomStage(options: RoomScope): Promise<RoomStage | null> {
   if (row?.pending_stage == null) return null;
   const stage: RoomStage = JSON.parse(String(row.pending_stage));
   if (
-    stage.pairing !== pairing || stage.after !== Number(row.source_cut) ||
+    stage.pairing !== pairing ||
+    (stage.after !== null && stage.after !== Number(row.source_cut)) ||
     stage.hash !== row.pending_hash || stage.stream !== options.stream.stream ||
     Object.entries(roomPlacement(options)).some(
       function placementChanged([key, value]) {
@@ -503,7 +522,29 @@ async function finishRoomStage(
       'room owner receipt differs from staged record',
     );
   }
+  if (identity.after === null && receipt.result === undefined) {
+    throw new Error('E_RETAINED_ROOM_RESULT_MISSING');
+  }
   await options.projectOwner(receipt);
+  return await settleRoomStage(options, identity, receipt.result);
+}
+
+async function settleRoomStage(
+  options: RoomScope,
+  identity: RoomStage,
+  result: unknown,
+) {
+  return await withRoomLock(options.roomId, function settlePendingRoomStage() {
+    return writeRoomStageResult(options, identity, result);
+  });
+}
+
+async function writeRoomStageResult(
+  options: RoomScope,
+  identity: RoomStage,
+  result: unknown,
+) {
+  const encoded = canonicalJson(identity);
   const stage = new StagedRecord(
     options.db.path,
     identity.peer,
@@ -512,29 +553,50 @@ async function finishRoomStage(
     identity.after,
     identity.cut,
   );
-  return await withRoomLock(options.roomId, () =>
-    options.journal.applyStaged(
-      stage,
-      undefined,
-      async function finishCommittedRoom(conn) {
-        const ready = await roomStageReady(conn, options, identity);
-        await clearRoomStage(conn, identity, encoded, ready);
-        return { roomId: identity.roomId, cut: identity.cut };
-      },
-    ));
+  return await options.journal.applyStaged(
+    stage,
+    undefined,
+    async function finishCommittedRoom(conn) {
+      const ready = identity.after === null
+        ? null
+        : await roomStageReady(conn, options, identity);
+      await clearRoomStage(conn, identity, encoded, ready);
+      return identity.after === null
+        ? result
+        : { roomId: identity.roomId, cut: identity.cut };
+    },
+  );
+}
+
+async function settleRoomRefusal(
+  options: RoomScope,
+  identity: RoomStage,
+  attempt: RoomReplicaAttempt,
+  refusal: ReplayResult,
+): Promise<boolean> {
+  const settled = await withRoomLock(
+    options.roomId,
+    async function preferNativeRoomResult() {
+      if (await attempt.readTerminal?.()) return false;
+      const { receipt } = await options.readOwner(attempt);
+      return receipt ?? await writeRoomStageResult(options, identity, refusal);
+    },
+  );
+  if (typeof settled === 'boolean') return settled;
+  return await finishRoomStage(options, identity, settled);
 }
 
 async function clearRoomStage(
   conn: Conn,
   identity: RoomStage,
   encoded: string,
-  ready: boolean,
+  ready: boolean | null,
 ): Promise<void> {
   const changed = await conn.execute(
-    'UPDATE facade_scopes SET source_cut=?,ready=?,pending_hash=NULL,pending_stage=NULL WHERE incarnation=? AND scope=? AND source_cut=? AND pending_hash=? AND pending_stage=?',
+    'UPDATE facade_scopes SET source_cut=COALESCE(?,source_cut),ready=COALESCE(?,ready),pending_hash=NULL,pending_stage=NULL WHERE incarnation=? AND scope=? AND source_cut=COALESCE(?,source_cut) AND pending_hash=? AND pending_stage=?',
     [
       identity.cut,
-      ready ? 1 : 0,
+      ready === null ? null : ready ? 1 : 0,
       identity.pairing,
       identity.stream,
       identity.after,
@@ -572,11 +634,16 @@ export async function settleDroppedRoomStages(conn: Conn, roomId: string) {
       identity.peer,
       identity,
       identity,
-      {
-        roomId,
-        cut: identity.cut,
-        disposition: 'room-dropped',
-      },
+      identity.after === null
+        ? {
+          disposition: 'terminal',
+          receipt: { roomId, reason: 'room-dropped' },
+        }
+        : {
+          roomId,
+          cut: identity.cut,
+          disposition: 'room-dropped',
+        },
     );
   }
 }
@@ -625,7 +692,16 @@ export async function applyExactRoomScope(
       generation: identity.generation,
       readTerminal,
     });
-    if (await options.applyOwner(prepared.admission, attempt)) return false;
+    const outcome = await options.applyOwner(prepared.admission, attempt);
+    if (outcome && 'refusal' in outcome) {
+      return await settleRoomRefusal(
+        options,
+        identity,
+        attempt,
+        outcome.refusal,
+      );
+    }
+    if (outcome) return false;
     const { receipt } = await options.readOwner(attempt);
     if (!receipt) throw new Error('E_REPLICA_ROOM_RECEIPT_MISSING');
     return await finishRoomStage(options, identity, receipt);

@@ -34,6 +34,7 @@ export type ReplayResult = {
 
 export type ReplayEntry = {
   id: string;
+  unit?: string;
   family: ReplayFamily;
   resource: string;
   dependencies: readonly string[];
@@ -46,6 +47,7 @@ export type ArchiveInput = Omit<ReplayEntry, 'result'> & {
     owner: string;
     key: readonly string[];
     files: readonly string[];
+    unit?: string;
   };
   digest: string;
 };
@@ -57,6 +59,7 @@ export type ArchiveFact = {
   key: readonly string[];
   bytes: string;
   dependencies?: readonly string[];
+  unit?: string;
   files?: readonly string[];
 };
 
@@ -67,12 +70,14 @@ export function archiveInput(
 ): ArchiveInput {
   return {
     id: fact.id,
+    ...(fact.unit === undefined ? {} : { unit: fact.unit }),
     family: fact.family,
     resource: fact.resource,
     locator: {
       archive,
       owner,
       key: fact.key,
+      ...(fact.unit === undefined ? {} : { unit: fact.unit }),
       files: [
         ...new Set([
           owner,
@@ -160,11 +165,13 @@ export async function restoredReplayEntries(
 ): Promise<StoredReplayEntry[]> {
   const result = [];
   for await (const row of scan(db, 'facade_restore_entries', '*')) {
+    const locator = JSON.parse(String(row.locator_json));
     result.push({
       id: String(row.id),
+      ...(locator.unit === undefined ? {} : { unit: locator.unit }),
       family: row.family as ReplayFamily,
       resource: String(row.resource),
-      locator: JSON.parse(String(row.locator_json)),
+      locator,
       digest: String(row.digest),
       dependencies: JSON.parse(String(row.dependencies_json)),
       result: row.result_json === null
@@ -267,10 +274,46 @@ export async function recordRestoreAck(
       400,
     );
   }
-  await recordRestoreResult(conn, { id, digest }, {
-    disposition,
-    receipt: result.receipt,
-  });
+  const final: ReplayResult = { disposition, receipt: result.receipt };
+  const [head] = await conn.query(
+    'SELECT locator_json FROM facade_restore_entries WHERE id=? AND digest=?',
+    [id, digest],
+  );
+  const unit = head && JSON.parse(String(head.locator_json)).unit;
+  if (unit === undefined && key.members === undefined) {
+    return await recordRestoreResult(conn, { id, digest }, final);
+  }
+  await recordRestoreUnitAck(conn, id, digest, unit, key.members, final);
+}
+
+async function recordRestoreUnitAck(
+  conn: Conn,
+  id: string,
+  digest: string,
+  unit: unknown,
+  members: unknown,
+  final: ReplayResult,
+): Promise<void> {
+  if (unit !== id || !Array.isArray(members)) {
+    throw new LinkError(
+      'LINK_BAD_RECORD',
+      'restore unit identity differs',
+      400,
+    );
+  }
+  const rows = await conn.query(
+    "SELECT id,digest FROM facade_restore_entries WHERE json_extract(locator_json,'$.unit')=? ORDER BY ordinal",
+    [id],
+  );
+  const expected = rows.map((row) => ({
+    id: String(row.id),
+    digest: String(row.digest),
+  }));
+  if (
+    expected[0]?.id !== id || expected[0]?.digest !== digest ||
+    canonicalJson(expected) !== canonicalJson(members)
+  ) throw new LinkError('LINK_BAD_RECORD', 'restore unit members differ', 400);
+  for (const ref of expected) await recordRestoreResult(conn, ref, final);
 }
 
 export async function restoreLogIdentity(
@@ -289,22 +332,39 @@ export async function restoreLogIdentity(
 }
 
 // Input is the immutable prefix in original owner order.
-export function nextReplayBatch(
-  log: readonly ReplayEntry[],
+export function nextReplayBatch<T extends ReplayEntry>(
+  log: readonly T[],
   family: ReplayFamily,
-): ReplayEntry[] {
+): T[][] {
   const unresolved = log.filter((entry) =>
     entry.result === null || entry.result.disposition === 'waiting'
   );
   const pending = new Set(unresolved.map((entry) => entry.id));
   const heldResources = new Set<string>();
-  const batch: ReplayEntry[] = [];
+  const batch: T[][] = [];
+  const grouped = new Map<string, T[]>();
+  for (const entry of log) {
+    if (entry.unit === undefined) continue;
+    const members = grouped.get(entry.unit) ?? [];
+    if (!members.length) grouped.set(entry.unit, members);
+    members.push(entry);
+  }
   for (const entry of unresolved) {
     if (entry.family !== family || heldResources.has(entry.resource)) continue;
     heldResources.add(entry.resource);
-    if (!entry.dependencies.some((dependency) => pending.has(dependency))) {
-      batch.push(entry);
+    const unit = entry.unit === undefined ? [entry] : grouped.get(entry.unit)!;
+    const together = new Set(unit.map((member) => member.id));
+    if (
+      unit.some((member) =>
+        member.family !== family || member.resource !== entry.resource ||
+        !pending.has(member.id) || member.dependencies.some((dependency) =>
+          pending.has(dependency) && !together.has(dependency)
+        )
+      )
+    ) {
+      continue;
     }
+    batch.push(unit);
   }
   return batch;
 }

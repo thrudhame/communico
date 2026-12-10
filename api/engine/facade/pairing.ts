@@ -81,6 +81,7 @@ type Entry = {
   grant: Grant | null;
   receipt: Receipt | null;
   revocation: Revocation | null;
+  retiredAt: number | null;
   revision: number;
 };
 
@@ -316,6 +317,7 @@ function entryFromRow(row: Record<string, unknown>): Entry {
     grant: parsed<Grant>(row.grant_json),
     receipt: parsed<Receipt>(row.receipt_json),
     revocation: parsed<Revocation>(row.revocation_json),
+    retiredAt: row.retired_ms == null ? null : integer(Number(row.retired_ms)),
   };
 }
 
@@ -756,6 +758,25 @@ export class Pairings {
       retired: prior.id,
       fingerprint: hash(grant),
       replacement,
+    };
+  }
+
+  /** A signed fact can use its old key without a home-bound archive. */
+  async retiredReplayKey(
+    conn: Conn,
+    retired: string,
+    fingerprint: string,
+    replacement: string,
+  ) {
+    const prior = await entry(conn, retired);
+    if (
+      !prior.grant || hash(prior.grant) !== fingerprint ||
+      prior.retiredAt === null
+    ) refused('retained grant differs');
+    await this.checkArchiveReplacement(conn, prior.grant, replacement);
+    return {
+      ...prior.grant.body.transcript.body.key,
+      retiredAt: prior.retiredAt,
     };
   }
 

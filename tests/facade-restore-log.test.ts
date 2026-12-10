@@ -13,10 +13,25 @@ import { assertRestoreReport } from '#engine/backup/report.ts';
 import { type LoadedConfig, loadedConfig } from '#engine/config.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { archivedFacadeBinding, Pairings } from '#engine/facade/pairing.ts';
+import {
+  FacadeKeys,
+  homeVerificationKeys,
+  publishKeyDocument,
+} from '#engine/facade/control.ts';
 import { Mailbox } from '#engine/facade/mailbox.ts';
 import { HomeIngress } from '#engine/facade/drain.ts';
 import { Journal } from '#engine/facade/journal.ts';
-import { DirectoryReplicas } from '#engine/facade/directory.ts';
+import {
+  DirectoryReplicas,
+  exportDirectoryReplica,
+} from '#engine/facade/directory.ts';
+import { exportRoomReplica, RoomReplicas } from '#engine/facade/replication.ts';
+import { setRoomHooks } from '#engine/room/hooks.ts';
+import { serverRoomHooks } from '#engine/server/startup.ts';
+import {
+  MembershipOperations,
+  startMembershipExports,
+} from '#engine/facade/membership.ts';
 import { startRestoreReplay } from '#engine/facade/restore-replay.ts';
 import { enrollLink, linkHandler } from '#engine/facade/link.ts';
 import { openJournalClient } from '#engine/facade/client.ts';
@@ -31,11 +46,16 @@ import { exportOwnerControl, OwnerControls } from '#engine/facade/ownership.ts';
 import { bindRole } from '#engine/facade/role.ts';
 import { ToDeviceOperations } from '#engine/facade/todevice.ts';
 import { keyStore } from '#engine/federation/keys.ts';
+import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import { eduEnvelope } from '#engine/federation/peer-json.ts';
 import { captureRequestEvidence } from '#engine/federation/request-evidence.ts';
 import { requestCanonical } from '#engine/federation/request-signature.ts';
 import { readArchivedIngress } from '#engine/server/restore-work.ts';
-import { signJson } from '#engine/signing-primitives.js';
+import {
+  importPublicKeyFromRaw,
+  matrixBase64,
+  signJson,
+} from '#engine/signing-primitives.js';
 import { directOnly, makeDoc } from './federation/doc-helper.ts';
 import {
   fakeFetcher,
@@ -58,7 +78,14 @@ import {
   retainedArchiveFiles,
 } from '#engine/facade/restore-log.ts';
 import { createRoom } from '#engine/room/create.ts';
+import { sendLocal } from '#engine/room/ingest.ts';
+import { openRoom } from '#engine/room/index.ts';
+import { dropOperatorRoom } from '#engine/room/operator.ts';
+import { exportReplicaRoom } from '#engine/room/replica-export.ts';
+import { importReplicaRoom } from '#engine/room/replica-import.ts';
 import { roomSchema } from '#engine/room/schema.ts';
+import { verifySnapshot } from '#engine/room/snapshot.ts';
+import { stageSnapshotEvidence } from '#engine/room/snapshot-install.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
 import { inspectSnapshot } from '#engine/store/inspect.ts';
@@ -197,9 +224,112 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       oldJournal,
       auth,
     );
+    const archivedRoom = await createRoom(
+      edge,
+      { creator: '@alice:' + self, preset: 'private_chat' },
+      oldTenant.signer(),
+    );
     const origin = await makeRemoteServer('original.test');
     const txnId = 'admitted-not-exported';
     const edgeDB = await edge.server();
+    const oldPublicKey = await importPublicKeyFromRaw(
+      matrixBase64(oldNode.publicKey, 32),
+    );
+    const homeRoomKeys = keyStore(await home.server(), {
+      signer: tenant.signer(),
+    });
+    const oldRoomKeys = productionKeyResolver({
+      getVerifyKey: async function fixtureRoomKey(
+        server,
+        keyId,
+        floor,
+        purpose,
+        options,
+      ) {
+        if (server !== self || keyId !== oldNode.keyId) {
+          return await homeRoomKeys.getVerifyKey(
+            server,
+            keyId,
+            floor,
+            purpose,
+            options,
+          );
+        }
+        return oldPublicKey;
+      },
+    });
+    const archiveRoomAlsoKnownAtHome =
+      async function archiveRoomAlsoKnownAtHome() {
+        const { roomId } = await createRoom(
+          edge,
+          { creator: '@alice:' + self, preset: 'private_chat' },
+          oldTenant.signer(),
+        );
+        const manifest = await exportReplicaRoom(
+          await openRoom(edge, roomId),
+          self,
+          0,
+          false,
+        );
+        await importReplicaRoom(home, manifest, { self, keys: oldRoomKeys });
+        return roomId;
+      };
+    const knownRoomId = await archiveRoomAlsoKnownAtHome();
+    const droppedRoomId = await archiveRoomAlsoKnownAtHome();
+    const originalKnownRoom = await openRoom(edge, knownRoomId);
+    const alice = '@alice:' + self;
+    const closureParent = await sendLocal(originalKnownRoom, {
+      type: 'm.room.topic',
+      state_key: '',
+      sender: alice,
+      content: { topic: 'retained history only' },
+    }, tenant.signer());
+    const evidenceChild = await sendLocal(originalKnownRoom, {
+      type: 'm.room.message',
+      sender: alice,
+      content: { msgtype: 'm.text', body: 'retained live child' },
+    }, oldTenant.signer());
+    const closureManifest = await exportReplicaRoom(
+      originalKnownRoom,
+      self,
+      0,
+      false,
+    );
+    const opening = closureManifest.stays[0].opening.createId;
+    const verifiedChild = await verifySnapshot({
+      self,
+      resident: self,
+      keys: oldRoomKeys,
+      roomId: knownRoomId,
+      roomVersion: closureManifest.roomVersion,
+      state: closureManifest.events.filter((event) =>
+        event.event_id === opening
+      ),
+      authChain: closureManifest.events.filter((event) =>
+        event.event_id !== opening && event.event_id !== closureParent.eventId
+      ),
+    });
+    const retirementCut = Date.now();
+    const afterRetirement = await sendLocal(originalKnownRoom, {
+      type: 'm.room.message',
+      sender: alice,
+      origin_server_ts: retirementCut + 1,
+      content: { msgtype: 'm.text', body: 'outside original key validity' },
+    }, oldTenant.signer());
+    const evidenceHome = await openRoom(home, knownRoomId);
+    await evidenceHome.tx((tx) =>
+      stageSnapshotEvidence(tx, verifiedChild, opening)
+    );
+    assertEquals(
+      await evidenceHome.tx((tx) => tx.events.get(closureParent.eventId)),
+      null,
+    );
+    assertEquals(
+      (await evidenceHome.tx((tx) =>
+        tx.events.getStatus(evidenceChild.eventId)
+      ))?.grounding,
+      'evidence',
+    );
     const signedEvidence = async function signedEvidence(
       id: string,
       edus: unknown[],
@@ -372,9 +502,15 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     );
     await createBackup(edge, bundle, edgeSettings);
     await createBackup(edge, otherBundle, edgeSettings);
+    await dropOperatorRoom({
+      store: home,
+      server: await home.server(),
+      tenant,
+      sender: null,
+    }, droppedRoomId);
     await prepareFacadeLogRestore(bundle, freshSettings);
     const fresh = await fixtureStore(freshSettings);
-    await hp.revoke(retired);
+    await hp.revoke(retired, retirementCut);
     await deleteDevices(tenant, 'alice', ['DELETE', 'RECREATE']);
     await upsertDevice(tenant, 'alice', 'RECREATE');
     await upsertDevice(tenant, 'alice', 'POSTBACKUP');
@@ -773,15 +909,112 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     );
     const client = await openJournalClient(hp, freshPairing, tls.home, readers);
     const drain = openDrain(true);
+    const roomStream = 'room:' + archivedRoom.roomId;
+    const knownStream = 'room:' + knownRoomId;
+    const facadeKeys = new FacadeKeys(
+      restored,
+      node.signer(),
+      node.publicKey,
+      replacement,
+    );
+    await publishKeyDocument(
+      db,
+      tenant.signer(),
+      tenant.publicB64,
+      function cosignRoomKeys(_id, doc) {
+        return facadeKeys.cosign(doc);
+      },
+    );
+    const roomOwner = new RoomReplicas(
+      home,
+      hp,
+      self,
+      productionKeyResolver(
+        homeVerificationKeys(db, tenant.signer(), tenant.publicB64),
+      ),
+    );
+    const roomEntries = (await restoredReplayEntries(restored)).filter(
+      (entry) =>
+        entry.family === 'room' && entry.resource === archivedRoom.roomId,
+    );
+    assert(
+      roomEntries.length > 0,
+      'backup must inventory original room writes',
+    );
+    const publishedRoom = function publishedRoom(scope = roomStream) {
+      return sender.streams('home', 'out').then((streams) =>
+        streams.some(({ stream }) => stream === scope)
+      );
+    };
+    await client.hello();
+    assertEquals(
+      await publishedRoom(),
+      false,
+      'enrollment is not room readiness',
+    );
+    const memberships = new MembershipOperations(home, tenant, hp);
+    const declared = Promise.withResolvers<void>();
+    const users = await tenant.tx((tx) => tx.publicReplica.users());
+    const pending = new Set(users);
+    const membershipExports = startMembershipExports({
+      store: home,
+      server: db,
+      tenant,
+      pollseconds: 3600,
+      users: () => tenant.tx((tx) => tx.publicReplica.users()),
+      async emit(localpart) {
+        await memberships.bootstrap(localpart, freshPairing);
+        pending.delete(localpart);
+      },
+      changed() {
+        if (!pending.size) declared.resolve();
+      },
+      failed: declared.reject,
+    });
+    try {
+      await declared.promise;
+    } finally {
+      await membershipExports.close();
+    }
+    const knownHome = await openRoom(home, knownRoomId);
+    const knownCut = await knownHome.tx((tx) => tx.changes.head());
+    const knownBootstrap = await exportRoomReplica(
+      home,
+      knownHome,
+      self,
+      slot,
+      freshPairing,
+      2,
+    );
+    assert(knownBootstrap);
+    const inventory = await exportDirectoryReplica(
+      home,
+      tenant,
+      slot,
+      freshPairing,
+      2,
+    );
+    assert(inventory);
+    const projectionLost = new Error(
+      'retained genesis stopped before projection',
+    );
+    const roomFailures: { stream: string; error: unknown }[] = [];
     const reconciler = new JournalReconciler({
       client,
       journal,
       limits,
       async apply(stream) {
+        if (stream.stream.startsWith('room:')) {
+          return await roomOwner.apply(journal, stream, freshPairing);
+        }
         const record = await journal.next(slot, stream);
         return record ? await drain.apply(journal, record) : false;
       },
-      failed(error) {
+      failed(error, stream) {
+        if (stream?.stream.startsWith('room:')) {
+          roomFailures.push({ stream: stream.stream, error });
+          return;
+        }
         throw error;
       },
     });
@@ -826,6 +1059,191 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
         linkInputs.some((entry) => entry.id === id)
       ).map((entry) => entry.result?.disposition),
       ['applied', 'applied'],
+    );
+    assert(await sender.next('home', inventory));
+    assertEquals(
+      await publishedRoom(),
+      false,
+      'received directory is not applied readiness',
+    );
+    assert(await scopes.apply(sender, inventory));
+    assert(await sender.next('home', knownBootstrap));
+    assertEquals(await scopes.scopeState(roomStream), 'absent');
+    await replay.changed();
+    assertEquals(replayErrors, []);
+    assertEquals(
+      await publishedRoom(),
+      true,
+      'applied directory absence releases the retained room stream',
+    );
+    assertEquals(
+      await publishedRoom(knownStream),
+      false,
+      'received room suffix is not applied readiness',
+    );
+    const genesis = roomEntries.filter(({ unit }) =>
+      unit === roomEntries[0].unit
+    );
+    assertEquals(genesis.length, 2);
+    const previousHooks = setRoomHooks({
+      ...serverRoomHooks,
+      enroll(store, self, cut) {
+        if (cut.roomId !== archivedRoom.roomId) {
+          serverRoomHooks.enroll?.(store, self, cut);
+        }
+      },
+      async completeExact(store, self, cut, signal) {
+        if (cut.roomId === archivedRoom.roomId) throw projectionLost;
+        await serverRoomHooks.completeExact?.(store, self, cut, signal);
+      },
+    });
+    try {
+      await reconciler.reconcile();
+      await reconciler.drain();
+      const genesisFailures = roomFailures.filter(({ stream }) =>
+        stream === roomStream
+      );
+      assert(
+        genesisFailures.length > 0 &&
+          genesisFailures.every(({ error }) => error === projectionLost),
+        'retained genesis must commit before entering exact projection',
+      );
+      assertEquals(
+        (await restoredReplayEntries(restored)).filter(({ id }) =>
+          genesis.some((entry) => entry.id === id)
+        ).map(({ result }) => result),
+        [null, null],
+        'neither genesis result can be acknowledged before projection',
+      );
+      const room = await openRoom(home, archivedRoom.roomId);
+      for (const entry of genesis) {
+        assertEquals(
+          (await room.tx((tx) => tx.events.getStatus(entry.locator.key[0])))
+            ?.grounding,
+          'grounded',
+        );
+      }
+      roomFailures.length = 0;
+      setRoomHooks(serverRoomHooks);
+      await reconciler.reconcile();
+      await reconciler.drain();
+      assertEquals(
+        roomFailures.some(({ error }) => error === projectionLost),
+        false,
+      );
+    } finally {
+      setRoomHooks(previousHooks);
+    }
+    const firstRoomEntry = roomEntries[0];
+    assertEquals(
+      (await restoredReplayEntries(restored)).find(({ id }) =>
+        id === firstRoomEntry.id
+      )
+        ?.result?.disposition,
+      'applied',
+      'an applied directory proving absence must release the original archived room creation through the link',
+    );
+    assertEquals(
+      (await restoredReplayEntries(restored)).filter(({ id }) =>
+        genesis.some((entry) => entry.id === id)
+      ).map(({ result }) => result?.disposition),
+      ['applied', 'applied'],
+      'retry after native commit must preserve both applied receipts, not reclassify as known',
+    );
+    assert(
+      await (await openRoom(home, archivedRoom.roomId)).tx((tx) =>
+        tx.events.get(firstRoomEntry.locator.key[0])
+      ),
+    );
+    const droppedEntries = (await restoredReplayEntries(restored)).filter((
+      entry,
+    ) =>
+      entry.family === 'room' && entry.resource === droppedRoomId &&
+      entry.unit !== undefined
+    );
+    assertEquals(droppedEntries.length, 2);
+    assertEquals(
+      droppedEntries.map(({ result }) => result),
+      droppedEntries.map(() => ({
+        disposition: 'refused' as const,
+        receipt: {
+          roomId: droppedRoomId,
+          reason: 'M_FORBIDDEN: retained room was dropped at home',
+        },
+      })),
+      'a refused genesis settles every member with the same native reason',
+    );
+    await assertRejects(
+      () => openRoom(home, droppedRoomId),
+      Deno.errors.NotFound,
+    );
+    const forward = new RoomReplicas(fresh, replacement, self, oldRoomKeys);
+    assertEquals(knownBootstrap.version, 2);
+    assertEquals(
+      (knownBootstrap.payload as { kind: string }).kind,
+      'room-replica',
+    );
+    assert(await forward.apply(sender, knownBootstrap));
+    await replay.changed();
+    assertEquals(
+      await publishedRoom(knownStream),
+      true,
+      'ordinary applied room releases its retained inputs',
+    );
+    const knownEntries = (await restoredReplayEntries(restored)).filter((
+      entry,
+    ) => entry.family === 'room' && entry.resource === knownRoomId);
+    assert(knownEntries.length > 2);
+    for (const _entry of knownEntries) {
+      await reconciler.reconcile();
+      await reconciler.drain();
+    }
+    const knownResults = (await restoredReplayEntries(restored)).filter((
+      { id },
+    ) => knownEntries.some((entry) => entry.id === id));
+    const knownOnly = knownResults.filter(({ locator }) =>
+      locator.key[0] !== evidenceChild.eventId &&
+      locator.key[0] !== afterRetirement.eventId
+    );
+    assertEquals(
+      knownOnly.map(({ result }) => result?.disposition),
+      knownOnly.map(() => 'known' as const),
+      'grounded historical room events reconcile as known without another effect',
+    );
+    assertEquals(
+      knownResults.find(({ locator }) =>
+        locator.key[0] === evidenceChild.eventId
+      )?.result?.disposition,
+      'applied',
+      'retained evidence-only event must ground through verified missing history',
+    );
+    assertEquals(
+      (await knownHome.tx((tx) => tx.events.getStatus(evidenceChild.eventId)))
+        ?.grounding,
+      'grounded',
+    );
+    assertEquals(
+      (await knownHome.tx((tx) => tx.events.getStatus(closureParent.eventId)))
+        ?.grounding,
+      'grounded',
+    );
+    assertEquals(
+      knownResults.find(({ locator }) =>
+        locator.key[0] === afterRetirement.eventId
+      )?.result?.disposition,
+      'refused',
+      'an original signature beyond the retired key validity floor must not replay',
+    );
+    const roomChanges = await knownHome.tx(async (tx) =>
+      tx.changes.after(knownCut, await tx.changes.head() - knownCut)
+    );
+    assertEquals(
+      roomChanges.map(({ kind, event }) => [kind, event]),
+      [
+        ['history', closureParent.eventId],
+        ['transition', evidenceChild.eventId],
+      ],
+      'history must precede the one live candidate effect, with no new delivery intent',
     );
     assertEquals(
       await describePayload(bundle, 'manifest.json'),
@@ -1019,7 +1437,7 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
         new Set(entries.map((entry) => entry.resource)),
         new Set([ownRoom]),
       );
-      assertEquals(nextReplayBatch(entries, 'room').length, 1);
+      assertEquals(nextReplayBatch(entries, 'room'), [entries.slice(0, 2)]);
       const archiveDB = await restored.server();
       const inventory = await retainedArchiveFiles(archiveDB);
       const [firstEntry] = entries;
@@ -1186,6 +1604,24 @@ async function unlockFixtureArchiveRoots(
   }
 }
 
+Deno.test('restore log: a native genesis is one replay unit', () => {
+  const create = {
+    id: 'original-create',
+    family: 'room' as const,
+    resource: 'room-a',
+    unit: 'original-create',
+    dependencies: [],
+    result: null,
+  };
+  const join = { ...create, id: 'creator-join', dependencies: [create.id] };
+  const later = { ...create, id: 'later-state', unit: undefined };
+  assertEquals<unknown>(
+    nextReplayBatch([create, join, later], 'room'),
+    [[create, join]],
+    'the native genesis must release together without admitting later state',
+  );
+});
+
 Deno.test('restore log: pending causal predecessors block only their resources', () => {
   const entry = (
     id: string,
@@ -1200,18 +1636,18 @@ Deno.test('restore log: pending causal predecessors block only their resources',
   const room = entry('other-family', 'peer-a', [], 'room');
   const log = [first, later, related, independent, room];
   assertEquals(
-    nextReplayBatch(log, 'egress').map((e) => e.id),
+    nextReplayBatch(log, 'egress').flat().map((e) => e.id),
     [first.id, independent.id],
     'the oldest unresolved transaction must not fence an independent peer',
   );
   first.result = { disposition: 'waiting', receipt: null };
-  assertEquals(nextReplayBatch(log, 'egress').map((e) => e.id), [
+  assertEquals(nextReplayBatch(log, 'egress').flat().map((e) => e.id), [
     first.id,
     independent.id,
   ]);
-  assertEquals(nextReplayBatch(log, 'room').map((e) => e.id), [room.id]);
+  assertEquals(nextReplayBatch(log, 'room').flat().map((e) => e.id), [room.id]);
   first.result = { disposition: 'known', receipt: { txn: first.id } };
-  assertEquals(nextReplayBatch(log, 'egress').map((e) => e.id), [
+  assertEquals(nextReplayBatch(log, 'egress').flat().map((e) => e.id), [
     later.id,
     related.id,
     independent.id,

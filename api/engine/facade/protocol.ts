@@ -150,8 +150,13 @@ export const RETAINED_INGRESS_CAPABILITY: Capability = {
   type: 'ingress',
   version: 4,
 };
+export const RETAINED_ROOM_CAPABILITY: Capability = {
+  type: 'room-replica',
+  version: 3,
+};
 export const RETAINED_REPLAY_READERS: readonly Capability[] = [
   RETAINED_INGRESS_CAPABILITY,
+  RETAINED_ROOM_CAPABILITY,
   RETAINED_TO_DEVICE_CAPABILITY,
 ];
 

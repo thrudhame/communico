@@ -3,10 +3,13 @@ import { join } from '@std/path';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { readArchivedIngress } from '#engine/server/restore-work.ts';
 import { serverSchema } from '#engine/server/schema.ts';
+import { roomSchema } from '#engine/room/schema.ts';
+import { readArchivedRoomInput } from '#engine/room/restore-work.ts';
 import type { Database } from '#engine/store/db.ts';
 import { removeOwned } from '#engine/store/files.ts';
 import type { SnapshotFile, StoreConfig } from '#engine/store/index.ts';
 import { inspectSnapshot } from '#engine/store/inspect.ts';
+import { keyFor } from '#engine/store/layout.ts';
 import {
   copyVerifiedArchiveDb,
   restoreArchiveRoot,
@@ -15,7 +18,12 @@ import { transactionRooms } from '#engine/federation/transactions.ts';
 import { verifyIngressRequest } from './mailbox.ts';
 import { appendRecord } from './journal.ts';
 import { archivedFacadeBinding, type SelectedBinding } from './pairing.ts';
-import { LinkError, RETAINED_INGRESS_CAPABILITY } from './protocol.ts';
+import {
+  type Capability,
+  LinkError,
+  RETAINED_INGRESS_CAPABILITY,
+  RETAINED_ROOM_CAPABILITY,
+} from './protocol.ts';
 import {
   loadArchiveFile,
   type LogIdentity,
@@ -133,26 +141,137 @@ async function publishIngress(
   for (const room of transactionRooms(transaction.pdus).keys()) {
     await app.requireScope('room:' + room, true);
   }
-  return await db.tx(async function placeRetainedIngress(conn) {
+  return await placeRetained(db, binding, stillNegotiated, {
+    stream: 'ingress:' + payload.origin,
+    operationId: RESTORE_OPERATION_PREFIX + entry.id,
+    payload,
+    ...RETAINED_INGRESS_CAPABILITY,
+  });
+}
+
+async function placeRetained(
+  db: Database,
+  binding: SelectedBinding,
+  stillNegotiated: () => boolean,
+  record: Capability & {
+    stream: string;
+    operationId: string;
+    payload: unknown;
+  },
+): Promise<boolean> {
+  return await db.tx(async function placeRetainedRecord(conn) {
     if (!stillNegotiated() || !await binding.matches(conn, 'exact')) {
       return false;
     }
-    const stream = 'ingress:' + payload.origin;
-    const operationId = RESTORE_OPERATION_PREFIX + entry.id;
     const [held] = await conn.query(
       "SELECT 1 FROM facade_records WHERE peer='home' AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
-      [binding.node, binding.nodeIncarnation, operationId],
+      [binding.node, binding.nodeIncarnation, record.operationId],
     );
     await appendRecord(conn, 'home', {
+      ...record,
       source: binding.node,
       incarnation: binding.nodeIncarnation,
-      stream,
-      ...RETAINED_INGRESS_CAPABILITY,
-      operationId,
-      payload,
     });
     return !held;
   });
+}
+
+async function publishRoom(
+  db: Database,
+  app: ReplayApp,
+  identity: LogIdentity,
+  unit: readonly StoredReplayEntry[],
+  binding: SelectedBinding,
+  stillNegotiated: () => boolean,
+): Promise<boolean> {
+  const [entry] = unit;
+  const roomId = entry.resource, stream = 'room:' + roomId;
+  await app.requireScope(stream, true);
+  const roomFile: SnapshotFile = {
+    kind: 'rooms',
+    id: roomId,
+    path: 'rooms/' + await keyFor(roomId) + '/data.db',
+  };
+  if (
+    !unit.every((member) =>
+      member.resource === roomId &&
+      member.locator.archive === identity.archiveDigest &&
+      member.locator.owner === 'store/' + roomFile.path &&
+      member.locator.key.length === 1 &&
+      member.id === stream + ':' + member.locator.key[0]
+    )
+  ) throw new Error('retained room locator differs');
+  const workspace = await Deno.makeTempDir({
+    dir: app.directory,
+    prefix: '.replay-',
+  });
+  try {
+    const files = [serverFile, roomFile];
+    for (const file of files) {
+      const path = 'store/' + file.path;
+      await loadArchiveFile(
+        db,
+        restoreArchiveRoot(app.directory),
+        entry,
+        path,
+        (fd) => copyVerifiedArchiveDb(fd, join(workspace, path)),
+      );
+    }
+    const payload = await inspectSnapshot(
+      app.store,
+      join(workspace, 'store'),
+      files,
+      workspace,
+      { server: serverSchema, room: roomSchema },
+      async function loadRoomEvidence(snapshot) {
+        const original = await snapshot.read(
+          snapshot.files[0],
+          (archive) => archivedFacadeBinding(archive, binding.server),
+        );
+        const { context, key } = original.grant.body.transcript.body;
+        if (
+          original.fingerprint !== identity.oldBinding ||
+          context.id === binding.id || context.node !== binding.node
+        ) throw new Error('retained room lineage differs');
+        const input = await snapshot.read(
+          snapshot.files[1],
+          (archive) =>
+            readArchivedRoomInput(
+              archive,
+              unit.map((member) => member.locator.key[0]),
+            ),
+        );
+        const members = unit.map(({ id, digest }) => ({ id, digest }));
+        if (
+          !input.bytes.every((bytes, index) =>
+            createHash('sha256').update(bytes).digest('hex') ===
+              members[index].digest &&
+            typeof JSON.parse(bytes).signatures?.[binding.server]
+                ?.[key.keyId] === 'string'
+          )
+        ) throw new Error('retained room bytes differ');
+        return {
+          kind: 'retained-room',
+          roomId,
+          restore: {
+            ...members[0],
+            ...(entry.locator.unit ? { members } : {}),
+          },
+          retired: context.id,
+          oldBinding: original.fingerprint,
+          ...input,
+        };
+      },
+    );
+    return await placeRetained(db, binding, stillNegotiated, {
+      stream,
+      operationId: RESTORE_OPERATION_PREFIX + entry.id,
+      payload,
+      ...RETAINED_ROOM_CAPABILITY,
+    });
+  } finally {
+    await removeOwned(workspace);
+  }
 }
 
 /** Opt-in composition. Authenticated hello selects the fresh pairing; the
@@ -170,9 +289,8 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       const identity = await restoreLogIdentity(log);
       if (!identity) return;
       const entries = await restoredReplayEntries(log);
-      const byId = new Map(entries.map((entry) => [entry.id, entry]));
-      for (const candidate of nextReplayBatch(entries, 'ingress')) {
-        const entry = byId.get(candidate.id)!;
+      const negotiated = () => selected?.fingerprint === binding.fingerprint;
+      for (const [entry] of nextReplayBatch(entries, 'ingress')) {
         try {
           if (
             await publishIngress(
@@ -181,7 +299,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
               identity,
               entry,
               binding,
-              () => selected?.fingerprint === binding.fingerprint,
+              negotiated,
             )
           ) app.changed();
         } catch (error) {
@@ -189,6 +307,20 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
             !(error instanceof MatrixError && error.status === 503) &&
             !(error instanceof LinkError && error.code === 'LINK_UNAVAILABLE')
           ) app.blocked(entry, error);
+        }
+      }
+      for (const unit of nextReplayBatch(entries, 'room')) {
+        try {
+          if (
+            await publishRoom(log, app, identity, unit, binding, negotiated)
+          ) {
+            app.changed();
+          }
+        } catch (error) {
+          if (
+            !(error instanceof MatrixError && error.status === 503) &&
+            !(error instanceof LinkError && error.code === 'LINK_UNAVAILABLE')
+          ) app.blocked(unit[0], error);
         }
       }
     } while (dirty);

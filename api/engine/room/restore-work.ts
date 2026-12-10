@@ -1,6 +1,26 @@
 import type { CapturedQuery } from '#engine/store/inspect.ts';
 import { inventoryRows } from '#engine/backup/checks.ts';
 import type { ArchiveFact } from '#engine/facade/restore-log.ts';
+import type { Pdu } from '#engine/pdu.ts';
+
+/** The ordinary replica genesis owner admits exactly these native opening
+ * positions together. Other initial state is an ordinary live suffix. */
+async function archivedGenesis(db: CapturedQuery): Promise<string[]> {
+  const rows = await db.query(
+    `SELECT e.id,e.pdu FROM segments s JOIN positions p ON p.segment=s.id
+     JOIN events e ON e.id=p.event WHERE s.kind='stay' AND s.opened_by IS NULL
+     ORDER BY s.id,p.offset LIMIT 2`,
+  );
+  if (rows.length !== 2) return [];
+  const [create, join] = rows.map((row) => JSON.parse(String(row.pdu)));
+  if (
+    create.type !== 'm.room.create' || join.type !== 'm.room.member' ||
+    create.sender !== join.sender || join.state_key !== join.sender ||
+    join.content?.membership !== 'join' || join.prev_events?.length !== 1 ||
+    join.prev_events[0] !== rows[0].id
+  ) return [];
+  return rows.map((row) => String(row.id));
+}
 
 /** A locally committed receipt and the original signing key are separate
  * witnesses: a copied PDU or an uncommitted tenant draft is neither. */
@@ -11,6 +31,7 @@ export async function archivedRoomFacts(
   keyId: string,
 ): Promise<ArchiveFact[]> {
   const facts: ArchiveFact[] = [];
+  const genesis = await archivedGenesis(db);
   let after = 0;
   for (;;) {
     const rows = await db.query(
@@ -34,6 +55,7 @@ export async function archivedRoomFacts(
         resource: room,
         key: [id],
         bytes,
+        ...(genesis.includes(id) ? { unit: `room:${room}:${genesis[0]}` } : {}),
         dependencies: [...pdu.prev_events, ...pdu.auth_events].map((parent) =>
           `room:${room}:${parent}`
         ),
@@ -41,6 +63,56 @@ export async function archivedRoomFacts(
     }
     if (!rows.length) return facts;
   }
+}
+
+/** Read exact bytes and their retained references, without turning any of
+ * the references into independent live operations. */
+export async function readArchivedRoomInput(
+  db: CapturedQuery,
+  ids: readonly string[],
+) {
+  async function readEvent(id: string): Promise<string | null> {
+    const [row] = await db.query('SELECT pdu FROM events WHERE id=?', [id]);
+    return row ? String(row.pdu) : null;
+  }
+  const bytes: string[] = [];
+  const candidates = new Set(ids);
+  const pending = new Set<string>();
+  let create: Pdu | undefined;
+  function collect(pdu: Pdu) {
+    if (pdu.type === 'm.room.create') {
+      if (create && create.event_id !== pdu.event_id) {
+        throw new Error('retained room ancestry has multiple creates');
+      }
+      create = pdu;
+    }
+    for (const ref of [...pdu.prev_events, ...pdu.auth_events]) {
+      if (!candidates.has(ref)) pending.add(ref);
+    }
+  }
+  for (const id of ids) {
+    const value = await readEvent(id);
+    if (value === null) throw new Error('retained room input is absent');
+    bytes.push(value);
+    collect(JSON.parse(value));
+  }
+  const seen = new Set<string>();
+  const evidence: Pdu[] = [];
+  for (const id of pending) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const value = await readEvent(id);
+    if (value === null) continue;
+    const pdu: Pdu = JSON.parse(value);
+    evidence.push(pdu);
+    collect(pdu);
+  }
+  const roomVersion = create?.content?.room_version;
+  const createId = create?.event_id;
+  if (typeof roomVersion !== 'string' || typeof createId !== 'string') {
+    throw new Error('retained room original create is absent');
+  }
+  return { bytes, roomVersion, createId, evidence };
 }
 
 export async function restoredRoomWork(db: CapturedQuery, position: number) {
@@ -66,7 +138,7 @@ export async function restoredRoomWork(db: CapturedQuery, position: number) {
   const replicaApplications = await inventoryRows(
     db,
     'replica_applications',
-    'stage,generation,through',
+    'stage,generation,through,result_json',
   );
   const replicaApplicationPhases = await inventoryRows(
     db,
