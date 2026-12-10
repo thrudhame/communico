@@ -28,7 +28,7 @@ type CustodyFact = {
   mode: string;
 };
 
-function custodyFact(
+export function custodyFact(
   { destination, txnId, body, mode }: CustodyEnvelope,
 ): CustodyFact {
   return {
@@ -65,7 +65,7 @@ function custodyControl(raw: unknown): CustodyControl {
   );
 }
 
-async function custodyCut(conn: Conn, pairing: string) {
+export async function custodyCut(conn: Pick<Conn, 'query'>, pairing: string) {
   const [row] = await conn.query(
     'SELECT retired,destinations,archive_obligations FROM facade_egress_custody_cuts WHERE pairing=?',
     [pairing],
@@ -149,6 +149,16 @@ export async function publishCustodyCut(
   await putCut(conn, pairing, retired, exact, archive.map(custodyFact));
 }
 
+export async function pendingHomeCustody(conn: Conn, retired: string) {
+  return (await conn.query(
+    `SELECT destination FROM facade_egress WHERE pairing=? AND result_json IS NULL
+     UNION SELECT r.destination FROM facade_egress_routes r JOIN federation_batches b ON b.destination=r.destination
+      WHERE r.pairing=? AND EXISTS (SELECT 1 FROM facade_records j WHERE j.peer=r.peer AND j.direction='out' AND j.source='home' AND j.incarnation=r.pairing AND j.operation_id='egress:propose:'||json_array(b.destination,b.txn_id))
+      AND NOT EXISTS (SELECT 1 FROM facade_egress e WHERE e.destination=b.destination AND e.txn_id=b.txn_id AND e.pairing=r.pairing AND e.body=b.body AND e.result_json IS NOT NULL)`,
+    [retired, retired],
+  )).map((row) => text(row.destination));
+}
+
 export async function publishCustodySettlement(
   conn: Conn,
   peer: string,
@@ -159,15 +169,18 @@ export async function publishCustodySettlement(
   const { destination } = envelope;
   const cut = await custodyCut(conn, pairing);
   if (cut?.retired !== retired || !cut.destinations.includes(destination)) {
-    return;
+    return true;
   }
   const settled = canonicalJson(custodyFact(envelope));
   const stillOwed = cut.archive.filter((fact) =>
     canonicalJson(fact) !== settled
   );
-  if (stillOwed.some((fact) => fact.destination === destination)) {
+  if (
+    stillOwed.some((fact) => fact.destination === destination) ||
+    (await pendingHomeCustody(conn, retired)).includes(destination)
+  ) {
     await putCut(conn, pairing, retired, cut.destinations, stillOwed);
-    return;
+    return false;
   }
   await appendCustodyControl(conn, peer, pairing, {
     kind: 'custody-settled',
@@ -181,6 +194,7 @@ export async function publishCustodySettlement(
     cut.destinations.filter((pending) => pending !== destination),
     stillOwed,
   );
+  return true;
 }
 
 export async function applyCustodyControl(

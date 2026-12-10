@@ -30,6 +30,11 @@ import {
 import { Mailbox } from '#engine/facade/mailbox.ts';
 import { HomeIngress } from '#engine/facade/drain.ts';
 import { EgressOwner } from '#engine/facade/egress.ts';
+import {
+  custodyCut,
+  publishCustodyCut,
+  publishCustodySettlement,
+} from '#engine/facade/egress-custody.ts';
 import { HomeEgress } from '#engine/facade/home-egress.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import {
@@ -150,7 +155,7 @@ async function enrollArchiveFixture(
   return input.id;
 }
 
-Deno.test('restore log: exact custody on replacement settles an archive-only saved verdict before readiness', async function restoreSavedFacadeVerdict() {
+async function archiveOnlyCustody(outcome: 'saved' | 'uncertain') {
   const root = await Deno.makeTempDir({ prefix: 'restore-saved-egress-' });
   const base = loadedConfig();
   const self = 'custody.test', slot = 'custody_edge';
@@ -163,6 +168,7 @@ Deno.test('restore log: exact custody on replacement settles an archive-only sav
   const stores: Store[] = [];
   const cacerts = config().federation.cacerts;
   let peer: Awaited<ReturnType<typeof startFakeServer>> | undefined;
+  let sender: ReturnType<typeof startSender> | undefined;
   async function openFixture(role: 'home' | 'facade', name: string) {
     const settings: LoadedConfig = {
       ...base,
@@ -210,7 +216,8 @@ Deno.test('restore log: exact custody on replacement settles an archive-only sav
     const signer = oldTenant.signer();
     const body = `{ "origin": "${self}", "origin_server_ts": 1, "pdus": [] }`;
     const verdict = { pdus: {} };
-    const wire: string[] = [];
+    const wire: { path: string; body: string }[] = [];
+    const effects = new Set<string>();
     setConfigForTests({
       federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
     });
@@ -224,8 +231,8 @@ Deno.test('restore log: exact custody on replacement settles an archive-only sav
       handlers: function acceptArchiveOnlySend(req) {
         if (!req.path.startsWith('/_matrix/federation/v1/send/')) return null;
         assert(req.verified && req.body);
-        assertEquals(new TextDecoder().decode(req.body), body);
-        wire.push(req.path);
+        wire.push({ path: req.path, body: new TextDecoder().decode(req.body) });
+        effects.add(canonicalJson([req.origin, req.path]));
         return Response.json(verdict);
       },
     });
@@ -233,19 +240,37 @@ Deno.test('restore log: exact custody on replacement settles an archive-only sav
     const oldOwner = new EgressOwner(
       old.db,
       op,
-      (envelope) => dispatchBatch(old.db, signer, envelope),
+      async function sendOldEnvelope(envelope) {
+        const response = await dispatchBatch(old.db, signer, envelope);
+        if (outcome === 'uncertain') throw new Error('old response lost');
+        return response;
+      },
       () => Promise.resolve(true),
     );
-    await oldOwner.dispatchLocal({
+    const candidate = {
       destination,
-      txnId: 'archive-verdict',
+      txnId: 'archive-only',
       body,
-    });
+    };
+    if (outcome === 'uncertain') {
+      await assertRejects(
+        () => oldOwner.dispatchLocal(candidate),
+        Error,
+        'old response lost',
+      );
+    } else await oldOwner.dispatchLocal(candidate);
     const [saved] = await old.db.query(
       'SELECT body,mode,pairing,fence,result_json FROM facade_egress WHERE destination=?',
       [destination],
     );
-    assertEquals(saved.result_json, canonicalJson(verdict));
+    assertEquals(
+      saved.result_json,
+      outcome === 'saved' ? canonicalJson(verdict) : null,
+    );
+    assertEquals(wire, [{
+      path: '/_matrix/federation/v1/send/archive-only',
+      body,
+    }]);
     assertEquals(await frozenBatch(home.db, destination, true), null);
     assertEquals(await home.db.query('SELECT * FROM facade_egress_routes'), []);
     const backup = join(root, 'backup');
@@ -254,9 +279,10 @@ Deno.test('restore log: exact custody on replacement settles an archive-only sav
     await Deno.rename(old.settings.config.store.dir, join(root, 'offline'));
     await hp.revoke(retired);
     const fresh = await openFixture('facade', 'fresh');
+    const fp = await facadePairings(fresh.db);
     const replacement = await enrollArchiveFixture(
       hp,
-      await facadePairings(fresh.db),
+      fp,
       slot,
     );
     await bindReplacementArchive(
@@ -275,9 +301,12 @@ Deno.test('restore log: exact custody on replacement settles an archive-only sav
       homeJournal,
       [slot],
       'direct',
-      function unexpectedConnection() {
+      function unexpectedConnection(envelope) {
+        if (outcome === 'uncertain' && envelope.txnId !== candidate.txnId) {
+          return dispatchBatch(home.db, tenant.signer(), envelope);
+        }
         throw new Error(
-          'a verified archive verdict needs no network or readiness',
+          'home must not dial for the archived facade transaction',
         );
       },
       () => {},
@@ -290,10 +319,135 @@ Deno.test('restore log: exact custody on replacement settles an archive-only sav
       replacement,
       self,
     );
+    if (outcome === 'uncertain') {
+      const freshTenant = await enrolledTenant(fresh.store, fp, self, slot);
+      const freshSigner = freshTenant.signer();
+      await peer.trustOurKey(freshSigner.keyId, freshTenant.publicB64);
+      await peer.trustOurKey(tenant.signer().keyId, tenant.publicB64);
+      const journal = new Journal(fresh.db, readers);
+      const stream = {
+        source: 'home',
+        incarnation: replacement,
+        stream: 'egress:' + destination,
+      };
+      const controls = { ...stream, stream: 'owner-control' };
+      const limits = { maxItems: 10, maxBytes: 100_000 };
+      const controlOwner = new OwnerControls(
+        fresh.db,
+        await fresh.store.tenant(self),
+        fp,
+        await initializeNode(fresh.db, self, slot),
+      );
+      await journal.receive(
+        'home',
+        (await homeJournal.page(slot, 'out', controls, 0, limits)).records,
+      );
+      while (await controlOwner.apply(journal, controls)) continue;
+      const freshOwner = new EgressOwner(
+        fresh.db,
+        fp,
+        (envelope) => dispatchBatch(fresh.db, freshSigner, envelope),
+        () => Promise.resolve(true),
+      );
+      const applyProposals = async function applyProposals() {
+        const head = await journal.heads('home', 'in', stream);
+        const { records } = await homeJournal.page(
+          slot,
+          'out',
+          stream,
+          head.received.sequence,
+          limits,
+        );
+        if (!records.length) return false;
+        await journal.receive('home', records);
+        while (await freshOwner.apply(journal, stream)) continue;
+        const ack = await journal.acknowledgement(
+          'home',
+          stream,
+          head.applied,
+          limits,
+        );
+        await homeJournal.ack(
+          slot,
+          stream,
+          ack.received,
+          ack.applied,
+          ack.results,
+        );
+        return true;
+      };
+      const { recovery } = owner.delivery(
+        home.settings.config.store,
+        home.store,
+        self,
+      );
+      assert(recovery);
+      const observed = Promise.withResolvers<void>();
+      await home.db.tx(function queueSuccessor(tx) {
+        return enqueueEdu(tx, 'after-archive-only', destination, 'm.test', {
+          sequence: 2,
+        });
+      });
+      sender = startSender({
+        store: home.store,
+        signer: tenant.signer(),
+        recovery: {
+          destinations: recovery.destinations,
+          async select(destination) {
+            const job = await recovery.select(destination);
+            if (!job || job === 'held') return job;
+            return {
+              ...job,
+              async run() {
+                for (;;) {
+                  const result = await job.run();
+                  if (result !== false || !await applyProposals()) {
+                    return result;
+                  }
+                }
+              },
+            };
+          },
+        },
+        async dispatch(envelope) {
+          for (;;) {
+            try {
+              return await owner.dispatch(envelope);
+            } catch (error) {
+              if (
+                !(error instanceof LinkError) ||
+                error.code !== 'LINK_UNAVAILABLE' || !await applyProposals()
+              ) throw error;
+            }
+          }
+        },
+        onDelivered() {
+          observed.resolve();
+          return Promise.resolve();
+        },
+      });
+      sender.wake(destination);
+      await watchdog(observed.promise, 'archive-only custody and successor');
+      assertEquals(
+        wire.slice(0, 2),
+        [wire[0], wire[0]],
+        'the archived uncertain transaction must retry byte-identically before the successor',
+      );
+      assertEquals(wire.length, 3);
+      assertEquals(effects.size, 2);
+      assertEquals(
+        await home.db.query(
+          'SELECT body,mode,pairing,fence,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
+          [destination, candidate.txnId],
+        ),
+        [{ ...saved, result_json: canonicalJson(verdict) }],
+      );
+      return;
+    }
     assertEquals(
       await home.db.query(
         'SELECT body,mode,pairing,fence,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
-        [destination, 'archive-verdict'],
+        [destination, candidate.txnId],
       ),
       [saved],
       'archive-only saved verdict must settle before replacement readiness',
@@ -312,12 +466,77 @@ Deno.test('restore log: exact custody on replacement settles an archive-only sav
       retired,
       destinations: [],
     });
-    assertEquals(wire, ['/_matrix/federation/v1/send/archive-verdict']);
   } finally {
+    await sender?.stop();
     await peer?.close();
     for (const store of stores.reverse()) await store.close();
     setConfigForTests({ federation: { cacerts } });
     resetCaCertsForTests();
+    await Deno.remove(root, { recursive: true });
+  }
+}
+
+Deno.test('restore log: exact custody on replacement settles an archive-only saved verdict before readiness', async function restoreSavedFacadeVerdict() {
+  await archiveOnlyCustody('saved');
+});
+
+Deno.test('restore log: exact custody retries archive-only uncertain send before successor', async function restoreUncertainFacadeSend() {
+  await archiveOnlyCustody('uncertain');
+});
+
+Deno.test('restore log: custody settlement removes only the exact archive fact', async function settleExactArchiveCustody() {
+  const root = await Deno.makeTempDir({ prefix: 'restore-custody-cut-' });
+  try {
+    const store = await openStore({
+      dir: root,
+      library: './.native/libturso_ffi.so',
+      checkpointlogbytes: 65536,
+      maxopenfiles: 8,
+      idleseconds: 300,
+    }, { schemas: { server: serverSchema } });
+    try {
+      const db = await store.server();
+      const envelope = {
+        destination: 'peer.test',
+        txnId: 'original',
+        body: '{ }',
+        mode: 'facade',
+      };
+      await db.tx(function publishCut(conn) {
+        return publishCustodyCut(conn, 'edge', 'replacement', 'retired', [], [
+          envelope,
+        ]);
+      });
+      await db.tx(async function settleOnlyExact(conn) {
+        assertEquals(
+          await publishCustodySettlement(
+            conn,
+            'edge',
+            'replacement',
+            'retired',
+            { ...envelope, body: '{}' },
+          ),
+          false,
+        );
+        assertEquals((await custodyCut(conn, 'replacement'))?.destinations, [
+          'peer.test',
+        ]);
+        assertEquals(
+          await publishCustodySettlement(
+            conn,
+            'edge',
+            'replacement',
+            'retired',
+            envelope,
+          ),
+          true,
+        );
+        assertEquals((await custodyCut(conn, 'replacement'))?.destinations, []);
+      });
+    } finally {
+      await store.close();
+    }
+  } finally {
     await Deno.remove(root, { recursive: true });
   }
 });

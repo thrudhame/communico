@@ -2,6 +2,7 @@
 // dispatch/result loss can only retry that envelope, never select a new owner.
 import { canonicalJson } from '#engine/canonical.ts';
 import { sendVerdicts } from '#engine/federation/responses.ts';
+import type { SenderDeps } from '#engine/federation/sender.ts';
 import { splitId } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { workerFailure } from '#engine/request-diagnostics.ts';
@@ -22,6 +23,7 @@ import {
   type EduAdmission,
   frozenBatch,
   pendingDeviceChanges,
+  recordSuccess,
   retireUngrantableBatch,
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
@@ -31,6 +33,9 @@ import type { Tenant } from '#engine/tenant/index.ts';
 import type { StoreConfig } from '#engine/store/index.ts';
 import { readBoundEgress } from '#engine/backup/home-archive.ts';
 import {
+  custodyCut,
+  custodyFact,
+  pendingHomeCustody,
   publishCustodyCut,
   publishCustodySettlement,
 } from './egress-custody.ts';
@@ -56,6 +61,9 @@ function responseOf(raw: unknown) {
 
 type Route = { peer: string; pairing: string };
 type Candidate = Parameters<Dispatch>[0];
+type ReadArchiveEgress = (
+  pairing: string,
+) => ReturnType<typeof readBoundEgress>;
 
 function proposalPlacement({ peer, pairing }: Route, candidate: Candidate) {
   const identity = canonicalJson([candidate.destination, candidate.txnId]);
@@ -78,6 +86,33 @@ function retainedEnvelope(candidate: Candidate, raw: unknown): EgressEnvelope {
 }
 
 const RETIRED_UNRECOVERABLE = 'retired-unrecoverable';
+
+async function settleRetiredRoute(
+  conn: Conn,
+  retired: Route,
+  replacement: Route,
+  envelope: EgressEnvelope,
+) {
+  if (
+    !await publishCustodySettlement(
+      conn,
+      replacement.peer,
+      replacement.pairing,
+      retired.pairing,
+      envelope,
+    )
+  ) return;
+  await conn.execute(
+    'UPDATE facade_egress_routes SET peer=?,pairing=? WHERE destination=? AND peer=? AND pairing=?',
+    [
+      replacement.peer,
+      replacement.pairing,
+      envelope.destination,
+      retired.peer,
+      retired.pairing,
+    ],
+  );
+}
 
 /** The bound archive can supply an original verdict without a replacement
  * proposal. The exact old fence and immutable envelope still own the receipt. */
@@ -211,6 +246,7 @@ export class HomeEgress {
     private readonly supportsRefusal: (pairing: string) => boolean = () =>
       false,
     private readonly prepareDeviceReset?: PrepareDeviceReset,
+    private readonly wakeDestination?: (destination: string) => void,
   ) {}
 
   async exportCustodyCut(
@@ -228,61 +264,231 @@ export class HomeEgress {
     ) return;
     const bound = await readBoundEgress(config, store, pairing, self);
     if (!bound) return;
-    await this.db.tx(async function publishRetiredDestinations(conn) {
-      const [authorized] = await conn.query(
-        "SELECT 1 FROM facade_restore_bindings b JOIN facade_pairings p ON p.id=b.replacement AND p.side='home' AND p.state='paired' JOIN facade_pairings r ON r.id=b.retired AND r.side='home' AND r.state='revoked' WHERE b.replacement=? AND b.retired=? AND b.archive=? AND b.old_binding=?",
-        [pairing, bound.retired, bound.archive, bound.oldBinding],
-      );
-      if (!authorized) pending();
-      const pendingArchive = [];
-      for (const row of bound.custody) {
-        const fact = {
-          destination: text(row.destination),
-          txnId: text(row.txn_id),
-          body: text(row.body),
-          mode: text(row.mode),
-        };
-        if (
-          fact.body && row.result_json !== null &&
-          await retainArchiveVerdict(
-            conn,
-            bound.retired,
-            fact,
-            text(row.fence),
-            text(row.result_json),
-          )
-        ) continue;
-        if (
-          !(await conn.query(
-            'SELECT 1 FROM facade_egress WHERE destination=? AND txn_id=? AND body=? AND mode=? AND pairing=? AND result_json IS NOT NULL',
-            [
-              fact.destination,
-              fact.txnId,
-              fact.body,
-              fact.mode,
+    const destinations = await this.db.tx(
+      async function publishRetiredDestinations(conn) {
+        const [authorized] = await conn.query(
+          "SELECT 1 FROM facade_restore_bindings b JOIN facade_pairings p ON p.id=b.replacement AND p.side='home' AND p.state='paired' JOIN facade_pairings r ON r.id=b.retired AND r.side='home' AND r.state='revoked' WHERE b.replacement=? AND b.retired=? AND b.archive=? AND b.old_binding=?",
+          [pairing, bound.retired, bound.archive, bound.oldBinding],
+        );
+        if (!authorized) pending();
+        const pendingArchive = [];
+        for (const row of bound.custody) {
+          const fact = {
+            destination: text(row.destination),
+            txnId: text(row.txn_id),
+            body: text(row.body),
+            mode: text(row.mode),
+          };
+          if (
+            fact.body && row.result_json !== null &&
+            await retainArchiveVerdict(
+              conn,
               bound.retired,
-            ],
-          )).length
-        ) {
-          pendingArchive.push(fact);
+              fact,
+              text(row.fence),
+              text(row.result_json),
+            )
+          ) continue;
+          if (
+            !(await conn.query(
+              'SELECT 1 FROM facade_egress WHERE destination=? AND txn_id=? AND body=? AND mode=? AND pairing=? AND result_json IS NOT NULL',
+              [
+                fact.destination,
+                fact.txnId,
+                fact.body,
+                fact.mode,
+                bound.retired,
+              ],
+            )).length
+          ) {
+            pendingArchive.push(fact);
+          }
         }
+        const home = await pendingHomeCustody(conn, bound.retired);
+        await publishCustodyCut(
+          conn,
+          peer,
+          pairing,
+          bound.retired,
+          home,
+          pendingArchive,
+        );
+        return [
+          ...new Set([
+            ...home,
+            ...pendingArchive.map((fact) => fact.destination),
+          ]),
+        ];
+      },
+    );
+    for (const destination of destinations) this.wakeDestination?.(destination);
+  }
+
+  delivery(
+    config: StoreConfig,
+    store: Store,
+    self: string,
+  ): Pick<SenderDeps, 'recovery'> {
+    const readArchive: ReadArchiveEgress = (pairing) =>
+      readBoundEgress(config, store, pairing, self);
+    return {
+      recovery: {
+        destinations: async () =>
+          (await this.db.query(
+            `SELECT DISTINCT entry.value AS destination FROM facade_restore_bindings b
+              JOIN facade_pairings p ON p.id=b.replacement AND p.state='paired'
+              JOIN facade_egress_custody_cuts c ON c.pairing=b.replacement
+              JOIN json_each(c.destinations) entry`,
+          )).map((row) => text(row.destination)),
+        select: (destination) => this.selectRetired(destination, readArchive),
+      },
+    };
+  }
+
+  private async selectRetired(
+    destination: string,
+    readArchive: ReadArchiveEgress,
+  ) {
+    const bindings = await this.db.query(
+      `SELECT p.node,b.replacement,b.retired FROM facade_restore_bindings b
+        JOIN facade_pairings p ON p.id=b.replacement AND p.state='paired' AND p.side='home'
+        JOIN facade_pairings r ON r.id=b.retired AND r.state='revoked' AND r.side='home'`,
+    );
+    for (const row of bindings) {
+      const replacement = {
+        peer: text(row.node),
+        pairing: text(row.replacement),
+      };
+      if (!this.nodes.includes(replacement.peer)) continue;
+      const retired = { peer: replacement.peer, pairing: text(row.retired) };
+      const cut = await custodyCut(this.db, replacement.pairing);
+      const exact = cut?.archive.find((fact) =>
+        fact.destination === destination
+      );
+      if (cut && !exact) continue;
+      const bound = await readArchive(replacement.pairing);
+      if (bound?.retired !== retired.pairing) pending();
+      const saved = bound.custody.find((fact) =>
+        fact.destination === destination &&
+        (exact ? fact.txn_id === exact.txnId : fact.result_json === null)
+      );
+      if (!cut) {
+        if (saved) return 'held' as const;
+        continue;
       }
-      const home = await conn.query(
-        `SELECT destination FROM facade_egress WHERE pairing=? AND result_json IS NULL
-         UNION SELECT r.destination FROM facade_egress_routes r JOIN federation_batches b ON b.destination=r.destination
-          WHERE r.pairing=? AND EXISTS (SELECT 1 FROM facade_records j WHERE j.peer=r.peer AND j.direction='out' AND j.source='home' AND j.incarnation=r.pairing AND j.operation_id='egress:propose:'||json_array(b.destination,b.txn_id))
-          AND NOT EXISTS (SELECT 1 FROM facade_egress e WHERE e.destination=b.destination AND e.txn_id=b.txn_id AND e.pairing=r.pairing AND e.body=b.body AND e.result_json IS NOT NULL)`,
-        [bound.retired, bound.retired],
+      if (!saved || !exact || !saved.body) return 'held' as const;
+      const mode = text(saved.mode);
+      if (mode !== 'facade' && mode !== 'direct') {
+        throw new LinkError('LINK_DIVERGED', 'unknown retired egress mode');
+      }
+      const envelope: EgressEnvelope = {
+        destination,
+        txnId: exact.txnId,
+        body: text(saved.body),
+        mode,
+      };
+      if (canonicalJson(custodyFact(envelope)) !== canonicalJson(exact)) {
+        throw new LinkError('LINK_DIVERGED', 'changed archived egress custody');
+      }
+      return this.archiveRetry(
+        retired,
+        replacement,
+        envelope,
+        text(saved.fence),
+        saved.result_json === null ? null : text(saved.result_json),
       );
-      await publishCustodyCut(
-        conn,
-        peer,
-        pairing,
-        bound.retired,
-        home.map((row) => text(row.destination)),
-        pendingArchive,
-      );
+    }
+    return null;
+  }
+
+  private archiveRetry(
+    retired: Route,
+    replacement: Route,
+    envelope: EgressEnvelope,
+    fence: string,
+    archivedVerdict: string | null,
+  ) {
+    return {
+      id: envelope.txnId,
+      run: async () => {
+        try {
+          await this.retryArchiveEnvelope(
+            retired,
+            replacement,
+            envelope,
+            fence,
+            archivedVerdict,
+          );
+        } catch (error) {
+          if (error instanceof LinkError && error.code === 'LINK_UNAVAILABLE') {
+            return false as const;
+          }
+          throw error;
+        }
+      },
+      failed: () => Promise.resolve(),
+    };
+  }
+
+  private async retryArchiveEnvelope(
+    retired: Route,
+    replacement: Route,
+    envelope: EgressEnvelope,
+    fence: string,
+    archivedVerdict: string | null,
+  ) {
+    const { destination, txnId, body, mode } = envelope;
+    const { peer, stream, identity, proposalId } = proposalPlacement(
+      retired,
+      envelope,
+    );
+    const [receipt] = await this.db.query(
+      'SELECT body,mode,pairing,fence,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
+      [destination, txnId],
+    );
+    if (
+      receipt &&
+      (receipt.body !== body || receipt.mode !== mode ||
+        receipt.pairing !== retired.pairing || receipt.fence !== fence)
+    ) {
+      throw new LinkError('LINK_DIVERGED', 'changed retired egress receipt');
+    }
+    const prior = await this.journal.outgoing(peer, stream, proposalId);
+    if (
+      prior && retainedEnvelope(envelope, prior.record.payload).mode !== mode
+    ) {
+      throw new LinkError('LINK_DIVERGED', 'changed retired egress mode');
+    }
+    const grant = prior &&
+      await this.journal.result(peer, 'out', prior.record, prior.record);
+    const definitive = prior && (
+      (grant && object(grant.result).response != null) ||
+      await this.journal.outgoing(peer, stream, 'egress:complete:' + identity)
+    );
+    const saved = receipt?.result_json ?? archivedVerdict;
+    const response = responseOf(
+      saved !== null
+        ? JSON.parse(text(saved))
+        : definitive
+        ? await this.dispatchOnRoute(retired, envelope, mode)
+        : await this.dispatchOnRoute(replacement, envelope, mode),
+    );
+    await this.db.tx(async function settleArchiveEnvelope(conn) {
+      if (
+        !await retainArchiveVerdict(
+          conn,
+          retired.pairing,
+          envelope,
+          fence,
+          canonicalJson(response),
+        )
+      ) {
+        throw new LinkError('LINK_DIVERGED', 'changed retired egress receipt');
+      }
+      await settleRetiredRoute(conn, retired, replacement, envelope);
+      await recordSuccess(conn, destination);
     });
+    this.changed(replacement.peer);
   }
 
   async selectEdus(destination: string) {
@@ -434,7 +640,7 @@ export class HomeEgress {
   async dispatch(candidate: Candidate): Promise<unknown> {
     const route = await this.route(candidate.destination);
     const [receipt] = await this.db.query(
-      'SELECT body,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
+      'SELECT body,mode,pairing,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
       [candidate.destination, candidate.txnId],
     );
     if (receipt) {
@@ -442,6 +648,21 @@ export class HomeEgress {
         throw new LinkError('LINK_DIVERGED', 'changed home egress candidate');
       }
       if (receipt.result_json !== null) {
+        if (
+          receipt.pairing === route.pairing &&
+          await this.routeState(route.peer, route.pairing) === 'retired'
+        ) {
+          const replacement = await this.replacement(route);
+          if (replacement) {
+            await this.db.tx(function settleKnownEnvelope(conn) {
+              return settleRetiredRoute(conn, route, replacement, {
+                ...candidate,
+                mode: text(receipt.mode) as EgressEnvelope['mode'],
+              });
+            });
+            this.changed(replacement.peer);
+          }
+        }
         return responseOf(JSON.parse(text(receipt.result_json)));
       }
     }
@@ -552,23 +773,7 @@ export class HomeEgress {
       if (updated !== 1) {
         throw new LinkError('LINK_DIVERGED', 'changed retired egress custody');
       }
-      await conn.execute(
-        'UPDATE facade_egress_routes SET peer=?,pairing=? WHERE destination=? AND peer=? AND pairing=?',
-        [
-          replacement.peer,
-          replacement.pairing,
-          destination,
-          retired.peer,
-          retired.pairing,
-        ],
-      );
-      await publishCustodySettlement(
-        conn,
-        replacement.peer,
-        replacement.pairing,
-        retired.pairing,
-        envelope,
-      );
+      await settleRetiredRoute(conn, retired, replacement, envelope);
     });
     this.changed(replacement.peer);
     return response;

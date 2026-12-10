@@ -138,7 +138,12 @@ if (config().server.role === 'facade') {
     console.log(
       `federation: enabled port=${fed.port} mode=${fed.mode} cert=${absCert} cacerts=${fed.cacerts.length} peers=${peers} blocks=${blocks} pending=${pending}`,
     );
-    startFederationServices(app, links.dispatch, links.selectEdus);
+    startFederationServices(
+      app,
+      links.dispatch,
+      links.selectEdus,
+      links.recovery,
+    );
   } else {
     console.log('federation: disabled');
   }

@@ -95,6 +95,7 @@ export async function startHomeLinks(
     return {
       dispatch: undefined,
       selectEdus: undefined,
+      recovery: undefined,
       close: () => Promise.resolve(),
     };
   }
@@ -209,6 +210,7 @@ export async function startHomeLinks(
     },
     (pairing) => clients.get(pairing)?.egressNeverGranted === true,
     prepareDeviceReset,
+    (destination) => app.sender?.wake(destination),
   );
   const failed = (node: string, error: unknown) => {
     if (!controller.signal.aborted) {
@@ -561,6 +563,10 @@ export async function startHomeLinks(
   return {
     dispatch: egress.dispatch.bind(egress),
     selectEdus: egress.selectEdus.bind(egress),
+    recovery: restoreIngress && settings.phase === 'f2'
+      ? egress.delivery(config().store, app.store, app.tenant.serverName)
+        .recovery
+      : undefined,
     rotateTls: managedTls && (async () => {
       const chosen = await selectedTlsPairing();
       if (chosen?.state !== 'paired') {

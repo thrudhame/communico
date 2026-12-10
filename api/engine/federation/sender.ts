@@ -261,6 +261,10 @@ export type IntentJob = {
   run(): Promise<void>;
   failed(e: unknown): Promise<void>;
 };
+type RecoveryJob = Omit<IntentJob, 'run'> & {
+  // False leaves the destination parked until its dependency wakes it.
+  run(): Promise<void | false>;
+};
 export type IntentProvider = (
   server: Db,
   destination: string,
@@ -301,7 +305,7 @@ export type SenderDeps = {
   // An already granted transaction precedes any new work for its destination.
   recovery?: {
     destinations(): Promise<string[]>;
-    select(destination: string): Promise<IntentJob | null>;
+    select(destination: string): Promise<RecoveryJob | 'held' | null>;
   };
 };
 
@@ -424,12 +428,12 @@ export function startSender(
 
   async function attemptIntent(
     destination: string,
-    job: IntentJob,
-  ): Promise<void> {
+    job: RecoveryJob,
+  ): Promise<void | false> {
     const server = await serverP;
     if (stopped) return;
     try {
-      await job.run();
+      return await job.run();
     } catch (e) {
       if (['local', 'cancellation'].includes(upstreamCategory(e))) throw e;
       const status = await peerStatus(server, destination);
@@ -486,8 +490,9 @@ export function startSender(
       const recovery = deps.recovery && !await isBlocked(server, destination)
         ? await deps.recovery.select(destination)
         : null;
+      if (recovery === 'held') return;
       if (recovery) {
-        await attemptIntent(destination, recovery);
+        if (await attemptIntent(destination, recovery) === false) return;
         continue;
       }
       // Every delivery path uses the peer ladder, including retained intents.
