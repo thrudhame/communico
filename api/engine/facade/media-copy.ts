@@ -4,9 +4,16 @@ import { Buffer } from 'node:buffer';
 import type { MediaCache } from '#engine/media/cache.ts';
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
-import { mediaIssuedBy } from '#engine/media.ts';
+import { mediaIssuedBy, mediaReservationExpires } from '#engine/media.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
-import type { ExportRow, MediaRow } from '#engine/tenant/media.ts';
+import {
+  type ExportRow,
+  type MediaRow,
+  sameMediaReservation,
+} from '#engine/tenant/media.ts';
+import { deferredResultTransition } from './deferred-results.ts';
+import type { CommitCheck } from '#engine/store/commit.ts';
+import type { ReplayResult } from './restore-log.ts';
 import type { PageLimits } from './journal.ts';
 import { integer, LinkError, object, text } from './protocol.ts';
 
@@ -173,6 +180,17 @@ export class FacadeMediaExports {
     private readonly cache: MediaCache,
   ) {}
 
+  async acceptReservation(id: string, owner: string, created: number) {
+    await this.tenant.tx(async function acceptExactReservation(tx) {
+      if (
+        await tx.media.retainReservation(id, owner, created, false) ===
+          'collision'
+      ) {
+        diverged('retained reservation collides with local media');
+      }
+    });
+  }
+
   async exchange(
     route: MediaCopyRoute,
     pairing: string,
@@ -320,10 +338,133 @@ export async function syncDir(path: string) {
   await dir.sync();
 }
 
+type MediaCopyTx = Parameters<Parameters<Tenant['tx']>[0]>[0];
+type RetainedCopy = {
+  pairing: string;
+  mark: string;
+  admit: CommitCheck;
+  outcome(
+    disposition: ReplayResult['disposition'],
+    reason?: string,
+  ): ReplayResult;
+};
+
+async function savedMediaResult(
+  tx: MediaCopyTx,
+  retained: RetainedCopy,
+): Promise<ReplayResult | null> {
+  const result = await tx.media.retainedResult(retained.pairing, retained.mark);
+  return result === null ? null : JSON.parse(result);
+}
+
+async function settleMedia(
+  tx: MediaCopyTx,
+  retained: RetainedCopy,
+  disposition: ReplayResult['disposition'],
+  reason?: string,
+) {
+  const result = retained.outcome(disposition, reason);
+  const prior = await tx.media.retainedResult(retained.pairing, retained.mark);
+  if (prior !== null && !deferredResultTransition(prior, result)) {
+    return JSON.parse(prior) as ReplayResult;
+  }
+  await tx.media.recordRetainedResult(
+    retained.pairing,
+    retained.mark,
+    canonicalJson(result),
+    prior,
+  );
+  return result;
+}
+
+async function recoverablePending(
+  tx: MediaCopyTx,
+  row: MediaRow | null,
+  m: Manifest,
+) {
+  return row?.state === 'pending' &&
+    sameMediaReservation(row, m.id, m.owner, m.created) &&
+    await tx.media.isHomeReservation(m.id);
+}
+
+async function settleInactiveMedia(
+  tx: MediaCopyTx,
+  owner: string,
+  retained: RetainedCopy,
+) {
+  const user = await tx.users.byLocalpart(owner);
+  return !user || user.deactivated
+    ? await settleMedia(tx, retained, 'terminal', 'account inactive')
+    : null;
+}
+
 export class HomeMediaCopies {
-  private readonly running = new Map<string, Promise<void>>();
+  private readonly running = new Map<string, Promise<unknown>>();
 
   constructor(private readonly tenant: Tenant, private readonly root: string) {}
+
+  async compareRetained(
+    m: Pick<Manifest, 'id' | 'owner' | 'created'>,
+    kind: 'reservation' | 'upload',
+    retained: RetainedCopy,
+    proved: boolean,
+  ) {
+    return await this.tenant.tx(async function compareMedia(tx) {
+      tx.admit(retained.admit);
+      const prior = await savedMediaResult(tx, retained);
+      if (prior && prior.disposition !== 'waiting') return prior;
+      if (!proved) {
+        return await settleMedia(
+          tx,
+          retained,
+          'refused',
+          'archive media bytes not proved',
+        );
+      }
+      const inactive = await settleInactiveMedia(tx, m.owner, retained);
+      if (inactive) return inactive;
+      if (kind === 'upload') return null;
+      const row = await tx.media.byId(m.id);
+      if (row && !sameMediaReservation(row, m.id, m.owner, m.created)) {
+        return await settleMedia(
+          tx,
+          retained,
+          'refused',
+          'media reservation collision',
+        );
+      }
+      if (row?.state === 'uploaded') {
+        return await settleMedia(tx, retained, prior ? 'applied' : 'known');
+      }
+      if (Date.now() >= mediaReservationExpires({ created_ms: m.created })) {
+        return await settleMedia(
+          tx,
+          retained,
+          'terminal',
+          'reservation expired',
+        );
+      }
+      const effect = await tx.media.retainReservation(
+        m.id,
+        m.owner,
+        m.created,
+        true,
+      );
+      return effect === 'collision'
+        ? await settleMedia(
+          tx,
+          retained,
+          'refused',
+          'media reservation collision',
+        )
+        : await settleMedia(
+          tx,
+          retained,
+          'waiting',
+          'reservation awaits upload',
+        );
+    });
+  }
 
   async reconcile(
     node: string,
@@ -371,21 +512,22 @@ export class HomeMediaCopies {
     }
   }
 
-  private async copy(
+  async copy(
     m: Manifest,
     mark: string,
     pull: MediaPull,
     limits: PageLimits,
     signal?: AbortSignal,
+    retained?: RetainedCopy,
   ) {
     // A re-enrollment or duplicate wake can never concurrently own a part.
     const previous = this.running.get(m.id) ?? Promise.resolve();
     const job = previous.catch(() => {}).then(() =>
-      this.stage(m, mark, pull, limits, signal)
+      this.stage(m, mark, pull, limits, signal, retained)
     );
     this.running.set(m.id, job);
     try {
-      await job;
+      return await job;
     } finally {
       if (this.running.get(m.id) === job) this.running.delete(m.id);
     }
@@ -397,21 +539,52 @@ export class HomeMediaCopies {
     pull: MediaPull,
     limits: PageLimits,
     signal?: AbortSignal,
+    retained?: RetainedCopy,
   ) {
     signal?.throwIfAborted();
     const held = await this.tenant.tx(async (tx) => {
+      if (retained) {
+        tx.admit(retained.admit);
+        const prior = await savedMediaResult(tx, retained);
+        if (prior) return { result: prior };
+      }
       const copy = await tx.media.homeCopy(m.id);
       if (copy && copy.fingerprint !== mark) {
+        if (retained) {
+          return {
+            result: await settleMedia(
+              tx,
+              retained,
+              'refused',
+              'immutable media manifest changed',
+            ),
+          };
+        }
         diverged('immutable media manifest changed');
       }
       const row = await tx.media.byId(m.id);
-      if (copy?.complete ? row?.state !== 'uploaded' : row !== null) {
+      if (
+        copy?.complete
+          ? row?.state !== 'uploaded'
+          : row !== null && !await recoverablePending(tx, row, m)
+      ) {
+        if (retained) {
+          return {
+            result: await settleMedia(
+              tx,
+              retained,
+              'refused',
+              'media copy conflicts with existing local metadata',
+            ),
+          };
+        }
         diverged('media copy conflicts with existing local metadata');
       }
       if (copy) return copy;
       await tx.media.beginCopy(m.id, mark, emptyDigest);
       return { complete: false, bytes: 0, sha256: emptyDigest };
     });
+    if ('result' in held) return held.result;
     const final = `${this.root}/${m.id}`;
     const part = `${final}.home-copy.part`;
     await Deno.mkdir(this.root, { recursive: true, mode: 0o700 });
@@ -427,7 +600,15 @@ export class HomeMediaCopies {
         ) {
           diverged('published media does not match its manifest');
         }
-        if (held.complete) return;
+        if (held.complete) {
+          if (!retained) return;
+          return await this.tenant.tx(async function settleKnownUpload(tx) {
+            tx.admit(retained.admit);
+            const inactive = await settleInactiveMedia(tx, m.owner, retained);
+            if (inactive) return inactive;
+            return await settleMedia(tx, retained, 'known');
+          });
+        }
       } else {
         if (held.complete) diverged('completed media is missing');
         using file = await Deno.open(part, {
@@ -513,8 +694,16 @@ export class HomeMediaCopies {
       if (!(e instanceof Deno.errors.NotFound)) throw e;
     }
     await syncDir(this.root);
-    await this.tenant.tx((tx) =>
-      tx.media.finishCopy(copiedMetadata(m), m.sha256)
-    );
+    return await this.tenant.tx(async function publishVerifiedCopy(tx) {
+      if (retained) {
+        tx.admit(retained.admit);
+        const prior = await savedMediaResult(tx, retained);
+        if (prior) return prior;
+        const inactive = await settleInactiveMedia(tx, m.owner, retained);
+        if (inactive) return inactive;
+      }
+      await tx.media.finishCopy(copiedMetadata(m), m.sha256);
+      if (retained) return await settleMedia(tx, retained, 'applied');
+    });
   }
 }

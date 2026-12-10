@@ -98,6 +98,8 @@ export const tableContracts = {
       // prefixes are revalidated on resume; private part files are not media.
       'media_export_confirmations',
       'media_home_copies',
+      'media_home_reservations',
+      'media_retained_results',
       // Keep outstanding demand and exact pair-bound backing evidence. The
       // media owner revalidates staged bytes and backing before use.
       'media_wants',

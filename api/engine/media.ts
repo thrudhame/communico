@@ -162,10 +162,14 @@ export async function uploadMedia(
   uploads.set(key, tail);
   await previous;
   try {
-    const row = await getMedia(tenant, mediaId);
+    const { row, homeReservation } = await tenant.tx(async (tx) => ({
+      row: await tx.media.byId(mediaId),
+      homeReservation: reservation !== undefined && issuer === null &&
+        await tx.media.isHomeReservation(mediaId),
+    }));
     if (
       reservation !== undefined &&
-      (row === null ||
+      (row === null || (row.state === 'pending' && homeReservation) ||
         (row.state === 'pending' &&
           Date.now() >= row.created_ms + RESERVATION_MS))
     ) {

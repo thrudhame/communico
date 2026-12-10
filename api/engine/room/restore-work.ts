@@ -2,6 +2,66 @@ import type { CapturedQuery } from '#engine/store/inspect.ts';
 import { inventoryRows } from '#engine/backup/checks.ts';
 import type { ArchiveFact } from '#engine/facade/restore-log.ts';
 import type { Pdu } from '#engine/pdu.ts';
+import { mediaIssuedBy } from '#engine/media.ts';
+
+/** Only fields whose event schema identifies media, never text or ciphertext.
+ * Inventory retains an edge only if the media owner proved that entry. */
+export function archivedMediaDependencies(
+  pdu: Pick<Pdu, 'type' | 'content'>,
+  server: string,
+  node: string,
+): string[] {
+  const content = pdu.content;
+  let urls: unknown[];
+  switch (pdu.type) {
+    case 'm.room.member':
+      urls = [content.avatar_url];
+      break;
+    case 'm.room.avatar':
+    case 'm.sticker':
+      urls = [content.url, mediaField(content.info, 'thumbnail_url')];
+      break;
+    case 'm.room.message':
+      urls = [
+        ...messageMediaUrls(content),
+        ...messageMediaUrls(content['m.new_content']),
+      ];
+      break;
+    default:
+      return [];
+  }
+  const prefix = `mxc://${server}/`;
+  const dependencies = new Set<string>();
+  for (const url of urls) {
+    if (typeof url !== 'string' || !url.startsWith(prefix)) continue;
+    const id = url.slice(prefix.length);
+    if (!mediaIssuedBy(id, node)) continue;
+    dependencies.add(`media:upload:${id}`);
+    dependencies.add(`media:reservation:${id}`);
+  }
+  return [...dependencies];
+}
+
+function mediaField(value: unknown, key: string): unknown {
+  return value && typeof value === 'object' && Object.hasOwn(value, key)
+    ? (value as Record<string, unknown>)[key]
+    : undefined;
+}
+
+function messageMediaUrls(content: unknown): unknown[] {
+  const type = mediaField(content, 'msgtype');
+  if (
+    typeof type !== 'string' ||
+    !['m.audio', 'm.file', 'm.image', 'm.video'].includes(type)
+  ) return [];
+  const info = mediaField(content, 'info');
+  return [
+    mediaField(content, 'url'),
+    mediaField(mediaField(content, 'file'), 'url'),
+    mediaField(info, 'thumbnail_url'),
+    mediaField(mediaField(info, 'thumbnail_file'), 'url'),
+  ];
+}
 
 /** The ordinary replica genesis owner admits exactly these native opening
  * positions together. Other initial state is an ordinary live suffix. */
@@ -29,6 +89,7 @@ export async function archivedRoomFacts(
   room: string,
   server: string,
   keyId: string,
+  node: string,
 ): Promise<ArchiveFact[]> {
   const facts: ArchiveFact[] = [];
   const genesis = await archivedGenesis(db);
@@ -56,9 +117,12 @@ export async function archivedRoomFacts(
         key: [id],
         bytes,
         ...(genesis.includes(id) ? { unit: `room:${room}:${genesis[0]}` } : {}),
-        dependencies: [...pdu.prev_events, ...pdu.auth_events].map((parent) =>
-          `room:${room}:${parent}`
-        ),
+        dependencies: [
+          ...[...pdu.prev_events, ...pdu.auth_events].map((parent) =>
+            `room:${room}:${parent}`
+          ),
+          ...archivedMediaDependencies(pdu, server, node),
+        ],
       });
     }
     if (!rows.length) return facts;

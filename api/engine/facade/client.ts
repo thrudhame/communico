@@ -515,8 +515,21 @@ export class JournalClient {
     fields: Record<string, unknown>,
     signal?: AbortSignal,
   ) {
+    const retained = fields.retained !== undefined;
+    if (retained && !this.retainedReplay) {
+      throw new LinkError(
+        'LINK_CAPABILITY_MISMATCH',
+        'retained media not negotiated',
+      );
+    }
     const required = [...LINK_CAPABILITIES, MEDIA_COPY_CAPABILITY];
-    const value = await this.call(route, { ...fields, required }, signal);
+    const value = await this.call(
+      route,
+      { ...fields, required },
+      signal,
+      undefined,
+      retained,
+    );
     if (
       !negotiate(value, this.peer.server, LINK_SUPPORTED).required.some((
         entry,

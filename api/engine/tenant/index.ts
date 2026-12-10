@@ -986,6 +986,21 @@ function bind(
         media.advanceMediaCopy(conn, id, bytes, sha256),
       finishCopy: (row: media.MediaRow, sha256: string) =>
         media.finishMediaCopy(conn, row, sha256),
+      isHomeReservation: (id: string) => media.isHomeMediaReservation(conn, id),
+      retainReservation: (
+        id: string,
+        owner: string,
+        created: number,
+        atHome: boolean,
+      ) => media.retainMediaReservation(conn, id, owner, created, atHome),
+      retainedResult: (pairing: string, mark: string) =>
+        media.retainedMediaResult(conn, pairing, mark),
+      recordRetainedResult: (
+        pairing: string,
+        mark: string,
+        result: string,
+        prior: string | null,
+      ) => media.recordRetainedMediaResult(conn, pairing, mark, result, prior),
       wanted: (id: string) => media.wantedMedia(conn, id),
       want: (id: string, demand: string) => media.wantMedia(conn, id, demand),
       listWanted: (after: string, limit: number) =>

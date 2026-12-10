@@ -22,6 +22,14 @@ import { archivedEduCoverage } from '#engine/server/restore-edu-coverage.ts';
 import { coversPdu } from '#engine/server/restore-pdu-coverage.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { readArchivedToDevice } from '#engine/tenant/restore-work.ts';
+import {
+  readArchivedMedia,
+  type RetainedMedia,
+} from '#engine/facade/media-replay.ts';
+import { canonicalJson } from '#engine/canonical.ts';
+import { requireAccountExport } from '#engine/facade/domain-control.ts';
+import { signingFence } from '#engine/facade/signing-authority.ts';
+import { LinkError } from '#engine/facade/protocol.ts';
 import { readArchivedMembership } from '#engine/server/restore-work.ts';
 import { removeOwned } from '#engine/store/files.ts';
 import type { SnapshotFile, Store, StoreConfig } from '#engine/store/index.ts';
@@ -348,6 +356,57 @@ export async function readBoundIngressRouting(
 
 /** Open only the owner named by the verifier, never a file path supplied by
  * a replacement. A native row read is not a grant or a live Store. */
+export async function proveRetainedMedia(
+  config: StoreConfig,
+  store: Store,
+  grant: Grant,
+  offer: RetainedMedia,
+) {
+  const { context } = grant.body.transcript.body;
+  const { id: replacement, server, node } = context;
+  const db = await store.server(), admit = signingFence(db);
+  await db.tx(async function requireMediaScope(conn) {
+    conn.admit(admit);
+    const [row] = await conn.query(
+      "SELECT state,grant_json FROM facade_pairings WHERE id=? AND side='home'",
+      [replacement],
+    );
+    if (row?.state !== 'paired' || row.grant_json !== canonicalJson(grant)) {
+      throw new LinkError('LINK_IDENTITY_MISMATCH', 'media grant changed', 403);
+    }
+    await requireAccountExport(conn, {
+      peer: node,
+      pairing: replacement,
+      server,
+      localpart: offer.manifest.owner,
+    });
+  });
+  const original = await readBoundArchiveOwner(
+    config,
+    store,
+    replacement,
+    server,
+    offer.claim,
+    {
+      kind: 'tenants',
+      id: server,
+      path: `tenants/${await keyFor(server)}/data.db`,
+    },
+    function readOriginalMedia(owner, grant) {
+      const source = grant.body.transcript.body.context.node;
+      return readArchivedMedia(owner, server, source, [
+        offer.kind,
+        offer.manifest.id,
+      ]);
+    },
+  );
+  return {
+    admit,
+    proved: original !== null && original.digest === offer.restore.digest &&
+      canonicalJson(original.fact.manifest) === canonicalJson(offer.manifest),
+  };
+}
+
 export async function readBoundArchiveOwner<T>(
   config: StoreConfig,
   store: Store,

@@ -361,8 +361,23 @@ export function linkHandler(options: {
           'media copy not negotiated',
         );
       }
+      const replay = options.restoreReplay;
+      if (body.retained !== undefined && (!retainedReplay || !replay)) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'retained media not negotiated',
+        );
+      }
       return response({
-        ...await exports.exchange(route, id, body),
+        ...(body.retained !== undefined && replay
+          ? await replay.exchangeMedia(
+            binding,
+            route,
+            body,
+            exports,
+            options.limits,
+          )
+          : await exports.exchange(route, id, body)),
         required: [...LINK_CAPABILITIES, MEDIA_COPY_CAPABILITY],
       });
     }

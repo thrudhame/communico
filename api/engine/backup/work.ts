@@ -31,7 +31,13 @@ export async function inventoryArchivePrefix(
       file,
       (db) =>
         file.kind === 'rooms'
-          ? archivedRoomFacts(db, file.id!, context.server, key.keyId)
+          ? archivedRoomFacts(
+            db,
+            file.id!,
+            context.server,
+            key.keyId,
+            context.node,
+          )
           : archivedRegisterFacts(db, context.node, incarnation),
     );
     for (const fact of facts) {

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { Buffer } from 'node:buffer';
 import { canonicalJson } from '#engine/canonical.ts';
 import { join } from '@std/path';
 import { MatrixError } from '#engine/matrix-error.ts';
@@ -35,6 +36,20 @@ import {
 import { transactionRooms } from '#engine/federation/transactions.ts';
 import { verifyIngressRequest } from './mailbox.ts';
 import { appendRecord } from './journal.ts';
+import {
+  bad,
+  digest,
+  type FacadeMediaExports,
+  type MediaCopyRoute,
+  sha256,
+  sizeOf,
+} from './media-copy.ts';
+import {
+  mediaEntryId,
+  mediaOutcome,
+  readArchivedMedia,
+  retainedMediaMark,
+} from './media-replay.ts';
 import { domainAccount, domainStream, serverDomainKind } from './domain.ts';
 import { readArchivedRegisterOperation } from './registers.ts';
 import {
@@ -44,7 +59,9 @@ import {
 } from './pairing.ts';
 import {
   type Capability,
+  integer,
   LinkError,
+  object,
   RETAINED_CREDENTIAL_CAPABILITY,
   RETAINED_DEVICE_CAPABILITY,
   RETAINED_DOMAIN_CAPABILITY,
@@ -52,11 +69,13 @@ import {
   RETAINED_MEMBERSHIP_CAPABILITY,
   RETAINED_ROOM_CAPABILITY,
   RETAINED_TO_DEVICE_CAPABILITY,
+  text,
 } from './protocol.ts';
 import {
   loadArchiveFile,
   type LogIdentity,
   nextReplayBatch,
+  recordRestoreResult,
   RESTORE_OPERATION_PREFIX,
   restoredReplayEntries,
   restoreLogIdentity,
@@ -688,6 +707,185 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
   let running: Promise<void> | undefined;
   let dirty = false;
 
+  async function mediaOffer(
+    binding: SelectedBinding,
+    identity: LogIdentity,
+    entry: StoredReplayEntry,
+  ) {
+    const { claim, original } = await readSourceArchiveOwner(
+      log,
+      app,
+      identity,
+      entry,
+      binding,
+      {
+        kind: 'tenants',
+        id: binding.server,
+        path: `tenants/${await keyFor(binding.server)}/data.db`,
+      },
+      function readMedia(owner, grant) {
+        return readArchivedMedia(
+          owner,
+          binding.server,
+          grant.body.transcript.body.context.node,
+          entry.locator.key,
+        );
+      },
+    );
+    if (
+      !original || original.digest !== entry.digest ||
+      mediaEntryId(original.fact.kind, original.fact.manifest.id) !== entry.id
+    ) {
+      throw new Error('retained media bytes differ');
+    }
+    return {
+      ...original.fact,
+      claim,
+      restore: { id: entry.id, digest: entry.digest },
+    };
+  }
+
+  async function exchangeMedia(
+    binding: SelectedBinding,
+    route: MediaCopyRoute,
+    body: Record<string, unknown>,
+    exports: FacadeMediaExports,
+    limits: { maxItems: number; maxBytes: number },
+  ) {
+    if (selected?.fingerprint !== binding.fingerprint) {
+      throw new LinkError(
+        'LINK_UNAVAILABLE',
+        'retained media awaits selected hello',
+        503,
+      );
+    }
+    const identity = await restoreLogIdentity(log);
+    if (!identity) return { manifests: [] };
+    const entries = await restoredReplayEntries(log);
+    const budget = () => Math.min(integer(body.maxBytes, 1), limits.maxBytes);
+    if (route === 'media-manifests') {
+      const after = body.after === '' ? '' : text(body.after);
+      const maxItems = Math.min(integer(body.maxItems, 1), limits.maxItems),
+        maxBytes = budget();
+      const manifests = [];
+      let bytes = 2;
+      const batch = nextReplayBatch(entries, 'media').map(([entry]) => entry)
+        .filter((entry) => entry.resource > after)
+        .sort((a, b) =>
+          a.resource < b.resource ? -1 : a.resource > b.resource ? 1 : 0
+        );
+      for (const entry of batch) {
+        if (manifests.length === maxItems) break;
+        try {
+          const offer = await mediaOffer(binding, identity, entry);
+          await app.requireScope(
+            'auth:@' + offer.manifest.owner + ':' + binding.server,
+            true,
+          );
+          bytes += sizeOf(offer) + (manifests.length ? 1 : 0);
+          if (bytes > maxBytes) {
+            if (!manifests.length) {
+              bad('retained media manifest exceeds link page budget');
+            }
+            break;
+          }
+          manifests.push(offer);
+        } catch (error) {
+          if (!(error instanceof MatrixError && error.status === 503)) {
+            app.blocked(entry, error);
+          }
+        }
+      }
+      return { manifests };
+    }
+    const entry = entries.find((entry) =>
+      entry.family === 'media' && entry.id === body.retained
+    );
+    if (!entry) return bad('unknown retained media entry');
+    const offer = await mediaOffer(binding, identity, entry);
+    const { manifest } = offer;
+    const mark = retainedMediaMark(offer);
+    if (manifest.id !== body.id || mark !== digest(body.fingerprint)) {
+      return bad('retained media identity changed');
+    }
+    const base = { id: manifest.id, fingerprint: mark, retained: entry.id };
+    if (route === 'media-applied') {
+      const { disposition, receipt } = object(body.result);
+      if (
+        disposition !== 'applied' && disposition !== 'known' &&
+        disposition !== 'refused' && disposition !== 'terminal' &&
+        !(disposition === 'waiting' && offer.kind === 'reservation')
+      ) {
+        return bad('invalid retained media outcome');
+      }
+      const reason = object(receipt).reason;
+      const result = mediaOutcome(
+        offer,
+        disposition,
+        reason === undefined ? undefined : text(reason),
+      );
+      if (canonicalJson(body.result) !== canonicalJson(result)) {
+        return bad('retained media receipt changed');
+      }
+      if (offer.kind === 'reservation' && disposition === 'waiting') {
+        await exports.acceptReservation(
+          manifest.id,
+          manifest.owner,
+          manifest.created,
+        );
+      }
+      await log.tx(async function recordMediaConfirmation(conn) {
+        if (selected?.fingerprint !== binding.fingerprint) {
+          bad('retained media binding changed');
+        }
+        await recordRestoreResult(conn, entry, result);
+      });
+      await changed();
+      return { applied: { ...base, result } };
+    }
+    if (offer.kind !== 'upload') return bad('a reservation has no media body');
+    const offset = integer(body.offset);
+    if (offset >= offer.manifest.size) {
+      return bad('media range outside manifest');
+    }
+    const header = { ...base, offset, sha256: sha256(''), base64: '' };
+    const length = Math.min(
+      offer.manifest.size - offset,
+      Math.floor((budget() - sizeOf(header)) / 4) * 3,
+    );
+    if (length <= 0) return bad('media chunk cannot fit link page budget');
+    return await loadArchiveFile(
+      log,
+      restoreArchiveRoot(app.directory),
+      entry,
+      `media/${manifest.id}`,
+      async function readMediaChunk(file) {
+        const bytes = Buffer.alloc(length);
+        for (let done = 0; done < length;) {
+          const { bytesRead } = await file.read(
+            bytes,
+            done,
+            length - done,
+            offset + done,
+          );
+          if (!bytesRead) {
+            throw new Error(
+              'retained media file ended below its durable size',
+            );
+          }
+          done += bytesRead;
+        }
+        return {
+          chunk: {
+            ...header,
+            sha256: sha256(bytes),
+            base64: bytes.toString('base64'),
+          },
+        };
+      },
+    );
+  }
+
   async function publishReady() {
     do {
       dirty = false;
@@ -837,5 +1035,5 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
     return changed();
   }
 
-  return { hello, changed };
+  return { hello, changed, exchangeMedia };
 }

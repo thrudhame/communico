@@ -3,6 +3,7 @@
 import type { App } from '#engine/app.ts';
 import { config, configuredTlsProfile } from '#engine/config.ts';
 import {
+  proveRetainedMedia,
   readBoundCredential,
   readBoundDomain,
   readBoundKeyConsumption,
@@ -49,6 +50,7 @@ import { isToDeviceStream, ToDeviceOperations } from './todevice.ts';
 import { MembershipOperations, startMembershipExports } from './membership.ts';
 import { ActivityExchange } from './activity.ts';
 import { HomeMediaCopies } from './media-copy.ts';
+import { reconcileRetainedMedia } from './media-replay.ts';
 import { HomeMediaWants } from './media-wants.ts';
 import { RoamingCuts } from './roaming.ts';
 import { ManagedTls, type ManagedTlsPolicy } from '#engine/tls/custody.ts';
@@ -364,15 +366,32 @@ export async function startHomeLinks(
             )
           : undefined,
         copyMedia: settings.phase === 'f2'
-          ? (signal) =>
-            media.reconcile(
+          ? async function copyFacadeMedia(signal) {
+            const pull = client.pullMedia.bind(client);
+            const report = (error: unknown) => failed(node, error);
+            await media.reconcile(
               node,
-              (route, fields, signal) =>
-                client.pullMedia(route, fields, signal),
+              pull,
               limits,
-              (error) => failed(node, error),
+              report,
               signal,
-            )
+            );
+            if (!restoreIngress || !client.retainedReplay) return;
+            const { grant } = await pairings.connection(id);
+            if (!grant) return;
+            await reconcileRetainedMedia(
+              media,
+              app.tenant.serverName,
+              node,
+              id,
+              (offer) =>
+                proveRetainedMedia(config().store, app.store, grant, offer),
+              pull,
+              limits,
+              report,
+              signal,
+            );
+          }
           : undefined,
         // The configuration owner already validates this enum at load.
         notify: settings.notify as 'websocket' | 'sse' | 'poll',

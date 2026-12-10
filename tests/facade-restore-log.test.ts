@@ -70,6 +70,22 @@ import {
 import { startRestoreReplay } from '#engine/facade/restore-replay.ts';
 import { retainedMembershipOf } from '#engine/facade/membership-replay.ts';
 import { enrollLink, linkHandler } from '#engine/facade/link.ts';
+import { proveRetainedMedia } from '#engine/backup/home-archive.ts';
+import {
+  reconcileRetainedMedia,
+  retainedMediaOf,
+} from '#engine/facade/media-replay.ts';
+import {
+  FacadeMediaExports,
+  fingerprint,
+  HomeMediaCopies,
+  type Manifest,
+  type MediaPull,
+  sha256,
+} from '#engine/facade/media-copy.ts';
+import { reserveMedia, uploadMedia } from '#engine/media.ts';
+import { archivedMediaDependencies } from '#engine/room/restore-work.ts';
+import { MediaCache } from '#engine/media/cache.ts';
 import { openJournalClient } from '#engine/facade/client.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
 import { JournalReconciler } from '#engine/facade/worker.ts';
@@ -133,6 +149,7 @@ import {
   nextReplayBatch,
   recordRestoreResult,
   type ReplayEntry,
+  type ReplayResult,
   RESTORE_OPERATION_PREFIX,
   restoredReplayEntries,
   restoreLogIdentity,
@@ -2532,13 +2549,6 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
         event.event_id !== opening && event.event_id !== closureParent.eventId
       ),
     });
-    const retirementCut = Date.now();
-    const afterRetirement = await sendLocal(originalKnownRoom, {
-      type: 'm.room.message',
-      sender: alice,
-      origin_server_ts: retirementCut + 1,
-      content: { msgtype: 'm.text', body: 'outside original key validity' },
-    }, oldTenant.signer());
     const evidenceHome = await openRoom(home, knownRoomId);
     await evidenceHome.tx((tx) =>
       stageSnapshotEvidence(tx, verifiedChild, opening)
@@ -2826,6 +2836,83 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       ),
       [{ operation_id: ordinaryAuthority.operationId }],
     );
+    const mediaBody = 'original facade upload bytes';
+    await Deno.mkdir(edgeSettings.config.media.root, { mode: 0o700 });
+    const { mediaId, knownMedia, reservation } =
+      await (async function acceptArchivedMedia() {
+        setConfigForTests(edgeSettings.config);
+        try {
+          const { mediaId: knownMedia } = await uploadMedia(
+            oldTenant,
+            'alice',
+            new Blob(['already home']).stream(),
+            { content_type: 'text/plain' },
+          );
+          const oldLimits = { maxItems: 16, maxBytes: 65536 };
+          const oldCache = new MediaCache(
+            edgeDB,
+            edgeSettings.config.media.root,
+          );
+          try {
+            const oldExports = new FacadeMediaExports(
+              oldTenant,
+              slot,
+              oldLimits,
+              oldCache,
+            );
+            const oldCopy = new HomeMediaCopies(
+              tenant,
+              homeSettings.config.media.root,
+            );
+            await oldCopy.reconcile(
+              slot,
+              function pullKnownMedia(route, fields) {
+                return oldExports.exchange(
+                  route,
+                  'ordinary-before-backup',
+                  fields,
+                );
+              },
+              oldLimits,
+              function rejectCopy(error) {
+                throw error;
+              },
+            );
+          } finally {
+            await oldCache.close();
+          }
+          const { mediaId } = await uploadMedia(
+            oldTenant,
+            'alice',
+            new Blob([mediaBody]).stream(),
+            { content_type: 'text/plain', filename: 'original.txt' },
+          );
+          const reservation = await reserveMedia(oldTenant, 'alice');
+          return { mediaId, knownMedia, reservation };
+        } finally {
+          setConfigForTests(base.config);
+        }
+      })();
+    const mediaRoom = await openRoom(edge, archivedRoom.roomId);
+    const attachment = await sendLocal(mediaRoom, {
+      type: 'm.room.message',
+      sender: '@alice:' + self,
+      content: {
+        msgtype: 'm.file',
+        body: 'upload and reserved thumbnail',
+        url: `mxc://${self}/${mediaId}`,
+        info: { thumbnail_url: `mxc://${self}/${reservation.mediaId}` },
+      },
+    }, oldTenant.signer());
+    // All eligible archived events have now been authored. Only this negative
+    // control is deliberately signed outside the historical key's validity.
+    const retirementCut = Date.now();
+    const afterRetirement = await sendLocal(originalKnownRoom, {
+      type: 'm.room.message',
+      sender: alice,
+      origin_server_ts: retirementCut + 1,
+      content: { msgtype: 'm.text', body: 'outside original key validity' },
+    }, oldTenant.signer());
     await createBackup(edge, bundle, edgeSettings);
     await createBackup(edge, otherBundle, edgeSettings);
     const afterCutDomain = await writeArchivedDomain('after-cut');
@@ -2858,7 +2945,10 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     const sender = new Journal(restored, readers);
     const limits = { maxBytes: 1024 * 1024, maxItems: 32 };
     const scopes = new DirectoryReplicas(restored, replacement, self, 'f2');
-    const replayErrors: unknown[] = [];
+    const replayErrors: { id: string; resource: string; error: unknown }[] = [];
+    const freshMediaRoot = freshSettings.config.media.root;
+    const freshCache = new MediaCache(restored, freshMediaRoot);
+    const media: { exports?: FacadeMediaExports } = {};
     const replay = startRestoreReplay(restored, {
       store: freshSettings.config.store,
       directory: fresh.directory,
@@ -2881,6 +2971,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
         journal: sender,
         limits,
         restoreReplay: replay,
+        mediaExports: () => media.exports,
       }),
     });
     const enrollment = await hp.create({
@@ -2901,6 +2992,12 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     );
     await exportAccountAuth(home, tenant, hp, freshPairing, 'bob', false);
     const freshTenant = await enrolledTenant(fresh, replacement, self, slot);
+    media.exports = new FacadeMediaExports(
+      freshTenant,
+      slot,
+      limits,
+      freshCache,
+    );
     const freshOwners = new OwnerControls(
       restored,
       await fresh.tenant(self),
@@ -3621,6 +3718,255 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       );
     };
     await client.hello();
+    const checkRestoredMedia = async function checkRestoredMedia() {
+      const homeMediaRoot = homeSettings.config.media.root;
+      const mediaCopy = new HomeMediaCopies(tenant, homeMediaRoot);
+      const mediaFailures: unknown[] = [];
+      await mediaCopy.reconcile(
+        slot,
+        (route, fields, signal) => client.pullMedia(route, fields, signal),
+        limits,
+        (failure) => mediaFailures.push(failure),
+      );
+      const { grant: mediaGrant } = await hp.connection(freshPairing);
+      assert(mediaGrant);
+      const page = await client.pullMedia('media-manifests', {
+        after: '',
+        ...limits,
+        retained: true,
+      });
+      assert(Array.isArray(page.manifests));
+      const offers = page.manifests.map((raw) =>
+        retainedMediaOf(raw, self, slot)
+      );
+      const archivedUpload = offers.find((offer) =>
+        offer.manifest.id === mediaId
+      );
+      assert(archivedUpload?.kind === 'upload');
+      assert(
+        (await proveRetainedMedia(
+          homeSettings.config.store,
+          home,
+          mediaGrant,
+          archivedUpload,
+        )).proved,
+      );
+      const alteredOffer = {
+        ...archivedUpload,
+        manifest: {
+          ...archivedUpload.manifest,
+          sha256: sha256('different bytes'),
+        },
+      };
+      const alteredBinding = {
+        ...archivedUpload,
+        claim: {
+          ...archivedUpload.claim,
+          oldBinding: sha256('different binding'),
+        },
+      };
+      for (const changed of [alteredOffer, alteredBinding]) {
+        const outcomes: unknown[] = [];
+        await reconcileRetainedMedia(
+          mediaCopy,
+          self,
+          slot,
+          freshPairing,
+          (offer) =>
+            proveRetainedMedia(
+              homeSettings.config.store,
+              home,
+              mediaGrant,
+              offer,
+            ),
+          function pullChangedMedia(route, fields) {
+            if (route === 'media-manifests') {
+              return Promise.resolve({
+                manifests: fields.after ? [] : [changed],
+              });
+            }
+            assertEquals(
+              route,
+              'media-applied',
+              'unproved media must not reach the chunk transfer',
+            );
+            outcomes.push(fields.result);
+            return Promise.resolve({ applied: fields });
+          },
+          limits,
+          function rejectInvalidProof(error) {
+            throw error;
+          },
+        );
+        assertEquals(outcomes.length, 1);
+        assertEquals((outcomes[0] as ReplayResult).disposition, 'refused');
+        assertEquals(await tenant.tx((tx) => tx.media.byId(mediaId)), null);
+      }
+      let lost = true;
+      const confirmationLost = new Error(
+        'home published before the retained confirmation reached the facade',
+      );
+      const uploadConfirmations: unknown[] = [];
+      const chunkIds: unknown[] = [];
+      const pull: MediaPull = function observeMedia(route, fields, signal) {
+        if (route === 'media-chunk') chunkIds.push(fields.id);
+        if (route === 'media-applied' && fields.id === mediaId) {
+          uploadConfirmations.push(fields.result);
+          if (lost) {
+            lost = false;
+            return Promise.reject(confirmationLost);
+          }
+        }
+        return client.pullMedia(route, fields, signal);
+      };
+      function copyRetained() {
+        return reconcileRetainedMedia(
+          mediaCopy,
+          self,
+          slot,
+          freshPairing,
+          (offer) =>
+            proveRetainedMedia(
+              homeSettings.config.store,
+              home,
+              mediaGrant!,
+              offer,
+            ),
+          pull,
+          limits,
+          (failure) => mediaFailures.push(failure),
+        );
+      }
+      async function resultFor(kind: string, id: string) {
+        return (await restoredReplayEntries(restored)).find((entry) =>
+          entry.id === `media:${kind}:${id}`
+        )?.result;
+      }
+      await copyRetained();
+      assertEquals(mediaFailures, [confirmationLost]);
+      assertEquals(await resultFor('upload', mediaId), null);
+      assertEquals(
+        replayErrors.filter(({ id }) => id.startsWith('media:')),
+        [],
+      );
+      assertEquals(await scopes.scopeState('auth:@alice:' + self), 'ready');
+      assertEquals(
+        (await tenant.tx((tx) => tx.media.byId(mediaId)))?.media_id,
+        mediaId,
+        'the bound archive upload must publish at home under its original MXC',
+      );
+      assertEquals(
+        createHash('sha256').update(
+          await Deno.readFile(join(homeMediaRoot, mediaId)),
+        )
+          .digest('hex'),
+        createHash('sha256').update(mediaBody).digest('hex'),
+      );
+      assertEquals(
+        (await tenant.tx((tx) => tx.media.byId(reservation.mediaId)))?.state,
+        'pending',
+        'the bound archive reservation must remain pending at home without a body',
+      );
+      assertEquals(
+        (await resultFor('upload', knownMedia))?.disposition,
+        'known',
+      );
+      assertEquals(
+        (await resultFor('reservation', reservation.mediaId))?.disposition,
+        'waiting',
+        'an acknowledged reservation remains unresolved until its body is published',
+      );
+      const downloaded = [...chunkIds];
+      assert(downloaded.length > 0 && downloaded.every((id) => id === mediaId));
+      await copyRetained();
+      assertEquals(mediaFailures, [confirmationLost]);
+      assertEquals(
+        chunkIds,
+        downloaded,
+        'a lost confirmation does not transfer a second body',
+      );
+      assertEquals(uploadConfirmations, [
+        uploadConfirmations[0],
+        uploadConfirmations[0],
+      ]);
+      assertEquals(await resultFor('upload', mediaId), uploadConfirmations[0]);
+      assertEquals(
+        (await resultFor('upload', mediaId))?.disposition,
+        'applied',
+      );
+      const attachmentId = `${roomStream}:${attachment.eventId}`;
+      const mediaAndAttachment = async function mediaAndAttachment() {
+        return (await restoredReplayEntries(restored)).filter((
+          { id, family },
+        ) => id === attachmentId || family === 'media');
+      };
+      assertEquals(
+        nextReplayBatch(await mediaAndAttachment(), 'room'),
+        [],
+        'the original attachment cannot be placed before its reserved thumbnail is published',
+      );
+
+      const completion = 'later ordinary completion';
+      await Deno.mkdir(freshMediaRoot, { recursive: true, mode: 0o700 });
+      setConfigForTests(freshSettings.config);
+      try {
+        await uploadMedia(
+          freshTenant,
+          'alice',
+          new Blob([completion]).stream(),
+          { content_type: 'text/plain' },
+          { reservation: reservation.mediaId },
+        );
+      } finally {
+        setConfigForTests(base.config);
+      }
+      const oldReader = await openJournalClient(hp, freshPairing, tls.home);
+      assert(!(await oldReader.hello()).retainedReplay);
+      let ordinaryConfirmation: string | undefined;
+      await mediaCopy.reconcile(
+        slot,
+        async function ordinaryCompletion(route, fields, signal) {
+          const reply = await oldReader.pullMedia(route, fields, signal);
+          if (route === 'media-applied') {
+            assertEquals(fields.id, reservation.mediaId);
+            assertEquals(
+              canonicalJson(fields),
+              canonicalJson({ id: fields.id, fingerprint: fields.fingerprint }),
+            );
+            ordinaryConfirmation = canonicalJson(reply.applied);
+            assertEquals(ordinaryConfirmation, canonicalJson(fields));
+          }
+          return reply;
+        },
+        limits,
+        function rejectOrdinaryCompletion(error) {
+          throw error;
+        },
+      );
+      assert(ordinaryConfirmation);
+      assertEquals(
+        (await tenant.tx((tx) => tx.media.byId(reservation.mediaId)))?.state,
+        'uploaded',
+      );
+      assertEquals(
+        await Deno.readTextFile(join(homeMediaRoot, reservation.mediaId)),
+        completion,
+      );
+      await client.hello();
+      await copyRetained();
+      assertEquals(mediaFailures, [confirmationLost]);
+      assertEquals(
+        (await resultFor('reservation', reservation.mediaId))?.disposition,
+        'applied',
+      );
+      assertEquals(
+        nextReplayBatch(await mediaAndAttachment(), 'room').flat().map((
+          { id },
+        ) => id),
+        [attachmentId],
+      );
+      await freshCache.close();
+    };
     assertEquals(
       await publishedRoom(),
       false,
@@ -4192,6 +4538,56 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
         tx.events.get(firstRoomEntry.locator.key[0])
       ),
     );
+    // The ordinary createRoom also authored initial state after the native
+    // genesis unit. Settle those exact predecessors before observing media.
+    for (const predecessor of roomEntries) {
+      if (predecessor.locator.key[0] === attachment.eventId) break;
+      if (predecessor.unit !== undefined) continue;
+      await reconciler.reconcile();
+      await reconciler.drain();
+      assertEquals(
+        (await restoredReplayEntries(restored)).find(({ id }) =>
+          id === predecessor.id
+        )?.result?.disposition,
+        'applied',
+        'original initial state must settle before the attachment',
+      );
+    }
+    const attachmentOperation =
+      `${RESTORE_OPERATION_PREFIX}${roomStream}:${attachment.eventId}`;
+    const attachmentPlacements = async function attachmentPlacements() {
+      return (await restored.query(
+        "SELECT operation_id FROM facade_records WHERE direction='out' AND operation_id=?",
+        [attachmentOperation],
+      )).length;
+    };
+    assertEquals(
+      await attachmentPlacements(),
+      0,
+      'an unresolved upload holds the original attachment placement',
+    );
+    await checkRestoredMedia();
+    assertEquals(
+      await attachmentPlacements(),
+      1,
+      'the settled media and genesis must release exact attachment placement',
+    );
+    await reconciler.reconcile();
+    await reconciler.drain();
+    assertEquals(
+      (await restoredReplayEntries(restored)).find(({ id }) =>
+        RESTORE_OPERATION_PREFIX + id === attachmentOperation
+      )?.result?.disposition,
+      'applied',
+      'the room owner acknowledges the original attachment after publication',
+    );
+    assertEquals(
+      (await (await openRoom(home, archivedRoom.roomId)).tx((tx) =>
+        tx.events.getStatus(attachment.eventId)
+      ))?.grounding,
+      'grounded',
+      'publication releases the original attachment at the home room owner',
+    );
     const droppedEntries = (await restoredReplayEntries(restored)).filter((
       entry,
     ) =>
@@ -4612,6 +5008,194 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     await Deno.remove(root, { recursive: true });
   }
 }
+
+Deno.test('restore log: media owner is checked again after staging and before publish', async function checkMediaOwnerAtPublish() {
+  const dir = await Deno.makeTempDir({ prefix: 'restore-media-owner-' });
+  const store = await openStore({
+    dir,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  }, { schemas: { server: serverSchema, tenant: tenantSchema } });
+  try {
+    const origin = 'copy.test', owner = 'alice';
+    await bindRole(store, { role: 'home', server: origin, node: '' });
+    const tenant = await openTenant(store, origin, { create: true });
+    await tenant.tx((tx) => tx.users.insert(owner, 'Alice'));
+    const root = join(dir, 'media');
+    const copies = new HomeMediaCopies(tenant, root);
+    const body = 'hello';
+    const manifest: Manifest = {
+      origin,
+      owner,
+      id: 'original-media',
+      access: 'origin-media-v1',
+      contentType: 'text/plain',
+      filename: null,
+      size: body.length,
+      sha256: sha256(body),
+      created: 1,
+      uploaded: 2,
+    };
+    const mark = fingerprint(manifest);
+    const retained = {
+      pairing: 'replacement',
+      mark,
+      admit: function admitCopy() {},
+      outcome: function mediaResult(
+        disposition: ReplayResult['disposition'],
+        reason?: string,
+      ): ReplayResult {
+        return {
+          disposition,
+          receipt: { mark, ...(reason === undefined ? {} : { reason }) },
+        };
+      },
+    };
+    const limits = { maxItems: 1, maxBytes: 4096 };
+    assertEquals(
+      await copies.compareRetained(manifest, 'upload', retained, true),
+      null,
+    );
+    const result = await copies.copy(
+      manifest,
+      mark,
+      async function deactivateDuringChunk(route, fields) {
+        assertEquals(route, 'media-chunk');
+        assertEquals(await tenant.tx((tx) => tx.media.byId(manifest.id)), null);
+        await tenant.tx((tx) => tx.users.deactivate(owner, origin));
+        return {
+          chunk: {
+            id: manifest.id,
+            fingerprint: fields.fingerprint,
+            offset: 0,
+            sha256: manifest.sha256,
+            base64: btoa(body),
+          },
+        };
+      },
+      limits,
+      undefined,
+      retained,
+    );
+    assertEquals(
+      result?.disposition,
+      'terminal',
+      'an owner deactivated during transfer cannot publish retained media',
+    );
+    assertEquals(await tenant.tx((tx) => tx.media.byId(manifest.id)), null);
+    assertEquals(
+      await copies.compareRetained(manifest, 'upload', retained, true),
+      result,
+    );
+
+    const live = 'bob';
+    await tenant.tx((tx) => tx.users.insert(live, 'Bob'));
+    const expired = { id: 'expired-reservation', owner: live, created: 1 };
+    const expiredOwner = { ...retained, mark: expired.id };
+    const terminal = await copies.compareRetained(
+      expired,
+      'reservation',
+      expiredOwner,
+      true,
+    );
+    assertEquals(terminal?.disposition, 'terminal');
+    assertEquals(await tenant.tx((tx) => tx.media.byId(expired.id)), null);
+    assertEquals(
+      await copies.compareRetained(expired, 'reservation', expiredOwner, true),
+      terminal,
+    );
+
+    const active = {
+      ...manifest,
+      id: 'live-media',
+      owner: live,
+      created: Date.now(),
+    };
+    const ownerMark = fingerprint(active);
+    const interrupted = new Error('interruption before the media owner commit');
+    let stop = false;
+    const liveOwner = {
+      ...retained,
+      mark: ownerMark,
+      admit: function admitFinalCopy() {
+        if (stop) throw interrupted;
+      },
+    };
+    assertEquals(
+      await copies.compareRetained(active, 'upload', liveOwner, true),
+      null,
+    );
+    const pullThenInterrupt = async function pullThenInterrupt(route: string) {
+      assertEquals(route, 'media-chunk');
+      assertEquals(await tenant.tx((tx) => tx.media.byId(active.id)), null);
+      stop = true;
+      return {
+        chunk: {
+          id: active.id,
+          fingerprint: ownerMark,
+          offset: 0,
+          sha256: active.sha256,
+          base64: btoa(body),
+        },
+      };
+    };
+    await assertRejects(
+      () =>
+        copies.copy(
+          active,
+          ownerMark,
+          pullThenInterrupt,
+          limits,
+          undefined,
+          liveOwner,
+        ),
+      Error,
+      interrupted.message,
+    );
+    assertEquals(await tenant.tx((tx) => tx.media.byId(active.id)), null);
+    stop = false;
+    assertEquals(
+      await copies.compareRetained(active, 'upload', liveOwner, true),
+      null,
+    );
+    const unexpectedMediaTransfer = function unexpectedMediaTransfer(): never {
+      throw new Error('the verified body should already be staged');
+    };
+    const published = await copies.copy(
+      active,
+      ownerMark,
+      unexpectedMediaTransfer,
+      limits,
+      undefined,
+      liveOwner,
+    );
+    assertEquals(published?.disposition, 'applied');
+    assertEquals(await Deno.readTextFile(join(root, active.id)), body);
+    assertEquals(
+      await copies.compareRetained(active, 'upload', liveOwner, true),
+      published,
+    );
+    const collision = { ...active, sha256: sha256('other bytes') };
+    const collisionMark = fingerprint(collision);
+    assertEquals(
+      (await copies.copy(
+        collision,
+        collisionMark,
+        unexpectedMediaTransfer,
+        limits,
+        undefined,
+        { ...liveOwner, mark: collisionMark },
+      ))?.disposition,
+      'refused',
+    );
+    assertEquals(await Deno.readTextFile(join(root, active.id)), body);
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
 
 Deno.test('restore log: native key consumption is known and an exact available key is burned', async function checkNativeConsumption() {
   const dir = await Deno.makeTempDir({ prefix: 'restore-consumption-' });
@@ -5124,6 +5708,111 @@ Deno.test('restore log: a native genesis is one replay unit', () => {
     [[create, join]],
     'the native genesis must release together without admitting later state',
   );
+});
+
+Deno.test('restore log: media dependencies are cleartext, typed and source-qualified', function cleartextMediaDependencies() {
+  const server = 'home.test', node = 'old';
+  const id = `n1_${sha256(node)}_${'a'.repeat(24)}`;
+  const url = `mxc://${server}/${id}`;
+  const expected = [`media:upload:${id}`, `media:reservation:${id}`];
+  assertEquals(
+    archivedMediaDependencies(
+      { type: 'm.room.avatar', content: { url } },
+      server,
+      node,
+    ),
+    expected,
+  );
+  assertEquals(
+    archivedMediaDependencies(
+      {
+        type: 'm.room.message',
+        content: {
+          msgtype: 'm.image',
+          file: { url },
+          info: { thumbnail_url: url },
+        },
+      },
+      server,
+      node,
+    ),
+    expected,
+  );
+  for (
+    const event of [
+      {
+        type: 'm.room.encrypted',
+        content: {
+          algorithm: 'm.megolm.v1.aes-sha2',
+          ciphertext: 'opaque',
+          url,
+        },
+      },
+      { type: 'm.room.message', content: { msgtype: 'm.text', body: url } },
+      { type: 'm.room.avatar', content: { url: `mxc://peer.test/${id}` } },
+      { type: 'm.room.avatar', content: { url: url + '?not-the-original' } },
+    ]
+  ) assertEquals(archivedMediaDependencies(event, server, node), []);
+});
+
+Deno.test('restore log: media dependencies wait for exact body publication', function mediaDependencyOrder() {
+  const result = (disposition: ReplayResult['disposition']): ReplayResult => ({
+    disposition,
+    receipt: null,
+  });
+  const reservation: ReplayEntry = {
+    id: 'media:reservation:pending',
+    family: 'media',
+    resource: 'pending',
+    dependencies: [],
+    result: result('waiting'),
+  };
+  const upload: ReplayEntry = {
+    ...reservation,
+    id: 'media:upload:body',
+    resource: 'body',
+    result: null,
+  };
+  const attachment: ReplayEntry = {
+    id: 'attachment',
+    family: 'room',
+    resource: 'room-a',
+    dependencies: [upload.id],
+    result: null,
+  };
+  const later: ReplayEntry = { ...attachment, id: 'later', dependencies: [] };
+  const independent: ReplayEntry = {
+    ...later,
+    id: 'other',
+    resource: 'room-b',
+  };
+  const reservedAttachment: ReplayEntry = {
+    ...attachment,
+    id: 'reserved-attachment',
+    resource: 'room-c',
+    dependencies: [reservation.id],
+  };
+  const log = [
+    attachment,
+    later,
+    independent,
+    reservedAttachment,
+    reservation,
+    upload,
+  ];
+  assertEquals(
+    nextReplayBatch(log, 'room'),
+    [[independent]],
+    'an unresolved upload and an acknowledged reservation hold their dependents',
+  );
+  for (const final of ['known', 'applied', 'terminal', 'refused'] as const) {
+    upload.result = result(final);
+    assertEquals(nextReplayBatch(log, 'room'), [[attachment], [independent]]);
+  }
+  reservation.result = result('applied');
+  assertEquals(nextReplayBatch(log, 'room'), [[attachment], [independent], [
+    reservedAttachment,
+  ]]);
 });
 
 Deno.test('restore log: pending causal predecessors block only their resources', () => {
