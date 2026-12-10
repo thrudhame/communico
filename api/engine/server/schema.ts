@@ -34,6 +34,7 @@ import {
   RESTORE_LOG_SQL,
 } from '#engine/facade/restore-log.ts';
 import { EGRESS_CUSTODY_CUT_SQL } from '#engine/facade/egress-custody.ts';
+import { RESTORE_EDU_COVERAGE_SQL } from './restore-edu-coverage.ts';
 import { MEMBERSHIP_OPERATIONS_SQL } from '#engine/server/prejoin.ts';
 import {
   migratePrejoinJobs,
@@ -614,7 +615,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 75,
+  version: 76,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -650,6 +651,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(RECOVERY_SQL);
     await db.exec(RESTORE_LOG_SQL);
     await db.exec(EGRESS_CUSTODY_CUT_SQL);
+    await db.exec(RESTORE_EDU_COVERAGE_SQL);
     await db.exec(RESTORE_BINDINGS_SQL);
     await db.exec(FACADE_KEY_RETIREMENT_SQL);
     await db.exec(FACADE_KEY_ROSTER_SQL);
@@ -812,5 +814,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     72: (conn) => conn.exec(RESTORE_LOG_SQL),
     73: (conn) => conn.exec(RESTORE_BINDINGS_SQL),
     74: (conn) => conn.exec(EGRESS_CUSTODY_CUT_SQL),
+    75: (conn) => conn.exec(RESTORE_EDU_COVERAGE_SQL),
   },
 };

@@ -13,6 +13,8 @@ import {
   recordRetainedArchiveFile,
 } from '#engine/facade/restore-log.ts';
 import { roomSchema } from '#engine/room/schema.ts';
+import { archivedEduCoverage } from '#engine/server/restore-edu-coverage.ts';
+import { coversPdu } from '#engine/server/restore-pdu-coverage.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { readArchivedMembership } from '#engine/server/restore-work.ts';
 import { removeOwned } from '#engine/store/files.ts';
@@ -50,6 +52,11 @@ export async function readBoundEgress(
   store: Store,
   replacement: string,
   server: string,
+  includeCoverage: boolean | {
+    destination: string;
+    txnId: string;
+    body: string;
+  } = false,
 ) {
   const db = await store.server();
   const [row] = await db.query(
@@ -69,15 +76,78 @@ export async function readBoundEgress(
     server,
     claim,
     archiveServer,
-    function readRetiredEgress(db, grant) {
-      return db.query(
+    async function readRetiredEgress(db, grant) {
+      const retired = grant.body.transcript.body.context.id;
+      const custody = await db.query(
         'SELECT destination,txn_id,body,mode,fence,result_json FROM facade_egress WHERE pairing=?',
-        [grant.body.transcript.body.context.id],
+        [retired],
       );
+      const coverage = includeCoverage
+        ? await archivedEduCoverage(
+          db,
+          retired,
+          server,
+          includeCoverage === true ? undefined : includeCoverage,
+        )
+        : [];
+      return { custody, coverage };
     },
   );
   if (!custody) throw new Error('bound archive egress evidence missing');
-  return { ...claim, custody };
+  return { ...claim, ...custody };
+}
+
+/** The retired room's native delivery change supplies the recipients. The
+ * old egress envelope owns any covered recipients, including exact retries
+ * still owed through the replacement's custody lane. */
+export async function readBoundPduDelivery(
+  config: StoreConfig,
+  store: Store,
+  replacement: string,
+  server: string,
+  fact: {
+    retired: string;
+    oldBinding: string;
+    roomId: string;
+    roomVersion: string;
+  },
+  event: string,
+): Promise<string[]> {
+  const bound = await readBoundEgress(config, store, replacement, server);
+  if (
+    !bound || bound.retired !== fact.retired ||
+    bound.oldBinding !== fact.oldBinding
+  ) return [];
+  const destinations = await readBoundArchiveOwner<Set<string>>(
+    config,
+    store,
+    replacement,
+    server,
+    bound,
+    {
+      kind: 'rooms',
+      id: fact.roomId,
+      path: `rooms/${await keyFor(fact.roomId)}/data.db`,
+    },
+    async function readDeliveryIntent(db) {
+      const rows = await db.query(
+        "SELECT data FROM changes WHERE kind='delivery' AND event=?",
+        [event],
+      );
+      return new Set<string>(
+        rows.flatMap((row) => JSON.parse(String(row.data)).destinations),
+      );
+    },
+  );
+  if (!destinations) return [];
+  for (const row of bound.custody) {
+    const destination = String(row.destination);
+    if (
+      destinations.has(destination) &&
+      await coversPdu(String(row.body), server, event, fact.roomVersion)
+    ) destinations.delete(destination);
+  }
+  return [...destinations].sort();
 }
 
 export async function readBoundMembership(

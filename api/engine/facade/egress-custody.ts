@@ -18,13 +18,13 @@ CREATE TABLE facade_egress_custody_cuts(pairing TEXT PRIMARY KEY NOT NULL,retire
 type CustodyEnvelope = {
   destination: string;
   txnId: string;
-  body: string;
+  body: string | null;
   mode: string;
 };
 type CustodyFact = {
   destination: string;
   txnId: string;
-  digest: string;
+  digest: string | null;
   mode: string;
 };
 
@@ -34,7 +34,9 @@ export function custodyFact(
   return {
     destination,
     txnId,
-    digest: createHash('sha256').update(body).digest('hex'),
+    digest: body === null
+      ? null
+      : createHash('sha256').update(body).digest('hex'),
     mode,
   };
 }

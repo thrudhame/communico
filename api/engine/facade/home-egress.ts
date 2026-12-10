@@ -33,6 +33,10 @@ import type { Tenant } from '#engine/tenant/index.ts';
 import type { StoreConfig } from '#engine/store/index.ts';
 import { readBoundEgress } from '#engine/backup/home-archive.ts';
 import {
+  archivedEduCoverage,
+  reconcileEduCoverage,
+} from '#engine/server/restore-edu-coverage.ts';
+import {
   custodyCut,
   custodyFact,
   pendingHomeCustody,
@@ -63,6 +67,7 @@ type Route = { peer: string; pairing: string };
 type Candidate = Parameters<Dispatch>[0];
 type ReadArchiveEgress = (
   pairing: string,
+  settling?: Candidate,
 ) => ReturnType<typeof readBoundEgress>;
 
 function proposalPlacement({ peer, pairing }: Route, candidate: Candidate) {
@@ -139,6 +144,32 @@ async function retainArchiveVerdict(
       result,
     ],
   ) === 1;
+}
+
+/** Before the sender clears its frozen batch, classify its reliable EDUs
+ * under the same transaction that settles the retired custody. */
+async function settleSurvivingEduCoverage(
+  conn: Conn,
+  retired: Route,
+  replacement: Route,
+  envelope: Candidate,
+) {
+  // This is the exact envelope already frozen by the home sender.
+  const origin = text(object(JSON.parse(envelope.body)).origin);
+  const coverage = await archivedEduCoverage(
+    conn,
+    retired.pairing,
+    origin,
+    envelope,
+  );
+  await reconcileEduCoverage(
+    conn,
+    replacement.pairing,
+    retired.pairing,
+    origin,
+    coverage,
+    true,
+  );
 }
 
 type PrepareDeviceReset = (
@@ -262,7 +293,7 @@ export class HomeEgress {
         [pairing],
       )).length
     ) return;
-    const bound = await readBoundEgress(config, store, pairing, self);
+    const bound = await readBoundEgress(config, store, pairing, self, true);
     if (!bound) return;
     const destinations = await this.db.tx(
       async function publishRetiredDestinations(conn) {
@@ -271,12 +302,15 @@ export class HomeEgress {
           [pairing, bound.retired, bound.archive, bound.oldBinding],
         );
         if (!authorized) pending();
+        if (await custodyCut(conn, pairing)) return [];
         const pendingArchive = [];
         for (const row of bound.custody) {
           const fact = {
             destination: text(row.destination),
             txnId: text(row.txn_id),
-            body: text(row.body),
+            // A surviving fence can outlive its body. Publish the hold even
+            // when there are no bytes from which to prove or retry a send.
+            body: row.body === '' ? null : text(row.body),
             mode: text(row.mode),
           };
           if (
@@ -284,7 +318,7 @@ export class HomeEgress {
             await retainArchiveVerdict(
               conn,
               bound.retired,
-              fact,
+              { ...fact, body: fact.body },
               text(row.fence),
               text(row.result_json),
             )
@@ -313,9 +347,17 @@ export class HomeEgress {
           home,
           pendingArchive,
         );
+        const refreshed = await reconcileEduCoverage(
+          conn,
+          pairing,
+          bound.retired,
+          self,
+          bound.coverage,
+        );
         return [
           ...new Set([
             ...home,
+            ...refreshed,
             ...pendingArchive.map((fact) => fact.destination),
           ]),
         ];
@@ -329,8 +371,8 @@ export class HomeEgress {
     store: Store,
     self: string,
   ): Pick<SenderDeps, 'recovery'> {
-    const readArchive: ReadArchiveEgress = (pairing) =>
-      readBoundEgress(config, store, pairing, self);
+    const readArchive: ReadArchiveEgress = (pairing, settling) =>
+      readBoundEgress(config, store, pairing, self, settling);
     return {
       recovery: {
         destinations: async () =>
@@ -340,13 +382,15 @@ export class HomeEgress {
               JOIN facade_egress_custody_cuts c ON c.pairing=b.replacement
               JOIN json_each(c.destinations) entry`,
           )).map((row) => text(row.destination)),
-        select: (destination) => this.selectRetired(destination, readArchive),
+        select: (destination) =>
+          this.selectRetired(destination, self, readArchive),
       },
     };
   }
 
   private async selectRetired(
     destination: string,
+    self: string,
     readArchive: ReadArchiveEgress,
   ) {
     const bindings = await this.db.query(
@@ -376,7 +420,7 @@ export class HomeEgress {
         if (saved) return 'held' as const;
         continue;
       }
-      if (!saved || !exact || !saved.body) return 'held' as const;
+      if (!saved || !exact || exact.digest === null) return 'held' as const;
       const mode = text(saved.mode);
       if (mode !== 'facade' && mode !== 'direct') {
         throw new LinkError('LINK_DIVERGED', 'unknown retired egress mode');
@@ -390,12 +434,16 @@ export class HomeEgress {
       if (canonicalJson(custodyFact(envelope)) !== canonicalJson(exact)) {
         throw new LinkError('LINK_DIVERGED', 'changed archived egress custody');
       }
+      const proof = await readArchive(replacement.pairing, envelope);
+      if (proof?.retired !== retired.pairing) pending();
       return this.archiveRetry(
         retired,
         replacement,
         envelope,
         text(saved.fence),
         saved.result_json === null ? null : text(saved.result_json),
+        self,
+        proof.coverage,
       );
     }
     return null;
@@ -407,6 +455,8 @@ export class HomeEgress {
     envelope: EgressEnvelope,
     fence: string,
     archivedVerdict: string | null,
+    self: string,
+    coverage: Parameters<typeof reconcileEduCoverage>[4],
   ) {
     return {
       id: envelope.txnId,
@@ -418,6 +468,8 @@ export class HomeEgress {
             envelope,
             fence,
             archivedVerdict,
+            self,
+            coverage,
           );
         } catch (error) {
           if (error instanceof LinkError && error.code === 'LINK_UNAVAILABLE') {
@@ -436,6 +488,8 @@ export class HomeEgress {
     envelope: EgressEnvelope,
     fence: string,
     archivedVerdict: string | null,
+    self: string,
+    coverage: Parameters<typeof reconcileEduCoverage>[4],
   ) {
     const { destination, txnId, body, mode } = envelope;
     const { peer, stream, identity, proposalId } = proposalPlacement(
@@ -485,6 +539,14 @@ export class HomeEgress {
       ) {
         throw new LinkError('LINK_DIVERGED', 'changed retired egress receipt');
       }
+      await reconcileEduCoverage(
+        conn,
+        replacement.pairing,
+        retired.pairing,
+        self,
+        coverage,
+        saved === null && !definitive,
+      );
       await settleRetiredRoute(conn, retired, replacement, envelope);
       await recordSuccess(conn, destination);
     });
@@ -654,8 +716,14 @@ export class HomeEgress {
         ) {
           const replacement = await this.replacement(route);
           if (replacement) {
-            await this.db.tx(function settleKnownEnvelope(conn) {
-              return settleRetiredRoute(conn, route, replacement, {
+            await this.db.tx(async function settleKnownEnvelope(conn) {
+              await settleSurvivingEduCoverage(
+                conn,
+                route,
+                replacement,
+                candidate,
+              );
+              await settleRetiredRoute(conn, route, replacement, {
                 ...candidate,
                 mode: text(receipt.mode) as EgressEnvelope['mode'],
               });
@@ -773,6 +841,7 @@ export class HomeEgress {
       if (updated !== 1) {
         throw new LinkError('LINK_DIVERGED', 'changed retired egress custody');
       }
+      await settleSurvivingEduCoverage(conn, retired, replacement, envelope);
       await settleRetiredRoute(conn, retired, replacement, envelope);
     });
     this.changed(replacement.peer);

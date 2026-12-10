@@ -153,6 +153,11 @@ export async function startHomeLinks(
     pairings,
     app.tenant.serverName,
     productionKeyResolver(app.federationKeys),
+    restoreIngress
+      ? function archiveConfig() {
+        return config().store;
+      }
+      : undefined,
   );
   const collectKeySignature = async (
     keyId: string,

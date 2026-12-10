@@ -8,7 +8,8 @@ import {
   projectRoomReplica,
   type ReplicaRoom,
 } from '#engine/room/replica.ts';
-import type { Store } from '#engine/store/index.ts';
+import type { Store, StoreConfig } from '#engine/store/index.ts';
+import { readBoundPduDelivery } from '#engine/backup/home-archive.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { createHash } from 'node:crypto';
 import { domainOf } from '#engine/ids.ts';
@@ -298,6 +299,7 @@ export class RoomReplicas {
     private readonly pairings: Pairings,
     private readonly self: string,
     private readonly keys: KeyResolver,
+    private readonly archiveConfig?: () => StoreConfig,
   ) {}
 
   async scopes(incarnation?: string) {
@@ -449,7 +451,7 @@ export class RoomReplicas {
     pairing: string,
     peer: string,
   ): Promise<boolean> {
-    const { store, keys, self, pairings } = this;
+    const { store, keys, self, pairings, archiveConfig } = this;
     const db = await store.server();
     const scope = stream.stream;
     if (!scope.startsWith('room:!')) {
@@ -505,6 +507,21 @@ export class RoomReplicas {
             ...manifest,
             retiredKey: retired.keyId,
             retiredAt: retired.retiredAt,
+            delivery: archiveConfig && {
+              origin: self,
+              retired: manifest.retired,
+              roomVersion: manifest.roomVersion,
+              destinations: function readRetainedDestinations(event) {
+                return readBoundPduDelivery(
+                  archiveConfig(),
+                  store,
+                  pairing,
+                  self,
+                  manifest,
+                  event,
+                );
+              },
+            },
             async authorize(senders) {
               await db.tx(async function authorizeRetainedRoom(conn) {
                 conn.admit(admission.nativeCheck);

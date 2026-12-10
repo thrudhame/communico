@@ -13,6 +13,8 @@ import { describePayload, readManifest } from '#engine/backup/manifest.ts';
 import { restoreArchiveRoot } from '#engine/store/restore-archive.ts';
 import { assertRestoreReport } from '#engine/backup/report.ts';
 import { canonicalJson } from '#engine/canonical.ts';
+import { eventIdFor } from '#engine/eventid.ts';
+import { encodeEnvelope } from '#engine/federation-envelope.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
   config,
@@ -32,6 +34,7 @@ import { HomeIngress } from '#engine/facade/drain.ts';
 import { EgressOwner } from '#engine/facade/egress.ts';
 import {
   custodyCut,
+  custodyFact,
   publishCustodyCut,
   publishCustodySettlement,
 } from '#engine/facade/egress-custody.ts';
@@ -72,6 +75,7 @@ import { eduEnvelope } from '#engine/federation/peer-json.ts';
 import { captureRequestEvidence } from '#engine/federation/request-evidence.ts';
 import { requestCanonical } from '#engine/federation/request-signature.ts';
 import { readArchivedIngress } from '#engine/server/restore-work.ts';
+import { reliableIdentity } from '#engine/server/restore-edu-coverage.ts';
 import {
   importPublicKeyFromRaw,
   matrixBase64,
@@ -91,6 +95,7 @@ import {
   LinkError,
   type LinkRecord,
   RETAINED_REPLAY_READERS,
+  RETAINED_ROOM_CAPABILITY,
 } from '#engine/facade/protocol.ts';
 import {
   type ArchiveClaim,
@@ -112,12 +117,29 @@ import { importReplicaRoom } from '#engine/room/replica-import.ts';
 import { roomSchema } from '#engine/room/schema.ts';
 import { verifySnapshot } from '#engine/room/snapshot.ts';
 import { stageSnapshotEvidence } from '#engine/room/snapshot-install.ts';
+import { project } from '#engine/server/project.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import {
+  completeBatch,
   enqueueEdu,
   freezeBatch,
   frozenBatch,
+  pendingEdus,
 } from '#engine/server/delivery.ts';
+import {
+  fanoutSigningChange,
+  reconcileDeviceSubscriptions,
+} from '#engine/server/device-federation.ts';
+import { coversPdu } from '#engine/server/restore-pdu-coverage.ts';
+import {
+  acceptDeviceDelta,
+  acceptSigningUpdate,
+  cachedDeviceKeys,
+  installDeviceSnapshot,
+  recoveryCut,
+} from '#engine/server/remote-devices.ts';
+import { deviceDelta, remoteDeviceSnapshot } from '#engine/e2ee-remote.ts';
+import { publicSigning } from '#engine/e2ee-public-signing.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
 import { inspectSnapshot } from '#engine/store/inspect.ts';
 import { keyFor } from '#engine/store/layout.ts';
@@ -125,6 +147,8 @@ import { openTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { deleteDevices, upsertDevice } from '#engine/tenant/devices.ts';
 import { archivedDeviceView } from '#engine/tenant/restore-work.ts';
+import { validateUpload } from '#engine/tenant/e2ee.ts';
+import { wireKey } from './fixtures/e2ee-wire.ts';
 
 async function enrollArchiveFixture(
   home: Pairings,
@@ -155,7 +179,19 @@ async function enrollArchiveFixture(
   return input.id;
 }
 
-async function archiveOnlyCustody(outcome: 'saved' | 'uncertain') {
+async function archiveOnlyCustody(
+  outcome:
+    | 'saved'
+    | 'uncertain'
+    | 'uncertain-delta'
+    | 'pdu'
+    | 'missing-body'
+    | 'unknown-signing'
+    | 'proved-signing'
+    | 'unknown-reset'
+    | 'unknown-delta'
+    | 'proved-delta',
+) {
   const root = await Deno.makeTempDir({ prefix: 'restore-saved-egress-' });
   const base = loadedConfig();
   const self = 'custody.test', slot = 'custody_edge';
@@ -168,6 +204,7 @@ async function archiveOnlyCustody(outcome: 'saved' | 'uncertain') {
   const stores: Store[] = [];
   const cacerts = config().federation.cacerts;
   let peer: Awaited<ReturnType<typeof startFakeServer>> | undefined;
+  let independent: Awaited<ReturnType<typeof startFakeServer>> | undefined;
   let sender: ReturnType<typeof startSender> | undefined;
   async function openFixture(role: 'home' | 'facade', name: string) {
     const settings: LoadedConfig = {
@@ -214,7 +251,65 @@ async function archiveOnlyCustody(outcome: 'saved' | 'uncertain') {
     const retired = await enrollArchiveFixture(hp, op, slot);
     const oldTenant = await enrolledTenant(old.store, op, self, slot);
     const signer = oldTenant.signer();
-    const body = `{ "origin": "${self}", "origin_server_ts": 1, "pdus": [] }`;
+    const signingUser = '@alice:' + self;
+    const masterKey = function masterKey(key: string) {
+      return {
+        user_id: signingUser,
+        usage: ['master'],
+        keys: { ['ed25519:' + key]: key },
+      };
+    };
+    const oldKeys = { master_key: masterKey(oldTenant.publicB64) };
+    const currentKeys = { master_key: masterKey(tenant.publicB64) };
+    const oldSigningEdu = { ...oldKeys, user_id: signingUser };
+    const signing = outcome === 'unknown-signing' ||
+      outcome === 'proved-signing';
+    const uncertainDelta = outcome === 'uncertain-delta';
+    const devices = uncertainDelta || outcome === 'unknown-reset' ||
+      outcome === 'unknown-delta' ||
+      outcome === 'proved-delta';
+    const remote = signing || devices
+      ? (await openFixture('home', 'peer')).db
+      : null;
+    const limits = config().e2ee;
+    const deviceKey = function deviceKey(id: string) {
+      return {
+        user_id: signingUser,
+        device_id: id,
+        algorithms: [],
+        keys: { ['ed25519:' + id]: wireKey(id) },
+        signatures: {},
+      };
+    };
+    const oldDeviceEdu = {
+      user_id: signingUser,
+      device_id: 'OLD',
+      stream_id: 200,
+      prev_id: outcome === 'unknown-reset' ? [] : [199],
+      keys: deviceKey('OLD'),
+    };
+    const oldDeviceSnapshot = remoteDeviceSnapshot(
+      {
+        user_id: signingUser,
+        stream_id: 199,
+        devices: [{ device_id: 'OLD', keys: deviceKey('OLD') }],
+      },
+      signingUser,
+      limits,
+    );
+    const uncertain = outcome === 'uncertain' || uncertainDelta ||
+      outcome === 'missing-body';
+    let body = signing
+      ? encodeEnvelope(self, 1, [], [{
+        edu_type: 'm.signing_key_update',
+        content: oldSigningEdu,
+      }])
+      : devices
+      ? encodeEnvelope(self, 1, [], [{
+        edu_type: 'm.device_list_update',
+        content: oldDeviceEdu,
+      }])
+      : `{ "origin": "${self}", "origin_server_ts": 1, "pdus": [] }`;
     const verdict = { pdus: {} };
     const wire: { path: string; body: string }[] = [];
     const effects = new Set<string>();
@@ -231,9 +326,34 @@ async function archiveOnlyCustody(outcome: 'saved' | 'uncertain') {
       handlers: function acceptArchiveOnlySend(req) {
         if (!req.path.startsWith('/_matrix/federation/v1/send/')) return null;
         assert(req.verified && req.body);
-        wire.push({ path: req.path, body: new TextDecoder().decode(req.body) });
+        const bytes = new TextDecoder().decode(req.body);
+        wire.push({ path: req.path, body: bytes });
         effects.add(canonicalJson([req.origin, req.path]));
-        return Response.json(verdict);
+        if (!remote) return Response.json(verdict);
+        return (async function applyPeerReliableEdus() {
+          for (const raw of JSON.parse(bytes).edus ?? []) {
+            const edu = eduEnvelope(raw);
+            if (edu.type === 'm.device_list_update') {
+              await acceptDeviceDelta(
+                remote,
+                deviceDelta(edu.content, limits),
+                limits,
+                peer!.name,
+              );
+              continue;
+            }
+            if (edu.type !== 'm.signing_key_update') continue;
+            assert(peer);
+            await acceptSigningUpdate(
+              remote,
+              signingUser,
+              publicSigning(edu.content, signingUser, config().e2ee),
+              config().e2ee,
+              peer.name,
+            );
+          }
+          return Response.json(verdict);
+        })();
       },
     });
     const destination = peer.name;
@@ -242,17 +362,230 @@ async function archiveOnlyCustody(outcome: 'saved' | 'uncertain') {
       op,
       async function sendOldEnvelope(envelope) {
         const response = await dispatchBatch(old.db, signer, envelope);
-        if (outcome === 'uncertain') throw new Error('old response lost');
+        if (uncertain) throw new Error('old response lost');
         return response;
       },
       () => Promise.resolve(true),
     );
-    const candidate = {
+    let candidate = {
       destination,
       txnId: 'archive-only',
       body,
     };
-    if (outcome === 'uncertain') {
+    const originalBinding = outcome === 'pdu'
+      ? await archivedFacadeBinding(old.db, self)
+      : undefined;
+    const roomKeys = productionKeyResolver({
+      async getVerifyKey() {
+        return await importPublicKeyFromRaw(
+          matrixBase64(oldTenant.publicB64, 32),
+        );
+      },
+    });
+    const preparePduCoverage = async function preparePduCoverage() {
+      await tenant.tx((tx) => tx.users.insert('alice', 'Alice'));
+      const { roomId } = await createRoom(
+        old.store,
+        { creator: signingUser, preset: 'private_chat' },
+        signer,
+      );
+      const room = await openRoom(old.store, roomId);
+      function invite(localpart: string) {
+        return sendLocal(room, {
+          type: 'm.room.member',
+          sender: signingUser,
+          state_key: '@' + localpart + ':' + destination,
+          content: { membership: 'invite' },
+        }, signer);
+      }
+      const known = await invite('already_delivered');
+      await project(old.store, roomId);
+      const delivered = Promise.withResolvers<void>();
+      const original = startSender({
+        store: old.store,
+        signer,
+        async dispatch(envelope) {
+          candidate = envelope;
+          body = envelope.body;
+          return await oldOwner.dispatchLocal(envelope);
+        },
+        onDelivered() {
+          delivered.resolve();
+          return Promise.resolve();
+        },
+      });
+      try {
+        original.wake(destination);
+        await watchdog(delivered.promise, 'original PDU delivery');
+      } finally {
+        await original.stop();
+      }
+      const prefix = await exportReplicaRoom(room, self, 0, false);
+      await importReplicaRoom(home.store, prefix, { self, keys: roomKeys });
+      assertEquals((await openRoom(home.store, roomId)).id, roomId);
+      const [wirePdu] = JSON.parse(body).pdus;
+      assertEquals(
+        await eventIdFor(wirePdu, prefix.roomVersion),
+        known.eventId,
+      );
+      const pending = await invite('not_yet_dispatched');
+      await project(old.store, roomId);
+      const suffix = await exportReplicaRoom(room, self, 0, false);
+      const events = suffix.events.filter((event) =>
+        event.event_id === known.eventId || event.event_id === pending.eventId
+      );
+      assertEquals(
+        events.map(({ event_id }) => event_id).sort(),
+        [known.eventId, pending.eventId].sort(),
+      );
+      return {
+        roomId,
+        roomVersion: prefix.roomVersion,
+        createId: prefix.stays[0].opening.createId,
+        events,
+        known: known.eventId,
+        pending: pending.eventId,
+      };
+    };
+    const pdus = outcome === 'pdu' ? await preparePduCoverage() : undefined;
+    if (remote) {
+      await remote.execute(
+        "INSERT INTO device_tracking VALUES(?,?,'keys',1,NULL)",
+        ['@observer:' + destination, signingUser],
+      );
+    }
+    if (remote && devices) {
+      await acceptDeviceDelta(
+        remote,
+        deviceDelta({ ...oldDeviceEdu, stream_id: 198, prev_id: [] }, limits),
+        limits,
+        destination,
+      );
+      const initialCut = await recoveryCut(remote, signingUser);
+      assert(initialCut);
+      assert(
+        await installDeviceSnapshot(
+          remote,
+          initialCut,
+          oldDeviceSnapshot,
+          limits,
+        ),
+      );
+      if (uncertainDelta) {
+        const source = 'old-device-delta';
+        await old.db.tx(function queueUncertainDelta(tx) {
+          return enqueueEdu(
+            tx,
+            source,
+            destination,
+            'm.device_list_update',
+            oldDeviceEdu,
+          );
+        });
+        assert(
+          await freezeBatch(old.db, destination, {
+            ...candidate,
+            rows: [],
+            sources: [source],
+          }),
+        );
+        await assertRejects(
+          () => oldOwner.dispatchLocal(candidate),
+          Error,
+          'old response lost',
+        );
+      } else await oldOwner.dispatchLocal(candidate);
+      if (outcome === 'proved-delta') {
+        // The archived facade received the peer response, but the surviving
+        // home sender still owns the exact frozen source and pending delivery.
+        await home.db.tx(function queueHomeDeviceDelta(tx) {
+          return enqueueEdu(
+            tx,
+            'old-device-delta',
+            destination,
+            'm.device_list_update',
+            oldDeviceEdu,
+          );
+        });
+        assert(
+          await freezeBatch(home.db, destination, {
+            ...candidate,
+            rows: [],
+            sources: ['old-device-delta'],
+          }),
+        );
+      }
+    } else if (remote) {
+      // A legacy signing-reset and signing-change can carry exactly the same
+      // state. Successful batch completion removes the source mapping.
+      await old.db.tx(async function queueLegacySigning(tx) {
+        await tx.execute(
+          'INSERT INTO device_subscriptions VALUES(?,?,1,1,0,NULL)',
+          [
+            signingUser,
+            destination,
+          ],
+        );
+        await fanoutSigningChange(tx, signingUser, 1, oldKeys);
+      });
+      const [queued] = await pendingEdus(old.db, destination, 1);
+      assertEquals(queued.content, oldSigningEdu);
+      const batch = { ...candidate, rows: [], sources: [queued.source] };
+      assert(await freezeBatch(old.db, destination, batch));
+      await oldOwner.dispatchLocal(candidate);
+      if (outcome === 'unknown-signing') {
+        await old.db.tx(function completeLegacySigning(tx) {
+          return completeBatch(tx, destination, batch);
+        });
+        const observer = '@observer:' + destination;
+        await old.db.tx(async function reopenLegacySigningSubscription(tx) {
+          await reconcileDeviceSubscriptions(tx, [signingUser], [self]);
+          await tx.execute(
+            "INSERT INTO device_changes VALUES(1,'legacy-signing',1,?,'device',1,0,?)",
+            [signingUser, '{"wirePending":true}'],
+          );
+          await tx.execute(
+            "INSERT INTO counters VALUES('devices',1) ON CONFLICT(name) DO UPDATE SET value=MAX(value,1)",
+          );
+          await tx.execute(
+            "INSERT INTO device_tracking VALUES(?,?,'keys',1,NULL)",
+            [observer, signingUser],
+          );
+          await reconcileDeviceSubscriptions(tx, [signingUser], [self]);
+        });
+        const [reset] = await pendingEdus(old.db, destination, 1);
+        assert(queued.source.startsWith('signing-change:'));
+        assert(reset.source.startsWith('signing-reset:'));
+        assertEquals(reset.content, queued.content);
+        const ambiguous = {
+          ...batch,
+          txnId: 'archive-signing-reset',
+          sources: [reset.source],
+        };
+        assert(await freezeBatch(old.db, destination, ambiguous));
+        await oldOwner.dispatchLocal({ ...ambiguous, destination });
+        await old.db.tx(function completeLegacyReset(tx) {
+          return completeBatch(tx, destination, ambiguous);
+        });
+        assertEquals(await frozenBatch(old.db, destination, true), null);
+        assertEquals(await pendingEdus(old.db, destination, 10), []);
+      } else {
+        // The destination persisted its verdict, but the sender has not
+        // consumed the exact batch's source mapping yet.
+        assertEquals(await frozenBatch(old.db, destination, true), {
+          txnId: batch.txnId,
+          body,
+          rows: [],
+          sources: batch.sources,
+        });
+      }
+      await home.db.tx(function initialHomeSigning(tx) {
+        return fanoutSigningChange(tx, signingUser, 1, oldKeys);
+      });
+    } else if (pdus) {
+      // The old native sender has already delivered the first PDU.
+      assertEquals(wire.length, 1);
+    } else if (uncertain) {
       await assertRejects(
         () => oldOwner.dispatchLocal(candidate),
         Error,
@@ -260,19 +593,40 @@ async function archiveOnlyCustody(outcome: 'saved' | 'uncertain') {
       );
     } else await oldOwner.dispatchLocal(candidate);
     const [saved] = await old.db.query(
-      'SELECT body,mode,pairing,fence,result_json FROM facade_egress WHERE destination=?',
-      [destination],
+      'SELECT body,mode,pairing,fence,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
+      [destination, candidate.txnId],
     );
     assertEquals(
       saved.result_json,
-      outcome === 'saved' ? canonicalJson(verdict) : null,
+      uncertain ? null : canonicalJson(verdict),
     );
-    assertEquals(wire, [{
-      path: '/_matrix/federation/v1/send/archive-only',
-      body,
-    }]);
-    assertEquals(await frozenBatch(home.db, destination, true), null);
+    assertEquals(wire, [
+      {
+        path: '/_matrix/federation/v1/send/' + candidate.txnId,
+        body,
+      },
+      ...(outcome === 'unknown-signing'
+        ? [{
+          path: '/_matrix/federation/v1/send/archive-signing-reset',
+          body,
+        }]
+        : []),
+    ]);
+    const oldWire = wire.slice();
+    if (outcome !== 'proved-delta') {
+      assertEquals(await frozenBatch(home.db, destination, true), null);
+    }
     assertEquals(await home.db.query('SELECT * FROM facade_egress_routes'), []);
+    if (outcome === 'missing-body') {
+      // Model a surviving fence whose exact body is absent from both stores.
+      assertEquals(
+        await old.db.execute(
+          "UPDATE facade_egress SET body='' WHERE destination=? AND txn_id=? AND fence=?",
+          [destination, candidate.txnId, saved.fence],
+        ),
+        1,
+      );
+    }
     const backup = join(root, 'backup');
     await createBackup(old.store, backup, old.settings);
     await old.store.close();
@@ -302,7 +656,10 @@ async function archiveOnlyCustody(outcome: 'saved' | 'uncertain') {
       [slot],
       'direct',
       function unexpectedConnection(envelope) {
-        if (outcome === 'uncertain' && envelope.txnId !== candidate.txnId) {
+        if (
+          (outcome === 'uncertain' || devices) &&
+          envelope.txnId !== candidate.txnId
+        ) {
           return dispatchBatch(home.db, tenant.signer(), envelope);
         }
         throw new Error(
@@ -312,14 +669,406 @@ async function archiveOnlyCustody(outcome: 'saved' | 'uncertain') {
       () => {},
     );
     await exportOwnerControl(home.store, tenant, hp, replacement);
-    await owner.exportCustodyCut(
-      home.settings.config.store,
-      home.store,
-      slot,
-      replacement,
-      self,
-    );
-    if (outcome === 'uncertain') {
+    let cutError: unknown;
+    try {
+      await owner.exportCustodyCut(
+        home.settings.config.store,
+        home.store,
+        slot,
+        replacement,
+        self,
+      );
+    } catch (error) {
+      if (outcome !== 'missing-body') throw error;
+      cutError = error;
+    }
+    if (pdus) {
+      assert(originalBinding);
+      await exportAccountAuth(
+        home.store,
+        tenant,
+        hp,
+        replacement,
+        'alice',
+        false,
+      );
+      const receiver = new RoomReplicas(
+        home.store,
+        hp,
+        self,
+        roomKeys,
+        () => home.settings.config.store,
+      );
+      const outgoing = new Journal(fresh.db, readers);
+      const stream = {
+        source: slot,
+        incarnation: (await initializeNode(fresh.db, self, slot)).incarnation,
+        stream: 'room:' + pdus.roomId,
+      };
+      const room = await openRoom(home.store, pdus.roomId);
+      assertEquals(
+        (await room.tx((tx) => tx.events.getStatus(pdus.known)))?.standing,
+        'accepted',
+      );
+      assertEquals(await room.tx((tx) => tx.events.get(pdus.pending)), null);
+      for (const event of pdus.events) {
+        const bytes = canonicalJson(event);
+        const id = stream.stream + ':' + event.event_id;
+        const record = await outgoing.append('home', {
+          ...stream,
+          ...RETAINED_ROOM_CAPABILITY,
+          operationId: RESTORE_OPERATION_PREFIX + id,
+          payload: {
+            kind: 'retained-room',
+            roomId: pdus.roomId,
+            roomVersion: pdus.roomVersion,
+            createId: pdus.createId,
+            restore: {
+              id,
+              digest: createHash('sha256').update(bytes).digest('hex'),
+            },
+            retired,
+            oldBinding: originalBinding.fingerprint,
+            evidence: [],
+            bytes: [bytes],
+          },
+        });
+        await homeJournal.receive(slot, [record]);
+        assert(await receiver.apply(homeJournal, stream, replacement));
+        const result = await homeJournal.result(slot, 'in', stream, record);
+        assertEquals(
+          (result?.result as { disposition: string }).disposition,
+          event.event_id === pdus.known ? 'known' : 'applied',
+        );
+      }
+      const homeSigner = tenant.signer();
+      await peer.trustOurKey(homeSigner.keyId, tenant.publicB64);
+      await home.db.tx((tx) =>
+        enqueueEdu(tx, 'after-pdu-coverage', destination, 'm.test', {})
+      );
+      const delivered = Promise.withResolvers<void>();
+      sender = startSender({
+        store: home.store,
+        signer: homeSigner,
+        ...owner.delivery(home.settings.config.store, home.store, self),
+        onDelivered() {
+          delivered.resolve();
+          return Promise.resolve();
+        },
+      });
+      sender.wake(destination);
+      await watchdog(delivered.promise, 'successor after exact PDU coverage');
+      const sent = await Promise.all(
+        wire.slice(1).flatMap(({ body }) =>
+          (JSON.parse(body).pdus as Record<string, unknown>[]).map((pdu) =>
+            eventIdFor(pdu, pdus.roomVersion)
+          )
+        ),
+      );
+      assertEquals(
+        sent,
+        [pdus.pending],
+        'exact PDU coverage suppresses only the proved destination obligation',
+      );
+      return;
+    }
+    if (remote && devices && !uncertainDelta) {
+      const observer = '@observer:' + destination;
+      const homeKeys = function homeDeviceKeys() {
+        return tenant.tx((tx) =>
+          tx.e2ee.query('alice', [], observer, signingUser, limits.maxkeys)
+        );
+      };
+      if (outcome === 'unknown-reset') {
+        // First revalidation completed under the previous device view. Home
+        // changes after the archive cut and is authoritative during replay.
+        const oldCut = await recoveryCut(remote, signingUser);
+        assert(oldCut);
+        assert(
+          await installDeviceSnapshot(
+            remote,
+            oldCut,
+            oldDeviceSnapshot,
+            limits,
+          ),
+        );
+        await tenant.tx((tx) => tx.users.insert('alice', 'Alice'));
+        await upsertDevice(tenant, 'alice', 'CURRENT');
+        await tenant.tx(async function publishCurrentDevice(tx) {
+          const device = await tx.devices.byId('CURRENT', 'alice');
+          assert(device);
+          await tx.e2ee.upload(
+            {
+              localpart: 'alice',
+              deviceId: 'CURRENT',
+              generation: device.generation,
+            },
+            validateUpload(
+              { device_keys: deviceKey('CURRENT') },
+              signingUser,
+              'CURRENT',
+              limits,
+            ),
+          );
+        });
+      }
+      const before = await cachedDeviceKeys(remote, signingUser, [], observer);
+      assertEquals(Object.keys(before ?? {}), ['OLD']);
+      const homeSigner = tenant.signer();
+      await peer.trustOurKey(homeSigner.keyId, tenant.publicB64);
+      await home.db.tx(function queueDeviceBarrier(tx) {
+        return enqueueEdu(
+          tx,
+          'after-device-coverage',
+          destination,
+          'm.test',
+          {},
+        );
+      });
+      const complete = Promise.withResolvers<void>();
+      sender = startSender({
+        store: home.store,
+        signer: homeSigner,
+        ...owner.delivery(home.settings.config.store, home.store, self),
+        dispatch: function dispatchAfterRetainedDevice(envelope) {
+          return envelope.txnId === candidate.txnId
+            ? owner.dispatch(envelope)
+            : dispatchBatch(home.db, homeSigner, envelope);
+        },
+        onDelivered() {
+          if (
+            wire.slice(1).some(({ body }) =>
+              JSON.parse(body).edus.some(
+                (edu: { edu_type: string }) => edu.edu_type === 'm.test',
+              )
+            )
+          ) complete.resolve();
+          return Promise.resolve();
+        },
+      });
+      const coverage = await home.db.query(
+        'SELECT identity,coverage FROM facade_restore_edu_coverage WHERE replacement=? AND destination=?',
+        [replacement, destination],
+      );
+      assertEquals(coverage, [{
+        identity: '200',
+        coverage: outcome === 'proved-delta' ? 'proved' : 'unknown',
+      }], 'surviving exact home batch must prove device EDU coverage');
+      sender.wake(destination);
+      await watchdog(
+        complete.promise,
+        'ordinary delivery after retained device coverage',
+      );
+      assertEquals(wire.slice(1).flatMap(({ body }) => JSON.parse(body).edus), [
+        ...(outcome === 'proved-delta'
+          ? []
+          : [{ edu_type: 'm.device_list_update', content: oldDeviceEdu }]),
+        { edu_type: 'm.test', content: {} },
+      ]);
+      assert(wire.slice(1).every(({ path }) => path !== wire[0].path));
+      if (outcome === 'unknown-reset') {
+        assertEquals(
+          await cachedDeviceKeys(remote, signingUser, [], observer),
+          null,
+        );
+        const cut = await recoveryCut(remote, signingUser);
+        assert(
+          cut,
+          'an unproved reset must re-open ordinary peer revalidation',
+        );
+        const snapshot = await tenant.tx((tx) =>
+          tx.e2ee.snapshot('alice', signingUser, limits)
+        );
+        assert(
+          await installDeviceSnapshot(
+            remote,
+            cut,
+            remoteDeviceSnapshot(snapshot, signingUser, limits),
+            limits,
+          ),
+        );
+        const refreshed = await cachedDeviceKeys(
+          remote,
+          signingUser,
+          [],
+          observer,
+        );
+        assertEquals(Object.keys(refreshed ?? {}), ['CURRENT']);
+        assertEquals(refreshed, await homeKeys());
+      } else {
+        assertEquals(await recoveryCut(remote, signingUser), null);
+        assertEquals(
+          await cachedDeviceKeys(remote, signingUser, [], observer),
+          before,
+        );
+      }
+      return;
+    }
+    if (remote && signing) {
+      // The ordinary owner must read home authority at send time, even if
+      // the earlier coverage comparison saw the same keys as the archive.
+      await home.db.tx(function rotateHomeSigning(tx) {
+        return fanoutSigningChange(tx, signingUser, 2, currentKeys);
+      });
+      await acceptSigningUpdate(
+        remote,
+        signingUser,
+        publicSigning(currentKeys, signingUser, config().e2ee),
+        config().e2ee,
+        destination,
+      );
+      const homeSigner = tenant.signer();
+      await peer.trustOurKey(homeSigner.keyId, tenant.publicB64);
+      const ownPeerState = async function readPeerSigning() {
+        const [row] = await remote.query(
+          'SELECT revision,payload FROM remote_signing_keys WHERE user_id=?',
+          [signingUser],
+        );
+        return row;
+      };
+      const newer = await ownPeerState();
+      assertEquals(
+        JSON.parse(String(newer.payload)).master_key.keys,
+        currentKeys.master_key.keys,
+      );
+      await home.db.tx(function queueSigningBarrier(tx) {
+        return enqueueEdu(tx, 'after-signing', destination, 'm.test', {});
+      });
+      const complete = Promise.withResolvers<void>();
+      sender = startSender({
+        store: home.store,
+        signer: homeSigner,
+        ...owner.delivery(home.settings.config.store, home.store, self),
+        onDelivered() {
+          if (
+            wire.slice(oldWire.length).some(({ body }) =>
+              JSON.parse(body).edus.some(
+                (edu: { edu_type: string }) => edu.edu_type === 'm.test',
+              )
+            )
+          ) complete.resolve();
+          return Promise.resolve();
+        },
+      });
+      sender.wake(destination);
+      await watchdog(
+        complete.promise,
+        'ordinary delivery after signing reconciliation',
+      );
+      const signingUpdates = wire.slice(oldWire.length).flatMap((
+        { path, body },
+      ) =>
+        (JSON.parse(body).edus as { edu_type: string; content: unknown }[])
+          .filter(({ edu_type }) => edu_type === 'm.signing_key_update')
+          .map(({ content }) => ({ path, content }))
+      );
+      assertEquals(
+        signingUpdates.map(({ content }) => content),
+        outcome === 'unknown-signing'
+          ? [{ ...currentKeys, user_id: signingUser }]
+          : [],
+        'unknown signing coverage sends current keys once; proved coverage sends nothing',
+      );
+      assert(
+        signingUpdates.every(({ path }) =>
+          oldWire.every((old) => path !== old.path)
+        ),
+      );
+      assertEquals(await ownPeerState(), newer);
+      assertEquals(
+        await home.db.query(
+          'SELECT txn_id,ordinal,edu_type,subject,coverage FROM facade_restore_edu_coverage WHERE replacement=? AND destination=? ORDER BY txn_id',
+          [replacement, destination],
+        ),
+        (outcome === 'unknown-signing'
+          ? [candidate.txnId, 'archive-signing-reset']
+          : [candidate.txnId]).map((txnId) => ({
+            txn_id: txnId,
+            ordinal: 0,
+            edu_type: 'm.signing_key_update',
+            subject: signingUser,
+            coverage: outcome === 'unknown-signing' ? 'unknown' : 'proved',
+          })),
+        'the ambiguous change and reset each remain unknown in the coverage report',
+      );
+      return;
+    }
+    if (outcome === 'missing-body') {
+      assertEquals(
+        (await custodyCut(home.db, replacement))?.destinations,
+        [destination],
+        `a known fence without exact bytes must publish only its destination hold: ${cutError}`,
+      );
+      assertEquals(cutError, undefined);
+      const { recovery } = owner.delivery(
+        home.settings.config.store,
+        home.store,
+        self,
+      );
+      assert(recovery);
+      const selected = Promise.withResolvers<unknown>();
+      const delivered = Promise.withResolvers<void>();
+      const otherWire: unknown[] = [];
+      const homeSigner = tenant.signer();
+      independent = await startFakeServer({
+        ourKeyDoc: () =>
+          Promise.resolve({
+            server_name: self,
+            verify_keys: { [homeSigner.keyId]: { key: tenant.publicB64 } },
+          }),
+        handlers: function observeIndependentSend(req) {
+          if (!req.path.startsWith('/_matrix/federation/v1/send/')) return null;
+          assert(req.verified && req.body);
+          otherWire.push(JSON.parse(new TextDecoder().decode(req.body)).edus);
+          return Response.json(verdict);
+        },
+      });
+      const independentName = independent.name;
+      await home.db.tx(async function queueTwoDestinations(tx) {
+        await enqueueEdu(tx, 'held-next', destination, 'm.test', {
+          sequence: 2,
+        });
+        await enqueueEdu(tx, 'free-next', independentName, 'm.test', {
+          sequence: 3,
+        });
+      });
+      sender = startSender({
+        store: home.store,
+        signer: homeSigner,
+        recovery: {
+          destinations: recovery.destinations,
+          async select(peer) {
+            const job = await recovery.select(peer);
+            if (peer === destination) selected.resolve(job);
+            return job;
+          },
+        },
+        onDelivered() {
+          delivered.resolve();
+          return Promise.resolve();
+        },
+      });
+      assertEquals(
+        await watchdog(selected.promise, 'missing-body destination selection'),
+        'held',
+      );
+      await watchdog(delivered.promise, 'independent peer delivery');
+      assertEquals(otherWire, [[{
+        edu_type: 'm.test',
+        content: { sequence: 3 },
+      }]]);
+      assertEquals(wire, [{
+        path: '/_matrix/federation/v1/send/archive-only',
+        body,
+      }]);
+      assertEquals(await frozenBatch(home.db, destination, true), null);
+      assertEquals(
+        (await custodyCut(home.db, replacement))?.destinations,
+        [destination],
+      );
+      return;
+    }
+    if (outcome === 'uncertain' || uncertainDelta) {
       const freshTenant = await enrolledTenant(fresh.store, fp, self, slot);
       const freshSigner = freshTenant.signer();
       await peer.trustOurKey(freshSigner.keyId, freshTenant.publicB64);
@@ -435,6 +1184,20 @@ async function archiveOnlyCustody(outcome: 'saved' | 'uncertain') {
       );
       assertEquals(wire.length, 3);
       assertEquals(effects.size, 2);
+      if (uncertainDelta) {
+        assertEquals(JSON.parse(wire[2].body).edus, [{
+          edu_type: 'm.test',
+          content: { sequence: 2 },
+        }]);
+        assertEquals(
+          await home.db.query(
+            'SELECT txn_id,identity,coverage FROM facade_restore_edu_coverage WHERE replacement=? AND destination=?',
+            [replacement, destination],
+          ),
+          [{ txn_id: candidate.txnId, identity: '200', coverage: 'proved' }],
+          'settling the exact uncertain envelope proves its mapped device delta before the successor',
+        );
+      }
       assertEquals(
         await home.db.query(
           'SELECT body,mode,pairing,fence,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
@@ -468,6 +1231,7 @@ async function archiveOnlyCustody(outcome: 'saved' | 'uncertain') {
     });
   } finally {
     await sender?.stop();
+    await independent?.close();
     await peer?.close();
     for (const store of stores.reverse()) await store.close();
     setConfigForTests({ federation: { cacerts } });
@@ -482,6 +1246,99 @@ Deno.test('restore log: exact custody on replacement settles an archive-only sav
 
 Deno.test('restore log: exact custody retries archive-only uncertain send before successor', async function restoreUncertainFacadeSend() {
   await archiveOnlyCustody('uncertain');
+});
+
+Deno.test('restore log: exact PDU coverage with a home-known event', async function restorePduCoverage() {
+  const previous = setRoomHooks(serverRoomHooks);
+  try {
+    await archiveOnlyCustody('pdu');
+  } finally {
+    setRoomHooks(previous);
+  }
+});
+
+Deno.test('restore log: frozen PDU coverage requires the original wire reference and origin', async function frozenPduIdentity() {
+  const origin = 'coverage.test';
+  const pdu = {
+    type: 'm.room.message',
+    sender: '@alice:' + origin,
+    content: { body: 'retained' },
+  };
+  const event = await eventIdFor(pdu, '11');
+  const body = encodeEnvelope(origin, 1, [pdu], []);
+  assert(await coversPdu(body, origin, event, '11'));
+  assert(!await coversPdu(body, 'other.test', event, '11'));
+  assert(!await coversPdu(body, origin, '$unrelated', '11'));
+  assert(!await coversPdu('', origin, event, '11'));
+});
+
+Deno.test('restore log: exact custody holds only the destination missing its body', async function restoreMissingCustodyBody() {
+  await archiveOnlyCustody('missing-body');
+});
+
+Deno.test('restore log: missing custody bytes have no digest to match', function missingCustodyDigest() {
+  const identity = { destination: 'peer.test', txnId: 'old', mode: 'direct' };
+  assertEquals(custodyFact({ ...identity, body: null }), {
+    ...identity,
+    digest: null,
+  });
+  assert(typeof custodyFact({ ...identity, body: '{}' }).digest === 'string');
+});
+
+Deno.test('restore log: unknown signing coverage publishes current keys once', async function restoreUnknownSigningCoverage() {
+  await archiveOnlyCustody('unknown-signing');
+});
+
+Deno.test('restore log: exact signing source mapping suppresses publication', async function restoreProvedSigningCoverage() {
+  await archiveOnlyCustody('proved-signing');
+});
+
+Deno.test('restore log: unknown device reset revalidates current keys', async function restoreUnknownDeviceReset() {
+  await archiveOnlyCustody('unknown-reset');
+});
+
+Deno.test('restore log: unknown device delta resends without another peer effect', async function restoreUnknownDeviceDelta() {
+  await archiveOnlyCustody('unknown-delta');
+});
+
+Deno.test('restore log: exact home batch suppresses a proved device delta', async function restoreProvedDeviceDelta() {
+  await archiveOnlyCustody('proved-delta');
+});
+
+Deno.test('restore log: egress coverage after exact uncertain EDU settlement', async function restoreSettledUncertainEdu() {
+  await archiveOnlyCustody('uncertain-delta');
+});
+
+Deno.test('restore log: reliable EDU identity is scoped to the original origin', function reliableEduIdentityIsScoped() {
+  const user = '@alice:home.test';
+  const origin = 'home.test';
+  const device = {
+    edu_type: 'm.device_list_update',
+    content: { user_id: user, stream_id: 42, prev_id: [] },
+  };
+  assertEquals(reliableIdentity(device, origin)?.identity, '42');
+  assertEquals(reliableIdentity(device, 'other.test'), null);
+  assertEquals(
+    reliableIdentity({
+      edu_type: 'm.direct_to_device',
+      content: { sender: user, message_id: 'original-message' },
+    }, origin)?.identity,
+    'original-message',
+  );
+  assertEquals(
+    reliableIdentity({
+      edu_type: 'm.signing_key_update',
+      content: { user_id: user },
+    }, origin)?.identity,
+    '',
+  );
+  assertEquals(
+    reliableIdentity(
+      { edu_type: 'm.typing', content: { user_id: user } },
+      origin,
+    ),
+    null,
+  );
 });
 
 Deno.test('restore log: custody settlement removes only the exact archive fact', async function settleExactArchiveCustody() {
@@ -644,8 +1501,21 @@ Deno.test('restore log: exact custody on replacement when a facade fence postdat
       },
     });
     const destination = peer.name;
-    const body = `{ "origin": "${self}", "origin_server_ts": 1, "pdus": [] }`;
-    const batch = { txnId: 'oldest', body, rows: [], sources: [] };
+    const delta = {
+      user_id: '@alice:' + self,
+      device_id: 'RETIRED',
+      stream_id: 200,
+      prev_id: [199],
+      deleted: true,
+    };
+    const source = 'home-only-device-delta';
+    await homeDB.tx(function queueRetiredDelta(tx) {
+      return enqueueEdu(tx, source, destination, 'm.device_list_update', delta);
+    });
+    const body = encodeEnvelope(self, 1, [], [
+      { edu_type: 'm.device_list_update', content: delta },
+    ]);
+    const batch = { txnId: 'oldest', body, rows: [], sources: [source] };
     const candidate = { destination, txnId: batch.txnId, body };
     assert(await freezeBatch(homeDB, destination, batch));
     const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
@@ -959,6 +1829,14 @@ Deno.test('restore log: exact custody on replacement when a facade fence postdat
       content: { sequence: 2 },
     }]);
     assertEquals(effects.size, 2);
+    assertEquals(
+      await homeDB.query(
+        'SELECT txn_id,identity,coverage FROM facade_restore_edu_coverage WHERE replacement=? AND destination=?',
+        [replacement, destination],
+      ),
+      [{ txn_id: batch.txnId, identity: '200', coverage: 'proved' }],
+      'settlement preserves the exact EDU mapping from the surviving home batch',
+    );
     assertEquals(
       await homeDB.query(
         'SELECT pairing FROM facade_egress_routes WHERE destination=?',

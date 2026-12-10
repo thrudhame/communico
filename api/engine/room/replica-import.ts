@@ -14,6 +14,7 @@ import { backfill, recoverSuppliedHistory } from './history.ts';
 import { completeCapturedRoomCut } from './hooks.ts';
 import { afterRoomCommit, ingestInTx } from './ingest.ts';
 import { openRoom, type RoomTx } from './index.ts';
+import type { RetainedPduDelivery } from '#engine/server/restore-pdu-coverage.ts';
 import { withRoomLock } from './lock.ts';
 import { importReplicaBoundary, importReplicaGenesis } from './replica.ts';
 import {
@@ -58,6 +59,9 @@ export type RetainedRoomInput = {
   evidence: readonly Pdu[];
   retiredKey: string;
   retiredAt: number;
+  delivery?: RetainedPduDelivery & {
+    destinations(event: string): Promise<string[]>;
+  };
   authorize(senders: readonly string[]): Promise<void>;
 };
 
@@ -152,6 +156,11 @@ async function importRetainedRoom(
       'retained genesis does not match the original opening',
     );
   }
+  const deliveries = await Promise.all(
+    entries.map(({ eventId }) =>
+      prepareRetainedDelivery(retained.delivery, eventId)
+    ),
+  );
   await importReplicaGenesis(store, {
     ...input,
     roomId,
@@ -169,6 +178,9 @@ async function importRetainedRoom(
             await tx.events.mergeSignatures(event.evidence);
           }
         }
+        for (const [index, event] of entries.entries()) {
+          await appendRetainedDelivery(tx, event.eventId, deliveries[index]);
+        }
         await tx.replicaApplications.finish(attempt, {
           disposition: known ? 'known' : 'applied',
           receipt: {
@@ -182,6 +194,24 @@ async function importRetainedRoom(
   });
 }
 
+async function prepareRetainedDelivery(
+  delivery: RetainedRoomInput['delivery'],
+  event: string,
+) {
+  if (!delivery) return;
+  const { destinations: readDestinations, ...retained } = delivery;
+  const destinations = await readDestinations(event);
+  if (destinations.length) return { destinations, retained };
+}
+
+async function appendRetainedDelivery(
+  tx: RoomTx,
+  event: string,
+  delivery: Awaited<ReturnType<typeof prepareRetainedDelivery>>,
+) {
+  if (delivery) await tx.changes.append('delivery', event, delivery);
+}
+
 async function importRetainedEvent(
   store: Store,
   retained: RetainedRoomInput,
@@ -191,6 +221,7 @@ async function importRetainedEvent(
 ): Promise<void> {
   const { roomId, createId, roomVersion } = retained;
   const { eventId, pdu, evidence, oversized } = event;
+  const delivery = await prepareRetainedDelivery(retained.delivery, eventId);
   function authorizeRetainedSender() {
     return retained.authorize([pdu.sender]);
   }
@@ -223,6 +254,9 @@ async function importRetainedEvent(
       const status = await tx.events.getStatus(eventId);
       const receipt = { roomId, createId, events: [eventId] };
       if (status?.grounding === 'grounded') {
+        if (status.standing === 'accepted') {
+          await appendRetainedDelivery(tx, eventId, delivery);
+        }
         await tx.replicaApplications.finish(
           attempt,
           status.standing === 'accepted' ? { disposition: 'known', receipt } : {
@@ -253,6 +287,9 @@ async function importRetainedEvent(
         !(result.stored && result.standing === 'rejected')
       ) {
         unavailable('retained room event awaits native grounding');
+      }
+      if (result.standing === 'accepted') {
+        await appendRetainedDelivery(tx, eventId, delivery);
       }
       await tx.replicaApplications.finish(
         attempt,

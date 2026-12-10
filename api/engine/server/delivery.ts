@@ -31,6 +31,43 @@ export type EduAdmission = (edu: ReliableEdu) => {
 export class UnattemptedBatch extends Error {}
 
 const DEVICE_CUT_RESET = 'device-cut-reset:';
+const CURRENT_SIGNING = 'current-signing:';
+
+export function enqueueCurrentSigning(
+  tx: Conn,
+  replacement: string,
+  destination: string,
+  user: string,
+) {
+  return enqueueEdu(
+    tx,
+    CURRENT_SIGNING + JSON.stringify([replacement, user]),
+    destination,
+    'm.signing_key_update',
+    { user_id: user },
+  );
+}
+
+/** Late-bind only the targeted state publication, never a frozen batch or
+ * an ordinary signing-change/reset body. */
+export async function selectEduContent(
+  db: Pick<Conn, 'query'>,
+  edu: ReliableEdu,
+): Promise<Record<string, unknown> | null> {
+  if (
+    edu.edu_type !== 'm.signing_key_update' ||
+    !edu.source.startsWith(CURRENT_SIGNING)
+  ) return edu.content;
+  const user = edu.content.user_id;
+  if (typeof user !== 'string') throw new Error('missing signing subject');
+  const [current] = await db.query(
+    'SELECT payload FROM public_signing_keys WHERE subject=?',
+    [user],
+  );
+  return current
+    ? { ...JSON.parse(String(current.payload)), user_id: user }
+    : null;
+}
 
 function deviceUpdateSubject(edu: ReliableEdu): string | undefined {
   const user = edu.content.user_id;
@@ -140,6 +177,9 @@ export async function pendingEdus(
         edu_type: String(row.edu_type),
         content: JSON.parse(String(row.payload)),
       };
+      const content = await selectEduContent(server, edu);
+      if (content === null) continue;
+      edu.content = content;
       const subject = deviceUpdateSubject(edu);
       if (devicePrefixes.blocks(subject)) continue;
       const dependency = admission?.(edu);

@@ -282,6 +282,11 @@ export async function restoredServerWork(db: CapturedQuery) {
         'origin,message_id,payload_hash,phase',
       ),
       egress,
+      eduCoverage: await inventoryRows(
+        db,
+        'facade_restore_edu_coverage',
+        'replacement,destination,txn_id,ordinal,edu_type,subject,identity,coverage',
+      ),
       routes: await inventoryRows(
         db,
         'facade_egress_routes',
