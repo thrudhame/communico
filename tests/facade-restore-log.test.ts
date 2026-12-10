@@ -9,6 +9,7 @@ import {
   readBoundCredential,
   readBoundDomain,
   readBoundIngressRouting,
+  readBoundKeyConsumption,
   readBoundMembership,
 } from '#engine/backup/home-archive.ts';
 import { describePayload, readManifest } from '#engine/backup/manifest.ts';
@@ -44,6 +45,7 @@ import { HomeEgress } from '#engine/facade/home-egress.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import { deferredResultTransition } from '#engine/facade/deferred-results.ts';
 import { DomainOperations } from '#engine/facade/domain.ts';
+import { DeviceOperations, isKeyStream } from '#engine/facade/devices.ts';
 import { DomainHistoryProof } from '#engine/facade/domain-control.ts';
 import {
   type RegisterOperation,
@@ -100,6 +102,8 @@ import { requestCanonical } from '#engine/federation/request-signature.ts';
 import { readArchivedIngress } from '#engine/server/restore-work.ts';
 import { reliableIdentity } from '#engine/server/restore-edu-coverage.ts';
 import {
+  b64encodeStd,
+  exportPublicKeyRaw,
   importPublicKeyFromRaw,
   matrixBase64,
   signJson,
@@ -172,6 +176,13 @@ import { tenantSchema } from '#engine/tenant/schema.ts';
 import { deleteDevices, upsertDevice } from '#engine/tenant/devices.ts';
 import { archivedDeviceView } from '#engine/tenant/restore-work.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
+import {
+  keyConsumptionArchiveFact,
+  retainKeyConsumption,
+} from '#engine/tenant/key-consumption-replay.ts';
+import { deviceIdentity } from '#engine/tenant/txns.ts';
+import { activateTenantAuthority } from '#engine/tenant/session-authority.ts';
+import { withholdRestoredFallbacks } from '#engine/tenant/fallback-publications.ts';
 import { wireKey } from './fixtures/e2ee-wire.ts';
 
 async function enrollArchiveFixture(
@@ -1983,6 +1994,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       await tx.users.insert('known-logout', 'Known logout');
       await tx.users.insert('domain', 'Domain');
       await tx.users.insert('domain-controls', 'Domain verification');
+      await tx.users.insert('key-case', 'Key verification');
     });
     for (const id of ['KEEP', 'DELETE', 'RECREATE']) {
       await upsertDevice(tenant, 'alice', id);
@@ -2116,6 +2128,131 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       oldJournal,
       auth,
     );
+    const cohortCases = [
+      { deviceId: 'OTK-AB-C', groups: ['ab', 'c'] },
+      { deviceId: 'OTK-A-BC', groups: ['a', 'bc'] },
+    ];
+    const spareDevice = 'HOME-SPARE', spareAlgorithm = 'signed_curve25519';
+    const spareUser = '@key-case:' + self;
+    await upsertDevice(tenant, 'key-case', spareDevice);
+    const homeSpareIdentity = await deviceIdentity(
+      tenant,
+      'key-case',
+      spareDevice,
+    );
+    const signer = await crypto.subtle.generateKey('Ed25519', true, [
+      'sign',
+      'verify',
+    ]);
+    assert('privateKey' in signer);
+    const signingKey = 'ed25519:' + spareDevice;
+    const spareName = spareAlgorithm + ':archive-spare';
+    const spare = { key: wireKey('home-spare'), fallback: true };
+    await signJson(spare, spareUser, signingKey, signer.privateKey);
+    const sparePublicKey = b64encodeStd(
+      await exportPublicKeyRaw(signer.publicKey),
+    );
+    await tenant.tx(function uploadHomeSpare(tx) {
+      return tx.e2ee.upload(
+        homeSpareIdentity,
+        validateUpload(
+          {
+            device_keys: {
+              user_id: spareUser,
+              device_id: spareDevice,
+              algorithms: [],
+              signatures: {},
+              keys: { [signingKey]: sparePublicKey },
+            },
+            fallback_keys: { [spareName]: spare },
+          },
+          spareUser,
+          spareDevice,
+          config().e2ee,
+        ),
+      );
+    });
+    const keyAccount = await exportAccountAuth(
+      home,
+      tenant,
+      hp,
+      retired,
+      'key-case',
+      false,
+    );
+    await oldJournal.receive('home', [keyAccount]);
+    assert(await oldAccounts.apply(oldJournal, keyAccount));
+    const keyExports = new DeviceOperations(home, tenant, hp);
+    const oldKeys = new DeviceOperations(edge, oldTenant, fp, oldNode);
+    const [oldSpare] =
+      (await keyExports.exportChanges('key-case', retired, true))
+        .filter(({ type }) => type === 'device-fallback');
+    assert(
+      oldSpare,
+      'the home owner must produce a signed fallback publication',
+    );
+    // The ordinary v1 fallback reader receives the signed publication; the
+    // restore owner then withholds its claim authority without erasing it.
+    const fallbackJournal = new Journal(await edge.server(), [
+      ...LINK_SUPPORTED,
+      { type: 'device-fallback', version: 1 },
+    ]);
+    await fallbackJournal.receive('home', [oldSpare]);
+    assert(await oldKeys.apply(fallbackJournal, oldSpare));
+    const oldKeyDB = await edge.tenant(self);
+    const archivedSpare = () =>
+      oldKeyDB.query(
+        'SELECT confirmed,spare_json FROM fallback_publications WHERE localpart=? AND device_id=?',
+        ['key-case', spareDevice],
+      );
+    const [confirmedSpare] = await archivedSpare();
+    assertEquals(confirmedSpare.confirmed, 1);
+    assertEquals(JSON.parse(String(confirmedSpare.spare_json)).key, spare);
+    await oldKeyDB.tx(withholdRestoredFallbacks);
+    assertEquals(await archivedSpare(), [{ ...confirmedSpare, confirmed: 0 }]);
+    for (const { deviceId, groups } of cohortCases) {
+      await upsertDevice(oldTenant, 'key-case', deviceId);
+      const device = await deviceIdentity(oldTenant, 'key-case', deviceId);
+      for (const group of [...groups, 'd']) {
+        await oldTenant.tx((tx) =>
+          tx.e2ee.upload(
+            device,
+            validateUpload(
+              {
+                one_time_keys: Object.fromEntries([...group].map((id) => [
+                  'curve25519:' + id,
+                  'archive-key-' + id,
+                ])),
+              },
+              '@key-case:' + self,
+              deviceId,
+              config().e2ee,
+            ),
+          )
+        );
+      }
+      await oldTenant.tx(function saveArchivedSpare(tx) {
+        return tx.e2ee.upload(
+          device,
+          validateUpload(
+            {
+              fallback_keys: { 'curve25519:spare': 'archive-spare' },
+            },
+            '@key-case:' + self,
+            deviceId,
+            config().e2ee,
+          ),
+        );
+      });
+      for (const id of 'abc') {
+        assertEquals(
+          await oldTenant.tx((tx) =>
+            tx.e2ee.claim('key-case', deviceId, 'curve25519')
+          ),
+          { ['curve25519:' + id]: 'archive-key-' + id },
+        );
+      }
+    }
     const equalValueType = 'org.communico.restore.equal-value';
     const equalValueKey = JSON.stringify([
       'account-data',
@@ -2592,6 +2729,9 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     await deleteDevices(tenant, 'alice', ['DELETE', 'RECREATE']);
     await upsertDevice(tenant, 'alice', 'RECREATE');
     await upsertDevice(tenant, 'alice', 'POSTBACKUP');
+    for (const { deviceId } of cohortCases) {
+      await upsertDevice(tenant, 'key-case', deviceId);
+    }
     const node = await initializeNode(await fresh.server(), self, slot);
     const replacement = new Pairings(
       await fresh.server(),
@@ -2664,7 +2804,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       replacement,
       freshOwners,
     );
-    for (const user of ['domain', 'logout', 'known-logout']) {
+    for (const user of ['domain', 'logout', 'known-logout', 'key-case']) {
       const freshAuth = await exportAccountAuth(
         home,
         tenant,
@@ -2681,6 +2821,7 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     const db = await home.server();
     const journal = new Journal(db, readers);
     const domainOwner = new DomainOperations(home, tenant, hp);
+    const deviceOwner = new DeviceOperations(home, tenant, hp);
     // Exercise the home reader on a separate journal: these probes include a
     // deliberately changed archive digest, which the real recovery log must
     // not accept as a result for its immutable original entry.
@@ -3358,6 +3499,23 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
               ),
           );
         }
+        if (isKeyStream(stream)) {
+          return await deviceOwner.apply(
+            journal,
+            stream,
+            freshPairing,
+            function readOldConsumption(claim, locator) {
+              return readBoundKeyConsumption(
+                homeSettings.config.store,
+                home,
+                freshPairing,
+                self,
+                claim,
+                locator,
+              );
+            },
+          );
+        }
         if (stream.stream.startsWith('room:')) {
           return await roomOwner.apply(journal, stream, freshPairing);
         }
@@ -3741,6 +3899,56 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
       display,
       'receipt replay and ordinary retries cannot change the lifecycle display',
     );
+    const completedDeviceFacts = await restoredReplayEntries(restored);
+    assertEquals(
+      await (await fresh.tenant(self)).query(
+        'SELECT spare_json FROM fallback_publications WHERE localpart=? AND device_id=?',
+        ['key-case', spareDevice],
+      ),
+      [],
+      'the replacement must not activate the archived home spare',
+    );
+    await assertRejects(
+      () =>
+        freshTenant.tx((tx) =>
+          tx.e2ee.claim('key-case', spareDevice, spareAlgorithm)
+        ),
+      MatrixError,
+      'operation owner unavailable at this ingress',
+    );
+    const consumedAtHome = await (await home.tenant(self)).query(
+      "SELECT device_id,algorithm,key_id,material_hash FROM retained_key_consumptions WHERE localpart='key-case' ORDER BY device_id,key_id",
+    );
+    assertEquals(consumedAtHome.length, 6);
+    assertEquals(
+      consumedAtHome.slice(0, 3).map(({ device_id: _, ...row }) => row),
+      consumedAtHome.slice(3).map(({ device_id: _, ...row }) => row),
+      'different upload groupings retain the same exact consumption state',
+    );
+    for (const { deviceId } of cohortCases) {
+      const effects = completedDeviceFacts.filter(({ locator }) =>
+        locator.key[0] === 'key_consumptions' && locator.key[2] === deviceId
+      );
+      assertEquals(effects.length, 3, 'each group retains its three claims');
+      assertEquals(
+        effects.map(({ result }) => ({
+          disposition: result?.disposition,
+          cohort: (result?.receipt as { cohort?: string } | undefined)?.cohort,
+        })),
+        Array.from({ length: 3 }, () => ({
+          disposition: 'applied' as const,
+          cohort: 'unavailable',
+        })),
+        'retained consumption must not infer the original one-time key cohort',
+      );
+      assertEquals(
+        await tenant.tx((tx) =>
+          tx.e2ee.claim('key-case', deviceId, 'curve25519')
+        ),
+        null,
+        'ordinary home claim must not serve an archived one-time key or spare',
+      );
+    }
     const logoutStream = 'authority:@logout:' + self;
     const resultsFor = async function credentialResults(stream: string) {
       return (await restoredReplayEntries(restored)).filter((entry) =>
@@ -3933,6 +4141,78 @@ Deno.test('restore log: surviving home binds one verified archive to its replace
     await tls.close();
     await unlockFixtureArchiveRoots(root, ['home', 'fresh']);
     await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test('restore log: native key consumption is known and an exact available key is burned', async function checkNativeConsumption() {
+  const dir = await Deno.makeTempDir({ prefix: 'restore-consumption-' });
+  const store = await openStore({
+    dir,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  }, { schemas: { server: serverSchema, tenant: tenantSchema } });
+  const server = 'keys.test', localpart = 'alice', deviceId = 'KEYS';
+  try {
+    await bindRole(store, { role: 'home', server, node: '' });
+    const tenant = await openTenant(store, server, { create: true });
+    await tenant.tx((tx) => tx.users.insert(localpart, 'Alice'));
+    const db = await store.tenant(server);
+    await db.tx(function activateKeyTestAuthority(conn) {
+      return activateTenantAuthority(conn, {
+        node: 'home',
+        incarnation: 'home-key-test',
+        homeIncarnation: 'home-key-test',
+        edgeNode: 'edge',
+        edgeIncarnation: 'edge-key-test',
+      });
+    });
+    await upsertDevice(tenant, localpart, deviceId);
+    const device = await deviceIdentity(tenant, localpart, deviceId);
+    const input = validateUpload(
+      {
+        one_time_keys: {
+          'curve25519:first': 'key',
+          'curve25519:second': 'key',
+        },
+      },
+      '@alice:' + server,
+      deviceId,
+      config().e2ee,
+    );
+    await tenant.tx((tx) => tx.e2ee.upload(device, input));
+    const claim = () =>
+      tenant.tx((tx) => tx.e2ee.claim(localpart, deviceId, 'curve25519'));
+    assertEquals(await claim(), { 'curve25519:first': 'key' });
+    const [row] = await db.query('SELECT * FROM key_consumptions');
+    const [mapping] = await db.query(
+      'SELECT incarnation FROM authority_devices WHERE localpart=? AND device_id=?',
+      [localpart, deviceId],
+    );
+    const creation = String(mapping.incarnation);
+    const applyConsumption = async function applyConsumption(keyId: string) {
+      const fact = keyConsumptionArchiveFact(server, { ...row, key_id: keyId });
+      return await db.tx((conn) =>
+        retainKeyConsumption(conn, {
+          creation,
+          locator: [...fact.key],
+          bytes: fact.bytes,
+        })
+      );
+    };
+    const known = await applyConsumption('first');
+    assertEquals(known.result.disposition, 'known');
+    assertEquals(known.changed, false);
+    const burned = await applyConsumption('second');
+    assertEquals(burned.result.disposition, 'applied');
+    assertEquals(burned.changed, true);
+    assertEquals(await claim(), null);
+    await tenant.tx((tx) => tx.e2ee.upload(device, input));
+    assertEquals(await claim(), null, 'an exact reupload cannot undo a burn');
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
   }
 });
 

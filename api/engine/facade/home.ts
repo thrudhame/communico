@@ -5,6 +5,7 @@ import { config, configuredTlsProfile } from '#engine/config.ts';
 import {
   readBoundCredential,
   readBoundDomain,
+  readBoundKeyConsumption,
   readBoundMembership,
 } from '#engine/backup/home-archive.ts';
 import { workerFailure } from '#engine/request-diagnostics.ts';
@@ -418,7 +419,22 @@ export async function startHomeLinks(
               },
             )
             : settings.phase === 'f2' && isKeyStream(stream)
-            ? devices.apply(journal, stream, id)
+            ? devices.apply(
+              journal,
+              stream,
+              id,
+              restoreIngress &&
+                function readRetiredConsumption(claim, locator) {
+                  return readBoundKeyConsumption(
+                    config().store,
+                    app.store,
+                    id,
+                    app.tenant.serverName,
+                    claim,
+                    locator,
+                  );
+                },
+            )
             : settings.phase === 'f2' && isRoamingStream(stream)
             ? roaming.apply(journal, stream, id)
             : settings.phase === 'f2' && isToDeviceStream(stream)

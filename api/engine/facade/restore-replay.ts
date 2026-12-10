@@ -16,6 +16,10 @@ import { type CapturedQuery, inspectSnapshot } from '#engine/store/inspect.ts';
 import { keyFor } from '#engine/store/layout.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import {
+  keyConsumptionEntryId,
+  readArchivedKeyConsumption,
+} from '#engine/tenant/key-consumption-replay.ts';
+import {
   credentialEntryId,
   type CredentialInput,
   readArchivedCredential,
@@ -38,6 +42,7 @@ import {
   type Capability,
   LinkError,
   RETAINED_CREDENTIAL_CAPABILITY,
+  RETAINED_DEVICE_CAPABILITY,
   RETAINED_DOMAIN_CAPABILITY,
   RETAINED_INGRESS_CAPABILITY,
   RETAINED_MEMBERSHIP_CAPABILITY,
@@ -279,6 +284,64 @@ async function publishDomain(
       operation: original,
     },
     ...RETAINED_DOMAIN_CAPABILITY,
+  });
+}
+
+async function publishKeyConsumption(
+  db: Database,
+  app: ReplayApp,
+  identity: LogIdentity,
+  entry: StoredReplayEntry,
+  binding: SelectedBinding,
+  stillNegotiated: () => boolean,
+) {
+  const key = entry.locator.key;
+  if (key[0] !== 'key_consumptions') return false;
+  const suffix = '@' + key[1] + ':' + binding.server;
+  if (
+    key.length !== 6 || entry.id !== keyConsumptionEntryId(binding.server, key)
+  ) {
+    throw new Error('retained key consumption locator differs');
+  }
+  await app.requireScope('auth:' + suffix, false);
+  const { claim, original } = await readSourceArchiveOwner(
+    db,
+    app,
+    identity,
+    entry,
+    binding,
+    {
+      kind: 'tenants',
+      id: binding.server,
+      path: 'tenants/' + await keyFor(binding.server) + '/data.db',
+    },
+    function readConsumption(owner, grant) {
+      const { context, incarnation } = grant.body.transcript.body;
+      return readArchivedKeyConsumption(
+        owner,
+        binding.server,
+        context.node,
+        incarnation,
+        key,
+      );
+    },
+  );
+  if (
+    !original ||
+    createHash('sha256').update(original.bytes).digest('hex') !== entry.digest
+  ) {
+    throw new Error('retained key consumption bytes differ');
+  }
+  return await placeRetained(db, binding, stillNegotiated, {
+    stream: 'devices:' + suffix,
+    operationId: RESTORE_OPERATION_PREFIX + entry.id,
+    payload: {
+      kind: 'retained-key-consumption',
+      restore: { id: entry.id, digest: entry.digest },
+      claim,
+      input: original,
+    },
+    ...RETAINED_DEVICE_CAPABILITY,
   });
 }
 
@@ -581,6 +644,27 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
         try {
           if (
             await publishDomain(log, app, identity, entry, binding, negotiated)
+          ) {
+            app.changed();
+          }
+        } catch (error) {
+          if (
+            !(error instanceof MatrixError && error.status === 503) &&
+            !(error instanceof LinkError && error.code === 'LINK_UNAVAILABLE')
+          ) app.blocked(entry, error);
+        }
+      }
+      for (const [entry] of nextReplayBatch(entries, 'device')) {
+        try {
+          if (
+            await publishKeyConsumption(
+              log,
+              app,
+              identity,
+              entry,
+              binding,
+              negotiated,
+            )
           ) {
             app.changed();
           }

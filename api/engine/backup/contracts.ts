@@ -121,6 +121,7 @@ export const tableContracts = {
       // Device owners retain immutable semantic history, consumption fences and
       // exact link receipts. No replay or restore may create claim authority.
       'key_consumptions',
+      'retained_key_consumptions',
       'fallback_publications',
       'fallback_use_intents',
       'device_operations',

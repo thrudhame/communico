@@ -10,6 +10,11 @@ import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import {
+  type ArchivedKeyConsumption,
+  keyConsumptionEntryId,
+  retainKeyConsumption,
+} from '#engine/tenant/key-consumption-replay.ts';
+import {
   captureDeviceOperations,
   type DeviceOperation,
 } from '#engine/tenant/device-source.ts';
@@ -72,11 +77,22 @@ import {
   LinkError,
   type LinkRecord,
   object,
+  RETAINED_DEVICE_CAPABILITY,
   type Stream,
   text,
 } from './protocol.ts';
 import { type ObserveCut, ReplicaCutPending } from './readiness.ts';
 import { signingFence } from './signing-authority.ts';
+import {
+  type ArchiveClaim,
+  type ReplayResult,
+  RESTORE_OPERATION_PREFIX,
+} from './restore-log.ts';
+
+type ReadRetainedConsumption = (
+  claim: ArchiveClaim,
+  locator: string[],
+) => Promise<ArchivedKeyConsumption | null>;
 
 export type DeviceView = DomainBinding & {
   kind: 'device-operation';
@@ -719,10 +735,136 @@ export class DeviceOperations {
     return records;
   }
 
+  private async applyRetainedConsumption(
+    journal: Journal,
+    stage: NonNullable<Awaited<ReturnType<Journal['nextTenantStage']>>>,
+    pairing: string,
+    readOriginal: ReadRetainedConsumption,
+  ) {
+    const { record } = stage;
+    const serverName = this.tenant.serverName;
+    const tenant = await this.store.tenant(serverName);
+    const store = this.store;
+    function finishConsumption(receipt: TenantLinkReceipt) {
+      return journal.finishTenantStage(
+        stage,
+        tenant,
+        receipt,
+        async function projectConsumption(application) {
+          const { result, changed } = object(application.result);
+          await tenantChangesCommitted(
+            store,
+            serverName,
+            application.projectionRevision,
+            changed === true,
+          );
+          return result;
+        },
+      );
+    }
+    const prior = await readLinkApplication(tenant, record.source, record);
+    if (prior) return await finishConsumption(prior);
+    const server = await this.store.server();
+    const unchanged = signingFence(server);
+    const grant = await this.binding(pairing);
+    const { context, incarnation } = grant.body.transcript.body;
+    const payload = object(record.payload), input = object(payload.input);
+    if (!Array.isArray(input.locator)) mismatch('invalid retained key locator');
+    const locator = input.locator.map(text);
+    const [, localpart] = locator;
+    const id = keyConsumptionEntryId(serverName, locator);
+    const restore = object(payload.restore);
+    if (
+      payload.kind !== 'retained-key-consumption' || locator.length !== 6 ||
+      locator[0] !== 'key_consumptions' || record.source !== context.node ||
+      record.incarnation !== incarnation ||
+      record.stream !== 'devices:@' + localpart + ':' + serverName ||
+      restore.id !== id || record.operationId !== RESTORE_OPERATION_PREFIX + id
+    ) {
+      mismatch(
+        'retained key consumption differs from enrolled source or scope',
+      );
+    }
+    const view: DomainBinding = {
+      server: serverName,
+      pairing,
+      grantRevision: grant.body.revision,
+      ownerRevision: 0,
+      localpart,
+      source: context.node,
+      incarnation,
+    };
+    const selected = this.selected.bind(this);
+    await server.tx(async function checkConsumptionScope(conn) {
+      await selected(conn, grant, localpart);
+      await requireDomainControl(conn, view);
+    });
+    const claim = object(payload.claim);
+    const original = await readOriginal({
+      archive: text(claim.archive),
+      retired: text(claim.retired),
+      oldBinding: text(claim.oldBinding),
+    }, locator);
+    const receipt = await commitLinkApplication<
+      { result: ReplayResult; changed: boolean }
+    >(
+      tenant,
+      record.source,
+      record,
+      async function applyArchiveConsumption(conn) {
+        if (
+          !original?.creation ||
+          canonicalJson(original) !== canonicalJson(input) ||
+          createHash('sha256').update(original.bytes).digest('hex') !==
+            restore.digest
+        ) {
+          return {
+            result: {
+              result: {
+                disposition: 'refused',
+                receipt: { reason: 'archive consumption not proved' },
+              },
+              changed: false,
+            },
+          };
+        }
+        const [user] = await conn.query(
+          'SELECT deactivated FROM users WHERE localpart=?',
+          [localpart],
+        );
+        if (!user || user.deactivated !== 0) {
+          return {
+            result: {
+              result: {
+                disposition: 'terminal',
+                receipt: { reason: 'account inactive' },
+              },
+              changed: false,
+            },
+          };
+        }
+        return {
+          result: await retainKeyConsumption(conn, {
+            ...original,
+            creation: original.creation,
+          }),
+        };
+      },
+      {
+        async admit(conn) {
+          conn.admit(unchanged);
+          await requireDomainControl(conn, view);
+        },
+      },
+    );
+    return await finishConsumption(receipt);
+  }
+
   async apply(
     journal: Journal,
     stream: Stream,
     pairing?: string,
+    readOriginal?: ReadRetainedConsumption,
   ): Promise<boolean> {
     if (!this.node && !pairing) {
       mismatch('home device exchange requires pairing');
@@ -731,6 +873,23 @@ export class DeviceOperations {
     const stage = await journal.nextTenantStage(peer, stream);
     if (!stage) return false;
     const { record } = stage;
+    if (
+      record.type === RETAINED_DEVICE_CAPABILITY.type &&
+      record.version === RETAINED_DEVICE_CAPABILITY.version
+    ) {
+      if (this.node || !pairing || !readOriginal) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'no retained key reader',
+        );
+      }
+      return await this.applyRetainedConsumption(
+        journal,
+        stage,
+        pairing,
+        readOriginal,
+      );
+    }
     const { view, signature } = decodeKeyRecord(record);
     if (
       view.kind !== record.type || view.server !== this.tenant.serverName ||

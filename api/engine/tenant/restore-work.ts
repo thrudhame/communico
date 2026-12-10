@@ -37,6 +37,7 @@ import { inventoryRows, scan } from '#engine/backup/checks.ts';
 import { mediaIssuedBy } from '#engine/media.ts';
 import type { ArchiveFact } from '#engine/facade/restore-log.ts';
 import { archivedCredentialFacts } from '#engine/tenant/credential-replay.ts';
+import { keyConsumptionArchiveFact } from './key-consumption-replay.ts';
 import {
   tenantProjectionSources,
   tenantSource,
@@ -118,22 +119,7 @@ export async function archivedTenantFacts(
     });
   }
   for await (const row of scan(db, 'key_consumptions', '*')) {
-    const { audit_rowid: _, ...consumption } = row;
-    const subject = [tenant, String(row.localpart), String(row.device_id)];
-    const key = [
-      String(row.localpart),
-      String(row.device_id),
-      String(row.generation),
-      String(row.algorithm),
-      String(row.key_id),
-    ];
-    facts.push({
-      id: 'device:consumption:' + JSON.stringify([tenant, ...key]),
-      family: 'device',
-      resource: JSON.stringify(subject),
-      key: ['key_consumptions', ...key],
-      bytes: JSON.stringify(consumption),
-    });
+    facts.push(keyConsumptionArchiveFact(tenant, row));
   }
   for await (
     const row of scan(db, 'fallback_use_intents', '*', 'edge_incarnation=?', [
