@@ -56,6 +56,26 @@ function rewrite(record: LinkRecord, patch: Partial<LinkRecord>) {
   return { ...body, hash: recordHash(body) };
 }
 
+Deno.test('acknowledgedAll preserves request order and exact stream identity', async function testAcknowledgedAll() {
+  await fixture(async (_store, journal) => {
+    const first = await journal.append('edge', input('first'));
+    const second = await journal.append('edge', input('second'));
+    await journal.ack('edge', stream, cut(second), cut(first), [{
+      ...cut(first),
+      result: null,
+    }]);
+    const other = { ...stream, incarnation: 'another-store' };
+    assertEquals(await journal.acknowledgedAll('edge', [other, stream]), [
+      { ...other, received: EMPTY_CUT, applied: EMPTY_CUT },
+      { ...stream, received: cut(second), applied: cut(first) },
+    ]);
+    assertEquals(await journal.acknowledgedAll('other', [stream]), [
+      { ...stream, received: EMPTY_CUT, applied: EMPTY_CUT },
+    ]);
+    assertEquals(await journal.acknowledgedAll('edge', []), []);
+  });
+});
+
 Deno.test('journal applies and publishes only the next exact record at its owning server', async function testApplyServerRecord() {
   await fixture(async function checkExactApplication(store, journal) {
     const server = await store.server();

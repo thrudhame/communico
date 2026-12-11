@@ -60,6 +60,67 @@ Deno.test('polling notices expose only authenticated stream heads', async () => 
   }
 });
 
+Deno.test('hello reads all active export ACK cuts in one transaction', async () => {
+  const f = await fixture();
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const { node: source, incarnation } = client.peer;
+    const append = async (stream: string, store = incarnation) => {
+      return await f.fj.append('home', {
+        source,
+        incarnation: store,
+        stream,
+        type: 'control',
+        version: 1,
+        operationId: stream,
+        payload: 1,
+      });
+    };
+    const one = await append('acked');
+    await append('empty');
+    const old = await append('empty', 'retired-store');
+    const received = { sequence: one.sequence, hash: one.hash };
+    await f.fj.ack('home', one, received, EMPTY_CUT, []);
+    await f.fj.ack(
+      'home',
+      old,
+      {
+        sequence: old.sequence,
+        hash: old.hash,
+      },
+      EMPTY_CUT,
+      [],
+    );
+
+    const db = await f.facade().server();
+    const query = db.query;
+    const reads: string[] = [];
+    // Each Database.query executes its SELECT in a separate read transaction.
+    db.query = (sql, values) => {
+      if (sql.includes('facade_export_acks')) reads.push(sql);
+      return query(sql, values);
+    };
+    const hello = await client.hello().finally(() => db.query = query);
+    assertEquals(hello.exportAcks, [
+      { source, incarnation, stream: 'acked', received, applied: EMPTY_CUT },
+      {
+        source,
+        incarnation,
+        stream: 'empty',
+        received: EMPTY_CUT,
+        applied: EMPTY_CUT,
+      },
+    ]);
+    assertEquals(reads.length, 1);
+    assert(reads[0].startsWith('SELECT '));
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('authenticated HTTP journal exchanges durable records and exact results in both directions', async () => {
   const f = await fixture();
   try {
@@ -324,6 +385,7 @@ async function fixture(
   let hj = new Journal(await home.server(), supported);
   let fj = new Journal(await facade.server(), supported);
   let changes = 0;
+  let hellos = 0;
   const notices = new NoticeHub();
   const handler = () =>
     linkHandler({
@@ -355,6 +417,7 @@ async function fixture(
     tls: tls.facade,
     authorize: (pin) => fp.allowsHome(pin),
     handle: async (request, pin) => {
+      if (request.url.endsWith('/hello')) hellos++;
       const response = await handle(request, pin);
       if (dropReceipt && request.url.endsWith('/complete')) {
         dropReceipt = false;
@@ -366,6 +429,7 @@ async function fixture(
   return {
     tls,
     notices,
+    facade: () => facade,
     home: () => home,
     tenant: () => tenant,
     ownership: async () => {
@@ -393,6 +457,9 @@ async function fixture(
     },
     get changes() {
       return changes;
+    },
+    get hellos() {
+      return hellos;
     },
     dropReceipt() {
       dropReceipt = true;
@@ -1845,6 +1912,59 @@ Deno.test('a blocked domain cannot starve another stream or periodic hello with 
   } finally {
     release.resolve();
     await worker?.close();
+    await f.close();
+  }
+});
+
+Deno.test('35 stream passes share one fresh hello at the facade', async function testStreamHelloBatch() {
+  const f = await fixture();
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const { node: source, incarnation } = client.peer;
+    const records = [];
+    for (let i = 0; i < 35; i++) {
+      const record = await f.fj.append('home', {
+        source,
+        incarnation,
+        stream: `stream:${i}`,
+        type: 'control',
+        version: 1,
+        operationId: `op:${i}`,
+        payload: i,
+      });
+      // Isolate the simultaneous wakes from application dependency retries.
+      await f.hj.receive(source, [record]);
+      await f.hj.complete(source, record, record, null);
+      records.push(record);
+    }
+    const failures: unknown[] = [];
+    const reconciler = new JournalReconciler({
+      client,
+      journal: f.hj,
+      limits: { maxItems: 100, maxBytes: 10000 },
+      apply: () => Promise.resolve(false),
+      failed: (error) => failures.push(error),
+    });
+    const before = f.hellos;
+    await reconciler.reconcile();
+    await reconciler.drain();
+    assertEquals(failures, []);
+    for (const record of records) {
+      const cut = { sequence: record.sequence, hash: record.hash };
+      assertEquals(await f.fj.acknowledged('home', record), {
+        received: cut,
+        applied: cut,
+      });
+    }
+    assertEquals(
+      f.hellos - before,
+      2,
+      'one discovery hello and one pass hello',
+    );
+  } finally {
     await f.close();
   }
 });
