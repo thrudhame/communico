@@ -4,7 +4,11 @@ import { eventIdFor } from '#engine/eventid.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import { domainOf } from '#engine/ids.ts';
 import { getRulebook, supportedRoomVersions } from '#engine/rulebook/index.ts';
-import type { KeyResolver } from '#engine/room/deps.ts';
+import {
+  type EventSignatureArgs,
+  eventSignatureStatus,
+  type KeyResolver,
+} from '#engine/room/deps.ts';
 import { checkedMembershipOperation } from '#engine/server/membership-history.ts';
 import type {
   MembershipOperation,
@@ -88,14 +92,18 @@ export async function retainedMembershipKeys(
       return Promise.resolve(key);
     },
   });
+  async function checkHistoricalMembership(args: EventSignatureArgs) {
+    if (args.server !== server || args.keyId !== retired.keyId) {
+      return await eventSignatureStatus(ordinary, args);
+    }
+    return args.minValidUntilMs <= retired.retiredAt
+      ? await eventSignatureStatus(resolver, args)
+      : 'invalid';
+  }
   return {
-    verifyEventSignature: function verifyHistoricalMembership(args) {
-      if (args.server !== server || args.keyId !== retired.keyId) {
-        return ordinary.verifyEventSignature(args);
-      }
-      return args.minValidUntilMs <= retired.retiredAt
-        ? resolver.verifyEventSignature(args)
-        : Promise.resolve(false);
+    eventSignatureStatus: checkHistoricalMembership,
+    verifyEventSignature: async function verifyHistoricalMembership(args) {
+      return await checkHistoricalMembership(args) === 'verified';
     },
   };
 }

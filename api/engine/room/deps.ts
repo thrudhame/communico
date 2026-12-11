@@ -37,6 +37,23 @@ export interface KeyResolver {
     discovery?: 'cached';
     signal?: AbortSignal;
   }): Promise<boolean>;
+  /** Optional detail for receipt owners that can retry unavailable keys. */
+  eventSignatureStatus?(
+    args: EventSignatureArgs,
+  ): Promise<EventSignatureStatus>;
+}
+
+export type EventSignatureArgs = Parameters<
+  KeyResolver['verifyEventSignature']
+>[0];
+export type EventSignatureStatus = 'verified' | 'invalid' | 'key-unavailable';
+
+export async function eventSignatureStatus(
+  keys: KeyResolver,
+  args: EventSignatureArgs,
+): Promise<EventSignatureStatus> {
+  if (keys.eventSignatureStatus) return await keys.eventSignatureStatus(args);
+  return await keys.verifyEventSignature(args) ? 'verified' : 'invalid';
 }
 
 // Fetcher: the federation reads the missing-event recovery needs (plan

@@ -30,7 +30,11 @@ import { domainOf, validEventUserId } from '#engine/ids.ts';
 import { eventIdFor, redact } from '#engine/eventid.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import { getRulebook, type RoomVersionSpec } from '#engine/rulebook/index.ts';
-import type { KeyResolver } from '#engine/room/deps.ts';
+import {
+  type EventSignatureStatus,
+  eventSignatureStatus,
+  type KeyResolver,
+} from '#engine/room/deps.ts';
 import { contentHashOf, matrixBase64 } from '#engine/signing-primitives.js';
 import {
   recoverableUpstream,
@@ -39,6 +43,17 @@ import {
 
 function invalidEvent(reason: string, cause?: unknown): never {
   throw new UpstreamError('validation', { phase: 'event', reason, cause });
+}
+
+/** Ordinary federation still sees its existing PDU validation refusal. A
+ * retained receipt owner can distinguish failure to obtain evidence. */
+export class EventSignatureError extends UpstreamError {
+  constructor(
+    readonly outcome: Exclude<EventSignatureStatus, 'verified'>,
+    reason: string,
+  ) {
+    super('validation', { phase: 'event', reason });
+  }
 }
 
 export type Identified = {
@@ -384,7 +399,8 @@ async function verifyRequired(
   const minValidUntilMs = spec.enforceKeyValidity
     ? Number(pdu.origin_server_ts)
     : 0;
-  const verifiedBy = async (server: string): Promise<boolean> => {
+  async function verifiedBy(server: string): Promise<EventSignatureStatus> {
+    let unavailable = false;
     for (
       const keyId of Object.keys(
         (pdu.signatures as Record<string, Record<string, string>> | undefined)
@@ -395,43 +411,52 @@ async function verifyRequired(
     ) {
       try {
         opts.signal?.throwIfAborted();
-        if (
-          await keys.verifyEventSignature({
-            server,
-            keyId,
-            pdu,
-            roomVersion,
-            minValidUntilMs,
-            signal: opts.signal,
-          })
-        ) {
+        const status = await eventSignatureStatus(keys, {
+          server,
+          keyId,
+          pdu,
+          roomVersion,
+          minValidUntilMs,
+          signal: opts.signal,
+        });
+        if (status === 'verified') {
           opts.signal?.throwIfAborted();
-          return true;
+          return 'verified';
         }
+        unavailable ||= status === 'key-unavailable';
       } catch (error) {
         opts.signal?.throwIfAborted();
         if (!recoverableUpstream(error)) throw error;
         // key unobtainable under this id - try the next
+        unavailable = true;
       }
     }
-    return false;
-  };
-  let sigOk = await verifiedBy(senderDomain);
-  const fallback = opts.localSnapshotFallback;
-  if (!sigOk && fallback !== undefined && senderDomain === fallback.self) {
-    sigOk = await verifiedBy(fallback.resident);
+    return unavailable ? 'key-unavailable' : 'invalid';
   }
-  if (!sigOk) {
-    invalidEvent('M_UNAUTHORIZED: PDU signature missing or invalid');
+  let signature = await verifiedBy(senderDomain);
+  const fallback = opts.localSnapshotFallback;
+  if (
+    signature !== 'verified' && fallback !== undefined &&
+    senderDomain === fallback.self
+  ) {
+    const resident = await verifiedBy(fallback.resident);
+    if (resident !== 'invalid') signature = resident;
+  }
+  if (signature !== 'verified') {
+    throw new EventSignatureError(
+      signature,
+      'M_UNAUTHORIZED: PDU signature missing or invalid',
+    );
   }
   const authorizer = authorizerServer(pdu, roomVersion);
-  if (
-    authorizer !== null && authorizer !== deferredLocalAuthorizer &&
-    !(await verifiedBy(authorizer))
-  ) {
-    invalidEvent(
-      'M_UNAUTHORIZED: authorising server signature missing or invalid',
-    );
+  if (authorizer !== null && authorizer !== deferredLocalAuthorizer) {
+    const authorization = await verifiedBy(authorizer);
+    if (authorization !== 'verified') {
+      throw new EventSignatureError(
+        authorization,
+        'M_UNAUTHORIZED: authorising server signature missing or invalid',
+      );
+    }
   }
   // Another verifier may finish while our required signature checks await.
   // Exact verified provenance is monotone for unchanged normalized material.

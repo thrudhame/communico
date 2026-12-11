@@ -13,6 +13,7 @@ import { identify, verify } from '#engine/room/verify.ts';
 import { fetchBoundaryEvents } from '#engine/room/boundary-fetch.ts';
 import { fakeFetcher } from './fixtures/remote.ts';
 import { UpstreamError } from '#engine/net/upstream-error.ts';
+import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import { validatePrejoin } from '#engine/federation/prejoin.ts';
 import { hashBytesOf, signWithHash } from '#tests/fixtures/hash-event.ts';
 import { signJson, verifyJson } from '#engine/signing-primitives.js';
@@ -23,6 +24,51 @@ import {
 } from './fixtures/remote.ts';
 
 const ROOM = '!verify:test';
+
+Deno.test('ordinary federation validation maps invalid signatures and unavailable keys to the same PDU refusal', async function preserveOrdinarySignatureRefusal() {
+  const remote = await makeRemoteServer('remote.test');
+  const event = await remoteEvent(ROOM, remote, '11', {
+    type: 'm.room.create',
+    sender: '@rudy:remote.test',
+    state_key: '',
+    content: { room_version: '11' },
+    prev_events: [],
+    auth_events: [],
+  });
+  const invalid = structuredClone(event);
+  invalid.signatures[remote.name][remote.keyId] = 'A'.repeat(86);
+  const keys = productionKeyResolver({
+    getVerifyKey: function fetchExistingKey() {
+      return Promise.resolve(remote.kp.publicKey);
+    },
+  });
+  const unavailable = productionKeyResolver({
+    getVerifyKey: function simulateKeyFetchFailure() {
+      return Promise.reject(
+        new UpstreamError('transport', {
+          phase: 'key-fetch',
+          reason: 'temporarily unavailable',
+        }),
+      );
+    },
+  });
+  for (
+    const [pdu, resolver] of [[invalid, keys], [event, unavailable]] as const
+  ) {
+    const error = await assertRejects(
+      () => verify(structuredClone(pdu), '11', resolver, { roomId: ROOM }),
+      UpstreamError,
+      'upstream validation: M_UNAUTHORIZED: PDU signature missing or invalid',
+    );
+    assertEquals(error.toJSON(), {
+      name: 'UpstreamError',
+      category: 'validation',
+      phase: 'event',
+      reason: 'M_UNAUTHORIZED: PDU signature missing or invalid',
+    });
+    assertEquals(await validatePrejoin([pdu], ROOM, '11', resolver), []);
+  }
+});
 
 Deno.test('key fault ownership: prejoin create verification never filters a local key failure', async () => {
   const server = await makeRemoteServer('remote.test');

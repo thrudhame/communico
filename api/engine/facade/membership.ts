@@ -9,7 +9,7 @@ import type { KeyResolver } from '#engine/room/deps.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import { domainOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { wasHashRedacted } from '#engine/room/verify.ts';
+import { EventSignatureError, wasHashRedacted } from '#engine/room/verify.ts';
 import {
   compatibleEventMaterial,
   prepareEventSignatures,
@@ -801,6 +801,12 @@ export class MembershipOperations {
       try {
         await preparedState(fact.operation, originalKeys);
       } catch (error) {
+        if (error instanceof EventSignatureError) {
+          if (error.outcome === 'invalid') {
+            return await refuseMembership(error.message);
+          }
+          throw error;
+        }
         if (
           !(error instanceof MatrixError || error instanceof LinkError) ||
           error.status >= 500
