@@ -66,6 +66,7 @@ function responseOf(raw: unknown) {
 
 type Route = { peer: string; pairing: string };
 type Candidate = Parameters<Dispatch>[0];
+type ArchivedEnvelope = Omit<EgressEnvelope, 'body'> & { body: string | null };
 type ReadArchiveEgress = (
   pairing: string,
   settling?: Candidate,
@@ -97,7 +98,7 @@ async function settleRetiredRoute(
   conn: Conn,
   retired: Route,
   replacement: Route,
-  envelope: EgressEnvelope,
+  envelope: Parameters<typeof publishCustodySettlement>[4],
 ) {
   if (
     !await publishCustodySettlement(
@@ -212,6 +213,26 @@ function offeredPublications(edus: unknown) {
     payloads.push(object(edu.content));
   }
   return offered;
+}
+
+function refusedSubjects(
+  raw: unknown,
+  offered: ReturnType<typeof offeredPublications>,
+) {
+  if (!Array.isArray(raw) || !raw.length) {
+    throw new LinkError('LINK_DIVERGED', 'empty never-granted egress outcome');
+  }
+  const subjects = new Set(raw.map(text));
+  if (
+    subjects.size !== raw.length ||
+    [...subjects].some((user) => !offered.has(user))
+  ) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'never-granted outcome names a different device stream',
+    );
+  }
+  return subjects;
 }
 
 async function prepareOptionalDeviceReset(
@@ -357,20 +378,23 @@ export class HomeEgress {
         if (saved) return 'held' as const;
         continue;
       }
-      if (!saved || !exact || exact.digest === null) return 'held' as const;
+      if (!saved || !exact) return 'held' as const;
       const mode = text(saved.mode);
       if (mode !== 'facade' && mode !== 'direct') {
         throw new LinkError('LINK_DIVERGED', 'unknown retired egress mode');
       }
-      const envelope: EgressEnvelope = {
+      const archived: ArchivedEnvelope = {
         destination,
         txnId: exact.txnId,
-        body: text(saved.body),
+        body: saved.body === '' ? null : text(saved.body),
         mode,
       };
-      if (canonicalJson(custodyFact(envelope)) !== canonicalJson(exact)) {
+      if (canonicalJson(custodyFact(archived)) !== canonicalJson(exact)) {
         throw new LinkError('LINK_DIVERGED', 'changed archived egress custody');
       }
+      const body = archived.body ?? await this.survivingBody(retired, archived);
+      if (body === null) return 'held' as const;
+      const envelope: EgressEnvelope = { ...archived, body };
       const proof = await readArchive(replacement.pairing, envelope);
       if (proof?.retired !== retired.pairing) pending();
       return this.archiveRetry(
@@ -381,9 +405,32 @@ export class HomeEgress {
         saved.result_json === null ? null : text(saved.result_json),
         self,
         proof.coverage,
+        archived,
       );
     }
     return null;
+  }
+
+  private async survivingBody(
+    retired: Route,
+    { destination, txnId, mode }: Omit<EgressEnvelope, 'body'>,
+  ) {
+    const frozen = await frozenBatch(this.db, destination, true);
+    const { peer, stream, proposalId } = proposalPlacement(retired, {
+      destination,
+      txnId,
+      body: '',
+    });
+    const prior = await this.journal.outgoing(peer, stream, proposalId);
+    const body = (frozen?.txnId === txnId ? frozen.body : null) ??
+      (prior ? text(object(prior.record.payload).body) : null);
+    if (!body) return null;
+    if (
+      prior &&
+      retainedEnvelope({ destination, txnId, body }, prior.record.payload)
+          .mode !== mode
+    ) throw new LinkError('LINK_DIVERGED', 'changed retired egress mode');
+    return body;
   }
 
   private archiveRetry(
@@ -394,6 +441,7 @@ export class HomeEgress {
     archivedVerdict: string | null,
     self: string,
     coverage: Parameters<typeof reconcileEduCoverage>[4],
+    archived: Parameters<typeof settleRetiredRoute>[3],
   ) {
     return {
       id: envelope.txnId,
@@ -407,6 +455,7 @@ export class HomeEgress {
             archivedVerdict,
             self,
             coverage,
+            archived,
           );
         } catch (error) {
           if (error instanceof LinkError && error.code === 'LINK_UNAVAILABLE') {
@@ -427,6 +476,7 @@ export class HomeEgress {
     archivedVerdict: string | null,
     self: string,
     coverage: Parameters<typeof reconcileEduCoverage>[4],
+    archived: Parameters<typeof settleRetiredRoute>[3],
   ) {
     const { destination, txnId, body, mode } = envelope;
     const { peer, stream, identity, proposalId } = proposalPlacement(
@@ -457,12 +507,14 @@ export class HomeEgress {
       await this.journal.outgoing(peer, stream, 'egress:complete:' + identity)
     );
     const saved = receipt?.result_json ?? archivedVerdict;
+    // A completed result belongs to the original fence. Only the lack of an
+    // exact verdict can move this envelope onto a fresh grant.
     const response = responseOf(
       saved !== null
         ? JSON.parse(text(saved))
         : definitive
         ? await this.dispatchOnRoute(retired, envelope, mode)
-        : await this.dispatchOnRoute(replacement, envelope, mode),
+        : await this.dispatchOnRoute(replacement, envelope, mode, 'retained'),
     );
     await this.db.tx(async function settleArchiveEnvelope(conn) {
       if (
@@ -484,7 +536,7 @@ export class HomeEgress {
         coverage,
         saved === null && !definitive,
       );
-      await settleRetiredRoute(conn, retired, replacement, envelope);
+      await settleRetiredRoute(conn, retired, replacement, archived);
       await recordSuccess(conn, destination);
     });
     this.changed(replacement.peer);
@@ -510,26 +562,9 @@ export class HomeEgress {
   private async retire(
     pairing: string,
     envelope: EgressEnvelope,
-    raw: unknown,
+    subjects: Set<string>,
     offered: ReturnType<typeof offeredPublications>,
-    replacement?: Route,
   ): Promise<never> {
-    if (!Array.isArray(raw) || !raw.length) {
-      throw new LinkError(
-        'LINK_DIVERGED',
-        'empty never-granted egress outcome',
-      );
-    }
-    const subjects = new Set(raw.map(text));
-    if (
-      subjects.size !== raw.length ||
-      [...subjects].some((user) => !offered.has(user))
-    ) {
-      throw new LinkError(
-        'LINK_DIVERGED',
-        'never-granted outcome names a different device stream',
-      );
-    }
     const resets = await this.deviceResets(
       pairing,
       subjects,
@@ -557,17 +592,7 @@ export class HomeEgress {
           [envelope.destination, subject, now + delay, delay],
         );
       }
-      if (replacement) {
-        await publishCustodySettlement(
-          conn,
-          replacement.peer,
-          replacement.pairing,
-          pairing,
-          envelope,
-        );
-      }
     });
-    if (replacement) this.changed(replacement.peer);
     throw new UnattemptedBatch('egress requires a new selection');
   }
 
@@ -727,14 +752,16 @@ export class HomeEgress {
     // completion of this retry, not a verdict racing in from the old lane.
     const accepted = !saved &&
       await this.journal.result(peer, 'out', prior.record, prior.record);
-    const grant = accepted ? object(accepted.result) : null;
+    let grant = accepted ? object(accepted.result) : null;
     if (grant?.kind === 'never-granted') {
-      return await this.dispatchOnRoute(
-        retired,
-        candidate,
-        envelope.mode,
-        replacement,
+      await this.requireRefusalOptIn(peer, stream, prior.record);
+      refusedSubjects(
+        grant.subjects,
+        offeredPublications(object(JSON.parse(body)).edus),
       );
+      // Only the retired proposal's grant wait ended. Keep the surviving
+      // selection and let the ordinary replacement lease settle its custody.
+      grant = null;
     }
     const completion = !saved &&
       await this.journal.outgoing(peer, stream, 'egress:complete:' + identity);
@@ -759,7 +786,12 @@ export class HomeEgress {
     // fence stays in its own journal and facade custody row.
     const response = responseOf(
       definitive ??
-        await this.dispatchOnRoute(replacement, candidate, envelope.mode),
+        await this.dispatchOnRoute(
+          replacement,
+          candidate,
+          envelope.mode,
+          'retained',
+        ),
     );
     await this.db.tx(async function settleOldCustody(conn) {
       const updated = await conn.execute(
@@ -785,11 +817,29 @@ export class HomeEgress {
     return response;
   }
 
+  private async requireRefusalOptIn(
+    peer: string,
+    stream: ReturnType<typeof proposalPlacement>['stream'],
+    proposal: NonNullable<Awaited<ReturnType<Journal['outgoing']>>>['record'],
+  ) {
+    const marker = await this.journal.outgoing(
+      peer,
+      stream,
+      neverGrantedId(proposal),
+    );
+    if (marker?.record.previous !== proposal.hash) {
+      throw new LinkError(
+        'LINK_DIVERGED',
+        'never-granted egress outcome without opt-in',
+      );
+    }
+  }
+
   private async dispatchOnRoute(
     route: Route,
     candidate: Candidate,
     selectedMode: EgressEnvelope['mode'],
-    replacement?: Route,
+    selection: 'ordinary' | 'retained' = 'ordinary',
   ): Promise<unknown> {
     const { pairing } = route;
     const { peer, stream, identity, proposalId } = proposalPlacement(
@@ -815,7 +865,8 @@ export class HomeEgress {
     );
     const optIn = neverGrantedId(proposal);
     if (
-      state === 'live' && !accepted && subjects.size &&
+      selection === 'ordinary' && state === 'live' && !accepted &&
+      subjects.size &&
       this.supportsRefusal(pairing)
     ) {
       await this.journal.append(peer, {
@@ -829,19 +880,18 @@ export class HomeEgress {
     if (!accepted) pending();
     const grant = object(accepted.result);
     if (grant.kind === 'never-granted') {
-      const marker = await this.journal.outgoing(peer, stream, optIn);
-      if (marker?.record.previous !== proposal.hash) {
+      await this.requireRefusalOptIn(peer, stream, proposal);
+      if (selection === 'retained') {
         throw new LinkError(
           'LINK_DIVERGED',
-          'never-granted egress outcome without opt-in',
+          'retained egress proposal cannot be reselected',
         );
       }
       await this.retire(
         pairing,
         envelope,
-        grant.subjects,
+        refusedSubjects(grant.subjects, subjects),
         subjects,
-        replacement,
       );
     }
     const fence = text(grant.fence);

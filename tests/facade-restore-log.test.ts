@@ -254,8 +254,13 @@ async function archiveOnlyCustody(
     | 'saved'
     | 'uncertain'
     | 'uncertain-delta'
+    | 'refusal-wait'
+    | 'retired-refusal'
     | 'pdu'
     | 'missing-body'
+    | 'frozen-body'
+    | 'proposal-body'
+    | 'saved-body'
     | 'unreadable'
     | 'restart-cut'
     | 'late-bind'
@@ -337,11 +342,14 @@ async function archiveOnlyCustody(
     const oldSigningEdu = { ...oldKeys, user_id: signingUser };
     const signing = outcome === 'unknown-signing' ||
       outcome === 'proved-signing';
-    const uncertainDelta = outcome === 'uncertain-delta';
-    const devices = uncertainDelta || outcome === 'unknown-reset' ||
+    const refusalWait = outcome === 'refusal-wait';
+    const retiredRefusal = outcome === 'retired-refusal';
+    const uncertainDelta = outcome === 'uncertain-delta' || refusalWait;
+    const devices = retiredRefusal || uncertainDelta ||
+      outcome === 'unknown-reset' ||
       outcome === 'unknown-delta' ||
       outcome === 'proved-delta';
-    const remote = signing || devices
+    const remote = signing || (devices && !retiredRefusal)
       ? (await openFixture('home', 'peer')).db
       : null;
     const limits = config().e2ee;
@@ -370,7 +378,10 @@ async function archiveOnlyCustody(
       signingUser,
       limits,
     );
+    const recoveredBody = outcome === 'frozen-body' ||
+      outcome === 'proposal-body';
     const uncertain = outcome === 'uncertain' || uncertainDelta ||
+      recoveredBody ||
       outcome === 'missing-body' || outcome === 'unreadable' ||
       outcome === 'restart-cut';
     let body = signing
@@ -528,7 +539,51 @@ async function archiveOnlyCustody(
         ['@observer:' + destination, signingUser],
       );
     }
-    if (remote && devices) {
+    if (retiredRefusal) {
+      assert(
+        await freezeBatch(home.db, destination, {
+          ...candidate,
+          rows: [],
+          sources: [],
+        }),
+      );
+      const hj = new Journal(home.db, LINK_SUPPORTED);
+      const ej = new Journal(old.db, LINK_SUPPORTED);
+      const ho = new HomeEgress(
+        home.db,
+        hp,
+        hj,
+        [slot],
+        'facade',
+        function noOldDispatch() {
+          throw new Error('the old facade never granted this send');
+        },
+        () => {},
+        () => true,
+      );
+      await assertRejects(() => ho.dispatch(candidate), LinkError, 'awaits');
+      const stream = {
+        source: 'home',
+        incarnation: retired,
+        stream: 'egress:' + destination,
+      };
+      const limits = { maxItems: 10, maxBytes: 100_000 };
+      await ej.receive(
+        'home',
+        (await hj.page(slot, 'out', stream, 0, limits)).records,
+      );
+      const blocked = new EgressOwner(old.db, op, function noOldSend() {
+        throw new Error('the old facade never granted this send');
+      }, () => Promise.resolve(false));
+      const { applied } = await ej.heads('home', 'in', stream);
+      while (await blocked.apply(ej, stream)) continue;
+      const ack = await ej.acknowledgement('home', stream, applied, limits);
+      assertEquals(ack.results[0].result, {
+        kind: 'never-granted',
+        subjects: [signingUser],
+      });
+      await hj.ack(slot, stream, ack.received, ack.applied, ack.results);
+    } else if (remote && devices) {
       await acceptDeviceDelta(
         remote,
         deviceDelta({ ...oldDeviceEdu, stream_id: 198, prev_id: [] }, limits),
@@ -670,29 +725,40 @@ async function archiveOnlyCustody(
       'SELECT body,mode,pairing,fence,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
       [destination, candidate.txnId],
     );
+    if (retiredRefusal) assertEquals(saved, undefined);
+    else {assertEquals(
+        saved.result_json,
+        uncertain ? null : canonicalJson(verdict),
+      );}
     assertEquals(
-      saved.result_json,
-      uncertain ? null : canonicalJson(verdict),
-    );
-    assertEquals(wire, [
-      {
-        path: '/_matrix/federation/v1/send/' + candidate.txnId,
-        body,
-      },
-      ...(outcome === 'unknown-signing'
-        ? [{
-          path: '/_matrix/federation/v1/send/archive-signing-reset',
+      wire,
+      [
+        {
+          path: '/_matrix/federation/v1/send/' + candidate.txnId,
           body,
-        }]
-        : []),
-    ]);
+        },
+        ...(outcome === 'unknown-signing'
+          ? [{
+            path: '/_matrix/federation/v1/send/archive-signing-reset',
+            body,
+          }]
+          : []),
+      ].slice(retiredRefusal ? 1 : 0),
+    );
     const oldWire = wire.slice();
-    if (outcome !== 'proved-delta') {
+    if (outcome !== 'proved-delta' && !retiredRefusal) {
       assertEquals(await frozenBatch(home.db, destination, true), null);
     }
-    assertEquals(await home.db.query('SELECT * FROM facade_egress_routes'), []);
-    if (outcome === 'missing-body') {
-      // Model a surviving fence whose exact body is absent from both stores.
+    if (!retiredRefusal) {
+      assertEquals(
+        await home.db.query('SELECT * FROM facade_egress_routes'),
+        [],
+      );
+    }
+    if (
+      outcome === 'missing-body' || recoveredBody || outcome === 'saved-body'
+    ) {
+      // Model a surviving archived fence whose original bytes are absent there.
       assertEquals(
         await old.db.execute(
           "UPDATE facade_egress SET body='' WHERE destination=? AND txn_id=? AND fence=?",
@@ -700,6 +766,29 @@ async function archiveOnlyCustody(
         ),
         1,
       );
+    }
+    if (outcome === 'frozen-body' || outcome === 'saved-body') {
+      assert(
+        await freezeBatch(home.db, destination, {
+          ...candidate,
+          rows: [],
+          sources: [],
+        }),
+      );
+    }
+    if (outcome === 'proposal-body') {
+      const owner = new HomeEgress(
+        home.db,
+        hp,
+        new Journal(home.db, LINK_SUPPORTED),
+        [slot],
+        'facade',
+        function unexpectedRetiredDispatch() {
+          throw new Error('the proposal must not dispatch yet');
+        },
+        () => {},
+      );
+      await assertRejects(() => owner.dispatch(candidate), LinkError, 'awaits');
     }
     const backup = join(root, 'backup');
     await createBackup(old.store, backup, old.settings);
@@ -749,7 +838,7 @@ async function archiveOnlyCustody(
       'direct',
       function unexpectedConnection(envelope) {
         if (
-          (outcome === 'uncertain' || devices) &&
+          (outcome === 'uncertain' || devices || recoveredBody) &&
           envelope.txnId !== candidate.txnId
         ) {
           return dispatchBatch(home.db, tenant.signer(), envelope);
@@ -759,6 +848,7 @@ async function archiveOnlyCustody(
         );
       },
       () => {},
+      () => refusalWait,
     );
     if (outcome === 'unreadable') {
       const { sha256 } = await describePayload(backup, 'store/server/data.db');
@@ -1281,7 +1371,54 @@ async function archiveOnlyCustody(
       );
       return;
     }
-    if (outcome === 'uncertain' || uncertainDelta) {
+    if (outcome === 'saved-body') {
+      const { recovery } = owner.delivery(
+        home.settings.config.store,
+        home.store,
+        self,
+      );
+      const job = await recovery?.select(destination);
+      assert(
+        job && job !== 'held',
+        'select the saved verdict using the surviving bytes',
+      );
+      assertEquals(await job.run(), undefined);
+      assertEquals(await owner.dispatch(candidate), verdict);
+      assertEquals(
+        await custodyCut(home.db, replacement).then((cut) => cut?.destinations),
+        [],
+      );
+      assertEquals(wire, oldWire, 'a saved verdict must not send again');
+      const stream = {
+        source: 'home',
+        incarnation: replacement,
+        stream: 'egress:' + destination,
+      };
+      assertEquals(
+        (await homeJournal.page(slot, 'out', stream, 0, {
+          maxItems: 10,
+          maxBytes: 100_000,
+        })).records,
+        [],
+        'a saved verdict must not allocate a replacement fence',
+      );
+      assertEquals(
+        await home.db.query(
+          'SELECT pairing,fence,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
+          [destination, candidate.txnId],
+        ),
+        [{
+          pairing: retired,
+          fence: saved.fence,
+          result_json: canonicalJson(verdict),
+        }],
+      );
+      return;
+    }
+    if (
+      outcome === 'uncertain' || uncertainDelta || recoveredBody ||
+      retiredRefusal
+    ) {
       const freshTenant = await enrolledTenant(fresh.store, fp, self, slot);
       const freshSigner = freshTenant.signer();
       await peer.trustOurKey(freshSigner.keyId, freshTenant.publicB64);
@@ -1305,11 +1442,12 @@ async function archiveOnlyCustody(
         (await homeJournal.page(slot, 'out', controls, 0, limits)).records,
       );
       while (await controlOwner.apply(journal, controls)) continue;
+      let ready = !refusalWait;
       const freshOwner = new EgressOwner(
         fresh.db,
         fp,
         (envelope) => dispatchBatch(fresh.db, freshSigner, envelope),
-        () => Promise.resolve(true),
+        () => Promise.resolve(ready),
       );
       const applyProposals = async function applyProposals() {
         const head = await journal.heads('home', 'in', stream);
@@ -1344,6 +1482,70 @@ async function archiveOnlyCustody(
         self,
       );
       assert(recovery);
+      if (retiredRefusal) {
+        const batch = await frozenBatch(home.db, destination, true);
+        assert(batch);
+        assertEquals((await custodyCut(home.db, replacement))?.destinations, [
+          destination,
+        ]);
+        await assertRejects(
+          () => owner.dispatch(candidate),
+          LinkError,
+          'awaits its destination owner',
+        );
+        assertEquals(await frozenBatch(home.db, destination, true), batch);
+        assertEquals(wire, []);
+        assert(await applyProposals());
+        assertEquals(await owner.dispatch(candidate), verdict);
+        assertEquals(await frozenBatch(home.db, destination, true), batch);
+        assertEquals(
+          (await custodyCut(home.db, replacement))?.destinations,
+          [],
+        );
+        assertEquals(wire, [{
+          path: '/_matrix/federation/v1/send/' + candidate.txnId,
+          body,
+        }]);
+        return;
+      }
+      if (recoveredBody || refusalWait) {
+        const job = await recovery.select(destination);
+        assert(
+          job && job !== 'held',
+          'select exact custody before holding a bodyless archive row',
+        );
+        assertEquals(job.id, candidate.txnId);
+        assertEquals(
+          await job.run(),
+          false,
+          'reissue waits for the fresh grant',
+        );
+        if (refusalWait) {
+          await assertRejects(
+            applyProposals,
+            LinkError,
+            'awaits its public device snapshot',
+          );
+          assertEquals(wire, oldWire, 'the retained retry waits for readiness');
+          ready = true;
+          const head = await journal.heads('home', 'in', stream);
+          assert(await freshOwner.apply(journal, stream));
+          const ack = await journal.acknowledgement(
+            'home',
+            stream,
+            head.applied,
+            limits,
+          );
+          await homeJournal.ack(
+            slot,
+            stream,
+            ack.received,
+            ack.applied,
+            ack.results,
+          );
+          assertEquals(wire.slice(0, 2), [oldWire[0], oldWire[0]]);
+        }
+      }
       const observed = Promise.withResolvers<void>();
       await home.db.tx(function queueSuccessor(tx) {
         return enqueueEdu(tx, 'after-archive-only', destination, 'm.test', {
@@ -1384,7 +1586,7 @@ async function archiveOnlyCustody(
           }
         },
         onDelivered() {
-          observed.resolve();
+          if (wire.length === 3) observed.resolve();
           return Promise.resolve();
         },
       });
@@ -1416,7 +1618,7 @@ async function archiveOnlyCustody(
           'SELECT body,mode,pairing,fence,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
           [destination, candidate.txnId],
         ),
-        [{ ...saved, result_json: canonicalJson(verdict) }],
+        [{ ...saved, body, result_json: canonicalJson(verdict) }],
       );
       return;
     }
@@ -1487,6 +1689,26 @@ Deno.test('restore log: frozen PDU coverage requires the original wire reference
 
 Deno.test('restore log: exact custody holds only the destination missing its body', async function restoreMissingCustodyBody() {
   await archiveOnlyCustody('missing-body');
+});
+
+Deno.test('restore log: exact custody uses the surviving frozen body', async function recoverFrozenCustodyBody() {
+  await archiveOnlyCustody('frozen-body');
+});
+
+Deno.test('restore log: exact custody uses the surviving proposal body', async function recoverProposalCustodyBody() {
+  await archiveOnlyCustody('proposal-body');
+});
+
+Deno.test('restore log: exact custody settles a saved verdict with surviving bytes', async function settleSavedVerdictWithoutResend() {
+  await archiveOnlyCustody('saved-body');
+});
+
+Deno.test('restore log: exact custody waits for readiness without refusing its archive-only ID', async function waitWithoutRefusingRetainedId() {
+  await archiveOnlyCustody('refusal-wait');
+});
+
+Deno.test('restore log: exact custody preserves the frozen batch after a retired refusal', async function resumeFrozenBatchAfterRefusal() {
+  await archiveOnlyCustody('retired-refusal');
 });
 
 Deno.test('restore log: first custody control does not reopen the bound archive', async function publishCutWithoutArchive() {
