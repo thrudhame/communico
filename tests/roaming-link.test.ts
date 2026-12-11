@@ -390,11 +390,16 @@ Deno.test('pinned roaming bootstrap and suffix attest only the exact applied cut
     const after = await issueToken(f.tenant, 'alice', 'first');
     assertEquals(await f.homeCuts.pin(f.pairing, 'alice'), 2);
     assertEquals(await f.homeCuts.pin(f.pairing, 'alice'), 2);
-    assert(await f.homeCuts.publish(f.pairing));
-    assertEquals(await f.homeCuts.publish(f.pairing), false);
+    const wakes: ReturnType<typeof streamOf>[][] = [];
+    function recordWake(streams: readonly ReturnType<typeof streamOf>[]) {
+      wakes.push([...streams]);
+    }
+    assert(await f.homeCuts.publish(f.pairing, recordWake));
+    assertEquals(await f.homeCuts.publish(f.pairing, recordWake), false);
     const page = await roamingPage(f);
     const [bootstrap, suffix] = page.records;
     assertEquals(page.records.length, 2);
+    assertEquals(wakes, [[streamOf(bootstrap)]]);
     const retained = (record: LinkRecord) =>
       Reflect.get(Reflect.get(record.payload as object, 'body'), 'state');
     const digests = (record: LinkRecord) =>

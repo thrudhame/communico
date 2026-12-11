@@ -85,6 +85,49 @@ Deno.test('notice wakeups coalesce while a durable snapshot is being read', asyn
   }
 });
 
+Deno.test('notice coalesces changed stream keys and preserves unscoped fallback', async function testScopedNotices() {
+  const hub = new NoticeHub();
+  const abort = new AbortController();
+  const a = { source: 'edge', incarnation: 'store', stream: 'a' };
+  const b = { ...a, stream: 'b' };
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let reads = 0;
+  const body = hub.response(
+    async function readHeads() {
+      if (++reads === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      return { heads: [] };
+    },
+    abort.signal,
+    true,
+  ).body!;
+  const reader = body.getReader();
+  async function readNotice() {
+    return JSON.parse(new TextDecoder().decode((await reader.read()).value));
+  }
+  try {
+    const initial = readNotice();
+    await entered.promise;
+    hub.changed([a]);
+    hub.changed([a, b]);
+    release.resolve();
+    assertEquals(await initial, { heads: [] });
+    assertEquals(await readNotice(), { heads: [], streams: [a, b] });
+    hub.changed([b]);
+    hub.changed();
+    assertEquals(await readNotice(), { heads: [] });
+    assertEquals(reads, 3);
+  } finally {
+    release.resolve();
+    abort.abort();
+    await reader.cancel();
+    reader.releaseLock();
+  }
+});
+
 Deno.test('WebSocket uses the HTTP TLS pin boundary and aborts idle notices at shutdown', async () => {
   const f = await facadeTls();
   const hub = new NoticeHub();

@@ -13,6 +13,7 @@ import {
 } from '#engine/tenant/link-applications.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { appendRecord, type Journal } from './journal.ts';
+import { notifyExportChange } from './export-wakes.ts';
 import { Pairings } from './pairing.ts';
 import {
   integer,
@@ -201,7 +202,7 @@ export function startPublicExports(
     tenant: Tenant;
     peer: string;
     pairing: string;
-    changed(): void;
+    changed(streams: readonly Stream[]): void;
     failed(error: unknown, user?: string): void;
   },
 ) {
@@ -239,7 +240,7 @@ export function startPublicExports(
                         options.peer,
                         options.pairing,
                       );
-                      if (record) options.changed();
+                      notifyExportChange(record, options.changed);
                     } catch (error) {
                       options.failed(error, user);
                     }

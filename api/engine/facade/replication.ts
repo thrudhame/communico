@@ -13,6 +13,7 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { domainOf } from '#engine/ids.ts';
 import { onProjected } from '#engine/server/project.ts';
 import { appendRecord, type Journal } from './journal.ts';
+import { notifyExportChange } from './export-wakes.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import { applyExactRoomScope } from './scopes.ts';
 import { withProjectionLock } from '#engine/server/project.ts';
@@ -154,7 +155,7 @@ export function startRoomExports(options: {
   peer: string;
   pairing: string;
   version?: 1 | 2;
-  changed(): void;
+  changed(streams: readonly Stream[]): void;
   failed(error: unknown, roomId?: string): void;
 }) {
   let stopped = false;
@@ -186,7 +187,7 @@ export function startRoomExports(options: {
                       if (!await room.tx((tx) => tx.segments.latestStay())) {
                         continue;
                       }
-                      if (
+                      notifyExportChange(
                         await exportRoomReplica(
                           options.store,
                           room,
@@ -194,10 +195,9 @@ export function startRoomExports(options: {
                           options.peer,
                           options.pairing,
                           options.version,
-                        )
-                      ) {
-                        options.changed();
-                      }
+                        ),
+                        options.changed,
+                      );
                     } catch (error) {
                       options.failed(error, id);
                     }

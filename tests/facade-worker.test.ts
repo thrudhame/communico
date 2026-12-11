@@ -1,15 +1,246 @@
 import { assertEquals, assertRejects } from '@std/assert';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { startAccountExports } from '#engine/facade/accounts.ts';
 import { type Hello, JournalClient } from '#engine/facade/client.ts';
 import {
   EMPTY_CUT,
   LINK_CAPABILITIES,
   LINK_VERSION,
   LinkError,
+  type LinkRecord,
   type Stream,
 } from '#engine/facade/protocol.ts';
 import type { LinkClient } from '#engine/facade/transport.ts';
-import { coalesceHello, startInboxWorker } from '#engine/facade/worker.ts';
+import {
+  coalesceHello,
+  startHomeLinkWorker,
+  startInboxWorker,
+} from '#engine/facade/worker.ts';
 import type { Journal } from '#engine/facade/journal.ts';
+import type { Store } from '#engine/store/index.ts';
+import type { Tenant } from '#engine/tenant/index.ts';
+
+Deno.test('link wake: idle export ticks add no hellos or stream passes', async function testIdleTimerCounts() {
+  const original = globalThis.setInterval;
+  const ticks: (() => void)[] = [];
+  const handles: ReturnType<typeof setInterval>[] = [];
+  globalThis.setInterval = function captureTick(callback, _delay, ...args) {
+    function tick() {
+      Reflect.apply(callback, undefined, args);
+    }
+    ticks.push(tick);
+    const id = original(tick, 3600000);
+    handles.push(id);
+    return id;
+  };
+  const peer = {
+    server: 'logical.test',
+    node: 'edge',
+    incarnation: 'store',
+    pairing: 'pair',
+    revision: 1,
+  };
+  const cuts = { received: EMPTY_CUT, applied: EMPTY_CUT };
+  const heads = ['accounts', 'directory'].map((stream) => ({
+    source: 'home',
+    incarnation: peer.pairing,
+    stream,
+    ...cuts,
+  }));
+  const failures: unknown[] = [];
+  const passes: string[] = [];
+  let hellos = 0, emits = 0;
+  let link: ReturnType<typeof startHomeLinkWorker> | undefined;
+  let exporter: ReturnType<typeof startAccountExports> | undefined;
+  try {
+    link = startHomeLinkWorker({
+      client: {
+        peer,
+        hello: function countHello() {
+          hellos++;
+          return Promise.resolve({
+            revision: 1,
+            scopes: [],
+            outgoing: [],
+            incoming: heads,
+            exportAcks: [],
+          });
+        },
+        push: function countPass(stream) {
+          passes.push(stream.stream);
+          return Promise.resolve({ ...cuts, results: [] });
+        },
+        pull: () => Promise.reject(new Error('unexpected pull')),
+        ack: () => Promise.reject(new Error('unexpected ACK')),
+        notices: function noNotices() {
+          throw new Error('unexpected notice subscription');
+        },
+      },
+      journal: {
+        streams: (_peer: string, direction: string) =>
+          Promise.resolve(direction === 'out' ? heads : []),
+        acknowledged: () => Promise.resolve(cuts),
+        page: () => Promise.resolve({ records: [], head: EMPTY_CUT }),
+        ack: () => Promise.resolve(cuts),
+      } as unknown as Journal,
+      limits: { maxItems: 1, maxBytes: 1000 },
+      notify: 'poll',
+      pollseconds: 5,
+      reconnectmaxseconds: 10,
+      apply: () => Promise.resolve(false),
+      failed: (error) => failures.push(error),
+    });
+    await nextTurn();
+    assertEquals(hellos, 2);
+    assertEquals(passes, ['accounts', 'directory']);
+    exporter = startAccountExports({
+      store: {} as Store,
+      tenant: { serverName: peer.server } as Tenant,
+      pollseconds: 5,
+      users: () => Promise.resolve(['alice']),
+      emit: function countEmptyScan() {
+        emits++;
+        return Promise.resolve([]);
+      },
+      changed: () => link!.wake(),
+      failed: (error) => failures.push(error),
+    });
+    await nextTurn();
+    assertEquals(ticks.length, 2);
+    for (let period = 1; period <= 3; period++) {
+      ticks[0]();
+      await nextTurn();
+      ticks[1]();
+      await nextTurn();
+      assertEquals(emits, 1 + period);
+      assertEquals(hellos, 2 * (1 + period));
+      assertEquals(passes.length, 2 * (1 + period));
+    }
+    assertEquals(failures, []);
+  } finally {
+    globalThis.setInterval = original;
+    await exporter?.close();
+    await link?.close();
+    for (const handle of handles) clearInterval(handle);
+  }
+});
+
+Deno.test('link wake: an advancing ACK drains the next page without restarting unrelated streams', async function testAckPageCounts() {
+  const peer = {
+    server: 'logical.test',
+    node: 'edge',
+    incarnation: 'store',
+    pairing: 'pair',
+    revision: 1,
+  };
+  const stream = {
+    source: 'home',
+    incarnation: peer.pairing,
+    stream: 'egress',
+  };
+  const other = { ...stream, stream: 'other' };
+  const one = { sequence: 1, hash: '1'.repeat(64) };
+  const two = { sequence: 2, hash: '2'.repeat(64) };
+  const records = [one, two].map((cut): LinkRecord => ({
+    ...stream,
+    ...cut,
+    previous: cut === one ? EMPTY_CUT.hash : one.hash,
+    operationId: String(cut.sequence),
+    type: 'control',
+    version: 1,
+    payload: null,
+  }));
+  const cuts = { received: EMPTY_CUT, applied: EMPTY_CUT };
+  let held = cuts;
+  let otherPasses = 0;
+  const order: string[] = [];
+  const failures: unknown[] = [];
+  const link = startHomeLinkWorker({
+    client: {
+      peer,
+      hello: () =>
+        Promise.resolve({
+          revision: 1,
+          scopes: [],
+          outgoing: [],
+          incoming: [],
+          exportAcks: [],
+        }),
+      push: function ackPage(source, raw, after) {
+        if (source.stream === other.stream) {
+          otherPasses++;
+          return Promise.resolve({ ...cuts, results: [] });
+        }
+        const [record] = raw as readonly LinkRecord[];
+        order.push(
+          `page:${record?.sequence ?? 'empty'} after:${after.sequence}`,
+        );
+        const next = record
+          ? { sequence: record.sequence, hash: record.hash }
+          : after;
+        return Promise.resolve({ received: next, applied: next, results: [] });
+      },
+      pull: () => Promise.reject(new Error('unexpected pull')),
+      ack: () => Promise.reject(new Error('unexpected ACK')),
+      notices: function noNotices() {
+        throw new Error('unexpected notice subscription');
+      },
+      activity: () => Promise.resolve(),
+    },
+    journal: {
+      streams: (_peer: string, direction: string) =>
+        Promise.resolve(
+          direction === 'out'
+            ? [{ ...stream, ...cuts }, { ...other, ...cuts }]
+            : [],
+        ),
+      acknowledged: (_peer: string, source: Stream) =>
+        Promise.resolve(source.stream === stream.stream ? held : cuts),
+      page: (
+        _peer: string,
+        _direction: string,
+        source: Stream,
+        after: number,
+      ) =>
+        Promise.resolve(
+          source.stream === stream.stream
+            ? { records: records.slice(after, after + 1), head: two }
+            : { records: [], head: EMPTY_CUT },
+        ),
+      ack: function persistAck(
+        _peer: string,
+        source: Stream,
+        received: typeof one,
+        applied: typeof one,
+      ) {
+        if (source.stream === stream.stream) {
+          held = { received, applied };
+          order.push(`ack:${applied.sequence}`);
+        }
+        return Promise.resolve({ received, applied });
+      },
+    } as unknown as Journal,
+    limits: { maxItems: 1, maxBytes: 1000 },
+    notify: 'poll',
+    pollseconds: 3600,
+    reconnectmaxseconds: 3600,
+    apply: () => Promise.resolve(false),
+    failed: (error) => failures.push(error),
+    activity: {
+      capture: () => Promise.resolve([]),
+      apply: () => Promise.resolve(),
+    },
+  });
+  try {
+    await nextTurn();
+    assertEquals(held.applied, two);
+    assertEquals(otherPasses, 1);
+    assertEquals(order, ['page:1 after:0', 'ack:1', 'page:2 after:1', 'ack:2']);
+    assertEquals(failures, []);
+  } finally {
+    await link.close();
+  }
+});
 
 Deno.test('coalesceHello queues a fresh generation for wakes after send', async function testHelloGenerations() {
   const firstStarted = Promise.withResolvers<void>();
