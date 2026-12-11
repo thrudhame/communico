@@ -49,7 +49,8 @@ Deno.test('push sync snapshot: later event and private receipt cannot leak into 
       const result = await original(fn, options);
       if (
         !captured && result !== null && typeof result === 'object' &&
-        'counters' in result
+        'value' in result && result.value !== null &&
+        typeof result.value === 'object' && 'counters' in result.value
       ) {
         captured = true;
         server.tx = original;

@@ -445,7 +445,8 @@ suite.test('state_after uses the publication end, retains timeline state, and ob
     const result = await original(fn);
     if (
       armed && result !== null && typeof result === 'object' &&
-      'counters' in result
+      'value' in result && result.value !== null &&
+      typeof result.value === 'object' && 'counters' in result.value
     ) {
       armed = false;
       later = (await sendLocal(room, {

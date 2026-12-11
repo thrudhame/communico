@@ -9,6 +9,7 @@ import {
   authUnavailable,
   requireAccountAuth,
 } from '#engine/tenant/account-auth.ts';
+import { AccountAuthClock } from '#engine/tenant/auth-clock.ts';
 import type { PreparedIngressAuthority } from '#engine/tenant/ingress.ts';
 import { requireSessionAuthority } from '#engine/tenant/session-authority.ts';
 import { localpartOf } from '#engine/tenant/auth.ts';
@@ -233,6 +234,7 @@ export function facadeAuthRequest<A extends Deno.Addr>(
 }
 
 export class FacadeAuth {
+  private readonly clock = new AccountAuthClock();
   constructor(
     private readonly server: Database,
     private readonly pairings: Pairings,
@@ -400,6 +402,9 @@ export class FacadeAuth {
               hash: String(cut.applied_hash),
             }),
           intent.kind === 'password',
+          Date.now(),
+          this.clock,
+          intent.kind === 'session' ? intent.clock : undefined,
         );
       },
     };

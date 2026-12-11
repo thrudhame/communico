@@ -65,7 +65,10 @@ export type ScratchEvent =
   | { kind: 'settle'; scratch: bigint; root: bigint; inodes: bigint }
   | { kind: 'uncertain' }
   | { kind: 'cleanup' };
-type ScratchNotify = (event: ScratchEvent, startup?: boolean) => boolean;
+type ScratchNotify = (
+  event: ScratchEvent,
+  softwareBudgetExempt?: boolean,
+) => boolean;
 type OpenCeiling = { blockSize: number; bytes: number; creates?: number };
 
 const scratchCallback = {
@@ -266,12 +269,18 @@ export class Turso {
     this.library = Deno.dlopen(path, definitions);
   }
 
-  private async value<T>(call: () => Promise<Deno.PointerValue>): Promise<T> {
+  private async value<T>(
+    call: () => Promise<Deno.PointerValue>,
+    readScratch = false,
+  ): Promise<T> {
     if (this.closed) throw new Error('native library is closed');
     this.calls++;
     try {
       const pointer = await (this.startupPermit
-        ? this.scratchCalls.dispatch(this.startupPermit(), call)
+        ? this.scratchCalls.dispatch(
+          this.startupPermit() ?? (readScratch ? 'read' : undefined),
+          call,
+        )
         : call());
       if (pointer === null) {
         throw new Error('native call returned no reply');
@@ -441,7 +450,9 @@ export class Turso {
     }
     const callback = Deno.UnsafeCallback.threadSafe(
       scratchCallback,
-      notifyScratch((event) => notify(event, this.scratchCalls.startupActive)),
+      notifyScratch((event) =>
+        notify(event, this.scratchCalls.softwareBudgetExempt)
+      ),
     );
     const entry = { callback, pending: true };
     this.scratch.set(handle, entry);
@@ -494,11 +505,18 @@ export class Turso {
     connection: number,
     sql: string,
     values: readonly Value[] = [],
+    readScratch = false,
   ): Promise<Row[]> {
     const rows = await this.value<
       Record<string, null | string | number | number[]>[]
-    >(() =>
-      this.library.symbols.ffi_query(connection, bytes(sql), parameters(values))
+    >(
+      () =>
+        this.library.symbols.ffi_query(
+          connection,
+          bytes(sql),
+          parameters(values),
+        ),
+      readScratch,
     );
     return rows.map((row) =>
       Object.fromEntries(

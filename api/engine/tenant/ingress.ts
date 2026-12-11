@@ -1,9 +1,15 @@
 // The composition supplies ingress authority; domain owners enforce it using
 // their current connection, before any consuming read or session mutation.
 import type { Conn } from '#engine/store/db.ts';
+import type { AuthClockAttempt } from '#engine/tenant/auth-clock.ts';
 
 export type AuthIntent =
-  | { kind: 'session'; hash: string; refresh: boolean }
+  | {
+    kind: 'session';
+    hash: string;
+    refresh: boolean;
+    clock?: AuthClockAttempt;
+  }
   | { kind: 'password'; localpart: string }
   | { kind: 'account'; localpart: string }
   | {

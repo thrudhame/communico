@@ -1,5 +1,6 @@
 import { Capacity } from '#engine/store/capacity.ts';
 import { StoreError, Turso } from '#engine/store/ffi.ts';
+import { StoragePressureError } from '#engine/store/pressure.ts';
 import {
   decideUnavailableCheckpointFilesystem,
   openStore,
@@ -8,6 +9,7 @@ import {
 import { ownershipPath } from '#engine/store/ownership.ts';
 import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { lstat } from 'node:fs/promises';
+import { statfsSync } from 'node:fs';
 
 function scratchStoreConfig(dir: string) {
   return {
@@ -418,6 +420,83 @@ Deno.test('Turso scratch default: file TEMP table survives across statements and
       await ffi.closeConnection(sibling);
     }
   });
+});
+
+Deno.test('Store read scratch admits a native sort over budget but not at physical exhaustion', async () => {
+  if (Deno.build.os !== 'linux') return;
+  const directory = await Deno.realPath(await Deno.makeTempDir());
+  const root = `${directory}/store`;
+  const device = String((await lstat(directory, { bigint: true })).dev);
+  let exhausted: 'bytes' | 'inodes' | undefined;
+  function space(path: string) {
+    const fs = statfsSync(path, { bigint: true });
+    return {
+      device,
+      totalBytes: Number(fs.blocks * fs.bsize),
+      freeBytes: exhausted === 'bytes' ? 0 : Number(fs.bavail * fs.bsize),
+      freeInodes: exhausted === 'inodes' ? 0 : Number(fs.ffree),
+      blockSize: Number(fs.bsize),
+    };
+  }
+  const capacity = new Capacity([root], 4096, undefined, space);
+  const sql = 'SELECT n FROM numbers WHERE n IN (?,?,?) ORDER BY -n';
+  const args = [1, 2, 3];
+  try {
+    const store = await capacity.duringStartup(async () => {
+      const store = await openStore(scratchStoreConfig(root), {
+        capacityOwner: capacity,
+      });
+      try {
+        const db = await store.server();
+        await db.exec('CREATE TABLE numbers(n INTEGER PRIMARY KEY)');
+        await db.execute('INSERT INTO numbers VALUES (1), (2), (3)');
+        return store;
+      } catch (error) {
+        await store.close();
+        throw error;
+      }
+    });
+    try {
+      assert((await capacity.status()).overBudgetBytes > 0);
+      const db = await store.server();
+      const expected = [{ n: 3 }, { n: 2 }, { n: 1 }];
+      assertEquals(await db.query(sql, args), expected);
+      assertEquals(await db.tx((conn) => conn.query(sql, args)), expected);
+      const { scratch } = await capacity.status();
+      assert(scratch.observedPeakBytes > 0);
+      assertEquals(scratch.currentBytes, 0);
+      await assertRejects(
+        () => db.execute('DELETE FROM numbers'),
+        StoragePressureError,
+      );
+      if (scratch.accountingUncertain) return; // Unqualified native geometry.
+      await assertRejects(() =>
+        db.tx(async (conn) => {
+          await assertRejects(
+            () => conn.execute('DELETE FROM numbers'),
+            StoragePressureError,
+          );
+          const error = await assertRejects(
+            () => conn.query(sql, args),
+            StoreError,
+          );
+          assert(
+            error.storageFull,
+            'queries after write admission are not exempt',
+          );
+        }), StoragePressureError);
+      for (exhausted of ['bytes', 'inodes'] as const) {
+        await assertRejects(() => db.query(sql, args), StoragePressureError);
+        assertEquals((await capacity.status()).scratch.currentBytes, 0);
+      }
+      exhausted = undefined;
+      assertEquals(await db.query(sql, args), expected);
+    } finally {
+      await store.close();
+    }
+  } finally {
+    await Deno.remove(directory, { recursive: true });
+  }
 });
 
 Deno.test('Capacity-owned native TEMP and spill respect live pressure but admit startup recovery', async (t) => {
