@@ -103,7 +103,7 @@ export class JournalReconciler {
   );
   constructor(
     private readonly options: Options,
-    private readonly changed: () => void = () => {},
+    private readonly activityProgressed: () => void = () => {},
     private readonly helloHealth?: (ready: boolean) => void,
   ) {}
 
@@ -236,7 +236,7 @@ export class JournalReconciler {
       );
       if (next.applied.sequence > ack.applied.sequence) {
         this.options.acknowledged?.(stream);
-        this.changed();
+        this.activityProgressed();
       }
       const progressed = !sameCut(ack.received, next.received) ||
         !sameCut(ack.applied, next.applied);
@@ -330,7 +330,7 @@ export class JournalReconciler {
       held = next;
       track();
       this.dependencies.progressed(stream);
-      this.changed();
+      this.activityProgressed();
       await acknowledge();
     }
     signal?.throwIfAborted();
@@ -352,12 +352,19 @@ export function startHomeLinkWorker(
   const controller = new AbortController();
   const signal = controller.signal;
   let dirty = true;
+  let activityPending = false;
   let waiting: (() => void) | undefined;
   let ready = false;
   const wake = () => {
     dirty = true;
     waiting?.();
   };
+  // The running stream already drains its next page and ACKs its progress.
+  function wakeActivity() {
+    if (!options.activity) return;
+    activityPending = true;
+    waiting?.();
+  }
   // A live pull may precede its authority's application. Preserve progress in
   // either direction as a serialized wake, without draining unrelated streams.
   const localRoaming = options.verifyRoaming && startInboxWorker({
@@ -377,12 +384,14 @@ export function startHomeLinkWorker(
     changed: wake,
     failed: options.failed,
   });
-  const reconciler = new JournalReconciler({
-    ...options,
-    ...(localRoaming ? { roamingReceived: localRoaming.wake } : {}),
-  }, () => {
-    if (options.activity) wake();
-  }, (healthy) => ready = healthy);
+  const reconciler = new JournalReconciler(
+    {
+      ...options,
+      ...(localRoaming ? { roamingReceived: localRoaming.wake } : {}),
+    },
+    wakeActivity,
+    (healthy) => ready = healthy,
+  );
   const periodic = setInterval(wake, options.pollseconds * 1000);
   let copying: Promise<void> | undefined;
   let delivering: Promise<void> | undefined;
@@ -390,14 +399,16 @@ export function startHomeLinkWorker(
   let exchangingTls: Promise<void> | undefined;
   const loop = (async () => {
     while (!signal.aborted) {
-      if (!dirty) {
+      if (!dirty && !activityPending) {
         await new Promise<void>((resolve) => {
           waiting = resolve;
         });
       }
       waiting = undefined;
       if (signal.aborted) break;
+      const reconcile = dirty;
       dirty = false;
+      activityPending = false;
       // Activity is a fresh pull once per serialized wake, never a side effect
       // of the global/per-stream hello reads or a durable journal backlog.
       // Use the applied cut that woke us before reconciliation can admit a
@@ -426,6 +437,7 @@ export function startHomeLinkWorker(
           clearTimeout(timer);
         }
       }
+      if (!reconcile) continue;
       try {
         const hello = await reconciler.reconcile(signal);
         if (
