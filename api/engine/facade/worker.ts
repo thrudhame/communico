@@ -283,7 +283,11 @@ export class JournalReconciler {
     const { client, journal, limits } = this.options;
     const peer = client.peer.node;
     let held = await journal.heads(peer, 'in', stream);
-    advance(held.received, stream.received);
+    const legacy = !hello.retainedReplay;
+    const readable = legacy && held.received.sequence > stream.received.sequence
+      ? await journal.ordinaryHead(peer, 'in', stream)
+      : held.received;
+    advance(readable, stream.received);
     let target = stream.received;
     while (held.received.sequence < target.sequence) {
       signal?.throwIfAborted();
@@ -306,8 +310,10 @@ export class JournalReconciler {
       await journal.receive(peer, page.records);
       if (isRoamingStream(stream)) this.options.roamingReceived?.();
       held = await journal.heads(peer, 'in', stream);
-      target = page.head;
-      advance(held.received, target);
+      advance(held.received, page.head);
+      // A capable reader may get an ordinary page before reaching the
+      // boundary. Keep its negotiated target until that suffix is pulled.
+      if (legacy || page.head.sequence >= target.sequence) target = page.head;
     }
     const remote = hello.exportAcks.find((entry) => key(entry) === key(stream));
     let remoteApplied = remote?.applied ?? EMPTY_CUT;
@@ -327,6 +333,7 @@ export class JournalReconciler {
           stream,
           remoteApplied,
           limits,
+          !legacy,
         );
         await client.ack(stream, ack, signal);
         const previous = remoteApplied;
@@ -345,7 +352,11 @@ export class JournalReconciler {
       return await acknowledge();
     }
     await acknowledge();
-    while (!signal?.aborted && await this.options.apply(stream)) {
+    while (
+      !signal?.aborted && (!legacy || held.applied.sequence < target.sequence ||
+        held.applied.sequence >= held.received.sequence) &&
+      await this.options.apply(stream)
+    ) {
       // A callback cannot report success without completing a contiguous record.
       const next = await journal.heads(peer, 'in', stream);
       if (next.applied.sequence <= held.applied.sequence) {

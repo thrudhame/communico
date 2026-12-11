@@ -75,7 +75,7 @@ export function receivedFence(db: Database) {
 export type Page = { records: LinkRecord[]; head: Cut };
 export type PageLimits = { maxBytes: number; maxItems: number };
 
-async function requireOrdinaryPrefix(
+async function firstRetainedSequence(
   conn: Conn,
   peer: string,
   direction: Direction,
@@ -88,7 +88,7 @@ async function requireOrdinaryPrefix(
     "(json_extract(p.record_json,'$.type')=? AND json_extract(p.record_json,'$.version')=?)"
   ).join(' OR ');
   const [held] = await conn.query(
-    `SELECT r.sequence FROM facade_records r INDEXED BY facade_records_sequence CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=? AND r.direction=? AND r.source=? AND r.incarnation=? AND r.stream=? AND r.sequence>? AND r.sequence<=? AND (${clauses}) LIMIT 1`,
+    `SELECT r.sequence FROM facade_records r INDEXED BY facade_records_sequence CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=? AND r.direction=? AND r.source=? AND r.incarnation=? AND r.stream=? AND r.sequence>? AND r.sequence<=? AND (${clauses}) ORDER BY r.sequence LIMIT 1`,
     [
       ...key(peer, direction, stream),
       after,
@@ -98,11 +98,41 @@ async function requireOrdinaryPrefix(
       ) => [type, version]),
     ],
   );
-  if (held) retainedReaderRequired();
+  return held && Number(held.sequence);
+}
+
+async function ordinaryCut(
+  conn: Conn,
+  peer: string,
+  direction: Direction,
+  stream: Heads,
+  settled = stream.applied.sequence,
+): Promise<Cut> {
+  const held = await firstRetainedSequence(
+    conn,
+    peer,
+    direction,
+    stream,
+    settled,
+    stream.received.sequence,
+  );
+  if (held === undefined) return stream.received;
+  if (held === 1) return EMPTY_CUT;
+  const previous = await recordInTx(conn, peer, direction, stream, held - 1);
+  if (!previous) diverged('missing ordinary prefix record');
+  return { sequence: previous.record.sequence, hash: previous.record.hash };
 }
 
 function retainedReaderRequired(): never {
   throw new LinkError('LINK_CAPABILITY_MISMATCH', 'retained reader required');
+}
+
+async function exportedApplied(conn: Conn, peer: string, stream: Stream) {
+  const [ack] = await conn.query(
+    'SELECT applied FROM facade_export_acks WHERE peer=? AND source=? AND incarnation=? AND stream=?',
+    [peer, stream.source, stream.incarnation, stream.stream],
+  );
+  return Number(ack?.applied ?? 0);
 }
 
 export type TerminalResult = Cut & { result: unknown };
@@ -361,6 +391,21 @@ export class Journal {
     });
   }
 
+  /** Use the same boundary for hello, pages and the downgrading receiver. */
+  async ordinaryHead(peer: string, direction: Direction, stream: Stream) {
+    return await this.db.tx(async function readOrdinaryHead(conn) {
+      const heads = await headsInTx(conn, peer, direction, stream);
+      if (direction === 'in') return ordinaryCut(conn, peer, direction, heads);
+      return ordinaryCut(
+        conn,
+        peer,
+        direction,
+        heads,
+        await exportedApplied(conn, peer, stream),
+      );
+    });
+  }
+
   /** Validate the entire page before committing any received record/cursor. */
   async receive(peer: string, raw: readonly unknown[]): Promise<Heads | null> {
     text(peer);
@@ -447,21 +492,24 @@ export class Journal {
     integer(limits.maxBytes, 1);
     integer(limits.maxItems, 1);
     return await this.db.tx(async (conn) => {
-      const head = (await headsInTx(conn, peer, direction, stream)).received;
-      if (after > head.sequence) diverged('page cursor is ahead of source');
-      if (!retainedReplay) {
-        const [settled] = await conn.query(
-          'SELECT applied FROM facade_export_acks WHERE peer=? AND source=? AND incarnation=? AND stream=?',
-          [peer, stream.source, stream.incarnation, stream.stream],
-        );
-        await requireOrdinaryPrefix(
-          conn,
-          peer,
-          direction,
-          stream,
-          Number(settled?.applied ?? 0),
-          after,
-        );
+      const heads = await headsInTx(conn, peer, direction, stream);
+      if (after > heads.received.sequence) {
+        diverged('page cursor is ahead of source');
+      }
+      const head = retainedReplay ? heads.received : await ordinaryCut(
+        conn,
+        peer,
+        direction,
+        heads,
+        direction === 'out'
+          ? await exportedApplied(conn, peer, stream)
+          : undefined,
+      );
+      // A capable client first asks with the ordinary envelope, then retries
+      // at this boundary with its negotiated lane. Legacy workers stop at the
+      // ordinary head advertised by hello and the preceding page.
+      if (head.sequence < heads.received.sequence && after >= head.sequence) {
+        retainedReaderRequired();
       }
       // Select byte metadata first; do not hydrate maxItems oversized payloads.
       const candidates = await conn.query(
@@ -471,6 +519,7 @@ export class Journal {
       let bytes = 0;
       const records: LinkRecord[] = [];
       for (const row of candidates) {
+        if (Number(row.sequence) > head.sequence) break;
         const size = Number(row.bytes);
         if (records.length && bytes + size > limits.maxBytes) break;
         const entry = await recordInTx(
@@ -482,8 +531,7 @@ export class Journal {
         );
         if (!entry) diverged('missing retained source record');
         if (!retainedReplay && isRetainedReplayRecord(entry.record)) {
-          if (!records.length) retainedReaderRequired();
-          break;
+          retainedReaderRequired();
         }
         records.push(entry.record);
         bytes += size;
@@ -785,24 +833,37 @@ export class Journal {
         'SELECT received,received_hash,applied,applied_hash FROM facade_export_acks WHERE peer=? AND source=? AND incarnation=? AND stream=?',
         [peer, stream.source, stream.incarnation, stream.stream],
       );
+      const prior = ackCuts(rows[0]);
       if (
         rows.length &&
-        (received.sequence < Number(rows[0].received) ||
-          applied.sequence < Number(rows[0].applied))
+        ((retainedReplay && received.sequence < prior.received.sequence) ||
+          applied.sequence < prior.applied.sequence)
       ) {
         diverged('ACK regression');
       }
       if (!retainedReplay) {
         // An earlier negotiated receipt can survive a downgrade. Ordinary
         // readers may not settle any of that outstanding retained prefix.
-        await requireOrdinaryPrefix(
+        const held = await firstRetainedSequence(
           conn,
           peer,
           'out',
           stream,
-          Number(rows[0]?.applied ?? 0),
+          prior.applied.sequence,
           received.sequence,
         );
+        if (held !== undefined) retainedReaderRequired();
+        if (
+          received.sequence < prior.received.sequence &&
+          await firstRetainedSequence(
+              conn,
+              peer,
+              'out',
+              stream,
+              received.sequence,
+              prior.received.sequence,
+            ) === undefined
+        ) diverged('ACK regression');
       }
       for (const result of results) {
         const held = await recordInTx(
@@ -837,6 +898,11 @@ export class Journal {
       if (Number(completed.n) !== applied.sequence - previous) {
         diverged('applied ACK is missing terminal results');
       }
+      // A legacy ACK can advance the ordinary application prefix but cannot
+      // erase a receipt already recorded by a capable reader.
+      const durableReceived = received.sequence < prior.received.sequence
+        ? prior.received
+        : received;
       await conn.execute(
         `INSERT INTO facade_export_acks(peer,source,incarnation,stream,received,received_hash,applied,applied_hash) VALUES(?,?,?,?,?,?,?,?)
          ON CONFLICT(peer,source,incarnation,stream) DO UPDATE SET received=excluded.received,received_hash=excluded.received_hash,applied=excluded.applied,applied_hash=excluded.applied_hash
@@ -854,8 +920,8 @@ export class Journal {
           stream.source,
           stream.incarnation,
           stream.stream,
-          received.sequence,
-          received.hash,
+          durableReceived.sequence,
+          durableReceived.hash,
           applied.sequence,
           applied.hash,
         ],
@@ -869,6 +935,7 @@ export class Journal {
     stream: Stream,
     rawAfter: Cut,
     limits: PageLimits,
+    retainedReplay = true,
   ): Promise<Acknowledgement> {
     const after = cutOf(rawAfter);
     integer(limits.maxBytes, 1);
@@ -915,7 +982,10 @@ export class Journal {
         applied = cut;
         bytes += size;
       }
-      return { received: heads.received, applied, results };
+      const received = retainedReplay
+        ? heads.received
+        : await ordinaryCut(conn, peer, 'in', heads);
+      return { received, applied, results };
     });
   }
 

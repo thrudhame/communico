@@ -94,6 +94,38 @@ type ReplayApp = {
   blocked(entry: StoredReplayEntry, error: unknown): void;
 };
 
+type RetainedPlacement = (append: () => Promise<boolean>) => Promise<boolean>;
+
+/** Hello changes selection in the same order as retained commits, without
+ * waiting for archive reads or scope checks. */
+export class RetainedSelection {
+  private binding: SelectedBinding | null = null;
+  private tail = Promise.resolve();
+
+  private enqueue<T>(job: () => T | Promise<T>): Promise<T> {
+    const result = this.tail.then(job);
+    this.tail = result.then(() => {}, () => {});
+    return result;
+  }
+
+  select(binding: SelectedBinding | null): Promise<void> {
+    return this.enqueue(() => {
+      this.binding = binding;
+    });
+  }
+
+  current(): SelectedBinding | null {
+    return this.binding;
+  }
+
+  placement(binding: SelectedBinding): RetainedPlacement {
+    return (append) =>
+      this.enqueue(() =>
+        this.binding?.fingerprint === binding.fingerprint ? append() : false
+      );
+  }
+}
+
 const serverFile: SnapshotFile = {
   kind: 'server',
   id: null,
@@ -193,7 +225,7 @@ async function publishCredential(
   identity: LogIdentity,
   entry: StoredReplayEntry,
   binding: SelectedBinding,
-  stillNegotiated: () => boolean,
+  stillNegotiated: RetainedPlacement,
 ) {
   const [table, key, localpart] = entry.locator.key;
   const suffix = '@' + localpart + ':' + binding.server;
@@ -259,7 +291,7 @@ async function publishDomain(
   identity: LogIdentity,
   entry: StoredReplayEntry,
   binding: SelectedBinding,
-  stillNegotiated: () => boolean,
+  stillNegotiated: RetainedPlacement,
 ) {
   const [owner, id] = entry.locator.key;
   const server = entry.locator.owner === 'store/' + serverFile.path;
@@ -321,7 +353,7 @@ async function publishDevice(
   identity: LogIdentity,
   entry: StoredReplayEntry,
   binding: SelectedBinding,
-  stillNegotiated: () => boolean,
+  stillNegotiated: RetainedPlacement,
 ) {
   const key = entry.locator.key;
   const consumption = key[0] === 'key_consumptions';
@@ -385,7 +417,7 @@ async function publishToDevice(
   identity: LogIdentity,
   entry: StoredReplayEntry,
   binding: SelectedBinding,
-  stillNegotiated: () => boolean,
+  stillNegotiated: RetainedPlacement,
 ) {
   const locator = entry.locator.key;
   if (
@@ -437,7 +469,7 @@ async function publishMembership(
   identity: LogIdentity,
   entry: StoredReplayEntry,
   binding: SelectedBinding,
-  stillNegotiated: () => boolean,
+  stillNegotiated: RetainedPlacement,
 ) {
   const [owner, operation] = entry.locator.key;
   const stream = entry.resource;
@@ -565,7 +597,7 @@ async function publishIngress(
   identity: LogIdentity,
   entry: StoredReplayEntry,
   binding: SelectedBinding,
-  stillNegotiated: () => boolean,
+  stillNegotiated: RetainedPlacement,
 ): Promise<boolean> {
   const payload = await readIngressInput(db, app, identity, entry, binding);
   const row = JSON.parse(payload.bytes);
@@ -588,27 +620,27 @@ async function publishIngress(
 async function placeRetained(
   db: Database,
   binding: SelectedBinding,
-  stillNegotiated: () => boolean,
+  admit: RetainedPlacement,
   record: Capability & {
     stream: string;
     operationId: string;
     payload: unknown;
   },
 ): Promise<boolean> {
-  return await db.tx(async function placeRetainedRecord(conn) {
-    if (!stillNegotiated() || !await binding.matches(conn, 'exact')) {
-      return false;
-    }
-    const [held] = await conn.query(
-      "SELECT 1 FROM facade_records WHERE peer='home' AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
-      [binding.node, binding.nodeIncarnation, record.operationId],
-    );
-    await appendRecord(conn, 'home', {
-      ...record,
-      source: binding.node,
-      incarnation: binding.nodeIncarnation,
+  return await admit(function commitRetainedPlacement() {
+    return db.tx(async function placeRetainedRecord(conn) {
+      if (!await binding.matches(conn, 'exact')) return false;
+      const [held] = await conn.query(
+        "SELECT 1 FROM facade_records WHERE peer='home' AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
+        [binding.node, binding.nodeIncarnation, record.operationId],
+      );
+      await appendRecord(conn, 'home', {
+        ...record,
+        source: binding.node,
+        incarnation: binding.nodeIncarnation,
+      });
+      return !held;
     });
-    return !held;
   });
 }
 
@@ -618,7 +650,7 @@ async function publishRoom(
   identity: LogIdentity,
   unit: readonly StoredReplayEntry[],
   binding: SelectedBinding,
-  stillNegotiated: () => boolean,
+  stillNegotiated: RetainedPlacement,
 ): Promise<boolean> {
   const [entry] = unit;
   const roomId = entry.resource, stream = 'room:' + roomId;
@@ -713,7 +745,7 @@ async function publishRoom(
 /** Opt-in composition. Authenticated hello selects the fresh pairing; the
  * same pump is woken by ordinary projection and durable source ACKs. */
 export function startRestoreReplay(log: Database, app: ReplayApp) {
-  let selected: SelectedBinding | null = null;
+  const selection = new RetainedSelection();
   let running: Promise<void> | undefined;
   let dirty = false;
 
@@ -762,7 +794,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
     exports: FacadeMediaExports,
     limits: { maxItems: number; maxBytes: number },
   ) {
-    if (selected?.fingerprint !== binding.fingerprint) {
+    if (selection.current()?.fingerprint !== binding.fingerprint) {
       throw new LinkError(
         'LINK_UNAVAILABLE',
         'retained media awaits selected hello',
@@ -845,7 +877,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
         );
       }
       await log.tx(async function recordMediaConfirmation(conn) {
-        if (selected?.fingerprint !== binding.fingerprint) {
+        if (selection.current()?.fingerprint !== binding.fingerprint) {
           bad('retained media binding changed');
         }
         await recordRestoreResult(conn, entry, result);
@@ -899,12 +931,12 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
   async function publishReady() {
     do {
       dirty = false;
-      const binding = selected;
+      const binding = selection.current();
       if (!binding) return;
       const identity = await restoreLogIdentity(log);
       if (!identity) return;
       const entries = await restoredReplayEntries(log);
-      const negotiated = () => selected?.fingerprint === binding.fingerprint;
+      const negotiated = selection.placement(binding);
       for (const [entry] of nextReplayBatch(entries, 'domain')) {
         try {
           if (
@@ -1040,8 +1072,8 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
     });
   }
 
-  function hello(binding: SelectedBinding, supported: boolean) {
-    selected = supported ? binding : null;
+  async function hello(binding: SelectedBinding, supported: boolean) {
+    await selection.select(supported ? binding : null);
     return changed();
   }
 

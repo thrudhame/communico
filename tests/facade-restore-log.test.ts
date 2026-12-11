@@ -4054,6 +4054,13 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     assert(linkInput);
     await (await openJournalClient(hp, freshPairing, tls.home)).hello();
     assertEquals(
+      (await restoredReplayEntries(restored)).find(({ id }) =>
+        id === linkInput.id
+      )?.result,
+      null,
+      'a legacy hello leaves the archived entry pending',
+    );
+    assertEquals(
       (await sender.streams('home', 'out')).some(({ stream }) =>
         stream === 'ingress:' + linkOrigin.name
       ),

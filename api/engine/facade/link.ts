@@ -2,7 +2,7 @@
 // signatures to their owner, never reads registry tables or provisions a tenant.
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Pairings } from './pairing.ts';
-import type { Journal, PageLimits } from './journal.ts';
+import type { Heads, Journal, PageLimits } from './journal.ts';
 import { NoticeHub } from './notices.ts';
 import {
   cutOf,
@@ -231,6 +231,7 @@ export function linkHandler(options: {
   reconciled?(pairing: string): void;
   roamingReconciled?(pairing: string): void;
   received?(): void;
+  retainedHeld?(stream: Stream): void;
   reconciling?(): (pairing: string, heads: unknown) => void;
   connected?(pairing: string, signal: AbortSignal): void;
   signKeyDocument?(raw: unknown): Promise<string>;
@@ -241,6 +242,45 @@ export function linkHandler(options: {
   managedTlsProfile?: TlsProfile;
 }): (request: Request, peerPin: string) => Promise<Response> {
   const challenges = new Map<string, { token: string; started: number }>();
+  const reportedHolds = new Map<string, Set<string>>();
+  const report = options.retainedHeld ?? function reportRetainedHold(stream) {
+    console.warn('facade journal held for retained reader', streamOf(stream));
+  };
+
+  async function readableExports(
+    pairing: string,
+    outgoing: Heads[],
+    retained: boolean,
+    hello: boolean,
+  ) {
+    if (retained) {
+      if (hello) reportedHolds.delete(pairing);
+      return outgoing;
+    }
+    const held = new Set<string>();
+    const readable: Heads[] = [];
+    for (const stream of outgoing) {
+      const received = await options.journal.ordinaryHead(
+        'home',
+        'out',
+        stream,
+      );
+      if (received.sequence < stream.received.sequence) {
+        held.add(stream.stream);
+      }
+      readable.push({ ...stream, received });
+    }
+    if (hello) {
+      const previous = reportedHolds.get(pairing);
+      reportedHolds.set(pairing, held);
+      for (const stream of outgoing) {
+        if (held.has(stream.stream) && !previous?.has(stream.stream)) {
+          report(stream);
+        }
+      }
+    }
+    return readable;
+  }
   const enroll = enrollmentHandler(options);
   const json = (raw: string | null) => {
     try {
@@ -487,7 +527,12 @@ export function linkHandler(options: {
       const read = async () => {
         await (await options.pairings()).authorizedHome(id, pin);
         const streams = [
-          ...await activeStreams('out'),
+          ...await readableExports(
+            id,
+            await activeStreams('out'),
+            retainedReplay,
+            false,
+          ),
           ...await activeStreams('in'),
         ];
         return {
@@ -518,7 +563,12 @@ export function linkHandler(options: {
       options.reconciled?.(id);
       if (roaming) options.roamingReconciled?.(id);
       await options.restoreReplay?.hello(binding, retainedReplay);
-      const outgoing = await activeStreams('out');
+      const outgoing = await readableExports(
+        id,
+        await activeStreams('out'),
+        retainedReplay,
+        true,
+      );
       const tls = options.managedTlsProfile;
       return response({
         revision: grant.body.revision,
@@ -536,7 +586,14 @@ export function linkHandler(options: {
         scopes: [],
         outgoing,
         incoming: await activeStreams('in'),
-        exportAcks: await journal.acknowledgedAll('home', outgoing),
+        exportAcks: (await journal.acknowledgedAll('home', outgoing)).map(
+          function visibleAck(ack, index) {
+            const { received } = outgoing[index];
+            return !retainedReplay && ack.received.sequence > received.sequence
+              ? { ...ack, received }
+              : ack;
+          },
+        ),
       });
     }
     if (request.method === 'GET') {

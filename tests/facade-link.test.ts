@@ -16,6 +16,7 @@ import {
   startInboxWorker,
 } from '#engine/facade/worker.ts';
 import { enrollLink, linkHandler } from '#engine/facade/link.ts';
+import { RetainedSelection } from '#engine/facade/restore-replay.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import { NoticeHub, sseMessages } from '#engine/facade/notices.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
@@ -128,9 +129,19 @@ Deno.test('hello reads all active export ACK cuts in one transaction', async () 
   }
 });
 
-Deno.test('retained journal reader leaves the retained cut unacknowledged without blocking an independent stream', async () => {
+for (const received of [false, true]) {
+  Deno.test(
+    `legacy journal reader applies only the readable prefix (retained already received: ${received})`,
+    () => reconcileLegacyPrefix(received),
+  );
+}
+
+async function reconcileLegacyPrefix(alreadyReceived: boolean) {
   const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
-  const f = await fixture(readers);
+  const reported: string[] = [];
+  const f = await fixture(readers, {
+    retainedHeld: (stream) => reported.push(stream.stream),
+  });
   try {
     const bundle = await f.create();
     await f.fp.accept(bundle);
@@ -154,11 +165,19 @@ Deno.test('retained journal reader leaves the retained cut unacknowledged withou
       operationId: 'ordinary',
       payload: { body: 'ordinary' },
     });
+    assert((await upgraded.hello()).retainedReplay);
     const retained = await f.fj.append('home', {
       ...scope,
       ...RETAINED_INGRESS_CAPABILITY,
       operationId: 'retained',
       payload: { kind: 'retained-ingress' },
+    });
+    const successor = await f.fj.append('home', {
+      ...scope,
+      type: 'ingress',
+      version: 1,
+      operationId: 'successor',
+      payload: { body: 'after retained' },
     });
     const independent = await f.fj.append('home', {
       ...scope,
@@ -168,49 +187,69 @@ Deno.test('retained journal reader leaves the retained cut unacknowledged withou
       operationId: 'independent',
       payload: { body: 'unchanged' },
     });
-    await ordinary.hello();
-    assertEquals(ordinary.retainedReplay, false);
-    assertEquals(
-      (await ordinary.pull(scope, 0)).records,
-      [first],
-      'ordinary reader must stop before the retained record',
-    );
     const firstCut = { sequence: first.sequence, hash: first.hash };
     const retainedCut = { sequence: retained.sequence, hash: retained.hash };
-    await ordinary.ack(scope, {
-      received: firstCut,
-      applied: EMPTY_CUT,
-      results: [],
-    });
-    await assertRejects(() =>
-      ordinary.ack(scope, {
+    if (alreadyReceived) {
+      await f.hj.receive(upgraded.peer.node, [first, retained]);
+      await upgraded.ack(scope, {
         received: retainedCut,
         applied: EMPTY_CUT,
         results: [],
+      });
+    }
+    const applied: string[] = [];
+    const failures: unknown[] = [];
+    const worker = function worker(client: JournalClient) {
+      return new JournalReconciler({
+        client,
+        journal: f.hj,
+        limits: { maxItems: 1, maxBytes: 65536 },
+        async apply(stream) {
+          const next = await f.hj.next(client.peer.node, stream);
+          if (!next) return false;
+          await f.hj.complete(client.peer.node, stream, next, {});
+          applied.push(next.operationId);
+          return true;
+        },
+        failed(error) {
+          failures.push(error);
+        },
+      });
+    };
+    const legacy = worker(ordinary);
+    assert(!(await legacy.reconcile()).retainedReplay);
+    await legacy.drain();
+    assertEquals(
+      await f.fj.acknowledged('home', scope),
+      { received: alreadyReceived ? retainedCut : firstCut, applied: firstCut },
+      'legacy worker must apply and ACK the ordinary prefix',
+    );
+    assertEquals(await ordinary.pull(scope, 0), {
+      records: [first],
+      head: firstCut,
+    });
+    await assertRejects(() => ordinary.pull(scope, first.sequence), LinkError);
+    await legacy.reconcile();
+    await legacy.drain();
+    assertEquals(reported, [scope.stream]);
+    assertEquals([...applied].sort(), [
+      independent.operationId,
+      first.operationId,
+    ]);
+    await assertRejects(() =>
+      ordinary.ack(scope, {
+        received: retainedCut,
+        applied: firstCut,
+        results: [],
       }), LinkError);
-    assertEquals((await f.fj.acknowledged('home', scope)).received, firstCut);
     await assertRejects(
       () => ordinary.pull(scope, retained.sequence),
       LinkError,
     );
     assertEquals((await ordinary.pull(independent, 0)).records, [independent]);
 
-    await upgraded.hello();
-    assertEquals(upgraded.retainedReplay, true);
-    assertEquals((await upgraded.pull(scope, first.sequence)).records, [
-      retained,
-    ]);
-    await upgraded.ack(scope, {
-      received: retainedCut,
-      applied: EMPTY_CUT,
-      results: [],
-    });
-    assertEquals(
-      (await f.fj.acknowledged('home', scope)).received,
-      retainedCut,
-    );
-    // A rolled-back home may have retained the record before restarting with
-    // an older reader. It still cannot acknowledge an application of it.
+    // Even if a receipt was recorded before downgrade, no legacy application
+    // can ACK the retained record.
     await assertRejects(() =>
       ordinary.ack(scope, {
         received: retainedCut,
@@ -220,7 +259,76 @@ Deno.test('retained journal reader leaves the retained cut unacknowledged withou
           { ...retainedCut, result: {} },
         ],
       }), LinkError);
-    assertEquals((await f.fj.acknowledged('home', scope)).applied, EMPTY_CUT);
+    assertEquals((await f.fj.acknowledged('home', scope)).applied, firstCut);
+    await legacy.reconcile();
+    await legacy.drain();
+    assertEquals(reported, [scope.stream]);
+    const reupgraded = worker(upgraded);
+    assertEquals((await reupgraded.reconcile()).retainedReplay, true);
+    await reupgraded.drain();
+    assertEquals(applied.slice(2), [
+      retained.operationId,
+      successor.operationId,
+    ]);
+    const successorCut = { sequence: successor.sequence, hash: successor.hash };
+    assertEquals(await f.fj.acknowledged('home', scope), {
+      received: successorCut,
+      applied: successorCut,
+    });
+    assertEquals(failures, []);
+    await f.fj.append('home', {
+      ...scope,
+      ...RETAINED_INGRESS_CAPABILITY,
+      operationId: 'next-retained',
+      payload: { kind: 'retained-ingress' },
+    });
+    await ordinary.hello();
+    await ordinary.hello();
+    assertEquals(reported, [scope.stream, scope.stream]);
+  } finally {
+    await f.close();
+  }
+}
+
+Deno.test('retained selection orders placement through commit and skips placement while absent', async () => {
+  const f = await fixture();
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const { binding } = await f.fp.captureAuthorizedHome(
+      bundle.id,
+      f.tls.homePin,
+    );
+    const selection = new RetainedSelection();
+    const place = selection.placement(binding);
+    const events: string[] = [];
+    const append = function append() {
+      events.push('placed');
+      return Promise.resolve(true);
+    };
+    assertEquals(await place(append), false);
+    await selection.select(binding);
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const placement = place(async function appendRetained() {
+      entered.resolve();
+      await finish.promise;
+      return await append();
+    });
+    await entered.promise;
+    const downgrade = selection.select(null).then(function downgraded() {
+      events.push('downgraded');
+    });
+    const skipped = place(append);
+    finish.resolve();
+    assertEquals(await placement, true);
+    await downgrade;
+    assertEquals(await skipped, false);
+    assertEquals(events, ['placed', 'downgraded']);
+    await selection.select(binding);
+    assertEquals(await place(append), true);
+    assertEquals(events, ['placed', 'downgraded', 'placed']);
   } finally {
     await f.close();
   }
@@ -530,6 +638,7 @@ Deno.test('journal result polling is read-only and does not echo another reconci
 async function fixture(
   supported = LINK_CAPABILITIES,
   activityOptions: {
+    retainedHeld?(stream: { stream: string }): void;
     activity?: {
       capture(pairing: string): Promise<unknown>;
       apply(
