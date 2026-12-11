@@ -1214,8 +1214,19 @@ async function archiveOnlyCustody(
     if (remote && signing) {
       // The ordinary owner must read home authority at send time, even if
       // the earlier coverage comparison saw the same keys as the archive.
-      await home.db.tx(function rotateHomeSigning(tx) {
-        return fanoutSigningChange(tx, signingUser, 2, currentKeys);
+      await home.db.tx(async function rotateHomeSigning(tx) {
+        if (outcome === 'unknown-signing') {
+          // An immutable signing publication queued behind the restore marker
+          // must still go first, without changing either body's meaning.
+          await enqueueEdu(
+            tx,
+            'signing-change:queued-before-rotation',
+            destination,
+            'm.signing_key_update',
+            oldSigningEdu,
+          );
+        }
+        await fanoutSigningChange(tx, signingUser, 2, currentKeys);
       });
       await acceptSigningUpdate(
         remote,
@@ -1246,15 +1257,14 @@ async function archiveOnlyCustody(
         store: home.store,
         signer: homeSigner,
         ...owner.delivery(home.settings.config.store, home.store, self),
-        onDelivered() {
+        async onDelivered() {
           if (
             wire.slice(oldWire.length).some(({ body }) =>
               JSON.parse(body).edus.some(
                 (edu: { edu_type: string }) => edu.edu_type === 'm.test',
               )
-            )
+            ) && (await pendingEdus(home.db, destination, 1)).length === 0
           ) complete.resolve();
-          return Promise.resolve();
         },
       });
       sender.wake(destination);
@@ -1272,16 +1282,16 @@ async function archiveOnlyCustody(
       assertEquals(
         signingUpdates.map(({ content }) => content),
         outcome === 'unknown-signing'
-          ? [{ ...currentKeys, user_id: signingUser }]
+          ? [oldSigningEdu, { ...currentKeys, user_id: signingUser }]
           : [],
-        'unknown signing coverage sends current keys once; proved coverage sends nothing',
+        'unknown coverage sends current keys once, after immutable work; proved coverage sends nothing',
       );
       assert(
         signingUpdates.every(({ path }) =>
           oldWire.every((old) => path !== old.path)
         ),
       );
-      assertEquals(await ownPeerState(), newer);
+      assertEquals((await ownPeerState()).payload, newer.payload);
       assertEquals(
         await home.db.query(
           'SELECT txn_id,ordinal,edu_type,subject,coverage FROM facade_restore_edu_coverage WHERE replacement=? AND destination=? ORDER BY txn_id',

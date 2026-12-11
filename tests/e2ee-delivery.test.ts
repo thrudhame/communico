@@ -5,11 +5,88 @@ import { SERVER_V13 } from '#tests/fixtures/server-v13.ts';
 import { retryDestination } from '#engine/federation/sender.ts';
 import {
   completeBatch,
+  enqueueCurrentSigning,
   enqueueEdu,
   freezeBatch,
   frozenBatch,
   pendingEdus,
 } from '#engine/server/delivery.ts';
+
+Deno.test('current signing waits for queued signing bodies before selecting current keys', async function currentSigningOrdersAfterQueuedBodies() {
+  const dir = await Deno.makeTempDir();
+  const store = await openStore({
+    dir,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  }, { schemas: { server: serverSchema } });
+  try {
+    const db = await store.server();
+    const user = '@alice:local.test', destination = 'remote.test';
+    const other = { user_id: '@bob:local.test', master_key: 'bob' };
+    const older = { user_id: user, master_key: 'older' };
+    const queued = { user_id: user, master_key: 'queued' };
+    await db.tx(async function queueImmutableAndCurrentSigning(tx) {
+      await enqueueEdu(
+        tx,
+        'before',
+        destination,
+        'm.signing_key_update',
+        older,
+      );
+      await enqueueCurrentSigning(tx, 'replacement', destination, user);
+      await enqueueEdu(
+        tx,
+        'after',
+        destination,
+        'm.signing_key_update',
+        queued,
+      );
+      await enqueueEdu(tx, 'other', destination, 'm.signing_key_update', other);
+      await enqueueEdu(
+        tx,
+        'elsewhere',
+        'other.test',
+        'm.signing_key_update',
+        older,
+      );
+      await tx.execute('INSERT INTO public_signing_keys VALUES(?,?,?)', [
+        user,
+        2,
+        JSON.stringify({ master_key: 'at selection' }),
+      ]);
+    });
+    const first = await pendingEdus(db, destination, 3);
+    assertEquals(
+      first.map((edu) => edu.content),
+      [older, queued, other],
+      'the current-state marker must not run ahead of queued signing bodies',
+    );
+    await db.tx(async function completeImmutableSigning(tx) {
+      await completeBatch(tx, destination, {
+        txnId: 'older-keys',
+        body: 'immutable',
+        rows: [],
+        sources: ['before', 'after'],
+      });
+      await tx.execute(
+        'UPDATE public_signing_keys SET payload=? WHERE subject=?',
+        [
+          JSON.stringify({ master_key: 'at send' }),
+          user,
+        ],
+      );
+    });
+    assertEquals(
+      (await pendingEdus(db, destination, 1)).map((edu) => edu.content),
+      [{ user_id: user, master_key: 'at send' }],
+    );
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
 
 Deno.test('E3: server v5 upgrade preserves pending work, frozen envelopes survive reopen, and retired PDUs never expire reliable EDUs', async () => {
   const dir = await Deno.makeTempDir();

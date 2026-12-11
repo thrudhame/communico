@@ -48,10 +48,12 @@ export function enqueueCurrentSigning(
   );
 }
 
-/** Late-bind only the targeted state publication, never a frozen batch or
- * an ordinary signing-change/reset body. */
-export async function selectEduContent(
+/** Select current signing material only after the destination's immutable
+ * bodies for this subject have completed. Check that queue and read the keys
+ * in one snapshot: a rotation can update both, even behind this marker. */
+async function selectEduContent(
   db: Pick<Conn, 'query'>,
+  destination: string,
   edu: ReliableEdu,
 ): Promise<Record<string, unknown> | null> {
   if (
@@ -61,8 +63,12 @@ export async function selectEduContent(
   const user = edu.content.user_id;
   if (typeof user !== 'string') throw new Error('missing signing subject');
   const [current] = await db.query(
-    'SELECT payload FROM public_signing_keys WHERE subject=?',
-    [user],
+    `SELECT k.payload FROM public_signing_keys k WHERE k.subject=? AND NOT EXISTS (
+      SELECT 1 FROM edu_outbox e WHERE e.destination=? AND e.state='pending'
+        AND e.edu_type='m.signing_key_update' AND instr(e.source,?)!=1
+        AND json_extract(e.payload,'$.user_id')=k.subject
+    )`,
+    [user, destination, CURRENT_SIGNING],
   );
   return current
     ? { ...JSON.parse(String(current.payload)), user_id: user }
@@ -177,7 +183,7 @@ export async function pendingEdus(
         edu_type: String(row.edu_type),
         content: JSON.parse(String(row.payload)),
       };
-      const content = await selectEduContent(server, edu);
+      const content = await selectEduContent(server, destination, edu);
       if (content === null) continue;
       edu.content = content;
       const subject = deviceUpdateSubject(edu);
