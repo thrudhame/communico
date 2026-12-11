@@ -54,6 +54,16 @@ function retainedIngressOf(value: Record<string, unknown>) {
   };
 }
 
+function retainedToDeviceLimit(
+  index: number,
+  type: string,
+  error: PermanentEduRefusal,
+) {
+  if (error.errcode === 'M_TOO_LARGE') {
+    return { index, kind: 'terminal', type, reason: error.message };
+  }
+}
+
 export class HomeIngress {
   constructor(
     private readonly db: Database,
@@ -437,6 +447,10 @@ export class HomeIngress {
                   input = decodeToDevice(origin, transaction.self, content);
                 } catch (error) {
                   if (!(error instanceof PermanentEduRefusal)) throw error;
+                  if (retained) {
+                    const outcome = retainedToDeviceLimit(index, type, error);
+                    if (outcome) return outcome;
+                  }
                 }
                 if (input) {
                   const disposition = eduManifest.get(index);
