@@ -17,7 +17,7 @@ import {
   type ArchiveDeviceView,
   type ArchivedIngressRouting,
   captureIngressToDevice,
-  captureToDeviceOperations,
+  captureToDeviceExport,
   completeArchivedIngressRouting,
   completeIngressToDevice,
   importToDeviceOperation,
@@ -407,16 +407,32 @@ export class ToDeviceOperations {
     // This is a source-operation cut, not an inbox or journal position. A
     // different grant/control/account/source gets an independent replay scope.
     const scope = 'to-device-export:' + canonicalJson(binding);
-    const [exported] = await server.query(
-      'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-      [peer, context.id, scope],
+    const ordinaryScope = scope + ':ordinary',
+      retainedScope = scope + ':retained';
+    const exported = new Map(
+      (await server.query(
+        'SELECT scope,source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope IN (?,?,?)',
+        [peer, context.id, scope, ordinaryScope, retainedScope],
+      )).map((row) => [String(row.scope), Number(row.source_cut)]),
     );
-    const after = exported ? Number(exported.source_cut) : 0;
+    // The old shared cut is a placed prefix for both kinds of work. From
+    // there each cut can advance only across its own eligible operations.
+    const previous = exported.get(scope) ?? 0;
+    const cuts = {
+      ordinary: exported.get(ordinaryScope) ?? previous,
+      retained: retainedReader ? exported.get(retainedScope) ?? previous : null,
+    };
     const selected = this.selected.bind(this);
     async function admitExport(conn: Conn) {
       await selected(conn, grant, localpart);
       await requireDomainControl(conn, binding, 'exact');
       conn.admit(unchanged);
+    }
+    async function advanceExportCut(conn: Conn, lane: string, through: number) {
+      await conn.execute(
+        'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=MAX(source_cut,excluded.source_cut)',
+        [peer, context.id, lane, through],
+      );
     }
     const application = await (await this.store.tenant(binding.server)).tx(
       async (conn) => {
@@ -428,21 +444,22 @@ export class ToDeviceOperations {
           captureIdentity(
             binding.source,
             binding.incarnation,
-            'to-device-capture:' + scope,
-            after,
-            { binding, after },
+            'to-device-export-capture:' + scope + ':' + cuts.retained,
+            cuts.ordinary,
+            { binding, cuts },
           ),
           async () => {
-            const operations = await captureToDeviceOperations(
+            const captured = await captureToDeviceExport(
               conn,
               localpart,
-              after,
+              cuts,
             );
             const inboxChanged =
               (await syncStreamHeads(conn)).inbox !== before.inbox;
             return {
-              result: { operations, inboxChanged },
-              retain: operations.length > 0 || inboxChanged,
+              result: { ...captured, inboxChanged },
+              retain: captured.operations.length > 0 ||
+                (inboxChanged && captured.through > cuts.ordinary),
             };
           },
         );
@@ -459,17 +476,9 @@ export class ToDeviceOperations {
       application.inboxChanged,
       'replica',
     );
-    if (application.result.operations.length === 0) {
-      // A no-op is also a statement about the captured selection.
-      await server.tx(admitExport);
-      return [];
-    }
     const records = [];
-    for (const operation of application.result.operations) {
-      const retained = retainedDeviceRoute(operation);
-      // A reader without the retained contract must not expand even an empty
-      // archived selector; keep the entire source suffix for an exact retry.
-      if (retained && !retainedReader) break;
+    for (const { operation, retained } of application.result.operations) {
+      const lane = retained ? retainedScope : ordinaryScope;
       const view = viewOf({ ...binding, kind: 'to-device', operation });
       const signed = {
         body: view,
@@ -481,7 +490,7 @@ export class ToDeviceOperations {
         await admitExport(conn);
         const [current] = await conn.query(
           'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-          [peer, context.id, scope],
+          [peer, context.id, lane],
         );
         if (current && Number(current.source_cut) >= operation.sequence) {
           return null;
@@ -491,18 +500,37 @@ export class ToDeviceOperations {
           incarnation: this.node ? view.incarnation : context.id,
           stream: streamName(localpart, view.server),
           type: 'to-device',
-          version: retained ? RETAINED_TO_DEVICE_CAPABILITY.version : 1,
+          version: retainedDeviceRoute(operation)
+            ? RETAINED_TO_DEVICE_CAPABILITY.version
+            : 1,
           operationId: operationId(view),
           payload: signed,
         });
         // Append and source-cut advancement cannot be separated by a crash.
-        await conn.execute(
-          'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
-          [peer, context.id, scope, operation.sequence],
-        );
+        await advanceExportCut(conn, lane, operation.sequence);
         return record;
       });
       if (record) records.push(record);
+    }
+    const { through } = application.result;
+    const last = application.result.operations.at(-1);
+    // A completed scan can advance a cut over the other lane's rows. Never
+    // advance the retained cut on a legacy scan, even when no record was due.
+    const advanceOrdinary = through > cuts.ordinary &&
+      (last?.operation.sequence !== through || last.retained);
+    const advanceRetained = cuts.retained !== null && through > cuts.retained &&
+      (last?.operation.sequence !== through || !last.retained);
+    if (!last || advanceOrdinary || advanceRetained) {
+      await server.tx(async (conn) => {
+        // Even a no-op is a statement about the captured selection.
+        await admitExport(conn);
+        if (advanceOrdinary) {
+          await advanceExportCut(conn, ordinaryScope, through);
+        }
+        if (advanceRetained) {
+          await advanceExportCut(conn, retainedScope, through);
+        }
+      });
     }
     return records;
   }

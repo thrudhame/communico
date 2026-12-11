@@ -28,6 +28,7 @@ import {
 } from '#engine/tenant/session-authority.ts';
 import {
   TO_DEVICE_ADMISSION_POLICY_SQL,
+  TO_DEVICE_RETAINED_ROUTES_SQL,
   TO_DEVICE_ROUTE_LOOKUPS_SQL,
   TO_DEVICE_ROUTING_SQL,
 } from '#engine/tenant/todevice-routing.ts';
@@ -356,7 +357,7 @@ async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const tenantSchema: SchemaProvider = {
-  version: 58,
+  version: 59,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -407,6 +408,7 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(TO_DEVICE_ROUTING_SQL);
     await db.exec(TO_DEVICE_ADMISSION_POLICY_SQL);
     await db.exec(TO_DEVICE_ROUTE_LOOKUPS_SQL);
+    await db.exec(TO_DEVICE_RETAINED_ROUTES_SQL);
     await db.exec(BACKUP_DELTA_SQL + BACKUP_DIGEST_SQL);
     await db.exec(FALLBACK_PUBLICATIONS_SQL);
     await db.exec(FALLBACK_CONFIRMATION_SQL);
@@ -414,6 +416,7 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(DEVICE_WIRE_RANGE_SQL);
   },
   migrations: {
+    58: (conn) => conn.exec(TO_DEVICE_RETAINED_ROUTES_SQL),
     57: (conn) => conn.exec(RETAINED_DEVICE_WIRE_SQL),
     56: (conn) => conn.exec(RETAINED_MEDIA_SQL),
     55: (conn) => conn.exec(RETAINED_KEY_CONSUMPTIONS_SQL),

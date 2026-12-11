@@ -47,6 +47,10 @@ CREATE INDEX to_device_routes_pending_owner ON to_device_routes(expanded,localpa
 CREATE INDEX to_device_routes_pending_recipient ON to_device_routes(expanded,json_extract(payload_json,'$.recipient'),json_extract(payload_json,'$.owner'),json_extract(payload_json,'$.ownerIncarnation'));
 `;
 
+export const TO_DEVICE_RETAINED_ROUTES_SQL = `
+CREATE INDEX to_device_operations_retained_route ON to_device_operations(localpart,source,incarnation,json_extract(payload_json,'$.value.routeId'),sequence) WHERE kind='route' AND json_type(payload_json,'$.value.creations') IS NOT NULL;
+`;
+
 type Origin = { kind: 'client' | 'federation'; origin: string; id: string };
 export type ToDeviceRoute = {
   routeId: string;
@@ -840,16 +844,12 @@ async function intersectDeviceCreations(
   return [...current].sort();
 }
 
-export async function captureToDeviceOperations(
+async function expandPendingSourceRoutes(
   conn: Conn,
   localpart: string,
-  after = 0,
-): Promise<ToDeviceOperation[]> {
-  if (!Number.isSafeInteger(after) || after < 0) {
-    throw new TypeError('invalid to-device source cut');
-  }
+) {
   const identity = await tenantAuthority(conn);
-  if (!identity) return [];
+  if (!identity) return null;
   for (
     const row of await conn.query(
       "SELECT payload_json FROM to_device_routes WHERE expanded=0 AND localpart=? AND json_extract(payload_json,'$.owner')=? AND json_extract(payload_json,'$.ownerIncarnation')=?",
@@ -862,10 +862,62 @@ export async function captureToDeviceOperations(
       JSON.parse(String(row.payload_json)),
     );
   }
+  return identity;
+}
+
+export async function captureToDeviceOperations(
+  conn: Conn,
+  localpart: string,
+  after = 0,
+): Promise<ToDeviceOperation[]> {
+  if (!Number.isSafeInteger(after) || after < 0) {
+    throw new TypeError('invalid to-device source cut');
+  }
+  const identity = await expandPendingSourceRoutes(conn, localpart);
+  if (!identity) return [];
   return (await conn.query(
     'SELECT payload_json FROM to_device_operations WHERE localpart=? AND source=? AND incarnation=? AND sequence>? ORDER BY sequence',
     [localpart, identity.node, identity.incarnation, after],
   )).map((row) => JSON.parse(String(row.payload_json)) as ToDeviceOperation);
+}
+
+/** A disposition needs its recipe at the receiver, even though its wire
+ * format is v1. Look up the source recipe, not the native selector: archive
+ * replay can publish a constrained recipe while retaining the original selector. */
+export async function captureToDeviceExport(
+  conn: Conn,
+  localpart: string,
+  cuts: { ordinary: number; retained: number | null },
+) {
+  let through = Math.min(cuts.ordinary, cuts.retained ?? cuts.ordinary);
+  const operations: { operation: ToDeviceOperation; retained: boolean }[] = [];
+  const identity = await expandPendingSourceRoutes(conn, localpart);
+  if (!identity) return { operations, through };
+  for (
+    const row of await conn.query(
+      `SELECT fact.sequence,fact.payload_json,
+        CASE WHEN fact.kind='route' THEN json_type(fact.payload_json,'$.value.creations') IS NOT NULL
+        ELSE EXISTS(SELECT 1 FROM to_device_operations recipe
+          WHERE recipe.localpart=fact.localpart AND recipe.source=fact.source AND recipe.incarnation=fact.incarnation
+            AND recipe.kind='route' AND json_type(recipe.payload_json,'$.value.creations') IS NOT NULL
+            AND json_extract(recipe.payload_json,'$.value.routeId')=json_extract(fact.payload_json,'$.value.routeId')
+            AND recipe.sequence<fact.sequence) END AS retained
+      FROM to_device_operations fact WHERE fact.localpart=? AND fact.source=? AND fact.incarnation=? AND fact.sequence>?
+      ORDER BY fact.sequence`,
+      [localpart, identity.node, identity.incarnation, through],
+    )
+  ) {
+    through = Number(row.sequence);
+    const retained = Number(row.retained) === 1;
+    const after = retained ? cuts.retained : cuts.ordinary;
+    if (after !== null && through > after) {
+      operations.push({
+        operation: JSON.parse(String(row.payload_json)) as ToDeviceOperation,
+        retained,
+      });
+    }
+  }
+  return { operations, through };
 }
 
 /** Auth readiness discharges the recipient's dependency, regardless of which
