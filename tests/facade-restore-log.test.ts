@@ -68,7 +68,10 @@ import {
   MembershipOperations,
   startMembershipExports,
 } from '#engine/facade/membership.ts';
-import { startRestoreReplay } from '#engine/facade/restore-replay.ts';
+import {
+  retainedMediaPage,
+  startRestoreReplay,
+} from '#engine/facade/restore-replay.ts';
 import { retainedMembershipOf } from '#engine/facade/membership-replay.ts';
 import { enrollLink, linkHandler } from '#engine/facade/link.ts';
 import { proveRetainedMedia } from '#engine/backup/home-archive.ts';
@@ -7048,6 +7051,72 @@ Deno.test('restore log: media dependencies are cleartext, typed and source-quali
       { type: 'm.room.avatar', content: { url: url + '?not-the-original' } },
     ]
   ) assertEquals(archivedMediaDependencies(event, server, node), []);
+});
+
+Deno.test('restore log: a rejected media offer leaves room for later offers', async function retainedMediaPageBudget() {
+  const mark = 'a'.repeat(64);
+  const offers = ['a', 'b', 'c', 'd', 'e'].map(function reservation(id) {
+    return {
+      kind: 'reservation' as const,
+      manifest: {
+        origin: 'home.test',
+        id,
+        owner: id === 'a' ? 'x'.repeat(4096) : 'alice',
+        created: 1,
+      },
+      claim: { archive: mark, retired: 'old', oldBinding: mark },
+      restore: { id: `media:reservation:${id}`, digest: mark },
+    };
+  });
+  const batch = offers.map(function entry(offer) {
+    return {
+      id: offer.restore.id,
+      family: 'media' as const,
+      resource: offer.manifest.id,
+      dependencies: [],
+      result: null,
+      digest: mark,
+      locator: {
+        archive: mark,
+        owner: 'home.test',
+        key: ['reservation', offer.manifest.id],
+        files: [],
+      },
+    };
+  });
+  const maxBytes = new TextEncoder().encode(canonicalJson(offers.slice(1, 3)))
+    .length;
+  const read: string[] = [];
+  const blocked: string[] = [];
+  const page = await retainedMediaPage(
+    batch,
+    { maxBytes, maxItems: 5 },
+    function readOffer(entry) {
+      read.push(entry.resource);
+      const offer = offers.find((offer) => offer.restore.id === entry.id);
+      assert(offer);
+      return Promise.resolve(offer);
+    },
+    function reportBlocked(entry, error) {
+      assert(error instanceof Error);
+      assertEquals(
+        error.message,
+        'retained media manifest exceeds link page budget',
+      );
+      blocked.push(entry.resource);
+    },
+  );
+  assertEquals(
+    page,
+    offers.slice(1, 3),
+    'both valid offers fit after the rejection',
+  );
+  assertEquals(blocked, ['a']);
+  assertEquals(
+    read,
+    ['a', 'b', 'c', 'd'],
+    'an ordinary page break does not skip ahead',
+  );
 });
 
 Deno.test('restore log: media dependencies wait for exact body publication', function mediaDependencyOrder() {

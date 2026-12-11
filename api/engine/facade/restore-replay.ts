@@ -39,7 +39,7 @@ import {
 } from '#engine/store/restore-archive.ts';
 import { transactionRooms } from '#engine/federation/transactions.ts';
 import { verifyIngressRequest } from './mailbox.ts';
-import { appendRecord } from './journal.ts';
+import { appendRecord, type PageLimits } from './journal.ts';
 import {
   bad,
   digest,
@@ -52,6 +52,7 @@ import {
   mediaEntryId,
   mediaOutcome,
   readArchivedMedia,
+  type RetainedMedia,
   retainedMediaMark,
 } from './media-replay.ts';
 import { domainAccount, domainStream, serverDomainKind } from './domain.ts';
@@ -742,6 +743,36 @@ async function publishRoom(
   }
 }
 
+export async function retainedMediaPage(
+  batch: readonly StoredReplayEntry[],
+  { maxItems, maxBytes }: PageLimits,
+  readOffer: (entry: StoredReplayEntry) => Promise<RetainedMedia>,
+  blocked: ReplayApp['blocked'],
+): Promise<RetainedMedia[]> {
+  const manifests = [];
+  let bytes = 2;
+  for (const entry of batch) {
+    if (manifests.length === maxItems) break;
+    try {
+      const offer = await readOffer(entry);
+      const nextBytes = bytes + sizeOf(offer) + (manifests.length ? 1 : 0);
+      if (nextBytes > maxBytes) {
+        if (!manifests.length) {
+          bad('retained media manifest exceeds link page budget');
+        }
+        break;
+      }
+      manifests.push(offer);
+      bytes = nextBytes;
+    } catch (error) {
+      if (!(error instanceof MatrixError && error.status === 503)) {
+        blocked(entry, error);
+      }
+    }
+  }
+  return manifests;
+}
+
 /** Opt-in composition. Authenticated hello selects the fresh pairing; the
  * same pump is woken by ordinary projection and durable source ACKs. */
 export function startRestoreReplay(log: Database, app: ReplayApp) {
@@ -809,35 +840,24 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       const after = body.after === '' ? '' : text(body.after);
       const maxItems = Math.min(integer(body.maxItems, 1), limits.maxItems),
         maxBytes = budget();
-      const manifests = [];
-      let bytes = 2;
       const batch = nextReplayBatch(entries, 'media').map(([entry]) => entry)
         .filter((entry) => entry.resource > after)
         .sort((a, b) =>
           a.resource < b.resource ? -1 : a.resource > b.resource ? 1 : 0
         );
-      for (const entry of batch) {
-        if (manifests.length === maxItems) break;
-        try {
+      const manifests = await retainedMediaPage(
+        batch,
+        { maxItems, maxBytes },
+        async function readReadyMediaOffer(entry) {
           const offer = await mediaOffer(binding, identity, entry);
           await app.requireScope(
             'auth:@' + offer.manifest.owner + ':' + binding.server,
             true,
           );
-          bytes += sizeOf(offer) + (manifests.length ? 1 : 0);
-          if (bytes > maxBytes) {
-            if (!manifests.length) {
-              bad('retained media manifest exceeds link page budget');
-            }
-            break;
-          }
-          manifests.push(offer);
-        } catch (error) {
-          if (!(error instanceof MatrixError && error.status === 503)) {
-            app.blocked(entry, error);
-          }
-        }
-      }
+          return offer;
+        },
+        (entry, error) => app.blocked(entry, error),
+      );
       return { manifests };
     }
     const entry = entries.find((entry) =>
