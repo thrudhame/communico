@@ -436,7 +436,7 @@ export async function reopen(
           `membership rejected (${res.reason}, rule ${res.rule})`,
         );
       }
-      await tx.segments.setOpenedBy(stay, res.eventId);
+      await tx.stayProof.record(stay, res.eventId, 'join');
       return { roomId: room.id, eventId: res.eventId, created: true };
     },
   ))!;

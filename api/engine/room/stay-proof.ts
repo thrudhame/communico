@@ -1,6 +1,7 @@
 import type { Conn } from '#engine/store/db.ts';
 import { getEvent } from './events.ts';
 import type { Pdu } from '#engine/pdu.ts';
+import { setOpenedBy } from './segments.ts';
 
 export const STAY_START_SQL = `
 CREATE TABLE stay_starts(
@@ -9,7 +10,15 @@ CREATE TABLE stay_starts(
 );
 `;
 
-export async function recordStayStart(conn: Conn, stay: number, event: string) {
+/** Record the accepted opening membership in the same room transaction.
+ * Genesis keeps a null segment opener so the original create is exported. */
+export async function recordStayStart(
+  conn: Conn,
+  stay: number,
+  event: string,
+  boundary: 'genesis' | 'join',
+) {
+  if (boundary === 'join') await setOpenedBy(conn, stay, event);
   await conn.execute('INSERT INTO stay_starts(stay,event) VALUES(?,?)', [
     stay,
     event,

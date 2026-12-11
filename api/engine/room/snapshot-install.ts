@@ -56,7 +56,7 @@ export async function installSnapshotBoundary(
       })`,
     );
   }
-  await tx.segments.setOpenedBy(stay, eventId);
+  await tx.stayProof.record(stay, eventId, 'join');
   if (input.localInitiator !== undefined) {
     if (
       input.event.type !== 'm.room.member' ||
@@ -65,7 +65,6 @@ export async function installSnapshotBoundary(
       input.event.content?.membership !== 'join'
     ) throw new Error('E_LOCAL_JOIN_IDENTITY');
     await tx.changes.localParticipation(eventId, input.localInitiator);
-    await tx.stayProof.record(stay, eventId);
   }
 }
 

@@ -48,8 +48,8 @@ function bind(
 ) {
   return {
     stayProof: {
-      record: (stay: number, event: string) =>
-        recordStayStart(conn, stay, event),
+      record: (stay: number, event: string, boundary: 'genesis' | 'join') =>
+        recordStayStart(conn, stay, event, boundary),
       proves: (stay: number, event: Pdu) => provesStay(conn, stay, event),
     },
     admit: (check: CommitCheck) => conn.admit(check),
@@ -242,8 +242,6 @@ function bind(
         status?: string;
       }) => segments.createSegment(conn, options),
       close: (id: number) => segments.closeSegment(conn, id),
-      setOpenedBy: (id: number, event: string) =>
-        segments.setOpenedBy(conn, id, event),
       get: (id: number) => segments.getSegment(conn, id),
       list: () => segments.listSegments(conn),
       openStay: () => segments.openStay(conn),

@@ -183,7 +183,7 @@ Deno.test('direct replica import retries its saved receipt after the stay closes
   }
 });
 
-Deno.test('replica imports the authentic local participation boundary without minting a new join or copying state IDs', async () => {
+Deno.test('replica imports the authentic local participation boundary without minting a new join or copying state IDs', async function importParticipationBoundary() {
   const f = await fixture();
   try {
     const imported = await importReplicaBoundary(f.store, f.input);
@@ -222,6 +222,10 @@ Deno.test('replica imports the authentic local participation boundary without mi
       })),
       first,
     );
+    const db = await f.store.room(f.source.roomId);
+    assertEquals(await db.query('SELECT stay,event FROM stay_starts'), [
+      { stay: first.stay, event: imported.eventId },
+    ]);
   } finally {
     await f.close();
   }

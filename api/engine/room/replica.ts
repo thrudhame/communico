@@ -315,7 +315,10 @@ export async function importReplicaGenesis(store: Store, input: {
       }
       await initializeRoom(store, input.roomId, async (tx) => {
         const group = await tx.materialize.newGroup(null, []);
-        await tx.segments.create({ kind: 'stay', opening_group: group });
+        const stay = await tx.segments.create({
+          kind: 'stay',
+          opening_group: group,
+        });
         for (const pdu of [create, join]) {
           const result = await ingestInTx(tx, input.roomId, pdu, {
             remote: {
@@ -336,6 +339,7 @@ export async function importReplicaGenesis(store: Store, input: {
             );
           }
         }
+        await tx.stayProof.record(stay, admitted.eventId, 'genesis');
         await input.retained?.finish(tx, false);
         await recordReplicaPhase(tx, input.phase);
       }, input.admit);
