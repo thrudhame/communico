@@ -148,6 +148,7 @@ import {
   RETAINED_REPLAY_READERS,
   RETAINED_ROOM_CAPABILITY,
   RETAINED_TO_DEVICE_CAPABILITY,
+  type Stream,
 } from '#engine/facade/protocol.ts';
 import {
   type ArchiveClaim,
@@ -4800,29 +4801,87 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       'enrollment is not room readiness',
     );
     const memberships = new MembershipOperations(home, tenant, hp);
-    const declared = Promise.withResolvers<void>();
     const users = await tenant.tx((tx) => tx.publicReplica.users());
-    const pending = new Set(users);
-    const membershipExports = startMembershipExports({
-      store: home,
-      server: db,
-      tenant,
-      pollseconds: 3600,
-      users: () => tenant.tx((tx) => tx.publicReplica.users()),
-      async emit(localpart) {
-        await memberships.bootstrap(localpart, freshPairing);
-        pending.delete(localpart);
+    const membershipScope = 'membership:' + inviteTarget;
+    // The archived invite must stay absent at home until replay. Use a separate
+    // ordinary home invite to exercise a newly appended membership stream.
+    const wakeTarget = '@bob:' + self;
+    const wakeRoom = '!wake-invite:' + origin.name;
+    const { event_id: wakeId, ...wakeInvite } = await remoteEvent(
+      wakeRoom,
+      origin,
+      '11',
+      {
+        type: 'm.room.member',
+        sender: '@sender:' + origin.name,
+        state_key: wakeTarget,
+        content: { membership: 'invite' },
+        prev_events: [],
+        auth_events: [],
       },
-      changed() {
-        if (!pending.size) declared.resolve();
+    );
+    await receiveInvite(
+      wakeRoom,
+      String(wakeId),
+      {
+        room_version: '11',
+        event: wakeInvite,
+        invite_room_state: [],
       },
-      failed: declared.reject,
-    });
-    try {
-      await declared.promise;
-    } finally {
-      await membershipExports.close();
-    }
+      origin.name,
+      {
+        store: home,
+        server: db,
+        signer: tenant.signer(),
+        keys: fakeKeyResolver(origin),
+        self,
+        wake() {},
+      },
+    );
+    const bootstrapMemberships = async function bootstrapMemberships() {
+      const declared = Promise.withResolvers<void>();
+      const pending = new Set(users);
+      const wakes: Stream[] = [];
+      const membershipExports = startMembershipExports({
+        store: home,
+        server: db,
+        tenant,
+        pollseconds: 3600,
+        users: () => Promise.resolve(users),
+        async emit(localpart) {
+          const records = await memberships.bootstrap(localpart, freshPairing);
+          pending.delete(localpart);
+          // Empty inventories still complete even though they do not wake the link.
+          if (!pending.size) declared.resolve();
+          return records;
+        },
+        changed(streams) {
+          wakes.push(...streams);
+        },
+        failed: declared.reject,
+      });
+      try {
+        await declared.promise;
+      } finally {
+        // Wait for the exporter to deliver notifications from admitted emits.
+        await membershipExports.close();
+      }
+      return wakes;
+    };
+    assertEquals(
+      await bootstrapMemberships(),
+      [{
+        source: 'home',
+        incarnation: freshPairing,
+        stream: 'membership:' + wakeTarget,
+      }],
+      'the newly appended membership stream wakes exactly once',
+    );
+    assertEquals(
+      await bootstrapMemberships(),
+      [],
+      'idempotent membership bootstrap does not wake the link',
+    );
     const knownHome = await openRoom(home, knownRoomId);
     const knownCut = await knownHome.tx((tx) => tx.changes.head());
     const knownBootstrap = await exportRoomReplica(
@@ -5047,7 +5106,6 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     assert(inactiveAuth, 'the ordinary pull must receive the deactivation');
     assert(await freshAccounts.apply(sender, inactiveAuth));
     assertEquals(await scopes.scopeState(inactiveDeviceScope), 'ready');
-    const membershipScope = 'membership:' + inviteTarget;
     assertEquals((await scopes.snapshot())?.cuts[membershipScope], 0);
     assertEquals(await scopes.scopeState(membershipScope), 'ready');
     assert(await sender.next('home', knownBootstrap));
