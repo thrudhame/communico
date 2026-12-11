@@ -171,6 +171,7 @@ async function requeueSerialDelta(t: Deno.TestContext) {
     // reached it yet. It must not reappear in the queue behind the reset.
     await updateDeviceName(f.ht, 'alice', 'LAN', 'covered projection lag');
     const sent: EgressEnvelope[] = [];
+    const wakes: unknown[] = [];
     const owner = new EgressOwner(await f.edge.server(), f.fp, (envelope) => {
       sent.push({ ...envelope, mode: 'facade' });
       return Promise.resolve({ pdus: {} });
@@ -195,7 +196,9 @@ async function requeueSerialDelta(t: Deno.TestContext) {
       () => {
         throw new Error('unexpected home dispatch');
       },
-      () => {},
+      function recordWake(peer, streams) {
+        wakes.push({ peer, streams });
+      },
       () => true,
       (_pairing, owner, ids, destination) =>
         prepareHomeDeviceReset(f.home, f.ht, owner, ids, destination),
@@ -207,11 +210,22 @@ async function requeueSerialDelta(t: Deno.TestContext) {
       stream: 'egress:' + destination,
     };
     const pump = async function pump(envelope: typeof original) {
+      const beforeWakes = wakes.length;
       await assertRejects(
         () => home.dispatch(envelope),
         Error,
         'awaits its destination owner',
       );
+      assertEquals(wakes.slice(beforeWakes), [{
+        peer: f.node.node,
+        streams: [stream],
+      }]);
+      await assertRejects(
+        () => home.dispatch(envelope),
+        Error,
+        'awaits its destination owner',
+      );
+      assertEquals(wakes.length, beforeWakes + 1);
       const head = await f.ej.heads('home', 'in', stream);
       const page = await f.hj.page(
         f.node.node,

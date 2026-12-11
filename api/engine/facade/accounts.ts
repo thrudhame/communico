@@ -40,6 +40,7 @@ import {
   readLinkApplication,
 } from '#engine/tenant/link-applications.ts';
 import { appendRecord, type Journal } from './journal.ts';
+import { type ExportResult, notifyExportChange } from './export-wakes.ts';
 import type { OwnerControl, OwnerControls } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import type { NodeIdentity } from './identity.ts';
@@ -1041,8 +1042,8 @@ export function startAccountExports(options: {
   tenant: Tenant;
   pollseconds: number;
   users(): Promise<string[]>;
-  emit(localpart: string): Promise<unknown>;
-  changed(): void;
+  emit(localpart: string): Promise<ExportResult>;
+  changed(streams: readonly Stream[]): void;
   failed(error: unknown): void;
 }) {
   let stopped = false, dirty = false;
@@ -1067,8 +1068,10 @@ export function startAccountExports(options: {
                 do {
                   rerun.delete(user);
                   try {
-                    await options.emit(user);
-                    options.changed();
+                    notifyExportChange(
+                      await options.emit(user),
+                      options.changed,
+                    );
                   } catch (error) {
                     options.failed(error);
                   }

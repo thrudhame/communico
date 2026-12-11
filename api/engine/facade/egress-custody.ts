@@ -322,7 +322,7 @@ export async function publishCustodySettlement(
   const { destination } = envelope;
   const cut = await custodyCut(conn, pairing);
   if (cut?.retired !== retired || !cut.destinations.includes(destination)) {
-    return true;
+    return { settled: true };
   }
   const settled = canonicalJson(custodyFact(envelope));
   const stillOwed = cut.archive.filter((fact) =>
@@ -340,15 +340,15 @@ export async function publishCustodySettlement(
       stillOwed,
       cut.published,
     );
-    return false;
+    return { settled: false };
   }
-  if (cut.published) {
-    await appendCustodyControl(conn, peer, pairing, {
+  const record = cut.published
+    ? await appendCustodyControl(conn, peer, pairing, {
       kind: 'custody-settled',
       retired,
       destination,
-    });
-  }
+    })
+    : undefined;
   await putCut(
     conn,
     pairing,
@@ -357,7 +357,7 @@ export async function publishCustodySettlement(
     stillOwed,
     cut.published,
   );
-  return true;
+  return { settled: true, record };
 }
 
 export async function applyCustodyControl(

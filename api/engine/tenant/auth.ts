@@ -6,6 +6,7 @@
 // refresh token → 401 M_UNKNOWN_TOKEN (refresh.yaml:89-101).
 import type { Conn } from '#engine/store/db.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { withAccountAuthClock } from '#engine/tenant/auth-clock.ts';
 import type { Tenant, TenantTx } from '#engine/tenant/index.ts';
 import { deviceById } from '#engine/tenant/devices.ts';
 import {
@@ -262,13 +263,17 @@ export async function confirmRefreshToken(
 export async function confirmAccessToken(
   conn: Conn,
   hash: string,
+  onRevocation?: () => void,
 ): Promise<void> {
-  for (
-    const row of await conn.query(
-      'SELECT token FROM refresh_tokens WHERE access_token=? AND next_token IS NOT NULL',
-      [hash],
-    )
-  ) await recordRevocation(conn, String(row.token));
+  const predecessors = await conn.query(
+    'SELECT token FROM refresh_tokens WHERE access_token=? AND next_token IS NOT NULL',
+    [hash],
+  );
+  if (!predecessors.length) return;
+  onRevocation?.();
+  for (const row of predecessors) {
+    await recordRevocation(conn, String(row.token));
+  }
   await conn.execute(
     'DELETE FROM refresh_tokens WHERE access_token = ? AND next_token IS NOT NULL',
     [hash],
@@ -314,23 +319,31 @@ export async function lookupToken(
   token: string,
 ): Promise<TokenInfo | null> {
   const hash = await hashToken(token);
-  return await tenant.tx(async (tx) => {
-    await tx.ingress.check({ kind: 'session', hash, refresh: false });
-    const row = await tx.tokens.byHash(hash);
-    if (row === null) return null;
-    if (row.device_id !== null) {
-      const device = await tx.devices.byId(row.device_id, row.localpart);
-      if (device === null || device.generation !== row.generation) return null;
-    }
-    await tx.refresh.confirmAccess(hash);
-    return {
-      localpart: row.localpart,
-      user_id: `@${row.localpart}:${tenant.serverName}`,
-      device_id: row.device_id,
-      generation: row.generation,
-      expires_ms: row.expires_ms,
-    };
-  });
+  return await withAccountAuthClock((clock) =>
+    tenant.tx(async (tx) => {
+      clock.settled = undefined;
+      clock.required = false;
+      await tx.ingress.check({ kind: 'session', hash, refresh: false, clock });
+      const row = await tx.tokens.byHash(hash);
+      if (row === null) return null;
+      if (row.device_id !== null) {
+        const device = await tx.devices.byId(row.device_id, row.localpart);
+        if (device === null || device.generation !== row.generation) {
+          return null;
+        }
+      }
+      await tx.refresh.confirmAccess(hash, function requireRevocation() {
+        clock.required = true;
+      });
+      return {
+        localpart: row.localpart,
+        user_id: `@${row.localpart}:${tenant.serverName}`,
+        device_id: row.device_id,
+        generation: row.generation,
+        expires_ms: row.expires_ms,
+      };
+    })
+  );
 }
 
 /** Mint a refresh token paired with an existing access token. */

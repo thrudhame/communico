@@ -32,6 +32,10 @@ import {
 import { recoveryState } from '#engine/server/recovery.ts';
 import { syncStreamHeads } from '#engine/server/stream.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
+import {
+  acknowledgeClassicSync,
+  deliverClassicSync,
+} from '#engine/tenant/todevice.ts';
 import type { Room } from '#engine/room/index.ts';
 import { formatCursor } from '#engine/room/segments.ts';
 import { formatPosition } from '#engine/client/tokens.ts';
@@ -56,9 +60,7 @@ import {
 import { filterEvents, type RoomFilter } from '#engine/tenant/filters.ts';
 import { waitForSync } from '#engine/sync-wait.ts';
 import {
-  capturePresence,
-  presenceFor,
-  publishPresence,
+  captureClassicSyncPresence,
   receiptRoomsSince,
   receiptSnapshot,
   withPresenceSync,
@@ -281,7 +283,13 @@ async function relevantChanged(
   if (
     (await receiptRoomsSince(app.server, i.userId, i.since.rSeq)).size > 0
   ) return true;
-  for (const row of (await presenceFor(app.server, i.userId)).values()) {
+  const presence = await captureClassicSyncPresence(
+    app.server,
+    i.userId,
+    (_tx, capture) => capture.rows,
+    i.signal,
+  );
+  for (const row of presence.values()) {
     if (row.seq > i.since.pSeq) return true;
   }
   return false;
@@ -316,6 +324,7 @@ export async function syncFor(i: SyncInputs): Promise<Record<string, unknown>> {
     theApp(),
     device,
     i.signal,
+    'retry-retirement',
   );
   const response = await assembleSync(i, domain);
   await completion.retire();
@@ -364,11 +373,12 @@ async function assembleSync(
   if (device !== null) {
     // A repaired numeric baseline is not the exact receipt issued to a client.
     // Never hash it into deletion authority, even if it equals an older receipt.
-    await app.tenant.tx((tx) =>
-      tx.toDevice.acknowledge(
-        device,
-        i.since === issuedSince ? issuedSince : null,
-      ), { signal: i.signal });
+    await acknowledgeClassicSync(
+      app.tenant,
+      device,
+      i.since === issuedSince ? issuedSince : null,
+      i.signal,
+    );
   }
   return await withPresenceSync(
     app.server,
@@ -376,6 +386,7 @@ async function assembleSync(
     i.setPresence,
     device ?? undefined,
     () => assembleSyncView(i, domain, epoch, recoveryReset, device),
+    'committed-on-pressure',
   );
 }
 
@@ -394,68 +405,71 @@ async function assembleSyncView(
   const incremental = i.since !== null && !i.fullState;
   // One server transaction selects events, receipts, memberships and counts.
   // Rendering afterward may be slow, but cannot mix a later count/receipt cut.
-  const snapshot = await app.server.tx(async (tx) => {
-    const presence = await capturePresence(tx, i.userId, app.server);
-    const counters = new Map(
-      (await tx.query('SELECT name,value FROM counters')).map((
-        r,
-      ) => [String(r.name), Number(r.value)]),
-    );
-    const memberships = await roomsFor(tx, i.userId);
-    const changed = incremental
-      ? await changedJoinedRooms(
+  const snapshot = await captureClassicSyncPresence(
+    app.server,
+    i.userId,
+    async function selectSyncView(tx, presence) {
+      const counters = new Map(
+        (await tx.query('SELECT name,value FROM counters')).map((
+          r,
+        ) => [String(r.name), Number(r.value)]),
+      );
+      const memberships = await roomsFor(tx, i.userId);
+      const changed = incremental
+        ? await changedJoinedRooms(
+          tx,
+          i.userId,
+          i.since!.eSeq,
+          counters.get('events') ?? 0,
+        )
+        : new Set<string>();
+      const purgeable = i.since === null || i.fullState
+        ? new Set((await tx.query(
+          `SELECT m.room FROM memberships m JOIN directory d ON d.room_id=m.room
+         WHERE m.user=? AND m.membership IN ('leave','ban') AND d.purgeable_ms IS NOT NULL`,
+          [i.userId],
+        )).map((r) => String(r.room)))
+        : new Set<string>();
+      const notifications = await notificationSnapshot(
         tx,
         i.userId,
-        i.since!.eSeq,
-        counters.get('events') ?? 0,
-      )
-      : new Set<string>();
-    const purgeable = i.since === null || i.fullState
-      ? new Set((await tx.query(
-        `SELECT m.room FROM memberships m JOIN directory d ON d.room_id=m.room
-         WHERE m.user=? AND m.membership IN ('leave','ban') AND d.purgeable_ms IS NOT NULL`,
-        [i.userId],
-      )).map((r) => String(r.room)))
-      : new Set<string>();
-    const notifications = await notificationSnapshot(
-      tx,
-      i.userId,
-      i.since?.nSeq ?? 0,
-    );
-    const receipts = await receiptSnapshot(tx, i.userId, i.since?.rSeq ?? 0);
-    const members = new Map<string, Row[]>();
-    for (
-      const row of await tx.query(
-        `SELECT m.room,m.user,m.membership,m.seq FROM memberships m
+        i.since?.nSeq ?? 0,
+      );
+      const receipts = await receiptSnapshot(tx, i.userId, i.since?.rSeq ?? 0);
+      const members = new Map<string, Row[]>();
+      for (
+        const row of await tx.query(
+          `SELECT m.room,m.user,m.membership,m.seq FROM memberships m
       WHERE m.membership IN ('join','invite') AND EXISTS (
         SELECT 1 FROM memberships mine WHERE mine.user=? AND mine.room=m.room AND mine.membership='join'
       ) ORDER BY m.room,CASE m.membership WHEN 'join' THEN 0 ELSE 1 END,m.user`,
+          [i.userId],
+        )
+      ) {
+        const room = String(row.room);
+        if (!members.has(room)) members.set(room, []);
+        members.get(room)!.push(row);
+      }
+      const oob = await tx.query(
+        `SELECT * FROM prejoin_memberships p WHERE user_id=? AND ${
+          visiblePrejoin('p')
+        } ORDER BY seq`,
         [i.userId],
-      )
-    ) {
-      const room = String(row.room);
-      if (!members.has(room)) members.set(room, []);
-      members.get(room)!.push(row);
-    }
-    const oob = await tx.query(
-      `SELECT * FROM prejoin_memberships p WHERE user_id=? AND ${
-        visiblePrejoin('p')
-      } ORDER BY seq`,
-      [i.userId],
-    );
-    return {
-      counters,
-      memberships,
-      changed,
-      purgeable,
-      notifications,
-      receipts,
-      members,
-      oob,
-      presence,
-    };
-  });
-  publishPresence(app.server, snapshot.presence);
+      );
+      return {
+        counters,
+        memberships,
+        changed,
+        purgeable,
+        notifications,
+        receipts,
+        members,
+        oob,
+        presence,
+      };
+    },
+    i.signal,
+  );
   const accountSnapshot = await app.tenant.tx(
     (tx) =>
       captureAccountData(tx, lp, app.tenant.serverName, i.since?.aSeq ?? null),
@@ -479,14 +493,13 @@ async function assembleSyncView(
   };
   const delivery = device === null
     ? { events: [], token: now, pools: { counts: {}, unused: [] } }
-    : await app.tenant.tx(async (tx) => {
-      const pools = await tx.e2ee.status(device);
-      const delivered = await tx.toDevice.deliver(device, {
-        ...now,
-        kSeq: pools.seq,
-      }, config().e2ee);
-      return { ...delivered, pools };
-    }, { signal: i.signal });
+    : await deliverClassicSync(
+      app.tenant,
+      device,
+      now,
+      config().e2ee,
+      i.signal,
+    );
   const nextBatch = encodeStreamToken(delivery.token);
   const roomAccountData = accountSnapshot.rooms;
   const memberships = snapshot.memberships;

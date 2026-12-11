@@ -89,6 +89,7 @@ export class Conn {
   private readonly pending = new Set<Promise<unknown>>();
   private failures?: Map<unknown, number>;
   private writeVersion = 0;
+  private writeRequested = false;
 
   constructor(
     private readonly ffi: Turso,
@@ -99,6 +100,7 @@ export class Conn {
       values: readonly Value[],
     ) => void | Promise<void> = () => {},
     private readonly writeFailed?: (error: unknown) => void,
+    private readonly managedScratch = false,
   ) {}
 
   /** Retain a dependency for this attempt's actual native commit. */
@@ -116,10 +118,21 @@ export class Conn {
 
   query(sql: string, values: readonly Value[] = []): Promise<Row[]> {
     this.check();
-    const query = () => this.ffi.query(this.handle, sql, values);
     return this.track(
-      isReadQuery(sql) ? query() : this.write(sql, values, query),
+      isReadQuery(sql)
+        ? this.ffi.query(this.handle, sql, values, this.readScratchAdmitted())
+        : this.write(
+          sql,
+          values,
+          () => this.ffi.query(this.handle, sql, values),
+        ),
     );
+  }
+
+  // This allowance belongs to native read calls issued before the attempt
+  // asks for its first write. No allowance survives the Conn's lifetime.
+  private readScratchAdmitted(): boolean {
+    return this.managedScratch && !this.writeRequested;
   }
 
   /** Successful affected-row writes in this attempt, not global database work.
@@ -188,6 +201,7 @@ export class Conn {
     values: readonly Value[],
     run: () => Promise<T>,
   ): Promise<T> {
+    this.writeRequested = true;
     const admitted = this.beginWrite(sql, values);
     const result = admitted ? admitted.then(run) : run();
     return this.writeFailed
@@ -869,6 +883,7 @@ export class Db {
           const bytes = shortfall(error, lease);
           if (bytes !== undefined) refused = new DeferNativeWrite(bytes);
         },
+        this.scratchOwner !== undefined && grant === undefined,
       );
       try {
         options.signal?.throwIfAborted();

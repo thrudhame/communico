@@ -5,6 +5,7 @@ import { settleDeferredRestoreResult } from '#engine/facade/deferred-results.ts'
 import { domainOf } from '#engine/ids.ts';
 import type { Conn, Database as Db } from '#engine/store/db.ts';
 import type { Row } from '#engine/store/ffi.ts';
+import { StoragePressureError } from '#engine/store/pressure.ts';
 import { integerParameter, invalidParameter } from '#engine/operation.ts';
 import { readPublicationIdentity } from '#engine/facade/ownership.ts';
 import { eventStreamTx } from '#engine/server/stream.ts';
@@ -429,6 +430,7 @@ export async function withPresenceSync<T>(
   presence: string | undefined,
   device: PresenceDevice | undefined,
   run: () => Promise<T>,
+  mode: 'required' | 'committed-on-pressure' = 'required',
 ): Promise<T> {
   if (presence === undefined) return await run();
   if (!['online', 'offline', 'unavailable'].includes(presence)) {
@@ -439,29 +441,48 @@ export async function withPresenceSync<T>(
   syncingDevices.set(server, syncing);
   syncing.set(key, (syncing.get(key) ?? 0) + 1);
   try {
-    await setPresenceValue(server, userId, presence, device);
+    await recordSyncPresence(
+      () => setPresenceValue(server, userId, presence, device),
+      mode,
+    );
     return await run();
   } finally {
     try {
-      await server.tx(async (tx) => {
-        const source = await localPresenceIdentity(tx);
-        await tx.execute(
-          'UPDATE presence_observations SET last_sync_ms=MAX(last_sync_ms,?) WHERE user_id=? AND node=? AND incarnation=? AND device_id=? AND generation=?',
-          [
-            Date.now(),
-            userId,
-            source.node,
-            source.incarnation,
-            device?.deviceId ?? '',
-            device?.generation ?? 0,
-          ],
-        );
-      });
+      await recordSyncPresence(() =>
+        server.tx(async (tx) => {
+          const source = await localPresenceIdentity(tx);
+          await tx.execute(
+            'UPDATE presence_observations SET last_sync_ms=MAX(last_sync_ms,?) WHERE user_id=? AND node=? AND incarnation=? AND device_id=? AND generation=?',
+            [
+              Date.now(),
+              userId,
+              source.node,
+              source.incarnation,
+              device?.deviceId ?? '',
+              device?.generation ?? 0,
+            ],
+          );
+        }), mode);
     } finally {
       const count = (syncing.get(key) ?? 1) - 1;
       if (count) syncing.set(key, count);
       else syncing.delete(key);
       if (!syncing.size) syncingDevices.delete(server);
+    }
+  }
+}
+
+// Only tolerate refusal outside the owning transaction. Never publish a
+// partial observation/aggregate or skip the process-local lease cleanup.
+async function recordSyncPresence(
+  record: () => Promise<void>,
+  mode: 'required' | 'committed-on-pressure',
+) {
+  try {
+    await record();
+  } catch (error) {
+    if (mode === 'required' || !(error instanceof StoragePressureError)) {
+      throw error;
     }
   }
 }
@@ -749,11 +770,21 @@ export function publishPresenceChange(
 /** Capture the exact presence view in the sync owner's existing server
  * transaction, BEFORE it captures counters. Rendering cannot publish a lazy
  * expiry after next_batch or mix a newer presence row into an older cut. */
-export async function capturePresence(
+export function capturePresence(
   tx: Conn,
   userId: string,
   server?: Db,
   subjects?: readonly string[],
+) {
+  return capturePresenceRows(tx, userId, server, subjects);
+}
+
+async function capturePresenceRows(
+  tx: Conn,
+  userId: string,
+  server?: Db,
+  subjects?: readonly string[],
+  mode: 'normalize' | 'committed' = 'normalize',
 ) {
   const rows = new Map<string, PresenceRow>();
   const changes: { userId: string; row: PresenceRow }[] = [];
@@ -770,11 +801,56 @@ export async function capturePresence(
         'presence status unavailable',
       );
     }
+    if (mode === 'committed') {
+      const [row] = await tx.query('SELECT * FROM presence WHERE user_id=?', [
+        user,
+      ]);
+      const committed = presenceRow(row);
+      rows.set(
+        user,
+        statusReady ? committed : { ...committed, statusMsg: null },
+      );
+      continue;
+    }
     const value = await normalizePresence(tx, user, server, statusReady);
     rows.set(user, value.row);
     if (value.changed) changes.push({ userId: user, row: value.row });
   }
   return { rows, changes };
+}
+
+/** Classic sync may read the last committed projection. Recapture the entire
+ * view after rollback so audience, rows and stream head share one snapshot. */
+export async function captureClassicSyncPresence<T>(
+  server: Db,
+  userId: string,
+  select: (
+    tx: Conn,
+    capture: Awaited<ReturnType<typeof capturePresence>>,
+  ) => T | Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  async function capture(mode: 'normalize' | 'committed') {
+    return await server.tx(async (tx) => {
+      const presence = await capturePresenceRows(
+        tx,
+        userId,
+        server,
+        undefined,
+        mode,
+      );
+      return { presence, value: await select(tx, presence) };
+    }, { readOnly: mode === 'committed' ? true : undefined, signal });
+  }
+  let snapshot;
+  try {
+    snapshot = await capture('normalize');
+  } catch (error) {
+    if (!(error instanceof StoragePressureError)) throw error;
+    snapshot = await capture('committed');
+  }
+  publishPresence(server, snapshot.presence);
+  return snapshot.value;
 }
 
 /** Call only after the capturing transaction commits. A rollback publishes no

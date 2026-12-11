@@ -246,7 +246,13 @@ Deno.test('empty retained owner-control cut releases local admission across reop
     await journal.receive(
       'home',
       retainedPage.records,
-      stageOwnerControlHead(retainedPage.records, retainedPage.head, true),
+      {
+        stage: stageOwnerControlHead(
+          retainedPage.records,
+          retainedPage.head,
+          true,
+        ),
+      },
     );
     const owner = await f.owner();
     assert(await owner.apply(journal, ordinary));

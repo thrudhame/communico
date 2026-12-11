@@ -218,8 +218,9 @@ export async function startHomeLinks(
     settings.nodes,
     settings.outbound as 'direct' | 'facade',
     (envelope) => dispatchBatch(app.server, app.tenant.signer(), envelope),
-    () => {
-      for (const worker of workers.values()) worker.wake();
+    function wakeEgress(_peer, streams) {
+      // Both egress records are from the frozen route's one pairing.
+      workers.get(streams[0].incarnation)?.wake(streams);
     },
     (pairing) => clients.get(pairing)?.egressNeverGranted === true,
     prepareDeviceReset,
@@ -398,7 +399,7 @@ export async function startHomeLinks(
           ? (records) => roaming.verify(id, records)
           : undefined,
         publishRoaming: settings.phase === 'f2'
-          ? () => roaming.publish(id)
+          ? (changed) => roaming.publish(id, changed)
           : undefined,
         apply: (stream) =>
           stream.stream.startsWith('ingress:')
@@ -507,7 +508,7 @@ export async function startHomeLinks(
       peer: node,
       pairing: id,
       version: settings.phase === 'f2' ? 2 : 1,
-      changed: () => workers.get(id)?.wake(),
+      changed: (streams) => workers.get(id)?.wake(streams),
       failed: (error) => failed(node, error),
     });
     exports.set(id, rooms);
@@ -517,7 +518,7 @@ export async function startHomeLinks(
       tenant: app.tenant,
       peer: node,
       pairing: id,
-      changed: () => workers.get(id)?.wake(),
+      changed: (streams) => workers.get(id)?.wake(streams),
       failed: (error) => failed(node, error),
     });
     publicExports.set(id, users);
@@ -528,7 +529,7 @@ export async function startHomeLinks(
       peer: node,
       pairing: id,
       version: settings.phase === 'f2' ? 2 : 1,
-      changed: () => workers.get(id)?.wake(),
+      changed: (streams) => workers.get(id)?.wake(streams),
       failed: (error) => failed(node, error),
     });
     directoryExports.set(id, directory);
@@ -542,7 +543,7 @@ export async function startHomeLinks(
           pollseconds: settings.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
           emit: async (localpart) => {
-            await exportAccountAuth(
+            const auth = await exportAccountAuth(
               app.store,
               app.tenant,
               pairings,
@@ -552,11 +553,11 @@ export async function startHomeLinks(
             );
             // Negotiate the domain reader without holding account auth or keys.
             const reader = client.domainReaderVersion;
-            if (reader !== undefined) {
-              await domains.bootstrap(localpart, id, reader);
-            }
+            return reader === undefined
+              ? [auth]
+              : [auth, ...await domains.bootstrap(localpart, id, reader)];
           },
-          changed: () => workers.get(id)?.wake(),
+          changed: (streams) => workers.get(id)?.wake(streams),
           failed: (error) => failed(node, error),
         }),
       );
@@ -570,10 +571,14 @@ export async function startHomeLinks(
           pollseconds: settings.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
           emit: async (localpart) => {
-            await devices.exportChanges(localpart, id, client.deviceFallback);
-            return await devices.bootstrap(localpart, id);
+            const records = await devices.exportChanges(
+              localpart,
+              id,
+              client.deviceFallback,
+            );
+            return [...records, ...await devices.bootstrap(localpart, id)];
           },
-          changed: () => workers.get(id)?.wake(),
+          changed: (streams) => workers.get(id)?.wake(streams),
           failed: (error) => failed(node, error),
         }),
       );
@@ -586,7 +591,7 @@ export async function startHomeLinks(
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
           emit: (localpart) =>
             toDevice.export(localpart, id, client.retainedReplay),
-          changed: () => workers.get(id)?.wake(),
+          changed: (streams) => workers.get(id)?.wake(streams),
           failed: (error) => failed(node, error),
         }),
       );
@@ -598,13 +603,13 @@ export async function startHomeLinks(
           tenant: app.tenant,
           pollseconds: settings.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
-          emit: (localpart) => memberships.bootstrap(localpart, id),
-          // A successful empty bootstrap is also a directory dependency. Wake its
-          // retry independently of whether a membership journal record was added.
-          changed: () => {
+          emit: async function exportMembership(localpart) {
+            const records = await memberships.bootstrap(localpart, id);
+            // Directory completeness also depends on the durable empty inventory.
             directoryExports.get(id)?.wake();
-            workers.get(id)?.wake();
+            return records;
           },
+          changed: (streams) => workers.get(id)?.wake(streams),
           failed: (error) => failed(node, error),
         }),
       );

@@ -9,6 +9,7 @@ import {
 } from '#engine/facade/accounts.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { DeviceOperations } from '#engine/facade/devices.ts';
+import { notifyExportChange } from '#engine/facade/export-wakes.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import {
   exportOwnerControl,
@@ -21,11 +22,14 @@ import {
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
   LinkError,
+  type Stream,
 } from '#engine/facade/protocol.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { projectTenant } from '#engine/server/project-tenant.ts';
 import { withProjectionLock } from '#engine/server/project.ts';
+import { Capacity } from '#engine/store/capacity.ts';
 import { openStore } from '#engine/store/index.ts';
+import { StoragePressureError } from '#engine/store/pressure.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import {
   type AccountAuth,
@@ -33,6 +37,7 @@ import {
   requireAccountAuth,
 } from '#engine/tenant/account-auth.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { withAccountAuthClock } from '#engine/tenant/auth-clock.ts';
 import {
   deactivateUser,
   loginUser,
@@ -221,8 +226,18 @@ Deno.test('auth publication migration upgrades tenant27 without inventing a publ
   }
 });
 
-async function fixture(installOwner = true) {
+async function fixture(installOwner = true, controlledCapacity = false) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-account-auth-' });
+  const capacity = controlledCapacity
+    ? new Capacity([`${dir}/edge`])
+    : undefined;
+  let refusal: Error | undefined;
+  if (capacity) {
+    const reserve = capacity.tryReserveNative.bind(capacity);
+    capacity.tryReserveNative = function (path, creates, bytes) {
+      return refusal ? Promise.reject(refusal) : reserve(path, creates, bytes);
+    };
+  }
   const open = (name: string) =>
     openStore({
       dir: dir + '/' + name,
@@ -230,7 +245,10 @@ async function fixture(installOwner = true) {
       checkpointlogbytes: 65536,
       maxopenfiles: 8,
       idleseconds: 300,
-    }, { schemas: { server: serverSchema, tenant: tenantSchema } });
+    }, {
+      schemas: { server: serverSchema, tenant: tenantSchema },
+      capacityOwner: name === 'edge' ? capacity : undefined,
+    });
   const home = await open('home'), edge = await open('edge');
   const ht = await openTenant(home, 'logical.test', { create: true });
   await registerUser(ht, {
@@ -290,6 +308,9 @@ async function fixture(installOwner = true) {
   const emit = (credentials = true) =>
     exportAccountAuth(home, ht, hp, bundle.id, 'alice', credentials);
   return {
+    refuseWrites(error?: Error) {
+      refusal = error;
+    },
     open,
     home,
     edge,
@@ -643,6 +664,128 @@ Deno.test('local auth clock observations cannot abort an imported authority comm
   } finally {
     release.resolve();
     await importing?.catch(() => {});
+    await f.close();
+  }
+});
+
+Deno.test('auth clock retries only a refused optional transaction', async () => {
+  const events: string[] = [];
+  const pressure = new StoragePressureError();
+  const result = await withAccountAuthClock(function lookup(attempt) {
+    events.push(attempt.persist ? 'write attempt' : 'read attempt');
+    attempt.settled = (persisted) => events.push(`persisted: ${persisted}`);
+    return attempt.persist
+      ? Promise.reject(pressure)
+      : Promise.resolve('authorized');
+  });
+  assertEquals(result, 'authorized');
+  assertEquals(events, [
+    'write attempt',
+    'persisted: false',
+    'read attempt',
+    'persisted: false',
+  ]);
+
+  let attempts = 0;
+  assertEquals(
+    await assertRejects(() =>
+      withAccountAuthClock(function revoke(attempt) {
+        attempts++;
+        attempt.settled = () => events.push('unexpected observation');
+        attempt.required = true;
+        return Promise.reject(pressure);
+      })
+    ),
+    pressure,
+  );
+  assertEquals(attempts, 1);
+  assertEquals(events.length, 4);
+});
+
+Deno.test('facade auth under pressure retains the observed clock and requires predecessor revocation', async () => {
+  const f = await fixture(true, true);
+  const clock = Date.now;
+  try {
+    const record = await f.emit();
+    await f.journal.receive('home', [record]);
+    await f.receiver.apply(f.journal, record);
+    const { tenant } = await f.guarded({
+      replicatecredentials: true,
+      allowstaleauth: true,
+      authmaxstalehours: 0,
+    });
+    const retained = await loginUser(tenant, {
+      localpart: 'alice',
+      password: 'pw',
+      deviceId: 'retained',
+      refresh: false,
+    });
+    const original = await loginUser(tenant, {
+      localpart: 'alice',
+      password: 'pw',
+      deviceId: 'rotation',
+      refresh: true,
+    });
+    const replacement = await consumeRefreshToken(
+      tenant,
+      original.refreshToken!,
+    );
+    const db = await f.edge.tenant('logical.test');
+    const counter = async () =>
+      Number(
+        (await db.query(
+          'SELECT value FROM counters WHERE name=?',
+          ['account_auth_checked:alice'],
+        ))[0].value,
+      );
+    const before = await counter();
+    const advanced = Math.max(before, clock()) + 100;
+    Date.now = () => advanced;
+    f.refuseWrites(new Error('not storage pressure'));
+    await assertRejects(
+      () => lookupToken(tenant, retained.accessToken),
+      Error,
+      'not storage pressure',
+    );
+    f.refuseWrites(new StoragePressureError());
+    assertEquals(
+      (await lookupToken(tenant, retained.accessToken))?.device_id,
+      'retained',
+    );
+    assertEquals(await counter(), before);
+    Date.now = () => advanced - 1;
+    await assertRejects(
+      () => lookupToken(tenant, retained.accessToken),
+      MatrixError,
+      'authentication snapshot unavailable',
+    );
+    Date.now = () => advanced;
+    await assertRejects(
+      () => lookupToken(tenant, replacement.accessToken),
+      StoragePressureError,
+    );
+    await assertRejects(
+      () => consumeRefreshToken(tenant, original.refreshToken!),
+      StoragePressureError,
+    );
+    assertEquals(await counter(), before);
+    f.refuseWrites();
+    assertEquals(
+      (await lookupToken(tenant, replacement.accessToken))?.device_id,
+      'rotation',
+    );
+    assertEquals(
+      await counter(),
+      advanced,
+      'persist the observed floor even at equal time',
+    );
+    const revoked = await assertRejects(
+      () => consumeRefreshToken(tenant, original.refreshToken!),
+      MatrixError,
+    );
+    assertEquals([revoked.status, revoked.errcode], [401, 'M_UNKNOWN_TOKEN']);
+  } finally {
+    Date.now = clock;
     await f.close();
   }
 });
@@ -2750,6 +2893,7 @@ Deno.test('account export drains independent users fairly and shutdown waits for
       emitted.push(user);
       if (user === 'alice') await hold.promise;
       else other.resolve();
+      return [];
     },
     changed: () => {},
     failed: (error) => errors.push(error),
@@ -2767,6 +2911,80 @@ Deno.test('account export drains independent users fairly and shutdown waits for
   } finally {
     hold.resolve();
     await worker.close();
+    await f.close();
+  }
+});
+
+Deno.test('account export does not signal when a scan emits no records', async function testEmptyAccountExport() {
+  const f = await fixture();
+  const emitted = Promise.withResolvers<void>();
+  const events: string[] = [];
+  const worker = startAccountExports({
+    store: f.home,
+    tenant: f.ht,
+    pollseconds: 60,
+    users: () => Promise.resolve(['alice']),
+    emit: function emitNothing() {
+      events.push('emit');
+      emitted.resolve();
+      return Promise.resolve([]);
+    },
+    changed: function recordWake() {
+      events.push('wake');
+    },
+    failed: function recordFailure() {
+      events.push('failure');
+    },
+  });
+  try {
+    await bounded(emitted.promise);
+    await worker.close();
+    assertEquals(events, ['emit']);
+  } finally {
+    await worker.close();
+    await f.close();
+  }
+});
+
+Deno.test('link export wakes only the deduplicated streams that appended records', async function testFreshExportWake() {
+  const f = await fixture();
+  const wakes: (readonly Stream[])[] = [];
+  function countWake(streams: readonly Stream[]) {
+    wakes.push(streams);
+  }
+  try {
+    const journal = new Journal(await f.home.server(), LINK_SUPPORTED);
+    const source = { source: 'home', incarnation: f.bundle.id };
+    const input = {
+      ...source,
+      stream: 'control',
+      type: 'control',
+      version: 1,
+      operationId: 'one',
+      payload: null,
+    };
+    const first = await journal.append('edge', input);
+    const replay = await journal.append('edge', input);
+    assertEquals(replay, first);
+    const second = await journal.append('edge', {
+      ...input,
+      operationId: 'two',
+    });
+    const other = await journal.append('edge', {
+      ...input,
+      stream: 'other',
+      operationId: 'three',
+    });
+    notifyExportChange(null, countWake);
+    notifyExportChange([], countWake);
+    notifyExportChange(replay, countWake);
+    assertEquals(wakes, []);
+    notifyExportChange([first, replay, second, other], countWake);
+    assertEquals(wakes, [[
+      { ...source, stream: 'control' },
+      { ...source, stream: 'other' },
+    ]]);
+  } finally {
     await f.close();
   }
 });

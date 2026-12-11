@@ -1834,21 +1834,26 @@ Deno.test('restore log: custody settlement removes only the exact archive fact',
             'retired',
             { ...envelope, body: '{}' },
           ),
-          false,
+          { settled: false },
         );
         assertEquals((await custodyCut(conn, 'replacement'))?.destinations, [
           'peer.test',
         ]);
-        assertEquals(
-          await publishCustodySettlement(
-            conn,
-            'edge',
-            'replacement',
-            'retired',
-            envelope,
-          ),
-          true,
+        const settlement = await publishCustodySettlement(
+          conn,
+          'edge',
+          'replacement',
+          'retired',
+          envelope,
         );
+        assertEquals(settlement.settled, true);
+        assertEquals(settlement.record?.stream, 'owner-control');
+        assertEquals(settlement.record?.incarnation, 'replacement');
+        assertEquals(settlement.record?.payload, {
+          kind: 'custody-settled',
+          retired: 'retired',
+          destination: 'peer.test',
+        });
         assertEquals((await custodyCut(conn, 'replacement'))?.destinations, []);
       });
     } finally {

@@ -25,8 +25,10 @@ import { openRoom } from '#engine/room/index.ts';
 import { exportReplicaRoom, type ReplicaRoom } from '#engine/room/replica.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { appendRecord } from './journal.ts';
+import { notifyExportChange } from './export-wakes.ts';
 import type { NodeIdentity } from './identity.ts';
 import type { Pairings } from './pairing.ts';
+import type { Stream } from './protocol.ts';
 import { PermanentEduRefusal } from '#engine/federation/edus.ts';
 import { eduEnvelope } from '#engine/federation/peer-json.ts';
 import { decodeToDevice } from '#engine/federation/todevice.ts';
@@ -218,7 +220,7 @@ export class Mailbox {
         phase: 'f1' | 'f2',
         receivedMs: number,
       ): Promise<unknown>;
-      changed(): void;
+      changed(streams: readonly Stream[]): void;
     },
   ) {}
 
@@ -535,7 +537,7 @@ export class Mailbox {
       edus: tail,
       response,
     };
-    await this.db.tx(async (conn) => {
+    const appended = await this.db.tx(async (conn) => {
       await checkBinding(conn, entry);
       const record = await appendRecord(conn, 'home', {
         source: entry.source,
@@ -554,8 +556,9 @@ export class Mailbox {
         'UPDATE facade_ingress SET response_json=?,record_sequence=?,record_hash=? WHERE origin=? AND txn_id=? AND response_json IS NULL',
         [canonicalJson(response), record.sequence, record.hash, origin, txnId],
       );
+      return record;
     });
-    this.options.changed();
+    notifyExportChange(appended, this.options.changed);
     return response;
   }
 }

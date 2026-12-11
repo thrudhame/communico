@@ -1298,7 +1298,7 @@ Deno.test('imported key news: receiver invalidation does not wake source authori
       emit: () => {
         captures++;
         initial.resolve();
-        return Promise.resolve();
+        return Promise.resolve([]);
       },
       changed: () => {},
       failed: (error) => {

@@ -35,6 +35,7 @@ import {
   recordHash,
   RETAINED_INGRESS_CAPABILITY,
   RETAINED_REPLAY_READERS,
+  type Stream,
 } from '#engine/facade/protocol.ts';
 import { LinkClient, startLinkTransport } from '#engine/facade/transport.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -594,8 +595,8 @@ Deno.test('authenticated HTTP journal exchanges durable records and exact result
   }
 });
 
-Deno.test('journal result polling is read-only and does not echo another reconciliation notice', async () => {
-  const f = await fixture();
+Deno.test('journal result polling and receipt replay do not echo another reconciliation notice', async function testReceiptWake() {
+  const f = await fixture(LINK_SUPPORTED);
   try {
     const bundle = await f.create();
     await f.fp.accept(bundle);
@@ -604,7 +605,7 @@ Deno.test('journal result polling is read-only and does not echo another reconci
     const stream = {
       source: 'home',
       incarnation: bundle.id,
-      stream: 'control',
+      stream: 'owner-control',
     };
     const before = f.changes;
     const initial = await client.push(stream, [], EMPTY_CUT);
@@ -612,7 +613,7 @@ Deno.test('journal result polling is read-only and does not echo another reconci
     assertEquals(f.changes, before);
     const record = await f.hj.append('edge_a', {
       ...stream,
-      type: 'control',
+      type: 'owner-control',
       version: 1,
       operationId: 'notice-boundary',
       payload: { revision: 1 },
@@ -620,16 +621,26 @@ Deno.test('journal result polling is read-only and does not echo another reconci
     const cut = { sequence: record.sequence, hash: record.hash };
     await client.push(stream, [record], EMPTY_CUT);
     assertEquals(f.changes, before + 1);
+    const db = await f.facade().server();
+    assertEquals(
+      await db.query(
+        'SELECT sequence,hash FROM facade_egress_control_heads WHERE pairing=?',
+        [bundle.id],
+      ),
+      [cut],
+    );
     await f.fj.complete('home', stream, cut, { applied: true });
     const ready = await client.push(stream, [], EMPTY_CUT);
     assertEquals(ready.applied, cut);
     assertEquals(ready.results.length, 1);
     assertEquals(f.changes, before + 1);
-    // A lost receipt may replay a nonempty page and still wake its apply owner.
-    await client.push(stream, [record], cut);
-    assertEquals(f.changes, before + 2);
+    // A lost receipt can replay a nonempty page without adding journal work.
+    const replay = await client.push(stream, [record], cut);
+    assertEquals(replay.received, cut);
+    assertEquals(replay.applied, cut);
+    assertEquals(f.changes, before + 1);
     await client.push(stream, [], cut);
-    assertEquals(f.changes, before + 2);
+    assertEquals(f.changes, before + 1);
   } finally {
     await f.close();
   }
@@ -1546,7 +1557,7 @@ Deno.test('re-enrollment exposes only active home streams while retaining retire
       const abort = new AbortController();
       const notices = client.notices(mode, abort.signal);
       try {
-        assertEquals((await notices.next()).value, []);
+        assertEquals((await notices.next()).value, { heads: [] });
       } finally {
         abort.abort();
         await notices.return(undefined).catch(() => {});
@@ -2338,6 +2349,107 @@ Deno.test('reconciliation preserves an outgoing wake received during an in-fligh
   } finally {
     release.resolve();
     await reconciler?.drain();
+    await f.close();
+  }
+});
+
+Deno.test('wire notice drives only the changed stream, with all streams for an unscoped wake', async function testScopedReconcile() {
+  const f = await fixture();
+  const applied: string[] = [];
+  const passes: string[] = [];
+  const failures: unknown[] = [];
+  const subscribed = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const changedApplied = Promise.withResolvers<void>();
+  const otherApplied = Promise.withResolvers<void>();
+  let worker: ReturnType<typeof startHomeLinkWorker> | undefined;
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const notices = client.notices.bind(client);
+    const pull = client.pull.bind(client);
+    const streams = f.hj.streams.bind(f.hj);
+    let startupScans = 0;
+    client.notices = async function* receiveWireNotices(mode, signal) {
+      let initial = true;
+      for await (const notice of notices(mode, signal)) {
+        if (initial) {
+          initial = false;
+          subscribed.resolve();
+          // Startup already performs an all-stream scan. Exercise later notices.
+        } else yield notice;
+      }
+    };
+    client.pull = function countPass(stream, ...args) {
+      passes.push(stream.stream);
+      return pull(stream, ...args);
+    };
+    f.hj.streams = async function observeStartup(peer, direction) {
+      const result = await streams(peer, direction);
+      // Initial and subscription wakes both run before subsequent notices.
+      if (direction === 'in' && ++startupScans === 2) started.resolve();
+      return result;
+    };
+    worker = startHomeLinkWorker({
+      client,
+      journal: f.hj,
+      limits: { maxItems: 1, maxBytes: 1000 },
+      notify: 'sse',
+      pollseconds: 3600,
+      reconnectmaxseconds: 3600,
+      failed: (error) => failures.push(error),
+      apply: async function applyAndRecord(stream) {
+        const record = await f.hj.next(client.peer.node, stream);
+        if (!record) return false;
+        await f.hj.complete(client.peer.node, stream, record, record.payload);
+        applied.push(record.operationId);
+        if (record.operationId === 'changed') changedApplied.resolve();
+        if (record.operationId === 'other') otherApplied.resolve();
+        return true;
+      },
+    });
+    await testDeadline(Promise.all([subscribed.promise, started.promise]));
+    const edge = {
+      source: client.peer.node,
+      incarnation: client.peer.incarnation,
+      type: 'control',
+      version: 1,
+    };
+    const other = await f.fj.append('home', {
+      ...edge,
+      stream: 'a-other',
+      operationId: 'other',
+      payload: 'other',
+    });
+    const changed = await f.fj.append('home', {
+      ...edge,
+      stream: 'changed',
+      operationId: 'changed',
+      payload: 'changed',
+    });
+    const changedNotice: (streams: readonly Stream[]) => void = f.notices
+      .changed.bind(f.notices);
+    changedNotice([changed]);
+    await testDeadline(changedApplied.promise);
+    assertEquals(passes, ['changed']);
+    assertEquals(applied, ['changed']);
+    assertEquals(await f.hj.result(client.peer.node, 'in', changed, changed), {
+      result: 'changed',
+    });
+    assertEquals(
+      (await f.hj.heads(client.peer.node, 'in', other)).received,
+      EMPTY_CUT,
+    );
+
+    f.notices.changed();
+    await testDeadline(otherApplied.promise);
+    assertEquals(passes, ['changed', 'a-other']);
+    assertEquals(applied, ['changed', 'other']);
+    assertEquals(failures, []);
+  } finally {
+    await worker?.close();
     await f.close();
   }
 });

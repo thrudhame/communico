@@ -4,6 +4,10 @@ import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
+import type {
+  AccountAuthClock,
+  AuthClockAttempt,
+} from '#engine/tenant/auth-clock.ts';
 import { nextCounter } from '#engine/tenant/accountdata.ts';
 import {
   clearCredential,
@@ -357,6 +361,8 @@ export async function requireAccountAuth(
   reconciled: boolean,
   credentials: boolean,
   now = Date.now(),
+  observer?: AccountAuthClock,
+  attempt?: AuthClockAttempt,
 ): Promise<void> {
   const [row] = await conn.query(
     'SELECT * FROM account_auth_snapshots WHERE localpart=?',
@@ -379,14 +385,20 @@ export async function requireAccountAuth(
   const [clock] = await conn.query('SELECT value FROM counters WHERE name=?', [
     clockName,
   ]);
-  const checked = Math.max(Number(row.checked_ms), Number(clock?.value ?? 0));
+  const persisted = Math.max(Number(row.checked_ms), Number(clock?.value ?? 0));
+  const checked = Math.max(persisted, observer?.floor(localpart) ?? 0);
   if (
     (!settings.allowstaleauth && !reconciled) || now < checked ||
     now < Number(row.captured_ms) ||
     (settings.authmaxstalehours > 0 &&
       now - Number(row.captured_ms) > settings.authmaxstalehours * 3600000)
   ) authUnavailable();
-  if (now > checked) {
+  if (now > persisted) {
+    if (observer && attempt) {
+      attempt.settled = (persisted) =>
+        observer.settled(localpart, now, persisted);
+    }
+    if (attempt?.persist === false) return;
     await conn.execute(
       'INSERT INTO counters(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=MAX(counters.value,excluded.value)',
       [clockName, now],
