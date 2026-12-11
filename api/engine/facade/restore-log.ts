@@ -415,3 +415,14 @@ CREATE TABLE facade_restore_bindings(
   old_binding TEXT NOT NULL
 );
 `;
+
+export const RESTORE_INHERITED_BINDINGS_SQL = `
+CREATE TABLE facade_restore_inherited_bindings(
+  replacement TEXT NOT NULL,
+  archive TEXT NOT NULL,
+  retired TEXT NOT NULL,
+  old_binding TEXT NOT NULL,
+  PRIMARY KEY(replacement,archive),
+  UNIQUE(replacement,retired)
+);
+`;

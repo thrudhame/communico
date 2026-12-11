@@ -30,7 +30,11 @@ import {
   verifyRestoreBundle,
 } from './restore.ts';
 import { inventoryArchivePrefix } from './work.ts';
-import { verifiedArchivePayloads } from './archive-payloads.ts';
+import {
+  ARCHIVE_MANIFEST,
+  verifiedArchivePayloads,
+  verifyInheritedArchiveFiles,
+} from './archive-payloads.ts';
 
 const schemas = {
   room: roomSchema,
@@ -58,7 +62,7 @@ export async function prepareFacadeLogRestore(
   ) {
     throw new Error('restore requires the same logical facade server');
   }
-  const manifestFile = await describePayload(source.root, 'manifest.json');
+  const manifestFile = await describePayload(source.root, ARCHIVE_MANIFEST);
   const archiveDigest = manifestFile.sha256;
   const path = resolve(config.store.dir), media = resolve(config.media.root);
   return await withRestoreTarget(
@@ -72,11 +76,12 @@ export async function prepareFacadeLogRestore(
       });
       let report: RestoreReport;
       try {
-        const { audit, files, archivedStore } = await auditFacadeArchive(
-          source,
-          settings,
-          unpack,
-        );
+        const { audit, files, archivedStore, inherited } =
+          await auditFacadeArchive(
+            source,
+            settings,
+            unpack,
+          );
         const { log, entries } = await inspectSnapshot(
           config.store,
           archivedStore,
@@ -91,29 +96,23 @@ export async function prepareFacadeLogRestore(
               audit.tenants,
             ),
         );
-        const byArchive = new Map<
-          string,
-          Map<string, { path: string; size: number; sha256: string }>
-        >();
+        const byArchive = new Map(
+          [...inherited].map(([archive, { files }]) => [archive, files]),
+        );
         byArchive.set(
           archiveDigest,
-          new Map(manifest.payloads.map((file) => [file.path, file])),
+          new Map(
+            [...manifest.payloads, manifestFile].map((
+              file,
+            ) => [file.path, file]),
+          ),
         );
-        for (const file of audit.archive) {
-          if (!byArchive.has(file.archive)) {
-            byArchive.set(
-              file.archive,
-              new Map(),
-            );
-          }
-          byArchive.get(file.archive)!.set(file.path, file);
-        }
         const retained = new Map<
           string,
           { archive: string; path: string; size: number; sha256: string }
         >();
         for (const { locator } of entries) {
-          for (const path of locator.files) {
+          for (const path of [...locator.files, ARCHIVE_MANIFEST]) {
             const key = JSON.stringify([locator.archive, path]);
             if (retained.has(key)) continue;
             const file = byArchive.get(locator.archive)?.get(path);
@@ -123,11 +122,11 @@ export async function prepareFacadeLogRestore(
               );
             }
             const digest = archiveBlobName(file.sha256);
-            const input = locator.archive === archiveDigest
-              ? path
-              : 'archive/' + digest;
+            const input = locator.archive !== archiveDigest
+              ? join(unpack, 'archive', digest)
+              : join(path === ARCHIVE_MANIFEST ? source.root : unpack, path);
             await stageArchiveBlob(
-              join(unpack, input),
+              input,
               join(target.archive!, digest),
               file,
             );
@@ -258,7 +257,12 @@ export async function auditFacadeArchive(
     )
   ) throw new Error('restore uploaded media inventory mismatch');
   verifiedArchivePayloads(manifest, audit.archive);
-  return { audit, files, archivedStore };
+  const inherited = await verifyInheritedArchiveFiles(
+    unpack,
+    manifest.serverName,
+    audit.archive,
+  );
+  return { audit, files, archivedStore, inherited };
 }
 
 export async function readFacadeArchiveBinding(

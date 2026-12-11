@@ -57,6 +57,7 @@ import {
   exportDirectoryReplica,
 } from '#engine/facade/directory.ts';
 import { exportRoomReplica, RoomReplicas } from '#engine/facade/replication.ts';
+import { readArchivedRoomInput } from '#engine/room/restore-work.ts';
 import { setRoomHooks } from '#engine/room/hooks.ts';
 import { serverRoomHooks } from '#engine/server/startup.ts';
 import {
@@ -6457,7 +6458,12 @@ Deno.test('restore log: scratch archive inspection is query-only', async () => {
   }
 });
 
-Deno.test('restore log: archive intake does not promote the old pairing or roots', async () => {
+Deno.test(
+  'restore log: archive intake does not promote the old pairing or roots',
+  archiveIntake,
+);
+
+async function archiveIntake(t: Deno.TestContext) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const base = loadedConfig();
   const serverName = 'restore-log.test';
@@ -6493,6 +6499,25 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
   };
   const bundle = join(root, 'backup');
   const homePin = 'a'.repeat(64), edgePin = 'b'.repeat(64);
+  async function freezeFixtureCustody(
+    store: Store,
+    pairing: string,
+    destination: string,
+  ) {
+    await (await store.server()).tx((conn) =>
+      conn.execute(
+        'INSERT INTO facade_egress(destination,txn_id,body,mode,pairing,fence) VALUES(?,?,?,?,?,?)',
+        [
+          destination,
+          'frozen',
+          encodeEnvelope(serverName, 1, [], []),
+          'facade',
+          pairing,
+          'fixture-fence',
+        ],
+      )
+    );
+  }
   let ownRoom: string;
   let oldPairing: string;
   try {
@@ -6503,7 +6528,10 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
     try {
       const edge = await openStore(settings.config.store, { schemas });
       try {
-        const homeTenant = await openTenant(home, serverName, { create: true });
+        const homeTenant = await openTenant(home, serverName, {
+          create: true,
+        });
+        await homeTenant.tx((tx) => tx.users.insert('alice', 'Alice'));
         const node = await initializeNode(
           await edge.server(),
           serverName,
@@ -6523,7 +6551,13 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
           node,
         );
         oldPairing = await enrollArchiveFixture(hp, fp, nodeId);
-        const facadeTenant = await enrolledTenant(edge, fp, serverName, nodeId);
+        await freezeFixtureCustody(edge, oldPairing, 'ancestor.test');
+        const facadeTenant = await enrolledTenant(
+          edge,
+          fp,
+          serverName,
+          nodeId,
+        );
         const creator = '@alice:' + serverName;
         ownRoom = (await createRoom(
           edge,
@@ -6554,11 +6588,15 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
     const { report } = await prepareFacadeLogRestore(bundle, target);
     const restored = await openStore(target.config.store, { schemas });
     const secondBundle = join(root, 'second-backup');
+    const mismatchedBundle = join(root, 'mismatched-backup');
     let originalRoomBytes: Uint8Array;
-    let entriesBefore;
+    let entriesBefore: Awaited<ReturnType<typeof restoredReplayEntries>>;
+    let intermediatePairing: string;
     try {
       assertEquals(
-        await (await restored.server()).query('SELECT id FROM facade_pairings'),
+        await (await restored.server()).query(
+          'SELECT id FROM facade_pairings',
+        ),
         [],
         'facade log intake must not promote the old pairing registry',
       );
@@ -6575,7 +6613,8 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
         await restoreLogIdentity(await restored.server()),
         report.facadeLog,
       );
-      const entries = await restoredReplayEntries(await restored.server());
+      const entries = (await restoredReplayEntries(await restored.server()))
+        .filter((entry) => entry.family === 'room');
       assertEquals(
         new Set(entries.map((entry) => entry.resource)),
         new Set([ownRoom]),
@@ -6586,7 +6625,8 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
       const [firstEntry] = entries;
       assertEquals(
         inventory.map((file) => file.path).sort(),
-        [firstEntry.locator.owner, 'store/server/data.db'].sort(),
+        [firstEntry.locator.owner, 'store/server/data.db', 'manifest.json']
+          .sort(),
       );
       const archiveRoot = restoreArchiveRoot(restored.directory);
       assertEquals((await Deno.stat(archiveRoot)).mode! & 0o777, 0o500);
@@ -6648,17 +6688,19 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
       }
       await assertRestoreReport(restored);
       const server = await restored.server();
-      const [first] = entries;
+      const [egress] = (await restoredReplayEntries(server)).filter((entry) =>
+        entry.family === 'egress'
+      );
       const result = {
         disposition: 'known',
-        receipt: { id: first.id },
+        receipt: { id: egress.id },
       } as const;
-      await server.tx((conn) => recordRestoreResult(conn, first, result));
-      await server.tx((conn) => recordRestoreResult(conn, first, result));
+      await server.tx((conn) => recordRestoreResult(conn, egress, result));
+      await server.tx((conn) => recordRestoreResult(conn, egress, result));
       await assertRejects(
         () =>
           server.tx((conn) =>
-            recordRestoreResult(conn, first, {
+            recordRestoreResult(conn, egress, {
               ...result,
               disposition: 'applied',
             })
@@ -6688,13 +6730,30 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
           edgePin,
           node,
         );
-        await enrollArchiveFixture(hp, fp, nodeId);
+        intermediatePairing = await enrollArchiveFixture(hp, fp, nodeId);
         await enrolledTenant(restored, fp, serverName, nodeId);
+        await freezeFixtureCustody(
+          restored,
+          intermediatePairing,
+          'immediate.test',
+        );
         await createBackup(restored, secondBundle, target);
         assertEquals(
           (await readManifest(secondBundle)).archive,
           inventory.map((file) => 'archive/' + file.sha256).sort(),
         );
+        const wrong = 'f'.repeat(64);
+        await server.tx(async function changeInheritedDigest(conn) {
+          await conn.execute(
+            'UPDATE facade_restore_archive_files SET archive=?',
+            [wrong],
+          );
+          await conn.execute(
+            "UPDATE facade_restore_entries SET locator_json=json_set(locator_json,'$.archive',?)",
+            [wrong],
+          );
+        });
+        await createBackup(restored, mismatchedBundle, target);
       } finally {
         await home.close();
       }
@@ -6702,7 +6761,10 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
       await restored.close();
     }
     assertEquals(await describePayload(bundle, 'manifest.json'), before);
-    await Deno.rename(bundle, join(root, 'archive-no-longer-at-original-path'));
+    await Deno.rename(
+      bundle,
+      join(root, 'archive-no-longer-at-original-path'),
+    );
     const next = {
       ...target,
       config: {
@@ -6715,8 +6777,21 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
     const repeated = await openStore(next.config.store, { schemas });
     try {
       const server = await repeated.server();
-      assertEquals(await restoredReplayEntries(server), entriesBefore);
-      const [first] = entriesBefore;
+      const repeatedEntries = await restoredReplayEntries(server);
+      assertEquals(
+        repeatedEntries.slice(0, entriesBefore.length),
+        entriesBefore,
+      );
+      assertEquals(
+        repeatedEntries.slice(entriesBefore.length).map((entry) =>
+          entry.resource
+        ),
+        ['immediate.test'],
+      );
+      const roomEntries = entriesBefore.filter((entry) =>
+        entry.family === 'room'
+      );
+      const [first] = roomEntries;
       const bytes = await loadArchiveFile(
         server,
         restoreArchiveRoot(repeated.directory),
@@ -6725,6 +6800,171 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
         (file) => file.readFile(),
       );
       assertEquals(new Uint8Array(bytes), originalRoomBytes);
+      const homeSettings: LoadedConfig = {
+        ...settings,
+        config: {
+          ...settings.config,
+          server: { ...settings.config.server, role: 'home' },
+          store: { ...settings.config.store, dir: join(root, 'home') },
+        },
+      };
+      const home = await openStore(homeSettings.config.store, { schemas });
+      try {
+        const ht = await openTenant(home, serverName);
+        const hp = new Pairings(
+          await home.server(),
+          ht.signer(),
+          ht.publicB64,
+          homePin,
+        );
+        await hp.revoke(intermediatePairing);
+        const node = await initializeNode(server, serverName, nodeId);
+        const fp = new Pairings(
+          server,
+          node.signer(),
+          node.publicKey,
+          edgePin,
+          node,
+        );
+        const replacement = await enrollArchiveFixture(hp, fp, nodeId);
+        await enrolledTenant(repeated, fp, serverName, nodeId);
+        const homeDB = await home.server();
+        await t.step(
+          'bind refuses a different inherited digest before installing custody',
+          async function inheritedDigestMismatch() {
+            await assertRejects(
+              () =>
+                bindReplacementArchive(
+                  mismatchedBundle,
+                  homeSettings,
+                  home,
+                  hp,
+                  intermediatePairing,
+                  replacement,
+                ),
+              Error,
+              'inherited archive manifest digest differs',
+            );
+            assertEquals(await custodyCut(homeDB, replacement), null);
+          },
+        );
+        await bindReplacementArchive(
+          secondBundle,
+          homeSettings,
+          home,
+          hp,
+          intermediatePairing,
+          replacement,
+        );
+        const cut = await custodyCut(homeDB, replacement);
+        assertEquals(cut?.retired, intermediatePairing);
+        assertEquals(cut?.destinations, ['immediate.test']);
+        assertEquals(cut?.archive.map((fact) => fact.destination), [
+          'immediate.test',
+        ]);
+        await t.step(
+          'inherited pending genesis replays at home',
+          async function inheritedGenesisReplay() {
+            const errors: string[] = [];
+            const replay = startRestoreReplay(server, {
+              store: next.config.store,
+              directory: repeated.directory,
+              requireScope: () => Promise.resolve(),
+              changed() {},
+              blocked(_entry, error) {
+                errors.push(String(error));
+              },
+            });
+            await replay.hello(await fp.captureReplicaBinding(), true);
+            assertEquals(errors, []);
+            const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+            const stream = {
+              source: nodeId,
+              incarnation: node.incarnation,
+              stream: 'room:' + ownRoom,
+            };
+            const out = new Journal(server, readers);
+            const incoming = new Journal(homeDB, readers);
+            const { records } = await out.page('home', 'out', stream, 0, {
+              maxBytes: 100_000,
+              maxItems: 10,
+            });
+            assertEquals(records.map((record) => record.operationId), [
+              RESTORE_OPERATION_PREFIX + first.id,
+            ]);
+            await exportOwnerControl(home, ht, hp, replacement);
+            await exportAccountAuth(
+              home,
+              ht,
+              hp,
+              replacement,
+              'alice',
+              false,
+            );
+            const receiver = new RoomReplicas(
+              home,
+              hp,
+              serverName,
+              productionKeyResolver(
+                homeVerificationKeys(homeDB, ht.signer(), ht.publicB64),
+              ),
+            );
+            await incoming.receive(nodeId, records);
+            assert(await receiver.apply(incoming, stream, replacement));
+            const result = await incoming.result(
+              nodeId,
+              'in',
+              stream,
+              records[0],
+            );
+            assertEquals(
+              (result?.result as ReplayResult)?.disposition,
+              'applied',
+            );
+            const room = await openRoom(home, ownRoom);
+            assertEquals(
+              (await room.tx((tx) => tx.events.getStatus(first.locator.key[0])))
+                ?.standing,
+              'accepted',
+            );
+          },
+        );
+        await t.step(
+          'home can read proof from the inherited archive',
+          async function inheritedArchiveProof() {
+            assert(report.facadeLog);
+            const original = await readBoundArchiveOwner(
+              homeSettings.config.store,
+              home,
+              replacement,
+              serverName,
+              {
+                archive: first.locator.archive,
+                retired: oldPairing,
+                oldBinding: report.facadeLog.oldBinding,
+              },
+              {
+                kind: 'rooms',
+                id: ownRoom,
+                path: first.locator.owner.slice(6),
+              },
+              (db) =>
+                readArchivedRoomInput(
+                  db,
+                  roomEntries.map((entry) => entry.locator.key[0]),
+                ),
+            );
+            assertEquals(
+              original?.bytes.map((bytes) =>
+                createHash('sha256').update(bytes).digest('hex')
+              ),
+              roomEntries.map((entry) => entry.digest),
+            );
+          },
+        );
+      } finally {
+        await home.close();
+      }
     } finally {
       await repeated.close();
     }
@@ -6732,7 +6972,7 @@ Deno.test('restore log: archive intake does not promote the old pairing or roots
     await unlockFixtureArchiveRoots(root);
     await Deno.remove(root, { recursive: true });
   }
-});
+}
 
 async function unlockFixtureArchiveRoots(
   root: string,

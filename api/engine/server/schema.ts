@@ -31,6 +31,7 @@ import {
 import { RECOVERY_SQL } from '#engine/server/recovery.ts';
 import {
   RESTORE_BINDINGS_SQL,
+  RESTORE_INHERITED_BINDINGS_SQL,
   RESTORE_LOG_SQL,
 } from '#engine/facade/restore-log.ts';
 import {
@@ -620,7 +621,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 78,
+  version: 79,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -660,6 +661,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(EGRESS_CONTROL_HEAD_SQL);
     await db.exec(RESTORE_EDU_COVERAGE_SQL);
     await db.exec(RESTORE_BINDINGS_SQL);
+    await db.exec(RESTORE_INHERITED_BINDINGS_SQL);
     await db.exec(DEFERRED_RESULTS_SQL);
     await db.exec(FACADE_KEY_RETIREMENT_SQL);
     await db.exec(FACADE_KEY_ROSTER_SQL);
@@ -826,5 +828,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     76: (conn) => conn.exec(DEFERRED_RESULTS_SQL),
     77: (conn) =>
       conn.exec(EGRESS_CUSTODY_PUBLICATION_SQL + EGRESS_CONTROL_HEAD_SQL),
+    78: (conn) => conn.exec(RESTORE_INHERITED_BINDINGS_SQL),
   },
 };

@@ -132,6 +132,22 @@ const serverFile: SnapshotFile = {
   path: 'server/data.db',
 };
 
+async function readSourceBinding(
+  db: CapturedQuery,
+  identity: LogIdentity,
+  entry: StoredReplayEntry,
+  binding: SelectedBinding,
+) {
+  const original = await archivedFacadeBinding(db, binding.server);
+  const { context } = original.grant.body.transcript.body;
+  if (
+    (entry.locator.archive === identity.archiveDigest &&
+      original.fingerprint !== identity.oldBinding) ||
+    context.id === binding.id || context.node !== binding.node
+  ) throw new Error('retained archive lineage differs');
+  return original;
+}
+
 async function readSourceServerArchive<T>(
   db: Database,
   app: ReplayApp,
@@ -161,10 +177,7 @@ async function readSourceArchiveOwner<T>(
   read: (owner: CapturedQuery, grant: Grant) => Promise<T>,
 ) {
   const path = 'store/' + file.path;
-  if (
-    entry.locator.archive !== identity.archiveDigest ||
-    entry.locator.owner !== path
-  ) {
+  if (entry.locator.owner !== path) {
     throw new Error('retained server locator differs');
   }
   const workspace = await Deno.makeTempDir({
@@ -192,15 +205,9 @@ async function readSourceArchiveOwner<T>(
       async function readSourceOwner(snapshot) {
         const original = await snapshot.read(
           snapshot.files[0],
-          (owner) => archivedFacadeBinding(owner, binding.server),
+          (owner) => readSourceBinding(owner, identity, entry, binding),
         );
         const { context } = original.grant.body.transcript.body;
-        if (
-          original.fingerprint !== identity.oldBinding ||
-          context.id === binding.id || context.node !== binding.node
-        ) {
-          throw new Error('retained server lineage differs');
-        }
         return {
           claim: {
             archive: entry.locator.archive,
@@ -526,7 +533,6 @@ async function readIngressInput(
   const [owner, origin, txnId] = entry.locator.key;
   const path = 'store/' + serverFile.path;
   if (
-    entry.locator.archive !== identity.archiveDigest ||
     entry.locator.owner !== path || owner !== 'facade_ingress' ||
     entry.locator.key.length !== 3 || entry.resource !== origin
   ) throw new Error('retained ingress locator differs');
@@ -552,15 +558,13 @@ async function readIngressInput(
         snapshot.read(
           snapshot.files[0],
           async function readIngressOwner(archive) {
-            const original = await archivedFacadeBinding(
+            const original = await readSourceBinding(
               archive,
-              binding.server,
+              identity,
+              entry,
+              binding,
             );
             const { context } = original.grant.body.transcript.body;
-            if (
-              original.fingerprint !== identity.oldBinding ||
-              context.id === binding.id || context.node !== binding.node
-            ) throw new Error('retained ingress lineage differs');
             const bytes = await readArchivedIngress(
               archive,
               original.grant,
@@ -663,7 +667,7 @@ async function publishRoom(
   if (
     !unit.every((member) =>
       member.resource === roomId &&
-      member.locator.archive === identity.archiveDigest &&
+      member.locator.archive === entry.locator.archive &&
       member.locator.owner === 'store/' + roomFile.path &&
       member.locator.key.length === 1 &&
       member.id === stream + ':' + member.locator.key[0]
@@ -694,13 +698,9 @@ async function publishRoom(
       async function loadRoomEvidence(snapshot) {
         const original = await snapshot.read(
           snapshot.files[0],
-          (archive) => archivedFacadeBinding(archive, binding.server),
+          (archive) => readSourceBinding(archive, identity, entry, binding),
         );
         const { context, key } = original.grant.body.transcript.body;
-        if (
-          original.fingerprint !== identity.oldBinding ||
-          context.id === binding.id || context.node !== binding.node
-        ) throw new Error('retained room lineage differs');
         const input = await snapshot.read(
           snapshot.files[1],
           (archive) =>

@@ -20,6 +20,7 @@ import {
   type ArchiveFile,
   loadArchiveFile,
   recordRetainedArchiveFile,
+  restoredReplayEntries,
 } from '#engine/facade/restore-log.ts';
 import { roomSchema } from '#engine/room/schema.ts';
 import {
@@ -45,6 +46,7 @@ import {
   copyVerifiedArchiveDb,
   installArchiveBlob,
   restoreArchiveRoot,
+  withVerifiedArchiveFile,
 } from '#engine/store/restore-archive.ts';
 import { keyFor } from '#engine/store/layout.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
@@ -59,7 +61,7 @@ import {
   auditFacadeArchive,
   readFacadeArchiveBinding,
 } from './facade-archive.ts';
-import { describePayload } from './manifest.ts';
+import { describePayload, type Manifest } from './manifest.ts';
 import { verifyRestoreBundle } from './restore.ts';
 import { inventoryArchivePrefix } from './work.ts';
 
@@ -425,7 +427,9 @@ export async function readBoundArchiveOwner<T>(
 ): Promise<T | null> {
   const db = await store.server();
   const [binding] = await db.query(
-    'SELECT 1 FROM facade_restore_bindings WHERE replacement=? AND archive=? AND retired=? AND old_binding=?',
+    `SELECT 1 FROM facade_restore_bindings WHERE replacement=?1 AND archive=?2 AND retired=?3 AND old_binding=?4
+     UNION ALL
+     SELECT 1 FROM facade_restore_inherited_bindings WHERE replacement=?1 AND archive=?2 AND retired=?3 AND old_binding=?4`,
     [replacement, claim.archive, claim.retired, claim.oldBinding],
   );
   if (!binding) return null;
@@ -486,6 +490,50 @@ export async function readBoundArchiveOwner<T>(
   }
 }
 
+type InheritedArchives = ReadonlyMap<string, {
+  manifest: Manifest;
+  files: ReadonlyMap<string, ArchiveFile>;
+}>;
+
+async function readInheritedGrants(
+  config: StoreConfig,
+  workspace: string,
+  immediate: Grant,
+  inherited: InheritedArchives,
+) {
+  const server = immediate.body.transcript.body.context.server;
+  const grants = new Map<string, Grant>();
+  const retired = new Set<string>();
+  for (const [archive, { manifest, files }] of inherited) {
+    const source = files.get('store/' + archiveServer.path)!;
+    const scratch = await Deno.makeTempDir({ dir: workspace });
+    await withVerifiedArchiveFile(
+      join(workspace, 'archive', source.sha256),
+      source,
+      function stageInheritedServer(file) {
+        return copyVerifiedArchiveDb(file, join(scratch, archiveServer.path));
+      },
+    );
+    const { grant } = await inspectSnapshot(
+      config,
+      scratch,
+      [archiveServer],
+      workspace,
+      schemas,
+      (snapshot) =>
+        readFacadeArchiveBinding(snapshot, server, manifest.tenants),
+    );
+    await removeOwned(scratch);
+    const id = grant.body.transcript.body.context.id;
+    if (grant.body.revision >= immediate.body.revision || retired.has(id)) {
+      throw new Error('inherited archive is not a distinct earlier grant');
+    }
+    retired.add(id);
+    grants.set(archive, grant);
+  }
+  return grants;
+}
+
 /** Internal operator-side composition, not a link or public route. A copied
  * grant authorizes nothing until the surviving home checks its retirement and
  * binds the operator's own verified bundle to one exact successor. */
@@ -510,7 +558,7 @@ export async function bindReplacementArchive(
     prefix: '.proof-',
   });
   try {
-    const { audit, files, archivedStore } = await auditFacadeArchive(
+    const { audit, files, archivedStore, inherited } = await auditFacadeArchive(
       source,
       settings,
       workspace,
@@ -544,6 +592,19 @@ export async function bindReplacementArchive(
         }
         const owner = snapshot.files.find((file) => file.kind === 'server');
         if (!owner) throw new Error('replacement archive server is missing');
+        for (
+          const { locator } of await snapshot.read(owner, restoredReplayEntries)
+        ) {
+          const original = inherited.get(locator.archive);
+          if (
+            !original ||
+            !locator.files.every((path) => original.files.has(path))
+          ) {
+            throw new Error(
+              'inherited entry references a missing archive payload',
+            );
+          }
+        }
         const { custody, coverage } = await snapshot.read(
           owner,
           async function captureEgress(db) {
@@ -559,6 +620,12 @@ export async function bindReplacementArchive(
         );
         return { binding, paths, custody, coverage };
       },
+    );
+    const inheritedGrants = await readInheritedGrants(
+      settings.config.store,
+      workspace,
+      binding.grant,
+      inherited,
     );
     const db = await store.server();
     const checkUnbound = async function checkUnbound(
@@ -580,18 +647,31 @@ export async function bindReplacementArchive(
     await db.tx(async function checkArchiveBinding(conn) {
       await checkUnbound(conn);
       await pairings.checkArchiveReplacement(conn, binding.grant, replacement);
+      for (const grant of inheritedGrants.values()) {
+        await pairings.checkArchiveReplacement(conn, grant, replacement);
+      }
     });
     const payloads = new Map(
       source.manifest.payloads.map((file) => [file.path, file]),
     );
-    const retained: ArchiveFile[] = [];
+    const retained: (ArchiveFile & { archive: string })[] = [];
     for (const path of paths) {
       const file = payloads.get(path);
       if (!file) {
         throw new Error('replacement archive proof payload is missing');
       }
       await installArchiveBlob(join(workspace, path), store.directory, file);
-      retained.push(file);
+      retained.push({ ...file, archive: digest });
+    }
+    for (const [archive, { files }] of inherited) {
+      for (const file of files.values()) {
+        await installArchiveBlob(
+          join(workspace, 'archive', file.sha256),
+          store.directory,
+          file,
+        );
+        retained.push({ ...file, archive });
+      }
     }
     await db.tx(async function commitArchiveBinding(conn) {
       await checkUnbound(conn);
@@ -603,9 +683,9 @@ export async function bindReplacementArchive(
       for (const file of retained) {
         const [prior] = await conn.query(
           'SELECT size,digest FROM facade_restore_archive_files WHERE archive=? AND path=?',
-          [digest, file.path],
+          [file.archive, file.path],
         );
-        if (!prior) await recordRetainedArchiveFile(conn, digest, file);
+        if (!prior) await recordRetainedArchiveFile(conn, file.archive, file);
         else if (prior.size !== file.size || prior.digest !== file.sha256) {
           throw new Error('replacement archive inventory differs');
         }
@@ -614,6 +694,17 @@ export async function bindReplacementArchive(
         'INSERT INTO facade_restore_bindings(replacement,archive,retired,old_binding) VALUES(?,?,?,?)',
         [proof.replacement, digest, proof.retired, proof.fingerprint],
       );
+      for (const [archive, grant] of inheritedGrants) {
+        const original = await pairings.checkArchiveReplacement(
+          conn,
+          grant,
+          replacement,
+        );
+        await conn.execute(
+          'INSERT INTO facade_restore_inherited_bindings(replacement,archive,retired,old_binding) VALUES(?,?,?,?)',
+          [replacement, archive, original.retired, original.fingerprint],
+        );
+      }
       await captureBoundCustody(conn, replacement, retired, custody);
       await reconcileEduCoverage(
         conn,
