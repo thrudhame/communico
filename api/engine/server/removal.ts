@@ -13,6 +13,7 @@ import { openRoom } from '#engine/room/index.ts';
 import { get } from '#engine/store/watermark.ts';
 import { reconcileRoomCompletions } from '#engine/tenant/completion.ts';
 import { settleDroppedRoomStages } from '#engine/facade/scopes.ts';
+import { completionService } from '#engine/server/completion.ts';
 import {
   roomProjectionSources,
   roomSource,
@@ -48,6 +49,9 @@ export async function finishRoomRemoval(
     await (await store.tenant(tenant)).tx((tx) =>
       reconcileRoomCompletions(tx, roomId, completed)
     );
+  }
+  if (completed !== null) {
+    completionService(store).settleRemovedGeneration(completed);
   }
   await store.retireRoom(roomId);
   const db = await store.server();
