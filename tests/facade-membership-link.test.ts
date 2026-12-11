@@ -54,7 +54,7 @@ import {
 import { membershipHistory } from '#engine/server/membership-history.ts';
 import { fakeKeyResolver, remoteEvent } from '#tests/fixtures/remote.ts';
 import { testRemoteServer, testSigner } from '#tests/fixtures/signer.ts';
-import type { LinkRecord } from '#engine/facade/protocol.ts';
+import type { LinkRecord, Stream } from '#engine/facade/protocol.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import type {
@@ -275,6 +275,7 @@ async function membershipExportWake(side: 'home' | 'edge') {
   let scans = 0;
   let eventId: string | undefined;
   const errors: unknown[] = [];
+  const wakes: Stream[][] = [];
   const worker = startMembershipExports({
     store,
     server,
@@ -284,10 +285,12 @@ async function membershipExportWake(side: 'home' | 'edge') {
       scans++;
       return Promise.resolve(['alice']);
     },
-    emit: async () => {
+    emit: async function observeExport() {
       const records = side === 'home'
         ? await f.hs.bootstrap('alice', f.bundle.id)
         : await f.es.export('alice');
+      // An empty first scan completes without publishing a wake.
+      first.resolve();
       if (
         eventId &&
         records.some((record) =>
@@ -296,8 +299,11 @@ async function membershipExportWake(side: 'home' | 'edge') {
       ) {
         published.resolve();
       }
+      return records;
     },
-    changed: () => first.resolve(),
+    changed: function recordWake(streams) {
+      wakes.push([...streams]);
+    },
     failed: (error) => {
       errors.push(error);
       published.reject(error);
@@ -355,6 +361,11 @@ async function membershipExportWake(side: 'home' | 'edge') {
     await published.promise;
     assertEquals(errors, []);
     await worker.close();
+    assertEquals(wakes, [[{
+      source: side === 'home' ? 'home' : f.node.node,
+      incarnation: side === 'home' ? f.bundle.id : f.node.incarnation,
+      stream: 'membership:@alice:logical.test',
+    }]]);
     const closed = scans;
     await eventStreamTx(server, () => Promise.resolve());
     assertEquals(

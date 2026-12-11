@@ -9,6 +9,7 @@ import {
 } from '#engine/facade/accounts.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { DeviceOperations } from '#engine/facade/devices.ts';
+import { notifyExportChange } from '#engine/facade/export-wakes.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import {
   exportOwnerControl,
@@ -21,6 +22,7 @@ import {
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
   LinkError,
+  type Stream,
 } from '#engine/facade/protocol.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { projectTenant } from '#engine/server/project-tenant.ts';
@@ -2750,6 +2752,7 @@ Deno.test('account export drains independent users fairly and shutdown waits for
       emitted.push(user);
       if (user === 'alice') await hold.promise;
       else other.resolve();
+      return [];
     },
     changed: () => {},
     failed: (error) => errors.push(error),
@@ -2767,6 +2770,80 @@ Deno.test('account export drains independent users fairly and shutdown waits for
   } finally {
     hold.resolve();
     await worker.close();
+    await f.close();
+  }
+});
+
+Deno.test('account export does not signal when a scan emits no records', async function testEmptyAccountExport() {
+  const f = await fixture();
+  const emitted = Promise.withResolvers<void>();
+  const events: string[] = [];
+  const worker = startAccountExports({
+    store: f.home,
+    tenant: f.ht,
+    pollseconds: 60,
+    users: () => Promise.resolve(['alice']),
+    emit: function emitNothing() {
+      events.push('emit');
+      emitted.resolve();
+      return Promise.resolve([]);
+    },
+    changed: function recordWake() {
+      events.push('wake');
+    },
+    failed: function recordFailure() {
+      events.push('failure');
+    },
+  });
+  try {
+    await bounded(emitted.promise);
+    await worker.close();
+    assertEquals(events, ['emit']);
+  } finally {
+    await worker.close();
+    await f.close();
+  }
+});
+
+Deno.test('link export wakes only the deduplicated streams that appended records', async function testFreshExportWake() {
+  const f = await fixture();
+  const wakes: (readonly Stream[])[] = [];
+  function countWake(streams: readonly Stream[]) {
+    wakes.push(streams);
+  }
+  try {
+    const journal = new Journal(await f.home.server(), LINK_SUPPORTED);
+    const source = { source: 'home', incarnation: f.bundle.id };
+    const input = {
+      ...source,
+      stream: 'control',
+      type: 'control',
+      version: 1,
+      operationId: 'one',
+      payload: null,
+    };
+    const first = await journal.append('edge', input);
+    const replay = await journal.append('edge', input);
+    assertEquals(replay, first);
+    const second = await journal.append('edge', {
+      ...input,
+      operationId: 'two',
+    });
+    const other = await journal.append('edge', {
+      ...input,
+      stream: 'other',
+      operationId: 'three',
+    });
+    notifyExportChange(null, countWake);
+    notifyExportChange([], countWake);
+    notifyExportChange(replay, countWake);
+    assertEquals(wakes, []);
+    notifyExportChange([first, replay, second, other], countWake);
+    assertEquals(wakes, [[
+      { ...source, stream: 'control' },
+      { ...source, stream: 'other' },
+    ]]);
+  } finally {
     await f.close();
   }
 });

@@ -415,7 +415,7 @@ export async function startHomeLinks(
           pollseconds: settings.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
           emit: async (localpart) => {
-            await exportAccountAuth(
+            const auth = await exportAccountAuth(
               app.store,
               app.tenant,
               pairings,
@@ -425,9 +425,9 @@ export async function startHomeLinks(
             );
             // Negotiate the domain reader without holding account auth or keys.
             const reader = client.domainReaderVersion;
-            if (reader !== undefined) {
-              await domains.bootstrap(localpart, id, reader);
-            }
+            return reader === undefined
+              ? [auth]
+              : [auth, ...await domains.bootstrap(localpart, id, reader)];
           },
           changed: () => workers.get(id)?.wake(),
           failed: (error) => failed(node, error),
@@ -443,8 +443,12 @@ export async function startHomeLinks(
           pollseconds: settings.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
           emit: async (localpart) => {
-            await devices.exportChanges(localpart, id, client.deviceFallback);
-            return await devices.bootstrap(localpart, id);
+            const records = await devices.exportChanges(
+              localpart,
+              id,
+              client.deviceFallback,
+            );
+            return [...records, ...await devices.bootstrap(localpart, id)];
           },
           changed: () => workers.get(id)?.wake(),
           failed: (error) => failed(node, error),
@@ -470,13 +474,13 @@ export async function startHomeLinks(
           tenant: app.tenant,
           pollseconds: settings.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
-          emit: (localpart) => memberships.bootstrap(localpart, id),
-          // A successful empty bootstrap is also a directory dependency. Wake its
-          // retry independently of whether a membership journal record was added.
-          changed: () => {
+          emit: async function exportMembership(localpart) {
+            const records = await memberships.bootstrap(localpart, id);
+            // Directory completeness also depends on the durable empty inventory.
             directoryExports.get(id)?.wake();
-            workers.get(id)?.wake();
+            return records;
           },
+          changed: () => workers.get(id)?.wake(),
           failed: (error) => failed(node, error),
         }),
       );

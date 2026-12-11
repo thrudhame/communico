@@ -500,7 +500,7 @@ export async function openFacadeRuntime(
           )).map((row) => String(row.localpart)),
         emit: async (localpart) => {
           const owner = await pairings();
-          await exportSessionAuthority(
+          const authority = await exportSessionAuthority(
             store,
             tenant!,
             owner,
@@ -508,9 +508,12 @@ export async function openFacadeRuntime(
             node!,
             localpart,
           );
-          await new DomainOperations(store, tenant!, owner, node!).export(
-            localpart,
-          );
+          return [
+            authority,
+            ...await new DomainOperations(store, tenant!, owner, node!).export(
+              localpart,
+            ),
+          ];
         },
         changed: () => notices.changed(),
         failed: (error) =>

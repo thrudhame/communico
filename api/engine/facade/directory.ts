@@ -27,6 +27,7 @@ import { onProjected } from '#engine/server/project.ts';
 import { onTenantStream } from '#engine/tenant/streams.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import { appendRecord, type Journal, receivedFence } from './journal.ts';
+import { notifyExportChange } from './export-wakes.ts';
 import type { Pairings } from './pairing.ts';
 import { membershipExportPrefix } from './membership.ts';
 import {
@@ -203,7 +204,7 @@ export function startDirectoryExports(
     peer: string;
     pairing: string;
     version?: 1 | 2;
-    changed(): void;
+    changed(streams: readonly Stream[]): void;
     failed(error: unknown): void;
   },
 ) {
@@ -226,7 +227,7 @@ export function startDirectoryExports(
               options.pairing,
               options.version,
             );
-            if (record) options.changed();
+            notifyExportChange(record, options.changed);
           } catch (error) {
             options.failed(error);
           }

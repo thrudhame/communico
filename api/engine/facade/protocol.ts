@@ -14,6 +14,11 @@ export type Stream = {
   incarnation: string;
   stream: string;
 };
+
+export function streamKey(stream: Stream): string {
+  return canonicalJson(streamOf(stream));
+}
+
 export type Cut = { sequence: number; hash: string };
 export type LinkRecord = Stream & {
   sequence: number;

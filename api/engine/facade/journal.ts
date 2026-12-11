@@ -213,6 +213,14 @@ async function writeResult(conn: Conn, id: number, encoded: string) {
 }
 
 /** May be composed into the owning server projection transaction. */
+const appendedRecords = new WeakSet<LinkRecord>();
+
+/** Result-local provenance, not part of the record or the wire. Only records
+ * returned from a successful transaction should be passed to a wake producer. */
+export function wasAppended(record: LinkRecord): boolean {
+  return appendedRecords.has(record);
+}
+
 export async function appendRecord(
   conn: Conn,
   peer: string,
@@ -256,6 +264,7 @@ export async function appendRecord(
     'UPDATE facade_streams SET received=?,received_hash=? WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=?',
     [record.sequence, record.hash, ...key(peer, 'out', stream)],
   );
+  appendedRecords.add(record);
   return record;
 }
 
