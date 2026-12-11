@@ -13,6 +13,7 @@ import {
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { nextCounter } from '#engine/tenant/accountdata.ts';
+import { storeSigningRevision } from './signing-revisions.ts';
 import {
   appendSigningChange,
   signingState,
@@ -228,19 +229,18 @@ export async function importSigningOperation(
       await forgetKeySignatures(conn, user, held.public);
     }
   }
-  await conn.execute('DELETE FROM cross_signing_keys WHERE localpart=?', [
-    operation.localpart,
-  ]);
-  for (const item of operation.keys) {
-    const key = signingKey(item.key, user, item.usage, config().e2ee);
-    await conn.execute('INSERT INTO cross_signing_keys VALUES(?,?,?,?,?)', [
-      operation.localpart,
-      item.usage,
-      key.id,
-      key.json,
-      item.revision,
-    ]);
-  }
+  await storeSigningRevision(conn, operation.localpart, {
+    kind: 'import',
+    rows: operation.keys.map((item) => {
+      const key = signingKey(item.key, user, item.usage, config().e2ee);
+      return {
+        usage: item.usage,
+        id: key.id,
+        json: key.json,
+        revision: item.revision,
+      };
+    }),
+  });
   const next = await signingState(conn, operation.localpart);
   if (canonicalJson(previous) !== canonicalJson(next)) {
     await appendSigningChange(

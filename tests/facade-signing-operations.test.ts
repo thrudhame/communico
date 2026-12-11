@@ -1,7 +1,8 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { ownerSigningViews } from '#engine/tenant/cross-signing.ts';
 import { canonicalJson } from '#engine/canonical.ts';
-import { config } from '#engine/config.ts';
+import { config, loadedConfig } from '#engine/config.ts';
+import { createBackup } from '#engine/backup/bundle.ts';
 import { signingUpload } from '#engine/e2ee-signing.ts';
 import {
   b64encodeStd,
@@ -24,6 +25,8 @@ import { serverSchema } from '#engine/server/schema.ts';
 import { fanoutSigningChange } from '#engine/server/device-federation.ts';
 import { publicSigningPayload } from '#engine/e2ee-signing.ts';
 import { historicalTenantSchema } from '#tests/fixtures/tenant-schema-history.ts';
+import { historicalServerSchema } from '#tests/fixtures/server-schema-history.ts';
+import { storeSigningRevision } from '#engine/tenant/signing-revisions.ts';
 
 const user = '@alice:logical.test';
 async function keys() {
@@ -49,17 +52,24 @@ async function keys() {
   }
   return signingUpload(body, user, config().e2ee);
 }
-async function fixture(node: 'home' | 'edge') {
+async function fixture(node: 'home' | 'edge', legacy = false) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-signing-owner-' });
   const options = {
-    dir,
+    dir: dir + '/store',
     library: './.native/libturso_ffi.so',
     checkpointlogbytes: 65536,
     maxopenfiles: 8,
     idleseconds: 300,
   };
   const schemas = { tenant: tenantSchema, server: serverSchema };
-  let store = await openStore(options, { schemas });
+  let store = await openStore(options, {
+    schemas: legacy
+      ? {
+        tenant: historicalTenantSchema(53),
+        server: historicalServerSchema(71),
+      }
+      : schemas,
+  });
   let tenant = await openTenant(store, 'logical.test', { create: true });
   await tenant.tx((tx) => tx.users.insert('alice', 'Alice'));
   let db = await store.tenant('logical.test');
@@ -90,6 +100,19 @@ async function fixture(node: 'home' | 'edge') {
       await Deno.remove(dir, { recursive: true });
     },
     server: () => store.server(),
+    backup() {
+      const settings = loadedConfig();
+      return createBackup(store, dir + '/backup', {
+        ...settings,
+        config: {
+          ...settings.config,
+          federation: { ...settings.config.federation, enabled: false },
+          server: { ...settings.config.server, name: tenant.serverName },
+          store: { ...settings.config.store, ...options },
+          media: { ...settings.config.media, root: dir + '/media' },
+        },
+      });
+    },
   };
 }
 
@@ -171,6 +194,12 @@ Deno.test('F2 signing identity imports original home revisions in any order, wit
     await home.tenant.tx((tx) =>
       tx.crossSigning.upload('alice', user, second, canonicalJson(first), true)
     );
+    assertEquals(
+      await home.db.query(
+        "SELECT value FROM counters WHERE name='cross_signing'",
+      ),
+      [{ value: 2 }],
+    );
     const operations = await home.db.tx((conn) =>
       captureSigningOperations(conn, 'alice')
     );
@@ -187,6 +216,12 @@ Deno.test('F2 signing identity imports original home revisions in any order, wit
     assertEquals(
       await edge.db.query('SELECT * FROM cross_signing_keys ORDER BY usage'),
       await home.db.query('SELECT * FROM cross_signing_keys ORDER BY usage'),
+    );
+    assertEquals(
+      await edge.db.query(
+        "SELECT value FROM counters WHERE name='cross_signing'",
+      ),
+      [{ value: 2 }],
     );
     const changes = await edge.db.query('SELECT * FROM e2ee_changes');
     for (const operation of operations) {
@@ -234,6 +269,93 @@ Deno.test('F2 signing identity imports original home revisions in any order, wit
     );
     assert(!String(published.payload).includes(second.user_signing!.public));
     assert(!String(published.payload).includes('signingOperation'));
+  } finally {
+    await home.close();
+    await edge.close();
+  }
+});
+
+Deno.test('storeSigningRevision keeps imported revisions and allocates above them locally', async () => {
+  const home = await fixture('home');
+  try {
+    const master = (await keys()).master!;
+    const row = { usage: 'master' as const, id: master.id, json: master.json };
+    const head = () =>
+      home.db.query("SELECT value FROM counters WHERE name='cross_signing'");
+    const revisions = () =>
+      home.db.query(
+        "SELECT revision FROM cross_signing_keys WHERE localpart='alice'",
+      );
+    await home.db.tx(async (conn) => {
+      await storeSigningRevision(conn, 'alice', {
+        kind: 'import',
+        rows: [{ ...row, revision: 4 }],
+      });
+      await storeSigningRevision(conn, 'alice', {
+        kind: 'import',
+        rows: [{ ...row, revision: 3 }],
+      });
+    });
+    assertEquals(await head(), [{ value: 4 }]);
+    assertEquals(await revisions(), [{ revision: 3 }]);
+    await home.db.tx((conn) =>
+      storeSigningRevision(conn, 'alice', { kind: 'local', rows: [row] })
+    );
+    assertEquals(await head(), [{ value: 5 }]);
+    assertEquals(await revisions(), [{ revision: 5 }]);
+  } finally {
+    await home.close();
+  }
+});
+
+Deno.test('signing counters: upgrade repairs the old import without lowering counters or changing keys', async () => {
+  const home = await fixture('home'), edge = await fixture('edge', true);
+  try {
+    const first = await keys();
+    await home.tenant.tx((tx) =>
+      tx.crossSigning.upload('alice', user, first, '{}', false)
+    );
+    const [operation] = await home.db.tx((conn) =>
+      captureSigningOperations(conn, 'alice')
+    );
+    await edge.db.tx((conn) =>
+      importSigningOperation(conn, operation, expected)
+    );
+    // Recreate the v53 import's one missing write after the live writer is fixed.
+    await edge.db.execute("DELETE FROM counters WHERE name='cross_signing'");
+    await edge.db.execute(
+      "UPDATE counters SET value=50 WHERE name='e2ee_changes'",
+    );
+    const server = await edge.server();
+    await server.execute(
+      "INSERT INTO presence(user_id,presence,last_active_ms,seq,remote_received_ms) VALUES('@remote:test','online',1,9,1)",
+    );
+    await server.execute("INSERT INTO counters VALUES('presence',3)");
+    const retainedKeys = await edge.db.query(
+      'SELECT * FROM cross_signing_keys ORDER BY usage',
+    );
+    const retainedOperations = await edge.db.query(
+      'SELECT * FROM signing_operations',
+    );
+    await edge.reopen();
+    assertEquals(
+      await edge.db.query('SELECT * FROM cross_signing_keys ORDER BY usage'),
+      retainedKeys,
+    );
+    assertEquals(
+      await edge.db.query('SELECT * FROM signing_operations'),
+      retainedOperations,
+    );
+    const { manifest } = await edge.backup();
+    const heads = manifest.databases.find((db) =>
+      db.id === edge.tenant.serverName
+    )!.heads;
+    assertEquals(heads.cross_signing, 1);
+    assertEquals(heads.e2ee_changes, 50);
+    assertEquals(
+      manifest.databases.find((db) => db.kind === 'server')?.heads.presence,
+      9,
+    );
   } finally {
     await home.close();
     await edge.close();
@@ -296,6 +418,12 @@ Deno.test('F2 signing identity refuses forged source, account, keys and collisio
       'abort import',
     );
     assertEquals(await edge.db.query('SELECT * FROM signing_operations'), []);
+    assertEquals(
+      await edge.db.query(
+        "SELECT value FROM counters WHERE name='cross_signing'",
+      ),
+      [],
+    );
     await edge.db.tx((conn) =>
       importSigningOperation(conn, operation, expected)
     );
