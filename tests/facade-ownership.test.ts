@@ -5,6 +5,7 @@ import { capabilities } from '#engine/facade/capabilities.ts';
 import {
   publishCustodyCut,
   requireLocalCustodyCut,
+  stageOwnerControlHead,
 } from '#engine/facade/egress-custody.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { appendRecord, Journal } from '#engine/facade/journal.ts';
@@ -207,11 +208,6 @@ Deno.test('empty retained owner-control cut releases local admission across reop
     const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
     const home = await f.home.server();
     const edge = await f.edge().server();
-    await edge.execute('INSERT INTO facade_restore_log VALUES(1,?,?,?)', [
-      'test-log',
-      'test-archive',
-      'test-binding',
-    ]);
     const homeJournal = new Journal(home, readers);
     const journal = await f.journal(readers);
     const limits = { maxItems: 10, maxBytes: 100_000 };
@@ -247,7 +243,11 @@ Deno.test('empty retained owner-control cut releases local admission across reop
       retired,
       destinations: [],
     });
-    await journal.receive('home', retainedPage.records);
+    await journal.receive(
+      'home',
+      retainedPage.records,
+      stageOwnerControlHead(retainedPage.records, retainedPage.head, true),
+    );
     const owner = await f.owner();
     assert(await owner.apply(journal, ordinary));
     await assertRejects(

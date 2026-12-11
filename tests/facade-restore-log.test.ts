@@ -136,6 +136,7 @@ import {
 import {
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
+  LINK_VERSION,
   LinkError,
   type LinkRecord,
   RETAINED_DEVICE_CAPABILITY,
@@ -255,6 +256,9 @@ async function archiveOnlyCustody(
     | 'uncertain-delta'
     | 'pdu'
     | 'missing-body'
+    | 'unreadable'
+    | 'restart-cut'
+    | 'late-bind'
     | 'unknown-signing'
     | 'proved-signing'
     | 'unknown-reset'
@@ -367,7 +371,8 @@ async function archiveOnlyCustody(
       limits,
     );
     const uncertain = outcome === 'uncertain' || uncertainDelta ||
-      outcome === 'missing-body';
+      outcome === 'missing-body' || outcome === 'unreadable' ||
+      outcome === 'restart-cut';
     let body = signing
       ? encodeEnvelope(self, 1, [], [{
         edu_type: 'm.signing_key_update',
@@ -708,6 +713,24 @@ async function archiveOnlyCustody(
       fp,
       slot,
     );
+    if (outcome === 'late-bind') {
+      await exportOwnerControl(home.store, tenant, hp, replacement);
+      await assertRejects(
+        function bindAfterOwnerControl() {
+          return bindReplacementArchive(
+            backup,
+            home.settings,
+            home.store,
+            hp,
+            retired,
+            replacement,
+          );
+        },
+        Error,
+        'owner-control already published',
+      );
+      return;
+    }
     await bindReplacementArchive(
       backup,
       home.settings,
@@ -737,19 +760,140 @@ async function archiveOnlyCustody(
       },
       () => {},
     );
+    if (outcome === 'unreadable') {
+      const { sha256 } = await describePayload(backup, 'store/server/data.db');
+      const blob = join(restoreArchiveRoot(home.store.directory), sha256);
+      await Deno.rename(blob, blob + '.offline');
+      try {
+        await exportOwnerControl(home.store, tenant, hp, replacement);
+        await owner.exportCustodyCut(slot, replacement);
+        const controls = {
+          source: 'home',
+          incarnation: replacement,
+          stream: 'owner-control',
+        };
+        const page = await homeJournal.page(slot, 'out', controls, 0, {
+          maxItems: 10,
+          maxBytes: 100_000,
+        });
+        assertEquals(page.records.at(-1)?.payload, {
+          kind: 'custody-cut',
+          retired,
+          destinations: [destination],
+        });
+      } finally {
+        await Deno.rename(blob + '.offline', blob);
+      }
+      return;
+    }
     await exportOwnerControl(home.store, tenant, hp, replacement);
     let cutError: unknown;
     try {
-      await owner.exportCustodyCut(
-        home.settings.config.store,
-        home.store,
-        slot,
-        replacement,
-        self,
-      );
+      await owner.exportCustodyCut(slot, replacement);
     } catch (error) {
       if (outcome !== 'missing-body') throw error;
       cutError = error;
+    }
+    if (outcome === 'restart-cut') {
+      const controls = {
+        source: 'home',
+        incarnation: replacement,
+        stream: 'owner-control',
+      };
+      const limits = { maxItems: 1, maxBytes: 100_000 };
+      const first = await homeJournal.page(slot, 'out', controls, 0, limits);
+      const receive = async function receiveControl(
+        fixture: typeof fresh,
+        pairings: Pairings,
+        page: typeof first,
+        { sequence, hash }: { sequence: number; hash: string },
+      ) {
+        const node = await initializeNode(fixture.db, self, slot);
+        const journal = new Journal(fixture.db, readers);
+        const handle = linkHandler({
+          server: self,
+          node: slot,
+          incarnation: node.incarnation,
+          pairings: () => Promise.resolve(pairings),
+          journal,
+          limits,
+        });
+        const response = await handle(
+          new Request(
+            'https://edge.test/_communico/link/v1/records',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                ...controls,
+                protocol: LINK_VERSION,
+                server: self,
+                required: LINK_CAPABILITIES,
+                supported: readers,
+                pairing: replacement,
+                records: page.records,
+                head: page.head,
+                after: { sequence, hash },
+                stream: controls,
+              }),
+            },
+          ),
+          homePin,
+        );
+        assertEquals(response.status, 200, await response.text());
+        assert(
+          await new OwnerControls(
+            fixture.db,
+            await fixture.store.tenant(self),
+            pairings,
+            node,
+          ).apply(journal, controls),
+        );
+      };
+      assertEquals(first.records.map((record) => record.type), [
+        'owner-control',
+      ]);
+      assertEquals(first.head.sequence, 2);
+      await enrolledTenant(fresh.store, fp, self, slot);
+      await receive(fresh, fp, first, { sequence: 0, hash: '' });
+      await fresh.store.close();
+      const reopened = await openFixture('facade', 'fresh');
+      const reopenedPairings = await facadePairings(reopened.db);
+      assertEquals(await restoredReplayEntries(reopened.db), []);
+      const sent: string[] = [];
+      const local = new EgressOwner(
+        reopened.db,
+        reopenedPairings,
+        function recordSend(envelope) {
+          sent.push(envelope.destination);
+          return Promise.resolve({ pdus: {} });
+        },
+        () => Promise.resolve(true),
+      );
+      const unrelated = {
+        ...candidate,
+        txnId: 'new',
+        destination: 'other.test',
+      };
+      await assertRejects(
+        function sendBeforeSuffix() {
+          return local.dispatchLocal(unrelated);
+        },
+        LinkError,
+        'retired destination custody',
+      );
+      assertEquals(sent, []);
+      const second = await homeJournal.page(slot, 'out', controls, 1, limits);
+      await receive(reopened, reopenedPairings, second, first.records[0]);
+      await local.dispatchLocal(unrelated);
+      await assertRejects(
+        function sendToHeldDestination() {
+          return local.dispatchLocal({ ...candidate, txnId: 'new' });
+        },
+        LinkError,
+        'retired destination custody',
+      );
+      assertEquals(sent, ['other.test']);
+      return;
     }
     if (pdus) {
       assert(originalBinding);
@@ -1345,6 +1489,18 @@ Deno.test('restore log: exact custody holds only the destination missing its bod
   await archiveOnlyCustody('missing-body');
 });
 
+Deno.test('restore log: first custody control does not reopen the bound archive', async function publishCutWithoutArchive() {
+  await archiveOnlyCustody('unreadable');
+});
+
+Deno.test('restore log: first custody control seals the pairing against later archive binding', async function rejectBindingAfterOwnerControl() {
+  await archiveOnlyCustody('late-bind');
+});
+
+Deno.test('restore log: first custody control holds new sends across a facade restart before the suffix', async function waitForCustodyAfterRestart() {
+  await archiveOnlyCustody('restart-cut');
+});
+
 Deno.test('restore log: missing custody bytes have no digest to match', function missingCustodyDigest() {
   const identity = { destination: 'peer.test', txnId: 'old', mode: 'direct' };
   assertEquals(custodyFact({ ...identity, body: null }), {
@@ -1685,13 +1841,7 @@ Deno.test('restore log: exact custody on replacement when a facade fence postdat
     const freshStream = { ...stream, incarnation: replacement };
     const control = { ...freshStream, stream: 'owner-control' };
     const ordinary = await exportOwnerControl(home, tenant, hp, replacement);
-    await homeOwner.exportCustodyCut(
-      homeSettings.config.store,
-      home,
-      slot,
-      replacement,
-      self,
-    );
+    await homeOwner.exportCustodyCut(slot, replacement);
     const controls = new OwnerControls(
       freshDB,
       await fresh.tenant(self),
@@ -1721,6 +1871,8 @@ Deno.test('restore log: exact custody on replacement when a facade fence postdat
       fp,
       (envelope) => dispatchBatch(freshDB, freshSigner, envelope),
       () => Promise.resolve(true),
+      undefined,
+      true,
     );
     const localDelivery = freshOwner.localDelivery();
     const localAttempt = Promise.withResolvers<void>();
@@ -3324,13 +3476,6 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     const freshPairing = enrollment.id;
     await replacement.accept(enrollment);
     await enrollLink(hp, freshPairing, tls.home, enrollment.secret);
-    const freshControl = await exportOwnerControl(
-      home,
-      tenant,
-      hp,
-      freshPairing,
-    );
-    await exportAccountAuth(home, tenant, hp, freshPairing, 'bob', false);
     const freshTenant = await enrolledTenant(fresh, replacement, self, slot);
     media.exports = new FacadeMediaExports(
       freshTenant,
@@ -3344,35 +3489,12 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       replacement,
       node,
     );
-    await sender.receive('home', [freshControl]);
-    assert(await freshOwners.apply(sender, freshControl));
     const freshAccounts = new AccountSnapshots(
       fresh,
       freshTenant,
       replacement,
       freshOwners,
     );
-    for (
-      const user of [
-        'alice',
-        'domain',
-        'logout',
-        'known-logout',
-        'key-case',
-        domainControls,
-      ]
-    ) {
-      const freshAuth = await exportAccountAuth(
-        home,
-        tenant,
-        hp,
-        freshPairing,
-        user,
-        false,
-      );
-      await sender.receive('home', [freshAuth]);
-      assert(await freshAccounts.apply(sender, freshAuth));
-    }
     const tenantPath = `tenants/${await keyFor(self)}/data.db`;
     const toDevice = new ToDeviceOperations(home, tenant, hp);
     const db = await home.server();
@@ -3507,24 +3629,20 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       return (await domainProbe.result(slot, 'in', domainControlStream, record))
         ?.result;
     };
-    await exportAccountAuth(
-      home,
-      tenant,
-      hp,
-      freshPairing,
-      domainControls,
-      false,
-    );
     const refusedArchiveDomain = {
       disposition: 'refused',
       receipt: { reason: 'domain archive fact differs' },
     };
     assertEquals(
-      await domainCheck(
-        domainControlFacts.get('no-bound-archive')!,
+      await readBoundDomain(
+        homeSettings.config.store,
+        home,
+        freshPairing,
+        self,
         archiveClaim,
+        domainControlFacts.get('no-bound-archive')!,
       ),
-      refusedArchiveDomain,
+      null,
       'without a binding, verified replacement enrollment grants no archived domain authority',
     );
     const digest = await bindReplacementArchive(
@@ -3535,6 +3653,36 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       retired,
       freshPairing,
     );
+    const freshControl = await exportOwnerControl(
+      home,
+      tenant,
+      hp,
+      freshPairing,
+    );
+    await exportAccountAuth(home, tenant, hp, freshPairing, 'bob', false);
+    await sender.receive('home', [freshControl]);
+    assert(await freshOwners.apply(sender, freshControl));
+    for (
+      const user of [
+        'alice',
+        'domain',
+        'logout',
+        'known-logout',
+        'key-case',
+        domainControls,
+      ]
+    ) {
+      const freshAuth = await exportAccountAuth(
+        home,
+        tenant,
+        hp,
+        freshPairing,
+        user,
+        false,
+      );
+      await sender.receive('home', [freshAuth]);
+      assert(await freshAccounts.apply(sender, freshAuth));
+    }
     assertEquals(
       digest,
       (await describePayload(bundle, 'manifest.json')).sha256,
@@ -3696,6 +3844,14 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       'a real old-node dot after the backup is not in the bound archive',
     );
     await tenant.tx((tx) => tx.users.deactivate(domainControls, self));
+    await exportAccountAuth(
+      home,
+      tenant,
+      hp,
+      freshPairing,
+      domainControls,
+      false,
+    );
     const inactive = domainControlFacts.get('inactive')!;
     assertEquals(
       await domainCheck(inactive, archiveClaim),

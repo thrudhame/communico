@@ -4,6 +4,7 @@ import { canonicalJson } from '#engine/canonical.ts';
 import type { Pairings } from './pairing.ts';
 import type { Heads, Journal, PageLimits } from './journal.ts';
 import { NoticeHub } from './notices.ts';
+import { stageOwnerControlHead } from './egress-custody.ts';
 import {
   cutOf,
   integer,
@@ -672,14 +673,18 @@ export function linkHandler(options: {
     // Validate the result cursor before any page receipt. A malformed request
     // must not partially advance received state and then fail while forming ACK.
     await journal.acknowledgement('home', stream, after, options.limits);
-    if (body.head !== undefined) {
-      const head = cutOf(body.head);
+    const head = body.head === undefined ? undefined : cutOf(body.head);
+    if (head) {
       if (records.some((record) => record.sequence > head.sequence)) {
         throw new LinkError('LINK_DIVERGED', 'page exceeds declared home head');
       }
       reconciling?.(id, [{ ...stream, head }]);
     }
-    await journal.receive('home', records);
+    await journal.receive(
+      'home',
+      records,
+      stageOwnerControlHead(records, head, retainedReplay),
+    );
     options.reconciled?.(id);
     // An empty page polls durable results, not a source mutation. Echoing it as
     // a notice makes every reconciler pass schedule another identical pass.

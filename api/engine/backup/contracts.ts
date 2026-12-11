@@ -292,6 +292,7 @@ export const tableContracts = {
       'facade_egress',
       'facade_egress_routes',
       'facade_egress_custody_cuts',
+      'facade_egress_control_heads',
       'facade_restore_edu_coverage',
       'facade_egress_never_granted',
       'facade_egress_device_deferrals',

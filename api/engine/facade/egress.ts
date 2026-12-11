@@ -111,6 +111,7 @@ export class EgressOwner {
     private readonly dispatch: Dispatch,
     private readonly devicePublished: DevicePublicationCheck,
     private readonly homeOffline: (pairing: string) => boolean = () => false,
+    private readonly requireOwnerControl = false,
   ) {}
 
   private deviceDependency(edu: Record<string, unknown>) {
@@ -281,7 +282,12 @@ export class EgressOwner {
         };
       }
       if (local) {
-        await requireLocalCustodyCut(conn, auth.pairing, envelope.destination);
+        await requireLocalCustodyCut(
+          conn,
+          auth.pairing,
+          envelope.destination,
+          this.requireOwnerControl,
+        );
       }
       if (blocked.size) {
         // The sender may have frozen an inadmissible envelope before an

@@ -3,6 +3,10 @@ import type { LoadedConfig } from '#engine/config.ts';
 import { decodeToDevice } from '#engine/federation/todevice.ts';
 import { serverDomainKind } from '#engine/facade/domain.ts';
 import {
+  captureBoundCustody,
+  readArchivedCustody,
+} from '#engine/facade/egress-custody.ts';
+import {
   readArchivedRegisterOperation,
   type RegisterOperation,
 } from '#engine/facade/registers.ts';
@@ -18,7 +22,10 @@ import {
   recordRetainedArchiveFile,
 } from '#engine/facade/restore-log.ts';
 import { roomSchema } from '#engine/room/schema.ts';
-import { archivedEduCoverage } from '#engine/server/restore-edu-coverage.ts';
+import {
+  archivedEduCoverage,
+  reconcileEduCoverage,
+} from '#engine/server/restore-edu-coverage.ts';
 import { coversPdu } from '#engine/server/restore-pdu-coverage.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { readArchivedToDevice } from '#engine/tenant/restore-work.ts';
@@ -98,10 +105,7 @@ export async function readBoundEgress(
     archiveServer,
     async function readRetiredEgress(db, grant) {
       const retired = grant.body.transcript.body.context.id;
-      const custody = await db.query(
-        'SELECT destination,txn_id,body,mode,fence,result_json FROM facade_egress WHERE pairing=?',
-        [retired],
-      );
+      const custody = await readArchivedCustody(db, retired);
       const coverage = includeCoverage
         ? await archivedEduCoverage(
           db,
@@ -511,7 +515,7 @@ export async function bindReplacementArchive(
       settings,
       workspace,
     );
-    const { binding, paths } = await inspectSnapshot(
+    const { binding, paths, custody, coverage } = await inspectSnapshot(
       settings.config.store,
       archivedStore,
       files,
@@ -538,7 +542,22 @@ export async function bindReplacementArchive(
         ) {
           for (const path of fact.locator.files) paths.add(path);
         }
-        return { binding, paths };
+        const owner = snapshot.files.find((file) => file.kind === 'server');
+        if (!owner) throw new Error('replacement archive server is missing');
+        const { custody, coverage } = await snapshot.read(
+          owner,
+          async function captureEgress(db) {
+            return {
+              custody: await readArchivedCustody(db, retired),
+              coverage: await archivedEduCoverage(
+                db,
+                retired,
+                settings.config.server.name,
+              ),
+            };
+          },
+        );
+        return { binding, paths, custody, coverage };
       },
     );
     const db = await store.server();
@@ -551,6 +570,12 @@ export async function bindReplacementArchive(
           [replacement],
         )).length
       ) throw new Error('replacement already has a bound archive');
+      if (
+        (await conn.query(
+          'SELECT 1 FROM facade_owner_activation WHERE pairing=?',
+          [replacement],
+        )).length
+      ) throw new Error('replacement owner-control already published');
     };
     await db.tx(async function checkArchiveBinding(conn) {
       await checkUnbound(conn);
@@ -588,6 +613,14 @@ export async function bindReplacementArchive(
       await conn.execute(
         'INSERT INTO facade_restore_bindings(replacement,archive,retired,old_binding) VALUES(?,?,?,?)',
         [proof.replacement, digest, proof.retired, proof.fingerprint],
+      );
+      await captureBoundCustody(conn, replacement, retired, custody);
+      await reconcileEduCoverage(
+        conn,
+        replacement,
+        retired,
+        settings.config.server.name,
+        coverage,
       );
     });
     return digest;

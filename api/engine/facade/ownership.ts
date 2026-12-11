@@ -33,7 +33,10 @@ import {
   type RemoteSignatureCuts,
 } from '#engine/tenant/signature-bootstrap.ts';
 import type { NodeIdentity } from './identity.ts';
-import { applyCustodyControl } from './egress-custody.ts';
+import {
+  applyCustodyControl,
+  applyOwnerControlHead,
+} from './egress-custody.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import type { Grant, Pairings, Signed } from './pairing.ts';
 import {
@@ -621,7 +624,7 @@ export class OwnerControls {
         stream,
         async function applySelectedCustody(conn) {
           await assertGrant(conn, grant, 'facade');
-          return await applyCustodyControl(conn, pairing, record.payload);
+          return await applyCustodyControl(conn, pairing, record);
         },
         record,
       );
@@ -662,6 +665,7 @@ export class OwnerControls {
       if (current.hash !== record.hash) {
         throw new LinkError('LINK_DIVERGED', 'ownership apply cut changed');
       }
+      await applyOwnerControlHead(conn, signed.body.pairing);
       return { revision: signed.body.revision, hash: hash(signed.body) };
     });
   }

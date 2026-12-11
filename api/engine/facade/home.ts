@@ -330,13 +330,7 @@ export async function startHomeLinks(
         journal,
         prepareRetainedExports: restoreIngress && settings.phase === 'f2'
           ? function exportRetiredCustody() {
-            return egress.exportCustodyCut(
-              config().store,
-              app.store,
-              node,
-              id,
-              app.tenant.serverName,
-            );
+            return egress.exportCustodyCut(node, id);
           }
           : undefined,
         exchangeTls: managedTls &&

@@ -872,6 +872,7 @@ export async function openFacadeRuntime(
         (envelope) => dispatchBatch(server, signer, envelope),
         devicePublished,
         (pairing) => !authHealth.canDeliver(pairing),
+        retainedReplay,
       );
       sender = startSender({
         store,

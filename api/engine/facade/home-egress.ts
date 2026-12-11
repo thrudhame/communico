@@ -39,9 +39,10 @@ import {
 import {
   custodyCut,
   custodyFact,
-  pendingHomeCustody,
+  publishBoundCustodyCut,
   publishCustodyCut,
   publishCustodySettlement,
+  retainArchiveVerdict,
 } from './egress-custody.ts';
 import type { Journal } from './journal.ts';
 import type { Pairings } from './pairing.ts';
@@ -117,33 +118,6 @@ async function settleRetiredRoute(
       retired.pairing,
     ],
   );
-}
-
-/** The bound archive can supply an original verdict without a replacement
- * proposal. The exact old fence and immutable envelope still own the receipt. */
-async function retainArchiveVerdict(
-  conn: Conn,
-  retired: string,
-  fact: { destination: string; txnId: string; body: string; mode: string },
-  fence: string,
-  result: string,
-) {
-  return await conn.execute(
-    `INSERT INTO facade_egress(destination,txn_id,body,mode,pairing,fence,result_json)
-     VALUES(?,?,?,?,?,?,?) ON CONFLICT(destination,txn_id) DO UPDATE SET result_json=excluded.result_json
-     WHERE facade_egress.pairing=excluded.pairing AND facade_egress.mode=excluded.mode
-       AND facade_egress.body=excluded.body AND facade_egress.fence=excluded.fence
-       AND (facade_egress.result_json IS NULL OR facade_egress.result_json=excluded.result_json)`,
-    [
-      fact.destination,
-      fact.txnId,
-      fact.body,
-      fact.mode,
-      retired,
-      fence,
-      result,
-    ],
-  ) === 1;
 }
 
 /** Before the sender clears its frozen batch, classify its reliable EDUs
@@ -280,87 +254,49 @@ export class HomeEgress {
     private readonly wakeDestination?: (destination: string) => void,
   ) {}
 
-  async exportCustodyCut(
-    config: StoreConfig,
-    store: Store,
-    peer: string,
-    pairing: string,
-    self: string,
-  ) {
-    if (
-      (await this.db.query(
-        'SELECT 1 FROM facade_egress_custody_cuts WHERE pairing=?',
-        [pairing],
-      )).length
-    ) return;
-    const bound = await readBoundEgress(config, store, pairing, self, true);
-    if (!bound) return;
+  async exportCustodyCut(peer: string, pairing: string) {
     const destinations = await this.db.tx(
       async function publishRetiredDestinations(conn) {
-        const [authorized] = await conn.query(
-          "SELECT 1 FROM facade_restore_bindings b JOIN facade_pairings p ON p.id=b.replacement AND p.side='home' AND p.state='paired' JOIN facade_pairings r ON r.id=b.retired AND r.side='home' AND r.state='revoked' WHERE b.replacement=? AND b.retired=? AND b.archive=? AND b.old_binding=?",
-          [pairing, bound.retired, bound.archive, bound.oldBinding],
+        const [active] = await conn.query(
+          `SELECT b.retired FROM facade_pairings p
+           JOIN facade_owner_activation a ON a.pairing=p.id
+           LEFT JOIN facade_restore_bindings b ON b.replacement=p.id
+           WHERE p.id=? AND p.node=? AND p.side='home' AND p.state='paired'`,
+          [pairing, peer],
         );
-        if (!authorized) pending();
-        if (await custodyCut(conn, pairing)) return [];
-        const pendingArchive = [];
-        for (const row of bound.custody) {
-          const fact = {
-            destination: text(row.destination),
-            txnId: text(row.txn_id),
-            // A surviving fence can outlive its body. Publish the hold even
-            // when there are no bytes from which to prove or retry a send.
-            body: row.body === '' ? null : text(row.body),
-            mode: text(row.mode),
-          };
-          if (
-            fact.body && row.result_json !== null &&
-            await retainArchiveVerdict(
-              conn,
-              bound.retired,
-              { ...fact, body: fact.body },
-              text(row.fence),
-              text(row.result_json),
-            )
-          ) continue;
-          if (
-            !(await conn.query(
-              'SELECT 1 FROM facade_egress WHERE destination=? AND txn_id=? AND body=? AND mode=? AND pairing=? AND result_json IS NOT NULL',
-              [
-                fact.destination,
-                fact.txnId,
-                fact.body,
-                fact.mode,
-                bound.retired,
-              ],
-            )).length
-          ) {
-            pendingArchive.push(fact);
-          }
+        if (!active) pending();
+        const cut = await custodyCut(conn, pairing);
+        if (cut?.published) return [];
+        if (active.retired !== null) {
+          if (cut?.retired !== active.retired) pending();
+          const destinations = await publishBoundCustodyCut(
+            conn,
+            peer,
+            pairing,
+          );
+          const refreshed = await conn.query(
+            "SELECT DISTINCT destination FROM facade_restore_edu_coverage WHERE replacement=? AND coverage='unknown'",
+            [pairing],
+          );
+          return [
+            ...new Set([
+              ...destinations,
+              ...refreshed.map((row) => text(row.destination)),
+            ]),
+          ];
         }
-        const home = await pendingHomeCustody(conn, bound.retired);
-        await publishCustodyCut(
-          conn,
-          peer,
-          pairing,
-          bound.retired,
-          home,
-          pendingArchive,
+        const [prior] = await conn.query(
+          `SELECT r.id FROM facade_pairings p JOIN facade_pairings r ON r.node=p.node
+           WHERE p.id=? AND r.side='home' AND r.state='revoked' AND r.revocation_json IS NOT NULL
+            AND r.revision<p.revision AND json_extract(r.grant_json,'$.body.transcript.body.incarnation')
+              <> json_extract(p.grant_json,'$.body.transcript.body.incarnation')
+           ORDER BY r.revision DESC LIMIT 1`,
+          [pairing],
         );
-        const refreshed = await reconcileEduCoverage(
-          conn,
-          pairing,
-          bound.retired,
-          self,
-          bound.coverage,
-        );
-        return [
-          ...new Set([
-            ...home,
-            ...refreshed,
-            ...pendingArchive.map((fact) => fact.destination),
-          ]),
-        ];
+        if (prior) {
+          await publishCustodyCut(conn, peer, pairing, text(prior.id), [], []);
+        }
+        return [];
       },
     );
     for (const destination of destinations) this.wakeDestination?.(destination);
@@ -379,7 +315,7 @@ export class HomeEgress {
           (await this.db.query(
             `SELECT DISTINCT entry.value AS destination FROM facade_restore_bindings b
               JOIN facade_pairings p ON p.id=b.replacement AND p.state='paired'
-              JOIN facade_egress_custody_cuts c ON c.pairing=b.replacement
+              JOIN facade_egress_custody_cuts c ON c.pairing=b.replacement AND c.published=1
               JOIN json_each(c.destinations) entry`,
           )).map((row) => text(row.destination)),
         select: (destination) =>
@@ -410,6 +346,7 @@ export class HomeEgress {
         fact.destination === destination
       );
       if (cut && !exact) continue;
+      if (cut && !cut.published) return 'held' as const;
       const bound = await readArchive(replacement.pairing);
       if (bound?.retired !== retired.pairing) pending();
       const saved = bound.custody.find((fact) =>

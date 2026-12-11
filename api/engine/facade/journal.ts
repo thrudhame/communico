@@ -407,7 +407,11 @@ export class Journal {
   }
 
   /** Validate the entire page before committing any received record/cursor. */
-  async receive(peer: string, raw: readonly unknown[]): Promise<Heads | null> {
+  async receive(
+    peer: string,
+    raw: readonly unknown[],
+    stage?: (conn: Conn) => Promise<void>,
+  ): Promise<Heads | null> {
     text(peer);
     const records = raw.map((value) => {
       const record = recordOf(value);
@@ -468,6 +472,7 @@ export class Journal {
           'UPDATE facade_streams SET received=?,received_hash=? WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=?',
           [head.sequence, head.hash, ...key(peer, 'in', stream)],
         );
+        await stage?.(conn);
         return headsInTx(conn, peer, 'in', stream);
       });
     } finally {
