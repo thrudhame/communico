@@ -23,7 +23,16 @@ import {
   type DomainBootstrap,
   type DomainOperation,
   DomainOperations,
+  domainStream,
 } from '#engine/facade/domain.ts';
+import {
+  archiveInput,
+  recordRestoreAck,
+  RESTORE_OPERATION_PREFIX,
+  restoredReplayEntries,
+  writeArchivePrefix,
+} from '#engine/facade/restore-log.ts';
+import type { RegisterOperation } from '#engine/facade/registers.ts';
 import {
   enrolledTenant,
   initializeNode,
@@ -104,6 +113,7 @@ import { pathfinder } from '@pathfinder/pathfinder';
 import { setAvatarUrl, setDisplayName } from '#engine/tenant/users.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import { JournalClient } from '#engine/facade/client.ts';
+import { JournalReconciler } from '#engine/facade/worker.ts';
 import { linkHandler } from '#engine/facade/link.ts';
 import { LinkClient } from '#engine/facade/transport.ts';
 import { exportOwnerControl, OwnerControls } from '#engine/facade/ownership.ts';
@@ -117,6 +127,7 @@ import {
   type LinkRecord,
   object,
   recordHash,
+  RETAINED_DOMAIN_CAPABILITY,
 } from '#engine/facade/protocol.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { openRoom, roomSchema } from '#engine/room/index.ts';
@@ -4109,6 +4120,279 @@ Deno.test('domain OpenID: unseen selected account and later inventory receipt ca
       503,
       'a newly received directory invalidates prepared absence',
     );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('retained backup cuts wait for predecessor projection', async function retainedBackupCutsWait() {
+  const f = await fixture(true, () => 3);
+  const room = '!retained:logical.test';
+  const data = {
+    first_message_index: 0,
+    forwarded_count: 0,
+    is_verified: true,
+    session_data: { ciphertext: 'retained' },
+  };
+  try {
+    await f.ht.tx((tx) =>
+      tx.keyBackup.version('alice', 'post', undefined, {
+        algorithm: 'm.megolm_backup.v1.curve25519-aes-sha2',
+        auth_data: { public_key: 'test' },
+      })
+    );
+    await f.toEdge(await f.hs.bootstrap('alice', f.bundle.id));
+    await f.et.tx(async (tx) => {
+      await tx.keyBackup.keys('alice', 'put', '1', room, 'first', data);
+      await tx.keyBackup.keys('alice', 'put', '1', room, 'second', data);
+    });
+    const held = (await f.et.tx((tx) => tx.keyBackup.deltaPage('alice', 0)))
+      .map(({ operation }) => operation)
+      .filter(({ source }) => source === f.node.node);
+    assertEquals(held.length, 4);
+    const [firstSession, firstCut, secondSession, secondCut] = held;
+    const accountKey = JSON.stringify([
+      'account-data',
+      'alice',
+      '',
+      'unrelated',
+    ]);
+    await putAccountData(f.et, 'alice', '', 'unrelated', { visible: true });
+    const [unrelated] = await (await f.edge.tenant('logical.test')).tx(
+      (conn) => readRegister(conn, accountKey).then(({ winner }) => [winner!]),
+    );
+    held.push(unrelated);
+    const stream = {
+      source: f.node.node,
+      incarnation: f.node.incarnation,
+      stream: domainStream('alice', 'logical.test'),
+    };
+    const claim = {
+      archive: 'a'.repeat(64),
+      retired: f.bundle.id,
+      oldBinding: 'b'.repeat(64),
+    };
+    const readers = [...LINK_SUPPORTED, RETAINED_DOMAIN_CAPABILITY];
+    const edge = await f.edge.server();
+    const outgoing = new Journal(edge, readers);
+    const incoming = new Journal(await f.home.server(), readers);
+    await edge.tx((conn) =>
+      writeArchivePrefix(
+        conn,
+        {
+          id: 'retained-backup-test',
+          archiveDigest: claim.archive,
+          oldBinding: claim.oldBinding,
+        },
+        held.map(function archiveBackupFact(operation) {
+          return archiveInput(claim.archive, 'store/tenant', {
+            id: operation.operationId,
+            family: 'domain',
+            resource: operation.stream,
+            key: ['domain-operation', operation.operationId],
+            bytes: canonicalJson(operation),
+          });
+        }),
+      )
+    );
+    const applyArchivedBackupFact = async function applyArchivedBackupFact(
+      operation: RegisterOperation,
+    ) {
+      const record = await outgoing.append('home', {
+        ...stream,
+        ...RETAINED_DOMAIN_CAPABILITY,
+        operationId: RESTORE_OPERATION_PREFIX + operation.operationId,
+        payload: {
+          kind: 'retained-domain',
+          restore: {
+            id: operation.operationId,
+            digest: createHash('sha256').update(canonicalJson(operation))
+              .digest('hex'),
+          },
+          claim,
+          operation,
+        },
+      });
+      await incoming.receive(f.node.node, [record]);
+      assert(
+        await f.hs.apply(
+          incoming,
+          stream,
+          f.bundle.id,
+          function readArchivedBackupFact(_claim, { operationId }) {
+            return Promise.resolve(
+              held.find((fact) => fact.operationId === operationId) ?? null,
+            );
+          },
+        ),
+      );
+      return await incoming.result(f.node.node, 'in', stream, record);
+    };
+    await applyArchivedBackupFact(secondSession);
+    const waiting = await applyArchivedBackupFact(secondCut);
+    assertEquals(waiting?.result, {
+      disposition: 'waiting',
+      receipt: {
+        operationId: secondCut.operationId,
+        payloadHash: secondCut.payloadHash,
+      },
+    });
+    assertEquals((await applyArchivedBackupFact(unrelated))?.result, {
+      disposition: 'applied',
+      receipt: {
+        operationId: unrelated.operationId,
+        payloadHash: unrelated.payloadHash,
+      },
+    });
+    assertEquals(await getAccountData(f.ht, 'alice', '', 'unrelated'), {
+      visible: true,
+    });
+    assertEquals((await applyArchivedBackupFact(firstCut))?.result, {
+      disposition: 'waiting',
+      receipt: {
+        operationId: firstCut.operationId,
+        payloadHash: firstCut.payloadHash,
+      },
+    });
+    const limits = { maxItems: 10, maxBytes: 100_000 };
+    const cutResults = async function cutResults() {
+      const entries = await restoredReplayEntries(edge);
+      return [firstCut, secondCut].map(({ operationId }) =>
+        entries.find(({ id }) => id === operationId)?.result?.disposition
+      );
+    };
+    const waitingAck = await incoming.acknowledgement(f.node.node, stream, {
+      sequence: 0,
+      hash: '',
+    }, limits);
+    await outgoing.ack(
+      'home',
+      stream,
+      waitingAck.received,
+      waitingAck.applied,
+      waitingAck.results,
+      true,
+      recordRestoreAck,
+    );
+    assertEquals(await cutResults(), ['waiting', 'waiting']);
+    assertEquals(
+      await f.ht.tx((tx) => tx.keyBackup.keys('alice', 'get', '1', room)),
+      { sessions: {} },
+    );
+    await applyArchivedBackupFact(firstSession);
+    assertEquals(
+      await f.ht.tx((tx) => tx.keyBackup.keys('alice', 'get', '1', room)),
+      { sessions: { first: data, second: data } },
+    );
+    const unexpected = new Error('lost deferred ACK response');
+    const finals: { sequence: number; hash: string; result: unknown }[][] = [];
+    const finalized: string[] = [];
+    await f.home.close();
+    const cold = await f.open('home');
+    try {
+      const journal = new Journal(await cold.server(), readers);
+      const failures: unknown[] = [];
+      const reconciler = new JournalReconciler({
+        journal,
+        tenantDeferredResults: await cold.tenant('logical.test'),
+        limits,
+        apply: () => Promise.resolve(false),
+        failed: (error) => failures.push(error),
+        client: {
+          peer: {
+            server: 'logical.test',
+            node: f.node.node,
+            incarnation: f.node.incarnation,
+            pairing: f.bundle.id,
+            revision: 1,
+          },
+          async hello() {
+            return {
+              revision: 1,
+              scopes: [],
+              incoming: await outgoing.streams('home', 'in'),
+              outgoing: await outgoing.streams('home', 'out'),
+              exportAcks: [{
+                ...stream,
+                ...await outgoing.acknowledged('home', stream),
+              }],
+              retainedReplay: true,
+            };
+          },
+          async ack(scope, ack) {
+            const result = await outgoing.ack(
+              'home',
+              scope,
+              ack.received,
+              ack.applied,
+              ack.results,
+              true,
+              async function saveRestoreResult(conn, record, result) {
+                await recordRestoreAck(conn, record, result);
+                if (
+                  record.operationId ===
+                    RESTORE_OPERATION_PREFIX + firstCut.operationId ||
+                  record.operationId ===
+                    RESTORE_OPERATION_PREFIX + secondCut.operationId
+                ) {
+                  finalized.push(record.operationId);
+                }
+              },
+            );
+            if (
+              ack.results.length &&
+              ack.results.every(({ sequence }) =>
+                sequence < waitingAck.applied.sequence + 1
+              )
+            ) {
+              finals.push([...ack.results]);
+              if (finals.length === 1) throw unexpected;
+            }
+            return result;
+          },
+          pull() {
+            throw new Error('all incoming facts already retained');
+          },
+          async push(scope, records, after) {
+            await outgoing.receive('home', records);
+            return await outgoing.acknowledgement('home', scope, after, limits);
+          },
+          notices() {
+            throw new Error('no notices in manual reconciliation');
+          },
+        },
+      });
+      await reconciler.reconcile();
+      await reconciler.drain();
+      assertEquals(failures, [unexpected]);
+      assertEquals(await cutResults(), ['applied', 'applied']);
+      await reconciler.reconcile();
+      await reconciler.drain();
+      await reconciler.reconcile();
+      await reconciler.drain();
+      assertEquals(failures, [unexpected]);
+      assertEquals(finals.length, 2);
+      assertEquals(finals[0], finals[1]);
+      assertEquals(
+        finals[0].map(({ result }) => result),
+        [firstCut, secondCut].map(
+          function backupReceipt({ operationId, payloadHash }) {
+            return {
+              disposition: 'applied',
+              receipt: { operationId, payloadHash },
+            };
+          },
+        ),
+      );
+      assertEquals(
+        finalized,
+        [firstCut, secondCut].map(({ operationId }) =>
+          RESTORE_OPERATION_PREFIX + operationId
+        ),
+      );
+    } finally {
+      await cold.close();
+    }
   } finally {
     await f.close();
   }

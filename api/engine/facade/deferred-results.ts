@@ -15,6 +15,20 @@ CREATE INDEX facade_restore_deferred_owner ON facade_restore_deferred_results(ow
 CREATE INDEX facade_restore_deferred_delivery ON facade_restore_deferred_results(peer,source,incarnation,stream,sequence) WHERE delivered=0 AND final_json IS NOT NULL;
 `;
 
+/** Tenant cuts can project in an order different from their journal positions. */
+export const TENANT_DEFERRED_RESULTS_SQL = DEFERRED_RESULTS_SQL + `
+ALTER TABLE facade_restore_deferred_results ADD COLUMN final_order INTEGER;
+`;
+
+export function isPairedBackupCut(operation: Record<string, unknown>) {
+  if (
+    operation.kind !== 'backup-delta' ||
+    typeof operation.semanticKey !== 'string'
+  ) return false;
+  const key: unknown = JSON.parse(operation.semanticKey);
+  return Array.isArray(key) && key.length === 5;
+}
+
 /** Enlist alongside the durable native debt and its waiting transport ACK. */
 export async function deferRestoreResult(
   conn: Conn,
@@ -44,11 +58,18 @@ export async function settleDeferredRestoreResult(
   owner: string,
   nativeId: string,
   result: ReplayResult & { disposition: 'applied' | 'refused' | 'terminal' },
+  nextOrder?: () => Promise<number>,
 ) {
-  await conn.execute(
+  const changed = await conn.execute(
     'UPDATE facade_restore_deferred_results SET final_json=? WHERE owner=? AND native_id=? AND final_json IS NULL',
     [canonicalJson(result), owner, nativeId],
   );
+  if (changed && nextOrder) {
+    await conn.execute(
+      'UPDATE facade_restore_deferred_results SET final_order=? WHERE owner=? AND native_id=? AND final_order IS NULL',
+      [await nextOrder(), owner, nativeId],
+    );
+  }
 }
 
 /** Only a waiting retained outcome can advance to a later final receipt. */

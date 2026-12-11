@@ -213,6 +213,18 @@ function bind(
         conflicts.exportConflict(conn, selector, operationId),
     },
     keyBackup: {
+      cutProjected: function cutProjected(
+        operation: import('#engine/facade/registers.ts').RegisterOperation,
+      ) {
+        return keyBackup.backupCutProjected(conn, operation);
+      },
+      deferCut: function deferCut(
+        operation: import('#engine/facade/registers.ts').RegisterOperation,
+        peer: string,
+        record: import('#engine/facade/protocol.ts').LinkRecord,
+      ) {
+        return keyBackup.deferBackupCut(conn, operation, peer, record);
+      },
       clear: (localpart: string) => keyBackup.clearBackup(conn, localpart),
       operations: (localpart: string, legacyOnly = false) =>
         keyBackup.backupOperations(conn, localpart, legacyOnly),

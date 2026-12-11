@@ -1000,38 +1000,44 @@ export class Journal {
     stream: Stream,
     applied: Cut,
     limits: PageLimits,
+    tenant?: Database,
   ): Promise<Acknowledgement | null> {
-    return await this.db.tx(async function takeDeferredResultPage(conn) {
-      const heads = await headsInTx(conn, peer, 'in', stream);
-      const rows = await conn.query(
-        `SELECT sequence,hash,final_json FROM facade_restore_deferred_results
+    const { received } = await this.heads(peer, 'in', stream);
+    return await (tenant ?? this.db).tx(
+      async function takeDeferredResultPage(conn) {
+        const rows = await conn.query(
+          `SELECT sequence,hash,final_json FROM facade_restore_deferred_results
          WHERE peer=? AND source=? AND incarnation=? AND stream=? AND delivered=0
-         AND final_json IS NOT NULL AND sequence<=? ORDER BY sequence LIMIT ?`,
-        [
-          peer,
-          stream.source,
-          stream.incarnation,
-          stream.stream,
-          applied.sequence,
-          limits.maxItems,
-        ],
-      );
-      if (!rows.length) return null;
-      let bytes = 0;
-      const results: TerminalResult[] = [];
-      for (const row of rows) {
-        const result = {
-          sequence: Number(row.sequence),
-          hash: String(row.hash),
-          result: JSON.parse(String(row.final_json)),
-        };
-        const size = new TextEncoder().encode(canonicalJson(result)).byteLength;
-        if (results.length && bytes + size > limits.maxBytes) break;
-        results.push(result);
-        bytes += size;
-      }
-      return { received: heads.received, applied, results };
-    });
+         AND final_json IS NOT NULL AND sequence<=? ORDER BY ${
+            tenant ? 'final_order,' : ''
+          } sequence LIMIT ?`,
+          [
+            peer,
+            stream.source,
+            stream.incarnation,
+            stream.stream,
+            applied.sequence,
+            limits.maxItems,
+          ],
+        );
+        if (!rows.length) return null;
+        let bytes = 0;
+        const results: TerminalResult[] = [];
+        for (const row of rows) {
+          const result = {
+            sequence: Number(row.sequence),
+            hash: String(row.hash),
+            result: JSON.parse(String(row.final_json)),
+          };
+          const size =
+            new TextEncoder().encode(canonicalJson(result)).byteLength;
+          if (results.length && bytes + size > limits.maxBytes) break;
+          results.push(result);
+          bytes += size;
+        }
+        return { received, applied, results };
+      },
+    );
   }
 
   /** A lost result, lost response or restart leaves the saved final sendable. */
@@ -1039,8 +1045,9 @@ export class Journal {
     peer: string,
     stream: Stream,
     results: readonly TerminalResult[],
+    tenant?: Database,
   ): Promise<void> {
-    await this.db.tx(async function confirmFinalResultPage(conn) {
+    await (tenant ?? this.db).tx(async function confirmFinalResultPage(conn) {
       for (const result of results) {
         const changed = await conn.execute(
           `UPDATE facade_restore_deferred_results SET delivered=1 WHERE peer=? AND source=? AND incarnation=?

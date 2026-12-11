@@ -1,5 +1,8 @@
 import { canonicalJson } from '#engine/canonical.ts';
-import { deferredResultTransition } from './deferred-results.ts';
+import {
+  deferredResultTransition,
+  isPairedBackupCut,
+} from './deferred-results.ts';
 import { createHash } from 'node:crypto';
 import { scan } from '#engine/backup/checks.ts';
 import type { CapturedQuery } from '#engine/store/inspect.ts';
@@ -265,9 +268,11 @@ export async function recordRestoreAck(
   const id = text(key.id), digest = text(key.digest);
   const result = object(raw);
   const disposition = result.disposition;
-  const canWait = record.type === RETAINED_DOMAIN_CAPABILITY.type &&
+  const retainedDomain = record.type === RETAINED_DOMAIN_CAPABILITY.type &&
     record.version === RETAINED_DOMAIN_CAPABILITY.version &&
-    object(object(record.payload).operation).kind === 'receipt';
+    object(object(record.payload).operation);
+  const canWait = retainedDomain &&
+    (retainedDomain.kind === 'receipt' || isPairedBackupCut(retainedDomain));
   if (
     record.operationId !== RESTORE_OPERATION_PREFIX + id ||
     (disposition !== 'known' && disposition !== 'applied' &&

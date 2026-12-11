@@ -5,6 +5,7 @@ import { canonicalJson } from '#engine/canonical.ts';
 import type { Hello, JournalClient } from './client.ts';
 import type { Heads, Journal, PageLimits } from './journal.ts';
 import type { TlsProfile } from '#engine/tls/wire.ts';
+import type { Database } from '#engine/store/db.ts';
 import {
   type Cut,
   EMPTY_CUT,
@@ -30,6 +31,7 @@ type Options = {
   // The owning domain chooses Journal.apply for same-file effects, or idempotent
   // domain commit then Journal.complete for cross-file effects. No network in tx.
   apply(stream: Stream): Promise<boolean>;
+  tenantDeferredResults?: Database;
   prepareRetainedExports?(): Promise<void>;
   verifyRoaming?(records: readonly LinkRecord[]): Promise<void>;
   roamingReceived?(): void;
@@ -374,6 +376,15 @@ export class JournalReconciler {
     signal?.throwIfAborted();
     await acknowledge();
     if (hello.retainedReplay) {
+      await deliverDeferredResults();
+      if (
+        this.options.tenantDeferredResults &&
+        stream.stream.startsWith('domain:')
+      ) {
+        await deliverDeferredResults(this.options.tenantDeferredResults);
+      }
+    }
+    async function deliverDeferredResults(tenant?: Database) {
       for (;;) {
         signal?.throwIfAborted();
         const final = await journal.deferredAcknowledgement(
@@ -381,6 +392,7 @@ export class JournalReconciler {
           stream,
           remoteApplied,
           limits,
+          tenant,
         );
         if (!final) break;
         await client.ack(stream, final, signal);
@@ -388,6 +400,7 @@ export class JournalReconciler {
           peer,
           stream,
           final.results,
+          tenant,
         );
       }
     }

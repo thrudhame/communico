@@ -91,6 +91,7 @@ export const tableContracts = {
       'backup_delete_scopes',
       'backup_digest_nodes',
       'backup_delta_exports',
+      'facade_restore_deferred_results',
       'pushers',
       'media',
       'media_exports',

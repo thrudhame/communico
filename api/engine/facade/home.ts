@@ -328,6 +328,9 @@ export async function startHomeLinks(
       startHomeLinkWorker({
         client,
         journal,
+        tenantDeferredResults: restoreIngress && settings.phase === 'f2'
+          ? await app.store.tenant(app.tenant.serverName)
+          : undefined,
         prepareRetainedExports: restoreIngress && settings.phase === 'f2'
           ? function exportRetiredCustody() {
             return egress.exportCustodyCut(node, id);

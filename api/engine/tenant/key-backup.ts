@@ -37,6 +37,7 @@ import {
 } from './backup-delta.ts';
 
 type Limits = Config['e2ee'];
+export { backupCutProjected, deferBackupCut } from './backup-delta.ts';
 export type Action = 'get' | 'put' | 'delete' | 'post';
 type VersionRow = {
   version_no: number;

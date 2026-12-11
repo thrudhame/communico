@@ -3,7 +3,7 @@
 // replication. Imported operations never acquire this node's authorship.
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
-import { deferRestoreResult } from './deferred-results.ts';
+import { deferRestoreResult, isPairedBackupCut } from './deferred-results.ts';
 import {
   importPublicKeyFromRaw,
   matrixBase64,
@@ -1326,13 +1326,17 @@ export class DomainOperations {
         async function applyDomainOperation(tx) {
           tx.admit(nativeCheck);
           await tx.domains.authorize(view, selected);
+          const backupCut = replay && isPairedBackupCut(operation);
           if (replay) {
             const verdict = retainedDomainDisposition(
               history,
               await tx.domains.match(operation),
               operation,
             );
-            if (verdict) return verdict;
+            if (
+              verdict && (verdict.disposition !== 'known' || !backupCut ||
+                await tx.keyBackup.cutProjected(operation))
+            ) return verdict;
             const user = await tx.users.byLocalpart(view.localpart);
             if (!user || user.deactivated) {
               return {
@@ -1354,6 +1358,13 @@ export class DomainOperations {
             view.operation.kind === BACKUP_DELTA_KIND
           ) {
             await tx.keyBackup.import(view.operation, history);
+            if (backupCut && !await tx.keyBackup.cutProjected(operation)) {
+              await tx.keyBackup.deferCut(operation, peer, record);
+              return {
+                ...appliedResult!,
+                disposition: 'waiting',
+              } satisfies ReplayResult;
+            }
           } else if (
             ['pusher', 'pusher-choice'].includes(view.operation.kind)
           ) {

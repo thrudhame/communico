@@ -60,6 +60,7 @@ import {
 } from '#engine/tenant/backup-accounting.ts';
 import { BACKUP_PUBLICATION_SQL } from '#engine/tenant/key-backup.ts';
 import { BACKUP_DELTA_SQL } from '#engine/tenant/backup-delta.ts';
+import { TENANT_DEFERRED_RESULTS_SQL } from '#engine/facade/deferred-results.ts';
 import {
   FALLBACK_CONFIRMATION_SQL,
   FALLBACK_PUBLICATIONS_SQL,
@@ -357,7 +358,7 @@ async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const tenantSchema: SchemaProvider = {
-  version: 59,
+  version: 60,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -410,12 +411,14 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(TO_DEVICE_ROUTE_LOOKUPS_SQL);
     await db.exec(TO_DEVICE_RETAINED_ROUTES_SQL);
     await db.exec(BACKUP_DELTA_SQL + BACKUP_DIGEST_SQL);
+    await db.exec(TENANT_DEFERRED_RESULTS_SQL);
     await db.exec(FALLBACK_PUBLICATIONS_SQL);
     await db.exec(FALLBACK_CONFIRMATION_SQL);
     await db.exec(ROAMING_CUT_SQL);
     await db.exec(DEVICE_WIRE_RANGE_SQL);
   },
   migrations: {
+    59: (conn) => conn.exec(TENANT_DEFERRED_RESULTS_SQL),
     58: (conn) => conn.exec(TO_DEVICE_RETAINED_ROUTES_SQL),
     57: (conn) => conn.exec(RETAINED_DEVICE_WIRE_SQL),
     56: (conn) => conn.exec(RETAINED_MEDIA_SQL),
