@@ -12,6 +12,7 @@ import {
   type EgressEnvelope,
   neverGrantedId,
 } from './egress.ts';
+import { notifyExportChange } from './export-wakes.ts';
 import {
   type DeviceCutReset,
   type Dispatch,
@@ -29,6 +30,7 @@ import {
   EGRESS_NEVER_GRANTED_CAPABILITY,
   LinkError,
   object,
+  type Stream,
   text,
 } from './protocol.ts';
 
@@ -144,7 +146,10 @@ export class HomeEgress {
     private readonly nodes: readonly string[],
     private readonly mode: EgressEnvelope['mode'],
     private readonly direct: Dispatch,
-    private readonly changed: (peer: string) => void,
+    private readonly changed: (
+      peer: string,
+      streams: readonly Stream[],
+    ) => void,
     private readonly supportsRefusal: (pairing: string) => boolean = () =>
       false,
     private readonly prepareDeviceReset?: PrepareDeviceReset,
@@ -324,18 +329,22 @@ export class HomeEgress {
       object(JSON.parse(envelope.body)).edus,
     );
     const optIn = neverGrantedId(proposal);
+    const published = prior ? [] : [proposal];
     if (
       state === 'live' && !accepted && subjects.size &&
       this.supportsRefusal(pairing)
     ) {
-      await this.journal.append(peer, {
-        ...stream,
-        ...EGRESS_NEVER_GRANTED_CAPABILITY,
-        operationId: optIn,
-        payload: {},
-      });
+      published.push(
+        await this.journal.append(peer, {
+          ...stream,
+          ...EGRESS_NEVER_GRANTED_CAPABILITY,
+          operationId: optIn,
+          payload: {},
+        }),
+      );
     }
-    if (state === 'live') this.changed(peer);
+    const wake = this.changed.bind(undefined, peer);
+    notifyExportChange(published, wake);
     if (!accepted) pending();
     const grant = object(accepted.result);
     if (grant.kind === 'never-granted') {
@@ -382,7 +391,7 @@ export class HomeEgress {
         payload: { kind: 'complete', ...envelope, fence, response },
       });
       completed = { record, result: null };
-      this.changed(peer);
+      notifyExportChange(record, wake);
     }
     const saved = object(completed.record.payload);
     if (

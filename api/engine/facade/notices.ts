@@ -7,10 +7,40 @@ import {
   LinkError,
   object,
   type Stream,
+  streamKey,
   streamOf,
 } from './protocol.ts';
 
 export type NoticeHead = Stream & { head: Cut };
+
+/** An unscoped wake dominates a batch of hints. Taking a batch before starting
+ * asynchronous work leaves later arrivals pending for the next pass. */
+export class StreamWakes {
+  private all = true;
+  private readonly streams = new Map<string, Stream>();
+
+  get pending(): boolean {
+    return this.all || this.streams.size !== 0;
+  }
+
+  add(streams?: readonly Stream[]): void {
+    if (streams === undefined) {
+      this.all = true;
+      this.streams.clear();
+    } else if (!this.all) {
+      for (const stream of streams) {
+        this.streams.set(streamKey(stream), streamOf(stream));
+      }
+    }
+  }
+
+  take(): Stream[] | undefined {
+    const streams = this.all ? undefined : [...this.streams.values()];
+    this.all = false;
+    this.streams.clear();
+    return streams;
+  }
+}
 
 export function noticeHeads(raw: unknown): NoticeHead[] {
   if (!Array.isArray(raw)) {
@@ -27,24 +57,26 @@ export function noticeHeads(raw: unknown): NoticeHead[] {
 }
 
 export class NoticeHub {
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<(streams?: readonly Stream[]) => void>();
 
-  changed(): void {
-    for (const wake of this.listeners) wake();
+  changed(streams?: readonly Stream[]): void {
+    if (streams?.length === 0) return;
+    for (const wake of this.listeners) wake(streams);
   }
 
   response(
     read: () => Promise<Record<string, unknown>>,
     signal: AbortSignal,
     websocket: boolean,
+    visible: (stream: Stream) => boolean = () => true,
   ): Response {
-    let dirty = true;
+    const wakes = new StreamWakes();
     let stopped = false;
     let pending: (() => void) | undefined;
-    const wake = () => {
-      dirty = true;
+    function wake(streams?: readonly Stream[]) {
+      wakes.add(streams);
       pending?.();
-    };
+    }
     const stop = () => {
       stopped = true;
       this.listeners.delete(wake);
@@ -58,7 +90,7 @@ export class NoticeHub {
     return new Response(
       new ReadableStream<Uint8Array>({
         async pull(controller) {
-          if (!dirty && !stopped) {
+          if (!wakes.pending && !stopped) {
             await new Promise<void>((resolve) => {
               pending = resolve;
             });
@@ -68,11 +100,16 @@ export class NoticeHub {
             controller.close();
             return;
           }
-          dirty = false;
+          const streams = wakes.take();
           try {
             // Authority and durable heads are re-read for every emission. Changes
             // during that read stay dirty and cause another snapshot on next pull.
-            const value = canonicalJson(await read());
+            const heads = await read();
+            const value = canonicalJson(
+              streams === undefined
+                ? heads
+                : { ...heads, streams: streams.filter(visible) },
+            );
             if (!stopped) {
               controller.enqueue(
                 encoder.encode(

@@ -663,8 +663,7 @@ export class JournalClient {
     return confirmed;
   }
 
-  private heads(raw: unknown): NoticeHead[] {
-    const value = this.response(raw);
+  private heads(value: Record<string, unknown>): NoticeHead[] {
     return noticeHeads(value.heads).map((entry) => ({
       ...this.stream(entry, entry.source === 'home'),
       head: entry.head,
@@ -672,13 +671,33 @@ export class JournalClient {
   }
 
   async poll(signal?: AbortSignal): Promise<NoticeHead[]> {
-    return this.heads(await this.call('notices', undefined, signal));
+    return this.heads(
+      this.response(await this.call('notices', undefined, signal)),
+    );
+  }
+
+  private decodeNotice(raw: unknown) {
+    const value = this.response(raw);
+    const heads = this.heads(value);
+    if (value.streams === undefined) return { heads };
+    if (!Array.isArray(value.streams)) {
+      throw new LinkError(
+        'LINK_BAD_RECORD',
+        'notice streams must be an array',
+        400,
+      );
+    }
+    const streams = value.streams.map((raw) => {
+      const stream = streamOf(raw);
+      return this.stream(stream, stream.source === 'home');
+    });
+    return { heads, streams };
   }
 
   async *notices(
     mode: 'websocket' | 'sse',
     signal: AbortSignal,
-  ): AsyncGenerator<NoticeHead[]> {
+  ): AsyncGenerator<{ heads: NoticeHead[]; streams?: Stream[] }> {
     await this.authorized();
     const headers = {
       'x-communico-link': canonicalJson(this.journalEnvelope()),
@@ -690,7 +709,7 @@ export class JournalClient {
       });
       for await (const message of body) {
         await this.authorized();
-        yield this.heads(JSON.parse(message));
+        yield this.decodeNotice(JSON.parse(message));
       }
     } else {
       const response = await this.wire.fetch(LINK_PREFIX + 'notices', {
@@ -711,7 +730,7 @@ export class JournalClient {
       }
       for await (const message of sseMessages(response.body)) {
         await this.authorized();
-        yield this.heads(JSON.parse(message));
+        yield this.decodeNotice(JSON.parse(message));
       }
     }
   }

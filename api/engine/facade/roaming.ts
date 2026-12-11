@@ -24,6 +24,7 @@ import {
 } from './domain-control.ts';
 import type { NodeIdentity } from './identity.ts';
 import { appendRecord, type Journal } from './journal.ts';
+import { notifyExportChange } from './export-wakes.ts';
 import type { Grant, Pairings, Signed } from './pairing.ts';
 import {
   type Cut,
@@ -381,7 +382,10 @@ export class RoamingCuts {
 
   /** Server journal append is idempotent after a crash. Tenant intent remains
    * until it names the immutable journal record, never until mere send. */
-  async publish(pairing: string): Promise<boolean> {
+  async publish(
+    pairing: string,
+    changed?: (streams: readonly Stream[]) => void,
+  ): Promise<boolean> {
     const grant = await this.grant(pairing);
     const { context } = grant.body.transcript.body;
     const tenant = await this.store.tenant(this.tenant.serverName);
@@ -392,6 +396,7 @@ export class RoamingCuts {
       ORDER BY localpart,sequence`,
       [pairing, grant.body.revision, this.node?.node ?? 'home'],
     );
+    const records: LinkRecord[] = [];
     for (const row of rows) {
       const signed: Signed<RoamingView> = JSON.parse(String(row.signed_json));
       const view = signed.body;
@@ -417,7 +422,9 @@ export class RoamingCuts {
         `UPDATE roaming_link_cuts SET record_hash=? WHERE ${where} AND sequence=?`,
         [record.hash, ...rowKey(view), view.sequence],
       );
+      records.push(record);
     }
+    if (changed) notifyExportChange(records, changed);
     return rows.length > 0;
   }
 

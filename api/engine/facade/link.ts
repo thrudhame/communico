@@ -223,7 +223,7 @@ export function linkHandler(options: {
   contacted?(): void;
   reconciled?(pairing: string): void;
   roamingReconciled?(pairing: string): void;
-  received?(): void;
+  received?(stream: Stream): void;
   reconciling?(): (pairing: string, heads: unknown) => void;
   connected?(pairing: string, signal: AbortSignal): void;
   signKeyDocument?(raw: unknown): Promise<string>;
@@ -480,7 +480,18 @@ export function linkHandler(options: {
           throw new LinkError('LINK_UNAVAILABLE', 'notices not composed', 503);
         }
         options.connected?.(id, request.signal);
-        return options.notices.response(read, request.signal, websocket);
+        return options.notices.response(
+          read,
+          request.signal,
+          websocket,
+          function visible(stream) {
+            return (!isRoamingStream(stream) || roaming) &&
+              (stream.source === 'home'
+                ? stream.incarnation === id
+                : stream.source === options.node &&
+                  stream.incarnation === options.incarnation);
+          },
+        );
       }
       return Response.json(await read());
     }
@@ -572,12 +583,14 @@ export function linkHandler(options: {
       }
       reconciling?.(id, [{ ...stream, head }]);
     }
-    await journal.receive('home', records);
+    let received = false;
+    await journal.receive('home', records, function markAdvance() {
+      received = true;
+    });
     options.reconciled?.(id);
-    // An empty page polls durable results, not a source mutation. Echoing it as
-    // a notice makes every reconciler pass schedule another identical pass.
-    if (records.length) {
-      if (options.received) options.received();
+    // Empty and replayed pages poll durable results without adding inbox work.
+    if (received) {
+      if (options.received) options.received(stream);
       else await options.changed?.();
     }
     return recordResponse(stream, {

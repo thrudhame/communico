@@ -222,7 +222,7 @@ export async function openFacadeRuntime(
   let node: NodeIdentity | undefined;
   let managedTls: ManagedTls | undefined;
   let tenant: Tenant | undefined;
-  let roamingPublication: Promise<void> | undefined;
+  let roamingPublication: Promise<boolean | void> | undefined;
   let mediaWants: FacadeMediaWants | undefined;
   const requireReadScope = async (scope: string, allowAbsent?: boolean) =>
     await new DirectoryReplicas(
@@ -515,7 +515,7 @@ export async function openFacadeRuntime(
             ),
           ];
         },
-        changed: () => notices.changed(),
+        changed: (streams) => notices.changed(streams),
         failed: (error) =>
           workerFailure({
             owner: 'facade auth export',
@@ -537,7 +537,7 @@ export async function openFacadeRuntime(
         emit: async (localpart) =>
           await new DeviceOperations(store, tenant!, await pairings(), node!)
             .exportChanges(localpart),
-        changed: () => notices.changed(),
+        changed: (streams) => notices.changed(streams),
         failed: (error) =>
           workerFailure({
             owner: 'facade key export',
@@ -559,7 +559,7 @@ export async function openFacadeRuntime(
         emit: async (localpart) =>
           await new ToDeviceOperations(store, tenant!, await pairings(), node!)
             .export(localpart),
-        changed: () => notices.changed(),
+        changed: (streams) => notices.changed(streams),
         failed: (error) =>
           workerFailure({
             owner: 'facade to-device export',
@@ -587,7 +587,7 @@ export async function openFacadeRuntime(
             node!,
           )
             .export(localpart),
-        changed: () => notices.changed(),
+        changed: (streams) => notices.changed(streams),
         failed: (error) =>
           console.error(
             'facade membership export:',
@@ -605,7 +605,7 @@ export async function openFacadeRuntime(
           peer: 'home',
           pairing: binding,
           version: 2,
-          changed: () => notices.changed(),
+          changed: (streams) => notices.changed(streams),
           failed: (error) =>
             workerFailure({
               owner: 'facade room export',
@@ -717,7 +717,7 @@ export async function openFacadeRuntime(
           : await apply(journal, stream),
       changed: (stream) => {
         readiness.applied(stream.incarnation, stream.stream);
-        notices.changed();
+        notices.changed([stream]);
         if (stream.stream.startsWith('egress:')) {
           sender?.wake(stream.stream.slice('egress:'.length));
         } else if (
@@ -976,7 +976,9 @@ export async function openFacadeRuntime(
             },
             receivedMs,
           ),
-        changed: () => notices.changed(),
+        changed: function wakeIngress(streams) {
+          notices.changed(streams);
+        },
       });
       return mailbox;
     },
@@ -1224,9 +1226,9 @@ export async function openFacadeRuntime(
         mediaWants: () => mediaWants,
         notices,
         changed: refresh,
-        received: () => {
-          notices.changed();
-          inbox?.wake();
+        received: function wakeReceived(stream) {
+          notices.changed([stream]);
+          inbox?.wake([stream]);
         },
         reconciled: (pairing) => authHealth.reconciled(pairing),
         roamingReconciled: (pairing) => {
@@ -1234,10 +1236,8 @@ export async function openFacadeRuntime(
           const currentTenant = tenant, currentNode = node;
           roamingPublication = pairings().then((registry) =>
             new RoamingCuts(store, currentTenant, registry, currentNode)
-              .publish(pairing)
-          ).then((changed) => {
-            if (changed) notices.changed();
-          }).catch((error) => inbox?.failed(error)).finally(() =>
+              .publish(pairing, notices.changed.bind(notices))
+          ).catch((error) => inbox?.failed(error)).finally(() =>
             roamingPublication = undefined
           );
         },

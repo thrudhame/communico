@@ -337,7 +337,11 @@ export class Journal {
   }
 
   /** Validate the entire page before committing any received record/cursor. */
-  async receive(peer: string, raw: readonly unknown[]): Promise<Heads | null> {
+  async receive(
+    peer: string,
+    raw: readonly unknown[],
+    advanced?: (stream: Stream) => void,
+  ): Promise<Heads | null> {
     text(peer);
     const records = raw.map((value) => {
       const record = recordOf(value);
@@ -363,8 +367,9 @@ export class Journal {
     state.revision++;
     const finished = this.receiving?.(peer, stream);
     try {
-      return await this.db.tx(async (conn) => {
+      const result = await this.db.tx(async (conn) => {
         let head = (await headsInTx(conn, peer, 'in', stream)).received;
+        const before = head.sequence;
         await ensureStream(conn, peer, 'in', stream);
         for (const record of records) {
           const prior = await recordInTx(
@@ -398,8 +403,13 @@ export class Journal {
           'UPDATE facade_streams SET received=?,received_hash=? WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=?',
           [head.sequence, head.hash, ...key(peer, 'in', stream)],
         );
-        return headsInTx(conn, peer, 'in', stream);
+        return {
+          heads: await headsInTx(conn, peer, 'in', stream),
+          changed: head.sequence > before,
+        };
       });
+      if (result.changed) advanced?.(stream);
+      return result.heads;
     } finally {
       state.revision++;
       state.writing--;

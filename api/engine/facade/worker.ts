@@ -1,10 +1,10 @@
 // One asynchronous owner per stream. A blocked domain holds only its own apply
 // cut; hello reconciliation and unrelated streams continue independently.
 import { setTimeout as delay } from 'node:timers/promises';
-import { canonicalJson } from '#engine/canonical.ts';
 import type { Hello, JournalClient } from './client.ts';
 import type { Heads, Journal, PageLimits } from './journal.ts';
 import type { TlsProfile } from '#engine/tls/wire.ts';
+import { StreamWakes } from './notices.ts';
 import {
   type Cut,
   EMPTY_CUT,
@@ -13,7 +13,7 @@ import {
   type LinkRecord,
   type LiveActivity,
   type Stream,
-  streamOf,
+  streamKey as key,
 } from './protocol.ts';
 
 type Peer =
@@ -31,14 +31,11 @@ type Options = {
   // domain commit then Journal.complete for cross-file effects. No network in tx.
   apply(stream: Stream): Promise<boolean>;
   verifyRoaming?(records: readonly LinkRecord[]): Promise<void>;
-  roamingReceived?(): void;
+  roamingReceived?(streams: readonly Stream[]): void;
   failed(error: unknown, stream?: Stream): void;
   acknowledged?(stream: Stream): void;
   activity?: LiveActivity;
 };
-function key(stream: Stream) {
-  return canonicalJson(streamOf(stream));
-}
 function sameCut(a: Cut, b: Cut) {
   return a.sequence === b.sequence && a.hash === b.hash;
 }
@@ -107,7 +104,14 @@ export class JournalReconciler {
     private readonly helloHealth?: (ready: boolean) => void,
   ) {}
 
-  async reconcile(signal?: AbortSignal): Promise<Hello> {
+  async reconcile(
+    signal?: AbortSignal,
+    streams?: readonly Stream[],
+  ): Promise<Hello> {
+    const selected = streams && new Set(streams.map(key));
+    function includes(stream: Stream) {
+      return !selected || selected.has(key(stream));
+    }
     const hello = await this.hello(signal).then((hello) => {
       this.helloHealth?.(true);
       return hello;
@@ -119,13 +123,14 @@ export class JournalReconciler {
     const outgoing = (await journal.streams(client.peer.node, 'out')).filter((
       stream,
     ) =>
-      stream.source === 'home' && stream.incarnation === client.peer.pairing
+      stream.source === 'home' && stream.incarnation === client.peer.pairing &&
+      includes(stream)
     );
     const incoming = (await journal.streams(client.peer.node, 'in')).filter((
       stream,
     ) =>
       stream.source === client.peer.node &&
-      stream.incarnation === client.peer.incarnation
+      stream.incarnation === client.peer.incarnation && includes(stream)
     );
     const remoteOut = new Map(
       hello.outgoing.map((stream) => [key(stream), stream]),
@@ -146,7 +151,7 @@ export class JournalReconciler {
       this.start('out', stream, signal);
     }
     for (const stream of hello.outgoing) {
-      this.start('in', stream, signal);
+      if (includes(stream)) this.start('in', stream, signal);
     }
     return hello;
   }
@@ -277,7 +282,7 @@ export class JournalReconciler {
         await this.options.verifyRoaming(page.records);
       }
       await journal.receive(peer, page.records);
-      if (isRoamingStream(stream)) this.options.roamingReceived?.();
+      if (isRoamingStream(stream)) this.options.roamingReceived?.([stream]);
       held = await journal.heads(peer, 'in', stream);
       target = page.head;
       advance(held.received, target);
@@ -314,7 +319,7 @@ export class JournalReconciler {
     // Receipt survives even if the next domain operation blocks or refuses.
     if (isRoamingStream(stream) && this.options.roamingReceived) {
       // A local inbox owns apply even when the next pull/ACK loses its socket.
-      this.options.roamingReceived();
+      this.options.roamingReceived([stream]);
       return await acknowledge();
     }
     await acknowledge();
@@ -345,20 +350,27 @@ export function startHomeLinkWorker(
     reconnectmaxseconds: number;
     copyMedia?(signal: AbortSignal): Promise<void>;
     deliverMedia?(signal: AbortSignal): Promise<void>;
-    publishRoaming?(): Promise<boolean>;
+    publishRoaming?(
+      changed: (streams: readonly Stream[]) => void,
+    ): Promise<boolean>;
     exchangeTls?(profile: TlsProfile, signal: AbortSignal): Promise<void>;
   },
-): { wake(): void; close(): Promise<void>; linkReady(): boolean } {
+): {
+  wake(streams?: readonly Stream[]): void;
+  close(): Promise<void>;
+  linkReady(): boolean;
+} {
   const controller = new AbortController();
   const signal = controller.signal;
-  let dirty = true;
+  const wakes = new StreamWakes();
   let activityPending = false;
   let waiting: (() => void) | undefined;
   let ready = false;
-  const wake = () => {
-    dirty = true;
+  function wake(streams?: readonly Stream[]) {
+    if (streams?.length === 0) return;
+    wakes.add(streams);
     waiting?.();
-  };
+  }
   // The running stream already drains its next page and ACKs its progress.
   function wakeActivity() {
     if (!options.activity) return;
@@ -381,7 +393,9 @@ export function startHomeLinkWorker(
     peer: options.client.peer.node,
     pollseconds: options.pollseconds,
     apply: options.apply,
-    changed: wake,
+    changed: function roamingProgress(stream) {
+      wake([stream]);
+    },
     failed: options.failed,
   });
   const reconciler = new JournalReconciler(
@@ -392,22 +406,24 @@ export function startHomeLinkWorker(
     wakeActivity,
     (healthy) => ready = healthy,
   );
-  const periodic = setInterval(wake, options.pollseconds * 1000);
+  const periodic = setInterval(function periodicWake() {
+    wake();
+  }, options.pollseconds * 1000);
   let copying: Promise<void> | undefined;
   let delivering: Promise<void> | undefined;
-  let publishing: Promise<void> | undefined;
+  let publishing: Promise<boolean | void> | undefined;
   let exchangingTls: Promise<void> | undefined;
   const loop = (async () => {
     while (!signal.aborted) {
-      if (!dirty && !activityPending) {
+      if (!wakes.pending && !activityPending) {
         await new Promise<void>((resolve) => {
           waiting = resolve;
         });
       }
       waiting = undefined;
       if (signal.aborted) break;
-      const reconcile = dirty;
-      dirty = false;
+      const reconcile = wakes.pending;
+      const streams = wakes.take();
       activityPending = false;
       // Activity is a fresh pull once per serialized wake, never a side effect
       // of the global/per-stream hello reads or a durable journal backlog.
@@ -439,14 +455,12 @@ export function startHomeLinkWorker(
       }
       if (!reconcile) continue;
       try {
-        const hello = await reconciler.reconcile(signal);
+        const hello = await reconciler.reconcile(signal, streams);
         if (
           hello.roaming && options.publishRoaming && !publishing &&
           !signal.aborted
         ) {
-          publishing = options.publishRoaming().then((changed) => {
-            if (changed) wake();
-          }).catch((error) => {
+          publishing = options.publishRoaming(wake).catch((error) => {
             if (!signal.aborted) options.failed(error);
           }).finally(() => publishing = undefined);
         }
@@ -488,11 +502,11 @@ export function startHomeLinkWorker(
       try {
         wake(); // A reconnect never trusts that every notice was delivered.
         for await (
-          const _heads of options.client.notices(options.notify, signal)
+          const notice of options.client.notices(options.notify, signal)
         ) {
           backoff = Math.min(options.pollseconds, options.reconnectmaxseconds) *
             1000;
-          wake();
+          wake(notice.streams);
         }
       } catch (error) {
         if (!signal.aborted) options.failed(error);
@@ -541,7 +555,7 @@ export function startInboxWorker(options: InboxOptions) {
 }
 
 export class InboxWorker {
-  readonly wake: () => void;
+  readonly wake: (streams?: readonly Stream[]) => void;
   readonly close: () => Promise<void>;
 
   get peer(): string {
@@ -562,7 +576,7 @@ export class InboxWorker {
     // Keep the pre-apply head until a read can verify durable advancement,
     // even if the first read after application fails and the scan ends.
     const unconfirmed = new Map<string, number>();
-    let dirty = false;
+    const wakes = new StreamWakes();
     const start = (stream: Stream) => {
       if (stopped) return;
       const id = key(stream);
@@ -610,36 +624,37 @@ export class InboxWorker {
       })();
       running.set(id, work);
     };
-    const scan = () => {
-      dirty = true;
+    function scan(streams?: readonly Stream[]) {
+      if (streams?.length === 0) return;
+      wakes.add(streams);
       return scanning ??= (async () => {
         try {
           do {
-            dirty = false;
+            const selected = wakes.take();
             try {
               for (
-                const stream of await options.journal.streams(
+                const stream of await (selected ?? options.journal.streams(
                   options.peer,
                   'in',
-                )
+                ))
               ) {
                 if (stopped) break;
                 start(stream);
               }
             } catch (error) {
-              this.failed(error);
+              options.failed(error);
             }
-          } while (!stopped && dirty);
+          } while (!stopped && wakes.pending);
         } finally {
           scanning = undefined;
         }
       })();
-    };
+    }
     const timer = setInterval(() => void scan(), options.pollseconds * 1000);
     void scan();
     let closed: Promise<void> | undefined;
-    this.wake = () => {
-      if (!stopped) void scan();
+    this.wake = function wakeInbox(streams) {
+      if (!stopped) void scan(streams);
     };
     this.close = () => {
       return closed ??= (async () => {
