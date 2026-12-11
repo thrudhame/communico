@@ -46,6 +46,7 @@ export const tableContracts = {
       'membership_receipt_wires',
       'replica_applications',
       'replica_application_phases',
+      'stay_starts',
     ],
     // Room identity/exact acceptance cuts: auditRoom; completed progress is also
     // checked against server publication by auditServer.

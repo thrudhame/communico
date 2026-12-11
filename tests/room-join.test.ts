@@ -28,7 +28,14 @@ import {
 } from '#engine/room/hooks.ts';
 import { ingestRemote } from '#engine/room/remote.ts';
 import type { Conn } from '#engine/store/db.ts';
-import { finalizeBuilt } from '#engine/room/build.ts';
+import { buildInTx, finalizeBuilt } from '#engine/room/build.ts';
+import { sendLocal } from '#engine/room/ingest.ts';
+import { finishRoomRemoval } from '#engine/server/removal.ts';
+import { archivedRoomFacts } from '#engine/room/restore-work.ts';
+import {
+  importReplicaRoom,
+  RetainedRoomDropped,
+} from '#engine/room/replica-import.ts';
 import { getRulebook } from '#engine/rulebook/index.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { openRoom, type Room, roomSchema } from '#engine/room/index.ts';
@@ -71,6 +78,139 @@ async function withStore(
 }
 
 const ANNA = '@anna:test';
+
+Deno.test('join remote: a new stay proves membership ancestry, not old auth evidence', async function currentStayMembershipProof() {
+  await withStore(async function proveRejoinedStay(store) {
+    const fr = await makeFakeRoom({ roomId: '!stay-proof:remote.test' });
+    const signer = await testSigner();
+    const { deps } = await joinDepsFor(fr);
+    function joinStay() {
+      return joinRemote(store, {
+        roomId: fr.roomId,
+        user: ANNA,
+        via: [fr.server.name],
+        signer,
+        deps,
+      });
+    }
+    function buildMessage(room: Room, body: string) {
+      return room.tx((tx) =>
+        buildInTx(tx, room.id, {
+          type: 'm.room.message',
+          sender: ANNA,
+          content: { msgtype: 'm.text', body },
+        }, signer)
+      );
+    }
+    const old = await joinStay();
+    const oldRoom = await openRoom(store, fr.roomId);
+    const oldMessage = await buildMessage(oldRoom, 'dropped');
+    await finishRoomRemoval(
+      store,
+      fr.roomId,
+      { why: 'drop', intents: [] },
+      null,
+    );
+    const current = await joinStay();
+    const room = await openRoom(store, fr.roomId);
+    assert(oldMessage.auth_events.includes(old.eventId));
+    assertEquals(
+      (await room.tx((tx) => tx.events.getStatus(old.eventId)))?.grounding,
+      'evidence',
+    );
+    const fromStart = await buildMessage(room, 'new stay');
+    assert(fromStart.auth_events.includes(current.eventId));
+    const profile = await sendLocal(room, {
+      type: 'm.room.member',
+      sender: ANNA,
+      state_key: ANNA,
+      content: { membership: 'join', displayname: 'Anna' },
+    }, signer);
+    const fromDescendant = await buildMessage(room, 'same stay after profile');
+    assert(fromDescendant.auth_events.includes(profile.eventId));
+    await room.tx(async function assertCurrentStayProof(tx) {
+      const stay = await tx.segments.openStay();
+      assert(stay);
+      assertEquals(await tx.stayProof.proves(stay.id, oldMessage), false);
+      assertEquals(await tx.stayProof.proves(stay.id, fromStart), true);
+      assertEquals(await tx.stayProof.proves(stay.id, fromDescendant), true);
+    });
+    const { generation } = await room.tx((tx) => tx.completion.state());
+    function replay(
+      event: Pdu,
+      tombstone: boolean,
+      expectedGeneration: string | null = generation,
+    ) {
+      return importReplicaRoom(store, {
+        roomId: fr.roomId,
+        roomVersion: fr.version,
+        createId: fr.createId,
+        events: [event],
+        evidence: [],
+        retiredKey: signer.keyId,
+        retiredAt: Number.MAX_SAFE_INTEGER,
+        authorize: () => Promise.resolve(tombstone),
+      }, {
+        self: signer.serverName,
+        keys: deps.keys,
+        attempt: {
+          stage: String(event.event_id),
+          generation: expectedGeneration,
+        },
+      });
+    }
+    await assertRejects(() => replay(oldMessage, true), RetainedRoomDropped);
+    await replay(fromDescendant, true);
+    const ordinary = await buildMessage(room, 'no drop');
+    await replay(ordinary, false);
+    for (const applied of [fromDescendant, ordinary]) {
+      assertEquals(
+        await room.tx(async function readRetainedDisposition(tx) {
+          return (await tx.replicaApplications.receipt({
+            stage: String(applied.event_id),
+            generation,
+          }))?.result;
+        }),
+        {
+          disposition: 'applied',
+          receipt: {
+            roomId: fr.roomId,
+            createId: fr.createId,
+            events: [applied.event_id],
+          },
+        },
+      );
+    }
+    const facts = await archivedRoomFacts(
+      await store.room(fr.roomId),
+      fr.roomId,
+      signer.serverName,
+      signer.keyId,
+      'edge',
+    );
+    assert(!facts.some(({ key }) => key[0] === old.eventId));
+    assert(facts.some(({ key }) => key[0] === current.eventId));
+    const archivedJoin = await room.tx((tx) => tx.events.get(current.eventId));
+    assert(archivedJoin);
+    await finishRoomRemoval(
+      store,
+      fr.roomId,
+      { why: 'drop', intents: [] },
+      null,
+    );
+    for (const event of [JSON.parse(archivedJoin.pdu) as Pdu, fromStart]) {
+      await assertRejects(
+        () => replay(event, true, null),
+        RetainedRoomDropped,
+        'room-dropped',
+      );
+      await assertRejects(
+        () => openRoom(store, fr.roomId),
+        Deno.errors.NotFound,
+      );
+    }
+  });
+});
 
 Deno.test('restricted remote join fails over when the first resident has not received allowed-room membership', async (t) => {
   for (

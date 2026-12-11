@@ -99,9 +99,13 @@ export async function archivedRoomFacts(
       `SELECT c.pos AS cursor,e.id,e.pdu FROM changes c
        JOIN events e ON e.id=c.event
        WHERE c.pos>? AND c.kind='event'
-       AND json_extract(c.data,'$.origin') IS NULL
-       AND (EXISTS(SELECT 1 FROM completion_receipts r WHERE r.event=e.id)
-         OR c.pos<=(SELECT legacy_through FROM completion_state))
+       AND ((json_extract(c.data,'$.origin') IS NULL
+         AND (EXISTS(SELECT 1 FROM completion_receipts r WHERE r.event=e.id)
+           OR c.pos<=(SELECT legacy_through FROM completion_state))) OR EXISTS(
+         SELECT 1 FROM changes p JOIN segments s ON s.opened_by=p.event
+         WHERE p.event=e.id AND p.kind='local-participation' AND s.kind='stay'
+         AND json_extract(p.data,'$.user')=json_extract(e.pdu,'$.sender')
+       ))
        ORDER BY c.pos LIMIT 256`,
       [after],
     );

@@ -9,6 +9,7 @@ import {
   type ReplicaRoom,
 } from '#engine/room/replica.ts';
 import type { Store, StoreConfig } from '#engine/store/index.ts';
+import type { Conn } from '#engine/store/db.ts';
 import { readBoundPduDelivery } from '#engine/backup/home-archive.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { createHash } from 'node:crypto';
@@ -28,6 +29,7 @@ import { withProjectionLock } from '#engine/server/project.ts';
 import { readRoomReplicaApplication } from '#engine/room/replica-applications.ts';
 import { requireSelectionReady } from './domain-control.ts';
 import { roomProjectionRetired } from '#engine/server/notifications.ts';
+import { RetainedRoomDropped } from '#engine/room/replica-import.ts';
 import { RESTORE_OPERATION_PREFIX } from './restore-log.ts';
 import {
   integer,
@@ -85,6 +87,33 @@ function retainedRoomOf(record: LinkRecord, roomId: string) {
     evidence: payload.evidence as Pdu[],
     events,
   };
+}
+
+async function requireRetainedRoomParents(
+  conn: Conn,
+  peer: string,
+  stream: Stream,
+  events: readonly Pdu[],
+) {
+  const parents = new Set(events.flatMap((event) => [
+    ...event.prev_events,
+    ...event.auth_events,
+  ]));
+  for (const parent of parents) {
+    const [held] = await conn.query(
+      `SELECT 1 FROM facade_records r JOIN facade_record_payloads p ON p.id=r.id
+       WHERE r.peer=? AND r.direction='in' AND r.source=? AND r.incarnation=?
+       AND r.operation_id=? AND json_extract(p.result_json,'$.disposition')='terminal'
+       AND json_extract(p.result_json,'$.receipt.reason')='room-dropped'`,
+      [
+        peer,
+        stream.source,
+        stream.incarnation,
+        `${RESTORE_OPERATION_PREFIX}${stream.stream}:${parent}`,
+      ],
+    );
+    if (held) throw new RetainedRoomDropped();
+  }
 }
 
 function manifestOf(raw: unknown): ReplicaRoom {
@@ -523,16 +552,9 @@ export class RoomReplicas {
               },
             },
             async authorize(senders) {
-              await db.tx(async function authorizeRetainedRoom(conn) {
+              return await db.tx(async function authorizeRetainedRoom(conn) {
                 conn.admit(admission.nativeCheck);
                 await admission.assertSelected(conn);
-                if (await roomProjectionRetired(conn, roomId)) {
-                  throw new MatrixError(
-                    403,
-                    'M_FORBIDDEN',
-                    'retained room was dropped at home',
-                  );
-                }
                 for (const sender of new Set(senders)) {
                   const [selected] = await conn.query(
                     'SELECT 1 FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
@@ -543,6 +565,16 @@ export class RoomReplicas {
                     'retained room awaits selected account participation',
                   );
                 }
+                const dropped = await roomProjectionRetired(conn, roomId);
+                if (dropped) {
+                  await requireRetainedRoomParents(
+                    conn,
+                    peer,
+                    stream,
+                    manifest.events,
+                  );
+                }
+                return dropped;
               });
             },
           }, {
@@ -561,6 +593,14 @@ export class RoomReplicas {
           });
           return outcome && 'result' in outcome ? outcome : undefined;
         } catch (error) {
+          if (error instanceof RetainedRoomDropped) {
+            return {
+              refusal: {
+                disposition: 'terminal',
+                receipt: { roomId, reason: error.message },
+              },
+            };
+          }
           if (
             error instanceof SyntaxError ||
             error instanceof MatrixError &&

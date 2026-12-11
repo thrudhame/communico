@@ -65,6 +65,7 @@ export async function installSnapshotBoundary(
       input.event.content?.membership !== 'join'
     ) throw new Error('E_LOCAL_JOIN_IDENTITY');
     await tx.changes.localParticipation(eventId, input.localInitiator);
+    await tx.stayProof.record(stay, eventId);
   }
 }
 

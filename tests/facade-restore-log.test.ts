@@ -5429,13 +5429,13 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     assertEquals(
       droppedEntries.map(({ result }) => result),
       droppedEntries.map(() => ({
-        disposition: 'refused' as const,
+        disposition: 'terminal' as const,
         receipt: {
           roomId: droppedRoomId,
-          reason: 'M_FORBIDDEN: retained room was dropped at home',
+          reason: 'room-dropped',
         },
       })),
-      'a refused genesis settles every member with the same native reason',
+      'a dropped genesis settles every member with the same terminal reason',
     );
     await assertRejects(
       () => openRoom(home, droppedRoomId),

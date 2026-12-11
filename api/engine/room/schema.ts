@@ -15,6 +15,7 @@ import {
   REPLICA_APPLICATIONS_SQL,
   REPLICA_RESULT_SQL,
 } from './replica-applications.ts';
+import { STAY_START_SQL } from './stay-proof.ts';
 
 export const ROOM_SCHEMA_SQL = `
 CREATE TABLE events(
@@ -169,18 +170,19 @@ const HASH_REDACTION_SQL =
 const HOME_PDU_SQL = 'ALTER TABLE event_signatures ADD COLUMN home_pdu TEXT';
 
 export const roomSchema: SchemaProvider = {
-  version: 15,
+  version: 16,
   apply: async (db) => {
     await db.exec(
       ROOM_SCHEMA_SQL + TOPOLOGY_SQL + CHANGE_INDEX_SQL + PUBLICATION_KEYS_SQL +
         ANNOTATION_INDEX_SQL + REMOTE_BATCHES_SQL + WAIT_READY_SQL +
         EVENT_SIGNATURES_SQL + HASH_REDACTION_SQL + HOME_PDU_SQL + ';' +
         MEMBERSHIP_RECEIPTS_SQL + JOIN_OBSERVATIONS_SQL +
-        REPLICA_APPLICATIONS_SQL + REPLICA_RESULT_SQL,
+        REPLICA_APPLICATIONS_SQL + REPLICA_RESULT_SQL + STAY_START_SQL,
     );
     await db.tx(initializeCompletion, { mode: 'deferred' });
   },
   migrations: {
+    15: (conn) => conn.exec(STAY_START_SQL),
     14: (conn) => conn.exec(REPLICA_RESULT_SQL),
     13: (conn) => conn.exec(REPLICA_APPLICATIONS_SQL),
     12: (conn) => conn.exec(JOIN_OBSERVATIONS_SQL),

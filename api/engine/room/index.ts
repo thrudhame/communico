@@ -24,6 +24,8 @@ import * as completion from '#engine/room/completion.ts';
 import { replicaApplications } from './replica-applications.ts';
 import type { RemoteOutcome } from '#engine/room/remote.ts';
 import { orderKeys } from '#engine/room/topology.ts';
+import { provesStay, recordStayStart } from './stay-proof.ts';
+import type { Pdu } from '#engine/pdu.ts';
 
 export { roomSchema };
 export { formatCursor, parseCursor } from '#engine/room/segments.ts';
@@ -45,6 +47,11 @@ function bind(
   rows: events.EventReads,
 ) {
   return {
+    stayProof: {
+      record: (stay: number, event: string) =>
+        recordStayStart(conn, stay, event),
+      proves: (stay: number, event: Pdu) => provesStay(conn, stay, event),
+    },
     admit: (check: CommitCheck) => conn.admit(check),
     diagnostics: { resolutions: 0 },
     replicaApplications: replicaApplications(conn, roomId),

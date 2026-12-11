@@ -51,6 +51,12 @@ type RoomReplicaInput = {
   attempt?: RoomReplicaAttempt;
 };
 
+export class RetainedRoomDropped extends Error {
+  constructor() {
+    super('room-dropped');
+  }
+}
+
 export type RetainedRoomInput = {
   roomId: string;
   roomVersion: string;
@@ -62,7 +68,7 @@ export type RetainedRoomInput = {
   delivery?: RetainedPduDelivery & {
     destinations(event: string): Promise<string[]>;
   };
-  authorize(senders: readonly string[]): Promise<void>;
+  authorize(senders: readonly string[]): Promise<boolean>;
 };
 
 export function importReplicaRoom(
@@ -169,8 +175,10 @@ async function importRetainedRoom(
     join: join.pdu,
     retained: {
       attempt,
-      authorize: function authorizeRetainedGenesis() {
-        return retained.authorize([create.pdu.sender]);
+      async authorize() {
+        if (await retained.authorize([create.pdu.sender])) {
+          throw new RetainedRoomDropped();
+        }
       },
       async finish(tx, known) {
         if (known) {
@@ -225,17 +233,26 @@ async function importRetainedEvent(
   function authorizeRetainedSender() {
     return retained.authorize([pdu.sender]);
   }
+  async function requireRetainedStay(tx: RoomTx, dropped: boolean) {
+    if (!dropped) return;
+    const live = await tx.segments.openStay();
+    if (!live || !await tx.stayProof.proves(live.id, pdu)) {
+      throw new RetainedRoomDropped();
+    }
+  }
   async function commitRetainedEvent() {
-    await authorizeRetainedSender();
+    const dropped = await authorizeRetainedSender();
     let room;
     try {
       room = await openRoom(store, roomId, { admit: input.admit });
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
+      if (dropped) throw new RetainedRoomDropped();
       unavailable('retained room awaits its native opening');
     }
     return await room.tx(async function reconcileRetainedEvent(tx) {
       if (await tx.replicaApplications.receipt(attempt)) return;
+      await requireRetainedStay(tx, dropped);
       const latest = await tx.segments.latestStay();
       if (!latest) unavailable('retained room awaits its native opening');
       if (
@@ -314,7 +331,14 @@ async function importRetainedEvent(
       version: roomVersion,
       stay: missing.stay,
       attempt,
-      authorize: authorizeRetainedSender,
+      async authorize() {
+        const dropped = await authorizeRetainedSender();
+        if (dropped) {
+          await missing.room.tx(function recheckRetainedStay(tx) {
+            return requireRetainedStay(tx, dropped);
+          });
+        }
+      },
       event: pdu,
       evidence: retained.evidence,
       self: input.self,

@@ -1,0 +1,51 @@
+import type { Conn } from '#engine/store/db.ts';
+import { getEvent } from './events.ts';
+import type { Pdu } from '#engine/pdu.ts';
+
+export const STAY_START_SQL = `
+CREATE TABLE stay_starts(
+  stay INTEGER PRIMARY KEY REFERENCES segments(id),
+  event TEXT NOT NULL REFERENCES events(id)
+);
+`;
+
+export async function recordStayStart(conn: Conn, stay: number, event: string) {
+  await conn.execute('INSERT INTO stay_starts(stay,event) VALUES(?,?)', [
+    stay,
+    event,
+  ]);
+}
+
+/** Only home-held prev edges prove a stay; auth edges and archived outliers
+ * alone do not. Equal depths are possible at the protocol depth ceiling. */
+export async function provesStay(conn: Conn, stay: number, event: Pdu) {
+  const [row] = await conn.query('SELECT event FROM stay_starts WHERE stay=?', [
+    stay,
+  ]);
+  if (!row) return false;
+  const start = String(row.event);
+  const opening = await getEvent(conn, start);
+  if (!opening) return false;
+  const minimum = opening.depth;
+  const pending: string[] = [];
+  for (const id of event.auth_events) {
+    const member = await getEvent(conn, id);
+    if (member === null) continue;
+    if (member.type === 'm.room.member' && member.state_key === event.sender) {
+      pending.push(id);
+    }
+  }
+  const seen = new Set<string>();
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (id === start) return true;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const row = await getEvent(conn, id);
+    if (!row) continue;
+    if (row.depth >= minimum) {
+      pending.push(...(JSON.parse(row.pdu) as Pdu).prev_events);
+    }
+  }
+  return false;
+}
