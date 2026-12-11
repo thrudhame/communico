@@ -9,6 +9,10 @@ import {
   verifyJson,
 } from '#engine/signing-primitives.js';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
+import {
+  authorityPublication,
+  stableAuthorityEpoch,
+} from '#engine/facade/authority-publication.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -133,6 +137,39 @@ Deno.test('replacement enrollment waits for a durable signed retirement', async 
     await f.close();
   }
 });
+
+for (const writer of ['complete', 'retire'] as const) {
+  Deno.test(`request authority advances once for committed pairing ${writer}`, async function checkPairingPublication() {
+    const f = await fixture();
+    try {
+      const bundle = await f.create();
+      await f.fp.accept(bundle);
+      const transcript = await f.fp.challenge(
+        bundle.id,
+        bundle.secret,
+        homePin,
+      );
+      const grant = await f.hp.grant(bundle.id, transcript);
+      const publication = authorityPublication(await f.edge().server());
+      let write = () => f.fp.complete(bundle.id, grant, homePin).then(() => {});
+      if (writer === 'retire') {
+        await f.hp.confirm(
+          bundle.id,
+          await f.fp.complete(bundle.id, grant, homePin),
+        );
+        const revocation = await f.hp.revoke(bundle.id);
+        write = () => f.fp.retire(revocation, homePin);
+      }
+      const epoch = stableAuthorityEpoch(publication)!;
+      await write();
+      assertEquals(stableAuthorityEpoch(publication), epoch + 1);
+      await write();
+      assertEquals(stableAuthorityEpoch(publication), epoch + 1);
+    } finally {
+      await f.close();
+    }
+  });
+}
 
 Deno.test('enrollment consumes once and replays exact challenge, grant and receipt across reopen', async () => {
   const f = await fixture();

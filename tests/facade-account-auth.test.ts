@@ -55,7 +55,12 @@ import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { insertMessage } from '#engine/tenant/todevice.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
 import { bounded } from './helpers/server-process.ts';
-import { AuthLinkHealth, FacadeAuth } from '#engine/facade/auth.ts';
+import {
+  AuthLinkHealth,
+  FacadeAuth,
+  facadeAuthRequest,
+} from '#engine/facade/auth.ts';
+import { Conn } from '#engine/store/db.ts';
 import { consumeRefreshToken } from '#engine/tenant/auth.ts';
 import { PASSWORD_FLOWS, requireUia, uiaAction } from '#engine/tenant/uia.ts';
 import { historicalTenantSchema } from './fixtures/tenant-schema-history.ts';
@@ -226,7 +231,11 @@ Deno.test('auth publication migration upgrades tenant27 without inventing a publ
   }
 });
 
-async function fixture(installOwner = true, controlledCapacity = false) {
+async function fixture(
+  installOwner = true,
+  controlledCapacity = false,
+  checkpointlogbytes = 65536,
+) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-account-auth-' });
   const capacity = controlledCapacity
     ? new Capacity([`${dir}/edge`])
@@ -242,7 +251,7 @@ async function fixture(installOwner = true, controlledCapacity = false) {
     openStore({
       dir: dir + '/' + name,
       library: './.native/libturso_ffi.so',
-      checkpointlogbytes: 65536,
+      checkpointlogbytes,
       maxopenfiles: 8,
       idleseconds: 300,
     }, {
@@ -383,6 +392,170 @@ async function fixture(installOwner = true, controlledCapacity = false) {
       await Deno.remove(dir, { recursive: true });
     },
   };
+}
+
+function runAuthRequest(run: () => Promise<void>) {
+  return facadeAuthRequest<Deno.NetAddr>(async function runTestRequest() {
+    await run();
+    return new Response();
+  })(new Request('http://logical.test/'), {
+    remoteAddr: { transport: 'tcp', hostname: '127.0.0.1', port: 1 },
+    completed: Promise.resolve(),
+  });
+}
+
+Deno.test('request authority reads once within a request and afresh outside it', async () => {
+  const f = await fixture();
+  const query = Conn.prototype.query;
+  let pairingReads = 0;
+  let grantReads = 0;
+  try {
+    const { tenant } = await f.guarded({
+      replicatecredentials: true,
+      allowstaleauth: true,
+      authmaxstalehours: 0,
+    });
+    Conn.prototype.query = function countAuthorityReads(sql, values) {
+      if (
+        sql ===
+          "SELECT * FROM facade_pairings WHERE side='facade' AND state='paired'"
+      ) pairingReads++;
+      if (
+        sql ===
+          "SELECT state,grant_json FROM facade_pairings WHERE id=? AND side='facade'"
+      ) grantReads++;
+      return query.call(this, sql, values);
+    };
+    const read = () => tenant.tx(async () => {});
+    await runAuthRequest(async function readSeveralTimes() {
+      await read();
+      await Promise.all([read(), read()]);
+      assertEquals([pairingReads, grantReads], [1, 1]);
+    });
+    await runAuthRequest(read);
+    await read();
+    await read();
+    assertEquals([pairingReads, grantReads], [4, 4]);
+  } finally {
+    Conn.prototype.query = query;
+    await f.close();
+  }
+});
+
+for (const outcome of ['committed', 'failed'] as const) {
+  Deno.test(`request authority bypasses held native publication and resumes after ${outcome} commit`, async () => {
+    // An intentionally held commit permit must not be drained by a checkpoint.
+    const f = await fixture(true, false, Number.MAX_SAFE_INTEGER);
+    const release = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const installed = Promise.withResolvers<void>();
+    const finishInstall = Promise.withResolvers<void>();
+    let applying: Promise<boolean> | undefined;
+    try {
+      const account = await f.emit();
+      await f.journal.receive('home', [account]);
+      await f.receiver.apply(f.journal, account);
+      const record = await f.nextOwner(false);
+      const server = await f.edge.server();
+      const tenantDb = await f.edge.tenant('logical.test');
+      const { tenant } = await f.guarded({
+        replicatecredentials: true,
+        allowstaleauth: true,
+        authmaxstalehours: 0,
+      });
+      const failure = new Error('test commit refused');
+      const owners = new OwnerControls(
+        {
+          ...server,
+          tx: (fn, options) =>
+            server.tx(async function holdCommit(conn) {
+              // First enrolled permit runs inside the authority owner's permit.
+              conn.admit(Object.assign(() => {}, {
+                permits: [{
+                  async run<T>(commit: () => Promise<T>) {
+                    if (outcome === 'failed') {
+                      entered.resolve();
+                      await release.promise;
+                      throw failure;
+                    }
+                    const value = await commit();
+                    entered.resolve();
+                    await release.promise;
+                    return value;
+                  },
+                }],
+              }));
+              return await fn(conn);
+            }, options),
+        },
+        {
+          ...tenantDb,
+          tx: async (fn, options) => {
+            installed.resolve();
+            await finishInstall.promise;
+            return await tenantDb.tx(fn, options);
+          },
+        },
+        f.fp,
+        f.node,
+      );
+      const active = f.fp.active.bind(f.fp);
+      let reads = 0;
+      f.fp.active = function countPairingReads() {
+        reads++;
+        return active();
+      };
+      const login = (deviceId: string) =>
+        loginUser(tenant, {
+          localpart: 'alice',
+          password: 'pw',
+          deviceId,
+          refresh: false,
+        });
+      await runAuthRequest(async function checkPublication() {
+        await login('before');
+        await login('cached');
+        assertEquals(reads, 1);
+        applying = owners.apply(f.journal, record);
+        applying.catch(entered.reject);
+        await bounded(entered.promise);
+        reads = 0; // Exclude the writer's own pairing read.
+        if (outcome === 'committed') {
+          const [row] = await server.query(
+            'SELECT revision FROM facade_owner_activation WHERE pairing=?',
+            [f.bundle.id],
+          );
+          assertEquals(row.revision, 2);
+          await assertRejects(() => login('during'), MatrixError);
+          assertEquals(reads, 1);
+          release.resolve();
+          await bounded(installed.promise);
+          await assertRejects(() => login('mixed'), MatrixError);
+          assertEquals(reads, 2);
+          assertEquals(
+            await tenantDb.query(
+              "SELECT device_id FROM devices WHERE device_id IN ('during','mixed')",
+            ),
+            [],
+          );
+        } else {
+          await login('while-pending');
+          assertEquals(reads, 1);
+          release.resolve();
+          await assertRejects(() => applying!, Error, failure.message);
+          await login('after-failure');
+          const recovered = reads;
+          await login('cached-again');
+          assertEquals(reads, recovered);
+        }
+      });
+    } finally {
+      release.resolve();
+      finishInstall.resolve();
+      await applying?.catch(() => {});
+      await f.close();
+    }
+  });
 }
 
 for (const stage of ['absent', 'server-installed'] as const) {
