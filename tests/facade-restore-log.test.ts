@@ -198,6 +198,8 @@ import {
   type Stream,
 } from '#engine/facade/protocol.ts';
 import {
+  appendLocalReceipt,
+  appendLocalRoomEvent,
   type ArchiveClaim,
   loadArchiveFile,
   nextReplayBatch,
@@ -212,7 +214,7 @@ import {
 import { createRoom } from '#engine/room/create.ts';
 import { sendLocal } from '#engine/room/ingest.ts';
 import { openRoom } from '#engine/room/index.ts';
-import { roomVersionOf } from '#engine/room/build.ts';
+import { buildInTx, roomCreateId, roomVersionOf } from '#engine/room/build.ts';
 import { verify } from '#engine/room/verify.ts';
 import { invite, join as joinRoom } from '#engine/room/membership.ts';
 import { dropOperatorRoom } from '#engine/room/operator.ts';
@@ -222,6 +224,7 @@ import { roomSchema } from '#engine/room/schema.ts';
 import { verifySnapshot } from '#engine/room/snapshot.ts';
 import { stageSnapshotEvidence } from '#engine/room/snapshot-install.ts';
 import { project } from '#engine/server/project.ts';
+import { receiptRows } from '#engine/server/ephemeral.ts';
 import { membershipOf } from '#engine/server/read.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import {
@@ -7374,6 +7377,59 @@ async function assertLocalArchiveHistory(
   }
 }
 
+async function inheritedLocalKeys(
+  home: Store,
+  tenant: Awaited<ReturnType<typeof openTenant>>,
+) {
+  const signer = tenant.signer();
+  const pub = await importPublicKeyFromRaw(matrixBase64(tenant.publicB64, 32));
+  const remote = keyStore(await home.server(), { signer });
+  return productionKeyResolver({
+    getVerifyKey(server, keyId, floor, purpose, options) {
+      return server === signer.serverName && keyId === signer.keyId
+        ? Promise.resolve(pub)
+        : remote.getVerifyKey(server, keyId, floor, purpose, options);
+    },
+  });
+}
+
+async function buildInheritedLocalFixture(
+  home: Store,
+  edge: Store,
+  roomId: string,
+  sender: string,
+  homeTenant: Awaited<ReturnType<typeof openTenant>>,
+  facadeTenant: Awaited<ReturnType<typeof enrolledTenant>>,
+) {
+  const room = await openRoom(edge, roomId);
+  const prefix = await exportReplicaRoom(room, homeTenant.serverName, 0, false);
+  await importReplicaRoom(home, prefix, {
+    self: homeTenant.serverName,
+    keys: await inheritedLocalKeys(home, homeTenant),
+  });
+  await project(home, roomId);
+  const membership = await membershipOf(await home.server(), roomId, sender);
+  assert(membership?.membership === 'join');
+  return await room.tx(async function buildInheritedEvent(tx) {
+    const stay = await tx.segments.openStay();
+    assert(stay);
+    const createId = await roomCreateId(tx, stay.id);
+    assert(createId);
+    const pdu = await buildInTx(tx, roomId, {
+      type: 'm.room.message',
+      sender,
+      content: { msgtype: 'm.text', body: 'still pending across replacement' },
+    }, facadeTenant.signer());
+    return {
+      pdu,
+      stay: stay.id,
+      createId,
+      membershipEvent: membership.eventId,
+      owner: `store/rooms/${await keyFor(roomId)}/data.db`,
+    };
+  });
+}
+
 async function exerciseArchiveIntake(
   t: Deno.TestContext,
   localRead = false,
@@ -7448,6 +7504,9 @@ async function exerciseArchiveIntake(
     id: string;
     input: Awaited<ReturnType<typeof readArchivedRoomInput>>;
   } | undefined;
+  let localInput:
+    | Awaited<ReturnType<typeof buildInheritedLocalFixture>>
+    | undefined;
   try {
     const home = await openStore({
       ...settings.config.store,
@@ -7622,6 +7681,16 @@ async function exerciseArchiveIntake(
           assertEquals(
             await membershipOf(server, historyRoom, '@carol:' + serverName),
             null,
+          );
+        }
+        if (sealedArchive) {
+          localInput = await buildInheritedLocalFixture(
+            home,
+            edge,
+            historyRoom,
+            creator,
+            homeTenant,
+            facadeTenant,
           );
         }
         await createBackup(edge, bundle, settings);
@@ -7816,7 +7885,6 @@ async function exerciseArchiveIntake(
         Error,
         'restore result conflicts with the durable receipt',
       );
-      entriesBefore = await restoredReplayEntries(server);
       const home = await openStore({
         ...settings.config.store,
         dir: join(root, 'home'),
@@ -7829,7 +7897,8 @@ async function exerciseArchiveIntake(
           ht.publicB64,
           homePin,
         );
-        await hp.revoke(oldPairing);
+        if (sealedArchive) await hp.revokeForRestore(oldPairing);
+        else await hp.revoke(oldPairing);
         const node = await initializeNode(server, serverName, nodeId);
         const fp = new Pairings(
           server,
@@ -7838,7 +7907,65 @@ async function exerciseArchiveIntake(
           edgePin,
           node,
         );
-        intermediatePairing = await enrollArchiveFixture(hp, fp, nodeId);
+        if (sealedArchive) {
+          const identity = await restoreLogIdentity(server);
+          assert(identity && localInput);
+          const { pdu, stay, createId, membershipEvent, owner } = localInput;
+          await server.tx(async function appendOriginalLocalWork(conn) {
+            await appendLocalRoomEvent(
+              conn,
+              identity,
+              owner,
+              historyRoom,
+              pdu.event_id!,
+              { pdu, stay, createId },
+              function admitFixture() {},
+            );
+            await appendLocalReceipt(conn, identity, nodeId, {
+              roomId: historyRoom,
+              userId: pdu.sender,
+              receiptType: 'm.read',
+              threadId: null,
+              eventIds: [pdu.event_id!],
+              ts: pdu.origin_server_ts,
+              admission: { membershipEvent },
+            }, []);
+          });
+          const pending = await hp.create({
+            node: nodeId,
+            url: 'https://edge.test',
+            facadePin: edgePin,
+            expires: Date.now() + 60_000,
+            required: [...LINK_CAPABILITIES, RESTORE_SEAL_CAPABILITY],
+          });
+          await bindReplacementArchive(
+            bundle,
+            {
+              ...settings,
+              config: {
+                ...settings.config,
+                server: { ...settings.config.server, role: 'home' },
+                store: { ...settings.config.store, dir: home.directory },
+              },
+            },
+            home,
+            hp,
+            oldPairing,
+            pending.id,
+          );
+          await fp.accept(pending);
+          const grant = await hp.grant(
+            pending.id,
+            await fp.challenge(pending.id, pending.secret, homePin),
+          );
+          const receipt = await fp.complete(pending.id, grant, homePin);
+          assertEquals(receipt.body.seal?.manifest.length, 2);
+          await hp.confirm(pending.id, receipt);
+          intermediatePairing = pending.id;
+        } else {
+          intermediatePairing = await enrollArchiveFixture(hp, fp, nodeId);
+        }
+        entriesBefore = await restoredReplayEntries(server);
         await enrolledTenant(restored, fp, serverName, nodeId);
         await freezeFixtureCustody(
           restored,
@@ -7897,7 +8024,7 @@ async function exerciseArchiveIntake(
         ['immediate.test'],
       );
       const roomEntries = entriesBefore.filter((entry) =>
-        entry.family === 'room'
+        entry.family === 'room' && entry.resource === ownRoom
       );
       const [first] = roomEntries;
       const bytes = await loadArchiveFile(
@@ -7980,10 +8107,9 @@ async function exerciseArchiveIntake(
             pending.id,
             await fp.challenge(pending.id, pending.secret, homePin),
           );
-          await hp.confirm(
-            pending.id,
-            await fp.complete(pending.id, grant, homePin),
-          );
+          const receipt = await fp.complete(pending.id, grant, homePin);
+          assertEquals(receipt.body.seal?.manifest, []);
+          await hp.confirm(pending.id, receipt);
         }
         await enrolledTenant(repeated, fp, serverName, nodeId);
         const cut = await custodyCut(homeDB, replacement);
@@ -7993,7 +8119,7 @@ async function exerciseArchiveIntake(
           'immediate.test',
         ]);
         await t.step(
-          'inherited pending genesis replays at home',
+          'inherited pending work replays at home',
           async function inheritedGenesisReplay() {
             const errors: string[] = [];
             const replay = startRestoreReplay(server, {
@@ -8035,9 +8161,11 @@ async function exerciseArchiveIntake(
               home,
               hp,
               serverName,
-              productionKeyResolver(
-                homeVerificationKeys(homeDB, ht.signer(), ht.publicB64),
-              ),
+              sealedArchive
+                ? await inheritedLocalKeys(home, ht)
+                : productionKeyResolver(
+                  homeVerificationKeys(homeDB, ht.signer(), ht.publicB64),
+                ),
               sealedArchive ? () => homeSettings.config.store : undefined,
             );
             await incoming.receive(nodeId, records);
@@ -8058,6 +8186,119 @@ async function exerciseArchiveIntake(
                 ?.standing,
               'accepted',
             );
+            if (sealedArchive) {
+              const [pdu, receipt] = entriesBefore.filter((entry) =>
+                entry.provenance === 'local'
+              );
+              assert(pdu.provenance === 'local' && pdu.family === 'room');
+              assert(
+                receipt.provenance === 'local' && receipt.family === 'domain',
+              );
+              const limits = { maxBytes: 100_000, maxItems: 10 };
+              const rs = { ...stream, stream: 'room:' + pdu.resource };
+              const ds = { ...stream, stream: 'domain:' + pdu.room.pdu.sender };
+              const [event] =
+                (await out.page('home', 'out', rs, 0, limits)).records;
+              assert(event, 'pending local PDU must be published');
+              const payload = object(event.payload);
+              assertEquals(payload.bytes, [canonicalJson(pdu.room.pdu)]);
+              assertEquals(payload.restore, {
+                id: pdu.id,
+                digest: pdu.digest,
+                local: { archive: pdu.locator.archive, log: pdu.room.logId },
+              });
+              assertEquals(payload.retired, oldPairing);
+              assertEquals(payload.oldBinding, report.facadeLog?.oldBinding);
+              await incoming.receive(nodeId, [event]);
+              assert(await receiver.apply(incoming, rs, replacement));
+              const eventResult =
+                (await incoming.result(nodeId, 'in', rs, event))
+                  ?.result as ReplayResult;
+              assertEquals(eventResult?.disposition, 'applied');
+              await incoming.receive(nodeId, [event]);
+              assertEquals(
+                await receiver.apply(incoming, rs, replacement),
+                false,
+              );
+              const eventId = pdu.room.pdu.event_id!;
+              const installed = await openRoom(home, pdu.resource);
+              assertEquals(
+                (await installed.tx(function inheritedStanding(tx) {
+                  return tx.events.getStatus(eventId);
+                }))?.standing,
+                'accepted',
+              );
+              assertEquals(
+                await (await home.room(pdu.resource)).query(
+                  "SELECT event FROM changes WHERE kind='event' AND event=?",
+                  [eventId],
+                ),
+                [{ event: eventId }],
+              );
+              await project(home, pdu.resource);
+              await server.tx(function acceptInheritedEvent(conn) {
+                return recordRestoreResult(conn, pdu, eventResult);
+              });
+              await replay.hello(await fp.captureReplicaBinding(), true);
+              assertEquals(errors, []);
+              const [record] =
+                (await out.page('home', 'out', ds, 0, limits)).records;
+              assert(record, 'pending local receipt must be published');
+              assertEquals(record.payload, {
+                kind: 'retained-domain',
+                restore: {
+                  id: receipt.id,
+                  digest: receipt.digest,
+                  local: pdu.room.logId,
+                },
+                claim: {
+                  archive: receipt.locator.archive,
+                  retired: oldPairing,
+                  oldBinding: report.facadeLog?.oldBinding,
+                },
+                operation: receipt.receipt,
+              });
+              const domains = new DomainOperations(home, ht, hp);
+              const noArchiveReceipt = function noArchiveReceipt(): never {
+                throw new Error(
+                  'inherited local receipt must use its manifest',
+                );
+              };
+              await incoming.receive(nodeId, [record]);
+              assert(
+                await domains.apply(
+                  incoming,
+                  record,
+                  replacement,
+                  noArchiveReceipt,
+                ),
+              );
+              const applied = await incoming.result(nodeId, 'in', ds, record);
+              assertEquals(
+                (applied?.result as ReplayResult)?.disposition,
+                'applied',
+              );
+              await incoming.receive(nodeId, [record]);
+              assertEquals(
+                await domains.apply(
+                  incoming,
+                  record,
+                  replacement,
+                  noArchiveReceipt,
+                ),
+                false,
+              );
+              assertEquals(
+                await receiptOperations(homeDB, pdu.room.pdu.sender),
+                [receipt.receipt],
+              );
+              assertEquals(
+                (await receiptRows(homeDB, pdu.resource)).map((row) =>
+                  row.eventIds
+                ),
+                [[eventId]],
+              );
+            }
             if (laterRoom) {
               const sameSource = object(records[0].payload);
               const laterStream = { ...stream, stream: 'room:' + laterRoom.id };
@@ -8091,6 +8332,57 @@ async function exerciseArchiveIntake(
               assertEquals(
                 (refusal?.result as ReplayResult)?.disposition,
                 'refused',
+              );
+              assert(!(await home.rooms()).includes(laterRoom.id));
+              const unlisted = members[1];
+              const localLabel = await server.tx(
+                function publishUnlistedFixture(conn) {
+                  return appendRecord(conn, 'home', {
+                    ...laterStream,
+                    ...RETAINED_ROOM_CAPABILITY,
+                    operationId: RESTORE_OPERATION_PREFIX + unlisted.id,
+                    payload: {
+                      ...laterRoom!.input,
+                      kind: 'retained-room',
+                      roomId: laterRoom!.id,
+                      retired: sameSource.retired,
+                      oldBinding: sameSource.oldBinding,
+                      bytes: [laterRoom!.input.bytes[1]],
+                      restore: {
+                        ...unlisted,
+                        local: {
+                          archive: first.locator.archive,
+                          log: report.facadeLog!.id,
+                        },
+                      },
+                    },
+                  });
+                },
+              );
+              await incoming.receive(nodeId, [localLabel]);
+              assert(await receiver.apply(incoming, laterStream, replacement));
+              const saved = await new Journal(homeDB, readers).result(
+                nodeId,
+                'in',
+                laterStream,
+                localLabel,
+              );
+              assertEquals(saved?.result, {
+                disposition: 'refused',
+                receipt: {
+                  roomId: laterRoom.id,
+                  reason:
+                    'retained local room event is absent from the confirmed manifest',
+                },
+              });
+              await incoming.receive(nodeId, [localLabel]);
+              assertEquals(
+                await receiver.apply(incoming, laterStream, replacement),
+                false,
+              );
+              assertEquals(
+                await incoming.result(nodeId, 'in', laterStream, localLabel),
+                saved,
               );
               assert(!(await home.rooms()).includes(laterRoom.id));
             }
