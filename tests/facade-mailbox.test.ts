@@ -22,6 +22,7 @@ import type { Pdu } from '#engine/pdu.ts';
 import { openRoom, roomSchema } from '#engine/room/index.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
+import { completeHistoricalPairing } from './fixtures/historical-pairing.ts';
 import { installServerHooks } from '#engine/server/startup.ts';
 import { setRoomHooks } from '#engine/room/hooks.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
@@ -116,7 +117,17 @@ async function fixture(seedServer = serverSchema) {
   );
   await hp.confirm(
     bundle.id,
-    await fp.complete(bundle.id, grant, 'a'.repeat(64)),
+    seedServer === serverSchema
+      ? await fp.complete(bundle.id, grant, 'a'.repeat(64))
+      : await completeHistoricalPairing(
+        edge,
+        () => open('enrollment'),
+        node,
+        'b'.repeat(64),
+        'a'.repeat(64),
+        bundle.id,
+        grant,
+      ),
   );
   const remote = await makeRemoteServer('remote.test');
   const doc = await makeDoc(remote);

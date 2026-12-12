@@ -29,6 +29,7 @@ import { remoteEvent } from './fixtures/remote.ts';
 import { makeServer, seedServer } from './federation/doc-helper.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
+import { completeHistoricalPairing } from './fixtures/historical-pairing.ts';
 import {
   openHistoricalJournalForSeed,
   sealHistoricalJournalSeed,
@@ -55,11 +56,10 @@ async function fixture(seedServer = serverSchema) {
       maxopenfiles: 8,
       idleseconds: 300,
     }, { schemas: { server: schema, tenant: tenantSchema } });
-  const home = await open('home', seedServer);
+  const home = await open('home');
   let homeClosed = false;
   let edge = await open('edge', seedServer);
   if (seedServer.version < 69) {
-    await openHistoricalJournalForSeed(home);
     await openHistoricalJournalForSeed(edge);
   }
   const tenant = await openTenant(home, 'logical.test', { create: true });
@@ -95,7 +95,17 @@ async function fixture(seedServer = serverSchema) {
   );
   await hp.confirm(
     bundle.id,
-    await fp.complete(bundle.id, grant, 'a'.repeat(64)),
+    seedServer === serverSchema
+      ? await fp.complete(bundle.id, grant, 'a'.repeat(64))
+      : await completeHistoricalPairing(
+        edge,
+        () => open('enrollment'),
+        node,
+        'b'.repeat(64),
+        'a'.repeat(64),
+        bundle.id,
+        grant,
+      ),
   );
   const journal = () => new Journal(edgeServer, LINK_CAPABILITIES);
   let edgeServer = await edge.server();
@@ -1390,7 +1400,6 @@ Deno.test('v28 upgrade preserves the received roster and rejects home-signed sam
           signature: await f.tenant.signer().sign(canonicalJson(body)),
         },
       });
-    await sealHistoricalJournalSeed(f.home);
     await f.journal().receive('home', [forged]);
     await assertRejects(
       () => f.keys().apply(f.journal(), forged),

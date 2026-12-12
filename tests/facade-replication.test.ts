@@ -151,6 +151,7 @@ import { b64encodeStd } from '#engine/signing-primitives.js';
 import { ingestRemote } from '#engine/room/remote.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
+import { completeHistoricalPairing } from './fixtures/historical-pairing.ts';
 import {
   openHistoricalJournalForSeed,
   sealHistoricalJournalSeed,
@@ -259,7 +260,17 @@ async function fixture(
   );
   await hp.confirm(
     bundle.id,
-    await fp.complete(bundle.id, grant, homePin),
+    seedServer === serverSchema
+      ? await fp.complete(bundle.id, grant, homePin)
+      : await completeHistoricalPairing(
+        edge,
+        () => open('enrollment'),
+        node,
+        facadePin,
+        homePin,
+        bundle.id,
+        grant,
+      ),
   );
   const signing = await makeRemoteServer(tenant.serverName);
   const source = await makeFakeRoom({
@@ -6413,6 +6424,7 @@ Deno.test('client typing admits the required replica before membership or epheme
           body: { bytes: () => Promise.resolve(bytes) },
         } as unknown as Parameters<typeof typingAdapter>[0],
         {
+          app: {},
           state: { user: f.source.creator },
         } as unknown as Parameters<typeof typingAdapter>[1],
       );

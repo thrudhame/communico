@@ -1,6 +1,7 @@
 import { assert, assertEquals } from '@std/assert';
 import { join } from '@std/path';
 import { adminCall } from '#tests/admin-client.ts';
+import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
 import { facadeProcess } from '#tests/helpers/facade-process.ts';
 import { facadeTls } from '#tests/support/facade-tls.ts';
 import { createBackup } from '#engine/backup/bundle.ts';
@@ -32,7 +33,7 @@ async function command(
   args: string[],
   env?: Record<string, string>,
 ) {
-  const result = await new Deno.Command(bin, {
+  const result = await new DiagnosticCommand(bin, {
     args,
     env,
     stdout: 'piped',
@@ -43,13 +44,13 @@ async function command(
 }
 
 function owned(bin: string, args: string[]) {
-  const child = new Deno.Command(bin, {
+  const child = new DiagnosticCommand(bin, {
     args,
     cwd: root,
-    stdout: 'null',
-    stderr: 'piped',
   }).spawn();
-  const diagnostics = new Response(child.stderr).text();
+  const diagnostics = child.output().then((result) =>
+    new TextDecoder().decode(result.stderr)
+  );
   let exited = false;
   const status = child.status.then((result) => {
     exited = true;
