@@ -36,11 +36,16 @@ import {
   acknowledgeClassicSync,
   deliverClassicSync,
 } from '#engine/tenant/todevice.ts';
-import type { Room } from '#engine/room/index.ts';
+import type { RoomRead } from '#engine/room/index.ts';
+import type { TenantRead } from '#engine/tenant/index.ts';
+import type { Conn, Database } from '#engine/store/db.ts';
+import type { StoredInvite } from '#engine/federation/invites.ts';
+import type { Pdu } from '#engine/pdu.ts';
 import { formatCursor } from '#engine/room/segments.ts';
 import { formatPosition } from '#engine/client/tokens.ts';
 import {
   changedJoinedRooms,
+  type PublicationRead,
   publicationRead,
   relevantFeedChanged,
   roomsFor,
@@ -86,7 +91,7 @@ export interface SyncInputs {
 }
 
 async function roomTimeline(
-  room: Room,
+  room: RoomRead,
   i: SyncInputs,
   now: StreamToken,
   end: number,
@@ -99,9 +104,8 @@ async function roomTimeline(
     accountData: { type: string; content: unknown }[];
     typing: { userIds: string[]; changed: number };
   },
-  feed = publicationRead(theApp().server),
+  { server, tenant, feed }: Pick<SyncView, 'server' | 'tenant' | 'feed'>,
 ) {
-  const app = theApp();
   const limit = i.filter.timeline.limit ?? 10;
   // A restored era cannot join a retained newer timeline, even if archived IDs
   // overlap it. Establish the admitted end state with an empty gap boundary;
@@ -113,7 +117,7 @@ async function roomTimeline(
     : await syncWindow(room, {
       userId: i.userId,
       deviceId: i.deviceId,
-      tenant: app.tenant,
+      tenant,
     }, {
       since: i.since?.eSeq ?? 0,
       end,
@@ -132,7 +136,7 @@ async function roomTimeline(
       fullState: i.fullState,
     },
     end,
-    app.server,
+    server,
     feed,
   );
   if (
@@ -160,7 +164,7 @@ async function roomTimeline(
         ...(i.useStateAfter || start === undefined ? {} : { stay: start.stay }),
       },
     },
-    app.server,
+    server,
     feed,
   );
   const prepared = delivery.ordinary(admission, {
@@ -175,7 +179,7 @@ async function roomTimeline(
     ...(await renderStateEvents(room, prepared.rows.map((row) => row.eventId), {
       userId: i.userId,
       deviceId: i.deviceId,
-      tenant: app.tenant,
+      tenant,
     }, { omitRoomId: true, eventFormat: i.filter.eventFormat, admission }))
       .values(),
   ];
@@ -398,29 +402,77 @@ async function assembleSync(
     i.userId,
     i.setPresence,
     device ?? undefined,
-    () => assembleSyncView(i, domain, epoch, recoveryReset, device),
+    async function syncWithPresence() {
+      sweepTyping();
+      await waitForRelevant(i, device);
+      sweepTyping();
+      return await assembleSyncView(i, domain, epoch, recoveryReset, {
+        server: app.server,
+        tenant: app.tenant,
+        feed: publicationRead(app.server),
+        room: heldRoom,
+        capture: (fn) =>
+          captureClassicSyncPresence(app.server, i.userId, fn, i.signal),
+        typing: captureTyping,
+        deliver: (now) =>
+          device === null ? emptySyncDelivery(now) : deliverClassicSync(
+            app.tenant,
+            device,
+            now,
+            config().e2ee,
+            i.signal,
+          ),
+        departure: (invite) =>
+          prejoinDeparture(invite, {
+            store: app.store,
+            server: app.server,
+            signer: app.tenant.signer(),
+          }),
+      });
+    },
     'committed-on-pressure',
   );
 }
 
-async function assembleSyncView(
+export type SyncView = {
+  server: Pick<Database, 'query' | 'tx'>;
+  tenant: TenantRead;
+  feed: PublicationRead;
+  room(room: string): Promise<RoomRead | null>;
+  capture<T>(
+    select: (
+      tx: Conn,
+      presence: Awaited<
+        ReturnType<typeof import('#engine/server/ephemeral.ts').capturePresence>
+      >,
+    ) => Promise<T>,
+  ): Promise<T>;
+  local?: { head: number; changed(room: string, since: number): boolean };
+  typing(rooms: string[]): ReturnType<typeof captureTyping>;
+  deliver(
+    now: StreamToken,
+  ):
+    | ReturnType<typeof deliverClassicSync>
+    | ReturnType<typeof emptySyncDelivery>;
+  departure(invite: StoredInvite): Promise<Pdu | null>;
+};
+
+export function emptySyncDelivery(now: StreamToken) {
+  return { events: [], token: now, pools: { counts: {}, unused: [] } };
+}
+
+export async function assembleSyncView(
   i: SyncInputs,
   domain: string,
   epoch: string | undefined,
   recoveryReset: boolean,
-  device: DeviceIdentity | null,
+  view: SyncView,
 ): Promise<Record<string, unknown>> {
-  const app = theApp();
   const lp = localpartOf(i.userId);
-  sweepTyping();
-  await waitForRelevant(i, device);
-  sweepTyping();
   const incremental = i.since !== null && !i.fullState;
   // One server transaction selects events, receipts, memberships and counts.
   // Rendering afterward may be slow, but cannot mix a later count/receipt cut.
-  const snapshot = await captureClassicSyncPresence(
-    app.server,
-    i.userId,
+  const snapshot = await view.capture(
     async function selectSyncView(tx, presence) {
       const counters = new Map(
         (await tx.query('SELECT name,value FROM counters')).map((
@@ -481,19 +533,18 @@ async function assembleSyncView(
         presence,
       };
     },
-    i.signal,
   );
-  const accountSnapshot = await app.tenant.tx(
+  const accountSnapshot = await view.tenant.tx(
     (tx) =>
-      captureAccountData(tx, lp, app.tenant.serverName, i.since?.aSeq ?? null),
+      captureAccountData(tx, lp, view.tenant.serverName, i.since?.aSeq ?? null),
     { readOnly: true, signal: i.signal },
   );
-  const typingSnapshot = captureTyping(
+  const typingSnapshot = view.typing(
     snapshot.memberships.map((m) => m.roomId),
   );
   const now: StreamToken = {
     domain,
-    eSeq: snapshot.counters.get('events') ?? 0,
+    eSeq: view.local?.head ?? snapshot.counters.get('events') ?? 0,
     pSeq: snapshot.counters.get('presence') ?? 0,
     tSeq: typingSnapshot.seq,
     rSeq: snapshot.counters.get('receipts') ?? 0,
@@ -504,15 +555,7 @@ async function assembleSyncView(
     nSeq: snapshot.counters.get('notifications') ?? 0,
     ...(epoch === undefined ? {} : { epoch }),
   };
-  const delivery = device === null
-    ? { events: [], token: now, pools: { counts: {}, unused: [] } }
-    : await deliverClassicSync(
-      app.tenant,
-      device,
-      now,
-      config().e2ee,
-      i.signal,
-    );
+  const delivery = await view.deliver(now);
   const nextBatch = encodeStreamToken(delivery.token);
   const roomAccountData = accountSnapshot.rooms;
   const memberships = snapshot.memberships;
@@ -524,7 +567,7 @@ async function assembleSyncView(
     (!i.filter.rooms || i.filter.rooms.includes(id)) &&
     !i.filter.notRooms?.includes(id);
   const ignored = await getAccountData(
-    app.tenant,
+    view.tenant,
     lp,
     '',
     'm.ignored_user_list',
@@ -553,11 +596,7 @@ async function assembleSyncView(
           ? i.filter.includeLeave || recoveryReset
           : Number(row.seq) > i.since.eSeq
       ) {
-        const pdu = await prejoinDeparture(inviteOf(row), {
-          store: app.store,
-          server: app.server,
-          signer: app.tenant.signer(),
-        });
+        const pdu = await view.departure(inviteOf(row));
         if (pdu === null) continue;
         const departure = renderPrejoinDeparture(
           pdu,
@@ -578,9 +617,9 @@ async function assembleSyncView(
       unknown
     >[];
     const events = [
-      ...(await savedPrejoinDisplay(await heldRoom(roomId), saved, i.userId, {
+      ...(await savedPrejoinDisplay(await view.room(roomId), saved, i.userId, {
         userId: i.userId,
-        tenant: app.tenant,
+        tenant: view.tenant,
       })).filter((e) =>
         !(e.type === 'm.room.member' && e.state_key === i.userId)
       ),
@@ -617,16 +656,17 @@ async function assembleSyncView(
     } else if (incremental) {
       if (
         !snapshot.changed.has(m.roomId) &&
+        !view.local?.changed(m.roomId, i.since!.eSeq) &&
         !snapshot.receipts.get(m.roomId)?.length &&
         !roomAccountData.has(m.roomId) &&
         !snapshot.notifications.changed.has(m.roomId) &&
         (typingSnapshot.rooms.get(m.roomId)?.changed ?? 0) <= i.since!.tSeq
       ) continue;
     }
-    const room = await heldRoom(m.roomId);
+    const room = await view.room(m.roomId);
     if (room === null) continue;
     if (prejoin) {
-      const at = await stateAtSeq(room, m.seq);
+      const at = await stateAtSeq(room, m.seq, undefined, undefined, view.feed);
       const member = at.find((r) =>
         r.type === 'm.room.member' && r.stateKey === i.userId
       );
@@ -640,7 +680,7 @@ async function assembleSyncView(
             i.userId,
             {
               userId: i.userId,
-              tenant: app.tenant,
+              tenant: view.tenant,
             },
           ),
         },
@@ -665,6 +705,7 @@ async function assembleSyncView(
           i.filter.timeline.unread_thread_notifications === true,
         ),
       },
+      view,
     );
     (left ? leave : join)[m.roomId] = result.entry;
     for (const u of result.joiners) allJoiners.add(u);
@@ -693,11 +734,11 @@ async function assembleSyncView(
     }
   }
   const deviceLists = recoveryReset
-    ? await deviceListSnapshot(app.server, i.userId, 'sync', now.dSeq)
+    ? await deviceListSnapshot(view.server, i.userId, 'sync', now.dSeq)
     : i.since === null
     ? { changed: [], left: [] }
     : await deviceListsBetween(
-      app.server,
+      view.server,
       i.userId,
       i.since.dSeq,
       now.dSeq,

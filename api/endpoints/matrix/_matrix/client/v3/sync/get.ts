@@ -2,6 +2,7 @@ import { decodeSyncRequest } from '#engine/client/sync-request.ts';
 import { resolveFilter } from '#engine/tenant/filters.ts';
 import { syncFor } from '#engine/syncfeed.ts';
 import { theApp } from '#engine/app.ts';
+import type { StateView } from '#engine/client/state.ts';
 
 export default async function (
   request: import('@pathfinder/pathfinder').PathfinderRequest,
@@ -10,12 +11,16 @@ export default async function (
   const userId = context.state.user as string;
   const deviceId = (context.state.device as string | undefined) ?? null;
   const decoded = decodeSyncRequest(request.query);
+  const local = context.app as {
+    stateView?: StateView;
+    syncFor?: typeof syncFor;
+  };
   const filter = await resolveFilter(
-    theApp().tenant,
+    local.stateView?.tenant ?? theApp().tenant,
     userId,
     decoded.filter,
   );
-  return await syncFor({
+  return await (local.syncFor ?? syncFor)({
     userId,
     deviceId,
     deviceGeneration: context.state.deviceGeneration,

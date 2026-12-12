@@ -1,11 +1,30 @@
 import { join } from '@std/path';
+import { createHash } from 'node:crypto';
 import { ARCHIVE_MANIFEST } from '#engine/backup/archive-payloads.ts';
 import { decodeManifest } from '#engine/backup/manifest.ts';
 import type { ClientAuthView } from '#engine/auth-context.ts';
 import type { StateView } from '#engine/client/state.ts';
+import type { sendEvent } from '#engine/client/write.ts';
+import { canonicalJson } from '#engine/canonical.ts';
+import { localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { buildInTx } from '#engine/room/build.ts';
+import {
+  assertLocalAnnotation,
+  evaluateLocalEvent,
+} from '#engine/room/ingest.ts';
 import { capturedRoom, type RoomRead, roomSchema } from '#engine/room/index.ts';
+import { foldLocalRoom } from '#engine/room/local-cut.ts';
+import { retainedPrejoinDeparture } from '#engine/federation/invites.ts';
+import { captureCommittedPresence } from '#engine/server/ephemeral.ts';
+import {
+  type FeedRow,
+  membershipOf,
+  publicationRead,
+} from '#engine/server/read.ts';
 import { serverSchema } from '#engine/server/schema.ts';
+import { eventStreamMax } from '#engine/server/stream.ts';
+import type { Database } from '#engine/store/db.ts';
 import type { StoreConfig } from '#engine/store/index.ts';
 import type { CapturedQuery } from '#engine/store/inspect.ts';
 import { inspectSnapshot } from '#engine/store/inspect.ts';
@@ -18,10 +37,17 @@ import { lookupArchivedToken } from '#engine/tenant/auth.ts';
 import { capturedTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import type { Signer } from '#engine/room/signer.ts';
+import {
+  assembleSyncView,
+  emptySyncDelivery,
+  type SyncInputs,
+} from '#engine/syncfeed.ts';
 import { prepareArchivedSigner } from './control.ts';
 import {
+  appendLocalRoomEvent,
   loadArchiveFile,
   type LogIdentity,
+  readRestoreCut,
   restoreLogIdentity,
 } from './restore-log.ts';
 
@@ -29,13 +55,15 @@ type LocalView = {
   clientAuthView: ClientAuthView;
   stateView: StateView;
   prepareRoomSigner(): Promise<Signer>;
+  sendEvent: typeof sendEvent;
+  syncFor(input: SyncInputs): Promise<Record<string, unknown>>;
 };
 
 /** Only the inspection owner opens database files. The app receives scoped
  * readers, never a replica identity, write transaction or archived worker. */
 export async function openLocalView(
   config: StoreConfig,
-  db: CapturedQuery,
+  db: Pick<Database, 'query' | 'tx'>,
   serverName: string,
 ) {
   const identity = await restoreLogIdentity(db);
@@ -63,7 +91,7 @@ export async function openLocalView(
 
 async function inspectLocalView(
   config: StoreConfig,
-  db: CapturedQuery,
+  db: Pick<Database, 'query' | 'tx'>,
   serverName: string,
   identity: LogIdentity,
   ready: (app: LocalView) => void,
@@ -133,9 +161,9 @@ async function inspectLocalView(
         throw new Error('restore view tenant missing');
       }
       const tenant = capturedTenant(serverName, selected);
+      const archiveServer = { query: server.query, tx: server.readOnly };
       const read: RoomRead['store'] = {
-        server: () =>
-          Promise.resolve({ query: server.query, tx: server.readOnly }),
+        server: () => Promise.resolve(archiveServer),
         tenants: () => Promise.resolve([...tenants.keys()]),
         tenant(id) {
           const owner = tenants.get(id);
@@ -143,11 +171,219 @@ async function inspectLocalView(
           return Promise.resolve({ tx: owner.readOnly });
         },
       };
+      const owners = new Map(
+        manifest.databases.filter((file) => file.kind === 'rooms').map((
+          file,
+        ) => [file.id!, file.path]),
+      );
+      function archivedRoom(id: string) {
+        const owner = rooms.get(id);
+        return owner === undefined ? null : capturedRoom(read, id, owner);
+      }
+      const base = await eventStreamMax(archiveServer);
+      function prepareRoomSigner() {
+        return server.readOnly(function readSigningAuthority(conn) {
+          return prepareArchivedSigner(conn, serverName, identity.oldBinding);
+        });
+      }
       ready({
-        prepareRoomSigner: function prepareRoomSigner() {
-          return server.readOnly(function readSigningAuthority(conn) {
-            return prepareArchivedSigner(conn, serverName, identity.oldBinding);
-          });
+        prepareRoomSigner,
+        async sendEvent(
+          roomId,
+          userId,
+          type,
+          content,
+          deviceId,
+          txnId,
+          generation,
+        ) {
+          const room = archivedRoom(roomId);
+          const owner = owners.get(roomId);
+          if (room === null || owner === undefined) throw roomMissing(roomId);
+          const device = deviceId === null || generation === undefined
+            ? undefined
+            : {
+              localpart: localpartOf(userId),
+              deviceId,
+              generation,
+            };
+          const endpoint = { kind: 'send', roomId, eventType: type } as const;
+          return await db.tx(async function appendSend(conn) {
+            const cut = await readRestoreCut(conn, 'local-room');
+            const entries = localRoomEntries(cut, roomId, identity);
+            if (device !== undefined) {
+              const previous = await tenant.tx(
+                async function archivedReceipt(tx) {
+                  const completed = await tx.txns.lookup(
+                    device,
+                    endpoint,
+                    txnId,
+                  );
+                  return {
+                    completed,
+                    pending: completed === null &&
+                      await tx.txns.submission(device, endpoint, txnId) !==
+                        null,
+                  };
+                },
+              );
+              if (previous.completed !== null) {
+                return { event_id: previous.completed };
+              }
+              if (previous.pending) {
+                throw unavailable('archived send awaits home');
+              }
+              const retry = entries.find(({ room }) => {
+                const txn = room.transaction;
+                return room.pdu.type === type && txn?.id === txnId &&
+                  txn.device.localpart === device.localpart &&
+                  txn.device.deviceId === device.deviceId &&
+                  txn.device.generation === device.generation;
+              });
+              if (retry !== undefined) {
+                return { event_id: retry.room.pdu.event_id! };
+              }
+            }
+            if (
+              type === 'm.room.member' || type === 'm.room.create' ||
+              type === 'm.room.redaction'
+            ) {
+              throw unavailable('event requires ordinary room operation');
+            }
+            if (
+              (await membershipOf(archiveServer, roomId, userId))
+                ?.membership !== 'join'
+            ) {
+              throw new MatrixError(
+                403,
+                'M_FORBIDDEN',
+                'not joined to ' + roomId,
+              );
+            }
+            const permit = await prepareRoomSigner();
+            if (permit.admit === undefined) {
+              throw new Error('archive permit lacks commit fence');
+            }
+            const { room: current } = await materializedRoom(room, entries);
+            const built = await current.tx(async function authorLocal(tx) {
+              const partial = { type, sender: userId, content };
+              await assertLocalAnnotation(tx, partial);
+              // buildInTx registers its permit at the caller's actual writer,
+              // not at the immutable archive's read boundary.
+              const pdu = await buildInTx(
+                {
+                  ...tx,
+                  admit: (check) => conn.admit(check),
+                },
+                roomId,
+                partial,
+                permit,
+              );
+              const admission = await evaluateLocalEvent(
+                tx,
+                roomId,
+                pdu,
+                permit,
+              );
+              if (admission.standing !== 'accepted') {
+                throw new MatrixError(
+                  403,
+                  'M_STATE_REJECT',
+                  'event is not authorized at the local room cut',
+                );
+              }
+              return { pdu, ...admission };
+            });
+            const { eventId, pdu, createId, stay } = built;
+            if (createId === null) {
+              throw new Error('local event has no held create');
+            }
+            await appendLocalRoomEvent(conn, identity, owner, roomId, eventId, {
+              pdu,
+              createId,
+              stay,
+              ...(device === undefined ? {} : {
+                transaction: {
+                  device,
+                  id: txnId,
+                  bodyDigest: createHash('sha256').update(
+                    canonicalJson(content),
+                  ).digest('hex'),
+                },
+              }),
+            }, permit.admit);
+            return { event_id: eventId };
+          }, { mode: 'immediate' });
+        },
+        async syncFor(input) {
+          if (input.since !== null && input.since.domain !== identity.id) {
+            throw new MatrixError(
+              400,
+              'M_INVALID_PARAM',
+              'foreign sync position',
+            );
+          }
+          const cut = await db.tx(
+            (conn) => readRestoreCut(conn, 'local-room'),
+            { readOnly: true, signal: input.signal },
+          );
+          const pending = new Map<
+            string,
+            Promise<Awaited<ReturnType<typeof materializedRoom>> | null>
+          >();
+          const latest = new Map<string, number>();
+          for (const { entry, ordinal } of cut.entries) {
+            latest.set(entry.resource, base + ordinal);
+          }
+          function loadRoom(id: string) {
+            const prior = pending.get(id);
+            if (prior !== undefined) return prior;
+            const archival = archivedRoom(id);
+            const loaded = archival === null
+              ? Promise.resolve(null)
+              : materializedRoom(archival, localRoomEntries(cut, id, identity));
+            pending.set(id, loaded);
+            return loaded;
+          }
+          const head = base + cut.through;
+          const bounded = input.since === null ? input : {
+            ...input,
+            since: { ...input.since, eSeq: Math.min(input.since.eSeq, head) },
+          };
+          return await assembleSyncView(
+            bounded,
+            identity.id,
+            undefined,
+            false,
+            {
+              tenant,
+              server: archiveServer,
+              feed: localPublications(server, async function localFeed(id) {
+                return (await loadRoom(id))?.publications.map((
+                  { event, pos, stay, ordinal },
+                ) => ({ room: id, event, pos, stay, seq: base + ordinal })) ??
+                  [];
+              }),
+              async room(id) {
+                return (await loadRoom(id))?.room ?? null;
+              },
+              local: {
+                head,
+                changed: (id, since) => (latest.get(id) ?? 0) > since,
+              },
+              capture: (select) =>
+                server.readOnly(async (conn) =>
+                  await select(
+                    conn,
+                    await captureCommittedPresence(conn, input.userId),
+                  )
+                ),
+              typing: () => ({ epoch: identity.id, seq: 0, rooms: new Map() }),
+              deliver: emptySyncDelivery,
+              departure: (invite) =>
+                Promise.resolve(retainedPrejoinDeparture(invite)),
+            },
+          );
         },
         clientAuthView: {
           lookup: (token) => lookupArchivedToken(tenant, selected, token),
@@ -155,17 +391,9 @@ async function inspectLocalView(
         stateView: {
           tenant,
           requireRoom(roomId) {
-            const owner = rooms.get(roomId);
-            if (!owner) {
-              return Promise.reject(
-                new MatrixError(
-                  404,
-                  'M_NOT_FOUND',
-                  'room not found: ' + roomId,
-                ),
-              );
-            }
-            return Promise.resolve(capturedRoom(read, roomId, owner));
+            const room = archivedRoom(roomId);
+            if (room === null) return Promise.reject(roomMissing(roomId));
+            return Promise.resolve(room);
           },
         },
       });
@@ -174,4 +402,83 @@ async function inspectLocalView(
   } finally {
     await removeOwned(workspace);
   }
+}
+
+function roomMissing(id: string) {
+  return new MatrixError(404, 'M_NOT_FOUND', 'room not found: ' + id);
+}
+
+function unavailable(message: string) {
+  return new MatrixError(503, 'M_UNAVAILABLE', message);
+}
+
+function localRoomEntries(
+  cut: Awaited<ReturnType<typeof readRestoreCut>>,
+  id: string,
+  identity: LogIdentity,
+) {
+  return cut.entries.flatMap(({ entry, ordinal }) => {
+    if (entry.resource !== id) return [];
+    if (
+      entry.provenance !== 'local' || entry.room.logId !== identity.id ||
+      entry.locator.archive !== identity.archiveDigest
+    ) throw new Error('local room log binding differs');
+    return [{ room: entry.room, ordinal }];
+  });
+}
+
+async function materializedRoom(
+  room: RoomRead,
+  entries: ReturnType<typeof localRoomEntries>,
+) {
+  if (entries.length === 0) return { room, publications: [] };
+  return await foldLocalRoom(
+    room,
+    entries.map(({ room, ordinal }) => ({
+      id: room.pdu.event_id!,
+      pdu: room.pdu,
+      createId: room.createId,
+      stay: room.stay,
+      ordinal,
+    })),
+  );
+}
+
+function localPublications(
+  server: CapturedQuery,
+  rows: (room: string) => Promise<FeedRow[]>,
+) {
+  const held = publicationRead(server);
+  async function atSeq(room: string, end: number) {
+    return (await rows(room)).findLast((row) => row.seq <= end) ??
+      await held.atSeq(room, end);
+  }
+  return {
+    atSeq,
+    async atPos(room: string, end: number) {
+      return (await rows(room)).findLast((row) => row.pos <= end) ??
+        await held.atPos(room, end);
+    },
+    async byEvent(room: string, event: string) {
+      return (await rows(room)).find((row) => row.event === event) ??
+        await held.byEvent(room, event);
+    },
+    async before(room: string, since: number, end: number, limit: number) {
+      const next = (await rows(room)).filter((row) =>
+        row.seq > since && row.seq <= end
+      ).slice(-limit).reverse();
+      if (next.length >= limit) return next;
+      return [
+        ...next,
+        ...await held.before(room, since, end, limit - next.length),
+      ];
+    },
+    async ends(room: string, start: number, end: number) {
+      const a = await atSeq(room, start);
+      const b = await atSeq(room, end);
+      return a?.seq === b?.seq
+        ? a === null ? [] : [a]
+        : [a, b].filter((row) => row !== null).sort((a, b) => a.seq - b.seq);
+    },
+  };
 }

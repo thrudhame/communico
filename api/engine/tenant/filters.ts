@@ -396,7 +396,7 @@ export async function storeFilter(
 
 /** The stored filter document verbatim, or null. */
 export async function loadFilter(
-  tenant: Tenant,
+  tenant: import('./index.ts').TenantRead,
   localpart: string,
   filterId: string,
 ): Promise<unknown | null> {
@@ -461,7 +461,7 @@ export async function readFilter(
 // Resolve the /sync `filter` parameter: absent -> the default; a leading
 // '{' -> inline JSON; otherwise a stored filter id (own user only).
 export async function resolveFilter(
-  tenant: Tenant,
+  tenant: import('./index.ts').TenantRead,
   userId: string,
   raw: string | null,
 ): Promise<RoomFilter> {

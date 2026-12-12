@@ -213,8 +213,13 @@ export async function startFacade(
           const path = new URL(request.url).pathname;
           if (
             request.method === 'GET' &&
-            /^\/_matrix\/client\/v3\/rooms\/[^/]+\/state\/[^/]+(?:\/[^/]+)?$/
-              .test(path)
+              /^\/_matrix\/client\/v3\/rooms\/[^/]+\/state\/[^/]+(?:\/[^/]+)?$/
+                .test(path) ||
+            request.method === 'GET' && path === '/_matrix/client/v3/sync' ||
+            request.method === 'PUT' &&
+              /^\/_matrix\/client\/v3\/rooms\/[^/]+\/send\/[^/]+\/[^/]+$/.test(
+                path,
+              )
           ) {
             return matrix(request, info);
           }

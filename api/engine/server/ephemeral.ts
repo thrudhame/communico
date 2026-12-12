@@ -779,6 +779,10 @@ export function capturePresence(
   return capturePresenceRows(tx, userId, server, subjects);
 }
 
+export function captureCommittedPresence(tx: Conn, userId: string) {
+  return capturePresenceRows(tx, userId, undefined, undefined, 'committed');
+}
+
 async function capturePresenceRows(
   tx: Conn,
   userId: string,

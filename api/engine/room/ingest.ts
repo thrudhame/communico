@@ -213,7 +213,7 @@ export async function acceptLocal(
   );
 }
 
-async function assertLocalAnnotation(
+export async function assertLocalAnnotation(
   tx: RoomTx,
   partial: BuildPartial,
 ): Promise<void> {
@@ -639,7 +639,29 @@ export async function evaluateLocalEvent(
     throw new Error('E_LOCAL_ADMISSION_RESULT');
   }
   const { eventId, stay, createId, before, standing, reason, rule } = admission;
-  return { eventId, stay: stay.id, createId, before, standing, reason, rule };
+  return {
+    eventId,
+    stay: stay.id,
+    createId,
+    before,
+    standing,
+    reason,
+    rule,
+    async frontier(tx: RoomTx) {
+      const consume = await consumedExtremities(
+        tx,
+        admission.extremityIds,
+        admission.prevs.ids,
+      );
+      return [
+        ...admission.extremityIds.filter((id) => !consume.has(id)),
+        eventId,
+      ].sort();
+    },
+    resolvePublication(tx: RoomTx, frontier: readonly string[]) {
+      return successorPublication(tx, frontier, admission, pdu);
+    },
+  };
 }
 
 async function evaluateIngest(
@@ -935,12 +957,66 @@ async function evaluateIngest(
   };
 }
 
+type GroundedIngest = Extract<
+  Awaited<ReturnType<typeof evaluateIngest>>,
+  { kind: 'grounded' }
+>;
+
+async function consumedExtremities(
+  tx: RoomTx,
+  extremities: readonly string[],
+  prevs: readonly string[],
+) {
+  const frontier = new Set(extremities);
+  const consume = new Set<string>();
+  const queue = [...prevs];
+  const seen = new Set<string>();
+  while (queue.length > 0) {
+    const id = queue.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (frontier.has(id)) consume.add(id);
+    const status = await tx.events.getStatus(id);
+    if (status !== null && status.standing !== 'accepted') {
+      for (const prev of await tx.events.prevsOf(id)) queue.push(prev);
+    }
+  }
+  return consume;
+}
+
+async function successorPublication(
+  tx: RoomTx,
+  frontier: readonly string[],
+  { store, eventId, rulebook }: GroundedIngest,
+  retained: Pdu,
+) {
+  if (frontier.length === 1) {
+    const only = await tx.state.eventStateAfter(frontier[0]);
+    if (only === null) {
+      throw new Error('E_STATE_MISSING: extremity ' + frontier[0]);
+    }
+    return { group: only.group } as const;
+  }
+  const groups: number[] = [];
+  const seeds = new Set<string>();
+  for (const id of frontier) {
+    const after = await tx.state.eventStateAfter(id);
+    if (after !== null) {
+      groups.push(after.group);
+      for (const value of (await tx.state.groupMap(after.group)).values()) {
+        seeds.add(value);
+      }
+    }
+  }
+  // The just-ingested event may itself be a state seed. Keep the existing
+  // authorization closure and add the retained event, not a new store lookup.
+  const pubStore = withRulebookEvent(store, eventId, retained, [...seeds]);
+  return { map: await stateBefore(tx, groups, rulebook, pubStore) } as const;
+}
+
 async function storeGroundedIngest(
   tx: RoomTx,
-  admission: Extract<
-    Awaited<ReturnType<typeof evaluateIngest>>,
-    { kind: 'grounded' }
-  >,
+  admission: GroundedIngest,
 ): Promise<IngestLocalResult> {
   const {
     remote,
@@ -954,7 +1030,6 @@ async function storeGroundedIngest(
     prevs,
     boundary,
     extremityIds,
-    store,
     before,
     priorGroup,
     standing,
@@ -1021,20 +1096,7 @@ async function storeGroundedIngest(
   // frontier; an accepted child of a soft-failed/rejected event walks back
   // through the flagged chain removing the extremities it finds (E4).
   if (standing === 'accepted') {
-    const frontier = new Set(extremityIds);
-    const consume = new Set<string>();
-    const queue = [...prevs.ids];
-    const seen = new Set<string>();
-    while (queue.length > 0) {
-      const id = queue.pop()!;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      if (frontier.has(id)) consume.add(id);
-      const status = await tx.events.getStatus(id);
-      if (status !== null && status.standing !== 'accepted') {
-        for (const prev of await tx.events.prevsOf(id)) queue.push(prev);
-      }
-    }
+    const consume = await consumedExtremities(tx, extremityIds, prevs.ids);
     if (consume.size > 0) {
       await tx.extremities.remove(stay.id, [...consume]);
     }
@@ -1086,37 +1148,14 @@ async function storeGroundedIngest(
   let publishedGroup: number | null = null;
   if (standing === 'accepted') {
     const newFrontier = await tx.extremities.frontier(stay.id);
-    let currentGroup: number;
-    if (newFrontier.length === 1) {
-      const only = await tx.state.eventStateAfter(newFrontier[0]);
-      if (only === null) {
-        throw new Error('E_STATE_MISSING: extremity ' + newFrontier[0]);
-      }
-      currentGroup = only.group;
-    } else {
-      const groups: number[] = [];
-      const pubSeeds = new Set<string>();
-      for (const id of newFrontier) {
-        const after = await tx.state.eventStateAfter(id);
-        if (after !== null) {
-          groups.push(after.group);
-          for (const value of (await tx.state.groupMap(after.group)).values()) {
-            pubSeeds.add(value);
-          }
-        }
-      }
-      // Every new frontier key was already in the authorization seeds, except
-      // this accepted event. Extend that same closure instead of loading it
-      // again. Standing changes remain transaction-local, never edge-cached.
-      const pubStore = withRulebookEvent(
-        store,
-        eventId,
-        existing === null ? pdu : JSON.parse(existing.pdu) as Pdu,
-        [...pubSeeds],
-      );
-      const resolved = await stateBefore(tx, groups, rulebook, pubStore);
-      currentGroup = await tx.materialize.newGroup(null, mapEntries(resolved));
-    }
+    const publication = await successorPublication(
+      tx,
+      newFrontier,
+      admission,
+      existing === null ? pdu : JSON.parse(existing.pdu) as Pdu,
+    );
+    const currentGroup = publication.group ??
+      await tx.materialize.newGroup(null, mapEntries(publication.map!));
     if (await tx.materialize.publish(changePos, stay.id, currentGroup)) {
       await tx.materialize.setCurrent(stay.id, currentGroup);
     }

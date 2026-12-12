@@ -35,6 +35,7 @@ import {
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { archivedFacadeBinding, Pairings } from '#engine/facade/pairing.ts';
 import {
+  exportKeyRoster,
   FacadeKeys,
   homeVerificationKeys,
   publishKeyDocument,
@@ -171,6 +172,9 @@ import {
 import { createRoom } from '#engine/room/create.ts';
 import { sendLocal } from '#engine/room/ingest.ts';
 import { openRoom } from '#engine/room/index.ts';
+import { roomVersionOf } from '#engine/room/build.ts';
+import { verify } from '#engine/room/verify.ts';
+import { invite, join as joinRoom } from '#engine/room/membership.ts';
 import { dropOperatorRoom } from '#engine/room/operator.ts';
 import { exportReplicaRoom } from '#engine/room/replica-export.ts';
 import { importReplicaRoom } from '#engine/room/replica-import.ts';
@@ -6580,11 +6584,109 @@ Deno.test(
   },
 );
 
+Deno.test(
+  'restore log: Bob sees Alice send before enrollment',
+  async function localArchivedSend(t) {
+    await exerciseArchiveIntake(t, true, true);
+  },
+);
+
+async function assertLocalSend(
+  base: string,
+  roomId: string,
+  alice: string,
+  bob: string,
+  carol: string,
+  server: import('#engine/store/inspect.ts').CapturedQuery,
+  signing: {
+    keyId: string;
+    publicKey: string;
+    parents: string[];
+    version: string;
+  },
+) {
+  async function send(txn: string, body: string) {
+    const sent = await fetch(
+      `${base}/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${txn}`,
+      {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${alice}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ msgtype: 'm.text', body }),
+      },
+    );
+    assertEquals(sent.status, 200, await sent.clone().text());
+    const result = await sent.json();
+    return result.event_id as string;
+  }
+  async function readSync(token: string, since?: string) {
+    const sync = await fetch(
+      `${base}/sync${
+        since === undefined ? '' : '?since=' + encodeURIComponent(since)
+      }`,
+      {
+        headers: { authorization: `Bearer ${token}` },
+      },
+    );
+    assertEquals(sync.status, 200, await sync.clone().text());
+    return await sync.json();
+  }
+  const event_id = await send('local-1', 'Local recovery work');
+  assert(typeof event_id === 'string' && event_id.startsWith('$'));
+  const snapshot = await readSync(bob);
+  const joined = snapshot.rooms.join[roomId];
+  const delivered = joined.timeline.events.filter(
+    (event: { event_id: string }) => event.event_id === event_id,
+  );
+  assertEquals(delivered.length, 1);
+  assertEquals(delivered[0].content.body, 'Local recovery work');
+  assertEquals((await readSync(carol)).rooms.join[roomId], undefined);
+  assertEquals(await send('local-1', 'Retry with different body'), event_id);
+  const successor = await send('local-2', 'Successor');
+  const incremental = await readSync(bob, snapshot.next_batch);
+  assertEquals(
+    incremental.rooms.join[roomId].timeline.events.map((
+      e: { event_id: string },
+    ) => e.event_id),
+    [successor],
+  );
+  assertEquals(
+    (await readSync(bob, incremental.next_batch)).rooms.join[roomId],
+    undefined,
+  );
+  const local = (await restoredReplayEntries(server)).filter((entry) =>
+    entry.provenance === 'local'
+  );
+  assertEquals(local.map(({ room }) => room.pdu.event_id), [
+    event_id,
+    successor,
+  ]);
+  assertEquals(local[0].room.pdu.prev_events, signing.parents);
+  assertEquals(local[1].room.pdu.prev_events, [event_id]);
+  for (const { room: { pdu } } of local) {
+    const verified = await verify(
+      pdu,
+      signing.version,
+      productionKeyResolver({
+        async getVerifyKey(server, keyId) {
+          assertEquals(server, pdu.origin);
+          assertEquals(keyId, signing.keyId);
+          return await importPublicKeyFromRaw(matrixBase64(signing.publicKey)!);
+        },
+      }),
+    );
+    assertEquals(verified.eventId, pdu.event_id);
+  }
+}
+
 async function assertLocalArchiveHistory(
   target: LoadedConfig,
   roomId: string,
   token: string,
   outsiderToken: string,
+  local?: { bobToken: string; signing: Parameters<typeof assertLocalSend>[6] },
 ) {
   const tls = await facadeTls();
   const prior = loadedConfig();
@@ -6634,6 +6736,17 @@ async function assertLocalArchiveHistory(
     const anonymous = await fetch(url);
     assertEquals(anonymous.status, 401, await anonymous.clone().text());
     assertEquals((await anonymous.json()).errcode, 'M_MISSING_TOKEN');
+    if (local !== undefined) {
+      await assertLocalSend(
+        `http://127.0.0.1:${port}/_matrix/client/v3`,
+        roomId,
+        token,
+        local.bobToken,
+        outsiderToken,
+        facade.runtime.server,
+        local.signing,
+      );
+    }
   } finally {
     Deno.serve = serve;
     try {
@@ -6646,7 +6759,11 @@ async function assertLocalArchiveHistory(
   }
 }
 
-async function exerciseArchiveIntake(t: Deno.TestContext, localRead = false) {
+async function exerciseArchiveIntake(
+  t: Deno.TestContext,
+  localRead = false,
+  localWrite = false,
+) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const base = loadedConfig();
   const serverName = 'restore-log.test';
@@ -6704,6 +6821,7 @@ async function exerciseArchiveIntake(t: Deno.TestContext, localRead = false) {
   let ownRoom: string;
   let historyRoom: string;
   let archivedTokens: { member: string; outsider: string } | undefined;
+  let local: Parameters<typeof assertLocalArchiveHistory>[4];
   let oldPairing: string;
   try {
     const home = await openStore({
@@ -6763,6 +6881,43 @@ async function exerciseArchiveIntake(t: Deno.TestContext, localRead = false) {
             member: await issueToken(facadeTenant, 'alice', 'LOCAL'),
             outsider: await issueToken(facadeTenant, 'carol', 'LOCAL'),
           };
+          if (localWrite) {
+            await facadeTenant.tx((tx) => tx.users.insert('bob', 'Bob'));
+            const bobToken = await issueToken(facadeTenant, 'bob', 'LOCAL');
+            const room = await openRoom(edge, historyRoom);
+            const bob = '@bob:' + serverName;
+            await invite(room, creator, bob, homeTenant.signer());
+            await joinRoom(room, bob, homeTenant.signer());
+            const keys = new FacadeKeys(
+              await edge.server(),
+              node.signer(),
+              node.publicKey,
+              fp,
+            );
+            const roster = await exportKeyRoster(
+              home,
+              homeTenant,
+              nodeId,
+              oldPairing,
+              (_pairing, doc) => keys.cosign(doc),
+            );
+            const journal = new Journal(await edge.server(), LINK_CAPABILITIES);
+            await journal.receive('home', [roster]);
+            assert(await keys.apply(journal, roster));
+            assertEquals((await keys.document()).verify_keys[node.keyId], {
+              key: node.publicKey,
+            });
+            const signing = await room.tx(async function archiveHeads(tx) {
+              const stay = (await tx.segments.openStay())!.id;
+              return {
+                keyId: node.keyId,
+                publicKey: node.publicKey,
+                parents: await tx.extremities.parents(stay),
+                version: await roomVersionOf(tx, stay),
+              };
+            });
+            local = { bobToken, signing };
+          }
           await project(edge, historyRoom);
           const server = await edge.server();
           assertEquals(
@@ -6798,6 +6953,7 @@ async function exerciseArchiveIntake(t: Deno.TestContext, localRead = false) {
         historyRoom,
         archivedTokens!.member,
         archivedTokens!.outsider,
+        local,
       );
       return;
     }
