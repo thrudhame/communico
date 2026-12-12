@@ -1002,6 +1002,86 @@ Deno.test('irreversible deactivation refuses login even when a captured auth cut
   }
 });
 
+Deno.test('facade session owner soft-logs out only an activated retired predecessor after the matching restore seal', async function retiredSessionResponse() {
+  const f = await fixture();
+  try {
+    const db = await f.edge.tenant('logical.test');
+    await db.tx(async function retainFixtureSessions(conn) {
+      const [control] = await conn.query(
+        'SELECT signed_json FROM facade_owner_controls WHERE pairing=?',
+        [f.bundle.id],
+      );
+      const signed = JSON.parse(String(control.signed_json));
+      signed.body.retiredEdgeIncarnations = ['old-edge'];
+      // Model the output of the signed control installer, not raw ingress.
+      await conn.execute(
+        'UPDATE facade_owner_controls SET signed_json=? WHERE pairing=?',
+        [canonicalJson(signed), f.bundle.id],
+      );
+      for (
+        const [hash, node, incarnation] of [
+          ['retired', f.node.node, 'old-edge'],
+          ['unproved', f.node.node, 'unproved-edge'],
+          ['live-home', 'home', signed.body.nodes[0].incarnation],
+        ]
+      ) {
+        await conn.execute(
+          "INSERT INTO session_authority VALUES(?,?,?,'alice',NULL,NULL,'[]',0,NULL,NULL,1)",
+          [hash, node, incarnation],
+        );
+      }
+    });
+    const server = await f.edge.server();
+    const { ingress } = await f.guarded({
+      replicatecredentials: true,
+      allowstaleauth: true,
+      authmaxstalehours: 0,
+    });
+    for (const sealed of [null, 'other-pairing', f.bundle.id]) {
+      if (sealed !== null) {
+        // Model the durable result of Pairings.complete for this cut.
+        await server.tx(async function installFixtureSeal(conn) {
+          await conn.execute('DELETE FROM facade_restore_seal');
+          await conn.execute(
+            'INSERT INTO facade_restore_seal(singleton,replacement) VALUES(1,?)',
+            [sealed],
+          );
+        });
+      }
+      const prepared = await ingress.prepare();
+      for (const hash of ['retired', 'unproved', 'live-home']) {
+        const error = await assertRejects(
+          () =>
+            db.tx((conn) =>
+              prepared.check(conn, {
+                kind: 'session',
+                hash,
+                refresh: false,
+              })
+            ),
+          MatrixError,
+        );
+        const retired = sealed === f.bundle.id && hash === 'retired';
+        assertEquals(
+          [error.status, error.errcode, error.responseBody().soft_logout],
+          retired
+            ? [401, 'M_UNKNOWN_TOKEN', true]
+            : [503, 'M_UNAVAILABLE', undefined],
+        );
+      }
+      await db.tx((conn) =>
+        prepared.check(conn, {
+          kind: 'session',
+          hash: 'unknown',
+          refresh: false,
+        })
+      );
+    }
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('facade ingress admits only an applied bound account cut and keeps unknown bearer semantics', async () => {
   const f = await fixture();
   try {

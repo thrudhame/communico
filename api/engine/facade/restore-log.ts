@@ -574,8 +574,15 @@ export function restoreSealOf(raw: unknown): RestoreSeal {
   return seal;
 }
 
+export async function localRestoreReplacement(db: CapturedQuery) {
+  const [row] = await db.query(
+    'SELECT replacement FROM facade_restore_seal WHERE singleton=1',
+  );
+  return row ? String(row.replacement) : undefined;
+}
+
 export async function localRestoreSealed(db: CapturedQuery) {
-  return (await db.query('SELECT 1 FROM facade_restore_seal')).length > 0;
+  return (await localRestoreReplacement(db)) !== undefined;
 }
 
 export async function requireOpenRestoreLog(conn: Conn, identity: LogIdentity) {
