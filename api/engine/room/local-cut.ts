@@ -25,6 +25,7 @@ export async function foldLocalRoom(
     { before: EventStateRef; after: EventStateRef }
   >();
   const positions = new Map<string, { segment: number; offset: number }>();
+  const tail = new Map<number, { offset: number; event: string }[]>();
   const publications: {
     event: string;
     pos: number;
@@ -210,6 +211,15 @@ export async function foldLocalRoom(
         async positionOf(id) {
           return positions.get(id) ?? await base.segments.positionOf(id);
         },
+        walkStart: function walkStart() {
+          return base.segments.walkStart(tail);
+        },
+        step: function step(cursor, dir) {
+          return base.segments.step(cursor, dir, tail);
+        },
+        page: function page(cursor, dir, size) {
+          return base.segments.page(cursor, dir, size, tail);
+        },
       },
     };
   }
@@ -260,6 +270,8 @@ export async function foldLocalRoom(
         ))[0]?.offset ?? -1) + 1;
       offsets.set(stay, offset);
       positions.set(id, { segment: stay, offset });
+      if (!tail.has(stay)) tail.set(stay, []);
+      tail.get(stay)!.push({ offset, event: id });
     }
   });
   return {

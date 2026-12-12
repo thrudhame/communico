@@ -7355,7 +7355,7 @@ async function assertLocalPeerSend(
   origin: string,
   room: string,
   token: string,
-  local: NonNullable<Parameters<typeof assertLocalArchiveHistory>[4]>,
+  local: NonNullable<Parameters<typeof assertLocalArchiveHistory>[5]>,
   runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
   peers: Awaited<ReturnType<typeof restorePeerFixture>>,
 ) {
@@ -7760,6 +7760,7 @@ async function assertLocalSend(
     parents: string[];
     version: string;
   },
+  t: Deno.TestContext,
 ) {
   async function send(txn: string, body: string) {
     const sent = await fetch(
@@ -7816,6 +7817,35 @@ async function assertLocalSend(
     ) => e.event_id),
     [successor],
   );
+  await t.step(
+    'messages cross the archive and local log in either direction',
+    async function restoredMessages() {
+      await assertLocalMessages(
+        `${base}/rooms/${encodeURIComponent(roomId)}/messages`,
+        bob,
+        carol,
+        signing.parents[0],
+        event_id,
+        successor,
+        incremental.next_batch,
+      );
+    },
+  );
+  await t.step(
+    'context uses the archive and the local log around the same pivot',
+    async function restoredContext() {
+      await assertLocalContext(
+        `${base}/rooms/${encodeURIComponent(roomId)}/context/${
+          encodeURIComponent(event_id)
+        }`,
+        bob,
+        carol,
+        signing.parents[0],
+        event_id,
+        successor,
+      );
+    },
+  );
   assertEquals(
     (await readSync(bob, incremental.next_batch)).rooms.join[roomId],
     undefined,
@@ -7843,6 +7873,91 @@ async function assertLocalSend(
     );
     assertEquals(verified.eventId, pdu.event_id);
   }
+}
+
+async function assertLocalMessages(
+  url: string,
+  bob: string,
+  carol: string,
+  archived: string,
+  local: string,
+  successor: string,
+  since: string,
+) {
+  async function page(
+    query: Record<string, string>,
+    ids: string[],
+    terminal = false,
+  ) {
+    const response = await fetch(url + '?' + new URLSearchParams(query), {
+      headers: { authorization: `Bearer ${bob}` },
+    });
+    const body = await response.json();
+    assertEquals(response.status, 200, JSON.stringify(body));
+    assertEquals(body.chunk.map((e: { event_id: string }) => e.event_id), ids);
+    assertEquals(body.start, query.from ?? '');
+    if (query.filter !== undefined) {
+      assertEquals(body.state.map((e: { state_key: string }) => e.state_key), [
+        body.chunk[0].sender,
+      ]);
+    }
+    if (terminal) assertEquals(body.end, undefined);
+    else assert(typeof body.end === 'string');
+    return body.end as string;
+  }
+  const tip = await page({
+    dir: 'b',
+    limit: '1',
+    filter: '{"lazy_load_members":true}',
+  }, [successor]);
+  const middle = await page({ dir: 'b', from: tip, limit: '1' }, [local]);
+  const seam = await page({ dir: 'b', from: tip, limit: '2' }, [
+    local,
+    archived,
+  ]);
+  await page({ dir: 'b', from: since, to: seam, limit: '10' }, [
+    successor,
+    local,
+  ]);
+  await page({ dir: 'f', from: seam, to: middle, limit: '10' }, [local]);
+  await page(
+    { dir: 'f', from: middle, to: tip, limit: '10' },
+    [successor],
+    true,
+  );
+  const hidden = await fetch(url + '?dir=b', {
+    headers: { authorization: `Bearer ${carol}` },
+  });
+  assertEquals(hidden.status, 403, await hidden.text());
+}
+
+async function assertLocalContext(
+  url: string,
+  bob: string,
+  carol: string,
+  archived: string,
+  local: string,
+  successor: string,
+) {
+  const visible = await fetch(url + '?limit=2', {
+    headers: { authorization: `Bearer ${bob}` },
+  });
+  const body = await visible.json();
+  assertEquals(visible.status, 200, JSON.stringify(body));
+  assertEquals(body.event.event_id, local);
+  assertEquals(
+    body.events_before.map((e: { event_id: string }) => e.event_id),
+    [archived],
+  );
+  assertEquals(body.events_after.map((e: { event_id: string }) => e.event_id), [
+    successor,
+  ]);
+  assert(body.state.some((e: { type: string }) => e.type === 'm.room.create'));
+  assert(typeof body.start === 'string' && typeof body.end === 'string');
+  const hidden = await fetch(url, {
+    headers: { authorization: `Bearer ${carol}` },
+  });
+  assertEquals(hidden.status, 404, await hidden.text());
 }
 
 async function assertLocalEventReads(
@@ -8446,6 +8561,7 @@ async function assertLateLocalCustody(
 }
 
 async function assertLocalArchiveHistory(
+  t: Deno.TestContext,
   target: LoadedConfig,
   roomId: string,
   token: string,
@@ -8620,6 +8736,7 @@ async function assertLocalArchiveHistory(
         outsiderToken,
         facade.runtime.server,
         local.signing,
+        t,
       );
     }
   } finally {
@@ -8764,7 +8881,7 @@ async function exerciseArchiveIntake(
   let ownRoom: string;
   let historyRoom: string;
   let archivedTokens: { member: string; outsider: string } | undefined;
-  let local: Parameters<typeof assertLocalArchiveHistory>[4];
+  let local: Parameters<typeof assertLocalArchiveHistory>[5];
   let oldPairing: string;
   let peers: Awaited<ReturnType<typeof restorePeerFixture>> | undefined;
   let laterRoom: {
@@ -9014,6 +9131,7 @@ async function exerciseArchiveIntake(
     const { report } = await prepareFacadeLogRestore(bundle, target);
     if (localRead) {
       await assertLocalArchiveHistory(
+        t,
         target,
         historyRoom,
         archivedTokens!.member,

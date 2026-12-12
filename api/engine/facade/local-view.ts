@@ -4,7 +4,10 @@ import { ARCHIVE_MANIFEST } from '#engine/backup/archive-payloads.ts';
 import { decodeManifest } from '#engine/backup/manifest.ts';
 import type { ClientAuthView } from '#engine/auth-context.ts';
 import type { StateView } from '#engine/client/state.ts';
-import type { EventReadView } from '#engine/client/timeline.ts';
+import type {
+  EventReadView,
+  HistoryReadView,
+} from '#engine/client/timeline.ts';
 import type { setClientTyping } from '#engine/client/typing.ts';
 import type { sendEvent } from '#engine/client/write.ts';
 import { canSeeEventAt } from '#engine/client/visibility.ts';
@@ -103,6 +106,7 @@ type LocalView = {
   clientAuthView: ClientAuthView;
   stateView: StateView;
   eventReadView: EventReadView;
+  historyReadView: HistoryReadView;
   prepareRoomSigner(): Promise<Signer>;
   sendEvent: typeof sendEvent;
   setTyping: typeof setClientTyping;
@@ -256,6 +260,21 @@ async function inspectLocalView(
           : materializedRoom(archival, localRoomEntries(cut, id, identity));
       }
       const base = await eventStreamMax(archiveServer);
+      async function captureHistoryRoom(roomId: string) {
+        const cut = await captureRoomCut();
+        const loaded = await loadRoomAt(cut, roomId);
+        if (loaded === null) throw roomMissing(roomId);
+        return {
+          room: loaded.room,
+          tenant,
+          server: archiveServer,
+          domain: identity.id,
+          head: base + cut.through,
+          feed: localPublications(server, function historyFeed() {
+            return Promise.resolve(roomFeed(roomId, base, loaded.publications));
+          }),
+        };
+      }
       function prepareRoomSigner() {
         return server.readOnly(function readSigningAuthority(conn) {
           return prepareArchivedSigner(conn, serverName, identity.oldBinding);
@@ -722,10 +741,11 @@ async function inspectLocalView(
               tenant,
               server: archiveServer,
               feed: localPublications(server, async function localFeed(id) {
-                return (await loadRoom(id))?.publications.map((
-                  { event, pos, stay, ordinal },
-                ) => ({ room: id, event, pos, stay, seq: base + ordinal })) ??
-                  [];
+                return roomFeed(
+                  id,
+                  base,
+                  (await loadRoom(id))?.publications ?? [],
+                );
               }),
               async room(id) {
                 return (await loadRoom(id))?.room ?? null;
@@ -764,6 +784,7 @@ async function inspectLocalView(
             return materialized.room;
           },
         },
+        historyReadView: { captureRoom: captureHistoryRoom },
         stateView: {
           tenant,
           requireRoom(roomId) {
@@ -847,6 +868,16 @@ async function materializedRoom(
       ordinal,
     })),
   );
+}
+
+function roomFeed(
+  room: string,
+  base: number,
+  publications: Awaited<ReturnType<typeof foldLocalRoom>>['publications'],
+): FeedRow[] {
+  return publications.map(function feedRow({ event, pos, stay, ordinal }) {
+    return { room, event, pos, stay, seq: base + ordinal };
+  });
 }
 
 function localPublications(

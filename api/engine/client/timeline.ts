@@ -13,7 +13,11 @@ import {
   type WalkCursor,
   type WalkStep,
 } from '#engine/room/index.ts';
-import { membershipOf } from '#engine/server/read.ts';
+import {
+  membershipOf,
+  type PublicationRead,
+  publicationRead,
+} from '#engine/server/read.ts';
 import {
   eventMatchesRoomEventFilter,
   type RoomEventFilter,
@@ -21,8 +25,8 @@ import {
 } from '#engine/tenant/filters.ts';
 import { serversInRoom } from './membership.ts';
 import { renderEvent, renderEvents } from './render.ts';
-import { requireRoom, type StateRow } from './room.ts';
-import { clientEventsForRows } from './state.ts';
+import { readPositionFor, requireRoom, type StateRow } from './room.ts';
+import { admittedClientEvents } from './state.ts';
 import { admitState } from './state-admission.ts';
 import { canSeeEvent } from './visibility.ts';
 import { integerParameter } from '#engine/operation.ts';
@@ -31,16 +35,28 @@ import type { TenantRead } from '#engine/tenant/index.ts';
 import {
   bindPaginationToken,
   localPaginationToken,
+  paginationPayload,
   parseLocalStreamToken,
 } from './positions.ts';
-import { parseStreamToken } from './tokens.ts';
+import { formatPosition, parseStreamToken } from './tokens.ts';
 export { parseStreamToken } from './tokens.ts';
 
 export async function cursorForToken(
-  room: Room,
+  room: RoomRead,
   token: string,
   dir: 'b' | 'f',
+  cut?: HistoryRoomCut,
 ): Promise<WalkCursor | null> {
+  if (cut !== undefined) {
+    const payload = paginationPayload(cut.domain, false, token);
+    const cursor = parseCursor(payload);
+    if (cursor !== null) return cursor;
+    const stream = parseStreamToken(token);
+    if (stream !== null) {
+      return await cursorForSeq(room, stream.eSeq, dir, cut.feed);
+    }
+    throw unknownPaginationToken(token);
+  }
   const stream = parseStreamToken(token);
   const cursor = stream === null
     ? parseCursor(await localPaginationToken(theApp().server, token))
@@ -48,29 +64,29 @@ export async function cursorForToken(
   if (cursor !== null) return cursor;
   const local = await parseLocalStreamToken(theApp().server, token);
   if (local === null) {
-    throw new MatrixError(
-      400,
-      'M_INVALID_PARAM',
-      'unknown pagination token: ' + token,
-    );
+    throw unknownPaginationToken(token);
   }
   return await cursorForSeq(room, local.eSeq, dir);
 }
 
+function unknownPaginationToken(token: string) {
+  return new MatrixError(
+    400,
+    'M_INVALID_PARAM',
+    'unknown pagination token: ' + token,
+  );
+}
+
 // Internal publication cuts are already local facts, not public wire tokens.
 async function cursorForSeq(
-  room: Room,
+  room: RoomRead,
   seq: number,
   dir: 'b' | 'f',
+  feed = publicationRead(theApp().server),
 ): Promise<WalkCursor | null> {
-  const rows = await theApp().server.query(
-    'SELECT event FROM feed WHERE room = ? AND seq <= ? ORDER BY seq DESC LIMIT 1',
-    [room.id, seq],
-  );
-  if (rows.length === 0) return null;
-  const position = await room.tx((tx) =>
-    tx.segments.positionOf(String(rows[0].event))
-  );
+  const row = await feed.atSeq(room.id, seq);
+  if (row === null) return null;
+  const position = await room.tx((tx) => tx.segments.positionOf(row.event));
   return position === null ? null : {
     segment: position.segment,
     offset: position.offset,
@@ -78,7 +94,7 @@ async function cursorForSeq(
   };
 }
 
-async function compare(room: Room, a: WalkCursor, b: WalkCursor) {
+async function compare(room: RoomRead, a: WalkCursor, b: WalkCursor) {
   return await room.tx(async (tx) => {
     const rank = async (c: WalkCursor) => {
       const s = await tx.segments.get(c.segment);
@@ -140,15 +156,29 @@ export type MessagesWindow =
   );
 export async function messages(
   w: MessagesWindow,
-): Promise<
-  {
-    chunk: Record<string, unknown>[];
-    start: string;
-    end?: string;
-    state?: Record<string, unknown>[];
+  history?: HistoryReadView,
+) {
+  if (history !== undefined) {
+    const cut = await history.captureRoom(w.roomId);
+    const leaveAt = await readPositionFor(w.userId, w.roomId, cut);
+    return await messagesAt({ ...w, leaveAt }, cut.room, cut);
   }
-> {
   const room = await requireRoom(w.roomId);
+  return await messagesAt(w, room, undefined, w.localOnly ? undefined : room);
+}
+
+async function messagesAt(
+  w: MessagesWindow,
+  room: RoomRead,
+  cut?: HistoryRoomCut,
+  writable?: Room,
+): Promise<{
+  chunk: Record<string, unknown>[];
+  start: string;
+  end?: string;
+  state?: Record<string, unknown>[];
+}> {
+  const tenant = cut?.tenant ?? theApp().tenant;
   const requested = integerParameter(w.limit, 'limit', 0)!;
   const filter = {
     ...w.filter,
@@ -157,12 +187,12 @@ export async function messages(
   const limit = Math.min(requested, filter.limit ?? requested);
   const leave = w.leaveAt === null
     ? null
-    : await cursorForSeq(room, w.leaveAt, 'f');
+    : await cursorForSeq(room, w.leaveAt, 'f', cut?.feed);
   let cursor = w.fromSeq !== undefined
-    ? await cursorForSeq(room, w.fromSeq, w.dir)
+    ? await cursorForSeq(room, w.fromSeq, w.dir, cut?.feed)
     : w.fromToken == null
     ? null
-    : await cursorForToken(room, w.fromToken, w.dir);
+    : await cursorForToken(room, w.fromToken, w.dir, cut);
   if (cursor === null) {
     if (w.dir === 'b') {
       cursor = leave === null
@@ -183,7 +213,7 @@ export async function messages(
   if (cursor === null) return { chunk: [], start: w.fromToken ?? '' };
   const to = w.toToken === null
     ? null
-    : await cursorForToken(room, w.toToken, w.dir);
+    : await cursorForToken(room, w.toToken, w.dir, cut);
   // Filtering can cross a long excluded prefix. Retain only the two cut
   // anchors, never every scanned event merely to fill a small result window.
   type Scanned = { event: string; cursor: WalkCursor };
@@ -240,7 +270,7 @@ export async function messages(
         renderedPage = await renderEvents(room, selected, {
           userId: w.userId,
           deviceId: w.deviceId,
-          tenant: theApp().tenant,
+          tenant,
         }, { take: limit - chunk.length });
         step = pending.shift()!;
       } else step = page;
@@ -250,7 +280,7 @@ export async function messages(
       break;
     }
     if (step.kind === 'gap') {
-      if (w.localOnly) {
+      if (writable === undefined) {
         frontier = step.cursor;
         break;
       }
@@ -258,7 +288,7 @@ export async function messages(
         filled = true;
         const signer = theApp().tenant.signer();
         await bridgeForwardAnchor(
-          room,
+          writable,
           step.cursor,
           (await serversInRoom(room.id)).filter((s) => s !== serverName()),
           config().federation.backfillbatch,
@@ -277,7 +307,7 @@ export async function messages(
       break;
     }
     if (step.kind === 'frontier') {
-      if (w.localOnly) {
+      if (writable === undefined) {
         frontier = step.cursor;
         break;
       }
@@ -308,7 +338,7 @@ export async function messages(
         )
         : [];
       for (const via of candidates) {
-        const res = await backfill(room, {
+        const res = await backfill(writable, {
           from: step.prevs,
           limit: config().federation.backfillbatch,
           via,
@@ -380,34 +410,56 @@ export async function messages(
   } = { chunk, start: w.fromToken ?? '' };
   if (!((ended || last?.type === 'm.room.create') && !filtered)) {
     if (frontier !== null) {
-      result.end = await bindPaginationToken(
-        theApp().server,
-        formatCursor(frontier),
-      );
+      result.end = await bindHistoryCursor(frontier, cut);
     } else if (lastScanned !== undefined || limit === 0) {
-      result.end = await bindPaginationToken(
-        theApp().server,
-        formatCursor(cursor),
-      );
+      result.end = await bindHistoryCursor(cursor, cut);
     }
   }
   if (w.lazyLoadMembers) {
     const senders = new Set(chunk.map((e) => String(e.sender)));
     const anchor = w.dir === 'f' ? lastScanned : firstScanned;
-    const admission = await admitState(room, {
-      userId: w.userId,
-      ...(anchor === undefined ? {} : { point: { eventId: anchor.event } }),
-      ...(w.leaveAt === null ? {} : { ceiling: w.leaveAt }),
-    });
+    const admission = await admitState(
+      room,
+      {
+        userId: w.userId,
+        ...(anchor === undefined ? {} : { point: { eventId: anchor.event } }),
+        ...(cut === undefined && w.leaveAt === null
+          ? {}
+          : { ceiling: w.leaveAt ?? cut?.head }),
+      },
+      cut?.server,
+      cut?.feed,
+    );
     const rows = anchor === undefined ? [] : admission.rows;
-    result.state = await clientEventsForRows(
-      room.id,
+    result.state = await admittedClientEvents(
+      room,
       rows.filter((r) => r.type === 'm.room.member' && senders.has(r.stateKey)),
       w.userId,
-      { admission },
+      tenant,
+      admission,
     );
   }
   return result;
+}
+
+type HistoryRoomCut = {
+  room: RoomRead;
+  tenant: TenantRead;
+  server: Parameters<typeof membershipOf>[0];
+  feed: PublicationRead;
+  domain: string;
+  head: number;
+};
+
+export type HistoryReadView = {
+  captureRoom(roomId: string): Promise<HistoryRoomCut>;
+};
+
+async function bindHistoryCursor(cursor: WalkCursor, cut?: HistoryRoomCut) {
+  const payload = formatCursor(cursor);
+  return cut === undefined
+    ? await bindPaginationToken(theApp().server, payload)
+    : formatPosition(cut.domain, payload);
 }
 
 export type EventReadView = {
@@ -423,13 +475,29 @@ export async function eventFor(
   view?: EventReadView,
 ) {
   const room = await (view?.requireRoom ?? requireRoom)(roomId);
+  return await eventAtRoom(
+    room,
+    eventId,
+    userId,
+    deviceId,
+    view?.tenant ?? theApp().tenant,
+  );
+}
+
+async function eventAtRoom(
+  room: RoomRead,
+  eventId: string,
+  userId: string,
+  deviceId: string | null,
+  tenant: TenantRead,
+) {
   if (!await canSeeEvent(userId, room, eventId)) {
     throw new MatrixError(404, 'M_NOT_FOUND', 'event not found: ' + eventId);
   }
   const event = await renderEvent(room, eventId, {
     userId,
     deviceId,
-    tenant: view?.tenant ?? theApp().tenant,
+    tenant,
   });
   if (event === null) {
     throw new MatrixError(404, 'M_NOT_FOUND', 'event not found: ' + eventId);
@@ -443,10 +511,18 @@ export async function eventContext(
   roomId: string,
   eventId: string,
   opts: { limit: number; filter: RoomEventFilter; lazyLoadMembers: boolean },
+  history?: HistoryReadView,
 ) {
-  const room = await requireRoom(roomId);
-  const event = await eventFor(userId, deviceId, roomId, eventId);
-  const member = await membershipOf(theApp().server, roomId, userId);
+  const cut = await history?.captureRoom(roomId);
+  const writable = cut === undefined ? await requireRoom(roomId) : undefined;
+  const room = cut?.room ?? writable!;
+  const tenant = cut?.tenant ?? theApp().tenant;
+  const event = await eventAtRoom(room, eventId, userId, deviceId, tenant);
+  const member = await membershipOf(
+    cut?.server ?? theApp().server,
+    roomId,
+    userId,
+  );
   if (member?.forgotten) {
     throw new MatrixError(403, 'M_FORBIDDEN', 'room forgotten: ' + roomId);
   }
@@ -461,20 +537,30 @@ export async function eventContext(
     leaveAt: member === null || member.membership === 'join'
       ? null
       : member.seq,
-    fromToken: await bindPaginationToken(theApp().server, formatCursor(pivot)),
+    fromToken: await bindHistoryCursor(pivot, cut),
     toToken: null,
     lazyLoadMembers: false,
   };
-  const before = await messages({
-    ...window,
-    dir: 'b',
-    limit: Math.floor(opts.limit / 2),
-  });
-  const after = await messages({
-    ...window,
-    dir: 'f',
-    limit: opts.limit - Math.floor(opts.limit / 2),
-  });
+  const before = await messagesAt(
+    {
+      ...window,
+      dir: 'b',
+      limit: Math.floor(opts.limit / 2),
+    },
+    room,
+    cut,
+    writable,
+  );
+  const after = await messagesAt(
+    {
+      ...window,
+      dir: 'f',
+      limit: opts.limit - Math.floor(opts.limit / 2),
+    },
+    room,
+    cut,
+    writable,
+  );
   const matches = (e: Record<string, unknown>) =>
     eventMatchesRoomEventFilter(null, {
       type: String(e.type),
@@ -487,16 +573,26 @@ export async function eventContext(
   const at = eventsAfter.length > 0
     ? String(eventsAfter[eventsAfter.length - 1].event_id)
     : eventId;
-  const admission = await admitState(room, {
+  const admission = await admitState(
+    room,
+    {
+      userId,
+      point: { eventId: at },
+      ...(window.leaveAt === null && cut === undefined
+        ? {}
+        : { ceiling: window.leaveAt ?? cut?.head }),
+    },
+    cut?.server,
+    cut?.feed,
+  );
+  let state = (await admittedClientEvents(
+    room,
+    admission.rows,
     userId,
-    point: { eventId: at },
-    ...(member === null || member.membership === 'join'
-      ? {}
-      : { ceiling: member.seq }),
-  });
-  let state =
-    (await clientEventsForRows(roomId, admission.rows, userId, { admission }))
-      .filter(matches);
+    tenant,
+    admission,
+  ))
+    .filter(matches);
   if (opts.lazyLoadMembers) {
     const senders = new Set(
       [event, ...eventsBefore, ...eventsAfter].map((e) => String(e.sender)),

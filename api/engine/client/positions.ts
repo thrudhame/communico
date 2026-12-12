@@ -36,6 +36,14 @@ export async function localPaginationToken(
   raw: string,
 ): Promise<string> {
   const local = await publicationIdentity(server);
+  return paginationPayload(local.domain, local.node === 'home', raw);
+}
+
+export function paginationPayload(
+  domain: string,
+  legacy: boolean,
+  raw: string,
+): string {
   const position = parsePosition(raw);
   if (raw.startsWith('v1.') && position === null) {
     throw new MatrixError(
@@ -45,7 +53,7 @@ export async function localPaginationToken(
     );
   }
   if (
-    position === null ? local.node !== 'home' : position.domain !== local.domain
+    position === null ? !legacy : position.domain !== domain
   ) {
     throw new MatrixError(
       400,

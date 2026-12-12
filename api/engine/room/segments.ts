@@ -297,6 +297,30 @@ export type WalkPage = Exclude<WalkStep, { kind: 'event' }> | {
   events: Extract<WalkStep, { kind: 'event' }>[];
 };
 
+/** Committed append-only positions, after every archive position in the stay. */
+export type WalkTail = ReadonlyMap<
+  number,
+  readonly { offset: number; event: string }[]
+>;
+
+export function tailPage(
+  tail: WalkTail | undefined,
+  segment: number,
+  from: number,
+  dir: 'f' | 'b',
+  limit: number,
+) {
+  const rows = tail?.get(segment);
+  if (!rows?.length) return [];
+  const index = from - rows[0].offset;
+  if (dir === 'f') {
+    const start = Math.max(0, index);
+    return rows.slice(start, start + limit);
+  }
+  const end = Math.min(rows.length, index + 1);
+  return end <= 0 ? [] : rows.slice(Math.max(0, end - limit), end).reverse();
+}
+
 // Reuse the gap-aware first step, then read only its contiguous segment page.
 // An imported backward boundary is included but never crossed speculatively:
 // the next page re-enters stepPosition and follows its actual predecessor DAG.
@@ -305,28 +329,38 @@ export async function pagePositions(
   cursor: WalkCursor,
   dir: 'f' | 'b',
   size: number,
+  tail?: WalkTail,
 ): Promise<WalkPage> {
   if (!Number.isSafeInteger(size) || size < 1) throw new TypeError('page size');
-  const first = await stepPosition(conn, cursor, dir);
+  const first = await stepPosition(conn, cursor, dir, tail);
   if (first.kind !== 'event') return first;
-  const rows = await conn.query(
+  const { segment, offset } = first.cursor;
+  const appended = tailPage(tail, segment, offset, dir, size);
+  const rows = dir === 'b' && appended.length === size ? [] : await conn.query(
     `SELECT p.offset, p.event, s.provenance FROM positions p
      LEFT JOIN event_state s ON s.event = p.event
      WHERE p.segment = ? AND p.offset ${dir === 'f' ? '>=' : '<='} ?
      ORDER BY p.offset ${dir === 'f' ? 'ASC' : 'DESC'} LIMIT ?`,
-    [first.cursor.segment, first.cursor.offset, size],
+    [segment, offset, dir === 'b' ? size - appended.length : size],
   );
+  const local = appended.map(function localRow(row) {
+    return { ...row, provenance: 'dag' };
+  });
   const events: Extract<WalkStep, { kind: 'event' }>[] = [];
-  for (const row of rows) {
+  for (const row of dir === 'b' ? [...local, ...rows] : [...rows, ...local]) {
     events.push({
       kind: 'event',
       event: String(row.event),
       cursor: {
-        segment: first.cursor.segment,
+        segment,
         offset: Number(row.offset),
       },
     });
-    if (dir === 'b' && row.provenance === 'imported') break;
+    if (
+      events.length === size || (dir === 'b' && row.provenance === 'imported')
+    ) {
+      break;
+    }
   }
   return { kind: 'events', events };
 }
@@ -335,14 +369,19 @@ async function offsetBound(
   conn: Conn,
   segment: number,
   dir: 'min' | 'max',
+  tail?: WalkTail,
 ): Promise<number | null> {
+  const appended = tail?.get(segment);
+  if (dir === 'max' && appended?.length) return appended.at(-1)!.offset;
   const rows = await conn.query(
     `SELECT ${
       dir === 'min' ? 'MIN' : 'MAX'
     }(offset) AS bound FROM positions WHERE segment = ?`,
     [segment],
   );
-  return rows[0].bound === null ? null : Number(rows[0].bound);
+  return rows[0].bound === null
+    ? appended?.[0]?.offset ?? null
+    : Number(rows[0].bound);
 }
 
 async function eventAtOffset(
@@ -370,10 +409,13 @@ async function ungroundedPrevsOf(conn: Conn, event: string): Promise<string[]> {
 }
 
 // The walk's start for a backward read: just past the latest stay's tip.
-export async function walkStart(conn: Conn): Promise<WalkCursor | null> {
+export async function walkStart(
+  conn: Conn,
+  tail?: WalkTail,
+): Promise<WalkCursor | null> {
   const stay = await latestStay(conn);
   if (stay === null) return null;
-  const top = await offsetBound(conn, stay.id, 'max');
+  const top = await offsetBound(conn, stay.id, 'max', tail);
   return { segment: stay.id, offset: top ?? -1, inclusive: true };
 }
 
@@ -388,6 +430,7 @@ export async function stepPosition(
   conn: Conn,
   cursor: WalkCursor,
   dir: 'f' | 'b',
+  tail?: WalkTail,
 ): Promise<WalkStep> {
   let at = cursor;
   for (;;) {
@@ -421,7 +464,14 @@ export async function stepPosition(
           at = { ...parents[0], inclusive: true };
         }
       }
-      const rows = await conn.query(
+      const appended = tailPage(
+        tail,
+        at.segment,
+        at.offset - (at.inclusive ? 0 : 1),
+        dir,
+        1,
+      );
+      const rows = appended.length ? appended : await conn.query(
         `SELECT offset, event FROM positions WHERE segment = ? AND offset ${
           at.inclusive ? '<=' : '<'
         } ? ORDER BY offset DESC LIMIT 1`,
@@ -446,7 +496,7 @@ export async function stepPosition(
           continue;
         }
         // no fetched history: the stay's first event faces the gap
-        const first = await offsetBound(conn, seg.id, 'min');
+        const first = await offsetBound(conn, seg.id, 'min', tail);
         if (first !== null) {
           const facing = await eventAtOffset(conn, seg.id, first);
           const prevs = facing === null
@@ -461,7 +511,7 @@ export async function stepPosition(
           }
         }
         if (seg.prev !== null) {
-          const prevTop = await offsetBound(conn, seg.prev, 'max');
+          const prevTop = await offsetBound(conn, seg.prev, 'max', tail);
           at = { segment: seg.prev, offset: prevTop ?? -1, inclusive: true };
           continue;
         }
@@ -501,7 +551,7 @@ export async function stepPosition(
       const owner = seg.prev === null ? null : await getSegment(conn, seg.prev);
       const prevStay = owner === null ? null : owner.prev;
       if (prevStay !== null) {
-        const prevTop = await offsetBound(conn, prevStay, 'max');
+        const prevTop = await offsetBound(conn, prevStay, 'max', tail);
         at = { segment: prevStay, offset: prevTop ?? -1, inclusive: true };
         continue;
       }
@@ -519,6 +569,20 @@ export async function stepPosition(
         kind: 'event',
         event: String(rows[0].event),
         cursor: { segment: at.segment, offset: Number(rows[0].offset) },
+      };
+    }
+    const [appended] = tailPage(
+      tail,
+      at.segment,
+      at.offset + (at.inclusive ? 0 : 1),
+      dir,
+      1,
+    );
+    if (appended !== undefined) {
+      return {
+        kind: 'event',
+        event: appended.event,
+        cursor: { segment: at.segment, offset: appended.offset },
       };
     }
     const seg = await getSegment(conn, at.segment);
@@ -552,7 +616,7 @@ export async function stepPosition(
       // history event
       const owner = seg.prev;
       if (owner === null) return { kind: 'end' };
-      const ownerMin = await offsetBound(conn, owner, 'min');
+      const ownerMin = await offsetBound(conn, owner, 'min', tail);
       at = { segment: owner, offset: ownerMin ?? 0, inclusive: true };
       continue;
     }
@@ -568,7 +632,7 @@ export async function stepPosition(
       at = { segment: nextHistory.id, offset: nextHistoryMin, inclusive: true };
       continue;
     }
-    const nextMin = await offsetBound(conn, next.id, 'min');
+    const nextMin = await offsetBound(conn, next.id, 'min', tail);
     at = { segment: next.id, offset: nextMin ?? 0, inclusive: true };
   }
 }

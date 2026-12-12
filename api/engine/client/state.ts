@@ -31,12 +31,26 @@ export async function clientEventsForRows(
   const room = await requireRoom(roomId);
   const admission = options.admission ??
     await admitState(room, { userId: userId ?? null, ...options });
+  return await admittedClientEvents(
+    room,
+    rows,
+    userId,
+    theApp().tenant,
+    admission,
+  );
+}
+
+export async function admittedClientEvents(
+  room: RoomRead,
+  rows: StateRow[],
+  userId: string | undefined,
+  tenant: TenantRead,
+  admission: StateAdmission,
+) {
   return [...(await renderStateEvents(
     room,
     rows.map((row) => row.eventId),
-    userId === undefined
-      ? undefined
-      : { userId, deviceId: null, tenant: theApp().tenant },
+    userId === undefined ? undefined : { userId, deviceId: null, tenant },
     { admission },
   )).values()];
 }

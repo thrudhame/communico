@@ -259,11 +259,18 @@ function bind(
         dir: 'f' | 'b',
         limit: number,
       ) => segments.positionsPage(conn, segment, from, dir, limit),
-      walkStart: () => segments.walkStart(conn),
-      step: (cursor: segments.WalkCursor, dir: 'f' | 'b') =>
-        segments.stepPosition(conn, cursor, dir),
-      page: (cursor: segments.WalkCursor, dir: 'f' | 'b', size: number) =>
-        segments.pagePositions(conn, cursor, dir, size),
+      walkStart: (tail?: segments.WalkTail) => segments.walkStart(conn, tail),
+      step: (
+        cursor: segments.WalkCursor,
+        dir: 'f' | 'b',
+        tail?: segments.WalkTail,
+      ) => segments.stepPosition(conn, cursor, dir, tail),
+      page: (
+        cursor: segments.WalkCursor,
+        dir: 'f' | 'b',
+        size: number,
+        tail?: segments.WalkTail,
+      ) => segments.pagePositions(conn, cursor, dir, size, tail),
       nextStayOf: (stay: number) => segments.nextStayOf(conn, stay),
     },
     extremities: {

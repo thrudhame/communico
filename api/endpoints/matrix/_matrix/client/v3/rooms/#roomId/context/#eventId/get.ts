@@ -1,4 +1,4 @@
-import { eventContext } from '#engine/client/timeline.ts';
+import { eventContext, type HistoryReadView } from '#engine/client/timeline.ts';
 import { decodeTimelineWindow } from '#engine/client/timeline-request.ts';
 export default async function (
   request: import('@pathfinder/pathfinder').PathfinderRequest,
@@ -11,5 +11,6 @@ export default async function (
     request.params.roomId as string,
     request.params.eventId as string,
     decoded,
+    (context.app as { historyReadView?: HistoryReadView }).historyReadView,
   );
 }

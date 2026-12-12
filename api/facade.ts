@@ -35,6 +35,9 @@ export function localMatrixRouteAllowed(method: string, path: string) {
       path === '/_matrix/federation/v1/version' ||
       path === '/_matrix/client/v3/sync' ||
       /^\/_matrix\/client\/v3\/rooms\/[^/]+\/event\/[^/]+$/.test(path) ||
+      /^\/_matrix\/client\/v3\/rooms\/[^/]+\/(?:messages|context\/[^/]+)$/.test(
+        path,
+      ) ||
       /^\/_matrix\/client\/v3\/rooms\/[^/]+\/state\/[^/]+(?:\/[^/]+)?$/
         .test(path);
   }
