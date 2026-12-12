@@ -102,6 +102,48 @@ function retainedEnvelope(candidate: Candidate, raw: unknown): EgressEnvelope {
 
 const RETIRED_UNRECOVERABLE = 'retired-unrecoverable';
 
+async function retiredLaneResolved(
+  conn: Conn,
+  destination: string,
+  retired: Route,
+  replacement: Route,
+) {
+  const [binding] = await conn.query(
+    'SELECT retired FROM facade_restore_bindings WHERE replacement=?',
+    [replacement.pairing],
+  );
+  if (binding) {
+    const cut = await custodyCut(conn, replacement.pairing);
+    if (
+      binding.retired !== retired.pairing || cut?.retired !== retired.pairing ||
+      !cut.published || cut.destinations.includes(destination)
+    ) return false;
+  }
+  if (
+    (await conn.query(
+      'SELECT 1 FROM facade_egress WHERE destination=? AND pairing=? AND result_json IS NULL LIMIT 1',
+      [destination, retired.pairing],
+    )).length
+  ) return false;
+
+  // A frozen selection is not an old-lane obligation until that lane has
+  // its proposal. The selection may have been frozen just after retirement.
+  const [frozen] = await conn.query(
+    'SELECT txn_id FROM federation_batches WHERE destination=?',
+    [destination],
+  );
+  if (!frozen) return true;
+  const { peer, stream, proposalId } = proposalPlacement(retired, {
+    destination,
+    txnId: text(frozen.txn_id),
+    body: '',
+  });
+  return !(await conn.query(
+    "SELECT 1 FROM facade_records WHERE peer=? AND direction='out' AND source=? AND incarnation=? AND stream=? AND operation_id=?",
+    [peer, stream.source, stream.incarnation, stream.stream, proposalId],
+  )).length;
+}
+
 async function settleRetiredRoute(
   conn: Conn,
   retired: Route,
@@ -772,7 +814,27 @@ export class HomeEgress {
         ))[0];
       });
     }
-    return { peer: text(held.peer), pairing: text(held.pairing) };
+    const route = { peer: text(held.peer), pairing: text(held.pairing) };
+    if (await this.routeState(route.peer, route.pairing) !== 'retired') {
+      return route;
+    }
+    if (!this.nodes.includes(route.peer)) return route;
+    return await this.db.tx(async function moveResolvedDestination(conn) {
+      const [active] = await conn.query(
+        "SELECT id FROM facade_pairings WHERE side='home' AND node=? AND state='paired' AND grant_json IS NOT NULL ORDER BY revision DESC LIMIT 1",
+        [route.peer],
+      );
+      if (!active) return route;
+      const replacement = { peer: route.peer, pairing: text(active.id) };
+      if (!await retiredLaneResolved(conn, destination, route, replacement)) {
+        return route;
+      }
+      const moved = await conn.execute(
+        'UPDATE facade_egress_routes SET pairing=? WHERE destination=? AND peer=? AND pairing=?',
+        [replacement.pairing, destination, route.peer, route.pairing],
+      );
+      return moved ? replacement : route;
+    });
   }
 
   private async routeState(peer: string, pairing: string) {
