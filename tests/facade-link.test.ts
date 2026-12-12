@@ -292,6 +292,90 @@ async function reconcileLegacyPrefix(alreadyReceived: boolean) {
 }
 
 Deno.test(
+  'legacy push worker polls an ordinary result at the retained boundary',
+  legacyPushPoll,
+);
+
+async function legacyPushPoll() {
+  const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+  const f = await fixture(readers);
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const ordinary = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const capable = await openJournalClient(
+      f.hp,
+      bundle.id,
+      f.tls.home,
+      readers,
+    );
+    const stream = {
+      source: 'home',
+      incarnation: bundle.id,
+      stream: 'control',
+    };
+    const first = await f.hj.append('edge_a', {
+      ...stream,
+      type: 'control',
+      version: 1,
+      operationId: 'ordinary',
+      payload: { roster: [] },
+    });
+    const retained = await f.hj.append('edge_a', {
+      ...stream,
+      ...RETAINED_INGRESS_CAPABILITY,
+      operationId: 'retained',
+      payload: { kind: 'retained-ingress' },
+    });
+    const firstCut = { sequence: first.sequence, hash: first.hash };
+    const retainedCut = { sequence: retained.sequence, hash: retained.hash };
+    const failures: unknown[] = [];
+    const worker = function makeWorker(client: JournalClient) {
+      return new JournalReconciler({
+        client,
+        journal: f.hj,
+        limits: { maxItems: 1, maxBytes: 10000 },
+        apply: () => Promise.resolve(false),
+        failed: (error) => failures.push(error),
+      });
+    };
+    const legacy = worker(ordinary);
+    assert(!(await legacy.reconcile()).retainedReplay);
+    await legacy.drain();
+    assertEquals(await f.hj.acknowledged('edge_a', stream), {
+      received: firstCut,
+      applied: EMPTY_CUT,
+    });
+
+    await f.fj.complete('home', stream, firstCut, { ordinary: true });
+    await legacy.reconcile();
+    await legacy.drain();
+    assertEquals(await f.hj.result('edge_a', 'out', stream, firstCut), {
+      result: { ordinary: true },
+    }, 'the legacy poll must settle the outstanding ordinary result');
+    assertEquals((await f.fj.heads('home', 'in', stream)).received, firstCut);
+
+    const upgraded = worker(capable);
+    assert((await upgraded.reconcile()).retainedReplay);
+    await upgraded.drain();
+    assertEquals(
+      (await f.fj.heads('home', 'in', stream)).received,
+      retainedCut,
+    );
+    await f.fj.complete('home', stream, retainedCut, { retained: true });
+    await upgraded.reconcile();
+    await upgraded.drain();
+    assertEquals(await f.hj.result('edge_a', 'out', stream, retainedCut), {
+      result: { retained: true },
+    });
+    assertEquals(failures, []);
+  } finally {
+    await f.close();
+  }
+}
+
+Deno.test(
   'ordinary push ACKs stop before unacknowledged retained work',
   ordinaryPushAckPrefix,
 );

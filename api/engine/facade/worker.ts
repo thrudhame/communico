@@ -252,6 +252,7 @@ export class JournalReconciler {
           ack.received.sequence,
           limits,
           hello.retainedReplay === true,
+          'poll',
         );
       const next = await client.push(
         stream,

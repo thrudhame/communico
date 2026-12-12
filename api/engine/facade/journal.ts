@@ -510,11 +510,12 @@ export class Journal {
     after: number,
     limits: PageLimits,
     retainedReplay = true,
+    atRetainedBoundary: 'reject' | 'poll' = 'reject',
   ): Promise<Page> {
     integer(after);
     integer(limits.maxBytes, 1);
     integer(limits.maxItems, 1);
-    return await this.db.tx(async (conn) => {
+    return await this.db.tx(async function readPage(conn) {
       const heads = await headsInTx(conn, peer, direction, stream);
       if (after > heads.received.sequence) {
         diverged('page cursor is ahead of source');
@@ -529,9 +530,10 @@ export class Journal {
           : undefined,
       );
       // A capable client first asks with the ordinary envelope, then retries
-      // at this boundary with its negotiated lane. Legacy workers stop at the
-      // ordinary head advertised by hello and the preceding page.
+      // at this boundary with its negotiated lane. Push workers instead need
+      // an empty ordinary page here to poll results for the readable prefix.
       if (head.sequence < heads.received.sequence && after >= head.sequence) {
+        if (atRetainedBoundary === 'poll') return { records: [], head };
         retainedReaderRequired();
       }
       // Select byte metadata first; do not hydrate maxItems oversized payloads.
