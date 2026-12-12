@@ -322,6 +322,16 @@ async function publishDomain(
     },
     function readDomain(db, grant) {
       const { context, incarnation } = grant.body.transcript.body;
+      if (entry.provenance === 'local') {
+        if (
+          entry.family !== 'domain' || !server ||
+          entry.receipt.source !== context.node ||
+          !entry.receipt.incarnation.startsWith('restore-')
+        ) {
+          throw new Error('retained local receipt origin differs');
+        }
+        return Promise.resolve(entry.receipt);
+      }
       return readArchivedRegisterOperation(db, context.node, incarnation, id);
     },
   );
@@ -347,7 +357,13 @@ async function publishDomain(
     operationId: RESTORE_OPERATION_PREFIX + id,
     payload: {
       kind: 'retained-domain',
-      restore: { id, digest: entry.digest },
+      restore: {
+        id,
+        digest: entry.digest,
+        ...(entry.provenance === 'local' && entry.family === 'domain'
+          ? { local: entry.receipt.incarnation.slice('restore-'.length) }
+          : {}),
+      },
       claim,
       operation: original,
     },

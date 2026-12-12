@@ -19,6 +19,8 @@ import {
 } from './signing-authority.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
 import {
+  type ArchiveClaim,
+  type LocalManifestEntry,
   restoreLogIdentity,
   type RestoreSeal,
   restoreSealOf,
@@ -813,6 +815,45 @@ export class Pairings {
     return fresh.receipt?.body.seal;
   }
 
+  async provesSealedLocal(
+    conn: Conn,
+    replacement: string,
+    source: ArchiveClaim & { log: string },
+    fact: LocalManifestEntry,
+  ): Promise<boolean> {
+    const seal = await this.confirmedRestoreSeal(conn, replacement);
+    if (!seal) return false;
+    if (seal.archive === source.archive) {
+      const [bound] = await conn.query(
+        'SELECT 1 FROM facade_restore_bindings WHERE replacement=? AND archive=? AND retired=? AND old_binding=?',
+        [replacement, source.archive, source.retired, source.oldBinding],
+      );
+      return !!bound && matchesSealedLocal(seal, source, fact);
+    }
+    // An earlier confirmation can vouch for its original local suffix only
+    // if both that replacement and its source are in this verified lineage.
+    const candidates = await conn.query(
+      `WITH lineage AS (
+        SELECT archive,retired,old_binding FROM facade_restore_bindings WHERE replacement=?1
+        UNION SELECT archive,retired,old_binding FROM facade_restore_inherited_bindings WHERE replacement=?1
+       )
+       SELECT DISTINCT prior.replacement FROM lineage carrier
+       JOIN facade_restore_bindings prior ON prior.replacement=carrier.retired
+       JOIN lineage source ON source.archive=prior.archive AND source.retired=prior.retired AND source.old_binding=prior.old_binding
+       WHERE prior.archive=?2 AND prior.retired=?3 AND prior.old_binding=?4`,
+      [replacement, source.archive, source.retired, source.oldBinding],
+    );
+    for (const candidate of candidates) {
+      const prior = await entry(conn, String(candidate.replacement));
+      const earlier = prior.receipt?.body.seal;
+      if (
+        prior.side === 'home' && prior.state === 'revoked' && earlier &&
+        matchesSealedLocal(earlier, source, fact)
+      ) return true;
+    }
+    return false;
+  }
+
   /** Separate old signing material from proof of a retained operation. */
   async retiredReplayKey(
     conn: Conn,
@@ -1109,6 +1150,20 @@ async function retireAtRestoreSeal(
       prior.id,
     ],
   );
+}
+
+function matchesSealedLocal(
+  seal: RestoreSeal,
+  source: ArchiveClaim & { log: string },
+  fact: LocalManifestEntry,
+) {
+  return seal.archive === source.archive &&
+    seal.oldBinding === source.oldBinding &&
+    seal.log === source.log &&
+    seal.manifest.some(function exactLocalFact(member) {
+      return member.family === fact.family && member.id === fact.id &&
+        member.digest === fact.digest;
+    });
 }
 
 /** Registry inspection does not require any signing or TLS credential. */

@@ -320,7 +320,7 @@ export type LogIdentity = {
   oldBinding: string;
 };
 
-type LocalManifestEntry = {
+export type LocalManifestEntry = {
   family: 'room' | 'domain';
   id: string;
   digest: string;
