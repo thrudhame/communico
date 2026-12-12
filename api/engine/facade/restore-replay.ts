@@ -84,6 +84,7 @@ import {
   type LogIdentity,
   nextReplayBatch,
   recordRestoreResult,
+  type ReplayResult,
   RESTORE_OPERATION_PREFIX,
   restoredReplayEntries,
   restoreLogIdentity,
@@ -98,7 +99,7 @@ type ReplayApp = {
   blocked(entry: StoredReplayEntry, error: unknown): void;
 };
 
-type RetainedPlacement = (append: () => Promise<boolean>) => Promise<boolean>;
+type RetainedPlacement = (commit: () => Promise<boolean>) => Promise<boolean>;
 
 /** Hello changes selection in the same order as retained commits, without
  * waiting for archive reads or scope checks. */
@@ -123,10 +124,37 @@ export class RetainedSelection {
   }
 
   placement(binding: SelectedBinding): RetainedPlacement {
-    return (append) =>
+    return (commit) =>
       this.enqueue(() =>
-        this.binding?.fingerprint === binding.fingerprint ? append() : false
+        this.binding?.fingerprint === binding.fingerprint ? commit() : false
       );
+  }
+
+  async confirmMedia(
+    binding: SelectedBinding,
+    log: Database,
+    entry: Pick<StoredReplayEntry, 'id' | 'digest'>,
+    result: ReplayResult,
+    reserve?: () => Promise<void>,
+  ): Promise<void> {
+    const admitted = await this.placement(binding)(
+      async function commitMedia() {
+        // The tenant reservation is an exact, idempotent first commit. Keep
+        // selection until the separately durable server result commits too.
+        await reserve?.();
+        await log.tx(function recordMediaConfirmation(conn) {
+          return recordRestoreResult(conn, entry, result);
+        });
+        return true;
+      },
+    );
+    if (!admitted) {
+      throw new LinkError(
+        'LINK_UNAVAILABLE',
+        'retained media binding changed',
+        503,
+      );
+    }
   }
 }
 
@@ -955,19 +983,21 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       if (canonicalJson(body.result) !== canonicalJson(result)) {
         return bad('retained media receipt changed');
       }
-      if (offer.kind === 'reservation' && disposition === 'waiting') {
-        await exports.acceptReservation(
-          manifest.id,
-          manifest.owner,
-          manifest.created,
-        );
-      }
-      await log.tx(async function recordMediaConfirmation(conn) {
-        if (selection.current()?.fingerprint !== binding.fingerprint) {
-          bad('retained media binding changed');
-        }
-        await recordRestoreResult(conn, entry, result);
-      });
+      await selection.confirmMedia(
+        binding,
+        log,
+        entry,
+        result,
+        offer.kind === 'reservation' && disposition === 'waiting'
+          ? function acceptExactReservation() {
+            return exports.acceptReservation(
+              manifest.id,
+              manifest.owner,
+              manifest.created,
+            );
+          }
+          : undefined,
+      );
       await changed();
       return { applied: { ...base, result } };
     }

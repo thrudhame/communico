@@ -116,6 +116,7 @@ import {
 } from '#engine/facade/membership.ts';
 import {
   retainedMediaPage,
+  RetainedSelection,
   startRestoreReplay,
 } from '#engine/facade/restore-replay.ts';
 import { retainedMembershipOf } from '#engine/facade/membership-replay.ts';
@@ -202,6 +203,7 @@ import {
   appendLocalReceipt,
   appendLocalRoomEvent,
   type ArchiveClaim,
+  archiveInput,
   finishLocalCustody,
   loadArchiveFile,
   nextReplayBatch,
@@ -215,6 +217,7 @@ import {
   restoreLogIdentity,
   retainedArchiveFiles,
   type StoredReplayEntry,
+  writeArchivePrefix,
 } from '#engine/facade/restore-log.ts';
 import { createRoom } from '#engine/room/create.ts';
 import { sendLocal } from '#engine/room/ingest.ts';
@@ -312,6 +315,167 @@ async function enrollArchiveFixture(
   );
   return input.id;
 }
+
+Deno.test('restore log: hello orders retained commits and exact reservation retry', async function retainedCommitOrder() {
+  const root = await Deno.makeTempDir({ prefix: 'retained-selection-' });
+  const settings = loadedConfig().config.store;
+  const schemas = { server: serverSchema, tenant: tenantSchema };
+  const self = 'selection.test', slot = 'edge';
+  const home = await openStore({ ...settings, dir: join(root, 'home') }, {
+    schemas,
+  });
+  try {
+    const edge = await openStore({ ...settings, dir: join(root, 'edge') }, {
+      schemas,
+    });
+    try {
+      const tenant = await openTenant(home, self, { create: true });
+      const log = await edge.server();
+      const node = await initializeNode(log, self, slot);
+      const hp = new Pairings(
+        await home.server(),
+        tenant.signer(),
+        tenant.publicB64,
+        'a'.repeat(64),
+      );
+      const fp = new Pairings(
+        log,
+        node.signer(),
+        node.publicKey,
+        'b'.repeat(64),
+        node,
+      );
+      await enrollArchiveFixture(hp, fp, slot);
+      const binding = await fp.captureReplicaBinding();
+      const selection = new RetainedSelection();
+      await selection.select(binding);
+      const append = selection.placement(binding);
+      const order: string[] = [];
+      let appendedThenCleared: Promise<void> | undefined;
+      assert(
+        await append(async function commitAppend() {
+          appendedThenCleared = selection.select(null).then(
+            function observeCleared() {
+              order.push('ordinary hello');
+            },
+          );
+          await Promise.resolve();
+          order.push('append committed');
+          return true;
+        }),
+      );
+      await appendedThenCleared;
+      assertEquals(order, ['append committed', 'ordinary hello']);
+      assertEquals(
+        await append(function unexpectedAppend() {
+          throw new Error('ordinary hello admitted a retained append');
+        }),
+        false,
+      );
+
+      const cache = new MediaCache(log, join(root, 'media'));
+      try {
+        const facade = await enrolledTenant(edge, fp, self, slot);
+        await facade.tx((tx) => tx.users.insert('alice', 'Alice'));
+        const exports = new FacadeMediaExports(
+          facade,
+          slot,
+          { maxBytes: 1024, maxItems: 1 },
+          cache,
+        );
+        const archive = sha256('archive');
+        const id = 'reservation';
+        const entry = archiveInput(archive, 'store/server/data.db', {
+          id: `media:reservation:${id}`,
+          family: 'media',
+          resource: id,
+          key: [id],
+          bytes: 'reservation',
+        });
+        await log.tx((conn) =>
+          writeArchivePrefix(conn, {
+            id: 'log',
+            archiveDigest: archive,
+            oldBinding: sha256('retired binding'),
+          }, [entry])
+        );
+        const waiting: ReplayResult = {
+          disposition: 'waiting',
+          receipt: { mxc: `mxc://${self}/${id}` },
+        };
+        const readResult = async function readResult() {
+          const [row] = await log.query(
+            'SELECT result_json FROM facade_restore_entries WHERE id=?',
+            [entry.id],
+          );
+          return row.result_json;
+        };
+        await selection.select(binding);
+        await assertRejects(
+          () =>
+            selection.confirmMedia(
+              binding,
+              log,
+              entry,
+              waiting,
+              async function interruptAfterReservation() {
+                await exports.acceptReservation(id, 'alice', 1);
+                throw new Error('interrupted after reservation');
+              },
+            ),
+          Error,
+          'interrupted after reservation',
+        );
+        const reserved = await facade.tx((tx) => tx.media.byId(id));
+        assertEquals(reserved?.state, 'pending');
+        assertEquals(await readResult(), null);
+        let downgraded: Promise<void> | undefined;
+        const seenAtDowngrade: unknown[] = [];
+        try {
+          await selection.confirmMedia(
+            binding,
+            log,
+            entry,
+            waiting,
+            async function retryExactReservation() {
+              await exports.acceptReservation(id, 'alice', 1);
+              downgraded = selection.select(null).then(
+                async function observeCommittedResult() {
+                  seenAtDowngrade.push(await readResult());
+                },
+              );
+            },
+          );
+        } finally {
+          await downgraded;
+        }
+        assertEquals(seenAtDowngrade, [canonicalJson(waiting)]);
+        assertEquals(await facade.tx((tx) => tx.media.byId(id)), reserved);
+        const unavailable = await assertRejects(
+          () =>
+            selection.confirmMedia(
+              binding,
+              log,
+              entry,
+              waiting,
+              function unexpectedReservation() {
+                throw new Error('ordinary hello admitted a reservation');
+              },
+            ),
+          LinkError,
+        );
+        assertEquals(unavailable.code, 'LINK_UNAVAILABLE');
+      } finally {
+        await cache.close();
+      }
+    } finally {
+      await edge.close();
+    }
+  } finally {
+    await home.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
 
 async function archiveOnlyCustody(
   outcome:
