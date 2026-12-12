@@ -371,6 +371,11 @@ export class HomeEgress {
       const exact = cut?.archive.find((fact) =>
         fact.destination === destination
       );
+      if (
+        !exact && cut?.local.some(function owesLocalCustody(fact) {
+          return fact.destination === destination;
+        })
+      ) return 'held' as const;
       if (cut && !exact) continue;
       if (cut && !cut.published) return 'held' as const;
       const bound = await readArchive(replacement.pairing);

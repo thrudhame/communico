@@ -8,8 +8,15 @@ import { homePublicKeys, Pairings } from '#engine/facade/pairing.ts';
 import { describePayload } from '#engine/backup/manifest.ts';
 import { exportAccountAuth } from '#engine/facade/accounts.ts';
 import { homeVerificationKeys } from '#engine/facade/control.ts';
+import { HomeEgress } from '#engine/facade/home-egress.ts';
 import { DomainOperations } from '#engine/facade/domain.ts';
 import { Journal } from '#engine/facade/journal.ts';
+import {
+  captureBoundCustody,
+  custodyCut as readCustodyCut,
+  publishBoundCustodyCut,
+  publishCustodySettlement,
+} from '#engine/facade/egress-custody.ts';
 import { openLocalView } from '#engine/facade/local-view.ts';
 import { exportOwnerControl } from '#engine/facade/ownership.ts';
 import { RoomReplicas } from '#engine/facade/replication.ts';
@@ -304,6 +311,26 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       ts: 1,
       admission: { membershipEvent: String(joinEvent.id) },
     };
+    const uncertain = {
+      destination: 'held.example',
+      txnId: 'restore-recovery-log-1',
+      body: canonicalJson({ origin: server, pdus: [] }),
+    };
+    const acknowledged = {
+      ...uncertain,
+      destination: 'acknowledged.example',
+      txnId: 'restore-recovery-log-2',
+    };
+    const localOnly = {
+      ...uncertain,
+      destination: 'local-only.example',
+      txnId: 'restore-recovery-log-3',
+    };
+    const archived = {
+      ...uncertain,
+      txnId: 'archived-batch',
+      mode: 'facade',
+    };
     await (await home.server()).tx(async function bindVerifiedFixture(conn) {
       const proof = await hp.checkArchiveReplacement(
         conn,
@@ -320,6 +347,14 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
           proof.fingerprint,
         ],
       );
+      await captureBoundCustody(conn, bundle.id, old.id, [{
+        destination: archived.destination,
+        txn_id: archived.txnId,
+        body: archived.body,
+        mode: archived.mode,
+        fence: 'archived-fence',
+        result_json: null,
+      }]);
     });
     const retiredKey = async function retiredKey() {
       return (await homePublicKeys(await home.server(), {
@@ -335,6 +370,13 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       await recordRetainedArchiveFile(conn, identity.archiveDigest, file);
       await appendLocalReceipt(conn, identity, slot, mark, []);
       await recordRetainedArchiveFile(conn, identity.archiveDigest, roomFile);
+      await reserveLocalCustody(conn, identity, uncertain);
+      await reserveLocalCustody(conn, identity, acknowledged);
+      await finishLocalCustody(conn, identity, acknowledged, {
+        status: 200,
+        pdus: {},
+      });
+      await reserveLocalCustody(conn, identity, localOnly);
     });
     const { node, pairing: fp } = await edgePairings();
     await fp.accept(bundle);
@@ -364,16 +406,26 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     release.resolve();
     const [first] = await Promise.all([sealing, writing]);
     const entries = await restoredReplayEntries(localDb);
-    const [local, ...localEvents] = entries;
+    const [local, ...localEvents] = entries.filter(function replayed(entry) {
+      return entry.family !== 'egress';
+    });
     const { seal } = first.body;
     assert(seal, 'fresh grant receipt must carry the local seal');
     assertEquals(
       seal.manifest,
-      entries.map(({ family, id, digest }) => ({
-        family,
-        id,
-        digest,
-      })),
+      entries.map(function member(entry) {
+        assert(entry.provenance === 'local');
+        const { id, digest } = entry;
+        return entry.family === 'egress'
+          ? {
+            family: entry.family,
+            id,
+            digest,
+            destination: entry.custody.destination,
+            unsettled: entry.custody.verdict === null,
+          }
+          : { family: entry.family, id, digest };
+      }),
     );
     assertEquals(await retiredKey(), null);
     await edge.close();
@@ -426,6 +478,65 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     assertEquals(await retiredKey(), null);
     await hp.confirm(bundle.id, retried, 9);
     assertEquals(await retiredKey(), 9);
+    const homeDb = await home.server();
+    const cut = await readCustodyCut(homeDb, bundle.id);
+    assert(cut);
+    const held = [uncertain.destination, localOnly.destination];
+    assertEquals(cut.destinations, held);
+    assertEquals(cut.published, false);
+    const claim = {
+      archive: identity.archiveDigest,
+      oldBinding,
+      retired: old.id,
+      log: identity.id,
+    };
+    const member = seal.manifest.find(function localOnlyFact(fact) {
+      return fact.family === 'egress' &&
+        fact.destination === localOnly.destination;
+    });
+    assert(member?.family === 'egress');
+    await homeDb.tx(async function checkCustodyProof(conn) {
+      assert(await hp.provesSealedLocal(conn, bundle.id, claim, member));
+      assertEquals(
+        await hp.provesSealedLocal(conn, bundle.id, claim, {
+          ...member,
+          destination: acknowledged.destination,
+        }),
+        false,
+      );
+      assertEquals(
+        await hp.provesSealedLocal(conn, bundle.id, claim, {
+          ...member,
+          unsettled: false,
+        }),
+        false,
+      );
+    });
+    await homeDb.tx(async function publishAndSettleArchived(conn) {
+      assertEquals(await publishBoundCustodyCut(conn, slot, bundle.id), held);
+      assertEquals(
+        await publishCustodySettlement(conn, slot, bundle.id, old.id, archived),
+        { settled: false },
+      );
+    });
+    assertEquals((await readCustodyCut(homeDb, bundle.id))?.destinations, held);
+    for (const mode of ['facade', 'direct'] as const) {
+      const owner = new HomeEgress(
+        homeDb,
+        hp,
+        new Journal(homeDb, LINK_CAPABILITIES),
+        [slot],
+        mode,
+        noArchiveFact,
+        function changed() {},
+      );
+      const select =
+        owner.delivery(settings('home'), home, server).recovery!.select;
+      assertEquals(await select(uncertain.destination), 'held');
+      assertEquals(await select(localOnly.destination), 'held');
+      assertEquals(await select(acknowledged.destination), null);
+      assertEquals(await select('unaffected.example'), null);
+    }
     assert(local.provenance === 'local' && local.family === 'domain');
     const errors: string[] = [];
     const replay = startRestoreReplay(edgeDb, {

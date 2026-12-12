@@ -13,6 +13,7 @@ import {
   RETAINED_CUSTODY_CAPABILITY,
   text,
 } from './protocol.ts';
+import type { LocalManifestEntry } from './restore-log.ts';
 
 export const EGRESS_CUSTODY_CUT_SQL = `
 CREATE TABLE facade_egress_custody_cuts(pairing TEXT PRIMARY KEY NOT NULL,retired TEXT NOT NULL,destinations TEXT NOT NULL,archive_obligations TEXT NOT NULL);
@@ -75,6 +76,14 @@ type CustodyFact = {
   digest: string | null;
   mode: string;
 };
+type LocalCustodyMember = Extract<LocalManifestEntry, { family: 'egress' }>;
+type PendingCustody = CustodyFact | LocalCustodyMember;
+
+function isLocalCustodyMember(
+  fact: PendingCustody,
+): fact is LocalCustodyMember {
+  return 'family' in fact && fact.family === 'egress';
+}
 
 export function custodyFact(
   { destination, txnId, body, mode }: CustodyEnvelope,
@@ -120,11 +129,19 @@ export async function custodyCut(conn: Pick<Conn, 'query'>, pairing: string) {
     'SELECT retired,destinations,archive_obligations,published FROM facade_egress_custody_cuts WHERE pairing=?',
     [pairing],
   );
+  const obligations = row
+    ? JSON.parse(text(row.archive_obligations)) as PendingCustody[]
+    : [];
   return row
     ? {
       retired: text(row.retired),
       destinations: JSON.parse(text(row.destinations)) as string[],
-      archive: JSON.parse(text(row.archive_obligations)) as CustodyFact[],
+      archive: obligations.filter(function archivedFact(
+        fact,
+      ): fact is CustodyFact {
+        return !isLocalCustodyMember(fact);
+      }),
+      local: obligations.filter(isLocalCustodyMember),
       published: row.published === 1,
     }
     : null;
@@ -167,6 +184,7 @@ async function putCut(
   destinations: string[],
   archive: CustodyFact[] = [],
   published = true,
+  local: LocalCustodyMember[] = [],
 ) {
   await conn.execute(
     'INSERT INTO facade_egress_custody_cuts(pairing,retired,destinations,archive_obligations,published) VALUES(?,?,?,?,?) ON CONFLICT(pairing) DO UPDATE SET destinations=excluded.destinations,archive_obligations=excluded.archive_obligations,published=excluded.published',
@@ -174,9 +192,44 @@ async function putCut(
       pairing,
       retired,
       canonicalJson(destinations),
-      canonicalJson(archive),
+      canonicalJson([...archive, ...local]),
       published ? 1 : 0,
     ],
+  );
+}
+
+/** Extend the verified archive cut before owner control can publish it. */
+export async function captureSealedLocalCustody(
+  conn: Conn,
+  pairing: string,
+  retired: string,
+  manifest: LocalManifestEntry[],
+) {
+  const pending = manifest.filter(function unsettledMember(
+    fact,
+  ): fact is LocalCustodyMember {
+    return fact.family === 'egress' && fact.unsettled;
+  });
+  if (!pending.length) return;
+  const cut = await custodyCut(conn, pairing);
+  if (!cut || cut.retired !== retired || cut.published) {
+    throw new LinkError('LINK_DIVERGED', 'sealed custody requires a bound cut');
+  }
+  await putCut(
+    conn,
+    pairing,
+    retired,
+    [
+      ...new Set([
+        ...cut.destinations,
+        ...pending.map(function destination(fact) {
+          return fact.destination;
+        }),
+      ]),
+    ].sort(),
+    cut.archive,
+    false,
+    pending,
   );
 }
 
@@ -230,7 +283,15 @@ export async function publishBoundCustodyCut(
     retired: cut.retired,
     destinations: cut.destinations,
   });
-  await putCut(conn, pairing, cut.retired, cut.destinations, cut.archive);
+  await putCut(
+    conn,
+    pairing,
+    cut.retired,
+    cut.destinations,
+    cut.archive,
+    true,
+    cut.local,
+  );
   return cut.destinations;
 }
 
@@ -364,6 +425,7 @@ export async function publishCustodySettlement(
   );
   if (
     stillOwed.some((fact) => fact.destination === destination) ||
+    cut.local.some((fact) => fact.destination === destination) ||
     (await pendingHomeCustody(conn, retired)).includes(destination)
   ) {
     await putCut(
@@ -373,6 +435,7 @@ export async function publishCustodySettlement(
       cut.destinations,
       stillOwed,
       cut.published,
+      cut.local,
     );
     return { settled: false };
   }
@@ -390,6 +453,7 @@ export async function publishCustodySettlement(
     cut.destinations.filter((pending) => pending !== destination),
     stillOwed,
     cut.published,
+    cut.local,
   );
   return { settled: true, record };
 }

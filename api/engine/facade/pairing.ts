@@ -18,6 +18,7 @@ import {
   verificationFence,
 } from './signing-authority.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
+import { captureSealedLocalCustody } from './egress-custody.ts';
 import {
   type ArchiveClaim,
   type LocalManifestEntry,
@@ -1142,6 +1143,7 @@ async function retireAtRestoreSeal(
       prior.grant.body.transcript.body.incarnation ||
     fresh.revision <= prior.revision
   ) refused('restore seal retirement differs');
+  await captureSealedLocalCustody(conn, fresh.id, prior.id, seal.manifest);
   await nextRevision(conn);
   await conn.execute(
     'UPDATE facade_pairings SET retired_ms=?,restore_retirement_pending=0 WHERE id=?',
@@ -1161,8 +1163,7 @@ function matchesSealedLocal(
     seal.oldBinding === source.oldBinding &&
     seal.log === source.log &&
     seal.manifest.some(function exactLocalFact(member) {
-      return member.family === fact.family && member.id === fact.id &&
-        member.digest === fact.digest;
+      return equal(member, fact);
     });
 }
 
