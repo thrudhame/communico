@@ -228,7 +228,7 @@ import { sendLocal } from '#engine/room/ingest.ts';
 import { openRoom } from '#engine/room/index.ts';
 import { buildInTx, roomCreateId, roomVersionOf } from '#engine/room/build.ts';
 import { verify } from '#engine/room/verify.ts';
-import { invite, join as joinRoom } from '#engine/room/membership.ts';
+import { invite, join as joinRoom, leave } from '#engine/room/membership.ts';
 import { dropOperatorRoom } from '#engine/room/operator.ts';
 import { exportReplicaRoom } from '#engine/room/replica-export.ts';
 import { importReplicaRoom } from '#engine/room/replica-import.ts';
@@ -8330,7 +8330,12 @@ async function assertLocalEventReads(
   }
 }
 
-type SealRaceSource = { archive: string; home: string; retired: string };
+type SealRaceSource = {
+  archive: string;
+  home: string;
+  retired: string;
+  departedRoom: string;
+};
 
 function sealRaceRequest() {
   const entered = Promise.withResolvers<void>();
@@ -8422,6 +8427,18 @@ async function assertMatrixSealRace(
       source.retired,
       pending.id,
     );
+    for (const id of [room, source.departedRoom]) {
+      const path = `store/rooms/${await keyFor(id)}/data.db`;
+      assert(before.some((payload) => payload.path === path));
+      assertEquals(
+        await (await home.server()).query(
+          'SELECT path FROM facade_restore_archive_files WHERE path=?',
+          [path],
+        ),
+        id === room ? [{ path }] : [],
+        `bound proof payload for ${id === room ? 'joined' : 'departed'} room`,
+      );
+    }
     await runtime.initialize();
     const fp = await runtime.pairings();
     await fp.accept(pending);
@@ -9240,6 +9257,7 @@ async function exerciseArchiveIntake(
   let archivedTokens: { member: string; outsider: string } | undefined;
   let local: Parameters<typeof assertLocalArchiveHistory>[5];
   let oldPairing: string;
+  let departedRoom = '';
   let peers: Awaited<ReturnType<typeof restorePeerFixture>> | undefined;
   let laterRoom: {
     id: string;
@@ -9461,6 +9479,22 @@ async function exerciseArchiveIntake(
             facadeTenant,
           );
         }
+        if (liveSealRace) {
+          const signer = homeTenant.signer();
+          const { roomId } = await createRoom(
+            edge,
+            { creator, preset: 'private_chat' },
+            signer,
+          );
+          departedRoom = roomId;
+          await leave(await openRoom(edge, roomId), creator, signer);
+          await project(edge, roomId);
+          assertEquals(
+            (await membershipOf(await edge.server(), roomId, creator))
+              ?.membership,
+            'leave',
+          );
+        }
         await createBackup(edge, bundle, settings);
         if (sealedArchive) {
           const { roomId } = await createRoom(
@@ -9528,7 +9562,12 @@ async function exerciseArchiveIntake(
         peers,
         peerTyping,
         liveSealRace
-          ? { archive: bundle, home: join(root, 'home'), retired: oldPairing }
+          ? {
+            archive: bundle,
+            home: join(root, 'home'),
+            retired: oldPairing,
+            departedRoom,
+          }
           : undefined,
         typeof liveSealRace === 'string' ? liveSealRace : undefined,
       );

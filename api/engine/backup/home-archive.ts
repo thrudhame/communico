@@ -42,6 +42,7 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { requireAccountExport } from '#engine/facade/domain-control.ts';
 import { signingFence } from '#engine/facade/signing-authority.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
+import { splitId } from '#engine/ids.ts';
 import {
   readArchivedIngress,
   readArchivedMembership,
@@ -601,6 +602,20 @@ export async function provesBoundRoomBytes(
   return false;
 }
 
+/** A local send requires an archived join of a user on this logical server.
+ * Its archived ancestors can be needed even with no pending room replay. */
+async function localSendRoomIds(db: CapturedQuery, server: string) {
+  const members = await db.query(
+    "SELECT room,user FROM memberships WHERE membership='join'",
+  );
+  return new Set(members.flatMap(({ room, user }) => {
+    const id = String(user);
+    return id.startsWith('@') && splitId(id).server === server
+      ? [String(room)]
+      : [];
+  }));
+}
+
 type InheritedArchives = ReadonlyMap<string, {
   manifest: Manifest;
   files: ReadonlyMap<string, ArchiveFile>;
@@ -705,6 +720,15 @@ export async function bindReplacementArchive(
         }
         const owner = snapshot.files.find((file) => file.kind === 'server');
         if (!owner) throw new Error('replacement archive server is missing');
+        const localRooms = await snapshot.read(
+          owner,
+          (db) => localSendRoomIds(db, settings.config.server.name),
+        );
+        for (const file of snapshot.files) {
+          if (file.kind === 'rooms' && localRooms.has(file.id!)) {
+            paths.add('store/' + file.path);
+          }
+        }
         for (
           const { locator } of await snapshot.read(owner, restoredReplayEntries)
         ) {
