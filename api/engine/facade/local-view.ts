@@ -28,6 +28,11 @@ import {
 import { foldLocalRoom } from '#engine/room/local-cut.ts';
 import { retainedPrejoinDeparture } from '#engine/federation/invites.ts';
 import { dispatchBatch, startSender } from '#engine/federation/sender.ts';
+import {
+  FederationHttpError,
+  isDefiniteFederationRefusal,
+} from '#engine/federation/client.ts';
+import { sendVerdicts } from '#engine/federation/responses.ts';
 import { eduQueues } from '#engine/federation/edus.ts';
 import { presencePush } from '#engine/federation/ephemeral.ts';
 import { isBlocked } from '#engine/federation/peers.ts';
@@ -78,11 +83,13 @@ import { archivedFacadeBinding } from './pairing.ts';
 import {
   appendLocalReceipt,
   appendLocalRoomEvent,
+  finishLocalCustody,
   loadArchiveFile,
   localRestoreSealed,
   type LogIdentity,
   readLocalRoomPdu,
   readRestoreCut,
+  reserveLocalCustody,
   restoreLogIdentity,
 } from './restore-log.ts';
 
@@ -282,7 +289,43 @@ async function inspectLocalView(
           if (!await isClearLane(envelope.destination)) {
             throw unavailable('archived federation lane awaits home');
           }
-          return await dispatchBatch(db, await prepareRoomSigner(), envelope);
+          const signer = await prepareRoomSigner();
+          const saved = await db.tx(function reserve(conn) {
+            return reserveLocalCustody(conn, identity, envelope);
+          });
+          if (saved) {
+            if ('pdus' in saved) return { pdus: saved.pdus };
+            throw new FederationHttpError(
+              saved.status,
+              true,
+              saved.errcode,
+              saved.error,
+            );
+          }
+          let response: unknown;
+          try {
+            response = await dispatchBatch(db, signer, envelope);
+          } catch (error) {
+            if (isDefiniteFederationRefusal(error)) {
+              const refusal = error.responseBody();
+              await db.tx(function finishRefusal(conn) {
+                return finishLocalCustody(conn, identity, envelope, {
+                  status: error.remoteStatus,
+                  errcode: error.errcode,
+                  error: String(refusal.error),
+                });
+              });
+            }
+            throw error;
+          }
+          const pdus = sendVerdicts(response);
+          await db.tx(function finishSuccess(conn) {
+            return finishLocalCustody(conn, identity, envelope, {
+              status: 200,
+              pdus,
+            });
+          });
+          return response;
         },
       });
       async function roomAudience(

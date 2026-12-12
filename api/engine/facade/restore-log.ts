@@ -12,6 +12,7 @@ import type { Row } from '#engine/store/ffi.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
+import type { DispatchEnvelope } from '#engine/server/delivery.ts';
 import {
   type ReceiptMark,
   type ReceiptOperation,
@@ -188,7 +189,25 @@ export type StoredReplayEntry =
     | { provenance?: 'archive' }
     | { provenance: 'local'; family: 'room'; room: LocalRoomFact }
     | { provenance: 'local'; family: 'domain'; receipt: ReceiptOperation }
+    | { provenance: 'local'; family: 'egress'; custody: LocalCustodyFact }
   );
+
+export type LocalCustodyVerdict =
+  | { status: 200; pdus: Record<string, { error?: string }> }
+  | { status: number; errcode: string; error: string };
+
+type LocalCustodyFact = DispatchEnvelope & {
+  logId: string;
+  verdict: LocalCustodyVerdict | null;
+};
+
+function localCustodyId({ destination, txnId }: DispatchEnvelope) {
+  return `egress:local:${canonicalJson([destination, txnId])}`;
+}
+
+function localCustodyDigest(custody: LocalCustodyFact) {
+  return createHash('sha256').update(canonicalJson(custody)).digest('hex');
+}
 
 export type ArchiveClaim = {
   archive: string;
@@ -211,8 +230,29 @@ function decodeRestoreEntry(row: Row): StoredReplayEntry {
       : JSON.parse(String(row.result_json)),
   };
   if (row.provenance !== 'local') return { ...entry, provenance: 'archive' };
-  const { room, receipt, ...source } = locator;
-  if (entry.family === 'domain' && room === undefined && receipt) {
+  const { room, receipt, custody, ...source } = locator;
+  if (entry.family === 'egress') {
+    if (
+      !custody || room !== undefined || receipt !== undefined ||
+      custody.destination !== entry.resource ||
+      typeof custody.body !== 'string' || typeof custody.logId !== 'string' ||
+      typeof custody.txnId !== 'string' ||
+      !custody.txnId.startsWith('restore-' + custody.logId + '-') ||
+      entry.id !== localCustodyId(custody) ||
+      localCustodyDigest(custody) !== entry.digest
+    ) throw new Error('invalid local recovery custody');
+    return {
+      ...entry,
+      family: 'egress',
+      locator: source,
+      provenance: 'local',
+      custody,
+    };
+  }
+  if (
+    entry.family === 'domain' && room === undefined && receipt &&
+    custody === undefined
+  ) {
     const mark = receiptOperationMark(receipt);
     if (
       mark.receiptType === 'm.read' && !mark.admission.baseline &&
@@ -231,7 +271,8 @@ function decodeRestoreEntry(row: Row): StoredReplayEntry {
     throw new Error('invalid local recovery receipt');
   }
   if (
-    entry.family !== 'room' || receipt !== undefined || room === null ||
+    entry.family !== 'room' || receipt !== undefined || custody !== undefined ||
+    room === null ||
     typeof room !== 'object' ||
     createHash('sha256').update(canonicalJson(room.pdu)).digest('hex') !==
       entry.digest
@@ -332,11 +373,15 @@ export type LogIdentity = {
   oldBinding: string;
 };
 
-export type LocalManifestEntry = {
-  family: 'room' | 'domain';
-  id: string;
-  digest: string;
-};
+export type LocalManifestEntry =
+  & {
+    id: string;
+    digest: string;
+  }
+  & (
+    | { family: 'room' | 'domain' }
+    | { family: 'egress'; destination: string; unsettled: boolean }
+  );
 export type RestoreSeal = {
   log: string;
   archive: string;
@@ -362,10 +407,13 @@ export function restoreSealOf(raw: unknown): RestoreSeal {
   const ids = new Set<string>();
   const manifest = body.manifest.map(
     function decodeManifestEntry(raw): LocalManifestEntry {
-      const { family, id: rawId, digest: rawDigest } = object(raw);
+      const { family, id: rawId, digest: rawDigest, destination, unsettled } =
+        object(raw);
       const id = text(rawId), digest = text(rawDigest);
       if (
-        (family !== 'room' && family !== 'domain') || ids.has(id) ||
+        (family !== 'room' && family !== 'domain' && family !== 'egress') ||
+        ids.has(id) ||
+        (family === 'egress' && typeof unsettled !== 'boolean') ||
         !/^[a-f0-9]{64}$/.test(digest)
       ) {
         throw new LinkError(
@@ -375,6 +423,15 @@ export function restoreSealOf(raw: unknown): RestoreSeal {
         );
       }
       ids.add(id);
+      if (family === 'egress') {
+        return {
+          family,
+          id,
+          digest,
+          destination: text(destination),
+          unsettled: unsettled as boolean,
+        };
+      }
       return { family, id, digest };
     },
   );
@@ -424,7 +481,17 @@ export async function sealLocalRestore(conn: Conn, replacement: string) {
   for (const { entry } of entries) {
     if (entry.provenance !== 'local') throw new Error('invalid local seal cut');
     if (entry.locator.archive !== identity.archiveDigest) continue;
-    manifest.push({ family: entry.family, id: entry.id, digest: entry.digest });
+    const member = { id: entry.id, digest: entry.digest };
+    manifest.push(
+      entry.family === 'egress'
+        ? {
+          ...member,
+          family: 'egress',
+          destination: entry.resource,
+          unsettled: entry.custody.verdict === null,
+        }
+        : { ...member, family: entry.family },
+    );
   }
   await conn.execute('INSERT INTO facade_restore_seal(replacement) VALUES(?)', [
     replacement,
@@ -463,7 +530,9 @@ export async function writeArchivePrefix(
           local
             ? entry.family === 'room'
               ? { ...entry.locator, room: entry.room }
-              : { ...entry.locator, receipt: entry.receipt }
+              : entry.family === 'domain'
+              ? { ...entry.locator, receipt: entry.receipt }
+              : { ...entry.locator, custody: entry.custody }
             : entry.locator,
         ),
         local ? 'local' : 'archive',
@@ -475,6 +544,92 @@ export async function writeArchivePrefix(
       ],
     );
   }
+}
+
+/** Reserve before transport, serialized with completion. Same-ID local retry
+ * must keep both the exact envelope and any already committed verdict. */
+export async function reserveLocalCustody(
+  conn: Conn,
+  identity: LogIdentity,
+  envelope: DispatchEnvelope,
+): Promise<LocalCustodyVerdict | null> {
+  await requireOpenRestoreLog(conn, identity);
+  if (!envelope.txnId.startsWith('restore-' + identity.id + '-')) {
+    throw new Error('local custody is outside its transaction namespace');
+  }
+  const id = localCustodyId(envelope);
+  const previous = await readLocalCustody(conn, identity, envelope);
+  if (previous !== null) return previous.verdict;
+  const custody = { ...envelope, logId: identity.id, verdict: null };
+  const input = archiveInput(identity.archiveDigest, 'store/server/data.db', {
+    id,
+    family: 'egress',
+    resource: envelope.destination,
+    key: [envelope.txnId],
+    bytes: canonicalJson(custody),
+  });
+  await conn.execute(
+    `INSERT INTO facade_restore_entries(id,family,resource,locator_json,provenance,digest,dependencies_json)
+     VALUES(?,?,?,?,'local',?,?)`,
+    [
+      input.id,
+      input.family,
+      input.resource,
+      canonicalJson({ ...input.locator, custody }),
+      input.digest,
+      canonicalJson(input.dependencies),
+    ],
+  );
+  return null;
+}
+
+async function readLocalCustody(
+  conn: Conn,
+  identity: LogIdentity,
+  envelope: DispatchEnvelope,
+) {
+  const [row] = await conn.query(
+    'SELECT * FROM facade_restore_entries WHERE id=?',
+    [localCustodyId(envelope)],
+  );
+  if (!row) return null;
+  const entry = decodeRestoreEntry(row);
+  if (
+    entry.provenance !== 'local' || entry.family !== 'egress' ||
+    entry.locator.archive !== identity.archiveDigest ||
+    entry.custody.logId !== identity.id || entry.custody.body !== envelope.body
+  ) throw new Error('local custody envelope differs');
+  return entry.custody;
+}
+
+/** The seal wins over a late response; the retained sender then owns an
+ * uncertain transaction. Do not revise any signed manifest member. */
+export async function finishLocalCustody(
+  conn: Conn,
+  identity: LogIdentity,
+  envelope: DispatchEnvelope,
+  verdict: LocalCustodyVerdict,
+) {
+  if (await localRestoreSealed(conn)) return false;
+  await requireOpenRestoreLog(conn, identity);
+  const custody = await readLocalCustody(conn, identity, envelope);
+  if (!custody) throw new Error('local custody was not reserved');
+  if (custody.verdict !== null) {
+    if (canonicalJson(custody.verdict) !== canonicalJson(verdict)) {
+      throw new Error('local custody verdict differs');
+    }
+    return true;
+  }
+  const finished = { ...custody, verdict };
+  await conn.execute(
+    `UPDATE facade_restore_entries SET locator_json=json_set(locator_json,'$.custody',json(?)),digest=? WHERE id=?`,
+    [
+      canonicalJson(finished),
+      localCustodyDigest(finished),
+      localCustodyId(envelope),
+    ],
+  );
+  return true;
 }
 
 /** The caller supplies the exact PDU admitted by the room owner. Its signing

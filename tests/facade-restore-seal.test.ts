@@ -23,10 +23,13 @@ import {
 import {
   appendLocalReceipt,
   appendLocalRoomEvent,
+  finishLocalCustody,
   recordRestoreResult,
   recordRetainedArchiveFile,
   type ReplayResult,
+  reserveLocalCustody,
   restoredReplayEntries,
+  sealLocalRestore,
   writeArchivePrefix,
 } from '#engine/facade/restore-log.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
@@ -49,6 +52,101 @@ import {
 } from '#engine/store/restore-archive.ts';
 import { openTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
+
+Deno.test('restore custody: a seal freezes exact sent envelopes and only pre-seal verdicts', async function custodyCut() {
+  const dir = await Deno.makeTempDir({ prefix: 'seal-custody-' });
+  const store = await openStore({
+    dir,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65_536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  }, {
+    schemas: { server: serverSchema, tenant: tenantSchema, room: roomSchema },
+  });
+  try {
+    const identity = {
+      id: 'custody-log',
+      archiveDigest: 'a'.repeat(64),
+      oldBinding: 'b'.repeat(64),
+    };
+    const first = {
+      destination: 'settled.example',
+      txnId: 'restore-custody-log-1',
+      body: '{ "pdus": [] }',
+    };
+    const second = {
+      ...first,
+      destination: 'uncertain.example',
+      txnId: 'restore-custody-log-2',
+    };
+    const refusal = {
+      status: 403,
+      errcode: 'M_FORBIDDEN',
+      error: 'not allowed',
+    };
+    const db = await store.server();
+    await db.tx(function initialize(conn) {
+      return writeArchivePrefix(conn, identity, []);
+    });
+    await db.tx(async function beforeSeal(conn) {
+      assertEquals(await reserveLocalCustody(conn, identity, first), null);
+      assertEquals(
+        await finishLocalCustody(conn, identity, first, refusal),
+        true,
+      );
+      assertEquals(await reserveLocalCustody(conn, identity, first), refusal);
+      await assertRejects(
+        () => reserveLocalCustody(conn, identity, { ...first, body: '{}' }),
+        Error,
+        'envelope differs',
+      );
+      assertEquals(await reserveLocalCustody(conn, identity, second), null);
+    });
+    const seal = await db.tx(function complete(conn) {
+      return sealLocalRestore(conn, 'new-grant');
+    });
+    const entries = (await restoredReplayEntries(db)).filter(
+      function localCustody(entry) {
+        return entry.provenance === 'local' && entry.family === 'egress';
+      },
+    );
+    assertEquals(entries.map(({ custody }) => custody), [
+      { ...first, logId: identity.id, verdict: refusal },
+      { ...second, logId: identity.id, verdict: null },
+    ]);
+    assertEquals(
+      seal.manifest,
+      entries.map(function member(entry, index) {
+        return {
+          family: 'egress',
+          id: entry.id,
+          digest: entry.digest,
+          destination: entry.resource,
+          unsettled: index === 1,
+        };
+      }),
+    );
+    await db.tx(async function afterSeal(conn) {
+      assertEquals(
+        await finishLocalCustody(conn, identity, second, {
+          status: 200,
+          pdus: {},
+        }),
+        false,
+      );
+      await assertRejects(
+        () => reserveLocalCustody(conn, identity, second),
+        MatrixError,
+        'local restore is sealed',
+      );
+    });
+    assertEquals(await restoredReplayEntries(db), entries);
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
 
 Deno.test('restore seal: enrollment completion contains the exact local manifest after restart', async function completionSeal() {
   const root = await Deno.makeTempDir({ prefix: 'seal-' });

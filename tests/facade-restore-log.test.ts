@@ -203,6 +203,7 @@ import {
   type ArchiveClaim,
   loadArchiveFile,
   nextReplayBatch,
+  readRestoreCut,
   recordRestoreResult,
   type ReplayEntry,
   type ReplayResult,
@@ -6670,7 +6671,7 @@ Deno.test(
 
 async function restorePeerFixture(self: string) {
   const received = Promise.withResolvers<
-    { path: string; pdu: Record<string, unknown> }
+    { path: string; body: string; pdu: Record<string, unknown> }
   >();
   const seen = new Set<string>();
   const typing = Promise.withResolvers<{
@@ -6704,7 +6705,11 @@ async function restorePeerFixture(self: string) {
         edus?: { edu_type: string; content: Record<string, unknown> }[];
       };
       if (!prior && pdus.length) {
-        received.resolve({ path: req.path, pdu: pdus[0] });
+        received.resolve({
+          path: req.path,
+          body: new TextDecoder().decode(req.body!),
+          pdu: pdus[0],
+        });
       }
       for (const edu of incoming ?? []) {
         if (edu.edu_type === 'm.typing') {
@@ -6804,6 +6809,16 @@ async function assertLocalPeerSend(
     msgtype: 'm.text',
     body: 'fresh at the peer',
   });
+  const custody = (await restoredReplayEntries(runtime.server)).filter(
+    function isLocalCustody(entry) {
+      return entry.provenance === 'local' && entry.family === 'egress';
+    },
+  );
+  assertEquals(custody.length, 1, 'wire send has durable local custody');
+  const [{ resource, locator }] = custody;
+  assertEquals(resource, peers.clear.name);
+  assertEquals(locator.key, [event.path.split('/').at(-1)!]);
+  assertEquals(custody[0].custody.body, event.body);
   assertEquals(peers.seen.size, 2);
   return answer.event_id as string;
 }
@@ -6851,7 +6866,7 @@ async function assertFreshLocalPresence(
   runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
   peers: Awaited<ReturnType<typeof restorePeerFixture>>,
 ) {
-  const entries = await restoredReplayEntries(runtime.server);
+  const entries = await restoreMutationCut(runtime.server);
   const response = await fetch(
     `${origin}/_matrix/client/v3/sync?set_presence=unavailable`,
     { headers: { authorization: `Bearer ${token}` } },
@@ -6874,7 +6889,14 @@ async function assertFreshLocalPresence(
   assertEquals(push[0].presence, 'unavailable');
   assertEquals(push[0].currently_active, false);
   assert(!Object.hasOwn(push[0], 'status_msg'));
-  assertEquals(await restoredReplayEntries(runtime.server), entries);
+  assertEquals(await restoreMutationCut(runtime.server), entries);
+}
+
+async function restoreMutationCut(db: Parameters<typeof readRestoreCut>[0]) {
+  const { entries } = await readRestoreCut(db, 'all');
+  return entries.filter(function isMutation({ entry }) {
+    return entry.provenance !== 'local' || entry.family !== 'egress';
+  });
 }
 
 async function assertFreshLocalReceipts(
@@ -6900,7 +6922,7 @@ async function assertFreshLocalReceipts(
     return { status: response.status, body: await response.json() };
   }
   const log = (await restoreLogIdentity(runtime.server))!;
-  const before = await restoredReplayEntries(runtime.server);
+  const before = await restoreMutationCut(runtime.server);
   assertEquals(await postReceipt(archived), { status: 200, body: {} });
   async function assertPeerReceipt(
     index: number,
@@ -6941,16 +6963,19 @@ async function assertFreshLocalReceipts(
   });
   const { event_id: reply } = await sent.json();
   assertEquals(sent.status, 200);
-  const beforeRejections = await restoredReplayEntries(runtime.server);
+  const beforeRejections = await restoreMutationCut(runtime.server);
   assertEquals((await postReceipt('$not-held')).status, 404);
   assertEquals((await postReceipt(reply, 'main')).status, 400);
   assertEquals((await postReceipt(reply, root, 'm.read.private')).status, 503);
-  assertEquals(await restoredReplayEntries(runtime.server), beforeRejections);
+  assertEquals(await restoreMutationCut(runtime.server), beforeRejections);
   assertEquals(await postReceipt(reply, root), { status: 200, body: {} });
   await assertPeerReceipt(1, reply, root);
-  const suffix = (await restoredReplayEntries(runtime.server)).slice(
+  const mutations = (await restoreMutationCut(runtime.server)).slice(
     before.length,
   );
+  const suffix = mutations.map(function mutationEntry({ entry }) {
+    return entry;
+  });
   assertEquals(suffix.map(({ family, provenance }) => [family, provenance]), [
     ['domain', 'local'],
     ['room', 'local'],
@@ -6971,7 +6996,7 @@ async function assertFreshLocalReceipts(
     assertEquals(mark.eventIds, [event]);
     assertEquals(mark.threadId, thread);
     assertEquals(entry.receipt.incarnation, 'restore-' + log.id);
-    assertEquals(entry.receipt.sequence, before.length + index + 1);
+    assertEquals(entry.receipt.sequence, mutations[index].ordinal);
     assert(
       entry.dependencies.includes(
         `room:${room}:${mark.admission.membershipEvent}`,
