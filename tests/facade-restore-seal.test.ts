@@ -10,6 +10,7 @@ import { exportAccountAuth } from '#engine/facade/accounts.ts';
 import { homeVerificationKeys } from '#engine/facade/control.ts';
 import { DomainOperations } from '#engine/facade/domain.ts';
 import { Journal } from '#engine/facade/journal.ts';
+import { openLocalView } from '#engine/facade/local-view.ts';
 import { exportOwnerControl } from '#engine/facade/ownership.ts';
 import { RoomReplicas } from '#engine/facade/replication.ts';
 import { startRestoreReplay } from '#engine/facade/restore-replay.ts';
@@ -40,7 +41,12 @@ import { receiptOperations } from '#engine/server/receipt-operations.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
 import { keyFor } from '#engine/store/layout.ts';
-import { installArchiveBlob } from '#engine/store/restore-archive.ts';
+import {
+  archiveBlobName,
+  installArchiveBlob,
+  restoreArchiveRoot,
+  withVerifiedArchiveFile,
+} from '#engine/store/restore-archive.ts';
 import { openTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 
@@ -225,11 +231,22 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       })).keys.find((entry) => entry.keyId === key)?.retiredAt;
     };
     assertEquals(await retiredKey(), null);
-    await (await edge.server()).tx(async function addReceipt(conn) {
+    const localDb = await edge.server();
+    await localDb.tx(async function addReceipt(conn) {
       await writeArchivePrefix(conn, identity, []);
       await recordRetainedArchiveFile(conn, identity.archiveDigest, file);
       await appendLocalReceipt(conn, identity, slot, mark, []);
       await recordRetainedArchiveFile(conn, identity.archiveDigest, roomFile);
+    });
+    const { node, pairing: fp } = await edgePairings();
+    await fp.accept(bundle);
+    const grant = await hp.grant(
+      bundle.id,
+      await fp.challenge(bundle.id, bundle.secret, homePin),
+    );
+    const appended = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const writing = localDb.tx(async function commitAdmittedEvents(conn) {
       for (const pdu of [parent, child]) {
         await appendLocalRoomEvent(
           conn,
@@ -241,16 +258,15 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
           function admitFixture() {},
         );
       }
+      appended.resolve();
+      await release.promise;
     });
-    const entries = await restoredReplayEntries(await edge.server());
+    await Promise.race([appended.promise, writing]);
+    const sealing = fp.complete(bundle.id, grant, homePin);
+    release.resolve();
+    const [first] = await Promise.all([sealing, writing]);
+    const entries = await restoredReplayEntries(localDb);
     const [local, ...localEvents] = entries;
-    const { node, pairing: fp } = await edgePairings();
-    await fp.accept(bundle);
-    const grant = await hp.grant(
-      bundle.id,
-      await fp.challenge(bundle.id, bundle.secret, homePin),
-    );
-    const first = await fp.complete(bundle.id, grant, homePin);
     const { seal } = first.body;
     assert(seal, 'fresh grant receipt must carry the local seal');
     assertEquals(
@@ -264,6 +280,10 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     assertEquals(await retiredKey(), null);
     await edge.close();
     edge = await openStore(settings('edge'), { schemas });
+    assertEquals(
+      await openLocalView(settings('edge'), edge, server),
+      undefined,
+    );
     const retried = await (await edgePairings()).pairing.complete(
       bundle.id,
       grant,
@@ -279,6 +299,18 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     );
     assertEquals(refused.status, 503);
     assertEquals(await restoredReplayEntries(edgeDb), entries);
+    assertEquals(await describePayload(archive, file.path), file);
+    assertEquals(await describePayload(archivedRoom, roomFile.path), roomFile);
+    for (const payload of [file, roomFile]) {
+      await withVerifiedArchiveFile(
+        join(
+          restoreArchiveRoot(edge.directory),
+          archiveBlobName(payload.sha256),
+        ),
+        payload,
+        async function verifyUnchangedBlob() {},
+      );
+    }
     const altered = {
       ...first.body,
       seal: { ...seal, digest: '0'.repeat(64) },
