@@ -7,7 +7,7 @@ import { observeSyncWait } from '#tests/support/sync-turn.ts';
 import { eduQueues } from '#engine/federation/edus.ts';
 import { fedCaller, remoteServer } from '#tests/http-federation.ts';
 import { seedServer } from '#tests/federation/doc-helper.ts';
-import { wireEphemeral } from '#engine/federation/ephemeral.ts';
+import { presencePush, wireEphemeral } from '#engine/federation/ephemeral.ts';
 import { startSender } from '#engine/federation/sender.ts';
 import { config, setConfigForTests } from '#engine/config.ts';
 import { resetCaCertsForTests } from '#engine/federation/client.ts';
@@ -19,6 +19,23 @@ import { joinRemote } from '#engine/room/join.ts';
 import { parseStreamToken } from '#engine/client/tokens.ts';
 
 type Json = Record<string, unknown>;
+Deno.test('presencePush preserves explicit status and encodes activity', function wirePresenceActivity() {
+  const userId = '@alice:example.org';
+  assertEquals(presencePush(userId, 'online', 5, '', 10), {
+    user_id: userId,
+    presence: 'online',
+    status_msg: '',
+    last_active_ago: 5,
+    currently_active: true,
+  });
+  assertEquals(presencePush(userId, 'unavailable', 20, null, 10), {
+    user_id: userId,
+    presence: 'unavailable',
+    status_msg: null,
+    last_active_ago: 0,
+    currently_active: false,
+  });
+});
 const suite = httpSuite('HTTP ephemeral streams');
 async function call(
   path: string,

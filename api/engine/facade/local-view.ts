@@ -22,6 +22,7 @@ import { foldLocalRoom } from '#engine/room/local-cut.ts';
 import { retainedPrejoinDeparture } from '#engine/federation/invites.ts';
 import { dispatchBatch, startSender } from '#engine/federation/sender.ts';
 import { eduQueues } from '#engine/federation/edus.ts';
+import { presencePush } from '#engine/federation/ephemeral.ts';
 import { isBlocked } from '#engine/federation/peers.ts';
 import { captureCommittedPresence } from '#engine/server/ephemeral.ts';
 import { enqueueRoomDelivery } from '#engine/server/delivery.ts';
@@ -29,6 +30,7 @@ import {
   type FeedRow,
   membershipOf,
   publicationRead,
+  roomsFor,
 } from '#engine/server/read.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { eventStreamMax } from '#engine/server/stream.ts';
@@ -247,12 +249,13 @@ async function inspectLocalView(
           return await dispatchBatch(db, await prepareRoomSigner(), envelope);
         },
       });
-      async function roomAudience(roomId: string, user: string) {
+      async function roomAudience(
+        roomId: string,
+        user: string,
+        cut: Awaited<ReturnType<typeof readRestoreCut>>,
+      ) {
         const archival = archivedRoom(roomId);
         if (archival === null) return null;
-        const cut = await db.tx((tx) => readRestoreCut(tx, 'local-room'), {
-          readOnly: true,
-        });
         const { room } = await materializedRoom(
           archival,
           localRoomEntries(cut, roomId, identity),
@@ -275,6 +278,42 @@ async function inspectLocalView(
           return eligible;
         });
       }
+      let presenceSequence = 0;
+      const sentPresence = new Map<string, number>();
+      async function publishSyncPresence(
+        input: SyncInputs,
+        cut: Awaited<ReturnType<typeof readRestoreCut>>,
+        seq: number,
+        received: number,
+      ) {
+        if (sender === null || input.setPresence === undefined) return;
+        const audience = new Set<string>();
+        // Local mode cannot change membership, so the archived join index
+        // enumerates candidates; the folded room is the admission authority.
+        const rooms = await roomsFor(archiveServer, input.userId);
+        for (const { roomId, membership } of rooms) {
+          if (membership !== 'join') continue;
+          const targets = await roomAudience(roomId, input.userId, cut);
+          for (const destination of targets ?? []) {
+            audience.add(destination);
+          }
+        }
+        // A slower older request must not republish after a newer request's
+        // EDU has already drained from the coalescing queue.
+        if (
+          input.signal?.aborted || seq <= (sentPresence.get(input.userId) ?? 0)
+        ) return;
+        sentPresence.set(input.userId, seq);
+        const push = presencePush(
+          input.userId,
+          input.setPresence,
+          received,
+          null,
+        );
+        for (const destination of audience) {
+          edus.queuePresence(destination, push, seq);
+        }
+      }
       ready({
         prepareRoomSigner,
         async stopSender() {
@@ -282,7 +321,10 @@ async function inspectLocalView(
         },
         async setTyping(room, user, active, timeout, device) {
           const received = Date.now();
-          const audience = await roomAudience(room, user);
+          const cut = await db.tx((tx) => readRestoreCut(tx, 'local-room'), {
+            readOnly: true,
+          });
+          const audience = await roomAudience(room, user, cut);
           if (
             audience === null ||
             !await setTyping(
@@ -463,6 +505,8 @@ async function inspectLocalView(
           return result;
         },
         async syncFor(input) {
+          const received = Date.now();
+          const seq = ++presenceSequence;
           if (input.since !== null && input.since.domain !== identity.id) {
             throw new MatrixError(
               400,
@@ -497,7 +541,7 @@ async function inspectLocalView(
             ...input,
             since: { ...input.since, eSeq: Math.min(input.since.eSeq, head) },
           };
-          return await assembleSyncView(
+          const response = await assembleSyncView(
             bounded,
             identity.id,
             undefined,
@@ -531,6 +575,8 @@ async function inspectLocalView(
                 Promise.resolve(retainedPrejoinDeparture(invite)),
             },
           );
+          await publishSyncPresence(input, cut, seq, received);
+          return response;
         },
         clientAuthView: {
           lookup: (token) => lookupArchivedToken(tenant, selected, token),

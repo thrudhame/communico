@@ -6603,8 +6603,8 @@ Deno.test(
 );
 
 Deno.test(
-  'restore log: fresh typing on a clear TLS lane',
-  async function localPeerTyping(t) {
+  'restore log: fresh typing and presence on a clear TLS lane',
+  async function localPeerActivity(t) {
     await exerciseArchiveIntake(t, true, true, false, false, true, true);
   },
 );
@@ -6615,6 +6615,10 @@ async function restorePeerFixture(self: string) {
   >();
   const seen = new Set<string>();
   const typing = Promise.withResolvers<{
+    path: string;
+    content: Record<string, unknown>;
+  }>();
+  const presence = Promise.withResolvers<{
     path: string;
     content: Record<string, unknown>;
   }>();
@@ -6636,6 +6640,9 @@ async function restorePeerFixture(self: string) {
         if (edu.edu_type === 'm.typing') {
           typing.resolve({ path: req.path, content: edu.content });
         }
+        if (edu.edu_type === 'm.presence') {
+          presence.resolve({ path: req.path, content: edu.content });
+        }
       }
       return Response.json({ pdus: {} });
     },
@@ -6649,7 +6656,7 @@ async function restorePeerFixture(self: string) {
         ourKeyDoc: () =>
           Promise.resolve({ server_name: self, verify_keys: {} }),
       });
-      return { clear, held, unrelated, received, seen, typing };
+      return { clear, held, unrelated, received, seen, typing, presence };
     } catch (error) {
       await held.close();
       throw error;
@@ -6749,6 +6756,39 @@ async function assertFreshLocalTyping(
   const log = (await restoreLogIdentity(runtime.server))!;
   assert(edu.path.startsWith(`/_matrix/federation/v1/send/restore-${log.id}-`));
   assertEquals(edu.content, { room_id: room, user_id: user, typing: true });
+}
+
+async function assertFreshLocalPresence(
+  origin: string,
+  user: string,
+  token: string,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+  peers: Awaited<ReturnType<typeof restorePeerFixture>>,
+) {
+  const entries = await restoredReplayEntries(runtime.server);
+  const response = await fetch(
+    `${origin}/_matrix/client/v3/sync?set_presence=unavailable`,
+    { headers: { authorization: `Bearer ${token}` } },
+  );
+  assertEquals(response.status, 200, await response.text());
+  const edu = await Promise.race([
+    peers.presence.promise,
+    new Promise<never>((_, reject) => {
+      AbortSignal.timeout(10_000).addEventListener(
+        'abort',
+        () => reject(new Error('no m.presence')),
+      );
+    }),
+  ]);
+  const log = (await restoreLogIdentity(runtime.server))!;
+  assert(edu.path.startsWith(`/_matrix/federation/v1/send/restore-${log.id}-`));
+  const push = edu.content.push as Record<string, unknown>[];
+  assertEquals(push.length, 1);
+  assertEquals(push[0].user_id, user);
+  assertEquals(push[0].presence, 'unavailable');
+  assertEquals(push[0].currently_active, false);
+  assert(!Object.hasOwn(push[0], 'status_msg'));
+  assertEquals(await restoredReplayEntries(runtime.server), entries);
 }
 
 Deno.test(
@@ -7096,6 +7136,13 @@ async function assertLocalArchiveHistory(
         await assertFreshLocalTyping(
           `http://127.0.0.1:${port}`,
           roomId,
+          '@alice:' + target.config.server.name,
+          token,
+          facade.runtime,
+          peers,
+        );
+        await assertFreshLocalPresence(
+          `http://127.0.0.1:${port}`,
           '@alice:' + target.config.server.name,
           token,
           facade.runtime,
