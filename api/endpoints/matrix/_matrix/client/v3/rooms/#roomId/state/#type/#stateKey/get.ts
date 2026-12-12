@@ -1,4 +1,4 @@
-import { readStateKey } from '#engine/client/state.ts';
+import { readStateKey, type StateView } from '#engine/client/state.ts';
 
 export default async function (
   request: import('@pathfinder/pathfinder').PathfinderRequest,
@@ -10,5 +10,6 @@ export default async function (
     request.params.type as string,
     request.params.stateKey as string,
     request.query.get('format'),
+    (context.app as { stateView?: StateView }).stateView,
   );
 }

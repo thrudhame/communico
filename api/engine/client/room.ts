@@ -60,8 +60,16 @@ export async function versionOf(room: Room): Promise<string> {
   });
 }
 
-export async function readPositionFor(userId: string, roomId: string) {
-  const m = await membershipOf(theApp().server, roomId, userId);
+export async function readPositionFor(
+  userId: string,
+  roomId: string,
+  view?: {
+    room: import('#engine/room/index.ts').RoomRead;
+    server: Parameters<typeof membershipOf>[0];
+  },
+) {
+  const server = view?.server ?? theApp().server;
+  const m = await membershipOf(server, roomId, userId);
   if (m === null || m.membership === 'knock') {
     throw new MatrixError(403, 'M_FORBIDDEN', 'not a member of ' + roomId);
   }
@@ -70,7 +78,10 @@ export async function readPositionFor(userId: string, roomId: string) {
   }
   return m.membership === 'join'
     ? null
-    : (await admitState(await requireRoom(roomId), { userId, ceiling: m.seq }))
+    : (await admitState(view?.room ?? await requireRoom(roomId), {
+      userId,
+      ceiling: m.seq,
+    }, server))
       .seq;
 }
 

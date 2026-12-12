@@ -5,6 +5,7 @@
 // data operation exposed inside it under its module's short name. The
 // store must have been opened with the tenant schema provider (R14).
 import type { Store } from '#engine/store/index.ts';
+import type { CapturedOwner } from '#engine/store/inspect.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { syncStreamHeads } from '#engine/tenant/streams.ts';
 import type { Signer } from '#engine/room/signer.ts';
@@ -1185,6 +1186,19 @@ function bind(
 }
 
 export type TenantTx = ReturnType<typeof bind>;
+
+export type TenantRead = Pick<Tenant, 'serverName' | 'tx'>;
+
+export function capturedTenant(
+  serverName: string,
+  owner: CapturedOwner,
+): TenantRead {
+  return {
+    serverName,
+    tx: (fn) =>
+      owner.readOnly((conn) => fn(bind(conn, serverName, () => {}, () => {}))),
+  };
+}
 
 /** Explicit provisioning uses an already-authorized local signer. It neither
  * generates nor replaces identity, and never accepts a key from a remote row

@@ -121,7 +121,7 @@ export async function transactionForEvent(
 /** Resolve one sending-device generation for the renderer's whole event batch.
  * A deleted/replaced device never discloses the old generation's receipts. */
 export async function transactionsForDeviceEvents(
-  tenant: Tenant,
+  tenant: import('./index.ts').TenantRead,
   localpart: string,
   deviceId: string,
   roomId: string,

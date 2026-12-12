@@ -1,8 +1,14 @@
 import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { join } from '@std/path';
 import { createBackup } from '#engine/backup/bundle.ts';
-import { prepareFacadeLogRestore } from '#engine/backup/facade-archive.ts';
+import {
+  prepareFacadeLogRestore,
+  restoreArchivePaths,
+} from '#engine/backup/facade-archive.ts';
 import { createHash } from 'node:crypto';
+import { startFacade } from '#root/api/facade.ts';
+import { ServerLifetime } from '#root/api/server-lifetime.ts';
+import { issueToken } from '#engine/tenant/auth.ts';
 import {
   bindReplacementArchive,
   readBoundArchiveOwner,
@@ -172,6 +178,7 @@ import { roomSchema } from '#engine/room/schema.ts';
 import { verifySnapshot } from '#engine/room/snapshot.ts';
 import { stageSnapshotEvidence } from '#engine/room/snapshot-install.ts';
 import { project } from '#engine/server/project.ts';
+import { membershipOf } from '#engine/server/read.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import {
   completeBatch,
@@ -6539,7 +6546,107 @@ Deno.test(
   archiveIntake,
 );
 
+Deno.test('restore log: the read cut is independent of replay ownership', function archivePathsForLocalMode() {
+  const server = 'store/server/data.db';
+  const room = 'store/rooms/room/data.db';
+  const media = 'media/original';
+  assertEquals(
+    restoreArchivePaths(
+      {
+        databases: [{ path: server }, { path: room }],
+        media: [{ path: media }],
+      },
+      'current',
+      [
+        { locator: { archive: 'current', files: [server] } },
+        { locator: { archive: 'previous', files: [server, room] } },
+      ],
+    ),
+    new Map([
+      ['current', new Set(['manifest.json', server, room, media])],
+      ['previous', new Set(['manifest.json', server, room])],
+    ]),
+  );
+});
+
 async function archiveIntake(t: Deno.TestContext) {
+  await exerciseArchiveIntake(t);
+}
+
+Deno.test(
+  'restore log: a restored client reads archived history before enrollment',
+  async function localArchiveHistory(t) {
+    await exerciseArchiveIntake(t, true);
+  },
+);
+
+async function assertLocalArchiveHistory(
+  target: LoadedConfig,
+  roomId: string,
+  token: string,
+  outsiderToken: string,
+) {
+  const tls = await facadeTls();
+  const prior = loadedConfig();
+  const lifetime = new ServerLifetime();
+  const serve = Deno.serve;
+  let port: number | undefined;
+  let facade: Awaited<ReturnType<typeof startFacade>> | undefined;
+  try {
+    setConfigForTests({
+      ...target.config,
+      server: { ...target.config.server, port: 0 },
+      admin: { ...target.config.admin, socket: join(tls.dir, 'a.sock') },
+      facade: {
+        ...target.config.facade,
+        phase: 'f2',
+        url: 'https://127.0.0.1:0',
+        linkport: 0,
+        linkcert: join(tls.dir, 'facade.crt'),
+        linkkey: join(tls.dir, 'facade.key'),
+        linkcacerts: [join(tls.dir, 'ca.crt')],
+      },
+    });
+    Deno.serve = new Proxy(serve, {
+      apply(serve, self, args) {
+        const server = Reflect.apply(serve, self, args) as Deno.HttpServer;
+        if (server.addr.transport === 'tcp') port = server.addr.port;
+        return server;
+      },
+    });
+    facade = await startFacade(lifetime, (error) => {
+      throw error;
+    });
+    assert(port, 'the restored facade serves Matrix clients before enrollment');
+    const url = `http://127.0.0.1:${port}/_matrix/client/v3/rooms/${
+      encodeURIComponent(roomId)
+    }/state/m.room.name`;
+    const response = await fetch(url, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assertEquals(response.status, 200, await response.clone().text());
+    assertEquals(await response.json(), { name: 'Original room on home' });
+    const outsider = await fetch(url, {
+      headers: { authorization: `Bearer ${outsiderToken}` },
+    });
+    assertEquals(outsider.status, 403, await outsider.clone().text());
+    assertEquals((await outsider.json()).errcode, 'M_FORBIDDEN');
+    const anonymous = await fetch(url);
+    assertEquals(anonymous.status, 401, await anonymous.clone().text());
+    assertEquals((await anonymous.json()).errcode, 'M_MISSING_TOKEN');
+  } finally {
+    Deno.serve = serve;
+    try {
+      lifetime.abort();
+      await facade?.close();
+    } finally {
+      setConfigForTests(prior.config);
+      await tls.close();
+    }
+  }
+}
+
+async function exerciseArchiveIntake(t: Deno.TestContext, localRead = false) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const base = loadedConfig();
   const serverName = 'restore-log.test';
@@ -6595,6 +6702,8 @@ async function archiveIntake(t: Deno.TestContext) {
     );
   }
   let ownRoom: string;
+  let historyRoom: string;
+  let archivedTokens: { member: string; outsider: string } | undefined;
   let oldPairing: string;
   try {
     const home = await openStore({
@@ -6640,11 +6749,32 @@ async function archiveIntake(t: Deno.TestContext) {
           { creator, preset: 'private_chat' },
           facadeTenant.signer(),
         )).roomId;
-        await createRoom(
+        historyRoom = (await createRoom(
           edge,
-          { creator, preset: 'private_chat' },
+          { creator, preset: 'private_chat', name: 'Original room on home' },
           homeTenant.signer(),
-        );
+        )).roomId;
+        if (localRead) {
+          await facadeTenant.tx(async (tx) => {
+            await tx.users.insert('alice', 'Alice');
+            await tx.users.insert('carol', 'Carol');
+          });
+          archivedTokens = {
+            member: await issueToken(facadeTenant, 'alice', 'LOCAL'),
+            outsider: await issueToken(facadeTenant, 'carol', 'LOCAL'),
+          };
+          await project(edge, historyRoom);
+          const server = await edge.server();
+          assertEquals(
+            (await membershipOf(server, historyRoom, creator))?.membership,
+            'join',
+            'the archive must contain projected membership for the reader',
+          );
+          assertEquals(
+            await membershipOf(server, historyRoom, '@carol:' + serverName),
+            null,
+          );
+        }
         await createBackup(edge, bundle, settings);
       } finally {
         await edge.close();
@@ -6662,6 +6792,15 @@ async function archiveIntake(t: Deno.TestContext) {
       },
     };
     const { report } = await prepareFacadeLogRestore(bundle, target);
+    if (localRead) {
+      await assertLocalArchiveHistory(
+        target,
+        historyRoom,
+        archivedTokens!.member,
+        archivedTokens!.outsider,
+      );
+      return;
+    }
     const restored = await openStore(target.config.store, { schemas });
     const secondBundle = join(root, 'second-backup');
     const mismatchedBundle = join(root, 'mismatched-backup');
@@ -6701,8 +6840,10 @@ async function archiveIntake(t: Deno.TestContext) {
       const [firstEntry] = entries;
       assertEquals(
         inventory.map((file) => file.path).sort(),
-        [firstEntry.locator.owner, 'store/server/data.db', 'manifest.json']
-          .sort(),
+        [
+          'manifest.json',
+          ...(await readManifest(bundle)).databases.map((file) => file.path),
+        ].sort(),
       );
       const archiveRoot = restoreArchiveRoot(restored.directory);
       assertEquals((await Deno.stat(archiveRoot)).mode! & 0o777, 0o500);

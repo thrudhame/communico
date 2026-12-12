@@ -2,8 +2,8 @@
 // PDUs stay immutable; previous content comes from the event's BEFORE ref.
 import { redact } from '#engine/eventid.ts';
 import type { Pdu } from '#engine/pdu.ts';
-import type { Room } from '#engine/room/index.ts';
-import type { Tenant } from '#engine/tenant/index.ts';
+import type { RoomRead as Room } from '#engine/room/index.ts';
+import type { TenantRead } from '#engine/tenant/index.ts';
 import { transactionsForDeviceEvents } from '#engine/tenant/txns.ts';
 import { localpartOf } from '#engine/ids.ts';
 import { redactionsOf } from '#engine/server/read.ts';
@@ -23,7 +23,7 @@ export type Viewer = {
   userId: string;
   deviceId: string | null;
   membership?: string;
-  tenant: Tenant;
+  tenant: TenantRead;
 };
 
 function clientShape(

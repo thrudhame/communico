@@ -10,7 +10,8 @@ import { operationHandler } from './admin/handler.ts';
 import { startAdminHandler } from './admin/socket.ts';
 import type { ServerLifetime } from './server-lifetime.ts';
 import { config, configuredTlsProfile } from '#engine/config.ts';
-import { appPort } from '#engine/config.ts';
+import { appPort, serverName } from '#engine/config.ts';
+import { openLocalView } from '#engine/facade/local-view.ts';
 import { closeApp, openReplicaApp, prepareAppRecovery } from '#engine/app.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
@@ -40,6 +41,7 @@ export async function startFacade(
   let link: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
   let managed: Awaited<ReturnType<typeof startFacadeTls>> | undefined;
   let matrixHandler: Deno.ServeHandler<Deno.NetAddr> | undefined;
+  let localView: Awaited<ReturnType<typeof openLocalView>>;
   const servers: Deno.HttpServer[] = [];
   let composed = false;
   let appBound = false;
@@ -47,8 +49,18 @@ export async function startFacade(
   let compositionFailed = false;
   const status = async () => {
     const state = await runtime.status();
-    return { ...state, matrix: composed && state.enrolled };
+    return {
+      ...state,
+      matrix: localView !== undefined || composed && state.enrolled,
+    };
   };
+  function mountMatrix() {
+    servers.push(Deno.serve({
+      port: appPort(),
+      ...(profile && { hostname: '127.0.0.1' }),
+      signal: lifetime.controller.signal,
+    }, lifetime.wrap('cs', (request, info) => matrixHandler!(request, info))));
+  }
   const compose = (coldStart = false) =>
     composing ??= (async () => {
       if (composed) return;
@@ -152,16 +164,10 @@ export async function startFacade(
           throw error;
         }
       });
-      servers.push(
-        Deno.serve(
-          {
-            port: appPort(),
-            ...(profile && { hostname: '127.0.0.1' }),
-            signal: lifetime.controller.signal,
-          },
-          lifetime.wrap('cs', handle),
-        ),
-      );
+      if (!matrixHandler) {
+        matrixHandler = handle;
+        mountMatrix();
+      }
       if (!profile && config().federation.enabled) {
         const { port, cert, key } = config().federation;
         servers.push(
@@ -192,6 +198,34 @@ export async function startFacade(
     });
   try {
     await compose(true);
+    if (!matrixHandler) {
+      localView = await openLocalView(
+        config().store,
+        runtime.server,
+        serverName(),
+      );
+      if (localView) {
+        const matrix = await pathfinder({
+          roots: ['api/endpoints/matrix/'],
+          app: localView.app,
+        });
+        matrixHandler = (request, info) => {
+          const path = new URL(request.url).pathname;
+          if (
+            request.method === 'GET' &&
+            /^\/_matrix\/client\/v3\/rooms\/[^/]+\/state\/[^/]+(?:\/[^/]+)?$/
+              .test(path)
+          ) {
+            return matrix(request, info);
+          }
+          return Response.json({
+            errcode: 'M_UNAVAILABLE',
+            error: 'not available during local restore',
+          }, { status: 503 });
+        };
+        mountMatrix();
+      }
+    }
     if (profile) {
       managed = await startFacadeTls(
         runtime,
@@ -251,6 +285,7 @@ export async function startFacade(
             link!.close(),
             ...servers.map((server) => server.shutdown()),
           ]);
+          await localView?.close();
           await runtime.close();
           if (appBound) await closeApp();
         })();
@@ -262,6 +297,7 @@ export async function startFacade(
       link?.close(),
       ...servers.map((server) => server.shutdown()),
     ]);
+    await localView?.close();
     await runtime.close();
     if (appBound) await closeApp();
     throw error;

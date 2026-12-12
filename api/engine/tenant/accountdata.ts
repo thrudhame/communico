@@ -622,7 +622,7 @@ export async function putAccountData(
 
 /** The stored content object, or null when unset. */
 export async function getAccountData(
-  tenant: Tenant,
+  tenant: import('./index.ts').TenantRead,
   localpart: string,
   roomId: string,
   type: string,

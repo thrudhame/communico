@@ -3,12 +3,19 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import { stateFormat } from './state-request.ts';
 import { readPositionFor, requireRoom, type StateRow } from './room.ts';
 import { renderStateEvents } from './render.ts';
+import type { RoomRead } from '#engine/room/index.ts';
+import type { TenantRead } from '#engine/tenant/index.ts';
 import {
   admitState,
   type StateAdmission,
   type StatePoint,
 } from './state-admission.ts';
 export { writeStateKey } from './write.ts';
+
+export type StateView = {
+  requireRoom(roomId: string): Promise<RoomRead>;
+  tenant: TenantRead;
+};
 
 export async function clientEventsForRows(
   roomId: string,
@@ -48,14 +55,16 @@ export async function readStateKey(
   type: string,
   stateKey: string,
   format: string | null,
+  view?: StateView,
 ): Promise<unknown> {
   const selectedFormat = stateFormat(format);
-  await requireRoom(roomId);
-  const at = await readPositionFor(userId, roomId);
-  const admission = await admitState(await requireRoom(roomId), {
+  const room = await (view?.requireRoom ?? requireRoom)(roomId);
+  const server = await room.store.server();
+  const at = await readPositionFor(userId, roomId, { room, server });
+  const admission = await admitState(room, {
     userId,
     ...(at === null ? {} : { point: { seq: at } }),
-  });
+  }, server);
   const row = admission.rows.find((r) =>
     r.type === type && r.stateKey === stateKey
   );
@@ -66,8 +75,12 @@ export async function readStateKey(
       'state key not found: ' + type + '/' + stateKey,
     );
   }
-  const event =
-    (await clientEventsForRows(roomId, [row], userId, { admission }))[0];
+  const event = (await renderStateEvents(
+    room,
+    [row.eventId],
+    { userId, deviceId: null, tenant: view?.tenant ?? theApp().tenant },
+    { admission },
+  )).get(row.eventId);
   if (event === undefined) {
     throw new MatrixError(404, 'M_NOT_FOUND', 'state key not visible');
   }

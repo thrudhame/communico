@@ -22,7 +22,7 @@ import {
 } from '#engine/store/restore-archive.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { auditSnapshot } from './audit.ts';
-import { describePayload } from './manifest.ts';
+import { describePayload, type Manifest } from './manifest.ts';
 import { type RestoreReport, writeRestoreReport } from './report.ts';
 import {
   type RestoreBundle,
@@ -111,26 +111,26 @@ export async function prepareFacadeLogRestore(
           string,
           { archive: string; path: string; size: number; sha256: string }
         >();
-        for (const { locator } of entries) {
-          for (const path of [...locator.files, ARCHIVE_MANIFEST]) {
-            const key = JSON.stringify([locator.archive, path]);
-            if (retained.has(key)) continue;
-            const file = byArchive.get(locator.archive)?.get(path);
+        for (
+          const [archive, paths] of restoreArchivePaths(
+            manifest,
+            archiveDigest,
+            entries,
+          )
+        ) {
+          for (const path of paths) {
+            const file = byArchive.get(archive)?.get(path);
             if (!file) {
               throw new Error(
                 'restore entry references a missing archive payload',
               );
             }
             const digest = archiveBlobName(file.sha256);
-            const input = locator.archive !== archiveDigest
+            const input = archive !== archiveDigest
               ? join(unpack, 'archive', digest)
               : join(path === ARCHIVE_MANIFEST ? source.root : unpack, path);
-            await stageArchiveBlob(
-              input,
-              join(target.archive!, digest),
-              file,
-            );
-            retained.set(key, { ...file, archive: locator.archive });
+            await stageArchiveBlob(input, join(target.archive!, digest), file);
+            retained.set(JSON.stringify([archive, path]), { ...file, archive });
           }
         }
         const store = await openStore({ ...config.store, dir: target.store }, {
@@ -201,6 +201,36 @@ export async function prepareFacadeLogRestore(
       return { path, media, report };
     },
   );
+}
+
+/** Preserve the complete verified read cut, separately from replay eligibility.
+ * Config and other deployment artifacts are not part of the runtime view. */
+export function restoreArchivePaths(
+  manifest: {
+    readonly [K in 'databases' | 'media']: readonly Pick<
+      Manifest[K][number],
+      'path'
+    >[];
+  },
+  archive: string,
+  entries: readonly {
+    locator: { archive: string; files: readonly string[] };
+  }[],
+): ReadonlyMap<string, ReadonlySet<string>> {
+  const paths = new Map([[
+    archive,
+    new Set([
+      ARCHIVE_MANIFEST,
+      ...manifest.databases.map((file) => file.path),
+      ...manifest.media.map((file) => file.path),
+    ]),
+  ]]);
+  for (const { locator } of entries) {
+    let group = paths.get(locator.archive);
+    if (!group) paths.set(locator.archive, group = new Set([ARCHIVE_MANIFEST]));
+    for (const path of locator.files) group.add(path);
+  }
+  return paths;
 }
 
 /** Verify both archive consumers against the same physical identities, schema,

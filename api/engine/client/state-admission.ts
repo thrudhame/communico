@@ -2,7 +2,7 @@
 // Authorized snapshots include old/imported keys; unadmitted snapshots fall
 // back to event visibility, never to "there is a membership row".
 import { theApp } from '#engine/app.ts';
-import type { Room } from '#engine/room/index.ts';
+import type { RoomRead } from '#engine/room/index.ts';
 import { membershipOf } from '#engine/server/read.ts';
 import { eventStreamMax } from '#engine/server/stream.ts';
 import { canSeeEventAt } from './visibility.ts';
@@ -30,7 +30,7 @@ const discoveryTypes = new Set([
 ]);
 
 export async function admitState(
-  room: Room,
+  room: RoomRead,
   input: {
     userId: string | null;
     point?: StatePoint;
@@ -39,6 +39,7 @@ export async function admitState(
     discovery?: boolean;
     keys?: readonly (readonly [string, string])[];
   },
+  server: Parameters<typeof membershipOf>[0] = theApp().server,
 ): Promise<StateAdmission> {
   const events = new Set<string>();
   const grant: StateAdmission = {
@@ -49,30 +50,29 @@ export async function admitState(
     seq: 0,
   };
   if (input.userId === null && !input.discovery) return grant;
-  const app = theApp();
   const member = input.userId === null
     ? null
-    : await membershipOf(app.server, room.id, input.userId);
+    : await membershipOf(server, room.id, input.userId);
   if (!input.discovery && member?.forgotten) return grant;
-  let ceiling = input.ceiling ?? await eventStreamMax(app.server);
+  let ceiling = input.ceiling ?? await eventStreamMax(server);
   if (!input.discovery && member !== null && member.membership !== 'join') {
     ceiling = Math.min(ceiling, member.seq);
   }
   grant.seq = ceiling;
-  const cut = await app.server.query(
+  const cut = await server.query(
     'SELECT pos,stay FROM feed WHERE room=? AND seq<=? ORDER BY seq DESC LIMIT 1',
     [room.id, ceiling],
   );
   const point = input.point ?? { seq: ceiling };
   const selected = 'seq' in point
-    ? await app.server.query(
+    ? await server.query(
       'SELECT pos,stay FROM feed WHERE room=? AND seq<=? ORDER BY seq DESC LIMIT 1',
       [room.id, Math.min(point.seq, ceiling)],
     )
     : [];
   const event = 'eventId' in point ? point.eventId : null;
   if (event !== null) {
-    const live = await app.server.query(
+    const live = await server.query(
       'SELECT seq FROM feed WHERE room=? AND event=?',
       [room.id, event],
     );
@@ -90,7 +90,7 @@ export async function admitState(
   const boundary = participation?.departure;
   const departed = boundary === undefined || boundary === null
     ? []
-    : await app.server.query(
+    : await server.query(
       'SELECT seq FROM feed WHERE room=? AND pos<=? ORDER BY pos DESC LIMIT 1',
       [room.id, boundary.pos],
     );

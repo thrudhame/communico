@@ -6,6 +6,7 @@ import type { Store } from '#engine/store/index.ts';
 import type { ErasureCut } from '#engine/room/state.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
+import type { CapturedOwner } from '#engine/store/inspect.ts';
 import * as changes from '#engine/room/changes.ts';
 import * as events from '#engine/room/events.ts';
 import { type EdgeOverlay, roomEdges } from '#engine/room/edges.ts';
@@ -315,13 +316,35 @@ function bind(
 
 export type RoomTx = ReturnType<typeof bind>;
 
-export type Room = {
+export type RoomRead = {
+  readonly id: string;
+  readonly store: {
+    server(): Promise<Pick<Database, 'query' | 'tx'>>;
+    tenants(): Promise<string[]>;
+    tenant(id: string): Promise<Pick<Database, 'tx'>>;
+  };
+  tx<T>(fn: (room: RoomTx) => Promise<T>): Promise<T>;
+};
+
+export type Room = Omit<RoomRead, 'store'> & {
   readonly id: string;
   // The opening store — the server stage's projection hook reaches the
   // server file through it (room/hooks.ts).
   readonly store: Store;
-  tx<T>(fn: (room: RoomTx) => Promise<T>): Promise<T>;
 };
+
+/** Captured room truth runs the same readers in a native read-only attempt. */
+export function capturedRoom(
+  store: RoomRead['store'],
+  roomId: string,
+  owner: CapturedOwner,
+): RoomRead {
+  return {
+    id: roomId,
+    store,
+    tx: (fn) => roomTransaction(store, roomId, fn, owner.readOnly),
+  };
+}
 
 // Initialization runs in one transaction in the store's unpublished file.
 // Only the receipt escapes; ordinary room handles open after publication.
@@ -344,7 +367,7 @@ export function initializeRoom<T>(
 // One attempt owner for normal files and unpublished initialization. The
 // runner resolves only after its transaction/publication boundary succeeds.
 async function roomTransaction<T>(
-  store: Store,
+  store: object,
   roomId: string,
   fn: (tx: RoomTx) => Promise<T>,
   run: <R>(body: (conn: Conn) => Promise<R>) => Promise<R>,

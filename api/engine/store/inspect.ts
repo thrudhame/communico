@@ -12,12 +12,18 @@ import { checkId, keyFor } from './layout.ts';
 
 export type CapturedFile = SnapshotFile & { schemaVersion: number };
 export type CapturedQuery = Pick<Conn, 'query'>;
+export type CapturedOwner = CapturedQuery & {
+  readOnly<T>(fn: (conn: Conn) => Promise<T>): Promise<T>;
+};
 export type CapturedStore = {
   readonly files: readonly CapturedFile[];
   read<T>(
     file: CapturedFile,
     fn: (db: CapturedQuery) => Promise<T>,
   ): Promise<T>;
+};
+type CapturedReadStore = CapturedStore & {
+  owner(file: CapturedFile): CapturedOwner;
 };
 
 async function canonicalDirectory(path: string): Promise<string> {
@@ -36,7 +42,7 @@ export async function inspectSnapshot<T>(
   files: readonly SnapshotFile[],
   workspace: string,
   schemas: StoreSchemas,
-  inspect: (snapshot: CapturedStore) => Promise<T>,
+  inspect: (snapshot: CapturedReadStore) => Promise<T>,
 ): Promise<T> {
   root = await canonicalDirectory(root);
   workspace = await canonicalDirectory(workspace);
@@ -96,35 +102,46 @@ export async function inspectSnapshot<T>(
     if (captured.filter((f) => f.kind === 'server').length !== 1) {
       throw new Error('captured store: server inventory mismatch');
     }
-    const snapshot: CapturedStore = {
+    const readOnly = function readOnly<R>(
+      file: CapturedFile,
+      fn: (conn: Conn) => Promise<R>,
+    ): Promise<R> {
+      if (closed) {
+        return Promise.reject(new Error('captured store is closed'));
+      }
+      if (!captured.includes(file)) {
+        return Promise.reject(new Error('captured store: unknown file'));
+      }
+      const task = (async () => {
+        const db = await Db.open(
+          ffi,
+          join(scratch, file.path),
+          config.checkpointlogbytes,
+        );
+        try {
+          return await db.tx(fn, { mode: 'deferred', readOnly: true });
+        } finally {
+          await db.close();
+        }
+      })();
+      active.add(task);
+      return task.finally(() => active.delete(task));
+    };
+    const owner = function owner(file: CapturedFile): CapturedOwner {
+      return {
+        readOnly: (fn) => readOnly(file, fn),
+        query: (sql, values) =>
+          readOnly(file, (conn) => conn.query(sql, values)),
+      };
+    };
+    const snapshot: CapturedReadStore = {
       files: Object.freeze(captured),
-      read<R>(
-        file: CapturedFile,
-        fn: (db: CapturedQuery) => Promise<R>,
-      ): Promise<R> {
-        if (closed) {
-          return Promise.reject(new Error('captured store is closed'));
-        }
-        if (!captured.includes(file)) {
-          return Promise.reject(new Error('captured store: unknown file'));
-        }
-        const task = (async () => {
-          const db = await Db.open(
-            ffi,
-            join(scratch, file.path),
-            config.checkpointlogbytes,
-          );
-          try {
-            return await db.tx(
-              (conn) => fn({ query: (sql, values) => conn.query(sql, values) }),
-              { mode: 'deferred', readOnly: true },
-            );
-          } finally {
-            await db.close();
-          }
-        })();
-        active.add(task);
-        return task.finally(() => active.delete(task));
+      owner,
+      read(file, fn) {
+        return readOnly(
+          file,
+          (conn) => fn({ query: (sql, values) => conn.query(sql, values) }),
+        );
       },
     };
     return await inspect(snapshot);

@@ -20,7 +20,7 @@ export async function redactionOf(
 
 /** One projection snapshot for a renderer's selected event/previous-content IDs. */
 export async function redactionsOf(
-  db: Db,
+  db: Pick<Db, 'tx'>,
   roomId: string,
   eventIds: readonly string[],
 ): Promise<Map<string, string>> {
@@ -223,7 +223,7 @@ export async function slidingListSnapshot(
 // The user's membership in one room (the old membershipOf), null when
 // there is no row (the reads default that to 'leave', MSC4115).
 export async function membershipOf(
-  db: Db,
+  db: Pick<Db, 'query'>,
   roomId: string,
   userId: string,
   access: ForgetAccess = 'read',
@@ -333,7 +333,7 @@ export async function relationsOf(
 /** Capture direct candidates for a whole render batch, with the same structural
  * admission as the paginated relation reader. No result-size truncation. */
 export async function relationsForEvents(
-  db: Db,
+  db: Pick<Db, 'tx'>,
   roomId: string,
   eventIds: readonly string[],
   relTypes: readonly string[],
@@ -367,7 +367,7 @@ export async function relationsForEvents(
   });
 }
 
-export async function threadRootsOf(db: Db, roomId: string) {
+export async function threadRootsOf(db: Pick<Db, 'query'>, roomId: string) {
   const rows = await db.query(
     `SELECT DISTINCT r.relates_to FROM relations r ${RELATION_ELIGIBILITY} AND r.room=? AND r.rel_type='m.thread'`,
     [roomId],
