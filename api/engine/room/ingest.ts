@@ -625,6 +625,36 @@ type IngestOptions = {
 
 /** Check a newly built local event against the room cut, without acquiring a
  * writer or minting a completion receipt. The consumer owns its commit. */
+export async function eventDeliveryDestinations(
+  tx: RoomTx,
+  before: ReadonlyMap<string, string>,
+  pdu: Pdu,
+  eventId: string,
+  self: string,
+  origin?: string,
+) {
+  const stateKey = pdu.state_key ?? null;
+  const after = new Map(before);
+  if (stateKey !== null) after.set(String(pdu.type) + '\0' + stateKey, eventId);
+  const destinations = new Set<string>();
+  for (const map of [before, after]) {
+    for (const [key, id] of map) {
+      if (!key.startsWith('m.room.member\0')) continue;
+      const bytes = id === eventId
+        ? JSON.stringify(pdu)
+        : (await tx.events.get(id))?.pdu;
+      if (bytes === undefined || membershipOfPdu(bytes) !== 'join') continue;
+      destinations.add(domainOf(key.slice('m.room.member\0'.length)));
+    }
+  }
+  if (pdu.type === 'm.room.member' && stateKey !== null) {
+    destinations.add(domainOf(stateKey));
+  }
+  destinations.delete(self);
+  if (origin !== undefined) destinations.delete(origin);
+  return [...destinations].sort();
+}
+
 export async function evaluateLocalEvent(
   tx: RoomTx,
   roomId: string,
@@ -1231,26 +1261,15 @@ async function storeGroundedIngest(
     standing === 'accepted' &&
     (remote === null || remote.residentMembership === true)
   ) {
-    const afterMap = new Map(before);
-    if (stateKey !== null) {
-      afterMap.set(String(pdu.type) + '\0' + stateKey, eventId);
-    }
-    const destinations = new Set<string>();
-    for (const map of [before, afterMap]) {
-      for (const [key, id] of map) {
-        if (!key.startsWith('m.room.member\0')) continue;
-        const row = await tx.events.get(id);
-        if (row === null || membershipOfPdu(row.pdu) !== 'join') continue;
-        destinations.add(domainOf(key.slice('m.room.member\0'.length)));
-      }
-    }
-    if (pdu.type === 'm.room.member' && stateKey !== null) {
-      destinations.add(domainOf(stateKey));
-    }
-    destinations.delete(self);
-    if (remote !== null) destinations.delete(remote.origin);
     await tx.changes.append('delivery', eventId, {
-      destinations: [...destinations].sort(),
+      destinations: await eventDeliveryDestinations(
+        tx,
+        before,
+        pdu,
+        eventId,
+        self,
+        remote?.origin,
+      ),
     });
   }
 

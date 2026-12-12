@@ -1,4 +1,5 @@
 import { assertEquals, assertRejects } from '@std/assert';
+import { restoreTransactionId } from '#engine/facade/local-view.ts';
 import {
   allowLocalRestoreEntries,
   appendLocalRoomEvent,
@@ -12,6 +13,17 @@ import {
 } from '#engine/facade/restore-log.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import { openStore } from '#engine/store/index.ts';
+
+Deno.test('restore transaction IDs have a log-bound namespace', function restoreTransactionNamespace() {
+  assertEquals(
+    /^restore-log-one-[0-9a-f-]{36}$/.test(restoreTransactionId('log-one')),
+    true,
+  );
+  assertEquals(
+    /^restore-log-two-[0-9a-f-]{36}$/.test(restoreTransactionId('log-two')),
+    true,
+  );
+});
 
 Deno.test('local restore log retains the archive, gates the durable append and preserves the local suffix', async function appendLocalSuffix() {
   const dir = await Deno.makeTempDir({ prefix: 'facade-local-log-' });

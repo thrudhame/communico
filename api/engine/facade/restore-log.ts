@@ -223,6 +223,26 @@ export async function restoredReplayEntries(
   });
 }
 
+export async function readLocalRoomPdu(
+  db: CapturedQuery,
+  logId: string,
+  roomId: string,
+  eventId: string,
+) {
+  const [row] = await db.query(
+    "SELECT * FROM facade_restore_entries WHERE id=? AND provenance='local' AND family='room'",
+    [`room:${roomId}:${eventId}`],
+  );
+  const entry = row && decodeRestoreEntry(row);
+  if (
+    !entry || entry.provenance !== 'local' || entry.room.logId !== logId ||
+    entry.resource !== roomId || entry.room.pdu.event_id !== eventId
+  ) {
+    throw new Error('missing local publication PDU');
+  }
+  return entry.room.pdu;
+}
+
 /** Hold a stable log head. Serving callers pass their held server transaction
  * and select only local room entries after their last folded ordinal. The
  * archive prefix advances the cursor but need not be loaded for that view. */
@@ -307,7 +327,7 @@ export async function appendLocalRoomEvent(
   eventId: string,
   event: Omit<LocalRoomFact, 'logId'>,
   admit: CommitCheck,
-): Promise<void> {
+): Promise<number> {
   const held = await restoreLogIdentity(conn);
   if (
     held?.id !== identity.id || held.archiveDigest !== identity.archiveDigest ||
@@ -332,9 +352,9 @@ export async function appendLocalRoomEvent(
     room: { ...event, logId: identity.id },
   };
   conn.admit(admit);
-  await conn.execute(
+  const [row] = await conn.query(
     `INSERT INTO facade_restore_entries(id,family,resource,locator_json,provenance,digest,dependencies_json)
-     VALUES(?,?,?,?,'local',?,?)`,
+     VALUES(?,?,?,?,'local',?,?) RETURNING ordinal`,
     [
       input.id,
       input.family,
@@ -344,6 +364,7 @@ export async function appendLocalRoomEvent(
       canonicalJson(input.dependencies),
     ],
   );
+  return Number(row.ordinal);
 }
 
 /** An acknowledged final result is immutable, including its owner receipt. */

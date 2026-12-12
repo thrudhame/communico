@@ -96,6 +96,7 @@ export async function startFacade(
       const tenant = await runtime.grantedTenant();
       if (!tenant) return;
       if (!appBound) {
+        await localView?.app.stopSender();
         await openReplicaApp(runtime.store, tenant, {
           rankedDirectoryPage: runtime.rankedDirectoryPage,
           requireReadScope: runtime.requireReadScope,
@@ -219,7 +220,7 @@ export async function startFacade(
     if (!matrixHandler) {
       localView = await openLocalView(
         config().store,
-        runtime.server,
+        runtime.store,
         serverName(),
       );
       if (localView) {

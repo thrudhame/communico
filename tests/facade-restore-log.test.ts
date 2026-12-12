@@ -6596,6 +6596,98 @@ Deno.test('restore log: waits for home', async function waitsForHome(t) {
 });
 
 Deno.test(
+  'restore log: delivers to a clear TLS lane without reusing the lost sender namespace',
+  async function localClearLane(t) {
+    await exerciseArchiveIntake(t, true, true, false, false, true);
+  },
+);
+
+async function restorePeerFixture(self: string) {
+  const received = Promise.withResolvers<
+    { path: string; pdu: Record<string, unknown> }
+  >();
+  const seen = new Set<string>();
+  const clear = await startFakeServer({
+    ourKeyDoc: () => Promise.resolve({ server_name: self, verify_keys: {} }),
+    handlers: function receiveLocalSend(req) {
+      if (!req.path.startsWith('/_matrix/federation/v1/send/')) return null;
+      assert(req.verified);
+      const prior = seen.has(req.path);
+      seen.add(req.path);
+      const { pdus } = req.json() as { pdus: Record<string, unknown>[] };
+      if (!prior && pdus.length) {
+        received.resolve({ path: req.path, pdu: pdus[0] });
+      }
+      return Response.json({ pdus: {} });
+    },
+  });
+  try {
+    const held = await startFakeServer({
+      ourKeyDoc: () => Promise.resolve({ server_name: self, verify_keys: {} }),
+    });
+    return { clear, held, received, seen };
+  } catch (error) {
+    await clear.close();
+    throw error;
+  }
+}
+
+async function assertLocalPeerSend(
+  origin: string,
+  room: string,
+  token: string,
+  local: NonNullable<Parameters<typeof assertLocalArchiveHistory>[4]>,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+  peers: Awaited<ReturnType<typeof restorePeerFixture>>,
+) {
+  const response = await fetch(
+    `${origin}/_matrix/client/v3/rooms/${
+      encodeURIComponent(room)
+    }/send/m.room.message/peer`,
+    {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ msgtype: 'm.text', body: 'fresh at the peer' }),
+    },
+  );
+  const answer = await response.json();
+  assertEquals(response.status, 200, JSON.stringify(answer));
+  const obligations = await runtime.server.query(
+    'SELECT destination FROM outbox WHERE event=?',
+    [answer.event_id],
+  );
+  assertEquals(obligations.map((row) => row.destination), [peers.clear.name]);
+  const signal = AbortSignal.timeout(5000);
+  const event = await Promise.race([
+    peers.received.promise,
+    new Promise<never>((_, reject) =>
+      signal.addEventListener(
+        'abort',
+        () =>
+          reject(new Error('the clear peer did not receive the committed PDU')),
+        { once: true },
+      )
+    ),
+  ]);
+  const log = (await restoreLogIdentity(runtime.server))!;
+  assert(
+    event.path.startsWith(`/_matrix/federation/v1/send/restore-${log.id}-`),
+  );
+  assertEquals(
+    await eventIdFor(event.pdu, local.signing.version),
+    answer.event_id,
+  );
+  assertEquals(event.pdu.content, {
+    msgtype: 'm.text',
+    body: 'fresh at the peer',
+  });
+  assertEquals(peers.seen.size, 2);
+}
+
+Deno.test(
   'restore log: the TLS peer gets only proved reads before enrollment',
   async function localPeerReads(t) {
     await exerciseArchiveIntake(t, true, false, false, true);
@@ -6841,6 +6933,7 @@ async function assertLocalArchiveHistory(
   local?: { bobToken: string; signing: Parameters<typeof assertLocalSend>[6] },
   held?: { userId: string; oldHomePin: string },
   peerReads = false,
+  peers?: Awaited<ReturnType<typeof restorePeerFixture>>,
 ) {
   const tls = await facadeTls();
   const prior = loadedConfig();
@@ -6854,13 +6947,14 @@ async function assertLocalArchiveHistory(
       ...target.config,
       server: { ...target.config.server, port: 0 },
       admin: { ...target.config.admin, socket: join(tls.dir, 'a.sock') },
-      federation: peerReads
+      federation: peerReads || peers
         ? {
           ...target.config.federation,
           enabled: true,
           port: 0,
           cert: join(tls.dir, 'facade.crt'),
           key: join(tls.dir, 'facade.key'),
+          cacerts: ['tests/fixtures/tls/ca.crt'],
         }
         : target.config.federation,
       facade: {
@@ -6924,7 +7018,16 @@ async function assertLocalArchiveHistory(
         held.oldHomePin,
       );
     }
-    if (local !== undefined) {
+    if (peers !== undefined) {
+      await assertLocalPeerSend(
+        `http://127.0.0.1:${port}`,
+        roomId,
+        token,
+        local!,
+        facade.runtime,
+        peers,
+      );
+    } else if (local !== undefined) {
       await assertLocalSend(
         `http://127.0.0.1:${port}/_matrix/client/v3`,
         roomId,
@@ -6940,6 +7043,12 @@ async function assertLocalArchiveHistory(
     try {
       lifetime.abort();
       await facade?.close();
+      if (peers) {
+        assertEquals(
+          peers.held.requests.filter((req) => req.method === 'PUT'),
+          [],
+        );
+      }
     } finally {
       setConfigForTests(prior.config);
       await tls.close();
@@ -6953,6 +7062,7 @@ async function exerciseArchiveIntake(
   localWrite = false,
   held = false,
   peerReads = false,
+  peerSend = false,
 ) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const base = loadedConfig();
@@ -7013,6 +7123,7 @@ async function exerciseArchiveIntake(
   let archivedTokens: { member: string; outsider: string } | undefined;
   let local: Parameters<typeof assertLocalArchiveHistory>[4];
   let oldPairing: string;
+  let peers: Awaited<ReturnType<typeof restorePeerFixture>> | undefined;
   try {
     const home = await openStore({
       ...settings.config.store,
@@ -7093,6 +7204,29 @@ async function exerciseArchiveIntake(
             const bob = '@bob:' + serverName;
             await invite(room, creator, bob, homeTenant.signer());
             await joinRoom(room, bob, homeTenant.signer());
+            if (peerSend) {
+              peers = await restorePeerFixture(serverName);
+              await freezeFixtureCustody(edge, oldPairing, peers.held.name);
+              for (const peer of [peers.clear, peers.held]) {
+                const user = '@remote:' + peer.name;
+                await invite(room, creator, user, homeTenant.signer());
+                await joinRoom(room, user, {
+                  serverName: peer.name,
+                  keyId: peer.keyId,
+                  async sign(bytes) {
+                    return b64encodeStd(
+                      new Uint8Array(
+                        await crypto.subtle.sign(
+                          'Ed25519',
+                          peer.kp.privateKey,
+                          new TextEncoder().encode(bytes),
+                        ),
+                      ),
+                    );
+                  },
+                });
+              }
+            }
             const keys = new FacadeKeys(
               await edge.server(),
               node.signer(),
@@ -7112,6 +7246,7 @@ async function exerciseArchiveIntake(
             assertEquals((await keys.document()).verify_keys[node.keyId], {
               key: node.publicKey,
             });
+            await peers?.clear.trustOurKey(node.keyId, node.publicKey);
             const signing = await room.tx(async function archiveHeads(tx) {
               const stay = (await tx.segments.openStay())!.id;
               return {
@@ -7125,6 +7260,36 @@ async function exerciseArchiveIntake(
           }
           await project(edge, historyRoom);
           const server = await edge.server();
+          if (peers) {
+            const destinations = [peers.clear.name, peers.held.name];
+            // Seed delivered setup work. Only the held peer's distinct
+            // frozen transaction has no verdict in the archive.
+            await server.tx(async function settleFixtureSetup(conn) {
+              await conn.execute(
+                "UPDATE outbox SET state='sent' WHERE room=?",
+                [historyRoom],
+              );
+              await conn.execute(
+                "UPDATE edu_outbox SET state='sent' WHERE destination IN (?,?)",
+                destinations,
+              );
+            });
+            assertEquals(
+              (await membershipOf(
+                server,
+                historyRoom,
+                '@remote:' + peers.clear.name,
+              ))?.membership,
+              'join',
+            );
+            assertEquals(
+              await server.query(
+                "SELECT source,state FROM edu_outbox WHERE destination=? AND state!='sent'",
+                [peers.clear.name],
+              ),
+              [],
+            );
+          }
           assertEquals(
             (await membershipOf(server, historyRoom, creator))?.membership,
             'join',
@@ -7136,6 +7301,23 @@ async function exerciseArchiveIntake(
           );
         }
         await createBackup(edge, bundle, settings);
+        if (peers) {
+          setConfigForTests({
+            federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
+          });
+          resetCaCertsForTests();
+          try {
+            await dispatchBatch(await edge.server(), facadeTenant.signer(), {
+              destination: peers.clear.name,
+              txnId: crypto.randomUUID(),
+              body: encodeEnvelope(serverName, 1, [], []),
+            });
+            assertEquals(peers.seen.size, 1);
+          } finally {
+            setConfigForTests(base.config);
+            resetCaCertsForTests();
+          }
+        }
       } finally {
         await edge.close();
       }
@@ -7163,6 +7345,7 @@ async function exerciseArchiveIntake(
           ? { userId: '@alice:' + serverName, oldHomePin: homePin }
           : undefined,
         peerReads,
+        peers,
       );
       return;
     }
@@ -7551,6 +7734,7 @@ async function exerciseArchiveIntake(
       await repeated.close();
     }
   } finally {
+    if (peers) await Promise.all([peers.clear.close(), peers.held.close()]);
     await unlockFixtureArchiveRoots(root);
     await Deno.remove(root, { recursive: true });
   }

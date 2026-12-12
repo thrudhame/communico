@@ -6,17 +6,22 @@ import type { ClientAuthView } from '#engine/auth-context.ts';
 import type { StateView } from '#engine/client/state.ts';
 import type { sendEvent } from '#engine/client/write.ts';
 import { canonicalJson } from '#engine/canonical.ts';
+import { config as loadedConfig } from '#engine/config.ts';
 import { localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { buildInTx } from '#engine/room/build.ts';
 import {
   assertLocalAnnotation,
   evaluateLocalEvent,
+  eventDeliveryDestinations,
 } from '#engine/room/ingest.ts';
 import { capturedRoom, type RoomRead, roomSchema } from '#engine/room/index.ts';
 import { foldLocalRoom } from '#engine/room/local-cut.ts';
 import { retainedPrejoinDeparture } from '#engine/federation/invites.ts';
+import { dispatchBatch, startSender } from '#engine/federation/sender.ts';
+import { isBlocked } from '#engine/federation/peers.ts';
 import { captureCommittedPresence } from '#engine/server/ephemeral.ts';
+import { enqueueRoomDelivery } from '#engine/server/delivery.ts';
 import {
   type FeedRow,
   membershipOf,
@@ -24,8 +29,7 @@ import {
 } from '#engine/server/read.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { eventStreamMax } from '#engine/server/stream.ts';
-import type { Database } from '#engine/store/db.ts';
-import type { StoreConfig } from '#engine/store/index.ts';
+import type { Store, StoreConfig } from '#engine/store/index.ts';
 import type { CapturedQuery } from '#engine/store/inspect.ts';
 import { inspectSnapshot } from '#engine/store/inspect.ts';
 import { removeOwned } from '#engine/store/files.ts';
@@ -43,10 +47,13 @@ import {
   type SyncInputs,
 } from '#engine/syncfeed.ts';
 import { prepareArchivedSigner } from './control.ts';
+import { archivedHeldDestinations } from './egress-custody.ts';
+import { archivedFacadeBinding } from './pairing.ts';
 import {
   appendLocalRoomEvent,
   loadArchiveFile,
   type LogIdentity,
+  readLocalRoomPdu,
   readRestoreCut,
   restoreLogIdentity,
 } from './restore-log.ts';
@@ -57,22 +64,24 @@ type LocalView = {
   prepareRoomSigner(): Promise<Signer>;
   sendEvent: typeof sendEvent;
   syncFor(input: SyncInputs): Promise<Record<string, unknown>>;
+  stopSender(): Promise<void>;
 };
 
 /** Only the inspection owner opens database files. The app receives scoped
  * readers, never a replica identity, write transaction or archived worker. */
 export async function openLocalView(
   config: StoreConfig,
-  db: Pick<Database, 'query' | 'tx'>,
+  store: Store,
   serverName: string,
 ) {
+  const db = await store.server();
   const identity = await restoreLogIdentity(db);
   if (identity === null) return;
   const ready = Promise.withResolvers<LocalView>();
   const release = Promise.withResolvers<void>();
   const finished = inspectLocalView(
     config,
-    db,
+    store,
     serverName,
     identity,
     ready.resolve,
@@ -91,12 +100,13 @@ export async function openLocalView(
 
 async function inspectLocalView(
   config: StoreConfig,
-  db: Pick<Database, 'query' | 'tx'>,
+  store: Store,
   serverName: string,
   identity: LogIdentity,
   ready: (app: LocalView) => void,
   release: Promise<void>,
 ) {
+  const db = await store.server();
   const archive = identity.archiveDigest;
   const root = restoreArchiveRoot(config.dir);
   const manifest = await loadArchiveFile(
@@ -186,8 +196,41 @@ async function inspectLocalView(
           return prepareArchivedSigner(conn, serverName, identity.oldBinding);
         });
       }
+      const heldDestinations = loadedConfig().federation.enabled
+        ? await server.readOnly(async function readArchivedLanes(conn) {
+          const binding = await archivedFacadeBinding(conn, serverName);
+          if (binding.fingerprint !== identity.oldBinding) {
+            throw new Error('restore egress binding differs');
+          }
+          return await archivedHeldDestinations(
+            conn,
+            binding.grant.body.transcript.body.context.id,
+          );
+        })
+        : null;
+      const sender = heldDestinations === null ? null : startSender({
+        store,
+        signer: { serverName },
+        publication: {
+          order: 'restore',
+          pdu: (room, event) => readLocalRoomPdu(db, identity.id, room, event),
+          transactionId: () => restoreTransactionId(identity.id),
+        },
+        async dispatch(envelope) {
+          if (
+            heldDestinations.has(envelope.destination) ||
+            await isBlocked(archiveServer, envelope.destination)
+          ) {
+            throw unavailable('archived federation lane awaits home');
+          }
+          return await dispatchBatch(db, await prepareRoomSigner(), envelope);
+        },
+      });
       ready({
         prepareRoomSigner,
+        async stopSender() {
+          await sender?.stop();
+        },
         async sendEvent(
           roomId,
           userId,
@@ -216,7 +259,8 @@ async function inspectLocalView(
               generation,
             };
           const endpoint = { kind: 'send', roomId, eventType: type } as const;
-          return await db.tx(async function appendSend(conn) {
+          const queued: string[] = [];
+          const result = await db.tx(async function appendSend(conn) {
             const cut = await readRestoreCut(conn, 'local-room');
             const entries = localRoomEntries(cut, roomId, identity);
             if (device !== undefined) {
@@ -294,28 +338,62 @@ async function inspectLocalView(
                   'event is not authorized at the local room cut',
                 );
               }
-              return { pdu, ...admission };
+              const destinations = heldDestinations === null
+                ? []
+                : await eventDeliveryDestinations(
+                  tx,
+                  admission.before,
+                  pdu,
+                  admission.eventId,
+                  serverName,
+                );
+              return { pdu, destinations, ...admission };
             });
             const { eventId, pdu, createId, stay } = built;
             if (createId === null) {
               throw new Error('local event has no held create');
             }
-            await appendLocalRoomEvent(conn, identity, owner, roomId, eventId, {
-              pdu,
-              createId,
-              stay,
-              ...(device === undefined ? {} : {
-                transaction: {
-                  device,
-                  id: txnId,
-                  bodyDigest: createHash('sha256').update(
-                    canonicalJson(content),
-                  ).digest('hex'),
-                },
-              }),
-            }, permit.admit);
+            const ordinal = await appendLocalRoomEvent(
+              conn,
+              identity,
+              owner,
+              roomId,
+              eventId,
+              {
+                pdu,
+                createId,
+                stay,
+                ...(device === undefined ? {} : {
+                  transaction: {
+                    device,
+                    id: txnId,
+                    bodyDigest: createHash('sha256').update(
+                      canonicalJson(content),
+                    ).digest('hex'),
+                  },
+                }),
+              },
+              permit.admit,
+            );
+            for (const destination of built.destinations) {
+              if (
+                !heldDestinations!.has(destination) &&
+                !await isBlocked(archiveServer, destination)
+              ) queued.push(destination);
+            }
+            // Log ordinals must not alias ordinary projected room positions.
+            await enqueueRoomDelivery(
+              conn,
+              roomId,
+              -ordinal,
+              eventId,
+              queued,
+              Date.now(),
+            );
             return { event_id: eventId };
           }, { mode: 'immediate' });
+          for (const destination of queued) sender!.wake(destination);
+          return result;
         },
         async syncFor(input) {
           if (input.since !== null && input.since.domain !== identity.id) {
@@ -400,10 +478,15 @@ async function inspectLocalView(
         },
       });
       await release;
+      await sender?.stop();
     });
   } finally {
     await removeOwned(workspace);
   }
+}
+
+export function restoreTransactionId(logId: string) {
+  return `restore-${logId}-${crypto.randomUUID()}`;
 }
 
 function roomMissing(id: string) {

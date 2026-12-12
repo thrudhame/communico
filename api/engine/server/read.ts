@@ -320,16 +320,23 @@ export type OutboxDueRow = {
 // the old "insertion order = send order" (the rows were written beside
 // the index row in seq order).
 export async function outboxDue(
-  db: Db,
+  db: Pick<Db, 'query'>,
   destination: string,
   nowMs: number,
   limit: number,
+  order: 'feed' | 'restore' = 'feed',
 ): Promise<OutboxDueRow[]> {
+  const seq = order === 'feed' ? 'f.seq' : '-o.pos';
   const rows = await db.query(
-    `SELECT o.room, o.pos, o.destination, o.event, o.attempts, o.added_ms, f.seq
-     FROM outbox o JOIN feed f ON f.room = o.room AND f.event = o.event
+    `SELECT o.room, o.pos, o.destination, o.event, o.attempts, o.added_ms, ${seq} AS seq
+     FROM outbox o ${
+      order === 'feed'
+        ? 'JOIN feed f ON f.room = o.room AND f.event = o.event'
+        : ''
+    }
      WHERE o.destination = ? AND o.state = 'pending' AND o.next_attempt_ms <= ?
-     ORDER BY f.seq ASC LIMIT ?`,
+     AND o.pos ${order === 'feed' ? '>= 0' : '< 0'}
+     ORDER BY seq ASC LIMIT ?`,
     [destination, nowMs, limit],
   );
   return rows.map((row) => ({

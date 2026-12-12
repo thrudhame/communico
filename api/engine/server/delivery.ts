@@ -3,6 +3,23 @@ import type { Conn, Database } from '#engine/store/db.ts';
 import type { OutboxDueRow } from '#engine/server/read.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 
+export async function enqueueRoomDelivery(
+  tx: Pick<Conn, 'execute'>,
+  room: string,
+  pos: number,
+  event: string,
+  destinations: readonly string[],
+  addedMs: number,
+) {
+  for (const destination of destinations) {
+    await tx.execute(
+      `INSERT INTO outbox(room,pos,destination,event,state,attempts,next_attempt_ms,added_ms)
+       VALUES(?,?,?,?,'pending',0,0,?) ON CONFLICT DO NOTHING`,
+      [room, pos, destination, event, addedMs],
+    );
+  }
+}
+
 export type ReliableEdu = {
   source: string;
   edu_type: string;

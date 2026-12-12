@@ -36,6 +36,7 @@ import {
   insertPublicationRows,
 } from './publication-rows.ts';
 import { finishRoomRemoval, type Removal } from '#engine/server/removal.ts';
+import { enqueueRoomDelivery } from '#engine/server/delivery.ts';
 import {
   type RetainedPduDelivery,
   uncoveredPduDestinations,
@@ -1894,13 +1895,14 @@ async function apply(
           item.retained,
         )
         : item.destinations;
-      for (const destination of destinations) {
-        await tx.execute(
-          `INSERT INTO outbox(room, pos, destination, event, state, attempts, next_attempt_ms, added_ms)
-           VALUES(?,?,?,?,'pending',0,0,?) ON CONFLICT DO NOTHING`,
-          [roomId, change.pos, destination, change.event, addedMs],
-        );
-      }
+      await enqueueRoomDelivery(
+        tx,
+        roomId,
+        change.pos,
+        change.event!,
+        destinations,
+        addedMs,
+      );
       return;
     }
   }

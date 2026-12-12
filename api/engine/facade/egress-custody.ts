@@ -309,7 +309,10 @@ export async function captureBoundCustody(
   await putCut(conn, pairing, retired, destinations, pendingArchive, false);
 }
 
-export async function pendingHomeCustody(conn: Conn, retired: string) {
+export async function pendingHomeCustody(
+  conn: Pick<Conn, 'query'>,
+  retired: string,
+) {
   return (await conn.query(
     `SELECT destination FROM facade_egress WHERE pairing=? AND result_json IS NULL
      UNION SELECT r.destination FROM facade_egress_routes r JOIN federation_batches b ON b.destination=r.destination
@@ -317,6 +320,30 @@ export async function pendingHomeCustody(conn: Conn, retired: string) {
       AND NOT EXISTS (SELECT 1 FROM facade_egress e WHERE e.destination=b.destination AND e.txn_id=b.txn_id AND e.pairing=r.pairing AND e.body=b.body AND e.result_json IS NOT NULL)`,
     [retired, retired],
   )).map((row) => text(row.destination));
+}
+
+/** A restore is clear relative to its cut, not to possible later sends by
+ * the lost installation. Keep unfinished work and missing envelope bodies
+ * at their original owner; local mode never runs archived queues. */
+export async function archivedHeldDestinations(
+  db: CapturedQuery,
+  retired: string,
+) {
+  const held = new Set(await pendingHomeCustody(db, retired));
+  for (const row of await readArchivedCustody(db, retired)) {
+    if (row.body === '' || row.result_json === null) {
+      held.add(text(row.destination));
+    }
+  }
+  for (
+    const row of await db.query(
+      `SELECT destination FROM federation_batches
+      UNION SELECT destination FROM outbox WHERE state!='sent'
+      UNION SELECT destination FROM edu_outbox WHERE state!='sent'
+      UNION SELECT destination FROM federation_invite_attempts WHERE status='pending'`,
+    )
+  ) held.add(text(row.destination));
+  return held;
 }
 
 export async function publishCustodySettlement(

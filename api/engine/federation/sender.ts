@@ -288,26 +288,34 @@ export type ReviewableIntentProvider = IntentProvider & {
 
 // --- the sender ---------------------------------------------------------------
 
-export type SenderDeps = {
-  store: Store;
-  signer: Signer;
-  // the EDU drain (edus.ts's queues; injected — the sender predates the
-  // module and the frozen-batch cache lives here regardless)
-  drainEdus?: (destination: string, limit: number) => Edu[];
-  onDelivered?: () => Promise<void>;
-  // Enrolled homes must coordinate the same frozen owner, not run a second
-  // sender. The callback returns only after durable destination completion.
-  dispatch?: Dispatch;
-  selectEdus?: (destination: string) => Promise<{
-    admission?: EduAdmission;
-    retryAt?: number;
-  }>;
-  // An already granted transaction precedes any new work for its destination.
-  recovery?: {
-    destinations(): Promise<string[]>;
-    select(destination: string): Promise<RecoveryJob | 'held' | null>;
-  };
-};
+export type SenderDeps =
+  & {
+    store: Store;
+    publication?: {
+      pdu(room: string, event: string): Promise<Pdu>;
+      order: 'restore';
+      transactionId(): string;
+    };
+    // the EDU drain (edus.ts's queues; injected — the sender predates the
+    // module and the frozen-batch cache lives here regardless)
+    drainEdus?: (destination: string, limit: number) => Edu[];
+    onDelivered?: () => Promise<void>;
+    // Enrolled homes must coordinate the same frozen owner, not run a second
+    // sender. The callback returns only after durable destination completion.
+    selectEdus?: (destination: string) => Promise<{
+      admission?: EduAdmission;
+      retryAt?: number;
+    }>;
+    // An already granted transaction precedes any new work for its destination.
+    recovery?: {
+      destinations(): Promise<string[]>;
+      select(destination: string): Promise<RecoveryJob | 'held' | null>;
+    };
+  }
+  & (
+    | { signer: Signer; dispatch?: undefined }
+    | { signer: Pick<Signer, 'serverName'>; dispatch: Dispatch }
+  );
 
 export async function dispatchBatch(
   server: Db,
@@ -454,11 +462,12 @@ export function startSender(
     eventId: string,
   ): Promise<Record<string, unknown> | null> {
     try {
-      const room = await openRoom(deps.store, roomId);
-      const pdu = await room.tx(async (tx) => {
-        const row = await tx.events.get(eventId);
-        return row === null ? null : (JSON.parse(row.pdu) as Pdu);
-      });
+      const pdu = deps.publication
+        ? await deps.publication.pdu(roomId, eventId)
+        : await (await openRoom(deps.store, roomId)).tx(async (tx) => {
+          const row = await tx.events.get(eventId);
+          return row === null ? null : (JSON.parse(row.pdu) as Pdu);
+        });
       if (pdu === null) return null;
       const wire = { ...(pdu as unknown as Record<string, unknown>) };
       delete wire.event_id;
@@ -515,7 +524,13 @@ export function startSender(
       );
       if (frozen === null) {
         const selection = await deps.selectEdus?.(destination);
-        const candidates = await outboxDue(server, destination, Date.now(), 50);
+        const candidates = await outboxDue(
+          server,
+          destination,
+          Date.now(),
+          50,
+          deps.publication?.order,
+        );
         const pending = await pendingEdus(
           server,
           destination,
@@ -592,7 +607,9 @@ export function startSender(
           throw new Error('federation envelope exceeds byte budget');
         }
         frozen = {
-          txnId: crypto.randomUUID(),
+          txnId: deps.publication === undefined
+            ? crypto.randomUUID()
+            : deps.publication.transactionId(),
           body,
           rows,
           sources: reliable.map((r) => r.source),
