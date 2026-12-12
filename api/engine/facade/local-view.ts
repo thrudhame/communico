@@ -6,6 +6,8 @@ import type { ClientAuthView } from '#engine/auth-context.ts';
 import type { StateView } from '#engine/client/state.ts';
 import type { setClientTyping } from '#engine/client/typing.ts';
 import type { sendEvent } from '#engine/client/write.ts';
+import { canSeeEventAt } from '#engine/client/visibility.ts';
+import type { setReceipt } from '#engine/receipts.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { config as loadedConfig } from '#engine/config.ts';
 import { domainOf, localpartOf } from '#engine/ids.ts';
@@ -17,19 +19,31 @@ import {
   eventDeliveryDestinations,
   joinedRoomUsers,
 } from '#engine/room/ingest.ts';
-import { capturedRoom, type RoomRead, roomSchema } from '#engine/room/index.ts';
+import {
+  capturedRoom,
+  type RoomRead,
+  roomSchema,
+  type RoomTx,
+} from '#engine/room/index.ts';
 import { foldLocalRoom } from '#engine/room/local-cut.ts';
 import { retainedPrejoinDeparture } from '#engine/federation/invites.ts';
 import { dispatchBatch, startSender } from '#engine/federation/sender.ts';
 import { eduQueues } from '#engine/federation/edus.ts';
 import { presencePush } from '#engine/federation/ephemeral.ts';
 import { isBlocked } from '#engine/federation/peers.ts';
-import { captureCommittedPresence } from '#engine/server/ephemeral.ts';
+import {
+  captureCommittedPresence,
+  receiptThreadId,
+  requireReceiptThread,
+} from '#engine/server/ephemeral.ts';
 import { enqueueRoomDelivery } from '#engine/server/delivery.ts';
+import { relationOf } from '#engine/server/project.ts';
+import { receiptOperations } from '#engine/server/receipt-operations.ts';
 import {
   type FeedRow,
   membershipOf,
   publicationRead,
+  receiptRelationRead,
   roomsFor,
 } from '#engine/server/read.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -61,6 +75,7 @@ import { prepareArchivedSigner } from './control.ts';
 import { archivedHeldDestinations } from './egress-custody.ts';
 import { archivedFacadeBinding } from './pairing.ts';
 import {
+  appendLocalReceipt,
   appendLocalRoomEvent,
   loadArchiveFile,
   type LogIdentity,
@@ -75,6 +90,7 @@ type LocalView = {
   prepareRoomSigner(): Promise<Signer>;
   sendEvent: typeof sendEvent;
   setTyping: typeof setClientTyping;
+  setReceipt: typeof setReceipt;
   syncFor(input: SyncInputs): Promise<Record<string, unknown>>;
   stopSender(): Promise<void>;
 };
@@ -208,15 +224,20 @@ async function inspectLocalView(
           return prepareArchivedSigner(conn, serverName, identity.oldBinding);
         });
       }
-      const heldDestinations = loadedConfig().federation.enabled
-        ? await server.readOnly(async function readArchivedLanes(conn) {
+      const binding = await server.readOnly(
+        async function readArchivedBinding(conn) {
           const binding = await archivedFacadeBinding(conn, serverName);
           if (binding.fingerprint !== identity.oldBinding) {
-            throw new Error('restore egress binding differs');
+            throw new Error('restore view binding differs');
           }
-          return await archivedHeldDestinations(
+          return binding.grant.body.transcript.body.context;
+        },
+      );
+      const heldDestinations = loadedConfig().federation.enabled
+        ? await server.readOnly(function readArchivedLanes(conn) {
+          return archivedHeldDestinations(
             conn,
-            binding.grant.body.transcript.body.context.id,
+            binding.id,
           );
         })
         : null;
@@ -224,6 +245,15 @@ async function inspectLocalView(
         return heldDestinations !== null &&
           !heldDestinations.has(destination) &&
           !await isBlocked(archiveServer, destination);
+      }
+      async function clearRoomAudience(users: ReadonlySet<string>) {
+        const destinations = new Set([...users].map(domainOf));
+        destinations.delete(serverName);
+        const eligible = [];
+        for (const destination of destinations) {
+          if (await isClearLane(destination)) eligible.push(destination);
+        }
+        return eligible;
       }
       const edus = eduQueues(
         function isLocal(user) {
@@ -269,13 +299,7 @@ async function inspectLocalView(
             await tx.state.groupMap(group),
           );
           if (!users.has(user)) return null;
-          const destinations = new Set([...users].map(domainOf));
-          destinations.delete(serverName);
-          const eligible = [];
-          for (const destination of destinations) {
-            if (await isClearLane(destination)) eligible.push(destination);
-          }
-          return eligible;
+          return await clearRoomAudience(users);
         });
       }
       let presenceSequence = 0;
@@ -318,6 +342,84 @@ async function inspectLocalView(
         prepareRoomSigner,
         async stopSender() {
           await sender?.stop();
+        },
+        async setReceipt(roomId, userId, type, eventId, opts = {}) {
+          if (type !== 'm.read') {
+            throw unavailable('receipt requires ordinary room operation');
+          }
+          const archival = archivedRoom(roomId);
+          if (archival === null) throw roomMissing(roomId);
+          const committed = await db.tx(async function appendReceipt(conn) {
+            const cut = await readRestoreCut(conn, 'local-room');
+            const entries = localRoomEntries(cut, roomId, identity);
+            const { room } = await materializedRoom(archival, entries);
+            return await room.tx(async function admitReceipt(tx) {
+              const stay = await tx.segments.openStay();
+              const group = stay === null
+                ? null
+                : await tx.state.current(stay.id);
+              const state = group === null
+                ? new Map<string, string>()
+                : await tx.state.groupMap(group);
+              const users = await joinedRoomUsers(tx, state);
+              const membershipEvent = state.get('m.room.member\0' + userId);
+              if (!users.has(userId) || membershipEvent === undefined) {
+                throw new MatrixError(
+                  403,
+                  'M_FORBIDDEN',
+                  'not joined to ' + roomId,
+                );
+              }
+              if (
+                !await canSeeEventAt(userId, tx, eventId, group ?? undefined)
+              ) {
+                throw new MatrixError(
+                  404,
+                  'M_NOT_FOUND',
+                  'event not found in room',
+                );
+              }
+              if (opts.threadId === null) {
+                throw new MatrixError(
+                  400,
+                  'M_INVALID_PARAM',
+                  'thread_id must be a non-empty string',
+                );
+              }
+              const threadId = receiptThreadId(opts.threadId);
+              const archived = receiptRelationRead(archiveServer, roomId);
+              const local = new Map(
+                entries.map(({ room }) => [room.pdu.event_id!, room.pdu]),
+              );
+              await requireReceiptThread(
+                localReceiptRelations(tx, archived, local),
+                eventId,
+                threadId,
+              );
+              const mark = {
+                roomId,
+                userId,
+                receiptType: type,
+                eventIds: [eventId],
+                ts: Date.now(),
+                threadId,
+                admission: { membershipEvent },
+              };
+              const history = await receiptOperations(archiveServer, userId);
+              const audience = await clearRoomAudience(users);
+              const ordinal = await appendLocalReceipt(
+                conn,
+                identity,
+                binding.node,
+                mark,
+                history,
+              );
+              return { mark, ordinal, audience };
+            });
+          }, { signal: opts.signal });
+          for (const destination of committed.audience) {
+            edus.queueReceipt(destination, committed.mark, committed.ordinal);
+          }
         },
         async setTyping(room, user, active, timeout, device) {
           const received = Date.now();
@@ -618,11 +720,34 @@ function localRoomEntries(
   return cut.entries.flatMap(({ entry, ordinal }) => {
     if (entry.resource !== id) return [];
     if (
-      entry.provenance !== 'local' || entry.room.logId !== identity.id ||
+      entry.provenance !== 'local' || entry.family !== 'room' ||
+      entry.room.logId !== identity.id ||
       entry.locator.archive !== identity.archiveDigest
     ) throw new Error('local room log binding differs');
     return [{ room: entry.room, ordinal }];
   });
+}
+
+function localReceiptRelations(
+  tx: RoomTx,
+  archived: ReturnType<typeof receiptRelationRead>,
+  local: ReadonlyMap<string, { content: unknown }>,
+): ReturnType<typeof receiptRelationRead> {
+  return {
+    async known(event) {
+      return local.has(event) || await archived.known(event);
+    },
+    async parent(event) {
+      const pdu = local.get(event);
+      if (pdu === undefined) return await archived.parent(event);
+      const relation = relationOf(pdu.content, event);
+      if (relation === null) return null;
+      const target = await tx.events.getStatus(relation.relatesTo);
+      return target?.standing === 'accepted' && target.grounding === 'grounded'
+        ? relation
+        : null;
+    },
+  };
 }
 
 async function materializedRoom(

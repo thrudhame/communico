@@ -149,11 +149,51 @@ function fromRow(row: Record<string, unknown>): ReceiptOperation {
   };
 }
 
-export async function receiptOperations(conn: Conn, userId: string) {
+export async function receiptOperations(
+  conn: Pick<Conn, 'query'>,
+  userId: string,
+) {
   return (await conn.query(
     "SELECT * FROM domain_operations WHERE kind='receipt' AND json_extract(payload_json,'$.userId')=? ORDER BY source,incarnation,stream,sequence",
     [userId],
   )).map(fromRow);
+}
+
+export function receiptOperation(
+  mark: ReceiptMark,
+  dot: Dot,
+  history: readonly ReceiptOperation[],
+): ReceiptOperation {
+  const semanticKey = key(mark), stream = 'receipts:' + semanticKey;
+  const vector = new Map<string, Dot>();
+  for (const op of history) {
+    if (op.semanticKey !== semanticKey) continue;
+    for (const point of [op, ...op.context]) {
+      const prior = vector.get(domain(point));
+      if (!prior || prior.sequence < point.sequence) {
+        vector.set(domain(point), {
+          source: point.source,
+          incarnation: point.incarnation,
+          sequence: point.sequence,
+        });
+      }
+    }
+  }
+  const payload = canonicalJson(mark);
+  const operation: ReceiptOperation = {
+    ...dot,
+    stream,
+    semanticKey,
+    kind: 'receipt',
+    operationId: id(dot, stream),
+    context: [...vector.values()].sort((a, b) =>
+      domain(a) < domain(b) ? -1 : 1
+    ),
+    payload,
+    payloadHash: digest(payload),
+  };
+  receiptOperationMark(operation);
+  return operation;
 }
 
 async function control(conn: Conn) {
@@ -258,16 +298,11 @@ async function writeReceiptOperation(conn: Conn, mark: ReceiptMark) {
       )
     )
   ) throw new Error('local receipt predecessor unavailable');
-  const vector = new Map<string, Dot>();
+  let ownHead = 0;
   for (const op of history) {
     for (const dot of [op, ...op.context]) {
-      const prior = vector.get(domain(dot));
-      if (!prior || prior.sequence < dot.sequence) {
-        vector.set(domain(dot), {
-          source: dot.source,
-          incarnation: dot.incarnation,
-          sequence: dot.sequence,
-        });
+      if (domain(dot) === domain(source)) {
+        ownHead = Math.max(ownHead, dot.sequence);
       }
     }
   }
@@ -275,7 +310,7 @@ async function writeReceiptOperation(conn: Conn, mark: ReceiptMark) {
     JSON.stringify([source.source, source.incarnation, stream]);
   await conn.execute(
     'INSERT INTO counters(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=MAX(value,excluded.value)',
-    [counter, vector.get(domain(source))?.sequence ?? 0],
+    [counter, ownHead],
   );
   await conn.execute('UPDATE counters SET value=value+1 WHERE name=?', [
     counter,
@@ -283,20 +318,10 @@ async function writeReceiptOperation(conn: Conn, mark: ReceiptMark) {
   const [row] = await conn.query('SELECT value FROM counters WHERE name=?', [
     counter,
   ]);
-  const sequence = Number(row.value), payload = canonicalJson(mark);
-  const operation: ReceiptOperation = {
+  const operation = receiptOperation(mark, {
     ...source,
-    sequence,
-    stream,
-    semanticKey,
-    kind: 'receipt',
-    operationId: id({ ...source, sequence }, stream),
-    context: [...vector.values()].sort((a, b) =>
-      domain(a) < domain(b) ? -1 : 1
-    ),
-    payload,
-    payloadHash: digest(payload),
-  };
+    sequence: Number(row.value),
+  }, history);
   await acceptReceiptOperation(conn, operation, source);
   await conn.execute(
     'UPDATE domain_operations SET applied=1 WHERE operation_id=?',

@@ -1108,7 +1108,7 @@ async function captureHistoricalRelations(
       out.push({
         event,
         pos: Number(row.pos),
-        relation: relationOf(data, event),
+        relation: relationOf(data.content, event),
         sender: String(data.sender),
         seq: row.seq === null ? null : Number(row.seq),
         prevs: await tx.events.prevsOf(event),
@@ -1389,7 +1389,7 @@ async function prepare(
             if (pdu !== null) {
               prevs = await tx.events.prevsOf(change.event);
               member = receiptMembership(pdu);
-              relation = relationOf(pdu, change.event);
+              relation = relationOf(pdu.content, change.event);
               if (change.kind !== 'history' && isLive(payload)) {
                 search = searchTextOf(payload, pdu);
               }
@@ -1602,11 +1602,10 @@ async function prepare(
 // D7: the relations index takes content['m.relates_to'] with a direct
 // event_id; rich replies carry theirs under m.in_reply_to instead and are
 // NOT relations rows (the old condition, ported verbatim).
-function relationOf(
-  pdu: Record<string, unknown>,
+export function relationOf(
+  content: unknown,
   eventId: string,
-): { relatesTo: string; relType: string | null } | null {
-  const content = pdu.content;
+): { relatesTo: string; relType: string } | null {
   if (
     content === null || typeof content !== 'object' || Array.isArray(content)
   ) {

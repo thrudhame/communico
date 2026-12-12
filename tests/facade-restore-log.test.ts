@@ -68,9 +68,46 @@ import { readArchivedRoomInput } from '#engine/room/restore-work.ts';
 import { setRoomHooks } from '#engine/room/hooks.ts';
 import { serverRoomHooks } from '#engine/server/startup.ts';
 import {
+  receiptOperation,
+  receiptOperationMark,
   receiptOperations,
   recordReceiptOperation,
 } from '#engine/server/receipt-operations.ts';
+
+Deno.test('restore log: receipt intent observes the exact slot and recovery incarnation', function restoreReceiptIntent() {
+  const mark = {
+    roomId: '!room:example.org',
+    userId: '@alice:example.org',
+    receiptType: 'm.read' as const,
+    threadId: null,
+    eventIds: ['$root'],
+    ts: 1,
+    admission: { membershipEvent: '$join' },
+  };
+  const old = receiptOperation(mark, {
+    source: 'edge',
+    incarnation: 'old',
+    sequence: 10,
+  }, []);
+  const other = receiptOperation({ ...mark, threadId: 'main' }, {
+    source: 'edge',
+    incarnation: 'old',
+    sequence: 11,
+  }, []);
+  const nextMark = { ...mark, eventIds: ['$reply'], ts: 2 };
+  const next = receiptOperation(nextMark, {
+    source: 'edge',
+    incarnation: 'restore-log',
+    sequence: 1,
+  }, [old, other]);
+  assertEquals(receiptOperationMark(next), nextMark);
+  assertEquals(next.context, [{
+    source: 'edge',
+    incarnation: 'old',
+    sequence: 10,
+  }]);
+  assert(next.operationId !== old.operationId);
+});
 import {
   MembershipOperations,
   startMembershipExports,
@@ -6603,7 +6640,7 @@ Deno.test(
 );
 
 Deno.test(
-  'restore log: fresh typing and presence on a clear TLS lane',
+  'restore log: fresh typing, presence and receipts on a clear TLS lane',
   async function localPeerActivity(t) {
     await exerciseArchiveIntake(t, true, true, false, false, true, true);
   },
@@ -6622,6 +6659,17 @@ async function restorePeerFixture(self: string) {
     path: string;
     content: Record<string, unknown>;
   }>();
+  const receipts = [
+    Promise.withResolvers<{
+      path: string;
+      content: Record<string, unknown>;
+    }>(),
+    Promise.withResolvers<{
+      path: string;
+      content: Record<string, unknown>;
+    }>(),
+  ];
+  let receiptCount = 0;
   const clear = await startFakeServer({
     ourKeyDoc: () => Promise.resolve({ server_name: self, verify_keys: {} }),
     handlers: function receiveLocalSend(req) {
@@ -6643,6 +6691,12 @@ async function restorePeerFixture(self: string) {
         if (edu.edu_type === 'm.presence') {
           presence.resolve({ path: req.path, content: edu.content });
         }
+        if (!prior && edu.edu_type === 'm.receipt') {
+          receipts[receiptCount++]?.resolve({
+            path: req.path,
+            content: edu.content,
+          });
+        }
       }
       return Response.json({ pdus: {} });
     },
@@ -6656,7 +6710,16 @@ async function restorePeerFixture(self: string) {
         ourKeyDoc: () =>
           Promise.resolve({ server_name: self, verify_keys: {} }),
       });
-      return { clear, held, unrelated, received, seen, typing, presence };
+      return {
+        clear,
+        held,
+        unrelated,
+        received,
+        seen,
+        typing,
+        presence,
+        receipts,
+      };
     } catch (error) {
       await held.close();
       throw error;
@@ -6720,6 +6783,7 @@ async function assertLocalPeerSend(
     body: 'fresh at the peer',
   });
   assertEquals(peers.seen.size, 2);
+  return answer.event_id as string;
 }
 
 async function assertFreshLocalTyping(
@@ -6789,6 +6853,109 @@ async function assertFreshLocalPresence(
   assertEquals(push[0].currently_active, false);
   assert(!Object.hasOwn(push[0], 'status_msg'));
   assertEquals(await restoredReplayEntries(runtime.server), entries);
+}
+
+async function assertFreshLocalReceipts(
+  origin: string,
+  room: string,
+  user: string,
+  token: string,
+  archived: string,
+  root: string,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+  peers: Awaited<ReturnType<typeof restorePeerFixture>>,
+) {
+  const base = `${origin}/_matrix/client/v3/rooms/${encodeURIComponent(room)}`;
+  const headers = {
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/json',
+  };
+  async function postReceipt(event: string, thread?: string, type = 'm.read') {
+    const response = await fetch(
+      `${base}/receipt/${type}/${encodeURIComponent(event)}`,
+      { method: 'POST', headers, body: JSON.stringify({ thread_id: thread }) },
+    );
+    return { status: response.status, body: await response.json() };
+  }
+  const log = (await restoreLogIdentity(runtime.server))!;
+  const before = await restoredReplayEntries(runtime.server);
+  assertEquals(await postReceipt(archived), { status: 200, body: {} });
+  async function assertPeerReceipt(
+    index: number,
+    event: string,
+    thread?: string,
+  ) {
+    const edu = await Promise.race([
+      peers.receipts[index].promise,
+      new Promise<never>((_, reject) => {
+        AbortSignal.timeout(10_000).addEventListener(
+          'abort',
+          () => reject(new Error('no m.receipt')),
+        );
+      }),
+    ]);
+    assert(
+      edu.path.startsWith(`/_matrix/federation/v1/send/restore-${log.id}-`),
+    );
+    const row = (edu.content[room] as {
+      'm.read': Record<string, { event_ids: string[]; data: { ts: number } }>;
+    })['m.read'][user];
+    assertEquals(row.event_ids, [event]);
+    assertEquals(row.data, {
+      ts: row.data.ts,
+      ...(thread ? { thread_id: thread } : {}),
+    });
+    assert(Number.isSafeInteger(row.data.ts));
+  }
+  await assertPeerReceipt(0, archived);
+  const sent = await fetch(`${base}/send/m.room.message/receipt-thread`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({
+      msgtype: 'm.text',
+      body: 'Local thread reply',
+      'm.relates_to': { rel_type: 'm.thread', event_id: root },
+    }),
+  });
+  const { event_id: reply } = await sent.json();
+  assertEquals(sent.status, 200);
+  const beforeRejections = await restoredReplayEntries(runtime.server);
+  assertEquals((await postReceipt('$not-held')).status, 404);
+  assertEquals((await postReceipt(reply, 'main')).status, 400);
+  assertEquals((await postReceipt(reply, root, 'm.read.private')).status, 503);
+  assertEquals(await restoredReplayEntries(runtime.server), beforeRejections);
+  assertEquals(await postReceipt(reply, root), { status: 200, body: {} });
+  await assertPeerReceipt(1, reply, root);
+  const suffix = (await restoredReplayEntries(runtime.server)).slice(
+    before.length,
+  );
+  assertEquals(suffix.map(({ family, provenance }) => [family, provenance]), [
+    ['domain', 'local'],
+    ['room', 'local'],
+    ['domain', 'local'],
+  ]);
+  assert(suffix[2].dependencies.includes(`room:${room}:${reply}`));
+  for (
+    const [index, event, thread] of [[0, archived, null], [
+      2,
+      reply,
+      root,
+    ]] as const
+  ) {
+    const entry = suffix[index];
+    assert(entry.provenance === 'local' && entry.family === 'domain');
+    const mark = receiptOperationMark(entry.receipt);
+    assertEquals(mark.userId, user);
+    assertEquals(mark.eventIds, [event]);
+    assertEquals(mark.threadId, thread);
+    assertEquals(entry.receipt.incarnation, 'restore-' + log.id);
+    assertEquals(entry.receipt.sequence, before.length + index + 1);
+    assert(
+      entry.dependencies.includes(
+        `room:${room}:${mark.admission.membershipEvent}`,
+      ),
+    );
+  }
 }
 
 Deno.test(
@@ -7005,7 +7172,7 @@ async function assertLocalSend(
     undefined,
   );
   const local = (await restoredReplayEntries(server)).filter((entry) =>
-    entry.provenance === 'local'
+    entry.provenance === 'local' && entry.family === 'room'
   );
   assertEquals(local.map(({ room }) => room.pdu.event_id), [
     event_id,
@@ -7124,7 +7291,7 @@ async function assertLocalArchiveHistory(
       );
     }
     if (peers !== undefined) {
-      await assertLocalPeerSend(
+      const event = await assertLocalPeerSend(
         `http://127.0.0.1:${port}`,
         roomId,
         token,
@@ -7145,6 +7312,16 @@ async function assertLocalArchiveHistory(
           `http://127.0.0.1:${port}`,
           '@alice:' + target.config.server.name,
           token,
+          facade.runtime,
+          peers,
+        );
+        await assertFreshLocalReceipts(
+          `http://127.0.0.1:${port}`,
+          roomId,
+          '@alice:' + target.config.server.name,
+          token,
+          local!.signing.parents[0],
+          event,
           facade.runtime,
           peers,
         );

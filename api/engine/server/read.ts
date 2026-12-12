@@ -453,48 +453,82 @@ async function parentRelation(
 
 /** Notification membership follows at most three relation hops. Roots themselves
  * and non-thread relations to roots are on main; participation is separate. */
-export async function threadOfEvent(
-  db: Pick<Db, 'query'>,
-  roomId: string,
-  eventId: string,
-): Promise<string> {
+async function threadOfTarget(read: ReceiptRelationRead, eventId: string) {
   const visited = new Set<string>();
   let current = eventId;
   for (let hops = 0; hops < 3 && !visited.has(current); hops++) {
     visited.add(current);
-    const parent = await parentRelation(db, roomId, current);
-    if (parent === undefined) return 'main';
-    if (parent.rel_type === 'm.thread') return String(parent.relates_to);
-    current = String(parent.relates_to);
+    const parent = await read.parent(current);
+    if (!parent) return 'main';
+    if (parent.relType === 'm.thread') return parent.relatesTo;
+    current = parent.relatesTo;
   }
   return 'main';
 }
 
+export type ReceiptRelationRead = ReturnType<typeof receiptRelationRead>;
+
+export function receiptRelationRead(db: Pick<Db, 'query'>, roomId: string) {
+  return {
+    async known(eventId: string) {
+      return (await db.query(
+        'SELECT 1 FROM event_index WHERE room=? AND event=?',
+        [roomId, eventId],
+      )).length > 0;
+    },
+    async parent(
+      eventId: string,
+    ): Promise<{ relatesTo: string; relType: string } | null> {
+      const row = await parentRelation(db, roomId, eventId);
+      return row
+        ? { relatesTo: String(row.relates_to), relType: String(row.rel_type) }
+        : null;
+    },
+  };
+}
+
+export function threadOfEvent(
+  db: Pick<Db, 'query'>,
+  roomId: string,
+  eventId: string,
+) {
+  return threadOfTarget(receiptRelationRead(db, roomId), eventId);
+}
+
 /** A read-up-to target can be related to a thread while counted on main.
  * Scope admission is distinct from notification bucket classification. */
-export async function receiptTargetInThread(
+export function receiptTargetInThread(
   db: Pick<Db, 'query'>,
   roomId: string,
   eventId: string,
   threadId: string,
 ): Promise<boolean> {
+  return relatedReceiptTarget(
+    receiptRelationRead(db, roomId),
+    eventId,
+    threadId,
+  );
+}
+
+export async function relatedReceiptTarget(
+  read: ReceiptRelationRead,
+  eventId: string,
+  threadId: string,
+) {
   if (threadId === 'main') {
-    return await threadOfEvent(db, roomId, eventId) === 'main';
+    return await threadOfTarget(read, eventId) === 'main';
   }
   const visited = new Set<string>();
   let current = eventId;
   for (let hops = 0; hops <= 3 && !visited.has(current); hops++) {
     if (current === threadId) {
-      return (await db.query(
-        'SELECT 1 FROM event_index WHERE room=? AND event=?',
-        [roomId, current],
-      )).length > 0;
+      return await read.known(current);
     }
     if (hops === 3) break;
     visited.add(current);
-    const parent = await parentRelation(db, roomId, current);
-    if (parent === undefined) return false;
-    current = String(parent.relates_to);
+    const parent = await read.parent(current);
+    if (!parent) return false;
+    current = parent.relatesTo;
   }
   return false;
 }

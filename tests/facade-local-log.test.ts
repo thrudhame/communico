@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects } from '@std/assert';
 import { restoreTransactionId } from '#engine/facade/local-view.ts';
 import {
   allowLocalRestoreEntries,
@@ -144,7 +144,7 @@ Deno.test('local restore log retains the archive, gates the durable append and p
     const local = entries[1];
     assertEquals(entries.length, 2);
     assertEquals(local.provenance, 'local');
-    if (local.provenance !== 'local') throw new Error('expected a local fact');
+    assert(local.provenance === 'local' && local.family === 'room');
     assertEquals(local.room, { ...room, logId: identity.id });
     assertEquals(local.locator.key, ['$next']);
     assertEquals(local.dependencies, [`room:${roomId}:$create`, seed.id]);

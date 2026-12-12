@@ -11,6 +11,12 @@ import type { Row } from '#engine/store/ffi.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
+import {
+  type ReceiptMark,
+  type ReceiptOperation,
+  receiptOperation,
+  receiptOperationMark,
+} from '#engine/server/receipt-operations.ts';
 import { join } from '@std/path';
 import {
   archiveBlobName,
@@ -179,7 +185,8 @@ export type StoredReplayEntry =
   & { result: ReplayResult | null }
   & (
     | { provenance?: 'archive' }
-    | { provenance: 'local'; room: LocalRoomFact }
+    | { provenance: 'local'; family: 'room'; room: LocalRoomFact }
+    | { provenance: 'local'; family: 'domain'; receipt: ReceiptOperation }
   );
 
 export type ArchiveClaim = {
@@ -203,15 +210,40 @@ function decodeRestoreEntry(row: Row): StoredReplayEntry {
       : JSON.parse(String(row.result_json)),
   };
   if (row.provenance !== 'local') return { ...entry, provenance: 'archive' };
-  const { room, ...source } = locator;
+  const { room, receipt, ...source } = locator;
+  if (entry.family === 'domain' && room === undefined && receipt) {
+    const mark = receiptOperationMark(receipt);
+    if (
+      mark.receiptType === 'm.read' && !mark.admission.baseline &&
+      receipt.operationId === entry.id && receipt.stream === entry.resource &&
+      createHash('sha256').update(canonicalJson(receipt)).digest('hex') ===
+        entry.digest
+    ) {
+      return {
+        ...entry,
+        family: 'domain',
+        locator: source,
+        provenance: 'local',
+        receipt,
+      };
+    }
+    throw new Error('invalid local recovery receipt');
+  }
   if (
-    entry.family !== 'room' || room === null || typeof room !== 'object' ||
+    entry.family !== 'room' || receipt !== undefined || room === null ||
+    typeof room !== 'object' ||
     createHash('sha256').update(canonicalJson(room.pdu)).digest('hex') !==
       entry.digest
   ) {
     throw new Error('invalid local recovery log entry');
   }
-  return { ...entry, locator: source, provenance: 'local', room };
+  return {
+    ...entry,
+    family: 'room',
+    locator: source,
+    provenance: 'local',
+    room,
+  };
 }
 
 export async function restoredReplayEntries(
@@ -235,7 +267,8 @@ export async function readLocalRoomPdu(
   );
   const entry = row && decodeRestoreEntry(row);
   if (
-    !entry || entry.provenance !== 'local' || entry.room.logId !== logId ||
+    !entry || entry.provenance !== 'local' || entry.family !== 'room' ||
+    entry.room.logId !== logId ||
     entry.resource !== roomId || entry.room.pdu.event_id !== eventId
   ) {
     throw new Error('missing local publication PDU');
@@ -248,7 +281,7 @@ export async function readLocalRoomPdu(
  * archive prefix advances the cursor but need not be loaded for that view. */
 export async function readRestoreCut(
   db: CapturedQuery,
-  selection: 'all' | 'local-room',
+  selection: 'all' | 'local-room' | 'local-receipt',
   after = 0,
 ) {
   const [head] = await db.query(
@@ -259,9 +292,8 @@ export async function readRestoreCut(
     throw new Error('invalid local recovery cursor');
   }
   const where = 'ordinal>? AND ordinal<=?' +
-    (selection === 'local-room'
-      ? " AND provenance='local' AND family='room'"
-      : '');
+    (selection === 'all' ? '' : " AND provenance='local' AND family='" +
+      (selection === 'local-room' ? 'room' : 'domain') + "'");
   const entries: { ordinal: number; entry: StoredReplayEntry }[] = [];
   for await (
     const row of scan(db, 'facade_restore_entries', '*', where, [
@@ -304,7 +336,11 @@ export async function writeArchivePrefix(
         entry.family,
         entry.resource,
         canonicalJson(
-          local ? { ...entry.locator, room: entry.room } : entry.locator,
+          local
+            ? entry.family === 'room'
+              ? { ...entry.locator, room: entry.room }
+              : { ...entry.locator, receipt: entry.receipt }
+            : entry.locator,
         ),
         local ? 'local' : 'archive',
         entry.digest,
@@ -365,6 +401,65 @@ export async function appendLocalRoomEvent(
     ],
   );
   return Number(row.ordinal);
+}
+
+/** Use a recovery incarnation, not the archived author's counter: the lost
+ * installation may already have allocated dots beyond the backup cut. */
+export async function appendLocalReceipt(
+  conn: Conn,
+  identity: LogIdentity,
+  node: string,
+  mark: ReceiptMark,
+  archived: readonly ReceiptOperation[],
+): Promise<number> {
+  const held = await restoreLogIdentity(conn);
+  if (
+    !held || canonicalJson(held) !== canonicalJson(identity) ||
+    mark.receiptType !== 'm.read' || mark.admission.baseline
+  ) throw new Error('local recovery receipt binding differs');
+  const cut = await readRestoreCut(conn, 'local-receipt');
+  const incarnation = 'restore-' + identity.id;
+  const history = [...archived];
+  for (const { entry } of cut.entries) {
+    if (entry.provenance !== 'local' || entry.family !== 'domain') {
+      throw new Error('invalid local receipt cut');
+    }
+    history.push(entry.receipt);
+  }
+  const ordinal = cut.through + 1;
+  const receipt = receiptOperation(mark, {
+    source: node,
+    incarnation,
+    sequence: ordinal,
+  }, history);
+  const input = archiveInput(identity.archiveDigest, 'store/server/data.db', {
+    id: receipt.operationId,
+    family: 'domain',
+    resource: receipt.stream,
+    bytes: canonicalJson(receipt),
+    key: ['domain-operation', receipt.operationId],
+    dependencies: [
+      ...new Set([
+        ...mark.eventIds,
+        mark.admission.membershipEvent,
+        ...(mark.threadId && mark.threadId !== 'main' ? [mark.threadId] : []),
+      ]),
+    ].map((event) => `room:${mark.roomId}:${event}`),
+  });
+  await conn.execute(
+    `INSERT INTO facade_restore_entries(ordinal,id,family,resource,locator_json,provenance,digest,dependencies_json)
+     VALUES(?,?,?,?,?,'local',?,?)`,
+    [
+      ordinal,
+      input.id,
+      input.family,
+      input.resource,
+      canonicalJson({ ...input.locator, receipt }),
+      input.digest,
+      canonicalJson(input.dependencies),
+    ],
+  );
+  return ordinal;
 }
 
 /** An acknowledged final result is immutable, including its owner receipt. */
