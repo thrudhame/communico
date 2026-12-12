@@ -214,6 +214,7 @@ import {
   restoredReplayEntries,
   restoreLogIdentity,
   retainedArchiveFiles,
+  type StoredReplayEntry,
 } from '#engine/facade/restore-log.ts';
 import { createRoom } from '#engine/room/create.ts';
 import { sendLocal } from '#engine/room/ingest.ts';
@@ -6706,6 +6707,23 @@ Deno.test(
   },
 );
 
+Deno.test(
+  'restore log: sealed egress resumes over a reconnected TLS link',
+  async function reconnectedLocalCustody(t) {
+    await exerciseArchiveIntake(
+      t,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      'reconnect',
+    );
+  },
+);
+
 Deno.test('restore log: waits for home', async function waitsForHome(t) {
   await exerciseArchiveIntake(t, true, false, true);
 });
@@ -6724,11 +6742,15 @@ Deno.test(
   },
 );
 
+type CustodyScenario = 'late-ok' | 'late-refusal' | 'reconnect';
+
 async function restorePeerFixture(self: string) {
   const custody = {
     response: null as Response | null,
     entered: Promise.withResolvers<void>(),
     release: Promise.withResolvers<void>(),
+    wire: [] as { path: string; body: string }[],
+    other: Promise.withResolvers<unknown>(),
   };
   const received = Promise.withResolvers<
     { path: string; body: string; pdu: Record<string, unknown> }
@@ -6757,7 +6779,9 @@ async function restorePeerFixture(self: string) {
     ourKeyDoc: () => Promise.resolve({ server_name: self, verify_keys: {} }),
     handlers: function receiveLocalSend(req) {
       if (!req.path.startsWith('/_matrix/federation/v1/send/')) return null;
-      assert(req.verified);
+      assert(req.verified && req.body);
+      const body = new TextDecoder().decode(req.body);
+      custody.wire.push({ path: req.path, body });
       const prior = seen.has(req.path);
       seen.add(req.path);
       const { pdus, edus: incoming } = req.json() as {
@@ -6767,7 +6791,7 @@ async function restorePeerFixture(self: string) {
       if (!prior && pdus.length) {
         received.resolve({
           path: req.path,
-          body: new TextDecoder().decode(req.body!),
+          body,
           pdu: pdus[0],
         });
         const response = custody.response;
@@ -6808,6 +6832,12 @@ async function restorePeerFixture(self: string) {
       const unrelated = await startFakeServer({
         ourKeyDoc: () =>
           Promise.resolve({ server_name: self, verify_keys: {} }),
+        handlers: function observeIndependentSend(req) {
+          if (!req.path.startsWith('/_matrix/federation/v1/send/')) return null;
+          assert(req.verified);
+          custody.other.resolve(req.json());
+          return Response.json({ pdus: {} });
+        },
       });
       return {
         clear,
@@ -7462,6 +7492,215 @@ async function assertMatrixSealRace(
   }
 }
 
+async function assertReconnectedCustody(f: {
+  client: Awaited<ReturnType<typeof openJournalClient>>;
+  custody: Extract<StoredReplayEntry, { family: 'egress' }>;
+  definitive: string;
+  home: Store;
+  tenant: Awaited<ReturnType<typeof openTenant>>;
+  hp: Pairings;
+  fp: Pairings;
+  node: Awaited<ReturnType<typeof initializeNode>>;
+  store: Store;
+  db: Awaited<ReturnType<Store['server']>>;
+  journal: Journal;
+  limits: { maxItems: number; maxBytes: number };
+  readers: typeof LINK_SUPPORTED;
+  peers: Awaited<ReturnType<typeof restorePeerFixture>>;
+}) {
+  const { client, custody, home, tenant, hp, fp, node, store, db, journal } = f;
+  const { node: slot, pairing, incarnation } = client.peer;
+  const self = tenant.serverName;
+  const homeDB = await home.server();
+  const homeJournal = new Journal(homeDB, f.readers);
+  const destination = custody.resource;
+  const independent = f.peers.unrelated.name;
+  const replica = await enrolledTenant(store, fp, self, slot);
+  const signer = replica.signer();
+  await f.peers.clear.trustOurKey(signer.keyId, replica.publicB64);
+  await f.peers.unrelated.trustOurKey(signer.keyId, replica.publicB64);
+  const controls = new OwnerControls(db, await store.tenant(self), fp, node);
+  const dispatcher = new EgressOwner(
+    db,
+    fp,
+    function sendFromFacade(envelope) {
+      return dispatchBatch(db, signer, envelope);
+    },
+    function readyDevice() {
+      return Promise.resolve(true);
+    },
+    undefined,
+    true,
+  );
+  const homeOwner = new HomeEgress(
+    homeDB,
+    hp,
+    homeJournal,
+    [slot],
+    'facade',
+    function rejectHomeDial() {
+      throw new Error('retained local custody must dispatch at the facade');
+    },
+    function deferWakeToNextPass() {},
+  );
+  const retained = {
+    source: slot,
+    incarnation,
+    stream: 'retained-egress:' + destination,
+  };
+  const control = {
+    source: 'home',
+    incarnation: pairing,
+    stream: 'owner-control',
+  };
+  const proposal = { ...control, stream: 'egress:' + destination };
+  const failures: unknown[] = [];
+  const reconciler = new JournalReconciler({
+    client,
+    journal: homeJournal,
+    limits: f.limits,
+    async apply(stream) {
+      try {
+        return await homeOwner.applyLocalCustody(
+          homeJournal,
+          stream,
+          slot,
+          pairing,
+        );
+      } catch (error) {
+        if (
+          error instanceof LinkError && error.code === 'LINK_UNAVAILABLE' &&
+          error.message === 'egress awaits its destination owner'
+        ) return false;
+        throw error;
+      }
+    },
+    failed(error) {
+      failures.push(error);
+    },
+  });
+  async function pass(stream: Stream) {
+    const hello = await reconciler.reconcile(undefined, [stream]);
+    assert(hello.retainedReplay);
+    await reconciler.drain();
+    if (failures.length) throw failures[0];
+  }
+
+  await exportOwnerControl(home, tenant, hp, pairing);
+  await homeOwner.exportCustodyCut(slot, pairing);
+  await pass(control);
+  while (await controls.apply(journal, control)) continue;
+  await pass(control);
+  assert(
+    (await custodyCut(homeDB, pairing))?.destinations.includes(destination),
+  );
+  const delivery = dispatcher.localDelivery();
+  const wire = f.peers.custody.wire;
+  const original = {
+    path: '/_matrix/federation/v1/send/' + custody.custody.txnId,
+    body: custody.custody.body,
+  };
+  assertEquals(wire.slice(-1), [original]);
+  const beforeRetry = wire.slice();
+  await db.tx(async function queueBothLanes(tx) {
+    await enqueueEdu(tx, 'after-retained', destination, 'm.test', {
+      sequence: 2,
+    });
+    await enqueueEdu(tx, 'independent', independent, 'm.test', { sequence: 3 });
+  });
+  const delivered = Promise.withResolvers<void>();
+  const sender = startSender({
+    store,
+    signer,
+    ...delivery,
+    onDelivered() {
+      if (wire.length === beforeRetry.length + 2) delivered.resolve();
+      return Promise.resolve();
+    },
+  });
+  try {
+    sender.wake(destination);
+    sender.wake(independent);
+    const unrelated = await watchdog(
+      f.peers.custody.other.promise,
+      'unrelated lane before retained retry',
+    );
+    assertEquals((unrelated as { edus: unknown }).edus, [{
+      edu_type: 'm.test',
+      content: { sequence: 3 },
+    }]);
+    assertEquals(wire, beforeRetry);
+    assertEquals(await delivery.recovery.select(destination), 'held');
+    // The replay publisher exposes one unsettled entry per destination. ACK
+    // the saved verdict before the next hello can offer the uncertain send.
+    await pass(retained);
+    assertEquals(
+      (await restoredReplayEntries(db)).find(({ id }) => id === f.definitive)
+        ?.result,
+      { disposition: 'known', receipt: { status: 200, pdus: {} } },
+    );
+    assertEquals(wire, beforeRetry);
+    await pass(retained);
+    await pass(proposal);
+    assert(await dispatcher.apply(journal, proposal));
+    assertEquals(wire, [...beforeRetry, original]);
+    await pass(proposal);
+
+    const ack = client.ack.bind(client);
+    let observedSettlement = false;
+    client.ack = async function verifyCustodyUntilApplicationAck(
+      stream,
+      cut,
+      signal,
+    ) {
+      if (
+        stream.stream === retained.stream && cut.applied.sequence === 2 &&
+        !observedSettlement
+      ) {
+        assert(
+          !(await custodyCut(homeDB, pairing))?.destinations.includes(
+            destination,
+          ),
+        );
+        assertEquals(await delivery.recovery.select(destination), 'held');
+        assertEquals(wire, [...beforeRetry, original]);
+        observedSettlement = true;
+      }
+      return await ack(stream, cut, signal);
+    };
+    try {
+      await pass(retained);
+    } finally {
+      client.ack = ack;
+    }
+    assert(observedSettlement, 'home applied custody before the source ACK');
+    assertEquals(await frozenBatch(db, destination, true), null);
+    await pass(control);
+    while (await controls.apply(journal, control)) continue;
+    await pass(control);
+    sender.wake(destination);
+    await watchdog(
+      delivered.promise,
+      'ordinary successor after retained retry',
+    );
+    await pass(retained);
+    assertEquals(wire.slice(0, -1), [...beforeRetry, original]);
+    const successor = wire.at(-1)!;
+    assert(successor.path !== original.path);
+    assertEquals(JSON.parse(successor.body).edus, [{
+      edu_type: 'm.test',
+      content: { sequence: 2 },
+    }]);
+    const entries = await restoredReplayEntries(db);
+    assertEquals(entries.find(({ id }) => id === custody.id)?.result, {
+      disposition: 'applied',
+      receipt: { status: 200, pdus: {} },
+    });
+  } finally {
+    await sender.stop();
+  }
+}
+
 async function assertLateLocalCustody(
   base: string,
   room: string,
@@ -7472,7 +7711,7 @@ async function assertLateLocalCustody(
   lifetime: ServerLifetime,
   tls: Awaited<ReturnType<typeof facadeTls>>,
   peers: Awaited<ReturnType<typeof restorePeerFixture>>,
-  late: 'late-ok' | 'late-refusal',
+  late: CustodyScenario,
 ) {
   const homeConfig = { ...target.config.store, dir: source.home };
   const schemas = {
@@ -7482,11 +7721,12 @@ async function assertLateLocalCustody(
   };
   const home = await openStore(homeConfig, { schemas });
   const { runtime } = facade;
-  peers.custody.response = late === 'late-ok'
+  peers.custody.response = late !== 'late-refusal'
     ? Response.json({ pdus: {} })
     : Response.json({ errcode: 'M_FORBIDDEN', error: 'late refusal' }, {
       status: 403,
     });
+  let link: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
   try {
     const tenant = await openTenant(home, target.config.server.name);
     const hp = new Pairings(
@@ -7496,9 +7736,44 @@ async function assertLateLocalCustody(
       tls.homePin,
     );
     await hp.revokeForRestore(source.retired);
+    await runtime.initialize();
+    const fp = await runtime.pairings();
+    const self = target.config.server.name;
+    const slot = target.config.facade.nodeid;
+    const node = await initializeNode(runtime.server, self, slot);
+    const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+    const journal = new Journal(runtime.server, readers);
+    const limits = { maxItems: 10, maxBytes: 1024 * 1024 };
+    const replay = startRestoreReplay(runtime.server, {
+      store: target.config.store,
+      directory: runtime.store.directory,
+      async requireScope() {},
+      changed() {},
+      blocked(entry, error) {
+        if (entry.family === 'egress') throw error;
+      },
+    });
+    const listen = async function listenForHome(port: number) {
+      return await startLinkTransport({
+        hostname: '127.0.0.1',
+        port,
+        tls: tls.facade,
+        authorize: (pin) => fp.allowsHome(pin),
+        handle: linkHandler({
+          server: self,
+          node: slot,
+          incarnation: node.incarnation,
+          pairings: () => Promise.resolve(fp),
+          journal,
+          limits,
+          restoreReplay: replay,
+        }),
+      });
+    };
+    if (late === 'reconnect') link = await listen(0);
     const pending = await hp.create({
       node: target.config.facade.nodeid,
-      url: 'https://127.0.0.1',
+      url: link?.url ?? 'https://127.0.0.1',
       facadePin: tls.facadePin,
       expires: Date.now() + 60_000,
       required: [...LINK_CAPABILITIES, RESTORE_SEAL_CAPABILITY],
@@ -7518,26 +7793,41 @@ async function assertLateLocalCustody(
       source.retired,
       pending.id,
     );
-    await runtime.initialize();
-    const fp = await runtime.pairings();
     await fp.accept(pending);
-    const grant = await hp.grant(
+    const grant = link ? undefined : await hp.grant(
       pending.id,
       await fp.challenge(pending.id, pending.secret, tls.homePin),
     );
-    const response = await fetch(
-      `${base}/_matrix/client/v3/rooms/${
-        encodeURIComponent(room)
-      }/send/m.room.message/custody`,
-      {
-        method: 'PUT',
-        headers: {
-          authorization: `Bearer ${token}`,
-          'content-type': 'application/json',
+    const send = async function sendLocalCustody(
+      txn: string,
+      body = 'in-flight at seal',
+    ) {
+      return await fetch(
+        `${base}/_matrix/client/v3/rooms/${
+          encodeURIComponent(room)
+        }/send/m.room.message/${txn}`,
+        {
+          method: 'PUT',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ msgtype: 'm.text', body }),
         },
-        body: JSON.stringify({ msgtype: 'm.text', body: 'in-flight at seal' }),
-      },
-    );
+      );
+    };
+    if (link) {
+      const accepted = await send(
+        'acknowledged',
+        'acknowledged before seal',
+      );
+      assertEquals(accepted.status, 200, await accepted.text());
+      await watchdog(
+        peers.received.promise,
+        'first local send enters the peer',
+      );
+    }
+    const response = await send('custody');
     assertEquals(response.status, 200, await response.clone().text());
     const { event_id } = await response.json();
     await watchdog(
@@ -7547,18 +7837,62 @@ async function assertLateLocalCustody(
     const destination = peers.clear.name;
     const frozen = await frozenBatch(runtime.server, destination, true);
     assert(frozen);
+    assertEquals(
+      peers.unrelated.requests.filter(({ method }) => method === 'PUT'),
+      [],
+    );
     const peerStatus = 'SELECT * FROM peer_status WHERE destination=?';
     const before = await runtime.server.query(peerStatus, [destination]);
-    const completion = await fp.complete(pending.id, grant, tls.homePin);
-    await hp.confirm(pending.id, completion);
+    if (grant) {
+      const completion = await fp.complete(pending.id, grant, tls.homePin);
+      await hp.confirm(pending.id, completion);
+    } else await enrollLink(hp, pending.id, tls.home, pending.secret);
     const sealed = await restoredReplayEntries(runtime.server);
     const [custody] = sealed.filter((entry) =>
-      entry.provenance === 'local' && entry.family === 'egress'
+      entry.provenance === 'local' && entry.family === 'egress' &&
+      entry.custody.txnId === frozen.txnId
     );
     assert(custody?.provenance === 'local' && custody.family === 'egress');
     assertEquals(custody.custody.verdict, null);
     assertEquals(custody.custody.body, frozen.body);
     peers.custody.release.resolve();
+    if (link) {
+      const definitive = sealed.find((entry) =>
+        entry.provenance === 'local' && entry.family === 'egress' &&
+        entry.custody.verdict?.status === 200
+      );
+      assert(
+        definitive,
+        'the first local response was recorded before the seal',
+      );
+      const client = await openJournalClient(hp, pending.id, tls.home, readers);
+      const port = Number(new URL(link.url).port);
+      await link.close();
+      link = undefined;
+      await assertRejects(() => client.hello());
+      const offline = await send('after-disconnect');
+      assertEquals(offline.status, 503, await offline.clone().text());
+      assertEquals((await offline.json()).errcode, 'M_UNAVAILABLE');
+      assertEquals(await restoredReplayEntries(runtime.server), sealed);
+      link = await listen(port);
+      await assertReconnectedCustody({
+        client,
+        custody,
+        definitive: definitive.id,
+        home,
+        tenant,
+        hp,
+        fp,
+        node,
+        store: runtime.store,
+        db: runtime.server,
+        journal,
+        limits,
+        readers,
+        peers,
+      });
+      return;
+    }
     lifetime.abort();
     await facade.close();
     const recovered = await openStore(target.config.store, { schemas });
@@ -7580,6 +7914,7 @@ async function assertLateLocalCustody(
     }
   } finally {
     peers.custody.release.resolve();
+    await link?.close();
     await home.close();
   }
 }
@@ -7595,7 +7930,7 @@ async function assertLocalArchiveHistory(
   peers?: Awaited<ReturnType<typeof restorePeerFixture>>,
   peerTyping = false,
   sealRace?: SealRaceSource,
-  lateCustody?: 'late-ok' | 'late-refusal',
+  lateCustody?: CustodyScenario,
 ) {
   const tls = await facadeTls();
   const prior = loadedConfig();
@@ -7768,7 +8103,10 @@ async function assertLocalArchiveHistory(
       await facade?.close();
       if (peerTyping) assertEquals(typingIn(roomId).userIds, []);
       if (peers) {
-        for (const peer of [peers.held, peers.unrelated]) {
+        const silent = lateCustody === 'reconnect'
+          ? [peers.held]
+          : [peers.held, peers.unrelated];
+        for (const peer of silent) {
           assertEquals(peer.requests.filter((req) => req.method === 'PUT'), []);
         }
       }
@@ -7841,7 +8179,7 @@ async function exerciseArchiveIntake(
   peerSend = false,
   peerTyping = false,
   sealedArchive = false,
-  liveSealRace: boolean | 'late-ok' | 'late-refusal' = false,
+  liveSealRace: boolean | CustodyScenario = false,
 ) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const base = loadedConfig();
