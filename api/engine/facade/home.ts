@@ -50,7 +50,10 @@ import { isToDeviceStream, ToDeviceOperations } from './todevice.ts';
 import { MembershipOperations, startMembershipExports } from './membership.ts';
 import { ActivityExchange } from './activity.ts';
 import { HomeMediaCopies } from './media-copy.ts';
-import { reconcileRetainedMedia } from './media-replay.ts';
+import {
+  reconcileMediaCopies,
+  reconcileRetainedMedia,
+} from './media-replay.ts';
 import { HomeMediaWants } from './media-wants.ts';
 import { RoamingCuts } from './roaming.ts';
 import { ManagedTls, type ManagedTlsPolicy } from '#engine/tls/custody.ts';
@@ -364,28 +367,30 @@ export async function startHomeLinks(
             )
           : undefined,
         copyMedia: settings.phase === 'f2'
-          ? async function copyFacadeMedia(signal) {
+          ? function copyFacadeMedia(signal) {
             const pull = client.pullMedia.bind(client);
             const report = (error: unknown) => failed(node, error);
-            await media.reconcile(
-              node,
-              pull,
-              limits,
-              report,
-              signal,
-            );
-            if (!restoreIngress || !client.retainedReplay) return;
-            const { grant } = await pairings.connection(id);
-            if (!grant) return;
-            await reconcileRetainedMedia(
-              media,
-              app.tenant.serverName,
-              node,
-              id,
-              (offer) =>
-                proveRetainedMedia(config().store, app.store, grant, offer),
-              pull,
-              limits,
+            return reconcileMediaCopies(
+              function copyOrdinary() {
+                return media.reconcile(node, pull, limits, report, signal);
+              },
+              async function copyRetained() {
+                if (!restoreIngress || !client.retainedReplay) return;
+                const { grant } = await pairings.connection(id);
+                if (!grant) return;
+                await reconcileRetainedMedia(
+                  media,
+                  app.tenant.serverName,
+                  node,
+                  id,
+                  (offer) =>
+                    proveRetainedMedia(config().store, app.store, grant, offer),
+                  pull,
+                  limits,
+                  report,
+                  signal,
+                );
+              },
               report,
               signal,
             );

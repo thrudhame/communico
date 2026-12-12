@@ -144,6 +144,23 @@ export function mediaOutcome(
   };
 }
 
+/** The ordinary and retained scans have independent obligations. */
+export async function reconcileMediaCopies(
+  ordinary: () => Promise<void>,
+  retained: () => Promise<void>,
+  failed: (error: unknown) => void,
+  signal?: AbortSignal,
+) {
+  try {
+    await ordinary();
+  } catch (error) {
+    signal?.throwIfAborted();
+    failed(error);
+  }
+  signal?.throwIfAborted();
+  await retained();
+}
+
 export async function reconcileRetainedMedia(
   copies: HomeMediaCopies,
   server: string,
