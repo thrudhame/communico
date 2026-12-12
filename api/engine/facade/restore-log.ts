@@ -262,19 +262,31 @@ export async function readLocalRoomPdu(
   roomId: string,
   eventId: string,
 ) {
+  const entry = await findLocalRoomPdu(db, roomId, eventId);
+  if (!entry || entry.logId !== logId) {
+    throw new Error('missing local publication PDU');
+  }
+  return entry.pdu;
+}
+
+export async function findLocalRoomPdu(
+  db: CapturedQuery,
+  roomId: string,
+  eventId: string,
+) {
   const [row] = await db.query(
     "SELECT * FROM facade_restore_entries WHERE id=? AND provenance='local' AND family='room'",
     [`room:${roomId}:${eventId}`],
   );
-  const entry = row && decodeRestoreEntry(row);
+  if (!row) return null;
+  const entry = decodeRestoreEntry(row);
   if (
-    !entry || entry.provenance !== 'local' || entry.family !== 'room' ||
-    entry.room.logId !== logId ||
+    entry.provenance !== 'local' || entry.family !== 'room' ||
     entry.resource !== roomId || entry.room.pdu.event_id !== eventId
   ) {
     throw new Error('missing local publication PDU');
   }
-  return entry.room.pdu;
+  return entry.room;
 }
 
 /** Hold a stable log head. Serving callers pass their held server transaction

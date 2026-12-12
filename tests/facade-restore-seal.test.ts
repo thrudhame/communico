@@ -7,29 +7,39 @@ import { initializeNode } from '#engine/facade/identity.ts';
 import { homePublicKeys, Pairings } from '#engine/facade/pairing.ts';
 import { describePayload } from '#engine/backup/manifest.ts';
 import { exportAccountAuth } from '#engine/facade/accounts.ts';
+import { homeVerificationKeys } from '#engine/facade/control.ts';
 import { DomainOperations } from '#engine/facade/domain.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import { exportOwnerControl } from '#engine/facade/ownership.ts';
+import { RoomReplicas } from '#engine/facade/replication.ts';
 import { startRestoreReplay } from '#engine/facade/restore-replay.ts';
 import {
   LINK_CAPABILITIES,
   RESTORE_SEAL_CAPABILITY,
   RETAINED_DOMAIN_CAPABILITY,
+  RETAINED_ROOM_CAPABILITY,
 } from '#engine/facade/protocol.ts';
 import {
   appendLocalReceipt,
+  appendLocalRoomEvent,
+  recordRestoreResult,
   recordRetainedArchiveFile,
   type ReplayResult,
   restoredReplayEntries,
   writeArchivePrefix,
 } from '#engine/facade/restore-log.ts';
+import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
+import { buildInTx, roomCreateId } from '#engine/room/build.ts';
 import { createRoom } from '#engine/room/create.ts';
+import { openRoom } from '#engine/room/index.ts';
+import { foldLocalRoom } from '#engine/room/local-cut.ts';
 import { roomSchema } from '#engine/room/schema.ts';
 import { receiptRows } from '#engine/server/ephemeral.ts';
 import { project } from '#engine/server/project.ts';
 import { receiptOperations } from '#engine/server/receipt-operations.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
+import { keyFor } from '#engine/store/layout.ts';
 import { installArchiveBlob } from '#engine/store/restore-archive.ts';
 import { openTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
@@ -84,7 +94,7 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     const old = await hp.create(input);
     const archive = join(root, 'archive-snapshot');
     await Deno.mkdir(archive);
-    const { key, oldBinding, oldGrant } = await (async function enrollOld() {
+    const enrollOld = async function enrollOld() {
       try {
         const { node, pairing } = await edgePairings(oldStore);
         await pairing.accept(old);
@@ -99,6 +109,7 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
         await oldStore.snapshot(join(archive, 'store'));
         return {
           key: node.keyId,
+          oldSigner: node.signer(),
           oldGrant: grant,
           oldBinding: createHash('sha256').update(canonicalJson(grant)).digest(
             'hex',
@@ -107,7 +118,8 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       } finally {
         await oldStore.close();
       }
-    })();
+    };
+    const { key, oldBinding, oldGrant, oldSigner } = await enrollOld();
     await hp.revokeForRestore(old.id);
     const bundle = await hp.create({
       ...input,
@@ -129,6 +141,51 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       preset: 'private_chat',
     }, tenant.signer());
     await project(home, roomId);
+    const room = await openRoom(home, roomId);
+    const { stay, createId } = await room.tx(async function opening(tx) {
+      const stay = await tx.segments.openStay();
+      assert(stay);
+      const createId = await roomCreateId(tx, stay.id);
+      assert(createId);
+      return { stay: stay.id, createId };
+    });
+    const archivedRoom = join(root, 'room-snapshot');
+    await Deno.mkdir(archivedRoom);
+    await home.snapshot(join(archivedRoom, 'store'));
+    const roomFile = await describePayload(
+      archivedRoom,
+      `store/rooms/${await keyFor(roomId)}/data.db`,
+    );
+    await installArchiveBlob(
+      join(archivedRoom, roomFile.path),
+      edge.directory,
+      roomFile,
+    );
+    const localMessage = function localMessage(body: string) {
+      return {
+        type: 'm.room.message',
+        sender: userId,
+        content: { msgtype: 'm.text', body },
+        origin_server_ts: 12,
+      };
+    };
+    const parent = await room.tx(function buildParent(tx) {
+      return buildInTx(tx, roomId, localMessage('parent'), oldSigner);
+    });
+    const folded = await foldLocalRoom(room, [{
+      id: parent.event_id!,
+      pdu: parent,
+      createId,
+      stay,
+      ordinal: 1,
+    }]);
+    const child = await folded.room.tx(function buildChild(tx) {
+      return buildInTx(tx, roomId, localMessage('child'), oldSigner);
+    });
+    assertEquals(child.prev_events, [parent.event_id]);
+    const nonmember = await room.tx(function buildNonmember(tx) {
+      return buildInTx(tx, roomId, localMessage('not committed'), oldSigner);
+    });
     const [joinEvent] = await (await home.room(roomId)).query(
       "SELECT id FROM events WHERE json_extract(pdu,'$.type')='m.room.member' AND json_extract(pdu,'$.state_key')=?",
       [userId],
@@ -172,8 +229,21 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       await writeArchivePrefix(conn, identity, []);
       await recordRetainedArchiveFile(conn, identity.archiveDigest, file);
       await appendLocalReceipt(conn, identity, slot, mark, []);
+      await recordRetainedArchiveFile(conn, identity.archiveDigest, roomFile);
+      for (const pdu of [parent, child]) {
+        await appendLocalRoomEvent(
+          conn,
+          identity,
+          roomFile.path,
+          roomId,
+          pdu.event_id!,
+          { pdu, stay, createId },
+          function admitFixture() {},
+        );
+      }
     });
-    const local = (await restoredReplayEntries(await edge.server()))[0];
+    const entries = await restoredReplayEntries(await edge.server());
+    const [local, ...localEvents] = entries;
     const { node, pairing: fp } = await edgePairings();
     await fp.accept(bundle);
     const grant = await hp.grant(
@@ -183,11 +253,14 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     const first = await fp.complete(bundle.id, grant, homePin);
     const { seal } = first.body;
     assert(seal, 'fresh grant receipt must carry the local seal');
-    assertEquals(seal.manifest, [{
-      family: 'domain',
-      id: local.id,
-      digest: local.digest,
-    }]);
+    assertEquals(
+      seal.manifest,
+      entries.map(({ family, id, digest }) => ({
+        family,
+        id,
+        digest,
+      })),
+    );
     assertEquals(await retiredKey(), null);
     await edge.close();
     edge = await openStore(settings('edge'), { schemas });
@@ -205,7 +278,7 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       'local restore is sealed',
     );
     assertEquals(refused.status, 503);
-    assertEquals(await restoredReplayEntries(edgeDb), [local]);
+    assertEquals(await restoredReplayEntries(edgeDb), entries);
     const altered = {
       ...first.body,
       seal: { ...seal, digest: '0'.repeat(64) },
@@ -279,6 +352,15 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
           log: 'other',
         }, fact),
       );
+      const digest = createHash('sha256').update(canonicalJson(nonmember))
+        .digest('hex');
+      assert(
+        !await hp.provesSealedLocal(conn, bundle.id, source, {
+          family: 'room',
+          id: `room:${roomId}:${nonmember.event_id}`,
+          digest,
+        }),
+      );
     });
     await exportOwnerControl(home, tenant, hp, bundle.id);
     await exportAccountAuth(home, tenant, hp, bundle.id, 'alice', false);
@@ -298,6 +380,65 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     assertEquals(
       (await receiptRows(homeDB, roomId)).map((row) => row.eventIds),
       [mark.eventIds],
+    );
+    const roomStream = { ...record, stream: 'room:' + roomId };
+    const outRoom = new Journal(edgeDb, [RETAINED_ROOM_CAPABILITY]);
+    const inRoom = new Journal(homeDB, [RETAINED_ROOM_CAPABILITY]);
+    const receiver = new RoomReplicas(
+      home,
+      hp,
+      server,
+      productionKeyResolver(
+        homeVerificationKeys(homeDB, tenant.signer(), tenant.publicB64),
+      ),
+      () => settings('home'),
+    );
+    let after = 0;
+    for (const [index, pdu] of [parent, child].entries()) {
+      const { records } = await outRoom.page('home', 'out', roomStream, after, {
+        maxBytes: 100_000,
+        maxItems: 10,
+      });
+      const [candidate] = records;
+      assert(
+        candidate,
+        'sealed local event must be placed in the room journal',
+      );
+      assertEquals(records.length, 1);
+      assertEquals((candidate.payload as { bytes: string[] }).bytes, [
+        canonicalJson(pdu),
+      ]);
+      await inRoom.receive(slot, records);
+      assert(await receiver.apply(inRoom, roomStream, bundle.id));
+      const applied = await inRoom.result(slot, 'in', roomStream, candidate);
+      assertEquals((applied?.result as ReplayResult)?.disposition, 'applied');
+      await inRoom.receive(slot, records);
+      assertEquals(await receiver.apply(inRoom, roomStream, bundle.id), false);
+      assertEquals(
+        (await room.tx((tx) => tx.events.getStatus(pdu.event_id!)))?.standing,
+        'accepted',
+      );
+      after = candidate.sequence;
+      await edgeDb.tx(function acceptFixtureResult(conn) {
+        return recordRestoreResult(
+          conn,
+          localEvents[index],
+          applied!.result as ReplayResult,
+        );
+      });
+      await replay.hello(await fresh.captureReplicaBinding(), true);
+    }
+    const published = await (await home.room(roomId)).query(
+      "SELECT event FROM changes WHERE kind='event' AND event IN (?,?) ORDER BY pos",
+      [parent.event_id!, child.event_id!],
+    );
+    assertEquals(published.map(({ event }) => event), [
+      parent.event_id!,
+      child.event_id!,
+    ]);
+    assertEquals(
+      await room.tx((tx) => tx.events.getStatus(nonmember.event_id!)),
+      null,
     );
     await home.close();
     home = await openStore(settings('home'), { schemas });

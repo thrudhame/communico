@@ -77,6 +77,7 @@ import {
   text,
 } from './protocol.ts';
 import {
+  findLocalRoomPdu,
   loadArchiveFile,
   type LogIdentity,
   nextReplayBatch,
@@ -718,12 +719,23 @@ async function publishRoom(
           (archive) => readSourceBinding(archive, identity, entry, binding),
         );
         const { context, key } = original.grant.body.transcript.body;
+        const local = entry.provenance === 'local' && entry.family === 'room'
+          ? entry.room
+          : undefined;
+        async function readLocal(id: string) {
+          if (id === entry.locator.key[0]) return local?.pdu;
+          return (await findLocalRoomPdu(db, roomId, id))?.pdu;
+        }
+        if (local && (unit.length !== 1 || entry.locator.unit)) {
+          throw new Error('retained local room unit differs');
+        }
         const input = await snapshot.read(
           snapshot.files[1],
           (archive) =>
             readArchivedRoomInput(
               archive,
               unit.map((member) => member.locator.key[0]),
+              local && readLocal,
             ),
         );
         const members = unit.map(({ id, digest }) => ({ id, digest }));
@@ -741,6 +753,11 @@ async function publishRoom(
           restore: {
             ...members[0],
             ...(entry.locator.unit ? { members } : {}),
+            ...(local
+              ? {
+                local: { archive: entry.locator.archive, log: local.logId },
+              }
+              : {}),
           },
           retired: context.id,
           oldBinding: original.fingerprint,

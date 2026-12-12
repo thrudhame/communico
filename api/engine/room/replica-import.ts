@@ -65,6 +65,9 @@ export type RetainedRoomInput = {
   evidence: readonly Pdu[];
   retiredKey: string;
   retiredAt: number;
+  // Only signed candidates admitted by a confirmed manifest use these keys.
+  // Supplied ancestry always uses the ordinary retained resolver.
+  sealedCandidateKeys?: KeyResolver;
   delivery?: RetainedPduDelivery & {
     destinations(event: string): Promise<string[]>;
   };
@@ -121,7 +124,10 @@ async function importRetainedRoom(
     retained.events,
     async function prepareRetainedEvent(raw) {
       const rawId = raw.event_id;
-      if (enforceKeyValidity && raw.origin_server_ts > retained.retiredAt) {
+      if (
+        !retained.sealedCandidateKeys && enforceKeyValidity &&
+        raw.origin_server_ts > retained.retiredAt
+      ) {
         throw new MatrixError(
           403,
           'M_FORBIDDEN',
@@ -131,7 +137,7 @@ async function importRetainedRoom(
       const prepared = await prepareEventSignatures(
         raw,
         roomVersion,
-        input.keys,
+        retained.sealedCandidateKeys ?? input.keys,
         { roomId },
       );
       if (

@@ -57,7 +57,8 @@ function retainedRoomOf(record: LinkRecord, roomId: string) {
     !Array.isArray(payload.evidence) || unit.length === 0 ||
     unit.length !== payload.bytes.length ||
     (restore.members !== undefined && unit.length < 2) ||
-    object(unit[0]).id !== id || object(unit[0]).digest !== digest
+    object(unit[0]).id !== id || object(unit[0]).digest !== digest ||
+    (restore.local !== undefined && restore.members !== undefined)
   ) {
     throw new LinkError(
       'LINK_BAD_RECORD',
@@ -91,6 +92,12 @@ function retainedRoomOf(record: LinkRecord, roomId: string) {
     evidence: payload.evidence as Pdu[],
     events,
     bytes: payload.bytes as string[],
+    local: restore.local === undefined ? undefined : {
+      archive: text(object(restore.local).archive),
+      log: text(object(restore.local).log),
+    },
+    id,
+    digest,
   };
 }
 
@@ -102,7 +109,7 @@ async function requireSealedRoomArchive(
   server: string,
   keyId: string,
 ) {
-  const facts = manifest.events.map((pdu, index) => ({
+  const facts = manifest.local ? [] : manifest.events.map((pdu, index) => ({
     id: pdu.event_id!,
     bytes: manifest.bytes[index],
   }));
@@ -114,7 +121,7 @@ async function requireSealedRoomArchive(
     }
   }
   if (
-    !config || !await provesBoundRoomBytes(
+    facts.length > 0 && (!config || !await provesBoundRoomBytes(
       config,
       store,
       replacement,
@@ -122,11 +129,33 @@ async function requireSealedRoomArchive(
       manifest,
       manifest.roomId,
       facts,
-    )
+    ))
   ) {
     throw new LinkError(
       'LINK_BAD_RECORD',
       'retained room bytes are absent from the bound archive',
+      400,
+    );
+  }
+}
+
+async function requireSealedLocalRoom(
+  pairings: Pairings,
+  conn: Conn,
+  replacement: string,
+  manifest: ReturnType<typeof retainedRoomOf>,
+) {
+  if (!manifest.local) return;
+  if (
+    !await pairings.provesSealedLocal(conn, replacement, {
+      ...manifest.local,
+      retired: manifest.retired,
+      oldBinding: manifest.oldBinding,
+    }, { family: 'room', id: manifest.id, digest: manifest.digest })
+  ) {
+    throw new LinkError(
+      'LINK_BAD_RECORD',
+      'retained local room event is absent from the confirmed manifest',
       400,
     );
   }
@@ -560,6 +589,7 @@ export class RoomReplicas {
           const manifest = retainedRoomOf(record, roomId);
           const { retired, seal } = await db.tx(
             async function readRetiredKey(conn) {
+              await requireSealedLocalRoom(pairings, conn, pairing, manifest);
               const retired = await pairings.retiredReplayKey(
                 conn,
                 manifest.retired,
@@ -590,25 +620,44 @@ export class RoomReplicas {
               return Promise.resolve(pub);
             },
           });
+          const retainedKeys = function retainedKeys(
+            candidate: boolean,
+          ): KeyResolver {
+            return {
+              async verifyEventSignature(args) {
+                if (args.server !== self || args.keyId !== retired.keyId) {
+                  return await keys.verifyEventSignature(args);
+                }
+                return (candidate ||
+                  args.minValidUntilMs <= retired.retiredAt) &&
+                  await original.verifyEventSignature(args);
+              },
+            };
+          };
           const outcome = await importReplicaRoom(store, {
             ...manifest,
             retiredKey: retired.keyId,
             retiredAt: retired.retiredAt,
-            delivery: archiveConfig && {
-              origin: self,
-              retired: manifest.retired,
-              roomVersion: manifest.roomVersion,
-              destinations: function readRetainedDestinations(event) {
-                return readBoundPduDelivery(
-                  archiveConfig(),
-                  store,
-                  pairing,
-                  self,
-                  manifest,
-                  event,
-                );
-              },
-            },
+            sealedCandidateKeys: manifest.local && retainedKeys(true),
+            // Archived custody describes only the archive cut. Local-window
+            // sends are tracked by the restored facade's separate journal.
+            delivery: !manifest.local && archiveConfig
+              ? {
+                origin: self,
+                retired: manifest.retired,
+                roomVersion: manifest.roomVersion,
+                destinations: function readRetainedDestinations(event) {
+                  return readBoundPduDelivery(
+                    archiveConfig(),
+                    store,
+                    pairing,
+                    self,
+                    manifest,
+                    event,
+                  );
+                },
+              }
+              : undefined,
             async authorize(senders) {
               return await db.tx(async function authorizeRetainedRoom(conn) {
                 conn.admit(admission.nativeCheck);
@@ -637,15 +686,7 @@ export class RoomReplicas {
             },
           }, {
             self,
-            keys: {
-              async verifyEventSignature(args) {
-                if (args.server !== self || args.keyId !== retired.keyId) {
-                  return await keys.verifyEventSignature(args);
-                }
-                return args.minValidUntilMs <= retired.retiredAt &&
-                  await original.verifyEventSignature(args);
-              },
-            },
+            keys: retainedKeys(false),
             admit: admission.nativeCheck,
             attempt,
           });
