@@ -4,6 +4,7 @@ import {
   appendLocalRoomEvent,
   ARCHIVE_RESTORE_LOG_SQL,
   archiveInput,
+  readRestoreCut,
   recordRestoreResult,
   restoredReplayEntries,
   type StoredReplayEntry,
@@ -70,6 +71,9 @@ Deno.test('local restore log retains the archive, gates the durable append and p
       bodyDigest: 'body digest fixture',
     },
   };
+  function captureLocalCut(conn: Parameters<typeof readRestoreCut>[0]) {
+    return readRestoreCut(conn, 'local-room');
+  }
   let store: Awaited<ReturnType<typeof openStore>> | undefined;
   try {
     store = await openStore(config, { schemas: { server: oldSchema } });
@@ -84,6 +88,8 @@ Deno.test('local restore log retains the archive, gates the durable append and p
       { ...seed, provenance: 'archive', result },
     ];
     assertEquals(await restoredReplayEntries(db), prefix);
+    const base = await db.tx(captureLocalCut, { readOnly: true });
+    assertEquals(base, { through: 1, entries: [] });
 
     await assertRejects(
       () =>
@@ -105,6 +111,7 @@ Deno.test('local restore log retains the archive, gates the durable append and p
       'signing permit expired',
     );
     assertEquals(await restoredReplayEntries(db), prefix);
+    assertEquals(await db.tx(captureLocalCut, { readOnly: true }), base);
 
     await db.tx(async function acceptAppend(conn) {
       await appendLocalRoomEvent(
@@ -129,6 +136,36 @@ Deno.test('local restore log retains the archive, gates the durable append and p
     assertEquals(local.room, { ...room, logId: identity.id });
     assertEquals(local.locator.key, ['$next']);
     assertEquals(local.dependencies, [`room:${roomId}:$create`, seed.id]);
+    const first = await db.tx(function captureFirstLocalCut(conn) {
+      return readRestoreCut(conn, 'local-room', base.through);
+    }, { readOnly: true });
+    assertEquals(first, {
+      through: 2,
+      entries: [{ ordinal: 2, entry: local }],
+    });
+    await db.tx(async function acceptSuccessor(conn) {
+      await appendLocalRoomEvent(conn, identity, owner, roomId, '$last', {
+        ...room,
+        pdu: { ...pdu, prev_events: ['$next'] },
+      }, function validSuccessorPermit() {});
+    });
+    await db.tx(async function foldSuccessor(conn) {
+      const all = await captureLocalCut(conn);
+      assertEquals(all.entries.map(({ entry }) => entry.locator.key), [
+        ['$next'],
+        ['$last'],
+      ]);
+      assertEquals(all.entries[0], first.entries[0]);
+      assertEquals(await readRestoreCut(conn, 'local-room', first.through), {
+        through: 3,
+        entries: all.entries.slice(1),
+      });
+      await assertRejects(
+        () => readRestoreCut(conn, 'local-room', 4),
+        Error,
+        'invalid local recovery cursor',
+      );
+    }, { readOnly: true });
   } finally {
     await store?.close();
     await Deno.remove(dir, { recursive: true });

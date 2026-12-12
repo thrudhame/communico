@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { scan } from '#engine/backup/checks.ts';
 import type { CapturedQuery } from '#engine/store/inspect.ts';
 import type { Conn } from '#engine/store/db.ts';
+import type { Row } from '#engine/store/ffi.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
@@ -187,39 +188,73 @@ export type ArchiveClaim = {
   oldBinding: string;
 };
 
+function decodeRestoreEntry(row: Row): StoredReplayEntry {
+  const locator = JSON.parse(String(row.locator_json));
+  const entry: ArchiveInput & { result: ReplayResult | null } = {
+    id: String(row.id),
+    ...(locator.unit === undefined ? {} : { unit: locator.unit }),
+    family: row.family as ReplayFamily,
+    resource: String(row.resource),
+    locator,
+    digest: String(row.digest),
+    dependencies: JSON.parse(String(row.dependencies_json)),
+    result: row.result_json === null
+      ? null
+      : JSON.parse(String(row.result_json)),
+  };
+  if (row.provenance !== 'local') return { ...entry, provenance: 'archive' };
+  const { room, ...source } = locator;
+  if (
+    entry.family !== 'room' || room === null || typeof room !== 'object' ||
+    createHash('sha256').update(canonicalJson(room.pdu)).digest('hex') !==
+      entry.digest
+  ) {
+    throw new Error('invalid local recovery log entry');
+  }
+  return { ...entry, locator: source, provenance: 'local', room };
+}
+
 export async function restoredReplayEntries(
   db: CapturedQuery,
 ): Promise<StoredReplayEntry[]> {
-  const result: StoredReplayEntry[] = [];
-  for await (const row of scan(db, 'facade_restore_entries', '*')) {
-    const locator = JSON.parse(String(row.locator_json));
-    const entry: ArchiveInput & { result: ReplayResult | null } = {
-      id: String(row.id),
-      ...(locator.unit === undefined ? {} : { unit: locator.unit }),
-      family: row.family as ReplayFamily,
-      resource: String(row.resource),
-      locator,
-      digest: String(row.digest),
-      dependencies: JSON.parse(String(row.dependencies_json)),
-      result: row.result_json === null
-        ? null
-        : JSON.parse(String(row.result_json)),
-    };
-    if (row.provenance === 'local') {
-      const { room, ...source } = locator;
-      if (
-        entry.family !== 'room' || room === null || typeof room !== 'object' ||
-        createHash('sha256').update(canonicalJson(room.pdu)).digest('hex') !==
-          entry.digest
-      ) {
-        throw new Error('invalid local recovery log entry');
-      }
-      result.push({ ...entry, locator: source, provenance: 'local', room });
-    } else {
-      result.push({ ...entry, provenance: 'archive' });
-    }
+  const cut = await readRestoreCut(db, 'all');
+  return cut.entries.map(function replayEntry({ entry }) {
+    return entry;
+  });
+}
+
+/** Hold a stable log head. Serving callers pass their held server transaction
+ * and select only local room entries after their last folded ordinal. The
+ * archive prefix advances the cursor but need not be loaded for that view. */
+export async function readRestoreCut(
+  db: CapturedQuery,
+  selection: 'all' | 'local-room',
+  after = 0,
+) {
+  const [head] = await db.query(
+    'SELECT MAX(ordinal) AS ordinal FROM facade_restore_entries',
+  );
+  const through = Number(head.ordinal ?? 0);
+  if (!Number.isSafeInteger(after) || after < 0 || after > through) {
+    throw new Error('invalid local recovery cursor');
   }
-  return result;
+  const where = 'ordinal>? AND ordinal<=?' +
+    (selection === 'local-room'
+      ? " AND provenance='local' AND family='room'"
+      : '');
+  const entries: { ordinal: number; entry: StoredReplayEntry }[] = [];
+  for await (
+    const row of scan(db, 'facade_restore_entries', '*', where, [
+      after,
+      through,
+    ])
+  ) {
+    entries.push({
+      ordinal: Number(row.ordinal),
+      entry: decodeRestoreEntry(row),
+    });
+  }
+  return { through, entries };
 }
 
 export type LogIdentity = {
