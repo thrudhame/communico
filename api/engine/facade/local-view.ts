@@ -78,6 +78,7 @@ import {
   appendLocalReceipt,
   appendLocalRoomEvent,
   loadArchiveFile,
+  localRestoreSealed,
   type LogIdentity,
   readLocalRoomPdu,
   readRestoreCut,
@@ -103,7 +104,11 @@ export async function openLocalView(
   serverName: string,
 ) {
   const db = await store.server();
-  const identity = await restoreLogIdentity(db);
+  const identity = await db.tx(async function recoverOpenLocalLog(conn) {
+    return await localRestoreSealed(conn)
+      ? null
+      : await restoreLogIdentity(conn);
+  }, { readOnly: true });
   if (identity === null) return;
   const ready = Promise.withResolvers<LocalView>();
   const release = Promise.withResolvers<void>();

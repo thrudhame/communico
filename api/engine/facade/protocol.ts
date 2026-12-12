@@ -190,6 +190,11 @@ export const RETAINED_REPLAY_READERS: readonly Capability[] = [
   RETAINED_TO_DEVICE_CAPABILITY,
 ];
 
+export const RESTORE_SEAL_CAPABILITY: Capability = {
+  type: 'restore-seal',
+  version: 1,
+};
+
 export function isRetainedReplayRecord(record: Capability): boolean {
   return RETAINED_REPLAY_READERS.some(({ type, version }) =>
     record.type === type && record.version === version
@@ -254,6 +259,7 @@ export function supportsRoaming(raw: unknown): boolean {
 
 export const LINK_SUPPORTED: readonly Capability[] = [
   ...LINK_CAPABILITIES,
+  RESTORE_SEAL_CAPABILITY,
   ROAMING_CAPABILITY,
   EGRESS_NEVER_GRANTED_CAPABILITY,
   OWNER_CONTROL_CAPABILITY,

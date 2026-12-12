@@ -19,6 +19,12 @@ import {
 } from './signing-authority.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
 import {
+  restoreLogIdentity,
+  type RestoreSeal,
+  restoreSealOf,
+  sealLocalRestore,
+} from './restore-log.ts';
+import {
   type Capability,
   integer,
   LINK_SUPPORTED,
@@ -26,6 +32,7 @@ import {
   LinkError,
   negotiate,
   object,
+  RESTORE_SEAL_CAPABILITY,
   text,
   type Version,
 } from './protocol.ts';
@@ -64,6 +71,7 @@ export type Receipt = Signed<{
   kind: 'facade-enrollment-receipt';
   pairing: string;
   grantHash: string;
+  seal?: RestoreSeal;
 }>;
 export type Revocation = Signed<{
   kind: 'facade-enrollment-revocation';
@@ -83,6 +91,7 @@ type Entry = {
   receipt: Receipt | null;
   revocation: Revocation | null;
   retiredAt: number | null;
+  restoreRetirementPending: boolean;
   revision: number;
 };
 
@@ -153,6 +162,12 @@ function hash(value: unknown): string {
 }
 function equal(left: unknown, right: unknown): boolean {
   return canonicalJson(left) === canonicalJson(right);
+}
+
+function requiresRestoreSeal(context: PairingContext) {
+  return context.required.some((capability) =>
+    equal(capability, RESTORE_SEAL_CAPABILITY)
+  );
 }
 function sameDigest(left: string, right: string): boolean {
   const a = new TextEncoder().encode(left);
@@ -319,6 +334,7 @@ function entryFromRow(row: Record<string, unknown>): Entry {
     receipt: parsed<Receipt>(row.receipt_json),
     revocation: parsed<Revocation>(row.revocation_json),
     retiredAt: row.retired_ms == null ? null : integer(Number(row.retired_ms)),
+    restoreRetirementPending: Number(row.restore_retirement_pending) === 1,
   };
 }
 
@@ -602,11 +618,6 @@ export class Pairings {
     ) {
       refused('grant is for another facade identity');
     }
-    const receipt = await sign(this.signer, {
-      kind: 'facade-enrollment-receipt' as const,
-      pairing: id,
-      grantHash: hash(grant),
-    });
     return await changeSigningAuthority(
       this.db,
       async (conn) => {
@@ -623,6 +634,20 @@ export class Pairings {
         if (grant.body.revision <= Number(control.revision)) {
           refused('regressing control revision');
         }
+        const negotiatedSeal = requiresRestoreSeal(current.context);
+        const closed = await restoreLogIdentity(conn) === null
+          ? undefined
+          : await sealLocalRestore(conn, id);
+        if (negotiatedSeal ? closed === undefined : closed?.manifest.length) {
+          refused('local restore requires the negotiated seal');
+        }
+        const seal = negotiatedSeal ? closed : undefined;
+        const receipt = await sign(this.signer, {
+          kind: 'facade-enrollment-receipt' as const,
+          pairing: id,
+          grantHash: hash(grant),
+          ...(seal === undefined ? {} : { seal }),
+        });
         await conn.execute(
           'UPDATE facade_control SET revision=? WHERE singleton=1',
           [grant.body.revision],
@@ -642,7 +667,7 @@ export class Pairings {
     );
   }
 
-  async confirm(id: string, raw: unknown): Promise<void> {
+  async confirm(id: string, raw: unknown, now = Date.now()): Promise<void> {
     if (this.node) refused('facade cannot confirm a home pairing');
     const receipt = signedOf(raw, (value) => {
       const body = object(value);
@@ -653,24 +678,34 @@ export class Pairings {
         kind: 'facade-enrollment-receipt' as const,
         pairing: text(body.pairing),
         grantHash: text(body.grantHash),
+        ...(body.seal === undefined ? {} : { seal: restoreSealOf(body.seal) }),
       };
     });
     const row = await entry(this.db, id);
     live(row, 'home');
     if (
       !row.grant || receipt.body.pairing !== id ||
-      receipt.body.grantHash !== hash(row.grant)
+      receipt.body.grantHash !== hash(row.grant) ||
+      requiresRestoreSeal(row.context) !== (receipt.body.seal !== undefined)
     ) collision();
     await verify(receipt, row.grant.body.transcript.body.key);
-    await this.db.tx(async (conn) => {
+    async function confirmGrant(conn: Conn) {
       const current = await entry(conn, id);
       live(current, 'home');
-      if (current.receipt && !equal(current.receipt, receipt)) collision();
+      if (current.receipt) {
+        if (!equal(current.receipt, receipt)) collision();
+        return;
+      }
+      if (receipt.body.seal !== undefined) {
+        await retireAtRestoreSeal(conn, current, receipt.body.seal, now);
+      }
       await conn.execute(
         "UPDATE facade_pairings SET state='paired',receipt_json=? WHERE id=?",
         [canonicalJson(receipt), id],
       );
-    });
+    }
+    if (receipt.body.seal === undefined) await this.db.tx(confirmGrant);
+    else await changeSigningAuthority(this.db, confirmGrant);
   }
 
   async active(): Promise<Grant> {
@@ -739,22 +774,31 @@ export class Pairings {
 
   /** Called on the home server connection that will install the immutable
    * archive binding. Retirement establishes lineage, not archive admission. */
-  async checkArchiveReplacement(conn: Conn, grant: Grant, replacement: string) {
+  async checkArchiveReplacement(
+    conn: Conn,
+    grant: Grant,
+    replacement: string,
+    forBinding = false,
+  ) {
     const origin = grant.body.transcript.body;
     const prior = await entry(conn, origin.context.id);
     const fresh = await entry(conn, replacement);
     const current = fresh.grant?.body.transcript.body;
+    const pending = forBinding && fresh.state === 'pending' &&
+      requiresRestoreSeal(fresh.context) && current === undefined &&
+      fresh.receipt === null;
+    const paired = fresh.state === 'paired' && fresh.receipt !== null &&
+      current !== undefined && fresh.revision > prior.revision &&
+      current.incarnation !== origin.incarnation &&
+      !equal(current.key, origin.key);
     if (
       this.node || prior.side !== 'home' || fresh.side !== 'home' ||
       prior.state !== 'revoked' || !prior.revocation || !prior.receipt ||
       !equal(prior.grant, grant) || !equal(origin.context.home, this.key) ||
-      fresh.state !== 'paired' || !fresh.receipt || !current ||
+      (!pending && !paired) ||
       !equal(fresh.context.home, this.key) ||
       fresh.context.node !== origin.context.node ||
-      fresh.context.server !== origin.context.server ||
-      fresh.revision <= prior.revision ||
-      current.incarnation === origin.incarnation ||
-      equal(current.key, origin.key)
+      fresh.context.server !== origin.context.server
     ) refused('archive requires its signed retirement and fresh replacement');
     return {
       retired: prior.id,
@@ -782,19 +826,44 @@ export class Pairings {
     };
   }
 
-  async revoke(id: string, now = Date.now()): Promise<Revocation> {
+  revoke(id: string, now = Date.now()): Promise<Revocation> {
+    return this.revokeGrant(id, integer(now));
+  }
+
+  revokeForRestore(id: string): Promise<Revocation> {
+    return this.revokeGrant(id, null);
+  }
+
+  private async revokeGrant(
+    id: string,
+    retireAt: number | null,
+  ): Promise<Revocation> {
     if (this.node) refused('facade cannot revoke home authority');
     const reserved = await changeSigningAuthority(
       this.db,
       async (conn) => {
         const current = await entry(conn, id);
         if (current.side !== 'home') refused('wrong enrollment role');
-        if (current.state === 'revoked') return current;
+        if (current.state === 'revoked') {
+          if (retireAt !== null && current.restoreRetirementPending) {
+            await nextRevision(conn);
+            await conn.execute(
+              'UPDATE facade_pairings SET retired_ms=?,restore_retirement_pending=0 WHERE id=?',
+              [retireAt, id],
+            );
+          }
+          return current;
+        }
+        if (
+          retireAt === null && (current.state !== 'paired' || !current.receipt)
+        ) {
+          refused('restore requires an enrolled facade');
+        }
         fenceTlsTransfers(this.db, id);
         const revision = await nextRevision(conn);
         await conn.execute(
-          "UPDATE facade_pairings SET state='revoked',revision=?,retired_ms=? WHERE id=?",
-          [revision, integer(now), id],
+          "UPDATE facade_pairings SET state='revoked',revision=?,retired_ms=?,restore_retirement_pending=? WHERE id=?",
+          [revision, retireAt, retireAt === null ? 1 : 0, id],
         );
         return { ...current, revision };
       },
@@ -999,6 +1068,43 @@ export class Pairings {
   }
 }
 
+async function retireAtRestoreSeal(
+  conn: Conn,
+  fresh: Entry,
+  seal: RestoreSeal,
+  now: number,
+) {
+  const [binding] = await conn.query(
+    'SELECT retired FROM facade_restore_bindings WHERE replacement=? AND archive=? AND old_binding=?',
+    [fresh.id, seal.archive, seal.oldBinding],
+  );
+  if (!binding) refused('restore seal requires the bound archive');
+  const prior = await entry(conn, String(binding.retired));
+  if (
+    prior.side !== 'home' || prior.state !== 'revoked' || !prior.revocation ||
+    !prior.grant || !prior.receipt || hash(prior.grant) !== seal.oldBinding ||
+    !prior.restoreRetirementPending || prior.retiredAt !== null ||
+    prior.node !== fresh.node ||
+    prior.context.server !== fresh.context.server ||
+    !fresh.grant ||
+    equal(
+      fresh.grant.body.transcript.body.key,
+      prior.grant.body.transcript.body.key,
+    ) ||
+    fresh.grant.body.transcript.body.incarnation ===
+      prior.grant.body.transcript.body.incarnation ||
+    fresh.revision <= prior.revision
+  ) refused('restore seal retirement differs');
+  await nextRevision(conn);
+  await conn.execute(
+    'UPDATE facade_pairings SET retired_ms=?,restore_retirement_pending=0 WHERE id=?',
+    [
+      integer(now),
+      prior.id,
+    ],
+  );
+}
+
 /** Registry inspection does not require any signing or TLS credential. */
 export async function pairingStatus(db: Database): Promise<{
   id: string;
@@ -1031,7 +1137,7 @@ export async function homePublicKeys(
       'SELECT revision FROM facade_control WHERE singleton=1',
     );
     const rows = await conn.query(
-      "SELECT context_json,transcript_json,state,retired_ms FROM facade_pairings WHERE side='home' AND transcript_json IS NOT NULL ORDER BY revision",
+      "SELECT context_json,transcript_json,state,retired_ms,restore_retirement_pending FROM facade_pairings WHERE side='home' AND transcript_json IS NOT NULL ORDER BY revision",
     );
     const keys = new Map<string, PublicKey & { retiredAt: number | null }>();
     for (const row of rows) {
@@ -1041,7 +1147,11 @@ export async function homePublicKeys(
       }
       const transcript = JSON.parse(String(row.transcript_json)) as Transcript;
       const key = keyOf(transcript.body.key);
-      if (row.state === 'granting' || row.state === 'paired') {
+      if (
+        row.state === 'granting' || row.state === 'paired' ||
+        (row.state === 'revoked' &&
+          Number(row.restore_retirement_pending) === 1)
+      ) {
         keys.set(key.keyId, { ...key, retiredAt: null });
       } else if (row.state === 'revoked' && row.retired_ms !== null) {
         keys.set(key.keyId, {
@@ -1056,3 +1166,8 @@ export async function homePublicKeys(
     };
   });
 }
+
+export const RESTORE_KEY_RETIREMENT_SQL = `
+ALTER TABLE facade_pairings ADD COLUMN restore_retirement_pending INTEGER NOT NULL DEFAULT 0
+  CHECK(restore_retirement_pending IN (0,1));
+`;

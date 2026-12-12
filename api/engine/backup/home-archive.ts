@@ -646,9 +646,14 @@ export async function bindReplacementArchive(
     };
     await db.tx(async function checkArchiveBinding(conn) {
       await checkUnbound(conn);
-      await pairings.checkArchiveReplacement(conn, binding.grant, replacement);
+      await pairings.checkArchiveReplacement(
+        conn,
+        binding.grant,
+        replacement,
+        true,
+      );
       for (const grant of inheritedGrants.values()) {
-        await pairings.checkArchiveReplacement(conn, grant, replacement);
+        await pairings.checkArchiveReplacement(conn, grant, replacement, true);
       }
     });
     const payloads = new Map(
@@ -679,6 +684,7 @@ export async function bindReplacementArchive(
         conn,
         binding.grant,
         replacement,
+        true,
       );
       for (const file of retained) {
         const [prior] = await conn.query(
@@ -699,6 +705,7 @@ export async function bindReplacementArchive(
           conn,
           grant,
           replacement,
+          true,
         );
         await conn.execute(
           'INSERT INTO facade_restore_inherited_bindings(replacement,archive,retired,old_binding) VALUES(?,?,?,?)',

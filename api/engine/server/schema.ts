@@ -24,6 +24,7 @@ import {
   FACADE_EGRESS_SQL,
 } from '#engine/facade/egress.ts';
 import { FALLBACK_RESTORE_CUT_SQL } from '#engine/facade/journal.ts';
+import { RESTORE_KEY_RETIREMENT_SQL } from '#engine/facade/pairing.ts';
 import {
   OWNER_CONTROL_SQL,
   PUBLICATION_DOMAIN_SQL,
@@ -35,6 +36,7 @@ import {
   RESTORE_BINDINGS_SQL,
   RESTORE_INHERITED_BINDINGS_SQL,
   RESTORE_LOG_SQL,
+  RESTORE_SEAL_SQL,
 } from '#engine/facade/restore-log.ts';
 import {
   EGRESS_CONTROL_HEAD_SQL,
@@ -623,7 +625,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 80,
+  version: 81,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -658,6 +660,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(RUNTIME_IDENTITY_SQL);
     await db.exec(RECOVERY_SQL);
     await db.exec(RESTORE_LOG_SQL);
+    await db.exec(RESTORE_SEAL_SQL);
     await db.exec(EGRESS_CUSTODY_CUT_SQL);
     await db.exec(EGRESS_CUSTODY_PUBLICATION_SQL);
     await db.exec(EGRESS_CONTROL_HEAD_SQL);
@@ -666,6 +669,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(RESTORE_INHERITED_BINDINGS_SQL);
     await db.exec(DEFERRED_RESULTS_SQL);
     await db.exec(FACADE_KEY_RETIREMENT_SQL);
+    await db.exec(RESTORE_KEY_RETIREMENT_SQL);
     await db.exec(FACADE_KEY_ROSTER_SQL);
     await db.exec(FACADE_SCOPES_SQL);
     await db.exec(FEDERATION_POLICY_SQL);
@@ -832,5 +836,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
       conn.exec(EGRESS_CUSTODY_PUBLICATION_SQL + EGRESS_CONTROL_HEAD_SQL),
     78: (conn) => conn.exec(RESTORE_INHERITED_BINDINGS_SQL),
     79: allowLocalRestoreEntries,
+    80: (conn) => conn.exec(RESTORE_SEAL_SQL + RESTORE_KEY_RETIREMENT_SQL),
   },
 };

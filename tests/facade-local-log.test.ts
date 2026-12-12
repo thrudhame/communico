@@ -7,6 +7,7 @@ import {
   archiveInput,
   readRestoreCut,
   recordRestoreResult,
+  RESTORE_SEAL_SQL,
   restoredReplayEntries,
   type StoredReplayEntry,
   writeArchivePrefix,
@@ -43,9 +44,13 @@ Deno.test('local restore log retains the archive, gates the durable append and p
     },
   };
   const newSchema = {
-    version: 80,
+    version: 81,
     apply: oldSchema.apply,
-    migrations: { 79: allowLocalRestoreEntries },
+    migrations: {
+      79: allowLocalRestoreEntries,
+      80: (conn: { exec(sql: string): Promise<void> }) =>
+        conn.exec(RESTORE_SEAL_SQL),
+    },
   };
   const identity = { id: 'log', archiveDigest: 'archive', oldBinding: 'old' };
   const roomId = '!local:test';

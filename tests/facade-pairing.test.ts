@@ -64,6 +64,19 @@ async function fixture(seedServer = serverSchema, beforeHomeSign?: () => void) {
     facadePin,
     node,
   );
+  async function reopenEdge() {
+    await edge.close();
+    edge = await open('edge');
+    const server = await edge.server();
+    node = await initializeNode(server, 'logical.test', 'edge_a');
+    fp = new Pairings(
+      server,
+      node.signer(),
+      node.publicKey,
+      facadePin,
+      node,
+    );
+  }
   return {
     get hp() {
       return hp;
@@ -84,25 +97,13 @@ async function fixture(seedServer = serverSchema, beforeHomeSign?: () => void) {
         expires,
         required: [{ type: 'control', version: 1 }],
       }),
+    reopenEdge,
     async reopen() {
       await home.close();
-      await edge.close();
       home = await open('home');
-      edge = await open('edge');
+      await reopenEdge();
       const t = await openTenant(home, 'logical.test');
-      node = await initializeNode(
-        await edge.server(),
-        'logical.test',
-        'edge_a',
-      );
       hp = new Pairings(await home.server(), t.signer(), t.publicB64, homePin);
-      fp = new Pairings(
-        await edge.server(),
-        node.signer(),
-        node.publicKey,
-        facadePin,
-        node,
-      );
     },
     async close() {
       await home.close();
@@ -358,6 +359,9 @@ Deno.test('home key document publishes approved node keys and durable prospectiv
 Deno.test('v28 upgrade retains enrolled authority while adding prospective key retirement', async () => {
   const f = await fixture(historicalServerSchema(35));
   try {
+    // Current enrollment runs only after ordinary facade startup migrates
+    // its store. Keep the historic home as the seed for the v28 upgrade below.
+    await f.reopenEdge();
     const bundle = await f.create();
     await f.fp.accept(bundle);
     const transcript = await f.fp.challenge(bundle.id, bundle.secret, homePin);

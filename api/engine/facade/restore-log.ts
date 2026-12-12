@@ -1,4 +1,5 @@
 import { canonicalJson } from '#engine/canonical.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 import {
   deferredResultTransition,
   isPairedBackupCut,
@@ -281,7 +282,7 @@ export async function readLocalRoomPdu(
  * archive prefix advances the cursor but need not be loaded for that view. */
 export async function readRestoreCut(
   db: CapturedQuery,
-  selection: 'all' | 'local-room' | 'local-receipt',
+  selection: 'all' | 'local' | 'local-room' | 'local-receipt',
   after = 0,
 ) {
   const [head] = await db.query(
@@ -292,8 +293,12 @@ export async function readRestoreCut(
     throw new Error('invalid local recovery cursor');
   }
   const where = 'ordinal>? AND ordinal<=?' +
-    (selection === 'all' ? '' : " AND provenance='local' AND family='" +
-      (selection === 'local-room' ? 'room' : 'domain') + "'");
+    (selection === 'all'
+      ? ''
+      : selection === 'local'
+      ? " AND provenance='local'"
+      : " AND provenance='local' AND family='" +
+        (selection === 'local-room' ? 'room' : 'domain') + "'");
   const entries: { ordinal: number; entry: StoredReplayEntry }[] = [];
   for await (
     const row of scan(db, 'facade_restore_entries', '*', where, [
@@ -314,6 +319,113 @@ export type LogIdentity = {
   archiveDigest: string;
   oldBinding: string;
 };
+
+type LocalManifestEntry = {
+  family: 'room' | 'domain';
+  id: string;
+  digest: string;
+};
+export type RestoreSeal = {
+  log: string;
+  archive: string;
+  oldBinding: string;
+  last: string | null;
+  digest: string;
+  manifest: LocalManifestEntry[];
+};
+
+function manifestDigest(manifest: LocalManifestEntry[]) {
+  return createHash('sha256').update(canonicalJson(manifest)).digest('hex');
+}
+
+export function restoreSealOf(raw: unknown): RestoreSeal {
+  const body = object(raw);
+  if (!Array.isArray(body.manifest)) {
+    throw new LinkError(
+      'LINK_BAD_RECORD',
+      'expected local restore manifest',
+      400,
+    );
+  }
+  const ids = new Set<string>();
+  const manifest = body.manifest.map(
+    function decodeManifestEntry(raw): LocalManifestEntry {
+      const { family, id: rawId, digest: rawDigest } = object(raw);
+      const id = text(rawId), digest = text(rawDigest);
+      if (
+        (family !== 'room' && family !== 'domain') || ids.has(id) ||
+        !/^[a-f0-9]{64}$/.test(digest)
+      ) {
+        throw new LinkError(
+          'LINK_BAD_RECORD',
+          'invalid restore manifest entry',
+          400,
+        );
+      }
+      ids.add(id);
+      return { family, id, digest };
+    },
+  );
+  const seal = {
+    log: text(body.log),
+    archive: text(body.archive),
+    oldBinding: text(body.oldBinding),
+    last: manifest.at(-1)?.id ?? null,
+    digest: manifestDigest(manifest),
+    manifest,
+  };
+  if (
+    canonicalJson(seal) !== canonicalJson(body) ||
+    !/^[a-f0-9]{64}$/.test(seal.archive) ||
+    !/^[a-f0-9]{64}$/.test(seal.oldBinding)
+  ) {
+    throw new LinkError(
+      'LINK_BAD_RECORD',
+      'restore seal differs from its manifest',
+      400,
+    );
+  }
+  return seal;
+}
+
+export async function localRestoreSealed(db: CapturedQuery) {
+  return (await db.query('SELECT 1 FROM facade_restore_seal')).length > 0;
+}
+
+async function requireOpenRestoreLog(conn: Conn, identity: LogIdentity) {
+  const held = await restoreLogIdentity(conn);
+  if (!held || canonicalJson(held) !== canonicalJson(identity)) {
+    throw new Error('local recovery log identity differs');
+  }
+  if (await localRestoreSealed(conn)) {
+    throw new MatrixError(503, 'M_UNAVAILABLE', 'local restore is sealed');
+  }
+}
+
+/** The pairing's exact receipt is the durable copy of the signed manifest. */
+export async function sealLocalRestore(conn: Conn, replacement: string) {
+  const identity = await restoreLogIdentity(conn);
+  if (identity === null) throw new Error('local recovery log missing');
+  await requireOpenRestoreLog(conn, identity);
+  const { entries } = await readRestoreCut(conn, 'local');
+  const manifest: LocalManifestEntry[] = [];
+  for (const { entry } of entries) {
+    if (entry.provenance !== 'local') throw new Error('invalid local seal cut');
+    if (entry.locator.archive !== identity.archiveDigest) continue;
+    manifest.push({ family: entry.family, id: entry.id, digest: entry.digest });
+  }
+  await conn.execute('INSERT INTO facade_restore_seal(replacement) VALUES(?)', [
+    replacement,
+  ]);
+  return restoreSealOf({
+    log: identity.id,
+    archive: identity.archiveDigest,
+    oldBinding: identity.oldBinding,
+    last: manifest.at(-1)?.id ?? null,
+    digest: manifestDigest(manifest),
+    manifest,
+  });
+}
 
 export async function writeArchivePrefix(
   conn: Conn,
@@ -364,11 +476,7 @@ export async function appendLocalRoomEvent(
   event: Omit<LocalRoomFact, 'logId'>,
   admit: CommitCheck,
 ): Promise<number> {
-  const held = await restoreLogIdentity(conn);
-  if (
-    held?.id !== identity.id || held.archiveDigest !== identity.archiveDigest ||
-    held.oldBinding !== identity.oldBinding
-  ) throw new Error('local recovery log identity differs');
+  await requireOpenRestoreLog(conn, identity);
   const input = archiveInput(identity.archiveDigest, owner, {
     id: `room:${roomId}:${eventId}`,
     family: 'room',
@@ -412,11 +520,10 @@ export async function appendLocalReceipt(
   mark: ReceiptMark,
   archived: readonly ReceiptOperation[],
 ): Promise<number> {
-  const held = await restoreLogIdentity(conn);
   if (
-    !held || canonicalJson(held) !== canonicalJson(identity) ||
     mark.receiptType !== 'm.read' || mark.admission.baseline
   ) throw new Error('local recovery receipt binding differs');
+  await requireOpenRestoreLog(conn, identity);
   const cut = await readRestoreCut(conn, 'local-receipt');
   const incarnation = 'restore-' + identity.id;
   const history = [...archived];
@@ -679,6 +786,13 @@ CREATE TABLE facade_restore_bindings(
   archive TEXT NOT NULL,
   retired TEXT NOT NULL,
   old_binding TEXT NOT NULL
+);
+`;
+
+export const RESTORE_SEAL_SQL = `
+CREATE TABLE facade_restore_seal(
+  singleton INTEGER PRIMARY KEY DEFAULT 1 CHECK(singleton=1),
+  replacement TEXT NOT NULL UNIQUE
 );
 `;
 
