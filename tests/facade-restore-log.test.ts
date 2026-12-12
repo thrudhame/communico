@@ -6672,6 +6672,40 @@ Deno.test(
   },
 );
 
+Deno.test(
+  'restore log: a late peer response does not complete sealed custody',
+  async function lateLocalCustody(t) {
+    await exerciseArchiveIntake(
+      t,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      'late-ok',
+    );
+  },
+);
+
+Deno.test(
+  'restore log: a late peer refusal does not change sealed custody',
+  async function lateLocalRefusal(t) {
+    await exerciseArchiveIntake(
+      t,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      'late-refusal',
+    );
+  },
+);
+
 Deno.test('restore log: waits for home', async function waitsForHome(t) {
   await exerciseArchiveIntake(t, true, false, true);
 });
@@ -6691,6 +6725,11 @@ Deno.test(
 );
 
 async function restorePeerFixture(self: string) {
+  const custody = {
+    response: null as Response | null,
+    entered: Promise.withResolvers<void>(),
+    release: Promise.withResolvers<void>(),
+  };
   const received = Promise.withResolvers<
     { path: string; body: string; pdu: Record<string, unknown> }
   >();
@@ -6731,6 +6770,18 @@ async function restorePeerFixture(self: string) {
           body: new TextDecoder().decode(req.body!),
           pdu: pdus[0],
         });
+        const response = custody.response;
+        if (
+          response &&
+          pdus.some((pdu) =>
+            (pdu.content as { body?: string }).body === 'in-flight at seal'
+          )
+        ) {
+          custody.entered.resolve();
+          return custody.release.promise.then(function answerLate() {
+            return response;
+          });
+        }
       }
       for (const edu of incoming ?? []) {
         if (edu.edu_type === 'm.typing') {
@@ -6767,6 +6818,7 @@ async function restorePeerFixture(self: string) {
         typing,
         presence,
         receipts,
+        custody,
       };
     } catch (error) {
       await held.close();
@@ -7410,6 +7462,128 @@ async function assertMatrixSealRace(
   }
 }
 
+async function assertLateLocalCustody(
+  base: string,
+  room: string,
+  token: string,
+  target: LoadedConfig,
+  source: SealRaceSource,
+  facade: Awaited<ReturnType<typeof startFacade>>,
+  lifetime: ServerLifetime,
+  tls: Awaited<ReturnType<typeof facadeTls>>,
+  peers: Awaited<ReturnType<typeof restorePeerFixture>>,
+  late: 'late-ok' | 'late-refusal',
+) {
+  const homeConfig = { ...target.config.store, dir: source.home };
+  const schemas = {
+    server: serverSchema,
+    tenant: tenantSchema,
+    room: roomSchema,
+  };
+  const home = await openStore(homeConfig, { schemas });
+  const { runtime } = facade;
+  peers.custody.response = late === 'late-ok'
+    ? Response.json({ pdus: {} })
+    : Response.json({ errcode: 'M_FORBIDDEN', error: 'late refusal' }, {
+      status: 403,
+    });
+  try {
+    const tenant = await openTenant(home, target.config.server.name);
+    const hp = new Pairings(
+      await home.server(),
+      tenant.signer(),
+      tenant.publicB64,
+      tls.homePin,
+    );
+    await hp.revokeForRestore(source.retired);
+    const pending = await hp.create({
+      node: target.config.facade.nodeid,
+      url: 'https://127.0.0.1',
+      facadePin: tls.facadePin,
+      expires: Date.now() + 60_000,
+      required: [...LINK_CAPABILITIES, RESTORE_SEAL_CAPABILITY],
+    });
+    await bindReplacementArchive(
+      source.archive,
+      {
+        ...target,
+        config: {
+          ...target.config,
+          server: { ...target.config.server, role: 'home' },
+          store: homeConfig,
+        },
+      },
+      home,
+      hp,
+      source.retired,
+      pending.id,
+    );
+    await runtime.initialize();
+    const fp = await runtime.pairings();
+    await fp.accept(pending);
+    const grant = await hp.grant(
+      pending.id,
+      await fp.challenge(pending.id, pending.secret, tls.homePin),
+    );
+    const response = await fetch(
+      `${base}/_matrix/client/v3/rooms/${
+        encodeURIComponent(room)
+      }/send/m.room.message/custody`,
+      {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ msgtype: 'm.text', body: 'in-flight at seal' }),
+      },
+    );
+    assertEquals(response.status, 200, await response.clone().text());
+    const { event_id } = await response.json();
+    await watchdog(
+      peers.custody.entered.promise,
+      'the peer holds the local send response',
+    );
+    const destination = peers.clear.name;
+    const frozen = await frozenBatch(runtime.server, destination, true);
+    assert(frozen);
+    const peerStatus = 'SELECT * FROM peer_status WHERE destination=?';
+    const before = await runtime.server.query(peerStatus, [destination]);
+    const completion = await fp.complete(pending.id, grant, tls.homePin);
+    await hp.confirm(pending.id, completion);
+    const sealed = await restoredReplayEntries(runtime.server);
+    const [custody] = sealed.filter((entry) =>
+      entry.provenance === 'local' && entry.family === 'egress'
+    );
+    assert(custody?.provenance === 'local' && custody.family === 'egress');
+    assertEquals(custody.custody.verdict, null);
+    assertEquals(custody.custody.body, frozen.body);
+    peers.custody.release.resolve();
+    lifetime.abort();
+    await facade.close();
+    const recovered = await openStore(target.config.store, { schemas });
+    try {
+      const db = await recovered.server();
+      assertEquals(await restoredReplayEntries(db), sealed);
+      assertEquals(
+        await frozenBatch(db, destination, true),
+        frozen,
+        'only retained application can complete the sealed batch',
+      );
+      assertEquals(await db.query(peerStatus, [destination]), before);
+      assertEquals(
+        await db.query('SELECT state FROM outbox WHERE event=?', [event_id]),
+        [{ state: 'pending' }],
+      );
+    } finally {
+      await recovered.close();
+    }
+  } finally {
+    peers.custody.release.resolve();
+    await home.close();
+  }
+}
+
 async function assertLocalArchiveHistory(
   target: LoadedConfig,
   roomId: string,
@@ -7421,12 +7595,13 @@ async function assertLocalArchiveHistory(
   peers?: Awaited<ReturnType<typeof restorePeerFixture>>,
   peerTyping = false,
   sealRace?: SealRaceSource,
+  lateCustody?: 'late-ok' | 'late-refusal',
 ) {
   const tls = await facadeTls();
   const prior = loadedConfig();
   const lifetime = new ServerLifetime();
   const serve = Deno.serve;
-  const race = sealRace && sealRaceRequest();
+  const race = sealRace && !lateCustody && sealRaceRequest();
   let port: number | undefined;
   let federationPort: number | undefined;
   let facade: Awaited<ReturnType<typeof startFacade>> | undefined;
@@ -7515,7 +7690,20 @@ async function assertLocalArchiveHistory(
         held.oldHomePin,
       );
     }
-    if (sealRace && race) {
+    if (sealRace && peers && lateCustody) {
+      await assertLateLocalCustody(
+        `http://127.0.0.1:${port}`,
+        roomId,
+        token,
+        target,
+        sealRace,
+        facade,
+        lifetime,
+        tls,
+        peers,
+        lateCustody,
+      );
+    } else if (sealRace && race) {
       await assertMatrixSealRace(
         `http://127.0.0.1:${port}`,
         roomId,
@@ -7653,7 +7841,7 @@ async function exerciseArchiveIntake(
   peerSend = false,
   peerTyping = false,
   sealedArchive = false,
-  liveSealRace = false,
+  liveSealRace: boolean | 'late-ok' | 'late-refusal' = false,
 ) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const base = loadedConfig();
@@ -7976,6 +8164,7 @@ async function exerciseArchiveIntake(
         liveSealRace
           ? { archive: bundle, home: join(root, 'home'), retired: oldPairing }
           : undefined,
+        typeof liveSealRace === 'string' ? liveSealRace : undefined,
       );
       return;
     }

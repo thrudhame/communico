@@ -41,7 +41,11 @@ import {
   receiptThreadId,
   requireReceiptThread,
 } from '#engine/server/ephemeral.ts';
-import { enqueueRoomDelivery } from '#engine/server/delivery.ts';
+import {
+  type DispatchEnvelope,
+  enqueueRoomDelivery,
+  UnattemptedBatch,
+} from '#engine/server/delivery.ts';
 import { relationOf } from '#engine/server/project.ts';
 import { receiptOperations } from '#engine/server/receipt-operations.ts';
 import {
@@ -85,6 +89,7 @@ import {
   appendLocalRoomEvent,
   finishLocalCustody,
   loadArchiveFile,
+  type LocalCustodyVerdict,
   localRestoreSealed,
   type LogIdentity,
   readLocalRoomPdu,
@@ -276,6 +281,19 @@ async function inspectLocalView(
           sender?.wake(destination);
         },
       );
+      async function settleLocalDispatch(
+        envelope: DispatchEnvelope,
+        verdict: LocalCustodyVerdict,
+      ) {
+        const completed = await db.tx(function finishDispatch(conn) {
+          return finishLocalCustody(conn, identity, envelope, verdict);
+        });
+        if (!completed) {
+          // Retained replay owns this exact batch now. Neither success nor a
+          // refusal can change its frozen rows or the ordinary peer ladder.
+          throw new UnattemptedBatch('sealed restore owns local custody');
+        }
+      }
       const sender = heldDestinations === null ? null : startSender({
         store,
         signer: { serverName },
@@ -284,6 +302,12 @@ async function inspectLocalView(
           order: 'restore',
           pdu: (room, event) => readLocalRoomPdu(db, identity.id, room, event),
           transactionId: () => restoreTransactionId(identity.id),
+        },
+        recovery: {
+          destinations: () => Promise.resolve([]),
+          async select() {
+            return await localRestoreSealed(db) ? 'held' : null;
+          },
         },
         async dispatch(envelope) {
           if (!await isClearLane(envelope.destination)) {
@@ -307,20 +331,11 @@ async function inspectLocalView(
             response = await dispatchBatch(db, signer, envelope);
           } catch (error) {
             const refusal = federationRefusal(error);
-            if (refusal) {
-              await db.tx(function finishRefusal(conn) {
-                return finishLocalCustody(conn, identity, envelope, refusal);
-              });
-            }
+            if (refusal) await settleLocalDispatch(envelope, refusal);
             throw error;
           }
           const pdus = sendVerdicts(response);
-          await db.tx(function finishSuccess(conn) {
-            return finishLocalCustody(conn, identity, envelope, {
-              status: 200,
-              pdus,
-            });
-          });
+          await settleLocalDispatch(envelope, { status: 200, pdus });
           return response;
         },
       });
