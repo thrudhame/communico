@@ -70,6 +70,7 @@ import {
   RETAINED_CREDENTIAL_CAPABILITY,
   RETAINED_DEVICE_CAPABILITY,
   RETAINED_DOMAIN_CAPABILITY,
+  RETAINED_EGRESS_CAPABILITY,
   RETAINED_INGRESS_CAPABILITY,
   RETAINED_MEMBERSHIP_CAPABILITY,
   RETAINED_ROOM_CAPABILITY,
@@ -79,6 +80,7 @@ import {
 import {
   findLocalRoomPdu,
   loadArchiveFile,
+  localRestoreSealed,
   type LogIdentity,
   nextReplayBatch,
   recordRestoreResult,
@@ -666,6 +668,37 @@ async function placeRetained(
   });
 }
 
+async function publishLocalCustody(
+  db: Database,
+  app: ReplayApp,
+  identity: LogIdentity,
+  entry: Extract<StoredReplayEntry, { family: 'egress'; provenance: 'local' }>,
+  binding: SelectedBinding,
+  stillNegotiated: RetainedPlacement,
+) {
+  if (!await localRestoreSealed(db)) return false;
+  const { claim } = await readSourceServerArchive(
+    db,
+    app,
+    identity,
+    entry,
+    binding,
+    function sourceBindingOnly() {
+      return Promise.resolve();
+    },
+  );
+  return await placeRetained(db, binding, stillNegotiated, {
+    ...RETAINED_EGRESS_CAPABILITY,
+    stream: 'retained-egress:' + entry.resource,
+    operationId: RESTORE_OPERATION_PREFIX + entry.id,
+    payload: {
+      restore: { id: entry.id, digest: entry.digest },
+      source: { ...claim, log: entry.custody.logId },
+      custody: entry.custody,
+    },
+  });
+}
+
 async function publishRoom(
   db: Database,
   app: ReplayApp,
@@ -990,6 +1023,27 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       if (!identity) return;
       const entries = await restoredReplayEntries(log);
       const negotiated = selection.placement(binding);
+      const localCustody = entries.filter(function isLocalEgress(entry) {
+        return entry.provenance === 'local' && entry.family === 'egress';
+      });
+      for (const [entry] of nextReplayBatch(localCustody, 'egress')) {
+        try {
+          if (
+            await publishLocalCustody(
+              log,
+              app,
+              identity,
+              entry,
+              binding,
+              negotiated,
+            )
+          ) app.changed();
+        } catch (error) {
+          if (
+            !(error instanceof LinkError && error.code === 'LINK_UNAVAILABLE')
+          ) app.blocked(entry, error);
+        }
+      }
       for (const [entry] of nextReplayBatch(entries, 'domain')) {
         try {
           if (

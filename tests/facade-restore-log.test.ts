@@ -8223,6 +8223,57 @@ async function exerciseArchiveIntake(
           assert(!held.has('unrelated.test'));
         }
         await createBackup(restored, secondBundle, target);
+        if (sealedArchive) {
+          const binding = await fp.captureReplicaBinding();
+          const publisher = startRestoreReplay(server, {
+            store: target.config.store,
+            directory: restored.directory,
+            async requireScope() {},
+            changed() {},
+            blocked(entry, error) {
+              if (entry.family === 'egress') throw error;
+            },
+          });
+          const journal = new Journal(server, RETAINED_REPLAY_READERS);
+          const local = entriesBefore.filter((entry) =>
+            entry.provenance === 'local' && entry.family === 'egress'
+          );
+          const assertPublication = async function assertPublishedCustody(
+            enabled: boolean,
+          ) {
+            for (const entry of local) {
+              const published = await journal.outgoing('home', {
+                source: binding.node,
+                incarnation: binding.nodeIncarnation,
+                stream: 'retained-egress:' + entry.resource,
+              }, RESTORE_OPERATION_PREFIX + entry.id);
+              if (!enabled) {
+                assertEquals(published, null);
+                continue;
+              }
+              assert(published, 'sealed local custody must be published');
+              assertEquals(published.record.type, 'egress');
+              assertEquals(published.record.version, 2);
+              assertEquals(published.record.payload, {
+                restore: { id: entry.id, digest: entry.digest },
+                source: {
+                  archive: entry.locator.archive,
+                  retired: oldPairing,
+                  oldBinding: receiptArchiveBinding,
+                  log: entry.custody.logId,
+                },
+                custody: entry.custody,
+              });
+            }
+          };
+          const receiptArchiveBinding = (await restoreLogIdentity(server))!
+            .oldBinding;
+          assertEquals(local.length, 2);
+          await publisher.hello(binding, false);
+          await assertPublication(false);
+          await publisher.hello(binding, true);
+          await assertPublication(true);
+        }
         assertEquals(
           (await readManifest(secondBundle)).archive,
           inventory.map((file) => 'archive/' + file.sha256).sort(),
