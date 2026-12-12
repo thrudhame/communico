@@ -7799,6 +7799,14 @@ async function assertLocalSend(
   assertEquals(delivered.length, 1);
   assertEquals(delivered[0].content.body, 'Local recovery work');
   assertEquals((await readSync(carol)).rooms.join[roomId], undefined);
+  await assertLocalEventReads(
+    base,
+    roomId,
+    bob,
+    carol,
+    signing.parents[0],
+    event_id,
+  );
   assertEquals(await send('local-1', 'Retry with different body'), event_id);
   const successor = await send('local-2', 'Successor');
   const incremental = await readSync(bob, snapshot.next_batch);
@@ -7834,6 +7842,33 @@ async function assertLocalSend(
       }),
     );
     assertEquals(verified.eventId, pdu.event_id);
+  }
+}
+
+async function assertLocalEventReads(
+  base: string,
+  room: string,
+  bob: string,
+  carol: string,
+  archived: string,
+  local: string,
+) {
+  for (const event of [archived, local]) {
+    assert(event?.startsWith('$'));
+    const url = `${base}/rooms/${encodeURIComponent(room)}/event/${
+      encodeURIComponent(event)
+    }`;
+    const visible = await fetch(url, {
+      headers: { authorization: `Bearer ${bob}` },
+    });
+    const body = await visible.json();
+    assertEquals(visible.status, 200, JSON.stringify(body));
+    assertEquals(body.event_id, event);
+    if (event === local) assertEquals(body.content.body, 'Local recovery work');
+    const hidden = await fetch(url, {
+      headers: { authorization: `Bearer ${carol}` },
+    });
+    assertEquals(hidden.status, 404, await hidden.text());
   }
 }
 

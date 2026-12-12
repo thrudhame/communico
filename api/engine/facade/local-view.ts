@@ -4,6 +4,7 @@ import { ARCHIVE_MANIFEST } from '#engine/backup/archive-payloads.ts';
 import { decodeManifest } from '#engine/backup/manifest.ts';
 import type { ClientAuthView } from '#engine/auth-context.ts';
 import type { StateView } from '#engine/client/state.ts';
+import type { EventReadView } from '#engine/client/timeline.ts';
 import type { setClientTyping } from '#engine/client/typing.ts';
 import type { sendEvent } from '#engine/client/write.ts';
 import { canSeeEventAt } from '#engine/client/visibility.ts';
@@ -101,6 +102,7 @@ import {
 type LocalView = {
   clientAuthView: ClientAuthView;
   stateView: StateView;
+  eventReadView: EventReadView;
   prepareRoomSigner(): Promise<Signer>;
   sendEvent: typeof sendEvent;
   setTyping: typeof setClientTyping;
@@ -235,6 +237,23 @@ async function inspectLocalView(
       function archivedRoom(id: string) {
         const owner = rooms.get(id);
         return owner === undefined ? null : capturedRoom(read, id, owner);
+      }
+      async function captureRoomCut(signal?: AbortSignal) {
+        return await db.tx(
+          function captureCommittedRoomEntries(conn) {
+            return readRestoreCut(conn, 'local-room');
+          },
+          { readOnly: true, signal },
+        );
+      }
+      function loadRoomAt(
+        cut: Awaited<ReturnType<typeof captureRoomCut>>,
+        id: string,
+      ) {
+        const archival = archivedRoom(id);
+        return archival === null
+          ? Promise.resolve(null)
+          : materializedRoom(archival, localRoomEntries(cut, id, identity));
       }
       const base = await eventStreamMax(archiveServer);
       function prepareRoomSigner() {
@@ -673,10 +692,7 @@ async function inspectLocalView(
               'foreign sync position',
             );
           }
-          const cut = await db.tx(
-            (conn) => readRestoreCut(conn, 'local-room'),
-            { readOnly: true, signal: input.signal },
-          );
+          const cut = await captureRoomCut(input.signal);
           const pending = new Map<
             string,
             Promise<Awaited<ReturnType<typeof materializedRoom>> | null>
@@ -688,10 +704,7 @@ async function inspectLocalView(
           function loadRoom(id: string) {
             const prior = pending.get(id);
             if (prior !== undefined) return prior;
-            const archival = archivedRoom(id);
-            const loaded = archival === null
-              ? Promise.resolve(null)
-              : materializedRoom(archival, localRoomEntries(cut, id, identity));
+            const loaded = loadRoomAt(cut, id);
             pending.set(id, loaded);
             return loaded;
           }
@@ -739,6 +752,17 @@ async function inspectLocalView(
         },
         clientAuthView: {
           lookup: (token) => lookupArchivedToken(tenant, selected, token),
+        },
+        eventReadView: {
+          tenant,
+          async requireRoom(roomId) {
+            const materialized = await loadRoomAt(
+              await captureRoomCut(),
+              roomId,
+            );
+            if (materialized === null) throw roomMissing(roomId);
+            return materialized.room;
+          },
         },
         stateView: {
           tenant,

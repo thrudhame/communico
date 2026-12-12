@@ -9,6 +9,7 @@ import {
   formatCursor,
   parseCursor,
   type Room,
+  type RoomRead,
   type WalkCursor,
   type WalkStep,
 } from '#engine/room/index.ts';
@@ -25,6 +26,7 @@ import { clientEventsForRows } from './state.ts';
 import { admitState } from './state-admission.ts';
 import { canSeeEvent } from './visibility.ts';
 import { integerParameter } from '#engine/operation.ts';
+import type { TenantRead } from '#engine/tenant/index.ts';
 
 import {
   bindPaginationToken,
@@ -408,20 +410,26 @@ export async function messages(
   return result;
 }
 
+export type EventReadView = {
+  tenant: TenantRead;
+  requireRoom(id: string): Promise<RoomRead>;
+};
+
 export async function eventFor(
   userId: string,
   deviceId: string | null,
   roomId: string,
   eventId: string,
+  view?: EventReadView,
 ) {
-  const room = await requireRoom(roomId);
+  const room = await (view?.requireRoom ?? requireRoom)(roomId);
   if (!await canSeeEvent(userId, room, eventId)) {
     throw new MatrixError(404, 'M_NOT_FOUND', 'event not found: ' + eventId);
   }
   const event = await renderEvent(room, eventId, {
     userId,
     deviceId,
-    tenant: theApp().tenant,
+    tenant: view?.tenant ?? theApp().tenant,
   });
   if (event === null) {
     throw new MatrixError(404, 'M_NOT_FOUND', 'event not found: ' + eventId);

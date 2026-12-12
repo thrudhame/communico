@@ -1,4 +1,4 @@
-import { eventFor } from '#engine/client/timeline.ts';
+import { eventFor, type EventReadView } from '#engine/client/timeline.ts';
 export default async function (
   request: import('@pathfinder/pathfinder').PathfinderRequest,
   context: import('@pathfinder/pathfinder').Context,
@@ -8,5 +8,6 @@ export default async function (
     (context.state.device as string | undefined) ?? null,
     request.params.roomId as string,
     request.params.eventId as string,
+    (context.app as { eventReadView?: EventReadView }).eventReadView,
   );
 }
