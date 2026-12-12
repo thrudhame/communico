@@ -7,6 +7,9 @@ import { createHash } from 'node:crypto';
 import { scan } from '#engine/backup/checks.ts';
 import type { CapturedQuery } from '#engine/store/inspect.ts';
 import type { Conn } from '#engine/store/db.ts';
+import type { CommitCheck } from '#engine/store/commit.ts';
+import type { Pdu } from '#engine/pdu.ts';
+import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import { join } from '@std/path';
 import {
   archiveBlobName,
@@ -158,7 +161,25 @@ export async function loadArchiveFile<T>(
   }, consume);
 }
 
-export type StoredReplayEntry = ArchiveInput & { result: ReplayResult | null };
+export type LocalRoomFact = {
+  logId: string;
+  createId: string;
+  stay: number;
+  pdu: Pdu;
+  transaction?: {
+    device: DeviceIdentity;
+    id: string;
+    bodyDigest: string;
+  };
+};
+
+export type StoredReplayEntry =
+  & ArchiveInput
+  & { result: ReplayResult | null }
+  & (
+    | { provenance?: 'archive' }
+    | { provenance: 'local'; room: LocalRoomFact }
+  );
 
 export type ArchiveClaim = {
   archive: string;
@@ -169,10 +190,10 @@ export type ArchiveClaim = {
 export async function restoredReplayEntries(
   db: CapturedQuery,
 ): Promise<StoredReplayEntry[]> {
-  const result = [];
+  const result: StoredReplayEntry[] = [];
   for await (const row of scan(db, 'facade_restore_entries', '*')) {
     const locator = JSON.parse(String(row.locator_json));
-    result.push({
+    const entry: ArchiveInput & { result: ReplayResult | null } = {
       id: String(row.id),
       ...(locator.unit === undefined ? {} : { unit: locator.unit }),
       family: row.family as ReplayFamily,
@@ -183,7 +204,20 @@ export async function restoredReplayEntries(
       result: row.result_json === null
         ? null
         : JSON.parse(String(row.result_json)),
-    } as StoredReplayEntry);
+    };
+    if (row.provenance === 'local') {
+      const { room, ...source } = locator;
+      if (
+        entry.family !== 'room' || room === null || typeof room !== 'object' ||
+        createHash('sha256').update(canonicalJson(room.pdu)).digest('hex') !==
+          entry.digest
+      ) {
+        throw new Error('invalid local recovery log entry');
+      }
+      result.push({ ...entry, locator: source, provenance: 'local', room });
+    } else {
+      result.push({ ...entry, provenance: 'archive' });
+    }
   }
   return result;
 }
@@ -205,15 +239,19 @@ export async function writeArchivePrefix(
     identity.oldBinding,
   ]);
   for (const [index, entry] of entries.entries()) {
+    const local = 'provenance' in entry && entry.provenance === 'local';
     await conn.execute(
       `INSERT INTO facade_restore_entries(ordinal,id,family,resource,locator_json,provenance,digest,dependencies_json,result_json)
-       VALUES(?,?,?,?,?,'archive',?,?,?)`,
+       VALUES(?,?,?,?,?,?,?,?,?)`,
       [
         index + 1,
         entry.id,
         entry.family,
         entry.resource,
-        canonicalJson(entry.locator),
+        canonicalJson(
+          local ? { ...entry.locator, room: entry.room } : entry.locator,
+        ),
+        local ? 'local' : 'archive',
         entry.digest,
         canonicalJson(entry.dependencies),
         'result' in entry && entry.result !== null
@@ -222,6 +260,55 @@ export async function writeArchivePrefix(
       ],
     );
   }
+}
+
+/** The caller supplies the exact PDU admitted by the room owner. Its signing
+ * permit survives the archive read and fences the actual durable commit. */
+export async function appendLocalRoomEvent(
+  conn: Conn,
+  identity: LogIdentity,
+  owner: string,
+  roomId: string,
+  eventId: string,
+  event: Omit<LocalRoomFact, 'logId'>,
+  admit: CommitCheck,
+): Promise<void> {
+  const held = await restoreLogIdentity(conn);
+  if (
+    held?.id !== identity.id || held.archiveDigest !== identity.archiveDigest ||
+    held.oldBinding !== identity.oldBinding
+  ) throw new Error('local recovery log identity differs');
+  const input = archiveInput(identity.archiveDigest, owner, {
+    id: `room:${roomId}:${eventId}`,
+    family: 'room',
+    resource: roomId,
+    key: [eventId],
+    bytes: canonicalJson(event.pdu),
+    dependencies: [
+      ...new Set([
+        event.createId,
+        ...event.pdu.prev_events,
+        ...event.pdu.auth_events,
+      ]),
+    ].map((id) => `room:${roomId}:${id}`),
+  });
+  const locator = {
+    ...input.locator,
+    room: { ...event, logId: identity.id },
+  };
+  conn.admit(admit);
+  await conn.execute(
+    `INSERT INTO facade_restore_entries(id,family,resource,locator_json,provenance,digest,dependencies_json)
+     VALUES(?,?,?,?,'local',?,?)`,
+    [
+      input.id,
+      input.family,
+      input.resource,
+      canonicalJson(locator),
+      input.digest,
+      canonicalJson(input.dependencies),
+    ],
+  );
 }
 
 /** An acknowledged final result is immutable, including its owner receipt. */
@@ -380,7 +467,23 @@ export function nextReplayBatch<T extends ReplayEntry>(
   }
   return batch;
 }
-export const RESTORE_LOG_SQL = `
+function restoreEntryColumns(provenance: string) {
+  return `
+  ordinal INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
+  family TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  locator_json TEXT NOT NULL,
+  provenance TEXT NOT NULL CHECK(${provenance}),
+  digest TEXT NOT NULL,
+  dependencies_json TEXT NOT NULL,
+  result_json TEXT`;
+}
+
+const LOCAL_RESTORE_ENTRY_COLUMNS = restoreEntryColumns(
+  "provenance IN ('archive','local')",
+);
+const RESTORE_LOG_HEADER_SQL = `
 CREATE TABLE facade_restore_log(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
   id TEXT NOT NULL UNIQUE,
@@ -394,18 +497,30 @@ CREATE TABLE facade_restore_archive_files(
   digest TEXT NOT NULL,
   PRIMARY KEY(archive,path)
 );
-CREATE TABLE facade_restore_entries(
-  ordinal INTEGER PRIMARY KEY,
-  id TEXT NOT NULL UNIQUE,
-  family TEXT NOT NULL,
-  resource TEXT NOT NULL,
-  locator_json TEXT NOT NULL,
-  provenance TEXT NOT NULL CHECK(provenance='archive'),
-  digest TEXT NOT NULL,
-  dependencies_json TEXT NOT NULL,
-  result_json TEXT
-);
 `;
+
+export const ARCHIVE_RESTORE_LOG_SQL = RESTORE_LOG_HEADER_SQL + `
+CREATE TABLE facade_restore_entries(${
+  restoreEntryColumns("provenance='archive'")
+});
+`;
+
+export const RESTORE_LOG_SQL = RESTORE_LOG_HEADER_SQL + `
+CREATE TABLE facade_restore_entries(${LOCAL_RESTORE_ENTRY_COLUMNS});
+`;
+
+export async function allowLocalRestoreEntries(conn: Conn): Promise<void> {
+  // Installing the final table directly keeps native table rename from
+  // reserializing unrelated triggers in the schema catalog.
+  await conn.exec(`
+    CREATE TABLE facade_restore_entries_v80(${LOCAL_RESTORE_ENTRY_COLUMNS});
+    INSERT INTO facade_restore_entries_v80 SELECT * FROM facade_restore_entries;
+    DROP TABLE facade_restore_entries;
+    CREATE TABLE facade_restore_entries(${LOCAL_RESTORE_ENTRY_COLUMNS});
+    INSERT INTO facade_restore_entries SELECT * FROM facade_restore_entries_v80;
+    DROP TABLE facade_restore_entries_v80;
+  `);
+}
 
 export const RESTORE_BINDINGS_SQL = `
 CREATE TABLE facade_restore_bindings(

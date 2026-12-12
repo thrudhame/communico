@@ -30,6 +30,8 @@ import {
 } from '#engine/facade/schema.ts';
 import { RECOVERY_SQL } from '#engine/server/recovery.ts';
 import {
+  allowLocalRestoreEntries,
+  ARCHIVE_RESTORE_LOG_SQL,
   RESTORE_BINDINGS_SQL,
   RESTORE_INHERITED_BINDINGS_SQL,
   RESTORE_LOG_SQL,
@@ -621,7 +623,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 79,
+  version: 80,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -821,7 +823,7 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     69: (conn) => conn.exec(FACADE_RECORD_PAYLOADS_SQL),
     70: (conn) => conn.exec(FACADE_PENDING_STATUS_SQL),
     71: repairServerCounterCeilings,
-    72: (conn) => conn.exec(RESTORE_LOG_SQL),
+    72: (conn) => conn.exec(ARCHIVE_RESTORE_LOG_SQL),
     73: (conn) => conn.exec(RESTORE_BINDINGS_SQL),
     74: (conn) => conn.exec(EGRESS_CUSTODY_CUT_SQL),
     75: (conn) => conn.exec(RESTORE_EDU_COVERAGE_SQL),
@@ -829,5 +831,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     77: (conn) =>
       conn.exec(EGRESS_CUSTODY_PUBLICATION_SQL + EGRESS_CONTROL_HEAD_SQL),
     78: (conn) => conn.exec(RESTORE_INHERITED_BINDINGS_SQL),
+    79: allowLocalRestoreEntries,
   },
 };

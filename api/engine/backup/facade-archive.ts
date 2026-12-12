@@ -341,8 +341,9 @@ async function captureArchivePrefix(
     )
   ) {
     const prior = byId.get(entry.id);
-    if (!prior) byId.set(entry.id, { ...entry, result: null });
-    else if (prior.digest !== entry.digest) {
+    if (!prior) {
+      byId.set(entry.id, { ...entry, provenance: 'archive', result: null });
+    } else if (prior.digest !== entry.digest) {
       throw new Error('restore archive changes an inherited work identity');
     }
   }
