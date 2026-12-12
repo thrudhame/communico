@@ -6476,7 +6476,7 @@ Deno.test('restore log: only a waiting receipt allows one final transition', fun
   assert(!deferredResultTransition(waiting, null));
 });
 
-Deno.test('restore log: an invite receipt retains its opaque hash and exact scope', () => {
+Deno.test('restore log: an invite receipt retains its opaque hash and exact scope', function checkRetainedMembershipCarrier() {
   const roomId = '!invited:peer.test';
   const userId = '@alice:local.test';
   const operation = canonicalJson([
@@ -6536,6 +6536,35 @@ Deno.test('restore log: an invite receipt retains its opaque hash and exact scop
     LinkError,
     'retained membership differs',
   );
+  for (
+    const [kind, bytes] of [
+      ['retained-invite', '{'],
+      ['retained-invite', 'null'],
+      ['retained-invite', canonicalJson({ ...receipt, operation: '[' })],
+      ['retained-invite', canonicalJson({ ...receipt, bytes: '{' })],
+      ['retained-lifecycle', '{'],
+      ['retained-lifecycle', 'null'],
+    ]
+  ) {
+    const malformed = {
+      ...record,
+      payload: {
+        ...record.payload as object,
+        kind,
+        bytes,
+        restore: {
+          id,
+          digest: createHash('sha256').update(bytes).digest('hex'),
+        },
+      },
+    };
+    const error = assertThrows(
+      () => retainedMembershipOf(malformed, 'local.test'),
+      LinkError,
+    );
+    assertEquals(error.code, 'LINK_BAD_RECORD');
+    assertEquals(error.status, 400);
+  }
 });
 
 Deno.test('restore log: scratch archive inspection is query-only', async () => {
