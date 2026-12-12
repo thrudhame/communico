@@ -309,7 +309,8 @@ export const tableContracts = {
       'remote_device_users',
       'remote_device_keys',
       'media_cache',
-      // Recovery-local positions belong to the log domain, not a fresh restore.
+      // Recovery-local positions and filters belong to the log domain.
+      'facade_local_filters',
       'sliding_sync_connections',
       'sliding_sync_positions',
     ],

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { ARCHIVE_MANIFEST } from '#engine/backup/archive-payloads.ts';
 import { decodeManifest } from '#engine/backup/manifest.ts';
 import type { ClientAuthView } from '#engine/auth-context.ts';
+import type { LocalStartup } from '#engine/client/startup.ts';
 import type { StateView } from '#engine/client/state.ts';
 import type {
   EventReadView,
@@ -76,6 +77,10 @@ import {
   restoreArchiveRoot,
 } from '#engine/store/restore-archive.ts';
 import { lookupArchivedToken } from '#engine/tenant/auth.ts';
+import { getAccountData } from '#engine/tenant/accountdata.ts';
+import { loadFilter } from '#engine/tenant/filters.ts';
+import { getPublicProfile } from '#engine/tenant/profiles.ts';
+import { rulesetFor } from '#engine/tenant/pushrules.ts';
 import { capturedTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { beginPosition, commitPosition } from '#engine/tenant/sliding-sync.ts';
@@ -96,6 +101,11 @@ import { prepareArchivedSigner } from './control.ts';
 import { archivedHeldDestinations } from './egress-custody.ts';
 import { archivedFacadeBinding } from './pairing.ts';
 import {
+  isLocalFilter,
+  loadLocalFilter,
+  storeLocalFilter,
+} from './local-filters.ts';
+import {
   appendLocalReceipt,
   appendLocalRoomEvent,
   finishLocalCustody,
@@ -112,6 +122,7 @@ import {
 
 type LocalView = {
   clientAuthView: ClientAuthView;
+  localStartup: LocalStartup;
   stateView: StateView;
   eventReadView: EventReadView;
   historyReadView: HistoryReadView;
@@ -852,6 +863,32 @@ async function inspectLocalView(
         },
         clientAuthView: {
           lookup: (token) => lookupArchivedToken(tenant, selected, token),
+        },
+        localStartup: {
+          profile(localpart) {
+            return getPublicProfile(tenant, localpart);
+          },
+          ruleset(localpart) {
+            return rulesetFor(tenant, localpart);
+          },
+          accountData(localpart, room, type) {
+            return getAccountData(tenant, localpart, room, type);
+          },
+          loadFilter(device, localpart, id) {
+            if (!isLocalFilter(id)) return loadFilter(tenant, localpart, id);
+            if (device === null || device.localpart !== localpart) {
+              return Promise.resolve(null);
+            }
+            return db.tx(function readRestoreFilter(conn) {
+              return loadLocalFilter(conn, identity.id, device, id);
+            }, { readOnly: true });
+          },
+          storeFilter(device, doc) {
+            return db.tx(async function publishRestoreFilter(conn) {
+              await requireOpenRestoreLog(conn, identity);
+              return await storeLocalFilter(conn, identity.id, device, doc);
+            }, { mode: 'immediate' });
+          },
         },
         eventReadView: {
           tenant,

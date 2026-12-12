@@ -7628,6 +7628,58 @@ Deno.test('restore log: local sliding sync opens only its exact POST route', fun
   assertEquals(localMatrixRouteAllowed('POST', `${route}/other`), false);
 });
 
+Deno.test('restore log: local filter IDs belong to one restore and device generation', async function localFilterOwner() {
+  const { isLocalFilter, loadLocalFilter, storeLocalFilter } = await import(
+    '#engine/facade/local-filters.ts'
+  );
+  const root = await Deno.makeTempDir({ prefix: 'restore-filters-' });
+  try {
+    const store = await openStore({
+      dir: root,
+      library: './.native/libturso_ffi.so',
+      checkpointlogbytes: 65536,
+      maxopenfiles: 8,
+      idleseconds: 300,
+    }, { schemas: { server: serverSchema } });
+    try {
+      const db = await store.server();
+      const device = { localpart: 'bob', deviceId: 'BOB', generation: 1 };
+      const doc = { room: { timeline: { limit: 1 } } };
+      const id = await db.tx(function save(conn) {
+        return storeLocalFilter(conn, 'first', device, doc);
+      });
+      assert(isLocalFilter(id));
+      assert(!isLocalFilter('0'));
+      await db.tx(async function read(conn) {
+        assertEquals(await loadLocalFilter(conn, 'first', device, id), doc);
+        assertEquals(await loadLocalFilter(conn, 'other', device, id), null);
+        assertEquals(
+          await loadLocalFilter(
+            conn,
+            'first',
+            { ...device, generation: 2 },
+            id,
+          ),
+          null,
+        );
+        assertEquals(
+          await loadLocalFilter(
+            conn,
+            'first',
+            { ...device, deviceId: 'OTHER' },
+            id,
+          ),
+          null,
+        );
+      }, { readOnly: true });
+    } finally {
+      await store.close();
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 async function assertLocalPeerReads(
   origin: string,
   client: Deno.HttpClient,
@@ -7755,6 +7807,171 @@ async function assertWaitsForHome(
   assertEquals(await restoredReplayEntries(runtime.server), before);
 }
 
+async function assertLocalStartup(
+  base: string,
+  roomId: string,
+  bob: string,
+  carol: string,
+  t: Deno.TestContext,
+) {
+  const user = encodeURIComponent(`@bob:${config().server.name}`);
+  const other = encodeURIComponent(`@carol:${config().server.name}`);
+  const filterPath = `/user/${user}/filter`;
+  const roomData = `/rooms/${encodeURIComponent(roomId)}`;
+  const accountData = '/account_data/org.communico.restore';
+  async function request(
+    path: string,
+    status: number,
+    token: string | null = bob,
+    method = 'GET',
+    body?: unknown,
+  ) {
+    const response = await fetch(base + path, {
+      method,
+      headers: {
+        ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const answer = await response.json();
+    assertEquals(response.status, status, `${path}: ${JSON.stringify(answer)}`);
+    return answer;
+  }
+  const master = '/pushrules/global/override/.m.rule.master';
+  for (
+    const [path, prove] of [
+      ['/capabilities', function checkCapabilities(answer) {
+        assertEquals(answer.capabilities['m.room_versions'].default, '11');
+      }],
+      ['/pushrules/', function checkRulesets(answer) {
+        assertEquals(answer.global.override[0].rule_id, '.m.rule.master');
+      }],
+      ['/pushrules/global', function checkGlobalRules(answer) {
+        assertEquals(answer.override[0].rule_id, '.m.rule.master');
+      }],
+      [master, function checkRule(answer) {
+        assertEquals(answer.rule_id, '.m.rule.master');
+      }],
+      [master + '/enabled', function checkRuleEnabled(answer) {
+        assertEquals(answer, { enabled: false });
+      }],
+      [master + '/actions', function checkRuleActions(answer) {
+        assertEquals(answer, { actions: [] });
+      }],
+      [`/profile/${user}`, function checkProfile(answer) {
+        assertEquals(answer.displayname, 'Bob');
+      }],
+      [`/profile/${user}/displayname`, function checkName(answer) {
+        assertEquals(answer, { displayname: 'Bob' });
+      }],
+      [`/profile/${user}/avatar_url`, function checkAvatar(answer) {
+        assertEquals(answer, {});
+      }],
+      [
+        `/profile/${user}/org.communico.restore`,
+        function checkProfileField(answer) {
+          assertEquals(answer, { 'org.communico.restore': 'archived profile' });
+        },
+      ],
+      [`/user/${user}${accountData}`, function checkAccountData(answer) {
+        assertEquals(answer, { cut: 'archive' });
+      }],
+      [
+        `/user/${user}${roomData}${accountData}`,
+        function checkRoomAccountData(answer) {
+          assertEquals(answer, { cut: 'archived room' });
+        },
+      ],
+      ['/voip/turnServer', function checkTurn(answer) {
+        assertEquals(answer, {});
+      }],
+    ] satisfies [
+      string,
+      (answer: Awaited<ReturnType<typeof request>>) => void,
+    ][]
+  ) {
+    await t.step(
+      `local authenticated GET ${path}`,
+      async function startupRead() {
+        prove(await request(path, 200));
+        assertEquals(
+          (await request(path, 401, null)).errcode,
+          'M_MISSING_TOKEN',
+        );
+      },
+    );
+  }
+  let filterId: string | undefined;
+  const filter = { room: { timeline: { types: [] } } };
+  await t.step(
+    'local filter create is authenticated and self-only',
+    async function localFilterCreate() {
+      assertEquals(
+        (await request(filterPath, 401, null, 'POST', filter)).errcode,
+        'M_MISSING_TOKEN',
+      );
+      assertEquals(
+        (await request(filterPath, 403, carol, 'POST', filter)).errcode,
+        'M_FORBIDDEN',
+      );
+      assertEquals(
+        (await request(filterPath, 400, bob, 'POST', [])).errcode,
+        'M_BAD_JSON',
+      );
+      filterId =
+        (await request(filterPath, 200, bob, 'POST', filter)).filter_id;
+      assert(typeof filterId === 'string');
+    },
+  );
+  await t.step(
+    'local filter read is authenticated and sync uses the stored document',
+    async function localFilterRead() {
+      const path = `${filterPath}/${filterId ?? 'absent'}`;
+      assertEquals((await request(path, 401, null)).errcode, 'M_MISSING_TOKEN');
+      assertEquals((await request(path, 403, carol)).errcode, 'M_FORBIDDEN');
+      assertEquals(await request(path, 200), filter);
+      assertEquals(
+        (await request(`/user/${other}/filter/${filterId}`, 404, carol))
+          .errcode,
+        'M_NOT_FOUND',
+      );
+      assert(
+        (await request('/sync', 200)).rooms.join[roomId].timeline.events
+          .length > 0,
+      );
+      const filtered = await request(`/sync?filter=${filterId}`, 200);
+      assertEquals(filtered.rooms.join[roomId].timeline.events, []);
+    },
+  );
+  await t.step(
+    'local profile and account data remain private and writes wait for home',
+    async function privateStartupReads() {
+      for (
+        const path of [
+          `/profile/${user}`,
+          `/user/${user}${accountData}`,
+          `/user/${user}${roomData}${accountData}`,
+        ]
+      ) {
+        assertEquals((await request(path, 403, carol)).errcode, 'M_FORBIDDEN');
+      }
+      for (
+        const path of [
+          `/profile/${user}/displayname`,
+          `/user/${user}${accountData}`,
+          master + '/enabled',
+        ]
+      ) {
+        assertEquals(
+          (await request(path, 503, bob, 'PUT', {})).errcode,
+          'M_UNAVAILABLE',
+        );
+      }
+    },
+  );
+}
+
 async function assertLocalSend(
   base: string,
   roomId: string,
@@ -7800,6 +8017,7 @@ async function assertLocalSend(
   }
   const event_id = await send('local-1', 'Local recovery work');
   assert(typeof event_id === 'string' && event_id.startsWith('$'));
+  await assertLocalStartup(base, roomId, bob, carol, t);
   const snapshot = await readSync(bob);
   const joined = snapshot.rooms.join[roomId];
   const delivered = joined.timeline.events.filter(
@@ -9054,7 +9272,28 @@ async function exerciseArchiveIntake(
             });
           }
           if (localWrite) {
-            await facadeTenant.tx((tx) => tx.users.insert('bob', 'Bob'));
+            await facadeTenant.tx(async function archiveBobStartupState(tx) {
+              await tx.users.insert('bob', 'Bob');
+              await tx.profiles.set(
+                'bob',
+                'org.communico.restore',
+                'archived profile',
+              );
+              await tx.accountData.put(
+                'bob',
+                '',
+                'org.communico.restore',
+                '{"cut":"archive"}',
+                await tx.counters.nextStream(),
+              );
+              await tx.accountData.put(
+                'bob',
+                historyRoom,
+                'org.communico.restore',
+                '{"cut":"archived room"}',
+                await tx.counters.nextStream(),
+              );
+            });
             const bobToken = await issueToken(facadeTenant, 'bob', 'LOCAL');
             const room = await openRoom(edge, historyRoom);
             const bob = '@bob:' + serverName;

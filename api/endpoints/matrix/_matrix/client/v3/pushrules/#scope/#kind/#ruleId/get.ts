@@ -1,6 +1,5 @@
-import { localpartOf } from '#engine/tenant/auth.ts';
-import { assertScopeKind, getRule } from '#engine/tenant/pushrules.ts';
-import { theApp } from '#engine/app.ts';
+import { assertScopeKind } from '#engine/tenant/pushrules.ts';
+import { startupRule } from '#engine/client/startup.ts';
 
 // GET /_matrix/client/v3/pushrules/#scope/#kind/#ruleId — one rule
 // (pushrules.yaml:65-129); 404 M_NOT_FOUND when absent.
@@ -13,9 +12,8 @@ export default async function (
     request.params.kind as string,
     'read',
   );
-  return await getRule(
-    theApp().tenant,
-    localpartOf(context.state.user as string),
+  return await startupRule(
+    context,
     request.params.kind as string,
     request.params.ruleId as string,
   );

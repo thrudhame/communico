@@ -988,8 +988,10 @@ ordinary `restore` command is not this procedure.
    signing key at confirmation. Loss of the link after sealing does not
    switch the facade back to the archive.
 
-**Local mode.** An existing eligible session can sync, read permitted history,
-and send supported non-membership events. The archive may predate newer
+**Local mode.** An existing eligible archived session can sync, read permitted
+history, and send supported non-membership events. Keep it signed in: a new
+password login creates a device and returns 503 until home is available.
+The archive may predate newer
 memberships and credential changes. The local view cannot prove later actions
 that were absent from the backup. Events are signed on the archived room heads
 with their final IDs, only while the archived home-approved signing key is

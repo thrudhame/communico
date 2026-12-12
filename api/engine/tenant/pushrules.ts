@@ -595,7 +595,7 @@ export async function pushStreamSeq(
 // The ruleset for GET /pushrules/ (D9): every kind array present,
 // priority-ordered within each.
 export async function rulesetFor(
-  tenant: Tenant,
+  tenant: import('./index.ts').TenantRead,
   localpart: string,
 ): Promise<Record<PushKind, PushRule[]>> {
   return await tenant.tx(async (tx) => {
@@ -659,12 +659,19 @@ async function requireStored(
 }
 
 export async function getRule(
-  tenant: Tenant,
+  tenant: import('./index.ts').TenantRead,
   localpart: string,
   kind: string,
   ruleId: string,
 ): Promise<PushRule> {
-  const rules = await rulesetFor(tenant, localpart);
+  return ruleIn(await rulesetFor(tenant, localpart), kind, ruleId);
+}
+
+export function ruleIn(
+  rules: Ruleset,
+  kind: string,
+  ruleId: string,
+): PushRule {
   const rule = rules[kind as PushKind]?.find((r) => r.rule_id === ruleId);
   if (rule === undefined) {
     throw new MatrixError(404, 'M_NOT_FOUND', 'The push rule was not found.');

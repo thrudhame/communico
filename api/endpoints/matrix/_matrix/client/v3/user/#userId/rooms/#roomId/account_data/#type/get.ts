@@ -1,7 +1,5 @@
-import { theApp } from '#engine/app.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { getAccountData } from '#engine/tenant/accountdata.ts';
-import { localpartOf } from '#engine/tenant/auth.ts';
+import { startupAccountData } from '#engine/client/startup.ts';
 import type { Context, PathfinderRequest } from '@pathfinder/pathfinder';
 
 // GET /_matrix/client/v3/user/{userId}/rooms/{roomId}/account_data/{type}
@@ -21,9 +19,8 @@ export default async function (request: PathfinderRequest, context: Context) {
       'account data is private to its owner',
     );
   }
-  const content = await getAccountData(
-    theApp().tenant,
-    localpartOf(caller),
+  const content = await startupAccountData(
+    context,
     request.params.roomId as string,
     request.params.type as string,
   );

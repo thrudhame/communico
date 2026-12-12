@@ -38,6 +38,13 @@ export function localMatrixRouteAllowed(method: string, path: string) {
       path === '/_matrix/client/v3/login' ||
       path === '/_matrix/client/r0/login' ||
       path === '/_matrix/client/v3/sync' ||
+      path === '/_matrix/client/v3/capabilities' ||
+      path === '/_matrix/client/v3/voip/turnServer' ||
+      /^\/_matrix\/client\/v3\/pushrules(?:\/?|\/global|\/global\/[^/]+\/[^/]+(?:\/(?:enabled|actions))?)$/
+        .test(path) ||
+      /^\/_matrix\/client\/v3\/profile\/[^/]+(?:\/[^/]+)?$/.test(path) ||
+      /^\/_matrix\/client\/v3\/user\/[^/]+\/(?:filter\/[^/]+|(?:rooms\/[^/]+\/)?account_data\/[^/]+)$/
+        .test(path) ||
       /^\/_matrix\/client\/v3\/rooms\/[^/]+\/event\/[^/]+$/.test(path) ||
       /^\/_matrix\/client\/v3\/rooms\/[^/]+\/(?:messages|context\/[^/]+)$/.test(
         path,
@@ -48,6 +55,7 @@ export function localMatrixRouteAllowed(method: string, path: string) {
   if (method === 'POST') {
     return path ===
         '/_matrix/client/unstable/org.matrix.simplified_msc3575/sync' ||
+      /^\/_matrix\/client\/v3\/user\/[^/]+\/filter$/.test(path) ||
       /^\/_matrix\/client\/v3\/rooms\/[^/]+\/receipt\/m\.read\/[^/]+$/
         .test(path);
   }
