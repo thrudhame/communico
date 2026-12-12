@@ -47,8 +47,8 @@ const emptyFiles: SnapshotFile[] = [{
   path: 'server/data.db',
 }];
 
-/** Test composition only. The live roots begin empty; no archive capability
- * or private signing identity is admitted into the new facade store. */
+/** The live roots begin empty. The archived signing identity is available
+ * only to local mode's separate read-only view, never to the new replica. */
 export async function prepareFacadeLogRestore(
   bundle: string,
   settings: LoadedConfig,

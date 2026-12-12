@@ -95,6 +95,7 @@ type ReplayApp = {
   store: StoreConfig;
   directory: string;
   requireScope(scope: string, allowAbsent: boolean): Promise<void>;
+  watchReadiness?(publish: () => Promise<void>): () => void;
   changed(): void;
   blocked(entry: StoredReplayEntry, error: unknown): void;
 };
@@ -867,12 +868,13 @@ export async function retainedMediaPage(
   return manifests;
 }
 
-/** Opt-in composition. Authenticated hello selects the fresh pairing; the
- * same pump is woken by ordinary projection and durable source ACKs. */
+/** Authenticated hello starts the scan for its pairing. Scope application and
+ * source ACKs trigger new scans of durable state, including skipped entries. */
 export function startRestoreReplay(log: Database, app: ReplayApp) {
   const selection = new RetainedSelection();
   let running: Promise<void> | undefined;
   let dirty = false;
+  let closed = false;
 
   async function mediaOffer(
     binding: SelectedBinding,
@@ -1199,14 +1201,24 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
           ) app.blocked(unit[0], error);
         }
       }
-    } while (dirty);
+    } while (dirty && !closed);
+  }
+
+  async function runScans() {
+    try {
+      // Clear ownership in the same turn as the final dirty check. A wake
+      // between a completed scan and an outer .finally would be lost.
+      await publishReady();
+      while (dirty && !closed) await publishReady();
+    } finally {
+      running = undefined;
+    }
   }
 
   function changed() {
+    if (closed) return Promise.resolve();
     dirty = true;
-    return running ??= publishReady().finally(function replayIdle() {
-      running = undefined;
-    });
+    return running ??= Promise.resolve().then(runScans);
   }
 
   async function hello(binding: SelectedBinding, supported: boolean) {
@@ -1214,5 +1226,12 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
     return changed();
   }
 
-  return { hello, changed, exchangeMedia };
+  const unwatch = app.watchReadiness?.(changed);
+  async function close() {
+    closed = true;
+    unwatch?.();
+    await running;
+  }
+
+  return { hello, changed, exchangeMedia, close };
 }

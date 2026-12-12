@@ -2,6 +2,7 @@ import { assert, assertEquals, assertRejects } from '@std/assert';
 import { join } from '@std/path';
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
+import { localMatrixDrain } from '#root/api/facade.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { initializeNode } from '#engine/facade/identity.ts';
 import { homePublicKeys, Pairings } from '#engine/facade/pairing.ts';
@@ -39,11 +40,13 @@ import {
   appendLocalReceipt,
   appendLocalRoomEvent,
   finishLocalCustody,
+  localRestoreSealed,
   recordRestoreAck,
   recordRestoreResult,
   recordRetainedArchiveFile,
   type ReplayResult,
   reserveLocalCustody,
+  RESTORE_OPERATION_PREFIX,
   restoredReplayEntries,
   sealedLocalDispatch,
   sealLocalRestore,
@@ -710,6 +713,20 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     );
     const appended = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
+    const admitted = Promise.withResolvers<void>();
+    const finishRequest = Promise.withResolvers<void>();
+    const localMatrix = localMatrixDrain(
+      () => localRestoreSealed(localDb),
+      async function holdAdmittedRead() {
+        admitted.resolve();
+        await finishRequest.promise;
+        return new Response(null, { status: 204 });
+      },
+    );
+    const request = new Request('http://localhost/_matrix/client/v3/sync');
+    const info = {} as Deno.ServeHandlerInfo<Deno.NetAddr>;
+    const reading = localMatrix.handle(request, info);
+    await Promise.race([admitted.promise, reading]);
     const writing = localDb.tx(async function commitAdmittedEvents(conn) {
       for (const pdu of [parent, child]) {
         await appendLocalRoomEvent(
@@ -729,6 +746,10 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     const sealing = fp.complete(bundle.id, grant, homePin);
     release.resolve();
     const [first] = await Promise.all([sealing, writing]);
+    const draining = localMatrix.drain();
+    finishRequest.resolve();
+    await draining;
+    assertEquals((await reading).status, 204);
     const entries = await restoredReplayEntries(localDb);
     const [local, ...localEvents] = entries.filter(function replayed(entry) {
       return entry.family !== 'egress';
@@ -871,20 +892,64 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     );
     assert(local.provenance === 'local' && local.family === 'domain');
     const errors: string[] = [];
-    const replay = startRestoreReplay(edgeDb, {
+    let roomReady = false;
+    let publishAfterReadiness: (() => Promise<void>) | undefined;
+    const firstAttempt = Promise.withResolvers<void>();
+    const releaseAttempt = Promise.withResolvers<void>();
+    const replayApp = {
       store: settings('edge'),
       directory: edge.directory,
-      requireScope: () => Promise.resolve(),
+      async requireScope(scope: string) {
+        if (scope !== 'room:' + roomId || roomReady) return;
+        firstAttempt.resolve();
+        await releaseAttempt.promise;
+        throw new MatrixError(503, 'M_UNAVAILABLE', 'replica unavailable');
+      },
+      watchReadiness(publish: () => Promise<void>) {
+        publishAfterReadiness = publish;
+        return function unwatch() {
+          publishAfterReadiness = undefined;
+        };
+      },
       changed() {},
-      blocked(_entry, error) {
+      blocked(_entry: unknown, error: unknown) {
         errors.push(String(error));
       },
-    });
+    };
+    const replay = startRestoreReplay(edgeDb, replayApp);
     const fresh = (await edgePairings()).pairing;
-    await replay.hello(await fresh.captureReplicaBinding(), true);
+    const binding = await fresh.captureReplicaBinding();
+    const edgeCustody = new Journal(edgeDb, RETAINED_REPLAY_READERS);
+    const firstRoom = () =>
+      edgeCustody.outgoing('home', {
+        source: slot,
+        incarnation: binding.nodeIncarnation,
+        stream: 'room:' + roomId,
+      }, RESTORE_OPERATION_PREFIX + localEvents[0].id);
+    const firstScan = replay.hello(binding, true);
+    await Promise.race([firstAttempt.promise, firstScan]);
+    try {
+      assertEquals(await localRestoreSealed(edgeDb), true);
+      assertEquals(
+        (await restoredReplayEntries(edgeDb)).find((entry) =>
+          entry.id === localEvents[0].id
+        )?.result,
+        null,
+      );
+      assertEquals(await firstRoom(), null);
+    } finally {
+      releaseAttempt.resolve();
+      await firstScan;
+    }
+    assertEquals(await firstRoom(), null);
+    roomReady = true;
+    await publishAfterReadiness?.();
+    assert(
+      await firstRoom(),
+      'scope publication must place the sealed event without another hello or ACK',
+    );
     assertEquals(errors, []);
     const homeCustody = new Journal(homeDb, RETAINED_REPLAY_READERS);
-    const edgeCustody = new Journal(edgeDb, RETAINED_REPLAY_READERS);
     const custodyOwner = new HomeEgress(
       homeDb,
       hp,
@@ -894,7 +959,6 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       noArchiveFact,
       function changed() {},
     );
-    const binding = await fresh.captureReplicaBinding();
     const receiveLocalCustody = async function receiveLocalCustody(
       destination: string,
     ) {

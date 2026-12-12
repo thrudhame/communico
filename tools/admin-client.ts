@@ -51,9 +51,9 @@ async function send<T>(operation: string, body: unknown): Promise<T> {
           ),
         ),
     );
-    // A whole-server backup has no arbitrary duration limit. Its completion
-    // response follows publication; the measured write pause is reported there.
-    if (operation !== 'backup') {
+    // Whole-server backup and replacement archive verification are disk-bound
+    // operations. Their responses follow durable publication, not a deadline.
+    if (operation !== 'backup' && operation !== 'facade/replace') {
       req.setTimeout(
         30000,
         () => req.destroy(new Error(`admin request timed out: ${socket}`)),

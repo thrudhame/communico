@@ -30,7 +30,10 @@ import {
 } from '#engine/server/restore-edu-coverage.ts';
 import { coversPdu } from '#engine/server/restore-pdu-coverage.ts';
 import { serverSchema } from '#engine/server/schema.ts';
-import { readArchivedToDevice } from '#engine/tenant/restore-work.ts';
+import {
+  archivedDeviceView,
+  readArchivedToDevice,
+} from '#engine/tenant/restore-work.ts';
 import {
   readArchivedMedia,
   type RetainedMedia,
@@ -39,7 +42,10 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { requireAccountExport } from '#engine/facade/domain-control.ts';
 import { signingFence } from '#engine/facade/signing-authority.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
-import { readArchivedMembership } from '#engine/server/restore-work.ts';
+import {
+  readArchivedIngress,
+  readArchivedMembership,
+} from '#engine/server/restore-work.ts';
 import { removeOwned } from '#engine/store/files.ts';
 import type { SnapshotFile, Store, StoreConfig } from '#engine/store/index.ts';
 import { type CapturedQuery, inspectSnapshot } from '#engine/store/inspect.ts';
@@ -76,6 +82,67 @@ const archiveServer: SnapshotFile = {
   id: null,
   path: 'server/data.db',
 };
+
+export function boundIngressReaders(
+  config: StoreConfig,
+  store: Store,
+  server: string,
+  pairing: string,
+): Pick<
+  ConstructorParameters<
+    typeof import('#engine/facade/drain.ts').HomeIngress
+  >[1],
+  'readRetainedIngress' | 'readRetainedDeviceView' | 'readRetainedDeviceRouting'
+> {
+  return {
+    readRetainedIngress(claim, from, txn) {
+      return readBoundArchiveOwner(
+        config,
+        store,
+        pairing,
+        server,
+        claim,
+        archiveServer,
+        function readTransaction(db, grant) {
+          return readArchivedIngress(db, grant, from, txn);
+        },
+      );
+    },
+    async readRetainedDeviceView(claim, users) {
+      const tenant: SnapshotFile = {
+        kind: 'tenants',
+        id: server,
+        path: `tenants/${await keyFor(server)}/data.db`,
+      };
+      return await readBoundArchiveOwner(
+        config,
+        store,
+        pairing,
+        server,
+        claim,
+        tenant,
+        async function readViews(db) {
+          const views = new Map<string, string[] | null>();
+          for (const user of users) {
+            views.set(user, await archivedDeviceView(db, user));
+          }
+          return views;
+        },
+      ) ?? new Map();
+    },
+    readRetainedDeviceRouting(claim, from, raw) {
+      return readBoundIngressRouting(
+        config,
+        store,
+        pairing,
+        server,
+        claim,
+        from,
+        raw,
+      );
+    },
+  };
+}
 
 export async function readBoundEgress(
   config: StoreConfig,

@@ -882,6 +882,11 @@ export async function recordRestoreResult(
 
 export const RESTORE_OPERATION_PREFIX = 'restore-log:';
 
+export function isRestoreLogRecord(record: LinkRecord): boolean {
+  return isRetainedReplayRecord(record) &&
+    record.operationId.startsWith(RESTORE_OPERATION_PREFIX);
+}
+
 /** Enlisted by the authenticated source ACK in the same server transaction as
  * the exact outgoing result and cut. A receipt-only ACK changes neither. */
 export async function recordRestoreAck(
@@ -889,10 +894,7 @@ export async function recordRestoreAck(
   record: LinkRecord,
   raw: unknown,
 ) {
-  if (
-    !isRetainedReplayRecord(record) ||
-    !record.operationId.startsWith(RESTORE_OPERATION_PREFIX)
-  ) return;
+  if (!isRestoreLogRecord(record)) return;
   const key = object(object(record.payload).restore);
   const id = text(key.id), digest = text(key.digest);
   const result = object(raw);

@@ -5,5 +5,20 @@ command=${1-}
 test "$#" -eq 0 || shift
 case "$command" in
   start|backup|restore) exec deno task "$command" -- "$@" ;;
-  *) echo 'usage: ./communico start | backup <destination> | restore <bundle> [--replace]' >&2; exit 2 ;;
+  facade)
+    if [ "${1-}" = restore ]; then
+      shift
+      deno task facade-restore -- "$@"
+      exec deno task start
+    fi
+    echo 'usage: ./communico facade restore <bundle> --fenced' >&2
+    exit 2 ;;
+  home)
+    if [ "${1-}" = replace ]; then
+      shift
+      exec deno task home-replace -- "$@"
+    fi
+    echo 'usage: ./communico home replace <old-pairing> <bundle> <node> <url> <facade-pin> <expires-ms> <pairfile> --fenced' >&2
+    exit 2 ;;
+  *) echo 'usage: ./communico start | backup <destination> | restore <bundle> [--replace] | facade restore ... | home replace ...' >&2; exit 2 ;;
 esac
