@@ -17,7 +17,9 @@ export default async function (
     );
   }
   const body = decodeTypingRequest(await parseJson(request));
-  await setClientTyping(
+  const local =
+    (context.app as { setTyping?: typeof setClientTyping }).setTyping;
+  await (local ?? setClientTyping)(
     request.params.roomId as string,
     userId,
     body.typing,

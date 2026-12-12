@@ -37,7 +37,8 @@ export function localMatrixRouteAllowed(method: string, path: string) {
         .test(path);
   }
   return method === 'PUT' &&
-    /^\/_matrix\/client\/v3\/rooms\/[^/]+\/send\/[^/]+\/[^/]+$/.test(path);
+    /^\/_matrix\/client\/v3\/rooms\/[^/]+\/(?:send\/[^/]+\/[^/]+|typing\/[^/]+)$/
+      .test(path);
 }
 
 export async function startFacade(

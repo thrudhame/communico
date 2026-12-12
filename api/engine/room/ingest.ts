@@ -625,6 +625,24 @@ type IngestOptions = {
 
 /** Check a newly built local event against the room cut, without acquiring a
  * writer or minting a completion receipt. The consumer owns its commit. */
+export async function joinedRoomUsers(
+  tx: RoomTx,
+  state: ReadonlyMap<string, string>,
+  pending?: { id: string; pdu: Pdu },
+) {
+  const users = new Set<string>();
+  for (const [key, id] of state) {
+    if (!key.startsWith('m.room.member\0')) continue;
+    const bytes = id === pending?.id
+      ? JSON.stringify(pending.pdu)
+      : (await tx.events.get(id))?.pdu;
+    if (bytes !== undefined && membershipOfPdu(bytes) === 'join') {
+      users.add(key.slice('m.room.member\0'.length));
+    }
+  }
+  return users;
+}
+
 export async function eventDeliveryDestinations(
   tx: RoomTx,
   before: ReadonlyMap<string, string>,
@@ -638,13 +656,8 @@ export async function eventDeliveryDestinations(
   if (stateKey !== null) after.set(String(pdu.type) + '\0' + stateKey, eventId);
   const destinations = new Set<string>();
   for (const map of [before, after]) {
-    for (const [key, id] of map) {
-      if (!key.startsWith('m.room.member\0')) continue;
-      const bytes = id === eventId
-        ? JSON.stringify(pdu)
-        : (await tx.events.get(id))?.pdu;
-      if (bytes === undefined || membershipOfPdu(bytes) !== 'join') continue;
-      destinations.add(domainOf(key.slice('m.room.member\0'.length)));
+    for (const user of await joinedRoomUsers(tx, map, { id: eventId, pdu })) {
+      destinations.add(domainOf(user));
     }
   }
   if (pdu.type === 'm.room.member' && stateKey !== null) {

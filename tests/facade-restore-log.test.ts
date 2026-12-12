@@ -6602,11 +6602,22 @@ Deno.test(
   },
 );
 
+Deno.test(
+  'restore log: fresh typing on a clear TLS lane',
+  async function localPeerTyping(t) {
+    await exerciseArchiveIntake(t, true, true, false, false, true, true);
+  },
+);
+
 async function restorePeerFixture(self: string) {
   const received = Promise.withResolvers<
     { path: string; pdu: Record<string, unknown> }
   >();
   const seen = new Set<string>();
+  const typing = Promise.withResolvers<{
+    path: string;
+    content: Record<string, unknown>;
+  }>();
   const clear = await startFakeServer({
     ourKeyDoc: () => Promise.resolve({ server_name: self, verify_keys: {} }),
     handlers: function receiveLocalSend(req) {
@@ -6614,9 +6625,17 @@ async function restorePeerFixture(self: string) {
       assert(req.verified);
       const prior = seen.has(req.path);
       seen.add(req.path);
-      const { pdus } = req.json() as { pdus: Record<string, unknown>[] };
+      const { pdus, edus: incoming } = req.json() as {
+        pdus: Record<string, unknown>[];
+        edus?: { edu_type: string; content: Record<string, unknown> }[];
+      };
       if (!prior && pdus.length) {
         received.resolve({ path: req.path, pdu: pdus[0] });
+      }
+      for (const edu of incoming ?? []) {
+        if (edu.edu_type === 'm.typing') {
+          typing.resolve({ path: req.path, content: edu.content });
+        }
       }
       return Response.json({ pdus: {} });
     },
@@ -6625,7 +6644,16 @@ async function restorePeerFixture(self: string) {
     const held = await startFakeServer({
       ourKeyDoc: () => Promise.resolve({ server_name: self, verify_keys: {} }),
     });
-    return { clear, held, received, seen };
+    try {
+      const unrelated = await startFakeServer({
+        ourKeyDoc: () =>
+          Promise.resolve({ server_name: self, verify_keys: {} }),
+      });
+      return { clear, held, unrelated, received, seen, typing };
+    } catch (error) {
+      await held.close();
+      throw error;
+    }
   } catch (error) {
     await clear.close();
     throw error;
@@ -6685,6 +6713,42 @@ async function assertLocalPeerSend(
     body: 'fresh at the peer',
   });
   assertEquals(peers.seen.size, 2);
+}
+
+async function assertFreshLocalTyping(
+  origin: string,
+  room: string,
+  user: string,
+  token: string,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+  peers: Awaited<ReturnType<typeof restorePeerFixture>>,
+) {
+  const response = await fetch(
+    `${origin}/_matrix/client/v3/rooms/${encodeURIComponent(room)}/typing/${
+      encodeURIComponent(user)
+    }`,
+    {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ typing: true, timeout: 30_000 }),
+    },
+  );
+  assertEquals(response.status, 200, await response.text());
+  const signal = AbortSignal.timeout(10_000);
+  const edu = await Promise.race([
+    peers.typing.promise,
+    new Promise<never>((_, reject) =>
+      signal.addEventListener('abort', () => reject(new Error('no m.typing')), {
+        once: true,
+      })
+    ),
+  ]);
+  const log = (await restoreLogIdentity(runtime.server))!;
+  assert(edu.path.startsWith(`/_matrix/federation/v1/send/restore-${log.id}-`));
+  assertEquals(edu.content, { room_id: room, user_id: user, typing: true });
 }
 
 Deno.test(
@@ -6934,6 +6998,7 @@ async function assertLocalArchiveHistory(
   held?: { userId: string; oldHomePin: string },
   peerReads = false,
   peers?: Awaited<ReturnType<typeof restorePeerFixture>>,
+  peerTyping = false,
 ) {
   const tls = await facadeTls();
   const prior = loadedConfig();
@@ -7027,6 +7092,16 @@ async function assertLocalArchiveHistory(
         facade.runtime,
         peers,
       );
+      if (peerTyping) {
+        await assertFreshLocalTyping(
+          `http://127.0.0.1:${port}`,
+          roomId,
+          '@alice:' + target.config.server.name,
+          token,
+          facade.runtime,
+          peers,
+        );
+      }
     } else if (local !== undefined) {
       await assertLocalSend(
         `http://127.0.0.1:${port}/_matrix/client/v3`,
@@ -7044,10 +7119,9 @@ async function assertLocalArchiveHistory(
       lifetime.abort();
       await facade?.close();
       if (peers) {
-        assertEquals(
-          peers.held.requests.filter((req) => req.method === 'PUT'),
-          [],
-        );
+        for (const peer of [peers.held, peers.unrelated]) {
+          assertEquals(peer.requests.filter((req) => req.method === 'PUT'), []);
+        }
       }
     } finally {
       setConfigForTests(prior.config);
@@ -7063,6 +7137,7 @@ async function exerciseArchiveIntake(
   held = false,
   peerReads = false,
   peerSend = false,
+  peerTyping = false,
 ) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const base = loadedConfig();
@@ -7346,6 +7421,7 @@ async function exerciseArchiveIntake(
           : undefined,
         peerReads,
         peers,
+        peerTyping,
       );
       return;
     }
@@ -7734,7 +7810,11 @@ async function exerciseArchiveIntake(
       await repeated.close();
     }
   } finally {
-    if (peers) await Promise.all([peers.clear.close(), peers.held.close()]);
+    if (peers) {
+      await Promise.all(
+        [peers.clear, peers.held, peers.unrelated].map((peer) => peer.close()),
+      );
+    }
     await unlockFixtureArchiveRoots(root);
     await Deno.remove(root, { recursive: true });
   }

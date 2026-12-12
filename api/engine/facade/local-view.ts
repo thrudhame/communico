@@ -4,21 +4,24 @@ import { ARCHIVE_MANIFEST } from '#engine/backup/archive-payloads.ts';
 import { decodeManifest } from '#engine/backup/manifest.ts';
 import type { ClientAuthView } from '#engine/auth-context.ts';
 import type { StateView } from '#engine/client/state.ts';
+import type { setClientTyping } from '#engine/client/typing.ts';
 import type { sendEvent } from '#engine/client/write.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { config as loadedConfig } from '#engine/config.ts';
-import { localpartOf } from '#engine/ids.ts';
+import { domainOf, localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { buildInTx } from '#engine/room/build.ts';
 import {
   assertLocalAnnotation,
   evaluateLocalEvent,
   eventDeliveryDestinations,
+  joinedRoomUsers,
 } from '#engine/room/ingest.ts';
 import { capturedRoom, type RoomRead, roomSchema } from '#engine/room/index.ts';
 import { foldLocalRoom } from '#engine/room/local-cut.ts';
 import { retainedPrejoinDeparture } from '#engine/federation/invites.ts';
 import { dispatchBatch, startSender } from '#engine/federation/sender.ts';
+import { eduQueues } from '#engine/federation/edus.ts';
 import { isBlocked } from '#engine/federation/peers.ts';
 import { captureCommittedPresence } from '#engine/server/ephemeral.ts';
 import { enqueueRoomDelivery } from '#engine/server/delivery.ts';
@@ -42,6 +45,12 @@ import { capturedTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import {
+  captureTyping,
+  setTyping,
+  typingIn,
+  typingSeq,
+} from '#engine/typing.ts';
+import {
   assembleSyncView,
   emptySyncDelivery,
   type SyncInputs,
@@ -63,6 +72,7 @@ type LocalView = {
   stateView: StateView;
   prepareRoomSigner(): Promise<Signer>;
   sendEvent: typeof sendEvent;
+  setTyping: typeof setClientTyping;
   syncFor(input: SyncInputs): Promise<Record<string, unknown>>;
   stopSender(): Promise<void>;
 };
@@ -208,28 +218,88 @@ async function inspectLocalView(
           );
         })
         : null;
+      async function isClearLane(destination: string) {
+        return heldDestinations !== null &&
+          !heldDestinations.has(destination) &&
+          !await isBlocked(archiveServer, destination);
+      }
+      const edus = eduQueues(
+        function isLocal(user) {
+          return domainOf(user) === serverName;
+        },
+        function wakeEdu(destination) {
+          sender?.wake(destination);
+        },
+      );
       const sender = heldDestinations === null ? null : startSender({
         store,
         signer: { serverName },
+        drainEdus: edus.drain,
         publication: {
           order: 'restore',
           pdu: (room, event) => readLocalRoomPdu(db, identity.id, room, event),
           transactionId: () => restoreTransactionId(identity.id),
         },
         async dispatch(envelope) {
-          if (
-            heldDestinations.has(envelope.destination) ||
-            await isBlocked(archiveServer, envelope.destination)
-          ) {
+          if (!await isClearLane(envelope.destination)) {
             throw unavailable('archived federation lane awaits home');
           }
           return await dispatchBatch(db, await prepareRoomSigner(), envelope);
         },
       });
+      async function roomAudience(roomId: string, user: string) {
+        const archival = archivedRoom(roomId);
+        if (archival === null) return null;
+        const cut = await db.tx((tx) => readRestoreCut(tx, 'local-room'), {
+          readOnly: true,
+        });
+        const { room } = await materializedRoom(
+          archival,
+          localRoomEntries(cut, roomId, identity),
+        );
+        return await room.tx(async function readAudience(tx) {
+          const stay = await tx.segments.openStay();
+          const group = stay === null ? null : await tx.state.current(stay.id);
+          if (group === null) return null;
+          const users = await joinedRoomUsers(
+            tx,
+            await tx.state.groupMap(group),
+          );
+          if (!users.has(user)) return null;
+          const destinations = new Set([...users].map(domainOf));
+          destinations.delete(serverName);
+          const eligible = [];
+          for (const destination of destinations) {
+            if (await isClearLane(destination)) eligible.push(destination);
+          }
+          return eligible;
+        });
+      }
       ready({
         prepareRoomSigner,
         async stopSender() {
           await sender?.stop();
+        },
+        async setTyping(room, user, active, timeout, device) {
+          const received = Date.now();
+          const audience = await roomAudience(room, user);
+          if (
+            audience === null ||
+            !await setTyping(
+              archiveServer,
+              room,
+              user,
+              active,
+              timeout,
+              device,
+              received,
+            )
+          ) throw new MatrixError(403, 'M_FORBIDDEN', 'not joined to ' + room);
+          const typing = typingIn(room).userIds.includes(user);
+          const seq = typingSeq();
+          for (const destination of audience) {
+            edus.queueTyping(destination, room, user, typing, seq);
+          }
         },
         async sendEvent(
           roomId,
@@ -376,10 +446,7 @@ async function inspectLocalView(
               permit.admit,
             );
             for (const destination of built.destinations) {
-              if (
-                !heldDestinations!.has(destination) &&
-                !await isBlocked(archiveServer, destination)
-              ) queued.push(destination);
+              if (await isClearLane(destination)) queued.push(destination);
             }
             // Log ordinals must not alias ordinary projected room positions.
             await enqueueRoomDelivery(
@@ -458,7 +525,7 @@ async function inspectLocalView(
                     await captureCommittedPresence(conn, input.userId),
                   )
                 ),
-              typing: () => ({ epoch: identity.id, seq: 0, rooms: new Map() }),
+              typing: captureTyping,
               deliver: emptySyncDelivery,
               departure: (invite) =>
                 Promise.resolve(retainedPrejoinDeparture(invite)),

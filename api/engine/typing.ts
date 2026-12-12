@@ -97,7 +97,7 @@ export function lastTypingChange(roomId: string): number {
 // — still a registered start, TestTyping's no-room_id case sends it);
 // typing=false is an explicit stop and always bumps t.
 export async function setTyping(
-  server: Database,
+  server: Pick<Database, 'tx'>,
   roomId: string,
   userId: string,
   isTyping: boolean,

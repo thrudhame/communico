@@ -12,6 +12,7 @@ import {
   evaluateLocalEvent,
   ingestInTx,
   ingestLocal,
+  joinedRoomUsers,
   sendLocal,
 } from '#engine/room/ingest.ts';
 import { withRoomLock } from '#engine/room/lock.ts';
@@ -84,6 +85,32 @@ async function frontierOf(room: Room): Promise<string[]> {
     return await tx.extremities.frontier(stay.id);
   });
 }
+
+Deno.test('delivery audience reads joined users from the held state', async function heldJoinedAudience() {
+  await withStore(async function checkRoom(store) {
+    const g = await genesis(store, { roomId: '!audience:test' });
+    const alice = g.creator;
+    await g.room.tx(async function checkAudience(tx) {
+      const stay = (await tx.segments.openStay())!;
+      const group = (await tx.state.current(stay.id))!;
+      const state = await tx.state.groupMap(group);
+      assertEquals([...await joinedRoomUsers(tx, state)], [alice]);
+      state.set('m.room.member\0@other:remote.test', '$pending');
+      assertEquals([...await joinedRoomUsers(tx, state)], [alice]);
+      const pdu = await buildInTx(tx, g.room.id, {
+        type: 'm.room.member',
+        state_key: alice,
+        sender: alice,
+        content: { membership: 'leave' },
+      }, g.signer);
+      state.set('m.room.member\0' + alice, pdu.event_id!);
+      assertEquals(
+        [...await joinedRoomUsers(tx, state, { id: pdu.event_id!, pdu })],
+        [],
+      );
+    });
+  });
+});
 
 Deno.test('ingest: read-only local evaluation agrees with ordinary ingest', async function evaluateLocalBeforeCommit() {
   await withStore(async function compareAdmission(store) {
