@@ -610,8 +610,46 @@ export async function ingestInTx(
   tx: RoomTx,
   roomId: string,
   pdu: Pdu,
-  opts: { remote?: RemoteIngest; self?: string; initializing?: boolean } = {},
+  opts: IngestOptions = {},
 ): Promise<IngestLocalResult> {
+  const admission = await evaluateIngest(tx, roomId, pdu, opts);
+  if (admission.kind === 'finished') return admission.result;
+  return await storeGroundedIngest(tx, admission);
+}
+
+type IngestOptions = {
+  remote?: RemoteIngest;
+  self?: string;
+  initializing?: boolean;
+};
+
+/** Check a newly built local event against the room cut, without acquiring a
+ * writer or minting a completion receipt. The consumer owns its commit. */
+export async function evaluateLocalEvent(
+  tx: RoomTx,
+  roomId: string,
+  pdu: Pdu,
+  signer: Pick<Signer, 'serverName'>,
+) {
+  const admission = await evaluateIngest(tx, roomId, pdu, {
+    self: signer.serverName,
+    checkOnly: true,
+  });
+  if (admission.kind === 'finished') {
+    throw new Error('E_LOCAL_ADMISSION_RESULT');
+  }
+  const { eventId, stay, createId, before, standing, reason, rule } = admission;
+  return { eventId, stay: stay.id, createId, before, standing, reason, rule };
+}
+
+async function evaluateIngest(
+  tx: RoomTx,
+  roomId: string,
+  pdu: Pdu,
+  opts:
+    | (IngestOptions & { checkOnly?: never })
+    | { checkOnly: true; self: string; remote?: never; initializing?: never },
+) {
   const remote = opts.remote ?? null;
   const isCreate = pdu.type === 'm.room.create' &&
     (pdu.prev_events ?? []).length === 0;
@@ -670,6 +708,7 @@ export async function ingestInTx(
   const existing = await tx.events.get(eventId);
   let redelivery: { standing: Standing; grounding: Grounding } | null = null;
   if (existing !== null) {
+    if (opts.checkOnly) throw new Error('E_LOCAL_EVENT_ALREADY_HELD');
     const status = await tx.events.getStatus(eventId);
     if (status === null) {
       throw new Error('E_STATUS_MISSING: ' + eventId);
@@ -687,15 +726,18 @@ export async function ingestInTx(
           await tx.completion.reconcileLegacy(eventId)
         : undefined;
       return {
-        eventId,
-        completion,
-        standing: status.standing,
-        reason: null,
-        rule: null,
-        grounding: status.grounding,
-        stored: true,
-        receipt: true,
-        event: existing,
+        kind: 'finished' as const,
+        result: {
+          eventId,
+          completion,
+          standing: status.standing,
+          reason: null,
+          rule: null,
+          grounding: status.grounding,
+          stored: true,
+          receipt: true,
+          event: existing,
+        } satisfies IngestLocalResult,
       };
     }
   }
@@ -758,14 +800,17 @@ export async function ingestInTx(
       boundary = remote.boundary;
       prevs = { ids: [], afterGroups: [], depths: [] };
     } else {
-      return await storePending(
-        tx,
-        pdu,
-        eventId,
-        missing,
-        remote,
-        redelivery,
-      );
+      return {
+        kind: 'finished' as const,
+        result: await storePending(
+          tx,
+          pdu,
+          eventId,
+          missing,
+          remote,
+          redelivery,
+        ),
+      };
     }
   } else {
     prevs = await resolvePrevs(tx, prevIds);
@@ -867,6 +912,55 @@ export async function ingestInTx(
     }
   }
 
+  return {
+    kind: 'grounded' as const,
+    remote,
+    stay,
+    createId,
+    rulebook,
+    pdu,
+    eventId,
+    existing,
+    redelivery,
+    self,
+    prevs,
+    boundary,
+    extremityIds,
+    store,
+    before,
+    priorGroup,
+    standing,
+    reason,
+    rule,
+  };
+}
+
+async function storeGroundedIngest(
+  tx: RoomTx,
+  admission: Extract<
+    Awaited<ReturnType<typeof evaluateIngest>>,
+    { kind: 'grounded' }
+  >,
+): Promise<IngestLocalResult> {
+  const {
+    remote,
+    stay,
+    rulebook,
+    pdu,
+    eventId,
+    existing,
+    redelivery,
+    self,
+    prevs,
+    boundary,
+    extremityIds,
+    store,
+    before,
+    priorGroup,
+    standing,
+    reason,
+    rule,
+  } = admission;
   // Event-state refs (R5): a single parent's before-ref aliases its
   // after-group; a resolved before-map or an imported boundary lands as
   // a fresh snapshot (provenance dag / imported — G1: the boundary is

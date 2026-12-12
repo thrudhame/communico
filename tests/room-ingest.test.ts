@@ -8,7 +8,12 @@ import { eventIdFor, redact } from '#engine/eventid.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import { buildInTx, resolutionProbe } from '#engine/room/build.ts';
 import { type Room, roomSchema } from '#engine/room/index.ts';
-import { ingestInTx, ingestLocal, sendLocal } from '#engine/room/ingest.ts';
+import {
+  evaluateLocalEvent,
+  ingestInTx,
+  ingestLocal,
+  sendLocal,
+} from '#engine/room/ingest.ts';
 import { withRoomLock } from '#engine/room/lock.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import { contentHashOf } from '#engine/signing-primitives.js';
@@ -79,6 +84,55 @@ async function frontierOf(room: Room): Promise<string[]> {
     return await tx.extremities.frontier(stay.id);
   });
 }
+
+Deno.test('ingest: read-only local evaluation agrees with ordinary ingest', async function evaluateLocalBeforeCommit() {
+  await withStore(async function compareAdmission(store) {
+    const g = await genesis(store, { roomId: '!evaluate:test' });
+    const before = await frontierOf(g.room);
+    await g.room.tx(async function compareOnOneCut(tx) {
+      const head = await tx.changes.head();
+      const accepted = await buildInTx(tx, g.room.id, {
+        type: 'm.room.message',
+        sender: g.creator,
+        content: { body: 'about to be written', msgtype: 'm.text' },
+      }, g.signer);
+      const denied = await buildInTx(tx, g.room.id, {
+        type: 'm.room.message',
+        sender: '@outsider:test',
+        content: { body: 'not a member', msgtype: 'm.text' },
+      }, g.signer);
+      const approval = await evaluateLocalEvent(
+        tx,
+        g.room.id,
+        accepted,
+        g.signer,
+      );
+      const refusal = await evaluateLocalEvent(tx, g.room.id, denied, g.signer);
+      assertEquals(approval.standing, 'accepted');
+      assertEquals(refusal.standing, 'rejected');
+      assertEquals(await tx.extremities.frontier(approval.stay), before);
+      assertEquals(await tx.changes.head(), head);
+      assertEquals(await tx.events.get(approval.eventId), null);
+      assertEquals(await tx.events.get(refusal.eventId), null);
+      const options = { self: g.signer.serverName };
+      const rejected = await ingestInTx(tx, g.room.id, denied, options);
+      assertEquals(rejected.standing, refusal.standing);
+      assertEquals(rejected.reason, refusal.reason);
+      assertEquals(rejected.rule, refusal.rule);
+      const stored = await ingestInTx(tx, g.room.id, accepted, options);
+      assertEquals(stored.standing, approval.standing);
+      assertEquals(stored.eventId, approval.eventId);
+      assertEquals(await tx.extremities.frontier(approval.stay), [
+        stored.eventId,
+      ]);
+      await assertRejects(
+        () => evaluateLocalEvent(tx, g.room.id, accepted, g.signer),
+        Error,
+        'E_LOCAL_EVENT_ALREADY_HELD',
+      );
+    });
+  });
+});
 
 Deno.test('ingest: persistence and identity — chained messages, one extremity, timeline order', async () => {
   await withStore(async (store) => {
