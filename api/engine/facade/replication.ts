@@ -10,7 +10,10 @@ import {
 } from '#engine/room/replica.ts';
 import type { Store, StoreConfig } from '#engine/store/index.ts';
 import type { Conn } from '#engine/store/db.ts';
-import { readBoundPduDelivery } from '#engine/backup/home-archive.ts';
+import {
+  provesBoundRoomBytes,
+  readBoundPduDelivery,
+} from '#engine/backup/home-archive.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { createHash } from 'node:crypto';
 import { domainOf } from '#engine/ids.ts';
@@ -87,7 +90,46 @@ function retainedRoomOf(record: LinkRecord, roomId: string) {
     oldBinding: text(payload.oldBinding),
     evidence: payload.evidence as Pdu[],
     events,
+    bytes: payload.bytes as string[],
   };
+}
+
+async function requireSealedRoomArchive(
+  manifest: ReturnType<typeof retainedRoomOf>,
+  store: Store,
+  config: StoreConfig | undefined,
+  replacement: string,
+  server: string,
+  keyId: string,
+) {
+  const facts = manifest.events.map((pdu, index) => ({
+    id: pdu.event_id!,
+    bytes: manifest.bytes[index],
+  }));
+  for (const raw of manifest.evidence) {
+    const pdu = object(raw);
+    const signatures = (pdu.signatures as Pdu['signatures'])?.[server];
+    if (typeof signatures?.[keyId] === 'string') {
+      facts.push({ id: text(pdu.event_id), bytes: canonicalJson(pdu) });
+    }
+  }
+  if (
+    !config || !await provesBoundRoomBytes(
+      config,
+      store,
+      replacement,
+      server,
+      manifest,
+      manifest.roomId,
+      facts,
+    )
+  ) {
+    throw new LinkError(
+      'LINK_BAD_RECORD',
+      'retained room bytes are absent from the bound archive',
+      400,
+    );
+  }
 }
 
 async function requireRetainedRoomParents(
@@ -516,14 +558,30 @@ export class RoomReplicas {
       async applyOwner(admission, attempt) {
         try {
           const manifest = retainedRoomOf(record, roomId);
-          const retired = await db.tx(function readRetiredKey(conn) {
-            return pairings.retiredReplayKey(
-              conn,
-              manifest.retired,
-              manifest.oldBinding,
+          const { retired, seal } = await db.tx(
+            async function readRetiredKey(conn) {
+              const retired = await pairings.retiredReplayKey(
+                conn,
+                manifest.retired,
+                manifest.oldBinding,
+                pairing,
+              );
+              return {
+                retired,
+                seal: await pairings.confirmedRestoreSeal(conn, pairing),
+              };
+            },
+          );
+          if (seal) {
+            await requireSealedRoomArchive(
+              manifest,
+              store,
+              archiveConfig?.(),
               pairing,
+              self,
+              retired.keyId,
             );
-          });
+          }
           const pub = await importPublicKeyFromRaw(
             matrixBase64(retired.publicKey, 32),
           );

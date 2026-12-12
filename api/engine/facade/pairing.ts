@@ -807,7 +807,13 @@ export class Pairings {
     };
   }
 
-  /** A signed fact can use its old key without a home-bound archive. */
+  async confirmedRestoreSeal(conn: Conn, replacement: string) {
+    const fresh = await entry(conn, replacement);
+    live(fresh, 'home');
+    return fresh.receipt?.body.seal;
+  }
+
+  /** Separate old signing material from proof of a retained operation. */
   async retiredReplayKey(
     conn: Conn,
     retired: string,

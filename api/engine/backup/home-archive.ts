@@ -23,6 +23,7 @@ import {
   restoredReplayEntries,
 } from '#engine/facade/restore-log.ts';
 import { roomSchema } from '#engine/room/schema.ts';
+import { readArchivedRoomBytes } from '#engine/room/restore-work.ts';
 import {
   archivedEduCoverage,
   reconcileEduCoverage,
@@ -488,6 +489,49 @@ export async function readBoundArchiveOwner<T>(
   } finally {
     await removeOwned(workspace);
   }
+}
+
+/** The binding selects the trusted copy, not a room path from the wire. */
+export async function provesBoundRoomBytes(
+  config: StoreConfig,
+  store: Store,
+  replacement: string,
+  server: string,
+  claim: Omit<ArchiveClaim, 'archive'>,
+  roomId: string,
+  facts: readonly { id: string; bytes: string }[],
+) {
+  const db = await store.server();
+  const archives = await db.query(
+    `SELECT archive FROM facade_restore_bindings WHERE replacement=?1 AND retired=?2 AND old_binding=?3
+     UNION SELECT archive FROM facade_restore_inherited_bindings WHERE replacement=?1 AND retired=?2 AND old_binding=?3`,
+    [replacement, claim.retired, claim.oldBinding],
+  );
+  const owner: SnapshotFile = {
+    kind: 'rooms',
+    id: roomId,
+    path: `rooms/${await keyFor(roomId)}/data.db`,
+  };
+  for (const { archive } of archives) {
+    const proved = await readBoundArchiveOwner(
+      config,
+      store,
+      replacement,
+      server,
+      { ...claim, archive: String(archive) },
+      owner,
+      async function checkExactRoomBytes(owner) {
+        for (const fact of facts) {
+          if (await readArchivedRoomBytes(owner, fact.id) !== fact.bytes) {
+            return false;
+          }
+        }
+        return true;
+      },
+    );
+    if (proved) return true;
+  }
+  return false;
 }
 
 type InheritedArchives = ReadonlyMap<string, {

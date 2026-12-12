@@ -135,14 +135,15 @@ export async function archivedRoomFacts(
 
 /** Read exact bytes and their retained references, without turning any of
  * the references into independent live operations. */
+export async function readArchivedRoomBytes(db: CapturedQuery, id: string) {
+  const [row] = await db.query('SELECT pdu FROM events WHERE id=?', [id]);
+  return row ? String(row.pdu) : null;
+}
+
 export async function readArchivedRoomInput(
   db: CapturedQuery,
   ids: readonly string[],
 ) {
-  async function readEvent(id: string): Promise<string | null> {
-    const [row] = await db.query('SELECT pdu FROM events WHERE id=?', [id]);
-    return row ? String(row.pdu) : null;
-  }
   const bytes: string[] = [];
   const candidates = new Set(ids);
   const pending = new Set<string>();
@@ -159,7 +160,7 @@ export async function readArchivedRoomInput(
     }
   }
   for (const id of ids) {
-    const value = await readEvent(id);
+    const value = await readArchivedRoomBytes(db, id);
     if (value === null) throw new Error('retained room input is absent');
     bytes.push(value);
     collect(JSON.parse(value));
@@ -169,7 +170,7 @@ export async function readArchivedRoomInput(
   for (const id of pending) {
     if (seen.has(id)) continue;
     seen.add(id);
-    const value = await readEvent(id);
+    const value = await readArchivedRoomBytes(db, id);
     if (value === null) continue;
     const pdu: Pdu = JSON.parse(value);
     evidence.push(pdu);
