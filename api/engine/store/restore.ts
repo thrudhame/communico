@@ -19,11 +19,17 @@ type Root = {
 };
 type Journal = { format: 1; id: string; roots: Root[] };
 
+export type ReplacedRestoreRoots = {
+  store: string | null;
+  media: string | null;
+  archive: string | null;
+};
+
 export type RestoreTarget = {
   readonly store: string;
   readonly media: string;
   readonly archive: string | null;
-  promote(): Promise<{ store: string | null; media: string | null }>;
+  promote(): Promise<ReplacedRestoreRoots>;
 };
 
 async function identity(path: string): Promise<Identity | null> {
@@ -231,9 +237,7 @@ export async function withRestoreTarget<T>(
   const roots: Root[] = [];
   let promoted = false;
   let active = true;
-  let promotion:
-    | Promise<{ store: string | null; media: string | null }>
-    | undefined;
+  let promotion: Promise<ReplacedRestoreRoots> | undefined;
   try {
     checkBuildInfo(await ffi.buildInfo());
     ownership = await ffi.lockStore(await ownershipPath(store), store);
@@ -302,6 +306,7 @@ export async function withRestoreTarget<T>(
           return {
             store: roots[0].old === null ? null : roots[0].previous,
             media: roots[1].old === null ? null : roots[1].previous,
+            archive: roots[2]?.old ? roots[2].previous : null,
           };
         })();
         return promotion;

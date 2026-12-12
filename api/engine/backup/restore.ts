@@ -1,6 +1,9 @@
 import { basename, dirname, join, resolve } from '@std/path';
 import { type LoadedConfig, loadedConfig } from '#engine/config.ts';
-import { withRestoreTarget } from '#engine/store/restore.ts';
+import {
+  type ReplacedRestoreRoots,
+  withRestoreTarget,
+} from '#engine/store/restore.ts';
 import { restoreArchiveRoot } from '#engine/store/restore-archive.ts';
 import { withCandidateStore } from '#engine/store/candidate.ts';
 import { copyPrivate, removeOwned } from '#engine/store/files.ts';
@@ -36,7 +39,7 @@ export type RestoreResult = {
   configPath: string;
   reportPath: string;
   report: RestoreReport;
-  replaced: { store: string | null; media: string | null };
+  replaced: ReplacedRestoreRoots;
 };
 
 export async function restoreBackup(
