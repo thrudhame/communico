@@ -207,6 +207,7 @@ import {
   recordRestoreResult,
   type ReplayEntry,
   type ReplayResult,
+  reserveLocalCustody,
   RESTORE_OPERATION_PREFIX,
   restoredReplayEntries,
   restoreLogIdentity,
@@ -8145,6 +8146,16 @@ async function exerciseArchiveIntake(
               ts: pdu.origin_server_ts,
               admission: { membershipEvent },
             }, []);
+            await reserveLocalCustody(conn, identity, {
+              destination: 'inherited-local.test',
+              txnId: `restore-${identity.id}-uncertain`,
+              body: canonicalJson({
+                origin: serverName,
+                origin_server_ts: pdu.origin_server_ts,
+                pdus: [pdu],
+                edus: [],
+              }),
+            });
           });
           const pending = await hp.create({
             node: nodeId,
@@ -8174,7 +8185,7 @@ async function exerciseArchiveIntake(
             await fp.challenge(pending.id, pending.secret, homePin),
           );
           const receipt = await fp.complete(pending.id, grant, homePin);
-          assertEquals(receipt.body.seal?.manifest.length, 2);
+          assertEquals(receipt.body.seal?.manifest.length, 3);
           await hp.confirm(pending.id, receipt);
           intermediatePairing = pending.id;
         } else {
@@ -8329,7 +8340,24 @@ async function exerciseArchiveIntake(
         await enrolledTenant(repeated, fp, serverName, nodeId);
         const cut = await custodyCut(homeDB, replacement);
         assertEquals(cut?.retired, intermediatePairing);
-        assertEquals(cut?.destinations, ['immediate.test']);
+        assertEquals(
+          cut?.destinations,
+          sealedArchive
+            ? ['immediate.test', 'inherited-local.test']
+            : ['immediate.test'],
+        );
+        const inheritedCustody = entriesBefore.flatMap(function localMember(e) {
+          return e.family === 'egress' && e.provenance === 'local'
+            ? [{
+              family: e.family,
+              id: e.id,
+              digest: e.digest,
+              destination: e.custody.destination,
+              unsettled: true,
+            }]
+            : [];
+        });
+        assertEquals(cut?.local, inheritedCustody);
         assertEquals(cut?.archive.map((fact) => fact.destination), [
           'immediate.test',
         ]);

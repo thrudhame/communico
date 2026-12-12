@@ -205,11 +205,15 @@ export async function captureSealedLocalCustody(
   retired: string,
   manifest: LocalManifestEntry[],
 ) {
-  const pending = manifest.filter(function unsettledMember(
+  const inherited = (await custodyCut(conn, retired))?.local ?? [];
+  const current = manifest.filter(function unsettledMember(
     fact,
   ): fact is LocalCustodyMember {
     return fact.family === 'egress' && fact.unsettled;
   });
+  // An empty new seal does not settle the previous replacement's work.
+  // Keep the original member unchanged; replay must still prove its lineage.
+  const pending = [...inherited, ...current];
   if (!pending.length) return;
   const cut = await custodyCut(conn, pairing);
   if (!cut || cut.retired !== retired || cut.published) {
