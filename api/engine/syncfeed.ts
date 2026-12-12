@@ -41,7 +41,7 @@ import { formatCursor } from '#engine/room/segments.ts';
 import { formatPosition } from '#engine/client/tokens.ts';
 import {
   changedJoinedRooms,
-  feedBefore,
+  publicationRead,
   relevantFeedChanged,
   roomsFor,
 } from '#engine/server/read.ts';
@@ -99,6 +99,7 @@ async function roomTimeline(
     accountData: { type: string; content: unknown }[];
     typing: { userIds: string[]; changed: number };
   },
+  feed = publicationRead(theApp().server),
 ) {
   const app = theApp();
   const limit = i.filter.timeline.limit ?? 10;
@@ -119,14 +120,21 @@ async function roomTimeline(
       limit,
       filter: i.filter.timeline,
       eventFormat: i.filter.eventFormat,
-    });
+    }, feed);
   let joinGap = false;
   const since = i.since?.eSeq;
-  const delivery = await StateDelivery.capture(room, i.userId, {
-    protocol: 'ordinary',
-    since: since ?? null,
-    fullState: i.fullState,
-  }, end);
+  const delivery = await StateDelivery.capture(
+    room,
+    i.userId,
+    {
+      protocol: 'ordinary',
+      since: since ?? null,
+      fullState: i.fullState,
+    },
+    end,
+    app.server,
+    feed,
+  );
   if (
     summary && since !== undefined &&
     snapshot.members.some((row) =>
@@ -136,20 +144,25 @@ async function roomTimeline(
     if (delivery.participationReset) {
       // A global since token does not mean this newly joined client has seen
       // the room's earlier history. Keep that real discontinuity paginatable.
-      joinGap = (await feedBefore(app.server, room.id, 0, since, 1))
+      joinGap = (await feed.before(room.id, 0, since, 1))
         .length > 0;
     }
   }
   const limited = recoveryReset || gap || trimmed || joinGap;
   const start = returned[0];
-  const admission = await admitState(room, {
-    userId: i.userId,
-    ceiling: end,
-    point: {
-      seq: i.useStateAfter ? end : start?.seq ?? end,
-      ...(i.useStateAfter || start === undefined ? {} : { stay: start.stay }),
+  const admission = await admitState(
+    room,
+    {
+      userId: i.userId,
+      ceiling: end,
+      point: {
+        seq: i.useStateAfter ? end : start?.seq ?? end,
+        ...(i.useStateAfter || start === undefined ? {} : { stay: start.stay }),
+      },
     },
-  });
+    app.server,
+    feed,
+  );
   const prepared = delivery.ordinary(admission, {
     timeline: events,
     limited,

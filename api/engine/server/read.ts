@@ -124,7 +124,7 @@ export async function feedAfter(
 // Descending, bounded windows let sync admit visible events before limiting
 // without hydrating the entire room history on every initial request.
 export async function feedBefore(
-  db: Db,
+  db: Pick<Db, 'query'>,
   roomId: string,
   sinceSeq: number,
   endSeq: number,
@@ -137,6 +137,51 @@ export async function feedBefore(
   );
   return rows.map(feedRowOf);
 }
+
+/** The publication reads shared by timeline selection and state admission.
+ * A caller with a held cut supplies the same reader to all three consumers. */
+export function publicationRead(db: Pick<Db, 'query'>) {
+  return {
+    before: function before(
+      room: string,
+      since: number,
+      end: number,
+      limit: number,
+    ) {
+      return feedBefore(db, room, since, end, limit);
+    },
+    atSeq: async function atSeq(room: string, ceiling: number) {
+      const [row] = await db.query(
+        'SELECT seq,room,pos,event,stay FROM feed WHERE room=? AND seq<=? ORDER BY seq DESC LIMIT 1',
+        [room, ceiling],
+      );
+      return row === undefined ? null : feedRowOf(row);
+    },
+    atPos: async function atPos(room: string, ceiling: number) {
+      const [row] = await db.query(
+        'SELECT seq,room,pos,event,stay FROM feed WHERE room=? AND pos<=? ORDER BY pos DESC LIMIT 1',
+        [room, ceiling],
+      );
+      return row === undefined ? null : feedRowOf(row);
+    },
+    byEvent: async function byEvent(room: string, event: string) {
+      const [row] = await db.query(
+        'SELECT seq,room,pos,event,stay FROM feed WHERE room=? AND event=?',
+        [room, event],
+      );
+      return row === undefined ? null : feedRowOf(row);
+    },
+    ends: async function ends(room: string, start: number, end: number) {
+      const rows = await db.query(
+        'SELECT seq,room,pos,event,stay FROM feed WHERE room=? AND seq IN ((SELECT MAX(seq) FROM feed WHERE room=? AND seq<=?), (SELECT MAX(seq) FROM feed WHERE room=? AND seq<=?)) ORDER BY seq',
+        [room, room, start, room, end],
+      );
+      return rows.map(feedRowOf);
+    },
+  };
+}
+
+export type PublicationRead = ReturnType<typeof publicationRead>;
 
 // The global stream maximum (the old MAX(seq) — next_batch's event part).
 export async function feedMax(db: Db): Promise<number> {
