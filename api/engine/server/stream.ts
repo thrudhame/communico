@@ -55,7 +55,7 @@ export async function eventStreamMax(db: Pick<Db, 'query'>): Promise<number> {
 }
 
 /** Durable allocator ceilings, read together before a sync consumer waits. */
-export async function syncStreamHeads(db: Db) {
+export async function syncStreamHeads(db: Pick<Db, 'query'>) {
   const counters = new Map(
     (await db.query('SELECT name,value FROM counters')).map((
       row,

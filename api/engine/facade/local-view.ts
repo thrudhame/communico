@@ -61,7 +61,8 @@ import {
   roomsFor,
 } from '#engine/server/read.ts';
 import { serverSchema } from '#engine/server/schema.ts';
-import { eventStreamMax } from '#engine/server/stream.ts';
+import { recoveryState } from '#engine/server/recovery.ts';
+import { boundFutureToken } from '#engine/client/tokens.ts';
 import {
   type LocalSlidingRead,
   type SlidingInput,
@@ -94,11 +95,13 @@ import {
 } from '#engine/typing.ts';
 import {
   assembleSyncView,
+  classicDurableHeads,
   emptySyncDelivery,
   type SyncInputs,
 } from '#engine/syncfeed.ts';
 import { prepareArchivedSigner } from './control.ts';
 import { archivedHeldDestinations } from './egress-custody.ts';
+import { readPublicationIdentity } from './ownership.ts';
 import { archivedFacadeBinding } from './pairing.ts';
 import {
   isLocalFilter,
@@ -279,7 +282,10 @@ async function inspectLocalView(
           ? Promise.resolve(null)
           : materializedRoom(archival, localRoomEntries(cut, id, identity));
       }
-      const base = await eventStreamMax(archiveServer);
+      const archivedHeads = await classicDurableHeads(archiveServer, tenant);
+      const archivedPosition = await readPublicationIdentity(archiveServer);
+      const archivedEpoch = (await recoveryState(archiveServer))?.epoch;
+      const base = archivedHeads.eSeq;
       function roomReadAt(
         cut: Awaited<ReturnType<typeof captureRoomCut>>,
       ): LocalSlidingRead {
@@ -818,27 +824,28 @@ async function inspectLocalView(
         async syncFor(input) {
           const received = Date.now();
           const seq = ++presenceSequence;
-          if (input.since !== null && input.since.domain !== identity.id) {
-            throw new MatrixError(
-              400,
-              'M_INVALID_PARAM',
-              'foreign sync position',
-            );
-          }
           const cut = await captureRoomCut(input.signal);
           const read = roomReadAt(cut);
-          const bounded = input.since === null ? input : {
-            ...input,
-            since: {
-              ...input.since,
-              eSeq: Math.min(input.since.eSeq, read.head),
-            },
-          };
+          const since = input.since;
+          const archived = since !== null &&
+            archivedPosition !== null &&
+            since.domain === archivedPosition.domain &&
+            since.epoch === archivedEpoch &&
+            boundFutureToken(since, archivedHeads) === since;
+          const local = since !== null && since.domain === identity.id &&
+            since.epoch === undefined && since.eSeq <= read.head;
+          const gapped = since !== null && !archived && !local;
+          const resolved = gapped
+            ? { ...input, since: null, fullState: true }
+            // The old process's typing cursor is not in our local typing stream.
+            : archived
+            ? { ...input, since: { ...since, tSeq: 0 } }
+            : input;
           const response = await assembleSyncView(
-            bounded,
+            resolved,
             identity.id,
             undefined,
-            false,
+            gapped ? 'facade-gap' : null,
             {
               ...read,
               tenant,

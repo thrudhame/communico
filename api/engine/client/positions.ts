@@ -68,22 +68,31 @@ export async function requireStreamDomain(
   server: Pick<Database, 'query'>,
   token: StreamToken | null,
 ): Promise<string> {
+  return (await classicStreamDomain(server, token)).domain;
+}
+
+/** Restore may render a gap for a foreign classic bookmark, but pagination
+ * and other consumers continue to require their own publication domain. */
+export async function classicStreamDomain(
+  server: Pick<Database, 'query'>,
+  token: StreamToken | null,
+  allowGap?: () => Promise<boolean>,
+) {
   const local = await publicationIdentity(server);
   // The original home store alone retains its pre-domain grammar. An enrolled
   // facade cannot reinterpret a home legacy token as a locally issued position.
-  if (
-    token !== null &&
+  const foreign = token !== null &&
     (token.domain === undefined
       ? local.node !== 'home'
-      : token.domain !== local.domain)
-  ) {
+      : token.domain !== local.domain);
+  if (foreign && !(await allowGap?.())) {
     throw new MatrixError(
       400,
       'M_UNKNOWN_POS',
       'foreign sync position; retry without since for a full resync',
     );
   }
-  return local.domain;
+  return { domain: local.domain, foreign };
 }
 
 /** Sliding positions retain exact issued spelling and connection ownership.

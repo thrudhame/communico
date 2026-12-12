@@ -28,6 +28,9 @@ import { eventIdFor } from '#engine/eventid.ts';
 import { encodeEnvelope } from '#engine/federation-envelope.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { requireSlidingDomain } from '#engine/client/positions.ts';
+import { encodeStreamToken, parseStreamToken } from '#engine/client/tokens.ts';
+import { publicationIdentity } from '#engine/facade/ownership.ts';
+import { eventStreamMax } from '#engine/server/stream.ts';
 import {
   config,
   type LoadedConfig,
@@ -7984,6 +7987,7 @@ async function assertLocalSend(
     publicKey: string;
     parents: string[];
     version: string;
+    archivePosition?: { domain: string; events: number };
   },
   t: Deno.TestContext,
 ) {
@@ -8026,6 +8030,52 @@ async function assertLocalSend(
   assertEquals(delivered.length, 1);
   assertEquals(delivered[0].content.body, 'Local recovery work');
   assertEquals((await readSync(carol)).rooms.join[roomId], undefined);
+  if (signing.archivePosition) {
+    const { domain, events } = signing.archivePosition;
+    const oldSince = function archiveSince(eSeq: number) {
+      return encodeStreamToken({
+        domain,
+        eSeq,
+        pSeq: 0,
+        tSeq: 0,
+        rSeq: 0,
+        aSeq: 0,
+        dSeq: 0,
+        mSeq: 0,
+        kSeq: 0,
+      });
+    };
+    await t.step(
+      'classic sync resumes an archived facade cut exactly',
+      async function resumeArchivedCut() {
+        const resumed = await readSync(bob, oldSince(events));
+        assertEquals(resumed.rooms.join[roomId].timeline.limited, false);
+        assertEquals(
+          resumed.rooms.join[roomId].timeline.events.map(restoredEventId),
+          [event_id],
+        );
+        assertEquals(resumed.to_device.events, []);
+      },
+    );
+    await t.step('classic sync gaps a facade cut past the backup', async () => {
+      // A later old-facade cut must not alias the first local log event.
+      const lost = oldSince(events + 1);
+      const gapped = await readSync(bob, lost);
+      const room = gapped.rooms.join[roomId];
+      assertEquals(room.timeline.limited, true);
+      assert(room.timeline.events.map(restoredEventId).includes(event_id));
+      assertEquals(
+        room.state.events.map(restoredEventId),
+        joined.state.events.map(restoredEventId),
+      );
+      assertEquals(
+        parseStreamToken(gapped.next_batch)?.domain,
+        parseStreamToken(snapshot.next_batch)?.domain,
+      );
+      assert(gapped.next_batch !== lost);
+      assertEquals((await readSync(carol, lost)).rooms.join[roomId], undefined);
+    });
+  }
   let slidingPos: string | undefined;
   await t.step(
     'sliding sync lists archived and local events only for the member',
@@ -9355,6 +9405,12 @@ async function exerciseArchiveIntake(
           }
           await project(edge, historyRoom);
           const server = await edge.server();
+          if (local !== undefined && !peers && !liveSealRace) {
+            local.signing.archivePosition = {
+              domain: (await publicationIdentity(server, nodeId)).domain,
+              events: await eventStreamMax(server),
+            };
+          }
           if (peers) {
             const destinations = [peers.clear.name, peers.held.name];
             // Seed delivered setup work. Only the held peer's distinct

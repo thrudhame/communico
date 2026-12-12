@@ -17,7 +17,8 @@ import {
   encodeStreamToken,
   type StreamToken,
 } from '#engine/client/tokens.ts';
-import { requireStreamDomain } from '#engine/client/positions.ts';
+import { classicStreamDomain } from '#engine/client/positions.ts';
+import { localRestoreSealed } from '#engine/facade/restore-log.ts';
 import { config } from '#engine/config.ts';
 import {
   prejoinDisplay,
@@ -96,7 +97,7 @@ async function roomTimeline(
   now: StreamToken,
   end: number,
   summary: boolean,
-  recoveryReset: boolean,
+  reset: ClassicSyncReset,
   snapshot: {
     receipts: Record<string, unknown>[];
     members: Row[];
@@ -112,7 +113,7 @@ async function roomTimeline(
   // prev_batch below leaves all archived history available to back-pagination.
   // Replaying held timeline IDs instead would let clients deduplicate away their
   // state effects and suppress a limited reset, retaining newer state forever.
-  const { rows: returned, events, gap, trimmed } = recoveryReset
+  const { rows: returned, events, gap, trimmed } = reset === 'epoch'
     ? { rows: [], events: [], gap: false, trimmed: false }
     : await syncWindow(room, {
       userId: i.userId,
@@ -152,7 +153,7 @@ async function roomTimeline(
         .length > 0;
     }
   }
-  const limited = recoveryReset || gap || trimmed || joinGap;
+  const limited = reset !== null || gap || trimmed || joinGap;
   const start = returned[0];
   const admission = await admitState(
     room,
@@ -329,7 +330,14 @@ async function waitForRelevant(
 }
 
 export async function syncFor(i: SyncInputs): Promise<Record<string, unknown>> {
-  const domain = await requireStreamDomain(theApp().server, i.since);
+  const app = theApp();
+  const { domain, foreign } = await classicStreamDomain(
+    app.server,
+    i.since,
+    app.replica && function sealedReplica() {
+      return localRestoreSealed(app.server);
+    },
+  );
   const device = i.deviceId === null || i.deviceGeneration === undefined
     ? null
     : {
@@ -338,26 +346,55 @@ export async function syncFor(i: SyncInputs): Promise<Record<string, unknown>> {
       generation: i.deviceGeneration,
     };
   const completion = await clientCompletion(
-    theApp(),
+    app,
     device,
     i.signal,
     'retry-retirement',
   );
-  const response = await assembleSync(i, domain);
+  const response = await assembleSync(i, domain, foreign);
   await completion.retire();
   return response;
+}
+
+type ClassicSyncReset = 'epoch' | 'facade-gap' | null;
+
+export async function classicDurableHeads(
+  server: Pick<Database, 'query'>,
+  tenant: TenantRead,
+  signal?: AbortSignal,
+) {
+  const serverHeads = await syncStreamHeads(server);
+  const tenantHeads = await tenant.tx((tx) => tx.streams.heads(), {
+    readOnly: true,
+    signal,
+  });
+  return {
+    eSeq: serverHeads.events,
+    pSeq: serverHeads.presence,
+    rSeq: serverHeads.receipts,
+    dSeq: serverHeads.devices,
+    nSeq: serverHeads.notifications,
+    aSeq: tenantHeads.accountData,
+    mSeq: tenantHeads.inbox,
+    kSeq: tenantHeads.keyPools,
+  };
 }
 
 async function assembleSync(
   i: SyncInputs,
   domain: string,
+  foreign: boolean,
 ): Promise<Record<string, unknown>> {
   const app = theApp();
   const epoch = (await recoveryState(app.server))?.epoch;
-  const recoveryReset = i.since !== null && i.since.epoch !== epoch;
+  const reset = foreign
+    ? 'facade-gap'
+    : i.since !== null && i.since.epoch !== epoch
+    ? 'epoch'
+    : null;
   // Resolve the entire delivery baseline BEFORE old inbox proofs or wait logic.
   // Equal numeric counters from another restore era never reestablish authority.
-  if (recoveryReset) i = { ...i, since: null, fullState: true };
+  if (reset !== null) i = { ...i, since: null, fullState: true };
   const lp = localpartOf(i.userId);
   const device: DeviceIdentity | null =
     i.deviceId === null || i.deviceGeneration === undefined
@@ -368,23 +405,12 @@ async function assembleSync(
   // exact domain-bound receipt before accepting an acknowledgment.
   const issuedSince = i.since?.domain === domain ? i.since : null;
   if (i.since !== null) {
-    const serverHeads = await syncStreamHeads(app.server);
-    const tenantHeads = await app.tenant.tx((tx) => tx.streams.heads(), {
-      readOnly: true,
-      signal: i.signal,
-    });
     i = {
       ...i,
-      since: boundFutureToken(i.since, {
-        eSeq: serverHeads.events,
-        pSeq: serverHeads.presence,
-        rSeq: serverHeads.receipts,
-        dSeq: serverHeads.devices,
-        nSeq: serverHeads.notifications,
-        aSeq: tenantHeads.accountData,
-        mSeq: tenantHeads.inbox,
-        kSeq: tenantHeads.keyPools,
-      }),
+      since: boundFutureToken(
+        i.since,
+        await classicDurableHeads(app.server, app.tenant, i.signal),
+      ),
     };
   }
   if (device !== null) {
@@ -406,7 +432,7 @@ async function assembleSync(
       sweepTyping();
       await waitForRelevant(i, device);
       sweepTyping();
-      return await assembleSyncView(i, domain, epoch, recoveryReset, {
+      return await assembleSyncView(i, domain, epoch, reset, {
         server: app.server,
         tenant: app.tenant,
         feed: publicationRead(app.server),
@@ -465,10 +491,11 @@ export async function assembleSyncView(
   i: SyncInputs,
   domain: string,
   epoch: string | undefined,
-  recoveryReset: boolean,
+  reset: ClassicSyncReset,
   view: SyncView,
 ): Promise<Record<string, unknown>> {
   const lp = localpartOf(i.userId);
+  const recoveryReset = reset !== null;
   const incremental = i.since !== null && !i.fullState;
   // One server transaction selects events, receipts, memberships and counts.
   // Rendering afterward may be slow, but cannot mix a later count/receipt cut.
@@ -693,7 +720,7 @@ export async function assembleSyncView(
       delivery.token,
       left ? m.seq : now.eSeq,
       !left,
-      recoveryReset,
+      reset,
       {
         receipts: snapshot.receipts.get(m.roomId) ?? [],
         members: snapshot.members.get(m.roomId) ?? [],
