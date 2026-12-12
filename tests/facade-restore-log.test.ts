@@ -2412,6 +2412,7 @@ Deno.test('restore log: exact custody on replacement when a facade fence postdat
     setConfigForTests({ federation: { cacerts } });
     resetCaCertsForTests();
     for (const store of stores.reverse()) await store.close();
+    await unlockFixtureArchiveRoots(root, ['fresh']);
     await Deno.remove(root, { recursive: true });
   }
 });
