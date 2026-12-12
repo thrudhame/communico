@@ -291,6 +291,104 @@ async function reconcileLegacyPrefix(alreadyReceived: boolean) {
   }
 }
 
+Deno.test(
+  'ordinary push ACKs stop before unacknowledged retained work',
+  ordinaryPushAckPrefix,
+);
+
+async function ordinaryPushAckPrefix() {
+  const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+  const f = await fixture(readers);
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const ordinary = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const capable = await openJournalClient(
+      f.hp,
+      bundle.id,
+      f.tls.home,
+      readers,
+    );
+    assert((await capable.hello()).retainedReplay);
+    const stream = {
+      source: 'home',
+      incarnation: bundle.id,
+      stream: 'control',
+    };
+    const first = await f.hj.append('edge_a', {
+      ...stream,
+      type: 'control',
+      version: 1,
+      operationId: 'ordinary',
+      payload: { roster: [] },
+    });
+    const retained = await f.hj.append('edge_a', {
+      ...stream,
+      ...RETAINED_INGRESS_CAPABILITY,
+      operationId: 'retained',
+      payload: { kind: 'retained-ingress' },
+    });
+    const firstCut = { sequence: first.sequence, hash: first.hash };
+    const retainedCut = { sequence: retained.sequence, hash: retained.hash };
+    await capable.push(stream, [first, retained], EMPTY_CUT);
+
+    const receipt = await ordinary.push(stream, [], EMPTY_CUT);
+    assertEquals(receipt, {
+      received: firstCut,
+      applied: EMPTY_CUT,
+      results: [],
+    });
+
+    await f.fj.complete('home', stream, firstCut, { ordinary: true });
+    await f.fj.complete('home', stream, retainedCut, { retained: true });
+    const ack = await ordinary.push(stream, [], EMPTY_CUT);
+    assertEquals(ack, {
+      received: firstCut,
+      applied: firstCut,
+      results: [{ ...firstCut, result: { ordinary: true } }],
+    });
+    await f.hj.ack(
+      'edge_a',
+      stream,
+      ack.received,
+      ack.applied,
+      ack.results,
+      false,
+    );
+    assertEquals(await ordinary.push(stream, [], firstCut), {
+      received: firstCut,
+      applied: firstCut,
+      results: [],
+    });
+
+    const final = await capable.push(
+      stream,
+      [],
+      firstCut,
+      undefined,
+      retainedCut,
+    );
+    assertEquals(final, {
+      received: retainedCut,
+      applied: retainedCut,
+      results: [{ ...retainedCut, result: { retained: true } }],
+    });
+    await f.hj.ack(
+      'edge_a',
+      stream,
+      final.received,
+      final.applied,
+      final.results,
+    );
+    assertEquals(await f.hj.result('edge_a', 'out', stream, retainedCut), {
+      result: { retained: true },
+    });
+  } finally {
+    await f.close();
+  }
+}
+
 Deno.test('retained selection orders placement through commit and skips placement while absent', async () => {
   const f = await fixture();
   try {

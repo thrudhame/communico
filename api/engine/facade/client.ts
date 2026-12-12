@@ -687,24 +687,31 @@ export class JournalClient {
         'retained reader required',
       );
     }
-    const value = await this.call(
-      'records',
-      {
-        required: [...new Map([
-          ...LINK_CAPABILITIES,
-          ...(isRoamingStream(stream) ? [ROAMING_CAPABILITY] : []),
-          ...capabilities,
-        ].map((item) => [`${item.type}/${item.version}`, item])).values()],
-        stream: streamOf(stream),
-        records,
-        after: cutOf(after),
-        ...(head ? { head: cutOf(head) } : {}),
-      },
-      signal,
-      stream,
-      retained,
+    const fields = {
+      required: [...new Map([
+        ...LINK_CAPABILITIES,
+        ...(isRoamingStream(stream) ? [ROAMING_CAPABILITY] : []),
+        ...capabilities,
+      ].map((item) => [`${item.type}/${item.version}`, item])).values()],
+      stream: streamOf(stream),
+      records,
+      after: cutOf(after),
+      ...(head ? { head: cutOf(head) } : {}),
+    };
+    const ack = acknowledgement(
+      (await this.call('records', fields, signal, stream, retained)).ack,
     );
-    return acknowledgement(value.ack);
+    // An empty push polls at the source head. If the ordinary reply stops
+    // short, a capable sender can poll the held suffix in the retained variant.
+    if (
+      !records.length && head && ack.received.sequence < head.sequence &&
+      this.retainedReplay
+    ) {
+      return acknowledgement(
+        (await this.call('records', fields, signal, stream, true)).ack,
+      );
+    }
+    return ack;
   }
 
   async ack(

@@ -683,7 +683,13 @@ export function linkHandler(options: {
     const after = cutOf(body.after);
     // Validate the result cursor before any page receipt. A malformed request
     // must not partially advance received state and then fail while forming ACK.
-    await journal.acknowledgement('home', stream, after, options.limits);
+    await journal.acknowledgement(
+      'home',
+      stream,
+      after,
+      options.limits,
+      retainedReplay,
+    );
     const head = body.head === undefined ? undefined : cutOf(body.head);
     if (head) {
       if (records.some((record) => record.sequence > head.sequence)) {
@@ -705,7 +711,13 @@ export function linkHandler(options: {
       else await options.changed?.();
     }
     return recordResponse(stream, {
-      ack: await journal.acknowledgement('home', stream, after, options.limits),
+      ack: await journal.acknowledgement(
+        'home',
+        stream,
+        after,
+        options.limits,
+        retainedReplay,
+      ),
     });
   };
 }

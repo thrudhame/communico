@@ -965,6 +965,11 @@ export class Journal {
     integer(limits.maxItems, 1);
     return await this.db.tx(async (conn) => {
       const heads = await headsInTx(conn, peer, 'in', stream);
+      // Local application can be ahead of the sender's result cursor. Only
+      // that cursor tells us which retained results it already has.
+      const received = retainedReplay
+        ? heads.received
+        : await ordinaryCut(conn, peer, 'in', heads, after.sequence);
       if (after.sequence > heads.applied.sequence) {
         diverged('result cursor exceeds applied cut');
       }
@@ -979,7 +984,7 @@ export class Journal {
         [
           ...key(peer, 'in', stream),
           after.sequence,
-          heads.applied.sequence,
+          Math.min(heads.applied.sequence, received.sequence),
           limits.maxItems,
         ],
       );
@@ -1005,9 +1010,6 @@ export class Journal {
         applied = cut;
         bytes += size;
       }
-      const received = retainedReplay
-        ? heads.received
-        : await ordinaryCut(conn, peer, 'in', heads);
       return { received, applied, results };
     });
   }
