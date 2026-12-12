@@ -25,26 +25,33 @@ CREATE TABLE facade_egress_control_heads(pairing TEXT PRIMARY KEY NOT NULL,seque
 export const EGRESS_CUSTODY_PUBLICATION_SQL =
   `ALTER TABLE facade_egress_custody_cuts ADD COLUMN published INTEGER NOT NULL DEFAULT 1;`;
 
-/** Stage the authenticated head alongside the page, even if it has only the
- * ordinary record. Ordinary control application installs the requirement. */
+/** Stage the authenticated head along with initial control or its retained
+ * suffix. Ordinary control application installs the requirement. */
 export function stageOwnerControlHead(
   records: readonly LinkRecord[],
   announced: Cut | undefined,
   retained: boolean,
 ) {
-  const first = records.find((record) =>
+  const control = records.find((record) =>
     record.stream === 'owner-control' && record.type === 'owner-control' &&
-    record.sequence === 1
+    (record.sequence === 1 ||
+      (retained && record.version === RETAINED_CUSTODY_CAPABILITY.version))
   );
-  if (!first) return undefined;
-  const head = retained && announced ? announced : first;
-  if (head.sequence === first.sequence && head.hash !== first.hash) {
+  if (!control) return undefined;
+  const head = retained && announced ? announced : control;
+  if (head.sequence === control.sequence && head.hash !== control.hash) {
     throw new LinkError('LINK_DIVERGED', 'announced owner control differs');
   }
   return async function stageControlHead(conn: Conn) {
+    // Once the destination set is known, only those destinations wait for
+    // settlement. A later head must not suspend unrelated sends again.
+    if (retained && await custodyCut(conn, control.incarnation)) return;
     await conn.execute(
-      `INSERT INTO facade_egress_control_heads(pairing,sequence,hash,required) VALUES(?,?,?,COALESCE((SELECT applied>=1 FROM facade_streams WHERE peer='home' AND direction='in' AND source='home' AND incarnation=? AND stream='owner-control'),0)) ON CONFLICT DO NOTHING`,
-      [first.incarnation, head.sequence, head.hash, first.incarnation],
+      `INSERT INTO facade_egress_control_heads(pairing,sequence,hash,required)
+       VALUES(?,?,?,COALESCE((SELECT applied>=1 FROM facade_streams WHERE peer='home' AND direction='in' AND source='home' AND incarnation=? AND stream='owner-control'),0))
+       ON CONFLICT(pairing) DO UPDATE SET sequence=excluded.sequence,hash=excluded.hash
+       WHERE excluded.sequence>facade_egress_control_heads.sequence`,
+      [control.incarnation, head.sequence, head.hash, control.incarnation],
     );
   };
 }
