@@ -610,9 +610,11 @@ export async function sealLocalRestore(conn: Conn, replacement: string) {
         : { ...member, family: entry.family },
     );
   }
-  await conn.execute('INSERT INTO facade_restore_seal(replacement) VALUES(?)', [
-    replacement,
-  ]);
+  // A rolled-back insert can still advance Turso's implicit rowid allocator.
+  await conn.execute(
+    'INSERT INTO facade_restore_seal(singleton,replacement) VALUES(1,?)',
+    [replacement],
+  );
   return restoreSealOf({
     log: identity.id,
     archive: identity.archiveDigest,

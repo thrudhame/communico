@@ -711,6 +711,19 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       bundle.id,
       await fp.challenge(bundle.id, bundle.secret, homePin),
     );
+    const beforeRollback = await restoredReplayEntries(localDb);
+    await assertRejects(
+      () =>
+        localDb.tx(async function rollBackSeal(conn) {
+          await sealLocalRestore(conn, bundle.id);
+          assertEquals(await localRestoreSealed(conn), true);
+          throw new Error('abort enrollment transaction after seal insertion');
+        }),
+      Error,
+      'abort enrollment transaction after seal insertion',
+    );
+    assertEquals(await localRestoreSealed(localDb), false);
+    assertEquals(await restoredReplayEntries(localDb), beforeRollback);
     const appended = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const admitted = Promise.withResolvers<void>();
