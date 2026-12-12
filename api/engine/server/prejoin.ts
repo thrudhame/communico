@@ -2,6 +2,8 @@ import type { Store } from '#engine/store/index.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { domainOf, validEventUserId } from '#engine/ids.ts';
+import type { Pdu } from '#engine/pdu.ts';
 import { prejoinJobs, updatePrejoinJob } from './prejoin-jobs.ts';
 
 // OOB protocol results belong to the same server transaction as their prejoin
@@ -10,24 +12,82 @@ export const MEMBERSHIP_OPERATIONS_SQL = `
 CREATE TABLE membership_operations(operation TEXT PRIMARY KEY NOT NULL,room_id TEXT NOT NULL,input_hash TEXT NOT NULL,result_json TEXT NOT NULL);
 `;
 
+export async function readPrejoinReceipt(
+  tx: Pick<Conn, 'query'>,
+  operation: string,
+) {
+  const [row] = await tx.query(
+    'SELECT room_id,input_hash,result_json FROM membership_operations WHERE operation=?',
+    [operation],
+  );
+  return row && {
+    operation,
+    roomId: String(row.room_id),
+    inputHash: String(row.input_hash),
+    bytes: String(row.result_json),
+  };
+}
+
+type PrejoinReceipt = NonNullable<
+  Awaited<ReturnType<typeof readPrejoinReceipt>>
+>;
+
+/** Identity of a retry receipt, never evidence of display or room authority. */
+export function inviteReceiptIdentity(receipt: PrejoinReceipt) {
+  const key = JSON.parse(receipt.operation);
+  const result = JSON.parse(receipt.bytes);
+  const event = result?.event as Pdu | undefined;
+  if (
+    !Array.isArray(key) || key.length !== 4 || key[1] !== 'invite' ||
+    typeof key[0] !== 'string' || key[2] !== receipt.roomId ||
+    !receipt.roomId.startsWith('!') || typeof key[3] !== 'string' ||
+    !key[3].startsWith('$') || !/^[a-f0-9]{64}$/.test(receipt.inputHash) ||
+    canonicalJson(key) !== receipt.operation ||
+    !event || event.type !== 'm.room.member' ||
+    event.content?.membership !== 'invite' ||
+    event.room_id !== receipt.roomId ||
+    typeof event.sender !== 'string' || domainOf(event.sender) !== key[0] ||
+    typeof event.state_key !== 'string' || !validEventUserId(event.state_key)
+  ) return null;
+  return { event, eventId: key[3] as string, userId: event.state_key };
+}
+
+/** Compare again at the native owner, without replacing a competing result. */
+export async function restorePrejoinReceipt(
+  conn: Conn,
+  receipt: PrejoinReceipt,
+) {
+  const current = await readPrejoinReceipt(conn, receipt.operation);
+  if (current) {
+    return canonicalJson(current) === canonicalJson(receipt)
+      ? 'known'
+      : 'refused';
+  }
+  await savePrejoinResult(
+    conn,
+    receipt.operation,
+    receipt.roomId,
+    receipt.inputHash,
+    JSON.parse(receipt.bytes),
+  );
+  return 'applied';
+}
+
 export async function prejoinResult(
   tx: Pick<Conn, 'query'>,
   operation: string,
   inputHash: string,
 ): Promise<Record<string, unknown> | null> {
-  const [row] = await tx.query(
-    'SELECT input_hash,result_json FROM membership_operations WHERE operation=?',
-    [operation],
-  );
+  const row = await readPrejoinReceipt(tx, operation);
   if (!row) return null;
-  if (row.input_hash !== inputHash) {
+  if (row.inputHash !== inputHash) {
     throw new MatrixError(
       400,
       'M_BAD_JSON',
       'membership operation material changed',
     );
   }
-  return JSON.parse(String(row.result_json));
+  return JSON.parse(row.bytes);
 }
 
 export async function savePrejoinResult(

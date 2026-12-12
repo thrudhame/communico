@@ -16,9 +16,15 @@ import {
   startInboxWorker,
 } from '#engine/facade/worker.ts';
 import { enrollLink, linkHandler } from '#engine/facade/link.ts';
+import { RetainedSelection } from '#engine/facade/restore-replay.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import { NoticeHub, sseMessages } from '#engine/facade/notices.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
+import {
+  archiveInput,
+  restoredReplayEntries,
+  writeArchivePrefix,
+} from '#engine/facade/restore-log.ts';
 import {
   EGRESS_NEVER_GRANTED_CAPABILITY,
   EMPTY_CUT,
@@ -27,6 +33,8 @@ import {
   LINK_VERSION,
   LinkError,
   recordHash,
+  RETAINED_INGRESS_CAPABILITY,
+  RETAINED_REPLAY_READERS,
   type Stream,
 } from '#engine/facade/protocol.ts';
 import { LinkClient, startLinkTransport } from '#engine/facade/transport.ts';
@@ -117,6 +125,477 @@ Deno.test('hello reads all active export ACK cuts in one transaction', async () 
     ]);
     assertEquals(reads.length, 1);
     assert(reads[0].startsWith('SELECT '));
+  } finally {
+    await f.close();
+  }
+});
+
+for (const received of [false, true]) {
+  Deno.test(
+    `legacy journal reader applies only the readable prefix (retained already received: ${received})`,
+    () => reconcileLegacyPrefix(received),
+  );
+}
+
+async function reconcileLegacyPrefix(alreadyReceived: boolean) {
+  const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+  const reported: string[] = [];
+  const f = await fixture(readers, {
+    retainedHeld: (stream) => reported.push(stream.stream),
+  });
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const ordinary = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const upgraded = await openJournalClient(
+      f.hp,
+      bundle.id,
+      f.tls.home,
+      readers,
+    );
+    const scope = {
+      source: upgraded.peer.node,
+      incarnation: upgraded.peer.incarnation,
+      stream: 'ingress:peer.test',
+    };
+    const first = await f.fj.append('home', {
+      ...scope,
+      type: 'ingress',
+      version: 1,
+      operationId: 'ordinary',
+      payload: { body: 'ordinary' },
+    });
+    assert((await upgraded.hello()).retainedReplay);
+    const retained = await f.fj.append('home', {
+      ...scope,
+      ...RETAINED_INGRESS_CAPABILITY,
+      operationId: 'retained',
+      payload: { kind: 'retained-ingress' },
+    });
+    const successor = await f.fj.append('home', {
+      ...scope,
+      type: 'ingress',
+      version: 1,
+      operationId: 'successor',
+      payload: { body: 'after retained' },
+    });
+    const independent = await f.fj.append('home', {
+      ...scope,
+      stream: 'ingress:other.test',
+      type: 'ingress',
+      version: 1,
+      operationId: 'independent',
+      payload: { body: 'unchanged' },
+    });
+    const firstCut = { sequence: first.sequence, hash: first.hash };
+    const retainedCut = { sequence: retained.sequence, hash: retained.hash };
+    if (alreadyReceived) {
+      await f.hj.receive(upgraded.peer.node, [first, retained]);
+      await upgraded.ack(scope, {
+        received: retainedCut,
+        applied: EMPTY_CUT,
+        results: [],
+      });
+    }
+    const applied: string[] = [];
+    const failures: unknown[] = [];
+    const worker = function worker(client: JournalClient) {
+      return new JournalReconciler({
+        client,
+        journal: f.hj,
+        limits: { maxItems: 1, maxBytes: 65536 },
+        async apply(stream) {
+          const next = await f.hj.next(client.peer.node, stream);
+          if (!next) return false;
+          await f.hj.complete(client.peer.node, stream, next, {});
+          applied.push(next.operationId);
+          return true;
+        },
+        failed(error) {
+          failures.push(error);
+        },
+      });
+    };
+    const legacy = worker(ordinary);
+    assert(!(await legacy.reconcile()).retainedReplay);
+    await legacy.drain();
+    assertEquals(
+      await f.fj.acknowledged('home', scope),
+      { received: alreadyReceived ? retainedCut : firstCut, applied: firstCut },
+      'legacy worker must apply and ACK the ordinary prefix',
+    );
+    assertEquals(await ordinary.pull(scope, 0), {
+      records: [first],
+      head: firstCut,
+    });
+    await assertRejects(() => ordinary.pull(scope, first.sequence), LinkError);
+    await legacy.reconcile();
+    await legacy.drain();
+    assertEquals(reported, [scope.stream]);
+    assertEquals([...applied].sort(), [
+      independent.operationId,
+      first.operationId,
+    ]);
+    await assertRejects(() =>
+      ordinary.ack(scope, {
+        received: retainedCut,
+        applied: firstCut,
+        results: [],
+      }), LinkError);
+    await assertRejects(
+      () => ordinary.pull(scope, retained.sequence),
+      LinkError,
+    );
+    assertEquals((await ordinary.pull(independent, 0)).records, [independent]);
+
+    // Even if a receipt was recorded before downgrade, no legacy application
+    // can ACK the retained record.
+    await assertRejects(() =>
+      ordinary.ack(scope, {
+        received: retainedCut,
+        applied: retainedCut,
+        results: [
+          { ...firstCut, result: {} },
+          { ...retainedCut, result: {} },
+        ],
+      }), LinkError);
+    assertEquals((await f.fj.acknowledged('home', scope)).applied, firstCut);
+    await legacy.reconcile();
+    await legacy.drain();
+    assertEquals(reported, [scope.stream]);
+    const reupgraded = worker(upgraded);
+    assertEquals((await reupgraded.reconcile()).retainedReplay, true);
+    await reupgraded.drain();
+    assertEquals(applied.slice(2), [
+      retained.operationId,
+      successor.operationId,
+    ]);
+    const successorCut = { sequence: successor.sequence, hash: successor.hash };
+    assertEquals(await f.fj.acknowledged('home', scope), {
+      received: successorCut,
+      applied: successorCut,
+    });
+    assertEquals(failures, []);
+    await f.fj.append('home', {
+      ...scope,
+      ...RETAINED_INGRESS_CAPABILITY,
+      operationId: 'next-retained',
+      payload: { kind: 'retained-ingress' },
+    });
+    await ordinary.hello();
+    await ordinary.hello();
+    assertEquals(reported, [scope.stream, scope.stream]);
+  } finally {
+    await f.close();
+  }
+}
+
+Deno.test(
+  'legacy push worker polls an ordinary result at the retained boundary',
+  legacyPushPoll,
+);
+
+async function legacyPushPoll() {
+  const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+  const f = await fixture(readers);
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const ordinary = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const capable = await openJournalClient(
+      f.hp,
+      bundle.id,
+      f.tls.home,
+      readers,
+    );
+    const stream = {
+      source: 'home',
+      incarnation: bundle.id,
+      stream: 'control',
+    };
+    const first = await f.hj.append('edge_a', {
+      ...stream,
+      type: 'control',
+      version: 1,
+      operationId: 'ordinary',
+      payload: { roster: [] },
+    });
+    const retained = await f.hj.append('edge_a', {
+      ...stream,
+      ...RETAINED_INGRESS_CAPABILITY,
+      operationId: 'retained',
+      payload: { kind: 'retained-ingress' },
+    });
+    const firstCut = { sequence: first.sequence, hash: first.hash };
+    const retainedCut = { sequence: retained.sequence, hash: retained.hash };
+    const failures: unknown[] = [];
+    const worker = function makeWorker(client: JournalClient) {
+      return new JournalReconciler({
+        client,
+        journal: f.hj,
+        limits: { maxItems: 1, maxBytes: 10000 },
+        apply: () => Promise.resolve(false),
+        failed: (error) => failures.push(error),
+      });
+    };
+    const legacy = worker(ordinary);
+    assert(!(await legacy.reconcile()).retainedReplay);
+    await legacy.drain();
+    assertEquals(await f.hj.acknowledged('edge_a', stream), {
+      received: firstCut,
+      applied: EMPTY_CUT,
+    });
+
+    await f.fj.complete('home', stream, firstCut, { ordinary: true });
+    await legacy.reconcile();
+    await legacy.drain();
+    assertEquals(await f.hj.result('edge_a', 'out', stream, firstCut), {
+      result: { ordinary: true },
+    }, 'the legacy poll must settle the outstanding ordinary result');
+    assertEquals((await f.fj.heads('home', 'in', stream)).received, firstCut);
+
+    const upgraded = worker(capable);
+    assert((await upgraded.reconcile()).retainedReplay);
+    await upgraded.drain();
+    assertEquals(
+      (await f.fj.heads('home', 'in', stream)).received,
+      retainedCut,
+    );
+    await f.fj.complete('home', stream, retainedCut, { retained: true });
+    await upgraded.reconcile();
+    await upgraded.drain();
+    assertEquals(await f.hj.result('edge_a', 'out', stream, retainedCut), {
+      result: { retained: true },
+    });
+    assertEquals(failures, []);
+  } finally {
+    await f.close();
+  }
+}
+
+Deno.test(
+  'ordinary push ACKs stop before unacknowledged retained work',
+  ordinaryPushAckPrefix,
+);
+
+async function ordinaryPushAckPrefix() {
+  const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+  const f = await fixture(readers);
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const ordinary = await openJournalClient(f.hp, bundle.id, f.tls.home);
+    const capable = await openJournalClient(
+      f.hp,
+      bundle.id,
+      f.tls.home,
+      readers,
+    );
+    assert((await capable.hello()).retainedReplay);
+    const stream = {
+      source: 'home',
+      incarnation: bundle.id,
+      stream: 'control',
+    };
+    const first = await f.hj.append('edge_a', {
+      ...stream,
+      type: 'control',
+      version: 1,
+      operationId: 'ordinary',
+      payload: { roster: [] },
+    });
+    const retained = await f.hj.append('edge_a', {
+      ...stream,
+      ...RETAINED_INGRESS_CAPABILITY,
+      operationId: 'retained',
+      payload: { kind: 'retained-ingress' },
+    });
+    const firstCut = { sequence: first.sequence, hash: first.hash };
+    const retainedCut = { sequence: retained.sequence, hash: retained.hash };
+    await capable.push(stream, [first, retained], EMPTY_CUT);
+
+    const receipt = await ordinary.push(stream, [], EMPTY_CUT);
+    assertEquals(receipt, {
+      received: firstCut,
+      applied: EMPTY_CUT,
+      results: [],
+    });
+
+    await f.fj.complete('home', stream, firstCut, { ordinary: true });
+    await f.fj.complete('home', stream, retainedCut, { retained: true });
+    const ack = await ordinary.push(stream, [], EMPTY_CUT);
+    assertEquals(ack, {
+      received: firstCut,
+      applied: firstCut,
+      results: [{ ...firstCut, result: { ordinary: true } }],
+    });
+    await f.hj.ack(
+      'edge_a',
+      stream,
+      ack.received,
+      ack.applied,
+      ack.results,
+      false,
+    );
+    assertEquals(await ordinary.push(stream, [], firstCut), {
+      received: firstCut,
+      applied: firstCut,
+      results: [],
+    });
+
+    const final = await capable.push(
+      stream,
+      [],
+      firstCut,
+      undefined,
+      retainedCut,
+    );
+    assertEquals(final, {
+      received: retainedCut,
+      applied: retainedCut,
+      results: [{ ...retainedCut, result: { retained: true } }],
+    });
+    await f.hj.ack(
+      'edge_a',
+      stream,
+      final.received,
+      final.applied,
+      final.results,
+    );
+    assertEquals(await f.hj.result('edge_a', 'out', stream, retainedCut), {
+      result: { retained: true },
+    });
+  } finally {
+    await f.close();
+  }
+}
+
+Deno.test('retained selection orders placement through commit and skips placement while absent', async () => {
+  const f = await fixture();
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const { binding } = await f.fp.captureAuthorizedHome(
+      bundle.id,
+      f.tls.homePin,
+    );
+    const selection = new RetainedSelection();
+    const place = selection.placement(binding);
+    const events: string[] = [];
+    const append = function append() {
+      events.push('placed');
+      return Promise.resolve(true);
+    };
+    assertEquals(await place(append), false);
+    await selection.select(binding);
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const placement = place(async function appendRetained() {
+      entered.resolve();
+      await finish.promise;
+      return await append();
+    });
+    await entered.promise;
+    const downgrade = selection.select(null).then(function downgraded() {
+      events.push('downgraded');
+    });
+    const skipped = place(append);
+    finish.resolve();
+    assertEquals(await placement, true);
+    await downgrade;
+    assertEquals(await skipped, false);
+    assertEquals(events, ['placed', 'downgraded']);
+    await selection.select(binding);
+    assertEquals(await place(append), true);
+    assertEquals(events, ['placed', 'downgraded', 'placed']);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('retained journal ACK settles the exact restore entry with its owner result', async () => {
+  const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+  const f = await fixture(readers);
+  try {
+    const bundle = await f.create();
+    await f.fp.accept(bundle);
+    await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+    const client = await openJournalClient(
+      f.hp,
+      bundle.id,
+      f.tls.home,
+      readers,
+    );
+    const entry = archiveInput('archive', 'store/server/data.db', {
+      id: 'ingress:one',
+      family: 'ingress',
+      resource: 'peer.test',
+      key: ['one'],
+      bytes: '{}',
+    });
+    const db = await f.facade().server();
+    await db.tx((conn) =>
+      writeArchivePrefix(conn, {
+        id: 'log',
+        archiveDigest: 'archive',
+        oldBinding: 'historical',
+      }, [entry])
+    );
+    const record = await f.fj.append('home', {
+      source: client.peer.node,
+      incarnation: client.peer.incarnation,
+      stream: 'ingress:peer.test',
+      ...RETAINED_INGRESS_CAPABILITY,
+      operationId: 'restore-log:' + entry.id,
+      payload: {
+        kind: 'retained-ingress',
+        restore: { id: entry.id, digest: entry.digest },
+      },
+    });
+    await client.hello();
+    assertEquals((await client.pull(record, 0)).records, [record]);
+    await f.hj.receive(client.peer.node, [record]);
+    const receipt = {
+      disposition: 'applied',
+      receipt: { original: 'one' },
+    } as const;
+    await f.hj.complete(client.peer.node, record, record, receipt);
+    const ack = await f.hj.acknowledgement(
+      client.peer.node,
+      record,
+      EMPTY_CUT,
+      {
+        maxBytes: 10000,
+        maxItems: 10,
+      },
+    );
+    assertEquals((await restoredReplayEntries(db))[0].result, null);
+    await assertRejects(() =>
+      client.ack(record, {
+        ...ack,
+        results: ack.results.map((result) => ({
+          ...result,
+          result: { disposition: 'waiting', receipt: 'not final' },
+        })),
+      }), LinkError);
+    assertEquals((await f.fj.acknowledged('home', record)).applied, EMPTY_CUT);
+    f.loseNextAck();
+    await assertRejects(() => client.ack(record, ack), LinkError);
+    assertEquals(
+      (await restoredReplayEntries(db))[0].result,
+      receipt,
+      'ordinary applied ACK must durably record the exact restore result',
+    );
+    await f.reopen();
+    const retry = await openJournalClient(f.hp, bundle.id, f.tls.home, readers);
+    await retry.hello();
+    await retry.ack(record, ack);
+    const reopened = await f.facade().server();
+    assertEquals((await restoredReplayEntries(reopened))[0].result, receipt);
   } finally {
     await f.close();
   }
@@ -299,7 +778,7 @@ Deno.test('authenticated HTTP journal exchanges durable records and exact result
 });
 
 Deno.test('journal result polling and receipt replay do not echo another reconciliation notice', async function testReceiptWake() {
-  const f = await fixture();
+  const f = await fixture(LINK_SUPPORTED);
   try {
     const bundle = await f.create();
     await f.fp.accept(bundle);
@@ -308,7 +787,7 @@ Deno.test('journal result polling and receipt replay do not echo another reconci
     const stream = {
       source: 'home',
       incarnation: bundle.id,
-      stream: 'control',
+      stream: 'owner-control',
     };
     const before = f.changes;
     const initial = await client.push(stream, [], EMPTY_CUT);
@@ -316,7 +795,7 @@ Deno.test('journal result polling and receipt replay do not echo another reconci
     assertEquals(f.changes, before);
     const record = await f.hj.append('edge_a', {
       ...stream,
-      type: 'control',
+      type: 'owner-control',
       version: 1,
       operationId: 'notice-boundary',
       payload: { revision: 1 },
@@ -324,6 +803,14 @@ Deno.test('journal result polling and receipt replay do not echo another reconci
     const cut = { sequence: record.sequence, hash: record.hash };
     await client.push(stream, [record], EMPTY_CUT);
     assertEquals(f.changes, before + 1);
+    const db = await f.facade().server();
+    assertEquals(
+      await db.query(
+        'SELECT sequence,hash FROM facade_egress_control_heads WHERE pairing=?',
+        [bundle.id],
+      ),
+      [cut],
+    );
     await f.fj.complete('home', stream, cut, { applied: true });
     const ready = await client.push(stream, [], EMPTY_CUT);
     assertEquals(ready.applied, cut);
@@ -344,6 +831,7 @@ Deno.test('journal result polling and receipt replay do not echo another reconci
 async function fixture(
   supported = LINK_CAPABILITIES,
   activityOptions: {
+    retainedHeld?(stream: { stream: string }): void;
     activity?: {
       capture(pairing: string): Promise<unknown>;
       apply(
@@ -385,6 +873,7 @@ async function fixture(
     node,
   );
   let dropReceipt = false;
+  let dropAck = false;
   let hj = new Journal(await home.server(), supported);
   let fj = new Journal(await facade.server(), supported);
   let changes = 0;
@@ -426,14 +915,21 @@ async function fixture(
         dropReceipt = false;
         throw new Error('receipt response lost after durable completion');
       }
+      if (dropAck && response.ok && request.url.endsWith('/ack')) {
+        dropAck = false;
+        throw new Error('ACK response lost after durable completion');
+      }
       return response;
     },
   });
   return {
     tls,
     notices,
-    facade: () => facade,
     home: () => home,
+    facade: () => facade,
+    loseNextAck() {
+      dropAck = true;
+    },
     tenant: () => tenant,
     ownership: async () => {
       await enrolledTenant(facade, fp, 'logical.test', 'edge_a');

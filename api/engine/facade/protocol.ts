@@ -143,10 +143,67 @@ export const TO_DEVICE_CAPABILITY: Capability = {
   type: 'to-device',
   version: 1,
 };
+export const RETAINED_TO_DEVICE_CAPABILITY: Capability = {
+  type: 'to-device',
+  version: 2,
+};
 export const SYMMETRIC_ROOM_CAPABILITY: Capability = {
   type: 'room-replica',
   version: 2,
 };
+export const RETAINED_INGRESS_CAPABILITY: Capability = {
+  type: 'ingress',
+  version: 4,
+};
+export const RETAINED_ROOM_CAPABILITY: Capability = {
+  type: 'room-replica',
+  version: 3,
+};
+export const RETAINED_MEMBERSHIP_CAPABILITY: Capability = {
+  type: 'membership-operation',
+  version: 2,
+};
+export const RETAINED_CREDENTIAL_CAPABILITY: Capability = {
+  type: 'account-auth',
+  version: 2,
+};
+export const RETAINED_DOMAIN_CAPABILITY: Capability = {
+  type: 'domain-operation',
+  version: 4,
+};
+export const RETAINED_DEVICE_CAPABILITY: Capability = {
+  type: 'device-operation',
+  version: 2,
+};
+export const RETAINED_CUSTODY_CAPABILITY: Capability = {
+  type: 'owner-control',
+  version: 3,
+};
+export const RETAINED_REPLAY_READERS: readonly Capability[] = [
+  RETAINED_CUSTODY_CAPABILITY,
+  RETAINED_INGRESS_CAPABILITY,
+  RETAINED_ROOM_CAPABILITY,
+  RETAINED_MEMBERSHIP_CAPABILITY,
+  RETAINED_CREDENTIAL_CAPABILITY,
+  RETAINED_DOMAIN_CAPABILITY,
+  RETAINED_DEVICE_CAPABILITY,
+  RETAINED_TO_DEVICE_CAPABILITY,
+];
+
+export function isRetainedReplayRecord(record: Capability): boolean {
+  return RETAINED_REPLAY_READERS.some(({ type, version }) =>
+    record.type === type && record.version === version
+  );
+}
+
+export function supportsRetainedReplay(raw: unknown): boolean {
+  return Array.isArray(raw) &&
+    RETAINED_REPLAY_READERS.every((cap) =>
+      raw.some((reader) =>
+        reader?.type === cap.type && reader?.version === cap.version
+      )
+    );
+}
 export const MEMBERSHIP_DIRECTORY_CAPABILITY: Capability = {
   type: 'directory-replica',
   version: 2,

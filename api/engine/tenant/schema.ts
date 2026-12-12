@@ -14,6 +14,7 @@ import {
   MEDIA_COPIES_SQL,
   MEDIA_EXPORTS_SQL,
   MEDIA_WANTS_SQL,
+  RETAINED_MEDIA_SQL,
 } from '#engine/tenant/media.ts';
 import { recordPusherChange } from '#engine/tenant/pushers.ts';
 import { OWNER_CONTROL_SQL, ROAMING_CUT_SQL } from '#engine/facade/schema.ts';
@@ -21,9 +22,13 @@ import {
   ACCOUNT_AUTH_PUBLICATION_SQL,
   ACCOUNT_AUTH_SQL,
 } from '#engine/tenant/account-auth.ts';
-import { SESSION_AUTHORITY_SQL } from '#engine/tenant/session-authority.ts';
+import {
+  AUTHORITY_CREATION_EVIDENCE_SQL,
+  SESSION_AUTHORITY_SQL,
+} from '#engine/tenant/session-authority.ts';
 import {
   TO_DEVICE_ADMISSION_POLICY_SQL,
+  TO_DEVICE_RETAINED_ROUTES_SQL,
   TO_DEVICE_ROUTE_LOOKUPS_SQL,
   TO_DEVICE_ROUTING_SQL,
 } from '#engine/tenant/todevice-routing.ts';
@@ -32,10 +37,12 @@ import { CLIENT_COMPLETION_SQL } from '#engine/tenant/completion.ts';
 import { PROFILE_FANOUT_SQL } from '#engine/tenant/profile-fanout.ts';
 import { KEY_CONSUMPTIONS_SQL } from '#engine/tenant/e2ee.ts';
 import { DEVICE_OPERATIONS_SQL } from '#engine/tenant/device-operations.ts';
+import { RETAINED_KEY_CONSUMPTIONS_SQL } from '#engine/tenant/key-consumption-replay.ts';
 import {
   DEVICE_CHECKPOINT_SQL,
   DEVICE_STREAM_SQL,
   DEVICE_WIRE_RANGE_SQL,
+  RETAINED_DEVICE_WIRE_SQL,
 } from '#engine/tenant/device-stream.ts';
 import { SIGNING_OPERATIONS_SQL } from '#engine/tenant/signing-operations.ts';
 import {
@@ -53,6 +60,7 @@ import {
 } from '#engine/tenant/backup-accounting.ts';
 import { BACKUP_PUBLICATION_SQL } from '#engine/tenant/key-backup.ts';
 import { BACKUP_DELTA_SQL } from '#engine/tenant/backup-delta.ts';
+import { TENANT_DEFERRED_RESULTS_SQL } from '#engine/facade/deferred-results.ts';
 import {
   FALLBACK_CONFIRMATION_SQL,
   FALLBACK_PUBLICATIONS_SQL,
@@ -350,13 +358,16 @@ async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const tenantSchema: SchemaProvider = {
-  version: 54,
+  version: 60,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
     await db.exec(MEDIA_COPIES_SQL);
     await db.exec(MEDIA_WANTS_SQL);
+    await db.exec(RETAINED_MEDIA_SQL);
+    await db.exec(RETAINED_DEVICE_WIRE_SQL);
     await db.exec(E2EE_SQL);
+    await db.exec(RETAINED_KEY_CONSUMPTIONS_SQL);
     await db.exec(INBOX_SQL);
     await db.exec(TRANSPORT_SQL);
     await db.exec(INTENT_PROJECTION_SQL);
@@ -379,6 +390,7 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(OWNER_CONTROL_SQL);
     await db.exec(ACCOUNT_AUTH_SQL);
     await db.exec(SESSION_AUTHORITY_SQL);
+    await db.exec(AUTHORITY_CREATION_EVIDENCE_SQL);
     await db.exec(UIA_BINDING_SQL);
     await db.exec(DEACTIVATION_WORK_SQL);
     await db.exec(PROFILE_FANOUT_SQL);
@@ -397,13 +409,21 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(TO_DEVICE_ROUTING_SQL);
     await db.exec(TO_DEVICE_ADMISSION_POLICY_SQL);
     await db.exec(TO_DEVICE_ROUTE_LOOKUPS_SQL);
+    await db.exec(TO_DEVICE_RETAINED_ROUTES_SQL);
     await db.exec(BACKUP_DELTA_SQL + BACKUP_DIGEST_SQL);
+    await db.exec(TENANT_DEFERRED_RESULTS_SQL);
     await db.exec(FALLBACK_PUBLICATIONS_SQL);
     await db.exec(FALLBACK_CONFIRMATION_SQL);
     await db.exec(ROAMING_CUT_SQL);
     await db.exec(DEVICE_WIRE_RANGE_SQL);
   },
   migrations: {
+    59: (conn) => conn.exec(TENANT_DEFERRED_RESULTS_SQL),
+    58: (conn) => conn.exec(TO_DEVICE_RETAINED_ROUTES_SQL),
+    57: (conn) => conn.exec(RETAINED_DEVICE_WIRE_SQL),
+    56: (conn) => conn.exec(RETAINED_MEDIA_SQL),
+    55: (conn) => conn.exec(RETAINED_KEY_CONSUMPTIONS_SQL),
+    54: (conn) => conn.exec(AUTHORITY_CREATION_EVIDENCE_SQL),
     53: repairTenantCounterCeilings,
     52: (conn) => conn.exec(DEVICE_WIRE_RANGE_SQL),
     51: (conn) => conn.exec(ROAMING_CUT_SQL),

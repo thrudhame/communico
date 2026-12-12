@@ -1,6 +1,7 @@
 // Durable presence and receipt streams, shared by client writes and inbound EDUs.
 // Counters and rows commit together; notifications only follow a commit.
 import { MatrixError } from '#engine/matrix-error.ts';
+import { settleDeferredRestoreResult } from '#engine/facade/deferred-results.ts';
 import { domainOf } from '#engine/ids.ts';
 import type { Conn, Database as Db } from '#engine/store/db.ts';
 import type { Row } from '#engine/store/ffi.ts';
@@ -1176,6 +1177,13 @@ async function projectPendingReceipts(tx: Conn, roomId: string) {
         'UPDATE domain_operations SET applied=1 WHERE operation_id=?',
         [operation.operationId],
       );
+      await settleDeferredRestoreResult(tx, 'receipt', operation.operationId, {
+        disposition: 'applied',
+        receipt: {
+          operationId: operation.operationId,
+          payloadHash: operation.payloadHash,
+        },
+      });
     }
   }
   return rows;

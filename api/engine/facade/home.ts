@@ -2,6 +2,14 @@
 // selects node IDs. A stalled peer never serializes another peer's enrollment.
 import type { App } from '#engine/app.ts';
 import { config, configuredTlsProfile } from '#engine/config.ts';
+import {
+  proveRetainedMedia,
+  readBoundCredential,
+  readBoundDevice,
+  readBoundDomain,
+  readBoundMembership,
+  readBoundToDevice,
+} from '#engine/backup/home-archive.ts';
 import { workerFailure } from '#engine/request-diagnostics.ts';
 import { capabilities } from './capabilities.ts';
 import { exportKeyRoster, refreshRetiredKeyDocument } from './control.ts';
@@ -23,6 +31,7 @@ import {
   LINK_SUPPORTED,
   LinkError,
   object,
+  RETAINED_REPLAY_READERS,
   ROAMING_CAPABILITY,
   type Stream,
   text,
@@ -41,6 +50,10 @@ import { isToDeviceStream, ToDeviceOperations } from './todevice.ts';
 import { MembershipOperations, startMembershipExports } from './membership.ts';
 import { ActivityExchange } from './activity.ts';
 import { HomeMediaCopies } from './media-copy.ts';
+import {
+  reconcileMediaCopies,
+  reconcileRetainedMedia,
+} from './media-replay.ts';
 import { HomeMediaWants } from './media-wants.ts';
 import { RoamingCuts } from './roaming.ts';
 import { ManagedTls, type ManagedTlsPolicy } from '#engine/tls/custody.ts';
@@ -51,6 +64,14 @@ export async function startHomeLinks(
   apply: (peer: string, stream: Stream) => Promise<boolean> = () =>
     Promise.resolve(false),
   managedTlsPolicy?: ManagedTlsPolicy,
+  restoreIngress?: (
+    pairing: string,
+  ) => Pick<
+    ConstructorParameters<typeof HomeIngress>[1],
+    | 'readRetainedIngress'
+    | 'readRetainedDeviceView'
+    | 'readRetainedDeviceRouting'
+  >,
 ) {
   const settings = config().facade;
   const media = new HomeMediaCopies(app.tenant, config().media.root);
@@ -85,6 +106,7 @@ export async function startHomeLinks(
     return {
       dispatch: undefined,
       selectEdus: undefined,
+      recovery: undefined,
       close: () => Promise.resolve(),
     };
   }
@@ -105,7 +127,10 @@ export async function startHomeLinks(
     pairings,
     storeDir: config().store.dir,
   });
-  const readers = LINK_SUPPORTED.filter((entry) =>
+  const readers = [
+    ...LINK_SUPPORTED,
+    ...(restoreIngress ? RETAINED_REPLAY_READERS : []),
+  ].filter((entry) =>
     settings.phase === 'f2' || entry.type !== ROAMING_CAPABILITY.type
   );
   const journal = new Journal(app.server, readers);
@@ -139,6 +164,11 @@ export async function startHomeLinks(
     pairings,
     app.tenant.serverName,
     productionKeyResolver(app.federationKeys),
+    restoreIngress
+      ? function archiveConfig() {
+        return config().store;
+      }
+      : undefined,
   );
   const collectKeySignature = async (
     keyId: string,
@@ -197,6 +227,7 @@ export async function startHomeLinks(
     },
     (pairing) => clients.get(pairing)?.egressNeverGranted === true,
     prepareDeviceReset,
+    (destination) => app.sender?.wake(destination),
   );
   const failed = (node: string, error: unknown) => {
     if (!controller.signal.aborted) {
@@ -284,12 +315,16 @@ export async function startHomeLinks(
       await exportOwnerControl(app.store, app.tenant, pairings, id);
     }
     const ingress = new HomeIngress(app.server, {
+      ...restoreIngress?.(id),
       peer: node,
       pairing: id,
       pairings,
       transaction: transactionDependencies(app),
       toDevice: (origin, raw, receipt) =>
         toDevice.ingress(origin, raw, receipt, id),
+      routeRetainedDevice: restoreIngress &&
+        ((origin, raw, view, routing) =>
+          toDevice.ingress(origin, raw, undefined, id, view, routing)),
     });
     clients.set(id, client);
     workers.set(
@@ -297,6 +332,14 @@ export async function startHomeLinks(
       startHomeLinkWorker({
         client,
         journal,
+        tenantDeferredResults: restoreIngress && settings.phase === 'f2'
+          ? await app.store.tenant(app.tenant.serverName)
+          : undefined,
+        prepareRetainedExports: restoreIngress && settings.phase === 'f2'
+          ? function exportRetiredCustody() {
+            return egress.exportCustodyCut(node, id);
+          }
+          : undefined,
         exchangeTls: managedTls &&
           (async (profile, signal) => {
             try {
@@ -324,15 +367,34 @@ export async function startHomeLinks(
             )
           : undefined,
         copyMedia: settings.phase === 'f2'
-          ? (signal) =>
-            media.reconcile(
-              node,
-              (route, fields, signal) =>
-                client.pullMedia(route, fields, signal),
-              limits,
-              (error) => failed(node, error),
+          ? function copyFacadeMedia(signal) {
+            const pull = client.pullMedia.bind(client);
+            const report = (error: unknown) => failed(node, error);
+            return reconcileMediaCopies(
+              function copyOrdinary() {
+                return media.reconcile(node, pull, limits, report, signal);
+              },
+              async function copyRetained() {
+                if (!restoreIngress || !client.retainedReplay) return;
+                const { grant } = await pairings.connection(id);
+                if (!grant) return;
+                await reconcileRetainedMedia(
+                  media,
+                  app.tenant.serverName,
+                  node,
+                  id,
+                  (offer) =>
+                    proveRetainedMedia(config().store, app.store, grant, offer),
+                  pull,
+                  limits,
+                  report,
+                  signal,
+                );
+              },
+              report,
               signal,
-            )
+            );
+          }
           : undefined,
         // The configuration owner already validates this enum at load.
         notify: settings.notify as 'websocket' | 'sse' | 'poll',
@@ -348,21 +410,91 @@ export async function startHomeLinks(
           stream.stream.startsWith('ingress:')
             ? ingress.apply(journal, stream)
             : settings.phase === 'f2' && stream.stream.startsWith('authority:')
-            ? accounts.applyFromFacade(journal, id, stream)
+            ? accounts.applyFromFacade(
+              journal,
+              id,
+              stream,
+              restoreIngress && function readRetiredCredential(claim, input) {
+                return readBoundCredential(
+                  config().store,
+                  app.store,
+                  id,
+                  app.tenant.serverName,
+                  claim,
+                  input,
+                );
+              },
+            )
             : settings.phase === 'f2' && stream.stream.startsWith('domain:')
-            ? domains.apply(journal, stream, id)
+            ? domains.apply(
+              journal,
+              stream,
+              id,
+              restoreIngress && function readRetiredDomain(claim, operation) {
+                return readBoundDomain(
+                  config().store,
+                  app.store,
+                  id,
+                  app.tenant.serverName,
+                  claim,
+                  operation,
+                );
+              },
+            )
             : settings.phase === 'f2' && isKeyStream(stream)
-            ? devices.apply(journal, stream, id)
+            ? devices.apply(
+              journal,
+              stream,
+              id,
+              restoreIngress &&
+                function readRetiredDevice(claim, locator) {
+                  return readBoundDevice(
+                    config().store,
+                    app.store,
+                    id,
+                    app.tenant.serverName,
+                    claim,
+                    locator,
+                  );
+                },
+            )
             : settings.phase === 'f2' && isRoamingStream(stream)
             ? roaming.apply(journal, stream, id)
             : settings.phase === 'f2' && isToDeviceStream(stream)
-            ? toDevice.apply(journal, stream, id)
+            ? toDevice.apply(
+              journal,
+              stream,
+              id,
+              restoreIngress &&
+                function readRetiredToDevice(claim, locator) {
+                  return readBoundToDevice(
+                    config().store,
+                    app.store,
+                    id,
+                    app.tenant.serverName,
+                    claim,
+                    locator,
+                  );
+                },
+            )
             : settings.phase === 'f2' && stream.stream.startsWith('membership:')
             ? memberships.apply(
               journal,
               stream,
               productionKeyResolver(app.federationKeys),
               id,
+              restoreIngress &&
+                function readRetiredMembership(claim, kind, operation) {
+                  return readBoundMembership(
+                    config().store,
+                    app.store,
+                    id,
+                    app.tenant.serverName,
+                    claim,
+                    kind,
+                    operation,
+                  );
+                },
             )
             : settings.phase === 'f2' && stream.stream.startsWith('room:')
             ? roomReplicas.apply(journal, stream, id)
@@ -462,7 +594,8 @@ export async function startHomeLinks(
           tenant: app.tenant,
           pollseconds: settings.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
-          emit: (localpart) => toDevice.export(localpart, id),
+          emit: (localpart) =>
+            toDevice.export(localpart, id, client.retainedReplay),
           changed: (streams) => workers.get(id)?.wake(streams),
           failed: (error) => failed(node, error),
         }),
@@ -525,6 +658,10 @@ export async function startHomeLinks(
   return {
     dispatch: egress.dispatch.bind(egress),
     selectEdus: egress.selectEdus.bind(egress),
+    recovery: restoreIngress && settings.phase === 'f2'
+      ? egress.delivery(config().store, app.store, app.tenant.serverName)
+        .recovery
+      : undefined,
     rotateTls: managedTls && (async () => {
       const chosen = await selectedTlsPairing();
       if (chosen?.state !== 'paired') {

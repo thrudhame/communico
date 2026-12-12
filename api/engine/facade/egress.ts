@@ -11,6 +11,7 @@ import {
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
 import { type Journal } from './journal.ts';
+import { requireLocalCustodyCut } from './egress-custody.ts';
 import type { Pairings } from './pairing.ts';
 import {
   EGRESS_NEVER_GRANTED_CAPABILITY,
@@ -110,6 +111,7 @@ export class EgressOwner {
     private readonly dispatch: Dispatch,
     private readonly devicePublished: DevicePublicationCheck,
     private readonly homeOffline: (pairing: string) => boolean = () => false,
+    private readonly requireOwnerControl = false,
   ) {}
 
   private deviceDependency(edu: Record<string, unknown>) {
@@ -278,6 +280,14 @@ export class EgressOwner {
             ? null
             : JSON.parse(String(prior.result_json)),
         };
+      }
+      if (local) {
+        await requireLocalCustodyCut(
+          conn,
+          auth.pairing,
+          envelope.destination,
+          this.requireOwnerControl,
+        );
       }
       if (blocked.size) {
         // The sender may have frozen an inadmissible envelope before an

@@ -12,7 +12,15 @@ import {
   lookupToken,
   revokeAllTokens,
 } from '#engine/tenant/auth.ts';
-import { deleteDevices } from '#engine/tenant/devices.ts';
+import {
+  deleteDevices,
+  listDevices,
+  upsertDevice,
+} from '#engine/tenant/devices.ts';
+import {
+  readArchivedCredential,
+  reconcileArchivedCredential,
+} from '#engine/tenant/credential-replay.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { config } from '#engine/config.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
@@ -24,6 +32,7 @@ import {
   assertDeviceOwner,
   captureSessionAuthority,
   installSessionAuthority,
+  registryDevice,
   requireSessionAuthority,
 } from '#engine/tenant/session-authority.ts';
 
@@ -90,6 +99,104 @@ async function fixture() {
     },
   };
 }
+
+Deno.test('session authority: an archived device revocation cannot displace a replacement creation', async function retiredDeviceRevocation() {
+  const f = await fixture();
+  try {
+    await f.edge.login('shared');
+    await f.home.install(await f.edge.capture());
+    const current = await registryDevice(f.home.db, 'alice', 'shared');
+    if (!current) throw new Error('replacement creation was not installed');
+    const currentAuthority = await f.home.capture();
+    assertEquals(
+      currentAuthority.sessions.some((session) =>
+        session.deviceIncarnation === current.id
+      ),
+      true,
+    );
+    const currentDevices = await listDevices(f.home.tenant, 'alice');
+    const retired = await openTenant(f.store, 'retired.test', { create: true });
+    await retired.tx((tx) => tx.users.insert('alice', 'Alice'));
+    const db = await f.store.tenant('retired.test');
+    await db.tx((conn) =>
+      activateTenantAuthority(conn, {
+        node: 'edge',
+        incarnation: 'retired-store',
+        homeIncarnation: 'home-store',
+        edgeNode: 'edge',
+        edgeIncarnation: 'retired-store',
+      })
+    );
+    await upsertDevice(retired, 'alice', 'earlier');
+    await upsertDevice(retired, 'alice', 'shared');
+    await deleteDevices(retired, 'alice', ['shared']);
+    const old = await db.tx((conn) => captureSessionAuthority(conn, 'alice'));
+    const deletion = old.facts.find(({ kind }) => kind === 'delete');
+    if (!deletion?.target) throw new Error('retired deletion was not admitted');
+    const proof = await readArchivedCredential(
+      db,
+      'edge',
+      'retired-store',
+      'authority_facts',
+      deletion.id,
+      'alice',
+    );
+    if (!proof) throw new Error('retired deletion was not retained');
+    assertEquals(
+      (await f.home.db.tx((conn) =>
+        reconcileArchivedCredential(conn, proof, proof.bytes)
+      )).disposition,
+      'applied',
+    );
+    assertEquals(
+      await registryDevice(f.home.db, 'alice', 'shared'),
+      current,
+      'retired revocation must not replace the surviving exact creation',
+    );
+    assertEquals(await listDevices(f.home.tenant, 'alice'), currentDevices);
+    assertEquals(
+      await f.home.capture(),
+      currentAuthority,
+      'history-only deletion closure is not part of the current device or session cut',
+    );
+    assertEquals(
+      await f.home.db.query('SELECT payload FROM authority_facts WHERE id=?', [
+        deletion.id,
+      ]),
+      [{ payload: proof.bytes }],
+    );
+    assertEquals(
+      await f.home.db.query('SELECT id FROM authority_creation_evidence'),
+      [{ id: deletion.target }],
+    );
+    assertEquals(
+      (await f.home.db.tx((conn) =>
+        reconcileArchivedCredential(conn, proof, proof.bytes)
+      )).disposition,
+      'known',
+    );
+    const creation = old.facts.find(({ id }) => id === deletion.target);
+    if (!creation) {
+      throw new Error('the original deletion has no creation evidence');
+    }
+    await f.home.db.tx((conn) =>
+      installSessionAuthority(
+        conn,
+        'alice',
+        { facts: [creation], sessions: [] },
+        undefined,
+        ['retired-store'],
+      )
+    );
+    assertEquals(
+      await f.home.capture(),
+      currentAuthority,
+      'reimporting the exact evidence cannot promote it to current authority',
+    );
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('session authority: retained facts and retired device mappings are not new reconciliation writes', async () => {
   const f = await fixture();

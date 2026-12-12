@@ -130,7 +130,16 @@ async function retainedCreation(conn: Conn, operation: DeviceOperation) {
 /** The enrolled home attests exact retained historical material. Current envelope
  * authority never rewrites an original dot or makes its old incarnation current. */
 export class KeyHistoryProof {
-  private constructor(private readonly encoded: string) {}
+  private constructor(
+    private readonly encoded: string,
+    readonly archive = false,
+  ) {}
+
+  /** The restore receiver calls this only after reading the home-bound archive
+   * and comparing the complete original input under the fresh grant. */
+  static fromArchive(view: KeyHistory) {
+    return new KeyHistoryProof(canonicalJson(view), true);
+  }
 
   static async verify(view: KeyHistory, signature: string, homeKey: string) {
     const encoded = canonicalJson(view);
@@ -165,7 +174,7 @@ export class KeyHistoryProof {
     await requireDomainControl(conn, view);
   }
 
-  async retainCreation(conn: Conn, operation: DeviceOperation) {
+  async checkedCreation(conn: Conn, operation: DeviceOperation) {
     await this.require(conn, 'device-operation', operation);
     const view: KeyHistory = JSON.parse(this.encoded);
     const creation = deviceCreation(view.creation, operation);
@@ -177,9 +186,14 @@ export class KeyHistoryProof {
     if (rows.some((row) => String(row.payload_json) !== encoded)) {
       throw new LinkError('LINK_DIVERGED', 'retained device creation changed');
     }
+    return creation;
+  }
+
+  async retainCreation(conn: Conn, operation: DeviceOperation) {
+    const creation = await this.checkedCreation(conn, operation);
     await conn.execute(
       'INSERT INTO device_creation_history VALUES(?,?) ON CONFLICT(id) DO NOTHING',
-      [creation.id, encoded],
+      [creation.id, canonicalJson(creation)],
     );
     return creation;
   }

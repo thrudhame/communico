@@ -18,6 +18,7 @@ import {
   LinkError,
   type LinkRecord,
   recordHash,
+  RETAINED_TO_DEVICE_CAPABILITY,
 } from '#engine/facade/protocol.ts';
 import { bindRole } from '#engine/facade/role.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -34,6 +35,11 @@ import {
   setTenantProjector,
 } from '#engine/tenant/hooks.ts';
 import { insertMessage } from '#engine/tenant/todevice.ts';
+import {
+  captureToDeviceOperations,
+  routeToDeviceMessages,
+  type ToDeviceOperation,
+} from '#engine/tenant/todevice-routing.ts';
 import { acceptIngressEdu } from '#engine/facade/ingress-edus.ts';
 import { eduState } from '#engine/federation/edus.ts';
 import { registerToDevice } from '#engine/federation/todevice.ts';
@@ -1423,6 +1429,94 @@ Deno.test('to-device link: reader capability is additive and old readers refuse 
       (await old.heads('edge_a', 'in', record)).received.sequence,
       0,
     );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('to-device link: a retained route does not block a legacy reader', async function testLegacyRetainedRoute() {
+  function operations(records: LinkRecord[]) {
+    return records.map((record) =>
+      (record.payload as { body: { operation: ToDeviceOperation } }).body
+        .operation
+    );
+  }
+  const f = await fixture();
+  try {
+    const source = await f.home.tenant('logical.test');
+    await source.tx((conn) =>
+      routeToDeviceMessages(
+        conn,
+        { kind: 'federation', origin: 'remote.test', id: 'retained' },
+        '@sender:remote.test',
+        'm.room_key_request',
+        'logical.test',
+        [{
+          user: '@alice:logical.test',
+          id: '*',
+          content: { request_id: 'excluded-from-archive-view' },
+        }],
+        config().e2ee,
+        undefined,
+        undefined,
+        new Map(),
+      )
+    );
+    const retained = await source.tx((conn) =>
+      captureToDeviceOperations(conn, 'alice')
+    );
+    assertEquals(retained.map(({ kind }) => kind), [
+      'route',
+      'expansion',
+      'route',
+    ]);
+    assertEquals(await f.hs.export('alice', f.bundle.id), []);
+
+    await send(f, 'home');
+    const ordinary = await source.tx((conn) =>
+      captureToDeviceOperations(conn, 'alice', retained.at(-1)!.sequence)
+    );
+    const records = await f.hs.export('alice', f.bundle.id);
+    assertEquals(
+      operations(records),
+      ordinary,
+      'legacy sees the ordinary suffix',
+    );
+    assertEquals(records.map(({ version }) => version), ordinary.map(() => 1));
+    const legacy = f.ej;
+    await legacy.receive('home', records);
+    for (const record of records) {
+      assertEquals(await f.es.apply(legacy, record), true);
+    }
+    assertEquals(
+      (await legacy.heads('home', 'in', records[0])).applied.hash,
+      records.at(-1)!.hash,
+    );
+
+    const upgraded = await f.hs.export('alice', f.bundle.id, true);
+    assertEquals(
+      operations(upgraded),
+      retained,
+      'upgrade sends exactly the held route and its dispositions in order',
+    );
+    const capable = new Journal(await f.edge.server(), [
+      ...LINK_SUPPORTED,
+      RETAINED_TO_DEVICE_CAPABILITY,
+    ]);
+    await capable.receive('home', upgraded);
+    for (const record of upgraded) {
+      assertEquals(await f.es.apply(capable, record), true);
+    }
+    assertEquals(await f.hs.export('alice', f.bundle.id, true), []);
+    const recipient = await deviceIdentity(f.et, 'alice', 'PHONE');
+    const page = await f.et.tx((tx) =>
+      tx.toDevice.deliverSliding(recipient, 'legacy-route', 100, config().e2ee)
+    );
+    assertEquals(page.events, [{
+      sender: '@alice:logical.test',
+      type: 'm.room_key_request',
+      content: { request_id: 'fresh-session' },
+    }]);
   } finally {
     await f.close();
   }

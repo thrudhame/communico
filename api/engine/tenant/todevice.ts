@@ -247,6 +247,7 @@ export async function receiveMessages(
   messages: Message[],
   limits: KeyLimits,
   policy?: 'legacy',
+  archived?: import('./todevice-routing.ts').ArchiveDeviceView,
 ): Promise<void> {
   if (
     (await conn.query(
@@ -267,6 +268,7 @@ export async function receiveMessages(
     limits,
     undefined,
     policy,
+    archived,
   );
   if (routed) {
     await conn.execute('INSERT INTO inbound_to_device VALUES(?,?)', [

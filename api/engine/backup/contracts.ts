@@ -46,6 +46,7 @@ export const tableContracts = {
       'membership_receipt_wires',
       'replica_applications',
       'replica_application_phases',
+      'stay_starts',
     ],
     // Room identity/exact acceptance cuts: auditRoom; completed progress is also
     // checked against server publication by auditServer.
@@ -91,6 +92,7 @@ export const tableContracts = {
       'backup_delete_scopes',
       'backup_digest_nodes',
       'backup_delta_exports',
+      'facade_restore_deferred_results',
       'pushers',
       'media',
       'media_exports',
@@ -98,6 +100,8 @@ export const tableContracts = {
       // prefixes are revalidated on resume; private part files are not media.
       'media_export_confirmations',
       'media_home_copies',
+      'media_home_reservations',
+      'media_retained_results',
       // Keep outstanding demand and exact pair-bound backing evidence. The
       // media owner revalidates staged bytes and backing before use.
       'media_wants',
@@ -115,11 +119,13 @@ export const tableContracts = {
       'account_auth_publications',
       'tenant_authority',
       'authority_facts',
+      'authority_creation_evidence',
       'authority_devices',
       'session_authority',
       // Device owners retain immutable semantic history, consumption fences and
       // exact link receipts. No replay or restore may create claim authority.
       'key_consumptions',
+      'retained_key_consumptions',
       'fallback_publications',
       'fallback_use_intents',
       'device_operations',
@@ -136,6 +142,7 @@ export const tableContracts = {
       'device_stream_frontier',
       'device_stream_baselines',
       'device_stream_checkpoints',
+      'retained_device_deltas',
       'device_wire_ranges',
       // Accepted routed sends, frozen incarnations and their ACK/cancellation
       // dispositions remain durable across backup and owner-local recovery.
@@ -256,6 +263,12 @@ export const tableContracts = {
       // Its immutable submission/resolution facts are retained in causal below.
       'reports',
       'restore_state',
+      'facade_restore_log',
+      'facade_restore_entries',
+      'facade_restore_archive_files',
+      'facade_restore_bindings',
+      'facade_restore_inherited_bindings',
+      'facade_restore_deferred_results',
       'facade_node',
       'facade_streams',
       'facade_records',
@@ -281,6 +294,9 @@ export const tableContracts = {
       'facade_ingress_edu_policy',
       'facade_egress',
       'facade_egress_routes',
+      'facade_egress_custody_cuts',
+      'facade_egress_control_heads',
+      'facade_restore_edu_coverage',
       'facade_egress_never_granted',
       'facade_egress_device_deferrals',
       'publication_domain',

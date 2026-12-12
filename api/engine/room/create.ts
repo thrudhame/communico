@@ -493,7 +493,10 @@ async function initializePlan(
 
         // 1. m.room.create - with the stay and every later initial event.
         const empty = await tx.materialize.newGroup(null, []);
-        await tx.segments.create({ kind: 'stay', opening_group: empty });
+        const stay = await tx.segments.create({
+          kind: 'stay',
+          opening_group: empty,
+        });
         const res = await ingestInTx(tx, finalRoomId, createPdu, {
           self: signer.serverName,
         });
@@ -507,6 +510,7 @@ async function initializePlan(
           ...opts.creatorProfile,
           membership: 'join',
         });
+        await tx.stayProof.record(stay, memberEventId, 'genesis');
 
         // 3. m.room.power_levels — spec defaults (every key explicit), the
         //    override deep-merged on top; trusted_private_chat PL-100s the

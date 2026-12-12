@@ -5,6 +5,7 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { config } from '#engine/config.ts';
 import { decodeToDevice } from '#engine/federation/todevice.ts';
 import { domainOf, localpartOf } from '#engine/ids.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 import {
   importPublicKeyFromRaw,
   matrixBase64,
@@ -13,8 +14,11 @@ import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import {
+  type ArchiveDeviceView,
+  type ArchivedIngressRouting,
   captureIngressToDevice,
-  captureToDeviceOperations,
+  captureToDeviceExport,
+  completeArchivedIngressRouting,
   completeIngressToDevice,
   importToDeviceOperation,
   type ToDeviceIngressReceipt,
@@ -33,6 +37,10 @@ import { tenantAuthority } from '#engine/tenant/session-authority.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
 import { syncStreamHeads } from '#engine/tenant/streams.ts';
 import {
+  type ArchivedToDeviceInput,
+  toDeviceEntryId,
+} from '#engine/tenant/restore-work.ts';
+import {
   type DomainBinding,
   requireAccountExport,
   requireAccountSelection,
@@ -43,14 +51,31 @@ import type { NodeIdentity } from './identity.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
-import { integer, LinkError, object, type Stream, text } from './protocol.ts';
+import {
+  integer,
+  LinkError,
+  object,
+  RETAINED_TO_DEVICE_CAPABILITY,
+  type Stream,
+  text,
+} from './protocol.ts';
 import { signingFence } from './signing-authority.ts';
+import {
+  type ArchiveClaim,
+  type ReplayResult,
+  RESTORE_OPERATION_PREFIX,
+} from './restore-log.ts';
 import { receiveMessages } from '#engine/tenant/todevice.ts';
 
 type ToDeviceView = DomainBinding & {
   kind: 'to-device';
   operation: ToDeviceOperation;
 };
+
+type ReadRetainedToDevice = (
+  claim: ArchiveClaim,
+  locator: readonly string[],
+) => Promise<ArchivedToDeviceInput | null>;
 
 function mismatch(message: string): never {
   throw new LinkError('LINK_IDENTITY_MISMATCH', message, 403);
@@ -77,6 +102,10 @@ function viewOf(raw: unknown): ToDeviceView {
     view.operation.incarnation !== view.incarnation
   ) mismatch('to-device operation differs from signed source or account');
   return view;
+}
+
+function retainedDeviceRoute(operation: ToDeviceOperation): boolean {
+  return operation.kind === 'route' && operation.value.creations !== undefined;
 }
 
 function operationId(view: ToDeviceView) {
@@ -186,6 +215,8 @@ export class ToDeviceOperations {
     raw: unknown,
     receipt?: ToDeviceIngressReceipt,
     pairing?: string,
+    archived?: ArchiveDeviceView,
+    originalRouting?: ArchivedIngressRouting,
   ) {
     const input = decodeToDevice(origin, this.tenant.serverName, raw);
     const grant = await this.binding(pairing),
@@ -242,7 +273,20 @@ export class ToDeviceOperations {
         );
         // Completion witnesses do not replace the tenant's input/manifest
         // validation. Replays still pass the original admission owner first.
-        if (receipt) {
+        let retainedReceipt: ToDeviceIngressReceipt | undefined;
+        if (originalRouting && archived) {
+          retainedReceipt = await completeArchivedIngressRouting(
+            conn,
+            origin,
+            input.id,
+            input.sender,
+            input.type,
+            context.server,
+            input.messages,
+            originalRouting,
+            archived,
+          );
+        } else if (receipt) {
           await completeIngressToDevice(
             conn,
             origin,
@@ -268,6 +312,8 @@ export class ToDeviceOperations {
               context.server,
               input.messages,
               config().e2ee,
+              undefined,
+              archived,
             );
           }
         }
@@ -286,7 +332,7 @@ export class ToDeviceOperations {
             ),
           ),
           async () => {
-            const result = receipt ??
+            const result = retainedReceipt ?? receipt ??
               await captureIngressToDevice(
                 conn,
                 origin,
@@ -324,7 +370,7 @@ export class ToDeviceOperations {
     return application.result.receipt;
   }
 
-  async export(localpart: string, pairing?: string) {
+  async export(localpart: string, pairing?: string, retainedReader = false) {
     const grant = await this.binding(pairing),
       context = grant.body.transcript.body.context;
     const server = await this.store.server();
@@ -361,16 +407,32 @@ export class ToDeviceOperations {
     // This is a source-operation cut, not an inbox or journal position. A
     // different grant/control/account/source gets an independent replay scope.
     const scope = 'to-device-export:' + canonicalJson(binding);
-    const [exported] = await server.query(
-      'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-      [peer, context.id, scope],
+    const ordinaryScope = scope + ':ordinary',
+      retainedScope = scope + ':retained';
+    const exported = new Map(
+      (await server.query(
+        'SELECT scope,source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope IN (?,?,?)',
+        [peer, context.id, scope, ordinaryScope, retainedScope],
+      )).map((row) => [String(row.scope), Number(row.source_cut)]),
     );
-    const after = exported ? Number(exported.source_cut) : 0;
+    // The old shared cut is a placed prefix for both kinds of work. From
+    // there each cut can advance only across its own eligible operations.
+    const previous = exported.get(scope) ?? 0;
+    const cuts = {
+      ordinary: exported.get(ordinaryScope) ?? previous,
+      retained: retainedReader ? exported.get(retainedScope) ?? previous : null,
+    };
     const selected = this.selected.bind(this);
     async function admitExport(conn: Conn) {
       await selected(conn, grant, localpart);
       await requireDomainControl(conn, binding, 'exact');
       conn.admit(unchanged);
+    }
+    async function advanceExportCut(conn: Conn, lane: string, through: number) {
+      await conn.execute(
+        'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=MAX(source_cut,excluded.source_cut)',
+        [peer, context.id, lane, through],
+      );
     }
     const application = await (await this.store.tenant(binding.server)).tx(
       async (conn) => {
@@ -382,21 +444,22 @@ export class ToDeviceOperations {
           captureIdentity(
             binding.source,
             binding.incarnation,
-            'to-device-capture:' + scope,
-            after,
-            { binding, after },
+            'to-device-export-capture:' + scope + ':' + cuts.retained,
+            cuts.ordinary,
+            { binding, cuts },
           ),
           async () => {
-            const operations = await captureToDeviceOperations(
+            const captured = await captureToDeviceExport(
               conn,
               localpart,
-              after,
+              cuts,
             );
             const inboxChanged =
               (await syncStreamHeads(conn)).inbox !== before.inbox;
             return {
-              result: { operations, inboxChanged },
-              retain: operations.length > 0 || inboxChanged,
+              result: { ...captured, inboxChanged },
+              retain: captured.operations.length > 0 ||
+                (inboxChanged && captured.through > cuts.ordinary),
             };
           },
         );
@@ -413,13 +476,9 @@ export class ToDeviceOperations {
       application.inboxChanged,
       'replica',
     );
-    if (application.result.operations.length === 0) {
-      // A no-op is also a statement about the captured selection.
-      await server.tx(admitExport);
-      return [];
-    }
     const records = [];
-    for (const operation of application.result.operations) {
+    for (const { operation, retained } of application.result.operations) {
+      const lane = retained ? retainedScope : ordinaryScope;
       const view = viewOf({ ...binding, kind: 'to-device', operation });
       const signed = {
         body: view,
@@ -431,7 +490,7 @@ export class ToDeviceOperations {
         await admitExport(conn);
         const [current] = await conn.query(
           'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-          [peer, context.id, scope],
+          [peer, context.id, lane],
         );
         if (current && Number(current.source_cut) >= operation.sequence) {
           return null;
@@ -441,18 +500,37 @@ export class ToDeviceOperations {
           incarnation: this.node ? view.incarnation : context.id,
           stream: streamName(localpart, view.server),
           type: 'to-device',
-          version: 1,
+          version: retainedDeviceRoute(operation)
+            ? RETAINED_TO_DEVICE_CAPABILITY.version
+            : 1,
           operationId: operationId(view),
           payload: signed,
         });
         // Append and source-cut advancement cannot be separated by a crash.
-        await conn.execute(
-          'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
-          [peer, context.id, scope, operation.sequence],
-        );
+        await advanceExportCut(conn, lane, operation.sequence);
         return record;
       });
       if (record) records.push(record);
+    }
+    const { through } = application.result;
+    const last = application.result.operations.at(-1);
+    // A completed scan can advance a cut over the other lane's rows. Never
+    // advance the retained cut on a legacy scan, even when no record was due.
+    const advanceOrdinary = through > cuts.ordinary &&
+      (last?.operation.sequence !== through || last.retained);
+    const advanceRetained = cuts.retained !== null && through > cuts.retained &&
+      (last?.operation.sequence !== through || !last.retained);
+    if (!last || advanceOrdinary || advanceRetained) {
+      await server.tx(async (conn) => {
+        // Even a no-op is a statement about the captured selection.
+        await admitExport(conn);
+        if (advanceOrdinary) {
+          await advanceExportCut(conn, ordinaryScope, through);
+        }
+        if (advanceRetained) {
+          await advanceExportCut(conn, retainedScope, through);
+        }
+      });
     }
     return records;
   }
@@ -461,6 +539,7 @@ export class ToDeviceOperations {
     journal: Journal,
     stream: Stream,
     pairing?: string,
+    readOriginal?: ReadRetainedToDevice,
   ): Promise<boolean> {
     if (!this.node && !pairing) {
       mismatch('home to-device exchange requires pairing');
@@ -469,13 +548,37 @@ export class ToDeviceOperations {
     const stage = await journal.nextTenantStage(peer, stream);
     if (!stage) return false;
     const { record } = stage;
-    if (record.type !== 'to-device' || record.version !== 1) {
+    if (
+      record.type !== 'to-device' ||
+      ![1, RETAINED_TO_DEVICE_CAPABILITY.version].includes(record.version)
+    ) {
       throw new LinkError(
         'LINK_CAPABILITY_MISMATCH',
         'not to-device operation',
       );
     }
+    if (
+      record.version === RETAINED_TO_DEVICE_CAPABILITY.version &&
+      object(record.payload).kind === 'retained-to-device'
+    ) {
+      if (this.node || !pairing || !readOriginal) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'no retained to-device reader',
+        );
+      }
+      return await this.applyRetained(journal, stage, pairing, readOriginal);
+    }
     const signed = object(record.payload), view = viewOf(signed.body);
+    if (
+      retainedDeviceRoute(view.operation) !==
+        (record.version === RETAINED_TO_DEVICE_CAPABILITY.version)
+    ) {
+      throw new LinkError(
+        'LINK_CAPABILITY_MISMATCH',
+        'retained device route differs from reader',
+      );
+    }
     if (
       view.server !== this.tenant.serverName ||
       (!this.node && view.pairing !== pairing)
@@ -548,6 +651,9 @@ export class ToDeviceOperations {
           view.operation,
           view,
           view.server,
+          retainedDeviceRoute(view.operation)
+            ? { kind: 'signed-cut' }
+            : undefined,
         );
         const result = { operationId: view.operation.operationId };
         const inboxChanged =
@@ -563,5 +669,151 @@ export class ToDeviceOperations {
       },
     );
     return await complete(receipt);
+  }
+
+  private async applyRetained(
+    journal: Journal,
+    stage: NonNullable<Awaited<ReturnType<Journal['nextTenantStage']>>>,
+    pairing: string,
+    readOriginal: ReadRetainedToDevice,
+  ) {
+    const { record } = stage;
+    const store = this.store, serverName = this.tenant.serverName;
+    const tenant = await store.tenant(serverName);
+    function finishToDevice(receipt: TenantLinkReceipt) {
+      return journal.finishTenantStage(
+        stage,
+        tenant,
+        receipt,
+        async function projectToDevice(application) {
+          const { result, inboxChanged } = object(application.result);
+          await tenantChangesCommitted(
+            store,
+            serverName,
+            application.projectionRevision,
+            inboxChanged === true,
+            'replica',
+          );
+          return result;
+        },
+      );
+    }
+    const prior = await readLinkApplication(tenant, record.source, record);
+    if (prior) return await finishToDevice(prior);
+    const server = await store.server(), unchanged = signingFence(server);
+    const grant = await this.binding(pairing);
+    const { context, incarnation } = grant.body.transcript.body;
+    const payload = object(record.payload), restore = object(payload.restore);
+    if (!Array.isArray(payload.locator) || payload.locator.length !== 2) {
+      mismatch('invalid retained to-device locator');
+    }
+    const locator = payload.locator.map(text);
+    const id = toDeviceEntryId(locator[0], locator[1]);
+    const localpart = localpartOf(record.stream.slice('to-device:'.length));
+    if (
+      record.source !== context.node || record.incarnation !== incarnation ||
+      record.stream !== streamName(localpart, serverName) ||
+      restore.id !== id ||
+      record.operationId !== RESTORE_OPERATION_PREFIX + id
+    ) {
+      mismatch('retained to-device differs from enrolled source or scope');
+    }
+    const view: DomainBinding = {
+      server: serverName,
+      pairing,
+      grantRevision: grant.body.revision,
+      ownerRevision: 0,
+      localpart,
+      source: context.node,
+      incarnation,
+    };
+    const selected = this.selected.bind(this);
+    await server.tx(async function checkToDeviceScope(conn) {
+      await selected(conn, grant, localpart);
+      await requireDomainControl(conn, view);
+    });
+    const claim = object(payload.claim);
+    const original = await readOriginal({
+      archive: text(claim.archive),
+      retired: text(claim.retired),
+      oldBinding: text(claim.oldBinding),
+    }, locator);
+    function withoutInbox(result: ReplayResult) {
+      return { result: { result, inboxChanged: false } };
+    }
+    const admission = {
+      async admit(conn: Conn) {
+        conn.admit(unchanged);
+        await requireDomainControl(conn, view);
+      },
+    };
+    const receipt = await commitLinkApplication(
+      tenant,
+      record.source,
+      record,
+      async function applyOriginalToDevice(conn) {
+        if (
+          !original || original.localpart !== localpart ||
+          original.bytes !== payload.bytes ||
+          createHash('sha256').update(original.bytes).digest('hex') !==
+            restore.digest
+        ) {
+          return withoutInbox({
+            disposition: 'refused',
+            receipt: { reason: 'archive to-device bytes not proved' },
+          });
+        }
+        const op = original.operation;
+        if (!op) {
+          return withoutInbox({
+            disposition: 'terminal',
+            receipt: { link: 'unprovable' },
+          });
+        }
+        const [user] = await conn.query(
+          'SELECT deactivated FROM users WHERE localpart=?',
+          [localpart],
+        );
+        if (!user || Number(user.deactivated) !== 0) {
+          return withoutInbox({
+            disposition: 'terminal',
+            receipt: { reason: 'account inactive' },
+          });
+        }
+        const before = await syncStreamHeads(conn);
+        const result = await importToDeviceOperation(conn, op, op, serverName, {
+          kind: 'archive',
+          route: original.evidence,
+          dispositionRoute: original.dispositionRoute,
+        });
+        return {
+          result: {
+            result,
+            inboxChanged: (await syncStreamHeads(conn)).inbox !== before.inbox,
+          },
+        };
+      },
+      admission,
+    ).catch(function refuseToDeviceCollision(error) {
+      if (!(error instanceof MatrixError) || error.errcode !== 'M_BAD_JSON') {
+        throw error;
+      }
+      // The native attempt rolled back, including any admission or route row.
+      return commitLinkApplication(
+        tenant,
+        record.source,
+        record,
+        function recordToDeviceRefusal() {
+          return Promise.resolve(
+            withoutInbox({
+              disposition: 'refused',
+              receipt: { reason: error.message },
+            }),
+          );
+        },
+        admission,
+      );
+    });
+    return await finishToDevice(receipt);
   }
 }

@@ -9,7 +9,11 @@ import {
 import { initializeNode } from '#engine/facade/identity.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import { Journal } from '#engine/facade/journal.ts';
-import { LINK_CAPABILITIES, LINK_SUPPORTED } from '#engine/facade/protocol.ts';
+import {
+  LINK_CAPABILITIES,
+  LINK_SUPPORTED,
+  RETAINED_INGRESS_CAPABILITY,
+} from '#engine/facade/protocol.ts';
 import { keyStore } from '#engine/federation/keys.ts';
 import { captureRequestEvidence } from '#engine/federation/request-evidence.ts';
 import { requestCanonical } from '#engine/federation/request-signature.ts';
@@ -29,6 +33,7 @@ import { HomeIngress } from '#engine/facade/drain.ts';
 import { exportRoomReplica, RoomReplicas } from '#engine/facade/replication.ts';
 import { eduState } from '#engine/federation/edus.ts';
 import { registerToDevice } from '#engine/federation/todevice.ts';
+import { readArchivedIngress } from '#engine/server/restore-work.ts';
 import { registerUser } from '#engine/tenant/users.ts';
 import { testRemoteServer } from './fixtures/signer.ts';
 import { receiveTransactionRoom } from '#engine/federation/transactions.ts';
@@ -855,6 +860,109 @@ Deno.test('home drain retimestamped original admission retains its evidence and 
       rooms: [],
       edus: [{ index: 0, kind: 'processed', type: 'm.direct_to_device' }],
     });
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('home drain records a retained to-device limit refusal as terminal', async function retainedToDeviceLimit() {
+  const f = await fixture();
+  try {
+    const txnId = 'retained-to-device-limit';
+    const type = 'm.direct_to_device';
+    const origin = f.remote.name;
+    const box = await f.mailbox();
+    await box.stage(
+      txnId,
+      await f.evidence(txnId, [], [{
+        edu_type: type,
+        content: {
+          sender: '@remote:' + origin,
+          type: 'm.room.encrypted',
+          message_id: txnId,
+          messages: { ['@target:' + f.self]: { '*': { ciphertext: 'held' } } },
+        },
+      }, { edu_type: 'm.test', content: {} }]),
+    );
+    await box.receive(origin, txnId);
+    const pairings = await f.homePairings();
+    const { grant } = await pairings.connection(f.bundle.id);
+    assert(grant);
+    const bytes = await readArchivedIngress(
+      await f.edge().server(),
+      grant,
+      origin,
+      txnId,
+    );
+    assert(bytes);
+    const db = await f.home().server();
+    const readers = [...LINK_SUPPORTED, RETAINED_INGRESS_CAPABILITY];
+    const journal = new Journal(db, readers);
+    const sender = new Journal(await f.edge().server(), readers);
+    // Model the replacement's fresh outgoing stream, not the archived cut.
+    const record = await sender.append('replacement-home', {
+      source: f.node.node,
+      incarnation: f.node.incarnation,
+      stream: 'ingress:' + origin,
+      type: 'ingress',
+      version: 4,
+      operationId: txnId,
+      payload: {
+        kind: 'retained-ingress',
+        claim: { archive: 'archive', retired: 'retired', oldBinding: 'old' },
+        origin,
+        txnId,
+        bytes,
+      },
+    });
+    const dispatched: unknown[] = [];
+    const drain = new HomeIngress(db, {
+      peer: f.node.node,
+      pairing: f.bundle.id,
+      pairings,
+      readRetainedIngress: () => Promise.resolve(bytes),
+      transaction: {
+        self: f.self,
+        store: f.home(),
+        keys: fakeKeyResolver(f.remote),
+        fetcher: fakeFetcher({}).fetcher,
+        edus: {
+          dispatch(_origin, raw) {
+            dispatched.push(raw);
+            return Promise.resolve();
+          },
+        },
+      },
+    });
+    setConfigForTests({ e2ee: { maxkeybytes: 1 } });
+    await journal.receive(f.node.node, [record]);
+    assertEquals(await drain.apply(journal, record), true);
+    assertEquals(
+      (await journal.result(f.node.node, 'in', record, record))?.result,
+      {
+        disposition: 'terminal',
+        receipt: {
+          kind: 'ingress',
+          origin,
+          txnId,
+          rooms: [],
+          edus: [
+            {
+              index: 0,
+              kind: 'terminal',
+              type,
+              reason: 'M_TOO_LARGE: E2EE object exceeds configured limit',
+            },
+            { index: 1, kind: 'processed', type: 'm.test' },
+          ],
+        },
+      },
+    );
+    assertEquals(dispatched, [{ edu_type: 'm.test', content: {} }]);
+    assertEquals(
+      (await journal.heads(f.node.node, 'in', record)).applied.sequence,
+      record.sequence,
+    );
   } finally {
     await f.close();
   }

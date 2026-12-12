@@ -7,6 +7,7 @@ import { removeOwned, syncPath, syncTree } from './files.ts';
 import { Turso } from './ffi.ts';
 import type { StoreConfig } from './index.ts';
 import { canonicalRoot, ownershipPath, promotionPath } from './ownership.ts';
+import { restoreArchiveRoot } from './restore-archive.ts';
 
 type Identity = { dev: number; ino: number };
 type Root = {
@@ -16,11 +17,12 @@ type Root = {
   old: Identity | null;
   fresh: Identity;
 };
-type Journal = { format: 1; id: string; roots: [Root, Root] };
+type Journal = { format: 1; id: string; roots: Root[] };
 
 export type RestoreTarget = {
   readonly store: string;
   readonly media: string;
+  readonly archive: string | null;
   promote(): Promise<{ store: string | null; media: string | null }>;
 };
 
@@ -133,12 +135,14 @@ async function readJournal(
     journal?.format !== 1 || typeof journal.id !== 'string' ||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
       .test(journal.id) ||
-    !Array.isArray(journal.roots) || journal.roots.length !== 2
+    !Array.isArray(journal.roots) || ![2, 3].includes(journal.roots.length)
   ) throw new Error('restore promotion: invalid journal');
-  for (let i = 0; i < 2; i++) {
+  const locations = [...targets, restoreArchiveRoot(targets[0])];
+  for (let i = 0; i < journal.roots.length; i++) {
     const root = journal.roots[i];
-    const expected = paths(targets[i], journal.id);
+    const expected = paths(locations[i], journal.id);
     if (
+      locations.slice(0, i).some((path) => overlaps(path, expected.path)) ||
       root?.path !== expected.path || root.candidate !== expected.candidate ||
       root.previous !== expected.previous || !validIdentity(root.fresh) ||
       (root.old !== null && !validIdentity(root.old)) ||
@@ -190,20 +194,33 @@ async function recover(
   await Deno.remove(journalPath);
   await syncPath(dirname(journalPath));
   for (const root of journal.roots) {
-    await removeOwned(root.candidate);
+    await removeRestoreCandidate(root.candidate, root === journal.roots[2]);
     await syncPath(dirname(root.candidate));
   }
+}
+
+async function removeRestoreCandidate(
+  path: string,
+  archive: boolean,
+): Promise<void> {
+  if (archive && await exists(path)) await Deno.chmod(path, 0o700);
+  await removeOwned(path);
 }
 
 export async function withRestoreTarget<T>(
   config: Pick<StoreConfig, 'dir' | 'library'>,
   media: string,
-  options: { replace?: boolean },
+  options: { replace?: boolean; archive?: boolean },
   prepare: (target: RestoreTarget) => Promise<T>,
 ): Promise<T> {
   const store = await canonicalRoot(config.dir);
   media = await canonicalRoot(media);
-  if (overlaps(store, media)) {
+  const archive = options.archive
+    ? await canonicalRoot(restoreArchiveRoot(store))
+    : null;
+  if (
+    overlaps(store, media) || (archive !== null && overlaps(archive, media))
+  ) {
     throw new Error('restore store/media roots overlap');
   }
   await Deno.mkdir(dirname(store), { recursive: true, mode: 0o700 });
@@ -221,13 +238,16 @@ export async function withRestoreTarget<T>(
     checkBuildInfo(await ffi.buildInfo());
     ownership = await ffi.lockStore(await ownershipPath(store), store);
     await recover(ffi, journalPath, [store, media]);
-    if (!options.replace && (await nonempty(store) || await nonempty(media))) {
+    const targets = archive === null ? [store, media] : [store, media, archive];
+    const occupied = async () =>
+      (await Promise.all(targets.map(nonempty))).some(Boolean);
+    if (!options.replace && await occupied()) {
       throw new Error(
         'restore target is nonempty; explicit --replace is required',
       );
     }
     const id = crypto.randomUUID();
-    for (const path of [store, media]) {
+    for (const path of targets) {
       const names = paths(path, id);
       await Deno.mkdir(names.candidate, { mode: 0o700 });
       roots.push({
@@ -239,19 +259,20 @@ export async function withRestoreTarget<T>(
     return await prepare({
       store: roots[0].candidate,
       media: roots[1].candidate,
+      archive: roots[2]?.candidate ?? null,
       promote() {
         if (!active || promoted || promotion) {
           return Promise.reject(new Error('restore candidate is closed'));
         }
         promotion = (async () => {
           if (
-            !options.replace && (await nonempty(store) || await nonempty(media))
+            !options.replace && await occupied()
           ) {
             throw new Error(
               'restore target is nonempty; explicit --replace is required',
             );
           }
-          for (const root of roots) {
+          for (const [index, root] of roots.entries()) {
             await canonicalRoot(root.path);
             if (
               !equal(await identity(root.path), root.old) ||
@@ -262,13 +283,14 @@ export async function withRestoreTarget<T>(
                 'restore target changed during candidate preparation',
               );
             }
+            if (index === 2) await Deno.chmod(root.candidate, 0o500);
             await syncTree(root.candidate);
             await syncPath(dirname(root.candidate));
           }
           await writeJournal(ffi, journalPath, {
             format: 1,
             id,
-            roots: roots as [Root, Root],
+            roots,
           });
           for (const root of roots) {
             if (root.old !== null) await move(ffi, root.path, root.previous);
@@ -292,7 +314,9 @@ export async function withRestoreTarget<T>(
       // If publication was interrupted, the undo record and every root remain
       // for offline recovery. Never remove prior operator data.
       if (!await exists(journalPath)) {
-        for (const root of roots) await removeOwned(root.candidate);
+        for (const [index, root] of roots.entries()) {
+          await removeRestoreCandidate(root.candidate, index === 2);
+        }
       }
     } finally {
       if (ownership !== undefined) await ffi.unlockStore(ownership);

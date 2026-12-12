@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Hello, JournalClient } from './client.ts';
 import type { Heads, Journal, PageLimits } from './journal.ts';
 import type { TlsProfile } from '#engine/tls/wire.ts';
+import type { Database } from '#engine/store/db.ts';
 import { StreamWakes } from './notices.ts';
 import {
   type Cut,
@@ -30,6 +31,8 @@ type Options = {
   // The owning domain chooses Journal.apply for same-file effects, or idempotent
   // domain commit then Journal.complete for cross-file effects. No network in tx.
   apply(stream: Stream): Promise<boolean>;
+  tenantDeferredResults?: Database;
+  prepareRetainedExports?(): Promise<void>;
   verifyRoaming?(records: readonly LinkRecord[]): Promise<void>;
   roamingReceived?(streams: readonly Stream[]): void;
   failed(error: unknown, stream?: Stream): void;
@@ -119,6 +122,7 @@ export class JournalReconciler {
       this.helloHealth?.(false);
       throw error;
     });
+    if (hello.retainedReplay) await this.options.prepareRetainedExports?.();
     const { client, journal } = this.options;
     const outgoing = (await journal.streams(client.peer.node, 'out')).filter((
       stream,
@@ -216,15 +220,40 @@ export class JournalReconciler {
     let ack = await journal.acknowledged(peer, stream);
     advance(ack.received, remote?.received ?? EMPTY_CUT);
     advance(ack.applied, remote?.applied ?? EMPTY_CUT);
+    // A legacy reader sees only the ordinary control, including its announced
+    // source head. The retained suffix cannot become its readiness debt.
+    const ordinaryControl =
+      !hello.retainedReplay && stream.stream === 'owner-control'
+        ? (await journal.outgoing(
+          peer,
+          stream,
+          `owner-control:${stream.incarnation}:1`,
+        ))?.record
+        : undefined;
     for (;;) {
       signal?.throwIfAborted();
-      const page = await journal.page(
-        peer,
-        'out',
-        stream,
-        ack.received.sequence,
-        limits,
-      );
+      if (ordinaryControl && ack.applied.sequence >= ordinaryControl.sequence) {
+        return;
+      }
+      const page = ordinaryControl
+        ? {
+          records: ack.received.sequence < ordinaryControl.sequence
+            ? [ordinaryControl]
+            : [],
+          head: {
+            sequence: ordinaryControl.sequence,
+            hash: ordinaryControl.hash,
+          },
+        }
+        : await journal.page(
+          peer,
+          'out',
+          stream,
+          ack.received.sequence,
+          limits,
+          hello.retainedReplay === true,
+          'poll',
+        );
       const next = await client.push(
         stream,
         page.records,
@@ -238,6 +267,7 @@ export class JournalReconciler {
         next.received,
         next.applied,
         next.results,
+        hello.retainedReplay === true,
       );
       if (next.applied.sequence > ack.applied.sequence) {
         this.options.acknowledged?.(stream);
@@ -261,7 +291,11 @@ export class JournalReconciler {
     const { client, journal, limits } = this.options;
     const peer = client.peer.node;
     let held = await journal.heads(peer, 'in', stream);
-    advance(held.received, stream.received);
+    const legacy = !hello.retainedReplay;
+    const readable = legacy && held.received.sequence > stream.received.sequence
+      ? await journal.ordinaryHead(peer, 'in', stream)
+      : held.received;
+    advance(readable, stream.received);
     let target = stream.received;
     while (held.received.sequence < target.sequence) {
       signal?.throwIfAborted();
@@ -284,8 +318,10 @@ export class JournalReconciler {
       await journal.receive(peer, page.records);
       if (isRoamingStream(stream)) this.options.roamingReceived?.([stream]);
       held = await journal.heads(peer, 'in', stream);
-      target = page.head;
-      advance(held.received, target);
+      advance(held.received, page.head);
+      // A capable reader may get an ordinary page before reaching the
+      // boundary. Keep its negotiated target until that suffix is pulled.
+      if (legacy || page.head.sequence >= target.sequence) target = page.head;
     }
     const remote = hello.exportAcks.find((entry) => key(entry) === key(stream));
     let remoteApplied = remote?.applied ?? EMPTY_CUT;
@@ -305,6 +341,7 @@ export class JournalReconciler {
           stream,
           remoteApplied,
           limits,
+          !legacy,
         );
         await client.ack(stream, ack, signal);
         const previous = remoteApplied;
@@ -323,7 +360,11 @@ export class JournalReconciler {
       return await acknowledge();
     }
     await acknowledge();
-    while (!signal?.aborted && await this.options.apply(stream)) {
+    while (
+      !signal?.aborted && (!legacy || held.applied.sequence < target.sequence ||
+        held.applied.sequence >= held.received.sequence) &&
+      await this.options.apply(stream)
+    ) {
       // A callback cannot report success without completing a contiguous record.
       const next = await journal.heads(peer, 'in', stream);
       if (next.applied.sequence <= held.applied.sequence) {
@@ -340,6 +381,35 @@ export class JournalReconciler {
     }
     signal?.throwIfAborted();
     await acknowledge();
+    if (hello.retainedReplay) {
+      await deliverDeferredResults();
+      if (
+        this.options.tenantDeferredResults &&
+        stream.stream.startsWith('domain:')
+      ) {
+        await deliverDeferredResults(this.options.tenantDeferredResults);
+      }
+    }
+    async function deliverDeferredResults(tenant?: Database) {
+      for (;;) {
+        signal?.throwIfAborted();
+        const final = await journal.deferredAcknowledgement(
+          peer,
+          stream,
+          remoteApplied,
+          limits,
+          tenant,
+        );
+        if (!final) break;
+        await client.ack(stream, final, signal);
+        await journal.confirmDeferredAcknowledgement(
+          peer,
+          stream,
+          final.results,
+          tenant,
+        );
+      }
+    }
   }
 }
 

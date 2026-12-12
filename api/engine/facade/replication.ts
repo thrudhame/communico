@@ -8,9 +8,19 @@ import {
   projectRoomReplica,
   type ReplicaRoom,
 } from '#engine/room/replica.ts';
-import type { Store } from '#engine/store/index.ts';
+import type { Store, StoreConfig } from '#engine/store/index.ts';
+import type { Conn } from '#engine/store/db.ts';
+import { readBoundPduDelivery } from '#engine/backup/home-archive.ts';
 import { canonicalJson } from '#engine/canonical.ts';
+import { createHash } from 'node:crypto';
 import { domainOf } from '#engine/ids.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
+import type { Pdu } from '#engine/pdu.ts';
+import {
+  importPublicKeyFromRaw,
+  matrixBase64,
+} from '#engine/signing-primitives.js';
+import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import { onProjected } from '#engine/server/project.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import { notifyExportChange } from './export-wakes.ts';
@@ -19,14 +29,93 @@ import { applyExactRoomScope } from './scopes.ts';
 import { withProjectionLock } from '#engine/server/project.ts';
 import { readRoomReplicaApplication } from '#engine/room/replica-applications.ts';
 import { requireSelectionReady } from './domain-control.ts';
+import { roomProjectionRetired } from '#engine/server/notifications.ts';
+import { RetainedRoomDropped } from '#engine/room/replica-import.ts';
+import { RESTORE_OPERATION_PREFIX } from './restore-log.ts';
 import {
   integer,
   LinkError,
   type LinkRecord,
   object,
+  RETAINED_ROOM_CAPABILITY,
   type Stream,
   text,
 } from './protocol.ts';
+
+function retainedRoomOf(record: LinkRecord, roomId: string) {
+  const payload = object(record.payload);
+  const restore = object(payload.restore);
+  const id = text(restore.id), digest = text(restore.digest);
+  const unit = restore.members === undefined ? [restore] : restore.members;
+  if (
+    payload.kind !== 'retained-room' || payload.roomId !== roomId ||
+    record.operationId !== RESTORE_OPERATION_PREFIX + id ||
+    !Array.isArray(unit) || !Array.isArray(payload.bytes) ||
+    !Array.isArray(payload.evidence) || unit.length === 0 ||
+    unit.length !== payload.bytes.length ||
+    (restore.members !== undefined && unit.length < 2) ||
+    object(unit[0]).id !== id || object(unit[0]).digest !== digest
+  ) {
+    throw new LinkError(
+      'LINK_BAD_RECORD',
+      'retained room identity differs',
+      400,
+    );
+  }
+  const events: Pdu[] = payload.bytes.map(
+    function parseRetainedEvent(value, index) {
+      const bytes = text(value), member = object(unit[index]);
+      const pdu = object(JSON.parse(bytes));
+      if (
+        member.id !== record.stream + ':' + text(pdu.event_id) ||
+        member.digest !== createHash('sha256').update(bytes).digest('hex')
+      ) {
+        throw new LinkError(
+          'LINK_BAD_RECORD',
+          'retained room event digest differs',
+          400,
+        );
+      }
+      return pdu as unknown as Pdu;
+    },
+  );
+  return {
+    roomId,
+    roomVersion: text(payload.roomVersion),
+    createId: text(payload.createId),
+    retired: text(payload.retired),
+    oldBinding: text(payload.oldBinding),
+    evidence: payload.evidence as Pdu[],
+    events,
+  };
+}
+
+async function requireRetainedRoomParents(
+  conn: Conn,
+  peer: string,
+  stream: Stream,
+  events: readonly Pdu[],
+) {
+  const parents = new Set(events.flatMap((event) => [
+    ...event.prev_events,
+    ...event.auth_events,
+  ]));
+  for (const parent of parents) {
+    const [held] = await conn.query(
+      `SELECT 1 FROM facade_records r JOIN facade_record_payloads p ON p.id=r.id
+       WHERE r.peer=? AND r.direction='in' AND r.source=? AND r.incarnation=?
+       AND r.operation_id=? AND json_extract(p.result_json,'$.disposition')='terminal'
+       AND json_extract(p.result_json,'$.receipt.reason')='room-dropped'`,
+      [
+        peer,
+        stream.source,
+        stream.incarnation,
+        `${RESTORE_OPERATION_PREFIX}${stream.stream}:${parent}`,
+      ],
+    );
+    if (held) throw new RetainedRoomDropped();
+  }
+}
 
 function manifestOf(raw: unknown): ReplicaRoom {
   const value = object(raw);
@@ -239,6 +328,7 @@ export class RoomReplicas {
     private readonly pairings: Pairings,
     private readonly self: string,
     private readonly keys: KeyResolver,
+    private readonly archiveConfig?: () => StoreConfig,
   ) {}
 
   async scopes(incarnation?: string) {
@@ -283,6 +373,12 @@ export class RoomReplicas {
     const peer = connection ? connection.context.node : 'home';
     const record = await journal.next(peer, stream);
     if (!record) return false;
+    if (
+      pairing && record.type === RETAINED_ROOM_CAPABILITY.type &&
+      record.version === RETAINED_ROOM_CAPABILITY.version
+    ) {
+      return await this.applyRetained(journal, stream, record, pairing, peer);
+    }
     if (
       record.type !== 'room-replica' ||
       (record.version !== 1 && record.version !== 2) ||
@@ -373,6 +469,155 @@ export class RoomReplicas {
           attempt,
         });
         return outcome && 'result' in outcome ? outcome : undefined;
+      },
+    });
+  }
+
+  private async applyRetained(
+    journal: Journal,
+    stream: Stream,
+    record: LinkRecord,
+    pairing: string,
+    peer: string,
+  ): Promise<boolean> {
+    const { store, keys, self, pairings, archiveConfig } = this;
+    const db = await store.server();
+    const scope = stream.stream;
+    if (!scope.startsWith('room:!')) {
+      throw new LinkError(
+        'LINK_BAD_RECORD',
+        'retained room stream differs',
+        400,
+      );
+    }
+    const roomId = scope.slice('room:'.length);
+    return await applyExactRoomScope({
+      db,
+      pairings,
+      self,
+      journal,
+      stream,
+      record,
+      peer,
+      roomId,
+      scope,
+      pairing,
+      after: null,
+      cut: null,
+      withLifecycle: function withRetainedRoomLifecycle(operation) {
+        return withProjectionLock(store, operation);
+      },
+      readOwner: function readRetainedRoomApplication(attempt) {
+        return readRoomReplicaApplication(store, roomId, attempt);
+      },
+      projectOwner: function projectRetainedRoomApplication(receipt) {
+        return projectRoomReplica(store, self, receipt.projection);
+      },
+      async applyOwner(admission, attempt) {
+        try {
+          const manifest = retainedRoomOf(record, roomId);
+          const retired = await db.tx(function readRetiredKey(conn) {
+            return pairings.retiredReplayKey(
+              conn,
+              manifest.retired,
+              manifest.oldBinding,
+              pairing,
+            );
+          });
+          const pub = await importPublicKeyFromRaw(
+            matrixBase64(retired.publicKey, 32),
+          );
+          const original = productionKeyResolver({
+            getVerifyKey: function getRetiredKey() {
+              return Promise.resolve(pub);
+            },
+          });
+          const outcome = await importReplicaRoom(store, {
+            ...manifest,
+            retiredKey: retired.keyId,
+            retiredAt: retired.retiredAt,
+            delivery: archiveConfig && {
+              origin: self,
+              retired: manifest.retired,
+              roomVersion: manifest.roomVersion,
+              destinations: function readRetainedDestinations(event) {
+                return readBoundPduDelivery(
+                  archiveConfig(),
+                  store,
+                  pairing,
+                  self,
+                  manifest,
+                  event,
+                );
+              },
+            },
+            async authorize(senders) {
+              return await db.tx(async function authorizeRetainedRoom(conn) {
+                conn.admit(admission.nativeCheck);
+                await admission.assertSelected(conn);
+                for (const sender of new Set(senders)) {
+                  const [selected] = await conn.query(
+                    'SELECT 1 FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+                    [peer, pairing, 'auth:' + sender],
+                  );
+                  requireSelectionReady(
+                    !!selected,
+                    'retained room awaits selected account participation',
+                  );
+                }
+                const dropped = await roomProjectionRetired(conn, roomId);
+                if (dropped) {
+                  await requireRetainedRoomParents(
+                    conn,
+                    peer,
+                    stream,
+                    manifest.events,
+                  );
+                }
+                return dropped;
+              });
+            },
+          }, {
+            self,
+            keys: {
+              async verifyEventSignature(args) {
+                if (args.server !== self || args.keyId !== retired.keyId) {
+                  return await keys.verifyEventSignature(args);
+                }
+                return args.minValidUntilMs <= retired.retiredAt &&
+                  await original.verifyEventSignature(args);
+              },
+            },
+            admit: admission.nativeCheck,
+            attempt,
+          });
+          return outcome && 'result' in outcome ? outcome : undefined;
+        } catch (error) {
+          if (error instanceof RetainedRoomDropped) {
+            return {
+              refusal: {
+                disposition: 'terminal',
+                receipt: { roomId, reason: error.message },
+              },
+            };
+          }
+          if (
+            error instanceof SyntaxError ||
+            error instanceof MatrixError &&
+              (error.status === 400 || error.status === 403) ||
+            error instanceof LinkError &&
+              (error.code === 'LINK_BAD_RECORD' ||
+                error.code === 'LINK_ENROLLMENT_REFUSED')
+          ) {
+            return {
+              refusal: {
+                disposition: 'refused',
+                receipt: { roomId, reason: error.message },
+              },
+            };
+          }
+          throw error;
+        }
       },
     });
   }

@@ -5,6 +5,11 @@ import { stringify } from '@std/toml';
 import { envNameOf, type LoadedConfig, loadedConfig } from '#engine/config.ts';
 import type { Store } from '#engine/store/index.ts';
 import {
+  archiveBlobName,
+  restoreArchiveRoot,
+  stageArchiveBlob,
+} from '#engine/store/restore-archive.ts';
+import {
   copyPrivate,
   copyPrivateFile,
   removeOwned,
@@ -59,7 +64,9 @@ export async function createBackup(
   const mediaRoot = resolve(settings.config.media.root);
   await ordinaryAncestors(mediaRoot);
   if (
-    overlaps(destination, store.directory) || overlaps(destination, mediaRoot)
+    overlaps(destination, store.directory) ||
+    overlaps(destination, mediaRoot) ||
+    overlaps(destination, restoreArchiveRoot(store.directory))
   ) {
     throw new Error('backup destination overlaps live data');
   }
@@ -104,6 +111,17 @@ export async function createBackup(
     }
     // No empty directories survive the exact manifest inventory.
     if (!media.length) await Deno.remove(join(stage, 'media'));
+    const archive = new Set<string>();
+    if (inventory.archive.length) {
+      const root = await rootDirectory(restoreArchiveRoot(store.directory));
+      await Deno.mkdir(join(stage, 'archive'), { mode: 0o700 });
+      for (const file of inventory.archive) {
+        const digest = archiveBlobName(file.sha256);
+        const path = 'archive/' + digest;
+        await stageArchiveBlob(join(root, digest), join(stage, path), file);
+        archive.add(path);
+      }
+    }
     const manifest: Manifest = {
       format: 1,
       backupId: crypto.randomUUID(),
@@ -117,6 +135,7 @@ export async function createBackup(
       tenants: inventory.tenants,
       databases: inventory.databases,
       media,
+      ...(archive.size ? { archive: [...archive].sort() } : {}),
       deployment: deployment.files,
       configuration: {
         overlay: deployment.overlay,
@@ -138,6 +157,7 @@ export async function createBackup(
         p,
       ) => p.path),
     );
+    for (const path of archive) paths.add(path);
     for (const path of paths) {
       let payload: Payload = await describePayload(stage, path);
       if (cipher !== null) {

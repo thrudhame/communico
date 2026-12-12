@@ -33,6 +33,7 @@ export type Manifest = {
     heads: Record<string, number>;
   }[];
   media: { tenant: string; id: string; path: string }[];
+  archive?: string[];
   deployment: { node: string; source: string; path: string }[];
   configuration: {
     overlay: string | null;
@@ -100,7 +101,7 @@ export function payloadPath(value: unknown, encrypted = false): string {
   const path = relative(value);
   const plain = encrypted && path.endsWith('.gpg') ? path.slice(0, -4) : path;
   if (
-    !/^(?:store\/(?:server|(?:rooms|tenants)\/[a-f0-9]{32})\/data\.db|media\/[A-Za-z0-9_-]+|deployment\/[A-Za-z0-9_.-]+)$/
+    !/^(?:store\/(?:server|(?:rooms|tenants)\/[a-f0-9]{32})\/data\.db|media\/[A-Za-z0-9_-]+|deployment\/[A-Za-z0-9_.-]+|archive\/[a-f0-9]{64})$/
       .test(plain)
   ) fail('unsupported payload path');
   return path;
@@ -123,6 +124,7 @@ function timestamp(value: unknown): string {
 }
 
 export function decodeManifest(value: unknown): Manifest {
+  const hasArchive = Object.hasOwn(object(value), 'archive');
   const row = shape(value, [
     'format',
     'backupId',
@@ -140,6 +142,7 @@ export function decodeManifest(value: unknown): Manifest {
     'configuration',
     'exclusions',
     'payloads',
+    ...(hasArchive ? ['archive'] : []),
   ]);
   if (row.format !== 1) fail('unsupported format');
   if (
@@ -281,9 +284,26 @@ export function decodeManifest(value: unknown): Manifest {
   });
   unique(payloads.map((file) => file.path), 'payload path');
   unique(payloads.map((file) => file.stored.path), 'stored path');
+  const archive = hasArchive
+    ? array(row.archive, (value) => {
+      const path = payloadPath(value);
+      if (!path.startsWith('archive/')) fail('invalid restore archive payload');
+      return path;
+    })
+    : [];
+  unique(archive, 'restore archive payload');
+  const archivePaths = new Set(archive);
+  if (
+    payloads.some((file) =>
+      archivePaths.has(file.path) && file.path !== `archive/${file.sha256}`
+    )
+  ) {
+    fail('restore archive payload digest changed');
+  }
   const expected = new Set(
     [...databases, ...media, ...deployment].map((file) => file.path),
   );
+  for (const path of archive) expected.add(path);
   if (
     payloads.length !== expected.size ||
     payloads.some((file) => !expected.has(file.path))
@@ -309,6 +329,7 @@ export function decodeManifest(value: unknown): Manifest {
     tenants,
     databases,
     media,
+    ...(hasArchive ? { archive } : {}),
     deployment,
     configuration: { overlay, sources, externalSecrets },
     exclusions,

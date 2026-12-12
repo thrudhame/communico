@@ -29,6 +29,10 @@ CREATE TABLE authority_devices(localpart TEXT NOT NULL,device_id TEXT NOT NULL,i
 CREATE TABLE session_authority(hash TEXT PRIMARY KEY NOT NULL,node TEXT NOT NULL,incarnation TEXT NOT NULL,localpart TEXT NOT NULL,device_id TEXT,device_incarnation TEXT,barriers TEXT NOT NULL,refresh INTEGER NOT NULL,access_hash TEXT,next_hash TEXT,revision INTEGER NOT NULL);
 `;
 
+export const AUTHORITY_CREATION_EVIDENCE_SQL = `
+CREATE TABLE authority_creation_evidence(id TEXT PRIMARY KEY NOT NULL,payload TEXT NOT NULL);
+`;
+
 export type AuthorityIdentity = {
   node: string;
   incarnation: string;
@@ -76,7 +80,7 @@ function invalid(soft = false): never {
   });
 }
 export async function tenantAuthority(
-  conn: Conn,
+  conn: Pick<Conn, 'query'>,
 ): Promise<AuthorityIdentity | null> {
   const [row] = await conn.query(
     'SELECT * FROM tenant_authority WHERE singleton=1',
@@ -230,7 +234,7 @@ async function append(
 }
 
 export async function registryDevice(
-  conn: Conn,
+  conn: Pick<Conn, 'query'>,
   localpart: string,
   deviceId: string,
 ): Promise<AuthorityFact | null> {
@@ -560,7 +564,11 @@ export async function captureSessionAuthority(
 ): Promise<{ facts: AuthorityFact[]; sessions: SessionFact[] }> {
   return {
     facts: (await conn.query(
-      'SELECT payload FROM authority_facts WHERE localpart=? ORDER BY node,incarnation,seq',
+      `SELECT f.payload FROM authority_facts f WHERE f.localpart=? AND NOT (
+        f.kind='delete' AND EXISTS (
+          SELECT 1 FROM authority_creation_evidence e WHERE e.id=json_extract(f.payload,'$.target')
+        )
+      ) ORDER BY f.node,f.incarnation,f.seq`,
       [localpart],
     )).map((row) => JSON.parse(String(row.payload))),
     sessions: (await conn.query(
@@ -586,6 +594,48 @@ export async function captureSessionAuthority(
 
 function collision(): never {
   throw new MatrixError(409, 'M_UNKNOWN', 'authority fact collision');
+}
+
+async function historicalCreation(conn: Conn, id: string) {
+  const [held] = await conn.query(
+    'SELECT payload FROM authority_creation_evidence WHERE id=?',
+    [id],
+  );
+  return held ? String(held.payload) : undefined;
+}
+
+/** Store verified missing deletion closure without making it an authority
+ * candidate. Keep it separate from the compatible v1 current authority cut. */
+export async function retainArchivedDeletionCreation(
+  conn: Conn,
+  deletion: AuthorityFact,
+  creation: AuthorityFact,
+): Promise<boolean> {
+  validateSessionAuthority(deletion.localpart, {
+    facts: [creation, deletion],
+    sessions: [],
+  }, { complete: true });
+  if (
+    deletion.kind !== 'delete' || creation.kind !== 'device' ||
+    deletion.target !== creation.id
+  ) return false;
+  const encoded = canonicalJson(creation);
+  const [live] = await conn.query(
+    'SELECT payload FROM authority_facts WHERE id=?',
+    [creation.id],
+  );
+  if (live) return live.payload === encoded;
+  if (
+    creation.node !== deletion.node ||
+    creation.incarnation !== deletion.incarnation
+  ) return false;
+  const held = await historicalCreation(conn, creation.id);
+  if (held !== undefined) return held === encoded;
+  await conn.execute('INSERT INTO authority_creation_evidence VALUES(?,?)', [
+    creation.id,
+    encoded,
+  ]);
+  return true;
 }
 
 /** Decode before either comparing or installing authority. Complete home cuts
@@ -777,8 +827,15 @@ export async function installSessionAuthority(
       if (old !== payload) collision();
       continue;
     }
+    const history = await historicalCreation(conn, fact.id);
+    if (history !== undefined) {
+      if (history !== payload) collision();
+      continue;
+    }
     changed = true;
-    publicChanged ||= fact.kind === 'device' || fact.kind === 'delete' ||
+    publicChanged ||= fact.kind === 'device' ||
+      (fact.kind === 'delete' &&
+        !await historicalCreation(conn, fact.target!)) ||
       fact.kind === 'deactivate';
     await conn.execute(
       'INSERT INTO authority_facts VALUES(?,?,?,?,?,?,?)',
@@ -888,10 +945,12 @@ export async function installSessionAuthority(
   for (const payload of facts.values()) {
     const deletion = JSON.parse(payload) as AuthorityFact;
     if (deletion.kind !== 'delete') continue;
-    const target = facts.get(deletion.target!);
+    const target = facts.get(deletion.target!) ??
+      await historicalCreation(conn, deletion.target!);
     if (
       !target ||
       (JSON.parse(target) as AuthorityFact).kind !== 'device' ||
+      (JSON.parse(target) as AuthorityFact).localpart !== localpart ||
       (JSON.parse(target) as AuthorityFact).deviceId !==
         deletion.deviceId
     ) collision();

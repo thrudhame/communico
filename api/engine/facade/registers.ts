@@ -2,6 +2,7 @@
 // imports and materialize the returned winner in this SAME owning transaction.
 // No row cloning, foreign stream positions, wall clocks or owner side effects.
 import { createHash } from 'node:crypto';
+import { canonicalJson } from '#engine/canonical.ts';
 import type { Conn } from '#engine/store/db.ts';
 
 export type RegisterSource = { source: string; incarnation: string };
@@ -148,6 +149,79 @@ export function registerOperationFromRow(
     payloadHash: String(row.payload_hash),
     payload: String(row.payload_json),
   };
+}
+
+/** A retained current value is not a native receipt. The original dot and the
+ * immutable contents must match; a stored mark may still owe projection. */
+export async function matchDomainFact(conn: Conn, fact: RegisterOperation) {
+  const rows = await conn.query(
+    'SELECT * FROM domain_operations WHERE operation_id=? OR (source=? AND incarnation=? AND stream=? AND sequence=?)',
+    [
+      fact.operationId,
+      fact.source,
+      fact.incarnation,
+      fact.stream,
+      fact.sequence,
+    ],
+  );
+  if (!rows.length) return 'absent';
+  if (
+    rows.length !== 1 ||
+    canonicalJson(registerOperationFromRow(rows[0])) !== canonicalJson(fact)
+  ) return 'collision';
+  if (fact.kind === 'receipt' && rows[0].applied !== 1) return 'pending';
+  return 'exact';
+}
+
+/** Read one exact authored operation from its captured owner. */
+export async function readArchivedRegisterOperation(
+  db: import('#engine/store/inspect.ts').CapturedQuery,
+  source: string,
+  incarnation: string,
+  operationId: string,
+  kind?: string,
+) {
+  const [row] = await db.query(
+    'SELECT * FROM domain_operations WHERE operation_id=? AND source=? AND incarnation=?',
+    [operationId, source, incarnation],
+  );
+  return row && (kind === undefined || row.kind === kind)
+    ? registerOperationFromRow(row)
+    : null;
+}
+
+/** Native operations, not register winners or imported projections. */
+export async function archivedRegisterFacts(
+  db: import('#engine/store/inspect.ts').CapturedQuery,
+  source: string,
+  incarnation: string,
+): Promise<import('#engine/facade/restore-log.ts').ArchiveFact[]> {
+  const result: import('#engine/facade/restore-log.ts').ArchiveFact[] = [];
+  let stream = '', sequence = 0;
+  for (;;) {
+    const rows = await db.query(
+      `SELECT * FROM domain_operations WHERE source=? AND incarnation=?
+       AND (stream>? OR (stream=? AND sequence>?)) ORDER BY stream,sequence LIMIT 256`,
+      [source, incarnation, stream, stream, sequence],
+    );
+    if (!rows.length) return result;
+    for (const row of rows) {
+      const op = registerOperationFromRow(row);
+      stream = op.stream;
+      sequence = op.sequence;
+      // Notification decisions are derived from original publications, not
+      // independent user admissions. Their delivery owner handles coverage.
+      if (op.kind === 'notification') continue;
+      result.push({
+        id: op.operationId,
+        family: op.kind === 'membership' ? 'membership' : 'domain',
+        resource: op.stream,
+        key: ['domain-operation', op.operationId],
+        bytes: canonicalJson(op),
+        dependencies: op.context.map((dot) => identity(dot, op.stream)),
+      });
+    }
+  }
 }
 
 export async function registerOperations(

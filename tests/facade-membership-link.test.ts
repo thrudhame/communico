@@ -2,6 +2,9 @@ import { assert, assertEquals, assertRejects } from '@std/assert';
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
+import { UpstreamError } from '#engine/net/upstream-error.ts';
+import { EventSignatureError } from '#engine/room/verify.ts';
 import { renderPrejoinDeparture } from '#engine/client/render.ts';
 import {
   AccountSnapshots,
@@ -26,7 +29,9 @@ import {
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
   LinkError,
+  RETAINED_MEMBERSHIP_CAPABILITY,
 } from '#engine/facade/protocol.ts';
+import { RESTORE_OPERATION_PREFIX } from '#engine/facade/restore-log.ts';
 import { bindRole } from '#engine/facade/role.ts';
 import { recordHash } from '#engine/facade/protocol.ts';
 import {
@@ -787,6 +792,188 @@ async function incoming(
       : f.hs.export('alice', f.bundle.id));
   return { record, state, keys: fakeKeyResolver(remote), operation };
 }
+
+async function retainedSignatureFixture(
+  f: Awaited<ReturnType<typeof fixture>>,
+) {
+  const { record, state, operation } = await incoming(f);
+  const remote = await testRemoteServer(state.origin);
+  let available = true;
+  const keys = productionKeyResolver({
+    getVerifyKey: function membershipKey() {
+      if (available) return Promise.resolve(remote.kp.publicKey);
+      return Promise.reject(
+        new UpstreamError('transport', {
+          phase: 'key-fetch',
+          reason: 'membership verification key temporarily unavailable',
+        }),
+      );
+    },
+  });
+  const server = await f.home.server();
+  const supported = [...LINK_SUPPORTED, RETAINED_MEMBERSHIP_CAPABILITY];
+  const journal = new Journal(server, supported);
+  const outgoing = new Journal(await f.edge.server(), supported);
+  const archive = new Map<string, string>();
+  const claim = { archive: 'archive', retired: 'old', oldBinding: 'binding' };
+  f.hp.retiredReplayKey = function boundRetiredKey() {
+    return Promise.resolve({
+      keyId: f.node.signer().keyId,
+      publicKey: f.node.publicKey,
+      retiredAt: 0,
+    });
+  };
+  async function placeRetainedMembership(valid: boolean) {
+    const event = JSON.parse(state.eventJson);
+    if (!valid) event.signatures[remote.name][remote.keyId] = 'A'.repeat(86);
+    const payload = canonicalJson({
+      ...state,
+      eventJson: canonicalJson(event),
+    });
+    const sequence = archive.size + 1;
+    const id = canonicalJson(['old', 'retired', record.stream, sequence]);
+    const bytes = canonicalJson({
+      ...operation,
+      source: 'old',
+      incarnation: 'retired',
+      sequence,
+      operationId: id,
+      payload,
+      payloadHash: createHash('sha256').update(payload).digest('hex'),
+    });
+    archive.set(id, bytes);
+    // Keep the replay carrier separate from the ordinary export in incoming().
+    return await outgoing.append('retained-fixture', {
+      source: record.source,
+      incarnation: record.incarnation,
+      stream: record.stream,
+      type: 'membership-operation',
+      version: 2,
+      operationId: RESTORE_OPERATION_PREFIX + id,
+      payload: {
+        kind: 'retained-lifecycle',
+        bytes,
+        claim,
+        restore: {
+          id,
+          digest: createHash('sha256').update(bytes).digest('hex'),
+        },
+      },
+    });
+  }
+  function applyRetainedSignature() {
+    return f.hs.apply(
+      journal,
+      record,
+      keys,
+      f.bundle.id,
+      function readBoundMembership(bound, kind, id) {
+        assertEquals(bound, claim);
+        assertEquals(kind, 'retained-lifecycle');
+        const bytes = archive.get(id);
+        return Promise.resolve(bytes ? { stream: record.stream, bytes } : null);
+      },
+    );
+  }
+  return {
+    placeRetainedMembership,
+    journal,
+    server,
+    applyRetainedSignature,
+    setKeyAvailable(value: boolean) {
+      available = value;
+    },
+  };
+}
+
+Deno.test('retained membership signature: invalid evidence is refused before the next record applies', async function refuseBadRetainedSignature() {
+  const f = await fixture();
+  try {
+    const r = await retainedSignatureFixture(f);
+    const invalid = await r.placeRetainedMembership(false);
+    const valid = await r.placeRetainedMembership(true);
+    await r.journal.receive(invalid.source, [invalid, valid]);
+    assert(await r.applyRetainedSignature());
+    assertEquals(
+      await r.journal.result(invalid.source, 'in', invalid, invalid),
+      {
+        result: {
+          disposition: 'refused',
+          receipt: {
+            reason:
+              'upstream validation: M_UNAUTHORIZED: PDU signature missing or invalid',
+          },
+        },
+      },
+    );
+    assertEquals(
+      await r.server.query('SELECT event_id FROM prejoin_memberships'),
+      [],
+    );
+    assertEquals(
+      (await r.journal.heads(invalid.source, 'in', invalid)).applied.sequence,
+      invalid.sequence,
+    );
+    assert(await r.applyRetainedSignature());
+    assertEquals(
+      (await r.journal.heads(valid.source, 'in', valid)).applied.sequence,
+      valid.sequence,
+    );
+    assertEquals(
+      (await r.server.query('SELECT event_id FROM prejoin_memberships')).length,
+      1,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('retained membership signature: unavailable key leaves the same record pending until retry', async function retryUnavailableRetainedSignature() {
+  const f = await fixture();
+  try {
+    const r = await retainedSignatureFixture(f);
+    const valid = await r.placeRetainedMembership(true);
+    await r.journal.receive(valid.source, [valid]);
+    r.setKeyAvailable(false);
+    const error = await assertRejects(
+      () => r.applyRetainedSignature(),
+      EventSignatureError,
+    );
+    assertEquals(error.outcome, 'key-unavailable');
+    assertEquals(
+      await r.journal.result(valid.source, 'in', valid, valid),
+      null,
+    );
+    assertEquals(
+      (await r.journal.heads(valid.source, 'in', valid)).applied.sequence,
+      0,
+    );
+    assertEquals(
+      await r.server.query('SELECT event_id FROM prejoin_memberships'),
+      [],
+    );
+    r.setKeyAvailable(true);
+    assert(await r.applyRetainedSignature());
+    assertEquals(
+      (await r.journal.heads(valid.source, 'in', valid)).applied.sequence,
+      valid.sequence,
+    );
+    assertEquals(await r.journal.result(valid.source, 'in', valid, valid), {
+      result: {
+        disposition: 'applied',
+        receipt: {
+          operationId: canonicalJson(['old', 'retired', valid.stream, 1]),
+        },
+      },
+    });
+    assertEquals(
+      (await r.server.query('SELECT event_id FROM prejoin_memberships')).length,
+      1,
+    );
+  } finally {
+    await f.close();
+  }
+});
 
 async function directoryFixture(f: Awaited<ReturnType<typeof fixture>>) {
   // Directory inventory includes both accounts; selection must precede either

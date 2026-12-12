@@ -63,6 +63,96 @@ CREATE TABLE media_backing(
 );
 `;
 
+export const RETAINED_MEDIA_SQL = `
+CREATE TABLE media_retained_results(
+  pairing TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  result TEXT NOT NULL,
+  PRIMARY KEY(pairing, fingerprint)
+);
+CREATE TABLE media_home_reservations(
+  media_id TEXT PRIMARY KEY NOT NULL REFERENCES media(media_id)
+);
+`;
+
+export async function retainedMediaResult(
+  conn: Conn,
+  pairing: string,
+  mark: string,
+) {
+  const [row] = await conn.query(
+    'SELECT result FROM media_retained_results WHERE pairing=? AND fingerprint=?',
+    [pairing, mark],
+  );
+  return row ? String(row.result) : null;
+}
+
+export async function recordRetainedMediaResult(
+  conn: Conn,
+  pairing: string,
+  mark: string,
+  result: string,
+  prior: string | null,
+) {
+  if (prior !== null) {
+    await conn.execute(
+      'UPDATE media_retained_results SET result=? WHERE pairing=? AND fingerprint=? AND result=?',
+      [result, pairing, mark, prior],
+    );
+    return;
+  }
+  await conn.execute(
+    'INSERT INTO media_retained_results(pairing,fingerprint,result) VALUES(?,?,?)',
+    [pairing, mark, result],
+  );
+}
+
+export async function isHomeMediaReservation(conn: Conn, id: string) {
+  const [row] = await conn.query(
+    'SELECT 1 FROM media_home_reservations WHERE media_id=?',
+    [id],
+  );
+  return !!row;
+}
+
+export function sameMediaReservation(
+  row: MediaRow,
+  id: string,
+  owner: string,
+  created: number,
+) {
+  return row.media_id === id && row.localpart === owner &&
+    row.created_ms === created;
+}
+
+/** Only the facade owning the original namespace can finish a restored pending
+ * MXC. Home keeps its metadata, but accepts the body via verified media copy. */
+export async function retainMediaReservation(
+  conn: Conn,
+  id: string,
+  owner: string,
+  created: number,
+  atHome: boolean,
+) {
+  const row = await mediaById(conn, id);
+  if (row) {
+    return sameMediaReservation(row, id, owner, created)
+      ? 'known'
+      : 'collision';
+  }
+  await conn.execute(
+    "INSERT INTO media(media_id,localpart,state,created_ms) VALUES(?,?,'pending',?)",
+    [id, owner, created],
+  );
+  if (atHome) {
+    await conn.execute(
+      'INSERT INTO media_home_reservations(media_id) VALUES(?)',
+      [id],
+    );
+  }
+  return 'applied';
+}
+
 export async function wantedMedia(conn: Conn, id: string) {
   const [row] = await conn.query(
     'SELECT * FROM media_wants WHERE media_id = ?',
@@ -268,7 +358,28 @@ export async function finishMediaCopy(
   row: MediaRow,
   sha256: string,
 ) {
-  await insertCopiedMedia(conn, row);
+  const current = await mediaById(conn, row.media_id);
+  if (
+    current?.state === 'pending' &&
+    sameMediaReservation(
+      current,
+      row.media_id,
+      row.localpart,
+      row.created_ms,
+    ) &&
+    await isHomeMediaReservation(conn, row.media_id)
+  ) {
+    await conn.execute(
+      "UPDATE media SET state='uploaded',content_type=?,filename=?,size_bytes=?,uploaded_ms=? WHERE media_id=?",
+      [
+        row.content_type,
+        row.filename,
+        row.size_bytes,
+        row.uploaded_ms,
+        row.media_id,
+      ],
+    );
+  } else await insertCopiedMedia(conn, row);
   await conn.execute(
     'UPDATE media_home_copies SET complete = 1, staged_bytes = ?, prefix_sha256 = ? WHERE media_id = ?',
     [row.size_bytes, sha256, row.media_id],

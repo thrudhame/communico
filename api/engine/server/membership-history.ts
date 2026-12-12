@@ -163,6 +163,12 @@ export function checkedMembershipOperation(
   return operation;
 }
 
+export class MembershipOperationDivergence extends Error {
+  constructor() {
+    super('membership operation divergence');
+  }
+}
+
 /** Admit only already-authenticated facts. Retention is not application and
  * never allocates receiver publication, source counters, frontiers or jobs. */
 export async function retainMembershipOperation(
@@ -194,7 +200,7 @@ export async function retainMembershipOperation(
       payload: prior.payload_json,
     };
     if (canonicalJson(retained) !== canonicalJson(operation)) {
-      throw new Error('membership operation divergence');
+      throw new MembershipOperationDivergence();
     }
     return false;
   }

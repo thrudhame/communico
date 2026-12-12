@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
+import type { CapturedQuery } from '#engine/store/inspect.ts';
+import type { Row } from '#engine/store/ffi.ts';
 import type { OwnerControl } from '#engine/facade/ownership.ts';
 import { tenantAuthority } from '#engine/tenant/session-authority.ts';
 import { KeyHistoryProof } from '#engine/tenant/key-bootstrap.ts';
@@ -119,22 +121,27 @@ export async function captureDevicePublications(
   return (await conn.query(
     'SELECT operation_id,source,incarnation,wire_json FROM device_stream_publications WHERE localpart=? ORDER BY operation_id',
     [localpart],
-  )).map((row) => {
-    const body = {
-      version: 1 as const,
-      operationId: String(row.operation_id),
-      source: String(row.source),
-      incarnation: String(row.incarnation),
-      localpart,
-      wire: deviceWireOf(JSON.parse(String(row.wire_json))),
-    };
-    return {
-      ...body,
-      payloadHash: createHash('sha256').update(canonicalJson(body)).digest(
-        'hex',
-      ),
-    };
-  });
+  )).map((row) => devicePublication(localpart, row));
+}
+
+export function devicePublication(
+  localpart: string,
+  row: Row,
+): DevicePublication {
+  const body = {
+    version: 1 as const,
+    operationId: String(row.operation_id),
+    source: String(row.source),
+    incarnation: String(row.incarnation),
+    localpart,
+    wire: deviceWireOf(JSON.parse(String(row.wire_json))),
+  };
+  return {
+    ...body,
+    payloadHash: createHash('sha256').update(canonicalJson(body)).digest(
+      'hex',
+    ),
+  };
 }
 
 export async function importDevicePublication(
@@ -154,7 +161,9 @@ export async function importDevicePublication(
   const body = {
     version: 1 as const,
     operationId: operation.operationId,
-    ...expected,
+    source: expected.source,
+    incarnation: expected.incarnation,
+    localpart: expected.localpart,
     wire: deviceWireOf(operation.wire),
   };
   if (
@@ -188,6 +197,94 @@ CREATE TABLE device_stream_baselines(localpart TEXT PRIMARY KEY NOT NULL,floor I
 export const DEVICE_CHECKPOINT_SQL = `
 CREATE TABLE device_stream_checkpoints(localpart TEXT NOT NULL,stream_id INTEGER NOT NULL,frontier_json TEXT NOT NULL,snapshot_json TEXT NOT NULL,PRIMARY KEY(localpart,stream_id));
 `;
+
+export const RETAINED_DEVICE_WIRE_SQL = `
+CREATE TABLE retained_device_deltas(localpart TEXT NOT NULL,stream_id INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(localpart,stream_id),FOREIGN KEY(localpart,stream_id) REFERENCES device_stream_publications(localpart,stream_id));
+`;
+
+type FrozenDeviceBody = { kind: 'delta' | 'checkpoint'; bytes: string };
+
+/** Look up original source bytes, not a render of the current key view. A
+ * linked publication is allowed to have a frontier edge but no body. */
+export async function readFrozenDeviceBody(
+  db: CapturedQuery,
+  operation: DevicePublication,
+): Promise<FrozenDeviceBody | null> {
+  const { localpart, operationId, source, incarnation, wire } = operation;
+  if (
+    operationId ===
+      canonicalJson([
+        'device-checkpoint',
+        source,
+        incarnation,
+        localpart,
+        wire.streamId,
+      ])
+  ) {
+    const [row] = await db.query(
+      'SELECT snapshot_json,frontier_json FROM device_stream_checkpoints WHERE localpart=? AND stream_id=?',
+      [localpart, wire.streamId],
+    );
+    if (!row) return null;
+    if (
+      row.frontier_json !== canonicalJson(wire.prevIds) ||
+      JSON.parse(String(row.snapshot_json)).stream_id !== wire.streamId
+    ) collision();
+    return { kind: 'checkpoint', bytes: String(row.snapshot_json) };
+  }
+  const [delta] = await db.query(
+    "SELECT pos,payload FROM e2ee_changes WHERE localpart=? AND json_extract(payload,'$.wire.streamId')=?",
+    [localpart, wire.streamId],
+  );
+  if (delta) {
+    const payload = JSON.parse(String(delta.payload));
+    const original = payload.operation?.operationId ??
+      canonicalJson([source, incarnation, 'device-publication', delta.pos]);
+    if (
+      original !== operationId ||
+      canonicalJson(payload.wire) !== canonicalJson(wire)
+    ) collision();
+  }
+  const [retained] = await db.query(
+    'SELECT payload FROM retained_device_deltas WHERE localpart=? AND stream_id=?',
+    [localpart, wire.streamId],
+  );
+  if (delta && retained && delta.payload !== retained.payload) collision();
+  const row = delta ?? retained;
+  return row ? { kind: 'delta', bytes: String(row.payload) } : null;
+}
+
+/** Keep exact historical bytes without writing a new source cursor or sending
+ * a new EDU. Destination-specific obligations belong to egress custody. */
+export async function importFrozenDevicePublication(
+  conn: Conn,
+  operation: DevicePublication,
+  body: FrozenDeviceBody,
+  proof: KeyHistoryProof,
+): Promise<boolean> {
+  const prior = await readFrozenDeviceBody(conn, operation);
+  if (prior && canonicalJson(prior) !== canonicalJson(body)) collision();
+  await importDevicePublication(conn, operation, operation, proof);
+  if (prior) return false;
+  if (body.kind === 'checkpoint') {
+    await conn.execute(
+      'INSERT INTO device_stream_checkpoints VALUES(?,?,?,?)',
+      [
+        operation.localpart,
+        operation.wire.streamId,
+        canonicalJson(operation.wire.prevIds),
+        body.bytes,
+      ],
+    );
+  } else {
+    await conn.execute('INSERT INTO retained_device_deltas VALUES(?,?,?)', [
+      operation.localpart,
+      operation.wire.streamId,
+      body.bytes,
+    ]);
+  }
+  return true;
+}
 
 /** Name a complete public view, not the numeric maximum of independent deltas.
  * The caller renders on this same owner connection. Checkpoint allocation,

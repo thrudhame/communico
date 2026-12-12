@@ -36,6 +36,10 @@ import {
   insertPublicationRows,
 } from './publication-rows.ts';
 import { finishRoomRemoval, type Removal } from '#engine/server/removal.ts';
+import {
+  type RetainedPduDelivery,
+  uncoveredPduDestinations,
+} from './restore-pdu-coverage.ts';
 import { withRoomLock } from '#engine/room/lock.ts';
 import { reconcileDeviceRoom } from '#engine/server/e2ee.ts';
 import { reconcileTyping } from '#engine/typing.ts';
@@ -895,7 +899,9 @@ async function applyIndependentPublications(
       item.kind !== 'event' || !isLive(item.payload) ||
       item.payload.grounding !== 'grounded' || item.publication !== null ||
       item.relation !== null || item.push === null || item.prevs === null ||
-      ready.slice(1).some((i) => i.kind !== 'delivery')
+      ready.slice(1).some((i) =>
+        i.kind !== 'delivery' || i.retained !== undefined
+      )
     ) return false;
     units.push({ work, ready, item });
   }
@@ -1199,7 +1205,11 @@ type Prepared =
       toId: string | null;
     }
     | { kind: 'redaction'; target: string }
-    | { kind: 'delivery'; destinations: string[] }
+    | {
+      kind: 'delivery';
+      destinations: string[];
+      retained?: RetainedPduDelivery;
+    }
     | { kind: 'signature' }
     // Retained evidence of a join that is no longer current is inert.
     | { kind: 'local-participation'; user: string; current: boolean }
@@ -1508,7 +1518,10 @@ async function prepare(
           break;
         }
         case 'delivery': {
-          const data = JSON.parse(change.data) as { destinations?: unknown };
+          const data = JSON.parse(change.data) as {
+            destinations?: unknown;
+            retained?: RetainedPduDelivery;
+          };
           if (!Array.isArray(data.destinations)) {
             throw new Error(
               `malformed delivery change at pos ${change.pos}: ${change.data}`,
@@ -1518,6 +1531,7 @@ async function prepare(
             change,
             kind: 'delivery',
             destinations: data.destinations.map((d) => String(d)),
+            retained: data.retained,
           });
           break;
         }
@@ -1871,7 +1885,16 @@ async function apply(
       return;
     }
     case 'delivery': {
-      for (const destination of item.destinations) {
+      const destinations = item.retained
+        ? await uncoveredPduDestinations(
+          tx,
+          roomId,
+          change.event!,
+          item.destinations,
+          item.retained,
+        )
+        : item.destinations;
+      for (const destination of destinations) {
         await tx.execute(
           `INSERT INTO outbox(room, pos, destination, event, state, attempts, next_attempt_ms, added_ms)
            VALUES(?,?,?,?,'pending',0,0,?) ON CONFLICT DO NOTHING`,

@@ -5,14 +5,16 @@ import { domainOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import type { Store } from '#engine/store/index.ts';
+import { getRulebook } from '#engine/rulebook/index.ts';
 import { assertAcl } from './acl.ts';
-import { roomCreateId, roomVersionOf } from './build.ts';
+import { roomCreateId, roomVersionOf, ungroundedPrevs } from './build.ts';
 import type { CompletionCut } from './completion.ts';
 import type { Fetcher, KeyResolver } from './deps.ts';
-import { backfill } from './history.ts';
+import { backfill, recoverSuppliedHistory } from './history.ts';
 import { completeCapturedRoomCut } from './hooks.ts';
 import { afterRoomCommit, ingestInTx } from './ingest.ts';
-import { openRoom } from './index.ts';
+import { openRoom, type RoomTx } from './index.ts';
+import type { RetainedPduDelivery } from '#engine/server/restore-pdu-coverage.ts';
 import { withRoomLock } from './lock.ts';
 import { importReplicaBoundary, importReplicaGenesis } from './replica.ts';
 import {
@@ -49,6 +51,31 @@ type RoomReplicaInput = {
   attempt?: RoomReplicaAttempt;
 };
 
+export class RetainedRoomDropped extends Error {
+  constructor() {
+    super('room-dropped');
+  }
+}
+
+export type RetainedRoomInput = {
+  roomId: string;
+  roomVersion: string;
+  createId: string;
+  events: readonly Pdu[];
+  evidence: readonly Pdu[];
+  retiredKey: string;
+  retiredAt: number;
+  delivery?: RetainedPduDelivery & {
+    destinations(event: string): Promise<string[]>;
+  };
+  authorize(senders: readonly string[]): Promise<boolean>;
+};
+
+export function importReplicaRoom(
+  store: Store,
+  retained: RetainedRoomInput,
+  input: RoomReplicaInput,
+): Promise<RoomReplicaTerminal | undefined>;
 export function importReplicaRoom(
   store: Store,
   manifest: ReplicaRoom,
@@ -61,10 +88,14 @@ export function importReplicaRoom(
 ): Promise<CompletionCut | RoomReplicaTerminal | undefined>;
 export async function importReplicaRoom(
   store: Store,
-  manifest: ReplicaRoom,
+  manifest: ReplicaRoom | RetainedRoomInput,
   input: RoomReplicaInput,
 ): Promise<CompletionCut | RoomReplicaTerminal | undefined> {
   try {
+    if ('retiredKey' in manifest) {
+      await importRetainedRoom(store, manifest, input);
+      return;
+    }
     return await importRoomManifest(store, manifest, input);
   } catch (error) {
     if (error instanceof SettledRoomReplica) return error.terminal;
@@ -75,6 +106,252 @@ export async function importReplicaRoom(
     if (terminal) return terminal;
     throw error;
   }
+}
+
+async function importRetainedRoom(
+  store: Store,
+  retained: RetainedRoomInput,
+  input: RoomReplicaInput,
+): Promise<void> {
+  const { roomId, roomVersion, createId } = retained;
+  const attempt = input.attempt;
+  if (!attempt) throw new Error('E_RETAINED_ROOM_ATTEMPT_MISSING');
+  const { enforceKeyValidity } = getRulebook(roomVersion).spec;
+  const entries = await prepareReceiptPack(
+    retained.events,
+    async function prepareRetainedEvent(raw) {
+      const rawId = raw.event_id;
+      if (enforceKeyValidity && raw.origin_server_ts > retained.retiredAt) {
+        throw new MatrixError(
+          403,
+          'M_FORBIDDEN',
+          'retained event exceeds original key validity',
+        );
+      }
+      const prepared = await prepareEventSignatures(
+        raw,
+        roomVersion,
+        input.keys,
+        { roomId },
+      );
+      if (
+        rawId !== prepared.eventId ||
+        domainOf(prepared.pdu.sender) !== input.self ||
+        !prepared.evidence.signatures[input.self]?.[retained.retiredKey]
+      ) {
+        throw new MatrixError(
+          403,
+          'M_FORBIDDEN',
+          'retained event lacks its original author',
+        );
+      }
+      return prepared;
+    },
+  );
+  const [create, join] = entries;
+  if (entries.length === 1 && create.pdu.type !== 'm.room.create') {
+    return await importRetainedEvent(store, retained, input, attempt, create);
+  }
+  if (
+    entries.length !== 2 || create.eventId !== createId ||
+    create.pdu.type !== 'm.room.create' || create.pdu.sender !== join.pdu.sender
+  ) {
+    throw new MatrixError(
+      400,
+      'M_BAD_JSON',
+      'retained genesis does not match the original opening',
+    );
+  }
+  const deliveries = await Promise.all(
+    entries.map(({ eventId }) =>
+      prepareRetainedDelivery(retained.delivery, eventId)
+    ),
+  );
+  await importReplicaGenesis(store, {
+    ...input,
+    roomId,
+    roomVersion,
+    create: create.pdu,
+    join: join.pdu,
+    retained: {
+      attempt,
+      async authorize() {
+        if (await retained.authorize([create.pdu.sender])) {
+          throw new RetainedRoomDropped();
+        }
+      },
+      async finish(tx, known) {
+        if (known) {
+          for (const event of entries) {
+            await tx.events.mergeSignatures(event.evidence);
+          }
+        }
+        for (const [index, event] of entries.entries()) {
+          await appendRetainedDelivery(tx, event.eventId, deliveries[index]);
+        }
+        await tx.replicaApplications.finish(attempt, {
+          disposition: known ? 'known' : 'applied',
+          receipt: {
+            roomId,
+            createId,
+            events: entries.map(({ eventId }) => eventId),
+          },
+        });
+      },
+    },
+  });
+}
+
+async function prepareRetainedDelivery(
+  delivery: RetainedRoomInput['delivery'],
+  event: string,
+) {
+  if (!delivery) return;
+  const { destinations: readDestinations, ...retained } = delivery;
+  const destinations = await readDestinations(event);
+  if (destinations.length) return { destinations, retained };
+}
+
+async function appendRetainedDelivery(
+  tx: RoomTx,
+  event: string,
+  delivery: Awaited<ReturnType<typeof prepareRetainedDelivery>>,
+) {
+  if (delivery) await tx.changes.append('delivery', event, delivery);
+}
+
+async function importRetainedEvent(
+  store: Store,
+  retained: RetainedRoomInput,
+  input: RoomReplicaInput,
+  attempt: RoomReplicaAttempt,
+  event: Awaited<ReturnType<typeof prepareEventSignatures>>,
+): Promise<void> {
+  const { roomId, createId, roomVersion } = retained;
+  const { eventId, pdu, evidence, oversized } = event;
+  const delivery = await prepareRetainedDelivery(retained.delivery, eventId);
+  function authorizeRetainedSender() {
+    return retained.authorize([pdu.sender]);
+  }
+  async function requireRetainedStay(tx: RoomTx, dropped: boolean) {
+    if (!dropped) return;
+    const live = await tx.segments.openStay();
+    if (!live || !await tx.stayProof.proves(live.id, pdu)) {
+      throw new RetainedRoomDropped();
+    }
+  }
+  async function commitRetainedEvent() {
+    const dropped = await authorizeRetainedSender();
+    let room;
+    try {
+      room = await openRoom(store, roomId, { admit: input.admit });
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      if (dropped) throw new RetainedRoomDropped();
+      unavailable('retained room awaits its native opening');
+    }
+    return await room.tx(async function reconcileRetainedEvent(tx) {
+      if (await tx.replicaApplications.receipt(attempt)) return;
+      await requireRetainedStay(tx, dropped);
+      const latest = await tx.segments.latestStay();
+      if (!latest) unavailable('retained room awaits its native opening');
+      if (
+        await roomCreateId(tx, latest.id) !== createId ||
+        await roomVersionOf(tx, latest.id) !== roomVersion
+      ) {
+        throw new MatrixError(
+          400,
+          'M_BAD_STATE',
+          'retained event belongs to a different room opening',
+        );
+      }
+      // The ordinary signature owner compares the original material, including
+      // its durable hash-redaction evidence, before using any held disposition.
+      await tx.events.mergeSignatures(evidence);
+      const status = await tx.events.getStatus(eventId);
+      const receipt = { roomId, createId, events: [eventId] };
+      if (status?.grounding === 'grounded') {
+        if (status.standing === 'accepted') {
+          await appendRetainedDelivery(tx, eventId, delivery);
+        }
+        await tx.replicaApplications.finish(
+          attempt,
+          status.standing === 'accepted' ? { disposition: 'known', receipt } : {
+            disposition: 'terminal',
+            receipt: { ...receipt, reason: status.standing },
+          },
+        );
+        return;
+      }
+      if (!await tx.segments.openStay()) {
+        unavailable('retained room has no live stay');
+      }
+      await assertAcl(tx, input.self);
+      if (await missingRetainedHistory(tx, pdu)) {
+        return { room, stay: latest.id };
+      }
+      const result = await ingestInTx(tx, roomId, pdu, {
+        remote: {
+          origin: input.self,
+          self: input.self,
+          oversized,
+          ungroundedMs: 0,
+          promoteEvidence: true,
+        },
+      });
+      if (
+        result.grounding !== 'grounded' &&
+        !(result.stored && result.standing === 'rejected')
+      ) {
+        unavailable('retained room event awaits native grounding');
+      }
+      if (result.standing === 'accepted') {
+        await appendRetainedDelivery(tx, eventId, delivery);
+      }
+      await tx.replicaApplications.finish(
+        attempt,
+        result.standing === 'accepted' ? { disposition: 'applied', receipt } : {
+          disposition: 'terminal',
+          receipt: { ...receipt, reason: result.reason ?? result.standing },
+        },
+      );
+    });
+  }
+  const missing = await withRoomReplicaCommit(
+    roomId,
+    attempt,
+    commitRetainedEvent,
+  );
+  if (!missing) return;
+  // Prepare the closure unlocked; history admission takes the same room lock
+  // with the same native generation and carrier as the original live input.
+  if (
+    await recoverSuppliedHistory(missing.room, {
+      opening: createId,
+      version: roomVersion,
+      stay: missing.stay,
+      attempt,
+      async authorize() {
+        const dropped = await authorizeRetainedSender();
+        if (dropped) {
+          await missing.room.tx(function recheckRetainedStay(tx) {
+            return requireRetainedStay(tx, dropped);
+          });
+        }
+      },
+      event: pdu,
+      evidence: retained.evidence,
+      self: input.self,
+      keys: input.keys,
+    }) && !await withRoomReplicaCommit(roomId, attempt, commitRetainedEvent)
+  ) return;
+  unavailable('retained room event awaits verified missing history');
+}
+
+async function missingRetainedHistory(tx: RoomTx, pdu: Pdu): Promise<boolean> {
+  if ((await ungroundedPrevs(tx, pdu.prev_events)).length > 0) return true;
+  const auth = await tx.events.list(pdu.auth_events);
+  return pdu.auth_events.some((id) => !auth.has(id));
 }
 
 async function importRoomManifest(

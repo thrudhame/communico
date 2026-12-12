@@ -1,9 +1,230 @@
 import type { CapturedQuery } from '#engine/store/inspect.ts';
-import { inventoryRows } from '#engine/backup/checks.ts';
+import { canonicalJson } from '#engine/canonical.ts';
+import { localpartOf } from '#engine/ids.ts';
+import { registryDevice, tenantAuthority } from './session-authority.ts';
+import {
+  type ArchivedRouteEvidence,
+  archivedRouteEvidence,
+  type ToDeviceOperation,
+  type ToDeviceRoute,
+} from './todevice-routing.ts';
+
+/** Empty and not-captured are different. Use the proved account cut and
+ * exact device creation associations, not display IDs or wall time. */
+export async function archivedDeviceView(
+  db: CapturedQuery,
+  user: string,
+): Promise<string[] | null> {
+  const localpart = localpartOf(user);
+  const [captured] = await db.query(
+    'SELECT 1 FROM account_auth_snapshots WHERE localpart=?',
+    [localpart],
+  );
+  if (!captured) return null;
+  const rows = await db.query(
+    "SELECT kind,payload FROM authority_facts WHERE localpart=? AND kind IN ('device','delete','deactivate')",
+    [localpart],
+  );
+  if (rows.some((row) => row.kind === 'deactivate')) return [];
+  const deleted = new Set<string>();
+  const ids = new Set<string>();
+  for (const row of rows) {
+    const fact = JSON.parse(String(row.payload));
+    if (row.kind === 'device') ids.add(fact.deviceId);
+    else deleted.add(fact.target);
+  }
+  const creations = [];
+  for (const id of ids) {
+    const creation = await registryDevice(db, localpart, id);
+    if (creation && !deleted.has(creation.id)) creations.push(creation.id);
+  }
+  return creations.sort();
+}
+import { inventoryRows, scan } from '#engine/backup/checks.ts';
+import { mediaIssuedBy } from '#engine/media.ts';
+import type { ArchiveFact } from '#engine/facade/restore-log.ts';
+import { archivedCredentialFacts } from '#engine/tenant/credential-replay.ts';
+import { keyConsumptionArchiveFact } from './key-consumption-replay.ts';
+import { archivedDeviceFacts } from './device-replay.ts';
 import {
   tenantProjectionSources,
   tenantSource,
 } from '#engine/store/projection-sources.ts';
+
+/** Read source-owned operations, never copied target projections or pools. A
+ * media reservation is the native accepted pending row, bound to the issuing
+ * node by the original MXC namespace. Completed bytes require export intent. */
+export async function archivedTenantFacts(
+  db: CapturedQuery,
+  tenant: string,
+  source: string,
+  incarnation: string,
+): Promise<ArchiveFact[]> {
+  const facts: ArchiveFact[] = await archivedCredentialFacts(
+    db,
+    tenant,
+    source,
+    incarnation,
+  );
+  for (
+    const [table, family, subject] of [
+      [
+        'to_device_operations',
+        'todevice',
+        "json_extract(payload_json,'$.value.routeId')",
+      ],
+    ] as const
+  ) {
+    let cursor = 0;
+    for (;;) {
+      const rows = await db.query(
+        `SELECT sequence,operation_id,localpart,${subject} AS subject,payload_json FROM ${table}
+         WHERE source=? AND incarnation=? AND sequence>? ORDER BY sequence LIMIT 256`,
+        [source, incarnation, cursor],
+      );
+      if (!rows.length) break;
+      for (const row of rows) {
+        cursor = Number(row.sequence);
+        const id = String(row.operation_id);
+        facts.push({
+          id: family + ':' + table + ':' + id,
+          family,
+          resource: JSON.stringify([tenant, row.localpart, row.subject]),
+          key: [table, id],
+          bytes: String(row.payload_json),
+        });
+      }
+    }
+  }
+  for await (
+    const row of scan(db, 'to_device_transactions', '*')
+  ) {
+    const identity = canonicalJson([
+      row.localpart,
+      row.device_id,
+      row.generation,
+      row.event_type,
+      row.txn_id,
+    ]);
+    facts.push({
+      id: toDeviceEntryId('to_device_transactions', identity),
+      family: 'todevice',
+      resource: identity,
+      key: ['to_device_transactions', identity],
+      bytes: identity,
+    });
+  }
+  for await (const row of scan(db, 'media', '*', "state='pending'")) {
+    const id = String(row.media_id);
+    if (!mediaIssuedBy(id, source)) continue;
+    const { audit_rowid: _, ...reservation } = row;
+    facts.push({
+      id: 'media:reservation:' + id,
+      family: 'media',
+      resource: id,
+      key: ['reservation', id],
+      bytes: JSON.stringify(reservation),
+    });
+  }
+  for await (
+    const row of scan(db, 'media_exports', 'media_id,sha256', 'issuer=?', [
+      source,
+    ])
+  ) {
+    const id = String(row.media_id);
+    facts.push({
+      id: 'media:upload:' + id,
+      family: 'media',
+      resource: id,
+      key: ['upload', id],
+      bytes: String(row.sha256),
+      files: ['media/' + id],
+    });
+  }
+  for await (const row of scan(db, 'key_consumptions', '*')) {
+    facts.push(keyConsumptionArchiveFact(tenant, row));
+  }
+  for (
+    const fact of await archivedDeviceFacts(db, tenant, source, incarnation)
+  ) {
+    facts.push(fact);
+  }
+  return facts;
+}
+
+export function toDeviceEntryId(table: string, id: string): string {
+  return 'todevice:' + table + ':' + id;
+}
+
+export type ArchivedToDeviceInput = {
+  localpart: string;
+  bytes: string;
+  operation?: ToDeviceOperation;
+  evidence?: ArchivedRouteEvidence;
+  dispositionRoute?: ToDeviceRoute;
+};
+
+/** An unlinked HTTP receipt and a semantic operation are separate facts. No
+ * native column ties the receipt key to the operation's logical message ID. */
+export async function readArchivedToDevice(
+  db: CapturedQuery,
+  source: string,
+  incarnation: string,
+  [table, id]: readonly string[],
+): Promise<ArchivedToDeviceInput | null> {
+  const identity = await tenantAuthority(db);
+  if (identity?.node !== source || identity.incarnation !== incarnation) {
+    return null;
+  }
+  if (table === 'to_device_transactions') {
+    const key = JSON.parse(id);
+    if (
+      !Array.isArray(key) || key.length !== 5 ||
+      typeof key[0] !== 'string' || typeof key[1] !== 'string' ||
+      !Number.isSafeInteger(key[2]) || typeof key[3] !== 'string' ||
+      typeof key[4] !== 'string' || canonicalJson(key) !== id
+    ) return null;
+    const [row] = await db.query(
+      'SELECT 1 FROM to_device_transactions WHERE localpart=? AND device_id=? AND generation=? AND event_type=? AND txn_id=?',
+      key,
+    );
+    return row ? { bytes: id, localpart: key[0] } : null;
+  }
+  if (table !== 'to_device_operations') return null;
+  const [row] = await db.query(
+    'SELECT localpart,payload_json FROM to_device_operations WHERE operation_id=? AND source=? AND incarnation=?',
+    [id, source, incarnation],
+  );
+  if (!row) return null;
+  const bytes = String(row.payload_json);
+  const operation: ToDeviceOperation = JSON.parse(bytes);
+  let evidence: ArchivedRouteEvidence | undefined;
+  let dispositionRoute: ToDeviceRoute | undefined;
+  // Read the device view even when it is explicitly empty. Null is evidence
+  // of an uncaptured view, not permission to select from today's registry.
+  if (operation.kind === 'route' && operation.value.owner === 'home') {
+    const recipient = operation.value.recipient;
+    evidence = await archivedRouteEvidence(
+      db,
+      operation.value,
+      await archivedDeviceView(db, recipient),
+      identity.homeIncarnation,
+    );
+  } else if (operation.kind !== 'route') {
+    const [route] = await db.query(
+      'SELECT payload_json FROM to_device_routes WHERE route_id=?',
+      [operation.value.routeId],
+    );
+    if (route) dispositionRoute = JSON.parse(String(route.payload_json));
+  }
+  return {
+    bytes,
+    localpart: String(row.localpart),
+    operation,
+    evidence,
+    dispositionRoute,
+  };
+}
 
 /** Every retained command, including completed reconciliation work, is visible. */
 export async function restoredTenantWork(
@@ -82,6 +303,11 @@ export async function restoredTenantWork(
         db,
         'authority_facts',
         'id,node,incarnation,seq,localpart,kind',
+      ),
+      creationEvidence: await inventoryRows(
+        db,
+        'authority_creation_evidence',
+        'id',
       ),
       devices: await inventoryRows(
         db,

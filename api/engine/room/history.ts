@@ -46,6 +46,10 @@ import {
 import { orderEvents } from '#engine/room/order.ts';
 import { mapEntries } from '#engine/room/state.ts';
 import { verify } from '#engine/room/verify.ts';
+import {
+  prepareEventSignatures,
+  type SignatureEvidence,
+} from './signatures.ts';
 import { fetchBoundaryEvents } from '#engine/room/boundary-fetch.ts';
 import { recoverableUpstream } from '#engine/net/upstream-error.ts';
 
@@ -81,7 +85,12 @@ function historyDeps(
   return { ...deps, signal: budget.signal, budget };
 }
 
-function spend(budget: HistoryBudget, work: number, requests = 0): boolean {
+function spend(
+  budget: HistoryBudget | undefined,
+  work: number,
+  requests = 0,
+): boolean {
+  if (!budget) return true;
   if (
     budget.exhausted || budget.signal.aborted ||
     budget.work < work || budget.requests < requests
@@ -283,24 +292,146 @@ async function recordReplicaHistory(
   await recordReplicaPhase(tx, phase);
 }
 
-export async function backfill(
+type BackfillRequest = {
+  from: string[];
+  limit: number;
+  via: string;
+  stay?: number;
+  segment?: number;
+  anchor?: Pdu;
+  // A missing edge inside a live stay needs its own history anchor, not the
+  // stay's pre-join history prefix. First-owner prev edges reconnect it.
+  isolated?: boolean;
+  replicaPhase?: ReplicaPhase;
+};
+
+type SuppliedHistory = {
+  opening: string;
+  version: string;
+  attempt: ReplicaPhase['attempt'];
+  authorize(): Promise<void>;
+  page: PageItem[];
+  auth: Map<string, Pdu>;
+  signatures: Map<string, SignatureEvidence>;
+};
+
+/** Select only the missing dependencies of this event. Auth-only inputs are
+ * admitted as outliers, and only the prev path can gain historical positions. */
+export async function recoverSuppliedHistory(
   room: Room,
-  args: {
-    from: string[];
-    limit: number;
-    via: string;
-    stay?: number;
-    segment?: number;
-    anchor?: Pdu;
-    // A missing edge inside a live stay needs its own history anchor, not the
-    // stay's pre-join history prefix. First-owner prev edges reconnect it.
-    isolated?: boolean;
-    replicaPhase?: ReplicaPhase;
-  },
+  args:
+    & Pick<SuppliedHistory, 'opening' | 'version' | 'attempt' | 'authorize'>
+    & {
+      stay: number;
+      event: Pdu;
+      evidence: readonly Pdu[];
+      self: string;
+      keys: KeyResolver;
+    },
+): Promise<boolean> {
+  const { event, version } = args;
+  const supplied = new Map<string, Pdu>();
+  for (const pdu of args.evidence) {
+    if (typeof pdu?.event_id === 'string') supplied.set(pdu.event_id, pdu);
+  }
+  const held = await room.tx(async function readHistoryDependencies(tx) {
+    const ids = [
+      ...new Set([
+        ...supplied.keys(),
+        ...event.prev_events,
+        ...event.auth_events,
+      ]),
+    ];
+    const rows = await tx.events.list(ids);
+    const grounded = new Set(ids.filter((id) => rows.has(id)));
+    for (const id of await ungroundedPrevs(tx, [...grounded])) {
+      grounded.delete(id);
+    }
+    return { rows, grounded };
+  });
+  const needed = new Map<string, boolean>();
+  const prepared = new Map<
+    string,
+    Awaited<ReturnType<typeof prepareEventSignatures>>
+  >();
+  const work = [
+    ...event.prev_events.map((id) => ({ id, prev: true })),
+    ...event.auth_events.map((id) => ({ id, prev: false })),
+  ];
+  for (const { id, prev } of work) {
+    if (id === event.event_id) return false;
+    if (needed.get(id) === true || needed.get(id) === prev) continue;
+    if (held.grounded.has(id) || (!prev && held.rows.has(id))) continue;
+    const raw = supplied.get(id);
+    if (!raw) return false;
+    needed.set(id, prev);
+    let verified = prepared.get(id);
+    if (!verified) {
+      try {
+        verified = await prepareEventSignatures(raw, version, args.keys, {
+          roomId: room.id,
+          exemptPrevAuthLimits: true,
+        });
+      } catch (error) {
+        if (!recoverableUpstream(error)) throw error;
+        return false;
+      }
+      if (verified.eventId !== id) return false;
+      prepared.set(id, verified);
+      for (const auth of verified.pdu.auth_events) {
+        work.push({ id: auth, prev: false });
+      }
+    }
+    if (prev) {
+      for (const parent of verified.pdu.prev_events) {
+        work.push({ id: parent, prev: true });
+      }
+    }
+  }
+  if (needed.size === 0) return true;
+  const suppliedHistory: SuppliedHistory = {
+    ...args,
+    page: [],
+    auth: new Map(),
+    signatures: new Map(),
+  };
+  for (const [id, prev] of needed) {
+    const { pdu, evidence } = prepared.get(id)!;
+    if (prev) suppliedHistory.page.push({ eventId: id, pdu });
+    else suppliedHistory.auth.set(id, pdu);
+    suppliedHistory.signatures.set(id, evidence);
+  }
+  await applyHistoryPage(
+    room,
+    {
+      from: event.prev_events,
+      limit: suppliedHistory.page.length,
+      via: args.self,
+      stay: args.stay,
+      isolated: true,
+    },
+    { self: args.self, keys: args.keys },
+    suppliedHistory,
+  );
+  return true;
+}
+
+export function backfill(
+  room: Room,
+  args: BackfillRequest,
   deps: BackfillDeps,
 ): Promise<BackfillResult> {
-  deps = historyDeps(deps);
-  const budget = deps.budget!;
+  return applyHistoryPage(room, args, historyDeps(deps));
+}
+
+async function applyHistoryPage(
+  room: Room,
+  args: BackfillRequest,
+  deps: BackfillDeps | Pick<BackfillDeps, 'self' | 'keys'>,
+  supplied?: SuppliedHistory,
+): Promise<BackfillResult> {
+  const network = 'fetcher' in deps ? deps : undefined;
+  const budget = network?.budget;
   const empty: BackfillResult = {
     outcome: 'open',
     segment: null,
@@ -325,23 +456,26 @@ export async function backfill(
   // verified. A fetch/verify failure drops the event; nothing verified
   // means the gap is unresolved.
   let answered: Pdu[];
-  if (!spend(budget, 1, args.anchor === undefined ? 1 : 0)) return empty;
-  try {
-    answered = args.anchor !== undefined
-      ? [args.anchor]
-      : await historyFetch(deps, () =>
-        deps.fetcher.backfill(
-          room.id,
-          args.from,
-          args.limit,
-          args.via,
-          deps.signal,
-        )) ?? [];
-  } catch (error) {
-    if (!recoverableUpstream(error, deps.signal)) throw error;
-    return empty;
+  if (!network) answered = [];
+  else {
+    if (!spend(budget, 1, args.anchor === undefined ? 1 : 0)) return empty;
+    try {
+      answered = args.anchor !== undefined
+        ? [args.anchor]
+        : await historyFetch(network, () =>
+          network.fetcher.backfill(
+            room.id,
+            args.from,
+            args.limit,
+            args.via,
+            network.signal,
+          )) ?? [];
+    } catch (error) {
+      if (!recoverableUpstream(error, network.signal)) throw error;
+      return empty;
+    }
   }
-  const page: PageItem[] = [];
+  const page: PageItem[] = supplied?.page ?? [];
   if (!spend(budget, answered.length)) return empty;
   const seen = new Set<string>();
   for (const raw of answered) {
@@ -355,11 +489,11 @@ export async function backfill(
       seen.add(v.eventId);
       page.push({ pdu: v.pdu, eventId: v.eventId });
     } catch (error) {
-      if (!recoverableUpstream(error, deps.signal)) throw error;
+      if (!recoverableUpstream(error, network?.signal)) throw error;
       continue;
     }
   }
-  if (page.length === 0) return empty;
+  if (page.length === 0 && !supplied?.auth.size) return empty;
   const orderedAll = orderEvents(page, ['prev_events', 'auth_events']);
   const pageIds = new Set(page.map((item) => item.eventId));
 
@@ -403,7 +537,7 @@ export async function backfill(
     if (heldGrounded.has(item.eventId)) cut(item.eventId);
   }
   const ordered = orderedAll.filter((item) => !dropped.has(item.eventId));
-  if (ordered.length === 0) {
+  if (ordered.length === 0 && !supplied?.auth.size) {
     // the page is entirely behind held events: the overlap itself
     if (args.replicaPhase) {
       await room.tx((tx) =>
@@ -418,7 +552,7 @@ export async function backfill(
   // ('dag'), takes an imported boundary when some prev is absent
   // (G1), or lands 'evidence' when the boundary fetch fails.
   const classified = new Map<string, Classification>();
-  const evidencePack = new Map<string, Pdu>();
+  const evidencePack = new Map(supplied?.auth);
   const groundedPage = new Set<string>();
   for (const item of ordered) {
     if (!spend(budget, 0)) return empty;
@@ -437,13 +571,15 @@ export async function backfill(
       groundedPage.add(item.eventId);
       continue;
     }
-    const fetched = await fetchBoundary(
-      room,
-      item.eventId,
-      args.via,
-      version,
-      deps,
-    );
+    const fetched = network
+      ? await fetchBoundary(
+        room,
+        item.eventId,
+        args.via,
+        version,
+        network,
+      )
+      : null;
     if (fetched === null) {
       // state_ids failed — held bytes, never state-at; page children
       // cascade to their own boundary fetch
@@ -461,7 +597,14 @@ export async function backfill(
   if (!spend(budget, 0)) return empty;
   let written: BackfillResult;
   function commitPage(commit: () => Promise<BackfillResult>) {
-    return withRoomReplicaCommit(room.id, args.replicaPhase?.attempt, commit);
+    return withRoomReplicaCommit(
+      room.id,
+      supplied?.attempt ?? args.replicaPhase?.attempt,
+      async function admitHistoryPage() {
+        await supplied?.authorize();
+        return await commit();
+      },
+    );
   }
   try {
     written = await commitPage(() =>
@@ -478,8 +621,24 @@ export async function backfill(
         if (stay === null || stay.kind !== 'stay') {
           throw new Error('E_ROOM_ARCHIVED: no stay for ' + room.id);
         }
-        const rulebook = getRulebook(await roomVersionOf(tx, stay.id));
+        const version = await roomVersionOf(tx, stay.id);
+        const rulebook = getRulebook(version);
         const createId = await roomCreateId(tx, stay.id);
+        if (supplied) {
+          if (
+            supplied.attempt &&
+            await tx.replicaApplications.receipt(supplied.attempt)
+          ) return empty;
+          if (
+            (await tx.segments.openStay())?.id !== stay.id ||
+            createId !== supplied.opening || version !== supplied.version
+          ) {
+            return empty;
+          }
+          for (const evidence of supplied.signatures.values()) {
+            await tx.events.mergeSignatures(evidence);
+          }
+        }
         let history = args.segment === undefined
           ? args.anchor === undefined && !args.isolated
             ? await tx.segments.historyOf(stay.id)
@@ -814,6 +973,8 @@ export async function backfill(
     if (error instanceof HistoryExhausted) return empty;
     throw error;
   }
-  await afterRoomCommit(room, deps.self);
+  // The retained live event's exact-cut projection owns publication of its
+  // recovered history as well. Do not run the live wait driver in between.
+  if (!supplied) await afterRoomCommit(room, deps.self);
   return written;
 }

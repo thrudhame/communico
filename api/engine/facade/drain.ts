@@ -9,7 +9,11 @@ import { decodeToDevice } from '#engine/federation/todevice.ts';
 import { PermanentEduRefusal } from '#engine/federation/edus.ts';
 import { openTenant } from '#engine/tenant/index.ts';
 import { config } from '#engine/config.ts';
-import type { ToDeviceIngressReceipt } from '#engine/tenant/todevice-routing.ts';
+import type {
+  ArchiveDeviceView,
+  ArchivedIngressRouting,
+  ToDeviceIngressReceipt,
+} from '#engine/tenant/todevice-routing.ts';
 import {
   absentTransactionRoom,
   dispatchTransactionEdu,
@@ -27,7 +31,38 @@ import {
 } from './mailbox.ts';
 import type { Journal } from './journal.ts';
 import type { Pairings } from './pairing.ts';
-import { LinkError, object, type Stream, text } from './protocol.ts';
+import {
+  LinkError,
+  object,
+  RETAINED_INGRESS_CAPABILITY,
+  type Stream,
+  text,
+} from './protocol.ts';
+import type { ArchiveClaim, ReplayResult } from './restore-log.ts';
+
+function retainedIngressOf(value: Record<string, unknown>) {
+  const claim = object(value.claim);
+  return {
+    origin: text(value.origin),
+    txnId: text(value.txnId),
+    bytes: text(value.bytes),
+    claim: {
+      archive: text(claim.archive),
+      retired: text(claim.retired),
+      oldBinding: text(claim.oldBinding),
+    },
+  };
+}
+
+function retainedToDeviceLimit(
+  index: number,
+  type: string,
+  error: PermanentEduRefusal,
+) {
+  if (error.errcode === 'M_TOO_LARGE') {
+    return { index, kind: 'terminal', type, reason: error.message };
+  }
+}
 
 export class HomeIngress {
   constructor(
@@ -42,6 +77,26 @@ export class HomeIngress {
         raw: unknown,
         receipt: ToDeviceIngressReceipt,
       ): Promise<unknown>;
+      readRetainedIngress?(
+        claim: ArchiveClaim,
+        origin: string,
+        txnId: string,
+      ): Promise<string | null>;
+      readRetainedDeviceView?(
+        claim: ArchiveClaim,
+        users: string[],
+      ): Promise<ArchiveDeviceView>;
+      readRetainedDeviceRouting?(
+        claim: ArchiveClaim,
+        origin: string,
+        raw: unknown,
+      ): Promise<ArchivedIngressRouting | null>;
+      routeRetainedDevice?(
+        origin: string,
+        raw: unknown,
+        view: ArchiveDeviceView,
+        routing?: ArchivedIngressRouting,
+      ): Promise<ToDeviceIngressReceipt>;
     },
   ) {}
 
@@ -49,7 +104,11 @@ export class HomeIngress {
     const { peer, pairing, pairings, transaction } = this.options;
     const record = await journal.next(peer, stream);
     if (!record) return false;
-    if (record.type !== 'ingress' || ![1, 2, 3].includes(record.version)) {
+    const retained = record.version === RETAINED_INGRESS_CAPABILITY.version;
+    if (
+      record.type !== 'ingress' ||
+      (!retained && ![1, 2, 3].includes(record.version))
+    ) {
       throw new LinkError(
         'LINK_CAPABILITY_MISMATCH',
         'not an ingress obligation',
@@ -67,14 +126,84 @@ export class HomeIngress {
         403,
       );
     }
-    const payload = object(record.payload);
+    const revision = binding.grant.body.revision;
+    const checkBinding = async (conn: Conn) => {
+      const [row] = await conn.query(
+        "SELECT state,revision FROM facade_pairings WHERE id=? AND side='home'",
+        [pairing],
+      );
+      if (row?.state !== 'paired' || Number(row.revision) !== revision) {
+        throw new LinkError('LINK_UNPAIRED', 'ingress grant changed', 403);
+      }
+    };
+    const settle = (result: ReplayResult) =>
+      journal.applyServerRecord(
+        this.db,
+        peer,
+        record,
+        async function finishRetainedIngress(conn) {
+          await checkBinding(conn);
+          return { result };
+        },
+      );
+    let payload = object(record.payload);
+    let original: ReturnType<typeof retainedIngressOf> | undefined;
+    let originalPhase: string | undefined;
+    if (retained) {
+      if (payload.kind !== 'retained-ingress') {
+        throw new LinkError(
+          'LINK_BAD_RECORD',
+          'not retained ingress evidence',
+          400,
+        );
+      }
+      original = retainedIngressOf(payload);
+      if (stream.stream !== 'ingress:' + original.origin) {
+        throw new LinkError('LINK_DIVERGED', 'retained ingress scope differs');
+      }
+      const bytes = await this.options.readRetainedIngress?.(
+        original.claim,
+        original.origin,
+        original.txnId,
+      );
+      if (bytes !== original.bytes) {
+        return await settle({
+          disposition: 'refused',
+          receipt: {
+            reason: bytes == null
+              ? 'archive acceptance is not bound or is absent'
+              : 'archive acceptance bytes differ',
+          },
+        });
+      }
+      const row = JSON.parse(bytes);
+      originalPhase = row.ingress_phase;
+      payload = {
+        kind: 'ingress',
+        txnId: original.txnId,
+        evidence: JSON.parse(row.evidence_json),
+        rooms: row.children.filter((child: { kind: string }) =>
+          child.kind === 'room'
+        )
+          .map((child: { result_json: string }) =>
+            JSON.parse(child.result_json)
+          ),
+        edus: row.children.filter((child: { kind: string }) =>
+          child.kind === 'edu'
+        )
+          .map((child: { result_json: string }) =>
+            JSON.parse(child.result_json)
+          ),
+      };
+    }
     if (payload.kind !== 'ingress' || !Array.isArray(payload.rooms)) {
       throw new LinkError('LINK_BAD_RECORD', 'invalid ingress obligation', 400);
     }
     if (
-      record.version === 1
+      !retained &&
+      (record.version === 1
         ? payload.phase !== undefined
-        : payload.phase !== 'f2'
+        : payload.phase !== 'f2')
     ) {
       throw new LinkError(
         'LINK_BAD_RECORD',
@@ -82,7 +211,9 @@ export class HomeIngress {
         400,
       );
     }
-    const phase = record.version >= 2 ? 'f2' : 'f1';
+    const phase = originalPhase === 'f1' || (!retained && record.version === 1)
+      ? 'f1'
+      : 'f2';
     const txnId = text(payload.txnId);
     const verified = await verifyIngressRequest(
       txnId,
@@ -92,16 +223,18 @@ export class HomeIngress {
     const { origin } = verified.evidence;
     if (
       stream.stream !== 'ingress:' + origin ||
-      record.operationId !== ingressOperation(origin, txnId)
+      (original
+        ? original.origin !== origin
+        : record.operationId !== ingressOperation(origin, txnId))
     ) {
       throw new LinkError('LINK_DIVERGED', 'ingress identity diverged');
     }
     const rooms = transactionRooms(verified.transaction.pdus);
     const eduManifest = new Map<number, Record<string, unknown>>();
-    if (record.version === 3) {
+    if (record.version === 3 || retained) {
       if (
         !Array.isArray(payload.edus) ||
-        payload.edus.length !== verified.transaction.edus.length
+        (!retained && payload.edus.length !== verified.transaction.edus.length)
       ) {
         throw new LinkError(
           'LINK_BAD_RECORD',
@@ -113,7 +246,7 @@ export class HomeIngress {
         const entry = object(raw);
         if (
           !Number.isSafeInteger(entry.index) || Number(entry.index) < 0 ||
-          Number(entry.index) >= payload.edus.length ||
+          Number(entry.index) >= verified.transaction.edus.length ||
           eduManifest.has(Number(entry.index))
         ) {
           throw new LinkError(
@@ -122,7 +255,12 @@ export class HomeIngress {
             400,
           );
         }
-        eduManifest.set(Number(entry.index), object(entry.disposition));
+        if (
+          !retained ||
+          typeof entry.disposition === 'object' && entry.disposition !== null
+        ) {
+          eduManifest.set(Number(entry.index), object(entry.disposition));
+        }
       }
     }
     const recovery = new Map(payload.rooms.map((raw) => {
@@ -130,8 +268,9 @@ export class HomeIngress {
       return [text(room.roomId), room] as const;
     }));
     if (
-      recovery.size !== payload.rooms.length || recovery.size !== rooms.size ||
-      [...rooms.keys()].some((id) => !recovery.has(id))
+      recovery.size !== payload.rooms.length ||
+      (!retained && recovery.size !== rooms.size) ||
+      [...recovery.keys()].some((id) => !rooms.has(id))
     ) {
       throw new LinkError(
         'LINK_BAD_RECORD',
@@ -139,20 +278,10 @@ export class HomeIngress {
         400,
       );
     }
-    const revision = binding.grant.body.revision;
-    const checkBinding = async (conn: Conn) => {
-      const [row] = await conn.query(
-        "SELECT state,revision FROM facade_pairings WHERE id=? AND side='home'",
-        [pairing],
-      );
-      if (row?.state !== 'paired' || Number(row.revision) !== revision) {
-        throw new LinkError('LINK_UNPAIRED', 'ingress grant changed', 403);
-      }
-    };
-    await this.db.tx(async (conn) => {
+    const prior = await this.db.tx(async (conn) => {
       await checkBinding(conn);
       const [held] = await conn.query(
-        'SELECT input_hash,evidence_json,ingress_phase FROM facade_ingress WHERE origin=? AND txn_id=?',
+        'SELECT input_hash,evidence_json,ingress_phase,response_json FROM facade_ingress WHERE origin=? AND txn_id=?',
         [origin, txnId],
       );
       if (
@@ -163,10 +292,22 @@ export class HomeIngress {
           verified,
         ))
       ) {
+        if (retained) {
+          return {
+            disposition: 'refused',
+            receipt: { reason: 'original ingress request differs at home' },
+          } as const;
+        }
         throw new LinkError(
           'LINK_DIVERGED',
           'changed original ingress request',
         );
+      }
+      if (retained && held?.response_json != null) {
+        return {
+          disposition: 'known',
+          receipt: JSON.parse(String(held.response_json)),
+        } as const;
       }
       if (!held) {
         const encoded = canonicalJson(verified.evidence);
@@ -187,6 +328,7 @@ export class HomeIngress {
         );
       }
     });
+    if (prior) return await settle(prior);
     const child = async (
       kind: string,
       key: string,
@@ -215,10 +357,10 @@ export class HomeIngress {
       try {
         roomResults.push(
           await child('room', roomId, async () => {
-            const retained = recovery.get(roomId)!;
-            if (retained.recovery === null) {
+            const roomProof = recovery.get(roomId);
+            if (roomProof?.recovery === null) {
               const result = await absentTransactionRoom(inputs);
-              if (canonicalJson(result) !== canonicalJson(retained.result)) {
+              if (canonicalJson(result) !== canonicalJson(roomProof.result)) {
                 throw new LinkError(
                   'LINK_BAD_RECORD',
                   'invalid absent-room disposition',
@@ -273,11 +415,13 @@ export class HomeIngress {
               origin,
               {
                 ...transaction,
-                fetcher: recoveryPack(
-                  retained.recovery,
-                  roomId,
-                  transaction.fetcher,
-                ),
+                fetcher: roomProof
+                  ? recoveryPack(
+                    roomProof.recovery,
+                    roomId,
+                    transaction.fetcher,
+                  )
+                  : transaction.fetcher,
               },
               ingressOperation(origin, txnId) + ':home-room:' + roomId,
             );
@@ -303,10 +447,60 @@ export class HomeIngress {
                   input = decodeToDevice(origin, transaction.self, content);
                 } catch (error) {
                   if (!(error instanceof PermanentEduRefusal)) throw error;
+                  if (retained) {
+                    const outcome = retainedToDeviceLimit(index, type, error);
+                    if (outcome) return outcome;
+                  }
                 }
                 if (input) {
                   const disposition = eduManifest.get(index);
-                  if (record.version === 3 && disposition?.kind === 'routed') {
+                  const originalRouting = original && phase === 'f2'
+                    ? await this.options.readRetainedDeviceRouting?.(
+                      original.claim,
+                      origin,
+                      content,
+                    )
+                    : undefined;
+                  if (originalRouting?.receipt.policy === 'routed') {
+                    if (
+                      disposition?.kind === 'routed' &&
+                      canonicalJson(disposition.receipt) !==
+                        canonicalJson(originalRouting.receipt)
+                    ) {
+                      throw new LinkError(
+                        'LINK_DIVERGED',
+                        'archived ingress child differs from native route',
+                      );
+                    }
+                    if (
+                      !this.options.readRetainedDeviceView ||
+                      !this.options.routeRetainedDevice
+                    ) {
+                      throw new MatrixError(
+                        503,
+                        'M_UNAVAILABLE',
+                        'ingress awaits retained device proof owner',
+                      );
+                    }
+                    const users = [
+                      ...new Set(input.messages.map((item) => item.user)),
+                    ];
+                    const view = await this.options.readRetainedDeviceView(
+                      original!.claim,
+                      users,
+                    );
+                    const receipt = await this.options.routeRetainedDevice(
+                      origin,
+                      content,
+                      view,
+                      originalRouting,
+                    );
+                    return { index, kind: 'processed', type, receipt };
+                  }
+                  if (
+                    (record.version === 3 || retained) &&
+                    disposition?.kind === 'routed'
+                  ) {
                     if (!this.options.toDevice) {
                       throw new MatrixError(
                         503,
@@ -321,8 +515,47 @@ export class HomeIngress {
                     );
                   } else {
                     if (
-                      record.version === 3 && disposition?.policy !== 'legacy'
+                      (record.version === 3 || retained && phase === 'f2') &&
+                      disposition?.policy !== 'legacy' &&
+                      originalRouting?.receipt.policy !== 'legacy'
                     ) {
+                      if (
+                        original && this.options.readRetainedDeviceView &&
+                        this.options.routeRetainedDevice
+                      ) {
+                        const users = [
+                          ...new Set(input.messages.map((item) => item.user)),
+                        ];
+                        const view = await this.options.readRetainedDeviceView(
+                          original.claim,
+                          users,
+                        );
+                        const missing = users.filter((user) =>
+                          view.get(user) == null
+                        );
+                        const receipt = await this.options.routeRetainedDevice(
+                          origin,
+                          content,
+                          view,
+                        );
+                        return missing.length
+                          ? {
+                            index,
+                            kind: 'terminal',
+                            type,
+                            reason: 'no archived device view',
+                            users: missing,
+                            receipt,
+                          }
+                          : { index, kind: 'processed', type, receipt };
+                      }
+                      if (retained) {
+                        throw new MatrixError(
+                          503,
+                          'M_UNAVAILABLE',
+                          'ingress awaits retained device proof owner',
+                        );
+                      }
                       throw new LinkError(
                         'LINK_BAD_RECORD',
                         'missing frozen to-device disposition',
@@ -387,7 +620,14 @@ export class HomeIngress {
         'UPDATE facade_ingress SET response_json=?,record_sequence=?,record_hash=? WHERE origin=? AND txn_id=?',
         [canonicalJson(result), record.sequence, record.hash, origin, txnId],
       );
-      return result;
+      if (!retained) return result;
+      const terminal = eduResults.some((outcome) =>
+        object(outcome).kind === 'terminal'
+      );
+      return {
+        disposition: terminal ? 'terminal' : 'applied',
+        receipt: result,
+      } satisfies ReplayResult;
     });
   }
 }

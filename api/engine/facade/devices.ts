@@ -9,6 +9,16 @@ import {
 import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
+import {
+  archivedDeviceEntryId,
+  type ArchivedDeviceInput,
+} from '#engine/tenant/device-replay.ts';
+import {
+  type ArchivedKeyConsumption,
+  keyConsumptionEntryId,
+  retainKeyConsumption,
+} from '#engine/tenant/key-consumption-replay.ts';
 import {
   captureDeviceOperations,
   type DeviceOperation,
@@ -19,11 +29,13 @@ import {
   type FallbackFact,
   fallbackFactOf,
   importFallbackFact,
+  retainFallbackUse,
 } from '#engine/tenant/fallback-publications.ts';
 import {
   captureDevicePublications,
   type DevicePublication,
   importDevicePublication,
+  importFrozenDevicePublication,
 } from '#engine/tenant/device-stream.ts';
 import {
   keyChangesCut,
@@ -72,11 +84,112 @@ import {
   LinkError,
   type LinkRecord,
   object,
+  RETAINED_DEVICE_CAPABILITY,
   type Stream,
   text,
 } from './protocol.ts';
 import { type ObserveCut, ReplicaCutPending } from './readiness.ts';
 import { signingFence } from './signing-authority.ts';
+import {
+  type ArchiveClaim,
+  type ReplayResult,
+  RESTORE_OPERATION_PREFIX,
+} from './restore-log.ts';
+
+type ReadRetainedDevice = (
+  claim: ArchiveClaim,
+  locator: string[],
+) => Promise<ArchivedKeyConsumption | ArchivedDeviceInput | null>;
+
+function retainedDeviceResult(
+  disposition: ReplayResult['disposition'],
+  receipt: unknown,
+  publicKeysChanged = false,
+  changed = false,
+) {
+  const result: ReplayResult = { disposition, receipt };
+  return { result, publicKeysChanged, changed };
+}
+
+async function applyArchivedPublicFact(
+  conn: Conn,
+  view: DomainBinding,
+  fact: ArchivedDeviceInput,
+) {
+  switch (fact.kind) {
+    case 'fallback-history':
+      return retainedDeviceResult('terminal', { fallbackUse: 'unprovable' });
+    case 'signing-operation':
+      return retainedDeviceResult('refused', {
+        reason: 'facade cannot author cross-signing revisions',
+      });
+    case 'fallback-use': {
+      const use = fallbackFactOf(
+        JSON.parse(fact.bytes),
+        '@' + view.localpart + ':' + view.server,
+      );
+      if (use.kind !== 'used') mismatch('retained fallback is not a use');
+      const disposition = await retainFallbackUse(conn, view.localpart, use);
+      return retainedDeviceResult(
+        disposition,
+        disposition === 'terminal'
+          ? { reason: 'fallback publication is not current' }
+          : { id: use.id, revision: use.revision },
+        false,
+        disposition === 'applied',
+      );
+    }
+    case 'device-operation':
+    case 'signature-operation':
+    case 'device-publication': {
+      const { operation } = fact;
+      if (fact.kind === 'device-operation' && !fact.creation) {
+        return retainedDeviceResult('refused', {
+          reason: 'original device creation not proved',
+        });
+      }
+      if (fact.kind === 'device-publication' && !fact.body) {
+        return retainedDeviceResult('terminal', {
+          wire: 'unprovable',
+          streamId: fact.operation.wire.streamId,
+        });
+      }
+      const proof = KeyHistoryProof.fromArchive({
+        ...view,
+        kind: 'key-history',
+        keyKind: fact.kind,
+        operation,
+        ...(fact.kind === 'device-operation' && fact.creation
+          ? { creation: fact.creation }
+          : {}),
+      });
+      const keyCut = await keyChangesCut(conn);
+      const applied = fact.kind === 'device-operation'
+        ? await importDeviceOperation(
+          conn,
+          fact.operation,
+          fact.operation,
+          proof,
+        )
+        : fact.kind === 'signature-operation'
+        ? await importSignatureOperation(
+          conn,
+          fact.operation,
+          fact.operation,
+          proof,
+        )
+        : await importFrozenDevicePublication(
+          conn,
+          fact.operation,
+          fact.body!,
+          proof,
+        );
+      return retainedDeviceResult(applied ? 'applied' : 'known', {
+        operationId: operation.operationId,
+      }, await publicKeysChangedAfter(conn, keyCut));
+    }
+  }
+}
 
 export type DeviceView = DomainBinding & {
   kind: 'device-operation';
@@ -719,10 +832,170 @@ export class DeviceOperations {
     return records;
   }
 
+  private async applyRetainedDevice(
+    journal: Journal,
+    stage: NonNullable<Awaited<ReturnType<Journal['nextTenantStage']>>>,
+    pairing: string,
+    readOriginal: ReadRetainedDevice,
+  ) {
+    const { record } = stage;
+    const serverName = this.tenant.serverName;
+    const tenant = await this.store.tenant(serverName);
+    const store = this.store;
+    function finishDevice(receipt: TenantLinkReceipt) {
+      return journal.finishTenantStage(
+        stage,
+        tenant,
+        receipt,
+        async function projectDevice(application) {
+          const { result, changed, publicKeysChanged } = object(
+            application.result,
+          );
+          await tenantChangesCommitted(
+            store,
+            serverName,
+            application.projectionRevision,
+            changed === true,
+            'replica',
+            publicKeysChanged === true,
+          );
+          return result;
+        },
+      );
+    }
+    const prior = await readLinkApplication(tenant, record.source, record);
+    if (prior) return await finishDevice(prior);
+    const server = await this.store.server();
+    const unchanged = signingFence(server);
+    const grant = await this.binding(pairing);
+    const { context, incarnation } = grant.body.transcript.body;
+    const payload = object(record.payload), input = object(payload.input);
+    if (!Array.isArray(input.locator)) mismatch('invalid retained key locator');
+    const locator = input.locator.map(text);
+    const consumption = locator[0] === 'key_consumptions';
+    const suffix = ':' + serverName;
+    const localpart = record.stream.slice('devices:@'.length, -suffix.length);
+    const id = consumption
+      ? keyConsumptionEntryId(serverName, locator)
+      : archivedDeviceEntryId(serverName, locator);
+    const restore = object(payload.restore);
+    if (
+      payload.kind !==
+        (consumption ? 'retained-key-consumption' : 'retained-device-fact') ||
+      (consumption && (locator.length !== 6 || locator[1] !== localpart)) ||
+      record.source !== context.node ||
+      record.incarnation !== incarnation ||
+      record.stream !== 'devices:@' + localpart + ':' + serverName ||
+      restore.id !== id || record.operationId !== RESTORE_OPERATION_PREFIX + id
+    ) {
+      mismatch(
+        'retained device differs from enrolled source or scope',
+      );
+    }
+    const view: DomainBinding = {
+      server: serverName,
+      pairing,
+      grantRevision: grant.body.revision,
+      ownerRevision: 0,
+      localpart,
+      source: context.node,
+      incarnation,
+    };
+    const selected = this.selected.bind(this);
+    await server.tx(async function checkArchiveDeviceScope(conn) {
+      await selected(conn, grant, localpart);
+      await requireDomainControl(conn, view);
+    });
+    const claim = object(payload.claim);
+    const original = await readOriginal({
+      archive: text(claim.archive),
+      retired: text(claim.retired),
+      oldBinding: text(claim.oldBinding),
+    }, locator);
+    const receipt = await commitLinkApplication<
+      { result: ReplayResult; changed: boolean }
+    >(
+      tenant,
+      record.source,
+      record,
+      async function applyArchiveDevice(conn) {
+        if (
+          !original ||
+          ('localpart' in original && original.localpart !== localpart) ||
+          canonicalJson(original) !== canonicalJson(input) ||
+          createHash('sha256').update(original.bytes).digest('hex') !==
+            restore.digest
+        ) {
+          return {
+            result: {
+              result: {
+                disposition: 'refused',
+                receipt: { reason: 'archive device fact not proved' },
+              },
+              changed: false,
+            },
+          };
+        }
+        const [user] = await conn.query(
+          'SELECT deactivated FROM users WHERE localpart=?',
+          [localpart],
+        );
+        if (!user || user.deactivated !== 0) {
+          return {
+            result: {
+              result: {
+                disposition: 'terminal',
+                receipt: { reason: 'account inactive' },
+              },
+              changed: false,
+            },
+          };
+        }
+        if (!('kind' in original)) {
+          return {
+            result: original.creation
+              ? await retainKeyConsumption(conn, {
+                ...original,
+                creation: original.creation,
+              })
+              : retainedDeviceResult('refused', {
+                reason: 'archive consumption not proved',
+              }),
+          };
+        }
+        try {
+          return {
+            result: await applyArchivedPublicFact(conn, view, original),
+          };
+        } catch (error) {
+          if (
+            (error instanceof MatrixError && error.status === 409) ||
+            (error instanceof LinkError && error.code === 'LINK_DIVERGED')
+          ) {
+            return {
+              result: retainedDeviceResult('refused', {
+                reason: 'original device fact conflicts at home',
+              }),
+            };
+          }
+          throw error;
+        }
+      },
+      {
+        async admit(conn) {
+          conn.admit(unchanged);
+          await requireDomainControl(conn, view);
+        },
+      },
+    );
+    return await finishDevice(receipt);
+  }
+
   async apply(
     journal: Journal,
     stream: Stream,
     pairing?: string,
+    readOriginal?: ReadRetainedDevice,
   ): Promise<boolean> {
     if (!this.node && !pairing) {
       mismatch('home device exchange requires pairing');
@@ -731,6 +1004,23 @@ export class DeviceOperations {
     const stage = await journal.nextTenantStage(peer, stream);
     if (!stage) return false;
     const { record } = stage;
+    if (
+      record.type === RETAINED_DEVICE_CAPABILITY.type &&
+      record.version === RETAINED_DEVICE_CAPABILITY.version
+    ) {
+      if (this.node || !pairing || !readOriginal) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'no retained key reader',
+        );
+      }
+      return await this.applyRetainedDevice(
+        journal,
+        stage,
+        pairing,
+        readOriginal,
+      );
+    }
     const { view, signature } = decodeKeyRecord(record);
     if (
       view.kind !== record.type || view.server !== this.tenant.serverName ||

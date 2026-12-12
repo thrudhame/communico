@@ -24,6 +24,11 @@ export type RestoreReport = {
   sanitation: unknown;
   pendingWork: unknown;
   warnings: string[];
+  facadeLog?: {
+    id: string;
+    archiveDigest: string;
+    oldBinding: string;
+  };
 };
 
 function reportPath(root: string, state: RecoveryState): string {

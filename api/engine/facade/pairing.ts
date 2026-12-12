@@ -82,6 +82,7 @@ type Entry = {
   grant: Grant | null;
   receipt: Receipt | null;
   revocation: Revocation | null;
+  retiredAt: number | null;
   revision: number;
 };
 
@@ -317,7 +318,45 @@ function entryFromRow(row: Record<string, unknown>): Entry {
     grant: parsed<Grant>(row.grant_json),
     receipt: parsed<Receipt>(row.receipt_json),
     revocation: parsed<Revocation>(row.revocation_json),
+    retiredAt: row.retired_ms == null ? null : integer(Number(row.retired_ms)),
   };
+}
+
+/** An archive can prove its historic binding without loading a signing key or
+ * constructing the mutable pairing registry. It is not a SelectedBinding. */
+export async function archivedFacadeBinding(
+  db: Pick<Conn, 'query'>,
+  server: string,
+): Promise<{ grant: Grant; fingerprint: string }> {
+  const rows = await db.query(
+    "SELECT * FROM facade_pairings WHERE side='facade' AND state='paired'",
+  );
+  const [node] = await db.query(
+    'SELECT server_name,node_id,incarnation,key_id,public_key FROM facade_node WHERE singleton=1',
+  );
+  if (rows.length !== 1 || !node || node.server_name !== server) {
+    refused('archive does not have one enrolled facade identity');
+  }
+  const row = entryFromRow(rows[0]);
+  if (!row.grant || !row.receipt || !row.transcript) {
+    refused('corrupt archived authority');
+  }
+  const grant = grantOf(row.grant, LINK_SUPPORTED);
+  const { transcript, revision } = grant.body;
+  const { context, key, incarnation } = transcript.body;
+  if (
+    !equal(transcript, row.transcript) || !equal(context, row.context) ||
+    context.server !== server || context.id !== row.id ||
+    context.node !== row.node || context.node !== node.node_id ||
+    key.keyId !== node.key_id || key.publicKey !== node.public_key ||
+    incarnation !== node.incarnation || revision !== row.revision ||
+    row.receipt.body.pairing !== context.id ||
+    row.receipt.body.grantHash !== hash(grant)
+  ) refused('archived authority does not match local identity');
+  await verify(transcript, key);
+  await verify(grant, context.home);
+  await verify(row.receipt, key);
+  return { grant, fingerprint: hash(grant) };
 }
 function live(row: Entry, side: string, now?: number): void {
   if (row.side !== side) refused('wrong enrollment role');
@@ -696,6 +735,51 @@ export class Pairings {
       );
     }
     return new SelectedBinding('home', connection.grant, this.db);
+  }
+
+  /** Called on the home server connection that will install the immutable
+   * archive binding. Retirement establishes lineage, not archive admission. */
+  async checkArchiveReplacement(conn: Conn, grant: Grant, replacement: string) {
+    const origin = grant.body.transcript.body;
+    const prior = await entry(conn, origin.context.id);
+    const fresh = await entry(conn, replacement);
+    const current = fresh.grant?.body.transcript.body;
+    if (
+      this.node || prior.side !== 'home' || fresh.side !== 'home' ||
+      prior.state !== 'revoked' || !prior.revocation || !prior.receipt ||
+      !equal(prior.grant, grant) || !equal(origin.context.home, this.key) ||
+      fresh.state !== 'paired' || !fresh.receipt || !current ||
+      !equal(fresh.context.home, this.key) ||
+      fresh.context.node !== origin.context.node ||
+      fresh.context.server !== origin.context.server ||
+      fresh.revision <= prior.revision ||
+      current.incarnation === origin.incarnation ||
+      equal(current.key, origin.key)
+    ) refused('archive requires its signed retirement and fresh replacement');
+    return {
+      retired: prior.id,
+      fingerprint: hash(grant),
+      replacement,
+    };
+  }
+
+  /** A signed fact can use its old key without a home-bound archive. */
+  async retiredReplayKey(
+    conn: Conn,
+    retired: string,
+    fingerprint: string,
+    replacement: string,
+  ) {
+    const prior = await entry(conn, retired);
+    if (
+      !prior.grant || hash(prior.grant) !== fingerprint ||
+      prior.retiredAt === null
+    ) refused('retained grant differs');
+    await this.checkArchiveReplacement(conn, prior.grant, replacement);
+    return {
+      ...prior.grant.body.transcript.body.key,
+      retiredAt: prior.retiredAt,
+    };
   }
 
   async revoke(id: string, now = Date.now()): Promise<Revocation> {

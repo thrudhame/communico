@@ -1,6 +1,147 @@
 import { createHash } from 'node:crypto';
 import type { CapturedQuery } from '#engine/store/inspect.ts';
-import { inventoryRows } from '#engine/backup/checks.ts';
+import { inventoryRows, scan } from '#engine/backup/checks.ts';
+import type { ArchiveFact } from '#engine/facade/restore-log.ts';
+import type { Grant } from '#engine/facade/pairing.ts';
+import { readArchivedRegisterOperation } from '#engine/facade/registers.ts';
+import { canonicalJson } from '#engine/canonical.ts';
+import { domainOf } from '#engine/ids.ts';
+import { inviteReceiptIdentity, readPrejoinReceipt } from './prejoin.ts';
+
+export async function readArchivedInvite(
+  db: CapturedQuery,
+  grant: Grant,
+  operation: string,
+) {
+  const receipt = await readPrejoinReceipt(db, operation);
+  if (!receipt) return null;
+  const identity = inviteReceiptIdentity(receipt);
+  const { context, key } = grant.body.transcript.body;
+  if (
+    !identity || domainOf(identity.userId) !== context.server ||
+    !identity.event.signatures?.[context.server]?.[key.keyId]
+  ) return null;
+  return {
+    stream: 'membership:' + identity.userId,
+    bytes: canonicalJson(receipt),
+  };
+}
+
+export async function readArchivedMembership(
+  db: CapturedQuery,
+  grant: Grant,
+  kind: 'retained-invite' | 'retained-lifecycle',
+  operation: string,
+) {
+  if (kind === 'retained-invite') {
+    return await readArchivedInvite(db, grant, operation);
+  }
+  const { context, incarnation } = grant.body.transcript.body;
+  const original = await readArchivedRegisterOperation(
+    db,
+    context.node,
+    incarnation,
+    operation,
+    'membership',
+  );
+  return original
+    ? { stream: original.stream, bytes: canonicalJson(original) }
+    : null;
+}
+
+/** The native acceptance, original evidence and already settled children
+ * travel together. Export placement is a locator, not the original fact. */
+export async function readArchivedIngress(
+  db: CapturedQuery,
+  grant: Grant,
+  origin: string,
+  txnId: string,
+): Promise<string | null> {
+  const { context, incarnation } = grant.body.transcript.body;
+  const [row] = await db.query(
+    'SELECT input_hash,evidence_json,ingress_phase,response_json FROM facade_ingress WHERE origin=? AND txn_id=? AND pairing=? AND source=? AND incarnation=? AND revision=?',
+    [origin, txnId, context.id, context.node, incarnation, grant.body.revision],
+  );
+  if (!row) return null;
+  const children = await db.query(
+    'SELECT kind,child_key,result_json FROM facade_ingress_children WHERE origin=? AND txn_id=? ORDER BY kind,child_key',
+    [origin, txnId],
+  );
+  return canonicalJson({ origin, txnId, ...row, children });
+}
+
+/** The mailbox row is the acceptance boundary, even when no outgoing link
+ * record had yet been produced. The dispatch row proves an issued fence,
+ * unlike a copied delivery projection or a proposed transaction body. */
+export async function archivedServerFacts(
+  db: CapturedQuery,
+  grant: Grant,
+): Promise<ArchiveFact[]> {
+  const { context, incarnation } = grant.body.transcript.body;
+  const result: ArchiveFact[] = [];
+  for await (
+    const row of scan(
+      db,
+      'membership_operations',
+      'operation',
+      "json_extract(operation,'$[1]')='invite'",
+    )
+  ) {
+    const operation = String(row.operation);
+    const original = await readArchivedInvite(db, grant, operation);
+    if (original) {
+      result.push({
+        id: 'membership-invite:' + operation,
+        family: 'membership',
+        resource: original.stream,
+        key: ['membership_operations', operation],
+        bytes: original.bytes,
+      });
+    }
+  }
+  for await (
+    const row of scan(
+      db,
+      'facade_ingress',
+      'origin,txn_id',
+      'pairing=? AND source=? AND incarnation=? AND revision=?',
+      [context.id, context.node, incarnation, grant.body.revision],
+    )
+  ) {
+    const origin = String(row.origin), txnId = String(row.txn_id);
+    const key = [origin, txnId];
+    const bytes = await readArchivedIngress(db, grant, origin, txnId);
+    if (bytes === null) {
+      throw new Error('archived ingress acceptance disappeared');
+    }
+    result.push({
+      id: 'ingress:' + JSON.stringify(key),
+      family: 'ingress',
+      resource: key[0],
+      key: ['facade_ingress', ...key],
+      bytes,
+    });
+  }
+  for await (
+    const row of scan(
+      db,
+      'facade_egress',
+      'destination,txn_id,body,mode,fence',
+      'pairing=?',
+      [context.id],
+    )
+  ) {
+    const key = [String(row.destination), String(row.txn_id)];
+    result.push({
+      id: 'egress:' + JSON.stringify(key),
+      family: 'egress',
+      resource: key[0],
+      key: ['facade_egress', ...key],
+      bytes: JSON.stringify([row.mode, row.fence, row.body]),
+    });
+  }
+  return result;
+}
 
 /** Inspect delivery truth, never sender APIs: no network/ack/prune side effects. */
 export async function restoredServerWork(db: CapturedQuery) {
@@ -141,6 +282,16 @@ export async function restoredServerWork(db: CapturedQuery) {
         'origin,message_id,payload_hash,phase',
       ),
       egress,
+      eduCoverage: await inventoryRows(
+        db,
+        'facade_restore_edu_coverage',
+        'replacement,destination,txn_id,ordinal,edu_type,subject,identity,coverage',
+      ),
+      deferredRestoreResults: await inventoryRows(
+        db,
+        'facade_restore_deferred_results',
+        'peer,source,incarnation,stream,sequence,hash,owner,native_id,(final_json IS NOT NULL) AS completed,delivered',
+      ),
       routes: await inventoryRows(
         db,
         'facade_egress_routes',

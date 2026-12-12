@@ -2,11 +2,13 @@
 // signatures to their owner, never reads registry tables or provisions a tenant.
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Pairings } from './pairing.ts';
-import type { Journal, PageLimits } from './journal.ts';
+import type { Heads, Journal, PageLimits } from './journal.ts';
 import { NoticeHub } from './notices.ts';
+import { stageOwnerControlHead } from './egress-custody.ts';
 import {
   cutOf,
   integer,
+  isRetainedReplayRecord,
   isRoamingStream,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
@@ -20,9 +22,11 @@ import {
   negotiate,
   object,
   recordOf,
+  RETAINED_REPLAY_READERS,
   ROAMING_CAPABILITY,
   type Stream,
   streamOf,
+  supportsRetainedReplay,
   supportsRoaming,
   text,
 } from './protocol.ts';
@@ -39,6 +43,7 @@ import { LINK_PREFIX, LinkClient, type LinkTls } from './transport.ts';
 import { type FacadeMediaExports, isMediaCopyRoute } from './media-copy.ts';
 import { type FacadeMediaWants, isMediaWantRoute } from './media-wants.ts';
 import { verifyRoamingRecord } from './roaming.ts';
+import { recordRestoreAck } from './restore-log.ts';
 
 async function message(request: Request): Promise<Record<string, unknown>> {
   try {
@@ -219,11 +224,15 @@ export function linkHandler(options: {
   journal: Journal;
   limits: PageLimits;
   notices?: NoticeHub;
+  restoreReplay?: ReturnType<
+    typeof import('./restore-replay.ts').startRestoreReplay
+  >;
   changed?(): Promise<void>;
   contacted?(): void;
   reconciled?(pairing: string): void;
   roamingReconciled?(pairing: string): void;
   received?(stream: Stream): void;
+  retainedHeld?(stream: Stream): void;
   reconciling?(): (pairing: string, heads: unknown) => void;
   connected?(pairing: string, signal: AbortSignal): void;
   signKeyDocument?(raw: unknown): Promise<string>;
@@ -234,6 +243,45 @@ export function linkHandler(options: {
   managedTlsProfile?: TlsProfile;
 }): (request: Request, peerPin: string) => Promise<Response> {
   const challenges = new Map<string, { token: string; started: number }>();
+  const reportedHolds = new Map<string, Set<string>>();
+  const report = options.retainedHeld ?? function reportRetainedHold(stream) {
+    console.warn('facade journal held for retained reader', streamOf(stream));
+  };
+
+  async function readableExports(
+    pairing: string,
+    outgoing: Heads[],
+    retained: boolean,
+    hello: boolean,
+  ) {
+    if (retained) {
+      if (hello) reportedHolds.delete(pairing);
+      return outgoing;
+    }
+    const held = new Set<string>();
+    const readable: Heads[] = [];
+    for (const stream of outgoing) {
+      const received = await options.journal.ordinaryHead(
+        'home',
+        'out',
+        stream,
+      );
+      if (received.sequence < stream.received.sequence) {
+        held.add(stream.stream);
+      }
+      readable.push({ ...stream, received });
+    }
+    if (hello) {
+      const previous = reportedHolds.get(pairing);
+      reportedHolds.set(pairing, held);
+      for (const stream of outgoing) {
+        if (held.has(stream.stream) && !previous?.has(stream.stream)) {
+          report(stream);
+        }
+      }
+    }
+    return readable;
+  }
   const enroll = enrollmentHandler(options);
   const json = (raw: string | null) => {
     try {
@@ -268,7 +316,15 @@ export function linkHandler(options: {
       : route === TLS_EXCHANGE
       ? object(await tlsJson(request))
       : await message(request);
-    const { required } = negotiate(body, options.server, LINK_SUPPORTED);
+    const retainedReplay = supportsRetainedReplay(options.journal.supported) &&
+      supportsRetainedReplay(body.supported);
+    const { required } = negotiate(
+      body,
+      options.server,
+      retainedReplay
+        ? [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS]
+        : LINK_SUPPORTED,
+    );
     const id = text(body.pairing);
     if (body.source !== 'home' || body.incarnation !== id) {
       throw new LinkError('LINK_IDENTITY_MISMATCH', 'wrong link source', 403);
@@ -346,8 +402,23 @@ export function linkHandler(options: {
           'media copy not negotiated',
         );
       }
+      const replay = options.restoreReplay;
+      if (body.retained !== undefined && (!retainedReplay || !replay)) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'retained media not negotiated',
+        );
+      }
       return response({
-        ...await exports.exchange(route, id, body),
+        ...(body.retained !== undefined && replay
+          ? await replay.exchangeMedia(
+            binding,
+            route,
+            body,
+            exports,
+            options.limits,
+          )
+          : await exports.exchange(route, id, body)),
         required: [...LINK_CAPABILITIES, MEDIA_COPY_CAPABILITY],
       });
     }
@@ -457,7 +528,12 @@ export function linkHandler(options: {
       const read = async () => {
         await (await options.pairings()).authorizedHome(id, pin);
         const streams = [
-          ...await activeStreams('out'),
+          ...await readableExports(
+            id,
+            await activeStreams('out'),
+            retainedReplay,
+            false,
+          ),
           ...await activeStreams('in'),
         ];
         return {
@@ -498,7 +574,13 @@ export function linkHandler(options: {
     if (route === 'hello') {
       options.reconciled?.(id);
       if (roaming) options.roamingReconciled?.(id);
-      const outgoing = await activeStreams('out');
+      await options.restoreReplay?.hello(binding, retainedReplay);
+      const outgoing = await readableExports(
+        id,
+        await activeStreams('out'),
+        retainedReplay,
+        true,
+      );
       const tls = options.managedTlsProfile;
       return response({
         revision: grant.body.revision,
@@ -508,13 +590,22 @@ export function linkHandler(options: {
           (entry.type !== MEDIA_WANTS_CAPABILITY.type ||
             options.mediaWants?.() !== undefined) &&
           (entry.type !== ROAMING_CAPABILITY.type || roaming) &&
+          (retainedReplay ||
+            !isRetainedReplayRecord(entry)) &&
           entry.type !== MANAGED_TLS_CAPABILITY.type
         ).concat(tls ? [MANAGED_TLS_CAPABILITY] : []),
         ...(tls && { managedTls: tls }),
         scopes: [],
         outgoing,
         incoming: await activeStreams('in'),
-        exportAcks: await journal.acknowledgedAll('home', outgoing),
+        exportAcks: (await journal.acknowledgedAll('home', outgoing)).map(
+          function visibleAck(ack, index) {
+            const { received } = outgoing[index];
+            return !retainedReplay && ack.received.sequence > received.sequence
+              ? { ...ack, received }
+              : ack;
+          },
+        ),
       });
     }
     if (request.method === 'GET') {
@@ -525,7 +616,14 @@ export function linkHandler(options: {
       );
       const after = integer(Number(text(url.searchParams.get('after'))));
       return recordResponse(stream, {
-        page: await journal.page('home', 'out', stream, after, options.limits),
+        page: await journal.page(
+          'home',
+          'out',
+          stream,
+          after,
+          options.limits,
+          retainedReplay,
+        ),
       });
     }
     if (route === 'ack') {
@@ -541,15 +639,19 @@ export function linkHandler(options: {
           400,
         );
       }
-      return recordResponse(stream, {
-        ack: await journal.ack(
-          'home',
-          stream,
-          cutOf(body.received),
-          cutOf(body.applied),
-          body.results,
-        ),
-      });
+      const ack = await journal.ack(
+        'home',
+        stream,
+        cutOf(body.received),
+        cutOf(body.applied),
+        body.results,
+        retainedReplay,
+        retainedReplay ? recordRestoreAck : undefined,
+      );
+      if (retainedReplay && body.results.length) {
+        await options.restoreReplay?.changed();
+      }
+      return recordResponse(stream, { ack });
     }
     const stream = checkedStream(body.stream, 'home', id);
     if (!Array.isArray(body.records)) {
@@ -557,6 +659,12 @@ export function linkHandler(options: {
     }
     const records = body.records.map((raw) => {
       const record = recordOf(raw);
+      if (!retainedReplay && isRetainedReplayRecord(record)) {
+        throw new LinkError(
+          'LINK_CAPABILITY_MISMATCH',
+          'retained reader required',
+        );
+      }
       const source = checkedStream(record, 'home', id);
       if (source.stream !== stream.stream) {
         throw new LinkError(
@@ -575,17 +683,26 @@ export function linkHandler(options: {
     const after = cutOf(body.after);
     // Validate the result cursor before any page receipt. A malformed request
     // must not partially advance received state and then fail while forming ACK.
-    await journal.acknowledgement('home', stream, after, options.limits);
-    if (body.head !== undefined) {
-      const head = cutOf(body.head);
+    await journal.acknowledgement(
+      'home',
+      stream,
+      after,
+      options.limits,
+      retainedReplay,
+    );
+    const head = body.head === undefined ? undefined : cutOf(body.head);
+    if (head) {
       if (records.some((record) => record.sequence > head.sequence)) {
         throw new LinkError('LINK_DIVERGED', 'page exceeds declared home head');
       }
       reconciling?.(id, [{ ...stream, head }]);
     }
     let received = false;
-    await journal.receive('home', records, function markAdvance() {
-      received = true;
+    await journal.receive('home', records, {
+      stage: stageOwnerControlHead(records, head, retainedReplay),
+      advanced: function markAdvance() {
+        received = true;
+      },
     });
     options.reconciled?.(id);
     // Empty and replayed pages poll durable results without adding inbox work.
@@ -594,7 +711,13 @@ export function linkHandler(options: {
       else await options.changed?.();
     }
     return recordResponse(stream, {
-      ack: await journal.acknowledgement('home', stream, after, options.limits),
+      ack: await journal.acknowledgement(
+        'home',
+        stream,
+        after,
+        options.limits,
+        retainedReplay,
+      ),
     });
   };
 }

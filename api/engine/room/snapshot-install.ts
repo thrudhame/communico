@@ -56,7 +56,7 @@ export async function installSnapshotBoundary(
       })`,
     );
   }
-  await tx.segments.setOpenedBy(stay, eventId);
+  await tx.stayProof.record(stay, eventId, 'join');
   if (input.localInitiator !== undefined) {
     if (
       input.event.type !== 'm.room.member' ||

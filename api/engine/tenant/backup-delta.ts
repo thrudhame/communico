@@ -8,6 +8,11 @@ import {
 } from '#engine/facade/registers.ts';
 import type { DomainHistoryProof } from '#engine/facade/domain-control.ts';
 import {
+  deferRestoreResult,
+  settleDeferredRestoreResult,
+} from '#engine/facade/deferred-results.ts';
+import type { LinkRecord } from '#engine/facade/protocol.ts';
+import {
   type AuthorityIdentity,
   tenantAuthority,
 } from './session-authority.ts';
@@ -27,6 +32,7 @@ import { type Json, object } from './e2ee.ts';
 import { nextCounter } from './accountdata.ts';
 
 export const BACKUP_DELTA_KIND = 'backup-delta';
+const DEFERRED_BACKUP_CUT = 'backup-cut';
 export const BACKUP_DELTA_SQL = `
 ALTER TABLE users ADD COLUMN paired_backup INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE backup_versions ADD COLUMN home_cut INTEGER NOT NULL DEFAULT 0;
@@ -645,10 +651,49 @@ export async function drainPairedBackup(
         rows,
         previous,
       );
+      await settleAppliedBackupCut(conn, operation);
       progressed = true;
     }
     if (!progressed) return;
   }
+}
+
+async function settleAppliedBackupCut(
+  conn: Conn,
+  operation: RegisterOperation,
+) {
+  const { operationId, payloadHash } = operation;
+  await settleDeferredRestoreResult(conn, DEFERRED_BACKUP_CUT, operationId, {
+    disposition: 'applied',
+    receipt: { operationId, payloadHash },
+  }, function nextBackupSettlement() {
+    return nextCounter(conn, 'backup-cut-deferred-result');
+  });
+}
+
+export async function backupCutProjected(
+  conn: Conn,
+  operation: RegisterOperation,
+) {
+  const authority = await tenantAuthority(conn);
+  if (!authority) invalid();
+  const { user, version, owner, sequence } = position(operation, authority);
+  return heldCut(await versionRow(conn, user, version))[owner] >= sequence;
+}
+
+export async function deferBackupCut(
+  conn: Conn,
+  operation: RegisterOperation,
+  peer: string,
+  record: LinkRecord,
+) {
+  await deferRestoreResult(
+    conn,
+    peer,
+    record,
+    DEFERRED_BACKUP_CUT,
+    operation.operationId,
+  );
 }
 
 export async function importPairedBackup(

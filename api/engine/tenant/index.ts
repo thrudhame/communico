@@ -66,6 +66,7 @@ import {
   requireAccountSelection,
   requireDomainControl,
 } from '#engine/facade/domain-control.ts';
+import { matchDomainFact } from '#engine/facade/registers.ts';
 import {
   b32encode,
   b64decode,
@@ -181,6 +182,8 @@ function bind(
       conn.admit(check),
     ingress: { check: authorize },
     domains: {
+      match: (operation: Parameters<typeof matchDomainFact>[1]) =>
+        matchDomainFact(conn, operation),
       authorize: async (
         view: DomainBinding,
         selected?: { pairing: string; revision: number },
@@ -210,6 +213,18 @@ function bind(
         conflicts.exportConflict(conn, selector, operationId),
     },
     keyBackup: {
+      cutProjected: function cutProjected(
+        operation: import('#engine/facade/registers.ts').RegisterOperation,
+      ) {
+        return keyBackup.backupCutProjected(conn, operation);
+      },
+      deferCut: function deferCut(
+        operation: import('#engine/facade/registers.ts').RegisterOperation,
+        peer: string,
+        record: import('#engine/facade/protocol.ts').LinkRecord,
+      ) {
+        return keyBackup.deferBackupCut(conn, operation, peer, record);
+      },
       clear: (localpart: string) => keyBackup.clearBackup(conn, localpart),
       operations: (localpart: string, legacyOnly = false) =>
         keyBackup.backupOperations(conn, localpart, legacyOnly),
@@ -985,6 +1000,21 @@ function bind(
         media.advanceMediaCopy(conn, id, bytes, sha256),
       finishCopy: (row: media.MediaRow, sha256: string) =>
         media.finishMediaCopy(conn, row, sha256),
+      isHomeReservation: (id: string) => media.isHomeMediaReservation(conn, id),
+      retainReservation: (
+        id: string,
+        owner: string,
+        created: number,
+        atHome: boolean,
+      ) => media.retainMediaReservation(conn, id, owner, created, atHome),
+      retainedResult: (pairing: string, mark: string) =>
+        media.retainedMediaResult(conn, pairing, mark),
+      recordRetainedResult: (
+        pairing: string,
+        mark: string,
+        result: string,
+        prior: string | null,
+      ) => media.recordRetainedMediaResult(conn, pairing, mark, result, prior),
       wanted: (id: string) => media.wantedMedia(conn, id),
       want: (id: string, demand: string) => media.wantMedia(conn, id, demand),
       listWanted: (after: string, limit: number) =>

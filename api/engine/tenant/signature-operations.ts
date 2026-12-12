@@ -181,7 +181,7 @@ export async function importSignatureOperation(
   raw: unknown,
   expected: { source: string; incarnation: string; localpart: string },
   history?: KeyHistoryProof,
-): Promise<void> {
+): Promise<boolean> {
   const identity = await tenantAuthority(conn);
   if (!identity) {
     throw new MatrixError(
@@ -286,7 +286,7 @@ export async function importSignatureOperation(
   );
   if (old) {
     if (old.payload_json !== canonicalJson(operation)) collision();
-    return;
+    return false;
   }
   await retain(conn, operation);
   await appendImportedKeyNotice(
@@ -295,6 +295,7 @@ export async function importSignatureOperation(
     operation.target.user,
     operation.target.user === user,
   );
+  return true;
 }
 
 export async function signatureOperationOverlays(

@@ -159,7 +159,7 @@ function material(json: string): string {
   const { signatures: _s, unsigned: _u, ...body } = key;
   return canonicalJson(body);
 }
-function materialHash(json: string): string {
+export function materialHash(json: string): string {
   return createHash('sha256').update(material(json)).digest('hex');
 }
 export async function current(

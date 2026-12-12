@@ -31,6 +31,49 @@ export type EduAdmission = (edu: ReliableEdu) => {
 export class UnattemptedBatch extends Error {}
 
 const DEVICE_CUT_RESET = 'device-cut-reset:';
+const CURRENT_SIGNING = 'current-signing:';
+
+export function enqueueCurrentSigning(
+  tx: Conn,
+  replacement: string,
+  destination: string,
+  user: string,
+) {
+  return enqueueEdu(
+    tx,
+    CURRENT_SIGNING + JSON.stringify([replacement, user]),
+    destination,
+    'm.signing_key_update',
+    { user_id: user },
+  );
+}
+
+/** Select current signing material only after the destination's immutable
+ * bodies for this subject have completed. Check that queue and read the keys
+ * in one snapshot: a rotation can update both, even behind this marker. */
+async function selectEduContent(
+  db: Pick<Conn, 'query'>,
+  destination: string,
+  edu: ReliableEdu,
+): Promise<Record<string, unknown> | null> {
+  if (
+    edu.edu_type !== 'm.signing_key_update' ||
+    !edu.source.startsWith(CURRENT_SIGNING)
+  ) return edu.content;
+  const user = edu.content.user_id;
+  if (typeof user !== 'string') throw new Error('missing signing subject');
+  const [current] = await db.query(
+    `SELECT k.payload FROM public_signing_keys k WHERE k.subject=? AND NOT EXISTS (
+      SELECT 1 FROM edu_outbox e WHERE e.destination=? AND e.state='pending'
+        AND e.edu_type='m.signing_key_update' AND instr(e.source,?)!=1
+        AND json_extract(e.payload,'$.user_id')=k.subject
+    )`,
+    [user, destination, CURRENT_SIGNING],
+  );
+  return current
+    ? { ...JSON.parse(String(current.payload)), user_id: user }
+    : null;
+}
 
 function deviceUpdateSubject(edu: ReliableEdu): string | undefined {
   const user = edu.content.user_id;
@@ -140,6 +183,9 @@ export async function pendingEdus(
         edu_type: String(row.edu_type),
         content: JSON.parse(String(row.payload)),
       };
+      const content = await selectEduContent(server, destination, edu);
+      if (content === null) continue;
+      edu.content = content;
       const subject = deviceUpdateSubject(edu);
       if (devicePrefixes.blocks(subject)) continue;
       const dependency = admission?.(edu);

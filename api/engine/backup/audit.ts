@@ -11,6 +11,7 @@ import { auditServer } from '#engine/server/backup-audit.ts';
 import { auditFailure } from './checks.ts';
 import type { Manifest } from './manifest.ts';
 import { auditTables } from './contracts.ts';
+import { retainedArchiveFiles } from '#engine/facade/restore-log.ts';
 
 export async function auditSnapshot(
   config: Pick<StoreConfig, 'library' | 'checkpointlogbytes'>,
@@ -59,6 +60,7 @@ export async function auditSnapshot(
       databases,
       tenants,
       media,
+      archive: await snapshot.read(server, retainedArchiveFiles),
       historicalUnheldReceipts: result.historicalUnheldReceipts,
     };
   });

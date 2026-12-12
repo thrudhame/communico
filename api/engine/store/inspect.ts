@@ -117,7 +117,7 @@ export async function inspectSnapshot<T>(
           try {
             return await db.tx(
               (conn) => fn({ query: (sql, values) => conn.query(sql, values) }),
-              { mode: 'deferred' },
+              { mode: 'deferred', readOnly: true },
             );
           } finally {
             await db.close();
