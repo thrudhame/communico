@@ -62,6 +62,7 @@ import { tenantSchema } from '#engine/tenant/schema.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import {
   captureTyping,
+  replaceTypingSource,
   setTyping,
   typingIn,
   typingSeq,
@@ -93,7 +94,6 @@ type LocalView = {
   setTyping: typeof setClientTyping;
   setReceipt: typeof setReceipt;
   syncFor(input: SyncInputs): Promise<Record<string, unknown>>;
-  stopSender(): Promise<void>;
 };
 
 /** Only the inspection owner opens database files. The app receives scoped
@@ -141,6 +141,7 @@ async function inspectLocalView(
 ) {
   const db = await store.server();
   const archive = identity.archiveDigest;
+  const typingSource = 'restore-' + identity.id;
   const root = restoreArchiveRoot(config.dir);
   const manifest = await loadArchiveFile(
     db,
@@ -345,9 +346,6 @@ async function inspectLocalView(
       }
       ready({
         prepareRoomSigner,
-        async stopSender() {
-          await sender?.stop();
-        },
         async setReceipt(roomId, userId, type, eventId, opts = {}) {
           if (type !== 'm.read') {
             throw unavailable('receipt requires ordinary room operation');
@@ -440,7 +438,7 @@ async function inspectLocalView(
               user,
               active,
               timeout,
-              device,
+              { deviceId: '', generation: 0, ...device, source: typingSource },
               received,
             )
           ) throw new MatrixError(403, 'M_FORBIDDEN', 'not joined to ' + room);
@@ -699,6 +697,7 @@ async function inspectLocalView(
       });
       await release;
       await sender?.stop();
+      await replaceTypingSource(db, typingSource, [], () => 0, async () => {});
     });
   } finally {
     await removeOwned(workspace);

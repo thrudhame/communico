@@ -12,6 +12,7 @@ import type { ServerLifetime } from './server-lifetime.ts';
 import { config, configuredTlsProfile } from '#engine/config.ts';
 import { appPort, serverName } from '#engine/config.ts';
 import { openLocalView } from '#engine/facade/local-view.ts';
+import { localRestoreSealed } from '#engine/facade/restore-log.ts';
 import { closeApp, openReplicaApp, prepareAppRecovery } from '#engine/app.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
@@ -45,6 +46,41 @@ export function localMatrixRouteAllowed(method: string, path: string) {
       .test(path);
 }
 
+function localMatrixUnavailable() {
+  return Response.json({
+    errcode: 'M_UNAVAILABLE',
+    error: 'not available during local restore',
+  }, { status: 503 });
+}
+
+/** Own the local handlers, not their HTTP transport. Both listeners keep
+ * their sockets while the replica takes over the same public address. */
+export function localMatrixDrain(
+  sealed: () => Promise<boolean>,
+  handler: Deno.ServeHandler<Deno.NetAddr>,
+) {
+  const active = new Set<Promise<void>>();
+  let closing = false;
+  return {
+    async handle(request: Request, info: Deno.ServeHandlerInfo<Deno.NetAddr>) {
+      if (closing) return localMatrixUnavailable();
+      const done = Promise.withResolvers<void>();
+      active.add(done.promise);
+      try {
+        if (await sealed() || closing) return localMatrixUnavailable();
+        return await handler(request, info);
+      } finally {
+        active.delete(done.promise);
+        done.resolve();
+      }
+    },
+    async drain() {
+      closing = true;
+      await Promise.all(active);
+    },
+  };
+}
+
 export async function startFacade(
   lifetime: ServerLifetime,
   fail: (error: unknown) => void,
@@ -61,6 +97,7 @@ export async function startFacade(
   let managed: Awaited<ReturnType<typeof startFacadeTls>> | undefined;
   let matrixHandler: Deno.ServeHandler<Deno.NetAddr> | undefined;
   let localView: Awaited<ReturnType<typeof openLocalView>>;
+  let localMatrix: ReturnType<typeof localMatrixDrain> | undefined;
   const servers: Deno.HttpServer[] = [];
   let composed = false;
   let appBound = false;
@@ -101,7 +138,9 @@ export async function startFacade(
       const tenant = await runtime.grantedTenant();
       if (!tenant) return;
       if (!appBound) {
-        await localView?.app.stopSender();
+        await localMatrix?.drain();
+        await localView?.close();
+        localView = undefined;
         await openReplicaApp(runtime.store, tenant, {
           rankedDirectoryPage: runtime.rankedDirectoryPage,
           requireReadScope: runtime.requireReadScope,
@@ -233,20 +272,20 @@ export async function startFacade(
           roots: ['api/endpoints/matrix/'],
           app: localView.app,
         });
-        matrixHandler = function handleLocalMatrix(request, info) {
-          if (
-            localMatrixRouteAllowed(
-              request.method,
-              new URL(request.url).pathname,
-            )
-          ) {
-            return matrix(request, info);
-          }
-          return Response.json({
-            errcode: 'M_UNAVAILABLE',
-            error: 'not available during local restore',
-          }, { status: 503 });
-        };
+        localMatrix = localMatrixDrain(
+          function readLocalSeal() {
+            return localRestoreSealed(runtime.server);
+          },
+          function handleLocalMatrix(request, info) {
+            return localMatrixRouteAllowed(
+                request.method,
+                new URL(request.url).pathname,
+              )
+              ? matrix(request, info)
+              : localMatrixUnavailable();
+          },
+        );
+        matrixHandler = localMatrix.handle;
         await mountMatrix();
       }
     }

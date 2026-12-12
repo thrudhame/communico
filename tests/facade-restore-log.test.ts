@@ -8,6 +8,7 @@ import {
 import { createHash } from 'node:crypto';
 import { localMatrixRouteAllowed, startFacade } from '#root/api/facade.ts';
 import { ServerLifetime } from '#root/api/server-lifetime.ts';
+import { typingIn } from '#engine/typing.ts';
 import { issueToken } from '#engine/tenant/auth.ts';
 import {
   bindReplacementArchive,
@@ -7342,6 +7343,7 @@ async function assertLocalArchiveHistory(
     try {
       lifetime.abort();
       await facade?.close();
+      if (peerTyping) assertEquals(typingIn(roomId).userIds, []);
       if (peers) {
         for (const peer of [peers.held, peers.unrelated]) {
           assertEquals(peer.requests.filter((req) => req.method === 'PUT'), []);
