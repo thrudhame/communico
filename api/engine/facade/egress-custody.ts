@@ -400,12 +400,18 @@ export async function archivedHeldDestinations(
       held.add(text(row.destination));
     }
   }
+  // The retired local view may have reached the peer without writing an
+  // ordinary egress receipt (or preserving a frozen batch in this backup).
+  // Its unsettled custody survives as an inherited log entry.
   for (
     const row of await db.query(
       `SELECT destination FROM federation_batches
       UNION SELECT destination FROM outbox WHERE state!='sent'
       UNION SELECT destination FROM edu_outbox WHERE state!='sent'
-      UNION SELECT destination FROM federation_invite_attempts WHERE status='pending'`,
+      UNION SELECT destination FROM federation_invite_attempts WHERE status='pending'
+      UNION SELECT resource FROM facade_restore_entries WHERE provenance='local' AND family='egress'
+        AND json_type(locator_json,'$.custody.verdict')='null'
+        AND COALESCE(json_extract(result_json,'$.disposition'),'') NOT IN ('known','applied','terminal')`,
     )
   ) held.add(text(row.destination));
   return held;

@@ -45,6 +45,7 @@ import { Mailbox } from '#engine/facade/mailbox.ts';
 import { HomeIngress } from '#engine/facade/drain.ts';
 import { EgressOwner } from '#engine/facade/egress.ts';
 import {
+  archivedHeldDestinations,
   custodyCut,
   custodyFact,
   publishCustodyCut,
@@ -201,6 +202,7 @@ import {
   appendLocalReceipt,
   appendLocalRoomEvent,
   type ArchiveClaim,
+  finishLocalCustody,
   loadArchiveFile,
   nextReplayBatch,
   readRestoreCut,
@@ -8146,7 +8148,7 @@ async function exerciseArchiveIntake(
               ts: pdu.origin_server_ts,
               admission: { membershipEvent },
             }, []);
-            await reserveLocalCustody(conn, identity, {
+            const uncertain = {
               destination: 'inherited-local.test',
               txnId: `restore-${identity.id}-uncertain`,
               body: canonicalJson({
@@ -8155,6 +8157,16 @@ async function exerciseArchiveIntake(
                 pdus: [pdu],
                 edus: [],
               }),
+            };
+            const definitive = {
+              ...uncertain,
+              destination: 'inherited-delivered.test',
+            };
+            await reserveLocalCustody(conn, identity, uncertain);
+            await reserveLocalCustody(conn, identity, definitive);
+            await finishLocalCustody(conn, identity, definitive, {
+              status: 200,
+              pdus: {},
             });
           });
           const pending = await hp.create({
@@ -8185,7 +8197,7 @@ async function exerciseArchiveIntake(
             await fp.challenge(pending.id, pending.secret, homePin),
           );
           const receipt = await fp.complete(pending.id, grant, homePin);
-          assertEquals(receipt.body.seal?.manifest.length, 3);
+          assertEquals(receipt.body.seal?.manifest.length, 4);
           await hp.confirm(pending.id, receipt);
           intermediatePairing = pending.id;
         } else {
@@ -8198,6 +8210,18 @@ async function exerciseArchiveIntake(
           intermediatePairing,
           'immediate.test',
         );
+        if (sealedArchive) {
+          const held = await server.tx(
+            function readRepeatLocalLanes(conn) {
+              return archivedHeldDestinations(conn, intermediatePairing);
+            },
+            { readOnly: true },
+          );
+          assert(held.has('immediate.test'));
+          assert(held.has('inherited-local.test'), 'unsettled local custody');
+          assert(!held.has('inherited-delivered.test'), 'stored peer verdict');
+          assert(!held.has('unrelated.test'));
+        }
         await createBackup(restored, secondBundle, target);
         assertEquals(
           (await readManifest(secondBundle)).archive,
@@ -8347,7 +8371,8 @@ async function exerciseArchiveIntake(
             : ['immediate.test'],
         );
         const inheritedCustody = entriesBefore.flatMap(function localMember(e) {
-          return e.family === 'egress' && e.provenance === 'local'
+          return e.family === 'egress' && e.provenance === 'local' &&
+              e.custody.verdict === null
             ? [{
               family: e.family,
               id: e.id,
