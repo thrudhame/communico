@@ -197,6 +197,14 @@ async function inspectLocalView(
           txnId,
           generation,
         ) {
+          // Refuse operations that need home before reading archived room
+          // existence or receipts. Those facts cannot authorize the operation.
+          if (
+            type === 'm.room.member' || type === 'm.room.create' ||
+            type === 'm.room.redaction'
+          ) {
+            throw unavailable('event requires ordinary room operation');
+          }
           const room = archivedRoom(roomId);
           const owner = owners.get(roomId);
           if (room === null || owner === undefined) throw roomMissing(roomId);
@@ -243,12 +251,6 @@ async function inspectLocalView(
               if (retry !== undefined) {
                 return { event_id: retry.room.pdu.event_id! };
               }
-            }
-            if (
-              type === 'm.room.member' || type === 'm.room.create' ||
-              type === 'm.room.redaction'
-            ) {
-              throw unavailable('event requires ordinary room operation');
             }
             if (
               (await membershipOf(archiveServer, roomId, userId))

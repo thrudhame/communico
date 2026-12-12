@@ -6591,6 +6591,69 @@ Deno.test(
   },
 );
 
+Deno.test('restore log: waits for home', async function waitsForHome(t) {
+  await exerciseArchiveIntake(t, true, false, true);
+});
+
+async function assertWaitsForHome(
+  origin: string,
+  roomId: string,
+  userId: string,
+  token: string,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+  oldHomePin: string,
+) {
+  const room = encodeURIComponent(roomId);
+  const client = '/_matrix/client/v3/';
+  const before = await restoredReplayEntries(runtime.server);
+  for (
+    const [method, path, body] of [
+      ['POST', client + `join/${room}`, {}],
+      ['POST', client + `rooms/${room}/leave`, {}],
+      ['POST', client + `knock/${room}`, {}],
+      ['POST', client + `rooms/${room}/invite`, { user_id: userId }],
+      ['POST', client + 'keys/upload', {
+        one_time_keys: { 'curve25519:new': 'new-key' },
+      }],
+      ['POST', client + 'keys/device_signing/upload', {}],
+      ['POST', client + 'pushers/set', {
+        app_id: 'test',
+        pushkey: 'test-key',
+        kind: null,
+      }],
+      ['POST', client + 'keys/claim', {
+        one_time_keys: { [userId]: { LOCAL: 'curve25519' } },
+      }],
+      ['POST', '/_matrix/federation/v1/user/keys/claim', {
+        one_time_keys: { [userId]: { LOCAL: 'curve25519' } },
+      }],
+      ['PUT', client + `rooms/${room}/send/m.room.member/held`, {
+        membership: 'leave',
+      }],
+      // The family requires home before any archived room lookup.
+      ['PUT', client + 'rooms/!absent:test/send/m.room.member/held', {
+        membership: 'leave',
+      }],
+    ] as const
+  ) {
+    const response = await fetch(origin + path, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    const answer = await response.json();
+    assertEquals(response.status, 503, `${path}: ${JSON.stringify(answer)}`);
+    assertEquals(answer.errcode, 'M_UNAVAILABLE', path);
+    assertEquals(answer.one_time_keys, undefined, path);
+  }
+  assertEquals(await runtime.authorize(oldHomePin, '127.0.0.1'), false);
+  assertEquals((await runtime.status()).streams, []);
+  assertEquals(await restoredReplayEntries(runtime.server), before);
+}
+
 async function assertLocalSend(
   base: string,
   roomId: string,
@@ -6687,6 +6750,7 @@ async function assertLocalArchiveHistory(
   token: string,
   outsiderToken: string,
   local?: { bobToken: string; signing: Parameters<typeof assertLocalSend>[6] },
+  held?: { userId: string; oldHomePin: string },
 ) {
   const tls = await facadeTls();
   const prior = loadedConfig();
@@ -6736,6 +6800,16 @@ async function assertLocalArchiveHistory(
     const anonymous = await fetch(url);
     assertEquals(anonymous.status, 401, await anonymous.clone().text());
     assertEquals((await anonymous.json()).errcode, 'M_MISSING_TOKEN');
+    if (held !== undefined) {
+      await assertWaitsForHome(
+        `http://127.0.0.1:${port}`,
+        roomId,
+        held.userId,
+        token,
+        facade.runtime,
+        held.oldHomePin,
+      );
+    }
     if (local !== undefined) {
       await assertLocalSend(
         `http://127.0.0.1:${port}/_matrix/client/v3`,
@@ -6763,6 +6837,7 @@ async function exerciseArchiveIntake(
   t: Deno.TestContext,
   localRead = false,
   localWrite = false,
+  held = false,
 ) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const base = loadedConfig();
@@ -6881,6 +6956,21 @@ async function exerciseArchiveIntake(
             member: await issueToken(facadeTenant, 'alice', 'LOCAL'),
             outsider: await issueToken(facadeTenant, 'carol', 'LOCAL'),
           };
+          if (held) {
+            const device = await deviceIdentity(facadeTenant, 'alice', 'LOCAL');
+            await facadeTenant.tx(async function archiveOneTimeKey(tx) {
+              await tx.e2ee.upload(
+                device,
+                validateUpload(
+                  { one_time_keys: { 'curve25519:archived': 'archived-key' } },
+                  creator,
+                  'LOCAL',
+                  config().e2ee,
+                ),
+              );
+              assertEquals((await tx.e2ee.status(device)).counts.curve25519, 1);
+            });
+          }
           if (localWrite) {
             await facadeTenant.tx((tx) => tx.users.insert('bob', 'Bob'));
             const bobToken = await issueToken(facadeTenant, 'bob', 'LOCAL');
@@ -6954,6 +7044,9 @@ async function exerciseArchiveIntake(
         archivedTokens!.member,
         archivedTokens!.outsider,
         local,
+        held
+          ? { userId: '@alice:' + serverName, oldHomePin: homePin }
+          : undefined,
       );
       return;
     }
