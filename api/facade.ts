@@ -42,8 +42,10 @@ export function localMatrixRouteAllowed(method: string, path: string) {
         .test(path);
   }
   if (method === 'POST') {
-    return /^\/_matrix\/client\/v3\/rooms\/[^/]+\/receipt\/m\.read\/[^/]+$/
-      .test(path);
+    return path ===
+        '/_matrix/client/unstable/org.matrix.simplified_msc3575/sync' ||
+      /^\/_matrix\/client\/v3\/rooms\/[^/]+\/receipt\/m\.read\/[^/]+$/
+        .test(path);
   }
   return method === 'PUT' &&
     /^\/_matrix\/client\/v3\/rooms\/[^/]+\/(?:send\/[^/]+\/[^/]+|typing\/[^/]+)$/

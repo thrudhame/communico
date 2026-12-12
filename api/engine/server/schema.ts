@@ -44,6 +44,7 @@ import {
   EGRESS_CUSTODY_PUBLICATION_SQL,
 } from '#engine/facade/egress-custody.ts';
 import { RESTORE_EDU_COVERAGE_SQL } from './restore-edu-coverage.ts';
+import { SLIDING_SYNC_SQL } from '#engine/tenant/sliding-sync.ts';
 import { DEFERRED_RESULTS_SQL } from '#engine/facade/deferred-results.ts';
 import { MEMBERSHIP_OPERATIONS_SQL } from '#engine/server/prejoin.ts';
 import {
@@ -625,7 +626,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 81,
+  version: 82,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -661,6 +662,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(RECOVERY_SQL);
     await db.exec(RESTORE_LOG_SQL);
     await db.exec(RESTORE_SEAL_SQL);
+    await db.exec(SLIDING_SYNC_SQL);
     await db.exec(EGRESS_CUSTODY_CUT_SQL);
     await db.exec(EGRESS_CUSTODY_PUBLICATION_SQL);
     await db.exec(EGRESS_CONTROL_HEAD_SQL);
@@ -837,5 +839,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     78: (conn) => conn.exec(RESTORE_INHERITED_BINDINGS_SQL),
     79: allowLocalRestoreEntries,
     80: (conn) => conn.exec(RESTORE_SEAL_SQL + RESTORE_KEY_RETIREMENT_SQL),
+    81: (conn) => conn.exec(SLIDING_SYNC_SQL),
   },
 };

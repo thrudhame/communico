@@ -61,6 +61,12 @@ import {
 } from '#engine/server/read.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { eventStreamMax } from '#engine/server/stream.ts';
+import {
+  type LocalSlidingRead,
+  type SlidingInput,
+  slidingSync,
+} from '#engine/sliding-sync/index.ts';
+import type { Conn } from '#engine/store/db.ts';
 import type { Store, StoreConfig } from '#engine/store/index.ts';
 import type { CapturedQuery } from '#engine/store/inspect.ts';
 import { inspectSnapshot } from '#engine/store/inspect.ts';
@@ -72,6 +78,7 @@ import {
 import { lookupArchivedToken } from '#engine/tenant/auth.ts';
 import { capturedTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
+import { beginPosition, commitPosition } from '#engine/tenant/sliding-sync.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import {
   captureTyping,
@@ -98,6 +105,7 @@ import {
   type LogIdentity,
   readLocalRoomPdu,
   readRestoreCut,
+  requireOpenRestoreLog,
   reserveLocalCustody,
   restoreLogIdentity,
 } from './restore-log.ts';
@@ -112,6 +120,7 @@ type LocalView = {
   setTyping: typeof setClientTyping;
   setReceipt: typeof setReceipt;
   syncFor(input: SyncInputs): Promise<Record<string, unknown>>;
+  slidingSync(input: SlidingInput): ReturnType<typeof slidingSync>;
 };
 
 /** Only the inspection owner opens database files. The app receives scoped
@@ -260,6 +269,37 @@ async function inspectLocalView(
           : materializedRoom(archival, localRoomEntries(cut, id, identity));
       }
       const base = await eventStreamMax(archiveServer);
+      function roomReadAt(
+        cut: Awaited<ReturnType<typeof captureRoomCut>>,
+      ): LocalSlidingRead {
+        const pending = new Map<string, ReturnType<typeof loadRoomAt>>();
+        const latest = new Map<string, number>();
+        for (const { entry, ordinal } of cut.entries) {
+          latest.set(entry.resource, base + ordinal);
+        }
+        function loadRoom(id: string) {
+          const prior = pending.get(id);
+          if (prior !== undefined) return prior;
+          const loaded = loadRoomAt(cut, id);
+          pending.set(id, loaded);
+          return loaded;
+        }
+        return {
+          server: archiveServer,
+          head: base + cut.through,
+          activity: function roomActivity(id) {
+            return latest.get(id) ?? 0;
+          },
+          feed: localPublications(server, async function localFeed(id) {
+            return roomFeed(id, base, (await loadRoom(id))?.publications ?? []);
+          }),
+          async room(id) {
+            return (await loadRoom(id))?.room ?? null;
+          },
+          departure: (invite) =>
+            Promise.resolve(retainedPrejoinDeparture(invite)),
+        };
+      }
       async function captureHistoryRoom(roomId: string) {
         const cut = await captureRoomCut();
         const loaded = await loadRoomAt(cut, roomId);
@@ -403,7 +443,7 @@ async function inspectLocalView(
       let presenceSequence = 0;
       const sentPresence = new Map<string, number>();
       async function publishSyncPresence(
-        input: SyncInputs,
+        input: Pick<SyncInputs, 'userId' | 'setPresence' | 'signal'>,
         cut: Awaited<ReturnType<typeof readRestoreCut>>,
         seq: number,
         received: number,
@@ -438,6 +478,69 @@ async function inspectLocalView(
       }
       ready({
         prepareRoomSigner,
+        async slidingSync(input) {
+          const received = Date.now();
+          const seq = ++presenceSequence;
+          const { request, signal } = input;
+          const limits = loadedConfig().slidingsync;
+          let cut: Awaited<ReturnType<typeof captureRoomCut>> | undefined;
+          function requireUnsealed(conn: Conn) {
+            // The coordinator has checked the device generation in the
+            // immutable archive. Only the live log's seal can close this lane.
+            return requireOpenRestoreLog(conn, identity);
+          }
+          const response = await slidingSync(input, {
+            server: archiveServer,
+            tenant,
+            store,
+            wakeServer: db,
+            domain: identity.id,
+            async capture() {
+              cut = await captureRoomCut(signal);
+              return roomReadAt(cut);
+            },
+            begin(device) {
+              return db.tx(function beginLocalPosition(conn) {
+                signal?.throwIfAborted();
+                return beginPosition(
+                  conn,
+                  device,
+                  request.connId,
+                  request.pos,
+                  limits,
+                  Date.now(),
+                  requireUnsealed,
+                );
+              }, { mode: 'immediate', signal });
+            },
+            publish(device, lease, state) {
+              return db.tx(async function publishLocalPosition(conn) {
+                signal?.throwIfAborted();
+                const pos = await commitPosition(
+                  conn,
+                  device,
+                  lease,
+                  state,
+                  limits,
+                  Date.now(),
+                  identity.id,
+                  requireUnsealed,
+                );
+                signal?.throwIfAborted();
+                return pos;
+              }, { mode: 'immediate', signal });
+            },
+          });
+          if (cut !== undefined) {
+            await publishSyncPresence(
+              { ...input, setPresence: request.setPresence },
+              cut,
+              seq,
+              received,
+            );
+          }
+          return response;
+        },
         async setReceipt(roomId, userId, type, eventId, opts = {}) {
           if (type !== 'm.read') {
             throw unavailable('receipt requires ordinary room operation');
@@ -712,25 +815,13 @@ async function inspectLocalView(
             );
           }
           const cut = await captureRoomCut(input.signal);
-          const pending = new Map<
-            string,
-            Promise<Awaited<ReturnType<typeof materializedRoom>> | null>
-          >();
-          const latest = new Map<string, number>();
-          for (const { entry, ordinal } of cut.entries) {
-            latest.set(entry.resource, base + ordinal);
-          }
-          function loadRoom(id: string) {
-            const prior = pending.get(id);
-            if (prior !== undefined) return prior;
-            const loaded = loadRoomAt(cut, id);
-            pending.set(id, loaded);
-            return loaded;
-          }
-          const head = base + cut.through;
+          const read = roomReadAt(cut);
           const bounded = input.since === null ? input : {
             ...input,
-            since: { ...input.since, eSeq: Math.min(input.since.eSeq, head) },
+            since: {
+              ...input.since,
+              eSeq: Math.min(input.since.eSeq, read.head),
+            },
           };
           const response = await assembleSyncView(
             bounded,
@@ -738,21 +829,12 @@ async function inspectLocalView(
             undefined,
             false,
             {
+              ...read,
               tenant,
               server: archiveServer,
-              feed: localPublications(server, async function localFeed(id) {
-                return roomFeed(
-                  id,
-                  base,
-                  (await loadRoom(id))?.publications ?? [],
-                );
-              }),
-              async room(id) {
-                return (await loadRoom(id))?.room ?? null;
-              },
               local: {
-                head,
-                changed: (id, since) => (latest.get(id) ?? 0) > since,
+                head: read.head,
+                changed: (id, since) => read.activity(id) > since,
               },
               capture: (select) =>
                 server.readOnly(async (conn) =>
@@ -763,8 +845,6 @@ async function inspectLocalView(
                 ),
               typing: captureTyping,
               deliver: emptySyncDelivery,
-              departure: (invite) =>
-                Promise.resolve(retainedPrejoinDeparture(invite)),
             },
           );
           await publishSyncPresence(input, cut, seq, received);

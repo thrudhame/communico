@@ -11,7 +11,9 @@ import {
 import { localpartOf } from '#engine/ids.ts';
 import { inviteOf, prejoinDeparture } from '#engine/federation/invites.ts';
 import type { Pdu } from '#engine/pdu.ts';
-import type { Room } from '#engine/room/index.ts';
+import type { RoomRead } from '#engine/room/index.ts';
+import type { TenantRead } from '#engine/tenant/index.ts';
+import type { SlidingRoomRead } from './read.ts';
 import {
   type MembershipRow,
   slidingListSnapshot,
@@ -49,6 +51,15 @@ export async function captureLists(userId: string) {
 }
 type Snapshot = Awaited<ReturnType<typeof captureLists>>;
 
+function liveDeparture(invite: ReturnType<typeof inviteOf>) {
+  const app = theApp();
+  return prejoinDeparture(invite, {
+    store: app.store,
+    server: app.server,
+    signer: app.tenant.signer(),
+  });
+}
+
 function rangesFor(
   ranges: [number, number][] | null,
   count: number,
@@ -81,6 +92,7 @@ export async function selectLists(
     snapshot?: Snapshot;
     since?: number;
     previousRooms?: ReadonlySet<string>;
+    read?: SlidingRoomRead & { tenant: TenantRead };
   } = {},
 ): Promise<ListSelection> {
   const result: ListSelection = {
@@ -98,7 +110,12 @@ export async function selectLists(
   if (snapshot.userId !== userId) {
     throw new Error('list snapshot owner mismatch');
   }
-  const app = theApp(), viewer = { userId, deviceId: null, tenant: app.tenant };
+  const read = options.read;
+  const viewer = {
+    userId,
+    deviceId: null,
+    tenant: read?.tenant ?? theApp().tenant,
+  };
   const ignored = new Set(
     Object.keys(object(object(snapshot.ignored).ignored_users)),
   );
@@ -111,11 +128,11 @@ export async function selectLists(
   );
   const candidates = new Map<string, ListCandidate>();
   const unlisted = new Set<string>();
-  const rooms = new Map<string, Room | null>();
-  const roomFor = async (id: string) => {
-    if (!rooms.has(id)) rooms.set(id, await heldRoom(id));
+  const rooms = new Map<string, RoomRead | null>();
+  async function roomFor(id: string) {
+    if (!rooms.has(id)) rooms.set(id, await (read?.room ?? heldRoom)(id));
     return rooms.get(id)!;
-  };
+  }
   for (const m of snapshot.memberships) {
     if (
       m.forgotten ||
@@ -137,7 +154,7 @@ export async function selectLists(
         !options.previousRooms?.has(m.roomId)
       ) unlisted.add(m.roomId);
       if (m.membership === 'ban') {
-        const feed = await app.server.query(
+        const feed = await (read?.server ?? theApp().server).query(
           'SELECT pos FROM feed WHERE room=? AND seq<=? ORDER BY seq DESC LIMIT 1',
           [m.roomId, m.seq],
         );
@@ -164,11 +181,7 @@ export async function selectLists(
         !options.previousRooms?.has(roomId) &&
         !(options.since !== undefined && seq > options.since)
       ) continue;
-      const departure = await prejoinDeparture(inviteOf(row), {
-        store: app.store,
-        server: app.server,
-        signer: app.tenant.signer(),
-      });
+      const departure = await (read?.departure ?? liveDeparture)(inviteOf(row));
       if (departure !== null) {
         candidates.set(roomId, {
           roomId,
@@ -229,7 +242,7 @@ export async function selectLists(
             const rows = await stateAtSeq(room, c.cut, undefined, [[
               type,
               key,
-            ]]);
+            ]], read?.feed);
             return await prejoinDisplay(
               room,
               rows.map((r) => r.eventId),
@@ -237,12 +250,17 @@ export async function selectLists(
               viewer,
             );
           }
-          const admission = await admitState(room, {
-            userId,
-            point: { seq: c.cut },
-            ceiling: c.cut,
-            keys: [[type, key]],
-          });
+          const admission = await admitState(
+            room,
+            {
+              userId,
+              point: { seq: c.cut },
+              ceiling: c.cut,
+              keys: [[type, key]],
+            },
+            read?.server,
+            read?.feed,
+          );
           const rows = admission.rows;
           return [
             ...(await renderStateEvents(

@@ -578,7 +578,7 @@ export async function localRestoreSealed(db: CapturedQuery) {
   return (await db.query('SELECT 1 FROM facade_restore_seal')).length > 0;
 }
 
-async function requireOpenRestoreLog(conn: Conn, identity: LogIdentity) {
+export async function requireOpenRestoreLog(conn: Conn, identity: LogIdentity) {
   const held = await restoreLogIdentity(conn);
   if (!held || canonicalJson(held) !== canonicalJson(identity)) {
     throw new Error('local recovery log identity differs');

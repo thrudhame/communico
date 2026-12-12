@@ -93,12 +93,20 @@ export async function requireSlidingDomain(
   raw: string | null,
 ): Promise<string> {
   const local = await publicationIdentity(server);
+  return slidingDomain(local.domain, local.node === 'home', raw);
+}
+
+export function slidingDomain(
+  domain: string,
+  legacy: boolean,
+  raw: string | null,
+) {
   if (raw !== null) {
     const position = parsePosition(raw);
     if (
       position === null
-        ? raw.startsWith('v1.') || local.node !== 'home'
-        : position.domain !== local.domain
+        ? raw.startsWith('v1.') || !legacy
+        : position.domain !== domain
     ) {
       throw new MatrixError(
         400,
@@ -107,7 +115,7 @@ export async function requireSlidingDomain(
       );
     }
   }
-  return local.domain;
+  return domain;
 }
 
 export async function parseLocalStreamToken(

@@ -27,6 +27,7 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { eventIdFor } from '#engine/eventid.ts';
 import { encodeEnvelope } from '#engine/federation-envelope.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { requireSlidingDomain } from '#engine/client/positions.ts';
 import {
   config,
   type LoadedConfig,
@@ -7620,6 +7621,13 @@ Deno.test('restore log: the peer route gate uses exact read methods and paths', 
   assertEquals(localMatrixRouteAllowed('GET', '/_matrix/key/v2/server'), false);
 });
 
+Deno.test('restore log: local sliding sync opens only its exact POST route', function localSlidingRouteGate() {
+  const route = '/_matrix/client/unstable/org.matrix.simplified_msc3575/sync';
+  assert(localMatrixRouteAllowed('POST', route));
+  assertEquals(localMatrixRouteAllowed('GET', route), false);
+  assertEquals(localMatrixRouteAllowed('POST', `${route}/other`), false);
+});
+
 async function assertLocalPeerReads(
   origin: string,
   client: Deno.HttpClient,
@@ -7800,6 +7808,22 @@ async function assertLocalSend(
   assertEquals(delivered.length, 1);
   assertEquals(delivered[0].content.body, 'Local recovery work');
   assertEquals((await readSync(carol)).rooms.join[roomId], undefined);
+  let slidingPos: string | undefined;
+  await t.step(
+    'sliding sync lists archived and local events only for the member',
+    async function restoredSlidingSync() {
+      const response = await readRestoredSliding(base, roomId, bob);
+      assertEquals(response.lists.rooms.ops[0].room_ids, [roomId]);
+      assertEquals(
+        response.rooms[roomId].timeline.slice(-2).map(restoredEventId),
+        [signing.parents[0], event_id],
+      );
+      const denied = await readRestoredSliding(base, roomId, carol);
+      assertEquals(denied.lists.rooms.count, 0);
+      assertEquals(denied.rooms, {});
+      slidingPos = response.pos as string;
+    },
+  );
   await assertLocalEventReads(
     base,
     roomId,
@@ -7810,6 +7834,22 @@ async function assertLocalSend(
   );
   assertEquals(await send('local-1', 'Retry with different body'), event_id);
   const successor = await send('local-2', 'Successor');
+  if (slidingPos !== undefined) {
+    await t.step(
+      'sliding sync advances past the local event once',
+      async function restoredSlidingIncrement() {
+        const next = await readRestoredSliding(base, roomId, bob, slidingPos);
+        assertEquals(next.rooms[roomId].timeline.map(restoredEventId), [
+          successor,
+        ]);
+        assertEquals(next.rooms[roomId].num_live, 1);
+        assertEquals(
+          (await readRestoredSliding(base, roomId, bob, next.pos)).rooms,
+          {},
+        );
+      },
+    );
+  }
   const incremental = await readSync(bob, snapshot.next_batch);
   assertEquals(
     incremental.rooms.join[roomId].timeline.events.map((
@@ -7873,6 +7913,41 @@ async function assertLocalSend(
     );
     assertEquals(verified.eventId, pdu.event_id);
   }
+}
+
+function restoredEventId(event: { event_id: string }) {
+  return event.event_id;
+}
+
+async function readRestoredSliding(
+  base: string,
+  roomId: string,
+  token: string,
+  pos?: string,
+) {
+  const url = new URL(
+    '../unstable/org.matrix.simplified_msc3575/sync',
+    `${base}/`,
+  );
+  url.searchParams.set('timeout', '0');
+  if (pos !== undefined) url.searchParams.set('pos', pos);
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      lists: {
+        rooms: { ranges: [[0, 9]], timeline_limit: 10, required_state: [] },
+      },
+      room_subscriptions: {
+        [roomId]: { timeline_limit: 10, required_state: [] },
+      },
+    }),
+  });
+  assertEquals(response.status, 200, await response.clone().text());
+  return await response.json();
 }
 
 async function assertLocalMessages(
@@ -8090,6 +8165,11 @@ async function assertMatrixSealRace(
     assertEquals(accepted.status, 200, await accepted.clone().text());
     const eventId = (await accepted.json()).event_id;
     assert(typeof eventId === 'string');
+    const localPosition = (await readRestoredSliding(
+      `${base}/_matrix/client/v3`,
+      room,
+      token,
+    )).pos as string;
     const [committed] = (await restoredReplayEntries(runtime.server)).filter(
       ({ provenance }) => provenance === 'local',
     );
@@ -8110,6 +8190,15 @@ async function assertMatrixSealRace(
         { family: 'room', id: committed.id, digest: committed.digest },
       ]);
       await hp.confirm(pending.id, receipt);
+      const reset = await assertRejects(
+        function resumeLocalPositionOnReplacement() {
+          return requireSlidingDomain(runtime.server, localPosition);
+        },
+        MatrixError,
+        'unknown sliding sync position',
+      );
+      assertEquals(reset.status, 400);
+      assertEquals(reset.errcode, 'M_UNKNOWN_POS');
       race.release();
       const unavailable = await waiting;
       assertEquals(unavailable.status, 503, await unavailable.clone().text());

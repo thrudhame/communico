@@ -2,7 +2,7 @@
 // scoped to (device, endpoint, txn) - a repeat send returns the recorded
 // event_id regardless of content (Complement txnid_test.go).
 import type { Conn } from '#engine/store/db.ts';
-import type { Tenant } from '#engine/tenant/index.ts';
+import type { Tenant, TenantRead } from '#engine/tenant/index.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import type {
   LocalSubmission,
@@ -16,7 +16,7 @@ import type { CompletionTarget } from '#engine/room/completion.ts';
 import { finishCompletion } from './completion.ts';
 
 export async function deviceIdentity(
-  tenant: Tenant,
+  tenant: TenantRead,
   localpart: string,
   deviceId: string,
   generation?: number,

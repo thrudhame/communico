@@ -18,7 +18,16 @@ import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { captureTyping } from '#engine/typing.ts';
 import { waitForSync } from '#engine/sync-wait.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { requireSlidingDomain } from '#engine/client/positions.ts';
+import {
+  requireSlidingDomain,
+  slidingDomain,
+} from '#engine/client/positions.ts';
+import type { Database } from '#engine/store/db.ts';
+import type { Store } from '#engine/store/index.ts';
+import type { TenantRead } from '#engine/tenant/index.ts';
+import type { DeviceIdentity } from '#engine/tenant/devices.ts';
+import type { PositionLease } from '#engine/tenant/sliding-sync.ts';
+import type { SlidingRoomRead } from './read.ts';
 import { selectLists } from './lists.ts';
 import { roomPayloads, type SentRoom } from './rooms.ts';
 import { publishSlidingResponse } from './delivery.ts';
@@ -48,17 +57,49 @@ type ConnectionState = {
   e2ee?: E2eeExtensionState;
 };
 
-export async function slidingSync(input: {
+export type SlidingInput = {
   userId: string;
   deviceId: string | null;
   generation?: number;
   request: SlidingRequest;
   signal?: AbortSignal;
-}) {
-  const app = theApp(), request = input.request, signal = input.signal;
-  const domain = await requireSlidingDomain(app.server, request.pos);
+};
+
+export type LocalSlidingRead = SlidingRoomRead & {
+  head: number;
+  activity(room: string): number;
+};
+
+export type LocalSlidingView = {
+  server: Pick<Database, 'query' | 'tx'>;
+  tenant: TenantRead;
+  store: Store;
+  wakeServer: Pick<Database, 'path'>;
+  domain: string;
+  capture(): Promise<LocalSlidingRead>;
+  begin(device: DeviceIdentity): Promise<PositionLease>;
+  publish(
+    device: DeviceIdentity,
+    lease: PositionLease,
+    state: Json,
+  ): Promise<string>;
+};
+
+export async function slidingSync(
+  input: SlidingInput,
+  local?: LocalSlidingView,
+) {
+  const app = local === undefined ? theApp() : undefined;
+  const view = local ?? app!;
+  const request = input.request, signal = input.signal;
+  function requireDomain(raw: string | null) {
+    return local === undefined
+      ? requireSlidingDomain(view.server, raw)
+      : slidingDomain(local.domain, false, raw);
+  }
+  const domain = await requireDomain(request.pos);
   if (request.extensions.to_device?.enabled) {
-    await requireSlidingDomain(app.server, request.extensions.to_device.since);
+    await requireDomain(request.extensions.to_device.since);
   }
   if (input.deviceId === null) {
     throw new MatrixError(
@@ -69,38 +110,57 @@ export async function slidingSync(input: {
   }
   const localpart = localpartOf(input.userId);
   const device = await deviceIdentity(
-    app.tenant,
+    view.tenant,
     localpart,
     input.deviceId,
     input.generation,
   );
   return await withSlidingConnection(
-    app.tenant,
+    view.tenant,
     device,
     request.connId,
     signal,
-    async () => {
-      const completion = await clientCompletion(app, device, signal);
-      const lease = await app.tenant.tx(
-        (tx) => tx.slidingSync.begin(device, request.connId, request.pos),
-        { signal },
-      );
+    async function runConnection() {
+      const completion = app && await clientCompletion(app, device, signal);
+      const lease = local === undefined
+        ? await view.tenant.tx(
+          (tx) => tx.slidingSync.begin(device, request.connId, request.pos),
+          { signal },
+        )
+        : await local.begin(device);
       const previous = lease.state as ConnectionState | null;
-      return await withPresenceSync(
-        app.server,
-        input.userId,
-        request.setPresence,
-        device,
-        async () => {
-          const captured = await waitForSync(app, {
+      async function deliver() {
+        const captured = await waitForSync(
+          local === undefined ? app! : {
+            server: local.wakeServer,
+            tenant: local.tenant,
+            store: local.store,
+          },
+          {
             timeoutMs: request.timeoutMs,
             signal,
-          }, async () => {
+          },
+          async function captureResponse() {
             signal?.throwIfAborted();
-            const server = await app.server.tx(async (tx) => ({
+            const read = await local?.capture();
+            const server = await view.server.tx(async (tx) => ({
               ...await slidingListSnapshot(tx, input.userId),
               notifications: await notificationSnapshot(tx, input.userId, 0),
             }));
+            if (read !== undefined) {
+              server.eventCut = read.head;
+              for (const member of server.memberships) {
+                if (member.membership === 'join' && !member.forgotten) {
+                  const activity = read.activity(member.roomId);
+                  if (activity > 0) {
+                    server.activities.set(
+                      member.roomId,
+                      activity,
+                    );
+                  }
+                }
+              }
+            }
             // List filters and account-data bodies share one tenant snapshot. Capture
             // eligible candidates once, then disclose only the extension's windows.
             const accountRequest = request.extensions.account_data;
@@ -116,13 +176,13 @@ export async function slidingSync(input: {
                   : id in request.subscriptions
               )
             );
-            const tenant = await app.tenant.tx(async (tx) => ({
+            const tenant = await view.tenant.tx(async (tx) => ({
               ...await tx.accountData.listSelection(localpart),
               account: request.extensions.account_data?.enabled
                 ? await captureAccountData(
                   tx,
                   localpart,
-                  app.tenant.serverName,
+                  view.tenant.serverName,
                   previous?.account?.global ?? null,
                   new Map(
                     (captureRoomData
@@ -142,7 +202,7 @@ export async function slidingSync(input: {
                   ),
                 )
                 : null,
-              inbox: request.extensions.to_device?.enabled
+              inbox: app && request.extensions.to_device?.enabled
                 ? await tx.toDevice.pendingSliding(
                   device,
                   lease.connection,
@@ -155,6 +215,9 @@ export async function slidingSync(input: {
               snapshot: { ...server, ...tenant, userId: input.userId },
               since: previous?.eventCut,
               previousRooms: new Set(Object.keys(previous?.rooms ?? {})),
+              read: read === undefined
+                ? undefined
+                : { ...read, tenant: view.tenant },
             });
             const joined = new Set(
               [...selection.rooms].filter(([, v]) =>
@@ -205,7 +268,7 @@ export async function slidingSync(input: {
               {
                 userId: input.userId,
                 deviceId: input.deviceId,
-                tenant: app.tenant,
+                tenant: view.tenant,
               },
               selection,
               {
@@ -215,11 +278,12 @@ export async function slidingSync(input: {
                 direct: tenant.direct,
                 previous: previous?.rooms ?? {},
                 notifications,
+                read,
               },
             );
             const receipts = new Map<string, ReceiptRow[]>();
             if (receiptRooms.size) {
-              await app.server.tx(async (tx) => {
+              await view.server.tx(async (tx) => {
                 for (const id of receiptRooms) {
                   // Initial/expanded timelines need older marks. Quiet incremental
                   // captures read only rows newer than this room's delivered cut.
@@ -301,9 +365,10 @@ export async function slidingSync(input: {
             }
             const e2ee = await e2eeExtension({
               enabled: request.extensions.e2ee?.enabled ?? false,
-              server: app.server,
-              tenant: app.tenant,
+              server: view.server,
+              tenant: view.tenant,
               device,
+              readPools: app !== undefined,
               since: previous === null
                 ? null
                 : previous.e2ee?.deviceCut ?? previous.deviceBaseline,
@@ -327,19 +392,37 @@ export async function slidingSync(input: {
                 },
               },
             };
-          });
-          const response = await publishSlidingResponse({
-            tenant: app.tenant,
-            domain,
-            device,
-            lease,
-            ...captured,
-            toDevice: request.extensions.to_device,
-            signal,
-          });
-          await completion.retire();
-          return response;
-        },
+          },
+        );
+        if (local !== undefined) {
+          const pos = await local.publish(device, lease, captured.state);
+          // Like ordinary local sync, no archived inbox is delivered or ACKed.
+          if (request.extensions.to_device?.enabled) {
+            captured.response.extensions.to_device = {
+              next_batch: pos,
+              events: [],
+            };
+          }
+          return { ...captured.response, pos };
+        }
+        const response = await publishSlidingResponse({
+          tenant: app!.tenant,
+          domain,
+          device,
+          lease,
+          ...captured,
+          toDevice: request.extensions.to_device,
+          signal,
+        });
+        await completion!.retire();
+        return response;
+      }
+      return app === undefined ? await deliver() : await withPresenceSync(
+        app.server,
+        input.userId,
+        request.setPresence,
+        device,
+        deliver,
       );
     },
   );
