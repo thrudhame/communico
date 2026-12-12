@@ -12,6 +12,7 @@ import {
 } from '#engine/server/delivery.ts';
 import { type Journal } from './journal.ts';
 import { requireLocalCustodyCut } from './egress-custody.ts';
+import { hasSealedLocalBatch } from './restore-log.ts';
 import type { Pairings } from './pairing.ts';
 import {
   EGRESS_NEVER_GRANTED_CAPABILITY,
@@ -135,9 +136,14 @@ export class EgressOwner {
         }),
       recovery: {
         destinations: () => this.outstandingDirect(),
-        select: (destination: string) => this.directRetry(destination),
+        select: (destination: string) => this.selectRecovery(destination),
       },
     };
+  }
+
+  private async selectRecovery(destination: string) {
+    if (await hasSealedLocalBatch(this.db, destination)) return 'held' as const;
+    return await this.directRetry(destination);
   }
 
   private async outstandingDirect(): Promise<string[]> {

@@ -209,6 +209,26 @@ function localCustodyDigest(custody: LocalCustodyFact) {
   return createHash('sha256').update(canonicalJson(custody)).digest('hex');
 }
 
+/** A frozen local transaction cannot acquire a new ordinary dispatch owner. */
+export async function hasSealedLocalBatch(
+  conn: CapturedQuery,
+  destination: string,
+) {
+  const [row] = await conn.query(
+    `SELECT b.body AS frozen_body,json_extract(e.locator_json,'$.custody.body') AS retained_body
+     FROM federation_batches b
+     JOIN facade_restore_entries e ON e.id='egress:local:' || json_array(b.destination,b.txn_id)
+     WHERE b.destination=? AND e.provenance='local' AND e.family='egress'
+       AND EXISTS (SELECT 1 FROM facade_restore_seal)`,
+    [destination],
+  );
+  if (!row) return false;
+  if (row.frozen_body !== row.retained_body) {
+    throw new Error('sealed local frozen envelope differs');
+  }
+  return true;
+}
+
 export type ArchiveClaim = {
   archive: string;
   retired: string;

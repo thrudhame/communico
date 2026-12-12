@@ -9,6 +9,7 @@ import { describePayload } from '#engine/backup/manifest.ts';
 import { exportAccountAuth } from '#engine/facade/accounts.ts';
 import { homeVerificationKeys } from '#engine/facade/control.ts';
 import { HomeEgress } from '#engine/facade/home-egress.ts';
+import { EgressOwner } from '#engine/facade/egress.ts';
 import { DomainOperations } from '#engine/facade/domain.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import {
@@ -46,6 +47,7 @@ import { openRoom } from '#engine/room/index.ts';
 import { foldLocalRoom } from '#engine/room/local-cut.ts';
 import { roomSchema } from '#engine/room/schema.ts';
 import { receiptRows } from '#engine/server/ephemeral.ts';
+import { freezeBatch, frozenBatch } from '#engine/server/delivery.ts';
 import { project } from '#engine/server/project.ts';
 import { receiptOperations } from '#engine/server/receipt-operations.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -110,8 +112,47 @@ Deno.test('restore custody: a seal freezes exact sent envelopes and only pre-sea
       );
       assertEquals(await reserveLocalCustody(conn, identity, second), null);
     });
+    const ordinaryBatch = {
+      txnId: 'ordinary-id',
+      body: first.body,
+      rows: [],
+      sources: [],
+    };
+    for (const fact of [first, second]) {
+      assert(
+        await freezeBatch(db, fact.destination, {
+          ...ordinaryBatch,
+          txnId: fact.txnId,
+        }),
+      );
+    }
+    assert(await freezeBatch(db, 'unrelated.example', ordinaryBatch));
     const seal = await db.tx(function complete(conn) {
       return sealLocalRestore(conn, 'new-grant');
+    });
+    const tenant = await openTenant(store, 'home.example', { create: true });
+    const pairings = new Pairings(
+      db,
+      tenant.signer(),
+      tenant.publicB64,
+      'a'.repeat(64),
+    );
+    const { recovery } = new EgressOwner(
+      db,
+      pairings,
+      function unexpectedSend() {
+        throw new Error('selection must not dispatch');
+      },
+      function noDeviceDependency() {
+        return Promise.resolve(false);
+      },
+    ).localDelivery();
+    assertEquals<unknown>(await recovery.select(first.destination), 'held');
+    assertEquals<unknown>(await recovery.select(second.destination), 'held');
+    assertEquals(await recovery.select('unrelated.example'), null);
+    assertEquals(await frozenBatch(db, first.destination, true), {
+      ...ordinaryBatch,
+      txnId: first.txnId,
     });
     const entries = (await restoredReplayEntries(db)).filter(
       function localCustody(entry) {
