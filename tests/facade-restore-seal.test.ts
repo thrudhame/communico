@@ -37,10 +37,12 @@ import {
   type ReplayResult,
   reserveLocalCustody,
   restoredReplayEntries,
+  sealedLocalDispatch,
   sealLocalRestore,
   writeArchivePrefix,
 } from '#engine/facade/restore-log.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
+import { FederationHttpError } from '#engine/federation/client.ts';
 import { buildInTx, roomCreateId } from '#engine/room/build.ts';
 import { createRoom } from '#engine/room/create.ts';
 import { openRoom } from '#engine/room/index.ts';
@@ -51,6 +53,7 @@ import { freezeBatch, frozenBatch } from '#engine/server/delivery.ts';
 import { project } from '#engine/server/project.ts';
 import { receiptOperations } from '#engine/server/receipt-operations.ts';
 import { serverSchema } from '#engine/server/schema.ts';
+import type { Database } from '#engine/store/db.ts';
 import { openStore } from '#engine/store/index.ts';
 import { keyFor } from '#engine/store/layout.ts';
 import {
@@ -61,6 +64,101 @@ import {
 } from '#engine/store/restore-archive.ts';
 import { openTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
+
+async function exerciseSealedDispatchVerdict(
+  homeDb: Database,
+  edgeDb: Database,
+  pairing: Pairings,
+  slot: string,
+  replacement: string,
+  candidate: { destination: string; txnId: string; body: string },
+) {
+  const home = new Journal(homeDb, LINK_CAPABILITIES);
+  const edge = new Journal(edgeDb, LINK_CAPABILITIES);
+  const stream = {
+    source: 'home',
+    incarnation: replacement,
+    stream: 'egress:' + candidate.destination,
+  };
+  const observed: unknown[] = [];
+  const refusal = {
+    status: 403,
+    errcode: 'M_FORBIDDEN',
+    error: 'peer refusal',
+  };
+  const owner = new EgressOwner(
+    edgeDb,
+    pairing,
+    function attempt(envelope) {
+      observed.push(envelope);
+      const http = observed.length === 1
+        ? { status: 503, errcode: 'M_UNAVAILABLE', error: 'retry' }
+        : refusal;
+      return Promise.reject(
+        new FederationHttpError(http.status, true, http.errcode, http.error),
+      );
+    },
+    function devicePublished() {
+      return Promise.resolve(true);
+    },
+  );
+  const exact = { ...candidate, mode: 'facade' };
+  assertEquals(await sealedLocalDispatch(edgeDb, 'other', exact), null);
+  await assertRejects(
+    function changedEnvelope() {
+      return sealedLocalDispatch(edgeDb, replacement, {
+        ...exact,
+        body: exact.body + ' ',
+      });
+    },
+    Error,
+    'differs from retained bytes',
+  );
+  const proposal = await home.append(slot, {
+    ...stream,
+    type: 'egress',
+    version: 1,
+    operationId: 'egress:propose:' + canonicalJson([
+      candidate.destination,
+      candidate.txnId,
+    ]),
+    payload: { kind: 'propose', ...exact },
+  });
+  await edge.receive('home', [proposal]);
+  await assertRejects(function uncertainAttempt() {
+    return owner.apply(edge, stream);
+  }, FederationHttpError);
+  assertEquals(await edge.result('home', 'in', proposal, proposal), null);
+  assertEquals(await owner.apply(edge, stream), true);
+  const result = await edge.result('home', 'in', proposal, proposal);
+  assert(result);
+  const { fence } = result.result as { fence: string };
+  assert(fence);
+  assertEquals(result?.result, {
+    fence,
+    response: refusal,
+  });
+  assertEquals(await owner.apply(edge, stream), false);
+  assertEquals(observed, [exact, exact]);
+
+  const ordinary = { ...exact, txnId: 'ordinary-unchanged' };
+  const next = await home.append(slot, {
+    ...stream,
+    type: 'egress',
+    version: 1,
+    operationId: 'egress:propose:' + canonicalJson([
+      ordinary.destination,
+      ordinary.txnId,
+    ]),
+    payload: { kind: 'propose', ...ordinary },
+  });
+  await edge.receive('home', [next]);
+  await assertRejects(function ordinaryRefusal() {
+    return owner.apply(edge, stream);
+  }, FederationHttpError);
+  assertEquals(await edge.result('home', 'in', next, next), null);
+  assertEquals(observed, [exact, exact, ordinary]);
+}
 
 Deno.test('restore custody: a seal freezes exact sent envelopes and only pre-seal verdicts', async function custodyCut() {
   const dir = await Deno.makeTempDir({ prefix: 'seal-custody-' });
@@ -578,6 +676,14 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       assertEquals(await select(acknowledged.destination), null);
       assertEquals(await select('unaffected.example'), null);
     }
+    await exerciseSealedDispatchVerdict(
+      homeDb,
+      edgeDb,
+      (await edgePairings()).pairing,
+      slot,
+      bundle.id,
+      localOnly,
+    );
     assert(local.provenance === 'local' && local.family === 'domain');
     const errors: string[] = [];
     const replay = startRestoreReplay(edgeDb, {

@@ -30,7 +30,7 @@ import { retainedPrejoinDeparture } from '#engine/federation/invites.ts';
 import { dispatchBatch, startSender } from '#engine/federation/sender.ts';
 import {
   FederationHttpError,
-  isDefiniteFederationRefusal,
+  federationRefusal,
 } from '#engine/federation/client.ts';
 import { sendVerdicts } from '#engine/federation/responses.ts';
 import { eduQueues } from '#engine/federation/edus.ts';
@@ -306,14 +306,10 @@ async function inspectLocalView(
           try {
             response = await dispatchBatch(db, signer, envelope);
           } catch (error) {
-            if (isDefiniteFederationRefusal(error)) {
-              const refusal = error.responseBody();
+            const refusal = federationRefusal(error);
+            if (refusal) {
               await db.tx(function finishRefusal(conn) {
-                return finishLocalCustody(conn, identity, envelope, {
-                  status: error.remoteStatus,
-                  errcode: error.errcode,
-                  error: String(refusal.error),
-                });
+                return finishLocalCustody(conn, identity, envelope, refusal);
               });
             }
             throw error;

@@ -209,6 +209,25 @@ function localCustodyDigest(custody: LocalCustodyFact) {
   return createHash('sha256').update(canonicalJson(custody)).digest('hex');
 }
 
+export async function sealedLocalDispatch(
+  conn: CapturedQuery,
+  replacement: string,
+  envelope: DispatchEnvelope,
+) {
+  const [row] = await conn.query(
+    `SELECT * FROM facade_restore_entries WHERE id=? AND provenance='local'
+       AND family='egress' AND EXISTS (SELECT 1 FROM facade_restore_seal WHERE replacement=?)`,
+    [localCustodyId(envelope), replacement],
+  );
+  if (!row) return null;
+  const entry = decodeRestoreEntry(row);
+  if (
+    entry.provenance !== 'local' || entry.family !== 'egress' ||
+    entry.custody.body !== envelope.body
+  ) throw new Error('sealed local dispatch differs from retained bytes');
+  return entry.custody;
+}
+
 /** A frozen local transaction cannot acquire a new ordinary dispatch owner. */
 export async function hasSealedLocalBatch(
   conn: CapturedQuery,

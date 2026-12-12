@@ -1,6 +1,7 @@
 // One immutable transaction owns each logical destination until a validated
 // response commits. Offline retries change transport, never the fenced ID/body.
 import { canonicalJson } from '#engine/canonical.ts';
+import { federationRefusal } from '#engine/federation/client.ts';
 import { sendVerdicts } from '#engine/federation/responses.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import {
@@ -12,7 +13,7 @@ import {
 } from '#engine/server/delivery.ts';
 import { type Journal } from './journal.ts';
 import { requireLocalCustodyCut } from './egress-custody.ts';
-import { hasSealedLocalBatch } from './restore-log.ts';
+import { hasSealedLocalBatch, sealedLocalDispatch } from './restore-log.ts';
 import type { Pairings } from './pairing.ts';
 import {
   EGRESS_NEVER_GRANTED_CAPABILITY,
@@ -354,19 +355,39 @@ export class EgressOwner {
     envelope: EgressEnvelope,
     auth: { pairing: string; revision: number },
     grant: { fence: string; response: unknown },
+    retainedLocal = false,
   ) {
     if (grant.response !== null || envelope.mode !== 'facade') {
       return grant.response;
     }
-    return await this.dispatchAndFinish(envelope, auth, grant.fence);
+    return await this.dispatchAndFinish(
+      envelope,
+      auth,
+      grant.fence,
+      retainedLocal,
+    );
+  }
+
+  private async dispatchVerdict(
+    envelope: EgressEnvelope,
+    retainedLocal: boolean,
+  ) {
+    try {
+      return responseOf(await this.dispatch(envelope));
+    } catch (cause) {
+      const refusal = retainedLocal ? federationRefusal(cause) : null;
+      if (!refusal) throw cause;
+      return refusal;
+    }
   }
 
   private async dispatchAndFinish(
     envelope: EgressEnvelope,
     auth: { pairing: string; revision: number },
     fence: string,
+    retainedLocal = false,
   ) {
-    const response = responseOf(await this.dispatch(envelope));
+    const response = await this.dispatchVerdict(envelope, retainedLocal);
     await this.db.tx(async (conn) => {
       await this.check(conn, auth);
       await this.finish(conn, envelope, auth.pairing, fence, response);
@@ -414,6 +435,16 @@ export class EgressOwner {
       diverged('wrong egress stream');
     }
     if (payload.kind === 'propose') {
+      const retained = await sealedLocalDispatch(
+        this.db,
+        auth.pairing,
+        envelope,
+      );
+      if (
+        retained && (envelope.mode !== 'facade' || retained.verdict !== null)
+      ) {
+        diverged('sealed local dispatch does not need a facade retry');
+      }
       // The optional successor opts this exact proposal in, including a v1
       // proposal already retained before upgrade. Without it, the v1 result
       // contract is unchanged. The owner's tombstone wins even if readiness
@@ -433,7 +464,7 @@ export class EgressOwner {
       });
       const result = 'kind' in grant ? grant : {
         fence: grant.fence,
-        response: await this.deliver(envelope, auth, grant),
+        response: await this.deliver(envelope, auth, grant, retained !== null),
       };
       return journal.apply('home', stream, async (conn, next) => {
         if (next.hash !== record.hash) diverged('egress apply changed');
