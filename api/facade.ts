@@ -26,6 +26,20 @@ import { requestFailure } from '#engine/request-diagnostics.ts';
 import { managedTlsPolicy } from '#engine/tls/certificates.ts';
 import { type FacadeTlsFixture, startFacadeTls } from './facade-tls.ts';
 
+export function localMatrixRouteAllowed(method: string, path: string) {
+  if (method === 'GET') {
+    // These federation reads depend only on running config/code, not on an
+    // archived disclosure decision or a claim that a mutable cut is current.
+    return path === '/.well-known/matrix/server' ||
+      path === '/_matrix/federation/v1/version' ||
+      path === '/_matrix/client/v3/sync' ||
+      /^\/_matrix\/client\/v3\/rooms\/[^/]+\/state\/[^/]+(?:\/[^/]+)?$/
+        .test(path);
+  }
+  return method === 'PUT' &&
+    /^\/_matrix\/client\/v3\/rooms\/[^/]+\/send\/[^/]+\/[^/]+$/.test(path);
+}
+
 export async function startFacade(
   lifetime: ServerLifetime,
   fail: (error: unknown) => void,
@@ -54,12 +68,27 @@ export async function startFacade(
       matrix: localView !== undefined || composed && state.enrolled,
     };
   };
-  function mountMatrix() {
+  async function mountMatrix() {
     servers.push(Deno.serve({
       port: appPort(),
       ...(profile && { hostname: '127.0.0.1' }),
       signal: lifetime.controller.signal,
     }, lifetime.wrap('cs', (request, info) => matrixHandler!(request, info))));
+    if (!profile && config().federation.enabled) {
+      const { port, cert, key } = config().federation;
+      servers.push(Deno.serve(
+        {
+          port,
+          cert: await Deno.readTextFile(cert),
+          key: await Deno.readTextFile(key),
+          signal: lifetime.controller.signal,
+        },
+        lifetime.wrap(
+          'federation',
+          (request, info) => matrixHandler!(request, info),
+        ),
+      ));
+    }
   }
   const compose = (coldStart = false) =>
     composing ??= (async () => {
@@ -166,18 +195,7 @@ export async function startFacade(
       });
       if (!matrixHandler) {
         matrixHandler = handle;
-        mountMatrix();
-      }
-      if (!profile && config().federation.enabled) {
-        const { port, cert, key } = config().federation;
-        servers.push(
-          Deno.serve({
-            port,
-            cert: await Deno.readTextFile(cert),
-            key: await Deno.readTextFile(key),
-            signal: lifetime.controller.signal,
-          }, lifetime.wrap('federation', handle)),
-        );
+        await mountMatrix();
       }
       composed = true;
       matrixHandler = handle;
@@ -209,17 +227,12 @@ export async function startFacade(
           roots: ['api/endpoints/matrix/'],
           app: localView.app,
         });
-        matrixHandler = (request, info) => {
-          const path = new URL(request.url).pathname;
+        matrixHandler = function handleLocalMatrix(request, info) {
           if (
-            request.method === 'GET' &&
-              /^\/_matrix\/client\/v3\/rooms\/[^/]+\/state\/[^/]+(?:\/[^/]+)?$/
-                .test(path) ||
-            request.method === 'GET' && path === '/_matrix/client/v3/sync' ||
-            request.method === 'PUT' &&
-              /^\/_matrix\/client\/v3\/rooms\/[^/]+\/send\/[^/]+\/[^/]+$/.test(
-                path,
-              )
+            localMatrixRouteAllowed(
+              request.method,
+              new URL(request.url).pathname,
+            )
           ) {
             return matrix(request, info);
           }
@@ -228,7 +241,7 @@ export async function startFacade(
             error: 'not available during local restore',
           }, { status: 503 });
         };
-        mountMatrix();
+        await mountMatrix();
       }
     }
     if (profile) {

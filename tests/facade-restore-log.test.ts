@@ -6,7 +6,7 @@ import {
   restoreArchivePaths,
 } from '#engine/backup/facade-archive.ts';
 import { createHash } from 'node:crypto';
-import { startFacade } from '#root/api/facade.ts';
+import { localMatrixRouteAllowed, startFacade } from '#root/api/facade.ts';
 import { ServerLifetime } from '#root/api/server-lifetime.ts';
 import { issueToken } from '#engine/tenant/auth.ts';
 import {
@@ -6595,6 +6595,95 @@ Deno.test('restore log: waits for home', async function waitsForHome(t) {
   await exerciseArchiveIntake(t, true, false, true);
 });
 
+Deno.test(
+  'restore log: the TLS peer gets only proved reads before enrollment',
+  async function localPeerReads(t) {
+    await exerciseArchiveIntake(t, true, false, false, true);
+  },
+);
+
+Deno.test('restore log: the peer route gate uses exact read methods and paths', function localPeerRouteGate() {
+  for (
+    const path of [
+      '/.well-known/matrix/server',
+      '/_matrix/federation/v1/version',
+    ]
+  ) {
+    assert(localMatrixRouteAllowed('GET', path));
+    assertEquals(localMatrixRouteAllowed('PUT', path), false);
+    assertEquals(localMatrixRouteAllowed('GET', `${path}/other`), false);
+  }
+  assertEquals(localMatrixRouteAllowed('GET', '/_matrix/key/v2/server'), false);
+});
+
+async function assertLocalPeerReads(
+  origin: string,
+  client: Deno.HttpClient,
+  self: string,
+  roomId: string,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+) {
+  const peer = await startFakeServer({
+    ourKeyDoc: () => Promise.resolve({ server_name: self, verify_keys: {} }),
+  });
+  try {
+    const before = await restoredReplayEntries(runtime.server);
+    const prefix = '/_matrix/federation/v1/';
+    for (
+      const [method, uri, body] of [
+        ['PUT', prefix + 'send/held', encodeEnvelope(peer.name, 1, [], [])],
+        [
+          'GET',
+          prefix +
+          `query/profile?user_id=${encodeURIComponent('@alice:' + self)}`,
+          undefined,
+        ],
+        [
+          'GET',
+          prefix + `state/${encodeURIComponent(roomId)}?event_id=%24unknown`,
+          undefined,
+        ],
+        ['GET', prefix + 'media/download/unknown', undefined],
+        ['GET', prefix + 'version', undefined],
+      ] as const
+    ) {
+      const signed = await peer.sign(JSON.parse(requestCanonical(self, {
+        method,
+        uri,
+        authorization: '',
+        body: new TextEncoder().encode(body),
+      }, peer.name)));
+      const signatures = signed.signatures as Record<
+        string,
+        Record<string, string>
+      >;
+      const sig = signatures[peer.name][peer.keyId];
+      const response = await fetch(origin + uri, {
+        client,
+        method,
+        headers: {
+          authorization:
+            `X-Matrix origin="${peer.name}",destination="${self}",key="${peer.keyId}",sig="${sig}"`,
+          ...(body !== undefined && { 'content-type': 'application/json' }),
+        },
+        body,
+      });
+      const answer = await response.json();
+      if (uri === prefix + 'version') {
+        assertEquals(response.status, 200, uri);
+        assertEquals(answer.server.name, 'communico');
+      } else {
+        assertEquals(response.status, 503, uri);
+        assertEquals(answer.errcode, 'M_UNAVAILABLE');
+      }
+    }
+    assertEquals((await runtime.status()).streams, []);
+    assertEquals(await restoredReplayEntries(runtime.server), before);
+  } finally {
+    await peer.close();
+  }
+}
+
 async function assertWaitsForHome(
   origin: string,
   roomId: string,
@@ -6751,18 +6840,29 @@ async function assertLocalArchiveHistory(
   outsiderToken: string,
   local?: { bobToken: string; signing: Parameters<typeof assertLocalSend>[6] },
   held?: { userId: string; oldHomePin: string },
+  peerReads = false,
 ) {
   const tls = await facadeTls();
   const prior = loadedConfig();
   const lifetime = new ServerLifetime();
   const serve = Deno.serve;
   let port: number | undefined;
+  let federationPort: number | undefined;
   let facade: Awaited<ReturnType<typeof startFacade>> | undefined;
   try {
     setConfigForTests({
       ...target.config,
       server: { ...target.config.server, port: 0 },
       admin: { ...target.config.admin, socket: join(tls.dir, 'a.sock') },
+      federation: peerReads
+        ? {
+          ...target.config.federation,
+          enabled: true,
+          port: 0,
+          cert: join(tls.dir, 'facade.crt'),
+          key: join(tls.dir, 'facade.key'),
+        }
+        : target.config.federation,
       facade: {
         ...target.config.facade,
         phase: 'f2',
@@ -6776,7 +6876,10 @@ async function assertLocalArchiveHistory(
     Deno.serve = new Proxy(serve, {
       apply(serve, self, args) {
         const server = Reflect.apply(serve, self, args) as Deno.HttpServer;
-        if (server.addr.transport === 'tcp') port = server.addr.port;
+        if (server.addr.transport === 'tcp') {
+          if (args[0]?.cert) federationPort = server.addr.port;
+          else port = server.addr.port;
+        }
         return server;
       },
     });
@@ -6800,6 +6903,17 @@ async function assertLocalArchiveHistory(
     const anonymous = await fetch(url);
     assertEquals(anonymous.status, 401, await anonymous.clone().text());
     assertEquals((await anonymous.json()).errcode, 'M_MISSING_TOKEN');
+    if (peerReads) {
+      assert(federationPort, 'the restored facade listens for a TLS peer');
+      using client = Deno.createHttpClient({ caCerts: tls.facade.ca });
+      await assertLocalPeerReads(
+        `https://127.0.0.1:${federationPort}`,
+        client,
+        target.config.server.name,
+        roomId,
+        facade.runtime,
+      );
+    }
     if (held !== undefined) {
       await assertWaitsForHome(
         `http://127.0.0.1:${port}`,
@@ -6838,6 +6952,7 @@ async function exerciseArchiveIntake(
   localRead = false,
   localWrite = false,
   held = false,
+  peerReads = false,
 ) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const base = loadedConfig();
@@ -7047,6 +7162,7 @@ async function exerciseArchiveIntake(
         held
           ? { userId: '@alice:' + serverName, oldHomePin: homePin }
           : undefined,
+        peerReads,
       );
       return;
     }
