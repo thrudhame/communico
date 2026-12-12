@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { publishAuthorityAtCommit } from './authority-publication.ts';
 import {
   verificationFence,
   VerificationUnavailable,
@@ -263,7 +264,7 @@ function retiredSourcesOf(raw: unknown, current: string): string[] {
 async function install(
   conn: Conn,
   signed: Signed<OwnerControl>,
-): Promise<void> {
+): Promise<boolean> {
   const body = signed.body;
   const digest = hash(body);
   const [current] = await conn.query(
@@ -288,7 +289,7 @@ async function install(
   if (held && held.body_hash !== digest) {
     throw new LinkError('LINK_DIVERGED', 'ownership revision collision');
   }
-  if (current?.body_hash === digest) return;
+  if (current?.body_hash === digest) return false;
   await conn.execute(
     'INSERT INTO facade_owner_controls(pairing,revision,body_hash,signed_json) VALUES(?,?,?,?) ON CONFLICT(pairing,revision) DO NOTHING',
     [body.pairing, body.revision, digest, canonicalJson(signed)],
@@ -297,6 +298,7 @@ async function install(
     'INSERT INTO facade_owner_activation(pairing,revision,body_hash) VALUES(?,?,?) ON CONFLICT(pairing) DO UPDATE SET revision=excluded.revision,body_hash=excluded.body_hash',
     [body.pairing, body.revision, digest],
   );
+  return true;
 }
 
 /** Only a control installed under an explicitly retired grant for this slot
@@ -619,7 +621,9 @@ export class OwnerControls {
     ) mismatch('wrong ownership source');
     await this.server.tx(async (conn) => {
       await assertGrant(conn, grant, 'facade');
-      await install(conn, signed);
+      if (await install(conn, signed)) {
+        publishAuthorityAtCommit(this.server, conn);
+      }
     });
     await this.tenant.tx(async (conn) => {
       const edge = signed.body.nodes[1];

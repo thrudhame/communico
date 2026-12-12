@@ -2,7 +2,7 @@
 // the tenant transaction; only the tenant owner may confirm/mint session state.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalJson } from '#engine/canonical.ts';
-import type { Database } from '#engine/store/db.ts';
+import type { Conn, Database } from '#engine/store/db.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
   accountAuthPublication,
@@ -13,6 +13,10 @@ import { AccountAuthClock } from '#engine/tenant/auth-clock.ts';
 import type { PreparedIngressAuthority } from '#engine/tenant/ingress.ts';
 import { requireSessionAuthority } from '#engine/tenant/session-authority.ts';
 import { localpartOf } from '#engine/tenant/auth.ts';
+import {
+  authorityPublication,
+  stableAuthorityEpoch,
+} from './authority-publication.ts';
 import { type DirectoryReplica, DirectoryReplicas } from './directory.ts';
 import type { NodeIdentity } from './identity.ts';
 import { receivedFence } from './journal.ts';
@@ -213,6 +217,11 @@ type RequestInventory = {
 
 type AuthRequest = {
   inventories?: WeakMap<FacadeAuth, RequestInventory>;
+  authorities?: WeakMap<FacadeAuth, RequestAuthority>;
+};
+type RequestAuthority = {
+  epoch: number;
+  capture: Promise<Awaited<ReturnType<FacadeAuth['capture']>>>;
 };
 const authRequest = new AsyncLocalStorage<AuthRequest>();
 
@@ -222,12 +231,16 @@ export function facadeAuthRequest<A extends Deno.Addr>(
   return function handleAuthRequest(request, info) {
     // Authentication middleware and endpoint work share one request, but
     // detached work must not retain its inventory past handler completion.
-    const scope: AuthRequest = { inventories: new WeakMap() };
+    const scope: AuthRequest = {
+      inventories: new WeakMap(),
+      authorities: new WeakMap(),
+    };
     return authRequest.run(scope, async () => {
       try {
         return await handle(request, info);
       } finally {
         scope.inventories = undefined;
+        scope.authorities = undefined;
       }
     });
   };
@@ -235,6 +248,7 @@ export function facadeAuthRequest<A extends Deno.Addr>(
 
 export class FacadeAuth {
   private readonly clock = new AccountAuthClock();
+  private readonly publication;
   constructor(
     private readonly server: Database,
     private readonly pairings: Pairings,
@@ -245,13 +259,17 @@ export class FacadeAuth {
       allowstaleauth: boolean;
       authmaxstalehours: number;
     },
-  ) {}
+  ) {
+    this.publication = authorityPublication(server);
+  }
 
   async prepare(): Promise<PreparedIngressAuthority> {
     // Passive replication reads still work before activation. Explicit auth or
     // user-domain intents consume admission; unknown tokens keep their normal401.
     const received = receivedFence(this.server);
-    const admission = await this.capture(received).catch(() => null);
+    const admission = await this.captureRequestAuthority(received).catch(() =>
+      null
+    );
     const prepared: PreparedIngressAuthority = {
       check: async (conn, intent) => {
         const domain = intent.kind === 'domain' ||
@@ -442,6 +460,39 @@ export class FacadeAuth {
     return inventory;
   }
 
+  private async captureRequestAuthority(
+    received: ReturnType<typeof receivedFence>,
+  ) {
+    const authorities = authRequest.getStore()?.authorities;
+    const epoch = stableAuthorityEpoch(this.publication);
+    if (!authorities || epoch === undefined) {
+      return await this.capture(received);
+    }
+    const held = authorities.get(this);
+    const reuse = held?.epoch === epoch;
+    const view = reuse ? held : { epoch, capture: this.capture(received) };
+    if (!reuse) authorities.set(this, view);
+    try {
+      const admission = await view.capture;
+      if (stableAuthorityEpoch(this.publication) === epoch) {
+        if (!reuse) return admission;
+        // Readiness and stream heads can change independently of authority.
+        const scopes = await this.server.tx(
+          function captureCurrentScopes(conn) {
+            return authScopes(conn, admission.pairing);
+          },
+        );
+        if (stableAuthorityEpoch(this.publication) === epoch) {
+          return { ...admission, scopes };
+        }
+      }
+    } catch (error) {
+      if (authorities.get(this) === view) authorities.delete(this);
+      throw error;
+    }
+    return await this.capture(received);
+  }
+
   private async capture(received: ReturnType<typeof receivedFence>) {
     const grant = await this.pairings.active();
     const pairing = grant.body.transcript.body.context.id;
@@ -471,10 +522,7 @@ export class FacadeAuth {
         body.nodes[1].node !== this.node.node ||
         body.nodes[1].incarnation !== this.node.incarnation
       ) authUnavailable();
-      const scopes = await conn.query(
-        "SELECT s.scope,s.source_cut,s.ready,s.pending_hash,j.received,j.received_hash,j.applied,j.applied_hash,EXISTS(SELECT 1 FROM facade_scopes f WHERE f.incarnation=s.incarnation AND f.scope='filters:'||substr(s.scope,8) AND f.ready=1) AS filters_ready,EXISTS(SELECT 1 FROM facade_scopes o WHERE o.incarnation=s.incarnation AND o.scope='openid:'||substr(s.scope,8) AND o.ready=1) AS openid_ready,EXISTS(SELECT 1 FROM facade_scopes b WHERE b.incarnation=s.incarnation AND b.scope='backups:'||substr(s.scope,8) AND b.ready=1) AS backups_ready,EXISTS(SELECT 1 FROM facade_scopes p WHERE p.incarnation=s.incarnation AND p.scope='pushers:'||substr(s.scope,8) AND p.ready=1) AS pushers_ready,EXISTS(SELECT 1 FROM facade_scopes n WHERE n.incarnation=s.incarnation AND n.scope='notifications:'||substr(s.scope,8) AND n.ready=1) AS notifications_ready,EXISTS(SELECT 1 FROM facade_scopes d WHERE d.incarnation=s.incarnation AND d.scope='schedules:'||substr(s.scope,8) AND d.ready=1) AS schedules_ready FROM facade_scopes s JOIN facade_streams j ON j.incarnation=s.incarnation AND j.stream=s.scope AND j.peer='home' AND j.direction='in' AND j.source='home' WHERE s.incarnation=? AND (s.scope LIKE 'auth:%' OR s.scope LIKE 'domain:%')",
-        [pairing],
-      );
+      const scopes = await authScopes(conn, pairing);
       return {
         pairing,
         grantRevision: grant.body.revision,
@@ -485,4 +533,11 @@ export class FacadeAuth {
       };
     });
   }
+}
+
+function authScopes(conn: Conn, pairing: string) {
+  return conn.query(
+    "SELECT s.scope,s.source_cut,s.ready,s.pending_hash,j.received,j.received_hash,j.applied,j.applied_hash,EXISTS(SELECT 1 FROM facade_scopes f WHERE f.incarnation=s.incarnation AND f.scope='filters:'||substr(s.scope,8) AND f.ready=1) AS filters_ready,EXISTS(SELECT 1 FROM facade_scopes o WHERE o.incarnation=s.incarnation AND o.scope='openid:'||substr(s.scope,8) AND o.ready=1) AS openid_ready,EXISTS(SELECT 1 FROM facade_scopes b WHERE b.incarnation=s.incarnation AND b.scope='backups:'||substr(s.scope,8) AND b.ready=1) AS backups_ready,EXISTS(SELECT 1 FROM facade_scopes p WHERE p.incarnation=s.incarnation AND p.scope='pushers:'||substr(s.scope,8) AND p.ready=1) AS pushers_ready,EXISTS(SELECT 1 FROM facade_scopes n WHERE n.incarnation=s.incarnation AND n.scope='notifications:'||substr(s.scope,8) AND n.ready=1) AS notifications_ready,EXISTS(SELECT 1 FROM facade_scopes d WHERE d.incarnation=s.incarnation AND d.scope='schedules:'||substr(s.scope,8) AND d.ready=1) AS schedules_ready FROM facade_scopes s JOIN facade_streams j ON j.incarnation=s.incarnation AND j.stream=s.scope AND j.peer='home' AND j.direction='in' AND j.source='home' WHERE s.incarnation=? AND (s.scope LIKE 'auth:%' OR s.scope LIKE 'domain:%')",
+    [pairing],
+  );
 }

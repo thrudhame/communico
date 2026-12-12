@@ -11,6 +11,7 @@ import {
   matrixBase64,
 } from '#engine/signing-primitives.js';
 import { nodeId, type NodeIdentity } from './identity.ts';
+import { publishAuthorityAtCommit } from './authority-publication.ts';
 import {
   changeSigningAuthority,
   signingFence,
@@ -596,6 +597,7 @@ export class Pairings {
             id,
           ],
         );
+        publishAuthorityAtCommit(this.db, conn);
         return receipt;
       },
     );
@@ -774,6 +776,7 @@ export class Pairings {
           "UPDATE facade_pairings SET state='revoked',revision=?,revocation_json=? WHERE id=?",
           [revocation.body.revision, canonicalJson(revocation), row.id],
         );
+        publishAuthorityAtCommit(this.db, conn);
       });
     } catch (error) {
       try {
