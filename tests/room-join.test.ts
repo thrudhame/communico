@@ -158,6 +158,70 @@ Deno.test('stay start: replay applies after reopening a dropped room from held h
   });
 });
 
+Deno.test(
+  'stay proof: only grounded rows contribute ancestry',
+  async function groundedStayProof(t) {
+    await withStore(async function proveGroundedAncestry(store) {
+      const room = await openRoom(store, '!proof-rows:test', { create: true });
+      await room.tx(async function testProofRows(tx) {
+        const stay = await tx.segments.create({ kind: 'stay' });
+        const grounded = {
+          standing: 'accepted',
+          grounding: 'grounded',
+          origin: null,
+          received_ts: 1,
+        } as const;
+        const opening: Pdu = {
+          type: 'm.room.member',
+          sender: ANNA,
+          state_key: ANNA,
+          content: { membership: 'join' },
+          prev_events: [],
+          auth_events: [],
+          depth: 1,
+          origin_server_ts: 1,
+          hashes: { sha256: '' },
+          signatures: {},
+        };
+        await tx.events.insert('$start', opening);
+        await tx.events.setStatus('$start', grounded);
+        await tx.stayProof.record(stay, '$start', 'genesis');
+        await tx.events.insert('$parent', {
+          ...opening,
+          depth: 2,
+          prev_events: ['$start'],
+        });
+        await tx.events.setStatus('$parent', grounded);
+        await tx.events.insert('$member', {
+          ...opening,
+          depth: 3,
+          prev_events: ['$parent'],
+        });
+        await tx.events.setStatus('$member', grounded);
+        const candidate: Pdu = { ...opening, auth_events: ['$member'] };
+        assertEquals(await tx.stayProof.proves(stay, candidate), true);
+        for (const id of ['$member', '$parent', '$start']) {
+          await t.step(
+            `requires grounding for ${id}`,
+            async function requireGrounding() {
+              await tx.events.setStatus(id, {
+                ...grounded,
+                grounding: 'evidence',
+              });
+              try {
+                assertEquals(await tx.stayProof.proves(stay, candidate), false);
+              } finally {
+                await tx.events.setStatus(id, grounded);
+              }
+            },
+          );
+        }
+        assertEquals(await tx.stayProof.proves(stay, candidate), true);
+      });
+    });
+  },
+);
+
 Deno.test('join remote: a new stay proves membership ancestry, not old auth evidence', async function currentStayMembershipProof() {
   await withStore(async function proveRejoinedStay(store) {
     const fr = await makeFakeRoom({ roomId: '!stay-proof:remote.test' });
