@@ -3,14 +3,18 @@ import { openStore, type Store } from '#engine/store/index.ts';
 import { openRoom, roomSchema } from '#engine/room/index.ts';
 import { buildInTx } from '#engine/room/build.ts';
 import { afterRoomCommit, ingestInTx } from '#engine/room/ingest.ts';
-import { enrollCompletion } from '#engine/room/hooks.ts';
+import { enrollCompletion, setRoomHooks } from '#engine/room/hooks.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import {
   CompletionFailure,
   completionService,
 } from '#engine/server/completion.ts';
 import { installServerHooks } from '#engine/server/startup.ts';
-import { onProjected, publishThrough } from '#engine/server/project.ts';
+import {
+  onProjected,
+  projectThrough,
+  publishThrough,
+} from '#engine/server/project.ts';
 import { type Genesis, genesis } from '#tests/fixtures/genesis.ts';
 import { makeRemoteServer, remoteEvent } from '#tests/fixtures/remote.ts';
 import { finishRoomRemoval } from '#engine/server/removal.ts';
@@ -554,5 +558,104 @@ Deno.test('completion owner: late smaller callback settlement releases the old r
       await Promise.allSettled([big, small]);
       dispose();
     }
+  });
+});
+
+Deno.test('completion owner: shutdown skips a completion held across room removal', async function drainRemovedGeneration() {
+  const root = await Deno.makeTempDir();
+  const store = await openStore(config(root), { schemas });
+  const opened = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const draining = Promise.withResolvers<void>();
+  const open = store.room.bind(store);
+  try {
+    const previous = setRoomHooks(null);
+    let g: Genesis;
+    try {
+      g = await genesis(store, { roomId: '!owned-drop-drain:test' });
+    } finally {
+      setRoomHooks(previous);
+    }
+    const target = await committed(g, 'already published and completed');
+    await projectThrough(store, target);
+    const owner = completionService(store);
+    const order: string[] = [];
+    store.onDrain(() => {
+      order.push('draining');
+      draining.resolve();
+      return Promise.resolve();
+    });
+    store.room = async function holdFirstCompletionOpen(roomId, options) {
+      const db = await open(roomId, options);
+      if (roomId === g.roomId && !held) {
+        held = true;
+        order.push('opened');
+        opened.resolve();
+        await resume.promise;
+        order.push('open returned');
+        const tx: typeof db.tx = function observeRetiredTransaction(fn, opts) {
+          order.push('retired transaction');
+          return db.tx(fn, opts);
+        };
+        return { ...db, tx };
+      }
+      return db;
+    };
+    let held = false;
+    owner.enroll('test', target);
+    await guard(opened.promise);
+    await finishRoomRemoval(store, g.roomId, {
+      why: 'operator removed a completed room',
+      intents: [],
+    }, null);
+    assertEquals(await store.rooms(), []);
+    order.push('removed');
+    const closing = store.close().then(function recordClosed() {
+      order.push('closed');
+    });
+    void closing.catch(() => {});
+    await guard(draining.promise);
+    resume.resolve();
+    await guard(closing);
+    assertEquals(order, [
+      'opened',
+      'removed',
+      'draining',
+      'open returned',
+      'closed',
+    ]);
+  } finally {
+    resume.resolve();
+    store.room = open;
+    try {
+      await store.close();
+    } finally {
+      await Deno.remove(root, { recursive: true });
+    }
+  }
+});
+
+Deno.test('completion owner: settling a removed generation leaves its replacement queued', async function settleOnlyRemovedGeneration() {
+  await withStore(async (store) => {
+    const g = await genesis(store, { roomId: '!owned-drop-reuse:test' });
+    const retired = await g.room.tx((tx) => tx.completion.capture());
+    await projectThrough(store, retired);
+    await finishRoomRemoval(store, g.roomId, {
+      why: 'operator removed the first stay',
+      intents: [],
+    }, null);
+    const replacement = await genesis(store, { roomId: g.roomId });
+    const next = await committed(replacement, 'new generation');
+    assert(next.generation !== retired.generation);
+    const owner = completionService(store);
+    owner.enroll('test', next);
+    owner.settleRemovedGeneration(retired);
+    owner.enroll('test', retired);
+    await guard(owner.wait(next, 'completion', undefined, 'test'));
+    assertEquals(
+      (await replacement.room.tx((tx) => tx.completion.state()))
+        .completedThrough,
+      next.through,
+    );
   });
 });
