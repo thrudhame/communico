@@ -206,6 +206,79 @@ type LocalCustodyFact = DispatchEnvelope & {
   verdict: LocalCustodyVerdict | null;
 };
 
+export function localCustodyVerdict(raw: unknown): LocalCustodyVerdict {
+  const verdict = object(raw);
+  const { status, errcode, error } = verdict;
+  let exact: LocalCustodyVerdict;
+  if (status === 200) exact = { status, pdus: sendVerdicts(verdict) };
+  else if (
+    typeof status === 'number' && Number.isInteger(status) &&
+    status >= 400 && status < 500 && status !== 408 && status !== 429 &&
+    typeof errcode === 'string' && typeof error === 'string'
+  ) exact = { status, errcode, error };
+  else {throw new LinkError(
+      'LINK_BAD_RECORD',
+      'local egress verdict differs',
+      400,
+    );}
+  if (canonicalJson(exact) !== canonicalJson(verdict)) {
+    throw new LinkError('LINK_BAD_RECORD', 'local egress verdict differs', 400);
+  }
+  return exact;
+}
+
+export function retainedLocalCustody(record: LinkRecord) {
+  const payload = object(record.payload);
+  const restore = object(payload.restore);
+  const source = object(payload.source);
+  const raw = object(payload.custody);
+  const custody: LocalCustodyFact = {
+    destination: text(raw.destination),
+    txnId: text(raw.txnId),
+    body: text(raw.body),
+    logId: text(raw.logId),
+    verdict: raw.verdict === null ? null : localCustodyVerdict(raw.verdict),
+  };
+  const id = localCustodyId(custody);
+  const digest = localCustodyDigest(custody);
+  const claim = {
+    archive: text(source.archive),
+    retired: text(source.retired),
+    oldBinding: text(source.oldBinding),
+    log: text(source.log),
+  };
+  if (
+    record.type !== RETAINED_EGRESS_CAPABILITY.type ||
+    record.version !== RETAINED_EGRESS_CAPABILITY.version ||
+    record.stream !== 'retained-egress:' + custody.destination ||
+    record.operationId !== RESTORE_OPERATION_PREFIX + id ||
+    restore.id !== id || restore.digest !== digest ||
+    custody.logId !== claim.log ||
+    !custody.txnId.startsWith('restore-' + claim.log + '-') ||
+    canonicalJson(custody) !== canonicalJson(raw)
+  ) {
+    throw new LinkError(
+      'LINK_BAD_RECORD',
+      'retained local custody differs',
+      400,
+    );
+  }
+  const member = {
+    family: 'egress' as const,
+    id,
+    digest,
+    destination: custody.destination,
+    unsettled: custody.verdict === null,
+  };
+  const { destination, txnId, body } = custody;
+  return {
+    claim,
+    member,
+    envelope: { destination, txnId, body },
+    verdict: custody.verdict,
+  };
+}
+
 function localCustodyId({ destination, txnId }: DispatchEnvelope) {
   return `egress:local:${canonicalJson([destination, txnId])}`;
 }
@@ -876,28 +949,9 @@ async function recordLocalEgressAck(
     !await localRestoreSealed(conn)
   ) throw new LinkError('LINK_BAD_RECORD', 'local egress ACK differs', 400);
   if (final.disposition !== 'refused') {
-    const verdict = object(final.receipt);
-    const { status, errcode, error } = verdict;
-    const terminal = final.disposition === 'terminal';
+    const exact = localCustodyVerdict(final.receipt);
     if (
-      terminal
-        ? typeof status !== 'number' || !Number.isInteger(status) ||
-          status < 400 || status >= 500 || status === 408 || status === 429 ||
-          typeof errcode !== 'string' || typeof error !== 'string'
-        : status !== 200
-    ) {
-      throw new LinkError(
-        'LINK_BAD_RECORD',
-        'local egress verdict differs',
-        400,
-      );
-    }
-    const exact = terminal ? { status, errcode, error } : {
-      status,
-      pdus: sendVerdicts(verdict),
-    };
-    if (
-      canonicalJson(exact) !== canonicalJson(verdict) ||
+      (final.disposition === 'terminal') === ('pdus' in exact) ||
       (entry.custody.verdict !== null &&
         canonicalJson(exact) !== canonicalJson(entry.custody.verdict))
     ) {

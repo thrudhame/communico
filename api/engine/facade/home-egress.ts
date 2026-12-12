@@ -43,6 +43,7 @@ import {
   publishBoundCustodyCut,
   publishCustodyCut,
   publishCustodySettlement,
+  publishLocalCustodySettlement,
   retainArchiveVerdict,
 } from './egress-custody.ts';
 import type { Journal } from './journal.ts';
@@ -54,6 +55,11 @@ import {
   type Stream,
   text,
 } from './protocol.ts';
+import {
+  localCustodyVerdict,
+  type ReplayResult,
+  retainedLocalCustody,
+} from './restore-log.ts';
 
 function pending(): never {
   throw new LinkError(
@@ -279,6 +285,99 @@ export class HomeEgress {
     private readonly prepareDeviceReset?: PrepareDeviceReset,
     private readonly wakeDestination?: (destination: string) => void,
   ) {}
+
+  async applyLocalCustody(
+    journal: Journal,
+    stream: Stream,
+    peer: string,
+    pairing: string,
+  ): Promise<boolean> {
+    const record = await journal.next(peer, stream);
+    if (!record) return false;
+    const { claim, member, envelope, verdict } = retainedLocalCustody(record);
+    const binding = await this.pairings.captureReplicaBinding(pairing);
+    if (
+      peer !== binding.inbound.peer ||
+      record.source !== binding.inbound.source ||
+      record.incarnation !== binding.inbound.incarnation ||
+      !this.nodes.includes(peer)
+    ) {
+      throw new LinkError(
+        'LINK_IDENTITY_MISMATCH',
+        'local custody binding differs',
+        403,
+      );
+    }
+    const pairings = this.pairings;
+    const prove = async function proveLocalCustody(conn: Conn) {
+      if (
+        !await binding.matches(conn, 'exact') ||
+        !await pairings.provesSealedLocal(conn, pairing, claim, member)
+      ) {
+        throw new LinkError(
+          'LINK_BAD_RECORD',
+          'local custody is absent from the confirmed manifest',
+          400,
+        );
+      }
+      if (member.unsettled) {
+        const cut = await custodyCut(conn, pairing);
+        if (!cut?.published) pending();
+        if (
+          !cut.local.some(function exactPendingMember(fact) {
+            return canonicalJson(fact) === canonicalJson(member);
+          })
+        ) {
+          throw new LinkError(
+            'LINK_DIVERGED',
+            'exact sealed custody hold is missing',
+          );
+        }
+      }
+    };
+    // Dispatch is through the independent home-to-facade proposal stream.
+    // Validate both before putting a proposal on that stream and at commit.
+    await this.db.tx(prove, { readOnly: true });
+    const wire = verdict ?? localCustodyVerdict(
+      await this.dispatchOnRoute(
+        { peer, pairing },
+        envelope,
+        'facade',
+        'retained-local',
+      ),
+    );
+    const result: ReplayResult = {
+      disposition: 'pdus' in wire
+        ? (verdict ? 'known' : 'applied')
+        : 'terminal',
+      receipt: wire,
+    };
+    const wake = this.changed.bind(undefined, peer);
+    const wakeDestination = this.wakeDestination;
+    return await journal.applyServerRecord(
+      this.db,
+      peer,
+      record,
+      async function settleLocalCustody(conn) {
+        await prove(conn);
+        if (!member.unsettled) return { result };
+        const { settled, record: control } =
+          await publishLocalCustodySettlement(
+            conn,
+            peer,
+            pairing,
+            member,
+          );
+        return {
+          result,
+          publish: function publishLocalRelease() {
+            notifyExportChange(control, wake);
+            if (settled) wakeDestination?.(member.destination);
+          },
+        };
+      },
+    );
+  }
 
   async exportCustodyCut(peer: string, pairing: string) {
     const destinations = await this.db.tx(
@@ -871,7 +970,7 @@ export class HomeEgress {
     route: Route,
     candidate: Candidate,
     selectedMode: EgressEnvelope['mode'],
-    selection: 'ordinary' | 'retained' = 'ordinary',
+    selection: 'ordinary' | 'retained' | 'retained-local' = 'ordinary',
   ): Promise<unknown> {
     const { pairing } = route;
     const { peer, stream, identity, proposalId } = proposalPlacement(
@@ -917,7 +1016,7 @@ export class HomeEgress {
     const grant = object(accepted.result);
     if (grant.kind === 'never-granted') {
       await this.requireRefusalOptIn(peer, stream, proposal);
-      if (selection === 'retained') {
+      if (selection !== 'ordinary') {
         throw new LinkError(
           'LINK_DIVERGED',
           'retained egress proposal cannot be reselected',
@@ -941,7 +1040,18 @@ export class HomeEgress {
         }
       });
     }
-    if (grant.response !== null) return responseOf(grant.response);
+    if (grant.response !== null) {
+      if (selection === 'retained-local') {
+        const wire = object(grant.response);
+        return localCustodyVerdict(
+          Object.hasOwn(wire, 'status') ? wire : {
+            status: 200,
+            ...responseOf(wire),
+          },
+        );
+      }
+      return responseOf(grant.response);
+    }
     if (envelope.mode !== 'direct') {
       throw new LinkError(
         'LINK_DIVERGED',

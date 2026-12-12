@@ -433,9 +433,61 @@ export async function publishCustodySettlement(
   const stillOwed = cut.archive.filter((fact) =>
     canonicalJson(fact) !== settled
   );
+  return await settleCustodyDestination(
+    conn,
+    peer,
+    pairing,
+    cut,
+    destination,
+    stillOwed,
+    cut.local,
+  );
+}
+
+export async function publishLocalCustodySettlement(
+  conn: Conn,
+  peer: string,
+  pairing: string,
+  member: LocalCustodyMember,
+) {
+  const cut = await custodyCut(conn, pairing);
+  const exact = canonicalJson(member);
+  const local = cut?.local.filter(function otherLocalMember(fact) {
+    return canonicalJson(fact) !== exact;
+  });
   if (
-    stillOwed.some((fact) => fact.destination === destination) ||
-    cut.local.some((fact) => fact.destination === destination) ||
+    !cut || !local || local.length + 1 !== cut.local.length ||
+    !cut.destinations.includes(member.destination)
+  ) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'exact sealed custody hold is missing',
+    );
+  }
+  return await settleCustodyDestination(
+    conn,
+    peer,
+    pairing,
+    cut,
+    member.destination,
+    cut.archive,
+    local,
+  );
+}
+
+async function settleCustodyDestination(
+  conn: Conn,
+  peer: string,
+  pairing: string,
+  cut: NonNullable<Awaited<ReturnType<typeof custodyCut>>>,
+  destination: string,
+  archive: CustodyFact[],
+  local: LocalCustodyMember[],
+) {
+  const { retired } = cut;
+  if (
+    archive.some((fact) => fact.destination === destination) ||
+    local.some((fact) => fact.destination === destination) ||
     (await pendingHomeCustody(conn, retired)).includes(destination)
   ) {
     await putCut(
@@ -443,9 +495,9 @@ export async function publishCustodySettlement(
       pairing,
       retired,
       cut.destinations,
-      stillOwed,
+      archive,
       cut.published,
-      cut.local,
+      local,
     );
     return { settled: false };
   }
@@ -461,9 +513,9 @@ export async function publishCustodySettlement(
     pairing,
     retired,
     cut.destinations.filter((pending) => pending !== destination),
-    stillOwed,
+    archive,
     cut.published,
-    cut.local,
+    local,
   );
   return { settled: true, record };
 }

@@ -23,7 +23,9 @@ import { exportOwnerControl } from '#engine/facade/ownership.ts';
 import { RoomReplicas } from '#engine/facade/replication.ts';
 import { startRestoreReplay } from '#engine/facade/restore-replay.ts';
 import {
+  EMPTY_CUT,
   LINK_CAPABILITIES,
+  LinkError,
   RESTORE_SEAL_CAPABILITY,
   RETAINED_DOMAIN_CAPABILITY,
   RETAINED_EGRESS_CAPABILITY,
@@ -846,6 +848,107 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     const fresh = (await edgePairings()).pairing;
     await replay.hello(await fresh.captureReplicaBinding(), true);
     assertEquals(errors, []);
+    const homeCustody = new Journal(homeDb, RETAINED_REPLAY_READERS);
+    const edgeCustody = new Journal(edgeDb, RETAINED_REPLAY_READERS);
+    const custodyOwner = new HomeEgress(
+      homeDb,
+      hp,
+      homeCustody,
+      [slot],
+      'direct',
+      noArchiveFact,
+      function changed() {},
+    );
+    const binding = await fresh.captureReplicaBinding();
+    const receiveLocalCustody = async function receiveLocalCustody(
+      destination: string,
+    ) {
+      const stream = {
+        source: slot,
+        incarnation: binding.nodeIncarnation,
+        stream: 'retained-egress:' + destination,
+      };
+      const page = await edgeCustody.page(
+        'home',
+        'out',
+        stream,
+        0,
+        { maxItems: 10, maxBytes: 100_000 },
+        true,
+      );
+      assertEquals(page.records.length, 1);
+      await homeCustody.receive(slot, page.records);
+      return {
+        apply: function apply() {
+          return custodyOwner.applyLocalCustody(
+            homeCustody,
+            stream,
+            slot,
+            bundle.id,
+          );
+        },
+        result: async function result() {
+          return (await homeCustody.result(slot, 'in', stream, page.head))
+            ?.result;
+        },
+      };
+    };
+    const known = await receiveLocalCustody(acknowledged.destination);
+    assert(
+      await known.apply(),
+      'home must apply the definitive local custody without transport',
+    );
+    assertEquals(await known.result(), {
+      disposition: 'known',
+      receipt: { status: 200, pdus: {} },
+    });
+    assertEquals(
+      await readCustodyCut(homeDb, bundle.id),
+      cut && {
+        ...cut,
+        archive: [],
+        published: true,
+      },
+    );
+    const retry = await receiveLocalCustody(localOnly.destination);
+    await assertRejects(retry.apply, LinkError, 'awaits its destination owner');
+    assertEquals(await retry.result(), undefined);
+    assertEquals((await readCustodyCut(homeDb, bundle.id))?.destinations, held);
+    const proposal = await homeCustody.outgoing(
+      slot,
+      {
+        source: 'home',
+        incarnation: bundle.id,
+        stream: 'egress:' + localOnly.destination,
+      },
+      'egress:propose:' +
+        canonicalJson([localOnly.destination, localOnly.txnId]),
+    );
+    assert(proposal);
+    const accepted = await edgeCustody.acknowledgement(
+      'home',
+      proposal.record,
+      EMPTY_CUT,
+      { maxItems: 10, maxBytes: 100_000 },
+      true,
+    );
+    assertEquals(accepted.applied.sequence, proposal.record.sequence);
+    await homeCustody.ack(
+      slot,
+      proposal.record,
+      accepted.received,
+      accepted.applied,
+      accepted.results,
+    );
+    assert(await retry.apply());
+    assertEquals(await retry.result(), {
+      disposition: 'terminal',
+      receipt: { status: 403, errcode: 'M_FORBIDDEN', error: 'peer refusal' },
+    });
+    assertEquals(await retry.apply(), false);
+    assertEquals((await readCustodyCut(homeDb, bundle.id))?.destinations, [
+      uncertain.destination,
+    ]);
     const journal = new Journal(edgeDb, [RETAINED_DOMAIN_CAPABILITY]);
     const { records } = await journal.page(
       'home',
