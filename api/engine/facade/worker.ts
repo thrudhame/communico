@@ -292,8 +292,10 @@ export class JournalReconciler {
     const peer = client.peer.node;
     let held = await journal.heads(peer, 'in', stream);
     const legacy = !hello.retainedReplay;
+    const remote = hello.exportAcks.find((entry) => key(entry) === key(stream));
+    let remoteApplied = remote?.applied ?? EMPTY_CUT;
     const readable = legacy && held.received.sequence > stream.received.sequence
-      ? await journal.ordinaryHead(peer, 'in', stream)
+      ? await journal.ordinaryImportHead(peer, stream, remoteApplied)
       : held.received;
     advance(readable, stream.received);
     let target = stream.received;
@@ -323,8 +325,6 @@ export class JournalReconciler {
       // boundary. Keep its negotiated target until that suffix is pulled.
       if (legacy || page.head.sequence >= target.sequence) target = page.head;
     }
-    const remote = hello.exportAcks.find((entry) => key(entry) === key(stream));
-    let remoteApplied = remote?.applied ?? EMPTY_CUT;
     advance(remote?.received ?? EMPTY_CUT, held.received);
     advance(remoteApplied, held.applied);
     const track = () =>

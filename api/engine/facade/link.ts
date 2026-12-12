@@ -261,11 +261,7 @@ export function linkHandler(options: {
     const held = new Set<string>();
     const readable: Heads[] = [];
     for (const stream of outgoing) {
-      const received = await options.journal.ordinaryHead(
-        'home',
-        'out',
-        stream,
-      );
+      const received = await options.journal.ordinaryExportHead('home', stream);
       if (received.sequence < stream.received.sequence) {
         held.add(stream.stream);
       }

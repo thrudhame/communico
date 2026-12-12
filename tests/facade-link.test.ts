@@ -130,14 +130,14 @@ Deno.test('hello reads all active export ACK cuts in one transaction', async () 
   }
 });
 
-for (const received of [false, true]) {
+for (const received of ['absent', 'received', 'applied'] as const) {
   Deno.test(
-    `legacy journal reader applies only the readable prefix (retained already received: ${received})`,
+    `legacy journal reader acknowledges only the readable prefix (retained at home: ${received})`,
     () => reconcileLegacyPrefix(received),
   );
 }
 
-async function reconcileLegacyPrefix(alreadyReceived: boolean) {
+async function reconcileLegacyPrefix(state: 'absent' | 'received' | 'applied') {
   const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
   const reported: string[] = [];
   const f = await fixture(readers, {
@@ -190,7 +190,7 @@ async function reconcileLegacyPrefix(alreadyReceived: boolean) {
     });
     const firstCut = { sequence: first.sequence, hash: first.hash };
     const retainedCut = { sequence: retained.sequence, hash: retained.hash };
-    if (alreadyReceived) {
+    if (state !== 'absent') {
       await f.hj.receive(upgraded.peer.node, [first, retained]);
       await upgraded.ack(scope, {
         received: retainedCut,
@@ -199,6 +199,22 @@ async function reconcileLegacyPrefix(alreadyReceived: boolean) {
       });
     }
     const applied: string[] = [];
+    if (state === 'applied') {
+      // Application committed at home, but the successor never received its
+      // result ACK. Downgrade must still deliver the earlier ordinary result.
+      for (const record of [first, retained]) {
+        await f.hj.complete(upgraded.peer.node, scope, record, {});
+        applied.push(record.operationId);
+      }
+      assertEquals(
+        await f.hj.ordinaryImportHead(upgraded.peer.node, scope, EMPTY_CUT),
+        firstCut,
+      );
+      assertEquals(
+        await f.hj.ordinaryImportHead(upgraded.peer.node, scope, retainedCut),
+        retainedCut,
+      );
+    }
     const failures: unknown[] = [];
     const worker = function worker(client: JournalClient) {
       return new JournalReconciler({
@@ -222,7 +238,10 @@ async function reconcileLegacyPrefix(alreadyReceived: boolean) {
     await legacy.drain();
     assertEquals(
       await f.fj.acknowledged('home', scope),
-      { received: alreadyReceived ? retainedCut : firstCut, applied: firstCut },
+      {
+        received: state === 'absent' ? firstCut : retainedCut,
+        applied: firstCut,
+      },
       'legacy worker must apply and ACK the ordinary prefix',
     );
     assertEquals(await ordinary.pull(scope, 0), {
@@ -236,6 +255,7 @@ async function reconcileLegacyPrefix(alreadyReceived: boolean) {
     assertEquals([...applied].sort(), [
       independent.operationId,
       first.operationId,
+      ...(state === 'applied' ? [retained.operationId] : []),
     ]);
     await assertRejects(() =>
       ordinary.ack(scope, {
@@ -267,8 +287,8 @@ async function reconcileLegacyPrefix(alreadyReceived: boolean) {
     const reupgraded = worker(upgraded);
     assertEquals((await reupgraded.reconcile()).retainedReplay, true);
     await reupgraded.drain();
-    assertEquals(applied.slice(2), [
-      retained.operationId,
+    assertEquals(applied.slice(state === 'applied' ? 3 : 2), [
+      ...(state === 'applied' ? [] : [retained.operationId]),
       successor.operationId,
     ]);
     const successorCut = { sequence: successor.sequence, hash: successor.hash };
