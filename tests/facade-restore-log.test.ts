@@ -6634,8 +6634,9 @@ Deno.test('restore log: media owner is checked again after staging and before pu
       },
     };
     const limits = { maxItems: 1, maxBytes: 4096 };
+    const offered = { kind: 'upload' as const, manifest };
     assertEquals(
-      await copies.compareRetained(manifest, 'upload', retained, true),
+      await copies.compareRetained(offered, retained, true),
       null,
     );
     const result = await copies.copy(
@@ -6665,25 +6666,36 @@ Deno.test('restore log: media owner is checked again after staging and before pu
       'an owner deactivated during transfer cannot publish retained media',
     );
     assertEquals(await tenant.tx((tx) => tx.media.byId(manifest.id)), null);
+    await assertRejects(
+      function readTerminalCopy() {
+        return Deno.stat(join(root, manifest.id));
+      },
+      Deno.errors.NotFound,
+    );
     assertEquals(
-      await copies.compareRetained(manifest, 'upload', retained, true),
+      await copies.compareRetained(offered, retained, true),
       result,
     );
 
     const live = 'bob';
     await tenant.tx((tx) => tx.users.insert(live, 'Bob'));
-    const expired = { id: 'expired-reservation', owner: live, created: 1 };
+    const expired = {
+      origin,
+      id: 'expired-reservation',
+      owner: live,
+      created: 1,
+    };
+    const expiredOffer = { kind: 'reservation' as const, manifest: expired };
     const expiredOwner = { ...retained, mark: expired.id };
     const terminal = await copies.compareRetained(
-      expired,
-      'reservation',
+      expiredOffer,
       expiredOwner,
       true,
     );
     assertEquals(terminal?.disposition, 'terminal');
     assertEquals(await tenant.tx((tx) => tx.media.byId(expired.id)), null);
     assertEquals(
-      await copies.compareRetained(expired, 'reservation', expiredOwner, true),
+      await copies.compareRetained(expiredOffer, expiredOwner, true),
       terminal,
     );
 
@@ -6694,6 +6706,7 @@ Deno.test('restore log: media owner is checked again after staging and before pu
       created: Date.now(),
     };
     const ownerMark = fingerprint(active);
+    const activeOffer = { kind: 'upload' as const, manifest: active };
     const interrupted = new Error('interruption before the media owner commit');
     let stop = false;
     const liveOwner = {
@@ -6704,7 +6717,7 @@ Deno.test('restore log: media owner is checked again after staging and before pu
       },
     };
     assertEquals(
-      await copies.compareRetained(active, 'upload', liveOwner, true),
+      await copies.compareRetained(activeOffer, liveOwner, true),
       null,
     );
     const pullThenInterrupt = async function pullThenInterrupt(route: string) {
@@ -6737,7 +6750,7 @@ Deno.test('restore log: media owner is checked again after staging and before pu
     assertEquals(await tenant.tx((tx) => tx.media.byId(active.id)), null);
     stop = false;
     assertEquals(
-      await copies.compareRetained(active, 'upload', liveOwner, true),
+      await copies.compareRetained(activeOffer, liveOwner, true),
       null,
     );
     const unexpectedMediaTransfer = function unexpectedMediaTransfer(): never {
@@ -6754,7 +6767,7 @@ Deno.test('restore log: media owner is checked again after staging and before pu
     assertEquals(published?.disposition, 'applied');
     assertEquals(await Deno.readTextFile(join(root, active.id)), body);
     assertEquals(
-      await copies.compareRetained(active, 'upload', liveOwner, true),
+      await copies.compareRetained(activeOffer, liveOwner, true),
       published,
     );
     const collision = { ...active, sha256: sha256('other bytes') };
@@ -6769,6 +6782,67 @@ Deno.test('restore log: media owner is checked again after staging and before pu
         { ...liveOwner, mark: collisionMark },
       ))?.disposition,
       'refused',
+    );
+    assertEquals(await Deno.readTextFile(join(root, active.id)), body);
+
+    const interruptedCopy = { ...active, id: 'interrupted-media' };
+    const interruptedMark = fingerprint(interruptedCopy);
+    const interruptedOffer = {
+      kind: 'upload' as const,
+      manifest: interruptedCopy,
+    };
+    const interruptedOwner = { ...liveOwner, mark: interruptedMark };
+    await assertRejects(
+      function interruptPublication() {
+        return copies.copy(
+          interruptedCopy,
+          interruptedMark,
+          function pullBeforeInterrupt(route, fields) {
+            assertEquals(route, 'media-chunk');
+            stop = true;
+            return Promise.resolve({
+              chunk: {
+                id: interruptedCopy.id,
+                fingerprint: fields.fingerprint,
+                offset: 0,
+                sha256: interruptedCopy.sha256,
+                base64: btoa(body),
+              },
+            });
+          },
+          limits,
+          undefined,
+          interruptedOwner,
+        );
+      },
+      Error,
+      interrupted.message,
+    );
+    assertEquals(await Deno.readTextFile(join(root, interruptedCopy.id)), body);
+    stop = false;
+    await tenant.tx((tx) => tx.users.deactivate(live, origin));
+    const restarted = new HomeMediaCopies(tenant, root);
+    const discarded = await restarted.compareRetained(
+      interruptedOffer,
+      interruptedOwner,
+      true,
+    );
+    assertEquals(discarded?.disposition, 'terminal');
+    await assertRejects(
+      function readInterruptedCopy() {
+        return Deno.stat(join(root, interruptedCopy.id));
+      },
+      Deno.errors.NotFound,
+    );
+    assertEquals(
+      await restarted.compareRetained(interruptedOffer, interruptedOwner, true),
+      discarded,
+    );
+    const laterOffer = { ...liveOwner, mark: 'later-upload-offer' };
+    assertEquals(
+      (await copies.compareRetained(activeOffer, laterOffer, true))
+        ?.disposition,
+      'terminal',
     );
     assertEquals(await Deno.readTextFile(join(root, active.id)), body);
   } finally {

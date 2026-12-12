@@ -8,8 +8,8 @@ import {
   exported,
   fingerprint,
   type HomeMediaCopies,
-  type Manifest,
   manifestOf,
+  type MediaFact,
   type MediaPull,
   sha256,
   sizeOf,
@@ -18,13 +18,6 @@ import type { PageLimits } from './journal.ts';
 import { integer, object, text } from './protocol.ts';
 import type { ArchiveClaim, ReplayResult } from './restore-log.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
-
-export type MediaFact =
-  | { kind: 'upload'; manifest: Manifest }
-  | {
-    kind: 'reservation';
-    manifest: Pick<Manifest, 'origin' | 'id' | 'owner' | 'created'>;
-  };
 
 export type RetainedMedia = MediaFact & {
   claim: ArchiveClaim;
@@ -206,7 +199,7 @@ export async function reconcileRetainedMedia(
             reason?: string,
           ) => mediaOutcome(offer, disposition, reason),
         };
-        let result = await copies.compareRetained(m, offer.kind, owner, proved);
+        let result = await copies.compareRetained(offer, owner, proved);
         const identity = {
           id: m.id,
           fingerprint: mark,
