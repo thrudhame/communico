@@ -173,7 +173,7 @@ export async function enrollLink(
   }
   if (peer.state === 'revoked') {
     const response = await call('revoke', {
-      revocation: await pairings.revoke(id),
+      revocation: await pairings.revocationForDelivery(id),
     });
     if (response.retired !== true) {
       throw new LinkError('LINK_DIVERGED', 'revocation not confirmed');

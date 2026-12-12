@@ -12,6 +12,9 @@ import { HomeEgress } from '#engine/facade/home-egress.ts';
 import { EgressOwner } from '#engine/facade/egress.ts';
 import { DomainOperations } from '#engine/facade/domain.ts';
 import { Journal } from '#engine/facade/journal.ts';
+import { enrollLink, linkHandler } from '#engine/facade/link.ts';
+import { startLinkTransport } from '#engine/facade/transport.ts';
+import { facadeTls } from '#tests/support/facade-tls.ts';
 import {
   captureBoundCustody,
   custodyCut as readCustodyCut,
@@ -446,7 +449,8 @@ Deno.test('restore custody: only the exact application ACK completes the frozen 
 
 Deno.test('restore seal: enrollment completion contains the exact local manifest after restart', async function completionSeal() {
   const root = await Deno.makeTempDir({ prefix: 'seal-' });
-  const homePin = 'a'.repeat(64), edgePin = 'b'.repeat(64);
+  const tls = await facadeTls();
+  const { homePin, facadePin: edgePin } = tls;
   const server = 'seal.example', slot = 'replacement';
   const schemas = {
     server: serverSchema,
@@ -464,6 +468,8 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
   }
   let home = await openStore(settings('home'), { schemas });
   let edge = await openStore(settings('edge'), { schemas });
+  const oldStore = await openStore(settings('old'), { schemas });
+  let oldTransport: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
   async function edgePairings(store = edge) {
     const db = await store.server();
     const node = await initializeNode(db, server, slot);
@@ -483,44 +489,54 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       tenant.publicB64,
       homePin,
     );
+    const oldIdentity = await edgePairings(oldStore);
+    oldTransport = await startLinkTransport({
+      hostname: '127.0.0.1',
+      port: 0,
+      tls: tls.facade,
+      authorize: (pin) => oldIdentity.pairing.allowsHome(pin),
+      handle: linkHandler({
+        server,
+        node: slot,
+        incarnation: oldIdentity.node.incarnation,
+        pairings: () => Promise.resolve(oldIdentity.pairing),
+        journal: new Journal(await oldStore.server(), LINK_CAPABILITIES),
+        limits: { maxItems: 10, maxBytes: 1024 * 1024 },
+      }),
+    });
     const input = {
       node: slot,
-      url: 'https://edge.example',
+      url: oldTransport.url,
       facadePin: edgePin,
       expires: Date.now() + 60_000,
       required: [...LINK_CAPABILITIES],
     };
-    const oldStore = await openStore(settings('old'), { schemas });
     const old = await hp.create(input);
     const archive = join(root, 'archive-snapshot');
     await Deno.mkdir(archive);
     const enrollOld = async function enrollOld() {
-      try {
-        const { node, pairing } = await edgePairings(oldStore);
-        await pairing.accept(old);
-        const grant = await hp.grant(
-          old.id,
-          await pairing.challenge(old.id, old.secret, homePin),
-        );
-        await hp.confirm(
-          old.id,
-          await pairing.complete(old.id, grant, homePin),
-        );
-        await oldStore.snapshot(join(archive, 'store'));
-        return {
-          key: node.keyId,
-          oldSigner: node.signer(),
-          oldGrant: grant,
-          oldBinding: createHash('sha256').update(canonicalJson(grant)).digest(
-            'hex',
-          ),
-        };
-      } finally {
-        await oldStore.close();
-      }
+      const { node, pairing } = oldIdentity;
+      await pairing.accept(old);
+      const grant = await hp.grant(
+        old.id,
+        await pairing.challenge(old.id, old.secret, homePin),
+      );
+      await hp.confirm(
+        old.id,
+        await pairing.complete(old.id, grant, homePin),
+      );
+      await oldStore.snapshot(join(archive, 'store'));
+      return {
+        key: node.keyId,
+        oldSigner: node.signer(),
+        oldGrant: grant,
+        oldBinding: createHash('sha256').update(canonicalJson(grant)).digest(
+          'hex',
+        ),
+      };
     };
     const { key, oldBinding, oldGrant, oldSigner } = await enrollOld();
-    await hp.revokeForRestore(old.id);
+    const revocation = await hp.revokeForRestore(old.id);
     const bundle = await hp.create({
       ...input,
       required: [...input.required, RESTORE_SEAL_CAPABILITY],
@@ -652,6 +668,25 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
         publicKey: tenant.publicB64,
       })).keys.find((entry) => entry.keyId === key)?.retiredAt;
     };
+    assertEquals(await retiredKey(), null);
+    // Delivery can resume after the state change was committed but the signed
+    // receipt was not. Its retry must reuse that receipt and not retire the key.
+    const revocations = await home.server();
+    await revocations.execute(
+      'UPDATE facade_pairings SET revocation_json=NULL WHERE id=?',
+      [old.id],
+    );
+    for (const _delivery of [1, 2]) {
+      await enrollLink(hp, old.id, tls.home);
+      assertEquals((await oldIdentity.pairing.status())[0].state, 'revoked');
+      assertEquals(await retiredKey(), null);
+      const [saved] = await revocations.query(
+        'SELECT revocation_json FROM facade_pairings WHERE id=?',
+        [old.id],
+      );
+      assertEquals(JSON.parse(String(saved.revocation_json)), revocation);
+    }
+    await hp.revoke(old.id, 8);
     assertEquals(await retiredKey(), null);
     const localDb = await edge.server();
     await localDb.tx(async function addReceipt(conn) {
@@ -1110,8 +1145,11 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     );
     assertEquals(await retiredKey(), 9);
   } finally {
+    await oldTransport?.close();
+    await oldStore.close();
     await edge.close();
     await home.close();
     await Deno.remove(root, { recursive: true });
+    await tls.close();
   }
 });

@@ -882,6 +882,15 @@ export class Pairings {
     return this.revokeGrant(id, null);
   }
 
+  /** A link retry can recover an unpublished signature, not change authority. */
+  async revocationForDelivery(id: string): Promise<Revocation> {
+    const current = await entry(this.db, id);
+    if (this.node || current.side !== 'home' || current.state !== 'revoked') {
+      refused('link delivery requires a revoked home grant');
+    }
+    return await this.publishRevocation(current);
+  }
+
   private async revokeGrant(
     id: string,
     retireAt: number | null,
@@ -893,7 +902,13 @@ export class Pairings {
         const current = await entry(conn, id);
         if (current.side !== 'home') refused('wrong enrollment role');
         if (current.state === 'revoked') {
-          if (retireAt !== null && current.restoreRetirementPending) {
+          if (
+            retireAt !== null && current.restoreRetirementPending &&
+            !(await conn.query(
+              'SELECT 1 FROM facade_restore_bindings WHERE retired=? LIMIT 1',
+              [id],
+            )).length
+          ) {
             await nextRevision(conn);
             await conn.execute(
               'UPDATE facade_pairings SET retired_ms=?,restore_retirement_pending=0 WHERE id=?',
@@ -916,16 +931,21 @@ export class Pairings {
         return { ...current, revision };
       },
     );
+    return await this.publishRevocation(reserved);
+  }
+
+  private async publishRevocation(reserved: Entry): Promise<Revocation> {
+    if (reserved.revocation) return reserved.revocation;
     const revocation = await sign(this.signer, {
       kind: 'facade-enrollment-revocation' as const,
       server: this.signer.serverName,
       node: reserved.node,
-      pairing: id,
+      pairing: reserved.id,
       revision: reserved.revision,
     });
     await this.db.execute(
       'UPDATE facade_pairings SET revocation_json=? WHERE id=?',
-      [canonicalJson(revocation), id],
+      [canonicalJson(revocation), reserved.id],
     );
     return revocation;
   }
