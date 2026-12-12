@@ -2,7 +2,7 @@
 // Control effects and their journal result share the server transaction. Signing
 // and signature verification happen outside that transaction.
 import { canonicalJson } from '#engine/canonical.ts';
-import { commitCheck } from '#engine/store/commit.ts';
+import { type CommitCheck, commitCheck } from '#engine/store/commit.ts';
 import { createHash } from 'node:crypto';
 import { config } from '#engine/config.ts';
 import {
@@ -24,10 +24,16 @@ import {
   verifyJson,
 } from '#engine/signing-primitives.js';
 import type { Database } from '#engine/store/db.ts';
+import type { CapturedQuery } from '#engine/store/inspect.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import { appendRecord, type Journal } from './journal.ts';
-import { homePublicKeys, type Pairings } from './pairing.ts';
+import {
+  archivedFacadeBinding,
+  homePublicKeys,
+  type Pairings,
+} from './pairing.ts';
+import { loadNode } from './identity.ts';
 import {
   changeSigningAuthority,
   signingFence,
@@ -517,6 +523,79 @@ export async function exportKeyRoster(
   }
 }
 
+function checkSigningDeadline(deadline: number, now: number): void {
+  if (now >= deadline) {
+    throw new MatrixError(
+      503,
+      'M_UNAVAILABLE',
+      'offline signing validity expired',
+    );
+  }
+}
+
+function signingPermit(
+  signer: Signer,
+  deadline: number,
+  ...dependencies: CommitCheck[]
+): Signer {
+  const check = commitCheck(function validity() {
+    checkSigningDeadline(deadline, Date.now());
+  }, ...dependencies);
+  return {
+    serverName: signer.serverName,
+    keyId: signer.keyId,
+    admit: check,
+    async sign(canonical) {
+      check();
+      const signature = await signer.sign(canonical);
+      check();
+      return signature;
+    },
+  };
+}
+
+/** The verified archive is immutable. It may confer a bounded signing permit
+ * for local room authoring, never an active link grant or a fresh key document. */
+export async function prepareArchivedSigner(
+  db: CapturedQuery,
+  server: string,
+  binding: string,
+): Promise<Signer> {
+  const { grant, fingerprint } = await archivedFacadeBinding(db, server);
+  if (binding !== fingerprint) {
+    throw new MatrixError(
+      503,
+      'M_UNAVAILABLE',
+      'archive signing binding differs',
+    );
+  }
+  const { context, key } = grant.body.transcript.body;
+  const [held] = await db.query(
+    'SELECT revision,roster_json,document_json FROM facade_key_roster WHERE singleton=1',
+  );
+  const roster = held === undefined
+    ? null
+    : rosterAt(held, grant.body.revision);
+  if (
+    held === undefined || roster?.server !== server ||
+    !roster.keys.some((entry) =>
+      entry.keyId === context.home.keyId &&
+      entry.publicKey === context.home.publicKey && entry.retiredAt === null
+    )
+  ) {
+    throw new MatrixError(
+      503,
+      'M_UNAVAILABLE',
+      'archived key roster is not ready',
+    );
+  }
+  const document = await readSigningDocument(held, roster, key);
+  checkSigningDeadline(document.valid_until_ts, Date.now());
+  const node = await loadNode(db, server, context.node);
+  checkSigningDeadline(document.valid_until_ts, Date.now());
+  return signingPermit(node.signer(), document.valid_until_ts);
+}
+
 export class FacadeKeys {
   constructor(
     private readonly db: Database,
@@ -576,27 +655,7 @@ export class FacadeKeys {
     unchanged();
     const document = await this.document();
     unchanged();
-    const deadline = document.valid_until_ts;
-    const check = commitCheck(function validity() {
-      if (Date.now() >= deadline) {
-        throw new MatrixError(
-          503,
-          'M_UNAVAILABLE',
-          'offline signing validity expired',
-        );
-      }
-    }, unchanged);
-    return {
-      serverName: this.signer.serverName,
-      keyId: this.signer.keyId,
-      admit: check,
-      sign: async (canonical) => {
-        check();
-        const signature = await this.signer.sign(canonical);
-        check();
-        return signature;
-      },
-    };
+    return signingPermit(this.signer, document.valid_until_ts, unchanged);
   }
 
   /** Local signatures use the home-approved roster, never a dial to the logical
@@ -799,47 +858,51 @@ export class FacadeKeys {
       ))[0];
     });
     const roster = rosterAt(held, grant.body.revision);
-    if (roster === null || held.document_json === null) {
-      throw new MatrixError(503, 'M_UNAVAILABLE', 'key roster not ready');
-    }
-    const own = roster.keys.find((key) => key.keyId === this.signer.keyId);
-    if (own?.publicKey !== this.publicKey || own.retiredAt !== null) {
-      throw new MatrixError(
-        503,
-        'M_UNAVAILABLE',
-        'facade signing key is not approved',
-      );
-    }
-    let doc: KeyDoc;
-    try {
-      doc = await completeDocument(
-        JSON.parse(String(held.document_json)),
-        roster,
-      );
-    } catch (cause) {
-      const failure = new MatrixError(
-        503,
-        'M_UNAVAILABLE',
-        'co-signed key document not ready',
-      );
-      // JSON parser text can contain document bytes. Keep that detail behind
-      // the established upstream disclosure boundary, not in the diagnostic.
-      failure.cause = cause instanceof SyntaxError
-        ? new UpstreamError('validation', {
-          phase: 'key-document',
-          reason: 'invalid retained key document JSON',
-          cause,
-        })
-        : cause;
-      throw failure;
-    }
-    if (now >= doc.valid_until_ts) {
-      throw new MatrixError(
-        503,
-        'M_UNAVAILABLE',
-        'offline signing validity expired',
-      );
-    }
+    const doc = await readSigningDocument(held, roster, {
+      keyId: this.signer.keyId,
+      publicKey: this.publicKey,
+    });
+    checkSigningDeadline(doc.valid_until_ts, now);
     return doc;
+  }
+}
+
+async function readSigningDocument(
+  held: Record<string, unknown>,
+  roster: Roster | null,
+  key: { keyId: string; publicKey: string },
+): Promise<KeyDoc> {
+  if (roster === null || held.document_json === null) {
+    throw new MatrixError(503, 'M_UNAVAILABLE', 'key roster not ready');
+  }
+  const own = roster.keys.find((entry) => entry.keyId === key.keyId);
+  if (own?.publicKey !== key.publicKey || own.retiredAt !== null) {
+    throw new MatrixError(
+      503,
+      'M_UNAVAILABLE',
+      'facade signing key is not approved',
+    );
+  }
+  try {
+    return await completeDocument(
+      JSON.parse(String(held.document_json)),
+      roster,
+    );
+  } catch (cause) {
+    const failure = new MatrixError(
+      503,
+      'M_UNAVAILABLE',
+      'co-signed key document not ready',
+    );
+    // JSON parser text can contain document bytes. Keep that detail behind
+    // the established upstream disclosure boundary, not in the diagnostic.
+    failure.cause = cause instanceof SyntaxError
+      ? new UpstreamError('validation', {
+        phase: 'key-document',
+        reason: 'invalid retained key document JSON',
+        cause,
+      })
+      : cause;
+    throw failure;
   }
 }

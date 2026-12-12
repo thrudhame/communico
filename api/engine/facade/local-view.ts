@@ -17,9 +17,19 @@ import {
 import { lookupArchivedToken } from '#engine/tenant/auth.ts';
 import { capturedTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
-import { loadArchiveFile, restoreLogIdentity } from './restore-log.ts';
+import type { Signer } from '#engine/room/signer.ts';
+import { prepareArchivedSigner } from './control.ts';
+import {
+  loadArchiveFile,
+  type LogIdentity,
+  restoreLogIdentity,
+} from './restore-log.ts';
 
-type LocalView = { clientAuthView: ClientAuthView; stateView: StateView };
+type LocalView = {
+  clientAuthView: ClientAuthView;
+  stateView: StateView;
+  prepareRoomSigner(): Promise<Signer>;
+};
 
 /** Only the inspection owner opens database files. The app receives scoped
  * readers, never a replica identity, write transaction or archived worker. */
@@ -36,7 +46,7 @@ export async function openLocalView(
     config,
     db,
     serverName,
-    identity.archiveDigest,
+    identity,
     ready.resolve,
     release.promise,
   );
@@ -55,10 +65,11 @@ async function inspectLocalView(
   config: StoreConfig,
   db: CapturedQuery,
   serverName: string,
-  archive: string,
+  identity: LogIdentity,
   ready: (app: LocalView) => void,
   release: Promise<void>,
 ) {
+  const archive = identity.archiveDigest;
   const root = restoreArchiveRoot(config.dir);
   const manifest = await loadArchiveFile(
     db,
@@ -133,6 +144,11 @@ async function inspectLocalView(
         },
       };
       ready({
+        prepareRoomSigner: function prepareRoomSigner() {
+          return server.readOnly(function readSigningAuthority(conn) {
+            return prepareArchivedSigner(conn, serverName, identity.oldBinding);
+          });
+        },
         clientAuthView: {
           lookup: (token) => lookupArchivedToken(tenant, selected, token),
         },

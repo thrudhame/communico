@@ -6,6 +6,7 @@ import {
   exportKeyRoster,
   FacadeKeys,
   homeVerificationKeys,
+  prepareArchivedSigner,
   publishKeyDocument,
 } from '#engine/facade/control.ts';
 import { homeKeyDocument } from '#engine/federation/keydoc.ts';
@@ -13,7 +14,7 @@ import { startHomeLinks } from '#engine/facade/home.ts';
 import { signWithSigner } from '#engine/federation/keys.ts';
 import { initializeNode } from '#engine/facade/identity.ts';
 import { Journal } from '#engine/facade/journal.ts';
-import { Pairings } from '#engine/facade/pairing.ts';
+import { archivedFacadeBinding, Pairings } from '#engine/facade/pairing.ts';
 import { LINK_CAPABILITIES, LinkError } from '#engine/facade/protocol.ts';
 import {
   changeSigningAuthority,
@@ -354,6 +355,52 @@ Deno.test('cold home App resolves its enrolled co-signed logical-server roster',
     }
   } finally {
     await closeApp();
+    await f.close();
+    setConfigForTests({});
+  }
+});
+
+Deno.test('archive signing requires the bound approved key and stops at its published deadline', async function archiveSigningDeadline() {
+  const f = await fixture();
+  try {
+    const server = f.server();
+    const { fingerprint } = await archivedFacadeBinding(server, 'logical.test');
+    const prepare = function prepare() {
+      return server.tx(
+        function prepareFromReadOnlyArchive(conn) {
+          return prepareArchivedSigner(conn, 'logical.test', fingerprint);
+        },
+        { readOnly: true },
+      );
+    };
+    await assertRejects(prepare, MatrixError, 'not ready');
+    const roster = await f.receive();
+    assert(await f.keys().apply(f.journal(), roster));
+    await assertRejects(
+      () => prepareArchivedSigner(server, 'logical.test', 'not the binding'),
+      MatrixError,
+      'binding differs',
+    );
+    const signer = await prepare();
+    assertEquals(signer.keyId, f.node.keyId);
+    assertEquals(
+      await signer.sign('local event'),
+      await f.node.signer().sign('local event'),
+    );
+    const document = await f.keys().document();
+    const clock = Date.now;
+    try {
+      Date.now = () => document.valid_until_ts;
+      await assertRejects(prepare, MatrixError, 'expired');
+      await assertRejects(
+        () => signer.sign('expired event'),
+        MatrixError,
+        'expired',
+      );
+    } finally {
+      Date.now = clock;
+    }
+  } finally {
     await f.close();
     setConfigForTests({});
   }
