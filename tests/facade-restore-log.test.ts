@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
-import { join } from '@std/path';
+import { basename, dirname, join } from '@std/path';
 import { createBackup } from '#engine/backup/bundle.ts';
 import {
   prepareFacadeLogRestore,
@@ -315,6 +315,230 @@ async function enrollArchiveFixture(
   );
   return input.id;
 }
+
+async function withArchiveBindingFixture(
+  run: (fixture: {
+    bundle: string;
+    home: Store;
+    hp: Pairings;
+    homeSettings: LoadedConfig;
+    target: LoadedConfig;
+    retired: string;
+    replacement: string;
+  }) => Promise<void>,
+) {
+  const root = await Deno.makeTempDir({ prefix: 'archive-binding-' });
+  const base = loadedConfig();
+  const self = 'archive-binding.test', slot = 'edge';
+  const schemas = {
+    server: serverSchema,
+    tenant: tenantSchema,
+    room: roomSchema,
+  };
+  function settings(role: 'home' | 'facade', dir: string): LoadedConfig {
+    return {
+      ...base,
+      configPath: null,
+      config: {
+        ...base.config,
+        server: { ...base.config.server, role, name: self },
+        facade: {
+          ...base.config.facade,
+          nodeid: slot,
+          linkcert: '',
+          linkkey: '',
+          linkcacerts: [],
+          pairfile: '',
+        },
+        federation: {
+          ...base.config.federation,
+          enabled: false,
+          cert: '',
+          key: '',
+        },
+        store: { ...base.config.store, dir: join(root, dir) },
+        media: { ...base.config.media, root: join(root, dir + '-media') },
+      },
+    };
+  }
+  const homeSettings = settings('home', 'home');
+  const source = settings('facade', 'source');
+  const bundle = join(root, 'backup');
+  const home = await openStore(homeSettings.config.store, { schemas });
+  try {
+    const tenant = await openTenant(home, self, { create: true });
+    const hp = new Pairings(
+      await home.server(),
+      tenant.signer(),
+      tenant.publicB64,
+      'a'.repeat(64),
+    );
+    const old = await openStore(source.config.store, { schemas });
+    let retired: string;
+    try {
+      const db = await old.server();
+      const node = await initializeNode(db, self, slot);
+      const fp = new Pairings(
+        db,
+        node.signer(),
+        node.publicKey,
+        'b'.repeat(64),
+        node,
+      );
+      retired = await enrollArchiveFixture(hp, fp, slot);
+      await enrolledTenant(old, fp, self, slot);
+      await createBackup(old, bundle, source);
+    } finally {
+      await old.close();
+    }
+    await hp.revoke(retired);
+    const fresh = await openStore(settings('facade', 'fresh').config.store, {
+      schemas,
+    });
+    let replacement: string;
+    try {
+      const db = await fresh.server();
+      const node = await initializeNode(db, self, slot);
+      replacement = await enrollArchiveFixture(
+        hp,
+        new Pairings(db, node.signer(), node.publicKey, 'b'.repeat(64), node),
+        slot,
+      );
+    } finally {
+      await fresh.close();
+    }
+    await run({
+      bundle,
+      home,
+      hp,
+      homeSettings,
+      target: settings('facade', 'target'),
+      retired,
+      replacement,
+    });
+  } finally {
+    await home.close();
+    await unlockFixtureArchiveRoots(root);
+    await Deno.remove(root, { recursive: true });
+  }
+}
+
+async function afterManifestParse(bundle: string, run: () => Promise<void>) {
+  const readDir = Deno.readDir;
+  let observed = false;
+  Deno.readDir = async function* replaceFixtureManifest(path) {
+    if (path === bundle && !observed) {
+      observed = true;
+      const manifest = join(bundle, 'manifest.json');
+      await Deno.writeTextFile(manifest, '\n', { append: true });
+    }
+    yield* readDir(path);
+  };
+  try {
+    await run();
+    assert(observed, 'inventory must run after the manifest bytes are read');
+  } finally {
+    Deno.readDir = readDir;
+  }
+}
+
+Deno.test('restore log: verified manifest bytes name the home binding', async function boundManifestBytes() {
+  await withArchiveBindingFixture(async function checkHome(f) {
+    const original = await describePayload(f.bundle, 'manifest.json');
+    await afterManifestParse(f.bundle, async function bindArchive() {
+      await bindReplacementArchive(
+        f.bundle,
+        f.homeSettings,
+        f.home,
+        f.hp,
+        f.retired,
+        f.replacement,
+      );
+    });
+    assertEquals(
+      await (await f.home.server()).query(
+        'SELECT archive FROM facade_restore_bindings WHERE replacement=?',
+        [f.replacement],
+      ),
+      [{ archive: original.sha256 }],
+    );
+  });
+});
+
+Deno.test('restore log: verified manifest bytes name the successor archive', async function successorManifestBytes() {
+  await withArchiveBindingFixture(async function checkSuccessor(f) {
+    const original = await describePayload(f.bundle, 'manifest.json');
+    await afterManifestParse(f.bundle, async function restoreArchive() {
+      const { report } = await prepareFacadeLogRestore(f.bundle, f.target);
+      assertEquals(report.facadeLog?.archiveDigest, original.sha256);
+    });
+    const archive = restoreArchiveRoot(f.target.config.store.dir);
+    assertEquals(
+      (await describePayload(archive, original.sha256)).sha256,
+      original.sha256,
+    );
+  });
+});
+
+Deno.test('restore log: binding commit survives a reported scratch cleanup failure', async function boundScratchCleanup() {
+  await withArchiveBindingFixture(async function checkCleanup(f) {
+    const original = await describePayload(f.bundle, 'manifest.json');
+    const remove = Deno.remove;
+    const failure = new Deno.errors.PermissionDenied('fixture scratch cleanup');
+    let workspace: string | undefined;
+    Deno.remove = async function failProofCleanup(path, options) {
+      if (
+        typeof path === 'string' && dirname(path) === f.home.directory &&
+        basename(path).startsWith('.proof-')
+      ) {
+        assertEquals(
+          await (await f.home.server()).query(
+            'SELECT archive FROM facade_restore_bindings WHERE replacement=?',
+            [f.replacement],
+          ),
+          [{ archive: original.sha256 }],
+        );
+        workspace = path;
+        throw failure;
+      }
+      await remove(path, options);
+    };
+    try {
+      const result = await bindReplacementArchive(
+        f.bundle,
+        f.homeSettings,
+        f.home,
+        f.hp,
+        f.retired,
+        f.replacement,
+      );
+      assert(workspace);
+      assertEquals(result, {
+        digest: original.sha256,
+        cleanupWarning: { path: workspace, error: failure },
+      });
+    } finally {
+      Deno.remove = remove;
+    }
+    await Deno.writeTextFile(join(f.bundle, 'manifest.json'), '\n', {
+      append: true,
+    });
+    await assertRejects(
+      function bindDifferentArchive() {
+        return bindReplacementArchive(
+          f.bundle,
+          f.homeSettings,
+          f.home,
+          f.hp,
+          f.retired,
+          f.replacement,
+        );
+      },
+      Error,
+      'replacement already has a bound archive',
+    );
+  });
+});
 
 Deno.test('restore log: hello orders retained commits and exact reservation retry', async function retainedCommitOrder() {
   const root = await Deno.makeTempDir({ prefix: 'retained-selection-' });
@@ -4111,7 +4335,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       null,
       'without a binding, verified replacement enrollment grants no archived domain authority',
     );
-    const digest = await bindReplacementArchive(
+    const { digest } = await bindReplacementArchive(
       bundle,
       homeSettings,
       home,

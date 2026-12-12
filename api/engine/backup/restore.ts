@@ -20,8 +20,7 @@ import { auditSnapshot } from './audit.ts';
 import {
   assertCompatible,
   describePayload,
-  type Manifest,
-  readManifest,
+  readVerifiedManifest,
   rootDirectory,
 } from './manifest.ts';
 import { openCipher } from './encryption.ts';
@@ -212,7 +211,11 @@ export async function restoreBackup(
   );
 }
 
-export type RestoreBundle = { root: string; manifest: Manifest };
+export type RestoreBundle =
+  & { root: string }
+  & Awaited<
+    ReturnType<typeof readVerifiedManifest>
+  >;
 
 export async function verifyRestoreBundle(
   bundle: string,
@@ -227,7 +230,8 @@ export async function verifyRestoreBundle(
       bundle.startsWith(target + '/')
     ) throw new Error('restore archive and target roots overlap');
   }
-  const manifest = await readManifest(bundle);
+  const verified = await readVerifiedManifest(bundle);
+  const { manifest } = verified;
   if (requireArchiveRoot || manifest.archive?.length) {
     const target = restoreArchiveRoot(resolve(settings.config.store.dir));
     if (
@@ -243,7 +247,7 @@ export async function verifyRestoreBundle(
     tenants: tenantSchema.version,
     server: serverSchema.version,
   });
-  return { root: bundle, manifest };
+  return { root: bundle, ...verified };
 }
 
 export async function unpackRestoreBundle(

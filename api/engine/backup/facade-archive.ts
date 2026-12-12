@@ -22,7 +22,7 @@ import {
 } from '#engine/store/restore-archive.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { auditSnapshot } from './audit.ts';
-import { describePayload, type Manifest } from './manifest.ts';
+import type { Manifest } from './manifest.ts';
 import { type RestoreReport, writeRestoreReport } from './report.ts';
 import {
   type RestoreBundle,
@@ -54,7 +54,7 @@ export async function prepareFacadeLogRestore(
   settings: LoadedConfig,
 ): Promise<{ path: string; media: string; report: RestoreReport }> {
   const source = await verifyRestoreBundle(bundle, settings, true);
-  const { manifest } = source;
+  const { manifest, descriptor: manifestFile } = source;
   const { config } = settings;
   if (
     config.server.role !== 'facade' ||
@@ -62,7 +62,6 @@ export async function prepareFacadeLogRestore(
   ) {
     throw new Error('restore requires the same logical facade server');
   }
-  const manifestFile = await describePayload(source.root, ARCHIVE_MANIFEST);
   const archiveDigest = manifestFile.sha256;
   const path = resolve(config.store.dir), media = resolve(config.media.root);
   return await withRestoreTarget(
@@ -82,6 +81,10 @@ export async function prepareFacadeLogRestore(
             settings,
             unpack,
           );
+        await Deno.writeFile(join(unpack, ARCHIVE_MANIFEST), source.bytes, {
+          createNew: true,
+          mode: 0o600,
+        });
         const { log, entries } = await inspectSnapshot(
           config.store,
           archivedStore,
@@ -128,7 +131,7 @@ export async function prepareFacadeLogRestore(
             const digest = archiveBlobName(file.sha256);
             const input = archive !== archiveDigest
               ? join(unpack, 'archive', digest)
-              : join(path === ARCHIVE_MANIFEST ? source.root : unpack, path);
+              : join(unpack, path);
             await stageArchiveBlob(input, join(target.archive!, digest), file);
             retained.set(JSON.stringify([archive, path]), { ...file, archive });
           }

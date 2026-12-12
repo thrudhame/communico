@@ -62,7 +62,7 @@ import {
   auditFacadeArchive,
   readFacadeArchiveBinding,
 } from './facade-archive.ts';
-import { describePayload, type Manifest } from './manifest.ts';
+import type { Manifest } from './manifest.ts';
 import { verifyRestoreBundle } from './restore.ts';
 import { inventoryArchivePrefix } from './work.ts';
 
@@ -588,7 +588,9 @@ export async function bindReplacementArchive(
   pairings: Pairings,
   retired: string,
   replacement: string,
-): Promise<string> {
+): Promise<
+  { digest: string; cleanupWarning?: { path: string; error: unknown } }
+> {
   if (settings.config.server.role !== 'home') {
     throw new Error('replacement archive must be installed at home');
   }
@@ -596,7 +598,7 @@ export async function bindReplacementArchive(
   if (source.manifest.serverName !== settings.config.server.name) {
     throw new Error('replacement archive belongs to another server');
   }
-  const digest = (await describePayload(source.root, 'manifest.json')).sha256;
+  const digest = source.descriptor.sha256;
   const workspace = await Deno.makeTempDir({
     dir: store.directory,
     prefix: '.proof-',
@@ -765,8 +767,21 @@ export async function bindReplacementArchive(
         coverage,
       );
     });
-    return digest;
-  } finally {
-    await removeOwned(workspace);
+  } catch (error) {
+    try {
+      await removeOwned(workspace);
+    } catch (cleanup) {
+      throw new AggregateError(
+        [error, cleanup],
+        'replacement archive binding and scratch cleanup failed',
+      );
+    }
+    throw error;
   }
+  try {
+    await removeOwned(workspace);
+  } catch (error) {
+    return { digest, cleanupWarning: { path: workspace, error } };
+  }
+  return { digest };
 }
