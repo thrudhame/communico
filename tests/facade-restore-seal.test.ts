@@ -26,12 +26,15 @@ import {
   LINK_CAPABILITIES,
   RESTORE_SEAL_CAPABILITY,
   RETAINED_DOMAIN_CAPABILITY,
+  RETAINED_EGRESS_CAPABILITY,
+  RETAINED_REPLAY_READERS,
   RETAINED_ROOM_CAPABILITY,
 } from '#engine/facade/protocol.ts';
 import {
   appendLocalReceipt,
   appendLocalRoomEvent,
   finishLocalCustody,
+  recordRestoreAck,
   recordRestoreResult,
   recordRetainedArchiveFile,
   type ReplayResult,
@@ -49,7 +52,12 @@ import { openRoom } from '#engine/room/index.ts';
 import { foldLocalRoom } from '#engine/room/local-cut.ts';
 import { roomSchema } from '#engine/room/schema.ts';
 import { receiptRows } from '#engine/server/ephemeral.ts';
-import { freezeBatch, frozenBatch } from '#engine/server/delivery.ts';
+import {
+  enqueueEdu,
+  enqueueRoomDelivery,
+  freezeBatch,
+  frozenBatch,
+} from '#engine/server/delivery.ts';
 import { project } from '#engine/server/project.ts';
 import { receiptOperations } from '#engine/server/receipt-operations.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -288,6 +296,146 @@ Deno.test('restore custody: a seal freezes exact sent envelopes and only pre-sea
       );
     });
     assertEquals(await restoredReplayEntries(db), entries);
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('restore custody: only the exact application ACK completes the frozen rows', async function applyFrozenCustodyAck() {
+  const dir = await Deno.makeTempDir({ prefix: 'seal-custody-ack-' });
+  const store = await openStore({
+    dir,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65_536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  }, {
+    schemas: { server: serverSchema, tenant: tenantSchema, room: roomSchema },
+  });
+  try {
+    const db = await store.server();
+    const identity = {
+      id: 'custody-log',
+      archiveDigest: 'a'.repeat(64),
+      oldBinding: 'b'.repeat(64),
+    };
+    const destination = 'peer.example';
+    const room = '!room:home.example', event = '$same-event';
+    const source = 'exact-edu', successor = 'successor-edu';
+    const edu = { sequence: 1 };
+    const batch = {
+      txnId: 'restore-custody-log-1',
+      body: '{ "origin": "home.example", "pdus": [], "edus": [] }',
+      rows: [{
+        room,
+        event,
+        pos: -1,
+        addedMs: 1,
+        destination,
+        seq: 0,
+        attempts: 0,
+      }],
+      sources: [source],
+    };
+    const envelope = { destination, txnId: batch.txnId, body: batch.body };
+    await db.tx(async function writeSameContentAtDistinctPositions(conn) {
+      await writeArchivePrefix(conn, identity, []);
+      await enqueueRoomDelivery(conn, room, -1, event, [destination], 1);
+      await enqueueRoomDelivery(conn, room, 1, event, [destination], 2);
+      await enqueueEdu(conn, source, destination, 'm.test', edu);
+      await enqueueEdu(conn, successor, destination, 'm.test', edu);
+      await reserveLocalCustody(conn, identity, envelope);
+      await sealLocalRestore(conn, 'replacement');
+    });
+    assert(await freezeBatch(db, destination, batch));
+    const [entry] = await restoredReplayEntries(db);
+    const journal = new Journal(db, [
+      ...LINK_CAPABILITIES,
+      ...RETAINED_REPLAY_READERS,
+    ]);
+    const record = await journal.append('home', {
+      ...RETAINED_EGRESS_CAPABILITY,
+      source: 'edge',
+      incarnation: 'replacement',
+      stream: 'retained-egress:' + destination,
+      operationId: 'restore-log:' + entry.id,
+      payload: { restore: { id: entry.id, digest: entry.digest } },
+    });
+    const received = { sequence: record.sequence, hash: record.hash };
+    const unapplied = {
+      sequence: 0,
+      hash: record.previous,
+    };
+    await journal.ack(
+      'home',
+      record,
+      received,
+      unapplied,
+      [],
+      true,
+      recordRestoreAck,
+    );
+    await assertRejects(
+      async function acknowledgeNondefinitiveVerdict() {
+        await journal.ack(
+          'home',
+          record,
+          received,
+          received,
+          [{
+            ...received,
+            result: {
+              disposition: 'terminal',
+              receipt: {
+                status: 503,
+                errcode: 'M_UNAVAILABLE',
+                error: 'retry',
+              },
+            },
+          }],
+          true,
+          recordRestoreAck,
+        );
+      },
+      Error,
+      'local egress verdict differs',
+    );
+    assertEquals(await frozenBatch(db, destination, true), batch);
+    assertEquals((await restoredReplayEntries(db))[0].result, null);
+    assertEquals(await journal.acknowledged('home', record), {
+      received,
+      applied: unapplied,
+    });
+    const result: ReplayResult = {
+      disposition: 'applied',
+      receipt: { status: 200, pdus: {} },
+    };
+    await journal.ack(
+      'home',
+      record,
+      received,
+      received,
+      [{
+        ...received,
+        result,
+      }],
+      true,
+      recordRestoreAck,
+    );
+    assertEquals(await frozenBatch(db, destination, true), null);
+    assertEquals((await restoredReplayEntries(db))[0].result, result);
+    assertEquals(await db.query('SELECT pos,state FROM outbox ORDER BY pos'), [
+      { pos: -1, state: 'sent' },
+      { pos: 1, state: 'pending' },
+    ]);
+    assertEquals(
+      await db.query('SELECT source,state FROM edu_outbox ORDER BY source'),
+      [
+        { source, state: 'sent' },
+        { source: successor, state: 'pending' },
+      ],
+    );
   } finally {
     await store.close();
     await Deno.remove(dir, { recursive: true });

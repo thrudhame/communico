@@ -253,17 +253,8 @@ export async function frozenBatch(
   retain = false,
 ): Promise<FrozenBatch | null> {
   return await server.tx(async (tx) => {
-    const row =
-      (await tx.query('SELECT * FROM federation_batches WHERE destination=?', [
-        destination,
-      ]))[0];
-    if (!row) return null;
-    const batch: FrozenBatch = {
-      txnId: String(row.txn_id),
-      body: String(row.body),
-      rows: JSON.parse(String(row.pdu_rows)),
-      sources: JSON.parse(String(row.edu_sources)),
-    };
+    const batch = await readFrozenBatch(tx, destination);
+    if (!batch) return null;
     // A distributed owner may already have dispatched these bytes. Local
     // pruning/expiry/retry cannot retire that unresolved logical-pair ID.
     if (retain || await current(tx, destination, batch)) return batch;
@@ -274,6 +265,37 @@ export async function frozenBatch(
     ]);
     return null;
   });
+}
+
+async function readFrozenBatch(
+  tx: Pick<Conn, 'query'>,
+  destination: string,
+): Promise<FrozenBatch | null> {
+  const [row] = await tx.query(
+    'SELECT txn_id,body,pdu_rows,edu_sources FROM federation_batches WHERE destination=?',
+    [destination],
+  );
+  return row
+    ? {
+      txnId: String(row.txn_id),
+      body: String(row.body),
+      rows: JSON.parse(String(row.pdu_rows)),
+      sources: JSON.parse(String(row.edu_sources)),
+    }
+    : null;
+}
+
+/** Consume the original queue associations, never infer them from wire bytes. */
+export async function completeRetainedBatch(
+  tx: Conn,
+  { destination, txnId, body }: DispatchEnvelope,
+) {
+  const batch = await readFrozenBatch(tx, destination);
+  if (batch?.txnId !== txnId) return;
+  if (batch.body !== body) {
+    throw new Error('sealed local frozen envelope differs');
+  }
+  await completeBatch(tx, destination, batch);
 }
 
 export async function freezeBatch(

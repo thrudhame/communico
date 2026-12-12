@@ -12,7 +12,11 @@ import type { Row } from '#engine/store/ffi.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
-import type { DispatchEnvelope } from '#engine/server/delivery.ts';
+import {
+  completeRetainedBatch,
+  type DispatchEnvelope,
+} from '#engine/server/delivery.ts';
+import { sendVerdicts } from '#engine/federation/responses.ts';
 import {
   type ReceiptMark,
   type ReceiptOperation,
@@ -31,6 +35,7 @@ import {
   type LinkRecord,
   object,
   RETAINED_DOMAIN_CAPABILITY,
+  RETAINED_EGRESS_CAPABILITY,
   text,
 } from './protocol.ts';
 
@@ -838,6 +843,10 @@ export async function recordRestoreAck(
     );
   }
   const final: ReplayResult = { disposition, receipt: result.receipt };
+  if (
+    record.type === RETAINED_EGRESS_CAPABILITY.type &&
+    record.version === RETAINED_EGRESS_CAPABILITY.version
+  ) return await recordLocalEgressAck(conn, record, id, digest, final);
   const [head] = await conn.query(
     'SELECT locator_json FROM facade_restore_entries WHERE id=? AND digest=?',
     [id, digest],
@@ -847,6 +856,60 @@ export async function recordRestoreAck(
     return await recordRestoreResult(conn, { id, digest }, final);
   }
   await recordRestoreUnitAck(conn, id, digest, unit, key.members, final);
+}
+
+async function recordLocalEgressAck(
+  conn: Conn,
+  record: LinkRecord,
+  id: string,
+  digest: string,
+  final: ReplayResult,
+) {
+  const [row] = await conn.query(
+    'SELECT * FROM facade_restore_entries WHERE id=? AND digest=?',
+    [id, digest],
+  );
+  const entry = row && decodeRestoreEntry(row);
+  if (
+    entry?.provenance !== 'local' || entry.family !== 'egress' ||
+    record.stream !== 'retained-egress:' + entry.resource ||
+    !await localRestoreSealed(conn)
+  ) throw new LinkError('LINK_BAD_RECORD', 'local egress ACK differs', 400);
+  if (final.disposition !== 'refused') {
+    const verdict = object(final.receipt);
+    const { status, errcode, error } = verdict;
+    const terminal = final.disposition === 'terminal';
+    if (
+      terminal
+        ? typeof status !== 'number' || !Number.isInteger(status) ||
+          status < 400 || status >= 500 || status === 408 || status === 429 ||
+          typeof errcode !== 'string' || typeof error !== 'string'
+        : status !== 200
+    ) {
+      throw new LinkError(
+        'LINK_BAD_RECORD',
+        'local egress verdict differs',
+        400,
+      );
+    }
+    const exact = terminal ? { status, errcode, error } : {
+      status,
+      pdus: sendVerdicts(verdict),
+    };
+    if (
+      canonicalJson(exact) !== canonicalJson(verdict) ||
+      (entry.custody.verdict !== null &&
+        canonicalJson(exact) !== canonicalJson(entry.custody.verdict))
+    ) {
+      throw new LinkError(
+        'LINK_BAD_RECORD',
+        'local egress verdict differs',
+        400,
+      );
+    }
+    await completeRetainedBatch(conn, entry.custody);
+  }
+  await recordRestoreResult(conn, entry, final);
 }
 
 async function recordRestoreUnitAck(
