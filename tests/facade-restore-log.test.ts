@@ -6651,6 +6651,23 @@ Deno.test(
   },
 );
 
+Deno.test(
+  'restore log: a live Matrix write loses the enrollment seal race',
+  async function liveMatrixSealRace(t) {
+    await exerciseArchiveIntake(
+      t,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+    );
+  },
+);
+
 Deno.test('restore log: waits for home', async function waitsForHome(t) {
   await exerciseArchiveIntake(t, true, false, true);
 });
@@ -7243,6 +7260,152 @@ async function assertLocalSend(
   }
 }
 
+type SealRaceSource = { archive: string; home: string; retired: string };
+
+function sealRaceRequest() {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  return {
+    entered: entered.promise,
+    release: release.resolve,
+    wrap(request: Request) {
+      if (!new URL(request.url).pathname.endsWith('/seal-race')) return request;
+      return new Request(request, {
+        body: new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            entered.resolve();
+            await release.promise;
+            controller.enqueue(new Uint8Array(await request.arrayBuffer()));
+            controller.close();
+          },
+        }, { highWaterMark: 0 }),
+      });
+    },
+  };
+}
+
+async function assertMatrixSealRace(
+  base: string,
+  room: string,
+  token: string,
+  target: LoadedConfig,
+  source: SealRaceSource,
+  race: ReturnType<typeof sealRaceRequest>,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+  tls: Awaited<ReturnType<typeof facadeTls>>,
+) {
+  const homeConfig = { ...target.config.store, dir: source.home };
+  const home = await openStore(homeConfig, {
+    schemas: { server: serverSchema, tenant: tenantSchema, room: roomSchema },
+  });
+  async function immutablePayloads() {
+    const { payloads } = await readManifest(source.archive);
+    return await Promise.all(
+      ['manifest.json', ...payloads.map(({ path }) => path)]
+        .map((path) => describePayload(source.archive, path)),
+    );
+  }
+  function send(txn: string) {
+    return fetch(
+      `${base}/_matrix/client/v3/rooms/${
+        encodeURIComponent(room)
+      }/send/m.room.message/${txn}`,
+      {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ msgtype: 'm.text', body: txn }),
+      },
+    );
+  }
+  try {
+    const before = await immutablePayloads();
+    const tenant = await openTenant(home, target.config.server.name);
+    const hp = new Pairings(
+      await home.server(),
+      tenant.signer(),
+      tenant.publicB64,
+      tls.homePin,
+    );
+    await hp.revokeForRestore(source.retired);
+    const pending = await hp.create({
+      node: target.config.facade.nodeid,
+      url: 'https://127.0.0.1',
+      facadePin: tls.facadePin,
+      expires: Date.now() + 60_000,
+      required: [...LINK_CAPABILITIES, RESTORE_SEAL_CAPABILITY],
+    });
+    await bindReplacementArchive(
+      source.archive,
+      {
+        ...target,
+        config: {
+          ...target.config,
+          server: { ...target.config.server, role: 'home' },
+          store: homeConfig,
+        },
+      },
+      home,
+      hp,
+      source.retired,
+      pending.id,
+    );
+    await runtime.initialize();
+    const fp = await runtime.pairings();
+    await fp.accept(pending);
+    const grant = await hp.grant(
+      pending.id,
+      await fp.challenge(pending.id, pending.secret, tls.homePin),
+    );
+    const accepted = await send('before-seal');
+    assertEquals(accepted.status, 200, await accepted.clone().text());
+    const eventId = (await accepted.json()).event_id;
+    assert(typeof eventId === 'string');
+    const [committed] = (await restoredReplayEntries(runtime.server)).filter(
+      ({ provenance }) => provenance === 'local',
+    );
+    assert(committed?.provenance === 'local' && committed.family === 'room');
+    assertEquals(committed.room.pdu.event_id, eventId);
+    const waiting = send('seal-race');
+    try {
+      await Promise.race([
+        race.entered,
+        waiting.then(function requireAdmitted(response) {
+          throw new Error(
+            `request did not reach its body barrier: ${response.status}`,
+          );
+        }),
+      ]);
+      const receipt = await fp.complete(pending.id, grant, tls.homePin);
+      assertEquals(receipt.body.seal?.manifest, [
+        { family: 'room', id: committed.id, digest: committed.digest },
+      ]);
+      await hp.confirm(pending.id, receipt);
+      race.release();
+      const unavailable = await waiting;
+      assertEquals(unavailable.status, 503, await unavailable.clone().text());
+      assertEquals((await unavailable.json()).errcode, 'M_UNAVAILABLE');
+      const later = await send('after-seal');
+      assertEquals(later.status, 503, await later.clone().text());
+      assertEquals((await later.json()).errcode, 'M_UNAVAILABLE');
+      assertEquals(
+        (await restoredReplayEntries(runtime.server)).filter(({ provenance }) =>
+          provenance === 'local'
+        ),
+        [committed],
+      );
+      assertEquals(await immutablePayloads(), before);
+    } finally {
+      race.release();
+      await waiting.catch(function preserveRaceFailure() {});
+    }
+  } finally {
+    await home.close();
+  }
+}
+
 async function assertLocalArchiveHistory(
   target: LoadedConfig,
   roomId: string,
@@ -7253,11 +7416,13 @@ async function assertLocalArchiveHistory(
   peerReads = false,
   peers?: Awaited<ReturnType<typeof restorePeerFixture>>,
   peerTyping = false,
+  sealRace?: SealRaceSource,
 ) {
   const tls = await facadeTls();
   const prior = loadedConfig();
   const lifetime = new ServerLifetime();
   const serve = Deno.serve;
+  const race = sealRace && sealRaceRequest();
   let port: number | undefined;
   let federationPort: number | undefined;
   let facade: Awaited<ReturnType<typeof startFacade>> | undefined;
@@ -7288,6 +7453,15 @@ async function assertLocalArchiveHistory(
     });
     Deno.serve = new Proxy(serve, {
       apply(serve, self, args) {
+        if (race && typeof args[1] === 'function') {
+          const handler = args[1] as Deno.ServeHandler<Deno.NetAddr>;
+          args[1] = function admitRacingRequest(
+            request: Request,
+            info: Deno.ServeHandlerInfo<Deno.NetAddr>,
+          ) {
+            return handler(race.wrap(request), info);
+          };
+        }
         const server = Reflect.apply(serve, self, args) as Deno.HttpServer;
         if (server.addr.transport === 'tcp') {
           if (args[0]?.cert) federationPort = server.addr.port;
@@ -7337,7 +7511,18 @@ async function assertLocalArchiveHistory(
         held.oldHomePin,
       );
     }
-    if (peers !== undefined) {
+    if (sealRace && race) {
+      await assertMatrixSealRace(
+        `http://127.0.0.1:${port}`,
+        roomId,
+        token,
+        target,
+        sealRace,
+        race,
+        facade.runtime,
+        tls,
+      );
+    } else if (peers !== undefined) {
       const event = await assertLocalPeerSend(
         `http://127.0.0.1:${port}`,
         roomId,
@@ -7464,6 +7649,7 @@ async function exerciseArchiveIntake(
   peerSend = false,
   peerTyping = false,
   sealedArchive = false,
+  liveSealRace = false,
 ) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const base = loadedConfig();
@@ -7783,6 +7969,9 @@ async function exerciseArchiveIntake(
         peerReads,
         peers,
         peerTyping,
+        liveSealRace
+          ? { archive: bundle, home: join(root, 'home'), retired: oldPairing }
+          : undefined,
       );
       return;
     }
