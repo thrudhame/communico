@@ -9,7 +9,10 @@ export type ClientVersions = {
   unstable_features: Record<string, boolean>;
 };
 
-export type MatrixDiscovery = { facadeVersions?: ClientVersions };
+export type MatrixDiscovery = {
+  facadeVersions?: ClientVersions;
+  facadePasswordLogin?(): Promise<boolean>;
+};
 
 // The architecture's H routes. Other unavailable responses, including the
 // scope/owner 503, are not an alternative to implementing an operation.

@@ -29,10 +29,14 @@ import { type FacadeTlsFixture, startFacadeTls } from './facade-tls.ts';
 
 export function localMatrixRouteAllowed(method: string, path: string) {
   if (method === 'GET') {
-    // These federation reads depend only on running config/code, not on an
-    // archived disclosure decision or a claim that a mutable cut is current.
+    // Discovery depends only on running config/code; it does not assert that
+    // a mutable cut is current or admit a new password login.
     return path === '/.well-known/matrix/server' ||
+      path === '/.well-known/matrix/client' ||
       path === '/_matrix/federation/v1/version' ||
+      path === '/_matrix/client/versions' ||
+      path === '/_matrix/client/v3/login' ||
+      path === '/_matrix/client/r0/login' ||
       path === '/_matrix/client/v3/sync' ||
       /^\/_matrix\/client\/v3\/rooms\/[^/]+\/event\/[^/]+$/.test(path) ||
       /^\/_matrix\/client\/v3\/rooms\/[^/]+\/(?:messages|context\/[^/]+)$/.test(
@@ -172,7 +176,9 @@ export async function startFacade(
         }, coldStart);
       }
       appBound = true;
-      const discovery: MatrixDiscovery = {};
+      const discovery: MatrixDiscovery = {
+        facadePasswordLogin: runtime.passwordLogin,
+      };
       const matrix = await pathfinder({
         roots: ['api/endpoints/matrix/'],
         app: discovery,
@@ -274,10 +280,17 @@ export async function startFacade(
         serverName(),
       );
       if (localView) {
+        const discovery: typeof localView.app & MatrixDiscovery = localView.app;
         const matrix = await pathfinder({
           roots: ['api/endpoints/matrix/'],
-          app: localView.app,
+          app: discovery,
         });
+        // Keep the ordinary facade's protocol negotiation across the cut;
+        // availability during recovery is enforced by the local route gate.
+        discovery.facadeVersions = await facadeVersions(
+          runtime.capabilities,
+          (method, path) => matrix.lookup(method, path).kind === 'match',
+        );
         localMatrix = localMatrixDrain(
           function readLocalSeal() {
             return localRestoreSealed(runtime.server);
