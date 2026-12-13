@@ -12,6 +12,10 @@ import {
 import type { Conn } from '#engine/store/db.ts';
 import type { DeviceIdentity } from './devices.ts';
 import {
+  readRoomRetirement,
+  type RoomRetirementCut,
+} from './roaming-access.ts';
+import {
   type AuthorityFact,
   nextAuthorityPosition,
   registryDevice,
@@ -135,7 +139,7 @@ export async function roomBlockReason(
   >,
   proof: RoomAdmission,
   prior?: AppliedAdmission,
-): Promise<'post-block' | 'concurrent' | null> {
+): Promise<'post-block' | 'concurrent' | 'concurrent-device-id' | null> {
   const [cut] = await conn.query(
     `SELECT signed_json FROM roaming_device_cuts
     WHERE pairing=? AND grant_revision=? AND localpart=? AND source='home' AND sequence=? AND record_hash=?`,
@@ -227,5 +231,30 @@ export async function roomBlockReason(
     ) continue;
     concurrent = true;
   }
+  if (
+    creation.node !== 'home' &&
+    facts.some((fact) =>
+      fact.node === 'home' && fact.kind === 'device' &&
+      fact.deviceId === proof.deviceId
+    )
+  ) {
+    const reason = roomRetirementReason(
+      await readRoomRetirement(conn, creation),
+      prior,
+    );
+    if (reason) return reason;
+  }
   return concurrent ? 'concurrent' : null;
+}
+
+export function roomRetirementReason(
+  cut: RoomRetirementCut | null | undefined,
+  prior?: Pick<AppliedAdmission, 'homeIncarnation' | 'homeSequence'>,
+): 'concurrent-device-id' | null {
+  if (cut === undefined) return null;
+  if (
+    cut && prior?.homeIncarnation === cut.homeIncarnation &&
+    prior.homeSequence < cut.homeSequence
+  ) return null;
+  return 'concurrent-device-id';
 }

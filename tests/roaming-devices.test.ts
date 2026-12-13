@@ -13,6 +13,13 @@ import { hashToken } from '#engine/tenant/auth.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
 import { publicDeviceKeys } from '#engine/tenant/device-operations.ts';
 import {
+  AccountSnapshots,
+  exportSessionAuthority,
+} from '#engine/facade/accounts.ts';
+import { OwnerControls } from '#engine/facade/ownership.ts';
+import { readRoomRetirement } from '#engine/tenant/roaming-access.ts';
+import { roomRetirementReason } from '#engine/tenant/roaming-room-admission.ts';
+import {
   other,
   type RoamingHttp,
   sides,
@@ -1020,6 +1027,226 @@ Deno.test('connected switch retries the original signed room transaction', async
     assertEquals(retry, original);
   }, true);
 });
+
+Deno.test('roaming device retirement cut requires an exact earlier home witness', function retirementOrder() {
+  const cut = { homeIncarnation: 'home-a', homeSequence: 6 };
+  const earlier = { ...cut, homeSequence: 5 };
+  assertEquals(roomRetirementReason(undefined), null);
+  assertEquals(roomRetirementReason(cut, earlier), null);
+  assertEquals(roomRetirementReason(cut), 'concurrent-device-id');
+  assertEquals(roomRetirementReason(cut, cut), 'concurrent-device-id');
+  assertEquals(
+    roomRetirementReason(cut, { ...cut, homeSequence: 7 }),
+    'concurrent-device-id',
+  );
+  assertEquals(
+    roomRetirementReason(cut, { ...earlier, homeIncarnation: 'home-b' }),
+    'concurrent-device-id',
+  );
+  assertEquals(roomRetirementReason(null, earlier), 'concurrent-device-id');
+});
+
+for (const race of [false, true]) {
+  Deno.test(`roaming room admission uses the device retirement cut (${race ? 'commit race' : 'reconciled first'})`, async function retirementCut() {
+    setRoomHooks({ project, register: registerRoom, enroll: () => {} });
+    await withRoamingHttp(async function exerciseRetirementCut(f) {
+      const id = 'RETIRED_ROOM_AUTHOR';
+      const room = await sharedRoom(f);
+      const { hj, hp, fp, node, pairing } = f.pair;
+      await exportRoomReplica(
+        f.home.store,
+        room.home,
+        room.self,
+        nodeId,
+        pairing,
+      );
+      const replicas = new RoomReplicas(f.home.store, hp, room.self, room.keys);
+      await f.disconnect();
+      const homeLogin = await f.login('home', id);
+      const edgeLogin = await f.login('edge', id);
+      assertEquals(homeLogin.status, 200);
+      assertEquals(edgeLogin.status, 200);
+      assert(typeof edgeLogin.body.access_token === 'string');
+      const session = await hashToken(edgeLogin.body.access_token);
+      const edge = f.edge.tenant;
+      const device = await deviceIdentity(edge, 'alice', id);
+      const endpoint = {
+        kind: 'send',
+        roomId: room.roomId,
+        eventType: 'm.room.message',
+      } as const;
+      async function author(body: string) {
+        const sent = await acceptLocal(
+          room.edge,
+          {
+            type: endpoint.eventType,
+            sender: room.user,
+            content: { msgtype: 'm.text', body },
+          },
+          edge.signer(),
+          transactionSubmission(
+            edge,
+            device,
+            endpoint,
+            body,
+            undefined,
+            session,
+          )!,
+        );
+        assertEquals(sent.standing, 'accepted');
+        return sent.eventId;
+      }
+      const before = await author('applied before reconciliation');
+      await f.reconnect();
+      const peer = await f.pair.connect();
+      async function receive(record: LinkRecord) {
+        const page = await peer.pull(record, record.sequence - 1);
+        assertEquals(page.records.map(({ hash }) => hash), [record.hash]);
+        await hj.receive(nodeId, page.records);
+      }
+      // The ordinary authority stream may retain the creation and digest
+      // before the device stream attests the collision retirement.
+      const owners = new OwnerControls(
+        f.edge.server,
+        await f.edge.store.tenant(room.self),
+        fp,
+        node,
+      );
+      const provenance = await exportSessionAuthority(
+        f.edge.store,
+        edge,
+        fp,
+        owners,
+        node,
+        'alice',
+      );
+      await receive(provenance);
+      assert(
+        await new AccountSnapshots(f.home.store, f.home.tenant, hp)
+          .applyFromFacade(hj, pairing, provenance),
+      );
+
+      async function receiveRoom() {
+        const record = await exportRoomReplica(
+          f.edge.store,
+          room.edge,
+          room.self,
+          'home',
+          pairing,
+        );
+        assert(record);
+        await receive(record);
+        return record;
+      }
+      function applyRoom(record: LinkRecord) {
+        return replicas.apply(hj, record, pairing);
+      }
+      const prior = await receiveRoom();
+      assert(await applyRoom(prior));
+      const witness = await room.home.tx((tx) =>
+        tx.events.appliedAdmission(before)
+      );
+      assert(witness);
+      const late = await author('not applied before reconciliation');
+      const record = await receiveRoom();
+      const { admissions } = record.payload as {
+        admissions: Record<string, unknown>;
+      };
+      const pdu = await room.edge.tx((tx) => tx.events.get(late));
+      assert(pdu && admissions[late]);
+      const db = await f.home.store.tenant(room.self);
+      const loser = {
+        id:
+          (admissions[late] as { deviceIncarnation: string }).deviceIncarnation,
+        node: nodeId,
+        incarnation: node.incarnation,
+      };
+      assertEquals(await readRoomRetirement(db, loser), undefined);
+      await f.receive('edge');
+      if (race) {
+        const store = f.home.store;
+        const open = store.room.bind(store);
+        let retired = false;
+        store.room = async function interceptRetirement(roomId, options) {
+          const db = await open(roomId, options);
+          if (roomId !== room.roomId) return db;
+          const tx: Database['tx'] = function applyRetirementBeforeCommit(
+            body,
+            options,
+          ) {
+            return db.tx(async function applyAfterRoomBody(conn) {
+              const result = await body(conn);
+              if (
+                !retired && (await conn.query(
+                  'SELECT 1 FROM roaming_room_applied WHERE event=?',
+                  [late],
+                )).length
+              ) {
+                await f.apply('edge');
+                retired = true;
+              }
+              return result;
+            }, options);
+          };
+          return { ...db, tx };
+        };
+        try {
+          await assertRejects(
+            () => applyRoom(record),
+            LinkError,
+            'room authority changed',
+          );
+        } finally {
+          store.room = open;
+        }
+        assert(retired);
+        assertEquals(await hj.result(nodeId, 'in', record, record), null);
+        assertEquals(
+          await room.home.tx((tx) => tx.events.appliedAdmission(late)),
+          null,
+        );
+      } else {
+        await f.apply('edge');
+      }
+      // The native authority cut already exists before the wire ACK.
+      const retirement = await readRoomRetirement(db, loser);
+      assert(retirement);
+      assertEquals(retirement.homeIncarnation, witness.homeIncarnation);
+      assert(witness.homeSequence < retirement.homeSequence);
+      const applied = (await hj.heads(nodeId, 'in', f.streams.edge)).applied;
+      const receipt = await hj.result(nodeId, 'in', f.streams.edge, applied);
+      assert(receipt);
+      assert(!Object.hasOwn(receipt.result as object, 'roomRetirement'));
+      await f.ack('edge');
+      assert(await applyRoom(record));
+      assertEquals(await applyRoom(record), false);
+      assertEquals((await hj.heads(nodeId, 'in', record)).applied, {
+        sequence: record.sequence,
+        hash: record.hash,
+      });
+      await room.home.tx(async function checkRetirementOutcome(tx) {
+        assertEquals((await tx.events.getStatus(before))?.standing, 'accepted');
+        assertEquals(await tx.events.appliedAdmission(before), witness);
+        assertEquals(
+          await tx.events.getStatus(late),
+          null,
+          'the retired device must not publish an unapplied event',
+        );
+        assertEquals(await tx.events.appliedAdmission(late), null);
+      });
+      const saved = await db.query(
+        'SELECT event_id,reason,pdu_json,proof_json FROM roaming_room_quarantine WHERE room_id=?',
+        [room.roomId],
+      );
+      assertEquals(saved, [{
+        event_id: late,
+        reason: 'concurrent-device-id',
+        pdu_json: canonicalJson(JSON.parse(pdu.pdu)),
+        proof_json: canonicalJson(admissions[late]),
+      }]);
+    }, true);
+  });
+}
 
 for (const first of sides) {
   Deno.test(`roaming exact ID: home wins concurrent enrollment when ${first} sends first`, async () => {

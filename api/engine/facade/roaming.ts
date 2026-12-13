@@ -1078,7 +1078,9 @@ export class RoamingCuts {
     const tenant = await this.store.tenant(this.tenant.serverName);
     const prior = await readLinkApplication(tenant, peer, record);
     function roamingResult(application: { result: unknown }) {
-      return Promise.resolve(application.result);
+      // Native room ordering is home-local evidence, not a wire position.
+      const { roomRetirement: _local, ...result } = object(application.result);
+      return Promise.resolve(result);
     }
     // Replay only the exact committed result. Current authority governs new
     // semantic effects, not completion of this earlier transaction.

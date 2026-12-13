@@ -11,9 +11,11 @@ import type { RoomAuthor } from './roaming-room-admission.ts';
 import type { ClientReceipt, PublicDeviceEdit } from './roaming-devices.ts';
 import type { AccessTokenRow } from './auth.ts';
 import { confirmAccessToken } from './auth.ts';
+import { orderRoomAuthorityBlock } from './roaming-room-fence.ts';
 import {
   type AuthorityFact,
   installSessionAuthority,
+  nextAuthorityPosition,
   registryDevice,
   retainedSessionAuthority,
   type SessionFact,
@@ -252,6 +254,74 @@ async function concurrentCreations(
   return [...conflicts.values()];
 }
 
+export type RoomRetirementCut = {
+  homeIncarnation: string;
+  homeSequence: number;
+};
+
+/** Only the home-owned inbound application of this exact losing creation can
+ * establish the retirement. The same disposition may recur in later cuts. */
+export async function readRoomRetirement(
+  conn: Pick<Conn, 'query'>,
+  creation: Pick<AuthorityFact, 'id' | 'node' | 'incarnation'>,
+): Promise<RoomRetirementCut | null | undefined> {
+  const [row] = await conn.query(
+    `SELECT d.value IS NOT NULL AS stamped,
+      json_extract(a.result_json,'$.roomRetirement.homeIncarnation') AS home_incarnation,
+      json_extract(a.result_json,'$.roomRetirement.homeSequence') AS home_sequence
+    FROM facade_link_applications a
+    JOIN json_each(a.result_json,'$.retired') r
+    LEFT JOIN json_each(a.result_json,'$.roomRetirement.devices') d ON d.value=?
+    WHERE a.peer=? AND a.source=? AND a.incarnation=?
+      AND json_extract(a.result_json,'$.kind')='roaming-cut'
+      AND json_extract(r.value,'$.incarnation')=?
+      AND json_extract(r.value,'$.reason')='concurrent-device-id'
+    ORDER BY stamped DESC LIMIT 1`,
+    [
+      creation.id,
+      creation.node,
+      creation.node,
+      creation.incarnation,
+      creation.id,
+    ],
+  );
+  if (!row) return undefined;
+  if (!row.stamped) return null; // Retirement without proof of its home order.
+  return {
+    homeIncarnation: String(row.home_incarnation),
+    homeSequence: Number(row.home_sequence),
+  };
+}
+
+/** Retain the first retirement with the exact incoming apply receipt, not at
+ * creation, journal ACK or a later suffix. The fence also covers cases where
+ * a different authority stream has already installed the creation facts. */
+async function stampRoomRetirement(
+  conn: Conn,
+  view: DomainBinding,
+  retired: readonly { incarnation: string }[],
+) {
+  if (!retired.length) return;
+  const home = await tenantAuthority(conn);
+  if (home?.node !== 'home') return;
+  const devices: string[] = [];
+  for (const item of retired) {
+    const held = await readRoomRetirement(conn, {
+      id: item.incarnation,
+      node: view.source,
+      incarnation: view.incarnation,
+    });
+    if (held === undefined) devices.push(item.incarnation);
+  }
+  if (!devices.length) return;
+  orderRoomAuthorityBlock(conn);
+  return {
+    devices,
+    homeIncarnation: home.incarnation,
+    homeSequence: await nextAuthorityPosition(conn, home),
+  };
+}
+
 export async function applyRoamingAccess(
   conn: Conn,
   view: DomainBinding,
@@ -273,6 +343,7 @@ export async function applyRoamingAccess(
     localpart,
     state.authority.facts,
   );
+  const roomRetirement = await stampRoomRetirement(conn, view, retired);
   const sessions: SessionFact[] = state.sessions.map((s) => ({
     hash: s.digest,
     node: source,
@@ -395,5 +466,11 @@ export async function applyRoamingAccess(
       if (!(error instanceof MatrixError) || error.status !== 401) throw error;
     }
   }
-  return { accepted, sealed, used, ...(retired.length ? { retired } : {}) };
+  return {
+    accepted,
+    sealed,
+    used,
+    ...(retired.length ? { retired } : {}),
+    ...(roomRetirement ? { roomRetirement } : {}),
+  };
 }
