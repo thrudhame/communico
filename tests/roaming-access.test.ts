@@ -599,11 +599,21 @@ Deno.test('roaming pressure wakes after durable append even if tenant bookkeepin
       pairing: id,
       selected: new Set(['alice']),
     });
+    const devices = new RoamingCuts(f.home, f.ht, f.hp, undefined, {
+      pairing: id,
+      selected: new Set(['alice']),
+      devices: true,
+    });
     const execute = Conn.prototype.execute;
     const pressure = new StoragePressureError();
-    for (const [cuts, version] of [[inventory, 1], [home, 2]] as const) {
+    for (
+      const [cuts, version, table] of [
+        [inventory, 1, 'roaming_link_cuts'],
+        [home, 2, 'roaming_access_cuts'],
+        [devices, 3, 'roaming_device_cuts'],
+      ] as const
+    ) {
       await cuts.pin(id, 'alice');
-      const table = version === 1 ? 'roaming_link_cuts' : 'roaming_access_cuts';
       const outbound = {
         source: 'home',
         incarnation: id,
@@ -621,12 +631,13 @@ Deno.test('roaming pressure wakes after durable append even if tenant bookkeepin
           : execute.call(this, sql, values);
       };
       try {
+        assertEquals(await cuts.publish(id, recordWake), true);
+        assertEquals(await cuts.publish(id, recordWake), false);
         assertEquals(
-          await assertRejects(
-            () => cuts.publish(id, recordWake),
-            StoragePressureError,
+          await db.query(
+            `SELECT record_hash FROM ${table} WHERE source='home'`,
           ),
-          pressure,
+          [{ record_hash: null }],
         );
       } finally {
         Conn.prototype.execute = execute;
@@ -647,6 +658,51 @@ Deno.test('roaming pressure wakes after durable append even if tenant bookkeepin
   } finally {
     await f.close();
   }
+});
+
+Deno.test('roaming v3 waits for the exact receipt despite refused pointer repair', async function roamingReceiptUnderPressure() {
+  await withRoamingHttp(async function testReceiptUnderPressure(f) {
+    const execute = Conn.prototype.execute;
+    const query = Conn.prototype.query;
+    const pressure = new StoragePressureError();
+    let refuseAppend = true;
+    let refused = 0;
+    Conn.prototype.execute = function refusePointer(sql, values) {
+      if (sql.startsWith('UPDATE roaming_device_cuts SET record_hash')) {
+        refused++;
+        return Promise.reject(pressure);
+      }
+      return execute.call(this, sql, values);
+    };
+    Conn.prototype.query = function refuseRequiredAppend(sql, values) {
+      if (refuseAppend && sql.startsWith('INSERT INTO facade_records(')) {
+        return Promise.reject(pressure);
+      }
+      return query.call(this, sql, values);
+    };
+    const staged = f.waitForStage('home');
+    const login = f.login('home', 'PRESSURE_RECEIPT');
+    try {
+      await Promise.race([staged, login]);
+      assertEquals(await assertRejects(() => f.receive('home')), pressure);
+      assertEquals(refused, 0);
+      refuseAppend = false;
+      await f.transfer('home');
+      const result = await login;
+      assertEquals(result.status, 200);
+      assert(typeof result.body.access_token === 'string');
+      assertEquals(
+        (await f.call('edge', 'account/whoami', result.body.access_token))
+          .status,
+        200,
+      );
+      assertEquals(refused, 1);
+    } finally {
+      Conn.prototype.query = query;
+      Conn.prototype.execute = execute;
+      await login.catch(function loginWasInterrupted() {});
+    }
+  }, true);
 });
 
 Deno.test('roaming restore holds report an issuer digest once and fence its refresh', async function roamingRestoreHolds() {
@@ -695,120 +751,128 @@ Deno.test('roaming restore holds report an issuer digest once and fence its refr
   }
 });
 
-Deno.test('restore reports withheld roaming access and accepts a fresh authenticated session', async function restoredRoamingAccess() {
-  const f = await fixture();
-  try {
-    await f.ht.tx((tx) => tx.credentials.set('alice', hashPassword(password)));
-    const archived = await issueToken(f.ht, 'alice', 'LAN');
-    const revoked = await issueToken(f.ht, 'alice', 'DESKTOP');
-    const id = f.bundle.id;
-    const selected = { pairing: id, selected: new Set(['alice']) };
-    const home = new RoamingCuts(f.home, f.ht, f.hp, undefined, selected);
-    const edge = new RoamingCuts(f.edge, f.et, f.fp, f.node, selected);
-    const revision = (await f.fp.active()).body.revision;
-    const stream = {
-      source: 'home',
-      incarnation: id,
-      stream: `roaming:v2:${revision}:@alice:logical.test`,
-    };
-    await home.pin(id, 'alice');
-    await home.publish(id);
-    const deliverHomeCut = async function deliverHomeCut(
-      receiver: RoamingCuts,
-      journal: typeof f.ej,
-      after: number,
-    ) {
-      const { records } = await f.hj.page('edge_a', 'out', stream, after, {
-        maxItems: 100,
-        maxBytes: 100000,
-      });
-      assertEquals(records.length, 1);
-      await journal.receive('home', records);
-      assert(await receiver.apply(journal, stream, id));
-      return records[0].sequence;
-    };
-    const bootstrap = await deliverHomeCut(edge, f.ej, 0);
-    assertEquals((await lookupToken(f.et, archived))?.device_id, 'LAN');
-    assertEquals((await lookupToken(f.et, revoked))?.device_id, 'DESKTOP');
-
-    const defaults = loadedConfig();
-    const config = {
-      ...defaults.config,
-      server: { ...defaults.config.server, name: 'logical.test' },
-      store: { ...defaults.config.store, dir: f.edge.directory },
-      media: { ...defaults.config.media, root: f.dir + '/source-media' },
-      federation: {
-        ...defaults.config.federation,
-        enabled: false,
-        cert: 'tests/fixtures/tls/localhost.crt',
-        key: 'tests/fixtures/tls/localhost.key',
-        cacerts: ['tests/fixtures/tls/ca.crt'],
-      },
-    };
-    await Deno.mkdir(config.media.root);
-    const bundle = f.dir + '/bundle';
-    const settings = { ...defaults, config, configPath: null };
-    await createBackup(f.edge, bundle, settings);
-    await revokeToken(f.ht, revoked);
-    const result = await restoreBackup(bundle, {}, {
-      ...settings,
-      config: {
-        ...config,
-        store: { ...config.store, dir: f.dir + '/restored' },
-        media: { ...config.media, root: f.dir + '/restored-media' },
-      },
-    });
-    const restored = await f.open('restored');
+for (const version of [2, 3] as const) {
+  Deno.test(`restore reports withheld roaming v${version} access and accepts a fresh authenticated session`, async function restoredRoamingAccess() {
+    const f = await fixture();
     try {
-      await assertRestoreReport(restored);
-      const ingress = await openTenant(restored, 'logical.test');
-      const assertArchivedWithheld = async function assertArchivedWithheld() {
-        for (const token of [archived, revoked]) {
-          const refused = await assertRejects(
-            () => lookupToken(ingress, token),
-            MatrixError,
-          );
-          assertEquals(refused.status, 401);
-          assertEquals(refused.responseBody().soft_logout, true);
-        }
+      await f.ht.tx((tx) =>
+        tx.credentials.set('alice', hashPassword(password))
+      );
+      const archived = await issueToken(f.ht, 'alice', 'LAN');
+      const revoked = await issueToken(f.ht, 'alice', 'DESKTOP');
+      const id = f.bundle.id;
+      const selected = {
+        pairing: id,
+        selected: new Set(['alice']),
+        devices: version === 3 ? true as const : undefined,
       };
-      await assertArchivedWithheld();
-      const fresh = await loginUser(f.ht, {
-        localpart: 'alice',
-        password,
-        deviceId: 'LAPTOP',
-        refresh: true,
-      });
+      const home = new RoamingCuts(f.home, f.ht, f.hp, undefined, selected);
+      const edge = new RoamingCuts(f.edge, f.et, f.fp, f.node, selected);
+      const revision = (await f.fp.active()).body.revision;
+      const stream = {
+        source: 'home',
+        incarnation: id,
+        stream: `roaming:v${version}:${revision}:@alice:logical.test`,
+      };
       await home.pin(id, 'alice');
       await home.publish(id);
-      const recovered = new RoamingCuts(
-        restored,
-        ingress,
-        f.fp,
-        f.node,
-        selected,
-      );
-      const journal = new Journal(await restored.server(), LINK_SUPPORTED);
-      assertEquals(await lookupToken(ingress, fresh.accessToken), null);
-      await deliverHomeCut(recovered, journal, bootstrap);
-      assertEquals(
-        (await lookupToken(ingress, fresh.accessToken))?.device_id,
-        'LAPTOP',
-      );
-      await assertArchivedWithheld();
+      const deliverHomeCut = async function deliverHomeCut(
+        receiver: RoamingCuts,
+        journal: typeof f.ej,
+        after: number,
+      ) {
+        const { records } = await f.hj.page('edge_a', 'out', stream, after, {
+          maxItems: 100,
+          maxBytes: 100000,
+        });
+        assertEquals(records.length, 1);
+        await journal.receive('home', records);
+        assert(await receiver.apply(journal, stream, id));
+        return records[0].sequence;
+      };
+      const bootstrap = await deliverHomeCut(edge, f.ej, 0);
+      assertEquals((await lookupToken(f.et, archived))?.device_id, 'LAN');
+      assertEquals((await lookupToken(f.et, revoked))?.device_id, 'DESKTOP');
 
-      const report = JSON.parse(await Deno.readTextFile(result.reportPath));
-      assertEquals(report.sanitation.tenants[0].roamingAccess, {
-        disposition: 'withheld',
-        heldDigests: 2,
+      const defaults = loadedConfig();
+      const config = {
+        ...defaults.config,
+        server: { ...defaults.config.server, name: 'logical.test' },
+        store: { ...defaults.config.store, dir: f.edge.directory },
+        media: { ...defaults.config.media, root: f.dir + '/source-media' },
+        federation: {
+          ...defaults.config.federation,
+          enabled: false,
+          cert: 'tests/fixtures/tls/localhost.crt',
+          key: 'tests/fixtures/tls/localhost.key',
+          cacerts: ['tests/fixtures/tls/ca.crt'],
+        },
+      };
+      await Deno.mkdir(config.media.root);
+      const bundle = f.dir + '/bundle';
+      const settings = { ...defaults, config, configPath: null };
+      await createBackup(f.edge, bundle, settings);
+      await revokeToken(f.ht, revoked);
+      const result = await restoreBackup(bundle, {}, {
+        ...settings,
+        config: {
+          ...config,
+          store: { ...config.store, dir: f.dir + '/restored' },
+          media: { ...config.media, root: f.dir + '/restored-media' },
+        },
       });
+      const restored = await f.open('restored');
+      try {
+        await assertRestoreReport(restored);
+        const ingress = await openTenant(restored, 'logical.test');
+        const assertArchivedWithheld = async function assertArchivedWithheld() {
+          for (const token of [archived, revoked]) {
+            const refused = await assertRejects(
+              () => lookupToken(ingress, token),
+              MatrixError,
+            );
+            assertEquals(refused.status, 401);
+            assertEquals(refused.responseBody().soft_logout, true);
+          }
+        };
+        await assertArchivedWithheld();
+        const fresh = await loginUser(f.ht, {
+          localpart: 'alice',
+          password,
+          deviceId: 'LAPTOP',
+          refresh: true,
+        });
+        await home.pin(id, 'alice');
+        await home.publish(id);
+        const recovered = new RoamingCuts(
+          restored,
+          ingress,
+          f.fp,
+          f.node,
+          selected,
+        );
+        const journal = new Journal(await restored.server(), LINK_SUPPORTED);
+        assertEquals(await lookupToken(ingress, fresh.accessToken), null);
+        await deliverHomeCut(recovered, journal, bootstrap);
+        assertEquals(
+          (await lookupToken(ingress, fresh.accessToken))?.device_id,
+          'LAPTOP',
+        );
+        await assertArchivedWithheld();
+
+        const report = JSON.parse(await Deno.readTextFile(result.reportPath));
+        assertEquals(report.sanitation.tenants[0].roamingAccess, {
+          disposition: 'withheld',
+          heldDigests: 2,
+        });
+      } finally {
+        await restored.close();
+      }
     } finally {
-      await restored.close();
+      await f.close();
     }
-  } finally {
-    await f.close();
-  }
-});
+  });
+}
 
 Deno.test('a roaming access digest expires on its issuer as well as the peer', async () => {
   const f = await fixture();

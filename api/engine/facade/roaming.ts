@@ -44,6 +44,7 @@ import {
 import { setEventAuthority } from '#engine/room/hooks.ts';
 import { domainOf, localpartOf as senderLocalpart } from '#engine/ids.ts';
 import { createHash } from 'node:crypto';
+import { isStoragePressure } from '#engine/store/pressure.ts';
 import { publishAuthorityAtCommit } from './authority-publication.ts';
 import {
   type DomainBinding,
@@ -266,6 +267,37 @@ const viewVersion = (view: RoamingView) =>
   view.state.deviceCut ? 3 : view.state.authority ? 2 : 1;
 const operation = (view: RoamingView) =>
   'roaming:' + createHash('sha256').update(canonicalJson(view)).digest('hex');
+
+async function publishedRoamingCut(
+  journal: Journal,
+  peer: string,
+  stream: Stream,
+  view: RoamingView,
+): Promise<Cut | undefined> {
+  const value = await journal.outgoing(peer, stream, operation(view));
+  if (!value) return;
+  const { sequence, hash } = value.record;
+  if (sequence !== view.sequence) diverged('roaming source cut changed');
+  return { sequence, hash };
+}
+
+async function repairPublishedRoamingPointer(
+  tenant: Database,
+  table: string,
+  view: RoamingView,
+  hash: string,
+) {
+  try {
+    await tenant.execute(
+      `UPDATE ${table} SET record_hash=? WHERE ${where} AND sequence=?`,
+      [hash, ...rowKey(view), view.sequence],
+    );
+  } catch (error) {
+    // The immutable journal record is already durable. A missing pointer
+    // remains eligible for repair without blocking later records or waiters.
+    if (!isStoragePressure(error)) throw error;
+  }
+}
 
 function accessReceipt(raw: unknown, view: RoamingView) {
   const result = object(raw);
@@ -794,30 +826,36 @@ export class RoamingCuts {
                   await requireDomainControl(conn, view);
                 });
                 const db = await this.store.tenant(view.server);
-                const [held, bootstrap] = await db.tx(async (conn) => {
+                const bootstrap = await db.tx(async (conn) => {
                   conn.admit(unchanged);
                   await this.checkTenant(conn, view);
-                  const first = (await conn.query(
-                    `SELECT record_hash FROM ${table} WHERE ${where} AND sequence=1`,
+                  return (await conn.query(
+                    `SELECT signed_json FROM ${table} WHERE ${where} AND sequence=1`,
                     rowKey(view),
                   ))[0];
-                  const last = (await conn.query(
-                    `SELECT record_hash FROM ${table} WHERE ${where} AND sequence=?`,
-                    [...rowKey(view), view.sequence],
-                  ))[0];
-                  return [last, first];
                 });
-                if (!held?.record_hash || !bootstrap?.record_hash) {
+                const cut = await publishedRoamingCut(
+                  links.journal,
+                  remote,
+                  stream,
+                  view,
+                );
+                const first = view.sequence === 1 ? cut : bootstrap &&
+                  await publishedRoamingCut(
+                    links.journal,
+                    remote,
+                    stream,
+                    (JSON.parse(String(bootstrap.signed_json)) as Signed<
+                      RoamingView
+                    >).body,
+                  );
+                if (!cut || !first) {
                   throw new ReplicaCutPending(
                     view.pairing,
                     stream.stream,
                     true,
                   );
                 }
-                const cut = {
-                  sequence: view.sequence,
-                  hash: String(held.record_hash),
-                };
                 await this.applied(
                   links.journal,
                   remote,
@@ -825,7 +863,7 @@ export class RoamingCuts {
                   stream,
                   view.pairing,
                   cut,
-                  String(bootstrap.record_hash),
+                  first.hash,
                   observe,
                 );
                 return accessReceipt(
@@ -1008,10 +1046,7 @@ export class RoamingCuts {
             return record;
           });
           if (wasAppended(record)) records.push(record);
-          await tenant.execute(
-            `UPDATE ${table} SET record_hash=? WHERE ${where} AND sequence=?`,
-            [record.hash, ...rowKey(view), view.sequence],
-          );
+          await repairPublishedRoamingPointer(tenant, table, view, record.hash);
         }
       }
     } finally {

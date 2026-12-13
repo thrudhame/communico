@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { config } from '#engine/config.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import {
@@ -32,12 +33,15 @@ import { redact } from '#engine/eventid.ts';
 import type { KeyResolver } from '#engine/room/deps.ts';
 import { project } from '#engine/server/project.ts';
 import { registerRoom } from '#engine/server/registry.ts';
-import { nodeId } from './support/roaming-pair.ts';
+import { limits, nodeId } from './support/roaming-pair.ts';
 import {
   LinkError,
   type LinkRecord,
+  recordOf,
   type Stream,
+  streamOf,
 } from '#engine/facade/protocol.ts';
+import { startHomeLinkWorker } from '#engine/facade/worker.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { facadeOperations } from '#root/api/admin/facade.ts';
 import type { Database } from '#engine/store/db.ts';
@@ -112,6 +116,125 @@ Deno.test('roaming v3 settlement wakes its exact home stream before journal comp
     assertEquals(await applied(), wanted);
     assertEquals(await apply(), false);
     assertEquals(wakes, []);
+  }, true);
+});
+
+Deno.test('roaming v3 worker delivers a settlement staged during publication without a poll', async function settlementDuringPublish() {
+  await withRoamingHttp(async function testSettlementDuringPublish(f) {
+    const id = 'WORKER_SETTLEMENT';
+    await login(f, 'edge', id);
+    await f.transfer('home');
+    await f.transfer('edge');
+    await f.transfer('home');
+    const { hj, fj, pairing, client } = f.pair;
+    const { home, edge } = f.streams;
+    const before = (await fj.heads('home', 'in', home)).applied;
+    const held = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const bootstrap = new Map((await hj.streams(nodeId, 'out')).map(
+      ({ stream }) => [stream, Promise.withResolvers<void>()],
+    ));
+    const scopedPass = Promise.withResolvers<void>();
+    const acknowledged = Promise.withResolvers<void>();
+    const failure = Promise.withResolvers<unknown>();
+    const deliveries: LinkRecord[] = [];
+    let scoped = false;
+    let publishPasses = 0;
+    const worker: ReturnType<typeof startHomeLinkWorker> = startHomeLinkWorker({
+      client: {
+        peer: client.peer,
+        hello: client.hello.bind(client),
+        notices: client.notices.bind(client),
+        pull: client.pull.bind(client),
+        ack: client.ack.bind(client),
+        async push(...args) {
+          const [stream, records] = args;
+          if (scoped) assertEquals(streamOf(stream), home);
+          const cut = await client.push(...args);
+          bootstrap.get(stream.stream)?.resolve();
+          if (!scoped) return cut;
+          if (records.length) {
+            deliveries.push(...records.map(recordOf));
+            await f.apply('home');
+          } else scopedPass.resolve();
+          return cut;
+        },
+      },
+      journal: hj,
+      limits,
+      notify: 'poll',
+      pollseconds: 3600,
+      reconnectmaxseconds: 3600,
+      verifyRoaming: (records) => f.cuts.home.verify(pairing, records),
+      apply: (stream) => f.cuts.home.apply(hj, stream, pairing, worker.wake),
+      async publishRoaming(changed) {
+        publishPasses++;
+        const published = await f.cuts.home.publish(pairing, changed);
+        if (publishPasses === 1) {
+          // The initial publication has scanned all its sources, but the
+          // worker cannot admit a second publisher until it completes.
+          held.resolve();
+          await release.promise;
+        }
+        return published;
+      },
+      acknowledged(stream) {
+        if (!scoped) return;
+        assertEquals(streamOf(stream), home);
+        acknowledged.resolve();
+      },
+      failed: failure.resolve,
+    });
+    async function waitFor(barrier: Promise<unknown>) {
+      await Promise.race([
+        barrier,
+        failure.promise.then(function propagateFailure(error) {
+          throw error;
+        }),
+      ]);
+    }
+    try {
+      await waitFor(Promise.all([
+        held.promise,
+        ...Array.from(bootstrap.values(), ({ promise }) => promise),
+      ]));
+      assert(await updateDeviceName(f.edge.tenant, 'alice', id, 'settle me'));
+      await f.receive('edge');
+      scoped = true;
+      assert(await f.cuts.home.apply(hj, edge, pairing, worker.wake));
+      await waitFor(scopedPass.promise);
+      assertEquals(publishPasses, 1);
+      assertEquals((await fj.heads('home', 'in', home)).applied, before);
+      release.resolve();
+      // Finishing the held promise and admitting the queued publisher needs
+      // only promise continuations, not another transport or timer event.
+      await nextTurn();
+      assertEquals(
+        publishPasses,
+        2,
+        'settlement wake did not retain publication',
+      );
+      await waitFor(acknowledged.promise);
+      const [settlement] = deliveries;
+      assertEquals(deliveries.length, 1);
+      assertEquals(settlement.sequence, before.sequence + 1);
+      assertEquals((await fj.heads('home', 'in', home)).applied, {
+        sequence: settlement.sequence,
+        hash: settlement.hash,
+      });
+      assertEquals((await hj.acknowledged(nodeId, home)).applied, {
+        sequence: settlement.sequence,
+        hash: settlement.hash,
+      });
+      assertEquals(
+        (await f.home.tenant.tx((tx) => tx.devices.byId(id, 'alice')))
+          ?.display_name,
+        'settle me',
+      );
+    } finally {
+      release.resolve();
+      await worker.close();
+    }
   }, true);
 });
 

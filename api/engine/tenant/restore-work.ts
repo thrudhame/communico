@@ -374,6 +374,16 @@ export async function restoredTenantWork(
         'roaming_client_receipts',
         'pairing,grant_revision,localpart,device_id,device_incarnation,endpoint,txn_id,source,payload_hash,event_id',
       ),
+      roamingRoomAdmissions: await inventoryRows(
+        db,
+        'roaming_room_admissions',
+        'pairing,grant_revision,event_id',
+      ),
+      roamingRoomQuarantine: await inventoryRows(
+        db,
+        'roaming_room_quarantine',
+        'room_id,event_id,reason',
+      ),
       operations: await inventoryRows(
         db,
         'domain_operations',
