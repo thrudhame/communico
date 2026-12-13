@@ -1,0 +1,326 @@
+// Import and authenticate only digest authority from an exact applied cut.
+// Replicated access digests never enter the issuer's refresh token tables.
+import type { Conn } from '#engine/store/db.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
+import type { DomainBinding } from '#engine/facade/domain-control.ts';
+import { nextCounter } from './accountdata.ts';
+import { deviceById } from './devices.ts';
+import type { AccessTokenRow } from './auth.ts';
+import { confirmAccessToken } from './auth.ts';
+import {
+  type AuthorityFact,
+  installSessionAuthority,
+  registryDevice,
+  retainedSessionAuthority,
+  type SessionFact,
+  tenantAuthority,
+} from './session-authority.ts';
+
+type Scope = Pick<DomainBinding, 'pairing' | 'grantRevision' | 'localpart'>;
+const scope = (s: Scope) => [s.pairing, s.grantRevision, s.localpart];
+type Mark = 'issued' | 'use' | 'seal' | 'peer-seal' | 'restore';
+
+function requireLiveExpiry(expires: number | null): void {
+  if (expires !== null && expires <= Date.now()) {
+    throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'access token expired', {
+      errcode: 'M_UNKNOWN_TOKEN',
+      error: 'access token expired',
+      soft_logout: true,
+    });
+  }
+}
+
+/** Expiry is mandatory once the issuing digest enters a roaming cut. Keep
+ * preexisting informational expiry behavior for purely local sessions. */
+export async function requireIssuedRoamingExpiry(conn: Conn, digest: string) {
+  const [row] = await conn.query(
+    `SELECT t.expires_ms FROM access_tokens t WHERE t.token=? AND t.expires_ms IS NOT NULL
+      AND EXISTS (SELECT 1 FROM roaming_access_marks m WHERE m.localpart=t.localpart
+        AND m.digest=t.token AND m.kind='issued')`,
+    [digest],
+  );
+  if (row) requireLiveExpiry(Number(row.expires_ms));
+}
+
+/** Withhold materialized replicas and issuer-held digests previously exported
+ * on a roaming cut. An archive or a repeated cut cannot lift this hold. */
+export async function withholdRestoredRoamingAccess(conn: Conn) {
+  await conn.execute(`INSERT INTO roaming_access_marks
+    SELECT pairing,grant_revision,localpart,digest,'restore' FROM roaming_access_tokens
+    WHERE true ON CONFLICT DO NOTHING`);
+  await conn.execute(`INSERT INTO roaming_access_marks
+    SELECT DISTINCT c.pairing,c.grant_revision,c.localpart,json_extract(s.value,'$.digest'),'restore'
+    FROM roaming_access_cuts c JOIN json_each(c.signed_json,'$.body.state.sessions') s
+    JOIN access_tokens t ON t.token=json_extract(s.value,'$.digest') AND t.localpart=c.localpart
+    WHERE c.bootstrap_hash IS NULL ON CONFLICT DO NOTHING`);
+  // Count distinct digests already on hold as well as newly marked ones, so
+  // restoring a second archive of the same tenant reports the same hold.
+  const [held] = await conn.query(
+    "SELECT COUNT(DISTINCT digest) AS count FROM roaming_access_marks WHERE kind='restore'",
+  );
+  return { disposition: 'withheld', heldDigests: Number(held.count) } as const;
+}
+
+export async function requireRestoredRoamingAccess(
+  conn: Conn,
+  digest: string,
+  refresh: boolean,
+) {
+  const [held] = await conn.query(
+    `SELECT 1 FROM roaming_access_marks m
+    WHERE kind='restore' AND digest=${
+      refresh ? '(SELECT access_token FROM refresh_tokens WHERE token=?)' : '?'
+    } LIMIT 1`,
+    [digest],
+  );
+  if (held) {
+    throw new MatrixError(
+      401,
+      'M_UNKNOWN_TOKEN',
+      'roaming session awaits restore reconciliation',
+      {
+        errcode: 'M_UNKNOWN_TOKEN',
+        error: 'roaming session awaits restore reconciliation',
+        soft_logout: true,
+      },
+    );
+  }
+}
+
+export type AccessPublication = {
+  wait(signal?: AbortSignal): Promise<
+    {
+      accepted: ReadonlySet<string>;
+      sealed: ReadonlySet<string>;
+      used: ReadonlySet<string>;
+    } | null
+  >;
+};
+export type PreparedRoamingAccess = {
+  reuseDevice(
+    conn: Conn,
+    localpart: string,
+    deviceId: string,
+  ): Promise<string | null>;
+  stage(conn: Conn, localpart: string): Promise<AccessPublication | null>;
+  seal(
+    conn: Conn,
+    localpart: string,
+    digest: string,
+  ): Promise<AccessPublication | null>;
+  reconcile(conn: Conn): Promise<boolean>;
+};
+export type RoamingAccessAuthority = {
+  prepare(): Promise<PreparedRoamingAccess>;
+  wake(): void;
+};
+
+export async function markRoamingAccess(
+  conn: Conn,
+  s: Scope,
+  digest: string,
+  kind: Mark,
+) {
+  return await conn.execute(
+    'INSERT INTO roaming_access_marks VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING',
+    [...scope(s), digest, kind],
+  );
+}
+
+async function marked(conn: Conn, s: Scope, digest: string, kind: Mark) {
+  const [row] = await conn.query(
+    'SELECT 1 FROM roaming_access_marks WHERE pairing=? AND grant_revision=? AND localpart=? AND digest=? AND kind=?',
+    [...scope(s), digest, kind],
+  );
+  return !!row;
+}
+
+export async function roamingAccessByHash(
+  conn: Conn,
+  digest: string,
+): Promise<(AccessTokenRow & Scope) | null> {
+  const [row] = await conn.query(
+    `SELECT t.*,d.generation FROM roaming_access_tokens t
+    JOIN tenant_authority a ON a.singleton=1 AND
+      ((a.node='home' AND t.source=a.edge_node AND t.incarnation=a.edge_incarnation) OR
+       (a.node=a.edge_node AND t.source='home' AND t.incarnation=a.home_incarnation))
+    JOIN facade_owner_activation o ON o.pairing=t.pairing
+    JOIN facade_owner_controls c ON c.pairing=o.pairing AND c.revision=o.revision
+      AND json_extract(c.signed_json,'$.body.grantRevision')=t.grant_revision
+    JOIN authority_devices d ON d.localpart=t.localpart AND d.device_id=t.device_id
+      AND d.incarnation=t.device_incarnation
+    JOIN devices v ON v.localpart=d.localpart AND v.device_id=d.device_id AND v.generation=d.generation
+    WHERE t.digest=?`,
+    [digest],
+  );
+  if (!row) return null;
+  const s = {
+    pairing: String(row.pairing),
+    grantRevision: Number(row.grant_revision),
+    localpart: String(row.localpart),
+  };
+  const expires = row.expires_ms === null ? null : Number(row.expires_ms);
+  requireLiveExpiry(expires);
+  if (await marked(conn, s, digest, 'peer-seal')) {
+    throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'refresh candidate replaced');
+  }
+  return {
+    ...s,
+    token: digest,
+    device_id: String(row.device_id),
+    generation: Number(row.generation),
+    expires_ms: expires,
+  };
+}
+
+export async function confirmRoamingAccess(
+  conn: Conn,
+  digest: string,
+  requireWrite?: () => void,
+) {
+  const imported = await roamingAccessByHash(conn, digest);
+  if (!imported || await marked(conn, imported, digest, 'use')) return false;
+  requireWrite?.();
+  return await markRoamingAccess(conn, imported, digest, 'use') > 0;
+}
+
+export async function applyRoamingAccess(
+  conn: Conn,
+  view: DomainBinding,
+  state: {
+    authority: { facts: AuthorityFact[]; uses: string[]; seals: string[] };
+    devices: { id: string; incarnation: string; name: string | null }[];
+    sessions: {
+      digest: string;
+      device: string;
+      incarnation: string;
+      expires: number | null;
+      barriers: string[];
+    }[];
+  },
+) {
+  const { localpart, source, incarnation } = view;
+  const sessions: SessionFact[] = state.sessions.map((s) => ({
+    hash: s.digest,
+    node: source,
+    incarnation,
+    localpart,
+    deviceId: s.device,
+    deviceIncarnation: s.incarnation,
+    barriers: s.barriers,
+    refresh: false,
+    accessHash: null,
+    nextHash: null,
+    revision: 1,
+  }));
+  await installSessionAuthority(
+    conn,
+    localpart,
+    {
+      facts: state.authority.facts,
+      sessions,
+    },
+    undefined,
+    [],
+    true,
+  );
+  for (const offer of state.devices) {
+    const registered = await registryDevice(conn, localpart, offer.id);
+    if (
+      registered?.id !== offer.incarnation || registered.node !== source ||
+      registered.incarnation !== incarnation
+    ) continue;
+    const [deleted] = await conn.query(
+      "SELECT 1 FROM authority_facts WHERE localpart=? AND ((kind='delete' AND json_extract(payload,'$.target')=?) OR kind='deactivate') LIMIT 1",
+      [localpart, offer.incarnation],
+    );
+    if (deleted || await deviceById(conn, offer.id, localpart)) continue;
+    const generation = await nextCounter(conn, 'device_generation');
+    await conn.execute(
+      'INSERT INTO devices(device_id,localpart,generation,display_name) VALUES(?,?,?,?)',
+      [offer.id, localpart, generation, offer.name],
+    );
+    await conn.execute(
+      'INSERT INTO authority_devices VALUES(?,?,?,?) ON CONFLICT(localpart,device_id) DO UPDATE SET incarnation=excluded.incarnation,generation=excluded.generation',
+      [localpart, offer.id, offer.incarnation, generation],
+    );
+  }
+  for (const s of state.sessions) {
+    const values = [
+      s.digest,
+      ...scope(view),
+      source,
+      incarnation,
+      s.device,
+      s.incarnation,
+      s.expires,
+    ];
+    const [previous] = await conn.query(
+      'SELECT * FROM roaming_access_tokens WHERE digest=?',
+      [s.digest],
+    );
+    if (!previous) {
+      await conn.execute(
+        'INSERT INTO roaming_access_tokens VALUES(?,?,?,?,?,?,?,?,?)',
+        values,
+      );
+    } else if (
+      [
+        previous.digest,
+        previous.pairing,
+        previous.grant_revision,
+        previous.localpart,
+        previous.source,
+        previous.incarnation,
+        previous.device_id,
+        previous.device_incarnation,
+        previous.expires_ms,
+      ].some((value, i) => value !== values[i])
+    ) {
+      throw new MatrixError(
+        409,
+        'M_CONFLICT',
+        'roaming access binding changed',
+      );
+    }
+  }
+  const identity = await tenantAuthority(conn);
+  for (const d of state.authority.uses) {
+    const [issued] = await conn.query(
+      'SELECT 1 FROM session_authority WHERE hash=? AND localpart=? AND node=? AND incarnation=? AND refresh=0',
+      [d, localpart, identity?.node ?? '', identity?.incarnation ?? ''],
+    );
+    if (!issued) continue;
+    await confirmAccessToken(conn, d);
+  }
+  const sealed: string[] = [];
+  const used: string[] = [];
+  for (const d of state.authority.seals) {
+    const [bound] = await conn.query(
+      'SELECT 1 FROM roaming_access_tokens WHERE digest=? AND pairing=? AND grant_revision=? AND localpart=? AND source=? AND incarnation=?',
+      [d, ...scope(view), source, incarnation],
+    );
+    if (!bound) continue;
+    if (await marked(conn, view, d, 'use')) {
+      used.push(d);
+      continue;
+    }
+    await markRoamingAccess(conn, view, d, 'peer-seal');
+    sealed.push(d);
+  }
+  // Attest what this receiver can actually authenticate in this same
+  // transaction. Applying a cut is not itself acceptance of its candidates.
+  const accepted: string[] = [];
+  for (const { digest } of state.sessions) {
+    try {
+      await requireRestoredRoamingAccess(conn, digest, false);
+      if (
+        await retainedSessionAuthority(conn, digest, false) &&
+        await roamingAccessByHash(conn, digest)
+      ) accepted.push(digest);
+    } catch (error) {
+      if (!(error instanceof MatrixError) || error.status !== 401) throw error;
+    }
+  }
+  return { accepted, sealed, used };
+}

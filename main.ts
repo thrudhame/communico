@@ -148,7 +148,10 @@ if (config().server.role === 'facade') {
     console.log('federation: disabled');
   }
 
-  const matrix = await pathfinder({ roots: ['api/endpoints/matrix/'] });
+  const matrix = await pathfinder({
+    roots: ['api/endpoints/matrix/'],
+    app: { sessionIngress: app },
+  });
 
   servers.push(
     Deno.serve(

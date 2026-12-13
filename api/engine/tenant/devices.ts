@@ -18,6 +18,7 @@ import { cancelToDeviceTargets } from './todevice-routing.ts';
 import { publicDeviceMetadata } from './device-operations.ts';
 import {
   assertDeviceOwner,
+  ownsDeviceRow,
   recordDeviceCreation,
   recordDeviceDeletion,
   recordRevocation,
@@ -222,7 +223,10 @@ export async function deleteDevice(
       [localpart, deviceId],
     );
   }
-  if (device !== null) {
+  if (
+    device !== null &&
+    await ownsDeviceRow(conn, localpart, deviceId, device.generation)
+  ) {
     await appendDeviceChange(conn, {
       localpart,
       deviceId,

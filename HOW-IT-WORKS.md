@@ -1491,6 +1491,14 @@ consumption or completed transfer evidence in a pending-only report. No payload,
 credential, signing key or dispatch/ACK secret is included. Reading this inventory
 neither applies a record nor advances a cut or grants execution authority.
 
+Tenant sanitation reports `roamingAccess: { disposition: "withheld",
+heldDigests }`: a count of held digests, not a list of credentials. Materialized
+peer access and locally issued access recorded in archived roaming cuts stay on
+hold. Refresh tokens for held access stay on hold on their issuer. Retained cuts
+and their receipts remain available as evidence; repeating a cut does not lift
+the hold. An eligible account can establish a new session by authenticating
+again, and peer access requires application of the new signed cut.
+
 The internal store snapshot owner retains physical file incarnations, opens and
 normalizes inactive/over-cache sources and acquires checkpoint retention outside
 common admission and the pool metadata queue. The common fence drains only native

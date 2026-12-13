@@ -51,6 +51,7 @@ export async function insertAccessToken(
   localpart: string,
   deviceId: string | null,
   expiresMs: number | null,
+  reusedIncarnation?: string,
 ): Promise<void> {
   const device = deviceId === null
     ? null
@@ -62,7 +63,7 @@ export async function insertAccessToken(
     'INSERT INTO access_tokens (token, localpart, device_id, generation, expires_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT (token) DO NOTHING',
     [hash, localpart, deviceId, device?.generation ?? null, expiresMs],
   );
-  await recordSession(conn, hash, localpart, deviceId);
+  await recordSession(conn, hash, localpart, deviceId, null, reusedIncarnation);
 }
 
 export type AccessTokenRow = {
@@ -176,7 +177,20 @@ export async function insertRefreshToken(
     'INSERT INTO refresh_tokens (token, localpart, device_id, generation, access_token) VALUES (?, ?, ?, ?, ?)',
     [hash, localpart, deviceId, access.generation, accessHash],
   );
-  await recordSession(conn, hash, localpart, deviceId, accessHash);
+  const [binding] = await conn.query(
+    'SELECT device_incarnation FROM session_authority WHERE hash=? AND refresh=0',
+    [accessHash],
+  );
+  await recordSession(
+    conn,
+    hash,
+    localpart,
+    deviceId,
+    accessHash,
+    typeof binding?.device_incarnation === 'string'
+      ? binding.device_incarnation
+      : undefined,
+  );
 }
 
 export type RefreshTokenRow = {
@@ -306,11 +320,42 @@ export async function issueToken(
 ): Promise<string> {
   const token = crypto.randomUUID();
   const hash = await hashToken(token);
-  await tenant.tx(async (tx) => {
+  const publication = await tenant.tx(async (tx) => {
     await tx.devices.upsert(deviceId, localpart, null);
     await tx.tokens.insert(hash, localpart, deviceId, expiresMs ?? null);
+    return await tx.roaming.stage(localpart);
   });
+  if (publication) await finishAccessPublication(tenant, hash, publication);
   return token;
+}
+
+/** Do not confirm first use merely because a login/refresh reply is ready. */
+export async function finishAccessPublication(
+  tenant: Tenant,
+  hash: string,
+  publication: import('./roaming-access.ts').AccessPublication,
+  signal?: AbortSignal,
+) {
+  const result = await publication.wait(signal);
+  if (result && !result.accepted.has(hash)) {
+    throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'session refused by peer');
+  }
+  await tenant.tx(async (tx) => {
+    await tx.ingress.check({ kind: 'session', hash, refresh: false });
+    const row = await tx.tokens.byHash(hash);
+    const device = row?.device_id === null || !row
+      ? null
+      : await tx.devices.byId(row.device_id, row.localpart);
+    if (
+      !row || (row.device_id !== null && device?.generation !== row.generation)
+    ) {
+      throw new MatrixError(
+        401,
+        'M_UNKNOWN_TOKEN',
+        'session authority revoked',
+      );
+    }
+  });
 }
 
 /** The token's owner, or null when unknown. */
@@ -324,7 +369,8 @@ export async function lookupToken(
       clock.settled = undefined;
       clock.required = false;
       await tx.ingress.check({ kind: 'session', hash, refresh: false, clock });
-      const row = await tx.tokens.byHash(hash);
+      const row = await tx.tokens.byHash(hash) ??
+        await tx.tokens.roamingByHash(hash);
       if (row === null) return null;
       if (row.device_id !== null) {
         const device = await tx.devices.byId(row.device_id, row.localpart);
@@ -332,7 +378,7 @@ export async function lookupToken(
           return null;
         }
       }
-      await tx.refresh.confirmAccess(hash, function requireRevocation() {
+      await tx.refresh.confirmAccess(hash, function requireAuthorityWrite() {
         clock.required = true;
       });
       return {
@@ -368,15 +414,55 @@ export async function issueRefreshToken(
 export async function consumeRefreshToken(
   tenant: Tenant,
   refreshToken: string,
+  signal?: AbortSignal,
 ): Promise<
   { accessToken: string; refreshToken: string; expiresInMs: number }
 > {
   const hash = await hashToken(refreshToken);
-  return await tenant.tx(async (tx) => {
+  const pending = await tenant.tx(async (tx) => {
+    await tx.ingress.check({ kind: 'session', hash, refresh: true });
+    const row = await tx.refresh.byHash(hash);
+    if (!row?.next_token) return null;
+    const publication = await tx.roaming.seal(row.localpart, row.access_token);
+    return publication ? { candidate: row.access_token, publication } : null;
+  });
+  const receipt = await pending?.publication.wait(signal);
+  const rotated = await tenant.tx(async (tx) => {
     await tx.ingress.check({ kind: 'session', hash, refresh: true });
     const row = await tx.refresh.byHash(hash);
     if (row === null) {
       throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'unknown refresh token');
+    }
+    if (pending) {
+      if (
+        row.access_token === pending.candidate &&
+        receipt?.used.has(pending.candidate)
+      ) {
+        // Commit confirmation before returning the terminal HTTP outcome.
+        // The reverse first-use cut can arrive later and is idempotent.
+        await tx.refresh.confirmAccess(pending.candidate);
+        return null;
+      }
+      if (
+        row.access_token !== pending.candidate ||
+        !receipt?.sealed.has(pending.candidate)
+      ) {
+        throw new MatrixError(
+          503,
+          'M_UNAVAILABLE',
+          'peer use of refresh candidate is unresolved',
+        );
+      }
+    }
+    if (
+      row.next_token !== null && !pending &&
+      await tx.roaming.stage(row.localpart)
+    ) {
+      throw new MatrixError(
+        503,
+        'M_UNAVAILABLE',
+        'refresh candidate changed before replacement',
+      );
     }
     if (row.device_id !== null) {
       const device = await tx.devices.byId(row.device_id, row.localpart);
@@ -397,6 +483,10 @@ export async function consumeRefreshToken(
       row.localpart,
       row.device_id,
       Date.now() + REFRESH_LIFETIME_MS,
+      row.device_id === null
+        ? undefined
+        : await tx.roaming.reuseDevice(row.localpart, row.device_id) ??
+          undefined,
     );
     const newRefresh = crypto.randomUUID();
     const refreshHash = await hashToken(newRefresh);
@@ -410,11 +500,23 @@ export async function consumeRefreshToken(
     await tx.pushers.moveToken(row.access_token, accessHash);
     await tx.tokens.delete(row.access_token);
     return {
-      accessToken,
-      refreshToken: newRefresh,
-      expiresInMs: REFRESH_LIFETIME_MS,
+      accessHash,
+      publication: await tx.roaming.stage(row.localpart),
+      response: {
+        accessToken,
+        refreshToken: newRefresh,
+        expiresInMs: REFRESH_LIFETIME_MS,
+      },
     };
   });
+  if (!rotated) {
+    throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'unknown refresh token');
+  }
+  const { response, accessHash, publication } = rotated;
+  if (publication) {
+    await finishAccessPublication(tenant, accessHash, publication, signal);
+  }
+  return response;
 }
 
 /** Log one token out: its pushers die with it, and logging out removes
@@ -425,7 +527,8 @@ export async function revokeToken(tenant: Tenant, token: string) {
   const hash = await hashToken(token);
   await tenant.tx(async (tx) => {
     await tx.ingress.check({ kind: 'session', hash, refresh: false });
-    const row = await tx.tokens.byHash(hash);
+    const row = await tx.tokens.byHash(hash) ??
+      await tx.tokens.roamingByHash(hash);
     const deviceId = row === null ? null : row.device_id;
     await tx.pushers.deleteForToken(hash);
     await tx.refresh.deleteForAccessToken(hash);

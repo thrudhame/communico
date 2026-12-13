@@ -17,7 +17,11 @@ import {
   RETAINED_MEDIA_SQL,
 } from '#engine/tenant/media.ts';
 import { recordPusherChange } from '#engine/tenant/pushers.ts';
-import { OWNER_CONTROL_SQL, ROAMING_CUT_SQL } from '#engine/facade/schema.ts';
+import {
+  OWNER_CONTROL_SQL,
+  ROAMING_ACCESS_SQL,
+  ROAMING_CUT_SQL,
+} from '#engine/facade/schema.ts';
 import {
   ACCOUNT_AUTH_PUBLICATION_SQL,
   ACCOUNT_AUTH_SQL,
@@ -358,7 +362,7 @@ async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const tenantSchema: SchemaProvider = {
-  version: 60,
+  version: 61,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -416,8 +420,10 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(FALLBACK_CONFIRMATION_SQL);
     await db.exec(ROAMING_CUT_SQL);
     await db.exec(DEVICE_WIRE_RANGE_SQL);
+    await db.exec(ROAMING_ACCESS_SQL);
   },
   migrations: {
+    60: (conn) => conn.exec(ROAMING_ACCESS_SQL),
     59: (conn) => conn.exec(TENANT_DEFERRED_RESULTS_SQL),
     58: (conn) => conn.exec(TO_DEVICE_RETAINED_ROUTES_SQL),
     57: (conn) => conn.exec(RETAINED_DEVICE_WIRE_SQL),
