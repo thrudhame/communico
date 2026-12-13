@@ -22,6 +22,7 @@ import { createRoom } from '#engine/room/create.ts';
 import { openRoom } from '#engine/room/index.ts';
 import { exportRoomReplica, RoomReplicas } from '#engine/facade/replication.ts';
 import { exportReplicaRoom, importReplicaRoom } from '#engine/room/replica.ts';
+import { quarantinedRoomOpening } from '#engine/room/replica-import.ts';
 import { acceptLocal, sendLocal } from '#engine/room/ingest.ts';
 import { setRoomHooks } from '#engine/room/hooks.ts';
 import {
@@ -387,6 +388,131 @@ for (const source of sides) {
     }, true);
   });
 }
+
+Deno.test('quarantined opening receipt names only retained evidence from the record', function quarantinedOpeningEvidence() {
+  assertEquals(
+    quarantinedRoomOpening(
+      ['b', 'c', 'a'],
+      new Map([
+        ['d', 'concurrent'],
+        ['b', 'quarantined-dependency'],
+        ['a', 'post-block'],
+      ]),
+    ),
+    {
+      disposition: 'quarantined',
+      evidence: [
+        { eventId: 'a', reason: 'post-block' },
+        { eventId: 'b', reason: 'quarantined-dependency' },
+      ],
+    },
+  );
+});
+
+Deno.test('reverse replica settles an entirely quarantined opening and its suffix', async function quarantinedOpening() {
+  setRoomHooks({ project, register: registerRoom, enroll: () => {} });
+  await withRoamingHttp(async function testQuarantinedOpening(f) {
+    const id = 'BLOCKED_OPENING';
+    const token = await login(f, 'home', id);
+    const self = f.home.tenant.serverName;
+    const fixture = await sharedRoom(f);
+    const { pair, edge, home } = f;
+    const author = {
+      device: await deviceIdentity(edge.tenant, 'alice', id),
+      session: await hashToken(token),
+    };
+    await f.disconnect();
+    await deleteDevices(home.tenant, 'alice', [id]);
+    const signer = edge.tenant.signer(author);
+    const { roomId } = await createRoom(
+      edge.store,
+      { creator: fixture.user },
+      signer,
+    );
+    const room = await openRoom(edge.store, roomId);
+    const first = await exportRoomReplica(
+      edge.store,
+      room,
+      self,
+      'home',
+      pair.pairing,
+    );
+    assert(first);
+    await sendLocal(room, {
+      type: 'm.room.message',
+      sender: fixture.user,
+      content: { msgtype: 'm.text', body: 'after the withheld opening' },
+    }, signer);
+    const second = await exportRoomReplica(
+      edge.store,
+      room,
+      self,
+      'home',
+      pair.pairing,
+    );
+    assert(second);
+    await f.reconnect();
+    const peer = await pair.connect();
+    const page = await peer.pull(first, 0);
+    await pair.hj.receive(nodeId, page.records);
+    const replicas = new RoomReplicas(home.store, pair.hp, self, fixture.keys);
+    const db = await home.store.tenant(self);
+    const results: unknown[] = [];
+    for (const record of [first, second]) {
+      assertEquals(await pair.hj.next(nodeId, record), record);
+      assert(await replicas.apply(pair.hj, record, pair.pairing));
+      const cut = { sequence: record.sequence, hash: record.hash };
+      const result = await pair.hj.result(nodeId, 'in', record, cut);
+      const { manifest } = record.payload as {
+        manifest: Awaited<ReturnType<typeof exportReplicaRoom>>;
+      };
+      const evidence = await db.query(
+        'SELECT event_id,reason,pdu_json FROM roaming_room_quarantine WHERE room_id=? ORDER BY event_id',
+        [roomId],
+      );
+      assertEquals(result, {
+        result: {
+          roomId,
+          cut: manifest.cut,
+          disposition: 'quarantined',
+          evidence: evidence.filter(({ event_id }) =>
+            manifest.events.some((pdu) => pdu.event_id === event_id)
+          )
+            .map(function evidenceReference({ event_id, reason }) {
+              return { eventId: event_id, reason };
+            }),
+        },
+      });
+      results.push(result);
+      assert(evidence.length > 0);
+      for (const pdu of manifest.events) {
+        const saved = evidence.find(({ event_id }) =>
+          event_id === pdu.event_id
+        );
+        assertEquals(saved?.pdu_json, canonicalJson(pdu));
+      }
+      assertEquals((await pair.hj.heads(nodeId, 'in', record)).applied, cut);
+      const scope = (await replicas.scopes(pair.pairing)).find(({ scope }) =>
+        scope === record.stream
+      );
+      assertEquals(scope, {
+        scope: record.stream,
+        cut: manifest.cut,
+        ready: false,
+        pending: null,
+      });
+      assert(!(await home.store.rooms()).includes(roomId));
+    }
+    await pair.hj.receive(nodeId, page.records);
+    assertEquals(await replicas.apply(pair.hj, first, pair.pairing), false);
+    for (const [index, record] of [first, second].entries()) {
+      assertEquals(
+        await pair.hj.result(nodeId, 'in', record, record),
+        results[index],
+      );
+    }
+  }, true);
+});
 
 for (const race of [false, true]) {
   Deno.test(`roaming account block retains a concurrent original PDU (${race ? 'commit race' : 'partition'})`, async () => {

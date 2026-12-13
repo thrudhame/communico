@@ -530,7 +530,9 @@ export class RoomReplicas {
             }
             : undefined,
         });
-        return outcome && 'result' in outcome ? outcome : undefined;
+        return outcome && ('result' in outcome || 'disposition' in outcome)
+          ? outcome
+          : undefined;
       },
     });
   }
@@ -702,7 +704,7 @@ export class RoomReplicas {
           503,
         );
       }
-      return { omitted: new Set<string>(), admit: scopeAdmit };
+      return { omitted: new Map<string, string>(), admit: scopeAdmit };
     }
     const fence = Object.keys(admissions).length
       ? roomAuthorityFence(tenant.path)
@@ -740,11 +742,13 @@ export class RoomReplicas {
     }
     return await tenant.tx(async (conn) => {
       conn.admit(admit);
-      const known = new Set(
+      const known = new Map(
         (await conn.query(
-          'SELECT event_id FROM roaming_room_quarantine WHERE room_id=?',
+          'SELECT event_id,reason FROM roaming_room_quarantine WHERE room_id=?',
           [manifest.roomId],
-        )).map(({ event_id }) => String(event_id)),
+        )).map(function retainedReason({ event_id, reason }) {
+          return [String(event_id), String(reason)] as const;
+        }),
       );
       const withheld = new Map<string, string>();
       const eligible = new Map<string, AppliedAdmission>();
@@ -820,7 +824,7 @@ export class RoomReplicas {
           prior,
         );
         if (reason) {
-          known.add(id);
+          known.set(id, reason);
           withheld.set(id, reason);
         } else if (!prior && authority) {
           eligible.set(id, {
@@ -858,7 +862,7 @@ export class RoomReplicas {
                 : []),
             ].some((parent) => parent != null && known.has(parent))
           ) {
-            known.add(id);
+            known.set(id, 'quarantined-dependency');
             withheld.set(id, 'quarantined-dependency');
             changed = true;
           }

@@ -9,6 +9,7 @@ import {
   type RoomReplicaTerminal,
 } from '#engine/room/replica-applications.ts';
 import { withRoomLock } from '#engine/room/lock.ts';
+import type { QuarantinedRoomOpening } from '#engine/room/replica-import.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { changedColumns } from '#engine/store/changed.ts';
 import {
@@ -64,7 +65,12 @@ type RoomScope =
     applyOwner(
       admission: CurrentAdmission,
       attempt: RoomReplicaAttempt,
-    ): Promise<RoomReplicaTerminal | { refusal: ReplayResult } | undefined>;
+    ): Promise<
+      | RoomReplicaTerminal
+      | QuarantinedRoomOpening
+      | { refusal: ReplayResult }
+      | undefined
+    >;
     projectOwner(receipt: RoomReplicaReceipt): Promise<void>;
   };
 
@@ -543,6 +549,7 @@ async function writeRoomStageResult(
   options: RoomScope,
   identity: RoomStage,
   result: unknown,
+  quarantine?: QuarantinedRoomOpening,
 ) {
   const encoded = canonicalJson(identity);
   const stage = new StagedRecord(
@@ -557,29 +564,34 @@ async function writeRoomStageResult(
     stage,
     undefined,
     async function finishCommittedRoom(conn) {
-      const ready = identity.after === null
+      const ready = quarantine
+        ? false
+        : identity.after === null
         ? null
         : await roomStageReady(conn, options, identity);
       await clearRoomStage(conn, identity, encoded, ready);
       return identity.after === null
         ? result
-        : { roomId: identity.roomId, cut: identity.cut };
+        : { roomId: identity.roomId, cut: identity.cut, ...quarantine };
     },
   );
 }
 
-async function settleRoomRefusal(
+async function settleUnprojectedRoomStage(
   options: RoomScope,
   identity: RoomStage,
   attempt: RoomReplicaAttempt,
-  refusal: ReplayResult,
+  outcome: { refusal: ReplayResult } | QuarantinedRoomOpening,
 ): Promise<boolean> {
   const settled = await withRoomLock(
     options.roomId,
     async function preferNativeRoomResult() {
       if (await attempt.readTerminal?.()) return false;
       const { receipt } = await options.readOwner(attempt);
-      return receipt ?? await writeRoomStageResult(options, identity, refusal);
+      return receipt ??
+        await ('refusal' in outcome
+          ? writeRoomStageResult(options, identity, outcome.refusal)
+          : writeRoomStageResult(options, identity, undefined, outcome));
     },
   );
   if (typeof settled === 'boolean') return settled;
@@ -693,12 +705,12 @@ export async function applyExactRoomScope(
       readTerminal,
     });
     const outcome = await options.applyOwner(prepared.admission, attempt);
-    if (outcome && 'refusal' in outcome) {
-      return await settleRoomRefusal(
+    if (outcome && !('result' in outcome)) {
+      return await settleUnprojectedRoomStage(
         options,
         identity,
         attempt,
-        outcome.refusal,
+        outcome,
       );
     }
     if (outcome) return false;
