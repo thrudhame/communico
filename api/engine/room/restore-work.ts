@@ -226,6 +226,11 @@ export async function restoredRoomWork(db: CapturedQuery, position: number) {
     'replica_application_phases',
     'stage,ordinal,generation,phase',
   );
+  const roamingRoomApplied = await inventoryRows(
+    db,
+    'roaming_room_applied',
+    'event,home_incarnation,home_sequence',
+  );
   return {
     position,
     head: Number(head),
@@ -233,6 +238,7 @@ export async function restoredRoomWork(db: CapturedQuery, position: number) {
     deliveries,
     replicaApplications,
     replicaApplicationPhases,
+    roamingRoomApplied,
     completion: {
       generation: String(completion.generation),
       legacyThrough: Number(completion.legacy_through),

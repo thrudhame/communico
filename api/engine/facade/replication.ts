@@ -1,7 +1,11 @@
 // Room-first semantic export and recoverable cross-file application. Journal
 // bytes pin the bootstrap/closure before its source watermark can advance.
 import type { KeyResolver } from '#engine/room/deps.ts';
-import { openRoom, type Room } from '#engine/room/index.ts';
+import {
+  type AppliedAdmission,
+  openRoom,
+  type Room,
+} from '#engine/room/index.ts';
 import {
   exportReplicaRoom,
   importReplicaRoom,
@@ -16,14 +20,23 @@ import {
 } from '#engine/backup/home-archive.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { createHash } from 'node:crypto';
-import { domainOf } from '#engine/ids.ts';
+import { domainOf, localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Pdu } from '#engine/pdu.ts';
+import { contentHashOf } from '#engine/signing-primitives.js';
 import {
   importPublicKeyFromRaw,
   matrixBase64,
 } from '#engine/signing-primitives.js';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
+import {
+  facadeRoomAuthor,
+  roomAdmissionOf,
+  roomBlockReason,
+} from '#engine/tenant/roaming-room-admission.ts';
+import { roomAuthorityFence } from '#engine/tenant/roaming-room-fence.ts';
+import { tenantAuthority } from '#engine/tenant/session-authority.ts';
+import { type CommitCheck, commitCheck } from '#engine/store/commit.ts';
 import { onProjected } from '#engine/server/project.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import { notifyExportChange } from './export-wakes.ts';
@@ -206,6 +219,17 @@ function manifestOf(raw: unknown): ReplicaRoom {
   return value as unknown as ReplicaRoom;
 }
 
+// Room-only replication does not provision a tenant. That absence means
+// there is no selected roaming authority here, not that room export failed.
+async function roomAdmissionTenant(store: Store, self: string) {
+  try {
+    return await store.tenant(self);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+    return null;
+  }
+}
+
 export async function exportRoomReplica(
   store: Store,
   room: Room,
@@ -264,6 +288,24 @@ export async function exportRoomReplica(
       wireVersion === 2,
     );
     if (prior && manifest.cut === after) return null;
+    const admissions: Record<string, unknown> = Object.create(null);
+    if (reverse) {
+      const tenant = await roomAdmissionTenant(store, self);
+      await tenant?.tx(async (conn) => {
+        for (const event of manifest.events) {
+          if (domainOf(event.sender) !== self) continue;
+          const [held] = await conn.query(
+            'SELECT proof_json FROM roaming_room_admissions WHERE pairing=? AND grant_revision=? AND event_id=?',
+            [pairing, grant.body.revision, String(event.event_id)],
+          );
+          if (held) {
+            admissions[String(event.event_id)] = JSON.parse(
+              String(held.proof_json),
+            );
+          }
+        }
+      });
+    }
     const result = await db.tx(async (conn) => {
       const [currentBinding] = await conn.query(
         'SELECT state,revision,grant_json FROM facade_pairings WHERE id=? AND side=?',
@@ -294,7 +336,11 @@ export async function exportRoomReplica(
         operationId: wireVersion === 1
           ? `room:${pairing}:${room.id}:${manifest.cut}`
           : `room:${pairing}:${source}:${room.id}:${manifest.cut}`,
-        payload: { kind: 'room-replica', manifest },
+        payload: {
+          kind: 'room-replica',
+          manifest,
+          ...(Object.keys(admissions).length ? { admissions } : {}),
+        },
       });
       await conn.execute(
         'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
@@ -462,8 +508,13 @@ export class RoomReplicas {
       throw new LinkError('LINK_BAD_RECORD', 'unknown room operation', 400);
     }
     const manifest = manifestOf(payload.manifest);
+    const admissions = payload.admissions === undefined
+      ? {}
+      : object(payload.admissions);
     const scope = 'room:' + manifest.roomId;
     const { store, keys, self } = this;
+    const quarantine = this.quarantine.bind(this);
+    const grant = connection?.grant;
     return await applyExactRoomScope({
       db: await this.store.server(),
       pairings: this.pairings,
@@ -538,8 +589,21 @@ export class RoomReplicas {
           home: !connection,
           admit: admission.nativeCheck,
           attempt,
+          quarantine: grant
+            ? function quarantineRoomEvents(events) {
+              return quarantine(
+                grant,
+                manifest,
+                events,
+                admissions,
+                admission.nativeCheck,
+              );
+            }
+            : undefined,
         });
-        return outcome && 'result' in outcome ? outcome : undefined;
+        return outcome && ('result' in outcome || 'disposition' in outcome)
+          ? outcome
+          : undefined;
       },
     });
   }
@@ -731,6 +795,209 @@ export class RoomReplicas {
           throw error;
         }
       },
+    });
+  }
+
+  private async quarantine(
+    grant: Grant,
+    manifest: ReplicaRoom,
+    events: readonly Pdu[],
+    admissions: Record<string, unknown>,
+    scopeAdmit: CommitCheck,
+  ) {
+    const { context, incarnation } = grant.body.transcript.body;
+    const facade = grant.body.transcript.body.key;
+    const tenant = await roomAdmissionTenant(this.store, this.self);
+    if (!tenant) {
+      if (Object.keys(admissions).length) {
+        throw new LinkError(
+          'LINK_UNAVAILABLE',
+          'room admission awaits tenant authority',
+          503,
+        );
+      }
+      return { omitted: new Map<string, string>(), admit: scopeAdmit };
+    }
+    const fence = Object.keys(admissions).length
+      ? roomAuthorityFence(tenant.path)
+      : null;
+    const admit = fence
+      ? commitCheck(
+        () => {
+          scopeAdmit();
+          fence();
+        },
+        scopeAdmit,
+        fence,
+      )
+      : scopeAdmit;
+    const ids = new Set(events.map((pdu) => String(pdu.event_id)));
+    if (Object.keys(admissions).some((id) => !ids.has(id))) {
+      throw new LinkError(
+        'LINK_BAD_RECORD',
+        'room admission has no original event',
+        400,
+      );
+    }
+    const applied = new Map<string, AppliedAdmission>();
+    if (
+      Object.keys(admissions).length &&
+      (await this.store.rooms()).includes(manifest.roomId)
+    ) {
+      const room = await openRoom(this.store, manifest.roomId);
+      await room.tx(async (tx) => {
+        for (const id of Object.keys(admissions)) {
+          const receipt = await tx.events.appliedAdmission(id);
+          if (receipt) applied.set(id, receipt);
+        }
+      });
+    }
+    return await tenant.tx(async (conn) => {
+      conn.admit(admit);
+      const known = new Map(
+        (await conn.query(
+          'SELECT event_id,reason FROM roaming_room_quarantine WHERE room_id=?',
+          [manifest.roomId],
+        )).map(function retainedReason({ event_id, reason }) {
+          return [String(event_id), String(reason)] as const;
+        }),
+      );
+      const withheld = new Map<string, string>();
+      const eligible = new Map<string, AppliedAdmission>();
+      const authority = Object.keys(admissions).length
+        ? await tenantAuthority(conn)
+        : null;
+      const [head] = authority
+        ? await conn.query(
+          'SELECT value FROM counters WHERE name=?',
+          ['authority:home:' + authority.homeIncarnation],
+        )
+        : [];
+      for (const pdu of events) {
+        const id = String(pdu.event_id);
+        if (known.has(id)) continue;
+        const supplied = Object.hasOwn(admissions, id);
+        const facadeAuthored = domainOf(pdu.sender) === this.self &&
+          await facadeRoomAuthor(
+            pdu,
+            this.self,
+            context.home,
+            facade,
+            () => Promise.resolve(manifest.roomVersion),
+          );
+        if (supplied && !facadeAuthored) {
+          throw new LinkError(
+            'LINK_BAD_RECORD',
+            'room admission does not name facade event',
+            400,
+          );
+        }
+        if (!supplied) {
+          if (
+            facadeAuthored && (await conn.query(
+              `SELECT 1 FROM roaming_device_cuts
+            WHERE pairing=? AND grant_revision=? AND localpart=? AND source='home'
+            AND sequence=1`,
+              [context.id, grant.body.revision, localpartOf(pdu.sender)],
+            )).length
+          ) {
+            throw new LinkError(
+              'LINK_UNAVAILABLE',
+              'room admission evidence missing',
+              503,
+            );
+          }
+          continue;
+        }
+        const original = roomAdmissionOf(admissions[id]);
+        const { event_id: _derived, ...hashed } = pdu;
+        if (await contentHashOf(hashed) !== pdu.hashes?.sha256) {
+          throw new LinkError(
+            'LINK_BAD_RECORD',
+            'room admission original content is invalid',
+            400,
+          );
+        }
+        const proof = canonicalJson(original);
+        const prior = applied.get(id);
+        if (prior && prior.proof !== proof) {
+          throw new LinkError('LINK_DIVERGED', 'room admission changed', 409);
+        }
+        const reason = await roomBlockReason(
+          conn,
+          {
+            pairing: context.id,
+            grantRevision: grant.body.revision,
+            localpart: localpartOf(pdu.sender),
+            source: context.node,
+            incarnation,
+          },
+          original,
+          prior,
+        );
+        if (reason) {
+          known.set(id, reason);
+          withheld.set(id, reason);
+        } else if (!prior && authority) {
+          eligible.set(id, {
+            proof,
+            homeIncarnation: authority.homeIncarnation,
+            homeSequence: Number(head?.value ?? 0),
+          });
+        }
+      }
+      const boundary = new Map(
+        manifest.boundaries.map((entry) => [entry.eventId, entry]),
+      );
+      const openings = new Map(
+        manifest.stays.map((
+          { opening },
+        ) => [opening.eventId, opening.createId]),
+      );
+      const steps = new Map(manifest.steps.map((step) => [step.eventId, step]));
+      let changed: boolean;
+      do {
+        changed = false;
+        for (const pdu of events) {
+          const id = String(pdu.event_id);
+          const before = boundary.get(id);
+          const step = steps.get(id);
+          if (
+            !known.has(id) && !applied.has(id) && [
+              ...(pdu.prev_events ?? []),
+              ...(pdu.auth_events ?? []),
+              ...(before?.state ?? []),
+              ...(before?.authChain ?? []),
+              ...(before?.base ? [before.base] : []),
+              ...(step
+                ? [step.stay, openings.get(step.stay), step.anchor]
+                : []),
+            ].some((parent) => parent != null && known.has(parent))
+          ) {
+            known.set(id, 'quarantined-dependency');
+            withheld.set(id, 'quarantined-dependency');
+            changed = true;
+          }
+        }
+      } while (changed);
+      for (const pdu of events) {
+        const id = String(pdu.event_id), reason = withheld.get(id);
+        if (reason) {
+          await conn.execute(
+            'INSERT INTO roaming_room_quarantine VALUES(?,?,?,?,?)',
+            [
+              manifest.roomId,
+              id,
+              reason,
+              canonicalJson(pdu),
+              Object.hasOwn(admissions, id)
+                ? canonicalJson(admissions[id])
+                : null,
+            ],
+          );
+        }
+      }
+      return { omitted: known, admit, appliedAdmissions: eligible };
     });
   }
 }

@@ -16,6 +16,7 @@ import {
 import { deactivateUserRows } from '#engine/tenant/users.ts';
 import type { ErasureCut } from '#engine/room/state.ts';
 import { authUnavailable } from '#engine/tenant/account-auth.ts';
+import { orderRoomAuthorityBlock } from './roaming-room-fence.ts';
 import {
   requireIssuedRoamingExpiry,
   requireRestoredRoamingAccess,
@@ -215,10 +216,8 @@ async function append(
 ): Promise<AuthorityFact | null> {
   const identity = await tenantAuthority(conn);
   if (!identity) return null;
-  const seq = await nextCounter(
-    conn,
-    'authority:' + identity.node + ':' + identity.incarnation,
-  );
+  if (content.kind !== 'device') orderRoomAuthorityBlock(conn);
+  const seq = await nextAuthorityPosition(conn, identity);
   const fact: AuthorityFact = {
     id: canonicalJson([identity.node, identity.incarnation, seq]),
     node: identity.node,
@@ -237,6 +236,13 @@ async function append(
     canonicalJson(fact),
   ]);
   return fact;
+}
+
+export function nextAuthorityPosition(conn: Conn, identity: AuthorityIdentity) {
+  return nextCounter(
+    conn,
+    'authority:' + identity.node + ':' + identity.incarnation,
+  );
 }
 
 export async function registryDevice(
@@ -946,6 +952,7 @@ export async function installSessionAuthority(
       continue;
     }
     changed = true;
+    if (fact.kind !== 'device') orderRoomAuthorityBlock(conn);
     publicChanged ||= fact.kind === 'device' ||
       (fact.kind === 'delete' &&
         !await historicalCreation(conn, fact.target!)) ||

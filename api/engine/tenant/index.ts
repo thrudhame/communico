@@ -11,6 +11,8 @@ import type { Conn } from '#engine/store/db.ts';
 import { syncStreamHeads } from '#engine/tenant/streams.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import type { Pdu } from '#engine/pdu.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
+import { duplicateClientTransactions } from './roaming-devices.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import * as accountdata from '#engine/tenant/accountdata.ts';
 import * as auth from '#engine/tenant/auth.ts';
@@ -26,6 +28,7 @@ import type {
   SessionAttempt,
 } from '#engine/tenant/ingress.ts';
 import {
+  ownsDeviceRow,
   recordLogoutBarrier,
   requireSessionAuthority,
 } from '#engine/tenant/session-authority.ts';
@@ -137,7 +140,9 @@ export type Tenant = {
   // The public key, standard base64 unpadded.
   readonly publicB64: string;
   // The real event signer (stage 3b) from the tenant key.
-  signer(): Signer;
+  signer(author?: import('./roaming-room-admission.ts').RoomAuthor): Signer;
+  requireTransactionCut?(device: devices.DeviceIdentity): Promise<void>;
+  roamingDuplicateTransactions?(pairing: string): Promise<number>;
   writeFederationCert(
     certPath: string,
     keyPath: string,
@@ -515,7 +520,30 @@ function bind(
     },
     e2ee: {
       upload: (device: devices.DeviceIdentity, input: e2ee.Upload) =>
-        mutation(() => e2ee.uploadKeys(conn, device, input)),
+        mutation(async () => {
+          if (
+            input.device !== null &&
+            await roaming?.editDevice?.(conn, device, {
+              keys: JSON.parse(input.device),
+            })
+          ) {
+            if (input.otks.length || input.fallbacks.length) {
+              return await e2ee.uploadKeys(conn, device, {
+                ...input,
+                device: null,
+              });
+            }
+            return await ownsDeviceRow(
+                conn,
+                device.localpart,
+                device.deviceId,
+                device.generation,
+              )
+              ? (await e2ee.keyStatus(conn, device)).counts
+              : {};
+          }
+          return await e2ee.uploadKeys(conn, device, input);
+        }),
       query: (
         localpart: string,
         ids: string[],
@@ -650,8 +678,24 @@ function bind(
         displayName?: string,
       ) => {
         await authorize({ kind: 'device', localpart, deviceId });
+        const row = displayName !== undefined && roaming?.editDevice
+          ? await devices.deviceById(conn, deviceId, localpart)
+          : null;
         return await mutation(
-          () => devices.renameDevice(conn, deviceId, localpart, displayName),
+          async () =>
+            row &&
+              await roaming?.editDevice?.(conn, {
+                deviceId,
+                localpart,
+                generation: row.generation,
+              }, { name: displayName! })
+              ? true
+              : await devices.renameDevice(
+                conn,
+                deviceId,
+                localpart,
+                displayName,
+              ),
         );
       },
       delete: (deviceId: string, localpart: string) =>
@@ -1176,6 +1220,25 @@ function bind(
       ) => completion.retireCompletion(conn, device, captured),
     },
     txns: {
+      admitRoomEvent: (
+        author: import('./roaming-room-admission.ts').RoomAuthor,
+        eventId: string,
+      ) => roaming?.admitRoomEvent?.(conn, author, eventId),
+      portable: (
+        device: devices.DeviceIdentity,
+        endpoint: txns.TransactionEndpoint,
+        txnId: string,
+        payloadHash: string,
+        peerOnly?: boolean,
+      ) =>
+        roaming?.transactionResult?.(
+          conn,
+          device,
+          txns.endpointKey(endpoint),
+          txnId,
+          payloadHash,
+          peerOnly,
+        ),
       submission: (
         deviceId: devices.DeviceIdentity,
         endpoint: txns.TransactionEndpoint,
@@ -1186,7 +1249,35 @@ function bind(
         endpoint: txns.TransactionEndpoint,
         txnId: string,
         pdu: Pdu,
-      ) => txns.prepareSubmission(conn, deviceId, endpoint, txnId, pdu),
+        session?: string,
+        payloadHash?: string,
+      ) =>
+        (async () => {
+          const submission = await txns.prepareSubmission(
+            conn,
+            deviceId,
+            endpoint,
+            txnId,
+            pdu,
+          );
+          if (submission.pdu && session !== undefined) {
+            await roaming?.admitRoomEvent?.(
+              conn,
+              { device: deviceId, session },
+              submission.eventId,
+            );
+          }
+          if (submission.pdu && payloadHash) {
+            await roaming?.retainTransaction?.(conn, deviceId, {
+              endpoint: txns.endpointKey(endpoint),
+              txnId,
+              payloadHash,
+              eventId: submission.eventId,
+              status: 'prepared',
+            });
+          }
+          return submission;
+        })(),
       finish: (
         deviceId: devices.DeviceIdentity,
         endpoint: txns.TransactionEndpoint,
@@ -1194,16 +1285,28 @@ function bind(
         eventId: string,
         accepted: boolean,
         target?: CompletionTarget,
+        payloadHash?: string,
       ) =>
-        txns.finishSubmission(
-          conn,
-          deviceId,
-          endpoint,
-          txnId,
-          eventId,
-          accepted,
-          target,
-        ),
+        (async () => {
+          await txns.finishSubmission(
+            conn,
+            deviceId,
+            endpoint,
+            txnId,
+            eventId,
+            accepted,
+            target,
+          );
+          if (payloadHash) {
+            await roaming?.retainTransaction?.(conn, deviceId, {
+              endpoint: txns.endpointKey(endpoint),
+              txnId,
+              payloadHash,
+              eventId,
+              status: accepted ? 'accepted' : 'rejected',
+            });
+          }
+        })(),
       forEvent: (
         deviceId: devices.DeviceIdentity,
         roomId: string,
@@ -1393,7 +1496,9 @@ export async function openTenant(
       roaming,
       publishRoamingAuthority,
     ));
-    const roamingChanged = conn.writes > 0 && await roaming?.reconcile(conn);
+    const roamingChanged = conn.writes > 0
+      ? await roaming?.reconcile(conn)
+      : undefined;
     const projectionRevision = projectionChanged
       ? await recordTenantProjection(conn)
       : 0;
@@ -1421,18 +1526,35 @@ export async function openTenant(
     );
   }
 
-  return {
+  const tenant: Tenant = {
     ingress: options.ingress,
     commitReplicaApplication,
+    requireTransactionCut: options.roaming?.requireTransactionCut,
+    roamingDuplicateTransactions: (pairing) =>
+      db.tx((conn) => duplicateClientTransactions(conn, pairing)),
     serverName,
     nativeName: String(row.native_name),
     keyId: 'ed25519:' + String(row.key_id),
     publicB64: String(row.pubkey_b64),
     writeFederationCert: (certPath, keyPath) =>
       writeCertificate(privateKey, String(row.native_name), certPath, keyPath),
-    signer: () => ({
+    signer: (author) => ({
       serverName,
       keyId: 'ed25519:' + String(row.key_id),
+      recordRoomAdmission: author && options.roaming
+        ? async (pdu) => {
+          if (pdu.sender !== '@' + author.device.localpart + ':' + serverName) {
+            throw new MatrixError(
+              403,
+              'M_FORBIDDEN',
+              'room admission sender mismatch',
+            );
+          }
+          await tenant.tx(async (tx) =>
+            await tx.txns.admitRoomEvent(author, String(pdu.event_id))
+          );
+        }
+        : undefined,
       sign: async (canonical: string) => {
         const signature = await crypto.subtle.sign(
           { name: 'Ed25519' },
@@ -1452,7 +1574,7 @@ export async function openTenant(
           (conn) => runTenantAttempt(conn, ingress, fn, roaming),
           transaction,
         );
-      if (roamingChanged) options.roaming?.wake();
+      if (roamingChanged?.length) options.roaming?.wake(roamingChanged);
       await tenantChangesCommitted(
         store,
         serverName,
@@ -1462,4 +1584,5 @@ export async function openTenant(
       return result;
     },
   };
+  return tenant;
 }

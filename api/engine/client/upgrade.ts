@@ -47,6 +47,7 @@ export async function upgradeRoom(
   userId: string,
   requestedVersion: unknown,
   requestedCreators?: unknown,
+  author?: RoomAuthor,
 ) {
   const { version: newVersion, spec } = creationVersion(
     requestedVersion,
@@ -238,7 +239,7 @@ export async function upgradeRoom(
                 state_key: r.stateKey,
                 content: r.content,
               })),
-            }, app.tenant.signer());
+            }, app.tenant.signer(author));
           retained = await retainRoomUpgrade(app.server, {
             oldRoom: oldRoomId,
             user: userId,
@@ -269,6 +270,7 @@ export async function upgradeRoom(
               canonicalJson(current) === canonicalJson(content)
               ? null
               : content,
+          author,
         );
       };
       if (retained.phase === 0) {
@@ -330,6 +332,7 @@ export async function upgradeRoom(
               };
             }
           },
+          author,
         );
         await withRoomLock(oldRoomId, async () => {
           const current = (await upgradeState(room)).find((r) =>
@@ -383,6 +386,7 @@ export async function upgradeRoom(
               }
               return null;
             },
+            author,
           );
         } catch (e) {
           // Synapse treats only authorization refusal as optional lockdown.
@@ -427,3 +431,4 @@ async function upgradeState(room: Room) {
     return state;
   });
 }
+import type { RoomAuthor } from '#engine/tenant/roaming-room-admission.ts';

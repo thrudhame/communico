@@ -8,12 +8,13 @@ import type {
   LocalSubmission,
   PreparedSubmission,
 } from '#engine/room/ingest.ts';
-import { canonicalJson } from '#engine/canonical.ts';
+import { assertCanonicalNumbers, canonicalJson } from '#engine/canonical.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import { deviceById } from '#engine/tenant/devices.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { CompletionTarget } from '#engine/room/completion.ts';
 import { finishCompletion } from './completion.ts';
+import { createHash } from 'node:crypto';
 
 export async function deviceIdentity(
   tenant: TenantRead,
@@ -46,12 +47,35 @@ export type TransactionEndpoint =
   | { kind: 'send'; roomId: string; eventType: string }
   | { kind: 'redact'; roomId: string; eventId: string };
 
-function endpointKey(endpoint: TransactionEndpoint): string {
+export function endpointKey(endpoint: TransactionEndpoint): string {
   return JSON.stringify([
     endpoint.kind,
     endpoint.roomId,
     endpoint.kind === 'send' ? endpoint.eventType : endpoint.eventId,
   ]);
+}
+
+export function transactionPayload(content: Record<string, unknown>): string {
+  assertCanonicalNumbers(content);
+  return createHash('sha256').update(canonicalJson(content)).digest('hex');
+}
+
+export async function replayTransaction(
+  tenant: Tenant,
+  device: DeviceIdentity | null,
+  endpoint: TransactionEndpoint,
+  txnId: string,
+  payload: string,
+) {
+  if (!device) return null;
+  const inspect = () =>
+    tenant.tx(async (tx) =>
+      await tx.txns.portable(device, endpoint, txnId, payload) ?? null
+    );
+  const local = await inspect();
+  if (local !== null || !tenant.requireTransactionCut) return local;
+  await tenant.requireTransactionCut(device);
+  return await inspect();
 }
 
 // --- conn-level rows (bound on TenantTx) -----------------------------------
@@ -240,6 +264,8 @@ export function transactionSubmission(
   device: DeviceIdentity | null,
   endpoint: TransactionEndpoint,
   txnId: string,
+  payloadHash?: string,
+  session?: string,
 ): LocalSubmission | undefined {
   if (device === null) return undefined;
   return {
@@ -248,11 +274,41 @@ export function transactionSubmission(
     prepare: (pdu, admit) =>
       tenant.tx((tx) => {
         if (admit) tx.admit(admit);
-        return tx.txns.prepare(device, endpoint, txnId, pdu);
+        return tx.txns.prepare(
+          device,
+          endpoint,
+          txnId,
+          pdu,
+          session,
+          payloadHash,
+        );
       }),
+    confirm: payloadHash && tenant.requireTransactionCut
+      ? async ({ eventId }) => {
+        await tenant.requireTransactionCut!(device);
+        const other = await tenant.tx(async (tx) =>
+          await tx.txns.portable(device, endpoint, txnId, payloadHash, true)
+        );
+        if (other != null && other !== eventId) {
+          throw new MatrixError(
+            503,
+            'M_UNAVAILABLE',
+            'original transaction is available on retry',
+          );
+        }
+      }
+      : undefined,
     finish: (eventId, accepted, target) =>
       tenant.tx((tx) =>
-        tx.txns.finish(device, endpoint, txnId, eventId, accepted, target)
+        tx.txns.finish(
+          device,
+          endpoint,
+          txnId,
+          eventId,
+          accepted,
+          target,
+          payloadHash,
+        )
       ),
   };
 }

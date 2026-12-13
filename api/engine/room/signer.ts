@@ -11,6 +11,7 @@ export interface Signer {
   // Sign the canonical bytes of the (redacted) event; returns the base64
   // signature.
   sign(canonical: string): Promise<string>;
+  recordRoomAdmission?(pdu: import('#engine/pdu.ts').Pdu): Promise<void>;
   // A guarded request signer captures its byte-only event permit before a room
   // transaction. Prepared permits and standalone signers have no preparation.
   prepare?(): Promise<Signer>;
@@ -18,4 +19,18 @@ export interface Signer {
 
 export async function prepareSigner(signer: Signer): Promise<Signer> {
   return signer.prepare ? await signer.prepare() : signer;
+}
+
+export function withRoomAdmission(
+  signer: Signer,
+  recordRoomAdmission: Signer['recordRoomAdmission'],
+): Signer {
+  if (!recordRoomAdmission) return signer;
+  return {
+    ...signer,
+    recordRoomAdmission,
+    prepare: signer.prepare &&
+      (async () =>
+        withRoomAdmission(await prepareSigner(signer), recordRoomAdmission)),
+  };
 }

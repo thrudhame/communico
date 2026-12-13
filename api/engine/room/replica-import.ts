@@ -17,7 +17,7 @@ import {
   eventDeliveryDestinations,
   ingestInTx,
 } from './ingest.ts';
-import { openRoom, type RoomTx } from './index.ts';
+import { openRoom, type RoomAdmissionOptions, type RoomTx } from './index.ts';
 import type {
   LocalPduDelivery,
   RetainedPduDelivery,
@@ -37,7 +37,6 @@ import {
 import type { ReplicaRoom } from './replica-export.ts';
 import { stageSnapshotEvidence } from './snapshot-install.ts';
 import { verifySnapshot } from './snapshot.ts';
-import type { CommitCheck } from '#engine/store/commit.ts';
 import { prepareReceiptPack, type Verified, verify } from './verify.ts';
 import {
   prepareEventSignatures,
@@ -48,15 +47,35 @@ function unavailable(message: string): never {
   throw new MatrixError(503, 'M_UNAVAILABLE', message);
 }
 
+export type QuarantinedRoomOpening = {
+  disposition: 'quarantined';
+  evidence: readonly { eventId: string; reason: string }[];
+};
+
+export function quarantinedRoomOpening(
+  eventIds: Iterable<string>,
+  omitted: ReadonlyMap<string, string>,
+): QuarantinedRoomOpening {
+  const evidence: QuarantinedRoomOpening['evidence'][number][] = [];
+  for (const eventId of [...eventIds].sort()) {
+    const reason = omitted.get(eventId);
+    if (reason) evidence.push({ eventId, reason });
+  }
+  return { disposition: 'quarantined', evidence };
+}
+
 type RoomReplicaInput = {
   self: string;
   keys: KeyResolver;
   signal?: AbortSignal;
   signatureUnion?: boolean;
   home?: boolean;
-  admit?: CommitCheck;
   attempt?: RoomReplicaAttempt;
-};
+  /** Filter terminal dispositions before genesis, snapshot evidence and history. */
+  quarantine?(events: readonly Pdu[]): Promise<
+    RoomAdmissionOptions & { omitted: ReadonlyMap<string, string> }
+  >;
+} & RoomAdmissionOptions;
 
 export class RetainedRoomDropped extends Error {
   constructor() {
@@ -90,18 +109,22 @@ export function importReplicaRoom(
 export function importReplicaRoom(
   store: Store,
   manifest: ReplicaRoom,
-  input: RoomReplicaInput & { attempt?: undefined },
+  input: RoomReplicaInput & { attempt?: undefined; quarantine?: undefined },
 ): Promise<CompletionCut | undefined>;
 export function importReplicaRoom(
   store: Store,
   manifest: ReplicaRoom,
   input: RoomReplicaInput,
-): Promise<CompletionCut | RoomReplicaTerminal | undefined>;
+): Promise<
+  CompletionCut | RoomReplicaTerminal | QuarantinedRoomOpening | undefined
+>;
 export async function importReplicaRoom(
   store: Store,
   manifest: ReplicaRoom | RetainedRoomInput,
   input: RoomReplicaInput,
-): Promise<CompletionCut | RoomReplicaTerminal | undefined> {
+): Promise<
+  CompletionCut | RoomReplicaTerminal | QuarantinedRoomOpening | undefined
+> {
   try {
     if ('retiredKey' in manifest) {
       await importRetainedRoom(store, manifest, input);
@@ -392,7 +415,7 @@ async function importRoomManifest(
   store: Store,
   manifest: ReplicaRoom,
   input: RoomReplicaInput,
-): Promise<CompletionCut | undefined> {
+): Promise<CompletionCut | QuarantinedRoomOpening | undefined> {
   if (manifest.version !== 1) {
     throw new MatrixError(400, 'M_BAD_JSON', 'replica manifest version');
   }
@@ -401,15 +424,17 @@ async function importRoomManifest(
     (await readRoomReplicaApplication(store, manifest.roomId, input.attempt))
       .receipt
   ) return;
-  const roomHandle = () =>
-    openRoom(store, manifest.roomId, { admit: input.admit });
+  const roomHandle = () => openRoom(store, manifest.roomId, input);
   function phase(name: string): ReplicaPhase | undefined {
     return input.attempt ? { attempt: input.attempt, name } : undefined;
   }
   function commit(operation: () => Promise<void>) {
     return withRoomReplicaCommit(manifest.roomId, input.attempt, operation);
   }
-  if (manifest.after > 0) await roomHandle();
+  // Only ordinary suffixes require a previously installed room. Quarantine
+  // can advance the source cut without one; let ensure install the first
+  // eligible opening and record its phase in the same transaction.
+  if (manifest.after > 0 && !input.quarantine) await roomHandle();
   const residents = new Map(Object.entries(manifest.residents));
   const pack = new Map<string, Pdu>();
   const signatures = new Map<string, SignatureEvidence>();
@@ -449,6 +474,37 @@ async function importRoomManifest(
     }
     if (evidence) signatures.set(verified.eventId, evidence);
     pack.set(verified.eventId, verified.pdu);
+  }
+  if (input.quarantine) {
+    const { omitted, ...admission } = await input.quarantine(
+      receipts.map(({ raw }) => raw),
+    );
+    input = { ...input, ...admission };
+    if (omitted.size) {
+      const available = (id: string) => !omitted.has(id);
+      const stays = manifest.stays.filter(({ opening }) =>
+        available(opening.createId) && available(opening.eventId)
+      );
+      if (manifest.stays.length && !stays.length) {
+        return quarantinedRoomOpening(pack.keys(), omitted);
+      }
+      const kept = new Set(stays.map(({ opening }) => opening.eventId));
+      manifest = {
+        ...manifest,
+        stays,
+        steps: manifest.steps.filter((step) =>
+          kept.has(step.stay) && available(step.eventId)
+        ),
+        boundaries: manifest.boundaries.filter(({ eventId }) =>
+          available(eventId)
+        ),
+      };
+      for (const id of omitted.keys()) {
+        pack.delete(id);
+        signatures.delete(id);
+        residents.delete(id);
+      }
+    }
   }
   const event = (id: string): Pdu =>
     pack.get(id) ?? unavailable('replica event is unavailable');

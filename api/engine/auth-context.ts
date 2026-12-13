@@ -6,7 +6,8 @@ import type { Context, PathfinderRequest } from '@pathfinder/pathfinder';
 import type {} from '#root/api/types.d.ts';
 import { theApp } from '#engine/app.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { lookupToken, type TokenInfo } from '#engine/tenant/auth.ts';
+import { hashToken, lookupToken, type TokenInfo } from '#engine/tenant/auth.ts';
+import type { RoomAuthor } from '#engine/tenant/roaming-room-admission.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import { roomCompletion } from '#engine/client/completion.ts';
 import { sessionIngress } from '#engine/client/session-ingress.ts';
@@ -27,6 +28,16 @@ export function authenticatedDevice(context: Context): DeviceIdentity | null {
     deviceId,
     generation,
   };
+}
+
+export async function authenticatedRoomAuthor(
+  context: Context,
+): Promise<RoomAuthor | undefined> {
+  const device = authenticatedDevice(context);
+  const token = context.state.token;
+  if (device && typeof token === 'string') {
+    return { device, session: await hashToken(token) };
+  }
 }
 
 function accessToken(request: PathfinderRequest): string {

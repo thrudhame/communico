@@ -11,9 +11,11 @@ export default async function (
   const body = joinContent(await parseJson(request));
   const res = await join(roomId, context.state.user as string, body, {
     signal: request._raw.signal,
+    author: await authenticatedRoomAuthor(context),
     via: roomId.includes(':')
       ? [domainOf(roomId)].filter((s) => s !== serverName())
       : [],
   });
   return { room_id: res.roomId };
 }
+import { authenticatedRoomAuthor } from '#engine/auth-context.ts';

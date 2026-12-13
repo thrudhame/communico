@@ -52,9 +52,10 @@ export type RoamingHttp = Parameters<Parameters<typeof withRoamingHttp>[0]>[0];
 
 export async function withRoamingHttp(
   test: (fixture: Awaited<ReturnType<typeof compose>>) => Promise<void>,
+  devices?: true,
 ) {
   await withPair(async (pair) => {
-    const fixture = await compose(pair);
+    const fixture = await compose(pair, devices);
     try {
       await test(fixture);
     } finally {
@@ -63,9 +64,16 @@ export async function withRoamingHttp(
   });
 }
 
-async function compose(f: Parameters<Parameters<typeof withPair>[0]>[0]) {
+async function compose(
+  f: Parameters<Parameters<typeof withPair>[0]>[0],
+  devices?: true,
+) {
   await f.selectAccount(password);
-  const selection = { pairing: f.pairing, selected: new Set(['alice']) };
+  const selection = {
+    pairing: f.pairing,
+    selected: new Set(['alice']),
+    devices,
+  };
   const cuts = {
     home: new RoamingCuts(f.home, f.tenant, f.hp, undefined, selection),
     edge: new RoamingCuts(
@@ -76,7 +84,7 @@ async function compose(f: Parameters<Parameters<typeof withPair>[0]>[0]) {
       selection,
     ),
   };
-  const stream = `roaming:v2:${f.revision}:@alice:${server}`;
+  const stream = `roaming:v${devices ? 3 : 2}:${f.revision}:@alice:${server}`;
   const forward = { source: 'home', incarnation: f.pairing, stream };
   const reverse = { source: nodeId, incarnation: f.node.incarnation, stream };
   const health = new AuthLinkHealth({ notify: 'sse', pollseconds: 30 });
@@ -93,6 +101,7 @@ async function compose(f: Parameters<Parameters<typeof withPair>[0]>[0]) {
     home: { count: 0, next: Promise.withResolvers<void>() },
     edge: { count: 0, next: Promise.withResolvers<void>() },
   };
+  const wakes: { side: Side; streams?: readonly typeof forward[] }[] = [];
   await client.hello();
 
   const receive = async (side: Side) => {
@@ -179,7 +188,17 @@ async function compose(f: Parameters<Parameters<typeof withPair>[0]>[0]) {
           : connection.signal.aborted
           ? 'disconnected'
           : 'connected',
-      wake: () => {},
+      wake: function traceRoamingWake(streams?: readonly typeof forward[]) {
+        wakes.push({ side, streams });
+      },
+      peerReceiptHead: async (stream, received) => {
+        const source = other(side);
+        await cuts[source].publish(f.pairing);
+        return side === 'home'
+          ? (await client.pull(stream, received.sequence)).head
+          : (await f.hj.page(nodeId, 'out', stream, received.sequence, limits))
+            .head;
+      },
     });
     const hold = (publication: AccessPublication | null) =>
       publication && ({
@@ -230,6 +249,9 @@ async function compose(f: Parameters<Parameters<typeof withPair>[0]>[0]) {
     apply,
     ack,
     transfer,
+    cuts,
+    wakes,
+    streams: { home: forward, edge: reverse },
     async disconnect() {
       await f.cut();
       connection.abort();
@@ -247,6 +269,7 @@ async function compose(f: Parameters<Parameters<typeof withPair>[0]>[0]) {
     },
     home,
     edge,
+    pair: f,
     close: async () => {
       for (const side of sides) readiness[side].close();
       connection.abort();

@@ -4,6 +4,7 @@
 // schema provider (R14).
 import type { Store } from '#engine/store/index.ts';
 import type { ErasureCut } from '#engine/room/state.ts';
+import type { Pdu } from '#engine/pdu.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
 import type { CapturedOwner } from '#engine/store/inspect.ts';
@@ -20,13 +21,15 @@ import * as remoteBatches from '#engine/room/remote-batches.ts';
 import * as membershipReceipts from '#engine/room/membership-receipts.ts';
 import * as joinObservations from '#engine/room/join-observations.ts';
 import * as creationReceipt from '#engine/room/creation-receipt.ts';
-import type { LocalJoinObservation } from '#engine/room/hooks.ts';
+import {
+  eventAuthority,
+  type LocalJoinObservation,
+} from '#engine/room/hooks.ts';
 import * as completion from '#engine/room/completion.ts';
 import { replicaApplications } from './replica-applications.ts';
 import type { RemoteOutcome } from '#engine/room/remote.ts';
 import { orderKeys } from '#engine/room/topology.ts';
 import { provesStay, recordStayStart } from './stay-proof.ts';
-import type { Pdu } from '#engine/pdu.ts';
 
 export { roomSchema };
 export { formatCursor, parseCursor } from '#engine/room/segments.ts';
@@ -46,7 +49,31 @@ function bind(
   edges: EdgeOverlay,
   groups: state.StateGroups,
   rows: events.EventReads,
+  appliedAdmissions?: RoomAdmissionOptions['appliedAdmissions'],
+  authority?: ReturnType<typeof eventAuthority>,
 ) {
+  const checked = new Set<string>();
+  const check = async (id: string, pdu: Pdu) => {
+    if (!authority || checked.has(id) || appliedAdmissions?.has(id)) return;
+    if (
+      !(await conn.query('SELECT 1 FROM roaming_room_applied WHERE event=?', [
+        id,
+      ])).length
+    ) {
+      await authority(pdu, async () => {
+        if (pdu.type === 'm.room.create') {
+          return String(pdu.content?.room_version);
+        }
+        const [create] = await conn.query(
+          "SELECT pdu FROM events WHERE type='m.room.create' AND state_key='' LIMIT 1",
+        );
+        return String(
+          create && JSON.parse(String(create.pdu)).content?.room_version,
+        );
+      });
+    }
+    checked.add(id);
+  };
   return {
     stayProof: {
       record: (stay: number, event: string, boundary: 'genesis' | 'join') =>
@@ -126,8 +153,11 @@ function bind(
     events: {
       insert: async (
         id: string,
-        pdu: string | import('#engine/pdu.ts').Pdu,
+        pdu: string | Pdu,
       ) => {
+        if (authority) {
+          await check(id, typeof pdu === 'string' ? JSON.parse(pdu) : pdu);
+        }
         await events.insertEvent(conn, id, pdu, edges);
         await waits.readyFor(conn, id);
       },
@@ -159,7 +189,25 @@ function bind(
       ) => events.ancestors(conn, seeds, stopAt, limit, edges),
       getStatus: (event: string) => events.getStatus(conn, event),
       setStatus: async (event: string, status: events.Status) => {
+        if (
+          authority && status.grounding === 'grounded' && !checked.has(event)
+        ) {
+          const row = await rows.get(event);
+          if (row) await check(event, JSON.parse(row.pdu));
+        }
         await events.setStatus(conn, event, status);
+        const receipt = appliedAdmissions?.get(event);
+        if (receipt && status.grounding === 'grounded') {
+          await conn.execute(
+            'INSERT INTO roaming_room_applied VALUES(?,?,?,?) ON CONFLICT(event) DO NOTHING',
+            [
+              event,
+              receipt.proof,
+              receipt.homeIncarnation,
+              receipt.homeSequence,
+            ],
+          );
+        }
         await waits.readyFor(conn, event);
         // Whichever path grounds a retained local join completes its exact
         // admission context in that same transaction; it is idempotent.
@@ -168,6 +216,21 @@ function bind(
         }
       },
       statuses: (ids: readonly string[]) => events.statuses(conn, ids),
+      appliedAdmission: async (
+        id: string,
+      ): Promise<AppliedAdmission | null> => {
+        const [row] = await conn.query(
+          'SELECT proof,home_incarnation,home_sequence FROM roaming_room_applied WHERE event=?',
+          [id],
+        );
+        return row
+          ? {
+            proof: String(row.proof),
+            homeIncarnation: String(row.home_incarnation),
+            homeSequence: Number(row.home_sequence),
+          }
+          : null;
+      },
       missingCandidates: (
         latest: readonly string[],
         earliest: readonly string[],
@@ -323,6 +386,17 @@ function bind(
 
 export type RoomTx = ReturnType<typeof bind>;
 
+export type AppliedAdmission = {
+  proof: string;
+  homeIncarnation: string;
+  homeSequence: number;
+};
+
+export type RoomAdmissionOptions = {
+  admit?: CommitCheck;
+  appliedAdmissions?: ReadonlyMap<string, AppliedAdmission>;
+};
+
 export type RoomRead = {
   readonly id: string;
   readonly store: {
@@ -360,14 +434,16 @@ export function initializeRoom<T>(
   roomId: string,
   fn: (tx: RoomTx) => Promise<T>,
   admit?: CommitCheck,
+  appliedAdmissions?: RoomAdmissionOptions['appliedAdmissions'],
 ): Promise<T> {
   admit?.();
   return roomTransaction(
     store,
     roomId,
     fn,
-    (body) => store.initializeRoom(roomId, (db) => db.tx(body)),
-    admit,
+    (body) => store.initializeRoom(roomId, (db) => db.tx(body), admit),
+    { admit, appliedAdmissions },
+    eventAuthority(store),
   );
 }
 
@@ -378,16 +454,25 @@ async function roomTransaction<T>(
   roomId: string,
   fn: (tx: RoomTx) => Promise<T>,
   run: <R>(body: (conn: Conn) => Promise<R>) => Promise<R>,
-  admit?: CommitCheck,
+  options: RoomAdmissionOptions = {},
+  authority?: ReturnType<typeof eventAuthority>,
 ): Promise<T> {
   const cutoff = roomEdges.cutoff();
   const { result, resolutions, edges } = await run(async (conn) => {
     const edges = roomEdges.attempt(store, roomId, cutoff);
     const groups = new state.StateGroups(conn);
     const rows = new events.EventReads(conn, edges);
-    const tx = bind(conn, roomId, edges, groups, rows);
+    const tx = bind(
+      conn,
+      roomId,
+      edges,
+      groups,
+      rows,
+      options.appliedAdmissions,
+      authority,
+    );
     try {
-      if (admit) conn.admit(admit);
+      if (options.admit) conn.admit(options.admit);
       const result = await fn(tx);
       return { result, resolutions: tx.diagnostics.resolutions, edges };
     } finally {
@@ -405,7 +490,7 @@ async function roomTransaction<T>(
 export async function openRoom(
   store: Store,
   roomId: string,
-  options: { create?: boolean; admit?: CommitCheck } = {},
+  options: RoomAdmissionOptions & { create?: boolean } = {},
 ): Promise<Room> {
   options.admit?.();
   const db: Database = await store.room(roomId, options);
@@ -413,6 +498,13 @@ export async function openRoom(
     id: roomId,
     store,
     tx: (fn) =>
-      roomTransaction(store, roomId, fn, (body) => db.tx(body), options.admit),
+      roomTransaction(
+        store,
+        roomId,
+        fn,
+        (body) => db.tx(body),
+        options,
+        eventAuthority(store),
+      ),
   };
 }

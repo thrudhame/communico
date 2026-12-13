@@ -9,7 +9,7 @@ import { inspectSnapshot } from '#engine/store/inspect.ts';
 import { describePayload } from '#engine/backup/manifest.ts';
 import { enqueueEdu, freezeBatch } from '#engine/server/delivery.ts';
 
-Deno.test('restore work inventory: every delayed command, pending/frozen federation and push work are disclosed from immutable captured files without executing work', async () => {
+Deno.test('restore work inventory: delayed, federation, push and roaming evidence are disclosed without executing work', async function capturedWorkInventory() {
   const root = await Deno.makeTempDir({ prefix: 'restore-work-' });
   const settings = {
     dir: join(root, 'live'),
@@ -67,8 +67,43 @@ Deno.test('restore work inventory: every delayed command, pending/frozen federat
         10,
         '{"kind":"restore_reset","device_id":"","deleted":true}',
       ]);
+      await tx.execute('INSERT INTO roaming_room_admissions VALUES(?,?,?,?)', [
+        'pairing',
+        4,
+        '$event',
+        '{"private":"admission proof"}',
+      ]);
+      await tx.execute(
+        'INSERT INTO roaming_room_quarantine VALUES(?,?,?,?,?)',
+        [
+          '!room:test',
+          '$held',
+          'concurrent',
+          '{"private":"original PDU"}',
+          '{"private":"quarantine proof"}',
+        ],
+      );
     });
     const room = await store.room('!room:test', { create: true });
+    await room.tx(async function retainAppliedRoomEvidence(tx) {
+      await tx.execute(
+        'INSERT INTO events(id,pdu,type,sender,depth,origin_ts) VALUES(?,?,?,?,?,?)',
+        [
+          '$event',
+          '{}',
+          'm.room.message',
+          '@alice:restore.test',
+          1,
+          1,
+        ],
+      );
+      await tx.execute('INSERT INTO roaming_room_applied VALUES(?,?,?,?)', [
+        '$event',
+        '{"private":"applied proof"}',
+        'home-store',
+        5,
+      ]);
+    });
     await room.execute(
       'INSERT INTO changes(pos,kind,event,data) VALUES(?,?,?,?)',
       [1, 'delivery', '$event', '{"destinations":["peer.test"]}'],
@@ -167,6 +202,23 @@ Deno.test('restore work inventory: every delayed command, pending/frozen federat
           tenant.id === 'restore.test'
         )!;
         assert(restored, 'restored tenant is missing from the work report');
+        const roaming: Record<string, unknown> = restored.facade;
+        assertEquals(roaming.roamingRoomAdmissions, [{
+          pairing: 'pairing',
+          grant_revision: 4,
+          event_id: '$event',
+        }]);
+        assertEquals(roaming.roamingRoomQuarantine, [{
+          room_id: '!room:test',
+          event_id: '$held',
+          reason: 'concurrent',
+        }]);
+        const restoredRoom: Record<string, unknown> = result.rooms[0];
+        assertEquals(restoredRoom.roamingRoomApplied, [{
+          event: '$event',
+          home_incarnation: 'home-store',
+          home_sequence: 5,
+        }]);
         assertEquals(restored.delayed.length, 260);
         assertEquals(
           restored.delayed.filter((r) => r.overdue === 1).length,

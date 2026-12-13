@@ -168,20 +168,30 @@ const HASH_REDACTION_SQL =
   'ALTER TABLE events ADD COLUMN hash_redacted INTEGER NOT NULL DEFAULT 0;';
 
 const HOME_PDU_SQL = 'ALTER TABLE event_signatures ADD COLUMN home_pdu TEXT';
+const ROAMING_APPLIED_SQL = `
+CREATE TABLE roaming_room_applied(
+  event TEXT PRIMARY KEY NOT NULL REFERENCES events(id),
+  proof TEXT NOT NULL,
+  home_incarnation TEXT NOT NULL,
+  home_sequence INTEGER NOT NULL
+);
+`;
 
 export const roomSchema: SchemaProvider = {
-  version: 16,
+  version: 17,
   apply: async (db) => {
     await db.exec(
       ROOM_SCHEMA_SQL + TOPOLOGY_SQL + CHANGE_INDEX_SQL + PUBLICATION_KEYS_SQL +
         ANNOTATION_INDEX_SQL + REMOTE_BATCHES_SQL + WAIT_READY_SQL +
         EVENT_SIGNATURES_SQL + HASH_REDACTION_SQL + HOME_PDU_SQL + ';' +
         MEMBERSHIP_RECEIPTS_SQL + JOIN_OBSERVATIONS_SQL +
-        REPLICA_APPLICATIONS_SQL + REPLICA_RESULT_SQL + STAY_START_SQL,
+        REPLICA_APPLICATIONS_SQL + REPLICA_RESULT_SQL + STAY_START_SQL +
+        ROAMING_APPLIED_SQL,
     );
     await db.tx(initializeCompletion, { mode: 'deferred' });
   },
   migrations: {
+    16: (conn) => conn.exec(ROAMING_APPLIED_SQL),
     15: (conn) => conn.exec(STAY_START_SQL),
     14: (conn) => conn.exec(REPLICA_RESULT_SQL),
     13: (conn) => conn.exec(REPLICA_APPLICATIONS_SQL),

@@ -11,6 +11,9 @@ export default async function (request: PathfinderRequest, context: Context) {
     body,
     via.length ? via : request.query.getAll('server_name'),
     knock,
+    request._raw.signal,
+    await authenticatedRoomAuthor(context),
   );
   return { room_id: result.roomId };
 }
+import { authenticatedRoomAuthor } from '#engine/auth-context.ts';

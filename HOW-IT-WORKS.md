@@ -1490,6 +1490,10 @@ facts remain visible alongside pending work so a restore cannot hide deletion,
 consumption or completed transfer evidence in a pending-only report. No payload,
 credential, signing key or dispatch/ACK secret is included. Reading this inventory
 neither applies a record nor advances a cut or grants execution authority.
+Roaming room admissions, quarantine decisions, and applied admissions appear
+as evidence in this report. Their signed proofs and original PDUs stay in the
+archive, not in the report. Restoring that evidence does not project a
+quarantined PDU or authorize replay under a replacement pairing.
 
 Tenant sanitation reports `roamingAccess: { disposition: "withheld",
 heldDigests }`: a count of held digests, not a list of credentials. Materialized

@@ -24,6 +24,8 @@ function acceptsStream(hello: Hello, stream: Stream): boolean {
       return !!hello.roaming;
     case 2:
       return !!hello.roamingAccess;
+    case 3:
+      return !!hello.roamingDevices;
     default:
       return true;
   }
@@ -493,8 +495,28 @@ export function startHomeLinkWorker(
   }, options.pollseconds * 1000);
   let copying: Promise<void> | undefined;
   let delivering: Promise<void> | undefined;
-  let publishing: Promise<boolean | void> | undefined;
+  let publishing: Promise<void> | undefined;
+  let publicationPending = false;
   let exchangingTls: Promise<void> | undefined;
+  function requestRoamingPublication() {
+    const publish = options.publishRoaming;
+    if (!publish || signal.aborted) return;
+    publicationPending = true;
+    publishing ??= Promise.resolve().then(async function drainPublication() {
+      try {
+        while (publicationPending && !signal.aborted) {
+          publicationPending = false;
+          try {
+            await publish(wake);
+          } catch (error) {
+            if (!signal.aborted) options.failed(error);
+          }
+        }
+      } finally {
+        publishing = undefined;
+      }
+    });
+  }
   const loop = (async () => {
     while (!signal.aborted) {
       if (!wakes.pending && !activityPending) {
@@ -538,14 +560,11 @@ export function startHomeLinkWorker(
       if (!reconcile) continue;
       try {
         const hello = await reconciler.reconcile(signal, streams);
-        if (
-          (hello.roaming || hello.roamingAccess) && options.publishRoaming &&
-          !publishing &&
-          !signal.aborted
-        ) {
-          publishing = options.publishRoaming(wake).catch((error) => {
-            if (!signal.aborted) options.failed(error);
-          }).finally(() => publishing = undefined);
+        if (hello.roaming || hello.roamingAccess || hello.roamingDevices) {
+          // Reconciliation may consume a wake after the current publication
+          // scanned its sources. Latch that intent in the publication owner,
+          // rather than waking transport (and unrelated streams) again.
+          requestRoamingPublication();
         }
         if (
           hello.managedTls && options.exchangeTls && !exchangingTls &&

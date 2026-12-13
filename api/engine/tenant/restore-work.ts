@@ -354,6 +354,36 @@ export async function restoredTenantWork(
         'roaming_access_tokens',
         'pairing,grant_revision,localpart,source,incarnation,device_id,device_incarnation,expires_ms',
       ),
+      roamingDeviceCuts: await inventoryRows(
+        db,
+        'roaming_device_cuts',
+        'pairing,grant_revision,localpart,source,sequence,record_hash,bootstrap_hash',
+      ),
+      roamingDeviceEdits: await inventoryRows(
+        db,
+        'roaming_device_edits',
+        'pairing,grant_revision,localpart,source,incarnation,sequence,result',
+      ),
+      roamingDeviceViews: await inventoryRows(
+        db,
+        'roaming_device_views',
+        'pairing,grant_revision,localpart,device_id,device_incarnation',
+      ),
+      roamingClientReceipts: await inventoryRows(
+        db,
+        'roaming_client_receipts',
+        'pairing,grant_revision,localpart,device_id,device_incarnation,endpoint,txn_id,source,payload_hash,event_id',
+      ),
+      roamingRoomAdmissions: await inventoryRows(
+        db,
+        'roaming_room_admissions',
+        'pairing,grant_revision,event_id',
+      ),
+      roamingRoomQuarantine: await inventoryRows(
+        db,
+        'roaming_room_quarantine',
+        'room_id,event_id,reason',
+      ),
       operations: await inventoryRows(
         db,
         'domain_operations',

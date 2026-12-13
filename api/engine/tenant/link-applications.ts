@@ -118,31 +118,36 @@ export async function readLinkApplication(
 
 /** Keep legacy same-file admission before the replay lookup. Transaction bodies
  * carry attempt-local data only; even a final native refusal issues no receipt. */
-export async function commitLinkApplication<T>(
+export async function commitLinkApplication<T, Effect = never>(
   tenant: Database,
   peer: string,
   record: LinkApplicationIdentity,
-  apply: (conn: Conn) => Promise<Outcome<T>>,
+  apply: (conn: Conn) => Promise<Outcome<T> & { effect?: Effect }>,
   options: {
     admit?: (conn: Conn) => Promise<void>;
     legacyCapture?: boolean;
+    committed?: (effect: Effect) => void;
   } = {},
 ): Promise<TenantLinkReceipt<T>> {
   const identity = captureIdentity(record);
   const { admit, legacyCapture } = options;
-  const application = await tenant.tx(async (conn) => {
+  const { application, effect } = await tenant.tx(async (conn) => {
     if (admit) await admit(conn);
-    return await applyLinkApplication(
+    let effect: Effect | undefined;
+    const application = await applyLinkApplication(
       conn,
       peer,
       identity,
-      async () => {
-        const { result, projectionRevision } = await apply(conn);
-        return { result, projectionRevision };
+      async function applyWithEffect() {
+        const outcome = await apply(conn);
+        effect = outcome.effect;
+        return outcome;
       },
       legacyCapture,
     );
+    return { application, effect };
   });
+  if (effect !== undefined) options.committed?.(effect);
   return issueReceipt(tenant, peer, identity, application);
 }
 

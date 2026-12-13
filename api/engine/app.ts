@@ -72,7 +72,7 @@ import {
   recoverServer,
 } from '#engine/server/startup.ts';
 import type { Database as Db } from '#engine/store/db.ts';
-import type { Signer } from '#engine/room/signer.ts';
+import { type Signer, withRoomAdmission } from '#engine/room/signer.ts';
 import {
   openStore,
   type Store,
@@ -354,7 +354,14 @@ export async function openReplicaApp(
     const federationEdus = eduState(server, tenant.serverName, store);
     const deviceLists = await replica.deviceLists?.(federationEdus);
     const pushSender = await replica.pushSender?.(recovery);
-    const grantedTenant = { ...tenant, signer: () => replica.signer };
+    const grantedTenant: Tenant = {
+      ...tenant,
+      signer: (author) =>
+        withRoomAdmission(
+          replica.signer,
+          tenant.signer(author).recordRoomAdmission,
+        ),
+    };
     if (replica.localMediaCache) {
       await recoverLocalUploads(grantedTenant, store.capacity);
       media = new MediaService(

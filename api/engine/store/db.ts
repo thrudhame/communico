@@ -92,6 +92,7 @@ export class Conn {
   private writeRequested = false;
 
   constructor(
+    readonly path: string,
     private readonly ffi: Turso,
     private readonly handle: number,
     private readonly checks = new Set<CommitCheck>(),
@@ -843,6 +844,7 @@ export class Db {
       const checks = new Set<CommitCheck>();
       let refused: DeferNativeWrite | undefined;
       connection = new Conn(
+        this.path,
         this.ffi,
         handle,
         checks,

@@ -273,6 +273,7 @@ export type LocalSubmission = {
     pdu: Pdu,
     admit?: import('#engine/store/commit.ts').CommitCheck,
   ): Promise<PreparedSubmission>;
+  confirm?(prepared: PreparedSubmission): Promise<void>;
   finish(
     eventId: string,
     accepted: boolean,
@@ -448,6 +449,7 @@ async function submitLocal(
           );
           prepared = await submission.prepare(built, permit!.admit);
         }
+        if (receipt === null) await submission.confirm?.(prepared);
         const result = await room.tx(async (tx) => {
           const receipt = await submissionReceipt(
             tx,

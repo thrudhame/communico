@@ -1,4 +1,5 @@
 import { writeStateKey } from '#engine/client/state.ts';
+import { authenticatedRoomAuthor } from '#engine/auth-context.ts';
 import { parseJson } from '#engine/operation-body.ts';
 import { scheduleDelayed } from '#engine/client/delayed.ts';
 
@@ -20,5 +21,6 @@ export default async function (
     request.params.type as string,
     request.params.stateKey as string,
     content,
+    await authenticatedRoomAuthor(context),
   );
 }

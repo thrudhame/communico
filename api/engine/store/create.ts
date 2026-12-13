@@ -8,6 +8,7 @@ import { type Row, Turso } from '#engine/store/ffi.ts';
 import { databaseFiles } from '#engine/store/layout.ts';
 import type { Admission } from '#engine/store/admission.ts';
 import type { Capacity } from '#engine/store/capacity.ts';
+import { commitAdmitted, type CommitCheck } from '#engine/store/commit.ts';
 
 export type CreateOptions = {
   checkpointlogbytes: number;
@@ -16,6 +17,7 @@ export type CreateOptions = {
   beforeRename?: (temporary: string, final: string) => Promise<void>;
   discardOnFailure?: boolean;
   publication?: Admission;
+  admitPublication?: CommitCheck;
   capacity?: Capacity;
   scratchOwner?: number;
 };
@@ -215,7 +217,11 @@ export async function createDatabase(
       options.capacity?.moved(temporary, final);
       await sync(parent);
     };
-    const publish = () => options.publication?.run(rename) ?? rename();
+    const admitted = () =>
+      options.admitPublication
+        ? commitAdmitted(new Set([options.admitPublication]), rename)
+        : rename();
+    const publish = () => options.publication?.run(admitted) ?? admitted();
     // A fit-capable reservation may wait, but never inside publication.
     if (options.capacity) {
       await options.capacity.withMetadata(final, 0, publish);

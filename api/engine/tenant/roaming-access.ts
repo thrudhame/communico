@@ -3,13 +3,19 @@
 import type { Conn } from '#engine/store/db.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { DomainBinding } from '#engine/facade/domain-control.ts';
+import type { Stream } from '#engine/facade/protocol.ts';
 import { nextCounter } from './accountdata.ts';
 import { deviceById } from './devices.ts';
+import type { DeviceIdentity } from './devices.ts';
+import type { RoomAuthor } from './roaming-room-admission.ts';
+import type { ClientReceipt, PublicDeviceEdit } from './roaming-devices.ts';
 import type { AccessTokenRow } from './auth.ts';
 import { confirmAccessToken } from './auth.ts';
+import { orderRoomAuthorityBlock } from './roaming-room-fence.ts';
 import {
   type AuthorityFact,
   installSessionAuthority,
+  nextAuthorityPosition,
   registryDevice,
   retainedSessionAuthority,
   type SessionFact,
@@ -50,7 +56,8 @@ export async function withholdRestoredRoamingAccess(conn: Conn) {
     WHERE true ON CONFLICT DO NOTHING`);
   await conn.execute(`INSERT INTO roaming_access_marks
     SELECT DISTINCT c.pairing,c.grant_revision,c.localpart,json_extract(s.value,'$.digest'),'restore'
-    FROM roaming_access_cuts c JOIN json_each(c.signed_json,'$.body.state.sessions') s
+    FROM (SELECT * FROM roaming_access_cuts UNION ALL SELECT * FROM roaming_device_cuts) c
+    JOIN json_each(c.signed_json,'$.body.state.sessions') s
     JOIN access_tokens t ON t.token=json_extract(s.value,'$.digest') AND t.localpart=c.localpart
     WHERE c.bootstrap_hash IS NULL ON CONFLICT DO NOTHING`);
   // Count distinct digests already on hold as well as newly marked ones, so
@@ -97,6 +104,29 @@ export type AccessPublication = {
   >;
 };
 export type PreparedRoamingAccess = {
+  admitRoomEvent?(
+    conn: Conn,
+    author: RoomAuthor,
+    eventId: string,
+  ): Promise<void>;
+  editDevice?(
+    conn: Conn,
+    device: DeviceIdentity,
+    edit: PublicDeviceEdit,
+  ): Promise<boolean>;
+  transactionResult?(
+    conn: Conn,
+    device: DeviceIdentity,
+    endpoint: string,
+    txn: string,
+    payload: string,
+    peerOnly?: boolean,
+  ): Promise<string | null>;
+  retainTransaction?(
+    conn: Conn,
+    device: DeviceIdentity,
+    result: Omit<ClientReceipt, 'deviceId' | 'deviceIncarnation'>,
+  ): Promise<void>;
   reuseDevice(
     conn: Conn,
     localpart: string,
@@ -108,11 +138,12 @@ export type PreparedRoamingAccess = {
     localpart: string,
     digest: string,
   ): Promise<AccessPublication | null>;
-  reconcile(conn: Conn): Promise<boolean>;
+  reconcile(conn: Conn): Promise<readonly Stream[]>;
 };
 export type RoamingAccessAuthority = {
   prepare(): Promise<PreparedRoamingAccess>;
-  wake(): void;
+  wake(streams: readonly Stream[]): void;
+  requireTransactionCut?(device: DeviceIdentity): Promise<void>;
 };
 
 export async function markRoamingAccess(
@@ -184,6 +215,113 @@ export async function confirmRoamingAccess(
   return await markRoamingAccess(conn, imported, digest, 'use') > 0;
 }
 
+async function concurrentCreations(
+  conn: Conn,
+  localpart: string,
+  incoming: readonly AuthorityFact[],
+) {
+  const identity = await tenantAuthority(conn);
+  if (!identity) return [];
+  const local = (await conn.query(
+    "SELECT payload FROM authority_facts WHERE localpart=? AND node=? AND incarnation=? AND kind='device' ORDER BY seq",
+    [localpart, identity.node, identity.incarnation],
+  )).map(({ payload }) => JSON.parse(String(payload)) as AuthorityFact);
+  const first = new Map<string, AuthorityFact>();
+  for (const fact of local) {
+    if (!first.has(fact.deviceId!)) first.set(fact.deviceId!, fact);
+  }
+  const conflicts = new Map<
+    string,
+    { incarnation: string; winner: string; reason: string }
+  >();
+  for (const peer of incoming) {
+    if (peer.kind !== 'device') continue;
+    const own = first.get(peer.deviceId!);
+    if (!own || own.node === peer.node) continue;
+    const [home, edge] = own.node === 'home' ? [own, peer] : [peer, own];
+    // A creation can only be minted if the issuer has not learned another
+    // issuer's creation for this ID (reuse binds the observed incarnation).
+    // Retain that conflict on the owning apply receipt without exposing names,
+    // keys or token digests. The creation facts themselves remain immutable.
+    if (!conflicts.has(edge.id)) {
+      conflicts.set(edge.id, {
+        incarnation: edge.id,
+        winner: home.id,
+        reason: 'concurrent-device-id',
+      });
+    }
+  }
+  return [...conflicts.values()];
+}
+
+export type RoomRetirementCut = {
+  homeIncarnation: string;
+  homeSequence: number;
+};
+
+/** Only the home-owned inbound application of this exact losing creation can
+ * establish the retirement. The same disposition may recur in later cuts. */
+export async function readRoomRetirement(
+  conn: Pick<Conn, 'query'>,
+  creation: Pick<AuthorityFact, 'id' | 'node' | 'incarnation'>,
+): Promise<RoomRetirementCut | null | undefined> {
+  const [row] = await conn.query(
+    `SELECT d.value IS NOT NULL AS stamped,
+      json_extract(a.result_json,'$.roomRetirement.homeIncarnation') AS home_incarnation,
+      json_extract(a.result_json,'$.roomRetirement.homeSequence') AS home_sequence
+    FROM facade_link_applications a
+    JOIN json_each(a.result_json,'$.retired') r
+    LEFT JOIN json_each(a.result_json,'$.roomRetirement.devices') d ON d.value=?
+    WHERE a.peer=? AND a.source=? AND a.incarnation=?
+      AND json_extract(a.result_json,'$.kind')='roaming-cut'
+      AND json_extract(r.value,'$.incarnation')=?
+      AND json_extract(r.value,'$.reason')='concurrent-device-id'
+    ORDER BY stamped DESC LIMIT 1`,
+    [
+      creation.id,
+      creation.node,
+      creation.node,
+      creation.incarnation,
+      creation.id,
+    ],
+  );
+  if (!row) return undefined;
+  if (!row.stamped) return null; // Retirement without proof of its home order.
+  return {
+    homeIncarnation: String(row.home_incarnation),
+    homeSequence: Number(row.home_sequence),
+  };
+}
+
+/** Retain the first retirement with the exact incoming apply receipt, not at
+ * creation, journal ACK or a later suffix. The fence also covers cases where
+ * a different authority stream has already installed the creation facts. */
+async function stampRoomRetirement(
+  conn: Conn,
+  view: DomainBinding,
+  retired: readonly { incarnation: string }[],
+) {
+  if (!retired.length) return;
+  const home = await tenantAuthority(conn);
+  if (home?.node !== 'home') return;
+  const devices: string[] = [];
+  for (const item of retired) {
+    const held = await readRoomRetirement(conn, {
+      id: item.incarnation,
+      node: view.source,
+      incarnation: view.incarnation,
+    });
+    if (held === undefined) devices.push(item.incarnation);
+  }
+  if (!devices.length) return;
+  orderRoomAuthorityBlock(conn);
+  return {
+    devices,
+    homeIncarnation: home.incarnation,
+    homeSequence: await nextAuthorityPosition(conn, home),
+  };
+}
+
 export async function applyRoamingAccess(
   conn: Conn,
   view: DomainBinding,
@@ -200,6 +338,12 @@ export async function applyRoamingAccess(
   },
 ) {
   const { localpart, source, incarnation } = view;
+  const retired = await concurrentCreations(
+    conn,
+    localpart,
+    state.authority.facts,
+  );
+  const roomRetirement = await stampRoomRetirement(conn, view, retired);
   const sessions: SessionFact[] = state.sessions.map((s) => ({
     hash: s.digest,
     node: source,
@@ -322,5 +466,11 @@ export async function applyRoamingAccess(
       if (!(error instanceof MatrixError) || error.status !== 401) throw error;
     }
   }
-  return { accepted, sealed, used };
+  return {
+    accepted,
+    sealed,
+    used,
+    ...(retired.length ? { retired } : {}),
+    ...(roomRetirement ? { roomRetirement } : {}),
+  };
 }

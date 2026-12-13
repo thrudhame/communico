@@ -126,9 +126,8 @@ export async function importReplicaBoundary(
   input: SnapshotInput & {
     join: Pdu;
     reconcile?: boolean;
-    admit?: () => void;
     phase?: ReplicaPhase;
-  },
+  } & import('./index.ts').RoomAdmissionOptions,
 ): Promise<{ roomId: string; eventId: string }> {
   const verified = await verifySnapshot(input);
   const admitted = await verify(input.join, input.roomVersion, input.keys, {
@@ -159,6 +158,7 @@ export async function importReplicaBoundary(
       const room = await openRoom(store, input.roomId, {
         create: true,
         admit: input.admit,
+        appliedAdmissions: input.appliedAdmissions,
       });
       await room.tx(async (tx) => {
         if (await replicaPhaseDone(tx, input.phase)) return;
@@ -240,21 +240,23 @@ export async function importReplicaBoundary(
 /** Locally created rooms have no imported join boundary. Replaying their actual
  * genesis preserves the create event's genuine empty before-state as well as
  * the creator's existing participation, with no newly authored event. */
-export async function importReplicaGenesis(store: Store, input: {
-  roomId: string;
-  roomVersion: string;
-  self: string;
-  keys: KeyResolver;
-  create: Pdu;
-  join: Pdu;
-  admit?: () => void;
-  phase?: ReplicaPhase;
-  retained?: {
-    attempt: RoomReplicaAttempt;
-    authorize(): Promise<void>;
-    finish(tx: RoomTx, known: boolean): Promise<void>;
-  };
-}): Promise<{ roomId: string; eventId: string }> {
+export async function importReplicaGenesis(
+  store: Store,
+  input: {
+    roomId: string;
+    roomVersion: string;
+    self: string;
+    keys: KeyResolver;
+    create: Pdu;
+    join: Pdu;
+    phase?: ReplicaPhase;
+    retained?: {
+      attempt: RoomReplicaAttempt;
+      authorize(): Promise<void>;
+      finish(tx: RoomTx, known: boolean): Promise<void>;
+    };
+  } & import('./index.ts').RoomAdmissionOptions,
+): Promise<{ roomId: string; eventId: string }> {
   const verified = await verifySnapshot({
     ...input,
     resident: input.self,
@@ -286,7 +288,10 @@ export async function importReplicaGenesis(store: Store, input: {
       await input.retained?.authorize();
       let existing;
       try {
-        existing = await openRoom(store, input.roomId, { admit: input.admit });
+        existing = await openRoom(store, input.roomId, {
+          admit: input.admit,
+          appliedAdmissions: input.appliedAdmissions,
+        });
       } catch (error) {
         if (!(error instanceof Deno.errors.NotFound)) throw error;
       }
@@ -313,36 +318,42 @@ export async function importReplicaGenesis(store: Store, input: {
         await registerCreatedRoom(store, input.roomId);
         return existing;
       }
-      await initializeRoom(store, input.roomId, async (tx) => {
-        const group = await tx.materialize.newGroup(null, []);
-        const stay = await tx.segments.create({
-          kind: 'stay',
-          opening_group: group,
-        });
-        for (const pdu of [create, join]) {
-          const result = await ingestInTx(tx, input.roomId, pdu, {
-            remote: {
-              origin: input.self,
-              self: input.self,
-              oversized: oversizedOf(pdu, input.roomVersion),
-              ungroundedMs: 0,
-            },
-            initializing: true,
+      await initializeRoom(
+        store,
+        input.roomId,
+        async (tx) => {
+          const group = await tx.materialize.newGroup(null, []);
+          const stay = await tx.segments.create({
+            kind: 'stay',
+            opening_group: group,
           });
-          if (
-            result.standing !== 'accepted' || result.grounding !== 'grounded'
-          ) {
-            throw new MatrixError(
-              400,
-              'M_BAD_JSON',
-              'replica genesis failed normal ingest',
-            );
+          for (const pdu of [create, join]) {
+            const result = await ingestInTx(tx, input.roomId, pdu, {
+              remote: {
+                origin: input.self,
+                self: input.self,
+                oversized: oversizedOf(pdu, input.roomVersion),
+                ungroundedMs: 0,
+              },
+              initializing: true,
+            });
+            if (
+              result.standing !== 'accepted' || result.grounding !== 'grounded'
+            ) {
+              throw new MatrixError(
+                400,
+                'M_BAD_JSON',
+                'replica genesis failed normal ingest',
+              );
+            }
           }
-        }
-        await tx.stayProof.record(stay, admitted.eventId, 'genesis');
-        await input.retained?.finish(tx, false);
-        await recordReplicaPhase(tx, input.phase);
-      }, input.admit);
+          await tx.stayProof.record(stay, admitted.eventId, 'genesis');
+          await input.retained?.finish(tx, false);
+          await recordReplicaPhase(tx, input.phase);
+        },
+        input.admit,
+        input.appliedAdmissions,
+      );
       await registerCreatedRoom(store, input.roomId);
       return await openRoom(store, input.roomId);
     },

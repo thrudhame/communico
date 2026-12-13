@@ -1,4 +1,5 @@
 import { sendEvent } from '#engine/client/write.ts';
+import { authenticatedRoomAuthor } from '#engine/auth-context.ts';
 import { parseJson } from '#engine/operation-body.ts';
 import { scheduleDelayed } from '#engine/client/delayed.ts';
 import { requestedDelay } from '#engine/delayed-events.ts';
@@ -30,5 +31,6 @@ export default async function (
     (context.state.device as string | undefined) ?? null,
     request.params.txnId as string,
     context.state.deviceGeneration as number | undefined,
+    (await authenticatedRoomAuthor(context))?.session,
   );
 }

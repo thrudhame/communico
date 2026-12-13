@@ -277,7 +277,13 @@ async function localPublicDevices(conn: Conn, localpart: string) {
   }[] = [];
   for (
     const row of await conn.query(
-      'SELECT d.device_id,d.display_name,d.generation,k.key_json,a.incarnation FROM devices d LEFT JOIN device_keys k ON k.localpart=d.localpart AND k.device_id=d.device_id AND k.generation=d.generation JOIN authority_devices a ON a.localpart=d.localpart AND a.device_id=d.device_id AND a.generation=d.generation WHERE d.localpart=?',
+      `SELECT d.device_id,d.display_name,d.generation,k.key_json,a.incarnation,
+        EXISTS (SELECT 1 FROM roaming_device_views r
+          JOIN facade_owner_activation v ON v.pairing=r.pairing
+          JOIN facade_owner_controls c ON c.pairing=v.pairing AND c.revision=v.revision
+            AND json_extract(c.signed_json,'$.body.grantRevision')=r.grant_revision
+          WHERE r.localpart=d.localpart AND r.device_id=d.device_id AND r.device_incarnation=a.incarnation) AS roaming
+      FROM devices d LEFT JOIN device_keys k ON k.localpart=d.localpart AND k.device_id=d.device_id AND k.generation=d.generation JOIN authority_devices a ON a.localpart=d.localpart AND a.device_id=d.device_id AND a.generation=d.generation WHERE d.localpart=?`,
       [localpart],
     )
   ) {
@@ -299,8 +305,8 @@ async function localPublicDevices(conn: Conn, localpart: string) {
     );
     if (
       !removed.length && creation?.id === row.incarnation &&
-      creation.node === identity.node &&
-      creation.incarnation === identity.incarnation
+      (row.roaming === 1 || (creation.node === identity.node &&
+        creation.incarnation === identity.incarnation))
     ) {
       result.push({
         device_id: String(row.device_id),
