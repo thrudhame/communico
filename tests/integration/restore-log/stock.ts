@@ -11,6 +11,10 @@ import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { connectBrowser, until } from './browser.ts';
+import {
+  waitForDestinationCustody,
+  waitForRetainedRoomApplication,
+} from './custody.ts';
 
 const [root, element] = Deno.args;
 const python = join(root, 'venv/bin/python');
@@ -656,6 +660,13 @@ async function run() {
     );
     assertEquals((await admin(socket('fresh'), 'status')).enrolled, true);
     const newHome = origin(await home.port('client'));
+    await waitForRetainedRoomApplication(
+      home.observations,
+      node,
+      room,
+      localId,
+      AbortSignal.timeout(180_000),
+    );
     await until(
       'home replays the local event',
       async () =>
@@ -765,6 +776,16 @@ async function run() {
     assert(
       web.history.has(oldId),
       'Element fetched the old marker using backwards /messages',
+    );
+    // Home accepted the successor while the replacement could still be
+    // replaying this destination's retained custody. Start the Synapse check
+    // only after the replacement applies the control that clears that lane.
+    await waitForDestinationCustody(
+      fresh.observations,
+      replacement.id,
+      retired,
+      peerName,
+      AbortSignal.timeout(180_000),
     );
     await verifyPeer(successorText, successor);
     await verifyPeer(localText, localId);

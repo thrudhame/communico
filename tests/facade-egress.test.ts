@@ -2536,10 +2536,18 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
     );
     const batch = { ...envelope, rows: [], sources: ['held', 'message'] };
     assert(await freezeBatch(db, envelope.destination, batch));
-    await assertRejects(() => home().dispatch(envelope), Error, 'awaits');
+    // Seed the historical v1 proposal on v63. The current sender assumes
+    // its custody tables have already been migrated before it can run.
+    const proposal = await journal.append(f.node.node, {
+      ...stream,
+      type: 'egress',
+      version: 1,
+      operationId: 'egress:propose:' +
+        JSON.stringify([envelope.destination, envelope.txnId]),
+      payload: { kind: 'propose', ...envelope, mode: 'direct' },
+    });
     const v1 = await journal.page(f.node.node, 'out', stream, 0, limits);
-    assertEquals(v1.records.length, 1);
-    const proposal = v1.records[0];
+    assertEquals(v1.records, [proposal]);
     await (await f.journal()).receive('home', [proposal]);
     // Both sides upgrade from server schema v63; the v1 proposal and frozen
     // bytes were already durable and the facade has not granted them.
