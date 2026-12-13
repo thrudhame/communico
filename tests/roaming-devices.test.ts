@@ -136,6 +136,74 @@ async function sharedRoom(f: RoamingHttp) {
   };
 }
 
+for (const source of sides) {
+  Deno.test(`roaming receipt-only cuts from ${source} do not publish authority`, async function receiptOnlyAuthority() {
+    setRoomHooks({ project, register: registerRoom, enroll: () => {} });
+    await withRoamingHttp(async function testReceiptOnlyAuthority(f) {
+      const id = 'RECEIPT_EPOCH';
+      await login(f, 'home', id);
+      await f.transfer('home');
+      await f.transfer('edge');
+      await f.transfer('home');
+      const room = await sharedRoom(f);
+      const local = f[source], remote = f[other(source)];
+      // Settle a prior edit too: the next edge suffix drops already-signed
+      // edits from its payload without changing its edit head.
+      assert(await updateDeviceName(local.tenant, 'alice', id, 'edited'));
+      await f.transfer(source);
+      await f.transfer(other(source));
+      const endpoint = {
+        kind: 'send',
+        roomId: room.roomId,
+        eventType: 'm.room.message',
+      } as const;
+      const content = { msgtype: 'm.text', body: 'receipt-only' };
+      const payload = transactionPayload(content);
+      const device = await deviceIdentity(local.tenant, 'alice', id);
+      const publication = authorityPublication(local.server);
+      const remotePublication = authorityPublication(remote.server);
+      const epoch = stableAuthorityEpoch(publication);
+      const remoteEpoch = stableAuthorityEpoch(remotePublication);
+      await f.disconnect();
+      const sent = await acceptLocal(
+        room[source],
+        {
+          type: endpoint.eventType,
+          sender: room.user,
+          content,
+          origin_server_ts: 10,
+        },
+        local.tenant.signer(),
+        transactionSubmission(
+          local.tenant,
+          device,
+          endpoint,
+          'receipt-only',
+          payload,
+        )!,
+      );
+      assertEquals(sent.standing, 'accepted');
+      await f.reconnect();
+      await f.transfer(source);
+      const remoteDevice = await deviceIdentity(remote.tenant, 'alice', id);
+      assertEquals(
+        await remote.tenant.tx(async (tx) =>
+          await tx.txns.portable(
+            remoteDevice,
+            endpoint,
+            'receipt-only',
+            payload,
+            true,
+          )
+        ),
+        sent.eventId,
+      );
+      assertEquals(stableAuthorityEpoch(publication), epoch);
+      assertEquals(stableAuthorityEpoch(remotePublication), remoteEpoch);
+    }, true);
+  });
+}
+
 for (const race of [false, true]) {
   Deno.test(`roaming account block retains a concurrent original PDU (${race ? 'commit race' : 'partition'})`, async () => {
     setRoomHooks({ project, register: registerRoom, enroll: () => {} });

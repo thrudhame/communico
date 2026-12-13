@@ -103,6 +103,21 @@ type RoamingView = DomainBinding & {
   state: Snapshot;
 };
 
+function captureChangesAuthority(
+  previous: Snapshot | undefined,
+  next: Snapshot,
+) {
+  if (!previous) return true;
+  const { deviceCut: before, ...priorAccess } = previous;
+  const { deviceCut: after, ...nextAccess } = next;
+  if (!before || !after) return true;
+  // The edit head names immutable edits. A suffix may omit edits already
+  // signed at that head, and client receipts never change admission authority.
+  return before.through !== after.through ||
+    canonicalJson(before.settled) !== canonicalJson(after.settled) ||
+    canonicalJson(priorAccess) !== canonicalJson(nextAccess);
+}
+
 function bad(message: string): never {
   throw new LinkError('LINK_BAD_RECORD', message, 400);
 }
@@ -593,7 +608,9 @@ export class RoamingCuts {
       for (const session of state.sessions) {
         await markRoamingAccess(conn, binding, session.digest, 'issued');
       }
-      publishAuthorityAtCommit(server, conn);
+      if (captureChangesAuthority(previous?.state, state)) {
+        publishAuthorityAtCommit(server, conn);
+      }
     }
     return { view: body, inserted: true };
   }
