@@ -85,7 +85,7 @@ export async function prepareFacadeLogRestore(
           createNew: true,
           mode: 0o600,
         });
-        const { log, entries } = await inspectSnapshot(
+        const { log, entries, denial } = await inspectSnapshot(
           config.store,
           archivedStore,
           files,
@@ -152,6 +152,14 @@ export async function prepareFacadeLogRestore(
                 const file of retained.values()
               ) await recordRetainedArchiveFile(conn, file.archive, file);
               await writeArchivePrefix(conn, log, entries);
+              if (denial) {
+                for (const row of denial.digests) {
+                  await conn.execute(
+                    'INSERT INTO facade_retired_session_digests(log,predecessor,digest,refresh) VALUES(?,?,?,?)',
+                    [log.id, denial.predecessor, row.hash, row.refresh],
+                  );
+                }
+              }
               return await beginRecovery(conn);
             });
             const report: RestoreReport = {
@@ -350,5 +358,20 @@ async function captureArchivePrefix(
       throw new Error('restore archive changes an inherited work identity');
     }
   }
-  return { log, entries: [...byId.values()] };
+  const { context, incarnation } = binding.grant.body.transcript.body;
+  const tenant = snapshot.files.find((file) =>
+    file.kind === 'tenants' && file.id === serverName
+  );
+  // At archive installation we cannot know which access rows the surviving
+  // home will later supply. Keep the predecessor's digest even if that row
+  // eventually also has a tenant-side denial proof, never its credential.
+  const denial = tenant && {
+    predecessor: incarnation,
+    digests: await snapshot.read(tenant, (db) =>
+      db.query(
+        'SELECT hash,refresh FROM session_authority WHERE node=? AND incarnation=? ORDER BY hash',
+        [context.node, incarnation],
+      )),
+  };
+  return { log, entries: [...byId.values()], denial };
 }

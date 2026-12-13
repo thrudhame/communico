@@ -383,7 +383,7 @@ export async function lookupToken(
         clock.required = true;
       });
       return info;
-    })
+    }, { session: { hash, refresh: false } })
   );
 }
 
@@ -469,7 +469,7 @@ export async function consumeRefreshToken(
     if (!row?.next_token) return null;
     const publication = await tx.roaming.seal(row.localpart, row.access_token);
     return publication ? { candidate: row.access_token, publication } : null;
-  });
+  }, { session: { hash, refresh: true } });
   const receipt = await pending?.publication.wait(signal);
   const rotated = await tenant.tx(async (tx) => {
     await tx.ingress.check({ kind: 'session', hash, refresh: true });
@@ -552,7 +552,7 @@ export async function consumeRefreshToken(
         expiresInMs: REFRESH_LIFETIME_MS,
       },
     };
-  });
+  }, { session: { hash, refresh: true } });
   if (!rotated) {
     throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'unknown refresh token');
   }
@@ -580,7 +580,7 @@ export async function revokeToken(tenant: Tenant, token: string) {
     if (deviceId !== null && row !== null) {
       await tx.devices.delete(deviceId, row.localpart);
     }
-  });
+  }, { session: { hash, refresh: false } });
 }
 
 /** Revoke a device's sessions without deleting its owned device row. */

@@ -268,6 +268,7 @@ export const tableContracts = {
       'restore_state',
       'facade_restore_log',
       'facade_restore_seal',
+      'facade_retired_session_digests',
       'facade_restore_entries',
       'facade_restore_archive_files',
       'facade_restore_bindings',
