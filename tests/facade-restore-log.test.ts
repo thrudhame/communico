@@ -6,7 +6,11 @@ import {
   restoreArchivePaths,
 } from '#engine/backup/facade-archive.ts';
 import { createHash } from 'node:crypto';
-import { localMatrixRouteAllowed, startFacade } from '#root/api/facade.ts';
+import {
+  localMatrixRequestAllowed,
+  localMatrixRouteAllowed,
+  startFacade,
+} from '#root/api/facade.ts';
 import { ServerLifetime } from '#root/api/server-lifetime.ts';
 import { typingIn } from '#engine/typing.ts';
 import { issueToken } from '#engine/tenant/auth.ts';
@@ -7631,6 +7635,28 @@ Deno.test('restore log: local sliding sync opens only its exact POST route', fun
   assertEquals(localMatrixRouteAllowed('POST', `${route}/other`), false);
 });
 
+Deno.test('restore log: local preflights use the same route admission as the requested method', function localPreflightRouteGate() {
+  const url = 'https://edge.test/_matrix/client/v3/sync?timeout=0';
+  assert(localMatrixRequestAllowed(
+    new Request(url, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'https://client.test',
+        'access-control-request-method': 'GET',
+      },
+    }),
+  ));
+  assert(!localMatrixRequestAllowed(new Request(url, { method: 'OPTIONS' })));
+  assert(
+    !localMatrixRequestAllowed(
+      new Request(url, {
+        method: 'OPTIONS',
+        headers: { origin: 'https://client.test' },
+      }),
+    ),
+  );
+});
+
 Deno.test('restore log: local filter IDs belong to one restore and device generation', async function localFilterOwner() {
   const { isLocalFilter, loadLocalFilter, storeLocalFilter } = await import(
     '#engine/facade/local-filters.ts'
@@ -7817,6 +7843,35 @@ async function assertLocalStartup(
   carol: string,
   t: Deno.TestContext,
 ) {
+  await t.step(
+    'local preflight reaches the CORS middleware only for admitted methods',
+    async function localPreflight() {
+      function preflight(path: string, requestedMethod: string) {
+        return fetch(base + path, {
+          method: 'OPTIONS',
+          headers: {
+            origin: 'https://client.test',
+            'access-control-request-method': requestedMethod,
+            'access-control-request-headers': 'authorization',
+          },
+        });
+      }
+      const allowed = await preflight('/sync', 'GET');
+      assert(allowed.ok, `${allowed.status}: ${await allowed.text()}`);
+      assertEquals(allowed.headers.get('access-control-allow-origin'), '*');
+      assert(
+        allowed.headers.get('access-control-allow-headers')?.toLowerCase()
+          .includes('authorization'),
+      );
+      for (
+        const [path, method] of [['/sync', 'PUT'], ['/createRoom', 'POST']]
+      ) {
+        const denied = await preflight(path, method);
+        assertEquals(denied.status, 503);
+        assertEquals((await denied.json()).errcode, 'M_UNAVAILABLE');
+      }
+    },
+  );
   const user = encodeURIComponent(`@bob:${config().server.name}`);
   const other = encodeURIComponent(`@carol:${config().server.name}`);
   const filterPath = `/user/${user}/filter`;

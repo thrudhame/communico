@@ -64,6 +64,14 @@ export function localMatrixRouteAllowed(method: string, path: string) {
       .test(path);
 }
 
+export function localMatrixRequestAllowed(request: Request) {
+  const method = request.method === 'OPTIONS' && request.headers.has('origin')
+    ? request.headers.get('access-control-request-method')
+    : request.method;
+  return method !== null &&
+    localMatrixRouteAllowed(method, new URL(request.url).pathname);
+}
+
 function localMatrixUnavailable() {
   return Response.json({
     errcode: 'M_UNAVAILABLE',
@@ -304,10 +312,7 @@ export async function startFacade(
             return localRestoreSealed(runtime.server);
           },
           function handleLocalMatrix(request, info) {
-            return localMatrixRouteAllowed(
-                request.method,
-                new URL(request.url).pathname,
-              )
+            return localMatrixRequestAllowed(request)
               ? matrix(request, info)
               : localMatrixUnavailable();
           },
