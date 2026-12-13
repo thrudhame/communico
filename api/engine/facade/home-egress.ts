@@ -29,6 +29,7 @@ import {
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
 import { projectDeviceChangesThrough } from '#engine/server/project-tenant.ts';
+import { settleLocalPduDelivery } from '#engine/server/restore-pdu-coverage.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import type { StoreConfig } from '#engine/store/index.ts';
@@ -40,9 +41,12 @@ import {
 import {
   custodyCut,
   custodyFact,
+  pendingHomeCustody,
   publishBoundCustodyCut,
   publishCustodyCut,
   publishCustodySettlement,
+  publishLocalCustodySettlement,
+  requireLocalCustodyTurn,
   retainArchiveVerdict,
 } from './egress-custody.ts';
 import type { Journal } from './journal.ts';
@@ -54,6 +58,11 @@ import {
   type Stream,
   text,
 } from './protocol.ts';
+import {
+  localCustodyVerdict,
+  type ReplayResult,
+  retainedLocalCustody,
+} from './restore-log.ts';
 
 function pending(): never {
   throw new LinkError(
@@ -95,6 +104,48 @@ function retainedEnvelope(candidate: Candidate, raw: unknown): EgressEnvelope {
 }
 
 const RETIRED_UNRECOVERABLE = 'retired-unrecoverable';
+
+async function retiredLaneResolved(
+  conn: Conn,
+  destination: string,
+  retired: Route,
+  replacement: Route,
+) {
+  const [binding] = await conn.query(
+    'SELECT retired FROM facade_restore_bindings WHERE replacement=?',
+    [replacement.pairing],
+  );
+  if (binding) {
+    const cut = await custodyCut(conn, replacement.pairing);
+    if (
+      binding.retired !== retired.pairing || cut?.retired !== retired.pairing ||
+      !cut.published || cut.destinations.includes(destination)
+    ) return false;
+  }
+  if (
+    (await conn.query(
+      'SELECT 1 FROM facade_egress WHERE destination=? AND pairing=? AND result_json IS NULL LIMIT 1',
+      [destination, retired.pairing],
+    )).length
+  ) return false;
+
+  // A frozen selection is not an old-lane obligation until that lane has
+  // its proposal. The selection may have been frozen just after retirement.
+  const [frozen] = await conn.query(
+    'SELECT txn_id FROM federation_batches WHERE destination=?',
+    [destination],
+  );
+  if (!frozen) return true;
+  const { peer, stream, proposalId } = proposalPlacement(retired, {
+    destination,
+    txnId: text(frozen.txn_id),
+    body: '',
+  });
+  return !(await conn.query(
+    "SELECT 1 FROM facade_records WHERE peer=? AND direction='out' AND source=? AND incarnation=? AND stream=? AND operation_id=?",
+    [peer, stream.source, stream.incarnation, stream.stream, proposalId],
+  )).length;
+}
 
 async function settleRetiredRoute(
   conn: Conn,
@@ -280,6 +331,106 @@ export class HomeEgress {
     private readonly wakeDestination?: (destination: string) => void,
   ) {}
 
+  async applyLocalCustody(
+    journal: Journal,
+    stream: Stream,
+    peer: string,
+    pairing: string,
+  ): Promise<boolean> {
+    const record = await journal.next(peer, stream);
+    if (!record) return false;
+    const { claim, member, envelope, verdict } = retainedLocalCustody(record);
+    const binding = await this.pairings.captureReplicaBinding(pairing);
+    if (
+      peer !== binding.inbound.peer ||
+      record.source !== binding.inbound.source ||
+      record.incarnation !== binding.inbound.incarnation ||
+      !this.nodes.includes(peer)
+    ) {
+      throw new LinkError(
+        'LINK_IDENTITY_MISMATCH',
+        'local custody binding differs',
+        403,
+      );
+    }
+    const pairings = this.pairings;
+    const prove = async function proveLocalCustody(conn: Conn) {
+      if (
+        !await binding.matches(conn, 'exact') ||
+        !await pairings.provesSealedLocal(conn, pairing, claim, member)
+      ) {
+        throw new LinkError(
+          'LINK_BAD_RECORD',
+          'local custody is absent from the confirmed manifest',
+          400,
+        );
+      }
+      await requireLocalCustodyTurn(conn, pairing, member);
+      return await pairings.retiredReplayKey(
+        conn,
+        claim.retired,
+        claim.oldBinding,
+        pairing,
+      );
+    };
+    // Dispatch is through the independent home-to-facade proposal stream.
+    // Validate both before putting a proposal on that stream and at commit.
+    const retired = await this.db.tx(prove, { readOnly: true });
+    const refused = !verdict && retired.retirementKind === 'ordinary';
+    const wire = refused ? null : verdict ?? localCustodyVerdict(
+      await this.dispatchOnRoute(
+        { peer, pairing },
+        envelope,
+        'facade',
+        'retained-local',
+      ),
+    );
+    const result: ReplayResult = wire
+      ? {
+        disposition: 'pdus' in wire
+          ? (verdict ? 'known' : 'applied')
+          : 'terminal',
+        receipt: wire,
+      }
+      : {
+        disposition: 'refused',
+        receipt: { reason: 'key retired before local mode' },
+      };
+    const wake = this.changed.bind(undefined, peer);
+    const wakeDestination = this.wakeDestination;
+    return await journal.applyServerRecord(
+      this.db,
+      peer,
+      record,
+      async function settleLocalCustody(conn) {
+        await prove(conn);
+        if (wire && 'pdus' in wire) {
+          await settleLocalPduDelivery(
+            conn,
+            peer,
+            record.incarnation,
+            envelope,
+            wire.pdus,
+          );
+        }
+        const { settled, record: control } =
+          await publishLocalCustodySettlement(
+            conn,
+            peer,
+            pairing,
+            member,
+          );
+        return {
+          result,
+          publish: function publishLocalRelease() {
+            notifyExportChange(control, wake);
+            if (settled) wakeDestination?.(member.destination);
+          },
+        };
+      },
+    );
+  }
+
   async exportCustodyCut(peer: string, pairing: string) {
     const destinations = await this.db.tx(
       async function publishRetiredDestinations(conn) {
@@ -371,6 +522,30 @@ export class HomeEgress {
       const exact = cut?.archive.find((fact) =>
         fact.destination === destination
       );
+      if (
+        !exact && cut?.local.some(function owesLocalCustody(fact) {
+          return fact.destination === destination;
+        })
+      ) {
+        if (
+          cut.published &&
+          (await pendingHomeCustody(this.db, retired.pairing)).includes(
+            destination,
+          )
+        ) {
+          const older = await frozenBatch(this.db, destination, true);
+          if (older) {
+            const { stream, proposalId } = proposalPlacement(retired, {
+              ...older,
+              destination,
+            });
+            if (await this.journal.outgoing(retired.peer, stream, proposalId)) {
+              continue;
+            }
+          }
+        }
+        return 'held' as const;
+      }
       if (cut && !exact) continue;
       if (cut && !cut.published) return 'held' as const;
       const bound = await readArchive(replacement.pairing);
@@ -668,7 +843,27 @@ export class HomeEgress {
         ))[0];
       });
     }
-    return { peer: text(held.peer), pairing: text(held.pairing) };
+    const route = { peer: text(held.peer), pairing: text(held.pairing) };
+    if (await this.routeState(route.peer, route.pairing) !== 'retired') {
+      return route;
+    }
+    if (!this.nodes.includes(route.peer)) return route;
+    return await this.db.tx(async function moveResolvedDestination(conn) {
+      const [active] = await conn.query(
+        "SELECT id FROM facade_pairings WHERE side='home' AND node=? AND state='paired' AND grant_json IS NOT NULL ORDER BY revision DESC LIMIT 1",
+        [route.peer],
+      );
+      if (!active) return route;
+      const replacement = { peer: route.peer, pairing: text(active.id) };
+      if (!await retiredLaneResolved(conn, destination, route, replacement)) {
+        return route;
+      }
+      const moved = await conn.execute(
+        'UPDATE facade_egress_routes SET pairing=? WHERE destination=? AND peer=? AND pairing=?',
+        [replacement.pairing, destination, route.peer, route.pairing],
+      );
+      return moved ? replacement : route;
+    });
   }
 
   private async routeState(peer: string, pairing: string) {
@@ -866,7 +1061,7 @@ export class HomeEgress {
     route: Route,
     candidate: Candidate,
     selectedMode: EgressEnvelope['mode'],
-    selection: 'ordinary' | 'retained' = 'ordinary',
+    selection: 'ordinary' | 'retained' | 'retained-local' = 'ordinary',
   ): Promise<unknown> {
     const { pairing } = route;
     const { peer, stream, identity, proposalId } = proposalPlacement(
@@ -879,6 +1074,12 @@ export class HomeEgress {
       : { ...candidate, mode: selectedMode };
     const state = await this.routeState(peer, pairing);
     if (!prior && state !== 'live') pending();
+    if (
+      !prior && selection === 'ordinary' &&
+      (await custodyCut(this.db, pairing))?.destinations.includes(
+        candidate.destination,
+      )
+    ) pending();
     const proposal = prior?.record ?? await this.journal.append(peer, {
       ...stream,
       type: 'egress',
@@ -912,7 +1113,7 @@ export class HomeEgress {
     const grant = object(accepted.result);
     if (grant.kind === 'never-granted') {
       await this.requireRefusalOptIn(peer, stream, proposal);
-      if (selection === 'retained') {
+      if (selection !== 'ordinary') {
         throw new LinkError(
           'LINK_DIVERGED',
           'retained egress proposal cannot be reselected',
@@ -936,7 +1137,18 @@ export class HomeEgress {
         }
       });
     }
-    if (grant.response !== null) return responseOf(grant.response);
+    if (grant.response !== null) {
+      if (selection === 'retained-local') {
+        const wire = object(grant.response);
+        return localCustodyVerdict(
+          Object.hasOwn(wire, 'status') ? wire : {
+            status: 200,
+            ...responseOf(wire),
+          },
+        );
+      }
+      return responseOf(grant.response);
+    }
     if (envelope.mode !== 'direct') {
       throw new LinkError(
         'LINK_DIVERGED',

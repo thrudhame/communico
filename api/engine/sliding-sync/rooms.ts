@@ -14,7 +14,8 @@ import {
 import { syncWindow } from '#engine/client/sync-window.ts';
 import { StateDelivery } from '#engine/client/state-delivery.ts';
 import { formatPosition, formatStreamToken } from '#engine/client/tokens.ts';
-import type { Room } from '#engine/room/index.ts';
+import type { RoomRead } from '#engine/room/index.ts';
+import type { SlidingRoomRead } from './read.ts';
 import {
   prejoinDisplay,
   savedPrejoinDisplay,
@@ -75,7 +76,7 @@ function alreadyDelivered(
 }
 
 async function metadata(
-  room: Room,
+  room: RoomRead,
   viewer: Viewer,
   admission: StateAdmission,
   isDm: boolean,
@@ -163,6 +164,7 @@ export async function roomPayloads(
     previous: Record<string, SentRoom>;
     notifications?: ReadonlyMap<string, Counts>;
     domain?: string;
+    read?: SlidingRoomRead;
   },
 ) {
   const domain = input.domain ??
@@ -174,13 +176,16 @@ export async function roomPayloads(
       Array.isArray(v) ? v : []
     ),
   );
-  const proofFor = await captureDisplayProof(
-    viewer,
-    [...selection.rooms].filter(([, { candidate }]) =>
-      candidate.membership === 'join' && !candidate.prejoin &&
-      !candidate.departure
-    ).map(([id]) => id),
-  );
+  const read = input.read;
+  const proofFor = read === undefined
+    ? await captureDisplayProof(
+      viewer,
+      [...selection.rooms].filter(([, { candidate }]) =>
+        candidate.membership === 'join' && !candidate.prejoin &&
+        !candidate.departure
+      ).map(([id]) => id),
+    )
+    : undefined;
   for (const [id, { candidate: c, config }] of selection.rooms) {
     const previous = input.previous[id];
     if (c.cut > input.eventCut) {
@@ -189,28 +194,40 @@ export async function roomPayloads(
     const counts = input.notifications?.get(id) ??
       { notification_count: 0, highlight_count: 0 };
     if (
-      alreadyDelivered(c, config, previous, proofFor(id), dm.has(id), counts)
+      alreadyDelivered(c, config, previous, proofFor?.(id), dm.has(id), counts)
     ) {
       // Keep the previous delivery coverage, not the new connection/event cut.
       continue;
     }
-    const room = await heldRoom(id);
+    const room = await (read?.room ?? heldRoom)(id);
     if (room === null && !c.prejoin && !c.departure) continue;
-    const before = proofFor(id);
+    const before = proofFor?.(id);
     const prejoin = c.membership === 'invite' || c.membership === 'knock';
     const admission = !prejoin && !c.departure && room !== null
-      ? await admitState(room, {
-        userId: viewer.userId,
-        ceiling: c.cut,
-        point: { seq: c.cut },
-      })
+      ? await admitState(
+        room,
+        {
+          userId: viewer.userId,
+          ceiling: c.cut,
+          point: { seq: c.cut },
+        },
+        read?.server,
+        read?.feed,
+      )
       : null;
     const delivery = admission === null || room === null
       ? null
-      : await StateDelivery.capture(room, viewer.userId, {
-        protocol: 'sliding',
-        previous,
-      }, Math.min(c.cut, admission.seq));
+      : await StateDelivery.capture(
+        room,
+        viewer.userId,
+        {
+          protocol: 'sliding',
+          previous,
+        },
+        Math.min(c.cut, admission.seq),
+        read?.server,
+        read?.feed,
+      );
     const initial = delivery?.reset ?? previous === undefined;
     const entry: Json = { ...(initial ? { initial: true } : {}) };
     let meta: Json;
@@ -269,7 +286,8 @@ export async function roomPayloads(
         ? []
         : await prejoinDisplay(
           room,
-          (await stateAtSeq(room, c.cut)).map((r) => r.eventId),
+          (await stateAtSeq(room, c.cut, undefined, undefined, read?.feed))
+            .map((r) => r.eventId),
           viewer.userId,
           viewer,
         );
@@ -285,7 +303,7 @@ export async function roomPayloads(
           since: initial || expanded ? 0 : previous!.timelineCut ?? 0,
           end,
           limit: config.timelineLimit,
-        });
+        }, read?.feed);
       const limited = window.gap || window.trimmed;
       if (config.timelineLimit > 0) {
         const start = window.rows[0];
@@ -338,7 +356,7 @@ export async function roomPayloads(
           end,
           limit: 1,
           filter: { types: bumpTypes },
-        })).rows.at(-1)?.seq ?? c.seq
+        }, read?.feed)).rows.at(-1)?.seq ?? c.seq
         : c.seq;
       meta = await metadata(room, viewer, admission, dm.has(id), bump);
       if (c.membership !== 'join') {
@@ -394,7 +412,7 @@ export async function roomPayloads(
       // A writer anywhere in the observed view invalidates this certificate;
       // never attach a later observation to an earlier rendered payload.
       ...(before !== undefined &&
-          before.roomRevision === proofFor(id)?.roomRevision &&
+          before.roomRevision === proofFor?.(id)?.roomRevision &&
           end === c.cut && c.activity <= end &&
           admission?.rows.some((row) =>
             row.type === 'm.room.member' && row.stateKey === viewer.userId &&

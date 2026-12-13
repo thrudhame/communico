@@ -166,7 +166,10 @@ function globToRegex(glob: string): RegExp {
   return new RegExp('^' + escaped + '$');
 }
 
-export async function isBlocked(server: Db, name: string): Promise<boolean> {
+export async function isBlocked(
+  server: Pick<Db, 'query'>,
+  name: string,
+): Promise<boolean> {
   const rows = await server.query('SELECT pattern FROM federation_blocks');
   return rows.some((row) => globToRegex(String(row.pattern)).test(name));
 }

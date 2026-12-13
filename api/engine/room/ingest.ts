@@ -213,7 +213,7 @@ export async function acceptLocal(
   );
 }
 
-async function assertLocalAnnotation(
+export async function assertLocalAnnotation(
   tx: RoomTx,
   partial: BuildPartial,
 ): Promise<void> {
@@ -612,8 +612,111 @@ export async function ingestInTx(
   tx: RoomTx,
   roomId: string,
   pdu: Pdu,
-  opts: { remote?: RemoteIngest; self?: string; initializing?: boolean } = {},
+  opts: IngestOptions = {},
 ): Promise<IngestLocalResult> {
+  const admission = await evaluateIngest(tx, roomId, pdu, opts);
+  if (admission.kind === 'finished') return admission.result;
+  return await storeGroundedIngest(tx, admission);
+}
+
+type IngestOptions = {
+  remote?: RemoteIngest;
+  self?: string;
+  initializing?: boolean;
+};
+
+/** Check a newly built local event against the room cut, without acquiring a
+ * writer or minting a completion receipt. The consumer owns its commit. */
+export async function joinedRoomUsers(
+  tx: RoomTx,
+  state: ReadonlyMap<string, string>,
+  pending?: { id: string; pdu: Pdu },
+) {
+  const users = new Set<string>();
+  for (const [key, id] of state) {
+    if (!key.startsWith('m.room.member\0')) continue;
+    const bytes = id === pending?.id
+      ? JSON.stringify(pending.pdu)
+      : (await tx.events.get(id))?.pdu;
+    if (bytes !== undefined && membershipOfPdu(bytes) === 'join') {
+      users.add(key.slice('m.room.member\0'.length));
+    }
+  }
+  return users;
+}
+
+export async function eventDeliveryDestinations(
+  tx: RoomTx,
+  before: ReadonlyMap<string, string>,
+  pdu: Pdu,
+  eventId: string,
+  self: string,
+  origin?: string,
+) {
+  const stateKey = pdu.state_key ?? null;
+  const after = new Map(before);
+  if (stateKey !== null) after.set(String(pdu.type) + '\0' + stateKey, eventId);
+  const destinations = new Set<string>();
+  for (const map of [before, after]) {
+    for (const user of await joinedRoomUsers(tx, map, { id: eventId, pdu })) {
+      destinations.add(domainOf(user));
+    }
+  }
+  if (pdu.type === 'm.room.member' && stateKey !== null) {
+    destinations.add(domainOf(stateKey));
+  }
+  destinations.delete(self);
+  if (origin !== undefined) destinations.delete(origin);
+  return [...destinations].sort();
+}
+
+export async function evaluateLocalEvent(
+  tx: RoomTx,
+  roomId: string,
+  pdu: Pdu,
+  signer: Pick<Signer, 'serverName'>,
+) {
+  const admission = await evaluateIngest(tx, roomId, pdu, {
+    self: signer.serverName,
+    checkOnly: true,
+  });
+  if (admission.kind === 'finished') {
+    throw new Error('E_LOCAL_ADMISSION_RESULT');
+  }
+  const { eventId, stay, createId, before, standing, reason, rule } = admission;
+  return {
+    eventId,
+    stay: stay.id,
+    createId,
+    before,
+    standing,
+    reason,
+    rule,
+    async frontier(tx: RoomTx) {
+      const consume = await consumedExtremities(
+        tx,
+        admission.extremityIds,
+        admission.prevs.ids,
+      );
+      return [
+        ...admission.extremityIds.filter((id) => !consume.has(id)),
+        eventId,
+      ].sort();
+    },
+    resolvePublication(tx: RoomTx, frontier: readonly string[]) {
+      return successorPublication(tx, frontier, admission, pdu);
+    },
+  };
+}
+
+async function evaluateIngest(
+  tx: RoomTx,
+  roomId: string,
+  pdu: Pdu,
+  opts:
+    | (IngestOptions & { checkOnly?: never })
+    | { checkOnly: true; self: string; remote?: never; initializing?: never },
+) {
   const remote = opts.remote ?? null;
   const isCreate = pdu.type === 'm.room.create' &&
     (pdu.prev_events ?? []).length === 0;
@@ -672,6 +775,7 @@ export async function ingestInTx(
   const existing = await tx.events.get(eventId);
   let redelivery: { standing: Standing; grounding: Grounding } | null = null;
   if (existing !== null) {
+    if (opts.checkOnly) throw new Error('E_LOCAL_EVENT_ALREADY_HELD');
     const status = await tx.events.getStatus(eventId);
     if (status === null) {
       throw new Error('E_STATUS_MISSING: ' + eventId);
@@ -689,15 +793,18 @@ export async function ingestInTx(
           await tx.completion.reconcileLegacy(eventId)
         : undefined;
       return {
-        eventId,
-        completion,
-        standing: status.standing,
-        reason: null,
-        rule: null,
-        grounding: status.grounding,
-        stored: true,
-        receipt: true,
-        event: existing,
+        kind: 'finished' as const,
+        result: {
+          eventId,
+          completion,
+          standing: status.standing,
+          reason: null,
+          rule: null,
+          grounding: status.grounding,
+          stored: true,
+          receipt: true,
+          event: existing,
+        } satisfies IngestLocalResult,
       };
     }
   }
@@ -760,14 +867,17 @@ export async function ingestInTx(
       boundary = remote.boundary;
       prevs = { ids: [], afterGroups: [], depths: [] };
     } else {
-      return await storePending(
-        tx,
-        pdu,
-        eventId,
-        missing,
-        remote,
-        redelivery,
-      );
+      return {
+        kind: 'finished' as const,
+        result: await storePending(
+          tx,
+          pdu,
+          eventId,
+          missing,
+          remote,
+          redelivery,
+        ),
+      };
     }
   } else {
     prevs = await resolvePrevs(tx, prevIds);
@@ -869,6 +979,108 @@ export async function ingestInTx(
     }
   }
 
+  return {
+    kind: 'grounded' as const,
+    remote,
+    stay,
+    createId,
+    rulebook,
+    pdu,
+    eventId,
+    existing,
+    redelivery,
+    self,
+    prevs,
+    boundary,
+    extremityIds,
+    store,
+    before,
+    priorGroup,
+    standing,
+    reason,
+    rule,
+  };
+}
+
+type GroundedIngest = Extract<
+  Awaited<ReturnType<typeof evaluateIngest>>,
+  { kind: 'grounded' }
+>;
+
+async function consumedExtremities(
+  tx: RoomTx,
+  extremities: readonly string[],
+  prevs: readonly string[],
+) {
+  const frontier = new Set(extremities);
+  const consume = new Set<string>();
+  const queue = [...prevs];
+  const seen = new Set<string>();
+  while (queue.length > 0) {
+    const id = queue.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (frontier.has(id)) consume.add(id);
+    const status = await tx.events.getStatus(id);
+    if (status !== null && status.standing !== 'accepted') {
+      for (const prev of await tx.events.prevsOf(id)) queue.push(prev);
+    }
+  }
+  return consume;
+}
+
+async function successorPublication(
+  tx: RoomTx,
+  frontier: readonly string[],
+  { store, eventId, rulebook }: GroundedIngest,
+  retained: Pdu,
+) {
+  if (frontier.length === 1) {
+    const only = await tx.state.eventStateAfter(frontier[0]);
+    if (only === null) {
+      throw new Error('E_STATE_MISSING: extremity ' + frontier[0]);
+    }
+    return { group: only.group } as const;
+  }
+  const groups: number[] = [];
+  const seeds = new Set<string>();
+  for (const id of frontier) {
+    const after = await tx.state.eventStateAfter(id);
+    if (after !== null) {
+      groups.push(after.group);
+      for (const value of (await tx.state.groupMap(after.group)).values()) {
+        seeds.add(value);
+      }
+    }
+  }
+  // The just-ingested event may itself be a state seed. Keep the existing
+  // authorization closure and add the retained event, not a new store lookup.
+  const pubStore = withRulebookEvent(store, eventId, retained, [...seeds]);
+  return { map: await stateBefore(tx, groups, rulebook, pubStore) } as const;
+}
+
+async function storeGroundedIngest(
+  tx: RoomTx,
+  admission: GroundedIngest,
+): Promise<IngestLocalResult> {
+  const {
+    remote,
+    stay,
+    rulebook,
+    pdu,
+    eventId,
+    existing,
+    redelivery,
+    self,
+    prevs,
+    boundary,
+    extremityIds,
+    before,
+    priorGroup,
+    standing,
+    reason,
+    rule,
+  } = admission;
   // Event-state refs (R5): a single parent's before-ref aliases its
   // after-group; a resolved before-map or an imported boundary lands as
   // a fresh snapshot (provenance dag / imported — G1: the boundary is
@@ -929,20 +1141,7 @@ export async function ingestInTx(
   // frontier; an accepted child of a soft-failed/rejected event walks back
   // through the flagged chain removing the extremities it finds (E4).
   if (standing === 'accepted') {
-    const frontier = new Set(extremityIds);
-    const consume = new Set<string>();
-    const queue = [...prevs.ids];
-    const seen = new Set<string>();
-    while (queue.length > 0) {
-      const id = queue.pop()!;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      if (frontier.has(id)) consume.add(id);
-      const status = await tx.events.getStatus(id);
-      if (status !== null && status.standing !== 'accepted') {
-        for (const prev of await tx.events.prevsOf(id)) queue.push(prev);
-      }
-    }
+    const consume = await consumedExtremities(tx, extremityIds, prevs.ids);
     if (consume.size > 0) {
       await tx.extremities.remove(stay.id, [...consume]);
     }
@@ -994,37 +1193,14 @@ export async function ingestInTx(
   let publishedGroup: number | null = null;
   if (standing === 'accepted') {
     const newFrontier = await tx.extremities.frontier(stay.id);
-    let currentGroup: number;
-    if (newFrontier.length === 1) {
-      const only = await tx.state.eventStateAfter(newFrontier[0]);
-      if (only === null) {
-        throw new Error('E_STATE_MISSING: extremity ' + newFrontier[0]);
-      }
-      currentGroup = only.group;
-    } else {
-      const groups: number[] = [];
-      const pubSeeds = new Set<string>();
-      for (const id of newFrontier) {
-        const after = await tx.state.eventStateAfter(id);
-        if (after !== null) {
-          groups.push(after.group);
-          for (const value of (await tx.state.groupMap(after.group)).values()) {
-            pubSeeds.add(value);
-          }
-        }
-      }
-      // Every new frontier key was already in the authorization seeds, except
-      // this accepted event. Extend that same closure instead of loading it
-      // again. Standing changes remain transaction-local, never edge-cached.
-      const pubStore = withRulebookEvent(
-        store,
-        eventId,
-        existing === null ? pdu : JSON.parse(existing.pdu) as Pdu,
-        [...pubSeeds],
-      );
-      const resolved = await stateBefore(tx, groups, rulebook, pubStore);
-      currentGroup = await tx.materialize.newGroup(null, mapEntries(resolved));
-    }
+    const publication = await successorPublication(
+      tx,
+      newFrontier,
+      admission,
+      existing === null ? pdu : JSON.parse(existing.pdu) as Pdu,
+    );
+    const currentGroup = publication.group ??
+      await tx.materialize.newGroup(null, mapEntries(publication.map!));
     if (await tx.materialize.publish(changePos, stay.id, currentGroup)) {
       await tx.materialize.setCurrent(stay.id, currentGroup);
     }
@@ -1100,26 +1276,15 @@ export async function ingestInTx(
     standing === 'accepted' &&
     (remote === null || remote.residentMembership === true)
   ) {
-    const afterMap = new Map(before);
-    if (stateKey !== null) {
-      afterMap.set(String(pdu.type) + '\0' + stateKey, eventId);
-    }
-    const destinations = new Set<string>();
-    for (const map of [before, afterMap]) {
-      for (const [key, id] of map) {
-        if (!key.startsWith('m.room.member\0')) continue;
-        const row = await tx.events.get(id);
-        if (row === null || membershipOfPdu(row.pdu) !== 'join') continue;
-        destinations.add(domainOf(key.slice('m.room.member\0'.length)));
-      }
-    }
-    if (pdu.type === 'm.room.member' && stateKey !== null) {
-      destinations.add(domainOf(stateKey));
-    }
-    destinations.delete(self);
-    if (remote !== null) destinations.delete(remote.origin);
     await tx.changes.append('delivery', eventId, {
-      destinations: [...destinations].sort(),
+      destinations: await eventDeliveryDestinations(
+        tx,
+        before,
+        pdu,
+        eventId,
+        self,
+        remote?.origin,
+      ),
     });
   }
 

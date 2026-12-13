@@ -4,7 +4,7 @@ import type { AccountDataRow } from '#engine/tenant/accountdata.ts';
 import { receiptContent, type ReceiptRow } from '#engine/server/ephemeral.ts';
 import type { TypingSnapshot } from '#engine/typing.ts';
 import type { Database } from '#engine/store/db.ts';
-import type { Tenant } from '#engine/tenant/index.ts';
+import type { TenantRead } from '#engine/tenant/index.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import { deviceListsBetween } from '#engine/server/e2ee.ts';
 
@@ -15,16 +15,19 @@ export type E2eeExtensionState = { deviceCut: number; poolSeq: number };
  * advance either cut. Initial no-pos requests intentionally have empty deltas. */
 export async function e2eeExtension(input: {
   enabled: boolean;
-  server: Database;
-  tenant: Tenant;
+  server: Pick<Database, 'tx'>;
+  tenant: TenantRead;
   device: DeviceIdentity;
+  readPools?: boolean;
   since: number | null;
   through: number;
   previousPoolSeq?: number;
 }) {
   if (!input.enabled) return null;
   const { server, tenant, device, since, through } = input;
-  const pools = await tenant.tx((tx) => tx.e2ee.status(device));
+  const pools = input.readPools === false
+    ? { counts: {}, unused: [], seq: 0 }
+    : await tenant.tx((tx) => tx.e2ee.status(device));
   const lists = since === null
     ? { changed: [], left: [] }
     : await deviceListsBetween(

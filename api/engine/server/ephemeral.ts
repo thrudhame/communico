@@ -9,7 +9,13 @@ import { StoragePressureError } from '#engine/store/pressure.ts';
 import { integerParameter, invalidParameter } from '#engine/operation.ts';
 import { readPublicationIdentity } from '#engine/facade/ownership.ts';
 import { eventStreamTx } from '#engine/server/stream.ts';
-import { isJoined, receiptTargetInThread } from '#engine/server/read.ts';
+import {
+  isJoined,
+  type ReceiptRelationRead,
+  receiptRelationRead,
+  receiptTargetInThread,
+  relatedReceiptTarget,
+} from '#engine/server/read.ts';
 import { advanceNotificationRead } from '#engine/server/notifications.ts';
 import {
   acceptPresenceStatus,
@@ -219,6 +225,20 @@ export function receiptThreadId(value: unknown): string | null {
     throw new MatrixError(400, 'M_INVALID_PARAM', 'invalid receipt thread_id');
   }
   return value;
+}
+
+export async function requireReceiptThread(
+  read: ReceiptRelationRead,
+  event: string,
+  thread: string | null,
+) {
+  if (thread !== null && !await relatedReceiptTarget(read, event, thread)) {
+    throw new MatrixError(
+      400,
+      'M_INVALID_PARAM',
+      'event_id is not related to the given thread',
+    );
+  }
 }
 
 export type PresenceRow = {
@@ -779,6 +799,10 @@ export function capturePresence(
   return capturePresenceRows(tx, userId, server, subjects);
 }
 
+export function captureCommittedPresence(tx: Conn, userId: string) {
+  return capturePresenceRows(tx, userId, undefined, undefined, 'committed');
+}
+
 async function capturePresenceRows(
   tx: Conn,
   userId: string,
@@ -972,14 +996,11 @@ export async function setReceiptMark(
     // Local API admission and read effects share the same relation snapshot.
     // Inbound EDUs may reference targets not held yet and retain their identity.
     for (const eventId of incoming) {
-      if (
-        opts.requireRelated && threadId !== null &&
-        !await receiptTargetInThread(tx, roomId, eventId, threadId)
-      ) {
-        throw new MatrixError(
-          400,
-          'M_INVALID_PARAM',
-          'event_id is not related to the given thread',
+      if (opts.requireRelated) {
+        await requireReceiptThread(
+          receiptRelationRead(tx, roomId),
+          eventId,
+          threadId,
         );
       }
     }

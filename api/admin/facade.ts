@@ -1,7 +1,8 @@
 import type { App } from '#engine/app.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import type { ConflictSelector } from '#engine/tenant/conflicts.ts';
-import { config } from '#engine/config.ts';
+import { config, loadedConfig } from '#engine/config.ts';
+import { bindReplacementArchive } from '#engine/backup/home-archive.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import {
   certificatePin,
@@ -9,9 +10,19 @@ import {
   writeProtectedFile,
 } from '#engine/facade/identity.ts';
 import { Pairings, pairingStatus } from '#engine/facade/pairing.ts';
-import { integer, LINK_CAPABILITIES } from '#engine/facade/protocol.ts';
+import {
+  integer,
+  LINK_CAPABILITIES,
+  RESTORE_SEAL_CAPABILITY,
+} from '#engine/facade/protocol.ts';
 import { replicationProgress } from '#engine/facade/progress.ts';
-import { AdminError, type Body, type Operation, text } from './protocol.ts';
+import {
+  AdminError,
+  type Body,
+  flag,
+  type Operation,
+  text,
+} from './protocol.ts';
 
 type Dependencies = {
   role: 'home' | 'facade';
@@ -187,18 +198,92 @@ export function facadeOperations(
 
 /** Lazy: standalone home never needs facade TLS material merely to start. */
 export function homeFacadeOperations(app: App): Record<string, Operation> {
-  return facadeOperations({
+  const pairings = async function homePairings() {
+    return new Pairings(
+      app.server,
+      app.tenant.signer(),
+      app.tenant.publicB64,
+      certificatePin(await Deno.readTextFile(config().facade.linkcert)),
+    );
+  };
+  const operations = facadeOperations({
     role: 'home',
     tenant: () => Promise.resolve(app.tenant),
     status: () => pairingStatus(app.server),
     progress: (scopes) =>
       replicationProgress(app.store, app.tenant.serverName, 'home', scopes),
-    pairings: async () =>
-      new Pairings(
-        app.server,
-        app.tenant.signer(),
-        app.tenant.publicB64,
-        certificatePin(await Deno.readTextFile(config().facade.linkcert)),
-      ),
+    pairings,
   });
+  operations['/v1/facade/replace'] = async function replace(body) {
+    return await replaceFacade(app, pairings, body);
+  };
+  return operations;
+}
+
+async function replaceFacade(
+  app: App,
+  openPairings: () => Promise<Pairings>,
+  body: Body,
+) {
+  if (!flag(body, 'fenced')) {
+    throw new AdminError(
+      'BAD_REQUEST',
+      'confirm the lost installation is fenced',
+    );
+  }
+  const settings = loadedConfig();
+  const retired = text(body, 'retired');
+  const node = text(body, 'node');
+  const url = text(body, 'url');
+  const facadePin = text(body, 'facadePin');
+  const expires = integer(body.expires, 1);
+  const archive = text(body, 'archive');
+  const bundlefile = text(body, 'bundlefile');
+  const pairings = await openPairings();
+  const prior = await pairings.connection(retired);
+  if (
+    settings.config.facade.phase !== 'f2' ||
+    !settings.config.facade.nodes.includes(node) ||
+    prior?.grant?.body.transcript.body.context.node !== node
+  ) {
+    throw new AdminError(
+      'BAD_REQUEST',
+      'replace the enrolled facade in its configured F2 node slot',
+    );
+  }
+  await pairings.revokeForRestore(retired);
+  const bundle = await pairings.create({
+    node,
+    url,
+    facadePin,
+    expires,
+    required: [...LINK_CAPABILITIES, RESTORE_SEAL_CAPABILITY],
+  });
+  try {
+    const binding = await bindReplacementArchive(
+      archive,
+      settings,
+      app.store,
+      pairings,
+      retired,
+      bundle.id,
+    );
+    await writeProtectedFile(bundlefile, canonicalJson(bundle));
+    return {
+      id: bundle.id,
+      node: bundle.node,
+      expires: bundle.expires,
+      bundlefile,
+      digest: binding.digest,
+      ...(binding.cleanupWarning && {
+        cleanupWarning: {
+          path: binding.cleanupWarning.path,
+          error: String(binding.cleanupWarning.error),
+        },
+      }),
+    };
+  } catch (error) {
+    await pairings.revoke(bundle.id);
+    throw error;
+  }
 }

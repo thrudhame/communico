@@ -20,7 +20,7 @@ export async function redactionOf(
 
 /** One projection snapshot for a renderer's selected event/previous-content IDs. */
 export async function redactionsOf(
-  db: Db,
+  db: Pick<Db, 'tx'>,
   roomId: string,
   eventIds: readonly string[],
 ): Promise<Map<string, string>> {
@@ -124,7 +124,7 @@ export async function feedAfter(
 // Descending, bounded windows let sync admit visible events before limiting
 // without hydrating the entire room history on every initial request.
 export async function feedBefore(
-  db: Db,
+  db: Pick<Db, 'query'>,
   roomId: string,
   sinceSeq: number,
   endSeq: number,
@@ -137,6 +137,51 @@ export async function feedBefore(
   );
   return rows.map(feedRowOf);
 }
+
+/** The publication reads shared by timeline selection and state admission.
+ * A caller with a held cut supplies the same reader to all three consumers. */
+export function publicationRead(db: Pick<Db, 'query'>) {
+  return {
+    before: function before(
+      room: string,
+      since: number,
+      end: number,
+      limit: number,
+    ) {
+      return feedBefore(db, room, since, end, limit);
+    },
+    atSeq: async function atSeq(room: string, ceiling: number) {
+      const [row] = await db.query(
+        'SELECT seq,room,pos,event,stay FROM feed WHERE room=? AND seq<=? ORDER BY seq DESC LIMIT 1',
+        [room, ceiling],
+      );
+      return row === undefined ? null : feedRowOf(row);
+    },
+    atPos: async function atPos(room: string, ceiling: number) {
+      const [row] = await db.query(
+        'SELECT seq,room,pos,event,stay FROM feed WHERE room=? AND pos<=? ORDER BY pos DESC LIMIT 1',
+        [room, ceiling],
+      );
+      return row === undefined ? null : feedRowOf(row);
+    },
+    byEvent: async function byEvent(room: string, event: string) {
+      const [row] = await db.query(
+        'SELECT seq,room,pos,event,stay FROM feed WHERE room=? AND event=?',
+        [room, event],
+      );
+      return row === undefined ? null : feedRowOf(row);
+    },
+    ends: async function ends(room: string, start: number, end: number) {
+      const rows = await db.query(
+        'SELECT seq,room,pos,event,stay FROM feed WHERE room=? AND seq IN ((SELECT MAX(seq) FROM feed WHERE room=? AND seq<=?), (SELECT MAX(seq) FROM feed WHERE room=? AND seq<=?)) ORDER BY seq',
+        [room, room, start, room, end],
+      );
+      return rows.map(feedRowOf);
+    },
+  };
+}
+
+export type PublicationRead = ReturnType<typeof publicationRead>;
 
 // The global stream maximum (the old MAX(seq) — next_batch's event part).
 export async function feedMax(db: Db): Promise<number> {
@@ -223,7 +268,7 @@ export async function slidingListSnapshot(
 // The user's membership in one room (the old membershipOf), null when
 // there is no row (the reads default that to 'leave', MSC4115).
 export async function membershipOf(
-  db: Db,
+  db: Pick<Db, 'query'>,
   roomId: string,
   userId: string,
   access: ForgetAccess = 'read',
@@ -275,16 +320,23 @@ export type OutboxDueRow = {
 // the old "insertion order = send order" (the rows were written beside
 // the index row in seq order).
 export async function outboxDue(
-  db: Db,
+  db: Pick<Db, 'query'>,
   destination: string,
   nowMs: number,
   limit: number,
+  order: 'feed' | 'restore' = 'feed',
 ): Promise<OutboxDueRow[]> {
+  const seq = order === 'feed' ? 'f.seq' : '-o.pos';
   const rows = await db.query(
-    `SELECT o.room, o.pos, o.destination, o.event, o.attempts, o.added_ms, f.seq
-     FROM outbox o JOIN feed f ON f.room = o.room AND f.event = o.event
+    `SELECT o.room, o.pos, o.destination, o.event, o.attempts, o.added_ms, ${seq} AS seq
+     FROM outbox o ${
+      order === 'feed'
+        ? 'JOIN feed f ON f.room = o.room AND f.event = o.event'
+        : ''
+    }
      WHERE o.destination = ? AND o.state = 'pending' AND o.next_attempt_ms <= ?
-     ORDER BY f.seq ASC LIMIT ?`,
+     AND o.pos ${order === 'feed' ? '>= 0' : '< 0'}
+     ORDER BY seq ASC LIMIT ?`,
     [destination, nowMs, limit],
   );
   return rows.map((row) => ({
@@ -333,7 +385,7 @@ export async function relationsOf(
 /** Capture direct candidates for a whole render batch, with the same structural
  * admission as the paginated relation reader. No result-size truncation. */
 export async function relationsForEvents(
-  db: Db,
+  db: Pick<Db, 'tx'>,
   roomId: string,
   eventIds: readonly string[],
   relTypes: readonly string[],
@@ -367,7 +419,7 @@ export async function relationsForEvents(
   });
 }
 
-export async function threadRootsOf(db: Db, roomId: string) {
+export async function threadRootsOf(db: Pick<Db, 'query'>, roomId: string) {
   const rows = await db.query(
     `SELECT DISTINCT r.relates_to FROM relations r ${RELATION_ELIGIBILITY} AND r.room=? AND r.rel_type='m.thread'`,
     [roomId],
@@ -401,48 +453,82 @@ async function parentRelation(
 
 /** Notification membership follows at most three relation hops. Roots themselves
  * and non-thread relations to roots are on main; participation is separate. */
-export async function threadOfEvent(
-  db: Pick<Db, 'query'>,
-  roomId: string,
-  eventId: string,
-): Promise<string> {
+async function threadOfTarget(read: ReceiptRelationRead, eventId: string) {
   const visited = new Set<string>();
   let current = eventId;
   for (let hops = 0; hops < 3 && !visited.has(current); hops++) {
     visited.add(current);
-    const parent = await parentRelation(db, roomId, current);
-    if (parent === undefined) return 'main';
-    if (parent.rel_type === 'm.thread') return String(parent.relates_to);
-    current = String(parent.relates_to);
+    const parent = await read.parent(current);
+    if (!parent) return 'main';
+    if (parent.relType === 'm.thread') return parent.relatesTo;
+    current = parent.relatesTo;
   }
   return 'main';
 }
 
+export type ReceiptRelationRead = ReturnType<typeof receiptRelationRead>;
+
+export function receiptRelationRead(db: Pick<Db, 'query'>, roomId: string) {
+  return {
+    async known(eventId: string) {
+      return (await db.query(
+        'SELECT 1 FROM event_index WHERE room=? AND event=?',
+        [roomId, eventId],
+      )).length > 0;
+    },
+    async parent(
+      eventId: string,
+    ): Promise<{ relatesTo: string; relType: string } | null> {
+      const row = await parentRelation(db, roomId, eventId);
+      return row
+        ? { relatesTo: String(row.relates_to), relType: String(row.rel_type) }
+        : null;
+    },
+  };
+}
+
+export function threadOfEvent(
+  db: Pick<Db, 'query'>,
+  roomId: string,
+  eventId: string,
+) {
+  return threadOfTarget(receiptRelationRead(db, roomId), eventId);
+}
+
 /** A read-up-to target can be related to a thread while counted on main.
  * Scope admission is distinct from notification bucket classification. */
-export async function receiptTargetInThread(
+export function receiptTargetInThread(
   db: Pick<Db, 'query'>,
   roomId: string,
   eventId: string,
   threadId: string,
 ): Promise<boolean> {
+  return relatedReceiptTarget(
+    receiptRelationRead(db, roomId),
+    eventId,
+    threadId,
+  );
+}
+
+export async function relatedReceiptTarget(
+  read: ReceiptRelationRead,
+  eventId: string,
+  threadId: string,
+) {
   if (threadId === 'main') {
-    return await threadOfEvent(db, roomId, eventId) === 'main';
+    return await threadOfTarget(read, eventId) === 'main';
   }
   const visited = new Set<string>();
   let current = eventId;
   for (let hops = 0; hops <= 3 && !visited.has(current); hops++) {
     if (current === threadId) {
-      return (await db.query(
-        'SELECT 1 FROM event_index WHERE room=? AND event=?',
-        [roomId, current],
-      )).length > 0;
+      return await read.known(current);
     }
     if (hops === 3) break;
     visited.add(current);
-    const parent = await parentRelation(db, roomId, current);
-    if (parent === undefined) return false;
-    current = String(parent.relates_to);
+    const parent = await read.parent(current);
+    if (!parent) return false;
+    current = parent.relatesTo;
   }
   return false;
 }

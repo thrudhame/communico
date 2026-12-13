@@ -3,7 +3,7 @@
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import type { KeyResolver } from '#engine/room/deps.ts';
-import type { Room, RoomTx } from '#engine/room/index.ts';
+import type { RoomRead as Room, RoomTx } from '#engine/room/index.ts';
 import { roomVersionOf } from '#engine/room/build.ts';
 import { identify, verify } from '#engine/room/verify.ts';
 import {
@@ -12,7 +12,7 @@ import {
 } from '#engine/net/upstream-error.ts';
 import { toWire } from './pdu.ts';
 import { erasedViews } from '#engine/erasure.ts';
-import type { Tenant } from '#engine/tenant/index.ts';
+import type { TenantRead as Tenant } from '#engine/tenant/index.ts';
 import { redactionsOf } from '#engine/server/read.ts';
 import { redact } from '#engine/eventid.ts';
 

@@ -10,6 +10,7 @@ import {
 } from '#engine/server/delivery.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
+import { completeHistoricalPairing } from './fixtures/historical-pairing.ts';
 import {
   openHistoricalJournalForSeed,
   sealHistoricalJournalSeed,
@@ -744,7 +745,17 @@ async function fixture(seedServer = serverSchema) {
   );
   await hp.confirm(
     bundle.id,
-    await (await fp()).complete(bundle.id, grant, 'a'.repeat(64)),
+    seedServer === serverSchema
+      ? await (await fp()).complete(bundle.id, grant, 'a'.repeat(64))
+      : await completeHistoricalPairing(
+        edge,
+        () => open('enrollment'),
+        node,
+        'b'.repeat(64),
+        'a'.repeat(64),
+        bundle.id,
+        grant,
+      ),
   );
   const sent: unknown[] = [];
   let failure = false;
@@ -1892,6 +1903,194 @@ Deno.test('distributed frozen batch survives local selection retirement and cold
   }
 });
 
+Deno.test(
+  'home egress moves an idle retired route to an ordinary or restored replacement',
+  async function idleRetiredRoute(t) {
+    for (const restore of [false, true]) {
+      await t.step(
+        restore ? 'empty restored custody cut' : 'ordinary replacement',
+        async function firstNewSend() {
+          const f = await fixture();
+          try {
+            const db = await f.home.server();
+            const { destination } = f.envelope;
+            await db.execute(
+              'INSERT INTO facade_egress_routes VALUES(?,?,?)',
+              [destination, f.node.node, f.bundle.id],
+            );
+            await f.hp.revoke(f.bundle.id);
+            const edge = await openStore(settings(f.dir + '/replacement'), {
+              schemas: {
+                server: serverSchema,
+                tenant: tenantSchema,
+                room: roomSchema,
+              },
+            });
+            try {
+              const edgeDb = await edge.server();
+              const node = await initializeNode(
+                edgeDb,
+                'logical.test',
+                f.node.node,
+              );
+              const pairs = new Pairings(
+                edgeDb,
+                node.signer(),
+                node.publicKey,
+                'b'.repeat(64),
+                node,
+              );
+              const replacement = await f.hp.create({
+                node: f.node.node,
+                url: 'https://replacement.test',
+                facadePin: 'b'.repeat(64),
+                expires: Date.now() + 60000,
+                required: [...LINK_CAPABILITIES],
+              });
+              await pairs.accept(replacement);
+              const grant = await f.hp.grant(
+                replacement.id,
+                await pairs.challenge(
+                  replacement.id,
+                  replacement.secret,
+                  'a'.repeat(64),
+                ),
+              );
+              await f.hp.confirm(
+                replacement.id,
+                await pairs.complete(replacement.id, grant, 'a'.repeat(64)),
+              );
+              if (restore) {
+                await db.execute(
+                  'INSERT INTO facade_restore_bindings VALUES(?,?,?,?)',
+                  [replacement.id, 'archive', f.bundle.id, 'fingerprint'],
+                );
+                await db.execute(
+                  "INSERT INTO facade_egress_custody_cuts(pairing,retired,destinations,archive_obligations,published) VALUES(?,?,?,'[]',1)",
+                  [replacement.id, f.bundle.id, JSON.stringify([destination])],
+                );
+              }
+              const journal = new Journal(db, LINK_CAPABILITIES);
+              const incoming = new Journal(edgeDb, LINK_CAPABILITIES);
+              const owner = new EgressOwner(
+                edgeDb,
+                pairs,
+                function unexpectedFacadeSend() {
+                  throw new Error('the selected mode is direct');
+                },
+                () => Promise.resolve(true),
+              );
+              const sent: unknown[] = [];
+              const home = new HomeEgress(
+                db,
+                f.hp,
+                journal,
+                [node.node],
+                'direct',
+                function direct(candidate) {
+                  sent.push(candidate);
+                  return Promise.resolve({ pdus: {} });
+                },
+                () => {},
+              );
+              const stream = {
+                source: 'home',
+                incarnation: replacement.id,
+                stream: 'egress:' + destination,
+              };
+              assert(
+                await freezeBatch(db, destination, {
+                  ...f.envelope,
+                  rows: [],
+                  sources: [],
+                }),
+              );
+              if (restore) {
+                await assertRejects(
+                  () => home.dispatch(f.envelope),
+                  Error,
+                  'awaits',
+                );
+                assertEquals(
+                  await db.query(
+                    'SELECT pairing FROM facade_egress_routes WHERE destination=?',
+                    [destination],
+                  ),
+                  [{ pairing: f.bundle.id }],
+                );
+                assertEquals(
+                  (await journal.page(node.node, 'out', stream, 0, {
+                    maxItems: 10,
+                    maxBytes: 100000,
+                  })).records,
+                  [],
+                );
+                await db.execute(
+                  "UPDATE facade_egress_custody_cuts SET destinations='[]' WHERE pairing=?",
+                  [replacement.id],
+                );
+              }
+              await assertRejects(
+                () => home.dispatch(f.envelope),
+                Error,
+                'awaits',
+              );
+              assertEquals(
+                await db.query(
+                  'SELECT pairing FROM facade_egress_routes WHERE destination=?',
+                  [destination],
+                ),
+                [{ pairing: replacement.id }],
+              );
+              assertEquals(sent, []);
+              for (const after of [0, 1]) {
+                const page = await journal.page(
+                  node.node,
+                  'out',
+                  stream,
+                  after,
+                  { maxItems: 10, maxBytes: 100000 },
+                );
+                assertEquals(page.records.length, 1);
+                await incoming.receive('home', page.records);
+                assert(await owner.apply(incoming, stream));
+                const cursor =
+                  (await journal.acknowledged(node.node, stream)).applied;
+                const ack = await incoming.acknowledgement(
+                  'home',
+                  stream,
+                  cursor,
+                  { maxItems: 10, maxBytes: 100000 },
+                );
+                await journal.ack(
+                  node.node,
+                  stream,
+                  ack.received,
+                  ack.applied,
+                  ack.results,
+                );
+                if (after === 0) {
+                  await assertRejects(
+                    () => home.dispatch(f.envelope),
+                    Error,
+                    'awaits',
+                  );
+                }
+              }
+              assertEquals(await home.dispatch(f.envelope), { pdus: {} });
+              assertEquals(sent, [f.envelope]);
+            } finally {
+              await edge.close();
+            }
+          } finally {
+            await f.close();
+          }
+        },
+      );
+    }
+  },
+);
+
 Deno.test('home egress persists completion before ACK, resumes original mode, and never promotes a replacement owner', async function testHomeDispatchCustody() {
   const f = await fixture();
   const entered = Promise.withResolvers<void>();
@@ -2337,10 +2536,18 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
     );
     const batch = { ...envelope, rows: [], sources: ['held', 'message'] };
     assert(await freezeBatch(db, envelope.destination, batch));
-    await assertRejects(() => home().dispatch(envelope), Error, 'awaits');
+    // Seed the historical v1 proposal on v63. The current sender assumes
+    // its custody tables have already been migrated before it can run.
+    const proposal = await journal.append(f.node.node, {
+      ...stream,
+      type: 'egress',
+      version: 1,
+      operationId: 'egress:propose:' +
+        JSON.stringify([envelope.destination, envelope.txnId]),
+      payload: { kind: 'propose', ...envelope, mode: 'direct' },
+    });
     const v1 = await journal.page(f.node.node, 'out', stream, 0, limits);
-    assertEquals(v1.records.length, 1);
-    const proposal = v1.records[0];
+    assertEquals(v1.records, [proposal]);
     await (await f.journal()).receive('home', [proposal]);
     // Both sides upgrade from server schema v63; the v1 proposal and frozen
     // bytes were already durable and the facade has not granted them.

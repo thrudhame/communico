@@ -22,7 +22,7 @@ import {
 } from '#engine/store/restore-archive.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { auditSnapshot } from './audit.ts';
-import { describePayload } from './manifest.ts';
+import type { Manifest } from './manifest.ts';
 import { type RestoreReport, writeRestoreReport } from './report.ts';
 import {
   type RestoreBundle,
@@ -47,14 +47,14 @@ const emptyFiles: SnapshotFile[] = [{
   path: 'server/data.db',
 }];
 
-/** Test composition only. The live roots begin empty; no archive capability
- * or private signing identity is admitted into the new facade store. */
+/** The live roots begin empty. The archived signing identity is available
+ * only to local mode's separate read-only view, never to the new replica. */
 export async function prepareFacadeLogRestore(
   bundle: string,
   settings: LoadedConfig,
 ): Promise<{ path: string; media: string; report: RestoreReport }> {
   const source = await verifyRestoreBundle(bundle, settings, true);
-  const { manifest } = source;
+  const { manifest, descriptor: manifestFile } = source;
   const { config } = settings;
   if (
     config.server.role !== 'facade' ||
@@ -62,7 +62,6 @@ export async function prepareFacadeLogRestore(
   ) {
     throw new Error('restore requires the same logical facade server');
   }
-  const manifestFile = await describePayload(source.root, ARCHIVE_MANIFEST);
   const archiveDigest = manifestFile.sha256;
   const path = resolve(config.store.dir), media = resolve(config.media.root);
   return await withRestoreTarget(
@@ -82,7 +81,11 @@ export async function prepareFacadeLogRestore(
             settings,
             unpack,
           );
-        const { log, entries } = await inspectSnapshot(
+        await Deno.writeFile(join(unpack, ARCHIVE_MANIFEST), source.bytes, {
+          createNew: true,
+          mode: 0o600,
+        });
+        const { log, entries, denial } = await inspectSnapshot(
           config.store,
           archivedStore,
           files,
@@ -111,26 +114,26 @@ export async function prepareFacadeLogRestore(
           string,
           { archive: string; path: string; size: number; sha256: string }
         >();
-        for (const { locator } of entries) {
-          for (const path of [...locator.files, ARCHIVE_MANIFEST]) {
-            const key = JSON.stringify([locator.archive, path]);
-            if (retained.has(key)) continue;
-            const file = byArchive.get(locator.archive)?.get(path);
+        for (
+          const [archive, paths] of restoreArchivePaths(
+            manifest,
+            archiveDigest,
+            entries,
+          )
+        ) {
+          for (const path of paths) {
+            const file = byArchive.get(archive)?.get(path);
             if (!file) {
               throw new Error(
                 'restore entry references a missing archive payload',
               );
             }
             const digest = archiveBlobName(file.sha256);
-            const input = locator.archive !== archiveDigest
+            const input = archive !== archiveDigest
               ? join(unpack, 'archive', digest)
-              : join(path === ARCHIVE_MANIFEST ? source.root : unpack, path);
-            await stageArchiveBlob(
-              input,
-              join(target.archive!, digest),
-              file,
-            );
-            retained.set(key, { ...file, archive: locator.archive });
+              : join(unpack, path);
+            await stageArchiveBlob(input, join(target.archive!, digest), file);
+            retained.set(JSON.stringify([archive, path]), { ...file, archive });
           }
         }
         const store = await openStore({ ...config.store, dir: target.store }, {
@@ -149,6 +152,14 @@ export async function prepareFacadeLogRestore(
                 const file of retained.values()
               ) await recordRetainedArchiveFile(conn, file.archive, file);
               await writeArchivePrefix(conn, log, entries);
+              if (denial) {
+                for (const row of denial.digests) {
+                  await conn.execute(
+                    'INSERT INTO facade_retired_session_digests(log,predecessor,digest,refresh) VALUES(?,?,?,?)',
+                    [log.id, denial.predecessor, row.hash, row.refresh],
+                  );
+                }
+              }
               return await beginRecovery(conn);
             });
             const report: RestoreReport = {
@@ -201,6 +212,36 @@ export async function prepareFacadeLogRestore(
       return { path, media, report };
     },
   );
+}
+
+/** Preserve the complete verified read cut, separately from replay eligibility.
+ * Config and other deployment artifacts are not part of the runtime view. */
+export function restoreArchivePaths(
+  manifest: {
+    readonly [K in 'databases' | 'media']: readonly Pick<
+      Manifest[K][number],
+      'path'
+    >[];
+  },
+  archive: string,
+  entries: readonly {
+    locator: { archive: string; files: readonly string[] };
+  }[],
+): ReadonlyMap<string, ReadonlySet<string>> {
+  const paths = new Map([[
+    archive,
+    new Set([
+      ARCHIVE_MANIFEST,
+      ...manifest.databases.map((file) => file.path),
+      ...manifest.media.map((file) => file.path),
+    ]),
+  ]]);
+  for (const { locator } of entries) {
+    let group = paths.get(locator.archive);
+    if (!group) paths.set(locator.archive, group = new Set([ARCHIVE_MANIFEST]));
+    for (const path of locator.files) group.add(path);
+  }
+  return paths;
 }
 
 /** Verify both archive consumers against the same physical identities, schema,
@@ -311,10 +352,26 @@ async function captureArchivePrefix(
     )
   ) {
     const prior = byId.get(entry.id);
-    if (!prior) byId.set(entry.id, { ...entry, result: null });
-    else if (prior.digest !== entry.digest) {
+    if (!prior) {
+      byId.set(entry.id, { ...entry, provenance: 'archive', result: null });
+    } else if (prior.digest !== entry.digest) {
       throw new Error('restore archive changes an inherited work identity');
     }
   }
-  return { log, entries: [...byId.values()] };
+  const { context, incarnation } = binding.grant.body.transcript.body;
+  const tenant = snapshot.files.find((file) =>
+    file.kind === 'tenants' && file.id === serverName
+  );
+  // At archive installation we cannot know which access rows the surviving
+  // home will later supply. Keep the predecessor's digest even if that row
+  // eventually also has a tenant-side denial proof, never its credential.
+  const denial = tenant && {
+    predecessor: incarnation,
+    digests: await snapshot.read(tenant, (db) =>
+      db.query(
+        'SELECT hash,refresh FROM session_authority WHERE node=? AND incarnation=? ORDER BY hash',
+        [context.node, incarnation],
+      )),
+  };
+  return { log, entries: [...byId.values()], denial };
 }

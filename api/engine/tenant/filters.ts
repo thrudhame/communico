@@ -396,7 +396,7 @@ export async function storeFilter(
 
 /** The stored filter document verbatim, or null. */
 export async function loadFilter(
-  tenant: Tenant,
+  tenant: import('./index.ts').TenantRead,
   localpart: string,
   filterId: string,
 ): Promise<unknown | null> {
@@ -461,9 +461,18 @@ export async function readFilter(
 // Resolve the /sync `filter` parameter: absent -> the default; a leading
 // '{' -> inline JSON; otherwise a stored filter id (own user only).
 export async function resolveFilter(
-  tenant: Tenant,
+  tenant: import('./index.ts').TenantRead,
   userId: string,
   raw: string | null,
+): Promise<RoomFilter> {
+  return await resolveFilterDocument(raw, function readTenantFilter(id) {
+    return loadFilter(tenant, localpartOf(userId), id);
+  });
+}
+
+export async function resolveFilterDocument(
+  raw: string | null,
+  load: (id: string) => Promise<unknown | null>,
 ): Promise<RoomFilter> {
   if (raw === null || raw === '') return DEFAULT_ROOM_FILTER;
   if (raw.startsWith('{')) {
@@ -475,7 +484,7 @@ export async function resolveFilter(
     }
     return roomFilterOf(doc);
   }
-  const doc = await loadFilter(tenant, localpartOf(userId), raw);
+  const doc = await load(raw);
   if (doc === null) {
     throw new MatrixError(400, 'M_INVALID_PARAM', 'unknown filter: ' + raw);
   }

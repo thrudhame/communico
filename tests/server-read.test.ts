@@ -11,6 +11,7 @@ import {
   matchTokens,
   membershipOf,
   outboxDue,
+  publicationRead,
   rankOf,
   relationsOf,
   roomOf,
@@ -51,7 +52,7 @@ async function withStore(
   }
 }
 
-Deno.test('read: the feed window and its maximum', async () => {
+Deno.test('read: the feed window and its maximum', async function feedWindow() {
   await withStore(async (store, server) => {
     const g = await genesis(store, { roomId: '!r1:test' });
     const ids: string[] = [];
@@ -77,6 +78,20 @@ Deno.test('read: the feed window and its maximum', async () => {
     const rest = await feedAfter(server, g.roomId, window[2].seq, 100);
     assertEquals(rest.map((row) => row.event), ids.slice(3));
     assertEquals(await feedAfter(server, g.roomId, max, 100), []);
+    const end = rest[0];
+    const feed = publicationRead(server);
+    assertEquals(await feed.before(g.roomId, 5, end.seq, 2), [end, window[2]]);
+    assertEquals(await feed.atSeq(g.roomId, end.seq), end);
+    assertEquals(await feed.atPos(g.roomId, end.pos), end);
+    assertEquals(await feed.byEvent(g.roomId, end.event), end);
+    assertEquals(await feed.ends(g.roomId, window[0].seq, end.seq), [
+      window[0],
+      end,
+    ]);
+    assertEquals(await feed.ends(g.roomId, end.seq, end.seq), [end]);
+    assertEquals(await feed.atSeq(g.roomId, 0), null);
+    assertEquals(await feed.atPos(g.roomId, 0), null);
+    assertEquals(await feed.byEvent('!other:test', end.event), null);
   });
 });
 

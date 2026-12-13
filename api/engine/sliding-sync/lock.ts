@@ -1,12 +1,12 @@
 // Requests serialize before acquiring a durable position lease, never across
 // independent room-list/encryption connections or device incarnations.
-import type { Tenant } from '#engine/tenant/index.ts';
+import type { TenantRead } from '#engine/tenant/index.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 
-const tenants = new WeakMap<Tenant, Map<string, Promise<void>>>();
+const tenants = new WeakMap<TenantRead, Map<string, Promise<void>>>();
 
 export async function withSlidingConnection<T>(
-  tenant: Tenant,
+  tenant: TenantRead,
   device: DeviceIdentity,
   name: string,
   signal: AbortSignal | undefined,

@@ -36,6 +36,14 @@ export async function localPaginationToken(
   raw: string,
 ): Promise<string> {
   const local = await publicationIdentity(server);
+  return paginationPayload(local.domain, local.node === 'home', raw);
+}
+
+export function paginationPayload(
+  domain: string,
+  legacy: boolean,
+  raw: string,
+): string {
   const position = parsePosition(raw);
   if (raw.startsWith('v1.') && position === null) {
     throw new MatrixError(
@@ -45,7 +53,7 @@ export async function localPaginationToken(
     );
   }
   if (
-    position === null ? local.node !== 'home' : position.domain !== local.domain
+    position === null ? !legacy : position.domain !== domain
   ) {
     throw new MatrixError(
       400,
@@ -60,22 +68,31 @@ export async function requireStreamDomain(
   server: Pick<Database, 'query'>,
   token: StreamToken | null,
 ): Promise<string> {
+  return (await classicStreamDomain(server, token)).domain;
+}
+
+/** Restore may render a gap for a foreign classic bookmark, but pagination
+ * and other consumers continue to require their own publication domain. */
+export async function classicStreamDomain(
+  server: Pick<Database, 'query'>,
+  token: StreamToken | null,
+  allowGap?: () => Promise<boolean>,
+) {
   const local = await publicationIdentity(server);
   // The original home store alone retains its pre-domain grammar. An enrolled
   // facade cannot reinterpret a home legacy token as a locally issued position.
-  if (
-    token !== null &&
+  const foreign = token !== null &&
     (token.domain === undefined
       ? local.node !== 'home'
-      : token.domain !== local.domain)
-  ) {
+      : token.domain !== local.domain);
+  if (foreign && !(await allowGap?.())) {
     throw new MatrixError(
       400,
       'M_UNKNOWN_POS',
       'foreign sync position; retry without since for a full resync',
     );
   }
-  return local.domain;
+  return { domain: local.domain, foreign };
 }
 
 /** Sliding positions retain exact issued spelling and connection ownership.
@@ -85,12 +102,20 @@ export async function requireSlidingDomain(
   raw: string | null,
 ): Promise<string> {
   const local = await publicationIdentity(server);
+  return slidingDomain(local.domain, local.node === 'home', raw);
+}
+
+export function slidingDomain(
+  domain: string,
+  legacy: boolean,
+  raw: string | null,
+) {
   if (raw !== null) {
     const position = parsePosition(raw);
     if (
       position === null
-        ? raw.startsWith('v1.') || local.node !== 'home'
-        : position.domain !== local.domain
+        ? raw.startsWith('v1.') || !legacy
+        : position.domain !== domain
     ) {
       throw new MatrixError(
         400,
@@ -99,7 +124,7 @@ export async function requireSlidingDomain(
       );
     }
   }
-  return local.domain;
+  return domain;
 }
 
 export async function parseLocalStreamToken(

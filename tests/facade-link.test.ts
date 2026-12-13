@@ -130,14 +130,14 @@ Deno.test('hello reads all active export ACK cuts in one transaction', async () 
   }
 });
 
-for (const received of [false, true]) {
+for (const received of ['absent', 'received', 'applied'] as const) {
   Deno.test(
-    `legacy journal reader applies only the readable prefix (retained already received: ${received})`,
+    `legacy journal reader acknowledges only the readable prefix (retained at home: ${received})`,
     () => reconcileLegacyPrefix(received),
   );
 }
 
-async function reconcileLegacyPrefix(alreadyReceived: boolean) {
+async function reconcileLegacyPrefix(state: 'absent' | 'received' | 'applied') {
   const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
   const reported: string[] = [];
   const f = await fixture(readers, {
@@ -190,7 +190,7 @@ async function reconcileLegacyPrefix(alreadyReceived: boolean) {
     });
     const firstCut = { sequence: first.sequence, hash: first.hash };
     const retainedCut = { sequence: retained.sequence, hash: retained.hash };
-    if (alreadyReceived) {
+    if (state !== 'absent') {
       await f.hj.receive(upgraded.peer.node, [first, retained]);
       await upgraded.ack(scope, {
         received: retainedCut,
@@ -199,6 +199,22 @@ async function reconcileLegacyPrefix(alreadyReceived: boolean) {
       });
     }
     const applied: string[] = [];
+    if (state === 'applied') {
+      // Application committed at home, but the successor never received its
+      // result ACK. Downgrade must still deliver the earlier ordinary result.
+      for (const record of [first, retained]) {
+        await f.hj.complete(upgraded.peer.node, scope, record, {});
+        applied.push(record.operationId);
+      }
+      assertEquals(
+        await f.hj.ordinaryImportHead(upgraded.peer.node, scope, EMPTY_CUT),
+        firstCut,
+      );
+      assertEquals(
+        await f.hj.ordinaryImportHead(upgraded.peer.node, scope, retainedCut),
+        retainedCut,
+      );
+    }
     const failures: unknown[] = [];
     const worker = function worker(client: JournalClient) {
       return new JournalReconciler({
@@ -222,7 +238,10 @@ async function reconcileLegacyPrefix(alreadyReceived: boolean) {
     await legacy.drain();
     assertEquals(
       await f.fj.acknowledged('home', scope),
-      { received: alreadyReceived ? retainedCut : firstCut, applied: firstCut },
+      {
+        received: state === 'absent' ? firstCut : retainedCut,
+        applied: firstCut,
+      },
       'legacy worker must apply and ACK the ordinary prefix',
     );
     assertEquals(await ordinary.pull(scope, 0), {
@@ -236,6 +255,7 @@ async function reconcileLegacyPrefix(alreadyReceived: boolean) {
     assertEquals([...applied].sort(), [
       independent.operationId,
       first.operationId,
+      ...(state === 'applied' ? [retained.operationId] : []),
     ]);
     await assertRejects(() =>
       ordinary.ack(scope, {
@@ -267,8 +287,8 @@ async function reconcileLegacyPrefix(alreadyReceived: boolean) {
     const reupgraded = worker(upgraded);
     assertEquals((await reupgraded.reconcile()).retainedReplay, true);
     await reupgraded.drain();
-    assertEquals(applied.slice(2), [
-      retained.operationId,
+    assertEquals(applied.slice(state === 'applied' ? 3 : 2), [
+      ...(state === 'applied' ? [] : [retained.operationId]),
       successor.operationId,
     ]);
     const successorCut = { sequence: successor.sequence, hash: successor.hash };
@@ -519,7 +539,20 @@ Deno.test('retained selection orders placement through commit and skips placemen
 
 Deno.test('retained journal ACK settles the exact restore entry with its owner result', async () => {
   const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
-  const f = await fixture(readers);
+  const wakes: unknown[] = [];
+  const f = await fixture(readers, {
+    restoreReplay: {
+      async hello() {},
+      async changed() {
+        const db = await f.facade().server();
+        wakes.push((await restoredReplayEntries(db))[0]?.result);
+      },
+      exchangeMedia() {
+        throw new Error('unexpected media exchange');
+      },
+      async close() {},
+    },
+  });
   try {
     const bundle = await f.create();
     await f.fp.accept(bundle);
@@ -545,6 +578,15 @@ Deno.test('retained journal ACK settles the exact restore entry with its owner r
         oldBinding: 'historical',
       }, [entry])
     );
+    const ordinary = await f.fj.append('home', {
+      source: client.peer.node,
+      incarnation: client.peer.incarnation,
+      stream: 'ingress:peer.test',
+      type: 'control',
+      version: 1,
+      operationId: 'ordinary-record',
+      payload: 1,
+    });
     const record = await f.fj.append('home', {
       source: client.peer.node,
       incarnation: client.peer.incarnation,
@@ -557,8 +599,27 @@ Deno.test('retained journal ACK settles the exact restore entry with its owner r
       },
     });
     await client.hello();
-    assertEquals((await client.pull(record, 0)).records, [record]);
-    await f.hj.receive(client.peer.node, [record]);
+    const prefix = await client.pull(record, 0);
+    assertEquals(prefix.records, [ordinary]);
+    assertEquals((await client.pull(record, ordinary.sequence)).records, [
+      record,
+    ]);
+    await f.hj.receive(client.peer.node, [ordinary, record]);
+    const ordinaryCut = { sequence: ordinary.sequence, hash: ordinary.hash };
+    await f.hj.complete(client.peer.node, ordinary, ordinary, { cut: 1 });
+    const ordinaryAck = await f.hj.acknowledgement(
+      client.peer.node,
+      record,
+      EMPTY_CUT,
+      { maxBytes: 10000, maxItems: 10 },
+    );
+    assertEquals(ordinaryAck.received.sequence, record.sequence);
+    await client.ack(record, ordinaryAck);
+    assertEquals(
+      (await f.fj.acknowledged('home', record)).applied,
+      ordinaryCut,
+    );
+    assertEquals(wakes, [], 'an ordinary ACK must not start restore replay');
     const receipt = {
       disposition: 'applied',
       receipt: { original: 'one' },
@@ -567,7 +628,7 @@ Deno.test('retained journal ACK settles the exact restore entry with its owner r
     const ack = await f.hj.acknowledgement(
       client.peer.node,
       record,
-      EMPTY_CUT,
+      ordinaryCut,
       {
         maxBytes: 10000,
         maxItems: 10,
@@ -582,9 +643,13 @@ Deno.test('retained journal ACK settles the exact restore entry with its owner r
           result: { disposition: 'waiting', receipt: 'not final' },
         })),
       }), LinkError);
-    assertEquals((await f.fj.acknowledged('home', record)).applied, EMPTY_CUT);
+    assertEquals(
+      (await f.fj.acknowledged('home', record)).applied,
+      ordinaryCut,
+    );
     f.loseNextAck();
     await assertRejects(() => client.ack(record, ack), LinkError);
+    assertEquals(wakes, [receipt], 'a durable restore result must wake replay');
     assertEquals(
       (await restoredReplayEntries(db))[0].result,
       receipt,
@@ -831,6 +896,7 @@ Deno.test('journal result polling and receipt replay do not echo another reconci
 async function fixture(
   supported = LINK_CAPABILITIES,
   activityOptions: {
+    restoreReplay?: Parameters<typeof linkHandler>[0]['restoreReplay'];
     retainedHeld?(stream: { stream: string }): void;
     activity?: {
       capture(pairing: string): Promise<unknown>;

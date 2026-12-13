@@ -7,6 +7,21 @@ import type { Conn, Database as Db } from '#engine/store/db.ts';
 import type { Value } from '#engine/store/ffi.ts';
 import { openRoom, type Room, roomSchema } from '#engine/room/index.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
+import { tailPage } from '#engine/room/segments.ts';
+
+Deno.test('room segments: a committed tail pages from either side without changing bookmarks', function committedTailPage() {
+  const a = { offset: 4, event: '$a' };
+  const b = { offset: 5, event: '$b' };
+  const c = { offset: 6, event: '$c' };
+  const tail = new Map([[2, [a, b, c]]]);
+  assertEquals(tailPage(tail, 2, -100, 'f', 2), [a, b]);
+  assertEquals(tailPage(tail, 2, 5, 'f', 2), [b, c]);
+  assertEquals(tailPage(tail, 2, 5, 'b', 2), [b, a]);
+  assertEquals(tailPage(tail, 2, 100, 'b', 2), [c, b]);
+  assertEquals(tailPage(tail, 2, 3, 'b', 1), []);
+  assertEquals(tailPage(tail, 2, 7, 'f', 1), []);
+  assertEquals(tailPage(tail, 3, 5, 'f', 1), []);
+});
 
 const config = (dir: string) => ({
   dir,

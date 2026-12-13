@@ -431,8 +431,10 @@ function retainedDomainOf(record: LinkRecord, server: string) {
   ) mismatch('retained domain identity differs');
   return {
     input,
+    id,
     digest,
     localpart,
+    localLog: restore.local === undefined ? undefined : text(restore.local),
     claim: {
       archive: text(claim.archive),
       retired: text(claim.retired),
@@ -445,6 +447,7 @@ function retainedDomainDisposition(
   history: DomainHistoryProof | undefined,
   match: Awaited<ReturnType<typeof matchDomainFact>>,
   operation: RegisterOperation,
+  local = false,
 ): ReplayResult | undefined {
   if (!history || match === 'collision') {
     return {
@@ -452,6 +455,8 @@ function retainedDomainDisposition(
       receipt: {
         reason: history
           ? 'native domain fact differs'
+          : local
+          ? 'domain sealed local fact differs'
           : 'domain archive fact differs',
       },
     };
@@ -962,6 +967,7 @@ export class DomainOperations {
       throw new LinkError('LINK_CAPABILITY_MISMATCH', 'not domain operation');
     }
     const store = this.store, serverName = this.tenant.serverName;
+    const pairings = this.pairings;
     const replay = retained ? retainedDomainOf(record, serverName) : undefined;
     const replayGrant = replay ? await this.binding(pairing) : undefined;
     const signed = object(record.payload);
@@ -1197,12 +1203,37 @@ export class DomainOperations {
       ? await DomainHistoryProof.verifyArchive(
         view,
         view,
-        async function readExactArchivedDomain() {
+        async function readExactRetainedDomain() {
           if (
             createHash('sha256').update(canonicalJson(replay.input)).digest(
               'hex',
             ) !== replay.digest
           ) return null;
+          if (replay.localLog !== undefined) {
+            const log = replay.localLog;
+            const operation = replay.input;
+            if (
+              operation.kind !== 'receipt' ||
+              operation.source !== context.node ||
+              operation.incarnation !== 'restore-' + log
+            ) return null;
+            const mark = receiptOperationMark({
+              ...operation,
+              kind: 'receipt',
+            });
+            if (mark.receiptType !== 'm.read' || mark.admission.baseline) {
+              return null;
+            }
+            return await server.tx(async function confirmLocalReceipt(conn) {
+              const proved = await pairings.provesSealedLocal(
+                conn,
+                view.pairing,
+                { ...replay.claim, log },
+                { family: 'domain', id: replay.id, digest: replay.digest },
+              );
+              return proved ? operation : null;
+            });
+          }
           return await readOriginal!(replay.claim, replay.input);
         },
       ) ?? undefined
@@ -1236,6 +1267,7 @@ export class DomainOperations {
               history,
               await matchDomainFact(conn, operation),
               operation,
+              replay.localLog !== undefined,
             );
             if (verdict) return { result: verdict };
           }
@@ -1332,6 +1364,7 @@ export class DomainOperations {
               history,
               await tx.domains.match(operation),
               operation,
+              replay.localLog !== undefined,
             );
             if (
               verdict && (verdict.disposition !== 'known' || !backupCut ||

@@ -7,6 +7,12 @@ import type { Config } from '#engine/config.ts';
 import { formatPosition } from '#engine/client/tokens.ts';
 
 type Limits = Config['slidingsync'];
+export const SLIDING_SYNC_SQL = `
+CREATE TABLE sliding_sync_connections(id TEXT PRIMARY KEY NOT NULL,localpart TEXT NOT NULL,device_id TEXT NOT NULL,generation INTEGER NOT NULL,conn_id TEXT NOT NULL,revision INTEGER NOT NULL,expires_ms INTEGER NOT NULL,UNIQUE(localpart,device_id,generation,conn_id));
+CREATE INDEX sliding_sync_connections_expiry ON sliding_sync_connections(expires_ms);
+CREATE TABLE sliding_sync_positions(token TEXT PRIMARY KEY NOT NULL,connection_id TEXT NOT NULL,state_json TEXT NOT NULL);
+CREATE INDEX sliding_sync_positions_connection ON sliding_sync_positions(connection_id);
+`;
 export type PositionLease = {
   connection: string;
   revision: number;
@@ -48,8 +54,9 @@ export async function beginPosition(
   position: string | null,
   limits: Limits,
   now: number,
+  authorize = current,
 ): Promise<PositionLease> {
-  await current(conn, d);
+  await authorize(conn, d);
   if (name.length > 64) {
     throw new MatrixError(400, 'M_INVALID_PARAM', 'invalid conn_id');
   }
@@ -126,8 +133,9 @@ export async function commitPosition(
   limits: Limits,
   now: number,
   domain?: string,
+  authorize = current,
 ): Promise<string> {
-  await current(conn, d);
+  await authorize(conn, d);
   const rows = await conn.query(
     'SELECT revision,expires_ms FROM sliding_sync_connections WHERE id=? AND localpart=? AND device_id=? AND generation=?',
     [lease.replaces?.connection ?? lease.connection, ...scope(d)],

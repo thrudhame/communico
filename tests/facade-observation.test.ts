@@ -20,6 +20,10 @@ import { Journal } from '#engine/facade/journal.ts';
 import { openStore } from '#engine/store/index.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { pause } from './helpers/server-process.ts';
+import {
+  waitForDestinationCustody,
+  waitForRetainedRoomApplication,
+} from './integration/restore-log/custody.ts';
 
 function record(stream = 'control', sequence = 1) {
   const record = {
@@ -47,6 +51,83 @@ Deno.test('facade observations retain exact completions across waiter enrollment
     ),
     expected,
   );
+});
+
+Deno.test('stock custody waits for the exact applied lane release', async function stockCustodySignal() {
+  const observations = new FacadeObservations();
+  const controller = new AbortController();
+  function applied(
+    payload: unknown,
+    incarnation = 'pairing',
+    peer = 'home',
+  ) {
+    observations.accept({
+      kind: 'applied',
+      peer,
+      record: { ...record('owner-control'), incarnation, payload },
+    });
+  }
+  const held = { kind: 'custody-cut', retired: 'old', destinations: ['peer'] };
+  const settled = {
+    kind: 'custody-settled',
+    retired: 'old',
+    destination: 'peer',
+  };
+  applied(held);
+  applied(settled, 'another-pairing');
+  applied(settled, 'pairing', 'another-source');
+  applied({ ...settled, retired: 'another-predecessor' });
+  applied({ ...settled, destination: 'another-destination' });
+  let released = false;
+  const waiting = waitForDestinationCustody(
+    observations,
+    'pairing',
+    'old',
+    'peer',
+    controller.signal,
+  ).then(() => {
+    released = true;
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  assertEquals(released, false);
+  applied(settled);
+  await waiting;
+  assertEquals(released, true);
+
+  applied({ ...held, destinations: ['peer'] }, 'already-clear');
+  await waitForDestinationCustody(
+    observations,
+    'already-clear',
+    'old',
+    'another-destination',
+    controller.signal,
+  );
+});
+
+Deno.test('stock replay waits for the replacement application of the exact local event', async function stockRoomSignal() {
+  const observations = new FacadeObservations();
+  const signal = AbortSignal.timeout(30_000);
+  const earlier = { ...record('room:room'), source: 'edge' };
+  observations.accept({ kind: 'applied', peer: 'edge', record: earlier });
+  const exact = { ...earlier, operationId: 'restore-log:room:room:$local' };
+  observations.accept({ kind: 'applied', peer: 'other', record: exact });
+  let complete = false;
+  const waiting = waitForRetainedRoomApplication(
+    observations,
+    'edge',
+    'room',
+    '$local',
+    signal,
+  ).then(() => {
+    complete = true;
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  assertEquals(complete, false);
+  observations.accept({ kind: 'applied', peer: 'edge', record: exact });
+  await waiting;
+  assertEquals(complete, true);
 });
 
 Deno.test('live observations wait for completion but never hide a missing consumer effect', async () => {

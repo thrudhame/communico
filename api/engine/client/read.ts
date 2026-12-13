@@ -1,8 +1,9 @@
 // Client publication cuts are not event-DAG after-state. Translate the
 // server feed cut to (stay, room change pos), then use R6 publications.
 import { theApp } from '#engine/app.ts';
-import { openRoom, type Room } from '#engine/room/index.ts';
+import { openRoom, type Room, type RoomRead } from '#engine/room/index.ts';
 import type { Pdu } from '#engine/pdu.ts';
+import { publicationRead } from '#engine/server/read.ts';
 
 export type StateRow = {
   type: string;
@@ -14,21 +15,17 @@ export type StateRow = {
 };
 
 export async function stateAtSeq(
-  room: Room,
+  room: RoomRead,
   seq: number,
   stay?: number,
   keys?: readonly (readonly [string, string])[],
+  feed = publicationRead(theApp().server),
 ): Promise<StateRow[]> {
-  const rows = await theApp().server.query(
-    'SELECT pos, stay FROM feed WHERE room = ? AND seq <= ? ORDER BY seq DESC LIMIT 1',
-    [room.id, seq],
-  );
+  const row = await feed.atSeq(room.id, seq);
   return await room.tx(async (tx) => {
-    const selected = stay ?? (rows.length ? Number(rows[0].stay) : null);
+    const selected = stay ?? row?.stay ?? null;
     if (selected === null) return [];
-    const pos = rows.length && Number(rows[0].stay) === selected
-      ? Number(rows[0].pos)
-      : 0;
+    const pos = row?.stay === selected ? row.pos : 0;
     const group = await tx.state.publishedAt(selected, pos);
     if (group === null) return [];
     const map = keys === undefined || keys.some((k) => k.includes('*'))

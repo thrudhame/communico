@@ -47,7 +47,7 @@ export function reserveEventSeqs(tx: Conn, count: number): Promise<number> {
   return reservePublicationCounter(tx, 'events', count);
 }
 
-export async function eventStreamMax(db: Db): Promise<number> {
+export async function eventStreamMax(db: Pick<Db, 'query'>): Promise<number> {
   const rows = await db.query(
     "SELECT value FROM counters WHERE name = 'events'",
   );
@@ -55,7 +55,7 @@ export async function eventStreamMax(db: Db): Promise<number> {
 }
 
 /** Durable allocator ceilings, read together before a sync consumer waits. */
-export async function syncStreamHeads(db: Db) {
+export async function syncStreamHeads(db: Pick<Db, 'query'>) {
   const counters = new Map(
     (await db.query('SELECT name,value FROM counters')).map((
       row,

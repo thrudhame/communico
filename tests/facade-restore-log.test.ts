@@ -1,8 +1,19 @@
 import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
-import { join } from '@std/path';
+import { basename, dirname, join } from '@std/path';
 import { createBackup } from '#engine/backup/bundle.ts';
-import { prepareFacadeLogRestore } from '#engine/backup/facade-archive.ts';
+import {
+  prepareFacadeLogRestore,
+  restoreArchivePaths,
+} from '#engine/backup/facade-archive.ts';
 import { createHash } from 'node:crypto';
+import {
+  localMatrixRequestAllowed,
+  localMatrixRouteAllowed,
+  startFacade,
+} from '#root/api/facade.ts';
+import { ServerLifetime } from '#root/api/server-lifetime.ts';
+import { typingIn } from '#engine/typing.ts';
+import { issueToken } from '#engine/tenant/auth.ts';
 import {
   bindReplacementArchive,
   readBoundArchiveOwner,
@@ -20,6 +31,14 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { eventIdFor } from '#engine/eventid.ts';
 import { encodeEnvelope } from '#engine/federation-envelope.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { requireSlidingDomain } from '#engine/client/positions.ts';
+import {
+  encodeStreamToken,
+  formatPosition,
+  parseStreamToken,
+} from '#engine/client/tokens.ts';
+import { publicationIdentity } from '#engine/facade/ownership.ts';
+import { eventStreamMax } from '#engine/server/stream.ts';
 import {
   config,
   type LoadedConfig,
@@ -29,6 +48,7 @@ import {
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { archivedFacadeBinding, Pairings } from '#engine/facade/pairing.ts';
 import {
+  exportKeyRoster,
   FacadeKeys,
   homeVerificationKeys,
   publishKeyDocument,
@@ -37,13 +57,14 @@ import { Mailbox } from '#engine/facade/mailbox.ts';
 import { HomeIngress } from '#engine/facade/drain.ts';
 import { EgressOwner } from '#engine/facade/egress.ts';
 import {
+  archivedHeldDestinations,
   custodyCut,
   custodyFact,
   publishCustodyCut,
   publishCustodySettlement,
 } from '#engine/facade/egress-custody.ts';
 import { HomeEgress } from '#engine/facade/home-egress.ts';
-import { Journal } from '#engine/facade/journal.ts';
+import { appendRecord, Journal } from '#engine/facade/journal.ts';
 import { deferredResultTransition } from '#engine/facade/deferred-results.ts';
 import { DomainOperations } from '#engine/facade/domain.ts';
 import { DeviceOperations, isKeyStream } from '#engine/facade/devices.ts';
@@ -61,15 +82,53 @@ import { readArchivedRoomInput } from '#engine/room/restore-work.ts';
 import { setRoomHooks } from '#engine/room/hooks.ts';
 import { serverRoomHooks } from '#engine/server/startup.ts';
 import {
+  receiptOperation,
+  receiptOperationMark,
   receiptOperations,
   recordReceiptOperation,
 } from '#engine/server/receipt-operations.ts';
+
+Deno.test('restore log: receipt intent observes the exact slot and recovery incarnation', function restoreReceiptIntent() {
+  const mark = {
+    roomId: '!room:example.org',
+    userId: '@alice:example.org',
+    receiptType: 'm.read' as const,
+    threadId: null,
+    eventIds: ['$root'],
+    ts: 1,
+    admission: { membershipEvent: '$join' },
+  };
+  const old = receiptOperation(mark, {
+    source: 'edge',
+    incarnation: 'old',
+    sequence: 10,
+  }, []);
+  const other = receiptOperation({ ...mark, threadId: 'main' }, {
+    source: 'edge',
+    incarnation: 'old',
+    sequence: 11,
+  }, []);
+  const nextMark = { ...mark, eventIds: ['$reply'], ts: 2 };
+  const next = receiptOperation(nextMark, {
+    source: 'edge',
+    incarnation: 'restore-log',
+    sequence: 1,
+  }, [old, other]);
+  assertEquals(receiptOperationMark(next), nextMark);
+  assertEquals(next.context, [{
+    source: 'edge',
+    incarnation: 'old',
+    sequence: 10,
+  }]);
+  assert(next.operationId !== old.operationId);
+});
 import {
   MembershipOperations,
   startMembershipExports,
 } from '#engine/facade/membership.ts';
 import {
   retainedMediaPage,
+  RetainedSelection,
   startRestoreReplay,
 } from '#engine/facade/restore-replay.ts';
 import { retainedMembershipOf } from '#engine/facade/membership-replay.ts';
@@ -143,6 +202,8 @@ import {
   LINK_VERSION,
   LinkError,
   type LinkRecord,
+  object,
+  RESTORE_SEAL_CAPABILITY,
   RETAINED_DEVICE_CAPABILITY,
   RETAINED_DOMAIN_CAPABILITY,
   RETAINED_REPLAY_READERS,
@@ -151,20 +212,31 @@ import {
   type Stream,
 } from '#engine/facade/protocol.ts';
 import {
+  appendLocalReceipt,
+  appendLocalRoomEvent,
   type ArchiveClaim,
+  archiveInput,
+  finishLocalCustody,
   loadArchiveFile,
   nextReplayBatch,
+  readRestoreCut,
   recordRestoreResult,
   type ReplayEntry,
   type ReplayResult,
+  reserveLocalCustody,
   RESTORE_OPERATION_PREFIX,
   restoredReplayEntries,
   restoreLogIdentity,
   retainedArchiveFiles,
+  type StoredReplayEntry,
+  writeArchivePrefix,
 } from '#engine/facade/restore-log.ts';
 import { createRoom } from '#engine/room/create.ts';
 import { sendLocal } from '#engine/room/ingest.ts';
 import { openRoom } from '#engine/room/index.ts';
+import { buildInTx, roomCreateId, roomVersionOf } from '#engine/room/build.ts';
+import { verify } from '#engine/room/verify.ts';
+import { invite, join as joinRoom, leave } from '#engine/room/membership.ts';
 import { dropOperatorRoom } from '#engine/room/operator.ts';
 import { exportReplicaRoom } from '#engine/room/replica-export.ts';
 import { importReplicaRoom } from '#engine/room/replica-import.ts';
@@ -172,10 +244,13 @@ import { roomSchema } from '#engine/room/schema.ts';
 import { verifySnapshot } from '#engine/room/snapshot.ts';
 import { stageSnapshotEvidence } from '#engine/room/snapshot-install.ts';
 import { project } from '#engine/server/project.ts';
+import { receiptRows } from '#engine/server/ephemeral.ts';
+import { membershipOf } from '#engine/server/read.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import {
   completeBatch,
   enqueueEdu,
+  enqueueRoomDelivery,
   freezeBatch,
   frozenBatch,
   pendingEdus,
@@ -184,7 +259,11 @@ import {
   fanoutSigningChange,
   reconcileDeviceSubscriptions,
 } from '#engine/server/device-federation.ts';
-import { coversPdu } from '#engine/server/restore-pdu-coverage.ts';
+import {
+  coversPdu,
+  settleLocalPduDelivery,
+  uncoveredPduDestinations,
+} from '#engine/server/restore-pdu-coverage.ts';
 import {
   acceptDeviceDelta,
   acceptSigningUpdate,
@@ -253,6 +332,391 @@ async function enrollArchiveFixture(
   );
   return input.id;
 }
+
+async function withArchiveBindingFixture(
+  run: (fixture: {
+    bundle: string;
+    home: Store;
+    hp: Pairings;
+    homeSettings: LoadedConfig;
+    target: LoadedConfig;
+    retired: string;
+    replacement: string;
+  }) => Promise<void>,
+) {
+  const root = await Deno.makeTempDir({ prefix: 'archive-binding-' });
+  const base = loadedConfig();
+  const self = 'archive-binding.test', slot = 'edge';
+  const schemas = {
+    server: serverSchema,
+    tenant: tenantSchema,
+    room: roomSchema,
+  };
+  function settings(role: 'home' | 'facade', dir: string): LoadedConfig {
+    return {
+      ...base,
+      configPath: null,
+      config: {
+        ...base.config,
+        server: { ...base.config.server, role, name: self },
+        facade: {
+          ...base.config.facade,
+          nodeid: slot,
+          linkcert: '',
+          linkkey: '',
+          linkcacerts: [],
+          pairfile: '',
+        },
+        federation: {
+          ...base.config.federation,
+          enabled: false,
+          cert: '',
+          key: '',
+        },
+        store: { ...base.config.store, dir: join(root, dir) },
+        media: { ...base.config.media, root: join(root, dir + '-media') },
+      },
+    };
+  }
+  const homeSettings = settings('home', 'home');
+  const source = settings('facade', 'source');
+  const bundle = join(root, 'backup');
+  const home = await openStore(homeSettings.config.store, { schemas });
+  try {
+    const tenant = await openTenant(home, self, { create: true });
+    const hp = new Pairings(
+      await home.server(),
+      tenant.signer(),
+      tenant.publicB64,
+      'a'.repeat(64),
+    );
+    const old = await openStore(source.config.store, { schemas });
+    let retired: string;
+    try {
+      const db = await old.server();
+      const node = await initializeNode(db, self, slot);
+      const fp = new Pairings(
+        db,
+        node.signer(),
+        node.publicKey,
+        'b'.repeat(64),
+        node,
+      );
+      retired = await enrollArchiveFixture(hp, fp, slot);
+      await enrolledTenant(old, fp, self, slot);
+      await createBackup(old, bundle, source);
+    } finally {
+      await old.close();
+    }
+    await hp.revoke(retired);
+    const fresh = await openStore(settings('facade', 'fresh').config.store, {
+      schemas,
+    });
+    let replacement: string;
+    try {
+      const db = await fresh.server();
+      const node = await initializeNode(db, self, slot);
+      replacement = await enrollArchiveFixture(
+        hp,
+        new Pairings(db, node.signer(), node.publicKey, 'b'.repeat(64), node),
+        slot,
+      );
+    } finally {
+      await fresh.close();
+    }
+    await run({
+      bundle,
+      home,
+      hp,
+      homeSettings,
+      target: settings('facade', 'target'),
+      retired,
+      replacement,
+    });
+  } finally {
+    await home.close();
+    await unlockFixtureArchiveRoots(root);
+    await Deno.remove(root, { recursive: true });
+  }
+}
+
+async function afterManifestParse(bundle: string, run: () => Promise<void>) {
+  const readDir = Deno.readDir;
+  let observed = false;
+  Deno.readDir = async function* replaceFixtureManifest(path) {
+    if (path === bundle && !observed) {
+      observed = true;
+      const manifest = join(bundle, 'manifest.json');
+      await Deno.writeTextFile(manifest, '\n', { append: true });
+    }
+    yield* readDir(path);
+  };
+  try {
+    await run();
+    assert(observed, 'inventory must run after the manifest bytes are read');
+  } finally {
+    Deno.readDir = readDir;
+  }
+}
+
+Deno.test('restore log: verified manifest bytes name the home binding', async function boundManifestBytes() {
+  await withArchiveBindingFixture(async function checkHome(f) {
+    const original = await describePayload(f.bundle, 'manifest.json');
+    await afterManifestParse(f.bundle, async function bindArchive() {
+      await bindReplacementArchive(
+        f.bundle,
+        f.homeSettings,
+        f.home,
+        f.hp,
+        f.retired,
+        f.replacement,
+      );
+    });
+    assertEquals(
+      await (await f.home.server()).query(
+        'SELECT archive FROM facade_restore_bindings WHERE replacement=?',
+        [f.replacement],
+      ),
+      [{ archive: original.sha256 }],
+    );
+  });
+});
+
+Deno.test('restore log: verified manifest bytes name the successor archive', async function successorManifestBytes() {
+  await withArchiveBindingFixture(async function checkSuccessor(f) {
+    const original = await describePayload(f.bundle, 'manifest.json');
+    await afterManifestParse(f.bundle, async function restoreArchive() {
+      const { report } = await prepareFacadeLogRestore(f.bundle, f.target);
+      assertEquals(report.facadeLog?.archiveDigest, original.sha256);
+    });
+    const archive = restoreArchiveRoot(f.target.config.store.dir);
+    assertEquals(
+      (await describePayload(archive, original.sha256)).sha256,
+      original.sha256,
+    );
+  });
+});
+
+Deno.test('restore log: binding commit survives a reported scratch cleanup failure', async function boundScratchCleanup() {
+  await withArchiveBindingFixture(async function checkCleanup(f) {
+    const original = await describePayload(f.bundle, 'manifest.json');
+    const remove = Deno.remove;
+    const failure = new Deno.errors.PermissionDenied('fixture scratch cleanup');
+    let workspace: string | undefined;
+    Deno.remove = async function failProofCleanup(path, options) {
+      if (
+        typeof path === 'string' && dirname(path) === f.home.directory &&
+        basename(path).startsWith('.proof-')
+      ) {
+        assertEquals(
+          await (await f.home.server()).query(
+            'SELECT archive FROM facade_restore_bindings WHERE replacement=?',
+            [f.replacement],
+          ),
+          [{ archive: original.sha256 }],
+        );
+        workspace = path;
+        throw failure;
+      }
+      await remove(path, options);
+    };
+    try {
+      const result = await bindReplacementArchive(
+        f.bundle,
+        f.homeSettings,
+        f.home,
+        f.hp,
+        f.retired,
+        f.replacement,
+      );
+      assert(workspace);
+      assertEquals(result, {
+        digest: original.sha256,
+        cleanupWarning: { path: workspace, error: failure },
+      });
+    } finally {
+      Deno.remove = remove;
+    }
+    await Deno.writeTextFile(join(f.bundle, 'manifest.json'), '\n', {
+      append: true,
+    });
+    await assertRejects(
+      function bindDifferentArchive() {
+        return bindReplacementArchive(
+          f.bundle,
+          f.homeSettings,
+          f.home,
+          f.hp,
+          f.retired,
+          f.replacement,
+        );
+      },
+      Error,
+      'replacement already has a bound archive',
+    );
+  });
+});
+
+Deno.test('restore log: hello orders retained commits and exact reservation retry', async function retainedCommitOrder() {
+  const root = await Deno.makeTempDir({ prefix: 'retained-selection-' });
+  const settings = loadedConfig().config.store;
+  const schemas = { server: serverSchema, tenant: tenantSchema };
+  const self = 'selection.test', slot = 'edge';
+  const home = await openStore({ ...settings, dir: join(root, 'home') }, {
+    schemas,
+  });
+  try {
+    const edge = await openStore({ ...settings, dir: join(root, 'edge') }, {
+      schemas,
+    });
+    try {
+      const tenant = await openTenant(home, self, { create: true });
+      const log = await edge.server();
+      const node = await initializeNode(log, self, slot);
+      const hp = new Pairings(
+        await home.server(),
+        tenant.signer(),
+        tenant.publicB64,
+        'a'.repeat(64),
+      );
+      const fp = new Pairings(
+        log,
+        node.signer(),
+        node.publicKey,
+        'b'.repeat(64),
+        node,
+      );
+      await enrollArchiveFixture(hp, fp, slot);
+      const binding = await fp.captureReplicaBinding();
+      const selection = new RetainedSelection();
+      await selection.select(binding);
+      const append = selection.placement(binding);
+      const order: string[] = [];
+      let appendedThenCleared: Promise<void> | undefined;
+      assert(
+        await append(async function commitAppend() {
+          appendedThenCleared = selection.select(null).then(
+            function observeCleared() {
+              order.push('ordinary hello');
+            },
+          );
+          await Promise.resolve();
+          order.push('append committed');
+          return true;
+        }),
+      );
+      await appendedThenCleared;
+      assertEquals(order, ['append committed', 'ordinary hello']);
+      assertEquals(
+        await append(function unexpectedAppend() {
+          throw new Error('ordinary hello admitted a retained append');
+        }),
+        false,
+      );
+
+      const cache = new MediaCache(log, join(root, 'media'));
+      try {
+        const facade = await enrolledTenant(edge, fp, self, slot);
+        await facade.tx((tx) => tx.users.insert('alice', 'Alice'));
+        const exports = new FacadeMediaExports(
+          facade,
+          slot,
+          { maxBytes: 1024, maxItems: 1 },
+          cache,
+        );
+        const archive = sha256('archive');
+        const id = 'reservation';
+        const entry = archiveInput(archive, 'store/server/data.db', {
+          id: `media:reservation:${id}`,
+          family: 'media',
+          resource: id,
+          key: [id],
+          bytes: 'reservation',
+        });
+        await log.tx((conn) =>
+          writeArchivePrefix(conn, {
+            id: 'log',
+            archiveDigest: archive,
+            oldBinding: sha256('retired binding'),
+          }, [entry])
+        );
+        const waiting: ReplayResult = {
+          disposition: 'waiting',
+          receipt: { mxc: `mxc://${self}/${id}` },
+        };
+        const readResult = async function readResult() {
+          const [row] = await log.query(
+            'SELECT result_json FROM facade_restore_entries WHERE id=?',
+            [entry.id],
+          );
+          return row.result_json;
+        };
+        await selection.select(binding);
+        await assertRejects(
+          () =>
+            selection.confirmMedia(
+              binding,
+              log,
+              entry,
+              waiting,
+              async function interruptAfterReservation() {
+                await exports.acceptReservation(id, 'alice', 1);
+                throw new Error('interrupted after reservation');
+              },
+            ),
+          Error,
+          'interrupted after reservation',
+        );
+        const reserved = await facade.tx((tx) => tx.media.byId(id));
+        assertEquals(reserved?.state, 'pending');
+        assertEquals(await readResult(), null);
+        let downgraded: Promise<void> | undefined;
+        const seenAtDowngrade: unknown[] = [];
+        try {
+          await selection.confirmMedia(
+            binding,
+            log,
+            entry,
+            waiting,
+            async function retryExactReservation() {
+              await exports.acceptReservation(id, 'alice', 1);
+              downgraded = selection.select(null).then(
+                async function observeCommittedResult() {
+                  seenAtDowngrade.push(await readResult());
+                },
+              );
+            },
+          );
+        } finally {
+          await downgraded;
+        }
+        assertEquals(seenAtDowngrade, [canonicalJson(waiting)]);
+        assertEquals(await facade.tx((tx) => tx.media.byId(id)), reserved);
+        const unavailable = await assertRejects(
+          () =>
+            selection.confirmMedia(
+              binding,
+              log,
+              entry,
+              waiting,
+              function unexpectedReservation() {
+                throw new Error('ordinary hello admitted a reservation');
+              },
+            ),
+          LinkError,
+        );
+        assertEquals(unavailable.code, 'LINK_UNAVAILABLE');
+      } finally {
+        await cache.close();
+      }
+    } finally {
+      await edge.close();
+    }
+  } finally {
+    await home.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
 
 async function archiveOnlyCustody(
   outcome:
@@ -1803,6 +2267,131 @@ Deno.test('restore log: reliable EDU identity is scoped to the original origin',
   );
 });
 
+Deno.test('restore log: only a successful exact local PDU receipt covers the outbox', async function coverExactLocalPdu() {
+  const root = await Deno.makeTempDir({ prefix: 'restore-local-coverage-' });
+  try {
+    const store = await openStore({
+      dir: root,
+      library: './.native/libturso_ffi.so',
+      checkpointlogbytes: 65536,
+      maxopenfiles: 8,
+      idleseconds: 300,
+    }, { schemas: { server: serverSchema } });
+    try {
+      const db = await store.server();
+      const journal = new Journal(db, [
+        ...LINK_SUPPORTED,
+        ...RETAINED_REPLAY_READERS,
+      ]);
+      const origin = 'home.test', room = '!room:home.test';
+      const peer = 'edge', incarnation = 'replacement';
+      const pdu = {
+        room_id: room,
+        sender: '@alice:home.test',
+        type: 'm.room.message',
+        content: { body: 'local' },
+      };
+      const event = await eventIdFor(pdu, '11');
+      const exact = encodeEnvelope(origin, 1, [pdu], []);
+      const roomRecord = await journal.append('home', {
+        ...RETAINED_ROOM_CAPABILITY,
+        source: peer,
+        incarnation,
+        stream: 'room:' + room,
+        operationId: `${RESTORE_OPERATION_PREFIX}room:${room}:${event}`,
+        payload: {
+          restore: { local: {} },
+          bytes: [JSON.stringify({ ...pdu, event_id: event })],
+        },
+      });
+      const verdicts = [
+        { destination: 'delivered.test', body: exact, pdus: { [event]: {} } },
+        {
+          destination: 'failed.test',
+          body: exact,
+          pdus: { [event]: { error: 'refused' } },
+        },
+        {
+          destination: 'different.test',
+          body: encodeEnvelope(origin, 1, [], []),
+          pdus: { [event]: {} },
+        },
+        { destination: 'late.test', body: exact, pdus: { [event]: {} } },
+      ];
+      await journal.receive(peer, [roomRecord]);
+      for (const [index, { destination, body, pdus }] of verdicts.entries()) {
+        const record = await journal.append('home', {
+          type: 'egress',
+          version: 1,
+          source: peer,
+          incarnation,
+          stream: 'retained-egress:' + destination,
+          operationId: 'coverage:' + destination,
+          payload: { custody: { body } },
+        });
+        await journal.receive(peer, [record]);
+        const result = {
+          disposition: 'applied',
+          receipt: { status: 200, pdus },
+        };
+        if (index === 3) {
+          await db.tx(async function projectBeforeReceipt(conn) {
+            const uncovered = await uncoveredPduDestinations(
+              conn,
+              room,
+              event,
+              ['late.test', 'never.test'],
+              { origin, peer, incarnation, roomVersion: '11' },
+            );
+            assertEquals(uncovered, ['late.test', 'never.test']);
+            await enqueueRoomDelivery(conn, room, 1, event, uncovered, 1);
+          });
+          await journal.applyServerRecord(
+            db,
+            peer,
+            record,
+            async function settleLateReceipt(conn) {
+              await settleLocalPduDelivery(conn, peer, incarnation, {
+                destination,
+                txnId: 'local',
+                body,
+              }, pdus);
+              return { result };
+            },
+          );
+        } else {await journal.applyServerRecord(
+            db,
+            peer,
+            record,
+            function saveReceipt() {
+              return Promise.resolve({ result });
+            },
+          );}
+      }
+      assertEquals(
+        await db.tx(function projectAfterReceipts(conn) {
+          return uncoveredPduDestinations(conn, room, event, [
+            'delivered.test',
+            'failed.test',
+            'different.test',
+          ], { origin, peer, incarnation, roomVersion: '11' });
+        }),
+        ['failed.test', 'different.test'],
+      );
+      assertEquals(
+        (await db.query('SELECT state FROM outbox ORDER BY destination')).map((
+          { state },
+        ) => state),
+        ['sent', 'pending'],
+      );
+    } finally {
+      await store.close();
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test('restore log: custody settlement removes only the exact archive fact', async function settleExactArchiveCustody() {
   const root = await Deno.makeTempDir({ prefix: 'restore-custody-cut-' });
   try {
@@ -2357,6 +2946,7 @@ Deno.test('restore log: exact custody on replacement when a facade fence postdat
     setConfigForTests({ federation: { cacerts } });
     resetCaCertsForTests();
     for (const store of stores.reverse()) await store.close();
+    await unlockFixtureArchiveRoots(root, ['fresh']);
     await Deno.remove(root, { recursive: true });
   }
 });
@@ -3887,7 +4477,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       null,
       'without a binding, verified replacement enrollment grants no archived domain authority',
     );
-    const digest = await bindReplacementArchive(
+    const { digest } = await bindReplacementArchive(
       bundle,
       homeSettings,
       home,
@@ -6186,8 +6776,9 @@ Deno.test('restore log: media owner is checked again after staging and before pu
       },
     };
     const limits = { maxItems: 1, maxBytes: 4096 };
+    const offered = { kind: 'upload' as const, manifest };
     assertEquals(
-      await copies.compareRetained(manifest, 'upload', retained, true),
+      await copies.compareRetained(offered, retained, true),
       null,
     );
     const result = await copies.copy(
@@ -6217,25 +6808,36 @@ Deno.test('restore log: media owner is checked again after staging and before pu
       'an owner deactivated during transfer cannot publish retained media',
     );
     assertEquals(await tenant.tx((tx) => tx.media.byId(manifest.id)), null);
+    await assertRejects(
+      function readTerminalCopy() {
+        return Deno.stat(join(root, manifest.id));
+      },
+      Deno.errors.NotFound,
+    );
     assertEquals(
-      await copies.compareRetained(manifest, 'upload', retained, true),
+      await copies.compareRetained(offered, retained, true),
       result,
     );
 
     const live = 'bob';
     await tenant.tx((tx) => tx.users.insert(live, 'Bob'));
-    const expired = { id: 'expired-reservation', owner: live, created: 1 };
+    const expired = {
+      origin,
+      id: 'expired-reservation',
+      owner: live,
+      created: 1,
+    };
+    const expiredOffer = { kind: 'reservation' as const, manifest: expired };
     const expiredOwner = { ...retained, mark: expired.id };
     const terminal = await copies.compareRetained(
-      expired,
-      'reservation',
+      expiredOffer,
       expiredOwner,
       true,
     );
     assertEquals(terminal?.disposition, 'terminal');
     assertEquals(await tenant.tx((tx) => tx.media.byId(expired.id)), null);
     assertEquals(
-      await copies.compareRetained(expired, 'reservation', expiredOwner, true),
+      await copies.compareRetained(expiredOffer, expiredOwner, true),
       terminal,
     );
 
@@ -6246,6 +6848,7 @@ Deno.test('restore log: media owner is checked again after staging and before pu
       created: Date.now(),
     };
     const ownerMark = fingerprint(active);
+    const activeOffer = { kind: 'upload' as const, manifest: active };
     const interrupted = new Error('interruption before the media owner commit');
     let stop = false;
     const liveOwner = {
@@ -6256,7 +6859,7 @@ Deno.test('restore log: media owner is checked again after staging and before pu
       },
     };
     assertEquals(
-      await copies.compareRetained(active, 'upload', liveOwner, true),
+      await copies.compareRetained(activeOffer, liveOwner, true),
       null,
     );
     const pullThenInterrupt = async function pullThenInterrupt(route: string) {
@@ -6289,7 +6892,7 @@ Deno.test('restore log: media owner is checked again after staging and before pu
     assertEquals(await tenant.tx((tx) => tx.media.byId(active.id)), null);
     stop = false;
     assertEquals(
-      await copies.compareRetained(active, 'upload', liveOwner, true),
+      await copies.compareRetained(activeOffer, liveOwner, true),
       null,
     );
     const unexpectedMediaTransfer = function unexpectedMediaTransfer(): never {
@@ -6306,7 +6909,7 @@ Deno.test('restore log: media owner is checked again after staging and before pu
     assertEquals(published?.disposition, 'applied');
     assertEquals(await Deno.readTextFile(join(root, active.id)), body);
     assertEquals(
-      await copies.compareRetained(active, 'upload', liveOwner, true),
+      await copies.compareRetained(activeOffer, liveOwner, true),
       published,
     );
     const collision = { ...active, sha256: sha256('other bytes') };
@@ -6321,6 +6924,67 @@ Deno.test('restore log: media owner is checked again after staging and before pu
         { ...liveOwner, mark: collisionMark },
       ))?.disposition,
       'refused',
+    );
+    assertEquals(await Deno.readTextFile(join(root, active.id)), body);
+
+    const interruptedCopy = { ...active, id: 'interrupted-media' };
+    const interruptedMark = fingerprint(interruptedCopy);
+    const interruptedOffer = {
+      kind: 'upload' as const,
+      manifest: interruptedCopy,
+    };
+    const interruptedOwner = { ...liveOwner, mark: interruptedMark };
+    await assertRejects(
+      function interruptPublication() {
+        return copies.copy(
+          interruptedCopy,
+          interruptedMark,
+          function pullBeforeInterrupt(route, fields) {
+            assertEquals(route, 'media-chunk');
+            stop = true;
+            return Promise.resolve({
+              chunk: {
+                id: interruptedCopy.id,
+                fingerprint: fields.fingerprint,
+                offset: 0,
+                sha256: interruptedCopy.sha256,
+                base64: btoa(body),
+              },
+            });
+          },
+          limits,
+          undefined,
+          interruptedOwner,
+        );
+      },
+      Error,
+      interrupted.message,
+    );
+    assertEquals(await Deno.readTextFile(join(root, interruptedCopy.id)), body);
+    stop = false;
+    await tenant.tx((tx) => tx.users.deactivate(live, origin));
+    const restarted = new HomeMediaCopies(tenant, root);
+    const discarded = await restarted.compareRetained(
+      interruptedOffer,
+      interruptedOwner,
+      true,
+    );
+    assertEquals(discarded?.disposition, 'terminal');
+    await assertRejects(
+      function readInterruptedCopy() {
+        return Deno.stat(join(root, interruptedCopy.id));
+      },
+      Deno.errors.NotFound,
+    );
+    assertEquals(
+      await restarted.compareRetained(interruptedOffer, interruptedOwner, true),
+      discarded,
+    );
+    const laterOffer = { ...liveOwner, mark: 'later-upload-offer' };
+    assertEquals(
+      (await copies.compareRetained(activeOffer, laterOffer, true))
+        ?.disposition,
+      'terminal',
     );
     assertEquals(await Deno.readTextFile(join(root, active.id)), body);
   } finally {
@@ -6416,7 +7080,7 @@ Deno.test('restore log: only a waiting receipt allows one final transition', fun
   assert(!deferredResultTransition(waiting, null));
 });
 
-Deno.test('restore log: an invite receipt retains its opaque hash and exact scope', () => {
+Deno.test('restore log: an invite receipt retains its opaque hash and exact scope', function checkRetainedMembershipCarrier() {
   const roomId = '!invited:peer.test';
   const userId = '@alice:local.test';
   const operation = canonicalJson([
@@ -6476,6 +7140,35 @@ Deno.test('restore log: an invite receipt retains its opaque hash and exact scop
     LinkError,
     'retained membership differs',
   );
+  for (
+    const [kind, bytes] of [
+      ['retained-invite', '{'],
+      ['retained-invite', 'null'],
+      ['retained-invite', canonicalJson({ ...receipt, operation: '[' })],
+      ['retained-invite', canonicalJson({ ...receipt, bytes: '{' })],
+      ['retained-lifecycle', '{'],
+      ['retained-lifecycle', 'null'],
+    ]
+  ) {
+    const malformed = {
+      ...record,
+      payload: {
+        ...record.payload as object,
+        kind,
+        bytes,
+        restore: {
+          id,
+          digest: createHash('sha256').update(bytes).digest('hex'),
+        },
+      },
+    };
+    const error = assertThrows(
+      () => retainedMembershipOf(malformed, 'local.test'),
+      LinkError,
+    );
+    assertEquals(error.code, 'LINK_BAD_RECORD');
+    assertEquals(error.status, 400);
+  }
 });
 
 Deno.test('restore log: scratch archive inspection is query-only', async () => {
@@ -6539,7 +7232,2227 @@ Deno.test(
   archiveIntake,
 );
 
+Deno.test('restore log: the read cut is independent of replay ownership', function archivePathsForLocalMode() {
+  const server = 'store/server/data.db';
+  const room = 'store/rooms/room/data.db';
+  const media = 'media/original';
+  assertEquals(
+    restoreArchivePaths(
+      {
+        databases: [{ path: server }, { path: room }],
+        media: [{ path: media }],
+      },
+      'current',
+      [
+        { locator: { archive: 'current', files: [server] } },
+        { locator: { archive: 'previous', files: [server, room] } },
+      ],
+    ),
+    new Map([
+      ['current', new Set(['manifest.json', server, room, media])],
+      ['previous', new Set(['manifest.json', server, room])],
+    ]),
+  );
+});
+
 async function archiveIntake(t: Deno.TestContext) {
+  await exerciseArchiveIntake(t);
+}
+
+Deno.test(
+  'restore log: sealed archive-labelled room replay needs the bound bytes',
+  async function sealedArchiveRoom(t) {
+    await exerciseArchiveIntake(
+      t,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+    );
+  },
+);
+
+Deno.test(
+  'restore log: a restored client reads archived history before enrollment',
+  async function localArchiveHistory(t) {
+    await exerciseArchiveIntake(t, true);
+  },
+);
+
+Deno.test(
+  'restore log: Bob sees Alice send before enrollment',
+  async function localArchivedSend(t) {
+    await exerciseArchiveIntake(t, true, true);
+  },
+);
+
+Deno.test(
+  'restore log: a live Matrix write loses the enrollment seal race',
+  async function liveMatrixSealRace(t) {
+    await exerciseArchiveIntake(
+      t,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+    );
+  },
+);
+
+Deno.test(
+  'restore log: a late peer response does not complete sealed custody',
+  async function lateLocalCustody(t) {
+    await exerciseArchiveIntake(
+      t,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      'late-ok',
+    );
+  },
+);
+
+Deno.test(
+  'restore log: a late peer refusal does not change sealed custody',
+  async function lateLocalRefusal(t) {
+    await exerciseArchiveIntake(
+      t,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      'late-refusal',
+    );
+  },
+);
+
+Deno.test(
+  'restore log: sealed egress resumes over a reconnected TLS link',
+  async function reconnectedLocalCustody(t) {
+    await exerciseArchiveIntake(
+      t,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      'reconnect',
+    );
+  },
+);
+
+Deno.test('restore log: waits for home', async function waitsForHome(t) {
+  await exerciseArchiveIntake(t, true, false, true);
+});
+
+Deno.test(
+  'restore log: delivers to a clear TLS lane without reusing the lost sender namespace',
+  async function localClearLane(t) {
+    await exerciseArchiveIntake(t, true, true, false, false, true);
+  },
+);
+
+Deno.test(
+  'restore log: fresh typing, presence and receipts on a clear TLS lane',
+  async function localPeerActivity(t) {
+    await exerciseArchiveIntake(t, true, true, false, false, true, true);
+  },
+);
+
+type CustodyScenario = 'late-ok' | 'late-refusal' | 'reconnect';
+
+async function restorePeerFixture(self: string) {
+  const custody = {
+    response: null as Response | null,
+    entered: Promise.withResolvers<void>(),
+    release: Promise.withResolvers<void>(),
+    wire: [] as { path: string; body: string }[],
+    other: Promise.withResolvers<unknown>(),
+  };
+  const received = Promise.withResolvers<
+    { path: string; body: string; pdu: Record<string, unknown> }
+  >();
+  const seen = new Set<string>();
+  const typing = Promise.withResolvers<{
+    path: string;
+    content: Record<string, unknown>;
+  }>();
+  const presence = Promise.withResolvers<{
+    path: string;
+    content: Record<string, unknown>;
+  }>();
+  const receipts = [
+    Promise.withResolvers<{
+      path: string;
+      content: Record<string, unknown>;
+    }>(),
+    Promise.withResolvers<{
+      path: string;
+      content: Record<string, unknown>;
+    }>(),
+  ];
+  let receiptCount = 0;
+  const clear = await startFakeServer({
+    ourKeyDoc: () => Promise.resolve({ server_name: self, verify_keys: {} }),
+    handlers: function receiveLocalSend(req) {
+      if (!req.path.startsWith('/_matrix/federation/v1/send/')) return null;
+      assert(req.verified && req.body);
+      const body = new TextDecoder().decode(req.body);
+      custody.wire.push({ path: req.path, body });
+      const prior = seen.has(req.path);
+      seen.add(req.path);
+      const { pdus, edus: incoming } = req.json() as {
+        pdus: Record<string, unknown>[];
+        edus?: { edu_type: string; content: Record<string, unknown> }[];
+      };
+      if (!prior && pdus.length) {
+        received.resolve({
+          path: req.path,
+          body,
+          pdu: pdus[0],
+        });
+        const response = custody.response;
+        if (
+          response &&
+          pdus.some((pdu) =>
+            (pdu.content as { body?: string }).body === 'in-flight at seal'
+          )
+        ) {
+          custody.entered.resolve();
+          return custody.release.promise.then(function answerLate() {
+            return response;
+          });
+        }
+      }
+      for (const edu of incoming ?? []) {
+        if (edu.edu_type === 'm.typing') {
+          typing.resolve({ path: req.path, content: edu.content });
+        }
+        if (edu.edu_type === 'm.presence') {
+          presence.resolve({ path: req.path, content: edu.content });
+        }
+        if (!prior && edu.edu_type === 'm.receipt') {
+          receipts[receiptCount++]?.resolve({
+            path: req.path,
+            content: edu.content,
+          });
+        }
+      }
+      return Response.json({ pdus: {} });
+    },
+  });
+  try {
+    const held = await startFakeServer({
+      ourKeyDoc: () => Promise.resolve({ server_name: self, verify_keys: {} }),
+    });
+    try {
+      const unrelated = await startFakeServer({
+        ourKeyDoc: () =>
+          Promise.resolve({ server_name: self, verify_keys: {} }),
+        handlers: function observeIndependentSend(req) {
+          if (!req.path.startsWith('/_matrix/federation/v1/send/')) return null;
+          assert(req.verified);
+          custody.other.resolve(req.json());
+          return Response.json({ pdus: {} });
+        },
+      });
+      return {
+        clear,
+        held,
+        unrelated,
+        received,
+        seen,
+        typing,
+        presence,
+        receipts,
+        custody,
+      };
+    } catch (error) {
+      await held.close();
+      throw error;
+    }
+  } catch (error) {
+    await clear.close();
+    throw error;
+  }
+}
+
+async function assertLocalPeerSend(
+  origin: string,
+  room: string,
+  token: string,
+  local: NonNullable<Parameters<typeof assertLocalArchiveHistory>[5]>,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+  peers: Awaited<ReturnType<typeof restorePeerFixture>>,
+) {
+  const response = await fetch(
+    `${origin}/_matrix/client/v3/rooms/${
+      encodeURIComponent(room)
+    }/send/m.room.message/peer`,
+    {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ msgtype: 'm.text', body: 'fresh at the peer' }),
+    },
+  );
+  const answer = await response.json();
+  assertEquals(response.status, 200, JSON.stringify(answer));
+  const obligations = await runtime.server.query(
+    'SELECT destination FROM outbox WHERE event=?',
+    [answer.event_id],
+  );
+  assertEquals(obligations.map((row) => row.destination), [peers.clear.name]);
+  const signal = AbortSignal.timeout(5000);
+  const event = await Promise.race([
+    peers.received.promise,
+    new Promise<never>((_, reject) =>
+      signal.addEventListener(
+        'abort',
+        () =>
+          reject(new Error('the clear peer did not receive the committed PDU')),
+        { once: true },
+      )
+    ),
+  ]);
+  const log = (await restoreLogIdentity(runtime.server))!;
+  assert(
+    event.path.startsWith(`/_matrix/federation/v1/send/restore-${log.id}-`),
+  );
+  assertEquals(
+    await eventIdFor(event.pdu, local.signing.version),
+    answer.event_id,
+  );
+  assertEquals(event.pdu.content, {
+    msgtype: 'm.text',
+    body: 'fresh at the peer',
+  });
+  const custody = (await restoredReplayEntries(runtime.server)).filter(
+    function isLocalCustody(entry) {
+      return entry.provenance === 'local' && entry.family === 'egress';
+    },
+  );
+  const clear = custody.find(function delivered(entry) {
+    return entry.resource === peers.clear.name;
+  });
+  assert(clear, 'wire send has durable local custody');
+  assertEquals(clear.locator.key, [event.path.split('/').at(-1)!]);
+  assertEquals(clear.custody.body, event.body);
+  const held = custody.find(function deferred(entry) {
+    return entry.resource === peers.held.name;
+  });
+  assert(held, 'held peer must have pending durable local custody');
+  assertEquals(held.custody.verdict, null);
+  assertEquals(JSON.parse(held.custody.body).pdus, [event.pdu]);
+  assertEquals(custody.length, 2);
+  assertEquals(peers.seen.size, 2);
+  return answer.event_id as string;
+}
+
+async function assertFreshLocalTyping(
+  origin: string,
+  room: string,
+  user: string,
+  token: string,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+  peers: Awaited<ReturnType<typeof restorePeerFixture>>,
+) {
+  const response = await fetch(
+    `${origin}/_matrix/client/v3/rooms/${encodeURIComponent(room)}/typing/${
+      encodeURIComponent(user)
+    }`,
+    {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ typing: true, timeout: 30_000 }),
+    },
+  );
+  assertEquals(response.status, 200, await response.text());
+  const signal = AbortSignal.timeout(10_000);
+  const edu = await Promise.race([
+    peers.typing.promise,
+    new Promise<never>((_, reject) =>
+      signal.addEventListener('abort', () => reject(new Error('no m.typing')), {
+        once: true,
+      })
+    ),
+  ]);
+  const log = (await restoreLogIdentity(runtime.server))!;
+  assert(edu.path.startsWith(`/_matrix/federation/v1/send/restore-${log.id}-`));
+  assertEquals(edu.content, { room_id: room, user_id: user, typing: true });
+}
+
+async function assertFreshLocalPresence(
+  origin: string,
+  user: string,
+  token: string,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+  peers: Awaited<ReturnType<typeof restorePeerFixture>>,
+) {
+  const entries = await restoreMutationCut(runtime.server);
+  const response = await fetch(
+    `${origin}/_matrix/client/v3/sync?set_presence=unavailable`,
+    { headers: { authorization: `Bearer ${token}` } },
+  );
+  assertEquals(response.status, 200, await response.text());
+  const edu = await Promise.race([
+    peers.presence.promise,
+    new Promise<never>((_, reject) => {
+      AbortSignal.timeout(10_000).addEventListener(
+        'abort',
+        () => reject(new Error('no m.presence')),
+      );
+    }),
+  ]);
+  const log = (await restoreLogIdentity(runtime.server))!;
+  assert(edu.path.startsWith(`/_matrix/federation/v1/send/restore-${log.id}-`));
+  const push = edu.content.push as Record<string, unknown>[];
+  assertEquals(push.length, 1);
+  assertEquals(push[0].user_id, user);
+  assertEquals(push[0].presence, 'unavailable');
+  assertEquals(push[0].currently_active, false);
+  assert(!Object.hasOwn(push[0], 'status_msg'));
+  assertEquals(await restoreMutationCut(runtime.server), entries);
+}
+
+async function restoreMutationCut(db: Parameters<typeof readRestoreCut>[0]) {
+  const { entries } = await readRestoreCut(db, 'all');
+  return entries.filter(function isMutation({ entry }) {
+    return entry.provenance !== 'local' || entry.family !== 'egress';
+  });
+}
+
+async function assertFreshLocalReceipts(
+  origin: string,
+  room: string,
+  user: string,
+  token: string,
+  archived: string,
+  root: string,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+  peers: Awaited<ReturnType<typeof restorePeerFixture>>,
+) {
+  const base = `${origin}/_matrix/client/v3/rooms/${encodeURIComponent(room)}`;
+  const headers = {
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/json',
+  };
+  async function postReceipt(event: string, thread?: string, type = 'm.read') {
+    const response = await fetch(
+      `${base}/receipt/${type}/${encodeURIComponent(event)}`,
+      { method: 'POST', headers, body: JSON.stringify({ thread_id: thread }) },
+    );
+    return { status: response.status, body: await response.json() };
+  }
+  const log = (await restoreLogIdentity(runtime.server))!;
+  const before = await restoreMutationCut(runtime.server);
+  assertEquals(await postReceipt(archived), { status: 200, body: {} });
+  async function assertPeerReceipt(
+    index: number,
+    event: string,
+    thread?: string,
+  ) {
+    const edu = await Promise.race([
+      peers.receipts[index].promise,
+      new Promise<never>((_, reject) => {
+        AbortSignal.timeout(10_000).addEventListener(
+          'abort',
+          () => reject(new Error('no m.receipt')),
+        );
+      }),
+    ]);
+    assert(
+      edu.path.startsWith(`/_matrix/federation/v1/send/restore-${log.id}-`),
+    );
+    const row = (edu.content[room] as {
+      'm.read': Record<string, { event_ids: string[]; data: { ts: number } }>;
+    })['m.read'][user];
+    assertEquals(row.event_ids, [event]);
+    assertEquals(row.data, {
+      ts: row.data.ts,
+      ...(thread ? { thread_id: thread } : {}),
+    });
+    assert(Number.isSafeInteger(row.data.ts));
+  }
+  await assertPeerReceipt(0, archived);
+  const sent = await fetch(`${base}/send/m.room.message/receipt-thread`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({
+      msgtype: 'm.text',
+      body: 'Local thread reply',
+      'm.relates_to': { rel_type: 'm.thread', event_id: root },
+    }),
+  });
+  const { event_id: reply } = await sent.json();
+  assertEquals(sent.status, 200);
+  const beforeRejections = await restoreMutationCut(runtime.server);
+  assertEquals((await postReceipt('$not-held')).status, 404);
+  assertEquals((await postReceipt(reply, 'main')).status, 400);
+  assertEquals((await postReceipt(reply, root, 'm.read.private')).status, 503);
+  assertEquals(await restoreMutationCut(runtime.server), beforeRejections);
+  assertEquals(await postReceipt(reply, root), { status: 200, body: {} });
+  await assertPeerReceipt(1, reply, root);
+  const mutations = (await restoreMutationCut(runtime.server)).slice(
+    before.length,
+  );
+  const suffix = mutations.map(function mutationEntry({ entry }) {
+    return entry;
+  });
+  assertEquals(suffix.map(({ family, provenance }) => [family, provenance]), [
+    ['domain', 'local'],
+    ['room', 'local'],
+    ['domain', 'local'],
+  ]);
+  assert(suffix[2].dependencies.includes(`room:${room}:${reply}`));
+  for (
+    const [index, event, thread] of [[0, archived, null], [
+      2,
+      reply,
+      root,
+    ]] as const
+  ) {
+    const entry = suffix[index];
+    assert(entry.provenance === 'local' && entry.family === 'domain');
+    const mark = receiptOperationMark(entry.receipt);
+    assertEquals(mark.userId, user);
+    assertEquals(mark.eventIds, [event]);
+    assertEquals(mark.threadId, thread);
+    assertEquals(entry.receipt.incarnation, 'restore-' + log.id);
+    assertEquals(entry.receipt.sequence, mutations[index].ordinal);
+    assert(
+      entry.dependencies.includes(
+        `room:${room}:${mark.admission.membershipEvent}`,
+      ),
+    );
+  }
+}
+
+Deno.test(
+  'restore log: the TLS peer gets only proved reads before enrollment',
+  async function localPeerReads(t) {
+    await exerciseArchiveIntake(t, true, false, false, true);
+  },
+);
+
+Deno.test('restore log: the peer route gate uses exact read methods and paths', function localPeerRouteGate() {
+  for (
+    const path of [
+      '/.well-known/matrix/server',
+      '/_matrix/federation/v1/version',
+    ]
+  ) {
+    assert(localMatrixRouteAllowed('GET', path));
+    assertEquals(localMatrixRouteAllowed('PUT', path), false);
+    assertEquals(localMatrixRouteAllowed('GET', `${path}/other`), false);
+  }
+  assertEquals(localMatrixRouteAllowed('GET', '/_matrix/key/v2/server'), false);
+});
+
+Deno.test('restore log: local sliding sync opens only its exact POST route', function localSlidingRouteGate() {
+  const route = '/_matrix/client/unstable/org.matrix.simplified_msc3575/sync';
+  assert(localMatrixRouteAllowed('POST', route));
+  assertEquals(localMatrixRouteAllowed('GET', route), false);
+  assertEquals(localMatrixRouteAllowed('POST', `${route}/other`), false);
+});
+
+Deno.test('restore log: local preflights use the same route admission as the requested method', function localPreflightRouteGate() {
+  const url = 'https://edge.test/_matrix/client/v3/sync?timeout=0';
+  assert(localMatrixRequestAllowed(
+    new Request(url, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'https://client.test',
+        'access-control-request-method': 'GET',
+      },
+    }),
+  ));
+  assert(!localMatrixRequestAllowed(new Request(url, { method: 'OPTIONS' })));
+  assert(
+    !localMatrixRequestAllowed(
+      new Request(url, {
+        method: 'OPTIONS',
+        headers: { origin: 'https://client.test' },
+      }),
+    ),
+  );
+});
+
+Deno.test('restore log: local filter IDs belong to one restore and device generation', async function localFilterOwner() {
+  const { isLocalFilter, loadLocalFilter, storeLocalFilter } = await import(
+    '#engine/facade/local-filters.ts'
+  );
+  const root = await Deno.makeTempDir({ prefix: 'restore-filters-' });
+  try {
+    const store = await openStore({
+      dir: root,
+      library: './.native/libturso_ffi.so',
+      checkpointlogbytes: 65536,
+      maxopenfiles: 8,
+      idleseconds: 300,
+    }, { schemas: { server: serverSchema } });
+    try {
+      const db = await store.server();
+      const device = { localpart: 'bob', deviceId: 'BOB', generation: 1 };
+      const doc = { room: { timeline: { limit: 1 } } };
+      const id = await db.tx(function save(conn) {
+        return storeLocalFilter(conn, 'first', device, doc);
+      });
+      assert(isLocalFilter(id));
+      assert(!isLocalFilter('0'));
+      await db.tx(async function read(conn) {
+        assertEquals(await loadLocalFilter(conn, 'first', device, id), doc);
+        assertEquals(await loadLocalFilter(conn, 'other', device, id), null);
+        assertEquals(
+          await loadLocalFilter(
+            conn,
+            'first',
+            { ...device, generation: 2 },
+            id,
+          ),
+          null,
+        );
+        assertEquals(
+          await loadLocalFilter(
+            conn,
+            'first',
+            { ...device, deviceId: 'OTHER' },
+            id,
+          ),
+          null,
+        );
+      }, { readOnly: true });
+    } finally {
+      await store.close();
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+async function assertLocalPeerReads(
+  origin: string,
+  client: Deno.HttpClient,
+  self: string,
+  roomId: string,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+) {
+  const peer = await startFakeServer({
+    ourKeyDoc: () => Promise.resolve({ server_name: self, verify_keys: {} }),
+  });
+  try {
+    const before = await restoredReplayEntries(runtime.server);
+    const prefix = '/_matrix/federation/v1/';
+    for (
+      const [method, uri, body] of [
+        ['PUT', prefix + 'send/held', encodeEnvelope(peer.name, 1, [], [])],
+        [
+          'GET',
+          prefix +
+          `query/profile?user_id=${encodeURIComponent('@alice:' + self)}`,
+          undefined,
+        ],
+        [
+          'GET',
+          prefix + `state/${encodeURIComponent(roomId)}?event_id=%24unknown`,
+          undefined,
+        ],
+        ['GET', prefix + 'media/download/unknown', undefined],
+        ['GET', prefix + 'version', undefined],
+      ] as const
+    ) {
+      const signed = await peer.sign(JSON.parse(requestCanonical(self, {
+        method,
+        uri,
+        authorization: '',
+        body: new TextEncoder().encode(body),
+      }, peer.name)));
+      const signatures = signed.signatures as Record<
+        string,
+        Record<string, string>
+      >;
+      const sig = signatures[peer.name][peer.keyId];
+      const response = await fetch(origin + uri, {
+        client,
+        method,
+        headers: {
+          authorization:
+            `X-Matrix origin="${peer.name}",destination="${self}",key="${peer.keyId}",sig="${sig}"`,
+          ...(body !== undefined && { 'content-type': 'application/json' }),
+        },
+        body,
+      });
+      const answer = await response.json();
+      if (uri === prefix + 'version') {
+        assertEquals(response.status, 200, uri);
+        assertEquals(answer.server.name, 'communico');
+      } else {
+        assertEquals(response.status, 503, uri);
+        assertEquals(answer.errcode, 'M_UNAVAILABLE');
+      }
+    }
+    assertEquals((await runtime.status()).streams, []);
+    assertEquals(await restoredReplayEntries(runtime.server), before);
+  } finally {
+    await peer.close();
+  }
+}
+
+async function assertWaitsForHome(
+  origin: string,
+  roomId: string,
+  userId: string,
+  token: string,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+  oldHomePin: string,
+) {
+  const room = encodeURIComponent(roomId);
+  const client = '/_matrix/client/v3/';
+  const before = await restoredReplayEntries(runtime.server);
+  for (
+    const [method, path, body] of [
+      ['POST', client + `join/${room}`, {}],
+      ['POST', client + `rooms/${room}/leave`, {}],
+      ['POST', client + `knock/${room}`, {}],
+      ['POST', client + `rooms/${room}/invite`, { user_id: userId }],
+      ['POST', client + 'keys/upload', {
+        one_time_keys: { 'curve25519:new': 'new-key' },
+      }],
+      ['POST', client + 'keys/device_signing/upload', {}],
+      ['POST', client + 'pushers/set', {
+        app_id: 'test',
+        pushkey: 'test-key',
+        kind: null,
+      }],
+      ['POST', client + 'keys/claim', {
+        one_time_keys: { [userId]: { LOCAL: 'curve25519' } },
+      }],
+      ['POST', '/_matrix/federation/v1/user/keys/claim', {
+        one_time_keys: { [userId]: { LOCAL: 'curve25519' } },
+      }],
+      ['PUT', client + `rooms/${room}/send/m.room.member/held`, {
+        membership: 'leave',
+      }],
+      // The family requires home before any archived room lookup.
+      ['PUT', client + 'rooms/!absent:test/send/m.room.member/held', {
+        membership: 'leave',
+      }],
+    ] as const
+  ) {
+    const response = await fetch(origin + path, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    const answer = await response.json();
+    assertEquals(response.status, 503, `${path}: ${JSON.stringify(answer)}`);
+    assertEquals(answer.errcode, 'M_UNAVAILABLE', path);
+    assertEquals(answer.one_time_keys, undefined, path);
+  }
+  assertEquals(await runtime.authorize(oldHomePin, '127.0.0.1'), false);
+  assertEquals((await runtime.status()).streams, []);
+  assertEquals(await restoredReplayEntries(runtime.server), before);
+}
+
+async function assertLocalStartup(
+  base: string,
+  roomId: string,
+  bob: string,
+  carol: string,
+  t: Deno.TestContext,
+) {
+  await t.step(
+    'local preflight reaches the CORS middleware only for admitted methods',
+    async function localPreflight() {
+      function preflight(path: string, requestedMethod: string) {
+        return fetch(base + path, {
+          method: 'OPTIONS',
+          headers: {
+            origin: 'https://client.test',
+            'access-control-request-method': requestedMethod,
+            'access-control-request-headers': 'authorization',
+          },
+        });
+      }
+      const allowed = await preflight('/sync', 'GET');
+      assert(allowed.ok, `${allowed.status}: ${await allowed.text()}`);
+      assertEquals(allowed.headers.get('access-control-allow-origin'), '*');
+      assert(
+        allowed.headers.get('access-control-allow-headers')?.toLowerCase()
+          .includes('authorization'),
+      );
+      for (
+        const [path, method] of [['/sync', 'PUT'], ['/createRoom', 'POST']]
+      ) {
+        const denied = await preflight(path, method);
+        assertEquals(denied.status, 503);
+        assertEquals((await denied.json()).errcode, 'M_UNAVAILABLE');
+      }
+    },
+  );
+  const user = encodeURIComponent(`@bob:${config().server.name}`);
+  const other = encodeURIComponent(`@carol:${config().server.name}`);
+  const filterPath = `/user/${user}/filter`;
+  const roomData = `/rooms/${encodeURIComponent(roomId)}`;
+  const accountData = '/account_data/org.communico.restore';
+  async function request(
+    path: string,
+    status: number,
+    token: string | null = bob,
+    method = 'GET',
+    body?: unknown,
+  ) {
+    const response = await fetch(base + path, {
+      method,
+      headers: {
+        ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const answer = await response.json();
+    assertEquals(response.status, status, `${path}: ${JSON.stringify(answer)}`);
+    return answer;
+  }
+  const master = '/pushrules/global/override/.m.rule.master';
+  for (
+    const [path, prove] of [
+      ['/capabilities', function checkCapabilities(answer) {
+        assertEquals(answer.capabilities['m.room_versions'].default, '11');
+      }],
+      ['/pushrules/', function checkRulesets(answer) {
+        assertEquals(answer.global.override[0].rule_id, '.m.rule.master');
+      }],
+      ['/pushrules/global', function checkGlobalRules(answer) {
+        assertEquals(answer.override[0].rule_id, '.m.rule.master');
+      }],
+      [master, function checkRule(answer) {
+        assertEquals(answer.rule_id, '.m.rule.master');
+      }],
+      [master + '/enabled', function checkRuleEnabled(answer) {
+        assertEquals(answer, { enabled: false });
+      }],
+      [master + '/actions', function checkRuleActions(answer) {
+        assertEquals(answer, { actions: [] });
+      }],
+      [`/profile/${user}`, function checkProfile(answer) {
+        assertEquals(answer.displayname, 'Bob');
+      }],
+      [`/profile/${user}/displayname`, function checkName(answer) {
+        assertEquals(answer, { displayname: 'Bob' });
+      }],
+      [`/profile/${user}/avatar_url`, function checkAvatar(answer) {
+        assertEquals(answer, {});
+      }],
+      [
+        `/profile/${user}/org.communico.restore`,
+        function checkProfileField(answer) {
+          assertEquals(answer, { 'org.communico.restore': 'archived profile' });
+        },
+      ],
+      [`/user/${user}${accountData}`, function checkAccountData(answer) {
+        assertEquals(answer, { cut: 'archive' });
+      }],
+      [
+        `/user/${user}${roomData}${accountData}`,
+        function checkRoomAccountData(answer) {
+          assertEquals(answer, { cut: 'archived room' });
+        },
+      ],
+      ['/voip/turnServer', function checkTurn(answer) {
+        assertEquals(answer, {});
+      }],
+    ] satisfies [
+      string,
+      (answer: Awaited<ReturnType<typeof request>>) => void,
+    ][]
+  ) {
+    await t.step(
+      `local authenticated GET ${path}`,
+      async function startupRead() {
+        prove(await request(path, 200));
+        assertEquals(
+          (await request(path, 401, null)).errcode,
+          'M_MISSING_TOKEN',
+        );
+      },
+    );
+  }
+  let filterId: string | undefined;
+  const filter = { room: { timeline: { types: [] } } };
+  await t.step(
+    'local filter create is authenticated and self-only',
+    async function localFilterCreate() {
+      assertEquals(
+        (await request(filterPath, 401, null, 'POST', filter)).errcode,
+        'M_MISSING_TOKEN',
+      );
+      assertEquals(
+        (await request(filterPath, 403, carol, 'POST', filter)).errcode,
+        'M_FORBIDDEN',
+      );
+      assertEquals(
+        (await request(filterPath, 400, bob, 'POST', [])).errcode,
+        'M_BAD_JSON',
+      );
+      filterId =
+        (await request(filterPath, 200, bob, 'POST', filter)).filter_id;
+      assert(typeof filterId === 'string');
+    },
+  );
+  await t.step(
+    'local filter read is authenticated and sync uses the stored document',
+    async function localFilterRead() {
+      const path = `${filterPath}/${filterId ?? 'absent'}`;
+      assertEquals((await request(path, 401, null)).errcode, 'M_MISSING_TOKEN');
+      assertEquals((await request(path, 403, carol)).errcode, 'M_FORBIDDEN');
+      assertEquals(await request(path, 200), filter);
+      assertEquals(
+        (await request(`/user/${other}/filter/${filterId}`, 404, carol))
+          .errcode,
+        'M_NOT_FOUND',
+      );
+      assert(
+        (await request('/sync', 200)).rooms.join[roomId].timeline.events
+          .length > 0,
+      );
+      const filtered = await request(`/sync?filter=${filterId}`, 200);
+      assertEquals(filtered.rooms.join[roomId].timeline.events, []);
+    },
+  );
+  await t.step(
+    'local profile and account data remain private and writes wait for home',
+    async function privateStartupReads() {
+      for (
+        const path of [
+          `/profile/${user}`,
+          `/user/${user}${accountData}`,
+          `/user/${user}${roomData}${accountData}`,
+        ]
+      ) {
+        assertEquals((await request(path, 403, carol)).errcode, 'M_FORBIDDEN');
+      }
+      for (
+        const path of [
+          `/profile/${user}/displayname`,
+          `/user/${user}${accountData}`,
+          master + '/enabled',
+        ]
+      ) {
+        assertEquals(
+          (await request(path, 503, bob, 'PUT', {})).errcode,
+          'M_UNAVAILABLE',
+        );
+      }
+    },
+  );
+}
+
+async function assertLocalSend(
+  base: string,
+  roomId: string,
+  alice: string,
+  bob: string,
+  carol: string,
+  server: import('#engine/store/inspect.ts').CapturedQuery,
+  signing: {
+    keyId: string;
+    publicKey: string;
+    parents: string[];
+    version: string;
+    archivePosition?: { domain: string; events: number };
+  },
+  t: Deno.TestContext,
+) {
+  async function send(txn: string, body: string) {
+    const sent = await fetch(
+      `${base}/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${txn}`,
+      {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${alice}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ msgtype: 'm.text', body }),
+      },
+    );
+    assertEquals(sent.status, 200, await sent.clone().text());
+    const result = await sent.json();
+    return result.event_id as string;
+  }
+  async function readSync(token: string, since?: string) {
+    const sync = await fetch(
+      `${base}/sync${
+        since === undefined ? '' : '?since=' + encodeURIComponent(since)
+      }`,
+      {
+        headers: { authorization: `Bearer ${token}` },
+      },
+    );
+    assertEquals(sync.status, 200, await sync.clone().text());
+    return await sync.json();
+  }
+  const event_id = await send('local-1', 'Local recovery work');
+  assert(typeof event_id === 'string' && event_id.startsWith('$'));
+  await assertLocalStartup(base, roomId, bob, carol, t);
+  const snapshot = await readSync(bob);
+  const joined = snapshot.rooms.join[roomId];
+  const delivered = joined.timeline.events.filter(
+    (event: { event_id: string }) => event.event_id === event_id,
+  );
+  assertEquals(delivered.length, 1);
+  assertEquals(delivered[0].content.body, 'Local recovery work');
+  assertEquals((await readSync(carol)).rooms.join[roomId], undefined);
+  if (signing.archivePosition) {
+    const { domain, events } = signing.archivePosition;
+    const oldSince = function archiveSince(eSeq: number) {
+      return encodeStreamToken({
+        domain,
+        eSeq,
+        pSeq: 0,
+        tSeq: 0,
+        rSeq: 0,
+        aSeq: 0,
+        dSeq: 0,
+        mSeq: 0,
+        kSeq: 0,
+      });
+    };
+    await t.step(
+      'classic sync resumes an archived facade cut exactly',
+      async function resumeArchivedCut() {
+        const resumed = await readSync(bob, oldSince(events));
+        assertEquals(resumed.rooms.join[roomId].timeline.limited, false);
+        assertEquals(
+          resumed.rooms.join[roomId].timeline.events.map(restoredEventId),
+          [event_id],
+        );
+        assertEquals(resumed.to_device.events, []);
+      },
+    );
+    await t.step('classic sync gaps a facade cut past the backup', async () => {
+      // A later old-facade cut must not alias the first local log event.
+      const lost = oldSince(events + 1);
+      const gapped = await readSync(bob, lost);
+      const room = gapped.rooms.join[roomId];
+      assertEquals(room.timeline.limited, true);
+      assert(room.timeline.events.map(restoredEventId).includes(event_id));
+      assertEquals(
+        room.state.events.map(restoredEventId),
+        joined.state.events.map(restoredEventId),
+      );
+      assertEquals(
+        parseStreamToken(gapped.next_batch)?.domain,
+        parseStreamToken(snapshot.next_batch)?.domain,
+      );
+      assert(gapped.next_batch !== lost);
+      assertEquals((await readSync(carol, lost)).rooms.join[roomId], undefined);
+    });
+  }
+  let slidingPos: string | undefined;
+  await t.step(
+    'sliding sync lists archived and local events only for the member',
+    async function restoredSlidingSync() {
+      const response = await readRestoredSliding(base, roomId, bob);
+      assertEquals(response.lists.rooms.ops[0].room_ids, [roomId]);
+      assertEquals(
+        response.rooms[roomId].timeline.slice(-2).map(restoredEventId),
+        [signing.parents[0], event_id],
+      );
+      const denied = await readRestoredSliding(base, roomId, carol);
+      assertEquals(denied.lists.rooms.count, 0);
+      assertEquals(denied.rooms, {});
+      slidingPos = response.pos as string;
+    },
+  );
+  await assertLocalEventReads(
+    base,
+    roomId,
+    bob,
+    carol,
+    signing.parents[0],
+    event_id,
+  );
+  assertEquals(await send('local-1', 'Retry with different body'), event_id);
+  const successor = await send('local-2', 'Successor');
+  if (slidingPos !== undefined) {
+    await t.step(
+      'sliding sync advances past the local event once despite a saved inbox cursor',
+      async function restoredSlidingIncrement() {
+        const oldInbox = formatPosition(
+          signing.archivePosition?.domain ?? crypto.randomUUID(),
+          'saved-inbox',
+        );
+        const next = await readRestoredSliding(
+          base,
+          roomId,
+          bob,
+          slidingPos,
+          oldInbox,
+        );
+        assertEquals(next.rooms[roomId].timeline.map(restoredEventId), [
+          successor,
+        ]);
+        assertEquals(next.rooms[roomId].num_live, 1);
+        assertEquals(next.extensions.to_device, {
+          next_batch: next.pos,
+          events: [],
+        });
+        assertEquals(
+          (await readRestoredSliding(base, roomId, bob, next.pos)).rooms,
+          {},
+        );
+      },
+    );
+  }
+  const incremental = await readSync(bob, snapshot.next_batch);
+  assertEquals(
+    incremental.rooms.join[roomId].timeline.events.map((
+      e: { event_id: string },
+    ) => e.event_id),
+    [successor],
+  );
+  await t.step(
+    'messages cross the archive and local log in either direction',
+    async function restoredMessages() {
+      await assertLocalMessages(
+        `${base}/rooms/${encodeURIComponent(roomId)}/messages`,
+        bob,
+        carol,
+        signing.parents[0],
+        event_id,
+        successor,
+        incremental.next_batch,
+      );
+    },
+  );
+  await t.step(
+    'context uses the archive and the local log around the same pivot',
+    async function restoredContext() {
+      await assertLocalContext(
+        `${base}/rooms/${encodeURIComponent(roomId)}/context/${
+          encodeURIComponent(event_id)
+        }`,
+        bob,
+        carol,
+        signing.parents[0],
+        event_id,
+        successor,
+      );
+    },
+  );
+  assertEquals(
+    (await readSync(bob, incremental.next_batch)).rooms.join[roomId],
+    undefined,
+  );
+  const local = (await restoredReplayEntries(server)).filter((entry) =>
+    entry.provenance === 'local' && entry.family === 'room'
+  );
+  assertEquals(local.map(({ room }) => room.pdu.event_id), [
+    event_id,
+    successor,
+  ]);
+  assertEquals(local[0].room.pdu.prev_events, signing.parents);
+  assertEquals(local[1].room.pdu.prev_events, [event_id]);
+  for (const { room: { pdu } } of local) {
+    const verified = await verify(
+      pdu,
+      signing.version,
+      productionKeyResolver({
+        async getVerifyKey(server, keyId) {
+          assertEquals(server, pdu.origin);
+          assertEquals(keyId, signing.keyId);
+          return await importPublicKeyFromRaw(matrixBase64(signing.publicKey)!);
+        },
+      }),
+    );
+    assertEquals(verified.eventId, pdu.event_id);
+  }
+}
+
+function restoredEventId(event: { event_id: string }) {
+  return event.event_id;
+}
+
+async function readRestoredSliding(
+  base: string,
+  roomId: string,
+  token: string,
+  pos?: string,
+  toDeviceSince?: string,
+) {
+  const url = new URL(
+    '../unstable/org.matrix.simplified_msc3575/sync',
+    `${base}/`,
+  );
+  url.searchParams.set('timeout', '0');
+  if (pos !== undefined) url.searchParams.set('pos', pos);
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      lists: {
+        rooms: { ranges: [[0, 9]], timeline_limit: 10, required_state: [] },
+      },
+      room_subscriptions: {
+        [roomId]: { timeline_limit: 10, required_state: [] },
+      },
+      ...(toDeviceSince === undefined ? {} : {
+        extensions: { to_device: { enabled: true, since: toDeviceSince } },
+      }),
+    }),
+  });
+  assertEquals(response.status, 200, await response.clone().text());
+  return await response.json();
+}
+
+async function assertLocalMessages(
+  url: string,
+  bob: string,
+  carol: string,
+  archived: string,
+  local: string,
+  successor: string,
+  since: string,
+) {
+  async function page(
+    query: Record<string, string>,
+    ids: string[],
+    terminal = false,
+  ) {
+    const response = await fetch(url + '?' + new URLSearchParams(query), {
+      headers: { authorization: `Bearer ${bob}` },
+    });
+    const body = await response.json();
+    assertEquals(response.status, 200, JSON.stringify(body));
+    assertEquals(body.chunk.map((e: { event_id: string }) => e.event_id), ids);
+    assertEquals(body.start, query.from ?? '');
+    if (query.filter !== undefined) {
+      assertEquals(body.state.map((e: { state_key: string }) => e.state_key), [
+        body.chunk[0].sender,
+      ]);
+    }
+    if (terminal) assertEquals(body.end, undefined);
+    else assert(typeof body.end === 'string');
+    return body.end as string;
+  }
+  const tip = await page({
+    dir: 'b',
+    limit: '1',
+    filter: '{"lazy_load_members":true}',
+  }, [successor]);
+  const middle = await page({ dir: 'b', from: tip, limit: '1' }, [local]);
+  const seam = await page({ dir: 'b', from: tip, limit: '2' }, [
+    local,
+    archived,
+  ]);
+  await page({ dir: 'b', from: since, to: seam, limit: '10' }, [
+    successor,
+    local,
+  ]);
+  await page({ dir: 'f', from: seam, to: middle, limit: '10' }, [local]);
+  await page(
+    { dir: 'f', from: middle, to: tip, limit: '10' },
+    [successor],
+    true,
+  );
+  const hidden = await fetch(url + '?dir=b', {
+    headers: { authorization: `Bearer ${carol}` },
+  });
+  assertEquals(hidden.status, 403, await hidden.text());
+}
+
+async function assertLocalContext(
+  url: string,
+  bob: string,
+  carol: string,
+  archived: string,
+  local: string,
+  successor: string,
+) {
+  const visible = await fetch(url + '?limit=2', {
+    headers: { authorization: `Bearer ${bob}` },
+  });
+  const body = await visible.json();
+  assertEquals(visible.status, 200, JSON.stringify(body));
+  assertEquals(body.event.event_id, local);
+  assertEquals(
+    body.events_before.map((e: { event_id: string }) => e.event_id),
+    [archived],
+  );
+  assertEquals(body.events_after.map((e: { event_id: string }) => e.event_id), [
+    successor,
+  ]);
+  assert(body.state.some((e: { type: string }) => e.type === 'm.room.create'));
+  assert(typeof body.start === 'string' && typeof body.end === 'string');
+  const hidden = await fetch(url, {
+    headers: { authorization: `Bearer ${carol}` },
+  });
+  assertEquals(hidden.status, 404, await hidden.text());
+}
+
+async function assertLocalEventReads(
+  base: string,
+  room: string,
+  bob: string,
+  carol: string,
+  archived: string,
+  local: string,
+) {
+  for (const event of [archived, local]) {
+    assert(event?.startsWith('$'));
+    const url = `${base}/rooms/${encodeURIComponent(room)}/event/${
+      encodeURIComponent(event)
+    }`;
+    const visible = await fetch(url, {
+      headers: { authorization: `Bearer ${bob}` },
+    });
+    const body = await visible.json();
+    assertEquals(visible.status, 200, JSON.stringify(body));
+    assertEquals(body.event_id, event);
+    if (event === local) assertEquals(body.content.body, 'Local recovery work');
+    const hidden = await fetch(url, {
+      headers: { authorization: `Bearer ${carol}` },
+    });
+    assertEquals(hidden.status, 404, await hidden.text());
+  }
+}
+
+type SealRaceSource = {
+  archive: string;
+  home: string;
+  retired: string;
+  departedRoom: string;
+};
+
+function sealRaceRequest() {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  return {
+    entered: entered.promise,
+    release: release.resolve,
+    wrap(request: Request) {
+      if (!new URL(request.url).pathname.endsWith('/seal-race')) return request;
+      return new Request(request, {
+        body: new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            entered.resolve();
+            await release.promise;
+            controller.enqueue(new Uint8Array(await request.arrayBuffer()));
+            controller.close();
+          },
+        }, { highWaterMark: 0 }),
+      });
+    },
+  };
+}
+
+async function assertMatrixSealRace(
+  base: string,
+  room: string,
+  token: string,
+  target: LoadedConfig,
+  source: SealRaceSource,
+  race: ReturnType<typeof sealRaceRequest>,
+  runtime: Awaited<ReturnType<typeof startFacade>>['runtime'],
+  tls: Awaited<ReturnType<typeof facadeTls>>,
+) {
+  const homeConfig = { ...target.config.store, dir: source.home };
+  const home = await openStore(homeConfig, {
+    schemas: { server: serverSchema, tenant: tenantSchema, room: roomSchema },
+  });
+  async function immutablePayloads() {
+    const { payloads } = await readManifest(source.archive);
+    return await Promise.all(
+      ['manifest.json', ...payloads.map(({ path }) => path)]
+        .map((path) => describePayload(source.archive, path)),
+    );
+  }
+  function send(txn: string) {
+    return fetch(
+      `${base}/_matrix/client/v3/rooms/${
+        encodeURIComponent(room)
+      }/send/m.room.message/${txn}`,
+      {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ msgtype: 'm.text', body: txn }),
+      },
+    );
+  }
+  try {
+    const before = await immutablePayloads();
+    const tenant = await openTenant(home, target.config.server.name);
+    const hp = new Pairings(
+      await home.server(),
+      tenant.signer(),
+      tenant.publicB64,
+      tls.homePin,
+    );
+    await hp.revokeForRestore(source.retired);
+    const pending = await hp.create({
+      node: target.config.facade.nodeid,
+      url: 'https://127.0.0.1',
+      facadePin: tls.facadePin,
+      expires: Date.now() + 60_000,
+      required: [...LINK_CAPABILITIES, RESTORE_SEAL_CAPABILITY],
+    });
+    await bindReplacementArchive(
+      source.archive,
+      {
+        ...target,
+        config: {
+          ...target.config,
+          server: { ...target.config.server, role: 'home' },
+          store: homeConfig,
+        },
+      },
+      home,
+      hp,
+      source.retired,
+      pending.id,
+    );
+    for (const id of [room, source.departedRoom]) {
+      const path = `store/rooms/${await keyFor(id)}/data.db`;
+      assert(before.some((payload) => payload.path === path));
+      assertEquals(
+        await (await home.server()).query(
+          'SELECT path FROM facade_restore_archive_files WHERE path=?',
+          [path],
+        ),
+        id === room ? [{ path }] : [],
+        `bound proof payload for ${id === room ? 'joined' : 'departed'} room`,
+      );
+    }
+    await runtime.initialize();
+    const fp = await runtime.pairings();
+    await fp.accept(pending);
+    const grant = await hp.grant(
+      pending.id,
+      await fp.challenge(pending.id, pending.secret, tls.homePin),
+    );
+    const accepted = await send('before-seal');
+    assertEquals(accepted.status, 200, await accepted.clone().text());
+    const eventId = (await accepted.json()).event_id;
+    assert(typeof eventId === 'string');
+    const localPosition = (await readRestoredSliding(
+      `${base}/_matrix/client/v3`,
+      room,
+      token,
+    )).pos as string;
+    const [committed] = (await restoredReplayEntries(runtime.server)).filter(
+      ({ provenance }) => provenance === 'local',
+    );
+    assert(committed?.provenance === 'local' && committed.family === 'room');
+    assertEquals(committed.room.pdu.event_id, eventId);
+    const waiting = send('seal-race');
+    try {
+      await Promise.race([
+        race.entered,
+        waiting.then(function requireAdmitted(response) {
+          throw new Error(
+            `request did not reach its body barrier: ${response.status}`,
+          );
+        }),
+      ]);
+      const receipt = await fp.complete(pending.id, grant, tls.homePin);
+      assertEquals(receipt.body.seal?.manifest, [
+        { family: 'room', id: committed.id, digest: committed.digest },
+      ]);
+      await hp.confirm(pending.id, receipt);
+      const reset = await assertRejects(
+        function resumeLocalPositionOnReplacement() {
+          return requireSlidingDomain(runtime.server, localPosition);
+        },
+        MatrixError,
+        'unknown sliding sync position',
+      );
+      assertEquals(reset.status, 400);
+      assertEquals(reset.errcode, 'M_UNKNOWN_POS');
+      race.release();
+      const unavailable = await waiting;
+      assertEquals(unavailable.status, 503, await unavailable.clone().text());
+      assertEquals((await unavailable.json()).errcode, 'M_UNAVAILABLE');
+      const later = await send('after-seal');
+      assertEquals(later.status, 503, await later.clone().text());
+      assertEquals((await later.json()).errcode, 'M_UNAVAILABLE');
+      assertEquals(
+        (await restoredReplayEntries(runtime.server)).filter(({ provenance }) =>
+          provenance === 'local'
+        ),
+        [committed],
+      );
+      assertEquals(await immutablePayloads(), before);
+    } finally {
+      race.release();
+      await waiting.catch(function preserveRaceFailure() {});
+    }
+  } finally {
+    await home.close();
+  }
+}
+
+async function assertReconnectedCustody(f: {
+  client: Awaited<ReturnType<typeof openJournalClient>>;
+  custody: Extract<StoredReplayEntry, { family: 'egress' }>;
+  definitive: string;
+  home: Store;
+  tenant: Awaited<ReturnType<typeof openTenant>>;
+  hp: Pairings;
+  fp: Pairings;
+  node: Awaited<ReturnType<typeof initializeNode>>;
+  store: Store;
+  db: Awaited<ReturnType<Store['server']>>;
+  journal: Journal;
+  limits: { maxItems: number; maxBytes: number };
+  readers: typeof LINK_SUPPORTED;
+  peers: Awaited<ReturnType<typeof restorePeerFixture>>;
+}) {
+  const { client, custody, home, tenant, hp, fp, node, store, db, journal } = f;
+  const { node: slot, pairing, incarnation } = client.peer;
+  const self = tenant.serverName;
+  const homeDB = await home.server();
+  const homeJournal = new Journal(homeDB, f.readers);
+  const destination = custody.resource;
+  const independent = f.peers.unrelated.name;
+  const replica = await enrolledTenant(store, fp, self, slot);
+  const signer = replica.signer();
+  await f.peers.clear.trustOurKey(signer.keyId, replica.publicB64);
+  await f.peers.unrelated.trustOurKey(signer.keyId, replica.publicB64);
+  const controls = new OwnerControls(db, await store.tenant(self), fp, node);
+  const dispatcher = new EgressOwner(
+    db,
+    fp,
+    function sendFromFacade(envelope) {
+      return dispatchBatch(db, signer, envelope);
+    },
+    function readyDevice() {
+      return Promise.resolve(true);
+    },
+    undefined,
+    true,
+  );
+  const homeOwner = new HomeEgress(
+    homeDB,
+    hp,
+    homeJournal,
+    [slot],
+    'facade',
+    function rejectHomeDial() {
+      throw new Error('retained local custody must dispatch at the facade');
+    },
+    function deferWakeToNextPass() {},
+  );
+  const retained = {
+    source: slot,
+    incarnation,
+    stream: 'retained-egress:' + destination,
+  };
+  const control = {
+    source: 'home',
+    incarnation: pairing,
+    stream: 'owner-control',
+  };
+  const proposal = { ...control, stream: 'egress:' + destination };
+  const failures: unknown[] = [];
+  const reconciler = new JournalReconciler({
+    client,
+    journal: homeJournal,
+    limits: f.limits,
+    async apply(stream) {
+      try {
+        return await homeOwner.applyLocalCustody(
+          homeJournal,
+          stream,
+          slot,
+          pairing,
+        );
+      } catch (error) {
+        if (
+          error instanceof LinkError && error.code === 'LINK_UNAVAILABLE' &&
+          error.message === 'egress awaits its destination owner'
+        ) return false;
+        throw error;
+      }
+    },
+    failed(error) {
+      failures.push(error);
+    },
+  });
+  async function pass(stream: Stream) {
+    const hello = await reconciler.reconcile(undefined, [stream]);
+    assert(hello.retainedReplay);
+    await reconciler.drain();
+    if (failures.length) throw failures[0];
+  }
+
+  await exportOwnerControl(home, tenant, hp, pairing);
+  await homeOwner.exportCustodyCut(slot, pairing);
+  await pass(control);
+  while (await controls.apply(journal, control)) continue;
+  await pass(control);
+  assert(
+    (await custodyCut(homeDB, pairing))?.destinations.includes(destination),
+  );
+  const retainedHead = (await client.hello()).outgoing.find(
+    function retainedDestination(stream) {
+      return stream.stream === retained.stream;
+    },
+  );
+  assertEquals(
+    retainedHead?.received.sequence,
+    2,
+    'a known local receipt and the next pending send must be placed without an intervening ACK',
+  );
+  const delivery = dispatcher.localDelivery();
+  const wire = f.peers.custody.wire;
+  const original = {
+    path: '/_matrix/federation/v1/send/' + custody.custody.txnId,
+    body: custody.custody.body,
+  };
+  assertEquals(wire.slice(-1), [original]);
+  const beforeRetry = wire.slice();
+  const cut = await custodyCut(homeDB, pairing);
+  assert(cut);
+  // The old home may hold an exact send newer than the facade backup.
+  // Model its already-dispatched envelope with the response still outstanding.
+  const oldTransaction = 'retired-home-pending';
+  await homeDB.execute(
+    'INSERT INTO facade_egress(destination,txn_id,body,mode,pairing,fence) VALUES(?,?,?,?,?,?)',
+    [
+      destination,
+      oldTransaction,
+      encodeEnvelope(self, 1, [], []),
+      'direct',
+      cut.retired,
+      'retired-home-fence',
+    ],
+  );
+  await db.tx(async function queueBothLanes(tx) {
+    await enqueueEdu(tx, 'after-retained', destination, 'm.test', {
+      sequence: 2,
+    });
+    await enqueueEdu(tx, 'independent', independent, 'm.test', { sequence: 3 });
+  });
+  const delivered = Promise.withResolvers<void>();
+  const sender = startSender({
+    store,
+    signer,
+    ...delivery,
+    onDelivered() {
+      if (wire.length === beforeRetry.length + 2) delivered.resolve();
+      return Promise.resolve();
+    },
+  });
+  try {
+    sender.wake(destination);
+    sender.wake(independent);
+    const unrelated = await watchdog(
+      f.peers.custody.other.promise,
+      'unrelated lane before retained retry',
+    );
+    assertEquals((unrelated as { edus: unknown }).edus, [{
+      edu_type: 'm.test',
+      content: { sequence: 3 },
+    }]);
+    assertEquals(wire, beforeRetry);
+    assertEquals(await delivery.recovery.select(destination), 'held');
+    // The stream places both immutable entries together. Home settles the
+    // saved verdict first and cannot propose the uncertain send past old work.
+    await pass(retained);
+    assertEquals(
+      (await restoredReplayEntries(db)).find(({ id }) => id === f.definitive)
+        ?.result,
+      { disposition: 'known', receipt: { status: 200, pdus: {} } },
+    );
+    assertEquals(wire, beforeRetry);
+    await pass(retained);
+    assertEquals(
+      (await homeJournal.page(slot, 'out', proposal, 0, f.limits)).records,
+      [],
+      'retained local custody must not propose ahead of old home custody',
+    );
+    assertEquals(wire, beforeRetry);
+    assertEquals(
+      await homeDB.execute(
+        'UPDATE facade_egress SET result_json=? WHERE pairing=? AND destination=? AND txn_id=? AND result_json IS NULL',
+        ['{"pdus":{}}', cut.retired, destination, oldTransaction],
+      ),
+      1,
+    );
+    await pass(retained);
+    await pass(proposal);
+    assert(await dispatcher.apply(journal, proposal));
+    assertEquals(wire, [...beforeRetry, original]);
+    await pass(proposal);
+
+    const ack = client.ack.bind(client);
+    let observedSettlement = false;
+    client.ack = async function verifyCustodyUntilApplicationAck(
+      stream,
+      cut,
+      signal,
+    ) {
+      if (
+        stream.stream === retained.stream && cut.applied.sequence === 2 &&
+        !observedSettlement
+      ) {
+        assert(
+          !(await custodyCut(homeDB, pairing))?.destinations.includes(
+            destination,
+          ),
+        );
+        assertEquals(await delivery.recovery.select(destination), 'held');
+        assertEquals(wire, [...beforeRetry, original]);
+        observedSettlement = true;
+      }
+      return await ack(stream, cut, signal);
+    };
+    try {
+      await pass(retained);
+    } finally {
+      client.ack = ack;
+    }
+    assert(observedSettlement, 'home applied custody before the source ACK');
+    assertEquals(await frozenBatch(db, destination, true), null);
+    await pass(control);
+    while (await controls.apply(journal, control)) continue;
+    await pass(control);
+    sender.wake(destination);
+    await watchdog(
+      delivered.promise,
+      'ordinary successor after retained retry',
+    );
+    await pass(retained);
+    assertEquals(wire.slice(0, -1), [...beforeRetry, original]);
+    const successor = wire.at(-1)!;
+    assert(successor.path !== original.path);
+    assertEquals(JSON.parse(successor.body).edus, [{
+      edu_type: 'm.test',
+      content: { sequence: 2 },
+    }]);
+    const entries = await restoredReplayEntries(db);
+    assertEquals(entries.find(({ id }) => id === custody.id)?.result, {
+      disposition: 'applied',
+      receipt: { status: 200, pdus: {} },
+    });
+  } finally {
+    await sender.stop();
+  }
+}
+
+async function assertLateLocalCustody(
+  base: string,
+  room: string,
+  token: string,
+  target: LoadedConfig,
+  source: SealRaceSource,
+  facade: Awaited<ReturnType<typeof startFacade>>,
+  lifetime: ServerLifetime,
+  tls: Awaited<ReturnType<typeof facadeTls>>,
+  peers: Awaited<ReturnType<typeof restorePeerFixture>>,
+  late: CustodyScenario,
+) {
+  const homeConfig = { ...target.config.store, dir: source.home };
+  const schemas = {
+    server: serverSchema,
+    tenant: tenantSchema,
+    room: roomSchema,
+  };
+  const home = await openStore(homeConfig, { schemas });
+  const { runtime } = facade;
+  peers.custody.response = late !== 'late-refusal'
+    ? Response.json({ pdus: {} })
+    : Response.json({ errcode: 'M_FORBIDDEN', error: 'late refusal' }, {
+      status: 403,
+    });
+  let link: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
+  try {
+    const tenant = await openTenant(home, target.config.server.name);
+    const hp = new Pairings(
+      await home.server(),
+      tenant.signer(),
+      tenant.publicB64,
+      tls.homePin,
+    );
+    await hp.revokeForRestore(source.retired);
+    await runtime.initialize();
+    const fp = await runtime.pairings();
+    const self = target.config.server.name;
+    const slot = target.config.facade.nodeid;
+    const node = await initializeNode(runtime.server, self, slot);
+    const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+    const journal = new Journal(runtime.server, readers);
+    const limits = { maxItems: 10, maxBytes: 1024 * 1024 };
+    const replay = startRestoreReplay(runtime.server, {
+      store: target.config.store,
+      directory: runtime.store.directory,
+      async requireScope() {},
+      changed() {},
+      blocked(entry, error) {
+        if (entry.family === 'egress') throw error;
+      },
+    });
+    const listen = async function listenForHome(port: number) {
+      return await startLinkTransport({
+        hostname: '127.0.0.1',
+        port,
+        tls: tls.facade,
+        authorize: (pin) => fp.allowsHome(pin),
+        handle: linkHandler({
+          server: self,
+          node: slot,
+          incarnation: node.incarnation,
+          pairings: () => Promise.resolve(fp),
+          journal,
+          limits,
+          restoreReplay: replay,
+        }),
+      });
+    };
+    if (late === 'reconnect') link = await listen(0);
+    const pending = await hp.create({
+      node: target.config.facade.nodeid,
+      url: link?.url ?? 'https://127.0.0.1',
+      facadePin: tls.facadePin,
+      expires: Date.now() + 60_000,
+      required: [...LINK_CAPABILITIES, RESTORE_SEAL_CAPABILITY],
+    });
+    await bindReplacementArchive(
+      source.archive,
+      {
+        ...target,
+        config: {
+          ...target.config,
+          server: { ...target.config.server, role: 'home' },
+          store: homeConfig,
+        },
+      },
+      home,
+      hp,
+      source.retired,
+      pending.id,
+    );
+    await fp.accept(pending);
+    const grant = link ? undefined : await hp.grant(
+      pending.id,
+      await fp.challenge(pending.id, pending.secret, tls.homePin),
+    );
+    const send = async function sendLocalCustody(
+      txn: string,
+      body = 'in-flight at seal',
+    ) {
+      return await fetch(
+        `${base}/_matrix/client/v3/rooms/${
+          encodeURIComponent(room)
+        }/send/m.room.message/${txn}`,
+        {
+          method: 'PUT',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ msgtype: 'm.text', body }),
+        },
+      );
+    };
+    if (link) {
+      const accepted = await send(
+        'acknowledged',
+        'acknowledged before seal',
+      );
+      assertEquals(accepted.status, 200, await accepted.text());
+      await watchdog(
+        peers.received.promise,
+        'first local send enters the peer',
+      );
+    }
+    const response = await send('custody');
+    assertEquals(response.status, 200, await response.clone().text());
+    const { event_id } = await response.json();
+    await watchdog(
+      peers.custody.entered.promise,
+      'the peer holds the local send response',
+    );
+    const destination = peers.clear.name;
+    const frozen = await frozenBatch(runtime.server, destination, true);
+    assert(frozen);
+    assertEquals(
+      peers.unrelated.requests.filter(({ method }) => method === 'PUT'),
+      [],
+    );
+    const peerStatus = 'SELECT * FROM peer_status WHERE destination=?';
+    const before = await runtime.server.query(peerStatus, [destination]);
+    if (grant) {
+      const completion = await fp.complete(pending.id, grant, tls.homePin);
+      await hp.confirm(pending.id, completion);
+    } else await enrollLink(hp, pending.id, tls.home, pending.secret);
+    const sealed = await restoredReplayEntries(runtime.server);
+    const [custody] = sealed.filter((entry) =>
+      entry.provenance === 'local' && entry.family === 'egress' &&
+      entry.custody.txnId === frozen.txnId
+    );
+    assert(custody?.provenance === 'local' && custody.family === 'egress');
+    assertEquals(custody.custody.verdict, null);
+    assertEquals(custody.custody.body, frozen.body);
+    peers.custody.release.resolve();
+    if (link) {
+      const definitive = sealed.find((entry) =>
+        entry.provenance === 'local' && entry.family === 'egress' &&
+        entry.custody.verdict?.status === 200
+      );
+      assert(
+        definitive,
+        'the first local response was recorded before the seal',
+      );
+      const client = await openJournalClient(hp, pending.id, tls.home, readers);
+      const port = Number(new URL(link.url).port);
+      await link.close();
+      link = undefined;
+      await assertRejects(() => client.hello());
+      const offline = await send('after-disconnect');
+      assertEquals(offline.status, 503, await offline.clone().text());
+      assertEquals((await offline.json()).errcode, 'M_UNAVAILABLE');
+      assertEquals(await restoredReplayEntries(runtime.server), sealed);
+      link = await listen(port);
+      await assertReconnectedCustody({
+        client,
+        custody,
+        definitive: definitive.id,
+        home,
+        tenant,
+        hp,
+        fp,
+        node,
+        store: runtime.store,
+        db: runtime.server,
+        journal,
+        limits,
+        readers,
+        peers,
+      });
+      return;
+    }
+    lifetime.abort();
+    await facade.close();
+    const recovered = await openStore(target.config.store, { schemas });
+    try {
+      const db = await recovered.server();
+      assertEquals(await restoredReplayEntries(db), sealed);
+      assertEquals(
+        await frozenBatch(db, destination, true),
+        frozen,
+        'only retained application can complete the sealed batch',
+      );
+      assertEquals(await db.query(peerStatus, [destination]), before);
+      assertEquals(
+        await db.query('SELECT state FROM outbox WHERE event=?', [event_id]),
+        [{ state: 'pending' }],
+      );
+    } finally {
+      await recovered.close();
+    }
+  } finally {
+    peers.custody.release.resolve();
+    await link?.close();
+    await home.close();
+  }
+}
+
+async function assertLocalArchiveHistory(
+  t: Deno.TestContext,
+  target: LoadedConfig,
+  roomId: string,
+  token: string,
+  outsiderToken: string,
+  local?: { bobToken: string; signing: Parameters<typeof assertLocalSend>[6] },
+  held?: { userId: string; oldHomePin: string },
+  peerReads = false,
+  peers?: Awaited<ReturnType<typeof restorePeerFixture>>,
+  peerTyping = false,
+  sealRace?: SealRaceSource,
+  lateCustody?: CustodyScenario,
+) {
+  const tls = await facadeTls();
+  const prior = loadedConfig();
+  const lifetime = new ServerLifetime();
+  const serve = Deno.serve;
+  const race = sealRace && !lateCustody && sealRaceRequest();
+  let port: number | undefined;
+  let federationPort: number | undefined;
+  let facade: Awaited<ReturnType<typeof startFacade>> | undefined;
+  try {
+    setConfigForTests({
+      ...target.config,
+      server: { ...target.config.server, port: 0 },
+      admin: { ...target.config.admin, socket: join(tls.dir, 'a.sock') },
+      federation: peerReads || peers
+        ? {
+          ...target.config.federation,
+          enabled: true,
+          port: 0,
+          cert: join(tls.dir, 'facade.crt'),
+          key: join(tls.dir, 'facade.key'),
+          cacerts: ['tests/fixtures/tls/ca.crt'],
+        }
+        : target.config.federation,
+      facade: {
+        ...target.config.facade,
+        phase: 'f2',
+        url: 'https://127.0.0.1:0',
+        linkport: 0,
+        linkcert: join(tls.dir, 'facade.crt'),
+        linkkey: join(tls.dir, 'facade.key'),
+        linkcacerts: [join(tls.dir, 'ca.crt')],
+      },
+    });
+    Deno.serve = new Proxy(serve, {
+      apply(serve, self, args) {
+        if (race && typeof args[1] === 'function') {
+          const handler = args[1] as Deno.ServeHandler<Deno.NetAddr>;
+          args[1] = function admitRacingRequest(
+            request: Request,
+            info: Deno.ServeHandlerInfo<Deno.NetAddr>,
+          ) {
+            return handler(race.wrap(request), info);
+          };
+        }
+        const server = Reflect.apply(serve, self, args) as Deno.HttpServer;
+        if (server.addr.transport === 'tcp') {
+          if (args[0]?.cert) federationPort = server.addr.port;
+          else port = server.addr.port;
+        }
+        return server;
+      },
+    });
+    facade = await startFacade(lifetime, (error) => {
+      throw error;
+    });
+    assert(port, 'the restored facade serves Matrix clients before enrollment');
+    const url = `http://127.0.0.1:${port}/_matrix/client/v3/rooms/${
+      encodeURIComponent(roomId)
+    }/state/m.room.name`;
+    const response = await fetch(url, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assertEquals(response.status, 200, await response.clone().text());
+    assertEquals(await response.json(), { name: 'Original room on home' });
+    const outsider = await fetch(url, {
+      headers: { authorization: `Bearer ${outsiderToken}` },
+    });
+    assertEquals(outsider.status, 403, await outsider.clone().text());
+    assertEquals((await outsider.json()).errcode, 'M_FORBIDDEN');
+    const anonymous = await fetch(url);
+    assertEquals(anonymous.status, 401, await anonymous.clone().text());
+    assertEquals((await anonymous.json()).errcode, 'M_MISSING_TOKEN');
+    if (peerReads) {
+      assert(federationPort, 'the restored facade listens for a TLS peer');
+      using client = Deno.createHttpClient({ caCerts: tls.facade.ca });
+      await assertLocalPeerReads(
+        `https://127.0.0.1:${federationPort}`,
+        client,
+        target.config.server.name,
+        roomId,
+        facade.runtime,
+      );
+    }
+    if (held !== undefined) {
+      await assertWaitsForHome(
+        `http://127.0.0.1:${port}`,
+        roomId,
+        held.userId,
+        token,
+        facade.runtime,
+        held.oldHomePin,
+      );
+    }
+    if (sealRace && peers && lateCustody) {
+      await assertLateLocalCustody(
+        `http://127.0.0.1:${port}`,
+        roomId,
+        token,
+        target,
+        sealRace,
+        facade,
+        lifetime,
+        tls,
+        peers,
+        lateCustody,
+      );
+    } else if (sealRace && race) {
+      await assertMatrixSealRace(
+        `http://127.0.0.1:${port}`,
+        roomId,
+        token,
+        target,
+        sealRace,
+        race,
+        facade.runtime,
+        tls,
+      );
+    } else if (peers !== undefined) {
+      const event = await assertLocalPeerSend(
+        `http://127.0.0.1:${port}`,
+        roomId,
+        token,
+        local!,
+        facade.runtime,
+        peers,
+      );
+      if (peerTyping) {
+        await assertFreshLocalTyping(
+          `http://127.0.0.1:${port}`,
+          roomId,
+          '@alice:' + target.config.server.name,
+          token,
+          facade.runtime,
+          peers,
+        );
+        await assertFreshLocalPresence(
+          `http://127.0.0.1:${port}`,
+          '@alice:' + target.config.server.name,
+          token,
+          facade.runtime,
+          peers,
+        );
+        await assertFreshLocalReceipts(
+          `http://127.0.0.1:${port}`,
+          roomId,
+          '@alice:' + target.config.server.name,
+          token,
+          local!.signing.parents[0],
+          event,
+          facade.runtime,
+          peers,
+        );
+      }
+    } else if (local !== undefined) {
+      await assertLocalSend(
+        `http://127.0.0.1:${port}/_matrix/client/v3`,
+        roomId,
+        token,
+        local.bobToken,
+        outsiderToken,
+        facade.runtime.server,
+        local.signing,
+        t,
+      );
+    }
+  } finally {
+    Deno.serve = serve;
+    try {
+      lifetime.abort();
+      await facade?.close();
+      if (peerTyping) assertEquals(typingIn(roomId).userIds, []);
+      if (peers) {
+        const silent = lateCustody === 'reconnect'
+          ? [peers.held]
+          : [peers.held, peers.unrelated];
+        for (const peer of silent) {
+          assertEquals(peer.requests.filter((req) => req.method === 'PUT'), []);
+        }
+      }
+    } finally {
+      setConfigForTests(prior.config);
+      await tls.close();
+    }
+  }
+}
+
+async function inheritedLocalKeys(
+  home: Store,
+  tenant: Awaited<ReturnType<typeof openTenant>>,
+) {
+  const signer = tenant.signer();
+  const pub = await importPublicKeyFromRaw(matrixBase64(tenant.publicB64, 32));
+  const remote = keyStore(await home.server(), { signer });
+  return productionKeyResolver({
+    getVerifyKey(server, keyId, floor, purpose, options) {
+      return server === signer.serverName && keyId === signer.keyId
+        ? Promise.resolve(pub)
+        : remote.getVerifyKey(server, keyId, floor, purpose, options);
+    },
+  });
+}
+
+async function buildInheritedLocalFixture(
+  home: Store,
+  edge: Store,
+  roomId: string,
+  sender: string,
+  homeTenant: Awaited<ReturnType<typeof openTenant>>,
+  facadeTenant: Awaited<ReturnType<typeof enrolledTenant>>,
+) {
+  const room = await openRoom(edge, roomId);
+  const prefix = await exportReplicaRoom(room, homeTenant.serverName, 0, false);
+  await importReplicaRoom(home, prefix, {
+    self: homeTenant.serverName,
+    keys: await inheritedLocalKeys(home, homeTenant),
+  });
+  await project(home, roomId);
+  const membership = await membershipOf(await home.server(), roomId, sender);
+  assert(membership?.membership === 'join');
+  return await room.tx(async function buildInheritedEvent(tx) {
+    const stay = await tx.segments.openStay();
+    assert(stay);
+    const createId = await roomCreateId(tx, stay.id);
+    assert(createId);
+    const pdu = await buildInTx(tx, roomId, {
+      type: 'm.room.message',
+      sender,
+      content: { msgtype: 'm.text', body: 'still pending across replacement' },
+    }, facadeTenant.signer());
+    return {
+      pdu,
+      stay: stay.id,
+      createId,
+      membershipEvent: membership.eventId,
+      owner: `store/rooms/${await keyFor(roomId)}/data.db`,
+    };
+  });
+}
+
+async function exerciseArchiveIntake(
+  t: Deno.TestContext,
+  localRead = false,
+  localWrite = false,
+  held = false,
+  peerReads = false,
+  peerSend = false,
+  peerTyping = false,
+  sealedArchive = false,
+  liveSealRace: boolean | CustodyScenario = false,
+) {
   const root = await Deno.makeTempDir({ prefix: 'restore-log-' });
   const base = loadedConfig();
   const serverName = 'restore-log.test';
@@ -6595,7 +9508,19 @@ async function archiveIntake(t: Deno.TestContext) {
     );
   }
   let ownRoom: string;
+  let historyRoom: string;
+  let archivedTokens: { member: string; outsider: string } | undefined;
+  let local: Parameters<typeof assertLocalArchiveHistory>[5];
   let oldPairing: string;
+  let departedRoom = '';
+  let peers: Awaited<ReturnType<typeof restorePeerFixture>> | undefined;
+  let laterRoom: {
+    id: string;
+    input: Awaited<ReturnType<typeof readArchivedRoomInput>>;
+  } | undefined;
+  let localInput:
+    | Awaited<ReturnType<typeof buildInheritedLocalFixture>>
+    | undefined;
   try {
     const home = await openStore({
       ...settings.config.store,
@@ -6640,12 +9565,227 @@ async function archiveIntake(t: Deno.TestContext) {
           { creator, preset: 'private_chat' },
           facadeTenant.signer(),
         )).roomId;
-        await createRoom(
+        historyRoom = (await createRoom(
           edge,
-          { creator, preset: 'private_chat' },
+          { creator, preset: 'private_chat', name: 'Original room on home' },
           homeTenant.signer(),
-        );
+        )).roomId;
+        if (localRead) {
+          await facadeTenant.tx(async (tx) => {
+            await tx.users.insert('alice', 'Alice');
+            await tx.users.insert('carol', 'Carol');
+          });
+          archivedTokens = {
+            member: await issueToken(facadeTenant, 'alice', 'LOCAL'),
+            outsider: await issueToken(facadeTenant, 'carol', 'LOCAL'),
+          };
+          if (held) {
+            const device = await deviceIdentity(facadeTenant, 'alice', 'LOCAL');
+            await facadeTenant.tx(async function archiveOneTimeKey(tx) {
+              await tx.e2ee.upload(
+                device,
+                validateUpload(
+                  { one_time_keys: { 'curve25519:archived': 'archived-key' } },
+                  creator,
+                  'LOCAL',
+                  config().e2ee,
+                ),
+              );
+              assertEquals((await tx.e2ee.status(device)).counts.curve25519, 1);
+            });
+          }
+          if (localWrite) {
+            await facadeTenant.tx(async function archiveBobStartupState(tx) {
+              await tx.users.insert('bob', 'Bob');
+              await tx.profiles.set(
+                'bob',
+                'org.communico.restore',
+                'archived profile',
+              );
+              await tx.accountData.put(
+                'bob',
+                '',
+                'org.communico.restore',
+                '{"cut":"archive"}',
+                await tx.counters.nextStream(),
+              );
+              await tx.accountData.put(
+                'bob',
+                historyRoom,
+                'org.communico.restore',
+                '{"cut":"archived room"}',
+                await tx.counters.nextStream(),
+              );
+            });
+            const bobToken = await issueToken(facadeTenant, 'bob', 'LOCAL');
+            const room = await openRoom(edge, historyRoom);
+            const bob = '@bob:' + serverName;
+            await invite(room, creator, bob, homeTenant.signer());
+            await joinRoom(room, bob, homeTenant.signer());
+            if (peerSend) {
+              peers = await restorePeerFixture(serverName);
+              await freezeFixtureCustody(edge, oldPairing, peers.held.name);
+              for (const peer of [peers.clear, peers.held]) {
+                const user = '@remote:' + peer.name;
+                await invite(room, creator, user, homeTenant.signer());
+                await joinRoom(room, user, {
+                  serverName: peer.name,
+                  keyId: peer.keyId,
+                  async sign(bytes) {
+                    return b64encodeStd(
+                      new Uint8Array(
+                        await crypto.subtle.sign(
+                          'Ed25519',
+                          peer.kp.privateKey,
+                          new TextEncoder().encode(bytes),
+                        ),
+                      ),
+                    );
+                  },
+                });
+              }
+            }
+            const keys = new FacadeKeys(
+              await edge.server(),
+              node.signer(),
+              node.publicKey,
+              fp,
+            );
+            const roster = await exportKeyRoster(
+              home,
+              homeTenant,
+              nodeId,
+              oldPairing,
+              (_pairing, doc) => keys.cosign(doc),
+            );
+            const journal = new Journal(await edge.server(), LINK_CAPABILITIES);
+            await journal.receive('home', [roster]);
+            assert(await keys.apply(journal, roster));
+            assertEquals((await keys.document()).verify_keys[node.keyId], {
+              key: node.publicKey,
+            });
+            await peers?.clear.trustOurKey(node.keyId, node.publicKey);
+            const signing = await room.tx(async function archiveHeads(tx) {
+              const stay = (await tx.segments.openStay())!.id;
+              return {
+                keyId: node.keyId,
+                publicKey: node.publicKey,
+                parents: await tx.extremities.parents(stay),
+                version: await roomVersionOf(tx, stay),
+              };
+            });
+            local = { bobToken, signing };
+          }
+          await project(edge, historyRoom);
+          const server = await edge.server();
+          if (local !== undefined && !peers && !liveSealRace) {
+            local.signing.archivePosition = {
+              domain: (await publicationIdentity(server, nodeId)).domain,
+              events: await eventStreamMax(server),
+            };
+          }
+          if (peers) {
+            const destinations = [peers.clear.name, peers.held.name];
+            // Seed delivered setup work. Only the held peer's distinct
+            // frozen transaction has no verdict in the archive.
+            await server.tx(async function settleFixtureSetup(conn) {
+              await conn.execute(
+                "UPDATE outbox SET state='sent' WHERE room=?",
+                [historyRoom],
+              );
+              await conn.execute(
+                "UPDATE edu_outbox SET state='sent' WHERE destination IN (?,?)",
+                destinations,
+              );
+            });
+            assertEquals(
+              (await membershipOf(
+                server,
+                historyRoom,
+                '@remote:' + peers.clear.name,
+              ))?.membership,
+              'join',
+            );
+            assertEquals(
+              await server.query(
+                "SELECT source,state FROM edu_outbox WHERE destination=? AND state!='sent'",
+                [peers.clear.name],
+              ),
+              [],
+            );
+          }
+          assertEquals(
+            (await membershipOf(server, historyRoom, creator))?.membership,
+            'join',
+            'the archive must contain projected membership for the reader',
+          );
+          assertEquals(
+            await membershipOf(server, historyRoom, '@carol:' + serverName),
+            null,
+          );
+        }
+        if (sealedArchive) {
+          localInput = await buildInheritedLocalFixture(
+            home,
+            edge,
+            historyRoom,
+            creator,
+            homeTenant,
+            facadeTenant,
+          );
+        }
+        if (liveSealRace) {
+          const signer = homeTenant.signer();
+          const { roomId } = await createRoom(
+            edge,
+            { creator, preset: 'private_chat' },
+            signer,
+          );
+          departedRoom = roomId;
+          await leave(await openRoom(edge, roomId), creator, signer);
+          await project(edge, roomId);
+          assertEquals(
+            (await membershipOf(await edge.server(), roomId, creator))
+              ?.membership,
+            'leave',
+          );
+        }
         await createBackup(edge, bundle, settings);
+        if (sealedArchive) {
+          const { roomId } = await createRoom(
+            edge,
+            { creator, preset: 'private_chat' },
+            facadeTenant.signer(),
+          );
+          const db = await edge.room(roomId);
+          const rows = await db.query(
+            "SELECT event FROM changes WHERE kind='event' ORDER BY pos LIMIT 2",
+          );
+          laterRoom = {
+            id: roomId,
+            input: await readArchivedRoomInput(
+              db,
+              rows.map((row) => String(row.event)),
+            ),
+          };
+        }
+        if (peers) {
+          setConfigForTests({
+            federation: { cacerts: ['tests/fixtures/tls/ca.crt'] },
+          });
+          resetCaCertsForTests();
+          try {
+            await dispatchBatch(await edge.server(), facadeTenant.signer(), {
+              destination: peers.clear.name,
+              txnId: crypto.randomUUID(),
+              body: encodeEnvelope(serverName, 1, [], []),
+            });
+            assertEquals(peers.seen.size, 1);
+          } finally {
+            setConfigForTests(base.config);
+            resetCaCertsForTests();
+          }
+        }
       } finally {
         await edge.close();
       }
@@ -6662,6 +9802,32 @@ async function archiveIntake(t: Deno.TestContext) {
       },
     };
     const { report } = await prepareFacadeLogRestore(bundle, target);
+    if (localRead) {
+      await assertLocalArchiveHistory(
+        t,
+        target,
+        historyRoom,
+        archivedTokens!.member,
+        archivedTokens!.outsider,
+        local,
+        held
+          ? { userId: '@alice:' + serverName, oldHomePin: homePin }
+          : undefined,
+        peerReads,
+        peers,
+        peerTyping,
+        liveSealRace
+          ? {
+            archive: bundle,
+            home: join(root, 'home'),
+            retired: oldPairing,
+            departedRoom,
+          }
+          : undefined,
+        typeof liveSealRace === 'string' ? liveSealRace : undefined,
+      );
+      return;
+    }
     const restored = await openStore(target.config.store, { schemas });
     const secondBundle = join(root, 'second-backup');
     const mismatchedBundle = join(root, 'mismatched-backup');
@@ -6701,8 +9867,10 @@ async function archiveIntake(t: Deno.TestContext) {
       const [firstEntry] = entries;
       assertEquals(
         inventory.map((file) => file.path).sort(),
-        [firstEntry.locator.owner, 'store/server/data.db', 'manifest.json']
-          .sort(),
+        [
+          'manifest.json',
+          ...(await readManifest(bundle)).databases.map((file) => file.path),
+        ].sort(),
       );
       const archiveRoot = restoreArchiveRoot(restored.directory);
       assertEquals((await Deno.stat(archiveRoot)).mode! & 0o777, 0o500);
@@ -6784,7 +9952,6 @@ async function archiveIntake(t: Deno.TestContext) {
         Error,
         'restore result conflicts with the durable receipt',
       );
-      entriesBefore = await restoredReplayEntries(server);
       const home = await openStore({
         ...settings.config.store,
         dir: join(root, 'home'),
@@ -6797,7 +9964,8 @@ async function archiveIntake(t: Deno.TestContext) {
           ht.publicB64,
           homePin,
         );
-        await hp.revoke(oldPairing);
+        if (sealedArchive) await hp.revokeForRestore(oldPairing);
+        else await hp.revoke(oldPairing);
         const node = await initializeNode(server, serverName, nodeId);
         const fp = new Pairings(
           server,
@@ -6806,14 +9974,155 @@ async function archiveIntake(t: Deno.TestContext) {
           edgePin,
           node,
         );
-        intermediatePairing = await enrollArchiveFixture(hp, fp, nodeId);
+        if (sealedArchive) {
+          const identity = await restoreLogIdentity(server);
+          assert(identity && localInput);
+          const { pdu, stay, createId, membershipEvent, owner } = localInput;
+          await server.tx(async function appendOriginalLocalWork(conn) {
+            await appendLocalRoomEvent(
+              conn,
+              identity,
+              owner,
+              historyRoom,
+              pdu.event_id!,
+              { pdu, stay, createId },
+              function admitFixture() {},
+            );
+            await appendLocalReceipt(conn, identity, nodeId, {
+              roomId: historyRoom,
+              userId: pdu.sender,
+              receiptType: 'm.read',
+              threadId: null,
+              eventIds: [pdu.event_id!],
+              ts: pdu.origin_server_ts,
+              admission: { membershipEvent },
+            }, []);
+            const uncertain = {
+              destination: 'inherited-local.test',
+              txnId: `restore-${identity.id}-uncertain`,
+              body: canonicalJson({
+                origin: serverName,
+                origin_server_ts: pdu.origin_server_ts,
+                pdus: [pdu],
+                edus: [],
+              }),
+            };
+            const definitive = {
+              ...uncertain,
+              destination: 'inherited-delivered.test',
+            };
+            await reserveLocalCustody(conn, identity, uncertain);
+            await reserveLocalCustody(conn, identity, definitive);
+            await finishLocalCustody(conn, identity, definitive, {
+              status: 200,
+              pdus: {},
+            });
+          });
+          const pending = await hp.create({
+            node: nodeId,
+            url: 'https://edge.test',
+            facadePin: edgePin,
+            expires: Date.now() + 60_000,
+            required: [...LINK_CAPABILITIES, RESTORE_SEAL_CAPABILITY],
+          });
+          await bindReplacementArchive(
+            bundle,
+            {
+              ...settings,
+              config: {
+                ...settings.config,
+                server: { ...settings.config.server, role: 'home' },
+                store: { ...settings.config.store, dir: home.directory },
+              },
+            },
+            home,
+            hp,
+            oldPairing,
+            pending.id,
+          );
+          await fp.accept(pending);
+          const grant = await hp.grant(
+            pending.id,
+            await fp.challenge(pending.id, pending.secret, homePin),
+          );
+          const receipt = await fp.complete(pending.id, grant, homePin);
+          assertEquals(receipt.body.seal?.manifest.length, 4);
+          await hp.confirm(pending.id, receipt);
+          intermediatePairing = pending.id;
+        } else {
+          intermediatePairing = await enrollArchiveFixture(hp, fp, nodeId);
+        }
+        entriesBefore = await restoredReplayEntries(server);
         await enrolledTenant(restored, fp, serverName, nodeId);
         await freezeFixtureCustody(
           restored,
           intermediatePairing,
           'immediate.test',
         );
+        if (sealedArchive) {
+          const held = await server.tx(
+            function readRepeatLocalLanes(conn) {
+              return archivedHeldDestinations(conn, intermediatePairing);
+            },
+            { readOnly: true },
+          );
+          assert(held.has('immediate.test'));
+          assert(held.has('inherited-local.test'), 'unsettled local custody');
+          assert(!held.has('inherited-delivered.test'), 'stored peer verdict');
+          assert(!held.has('unrelated.test'));
+        }
         await createBackup(restored, secondBundle, target);
+        if (sealedArchive) {
+          const binding = await fp.captureReplicaBinding();
+          const publisher = startRestoreReplay(server, {
+            store: target.config.store,
+            directory: restored.directory,
+            async requireScope() {},
+            changed() {},
+            blocked(entry, error) {
+              if (entry.family === 'egress') throw error;
+            },
+          });
+          const journal = new Journal(server, RETAINED_REPLAY_READERS);
+          const local = entriesBefore.filter((entry) =>
+            entry.provenance === 'local' && entry.family === 'egress'
+          );
+          const assertPublication = async function assertPublishedCustody(
+            enabled: boolean,
+          ) {
+            for (const entry of local) {
+              const published = await journal.outgoing('home', {
+                source: binding.node,
+                incarnation: binding.nodeIncarnation,
+                stream: 'retained-egress:' + entry.resource,
+              }, RESTORE_OPERATION_PREFIX + entry.id);
+              if (!enabled) {
+                assertEquals(published, null);
+                continue;
+              }
+              assert(published, 'sealed local custody must be published');
+              assertEquals(published.record.type, 'egress');
+              assertEquals(published.record.version, 2);
+              assertEquals(published.record.payload, {
+                restore: { id: entry.id, digest: entry.digest },
+                source: {
+                  archive: entry.locator.archive,
+                  retired: oldPairing,
+                  oldBinding: receiptArchiveBinding,
+                  log: entry.custody.logId,
+                },
+                custody: entry.custody,
+              });
+            }
+          };
+          const receiptArchiveBinding = (await restoreLogIdentity(server))!
+            .oldBinding;
+          assertEquals(local.length, 2);
+          await publisher.hello(binding, false);
+          await assertPublication(false);
+          await publisher.hello(binding, true);
+          await assertPublication(true);
+        }
         assertEquals(
           (await readManifest(secondBundle)).archive,
           inventory.map((file) => 'archive/' + file.sha256).sort(),
@@ -6865,7 +10174,7 @@ async function archiveIntake(t: Deno.TestContext) {
         ['immediate.test'],
       );
       const roomEntries = entriesBefore.filter((entry) =>
-        entry.family === 'room'
+        entry.family === 'room' && entry.resource === ownRoom
       );
       const [first] = roomEntries;
       const bytes = await loadArchiveFile(
@@ -6893,7 +10202,8 @@ async function archiveIntake(t: Deno.TestContext) {
           ht.publicB64,
           homePin,
         );
-        await hp.revoke(intermediatePairing);
+        if (sealedArchive) await hp.revokeForRestore(intermediatePairing);
+        else await hp.revoke(intermediatePairing);
         const node = await initializeNode(server, serverName, nodeId);
         const fp = new Pairings(
           server,
@@ -6902,8 +10212,17 @@ async function archiveIntake(t: Deno.TestContext) {
           edgePin,
           node,
         );
-        const replacement = await enrollArchiveFixture(hp, fp, nodeId);
-        await enrolledTenant(repeated, fp, serverName, nodeId);
+        const pending = sealedArchive
+          ? await hp.create({
+            node: nodeId,
+            url: 'https://edge.test',
+            facadePin: edgePin,
+            expires: Date.now() + 60_000,
+            required: [...LINK_CAPABILITIES, RESTORE_SEAL_CAPABILITY],
+          })
+          : undefined;
+        const replacement = pending?.id ??
+          await enrollArchiveFixture(hp, fp, nodeId);
         const homeDB = await home.server();
         await t.step(
           'bind refuses a different inherited digest before installing custody',
@@ -6932,14 +10251,46 @@ async function archiveIntake(t: Deno.TestContext) {
           intermediatePairing,
           replacement,
         );
+        if (pending) {
+          await fp.accept(pending);
+          const grant = await hp.grant(
+            pending.id,
+            await fp.challenge(pending.id, pending.secret, homePin),
+          );
+          const receipt = await fp.complete(pending.id, grant, homePin);
+          assertEquals(receipt.body.seal?.manifest, []);
+          await hp.confirm(pending.id, receipt);
+        }
+        await enrolledTenant(repeated, fp, serverName, nodeId);
         const cut = await custodyCut(homeDB, replacement);
         assertEquals(cut?.retired, intermediatePairing);
-        assertEquals(cut?.destinations, ['immediate.test']);
+        assertEquals(
+          cut?.destinations,
+          sealedArchive
+            ? [
+              'immediate.test',
+              'inherited-delivered.test',
+              'inherited-local.test',
+            ]
+            : ['immediate.test'],
+        );
+        const inheritedCustody = entriesBefore.flatMap(function localMember(e) {
+          return e.family === 'egress' && e.provenance === 'local'
+            ? [{
+              family: e.family,
+              id: e.id,
+              digest: e.digest,
+              destination: e.custody.destination,
+              unsettled: e.custody.verdict === null,
+            }]
+            : [];
+        });
+        assertEquals(cut?.local, inheritedCustody);
         assertEquals(cut?.archive.map((fact) => fact.destination), [
           'immediate.test',
         ]);
         await t.step(
-          'inherited pending genesis replays at home',
+          'inherited pending work replays at home',
           async function inheritedGenesisReplay() {
             const errors: string[] = [];
             const replay = startRestoreReplay(server, {
@@ -6961,6 +10312,66 @@ async function archiveIntake(t: Deno.TestContext) {
             };
             const out = new Journal(server, readers);
             const incoming = new Journal(homeDB, readers);
+            if (sealedArchive) {
+              const known = 'inherited-delivered.test';
+              const custody = { ...stream, stream: 'retained-egress:' + known };
+              const limits = { maxBytes: 100_000, maxItems: 10 };
+              const homeOwner = new HomeEgress(
+                homeDB,
+                hp,
+                incoming,
+                [nodeId],
+                'facade',
+                function rejectWireAttempt() {
+                  throw new Error('known inherited receipt does not send');
+                },
+                function noWake() {},
+              );
+              await exportOwnerControl(home, ht, hp, replacement);
+              await homeOwner.exportCustodyCut(nodeId, replacement);
+              const { records } = await out.page(
+                'home',
+                'out',
+                custody,
+                0,
+                limits,
+              );
+              assertEquals(records.length, 1);
+              await incoming.receive(nodeId, records);
+              assert(
+                await homeOwner.applyLocalCustody(
+                  incoming,
+                  custody,
+                  nodeId,
+                  replacement,
+                ),
+              );
+              assertEquals(
+                (await incoming.result(nodeId, 'in', custody, records[0]))
+                  ?.result,
+                {
+                  disposition: 'known',
+                  receipt: { status: 200, pdus: {} },
+                },
+              );
+              assert(
+                !(await custodyCut(homeDB, replacement))?.destinations.includes(
+                  known,
+                ),
+              );
+              const proposals = await incoming.page(
+                nodeId,
+                'out',
+                {
+                  source: 'home',
+                  incarnation: replacement,
+                  stream: 'egress:' + known,
+                },
+                0,
+                limits,
+              );
+              assertEquals(proposals.records, []);
+            }
             const { records } = await out.page('home', 'out', stream, 0, {
               maxBytes: 100_000,
               maxItems: 10,
@@ -6981,9 +10392,12 @@ async function archiveIntake(t: Deno.TestContext) {
               home,
               hp,
               serverName,
-              productionKeyResolver(
-                homeVerificationKeys(homeDB, ht.signer(), ht.publicB64),
-              ),
+              sealedArchive
+                ? await inheritedLocalKeys(home, ht)
+                : productionKeyResolver(
+                  homeVerificationKeys(homeDB, ht.signer(), ht.publicB64),
+                ),
+              sealedArchive ? () => homeSettings.config.store : undefined,
             );
             await incoming.receive(nodeId, records);
             assert(await receiver.apply(incoming, stream, replacement));
@@ -7003,6 +10417,206 @@ async function archiveIntake(t: Deno.TestContext) {
                 ?.standing,
               'accepted',
             );
+            if (sealedArchive) {
+              const [pdu, receipt] = entriesBefore.filter((entry) =>
+                entry.provenance === 'local'
+              );
+              assert(pdu.provenance === 'local' && pdu.family === 'room');
+              assert(
+                receipt.provenance === 'local' && receipt.family === 'domain',
+              );
+              const limits = { maxBytes: 100_000, maxItems: 10 };
+              const rs = { ...stream, stream: 'room:' + pdu.resource };
+              const ds = { ...stream, stream: 'domain:' + pdu.room.pdu.sender };
+              const [event] =
+                (await out.page('home', 'out', rs, 0, limits)).records;
+              assert(event, 'pending local PDU must be published');
+              const payload = object(event.payload);
+              assertEquals(payload.bytes, [canonicalJson(pdu.room.pdu)]);
+              assertEquals(payload.restore, {
+                id: pdu.id,
+                digest: pdu.digest,
+                local: { archive: pdu.locator.archive, log: pdu.room.logId },
+              });
+              assertEquals(payload.retired, oldPairing);
+              assertEquals(payload.oldBinding, report.facadeLog?.oldBinding);
+              await incoming.receive(nodeId, [event]);
+              assert(await receiver.apply(incoming, rs, replacement));
+              const eventResult =
+                (await incoming.result(nodeId, 'in', rs, event))
+                  ?.result as ReplayResult;
+              assertEquals(eventResult?.disposition, 'applied');
+              await incoming.receive(nodeId, [event]);
+              assertEquals(
+                await receiver.apply(incoming, rs, replacement),
+                false,
+              );
+              const eventId = pdu.room.pdu.event_id!;
+              const installed = await openRoom(home, pdu.resource);
+              assertEquals(
+                (await installed.tx(function inheritedStanding(tx) {
+                  return tx.events.getStatus(eventId);
+                }))?.standing,
+                'accepted',
+              );
+              assertEquals(
+                await (await home.room(pdu.resource)).query(
+                  "SELECT event FROM changes WHERE kind='event' AND event=?",
+                  [eventId],
+                ),
+                [{ event: eventId }],
+              );
+              await project(home, pdu.resource);
+              await server.tx(function acceptInheritedEvent(conn) {
+                return recordRestoreResult(conn, pdu, eventResult);
+              });
+              await replay.hello(await fp.captureReplicaBinding(), true);
+              assertEquals(errors, []);
+              const [record] =
+                (await out.page('home', 'out', ds, 0, limits)).records;
+              assert(record, 'pending local receipt must be published');
+              assertEquals(record.payload, {
+                kind: 'retained-domain',
+                restore: {
+                  id: receipt.id,
+                  digest: receipt.digest,
+                  local: pdu.room.logId,
+                },
+                claim: {
+                  archive: receipt.locator.archive,
+                  retired: oldPairing,
+                  oldBinding: report.facadeLog?.oldBinding,
+                },
+                operation: receipt.receipt,
+              });
+              const domains = new DomainOperations(home, ht, hp);
+              const noArchiveReceipt = function noArchiveReceipt(): never {
+                throw new Error(
+                  'inherited local receipt must use its manifest',
+                );
+              };
+              await incoming.receive(nodeId, [record]);
+              assert(
+                await domains.apply(
+                  incoming,
+                  record,
+                  replacement,
+                  noArchiveReceipt,
+                ),
+              );
+              const applied = await incoming.result(nodeId, 'in', ds, record);
+              assertEquals(
+                (applied?.result as ReplayResult)?.disposition,
+                'applied',
+              );
+              await incoming.receive(nodeId, [record]);
+              assertEquals(
+                await domains.apply(
+                  incoming,
+                  record,
+                  replacement,
+                  noArchiveReceipt,
+                ),
+                false,
+              );
+              assertEquals(
+                await receiptOperations(homeDB, pdu.room.pdu.sender),
+                [receipt.receipt],
+              );
+              assertEquals(
+                (await receiptRows(homeDB, pdu.resource)).map((row) =>
+                  row.eventIds
+                ),
+                [[eventId]],
+              );
+            }
+            if (laterRoom) {
+              const sameSource = object(records[0].payload);
+              const laterStream = { ...stream, stream: 'room:' + laterRoom.id };
+              const members = laterRoom.input.bytes.map((bytes) => ({
+                id: laterStream.stream + ':' + JSON.parse(bytes).event_id,
+                digest: createHash('sha256').update(bytes).digest('hex'),
+              }));
+              const record = await server.tx((conn) =>
+                appendRecord(conn, 'home', {
+                  ...laterStream,
+                  ...RETAINED_ROOM_CAPABILITY,
+                  operationId: RESTORE_OPERATION_PREFIX + members[0].id,
+                  payload: {
+                    kind: 'retained-room',
+                    roomId: laterRoom!.id,
+                    retired: sameSource.retired,
+                    oldBinding: sameSource.oldBinding,
+                    restore: { ...members[0], members },
+                    ...laterRoom!.input,
+                  },
+                })
+              );
+              await incoming.receive(nodeId, [record]);
+              assert(await receiver.apply(incoming, laterStream, replacement));
+              const refusal = await incoming.result(
+                nodeId,
+                'in',
+                laterStream,
+                record,
+              );
+              assertEquals(
+                (refusal?.result as ReplayResult)?.disposition,
+                'refused',
+              );
+              assert(!(await home.rooms()).includes(laterRoom.id));
+              const unlisted = members[1];
+              const localLabel = await server.tx(
+                function publishUnlistedFixture(conn) {
+                  return appendRecord(conn, 'home', {
+                    ...laterStream,
+                    ...RETAINED_ROOM_CAPABILITY,
+                    operationId: RESTORE_OPERATION_PREFIX + unlisted.id,
+                    payload: {
+                      ...laterRoom!.input,
+                      kind: 'retained-room',
+                      roomId: laterRoom!.id,
+                      retired: sameSource.retired,
+                      oldBinding: sameSource.oldBinding,
+                      bytes: [laterRoom!.input.bytes[1]],
+                      restore: {
+                        ...unlisted,
+                        local: {
+                          archive: first.locator.archive,
+                          log: report.facadeLog!.id,
+                        },
+                      },
+                    },
+                  });
+                },
+              );
+              await incoming.receive(nodeId, [localLabel]);
+              assert(await receiver.apply(incoming, laterStream, replacement));
+              const saved = await new Journal(homeDB, readers).result(
+                nodeId,
+                'in',
+                laterStream,
+                localLabel,
+              );
+              assertEquals(saved?.result, {
+                disposition: 'refused',
+                receipt: {
+                  roomId: laterRoom.id,
+                  reason:
+                    'retained local room event is absent from the confirmed manifest',
+                },
+              });
+              await incoming.receive(nodeId, [localLabel]);
+              assertEquals(
+                await receiver.apply(incoming, laterStream, replacement),
+                false,
+              );
+              assertEquals(
+                await incoming.result(nodeId, 'in', laterStream, localLabel),
+                saved,
+              );
+              assert(!(await home.rooms()).includes(laterRoom.id));
+            }
           },
         );
         await t.step(
@@ -7045,6 +10659,11 @@ async function archiveIntake(t: Deno.TestContext) {
       await repeated.close();
     }
   } finally {
+    if (peers) {
+      await Promise.all(
+        [peers.clear, peers.held, peers.unrelated].map((peer) => peer.close()),
+      );
+    }
     await unlockFixtureArchiveRoots(root);
     await Deno.remove(root, { recursive: true });
   }

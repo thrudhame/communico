@@ -6,6 +6,23 @@ import { onTypingChange, typingSeq } from '#engine/typing.ts';
 import type { EduQueues } from '#engine/federation/edus.ts';
 import { domainOf } from '#engine/federation/pdu.ts';
 
+export function presencePush(
+  userId: string,
+  presence: string,
+  lastActiveMs: number,
+  statusMsg: string | null,
+  now = Date.now(),
+) {
+  const age = Math.max(0, now - lastActiveMs);
+  return {
+    user_id: userId,
+    presence,
+    status_msg: statusMsg,
+    last_active_ago: age,
+    currently_active: presence === 'online' && age < 60_000,
+  };
+}
+
 export function wireEphemeral(
   server: Db,
   self: string,
@@ -63,14 +80,16 @@ export function wireEphemeral(
           ),
         );
         for (const d of targets) {
-          queues.queuePresence(d, {
-            user_id: change.userId,
-            presence: change.row.presence,
-            status_msg: change.row.statusMsg,
-            last_active_ago: Math.max(0, Date.now() - change.row.lastActiveMs),
-            currently_active: change.row.presence === 'online' &&
-              Date.now() - change.row.lastActiveMs < 60_000,
-          }, change.row.seq);
+          queues.queuePresence(
+            d,
+            presencePush(
+              change.userId,
+              change.row.presence,
+              change.row.lastActiveMs,
+              change.row.statusMsg,
+            ),
+            change.row.seq,
+          );
         }
       });
     }

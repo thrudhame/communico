@@ -1,7 +1,6 @@
 import { MatrixError } from '#engine/matrix-error.ts';
-import { theApp } from '#engine/app.ts';
 import { localpartOf } from '#engine/tenant/auth.ts';
-import { loadFilter } from '#engine/tenant/filters.ts';
+import { startupFilter } from '#engine/client/startup.ts';
 
 // GET /_matrix/client/v3/user/#userId/filter/#filterId — the stored
 // filter document verbatim (own user only; 404 when unknown).
@@ -13,8 +12,8 @@ export default async function (
   if (request.params.userId !== userId) {
     throw new MatrixError(403, 'M_FORBIDDEN', 'filters are per-user');
   }
-  const doc = await loadFilter(
-    theApp().tenant,
+  const doc = await startupFilter(
+    context,
     localpartOf(userId),
     request.params.filterId as string,
   );

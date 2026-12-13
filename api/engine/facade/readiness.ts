@@ -71,6 +71,7 @@ const inventoryStream = (stream: string) =>
 export class ReplicaReadiness {
   readonly #waiting = new Map<string, Set<() => void>>();
   readonly #bindings = new Set<() => void>();
+  readonly #applied = new Set<() => void>();
   readonly #receiving = new Map<string, number>();
   readonly #refused = new Map<string, number>();
   readonly #closed = new AbortController();
@@ -109,6 +110,12 @@ export class ReplicaReadiness {
     const id = key(pairing, stream);
     this.#refused.delete(id);
     this.#publishStream(pairing, stream);
+    for (const wake of this.#applied) wake();
+  }
+
+  onApplied(wake: () => void): () => void {
+    this.#applied.add(wake);
+    return () => this.#applied.delete(wake);
   }
 
   refused(pairing: string, stream: string, after: number): void {

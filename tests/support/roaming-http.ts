@@ -13,7 +13,7 @@ export const sides = ['home', 'edge'] as const;
 export type Side = typeof sides[number];
 export const other = (side: Side): Side => side === 'home' ? 'edge' : 'home';
 
-async function listen(sessionIngress: SessionIngress) {
+export async function listen(sessionIngress: SessionIngress) {
   const handle = await pathfinder({
     roots: ['api/endpoints/matrix/'],
     app: { sessionIngress },

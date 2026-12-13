@@ -1,4 +1,5 @@
 import type { CapturedQuery } from '#engine/store/inspect.ts';
+import { canonicalJson } from '#engine/canonical.ts';
 import { inventoryRows } from '#engine/backup/checks.ts';
 import type { ArchiveFact } from '#engine/facade/restore-log.ts';
 import type { Pdu } from '#engine/pdu.ts';
@@ -135,14 +136,16 @@ export async function archivedRoomFacts(
 
 /** Read exact bytes and their retained references, without turning any of
  * the references into independent live operations. */
+export async function readArchivedRoomBytes(db: CapturedQuery, id: string) {
+  const [row] = await db.query('SELECT pdu FROM events WHERE id=?', [id]);
+  return row ? String(row.pdu) : null;
+}
+
 export async function readArchivedRoomInput(
   db: CapturedQuery,
   ids: readonly string[],
+  readLocal?: (id: string) => Promise<Pdu | undefined>,
 ) {
-  async function readEvent(id: string): Promise<string | null> {
-    const [row] = await db.query('SELECT pdu FROM events WHERE id=?', [id]);
-    return row ? String(row.pdu) : null;
-  }
   const bytes: string[] = [];
   const candidates = new Set(ids);
   const pending = new Set<string>();
@@ -159,7 +162,10 @@ export async function readArchivedRoomInput(
     }
   }
   for (const id of ids) {
-    const value = await readEvent(id);
+    const local = await readLocal?.(id);
+    const value = local
+      ? canonicalJson(local)
+      : await readArchivedRoomBytes(db, id);
     if (value === null) throw new Error('retained room input is absent');
     bytes.push(value);
     collect(JSON.parse(value));
@@ -169,7 +175,14 @@ export async function readArchivedRoomInput(
   for (const id of pending) {
     if (seen.has(id)) continue;
     seen.add(id);
-    const value = await readEvent(id);
+    const local = await readLocal?.(id);
+    if (local) {
+      // Local predecessors are independent manifest entries. The ordered log
+      // sends them through their own admission, not as supplied history.
+      collect(local);
+      continue;
+    }
+    const value = await readArchivedRoomBytes(db, id);
     if (value === null) continue;
     const pdu: Pdu = JSON.parse(value);
     evidence.push(pdu);

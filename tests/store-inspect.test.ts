@@ -43,6 +43,15 @@ Deno.test('captured store inspection: upgrades only private scratch, checks full
       retained = snapshot;
       const file = snapshot.files.find((f) => f.kind === 'tenants')!;
       assertEquals(file.schemaVersion, 1);
+      const owner = snapshot.owner(file);
+      await assertRejects(
+        () =>
+          owner.readOnly(async function tryCapturedWrite(conn) {
+            await conn.execute('UPDATE entries SET n=8');
+          }),
+        TypeError,
+        'read-only transaction cannot write',
+      );
       assertEquals(
         await snapshot.read(
           file,

@@ -1,7 +1,5 @@
 import { MatrixError } from '#engine/matrix-error.ts';
-import { theApp } from '#engine/app.ts';
-import { localpartOf } from '#engine/tenant/auth.ts';
-import { storeFilter, validateFilterDocument } from '#engine/tenant/filters.ts';
+import { createStartupFilter } from '#engine/client/startup.ts';
 import { parseJson } from '#engine/operation-body.ts';
 
 // POST /_matrix/client/v3/user/#userId/filter — store a filter for the
@@ -16,11 +14,6 @@ export default async function (
     throw new MatrixError(403, 'M_FORBIDDEN', 'filters are per-user');
   }
   const body = await parseJson(request);
-  validateFilterDocument(body);
-  const filterId = await storeFilter(
-    theApp().tenant,
-    localpartOf(userId),
-    body,
-  );
+  const filterId = await createStartupFilter(context, body);
   return { filter_id: filterId };
 }

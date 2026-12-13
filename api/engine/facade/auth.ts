@@ -10,8 +10,15 @@ import {
   requireAccountAuth,
 } from '#engine/tenant/account-auth.ts';
 import { AccountAuthClock } from '#engine/tenant/auth-clock.ts';
-import type { PreparedIngressAuthority } from '#engine/tenant/ingress.ts';
+import type {
+  PreparedIngressAuthority,
+  SessionAttempt,
+} from '#engine/tenant/ingress.ts';
 import { requireSessionAuthority } from '#engine/tenant/session-authority.ts';
+import {
+  localRestoreReplacement,
+  sealedArchiveDenial,
+} from '#engine/facade/restore-log.ts';
 import { localpartOf } from '#engine/tenant/auth.ts';
 import {
   authorityPublication,
@@ -21,7 +28,7 @@ import { type DirectoryReplica, DirectoryReplicas } from './directory.ts';
 import type { NodeIdentity } from './identity.ts';
 import { receivedFence } from './journal.ts';
 import { noticeHeads } from './notices.ts';
-import type { Pairings } from './pairing.ts';
+import { type Pairings, retiredFacadeIncarnations } from './pairing.ts';
 import { type Cut, LinkError } from './protocol.ts';
 
 export class AuthLinkHealth {
@@ -246,6 +253,22 @@ export function facadeAuthRequest<A extends Deno.Addr>(
   };
 }
 
+export function homeSessionIngress(server: Database, serverName: string) {
+  return {
+    async prepare(session?: SessionAttempt): Promise<PreparedIngressAuthority> {
+      const retired = session && !session.refresh
+        ? await retiredFacadeIncarnations(server, serverName)
+        : null;
+      return {
+        sessionRetirement: retired?.size
+          ? { side: 'home', retired }
+          : undefined,
+        check: () => Promise.resolve(),
+      };
+    },
+  };
+}
+
 export class FacadeAuth {
   private readonly clock = new AccountAuthClock();
   private readonly publication;
@@ -263,10 +286,20 @@ export class FacadeAuth {
     this.publication = authorityPublication(server);
   }
 
-  async prepare(): Promise<PreparedIngressAuthority> {
+  async prepare(session?: SessionAttempt): Promise<PreparedIngressAuthority> {
     // Passive replication reads still work before activation. Explicit auth or
     // user-domain intents consume admission; unknown tokens keep their normal401.
     const received = receivedFence(this.server);
+    const sealedReplacement = await localRestoreReplacement(this.server);
+    const archiveDenial = sealedReplacement && session &&
+        await sealedArchiveDenial(
+          this.server,
+          sealedReplacement,
+          session.hash,
+          session.refresh,
+        )
+      ? session
+      : undefined;
     const admission = await this.captureRequestAuthority(received).catch(() =>
       null
     );
@@ -313,7 +346,14 @@ export class FacadeAuth {
         }
         let localpart: string;
         if (intent.kind === 'session') {
-          await requireSessionAuthority(conn, intent.hash, intent.refresh);
+          await requireSessionAuthority(
+            conn,
+            intent.hash,
+            intent.refresh,
+            sealedReplacement === undefined
+              ? undefined
+              : { side: 'facade', sealedReplacement, archiveDenial },
+          );
           const [session] = await conn.query(
             'SELECT localpart FROM session_authority WHERE hash=? AND refresh=?',
             [intent.hash, intent.refresh ? 1 : 0],

@@ -2,8 +2,8 @@
 // Authorized snapshots include old/imported keys; unadmitted snapshots fall
 // back to event visibility, never to "there is a membership row".
 import { theApp } from '#engine/app.ts';
-import type { Room } from '#engine/room/index.ts';
-import { membershipOf } from '#engine/server/read.ts';
+import type { RoomRead } from '#engine/room/index.ts';
+import { membershipOf, publicationRead } from '#engine/server/read.ts';
 import { eventStreamMax } from '#engine/server/stream.ts';
 import { canSeeEventAt } from './visibility.ts';
 import type { StateRow } from './read.ts';
@@ -30,7 +30,7 @@ const discoveryTypes = new Set([
 ]);
 
 export async function admitState(
-  room: Room,
+  room: RoomRead,
   input: {
     userId: string | null;
     point?: StatePoint;
@@ -39,6 +39,8 @@ export async function admitState(
     discovery?: boolean;
     keys?: readonly (readonly [string, string])[];
   },
+  server: Parameters<typeof membershipOf>[0] = theApp().server,
+  feed = publicationRead(server),
 ): Promise<StateAdmission> {
   const events = new Set<string>();
   const grant: StateAdmission = {
@@ -49,65 +51,48 @@ export async function admitState(
     seq: 0,
   };
   if (input.userId === null && !input.discovery) return grant;
-  const app = theApp();
   const member = input.userId === null
     ? null
-    : await membershipOf(app.server, room.id, input.userId);
+    : await membershipOf(server, room.id, input.userId);
   if (!input.discovery && member?.forgotten) return grant;
-  let ceiling = input.ceiling ?? await eventStreamMax(app.server);
+  let ceiling = input.ceiling ?? await eventStreamMax(server);
   if (!input.discovery && member !== null && member.membership !== 'join') {
     ceiling = Math.min(ceiling, member.seq);
   }
   grant.seq = ceiling;
-  const cut = await app.server.query(
-    'SELECT pos,stay FROM feed WHERE room=? AND seq<=? ORDER BY seq DESC LIMIT 1',
-    [room.id, ceiling],
-  );
+  const cut = await feed.atSeq(room.id, ceiling);
   const point = input.point ?? { seq: ceiling };
   const selected = 'seq' in point
-    ? await app.server.query(
-      'SELECT pos,stay FROM feed WHERE room=? AND seq<=? ORDER BY seq DESC LIMIT 1',
-      [room.id, Math.min(point.seq, ceiling)],
-    )
-    : [];
+    ? await feed.atSeq(room.id, Math.min(point.seq, ceiling))
+    : null;
   const event = 'eventId' in point ? point.eventId : null;
   if (event !== null) {
-    const live = await app.server.query(
-      'SELECT seq FROM feed WHERE room=? AND event=?',
-      [room.id, event],
-    );
-    if (live.length && Number(live[0].seq) > ceiling) return grant;
+    const live = await feed.byEvent(room.id, event);
+    if (live !== null && live.seq > ceiling) return grant;
   }
-  const participation = input.discovery || input.userId === null || !cut.length
+  const participation = input.discovery || input.userId === null || cut === null
     ? null
     : await room.tx((tx) =>
       tx.state.participationAt(
         input.userId!,
-        Number(cut[0].pos),
-        Number(cut[0].stay),
+        cut.pos,
+        cut.stay,
       )
     );
   const boundary = participation?.departure;
-  const departed = boundary === undefined || boundary === null
-    ? []
-    : await app.server.query(
-      'SELECT seq FROM feed WHERE room=? AND pos<=? ORDER BY pos DESC LIMIT 1',
-      [room.id, boundary.pos],
-    );
-  if (departed.length) grant.seq = Math.min(grant.seq, Number(departed[0].seq));
+  const departed = boundary == null
+    ? null
+    : await feed.atPos(room.id, boundary.pos);
+  if (departed !== null) grant.seq = Math.min(grant.seq, departed.seq);
   return await room.tx(async (tx) => {
-    const stay = 'seq' in point
-      ? point.stay ?? (selected.length ? Number(selected[0].stay) : null)
-      : null;
+    const stay = 'seq' in point ? point.stay ?? selected?.stay ?? null : null;
     let group = event !== null
       ? (await tx.state.eventStateAfter(event))?.group ?? null
       : stay === null
       ? null
       : await tx.state.publishedAt(
         stay,
-        selected.length && Number(selected[0].stay) === stay
-          ? Number(selected[0].pos)
-          : 0,
+        selected?.stay === stay ? selected.pos : 0,
       );
     if (group === null) return grant;
     // Project IDs before hydrating PDUs; permission checks still use the full
@@ -138,7 +123,7 @@ export async function admitState(
     };
     const original = await projected(group);
     const pointPos = event === null
-      ? selected.length ? Number(selected[0].pos) : 0
+      ? selected?.pos ?? 0
       : await tx.changes.posOf(event) ?? 0;
     if (!input.discovery && boundary && pointPos > boundary.pos) {
       group = boundary.group;

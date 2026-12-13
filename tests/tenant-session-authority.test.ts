@@ -34,6 +34,8 @@ import {
   installSessionAuthority,
   registryDevice,
   requireSessionAuthority,
+  retiredPredecessorSession,
+  tenantAuthority,
 } from '#engine/tenant/session-authority.ts';
 
 async function fixture() {
@@ -99,6 +101,67 @@ async function fixture() {
     },
   };
 }
+
+Deno.test('session authority: retirement classification requires exact issuer and token kind', async function retirementProof() {
+  const f = await fixture();
+  try {
+    const edge = await f.edge.login('EDGE');
+    const access = await hashToken(edge.accessToken);
+    const refresh = await hashToken(edge.refreshToken!);
+    await f.home.install(await f.edge.capture());
+    const unknown = await hashToken('unknown');
+    await f.home.db.tx(async function classifyHome(conn) {
+      const identity = await tenantAuthority(conn);
+      const proof = {
+        side: 'home' as const,
+        retired: new Map([['edge', new Set(['edge-store'])]]),
+      };
+      assertEquals(
+        await retiredPredecessorSession(conn, identity, access, false, proof),
+        true,
+      );
+      assertEquals(
+        await retiredPredecessorSession(conn, identity, refresh, true, proof),
+        false,
+      );
+      assertEquals(
+        await retiredPredecessorSession(conn, identity, unknown, false, proof),
+        false,
+      );
+      assertEquals(
+        await retiredPredecessorSession(conn, identity, access, false, {
+          ...proof,
+          retired: new Map([['other-node', new Set(['edge-store'])], [
+            'edge',
+            new Set(['different-incarnation']),
+          ]]),
+        }),
+        false,
+      );
+    });
+    await f.edge.db.tx(async function classifyArchive(conn) {
+      const proof = {
+        side: 'facade' as const,
+        sealedReplacement: 'replacement',
+        archiveDenial: { hash: refresh, refresh: true },
+      };
+      assertEquals(
+        await retiredPredecessorSession(conn, null, refresh, true, proof),
+        true,
+      );
+      assertEquals(
+        await retiredPredecessorSession(conn, null, refresh, false, proof),
+        false,
+      );
+      assertEquals(
+        await retiredPredecessorSession(conn, null, unknown, true, proof),
+        false,
+      );
+    });
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('session authority: an archived device revocation cannot displace a replacement creation', async function retiredDeviceRevocation() {
   const f = await fixture();

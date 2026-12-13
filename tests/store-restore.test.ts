@@ -2,6 +2,7 @@ import { assert, assertEquals, assertRejects } from '@std/assert';
 import { basename, dirname, join } from '@std/path';
 import { openStore } from '#engine/store/index.ts';
 import { withRestoreTarget } from '#engine/store/restore.ts';
+import { restoreArchiveRoot } from '#engine/store/restore-archive.ts';
 
 function config(dir: string) {
   return {
@@ -199,6 +200,40 @@ Deno.test('store restore: nonempty media alone refuses, replacement preserves bo
   }
 });
 
+Deno.test('store restore: replacement reports the preserved archive root', async function reportReplacedArchive() {
+  const root = await Deno.makeTempDir({ prefix: 'restore-archive-result-' });
+  const dir = join(root, 'store');
+  const archive = restoreArchiveRoot(dir);
+  try {
+    await Deno.mkdir(archive);
+    await Deno.writeTextFile(join(archive, 'prior'), 'old archive');
+    const saved = await withRestoreTarget(
+      config(dir),
+      join(root, 'media'),
+      { archive: true, replace: true },
+      async function prepareArchive(target) {
+        assert(target.archive);
+        await Deno.writeTextFile(join(target.archive, 'new'), 'new archive');
+        return await target.promote();
+      },
+    );
+    assert('archive' in saved && typeof saved.archive === 'string');
+    assertEquals(
+      await Deno.readTextFile(join(saved.archive, 'prior')),
+      'old archive',
+    );
+    assertEquals(await Deno.readTextFile(join(archive, 'new')), 'new archive');
+    assertEquals((await Deno.stat(archive)).mode! & 0o777, 0o500);
+  } finally {
+    await Deno.chmod(archive, 0o700).catch(
+      function ignoreMissingArchive(error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      },
+    );
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test('store restore: empty targets and separate missing parent paths can be promoted, but aliases and overlapping roots cannot', async () => {
   const root = await Deno.makeTempDir({ prefix: 'restore-paths-' });
   try {
@@ -214,7 +249,7 @@ Deno.test('store restore: empty targets and separate missing parent paths can be
         return await target.promote();
       },
     );
-    assertEquals(saved, { store: null, media: null });
+    assertEquals(saved, { store: null, media: null, archive: null });
     await assertRejects(
       () =>
         withRestoreTarget(

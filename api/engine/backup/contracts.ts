@@ -274,6 +274,8 @@ export const tableContracts = {
       'reports',
       'restore_state',
       'facade_restore_log',
+      'facade_restore_seal',
+      'facade_retired_session_digests',
       'facade_restore_entries',
       'facade_restore_archive_files',
       'facade_restore_bindings',
@@ -314,7 +316,15 @@ export const tableContracts = {
     ],
     // Cache metadata is preserved; existing restore/startup owners invalidate
     // remote keys and reconcile disposable media bytes, not accepted work.
-    restored: ['remote_device_users', 'remote_device_keys', 'media_cache'],
+    restored: [
+      'remote_device_users',
+      'remote_device_keys',
+      'media_cache',
+      // Recovery-local positions and filters belong to the log domain.
+      'facade_local_filters',
+      'sliding_sync_connections',
+      'sliding_sync_positions',
+    ],
     // Old invites become prejoin memberships. Old device payloads become
     // stale marks and compact stream evidence, not replayable backup state.
     retired: ['federation_invites', 'remote_device_pending'],

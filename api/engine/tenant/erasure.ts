@@ -1,10 +1,10 @@
 // Erasure intent belongs to the tenant, not the append-only event stores.
 import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
-import type { Tenant } from '#engine/tenant/index.ts';
+import type { TenantRead } from '#engine/tenant/index.ts';
 import { splitId } from '#engine/ids.ts';
 import type { ErasureCut } from '#engine/room/state.ts';
-import { openRoom } from '#engine/room/index.ts';
+import { openRoom, type RoomRead } from '#engine/room/index.ts';
 
 /** Exact intent facts across hosted domains, not a count or a feed position.
  * The caller must check stable() after the reads it intends to certify. */
@@ -76,10 +76,10 @@ export async function erasureRow(
 }
 
 export async function erasureFor(
-  store: Store,
+  store: Pick<RoomRead['store'], 'tenant' | 'tenants'>,
   sender: string,
   roomId: string,
-  tenant?: Tenant,
+  tenant?: TenantRead,
 ): Promise<ErasureCut | null | false> {
   const parts = splitId(sender);
   if (parts.server === null) return false;

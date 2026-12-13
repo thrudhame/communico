@@ -2,16 +2,16 @@
 // Pagination/token policy stays with the caller; these are actual returned cuts.
 import { theApp } from '#engine/app.ts';
 import { renderEvents, type Viewer } from './render.ts';
-import type { Room } from '#engine/room/index.ts';
+import type { RoomRead } from '#engine/room/index.ts';
 import type { Pdu } from '#engine/pdu.ts';
-import { feedBefore, type FeedRow } from '#engine/server/read.ts';
+import { type FeedRow, publicationRead } from '#engine/server/read.ts';
 import {
   type EventFilter,
   eventMatchesRoomEventFilter,
 } from '#engine/tenant/filters.ts';
 
 export async function syncWindow(
-  room: Room,
+  room: RoomRead,
   viewer: Viewer,
   input: {
     since: number;
@@ -20,6 +20,7 @@ export async function syncWindow(
     filter?: EventFilter;
     eventFormat?: 'client' | 'federation';
   },
+  feed = publicationRead(theApp().server),
 ) {
   const eligible: { row: FeedRow; event: Record<string, unknown> }[] = [];
   let cursor = input.end;
@@ -27,8 +28,7 @@ export async function syncWindow(
   let gap = false;
   let newestStay: number | undefined;
   while (more && !gap && eligible.length <= input.limit) {
-    const page = await feedBefore(
-      theApp().server,
+    const page = await feed.before(
       room.id,
       input.since,
       cursor,

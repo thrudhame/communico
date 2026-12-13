@@ -12,9 +12,16 @@ import type { CompletionCut } from './completion.ts';
 import type { Fetcher, KeyResolver } from './deps.ts';
 import { backfill, recoverSuppliedHistory } from './history.ts';
 import { completeCapturedRoomCut } from './hooks.ts';
-import { afterRoomCommit, ingestInTx } from './ingest.ts';
+import {
+  afterRoomCommit,
+  eventDeliveryDestinations,
+  ingestInTx,
+} from './ingest.ts';
 import { openRoom, type RoomAdmissionOptions, type RoomTx } from './index.ts';
-import type { RetainedPduDelivery } from '#engine/server/restore-pdu-coverage.ts';
+import type {
+  LocalPduDelivery,
+  RetainedPduDelivery,
+} from '#engine/server/restore-pdu-coverage.ts';
 import { withRoomLock } from './lock.ts';
 import { importReplicaBoundary, importReplicaGenesis } from './replica.ts';
 import {
@@ -84,9 +91,13 @@ export type RetainedRoomInput = {
   evidence: readonly Pdu[];
   retiredKey: string;
   retiredAt: number;
+  // Only signed candidates admitted by a confirmed manifest use these keys.
+  // Supplied ancestry always uses the ordinary retained resolver.
+  sealedCandidateKeys?: KeyResolver;
   delivery?: RetainedPduDelivery & {
     destinations(event: string): Promise<string[]>;
   };
+  localDelivery?: LocalPduDelivery;
   authorize(senders: readonly string[]): Promise<boolean>;
 };
 
@@ -144,7 +155,10 @@ async function importRetainedRoom(
     retained.events,
     async function prepareRetainedEvent(raw) {
       const rawId = raw.event_id;
-      if (enforceKeyValidity && raw.origin_server_ts > retained.retiredAt) {
+      if (
+        !retained.sealedCandidateKeys && enforceKeyValidity &&
+        raw.origin_server_ts > retained.retiredAt
+      ) {
         throw new MatrixError(
           403,
           'M_FORBIDDEN',
@@ -154,7 +168,7 @@ async function importRetainedRoom(
       const prepared = await prepareEventSignatures(
         raw,
         roomVersion,
-        input.keys,
+        retained.sealedCandidateKeys ?? input.keys,
         { roomId },
       );
       if (
@@ -253,6 +267,26 @@ async function importRetainedEvent(
   const { roomId, createId, roomVersion } = retained;
   const { eventId, pdu, evidence, oversized } = event;
   const delivery = await prepareRetainedDelivery(retained.delivery, eventId);
+  async function appendAcceptedDelivery(tx: RoomTx) {
+    if (!retained.localDelivery) {
+      return await appendRetainedDelivery(tx, eventId, delivery);
+    }
+    const before = await tx.state.eventStateBefore(eventId);
+    if (!before) unavailable('retained local delivery awaits before-state');
+    const destinations = await eventDeliveryDestinations(
+      tx,
+      await tx.state.groupMap(before.group),
+      pdu,
+      eventId,
+      input.self,
+    );
+    if (destinations.length) {
+      await tx.changes.append('delivery', eventId, {
+        destinations,
+        retained: retained.localDelivery,
+      });
+    }
+  }
   function authorizeRetainedSender() {
     return retained.authorize([pdu.sender]);
   }
@@ -295,7 +329,7 @@ async function importRetainedEvent(
       const receipt = { roomId, createId, events: [eventId] };
       if (status?.grounding === 'grounded') {
         if (status.standing === 'accepted') {
-          await appendRetainedDelivery(tx, eventId, delivery);
+          await appendAcceptedDelivery(tx);
         }
         await tx.replicaApplications.finish(
           attempt,
@@ -329,7 +363,7 @@ async function importRetainedEvent(
         unavailable('retained room event awaits native grounding');
       }
       if (result.standing === 'accepted') {
-        await appendRetainedDelivery(tx, eventId, delivery);
+        await appendAcceptedDelivery(tx);
       }
       await tx.replicaApplications.finish(
         attempt,

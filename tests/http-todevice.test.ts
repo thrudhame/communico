@@ -151,6 +151,11 @@ suite.test('durable send, wildcard snapshot, scoped retries and issued-cut ackno
     first.to_device,
   );
   assertEquals(
+    (await sync(b.access_token!, initial.next_batch)).to_device,
+    first.to_device,
+    'the copied read hint did not acknowledge the issuing device inbox',
+  );
+  assertEquals(
     (await sync(b.access_token!, first.next_batch)).to_device.events,
     [],
   );

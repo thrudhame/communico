@@ -106,7 +106,7 @@ async function ordinaryCut(
   peer: string,
   direction: Direction,
   stream: Heads,
-  settled = stream.applied.sequence,
+  settled: number,
 ): Promise<Cut> {
   const held = await firstRetainedSequence(
     conn,
@@ -400,18 +400,25 @@ export class Journal {
     });
   }
 
-  /** Use the same boundary for hello, pages and the downgrading receiver. */
-  async ordinaryHead(peer: string, direction: Direction, stream: Stream) {
+  /** The source can advertise past retained work only once it has the result. */
+  async ordinaryExportHead(peer: string, stream: Stream) {
     return await this.db.tx(async function readOrdinaryHead(conn) {
-      const heads = await headsInTx(conn, peer, direction, stream);
-      if (direction === 'in') return ordinaryCut(conn, peer, direction, heads);
+      const heads = await headsInTx(conn, peer, 'out', stream);
       return ordinaryCut(
         conn,
         peer,
-        direction,
+        'out',
         heads,
         await exportedApplied(conn, peer, stream),
       );
+    });
+  }
+
+  /** Match the source's result cursor, not our possibly newer application. */
+  async ordinaryImportHead(peer: string, stream: Stream, applied: Cut) {
+    return await this.db.tx(async function readOrdinaryImportHead(conn) {
+      const heads = await headsInTx(conn, peer, 'in', stream);
+      return ordinaryCut(conn, peer, 'in', heads, applied.sequence);
     });
   }
 
@@ -527,7 +534,7 @@ export class Journal {
         heads,
         direction === 'out'
           ? await exportedApplied(conn, peer, stream)
-          : undefined,
+          : heads.applied.sequence,
       );
       // A capable client first asks with the ordinary envelope, then retries
       // at this boundary with its negotiated lane. Push workers instead need

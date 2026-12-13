@@ -8,7 +8,13 @@ import { eventIdFor, redact } from '#engine/eventid.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import { buildInTx, resolutionProbe } from '#engine/room/build.ts';
 import { type Room, roomSchema } from '#engine/room/index.ts';
-import { ingestInTx, ingestLocal, sendLocal } from '#engine/room/ingest.ts';
+import {
+  evaluateLocalEvent,
+  ingestInTx,
+  ingestLocal,
+  joinedRoomUsers,
+  sendLocal,
+} from '#engine/room/ingest.ts';
 import { withRoomLock } from '#engine/room/lock.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import { contentHashOf } from '#engine/signing-primitives.js';
@@ -79,6 +85,81 @@ async function frontierOf(room: Room): Promise<string[]> {
     return await tx.extremities.frontier(stay.id);
   });
 }
+
+Deno.test('delivery audience reads joined users from the held state', async function heldJoinedAudience() {
+  await withStore(async function checkRoom(store) {
+    const g = await genesis(store, { roomId: '!audience:test' });
+    const alice = g.creator;
+    await g.room.tx(async function checkAudience(tx) {
+      const stay = (await tx.segments.openStay())!;
+      const group = (await tx.state.current(stay.id))!;
+      const state = await tx.state.groupMap(group);
+      assertEquals([...await joinedRoomUsers(tx, state)], [alice]);
+      state.set('m.room.member\0@other:remote.test', '$pending');
+      assertEquals([...await joinedRoomUsers(tx, state)], [alice]);
+      const pdu = await buildInTx(tx, g.room.id, {
+        type: 'm.room.member',
+        state_key: alice,
+        sender: alice,
+        content: { membership: 'leave' },
+      }, g.signer);
+      state.set('m.room.member\0' + alice, pdu.event_id!);
+      assertEquals(
+        [...await joinedRoomUsers(tx, state, { id: pdu.event_id!, pdu })],
+        [],
+      );
+    });
+  });
+});
+
+Deno.test('ingest: read-only local evaluation agrees with ordinary ingest', async function evaluateLocalBeforeCommit() {
+  await withStore(async function compareAdmission(store) {
+    const g = await genesis(store, { roomId: '!evaluate:test' });
+    const before = await frontierOf(g.room);
+    await g.room.tx(async function compareOnOneCut(tx) {
+      const head = await tx.changes.head();
+      const accepted = await buildInTx(tx, g.room.id, {
+        type: 'm.room.message',
+        sender: g.creator,
+        content: { body: 'about to be written', msgtype: 'm.text' },
+      }, g.signer);
+      const denied = await buildInTx(tx, g.room.id, {
+        type: 'm.room.message',
+        sender: '@outsider:test',
+        content: { body: 'not a member', msgtype: 'm.text' },
+      }, g.signer);
+      const approval = await evaluateLocalEvent(
+        tx,
+        g.room.id,
+        accepted,
+        g.signer,
+      );
+      const refusal = await evaluateLocalEvent(tx, g.room.id, denied, g.signer);
+      assertEquals(approval.standing, 'accepted');
+      assertEquals(refusal.standing, 'rejected');
+      assertEquals(await tx.extremities.frontier(approval.stay), before);
+      assertEquals(await tx.changes.head(), head);
+      assertEquals(await tx.events.get(approval.eventId), null);
+      assertEquals(await tx.events.get(refusal.eventId), null);
+      const options = { self: g.signer.serverName };
+      const rejected = await ingestInTx(tx, g.room.id, denied, options);
+      assertEquals(rejected.standing, refusal.standing);
+      assertEquals(rejected.reason, refusal.reason);
+      assertEquals(rejected.rule, refusal.rule);
+      const stored = await ingestInTx(tx, g.room.id, accepted, options);
+      assertEquals(stored.standing, approval.standing);
+      assertEquals(stored.eventId, approval.eventId);
+      assertEquals(await tx.extremities.frontier(approval.stay), [
+        stored.eventId,
+      ]);
+      await assertRejects(
+        () => evaluateLocalEvent(tx, g.room.id, accepted, g.signer),
+        Error,
+        'E_LOCAL_EVENT_ALREADY_HELD',
+      );
+    });
+  });
+});
 
 Deno.test('ingest: persistence and identity — chained messages, one extremity, timeline order', async () => {
   await withStore(async (store) => {

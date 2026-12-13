@@ -44,7 +44,7 @@ import { LINK_PREFIX, LinkClient, type LinkTls } from './transport.ts';
 import { type FacadeMediaExports, isMediaCopyRoute } from './media-copy.ts';
 import { type FacadeMediaWants, isMediaWantRoute } from './media-wants.ts';
 import { verifyRoamingRecord } from './roaming.ts';
-import { recordRestoreAck } from './restore-log.ts';
+import { isRestoreLogRecord, recordRestoreAck } from './restore-log.ts';
 
 async function message(request: Request): Promise<Record<string, unknown>> {
   try {
@@ -174,7 +174,7 @@ export async function enrollLink(
   }
   if (peer.state === 'revoked') {
     const response = await call('revoke', {
-      revocation: await pairings.revoke(id),
+      revocation: await pairings.revocationForDelivery(id),
     });
     if (response.retired !== true) {
       throw new LinkError('LINK_DIVERGED', 'revocation not confirmed');
@@ -262,11 +262,7 @@ export function linkHandler(options: {
     const held = new Set<string>();
     const readable: Heads[] = [];
     for (const stream of outgoing) {
-      const received = await options.journal.ordinaryHead(
-        'home',
-        'out',
-        stream,
-      );
+      const received = await options.journal.ordinaryExportHead('home', stream);
       if (received.sequence < stream.received.sequence) {
         held.add(stream.stream);
       }
@@ -648,6 +644,7 @@ export function linkHandler(options: {
           400,
         );
       }
+      let settledRestore = false;
       const ack = await journal.ack(
         'home',
         stream,
@@ -655,9 +652,17 @@ export function linkHandler(options: {
         cutOf(body.applied),
         body.results,
         retainedReplay,
-        retainedReplay ? recordRestoreAck : undefined,
+        retainedReplay
+          ? async function settleRestore(conn, record, result) {
+            if (!isRestoreLogRecord(record)) return;
+            await recordRestoreAck(conn, record, result);
+            settledRestore = true;
+          }
+          : undefined,
       );
-      if (retainedReplay && body.results.length) {
+      // A capable reader may ACK an ordinary prefix on the same stream.
+      // Only a durable restore result can unblock another restore entry.
+      if (settledRestore) {
         await options.restoreReplay?.changed();
       }
       return recordResponse(stream, { ack });

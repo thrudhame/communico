@@ -83,6 +83,16 @@ export function isDefiniteFederationRefusal(
     error.remoteStatus !== 408 && error.remoteStatus !== 429;
 }
 
+/** Exact peer refusal for durable egress custody, not a mapped local error. */
+export function federationRefusal(error: unknown) {
+  if (!isDefiniteFederationRefusal(error)) return null;
+  return {
+    status: error.remoteStatus,
+    errcode: error.errcode,
+    error: String(error.responseBody().error),
+  };
+}
+
 // v2 -> v1 fallback requires a completed endpoint-unknown response, not a
 // client-facing mapped status or a local error with a coincidentally equal code.
 export function isEndpointUnknown(error: unknown): boolean {

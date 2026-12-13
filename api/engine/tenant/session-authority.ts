@@ -4,6 +4,7 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { Row } from '#engine/store/ffi.ts';
+import type { SessionAttempt } from './ingress.ts';
 import { nextCounter } from '#engine/tenant/accountdata.ts';
 import { deleteDevice } from '#engine/tenant/devices.ts';
 import { appendImportedKeyNotice } from '#engine/tenant/changes.ts';
@@ -586,12 +587,86 @@ export function assertSessionAuthorityOwner(
   ) ownerUnavailable();
 }
 
+export type SessionRetirement =
+  | { side: 'home'; retired: ReadonlyMap<string, ReadonlySet<string>> }
+  | {
+    side: 'facade';
+    sealedReplacement: string;
+    archiveDenial?: SessionAttempt;
+  };
+
+/** The caller captures server-owned proof before entering the tenant. Missing
+ * authority is not retirement; a sealed archive can prove denial without
+ * installing a session. */
+export async function retiredPredecessorSession(
+  conn: Conn,
+  identity: AuthorityIdentity | null,
+  hash: string,
+  refresh: boolean,
+  proof: SessionRetirement,
+) {
+  if (proof.side === 'home') {
+    if (refresh || identity?.node !== 'home' || !proof.retired.size) {
+      return false;
+    }
+    const [session] = await conn.query(
+      'SELECT node,incarnation FROM session_authority WHERE hash=? AND refresh=0',
+      [hash],
+    );
+    return !!session &&
+      proof.retired.get(String(session.node))?.has(
+          String(session.incarnation),
+        ) === true;
+  }
+  if (
+    proof.archiveDenial?.hash === hash &&
+    proof.archiveDenial.refresh === refresh
+  ) return true;
+  if (!identity || identity.node !== identity.edgeNode) return false;
+  const rows = await conn.query(
+    `SELECT 1 FROM session_authority s
+       JOIN facade_owner_activation a
+       JOIN facade_owner_controls c
+         ON c.pairing=a.pairing AND c.revision=a.revision AND c.body_hash=a.body_hash
+       JOIN json_each(c.signed_json,'$.body.retiredEdgeIncarnations') retired
+       WHERE a.pairing=? AND s.hash=? AND s.refresh=? AND s.node=? AND s.incarnation<>?
+         AND retired.value=s.incarnation
+         AND json_extract(c.signed_json,'$.body.nodes[0].incarnation')=?
+         AND json_extract(c.signed_json,'$.body.nodes[1].node')=?
+         AND json_extract(c.signed_json,'$.body.nodes[1].incarnation')=?`,
+    [
+      proof.sealedReplacement,
+      hash,
+      refresh ? 1 : 0,
+      identity.node,
+      identity.incarnation,
+      identity.homeIncarnation,
+      identity.edgeNode,
+      identity.edgeIncarnation,
+    ],
+  );
+  return rows.length > 0;
+}
+
 export async function requireSessionAuthority(
   conn: Conn,
   hash: string,
   refresh: boolean,
+  retirement?: SessionRetirement,
 ): Promise<void> {
   const identity = await tenantAuthority(conn);
+  if (
+    retirement &&
+    await retiredPredecessorSession(
+      conn,
+      identity,
+      hash,
+      refresh,
+      retirement,
+    )
+  ) {
+    invalid(true);
+  }
   if (!identity) return;
   await requireRestoredRoamingAccess(conn, hash, refresh);
   const session = await retainedSessionAuthority(conn, hash, refresh);

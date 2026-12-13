@@ -410,7 +410,10 @@ export async function startHomeLinks(
           ? (changed) => roaming.publish(id, changed)
           : undefined,
         apply: (stream) =>
-          stream.stream.startsWith('ingress:')
+          restoreIngress && settings.phase === 'f2' &&
+            stream.stream.startsWith('retained-egress:')
+            ? egress.applyLocalCustody(journal, stream, node, id)
+            : stream.stream.startsWith('ingress:')
             ? ingress.apply(journal, stream)
             : settings.phase === 'f2' && stream.stream.startsWith('authority:')
             ? accounts.applyFromFacade(
@@ -505,7 +508,15 @@ export async function startHomeLinks(
         failed: (error) => failed(node, error),
         acknowledged: (stream) => {
           if (stream.stream.startsWith('egress:')) {
-            app.sender?.wake(stream.stream.slice('egress:'.length));
+            const destination = stream.stream.slice('egress:'.length);
+            app.sender?.wake(destination);
+            if (restoreIngress && settings.phase === 'f2') {
+              workers.get(id)?.wake([{
+                source: node,
+                incarnation: client.peer.incarnation,
+                stream: 'retained-egress:' + destination,
+              }]);
+            }
           }
         },
       }),

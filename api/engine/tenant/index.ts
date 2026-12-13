@@ -6,6 +6,7 @@
 // store must have been opened with the tenant schema provider (R14).
 import { publishAuthorityAtCommit } from '#engine/facade/authority-publication.ts';
 import type { Store } from '#engine/store/index.ts';
+import type { CapturedOwner } from '#engine/store/inspect.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { syncStreamHeads } from '#engine/tenant/streams.ts';
 import type { Signer } from '#engine/room/signer.ts';
@@ -21,7 +22,11 @@ import {
   type RoamingAccessAuthority,
   roamingAccessByHash,
 } from './roaming-access.ts';
-import type { AuthIntent, IngressAuthority } from '#engine/tenant/ingress.ts';
+import type {
+  AuthIntent,
+  IngressAuthority,
+  SessionAttempt,
+} from '#engine/tenant/ingress.ts';
 import {
   ownsDeviceRow,
   recordLogoutBarrier,
@@ -118,7 +123,11 @@ export async function signingKeyVersionFor(
     .join('');
 }
 
-type TenantTransactionOptions = { readOnly?: true; signal?: AbortSignal };
+type TenantTransactionOptions = {
+  readOnly?: true;
+  signal?: AbortSignal;
+  session?: SessionAttempt;
+};
 
 export type Tenant = {
   readonly ingress?: IngressAuthority;
@@ -169,7 +178,12 @@ function bind(
   const authorize = async (intent: AuthIntent) => {
     await ingress?.check(conn, intent);
     if (intent.kind === 'session') {
-      await requireSessionAuthority(conn, intent.hash, intent.refresh);
+      await requireSessionAuthority(
+        conn,
+        intent.hash,
+        intent.refresh,
+        ingress?.sessionRetirement,
+      );
     }
   };
   const admittedDelay = async (id: string) => {
@@ -1315,6 +1329,19 @@ function bind(
 
 export type TenantTx = ReturnType<typeof bind>;
 
+export type TenantRead = Pick<Tenant, 'serverName' | 'tx'>;
+
+export function capturedTenant(
+  serverName: string,
+  owner: CapturedOwner,
+): TenantRead {
+  return {
+    serverName,
+    tx: (fn) =>
+      owner.readOnly((conn) => fn(bind(conn, serverName, () => {}, () => {}))),
+  };
+}
+
 /** Explicit provisioning uses an already-authorized local signer. It neither
  * generates nor replaces identity, and never accepts a key from a remote row
  * replication API. The facade enrollment owner is the production caller. */
@@ -1437,10 +1464,10 @@ export async function openTenant(
     serverName,
     await pendingTenantProjection(db),
   );
-  async function prepareIngress() {
+  async function prepareIngress(session?: SessionAttempt) {
     const ingress = options.ingress;
     return ingress &&
-      ('prepare' in ingress ? await ingress.prepare() : ingress);
+      ('prepare' in ingress ? await ingress.prepare(session) : ingress);
   }
 
   async function runTenantAttempt<T>(
@@ -1540,7 +1567,7 @@ export async function openTenant(
     tx: async (fn, transaction) => {
       // Authority capture can consult other owners; it must precede Db
       // admission. The prepared capability revalidates against the attempt.
-      const ingress = await prepareIngress();
+      const ingress = await prepareIngress(transaction?.session);
       const roaming = await options.roaming?.prepare();
       const { result, changed, projectionRevision, roamingChanged } = await db
         .tx(

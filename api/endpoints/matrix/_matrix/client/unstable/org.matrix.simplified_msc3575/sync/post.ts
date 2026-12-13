@@ -7,7 +7,8 @@ export default async function (
   request: import('@pathfinder/pathfinder').PathfinderRequest,
   context: import('@pathfinder/pathfinder').Context,
 ) {
-  return await slidingSync({
+  const local = context.app as { slidingSync?: typeof slidingSync };
+  return await (local.slidingSync ?? slidingSync)({
     userId: context.state.user as string,
     deviceId: (context.state.device as string | undefined) ?? null,
     generation: context.state.deviceGeneration,

@@ -79,6 +79,7 @@ import {
   type StoreConfig,
 } from '#engine/store/index.ts';
 import { openTenant, type Tenant, tenantSchema } from '#engine/tenant/index.ts';
+import { homeSessionIngress } from '#engine/facade/auth.ts';
 
 export type App = {
   readonly store: Store;
@@ -189,10 +190,13 @@ export async function openApp(storeConfig?: StoreConfig): Promise<App> {
   const stopServices = () => drainResources(services.splice(0).reverse());
   try {
     await assertRestoreReport(store);
-    const tenant = await openTenant(store, serverName(), { create: true });
+    const server = await store.server();
+    const tenant = await openTenant(store, serverName(), {
+      create: true,
+      ingress: homeSessionIngress(server, serverName()),
+    });
     await recoverRoomWaits(store, tenant.serverName);
     await tenant.tx((tx) => tx.slidingSync.prune());
-    const server = await store.server();
     const federationContacts = new PendingContacts(server);
     services.push(() => federationContacts.close());
     const media = new MediaService(server, tenant, store.capacity);

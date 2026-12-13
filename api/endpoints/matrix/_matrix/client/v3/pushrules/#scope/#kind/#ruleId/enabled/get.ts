@@ -1,6 +1,5 @@
-import { localpartOf } from '#engine/tenant/auth.ts';
-import { assertScopeKind, getRule } from '#engine/tenant/pushrules.ts';
-import { theApp } from '#engine/app.ts';
+import { assertScopeKind } from '#engine/tenant/pushrules.ts';
+import { startupRule } from '#engine/client/startup.ts';
 
 // GET /_matrix/client/v3/pushrules/#scope/#kind/#ruleId/enabled
 // (pushrules.yaml:330-391) → {enabled}.
@@ -13,9 +12,8 @@ export default async function (
     request.params.kind as string,
     'read',
   );
-  const rule = await getRule(
-    theApp().tenant,
-    localpartOf(context.state.user as string),
+  const rule = await startupRule(
+    context,
     request.params.kind as string,
     request.params.ruleId as string,
   );

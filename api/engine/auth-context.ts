@@ -3,6 +3,7 @@
 // folders (profile) call authorize() from their write handlers instead.
 // The tenant file owns tokens; lookupToken hashes the presented secret.
 import type { Context, PathfinderRequest } from '@pathfinder/pathfinder';
+import type {} from '#root/api/types.d.ts';
 import { theApp } from '#engine/app.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { hashToken, lookupToken, type TokenInfo } from '#engine/tenant/auth.ts';
@@ -14,6 +15,9 @@ import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import { localpartOf } from '#engine/ids.ts';
 
 export type AuthContext = TokenInfo & { tenant: Tenant; token: string };
+export type ClientAuthView = {
+  lookup(token: string): Promise<TokenInfo | null>;
+};
 
 /** Reuse the authenticated generation; never look up a replacement device. */
 export function authenticatedDevice(context: Context): DeviceIdentity | null {
@@ -36,14 +40,19 @@ export async function authenticatedRoomAuthor(
   }
 }
 
-export async function authorizeFull(
-  request: PathfinderRequest,
-  context?: Context,
-): Promise<AuthContext> {
+function accessToken(request: PathfinderRequest): string {
   const header = request.headers.get('Authorization') ?? '';
   const token = /^Bearer (.+)$/.exec(header)?.[1] ??
     request.query.get('access_token');
   if (!token) throw new MatrixError(401, 'M_MISSING_TOKEN', 'no Bearer token');
+  return token;
+}
+
+export async function authorizeFull(
+  request: PathfinderRequest,
+  context?: Context,
+): Promise<AuthContext> {
+  const token = accessToken(request);
   const { tenant } = sessionIngress(context);
   const info = await lookupToken(tenant, token);
   if (info === null) {
@@ -74,11 +83,21 @@ export async function authorize(request: PathfinderRequest): Promise<string> {
   return (await authorizeFull(request)).user_id;
 }
 
-export default async function (request: PathfinderRequest, context: Context) {
-  const info = await authorizeFull(request, context);
-  context.state.tenant = info.tenant;
+export default async function authorizeClient(
+  request: PathfinderRequest,
+  context: Context,
+) {
+  const { clientAuthView } = context.app as { clientAuthView?: ClientAuthView };
+  const full = clientAuthView === undefined
+    ? await authorizeFull(request, context)
+    : undefined;
+  const info = full ?? await clientAuthView!.lookup(accessToken(request));
+  if (info === null) {
+    throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'token not recognized');
+  }
+  context.state.tenant = full?.tenant;
   context.state.user = info.user_id;
   context.state.device = info.device_id ?? undefined;
   context.state.deviceGeneration = info.generation ?? undefined;
-  context.state.token = info.token;
+  context.state.token = full?.token;
 }

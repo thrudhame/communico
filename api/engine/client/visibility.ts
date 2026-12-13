@@ -2,7 +2,7 @@
 // Own membership events are visible even without a qualifying join. Other
 // state transitions use either side's policy. Published state can prove a later join;
 // it never substitutes for the event's own visibility or membership.
-import type { Room, RoomTx } from '#engine/room/index.ts';
+import type { RoomRead, RoomTx } from '#engine/room/index.ts';
 import type { EventRow, Status } from '#engine/room/events.ts';
 import type { GroupKey } from '#engine/room/state.ts';
 
@@ -23,7 +23,7 @@ function visibility(hv: unknown, membership: unknown) {
 }
 export async function canSeeEvent(
   userId: string,
-  room: Room,
+  room: RoomRead,
   eventId: string,
 ): Promise<boolean> {
   return await room.tx((tx) => canSeeEventAt(userId, tx, eventId));
