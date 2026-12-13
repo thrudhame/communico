@@ -10267,18 +10267,21 @@ async function exerciseArchiveIntake(
         assertEquals(
           cut?.destinations,
           sealedArchive
-            ? ['immediate.test', 'inherited-local.test']
+            ? [
+              'immediate.test',
+              'inherited-delivered.test',
+              'inherited-local.test',
+            ]
             : ['immediate.test'],
         );
         const inheritedCustody = entriesBefore.flatMap(function localMember(e) {
-          return e.family === 'egress' && e.provenance === 'local' &&
-              e.custody.verdict === null
+          return e.family === 'egress' && e.provenance === 'local'
             ? [{
               family: e.family,
               id: e.id,
               digest: e.digest,
               destination: e.custody.destination,
-              unsettled: true,
+              unsettled: e.custody.verdict === null,
             }]
             : [];
         });
@@ -10309,6 +10312,66 @@ async function exerciseArchiveIntake(
             };
             const out = new Journal(server, readers);
             const incoming = new Journal(homeDB, readers);
+            if (sealedArchive) {
+              const known = 'inherited-delivered.test';
+              const custody = { ...stream, stream: 'retained-egress:' + known };
+              const limits = { maxBytes: 100_000, maxItems: 10 };
+              const homeOwner = new HomeEgress(
+                homeDB,
+                hp,
+                incoming,
+                [nodeId],
+                'facade',
+                function rejectWireAttempt() {
+                  throw new Error('known inherited receipt does not send');
+                },
+                function noWake() {},
+              );
+              await exportOwnerControl(home, ht, hp, replacement);
+              await homeOwner.exportCustodyCut(nodeId, replacement);
+              const { records } = await out.page(
+                'home',
+                'out',
+                custody,
+                0,
+                limits,
+              );
+              assertEquals(records.length, 1);
+              await incoming.receive(nodeId, records);
+              assert(
+                await homeOwner.applyLocalCustody(
+                  incoming,
+                  custody,
+                  nodeId,
+                  replacement,
+                ),
+              );
+              assertEquals(
+                (await incoming.result(nodeId, 'in', custody, records[0]))
+                  ?.result,
+                {
+                  disposition: 'known',
+                  receipt: { status: 200, pdus: {} },
+                },
+              );
+              assert(
+                !(await custodyCut(homeDB, replacement))?.destinations.includes(
+                  known,
+                ),
+              );
+              const proposals = await incoming.page(
+                nodeId,
+                'out',
+                {
+                  source: 'home',
+                  incarnation: replacement,
+                  stream: 'egress:' + known,
+                },
+                0,
+                limits,
+              );
+              assertEquals(proposals.records, []);
+            }
             const { records } = await out.page('home', 'out', stream, 0, {
               maxBytes: 100_000,
               maxItems: 10,
