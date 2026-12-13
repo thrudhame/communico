@@ -581,6 +581,34 @@ export async function localRestoreReplacement(db: CapturedQuery) {
   return row ? String(row.replacement) : undefined;
 }
 
+/** The verified prefix is unique to this replacement. Its digests are not
+ * active until the seal commits; they are never loaded into tenant auth. */
+export async function sealedArchiveDenial(
+  db: CapturedQuery,
+  replacement: string,
+  hash: string,
+  refresh: boolean,
+) {
+  const [row] = await db.query(
+    `SELECT 1 FROM facade_restore_seal s
+       JOIN facade_restore_log l ON l.singleton=s.singleton
+       JOIN facade_retired_session_digests d ON d.log=l.id
+       WHERE s.replacement=? AND d.digest=? AND d.refresh=? LIMIT 1`,
+    [replacement, hash, refresh ? 1 : 0],
+  );
+  return !!row;
+}
+
+export const RETIRED_SESSION_DIGESTS_SQL = `
+CREATE TABLE facade_retired_session_digests(
+  log TEXT NOT NULL,
+  predecessor TEXT NOT NULL,
+  digest TEXT NOT NULL CHECK(length(digest)=64 AND digest NOT GLOB '*[^0-9a-f]*'),
+  refresh INTEGER NOT NULL CHECK(refresh IN (0,1)),
+  PRIMARY KEY(log,digest,refresh,predecessor),
+  FOREIGN KEY(log) REFERENCES facade_restore_log(id)
+);`;
+
 export async function localRestoreSealed(db: CapturedQuery) {
   return (await localRestoreReplacement(db)) !== undefined;
 }

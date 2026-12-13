@@ -20,7 +20,11 @@ import {
   type RoamingAccessAuthority,
   roamingAccessByHash,
 } from './roaming-access.ts';
-import type { AuthIntent, IngressAuthority } from '#engine/tenant/ingress.ts';
+import type {
+  AuthIntent,
+  IngressAuthority,
+  SessionAttempt,
+} from '#engine/tenant/ingress.ts';
 import {
   recordLogoutBarrier,
   requireSessionAuthority,
@@ -116,7 +120,11 @@ export async function signingKeyVersionFor(
     .join('');
 }
 
-type TenantTransactionOptions = { readOnly?: true; signal?: AbortSignal };
+type TenantTransactionOptions = {
+  readOnly?: true;
+  signal?: AbortSignal;
+  session?: SessionAttempt;
+};
 
 export type Tenant = {
   readonly ingress?: IngressAuthority;
@@ -165,7 +173,12 @@ function bind(
   const authorize = async (intent: AuthIntent) => {
     await ingress?.check(conn, intent);
     if (intent.kind === 'session') {
-      await requireSessionAuthority(conn, intent.hash, intent.refresh);
+      await requireSessionAuthority(
+        conn,
+        intent.hash,
+        intent.refresh,
+        ingress?.sessionRetirement,
+      );
     }
   };
   const admittedDelay = async (id: string) => {
@@ -1348,10 +1361,10 @@ export async function openTenant(
     serverName,
     await pendingTenantProjection(db),
   );
-  async function prepareIngress() {
+  async function prepareIngress(session?: SessionAttempt) {
     const ingress = options.ingress;
     return ingress &&
-      ('prepare' in ingress ? await ingress.prepare() : ingress);
+      ('prepare' in ingress ? await ingress.prepare(session) : ingress);
   }
 
   async function runTenantAttempt<T>(
@@ -1432,7 +1445,7 @@ export async function openTenant(
     tx: async (fn, transaction) => {
       // Authority capture can consult other owners; it must precede Db
       // admission. The prepared capability revalidates against the attempt.
-      const ingress = await prepareIngress();
+      const ingress = await prepareIngress(transaction?.session);
       const roaming = await options.roaming?.prepare();
       const { result, changed, projectionRevision, roamingChanged } = await db
         .tx(

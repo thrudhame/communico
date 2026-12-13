@@ -346,6 +346,34 @@ function entryFromRow(row: Record<string, unknown>): Entry {
   };
 }
 
+/** A deferred key retirement is not a session retirement. A new paired grant
+ * for the same incarnation (same-store re-enrollment) is still a live owner. */
+export async function retiredFacadeIncarnations(
+  db: Pick<Conn, 'query'>,
+  server: string,
+) {
+  const rows = await db.query(
+    `SELECT DISTINCT p.node,json_extract(p.transcript_json,'$.body.incarnation') AS incarnation
+       FROM facade_pairings p WHERE p.side='home' AND p.state='revoked'
+         AND json_extract(p.context_json,'$.server')=? AND p.receipt_json IS NOT NULL
+         AND p.retired_ms IS NOT NULL AND p.retirement_kind IN ('seal','ordinary')
+         AND NOT EXISTS (SELECT 1 FROM facade_pairings live
+           WHERE live.side='home' AND live.state='paired' AND live.node=p.node
+             AND json_extract(live.context_json,'$.server')=?
+             AND json_extract(live.transcript_json,'$.body.incarnation')=
+               json_extract(p.transcript_json,'$.body.incarnation'))`,
+    [server, server],
+  );
+  const retired = new Map<string, Set<string>>();
+  for (const { node, incarnation } of rows) {
+    if (typeof node !== 'string' || typeof incarnation !== 'string') continue;
+    const incarnations = retired.get(node) ?? new Set<string>();
+    incarnations.add(incarnation);
+    retired.set(node, incarnations);
+  }
+  return retired;
+}
+
 /** An archive can prove its historic binding without loading a signing key or
  * constructing the mutable pairing registry. It is not a SelectedBinding. */
 export async function archivedFacadeBinding(

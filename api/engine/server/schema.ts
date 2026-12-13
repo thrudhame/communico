@@ -40,6 +40,7 @@ import {
   RESTORE_INHERITED_BINDINGS_SQL,
   RESTORE_LOG_SQL,
   RESTORE_SEAL_SQL,
+  RETIRED_SESSION_DIGESTS_SQL,
 } from '#engine/facade/restore-log.ts';
 import {
   EGRESS_CONTROL_HEAD_SQL,
@@ -630,7 +631,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 84,
+  version: 85,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -678,6 +679,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(FACADE_KEY_RETIREMENT_SQL);
     await db.exec(RESTORE_KEY_RETIREMENT_SQL);
     await db.exec(KEY_RETIREMENT_KIND_SQL);
+    await db.exec(RETIRED_SESSION_DIGESTS_SQL);
     await db.exec(FACADE_KEY_ROSTER_SQL);
     await db.exec(FACADE_SCOPES_SQL);
     await db.exec(FEDERATION_POLICY_SQL);
@@ -848,5 +850,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     81: (conn) => conn.exec(SLIDING_SYNC_SQL),
     82: (conn) => conn.exec(LOCAL_FILTERS_SQL),
     83: (conn) => conn.exec(KEY_RETIREMENT_KIND_SQL),
+    84: (conn) => conn.exec(RETIRED_SESSION_DIGESTS_SQL),
   },
 };
