@@ -910,16 +910,9 @@ export class Pairings {
         if (current.state === 'revoked') {
           if (
             retireAt !== null && current.restoreRetirementPending &&
-            !(await conn.query(
-              'SELECT 1 FROM facade_restore_bindings WHERE retired=? LIMIT 1',
-              [id],
-            )).length
+            !await hasActiveRestoreReplacement(conn, id)
           ) {
-            await nextRevision(conn);
-            await conn.execute(
-              "UPDATE facade_pairings SET retired_ms=?,retirement_kind='ordinary',restore_retirement_pending=0 WHERE id=?",
-              [retireAt, id],
-            );
+            await retirePendingRestoreKey(conn, current, retireAt);
           }
           return current;
         }
@@ -940,6 +933,9 @@ export class Pairings {
             id,
           ],
         );
+        if (retireAt !== null) {
+          await closeAbandonedReplacement(conn, current, retireAt);
+        }
         return { ...current, revision };
       },
     );
@@ -1146,6 +1142,57 @@ export class Pairings {
       if (active.size === 0) tlsTransfers.delete(id);
     }
   }
+}
+
+async function hasActiveRestoreReplacement(conn: Conn, predecessor: string) {
+  const [active] = await conn.query(
+    `SELECT 1 FROM facade_restore_bindings b
+     JOIN facade_pairings p ON p.id=b.replacement
+     WHERE b.retired=? AND p.side='home' AND p.state IN ('pending','granting')
+     LIMIT 1`,
+    [predecessor],
+  );
+  return !!active;
+}
+
+async function retirePendingRestoreKey(
+  conn: Conn,
+  prior: Entry,
+  cutoff: number,
+) {
+  if (!prior.restoreRetirementPending) return;
+  await nextRevision(conn);
+  await conn.execute(
+    "UPDATE facade_pairings SET retired_ms=?,retirement_kind='ordinary',restore_retirement_pending=0 WHERE id=?",
+    [cutoff, prior.id],
+  );
+}
+
+async function closeAbandonedReplacement(
+  conn: Conn,
+  replacement: Entry,
+  cutoff: number,
+) {
+  // A confirmed seal is still proof for inherited replay after revocation.
+  if (!requiresRestoreSeal(replacement.context) || replacement.receipt) return;
+  const [binding] = await conn.query(
+    'SELECT retired FROM facade_restore_bindings WHERE replacement=?',
+    [replacement.id],
+  );
+  if (!binding) return;
+  await retirePendingRestoreKey(
+    conn,
+    await entry(conn, String(binding.retired)),
+    cutoff,
+  );
+  await conn.execute(
+    'DELETE FROM facade_restore_inherited_bindings WHERE replacement=?',
+    [replacement.id],
+  );
+  await conn.execute(
+    'DELETE FROM facade_restore_bindings WHERE replacement=?',
+    [replacement.id],
+  );
 }
 
 async function retireAtRestoreSeal(

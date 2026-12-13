@@ -5,7 +5,11 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { localMatrixDrain } from '#root/api/facade.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { initializeNode } from '#engine/facade/identity.ts';
-import { homePublicKeys, Pairings } from '#engine/facade/pairing.ts';
+import {
+  type Grant,
+  homePublicKeys,
+  Pairings,
+} from '#engine/facade/pairing.ts';
 import { describePayload } from '#engine/backup/manifest.ts';
 import { createBackup } from '#engine/backup/bundle.ts';
 import { restoreBackup } from '#engine/backup/restore.ts';
@@ -72,7 +76,7 @@ import {
 import { project } from '#engine/server/project.ts';
 import { receiptOperations } from '#engine/server/receipt-operations.ts';
 import { serverSchema } from '#engine/server/schema.ts';
-import type { Database } from '#engine/store/db.ts';
+import type { Conn, Database } from '#engine/store/db.ts';
 import { openStore } from '#engine/store/index.ts';
 import { keyFor } from '#engine/store/layout.ts';
 import {
@@ -461,7 +465,11 @@ Deno.test('restore seal: an ordinary retirement survives confirmation and refuse
   await completionSeal(12);
 });
 
-async function completionSeal(priorCut: number | null) {
+Deno.test('restore seal: replacing an abandoned replacement uses ordinary retirement', async function replaceAfterAbandonment() {
+  await completionSeal(12, true);
+});
+
+async function completionSeal(priorCut: number | null, abandonFirst = false) {
   const root = await Deno.makeTempDir({ prefix: 'seal-' });
   const tls = await facadeTls();
   const { homePin, facadePin: edgePin } = tls;
@@ -550,18 +558,35 @@ async function completionSeal(priorCut: number | null) {
       };
     };
     const { key, oldBinding, oldGrant, oldSigner } = await enrollOld();
-    const revocation = priorCut === null
+    const revocation = priorCut === null || abandonFirst
       ? await hp.revokeForRestore(old.id)
       : await hp.revoke(old.id, priorCut);
-    const bundle = await hp.create({
+    const restoreInput = {
       ...input,
       required: [...input.required, RESTORE_SEAL_CAPABILITY],
-    });
+    };
     const identity = {
       id: 'recovery-log',
       archiveDigest: 'c'.repeat(64),
       oldBinding,
     };
+    const registry = await home.server();
+    if (abandonFirst) {
+      assert(priorCut !== null);
+      const abandoned = await hp.create(restoreInput);
+      await registry.tx(function bindAbandoned(conn) {
+        return bindSealFixture(
+          conn,
+          hp,
+          oldGrant,
+          abandoned.id,
+          identity.archiveDigest,
+        );
+      });
+      await hp.revoke(abandoned.id, priorCut);
+      await hp.revokeForRestore(old.id);
+    }
+    const bundle = await hp.create(restoreInput);
     const file = await describePayload(archive, 'store/server/data.db');
     await installArchiveBlob(join(archive, file.path), edge.directory, file);
     await tenant.tx(function createAlice(tx) {
@@ -653,20 +678,12 @@ async function completionSeal(priorCut: number | null) {
       mode: 'facade',
     };
     await (await home.server()).tx(async function bindVerifiedFixture(conn) {
-      const proof = await hp.checkArchiveReplacement(
+      await bindSealFixture(
         conn,
+        hp,
         oldGrant,
         bundle.id,
-        true,
-      );
-      await conn.execute(
-        'INSERT INTO facade_restore_bindings(replacement,archive,retired,old_binding) VALUES(?,?,?,?)',
-        [
-          proof.replacement,
-          identity.archiveDigest,
-          proof.retired,
-          proof.fingerprint,
-        ],
+        identity.archiveDigest,
       );
       await captureBoundCustody(conn, bundle.id, old.id, [{
         destination: archived.destination,
@@ -1338,4 +1355,23 @@ async function completionSeal(priorCut: number | null) {
     await Deno.remove(root, { recursive: true });
     await tls.close();
   }
+}
+
+async function bindSealFixture(
+  conn: Conn,
+  pairings: Pairings,
+  grant: Grant,
+  replacement: string,
+  archive: string,
+) {
+  const proof = await pairings.checkArchiveReplacement(
+    conn,
+    grant,
+    replacement,
+    true,
+  );
+  await conn.execute(
+    'INSERT INTO facade_restore_bindings(replacement,archive,retired,old_binding) VALUES(?,?,?,?)',
+    [proof.replacement, archive, proof.retired, proof.fingerprint],
+  );
 }

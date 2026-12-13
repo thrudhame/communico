@@ -13,8 +13,8 @@ import {
   authorityPublication,
   stableAuthorityEpoch,
 } from '#engine/facade/authority-publication.ts';
-import { Pairings } from '#engine/facade/pairing.ts';
-import { LinkError } from '#engine/facade/protocol.ts';
+import { homePublicKeys, Pairings } from '#engine/facade/pairing.ts';
+import { LinkError, RESTORE_SEAL_CAPABILITY } from '#engine/facade/protocol.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
@@ -138,6 +138,72 @@ Deno.test('replacement enrollment waits for a durable signed retirement', async 
     await f.close();
   }
 });
+
+for (const abandon of [true, false]) {
+  Deno.test(`restore revocation: ${abandon ? 'abandoning the bound replacement' : 'explicit revoke without an active replacement'} retires the predecessor`, async function retirePredecessor() {
+    const f = await fixture();
+    try {
+      const old = await f.create();
+      await f.fp.accept(old);
+      const grant = await f.hp.grant(
+        old.id,
+        await f.fp.challenge(old.id, old.secret, homePin),
+      );
+      await f.hp.confirm(old.id, await f.fp.complete(old.id, grant, homePin));
+      const revocation = await f.hp.revokeForRestore(old.id);
+      const db = await f.home().server();
+      const retiredAt = async function retiredAt() {
+        return (await homePublicKeys(db, {
+          ...old.home,
+          server: old.server,
+        })).keys.find(({ keyId }) => keyId === f.node.keyId)?.retiredAt;
+      };
+      assertEquals(await retiredAt(), null);
+      const cutoff = 12;
+      if (abandon) {
+        const replacement = await f.hp.create({
+          node: old.node,
+          url: old.url,
+          facadePin,
+          expires: old.expires,
+          required: [...old.required, RESTORE_SEAL_CAPABILITY],
+        });
+        await db.tx(async function bindReplacement(conn) {
+          const proof = await f.hp.checkArchiveReplacement(
+            conn,
+            grant,
+            replacement.id,
+            true,
+          );
+          await conn.execute(
+            'INSERT INTO facade_restore_bindings(replacement,archive,retired,old_binding) VALUES(?,?,?,?)',
+            [
+              proof.replacement,
+              'c'.repeat(64),
+              proof.retired,
+              proof.fingerprint,
+            ],
+          );
+        });
+        assertEquals(await f.hp.revoke(old.id, 8), revocation);
+        assertEquals(await retiredAt(), null);
+        await f.hp.revoke(replacement.id, cutoff);
+        assertEquals(await retiredAt(), cutoff);
+        assertEquals(
+          await db.query('SELECT replacement FROM facade_restore_bindings'),
+          [],
+        );
+      } else {
+        assertEquals(await f.hp.revoke(old.id, cutoff), revocation);
+      }
+      assertEquals(await retiredAt(), cutoff);
+      assertEquals(await f.hp.revoke(old.id, 14), revocation);
+      assertEquals(await retiredAt(), cutoff);
+    } finally {
+      await f.close();
+    }
+  });
+}
 
 for (const writer of ['complete', 'retire'] as const) {
   Deno.test(`request authority advances once for committed pairing ${writer}`, async function checkPairingPublication() {
