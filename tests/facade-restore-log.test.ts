@@ -32,7 +32,11 @@ import { eventIdFor } from '#engine/eventid.ts';
 import { encodeEnvelope } from '#engine/federation-envelope.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { requireSlidingDomain } from '#engine/client/positions.ts';
-import { encodeStreamToken, parseStreamToken } from '#engine/client/tokens.ts';
+import {
+  encodeStreamToken,
+  formatPosition,
+  parseStreamToken,
+} from '#engine/client/tokens.ts';
 import { publicationIdentity } from '#engine/facade/ownership.ts';
 import { eventStreamMax } from '#engine/server/stream.ts';
 import {
@@ -8159,13 +8163,27 @@ async function assertLocalSend(
   const successor = await send('local-2', 'Successor');
   if (slidingPos !== undefined) {
     await t.step(
-      'sliding sync advances past the local event once',
+      'sliding sync advances past the local event once despite a saved inbox cursor',
       async function restoredSlidingIncrement() {
-        const next = await readRestoredSliding(base, roomId, bob, slidingPos);
+        const oldInbox = formatPosition(
+          signing.archivePosition?.domain ?? crypto.randomUUID(),
+          'saved-inbox',
+        );
+        const next = await readRestoredSliding(
+          base,
+          roomId,
+          bob,
+          slidingPos,
+          oldInbox,
+        );
         assertEquals(next.rooms[roomId].timeline.map(restoredEventId), [
           successor,
         ]);
         assertEquals(next.rooms[roomId].num_live, 1);
+        assertEquals(next.extensions.to_device, {
+          next_batch: next.pos,
+          events: [],
+        });
         assertEquals(
           (await readRestoredSliding(base, roomId, bob, next.pos)).rooms,
           {},
@@ -8247,6 +8265,7 @@ async function readRestoredSliding(
   roomId: string,
   token: string,
   pos?: string,
+  toDeviceSince?: string,
 ) {
   const url = new URL(
     '../unstable/org.matrix.simplified_msc3575/sync',
@@ -8267,6 +8286,9 @@ async function readRestoredSliding(
       room_subscriptions: {
         [roomId]: { timeline_limit: 10, required_state: [] },
       },
+      ...(toDeviceSince === undefined ? {} : {
+        extensions: { to_device: { enabled: true, since: toDeviceSince } },
+      }),
     }),
   });
   assertEquals(response.status, 200, await response.clone().text());

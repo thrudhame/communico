@@ -92,15 +92,18 @@ export async function slidingSync(
   const app = local === undefined ? theApp() : undefined;
   const view = local ?? app!;
   const request = input.request, signal = input.signal;
+  const toDevice = request.extensions.to_device;
+  // Only the live inbox can validate or consume an inbox cursor.
+  const liveInbox = local === undefined && toDevice?.enabled
+    ? toDevice
+    : undefined;
   function requireDomain(raw: string | null) {
     return local === undefined
       ? requireSlidingDomain(view.server, raw)
       : slidingDomain(local.domain, false, raw);
   }
   const domain = await requireDomain(request.pos);
-  if (request.extensions.to_device?.enabled) {
-    await requireDomain(request.extensions.to_device.since);
-  }
+  if (liveInbox) await requireDomain(liveInbox.since);
   if (input.deviceId === null) {
     throw new MatrixError(
       400,
@@ -202,12 +205,12 @@ export async function slidingSync(
                   ),
                 )
                 : null,
-              inbox: app && request.extensions.to_device?.enabled
+              inbox: liveInbox
                 ? await tx.toDevice.pendingSliding(
                   device,
                   lease.connection,
-                  request.extensions.to_device.since,
-                  request.extensions.to_device.limit,
+                  liveInbox.since,
+                  liveInbox.limit,
                 )
                 : false,
             }), { readOnly: true, signal });
@@ -314,10 +317,10 @@ export async function slidingSync(
                 request.subscriptions,
                 {
                   ...request.extensions,
-                  to_device: request.extensions.to_device &&
+                  to_device: toDevice &&
                     {
-                      enabled: request.extensions.to_device.enabled,
-                      limit: request.extensions.to_device.limit,
+                      enabled: toDevice.enabled,
+                      limit: toDevice.limit,
                     },
                 },
               ]),
@@ -397,7 +400,7 @@ export async function slidingSync(
         if (local !== undefined) {
           const pos = await local.publish(device, lease, captured.state);
           // Like ordinary local sync, no archived inbox is delivered or ACKed.
-          if (request.extensions.to_device?.enabled) {
+          if (toDevice?.enabled) {
             captured.response.extensions.to_device = {
               next_batch: pos,
               events: [],
@@ -411,7 +414,7 @@ export async function slidingSync(
           device,
           lease,
           ...captured,
-          toDevice: request.extensions.to_device,
+          toDevice: liveInbox,
           signal,
         });
         await completion!.retire();
