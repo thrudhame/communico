@@ -36,6 +36,7 @@ import { nodeId } from './support/roaming-pair.ts';
 import { LinkError, type LinkRecord } from '#engine/facade/protocol.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { facadeOperations } from '#root/api/admin/facade.ts';
+import type { Database } from '#engine/store/db.ts';
 
 async function login(f: RoamingHttp, side: typeof sides[number], id: string) {
   const staged = f.waitForStage(side);
@@ -112,7 +113,7 @@ for (const race of [false, true]) {
         room.keys,
       );
       let last: LinkRecord | null = null;
-      async function relay() {
+      async function receiveReplica() {
         const record = await exportRoomReplica(
           f.edge.store,
           room.edge,
@@ -127,7 +128,10 @@ for (const race of [false, true]) {
           last = record;
         }
         assert(last);
-        return await replicas.apply(pair.hj, last, pair.pairing);
+        return last;
+      }
+      function applyReplica(record: LinkRecord) {
+        return replicas.apply(pair.hj, record, pair.pairing);
       }
       const edge = f.edge.tenant;
       const device = await deviceIdentity(edge, 'alice', id);
@@ -157,7 +161,8 @@ for (const race of [false, true]) {
         );
       // Deliberately reverse the relative origin timestamps.
       const before = await send('applied before block', 9000);
-      assert(await relay());
+      const prior = await receiveReplica();
+      assert(await applyReplica(prior));
       assertEquals(
         (await room.home.tx((tx) => tx.events.getStatus(before.eventId)))
           ?.standing,
@@ -165,7 +170,9 @@ for (const race of [false, true]) {
       );
       await f.disconnect();
       // The edge keeps serving the applied pre-block cut through the outage.
-      const block = () => deleteDevices(f.home.tenant, 'alice', [id]);
+      function block() {
+        return deleteDevices(f.home.tenant, 'alice', [id]);
+      }
       if (!race) await block();
       assertEquals((await f.call('edge', 'account/whoami', token)).status, 200);
       const authored = await send('concurrent original', 1);
@@ -176,29 +183,84 @@ for (const race of [false, true]) {
       );
       assert(original);
       await f.reconnect();
+      const record = await receiveReplica();
+      const cut = { sequence: record.sequence, hash: record.hash };
+      const previous = { sequence: prior.sequence, hash: prior.hash };
+      const payload = record.payload as {
+        admissions: Record<string, unknown>;
+        manifest: { cut: number };
+      };
+      const proof = payload.admissions[authored.eventId];
+      assert(proof);
+      const db = await f.home.store.tenant(room.self);
+      function quarantined() {
+        return db.query(
+          'SELECT reason,pdu_json,proof_json FROM roaming_room_quarantine WHERE room_id=? AND event_id=?',
+          [room.roomId, authored.eventId],
+        );
+      }
       if (race) {
-        // A suffix opens once to establish its room, once to read disposition,
-        // then again to import. Publish the block on that post-check open.
         const store = f.home.store;
         const open = store.room.bind(store);
-        let opened = 0;
-        store.room = async (roomId, options) => {
-          if (roomId === room.roomId && ++opened === 3) await block();
-          return await open(roomId, options);
+        let blocked = false;
+        store.room = async function interceptReplicaCommit(roomId, options) {
+          const roomDb = await open(roomId, options);
+          if (roomId !== room.roomId) return roomDb;
+          const run: Database['tx'] = function runBeforeNativeCommit(
+            body,
+            txOptions,
+          ) {
+            return roomDb.tx(async function blockAfterStaging(conn) {
+              const value = await body(conn);
+              // Only the classified, eligible event stages this receipt. Run
+              // the real authority write after the room body, before commit.
+              if (
+                !blocked && (await conn.query(
+                  'SELECT 1 FROM roaming_room_applied WHERE event=?',
+                  [authored.eventId],
+                )).length
+              ) {
+                await block();
+                blocked = true;
+              }
+              return value;
+            }, txOptions);
+          };
+          return { ...roomDb, tx: run };
         };
         try {
-          await relay().catch((error) => {
-            if (!(error instanceof LinkError) || error.status !== 503) {
-              throw error;
-            }
-          });
+          const error = await assertRejects(
+            () => applyReplica(record),
+            LinkError,
+            'room authority changed',
+          );
+          assertEquals(error.status, 503);
+          assertEquals(error.message, 'room authority changed');
         } finally {
           store.room = open;
         }
-        assert(opened >= 3, 'must commit the block during room import');
+        assert(blocked, 'the block must commit after the room body');
+        assertEquals(
+          (await pair.hj.heads(nodeId, 'in', record)).applied,
+          previous,
+        );
+        assertEquals(await pair.hj.result(nodeId, 'in', record, cut), null);
+        assertEquals(await pair.hj.next(nodeId, record), record);
+        await room.home.tx(async function noCommittedRoomEffects(tx) {
+          for (const id of [authored.eventId, dependent.eventId]) {
+            assertEquals(await tx.events.getStatus(id), null);
+            assertEquals(await tx.events.appliedAdmission(id), null);
+          }
+        });
+        assertEquals(await quarantined(), []);
       }
       await f.transfer('home');
-      const applied = await relay();
+      assert(await applyReplica(record), 'the record must settle on retry');
+      assertEquals((await pair.hj.heads(nodeId, 'in', record)).applied, cut);
+      assertEquals(await pair.hj.result(nodeId, 'in', record, cut), {
+        result: { roomId: room.roomId, cut: payload.manifest.cut },
+      });
+      assertEquals(await applyReplica(record), false);
       const status = await room.home.tx((tx) =>
         tx.events.getStatus(authored.eventId)
       );
@@ -206,7 +268,6 @@ for (const race of [false, true]) {
         status?.standing !== 'accepted',
         'concurrent event must not be live at home',
       );
-      assert(applied, 'the deferred record must reach a terminal disposition');
       assertEquals(
         await room.home.tx((tx) => tx.events.getStatus(dependent.eventId)),
         null,
@@ -216,7 +277,6 @@ for (const race of [false, true]) {
           ?.standing,
         'accepted',
       );
-      const db = await f.home.store.tenant(room.self);
       const receipt = await room.home.tx((tx) =>
         tx.events.appliedAdmission(before.eventId)
       );
@@ -230,16 +290,13 @@ for (const race of [false, true]) {
         ),
         null,
       );
-      const [saved] = await db.query(
-        'SELECT reason,pdu_json,proof_json FROM roaming_room_quarantine WHERE room_id=? AND event_id=?',
-        [room.roomId, authored.eventId],
-      );
+      const [saved] = await quarantined();
       assertEquals(saved?.reason, 'concurrent');
       assertEquals(saved?.pdu_json, canonicalJson(JSON.parse(original.pdu)));
       assertEquals(JSON.parse(String(saved?.pdu_json)).prev_events, [
         before.eventId,
       ]);
-      assert(JSON.parse(String(saved?.proof_json)).home.hash);
+      assertEquals(saved?.proof_json, canonicalJson(proof));
     }, true);
   });
 }
