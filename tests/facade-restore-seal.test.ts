@@ -901,7 +901,13 @@ async function completionSeal(priorCut: number | null) {
     }
     const cut = await readCustodyCut(homeDb, bundle.id);
     assert(cut);
-    const held = [uncertain.destination, localOnly.destination];
+    // A recorded verdict does not need a retry, but the home journal must
+    // account for it before releasing the lane to ordinary work.
+    const held = [
+      acknowledged.destination,
+      uncertain.destination,
+      localOnly.destination,
+    ];
     assertEquals(cut.destinations, held);
     assertEquals(cut.published, false);
     const claim = {
@@ -954,17 +960,19 @@ async function completionSeal(priorCut: number | null) {
         owner.delivery(settings('home'), home, server).recovery!.select;
       assertEquals(await select(uncertain.destination), 'held');
       assertEquals(await select(localOnly.destination), 'held');
-      assertEquals(await select(acknowledged.destination), null);
+      assertEquals(await select(acknowledged.destination), 'held');
       assertEquals(await select('unaffected.example'), null);
     }
-    await exerciseSealedDispatchVerdict(
-      homeDb,
-      edgeDb,
-      (await edgePairings()).pairing,
-      slot,
-      bundle.id,
-      localOnly,
-    );
+    if (priorCut === null) {
+      await exerciseSealedDispatchVerdict(
+        homeDb,
+        edgeDb,
+        (await edgePairings()).pairing,
+        slot,
+        bundle.id,
+        localOnly,
+      );
+    }
     assert(local.provenance === 'local' && local.family === 'domain');
     const errors: string[] = [];
     let roomReady = false;
@@ -1081,13 +1089,32 @@ async function completionSeal(priorCut: number | null) {
       cut && {
         ...cut,
         archive: [],
+        destinations: [uncertain.destination, localOnly.destination],
+        local: cut.local.filter(function stillOwed(fact) {
+          return fact.destination !== acknowledged.destination;
+        }),
         published: true,
       },
     );
     const retry = await receiveLocalCustody(localOnly.destination);
-    await assertRejects(retry.apply, LinkError, 'awaits its destination owner');
-    assertEquals(await retry.result(), undefined);
-    assertEquals((await readCustodyCut(homeDb, bundle.id))?.destinations, held);
+    if (priorCut === null) {
+      await assertRejects(
+        retry.apply,
+        LinkError,
+        'awaits its destination owner',
+      );
+      assertEquals(await retry.result(), undefined);
+      assertEquals((await readCustodyCut(homeDb, bundle.id))?.destinations, [
+        uncertain.destination,
+        localOnly.destination,
+      ]);
+    } else {
+      assert(await retry.apply());
+      assertEquals(await retry.result(), {
+        disposition: 'refused',
+        receipt: { reason: 'key retired before local mode' },
+      });
+    }
     const proposal = await homeCustody.outgoing(
       slot,
       {
@@ -1098,27 +1125,29 @@ async function completionSeal(priorCut: number | null) {
       'egress:propose:' +
         canonicalJson([localOnly.destination, localOnly.txnId]),
     );
-    assert(proposal);
-    const accepted = await edgeCustody.acknowledgement(
-      'home',
-      proposal.record,
-      EMPTY_CUT,
-      { maxItems: 10, maxBytes: 100_000 },
-      true,
-    );
-    assertEquals(accepted.applied.sequence, proposal.record.sequence);
-    await homeCustody.ack(
-      slot,
-      proposal.record,
-      accepted.received,
-      accepted.applied,
-      accepted.results,
-    );
-    assert(await retry.apply());
-    assertEquals(await retry.result(), {
-      disposition: 'terminal',
-      receipt: { status: 403, errcode: 'M_FORBIDDEN', error: 'peer refusal' },
-    });
+    if (priorCut === null) {
+      assert(proposal);
+      const accepted = await edgeCustody.acknowledgement(
+        'home',
+        proposal.record,
+        EMPTY_CUT,
+        { maxItems: 10, maxBytes: 100_000 },
+        true,
+      );
+      assertEquals(accepted.applied.sequence, proposal.record.sequence);
+      await homeCustody.ack(
+        slot,
+        proposal.record,
+        accepted.received,
+        accepted.applied,
+        accepted.results,
+      );
+      assert(await retry.apply());
+      assertEquals(await retry.result(), {
+        disposition: 'terminal',
+        receipt: { status: 403, errcode: 'M_FORBIDDEN', error: 'peer refusal' },
+      });
+    } else assertEquals(proposal, null);
     assertEquals(await retry.apply(), false);
     assertEquals((await readCustodyCut(homeDb, bundle.id))?.destinations, [
       uncertain.destination,
