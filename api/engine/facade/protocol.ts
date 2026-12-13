@@ -179,8 +179,13 @@ export const RETAINED_CUSTODY_CAPABILITY: Capability = {
   type: 'owner-control',
   version: 3,
 };
+export const RETAINED_EGRESS_CAPABILITY: Capability = {
+  type: 'egress',
+  version: 2,
+};
 export const RETAINED_REPLAY_READERS: readonly Capability[] = [
   RETAINED_CUSTODY_CAPABILITY,
+  RETAINED_EGRESS_CAPABILITY,
   RETAINED_INGRESS_CAPABILITY,
   RETAINED_ROOM_CAPABILITY,
   RETAINED_MEMBERSHIP_CAPABILITY,
@@ -189,6 +194,11 @@ export const RETAINED_REPLAY_READERS: readonly Capability[] = [
   RETAINED_DEVICE_CAPABILITY,
   RETAINED_TO_DEVICE_CAPABILITY,
 ];
+
+export const RESTORE_SEAL_CAPABILITY: Capability = {
+  type: 'restore-seal',
+  version: 1,
+};
 
 export function isRetainedReplayRecord(record: Capability): boolean {
   return RETAINED_REPLAY_READERS.some(({ type, version }) =>
@@ -260,6 +270,7 @@ export function supportsRoaming(raw: unknown, version = 1): boolean {
 
 export const LINK_SUPPORTED: readonly Capability[] = [
   ...LINK_CAPABILITIES,
+  RESTORE_SEAL_CAPABILITY,
   ROAMING_CAPABILITY,
   ROAMING_ACCESS_CAPABILITY,
   EGRESS_NEVER_GRANTED_CAPABILITY,

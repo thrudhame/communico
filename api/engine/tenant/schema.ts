@@ -70,6 +70,7 @@ import {
   FALLBACK_PUBLICATIONS_SQL,
 } from '#engine/tenant/fallback-publications.ts';
 import { BACKUP_DIGEST_SQL } from '#engine/tenant/backup-digest.ts';
+import { SLIDING_SYNC_SQL } from './sliding-sync.ts';
 
 const E2EE_SQL = `
 CREATE TABLE device_keys(localpart TEXT NOT NULL, device_id TEXT NOT NULL, generation INTEGER NOT NULL, key_json TEXT NOT NULL, PRIMARY KEY(localpart,device_id,generation));
@@ -299,13 +300,6 @@ CREATE TABLE profile_fields(localpart TEXT NOT NULL REFERENCES users(localpart),
 
 const ERASURE_SQL =
   `CREATE TABLE erased_users(localpart TEXT PRIMARY KEY NOT NULL REFERENCES users(localpart), room_cuts TEXT NOT NULL);`;
-
-const SLIDING_SYNC_SQL = `
-CREATE TABLE sliding_sync_connections(id TEXT PRIMARY KEY NOT NULL,localpart TEXT NOT NULL,device_id TEXT NOT NULL,generation INTEGER NOT NULL,conn_id TEXT NOT NULL,revision INTEGER NOT NULL,expires_ms INTEGER NOT NULL,UNIQUE(localpart,device_id,generation,conn_id));
-CREATE INDEX sliding_sync_connections_expiry ON sliding_sync_connections(expires_ms);
-CREATE TABLE sliding_sync_positions(token TEXT PRIMARY KEY NOT NULL,connection_id TEXT NOT NULL,state_json TEXT NOT NULL);
-CREATE INDEX sliding_sync_positions_connection ON sliding_sync_positions(connection_id);
-`;
 
 const DELAYED_EVENTS_SQL = `
 CREATE TABLE delayed_events(id TEXT PRIMARY KEY NOT NULL,localpart TEXT NOT NULL,room_id TEXT NOT NULL,type TEXT NOT NULL,state_key TEXT,content TEXT NOT NULL,delay_ms INTEGER NOT NULL,since_ms INTEGER NOT NULL,due_ms INTEGER NOT NULL,room_pos INTEGER NOT NULL,state_event TEXT,phase TEXT NOT NULL DEFAULT 'pending',event_id TEXT,pending_pdu TEXT,completed INTEGER NOT NULL DEFAULT 0);

@@ -580,13 +580,61 @@ export function assertSessionAuthorityOwner(
   ) ownerUnavailable();
 }
 
+/** A restore seal and the installed home control must name the same pairing.
+ * A foreign session or an unproved incarnation is not a retirement. */
+async function retiredPredecessorSession(
+  conn: Conn,
+  identity: AuthorityIdentity,
+  hash: string,
+  refresh: boolean,
+  sealedReplacement: string,
+) {
+  if (identity.node !== identity.edgeNode) return false;
+  const rows = await conn.query(
+    `SELECT 1 FROM session_authority s
+       JOIN facade_owner_activation a
+       JOIN facade_owner_controls c
+         ON c.pairing=a.pairing AND c.revision=a.revision AND c.body_hash=a.body_hash
+       JOIN json_each(c.signed_json,'$.body.retiredEdgeIncarnations') retired
+       WHERE a.pairing=? AND s.hash=? AND s.refresh=? AND s.node=? AND s.incarnation<>?
+         AND retired.value=s.incarnation
+         AND json_extract(c.signed_json,'$.body.nodes[0].incarnation')=?
+         AND json_extract(c.signed_json,'$.body.nodes[1].node')=?
+         AND json_extract(c.signed_json,'$.body.nodes[1].incarnation')=?`,
+    [
+      sealedReplacement,
+      hash,
+      refresh ? 1 : 0,
+      identity.node,
+      identity.incarnation,
+      identity.homeIncarnation,
+      identity.edgeNode,
+      identity.edgeIncarnation,
+    ],
+  );
+  return rows.length > 0;
+}
+
 export async function requireSessionAuthority(
   conn: Conn,
   hash: string,
   refresh: boolean,
+  sealedReplacement?: string,
 ): Promise<void> {
   const identity = await tenantAuthority(conn);
   if (!identity) return;
+  if (
+    sealedReplacement !== undefined &&
+    await retiredPredecessorSession(
+      conn,
+      identity,
+      hash,
+      refresh,
+      sealedReplacement,
+    )
+  ) {
+    invalid(true);
+  }
   await requireRestoredRoamingAccess(conn, hash, refresh);
   const session = await retainedSessionAuthority(conn, hash, refresh);
   if (session && !refresh && await roamingAccessByHash(conn, hash)) return;

@@ -13,7 +13,7 @@ export type DeviceLists = { changed: string[]; left: string[] };
 
 // Restore recovery is a full audience invalidation, not a numeric history delta.
 export async function deviceListSnapshot(
-  server: Database,
+  server: Pick<Database, 'tx'>,
   observer: string,
   scope: TrackingScope,
   to: number,
@@ -154,7 +154,7 @@ export async function reconcileDeviceRoom(
 
 /** Both consumers read the captured audience and relationship at their bounded end cut. */
 export async function deviceListsBetween(
-  server: Database,
+  server: Pick<Database, 'tx'>,
   observer: string,
   from: number,
   to: number,

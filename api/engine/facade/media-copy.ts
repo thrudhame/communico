@@ -40,6 +40,12 @@ export type Manifest = {
   created: number;
   uploaded: number;
 };
+export type MediaFact =
+  | { kind: 'upload'; manifest: Manifest }
+  | {
+    kind: 'reservation';
+    manifest: Pick<Manifest, 'origin' | 'id' | 'owner' | 'created'>;
+  };
 const encoder = new TextEncoder();
 export const sizeOf = (value: unknown) =>
   encoder.encode(canonicalJson(value)).length;
@@ -404,11 +410,29 @@ export class HomeMediaCopies {
   constructor(private readonly tenant: Tenant, private readonly root: string) {}
 
   async compareRetained(
-    m: Pick<Manifest, 'id' | 'owner' | 'created'>,
-    kind: 'reservation' | 'upload',
+    fact: MediaFact,
     retained: RetainedCopy,
     proved: boolean,
   ) {
+    const { kind, manifest: m } = fact;
+    if (kind === 'reservation') {
+      return await this.compare(fact, retained, proved);
+    }
+    return await this.serializeCopy(m.id, async function compareUpload(copies) {
+      const result = await copies.compare(fact, retained, proved);
+      if (proved && result?.disposition === 'terminal') {
+        await copies.removeTerminalCopy(fact.manifest);
+      }
+      return result;
+    });
+  }
+
+  private async compare(
+    fact: MediaFact,
+    retained: RetainedCopy,
+    proved: boolean,
+  ) {
+    const { kind, manifest: m } = fact;
     return await this.tenant.tx(async function compareMedia(tx) {
       tx.admit(retained.admit);
       const prior = await savedMediaResult(tx, retained);
@@ -520,17 +544,75 @@ export class HomeMediaCopies {
     signal?: AbortSignal,
     retained?: RetainedCopy,
   ) {
+    return await this.serializeCopy(m.id, async function copyUpload(copies) {
+      const result = await copies.stage(
+        m,
+        mark,
+        pull,
+        limits,
+        signal,
+        retained,
+      );
+      if (result?.disposition === 'terminal') {
+        await copies.removeTerminalCopy(m, signal);
+      }
+      return result;
+    });
+  }
+
+  private async serializeCopy<T>(
+    id: string,
+    work: (copies: HomeMediaCopies) => Promise<T>,
+  ): Promise<T> {
     // A re-enrollment or duplicate wake can never concurrently own a part.
-    const previous = this.running.get(m.id) ?? Promise.resolve();
-    const job = previous.catch(() => {}).then(() =>
-      this.stage(m, mark, pull, limits, signal, retained)
+    const previous = this.running.get(id) ?? Promise.resolve();
+    const job = previous.catch(function letNextCopyProceed() {}).then(
+      work.bind(undefined, this),
     );
-    this.running.set(m.id, job);
+    this.running.set(id, job);
     try {
       return await job;
     } finally {
-      if (this.running.get(m.id) === job) this.running.delete(m.id);
+      if (this.running.get(id) === job) this.running.delete(id);
     }
+  }
+
+  private async removeTerminalCopy(m: Manifest, signal?: AbortSignal) {
+    // The exact terminal upload result is durable before cleanup. A retry
+    // rejoins this same ID lane; only its fully staged, unpublished copy can
+    // own the linked file. A failed commit leaves the copy resumable instead.
+    const owned = await this.tenant.tx(async function ownsLinkedCopy(tx) {
+      const copy = await tx.media.homeCopy(m.id);
+      const row = await tx.media.byId(m.id);
+      return copy !== null && !copy.complete && row?.state !== 'uploaded' &&
+        copy.fingerprint === fingerprint(m) && copy.bytes === m.size &&
+        copy.sha256 === m.sha256;
+    });
+    if (!owned) return;
+    const final = `${this.root}/${m.id}`;
+    using file = await openExisting(final);
+    if (file) {
+      const info = await file.stat();
+      if (
+        info.size !== m.size ||
+        (await hashPrefix(file, m.size, signal)).digest('hex') !== m.sha256
+      ) return;
+      const part = `${final}.home-copy.part`;
+      using staged = await openExisting(part);
+      if (staged) {
+        const stagedInfo = await staged.stat();
+        if (
+          info.ino !== null && stagedInfo.dev === info.dev &&
+          stagedInfo.ino === info.ino
+        ) {
+          await Deno.remove(part);
+        }
+      }
+      await Deno.remove(final);
+    }
+    // Also finish an unlink whose directory sync was interrupted.
+    using dir = await openExisting(this.root);
+    await dir?.sync();
   }
 
   private async stage(

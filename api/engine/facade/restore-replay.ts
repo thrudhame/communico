@@ -70,6 +70,7 @@ import {
   RETAINED_CREDENTIAL_CAPABILITY,
   RETAINED_DEVICE_CAPABILITY,
   RETAINED_DOMAIN_CAPABILITY,
+  RETAINED_EGRESS_CAPABILITY,
   RETAINED_INGRESS_CAPABILITY,
   RETAINED_MEMBERSHIP_CAPABILITY,
   RETAINED_ROOM_CAPABILITY,
@@ -77,10 +78,14 @@ import {
   text,
 } from './protocol.ts';
 import {
+  type ArchiveClaim,
+  findLocalRoomPdu,
   loadArchiveFile,
+  localRestoreSealed,
   type LogIdentity,
   nextReplayBatch,
   recordRestoreResult,
+  type ReplayResult,
   RESTORE_OPERATION_PREFIX,
   restoredReplayEntries,
   restoreLogIdentity,
@@ -91,11 +96,12 @@ type ReplayApp = {
   store: StoreConfig;
   directory: string;
   requireScope(scope: string, allowAbsent: boolean): Promise<void>;
+  watchReadiness?(publish: () => Promise<void>): () => void;
   changed(): void;
   blocked(entry: StoredReplayEntry, error: unknown): void;
 };
 
-type RetainedPlacement = (append: () => Promise<boolean>) => Promise<boolean>;
+type RetainedPlacement = (commit: () => Promise<boolean>) => Promise<boolean>;
 
 /** Hello changes selection in the same order as retained commits, without
  * waiting for archive reads or scope checks. */
@@ -120,10 +126,37 @@ export class RetainedSelection {
   }
 
   placement(binding: SelectedBinding): RetainedPlacement {
-    return (append) =>
+    return (commit) =>
       this.enqueue(() =>
-        this.binding?.fingerprint === binding.fingerprint ? append() : false
+        this.binding?.fingerprint === binding.fingerprint ? commit() : false
       );
+  }
+
+  async confirmMedia(
+    binding: SelectedBinding,
+    log: Database,
+    entry: Pick<StoredReplayEntry, 'id' | 'digest'>,
+    result: ReplayResult,
+    reserve?: () => Promise<void>,
+  ): Promise<void> {
+    const admitted = await this.placement(binding)(
+      async function commitMedia() {
+        // The tenant reservation is an exact, idempotent first commit. Keep
+        // selection until the separately durable server result commits too.
+        await reserve?.();
+        await log.tx(function recordMediaConfirmation(conn) {
+          return recordRestoreResult(conn, entry, result);
+        });
+        return true;
+      },
+    );
+    if (!admitted) {
+      throw new LinkError(
+        'LINK_UNAVAILABLE',
+        'retained media binding changed',
+        503,
+      );
+    }
   }
 }
 
@@ -322,6 +355,16 @@ async function publishDomain(
     },
     function readDomain(db, grant) {
       const { context, incarnation } = grant.body.transcript.body;
+      if (entry.provenance === 'local') {
+        if (
+          entry.family !== 'domain' || !server ||
+          entry.receipt.source !== context.node ||
+          !entry.receipt.incarnation.startsWith('restore-')
+        ) {
+          throw new Error('retained local receipt origin differs');
+        }
+        return Promise.resolve(entry.receipt);
+      }
       return readArchivedRegisterOperation(db, context.node, incarnation, id);
     },
   );
@@ -347,7 +390,13 @@ async function publishDomain(
     operationId: RESTORE_OPERATION_PREFIX + id,
     payload: {
       kind: 'retained-domain',
-      restore: { id, digest: entry.digest },
+      restore: {
+        id,
+        digest: entry.digest,
+        ...(entry.provenance === 'local' && entry.family === 'domain'
+          ? { local: entry.receipt.incarnation.slice('restore-'.length) }
+          : {}),
+      },
       claim,
       operation: original,
     },
@@ -622,31 +671,125 @@ async function publishIngress(
   });
 }
 
+type RetainedRecord = Capability & {
+  stream: string;
+  operationId: string;
+  payload: unknown;
+};
+
 async function placeRetained(
   db: Database,
   binding: SelectedBinding,
   admit: RetainedPlacement,
-  record: Capability & {
-    stream: string;
-    operationId: string;
-    payload: unknown;
-  },
+  record: RetainedRecord | RetainedRecord[],
 ): Promise<boolean> {
   return await admit(function commitRetainedPlacement() {
     return db.tx(async function placeRetainedRecord(conn) {
       if (!await binding.matches(conn, 'exact')) return false;
-      const [held] = await conn.query(
-        "SELECT 1 FROM facade_records WHERE peer='home' AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
-        [binding.node, binding.nodeIncarnation, record.operationId],
-      );
-      await appendRecord(conn, 'home', {
-        ...record,
-        source: binding.node,
-        incarnation: binding.nodeIncarnation,
-      });
-      return !held;
+      let placed = false;
+      for (const item of Array.isArray(record) ? record : [record]) {
+        const [held] = await conn.query(
+          "SELECT 1 FROM facade_records WHERE peer='home' AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
+          [binding.node, binding.nodeIncarnation, item.operationId],
+        );
+        await appendRecord(conn, 'home', {
+          ...item,
+          source: binding.node,
+          incarnation: binding.nodeIncarnation,
+        });
+        if (!held) placed = true;
+      }
+      return placed;
     });
   });
+}
+
+type LocalEgress = Extract<StoredReplayEntry, {
+  family: 'egress';
+  provenance: 'local';
+}>;
+
+/** Definitive local receipts add journal facts, not wire sends. The sequenced
+ * stream can carry that whole prefix and the first uncertain send together. */
+function localCustodyPrefixes(entries: readonly StoredReplayEntry[]) {
+  const lanes = new Map<string, LocalEgress[]>();
+  const held = new Set<string>();
+  const pending = new Set(
+    entries.filter(function unresolved(entry) {
+      return entry.result === null || entry.result.disposition === 'waiting';
+    }).map(({ id }) => id),
+  );
+  for (const entry of entries) {
+    if (
+      entry.provenance !== 'local' || entry.family !== 'egress' ||
+      !pending.has(entry.id) || held.has(entry.resource)
+    ) continue;
+    if (
+      entry.dependencies.some(function pendingDependency(id) {
+        return pending.has(id);
+      })
+    ) {
+      held.add(entry.resource);
+      continue;
+    }
+    const lane = lanes.get(entry.resource) ?? [];
+    lane.push(entry);
+    lanes.set(entry.resource, lane);
+    if (entry.custody.verdict === null) held.add(entry.resource);
+  }
+  return lanes.values();
+}
+
+async function publishLocalCustody(
+  db: Database,
+  app: ReplayApp,
+  identity: LogIdentity,
+  entries: readonly LocalEgress[],
+  binding: SelectedBinding,
+  stillNegotiated: RetainedPlacement,
+) {
+  if (!await localRestoreSealed(db)) return false;
+  const stream = 'retained-egress:' + entries[0].resource;
+  const placed = new Set((await db.query(
+    "SELECT operation_id FROM facade_records WHERE peer='home' AND direction='out' AND source=? AND incarnation=? AND stream=?",
+    [binding.node, binding.nodeIncarnation, stream],
+  )).map(function identityOf(row) {
+    return text(row.operation_id);
+  }));
+  const claims = new Map<string, ArchiveClaim>();
+  const records: RetainedRecord[] = [];
+  for (const entry of entries) {
+    const operationId = RESTORE_OPERATION_PREFIX + entry.id;
+    // A sealed entry is immutable and placement already verified its archive.
+    if (placed.has(operationId)) continue;
+    const source = canonicalJson([entry.locator.archive, entry.locator.owner]);
+    let claim = claims.get(source);
+    if (!claim) {
+      ({ claim } = await readSourceServerArchive(
+        db,
+        app,
+        identity,
+        entry,
+        binding,
+        function sourceBindingOnly() {
+          return Promise.resolve();
+        },
+      ));
+      claims.set(source, claim);
+    }
+    records.push({
+      ...RETAINED_EGRESS_CAPABILITY,
+      stream,
+      operationId,
+      payload: {
+        restore: { id: entry.id, digest: entry.digest },
+        source: { ...claim, log: entry.custody.logId },
+        custody: entry.custody,
+      },
+    });
+  }
+  return records.length > 0 &&
+    await placeRetained(db, binding, stillNegotiated, records);
 }
 
 async function publishRoom(
@@ -702,12 +845,23 @@ async function publishRoom(
           (archive) => readSourceBinding(archive, identity, entry, binding),
         );
         const { context, key } = original.grant.body.transcript.body;
+        const local = entry.provenance === 'local' && entry.family === 'room'
+          ? entry.room
+          : undefined;
+        async function readLocal(id: string) {
+          if (id === entry.locator.key[0]) return local?.pdu;
+          return (await findLocalRoomPdu(db, roomId, id))?.pdu;
+        }
+        if (local && (unit.length !== 1 || entry.locator.unit)) {
+          throw new Error('retained local room unit differs');
+        }
         const input = await snapshot.read(
           snapshot.files[1],
           (archive) =>
             readArchivedRoomInput(
               archive,
               unit.map((member) => member.locator.key[0]),
+              local && readLocal,
             ),
         );
         const members = unit.map(({ id, digest }) => ({ id, digest }));
@@ -725,6 +879,11 @@ async function publishRoom(
           restore: {
             ...members[0],
             ...(entry.locator.unit ? { members } : {}),
+            ...(local
+              ? {
+                local: { archive: entry.locator.archive, log: local.logId },
+              }
+              : {}),
           },
           retired: context.id,
           oldBinding: original.fingerprint,
@@ -773,12 +932,13 @@ export async function retainedMediaPage(
   return manifests;
 }
 
-/** Opt-in composition. Authenticated hello selects the fresh pairing; the
- * same pump is woken by ordinary projection and durable source ACKs. */
+/** Authenticated hello starts the scan for its pairing. Scope application and
+ * source ACKs trigger new scans of durable state, including skipped entries. */
 export function startRestoreReplay(log: Database, app: ReplayApp) {
   const selection = new RetainedSelection();
   let running: Promise<void> | undefined;
   let dirty = false;
+  let closed = false;
 
   async function mediaOffer(
     binding: SelectedBinding,
@@ -889,19 +1049,21 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       if (canonicalJson(body.result) !== canonicalJson(result)) {
         return bad('retained media receipt changed');
       }
-      if (offer.kind === 'reservation' && disposition === 'waiting') {
-        await exports.acceptReservation(
-          manifest.id,
-          manifest.owner,
-          manifest.created,
-        );
-      }
-      await log.tx(async function recordMediaConfirmation(conn) {
-        if (selection.current()?.fingerprint !== binding.fingerprint) {
-          bad('retained media binding changed');
-        }
-        await recordRestoreResult(conn, entry, result);
-      });
+      await selection.confirmMedia(
+        binding,
+        log,
+        entry,
+        result,
+        offer.kind === 'reservation' && disposition === 'waiting'
+          ? function acceptExactReservation() {
+            return exports.acceptReservation(
+              manifest.id,
+              manifest.owner,
+              manifest.created,
+            );
+          }
+          : undefined,
+      );
       await changed();
       return { applied: { ...base, result } };
     }
@@ -957,6 +1119,24 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       if (!identity) return;
       const entries = await restoredReplayEntries(log);
       const negotiated = selection.placement(binding);
+      for (const lane of localCustodyPrefixes(entries)) {
+        try {
+          if (
+            await publishLocalCustody(
+              log,
+              app,
+              identity,
+              lane,
+              binding,
+              negotiated,
+            )
+          ) app.changed();
+        } catch (error) {
+          if (
+            !(error instanceof LinkError && error.code === 'LINK_UNAVAILABLE')
+          ) app.blocked(lane[0], error);
+        }
+      }
       for (const [entry] of nextReplayBatch(entries, 'domain')) {
         try {
           if (
@@ -1082,14 +1262,24 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
           ) app.blocked(unit[0], error);
         }
       }
-    } while (dirty);
+    } while (dirty && !closed);
+  }
+
+  async function runScans() {
+    try {
+      // Clear ownership in the same turn as the final dirty check. A wake
+      // between a completed scan and an outer .finally would be lost.
+      await publishReady();
+      while (dirty && !closed) await publishReady();
+    } finally {
+      running = undefined;
+    }
   }
 
   function changed() {
+    if (closed) return Promise.resolve();
     dirty = true;
-    return running ??= publishReady().finally(function replayIdle() {
-      running = undefined;
-    });
+    return running ??= Promise.resolve().then(runScans);
   }
 
   async function hello(binding: SelectedBinding, supported: boolean) {
@@ -1097,5 +1287,12 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
     return changed();
   }
 
-  return { hello, changed, exchangeMedia };
+  const unwatch = app.watchReadiness?.(changed);
+  async function close() {
+    closed = true;
+    unwatch?.();
+    await running;
+  }
+
+  return { hello, changed, exchangeMedia, close };
 }

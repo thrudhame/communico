@@ -1,4 +1,4 @@
-import type { Room } from '#engine/room/index.ts';
+import type { Room, RoomRead } from '#engine/room/index.ts';
 import { stableCausalOrder } from '#engine/room/order.ts';
 import {
   type RelationRow,
@@ -35,7 +35,7 @@ export async function relationBundles(
 /** Direct bundles have one server candidate capture and one room admission
  * attempt for every parent. Nested rendering remains the renderer's job. */
 export async function relationBundlesFor(
-  room: Room,
+  room: RoomRead,
   parents: ReadonlyMap<string, Pdu>,
   viewer: Viewer,
   opts: { threads: boolean; redacted: ReadonlySet<string> },

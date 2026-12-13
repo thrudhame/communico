@@ -13,6 +13,7 @@ import {
   RETAINED_CUSTODY_CAPABILITY,
   text,
 } from './protocol.ts';
+import type { LocalManifestEntry } from './restore-log.ts';
 
 export const EGRESS_CUSTODY_CUT_SQL = `
 CREATE TABLE facade_egress_custody_cuts(pairing TEXT PRIMARY KEY NOT NULL,retired TEXT NOT NULL,destinations TEXT NOT NULL,archive_obligations TEXT NOT NULL);
@@ -75,6 +76,14 @@ type CustodyFact = {
   digest: string | null;
   mode: string;
 };
+type LocalCustodyMember = Extract<LocalManifestEntry, { family: 'egress' }>;
+type PendingCustody = CustodyFact | LocalCustodyMember;
+
+function isLocalCustodyMember(
+  fact: PendingCustody,
+): fact is LocalCustodyMember {
+  return 'family' in fact && fact.family === 'egress';
+}
 
 export function custodyFact(
   { destination, txnId, body, mode }: CustodyEnvelope,
@@ -120,11 +129,19 @@ export async function custodyCut(conn: Pick<Conn, 'query'>, pairing: string) {
     'SELECT retired,destinations,archive_obligations,published FROM facade_egress_custody_cuts WHERE pairing=?',
     [pairing],
   );
+  const obligations = row
+    ? JSON.parse(text(row.archive_obligations)) as PendingCustody[]
+    : [];
   return row
     ? {
       retired: text(row.retired),
       destinations: JSON.parse(text(row.destinations)) as string[],
-      archive: JSON.parse(text(row.archive_obligations)) as CustodyFact[],
+      archive: obligations.filter(function archivedFact(
+        fact,
+      ): fact is CustodyFact {
+        return !isLocalCustodyMember(fact);
+      }),
+      local: obligations.filter(isLocalCustodyMember),
       published: row.published === 1,
     }
     : null;
@@ -167,6 +184,7 @@ async function putCut(
   destinations: string[],
   archive: CustodyFact[] = [],
   published = true,
+  local: LocalCustodyMember[] = [],
 ) {
   await conn.execute(
     'INSERT INTO facade_egress_custody_cuts(pairing,retired,destinations,archive_obligations,published) VALUES(?,?,?,?,?) ON CONFLICT(pairing) DO UPDATE SET destinations=excluded.destinations,archive_obligations=excluded.archive_obligations,published=excluded.published',
@@ -174,9 +192,92 @@ async function putCut(
       pairing,
       retired,
       canonicalJson(destinations),
-      canonicalJson(archive),
+      canonicalJson([...archive, ...local]),
       published ? 1 : 0,
     ],
+  );
+}
+
+/** Extend the verified archive cut before owner control can publish it. */
+export async function captureSealedLocalCustody(
+  conn: Conn,
+  pairing: string,
+  retired: string,
+  manifest: LocalManifestEntry[],
+) {
+  const inherited = (await custodyCut(conn, retired))?.local ?? [];
+  const current = manifest.filter(function localMember(
+    fact,
+  ): fact is LocalCustodyMember {
+    return fact.family === 'egress';
+  });
+  // An empty new seal does not settle the previous replacement's work.
+  // Keep the original member unchanged; replay must still prove its lineage.
+  const pending = [...inherited, ...current];
+  if (!pending.length) return;
+  const cut = await custodyCut(conn, pairing);
+  if (!cut || cut.retired !== retired || cut.published) {
+    throw new LinkError('LINK_DIVERGED', 'sealed custody requires a bound cut');
+  }
+  await putCut(
+    conn,
+    pairing,
+    retired,
+    [
+      ...new Set([
+        ...cut.destinations,
+        ...pending.map(function destination(fact) {
+          return fact.destination;
+        }),
+      ]),
+    ].sort(),
+    cut.archive,
+    false,
+    pending,
+  );
+}
+
+/** The cut is in owner order: older exact archive/home sends may still run,
+ * but only the first local member may settle before ordinary work resumes. */
+export async function requireLocalCustodyTurn(
+  conn: Conn,
+  pairing: string,
+  member: LocalCustodyMember,
+) {
+  const cut = await custodyCut(conn, pairing);
+  if (!cut?.published) throw custodyPending();
+  const exact = canonicalJson(member);
+  const lane = cut.local.filter(function sameDestination(fact) {
+    return fact.destination === member.destination;
+  });
+  if (
+    !lane.some(function sameMember(fact) {
+      return canonicalJson(fact) === exact;
+    })
+  ) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'exact sealed custody hold is missing',
+    );
+  }
+  if (canonicalJson(lane[0]) !== exact) throw custodyPending();
+  // Recording a verdict already obtained in local mode does not use the
+  // wire. The older lane remains held when the known result is applied.
+  if (
+    member.unsettled && (
+      cut.archive.some(function olderArchive(fact) {
+        return fact.destination === member.destination;
+      }) ||
+      (await pendingHomeCustody(conn, cut.retired)).includes(member.destination)
+    )
+  ) throw custodyPending();
+}
+
+function custodyPending() {
+  return new LinkError(
+    'LINK_UNAVAILABLE',
+    'egress awaits its destination owner',
+    503,
   );
 }
 
@@ -230,7 +331,15 @@ export async function publishBoundCustodyCut(
     retired: cut.retired,
     destinations: cut.destinations,
   });
-  await putCut(conn, pairing, cut.retired, cut.destinations, cut.archive);
+  await putCut(
+    conn,
+    pairing,
+    cut.retired,
+    cut.destinations,
+    cut.archive,
+    true,
+    cut.local,
+  );
   return cut.destinations;
 }
 
@@ -309,7 +418,10 @@ export async function captureBoundCustody(
   await putCut(conn, pairing, retired, destinations, pendingArchive, false);
 }
 
-export async function pendingHomeCustody(conn: Conn, retired: string) {
+export async function pendingHomeCustody(
+  conn: Pick<Conn, 'query'>,
+  retired: string,
+) {
   return (await conn.query(
     `SELECT destination FROM facade_egress WHERE pairing=? AND result_json IS NULL
      UNION SELECT r.destination FROM facade_egress_routes r JOIN federation_batches b ON b.destination=r.destination
@@ -317,6 +429,36 @@ export async function pendingHomeCustody(conn: Conn, retired: string) {
       AND NOT EXISTS (SELECT 1 FROM facade_egress e WHERE e.destination=b.destination AND e.txn_id=b.txn_id AND e.pairing=r.pairing AND e.body=b.body AND e.result_json IS NOT NULL)`,
     [retired, retired],
   )).map((row) => text(row.destination));
+}
+
+/** A restore is clear relative to its cut, not to possible later sends by
+ * the lost installation. Keep unfinished work and missing envelope bodies
+ * at their original owner; local mode never runs archived queues. */
+export async function archivedHeldDestinations(
+  db: CapturedQuery,
+  retired: string,
+) {
+  const held = new Set(await pendingHomeCustody(db, retired));
+  for (const row of await readArchivedCustody(db, retired)) {
+    if (row.body === '' || row.result_json === null) {
+      held.add(text(row.destination));
+    }
+  }
+  // The retired local view may have reached the peer without writing an
+  // ordinary egress receipt (or preserving a frozen batch in this backup).
+  // Its unsettled custody survives as an inherited log entry.
+  for (
+    const row of await db.query(
+      `SELECT destination FROM federation_batches
+      UNION SELECT destination FROM outbox WHERE state!='sent'
+      UNION SELECT destination FROM edu_outbox WHERE state!='sent'
+      UNION SELECT destination FROM federation_invite_attempts WHERE status='pending'
+      UNION SELECT resource FROM facade_restore_entries WHERE provenance='local' AND family='egress'
+        AND json_type(locator_json,'$.custody.verdict')='null'
+        AND COALESCE(json_extract(result_json,'$.disposition'),'') NOT IN ('known','applied','terminal')`,
+    )
+  ) held.add(text(row.destination));
+  return held;
 }
 
 export async function publishCustodySettlement(
@@ -335,8 +477,61 @@ export async function publishCustodySettlement(
   const stillOwed = cut.archive.filter((fact) =>
     canonicalJson(fact) !== settled
   );
+  return await settleCustodyDestination(
+    conn,
+    peer,
+    pairing,
+    cut,
+    destination,
+    stillOwed,
+    cut.local,
+  );
+}
+
+export async function publishLocalCustodySettlement(
+  conn: Conn,
+  peer: string,
+  pairing: string,
+  member: LocalCustodyMember,
+) {
+  const cut = await custodyCut(conn, pairing);
+  const exact = canonicalJson(member);
+  const local = cut?.local.filter(function otherLocalMember(fact) {
+    return canonicalJson(fact) !== exact;
+  });
   if (
-    stillOwed.some((fact) => fact.destination === destination) ||
+    !cut || !local || local.length + 1 !== cut.local.length ||
+    !cut.destinations.includes(member.destination)
+  ) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'exact sealed custody hold is missing',
+    );
+  }
+  return await settleCustodyDestination(
+    conn,
+    peer,
+    pairing,
+    cut,
+    member.destination,
+    cut.archive,
+    local,
+  );
+}
+
+async function settleCustodyDestination(
+  conn: Conn,
+  peer: string,
+  pairing: string,
+  cut: NonNullable<Awaited<ReturnType<typeof custodyCut>>>,
+  destination: string,
+  archive: CustodyFact[],
+  local: LocalCustodyMember[],
+) {
+  const { retired } = cut;
+  if (
+    archive.some((fact) => fact.destination === destination) ||
+    local.some((fact) => fact.destination === destination) ||
     (await pendingHomeCustody(conn, retired)).includes(destination)
   ) {
     await putCut(
@@ -344,8 +539,9 @@ export async function publishCustodySettlement(
       pairing,
       retired,
       cut.destinations,
-      stillOwed,
+      archive,
       cut.published,
+      local,
     );
     return { settled: false };
   }
@@ -361,8 +557,9 @@ export async function publishCustodySettlement(
     pairing,
     retired,
     cut.destinations.filter((pending) => pending !== destination),
-    stillOwed,
+    archive,
     cut.published,
+    local,
   );
   return { settled: true, record };
 }

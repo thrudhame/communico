@@ -36,7 +36,9 @@ import {
   insertPublicationRows,
 } from './publication-rows.ts';
 import { finishRoomRemoval, type Removal } from '#engine/server/removal.ts';
+import { enqueueRoomDelivery } from '#engine/server/delivery.ts';
 import {
+  type LocalPduDelivery,
   type RetainedPduDelivery,
   uncoveredPduDestinations,
 } from './restore-pdu-coverage.ts';
@@ -1107,7 +1109,7 @@ async function captureHistoricalRelations(
       out.push({
         event,
         pos: Number(row.pos),
-        relation: relationOf(data, event),
+        relation: relationOf(data.content, event),
         sender: String(data.sender),
         seq: row.seq === null ? null : Number(row.seq),
         prevs: await tx.events.prevsOf(event),
@@ -1208,7 +1210,7 @@ type Prepared =
     | {
       kind: 'delivery';
       destinations: string[];
-      retained?: RetainedPduDelivery;
+      retained?: RetainedPduDelivery | LocalPduDelivery;
     }
     | { kind: 'signature' }
     // Retained evidence of a join that is no longer current is inert.
@@ -1388,7 +1390,7 @@ async function prepare(
             if (pdu !== null) {
               prevs = await tx.events.prevsOf(change.event);
               member = receiptMembership(pdu);
-              relation = relationOf(pdu, change.event);
+              relation = relationOf(pdu.content, change.event);
               if (change.kind !== 'history' && isLive(payload)) {
                 search = searchTextOf(payload, pdu);
               }
@@ -1520,7 +1522,7 @@ async function prepare(
         case 'delivery': {
           const data = JSON.parse(change.data) as {
             destinations?: unknown;
-            retained?: RetainedPduDelivery;
+            retained?: RetainedPduDelivery | LocalPduDelivery;
           };
           if (!Array.isArray(data.destinations)) {
             throw new Error(
@@ -1601,11 +1603,10 @@ async function prepare(
 // D7: the relations index takes content['m.relates_to'] with a direct
 // event_id; rich replies carry theirs under m.in_reply_to instead and are
 // NOT relations rows (the old condition, ported verbatim).
-function relationOf(
-  pdu: Record<string, unknown>,
+export function relationOf(
+  content: unknown,
   eventId: string,
-): { relatesTo: string; relType: string | null } | null {
-  const content = pdu.content;
+): { relatesTo: string; relType: string } | null {
   if (
     content === null || typeof content !== 'object' || Array.isArray(content)
   ) {
@@ -1894,13 +1895,14 @@ async function apply(
           item.retained,
         )
         : item.destinations;
-      for (const destination of destinations) {
-        await tx.execute(
-          `INSERT INTO outbox(room, pos, destination, event, state, attempts, next_attempt_ms, added_ms)
-           VALUES(?,?,?,?,'pending',0,0,?) ON CONFLICT DO NOTHING`,
-          [roomId, change.pos, destination, change.event, addedMs],
-        );
-      }
+      await enqueueRoomDelivery(
+        tx,
+        roomId,
+        change.pos,
+        change.event!,
+        destinations,
+        addedMs,
+      );
       return;
     }
   }

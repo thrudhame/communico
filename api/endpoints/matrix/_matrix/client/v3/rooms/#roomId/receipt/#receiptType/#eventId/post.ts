@@ -19,7 +19,8 @@ export default async function (
     );
   }
   const body = await parseJson(request);
-  await setReceipt(
+  const local = (context.app as { setReceipt?: typeof setReceipt }).setReceipt;
+  await (local ?? setReceipt)(
     request.params.roomId as string,
     context.state.user as string,
     receiptType,

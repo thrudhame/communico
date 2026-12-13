@@ -821,6 +821,7 @@ async function retainedSignatureFixture(
       keyId: f.node.signer().keyId,
       publicKey: f.node.publicKey,
       retiredAt: 0,
+      retirementKind: 'ordinary' as const,
     });
   };
   async function placeRetainedMembership(valid: boolean) {

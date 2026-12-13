@@ -933,6 +933,100 @@ not proof that a surviving node has reconciled its newer suffix or permission to
 reassign an owner. A facade journal cannot replace a coherent home backup or
 recover data absent from every surviving copy.
 
+### Replace a lost F2 facade with its recovery log
+
+Use this procedure with a verified-backup-format bundle of the **enrolled
+facade**, not a backup of home. Both roles need restore support. Use the same
+Matrix server name and configured facade node slot on the replacement. Keep
+the archive and any passphrase protected and available to both roles. The
+ordinary `restore` command is not this procedure.
+
+1. **Fence the lost facade first.** Stop it and disable its supervisor or
+   isolate the machine so it cannot restart, reach home, or serve or send
+   Matrix traffic. Remove its public route before assigning that route to the
+   replacement. A grant revocation or a local store lock is not a network
+   fence. Do not bring the old installation back with its old identity.
+2. Configure the replacement with fresh empty store and media roots, the
+   same public client address, and working TLS/link paths. Do not copy the old
+   live store or use its pairing file. If public HTTPS was managed by the
+   old installation, supply explicit manual TLS for local mode; managed TLS
+   needs a new active grant. Run as the service user:
+
+   ```sh
+   COMMUNICO_CONFIG=/srv/communico/facade.toml \
+     ./communico facade restore /backups/facade-cut --fenced
+   ```
+
+   `--fenced` is the operator's confirmation, not an automated test. The
+   command verifies the bundle and writes a durable report and recovery log
+   before starting the facade. The archive is read-only and is not promoted
+   into the writable store. The JSON summary names `reportPath` and the archive
+   digest. After a clean restore, use `./communico start` with the same target
+   config on restart; do not repeat `facade restore` against those roots.
+3. At the fresh facade, POST `{}` to `/v1/facade/initialize` on its private
+   admin socket. When home is ready, run on home as its service user:
+
+   ```sh
+   ./communico home replace "$old_pairing" /backups/facade-cut "$node" \
+     "$new_link_url" "$facade_link_cert_pin" "$expiry_ms" "$new_bundle" --fenced
+   ```
+
+   Use the replacement's reachable HTTPS link URL, the lowercase hex SHA-256
+   of its link certificate's DER SubjectPublicKeyInfo, and an expiry in Unix
+   milliseconds. Use an unused output path matching home's `facade.pairfile`.
+   The command retires the old link grant, creates a fresh pairing, and binds
+   the verified archive to it before writing the protected bundle. On failure
+   it does not restore the old grant. A `cleanupWarning` with a `digest` is a
+   committed binding with scratch cleanup still due, not a request to bind again.
+4. Transfer the new mode-0600 bundle securely to the facade and POST its
+   local path as `{"bundlefile":"/srv/communico/new-pairing.json"}` to
+   `/v1/facade/accept` on the facade admin socket. For either admin request use
+   `curl --unix-socket "$admin_socket" -H 'Content-Type: application/json'`
+   with `--data` and the matching `http://localhost/v1/facade/...` URL. Keep
+   the pairing secret out of logs and remove the files from both roles after
+   enrollment. Completion seals local mode once; home retires the old Matrix
+   signing key at confirmation. Loss of the link after sealing does not
+   switch the facade back to the archive. Users sign in again on the
+   replacement: sessions were issued by the lost facade incarnation and
+   do not become sessions of the replacement. The replacement asks clients
+   to sign in again without discarding their local data (Matrix soft logout).
+
+**Local mode.** An existing eligible archived session can sync, read permitted
+history, and send supported non-membership events. Keep it signed in: a new
+password login creates a device and returns 503 until home is available.
+The archive may predate newer
+memberships and credential changes. The local view cannot prove later actions
+that were absent from the backup. Events are signed on the archived room heads
+with their final IDs, only while the archived home-approved signing key is
+valid. After expiry, reads still work but room sends are unavailable. Current
+rooms in the local view determine the audience for outbound messages, typing,
+presence and public receipts. A lane with uncertain archived sends waits for
+home. New sends use a fresh transaction namespace; they cannot confirm what
+the lost facade already sent. Peers can reject a branch under their newer state.
+Inbound transactions, unproved peer reads, membership changes, archived
+one-time keys, device/cross-signing changes, and push delivery do not run in
+local mode. Clients may have to retry requests or reset sync when the fresh
+replica takes over. Keep client crypto stores and recovery secrets.
+
+**Replay and limits.** Home compares the retained archive's own work and the
+sealed local log with its current state. It keeps exact results it already
+knows and applies eligible missing work through the normal owners, without
+assigning new room event IDs. It does not treat derived or home-owned replicas
+as original writes. A definitive federation result is not sent again; uncertain
+local custody retries the exact transaction and bytes before that destination
+continues. An archived EDU that no longer fits the configured link limit is
+terminal, not silently truncated. The restore report inventories the verified
+cut and pending work. Replay records known/applied outcomes or waiting/refused
+results: unknown work without a provable receipt, unprovable archive evidence,
+authority or destination refusals, and `room-dropped` for rooms home has
+retired. These results do not imply that an operation absent from both copies
+can be recovered. Do not purge either copy to try to force replay.
+
+Known follow-ups from the #204 restore review: performance of archive scans,
+proof and replay; pre-existing issues outside restore; accuracy of some reports
+or self-healing on a subsequent pass; and test coverage/fixture cleanup. They
+are not operator recovery steps.
+
 ## Operator tools
 
 The tools require the server to be running with the same configuration. They

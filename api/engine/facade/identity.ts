@@ -80,7 +80,7 @@ function keyIdFor(node: string, raw: Uint8Array): string {
 
 /** Missing/corrupt existing identity is a failure, not authorization to mint. */
 export async function loadNode(
-  db: Database,
+  db: Pick<Database, 'query'>,
   server: string,
   node: string,
 ): Promise<NodeIdentity> {

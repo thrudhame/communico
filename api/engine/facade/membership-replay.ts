@@ -38,13 +38,7 @@ export function retainedMembershipOf(record: LinkRecord, server: string) {
     oldBinding: text(bound.oldBinding),
   };
   const bytes = text(row.bytes);
-  const raw = JSON.parse(bytes);
-  const material = row.kind === 'retained-lifecycle'
-    ? {
-      kind: row.kind,
-      operation: checkedMembershipOperation(raw as MembershipOperation),
-    } as const
-    : decodeRetainedInvite(row.kind, raw);
+  const material = decodeRetainedMembership(row.kind, bytes);
   const identity = material.kind === 'retained-invite'
     ? {
       id: 'membership-invite:' + material.receipt.operation,
@@ -60,10 +54,34 @@ export function retainedMembershipOf(record: LinkRecord, server: string) {
     domainOf(identity.userId) !== server ||
     restore.id !== identity.id ||
     record.operationId !== RESTORE_OPERATION_PREFIX + identity.id ||
-    restore.digest !== createHash('sha256').update(bytes).digest('hex') ||
-    canonicalJson(raw) !== bytes
+    restore.digest !== createHash('sha256').update(bytes).digest('hex')
   ) throw new LinkError('LINK_BAD_RECORD', 'retained membership differs', 400);
   return { ...material, bytes, claim, userId: identity.userId };
+}
+
+function decodeRetainedMembership(kind: unknown, bytes: string) {
+  try {
+    const raw = JSON.parse(bytes);
+    object(raw);
+    if (canonicalJson(raw) !== bytes) {
+      throw new LinkError(
+        'LINK_BAD_RECORD',
+        'retained membership differs',
+        400,
+      );
+    }
+    return kind === 'retained-lifecycle'
+      ? {
+        kind,
+        operation: checkedMembershipOperation(raw as MembershipOperation),
+      } as const
+      : decodeRetainedInvite(kind, raw);
+  } catch (error) {
+    if (error instanceof LinkError) throw error;
+    // Carrier JSON and embedded native material are both link input. Do not
+    // expose native parser diagnostics that may contain membership content.
+    throw new LinkError('LINK_BAD_RECORD', 'invalid retained membership', 400);
+  }
 }
 
 function decodeRetainedInvite(

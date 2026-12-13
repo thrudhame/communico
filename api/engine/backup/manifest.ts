@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { basename, dirname, join, parse, resolve } from '@std/path';
 import type { BuildInfo } from '#engine/store/build.ts';
-import { syncPath, syncTree } from '#engine/store/files.ts';
+import { openRegularFile, syncPath, syncTree } from '#engine/store/files.ts';
 
 type Kind = 'server' | 'rooms' | 'tenants';
 type Digest = { path: string; size: number; sha256: string };
@@ -475,12 +475,27 @@ export async function sealManifest(
 }
 
 export async function readManifest(root: string): Promise<Manifest> {
+  return (await readVerifiedManifest(root)).manifest;
+}
+
+/** The parse, descriptor and retained copy all refer to the same bytes. */
+export async function readVerifiedManifest(root: string) {
   root = await rootDirectory(root);
-  const stat = await Deno.lstat(join(root, 'manifest.json'));
-  if (!stat.isFile) fail('manifest is not a regular file');
-  const manifest = decodeManifest(
-    JSON.parse(await Deno.readTextFile(join(root, 'manifest.json'))),
-  );
+  const path = 'manifest.json';
+  const { file, stat } = await openRegularFile(join(root, path));
+  let bytes: Uint8Array<ArrayBufferLike>;
+  try {
+    bytes = await file.readFile();
+    if (bytes.length !== stat.size) fail('manifest size changed while reading');
+  } finally {
+    await file.close();
+  }
+  const manifest = decodeManifest(JSON.parse(new TextDecoder().decode(bytes)));
+  const descriptor = {
+    path,
+    size: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  };
   await verifyInventory(root, manifest, true);
-  return manifest;
+  return { manifest, descriptor, bytes };
 }

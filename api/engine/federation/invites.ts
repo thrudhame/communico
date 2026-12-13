@@ -1028,10 +1028,7 @@ async function buildLocalPrejoinLeave(
   );
 }
 
-export async function prejoinDeparture(
-  invite: StoredInvite,
-  deps: Pick<InviteDeps, 'store' | 'server' | 'signer'>,
-): Promise<Pdu | null> {
+export function retainedPrejoinDeparture(invite: StoredInvite): Pdu | null {
   const event = JSON.parse(invite.eventJson) as Pdu;
   if (
     event.content?.membership === 'leave' || event.content?.membership === 'ban'
@@ -1039,6 +1036,15 @@ export async function prejoinDeparture(
   if (invite.localLeaveJson !== null) {
     return JSON.parse(invite.localLeaveJson) as Pdu;
   }
+  return null;
+}
+
+export async function prejoinDeparture(
+  invite: StoredInvite,
+  deps: Pick<InviteDeps, 'store' | 'server' | 'signer'>,
+): Promise<Pdu | null> {
+  const retained = retainedPrejoinDeparture(invite);
+  if (retained !== null) return retained;
   // Existing installations may have a pending intent without a local event.
   // Materialize once under the same revision owner; never synthesize per read.
   return await withProjectionLock(deps.store, async () => {

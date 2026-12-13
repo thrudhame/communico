@@ -357,7 +357,7 @@ export async function clearProfileRows(
 }
 
 export function getPublicProfile(
-  tenant: Tenant,
+  tenant: import('./index.ts').TenantRead,
   localpart: string,
 ): Promise<Profile | null> {
   return tenant.tx(async (tx) => {

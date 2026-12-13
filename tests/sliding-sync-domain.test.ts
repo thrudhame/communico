@@ -173,6 +173,52 @@ suite.test('foreign top-level and enabled-extension positions refuse before comp
   }
 });
 
+suite.test('local sliding admission checks the response position, not the inbox cursor', async function localSlidingAdmission() {
+  const f = await fixture('sliding-domain-local');
+  const domain = crypto.randomUUID();
+  const foreign = formatPosition(String(f.identity.domain), 'saved-inbox');
+  const lease = new Error('local lease reached');
+  const calls: string[] = [];
+  function run(pos: string) {
+    return slidingSync({
+      userId: f.user.user_id,
+      deviceId: f.device.deviceId,
+      generation: f.device.generation,
+      request: slidingSyncRequest(
+        {
+          extensions: { to_device: { enabled: true, since: foreign } },
+        },
+        new URLSearchParams({ pos }),
+        0,
+      ),
+    }, {
+      store: f.app.store,
+      tenant: f.app.tenant,
+      server: f.app.server,
+      wakeServer: f.app.server,
+      domain,
+      begin: function reachLocalLease() {
+        calls.push('begin');
+        return Promise.reject(lease);
+      },
+      capture: function unexpectedCapture() {
+        throw new Error('capture before lease');
+      },
+      publish: function unexpectedPublish() {
+        throw new Error('publish before lease');
+      },
+    });
+  }
+  const rejected = await assertRejects(() => run(foreign), MatrixError);
+  assertEquals(rejected.errcode, 'M_UNKNOWN_POS');
+  assertEquals(calls, []);
+  assertEquals(
+    await assertRejects(() => run(formatPosition(domain, 'local'))),
+    lease,
+  );
+  assertEquals(calls, ['begin']);
+});
+
 suite.test('disabled extensions ignore foreign since and no-pos replacement preserves unacknowledged messages', async () => {
   const f = await fixture('sliding-domain-disabled');
   await f.send(1);

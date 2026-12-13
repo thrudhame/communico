@@ -1,9 +1,9 @@
 // One serve-time erasure policy for user and server principals. The retained
 // publication boundary preserves visibility already acquired before erasure,
 // including shared history and world-readable events, not just event-time joins.
-import type { Room, RoomTx } from '#engine/room/index.ts';
+import type { RoomRead as Room, RoomTx } from '#engine/room/index.ts';
 import type { Pdu } from '#engine/pdu.ts';
-import type { Tenant } from '#engine/tenant/index.ts';
+import type { TenantRead as Tenant } from '#engine/tenant/index.ts';
 import { domainOf } from '#engine/federation/pdu.ts';
 import { erasureFor } from '#engine/tenant/erasure.ts';
 import { redact } from '#engine/eventid.ts';

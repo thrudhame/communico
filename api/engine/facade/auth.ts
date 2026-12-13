@@ -12,6 +12,7 @@ import {
 import { AccountAuthClock } from '#engine/tenant/auth-clock.ts';
 import type { PreparedIngressAuthority } from '#engine/tenant/ingress.ts';
 import { requireSessionAuthority } from '#engine/tenant/session-authority.ts';
+import { localRestoreReplacement } from '#engine/facade/restore-log.ts';
 import { localpartOf } from '#engine/tenant/auth.ts';
 import {
   authorityPublication,
@@ -267,6 +268,7 @@ export class FacadeAuth {
     // Passive replication reads still work before activation. Explicit auth or
     // user-domain intents consume admission; unknown tokens keep their normal401.
     const received = receivedFence(this.server);
+    const sealedReplacement = await localRestoreReplacement(this.server);
     const admission = await this.captureRequestAuthority(received).catch(() =>
       null
     );
@@ -313,7 +315,12 @@ export class FacadeAuth {
         }
         let localpart: string;
         if (intent.kind === 'session') {
-          await requireSessionAuthority(conn, intent.hash, intent.refresh);
+          await requireSessionAuthority(
+            conn,
+            intent.hash,
+            intent.refresh,
+            sealedReplacement,
+          );
           const [session] = await conn.query(
             'SELECT localpart FROM session_authority WHERE hash=? AND refresh=?',
             [intent.hash, intent.refresh ? 1 : 0],

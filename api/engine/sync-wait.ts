@@ -2,7 +2,7 @@
 // relevance. No database transaction or acknowledgment is held while waiting.
 import type { Store } from '#engine/store/index.ts';
 import type { Database } from '#engine/store/db.ts';
-import type { Tenant } from '#engine/tenant/index.ts';
+import type { TenantRead } from '#engine/tenant/index.ts';
 import { onProjected } from '#engine/server/project.ts';
 import { onEventStream } from '#engine/server/stream.ts';
 import { onTenantStream } from '#engine/tenant/streams.ts';
@@ -10,7 +10,7 @@ import { onEphemeral } from '#engine/server/ephemeral.ts';
 import { onTypingChange } from '#engine/typing.ts';
 
 export async function waitForSync<T>(
-  owner: { store: Store; server: Database; tenant: Tenant },
+  owner: { store: Store; server: Pick<Database, 'path'>; tenant: TenantRead },
   options: { timeoutMs: number; signal?: AbortSignal },
   capture: () => Promise<{ relevant: boolean; value: T }>,
 ): Promise<T> {

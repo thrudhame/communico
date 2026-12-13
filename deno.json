@@ -20,6 +20,8 @@
     "rooms": "sh tools/admin.sh rooms",
     "backup": "sh tools/admin.sh backup",
     "restore": "deno run --env --allow-env --allow-read --allow-write --allow-ffi --allow-sys=uid --allow-run=gpg,gpgconf tools/restore.ts",
+    "facade-restore": "deno run --env --allow-env --allow-read --allow-write --allow-ffi --allow-sys=uid,umask,ca,statfs --allow-run=gpg,gpgconf tools/facade-restore.ts",
+    "home-replace": "sh tools/admin.sh home-replace",
     "debug-proxy": "deno run --allow-env --allow-net --allow-write jsr:@thrudhame/http-debug-proxy"
   },
   "imports": {

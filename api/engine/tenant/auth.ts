@@ -279,10 +279,7 @@ export async function confirmAccessToken(
   hash: string,
   onRevocation?: () => void,
 ): Promise<void> {
-  const predecessors = await conn.query(
-    'SELECT token FROM refresh_tokens WHERE access_token=? AND next_token IS NOT NULL',
-    [hash],
-  );
+  const predecessors = await refreshPredecessors(conn, hash);
   if (!predecessors.length) return;
   onRevocation?.();
   for (const row of predecessors) {
@@ -290,6 +287,13 @@ export async function confirmAccessToken(
   }
   await conn.execute(
     'DELETE FROM refresh_tokens WHERE access_token = ? AND next_token IS NOT NULL',
+    [hash],
+  );
+}
+
+function refreshPredecessors(conn: Pick<Conn, 'query'>, hash: string) {
+  return conn.query(
+    'SELECT token FROM refresh_tokens WHERE access_token=? AND next_token IS NOT NULL',
     [hash],
   );
 }
@@ -369,27 +373,67 @@ export async function lookupToken(
       clock.settled = undefined;
       clock.required = false;
       await tx.ingress.check({ kind: 'session', hash, refresh: false, clock });
-      const row = await tx.tokens.byHash(hash) ??
-        await tx.tokens.roamingByHash(hash);
-      if (row === null) return null;
-      if (row.device_id !== null) {
-        const device = await tx.devices.byId(row.device_id, row.localpart);
-        if (device === null || device.generation !== row.generation) {
-          return null;
-        }
-      }
+      const info = await tokenIdentity(
+        tx,
+        tenant.serverName,
+        await tx.tokens.byHash(hash) ?? await tx.tokens.roamingByHash(hash),
+      );
+      if (info === null) return null;
       await tx.refresh.confirmAccess(hash, function requireAuthorityWrite() {
         clock.required = true;
       });
-      return {
-        localpart: row.localpart,
-        user_id: `@${row.localpart}:${tenant.serverName}`,
-        device_id: row.device_id,
-        generation: row.generation,
-        expires_ms: row.expires_ms,
-      };
+      return info;
     })
   );
+}
+
+async function tokenIdentity(
+  tx: import('./index.ts').TenantTx,
+  serverName: string,
+  row: AccessTokenRow | null,
+): Promise<TokenInfo | null> {
+  if (row === null) return null;
+  if (row.device_id !== null) {
+    const device = await tx.devices.byId(row.device_id, row.localpart);
+    if (device === null || device.generation !== row.generation) return null;
+  }
+  return {
+    localpart: row.localpart,
+    user_id: `@${row.localpart}:${serverName}`,
+    device_id: row.device_id,
+    generation: row.generation,
+    expires_ms: row.expires_ms,
+  };
+}
+
+/** Archive credentials never pass through live ingress authority. A refresh
+ * candidate requiring a durable confirmation cannot be accepted by reads alone. */
+export async function lookupArchivedToken(
+  tenant: import('./index.ts').TenantRead,
+  owner: import('#engine/store/inspect.ts').CapturedOwner,
+  token: string,
+): Promise<TokenInfo | null> {
+  const hash = await hashToken(token);
+  const info = await tenant.tx(async function readArchivedToken(tx) {
+    const info = await tokenIdentity(
+      tx,
+      tenant.serverName,
+      await tx.tokens.byHash(hash),
+    );
+    if (
+      info === null || info.expires_ms !== null && info.expires_ms <= Date.now()
+    ) return null;
+    const account = await tx.users.byLocalpart(info.localpart);
+    return account === null || account.deactivated ? null : info;
+  });
+  if (info && (await refreshPredecessors(owner, hash)).length) {
+    throw new MatrixError(
+      503,
+      'M_UNAVAILABLE',
+      'session confirmation unavailable',
+    );
+  }
+  return info;
 }
 
 /** Mint a refresh token paired with an existing access token. */

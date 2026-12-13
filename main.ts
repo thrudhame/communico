@@ -11,6 +11,7 @@ import { startAdmin } from '#root/api/admin/index.ts';
 import { ServerLifetime } from '#root/api/server-lifetime.ts';
 import { startFacade } from '#root/api/facade.ts';
 import { startHomeLinks } from '#engine/facade/home.ts';
+import { boundIngressReaders } from '#engine/backup/home-archive.ts';
 
 const lifetime = new ServerLifetime();
 let fatal = false;
@@ -115,7 +116,21 @@ if (config().server.role === 'facade') {
   const app = await openApp();
   let links: Awaited<ReturnType<typeof startHomeLinks>>;
   try {
-    links = await startHomeLinks(app);
+    links = await startHomeLinks(
+      app,
+      undefined,
+      undefined,
+      config().facade.phase === 'f2'
+        ? function restoreIngress(pairing) {
+          return boundIngressReaders(
+            config().store,
+            app.store,
+            app.tenant.serverName,
+            pairing,
+          );
+        }
+        : undefined,
+    );
     stopRuntime = async () => {
       await links.close();
       await closeApp();

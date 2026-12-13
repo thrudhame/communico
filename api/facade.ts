@@ -10,7 +10,9 @@ import { operationHandler } from './admin/handler.ts';
 import { startAdminHandler } from './admin/socket.ts';
 import type { ServerLifetime } from './server-lifetime.ts';
 import { config, configuredTlsProfile } from '#engine/config.ts';
-import { appPort } from '#engine/config.ts';
+import { appPort, serverName } from '#engine/config.ts';
+import { openLocalView } from '#engine/facade/local-view.ts';
+import { localRestoreSealed } from '#engine/facade/restore-log.ts';
 import { closeApp, openReplicaApp, prepareAppRecovery } from '#engine/app.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
@@ -24,6 +26,86 @@ import { federationPolicy } from '#engine/federation/policy.ts';
 import { requestFailure } from '#engine/request-diagnostics.ts';
 import { managedTlsPolicy } from '#engine/tls/certificates.ts';
 import { type FacadeTlsFixture, startFacadeTls } from './facade-tls.ts';
+
+export function localMatrixRouteAllowed(method: string, path: string) {
+  if (method === 'GET') {
+    // Discovery depends only on running config/code; it does not assert that
+    // a mutable cut is current or admit a new password login.
+    return path === '/.well-known/matrix/server' ||
+      path === '/.well-known/matrix/client' ||
+      path === '/_matrix/federation/v1/version' ||
+      path === '/_matrix/client/versions' ||
+      path === '/_matrix/client/v3/login' ||
+      path === '/_matrix/client/r0/login' ||
+      path === '/_matrix/client/v3/sync' ||
+      path === '/_matrix/client/v3/capabilities' ||
+      path === '/_matrix/client/v3/voip/turnServer' ||
+      /^\/_matrix\/client\/v3\/pushrules(?:\/?|\/global|\/global\/[^/]+\/[^/]+(?:\/(?:enabled|actions))?)$/
+        .test(path) ||
+      /^\/_matrix\/client\/v3\/profile\/[^/]+(?:\/[^/]+)?$/.test(path) ||
+      /^\/_matrix\/client\/v3\/user\/[^/]+\/(?:filter\/[^/]+|(?:rooms\/[^/]+\/)?account_data\/[^/]+)$/
+        .test(path) ||
+      /^\/_matrix\/client\/v3\/rooms\/[^/]+\/event\/[^/]+$/.test(path) ||
+      /^\/_matrix\/client\/v3\/rooms\/[^/]+\/(?:messages|context\/[^/]+)$/.test(
+        path,
+      ) ||
+      /^\/_matrix\/client\/v3\/rooms\/[^/]+\/state\/[^/]+(?:\/[^/]+)?$/
+        .test(path);
+  }
+  if (method === 'POST') {
+    return path ===
+        '/_matrix/client/unstable/org.matrix.simplified_msc3575/sync' ||
+      /^\/_matrix\/client\/v3\/user\/[^/]+\/filter$/.test(path) ||
+      /^\/_matrix\/client\/v3\/rooms\/[^/]+\/receipt\/m\.read\/[^/]+$/
+        .test(path);
+  }
+  return method === 'PUT' &&
+    /^\/_matrix\/client\/v3\/rooms\/[^/]+\/(?:send\/[^/]+\/[^/]+|typing\/[^/]+)$/
+      .test(path);
+}
+
+export function localMatrixRequestAllowed(request: Request) {
+  const method = request.method === 'OPTIONS' && request.headers.has('origin')
+    ? request.headers.get('access-control-request-method')
+    : request.method;
+  return method !== null &&
+    localMatrixRouteAllowed(method, new URL(request.url).pathname);
+}
+
+function localMatrixUnavailable() {
+  return Response.json({
+    errcode: 'M_UNAVAILABLE',
+    error: 'not available during local restore',
+  }, { status: 503 });
+}
+
+/** Own the local handlers, not their HTTP transport. Both listeners keep
+ * their sockets while the replica takes over the same public address. */
+export function localMatrixDrain(
+  sealed: () => Promise<boolean>,
+  handler: Deno.ServeHandler<Deno.NetAddr>,
+) {
+  const active = new Set<Promise<void>>();
+  let closing = false;
+  return {
+    async handle(request: Request, info: Deno.ServeHandlerInfo<Deno.NetAddr>) {
+      if (closing) return localMatrixUnavailable();
+      const done = Promise.withResolvers<void>();
+      active.add(done.promise);
+      try {
+        if (await sealed() || closing) return localMatrixUnavailable();
+        return await handler(request, info);
+      } finally {
+        active.delete(done.promise);
+        done.resolve();
+      }
+    },
+    async drain() {
+      closing = true;
+      await Promise.all(active);
+    },
+  };
+}
 
 export async function startFacade(
   lifetime: ServerLifetime,
@@ -40,6 +122,8 @@ export async function startFacade(
   let link: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
   let managed: Awaited<ReturnType<typeof startFacadeTls>> | undefined;
   let matrixHandler: Deno.ServeHandler<Deno.NetAddr> | undefined;
+  let localView: Awaited<ReturnType<typeof openLocalView>>;
+  let localMatrix: ReturnType<typeof localMatrixDrain> | undefined;
   const servers: Deno.HttpServer[] = [];
   let composed = false;
   let appBound = false;
@@ -47,14 +131,42 @@ export async function startFacade(
   let compositionFailed = false;
   const status = async () => {
     const state = await runtime.status();
-    return { ...state, matrix: composed && state.enrolled };
+    return {
+      ...state,
+      matrix: localView !== undefined || composed && state.enrolled,
+    };
   };
+  async function mountMatrix() {
+    servers.push(Deno.serve({
+      port: appPort(),
+      ...(profile && { hostname: '127.0.0.1' }),
+      signal: lifetime.controller.signal,
+    }, lifetime.wrap('cs', (request, info) => matrixHandler!(request, info))));
+    if (!profile && config().federation.enabled) {
+      const { port, cert, key } = config().federation;
+      servers.push(Deno.serve(
+        {
+          port,
+          cert: await Deno.readTextFile(cert),
+          key: await Deno.readTextFile(key),
+          signal: lifetime.controller.signal,
+        },
+        lifetime.wrap(
+          'federation',
+          (request, info) => matrixHandler!(request, info),
+        ),
+      ));
+    }
+  }
   const compose = (coldStart = false) =>
     composing ??= (async () => {
       if (composed) return;
       const tenant = await runtime.grantedTenant();
       if (!tenant) return;
       if (!appBound) {
+        await localMatrix?.drain();
+        await localView?.close();
+        localView = undefined;
         await openReplicaApp(runtime.store, tenant, {
           rankedDirectoryPage: runtime.rankedDirectoryPage,
           requireReadScope: runtime.requireReadScope,
@@ -80,7 +192,9 @@ export async function startFacade(
         }, coldStart);
       }
       appBound = true;
-      const discovery: MatrixDiscovery = {};
+      const discovery: MatrixDiscovery = {
+        facadePasswordLogin: runtime.passwordLogin,
+      };
       const matrix = await pathfinder({
         roots: ['api/endpoints/matrix/'],
         app: discovery,
@@ -152,26 +266,9 @@ export async function startFacade(
           throw error;
         }
       });
-      servers.push(
-        Deno.serve(
-          {
-            port: appPort(),
-            ...(profile && { hostname: '127.0.0.1' }),
-            signal: lifetime.controller.signal,
-          },
-          lifetime.wrap('cs', handle),
-        ),
-      );
-      if (!profile && config().federation.enabled) {
-        const { port, cert, key } = config().federation;
-        servers.push(
-          Deno.serve({
-            port,
-            cert: await Deno.readTextFile(cert),
-            key: await Deno.readTextFile(key),
-            signal: lifetime.controller.signal,
-          }, lifetime.wrap('federation', handle)),
-        );
+      if (!matrixHandler) {
+        matrixHandler = handle;
+        await mountMatrix();
       }
       composed = true;
       matrixHandler = handle;
@@ -192,6 +289,38 @@ export async function startFacade(
     });
   try {
     await compose(true);
+    if (!matrixHandler) {
+      localView = await openLocalView(
+        config().store,
+        runtime.store,
+        serverName(),
+      );
+      if (localView) {
+        const discovery: typeof localView.app & MatrixDiscovery = localView.app;
+        const matrix = await pathfinder({
+          roots: ['api/endpoints/matrix/'],
+          app: discovery,
+        });
+        // Keep the ordinary facade's protocol negotiation across the cut;
+        // availability during recovery is enforced by the local route gate.
+        discovery.facadeVersions = await facadeVersions(
+          runtime.capabilities,
+          (method, path) => matrix.lookup(method, path).kind === 'match',
+        );
+        localMatrix = localMatrixDrain(
+          function readLocalSeal() {
+            return localRestoreSealed(runtime.server);
+          },
+          function handleLocalMatrix(request, info) {
+            return localMatrixRequestAllowed(request)
+              ? matrix(request, info)
+              : localMatrixUnavailable();
+          },
+        );
+        matrixHandler = localMatrix.handle;
+        await mountMatrix();
+      }
+    }
     if (profile) {
       managed = await startFacadeTls(
         runtime,
@@ -251,6 +380,7 @@ export async function startFacade(
             link!.close(),
             ...servers.map((server) => server.shutdown()),
           ]);
+          await localView?.close();
           await runtime.close();
           if (appBound) await closeApp();
         })();
@@ -262,6 +392,7 @@ export async function startFacade(
       link?.close(),
       ...servers.map((server) => server.shutdown()),
     ]);
+    await localView?.close();
     await runtime.close();
     if (appBound) await closeApp();
     throw error;

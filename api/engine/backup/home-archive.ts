@@ -23,13 +23,17 @@ import {
   restoredReplayEntries,
 } from '#engine/facade/restore-log.ts';
 import { roomSchema } from '#engine/room/schema.ts';
+import { readArchivedRoomBytes } from '#engine/room/restore-work.ts';
 import {
   archivedEduCoverage,
   reconcileEduCoverage,
 } from '#engine/server/restore-edu-coverage.ts';
 import { coversPdu } from '#engine/server/restore-pdu-coverage.ts';
 import { serverSchema } from '#engine/server/schema.ts';
-import { readArchivedToDevice } from '#engine/tenant/restore-work.ts';
+import {
+  archivedDeviceView,
+  readArchivedToDevice,
+} from '#engine/tenant/restore-work.ts';
 import {
   readArchivedMedia,
   type RetainedMedia,
@@ -38,7 +42,11 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { requireAccountExport } from '#engine/facade/domain-control.ts';
 import { signingFence } from '#engine/facade/signing-authority.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
-import { readArchivedMembership } from '#engine/server/restore-work.ts';
+import { splitId } from '#engine/ids.ts';
+import {
+  readArchivedIngress,
+  readArchivedMembership,
+} from '#engine/server/restore-work.ts';
 import { removeOwned } from '#engine/store/files.ts';
 import type { SnapshotFile, Store, StoreConfig } from '#engine/store/index.ts';
 import { type CapturedQuery, inspectSnapshot } from '#engine/store/inspect.ts';
@@ -61,7 +69,7 @@ import {
   auditFacadeArchive,
   readFacadeArchiveBinding,
 } from './facade-archive.ts';
-import { describePayload, type Manifest } from './manifest.ts';
+import type { Manifest } from './manifest.ts';
 import { verifyRestoreBundle } from './restore.ts';
 import { inventoryArchivePrefix } from './work.ts';
 
@@ -75,6 +83,67 @@ const archiveServer: SnapshotFile = {
   id: null,
   path: 'server/data.db',
 };
+
+export function boundIngressReaders(
+  config: StoreConfig,
+  store: Store,
+  server: string,
+  pairing: string,
+): Pick<
+  ConstructorParameters<
+    typeof import('#engine/facade/drain.ts').HomeIngress
+  >[1],
+  'readRetainedIngress' | 'readRetainedDeviceView' | 'readRetainedDeviceRouting'
+> {
+  return {
+    readRetainedIngress(claim, from, txn) {
+      return readBoundArchiveOwner(
+        config,
+        store,
+        pairing,
+        server,
+        claim,
+        archiveServer,
+        function readTransaction(db, grant) {
+          return readArchivedIngress(db, grant, from, txn);
+        },
+      );
+    },
+    async readRetainedDeviceView(claim, users) {
+      const tenant: SnapshotFile = {
+        kind: 'tenants',
+        id: server,
+        path: `tenants/${await keyFor(server)}/data.db`,
+      };
+      return await readBoundArchiveOwner(
+        config,
+        store,
+        pairing,
+        server,
+        claim,
+        tenant,
+        async function readViews(db) {
+          const views = new Map<string, string[] | null>();
+          for (const user of users) {
+            views.set(user, await archivedDeviceView(db, user));
+          }
+          return views;
+        },
+      ) ?? new Map();
+    },
+    readRetainedDeviceRouting(claim, from, raw) {
+      return readBoundIngressRouting(
+        config,
+        store,
+        pairing,
+        server,
+        claim,
+        from,
+        raw,
+      );
+    },
+  };
+}
 
 export async function readBoundEgress(
   config: StoreConfig,
@@ -490,6 +559,63 @@ export async function readBoundArchiveOwner<T>(
   }
 }
 
+/** The binding selects the trusted copy, not a room path from the wire. */
+export async function provesBoundRoomBytes(
+  config: StoreConfig,
+  store: Store,
+  replacement: string,
+  server: string,
+  claim: Omit<ArchiveClaim, 'archive'>,
+  roomId: string,
+  facts: readonly { id: string; bytes: string }[],
+) {
+  const db = await store.server();
+  const archives = await db.query(
+    `SELECT archive FROM facade_restore_bindings WHERE replacement=?1 AND retired=?2 AND old_binding=?3
+     UNION SELECT archive FROM facade_restore_inherited_bindings WHERE replacement=?1 AND retired=?2 AND old_binding=?3`,
+    [replacement, claim.retired, claim.oldBinding],
+  );
+  const owner: SnapshotFile = {
+    kind: 'rooms',
+    id: roomId,
+    path: `rooms/${await keyFor(roomId)}/data.db`,
+  };
+  for (const { archive } of archives) {
+    const proved = await readBoundArchiveOwner(
+      config,
+      store,
+      replacement,
+      server,
+      { ...claim, archive: String(archive) },
+      owner,
+      async function checkExactRoomBytes(owner) {
+        for (const fact of facts) {
+          if (await readArchivedRoomBytes(owner, fact.id) !== fact.bytes) {
+            return false;
+          }
+        }
+        return true;
+      },
+    );
+    if (proved) return true;
+  }
+  return false;
+}
+
+/** A local send requires an archived join of a user on this logical server.
+ * Its archived ancestors can be needed even with no pending room replay. */
+async function localSendRoomIds(db: CapturedQuery, server: string) {
+  const members = await db.query(
+    "SELECT room,user FROM memberships WHERE membership='join'",
+  );
+  return new Set(members.flatMap(({ room, user }) => {
+    const id = String(user);
+    return id.startsWith('@') && splitId(id).server === server
+      ? [String(room)]
+      : [];
+  }));
+}
+
 type InheritedArchives = ReadonlyMap<string, {
   manifest: Manifest;
   files: ReadonlyMap<string, ArchiveFile>;
@@ -544,7 +670,9 @@ export async function bindReplacementArchive(
   pairings: Pairings,
   retired: string,
   replacement: string,
-): Promise<string> {
+): Promise<
+  { digest: string; cleanupWarning?: { path: string; error: unknown } }
+> {
   if (settings.config.server.role !== 'home') {
     throw new Error('replacement archive must be installed at home');
   }
@@ -552,7 +680,7 @@ export async function bindReplacementArchive(
   if (source.manifest.serverName !== settings.config.server.name) {
     throw new Error('replacement archive belongs to another server');
   }
-  const digest = (await describePayload(source.root, 'manifest.json')).sha256;
+  const digest = source.descriptor.sha256;
   const workspace = await Deno.makeTempDir({
     dir: store.directory,
     prefix: '.proof-',
@@ -592,6 +720,15 @@ export async function bindReplacementArchive(
         }
         const owner = snapshot.files.find((file) => file.kind === 'server');
         if (!owner) throw new Error('replacement archive server is missing');
+        const localRooms = await snapshot.read(
+          owner,
+          (db) => localSendRoomIds(db, settings.config.server.name),
+        );
+        for (const file of snapshot.files) {
+          if (file.kind === 'rooms' && localRooms.has(file.id!)) {
+            paths.add('store/' + file.path);
+          }
+        }
         for (
           const { locator } of await snapshot.read(owner, restoredReplayEntries)
         ) {
@@ -646,9 +783,14 @@ export async function bindReplacementArchive(
     };
     await db.tx(async function checkArchiveBinding(conn) {
       await checkUnbound(conn);
-      await pairings.checkArchiveReplacement(conn, binding.grant, replacement);
+      await pairings.checkArchiveReplacement(
+        conn,
+        binding.grant,
+        replacement,
+        true,
+      );
       for (const grant of inheritedGrants.values()) {
-        await pairings.checkArchiveReplacement(conn, grant, replacement);
+        await pairings.checkArchiveReplacement(conn, grant, replacement, true);
       }
     });
     const payloads = new Map(
@@ -679,6 +821,7 @@ export async function bindReplacementArchive(
         conn,
         binding.grant,
         replacement,
+        true,
       );
       for (const file of retained) {
         const [prior] = await conn.query(
@@ -699,6 +842,7 @@ export async function bindReplacementArchive(
           conn,
           grant,
           replacement,
+          true,
         );
         await conn.execute(
           'INSERT INTO facade_restore_inherited_bindings(replacement,archive,retired,old_binding) VALUES(?,?,?,?)',
@@ -714,8 +858,21 @@ export async function bindReplacementArchive(
         coverage,
       );
     });
-    return digest;
-  } finally {
-    await removeOwned(workspace);
+  } catch (error) {
+    try {
+      await removeOwned(workspace);
+    } catch (cleanup) {
+      throw new AggregateError(
+        [error, cleanup],
+        'replacement archive binding and scratch cleanup failed',
+      );
+    }
+    throw error;
   }
+  try {
+    await removeOwned(workspace);
+  } catch (error) {
+    return { digest, cleanupWarning: { path: workspace, error } };
+  }
+  return { digest };
 }

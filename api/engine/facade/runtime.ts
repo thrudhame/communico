@@ -35,6 +35,8 @@ import {
 } from './identity.ts';
 import { Journal } from './journal.ts';
 import { linkHandler } from './link.ts';
+import { restoreLogIdentity } from './restore-log.ts';
+import { startRestoreReplay } from './restore-replay.ts';
 import { admitHomeBackedOriginal, FacadeMediaExports } from './media-copy.ts';
 import { FacadeMediaWants } from './media-wants.ts';
 import { ActivityExchange } from './activity.ts';
@@ -210,6 +212,9 @@ export async function openFacadeRuntime(
     },
   );
   const { binding, server, mediaCache, homeAddresses } = prepared;
+  const restoring = settings.phase === 'f2' &&
+    await restoreLogIdentity(server) !== null;
+  retainedReplay ||= restoring;
   const journal = new Journal(
     server,
     [...LINK_SUPPORTED, ...(retainedReplay ? RETAINED_REPLAY_READERS : [])]
@@ -233,6 +238,35 @@ export async function openFacadeRuntime(
       await pairings(),
       identity.server,
     ).requireReadScope(scope, allowAbsent);
+  const restoreReplay = restoring
+    ? startRestoreReplay(server, {
+      store: storeConfig,
+      directory: store.directory,
+      requireScope: requireReadScope,
+      watchReadiness(publish) {
+        return readiness.onApplied(function wakeRestoreReplay() {
+          void publish().catch(function replayScanFailed(error) {
+            workerFailure({
+              owner: 'facade restore replay',
+              server: identity.server,
+              node: identity.node,
+            }, error);
+          });
+        });
+      },
+      changed() {
+        notices.changed();
+      },
+      blocked(entry, error) {
+        workerFailure({
+          owner: 'facade restore replay',
+          server: identity.server,
+          node: identity.node,
+          scope: entry.id,
+        }, error);
+      },
+    })
+    : undefined;
   const devicePublished = async (user: string, id: number) => {
     const { localpart, server } = splitId(user);
     if (!user.startsWith('@') || !localpart || server !== identity.server) {
@@ -1211,6 +1245,7 @@ export async function openFacadeRuntime(
         incarnation: node.incarnation,
         pairings,
         journal,
+        restoreReplay,
         managedTlsProfile: managedTlsPolicy?.profile,
         managedTls: async () => {
           await openManagedTls();
@@ -1307,6 +1342,7 @@ export async function openFacadeRuntime(
         await toDeviceExports?.close();
         await membershipExports?.close();
         await inbox?.close();
+        await restoreReplay?.close();
         await roamingPublication;
         await deactivation?.close();
         await profileFanout?.close();
