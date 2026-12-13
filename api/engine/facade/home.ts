@@ -158,6 +158,9 @@ export async function startHomeLinks(
   const domains = new DomainOperations(app.store, app.tenant, pairings);
   const devices = new DeviceOperations(app.store, app.tenant, pairings);
   const roaming = new RoamingCuts(app.store, app.tenant, pairings);
+  function wakeRoamingSettlement(streams: readonly Stream[]) {
+    workers.get(streams[0].incarnation)?.wake(streams);
+  }
   const toDevice = new ToDeviceOperations(app.store, app.tenant, pairings);
   const roomReplicas = new RoomReplicas(
     app.store,
@@ -459,7 +462,7 @@ export async function startHomeLinks(
                 },
             )
             : settings.phase === 'f2' && isRoamingStream(stream)
-            ? roaming.apply(journal, stream, id)
+            ? roaming.apply(journal, stream, id, wakeRoamingSettlement)
             : settings.phase === 'f2' && isToDeviceStream(stream)
             ? toDevice.apply(
               journal,

@@ -1034,6 +1034,7 @@ export class RoamingCuts {
     journal: Journal,
     stream: Stream,
     pairing: string,
+    changed?: (streams: readonly Stream[]) => void,
   ): Promise<boolean> {
     const peer = this.node ? 'home' : stream.source;
     const stage = await journal.nextTenantStage(peer, stream);
@@ -1113,6 +1114,7 @@ export class RoamingCuts {
         const accessChanged = authority &&
           (view.sequence === 1 || conn.writes > beforeAuthority);
         let devicesChanged = false;
+        let effect: readonly Stream[] | undefined;
         if (view.state.deviceCut) {
           if (!devicesSelected) {
             throw new LinkError(
@@ -1127,7 +1129,10 @@ export class RoamingCuts {
             view.state.deviceCut,
             previous,
           );
-          if (home) await captureCut(conn, grant, view.localpart, 3);
+          if (home) {
+            const captured = await captureCut(conn, grant, view.localpart, 3);
+            if (captured.inserted) effect = [wireStream(captured.view)];
+          }
         }
         if (accessChanged || devicesChanged) {
           publishAuthorityAtCommit(server, conn);
@@ -1143,6 +1148,7 @@ export class RoamingCuts {
           ],
         );
         return {
+          effect,
           result: {
             kind: 'roaming-cut',
             bootstrap,
@@ -1152,6 +1158,9 @@ export class RoamingCuts {
         };
       },
       {
+        // Settlement is owed once its tenant intent commits, even if the
+        // inbound journal completion must retry from the exact receipt.
+        committed: changed,
         admit: async (conn) => {
           conn.admit(unchanged);
           await this.checkTenant(conn, view);

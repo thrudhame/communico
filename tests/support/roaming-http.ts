@@ -249,6 +249,7 @@ async function compose(
     apply,
     ack,
     transfer,
+    cuts,
     wakes,
     streams: { home: forward, edge: reverse },
     async disconnect() {

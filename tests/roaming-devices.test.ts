@@ -33,7 +33,11 @@ import type { KeyResolver } from '#engine/room/deps.ts';
 import { project } from '#engine/server/project.ts';
 import { registerRoom } from '#engine/server/registry.ts';
 import { nodeId } from './support/roaming-pair.ts';
-import { LinkError, type LinkRecord } from '#engine/facade/protocol.ts';
+import {
+  LinkError,
+  type LinkRecord,
+  type Stream,
+} from '#engine/facade/protocol.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { facadeOperations } from '#root/api/admin/facade.ts';
 import type { Database } from '#engine/store/db.ts';
@@ -66,6 +70,48 @@ Deno.test('roaming v3 stages wake only the changed stream once', async function 
     await f.transfer('home');
     await f.transfer('home');
     assertEquals(f.wakes, []);
+  }, true);
+});
+
+Deno.test('roaming v3 settlement wakes its exact home stream before journal completion', async function inboundSettlementWake() {
+  await withRoamingHttp(async function testInboundSettlementWake(f) {
+    await login(f, 'edge', 'SETTLEMENT');
+    const { hj, pairing } = f.pair;
+    const { home, edge } = f.streams;
+    const received = async () => (await hj.heads(nodeId, 'in', edge)).received;
+    const applied = async () => (await hj.heads(nodeId, 'in', edge)).applied;
+    const before = await applied();
+    assert(
+      await updateDeviceName(f.edge.tenant, 'alice', 'SETTLEMENT', 'edge edit'),
+    );
+    // The incoming edit makes the home sign the matching settlement in the
+    // tenant commit.
+    await f.receive('edge');
+    const wanted = await received();
+    assert(wanted.sequence > before.sequence);
+    const wakes: Stream[][] = [];
+    function changed(streams: readonly Stream[]) {
+      wakes.push([...streams]);
+    }
+    function apply() {
+      return f.cuts.home.apply(hj, edge, pairing, changed);
+    }
+    const finish = hj.finishTenantStage;
+    const refused = new Error('journal completion refused');
+    hj.finishTenantStage = function refuseCompletion() {
+      return Promise.reject(refused);
+    };
+    try {
+      assertEquals(await assertRejects(apply), refused);
+      assertEquals(await applied(), before);
+      assertEquals(wakes.splice(0), [[home]]);
+    } finally {
+      hj.finishTenantStage = finish;
+    }
+    assert(await apply());
+    assertEquals(await applied(), wanted);
+    assertEquals(await apply(), false);
+    assertEquals(wakes, []);
   }, true);
 });
 
