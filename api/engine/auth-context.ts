@@ -9,6 +9,7 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import { lookupToken, type TokenInfo } from '#engine/tenant/auth.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import { roomCompletion } from '#engine/client/completion.ts';
+import { sessionIngress } from '#engine/client/session-ingress.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import { localpartOf } from '#engine/ids.ts';
 
@@ -38,9 +39,10 @@ function accessToken(request: PathfinderRequest): string {
 
 export async function authorizeFull(
   request: PathfinderRequest,
+  context?: Context,
 ): Promise<AuthContext> {
   const token = accessToken(request);
-  const tenant = theApp().tenant;
+  const { tenant } = sessionIngress(context);
   const info = await lookupToken(tenant, token);
   if (info === null) {
     throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'token not recognized');
@@ -76,7 +78,7 @@ export default async function authorizeClient(
 ) {
   const { clientAuthView } = context.app as { clientAuthView?: ClientAuthView };
   const full = clientAuthView === undefined
-    ? await authorizeFull(request)
+    ? await authorizeFull(request, context)
     : undefined;
   const info = full ?? await clientAuthView!.lookup(accessToken(request));
   if (info === null) {

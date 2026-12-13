@@ -24,6 +24,7 @@ import {
   recordOf,
   RETAINED_REPLAY_READERS,
   ROAMING_CAPABILITY,
+  roamingCapability,
   type Stream,
   streamOf,
   supportsRetainedReplay,
@@ -482,8 +483,14 @@ export function linkHandler(options: {
       });
     }
     const journal = options.journal;
-    const roaming = supportsRoaming(journal.supported) &&
-      supportsRoaming(body.supported);
+    const roaming = (version: number) =>
+      supportsRoaming(journal.supported, version) &&
+      supportsRoaming(body.supported, version);
+    const versionFor = (stream: Stream) => roamingCapability(stream)?.version;
+    const allowed = (stream: Stream) => {
+      const version = versionFor(stream);
+      return version === undefined || roaming(version);
+    };
     const checkedStream = (
       raw: unknown,
       source: string,
@@ -497,7 +504,7 @@ export function linkHandler(options: {
           403,
         );
       }
-      if (isRoamingStream(stream) && !roaming) {
+      if (!allowed(stream)) {
         throw new LinkError(
           'LINK_CAPABILITY_MISMATCH',
           'roaming not negotiated',
@@ -505,16 +512,16 @@ export function linkHandler(options: {
       }
       return stream;
     };
-    const recordResponse = (stream: Stream, value: Record<string, unknown>) =>
-      response(
-        isRoamingStream(stream)
-          ? { ...value, required: [...LINK_CAPABILITIES, ROAMING_CAPABILITY] }
-          : value,
+    const recordResponse = (stream: Stream, value: Record<string, unknown>) => {
+      const cap = roamingCapability(stream);
+      return response(
+        cap ? { ...value, required: [...LINK_CAPABILITIES, cap] } : value,
       );
+    };
     // Retention spans enrollment lifetimes; the active wire view does not.
     const activeStreams = async (direction: 'in' | 'out') =>
       (await journal.streams('home', direction)).filter((stream) =>
-        (!isRoamingStream(stream) || roaming) &&
+        allowed(stream) &&
         (direction === 'in'
           ? stream.source === 'home' && stream.incarnation === id
           : stream.source === options.node &&
@@ -557,7 +564,7 @@ export function linkHandler(options: {
           request.signal,
           websocket,
           function visible(stream) {
-            return (!isRoamingStream(stream) || roaming) &&
+            return allowed(stream) &&
               (stream.source === 'home'
                 ? stream.incarnation === id
                 : stream.source === options.node &&
@@ -569,7 +576,7 @@ export function linkHandler(options: {
     }
     if (route === 'hello') {
       options.reconciled?.(id);
-      if (roaming) options.roamingReconciled?.(id);
+      if (roaming(1) || roaming(2)) options.roamingReconciled?.(id);
       await options.restoreReplay?.hello(binding, retainedReplay);
       const outgoing = await readableExports(
         id,
@@ -585,7 +592,7 @@ export function linkHandler(options: {
             options.mediaExports?.() !== undefined) &&
           (entry.type !== MEDIA_WANTS_CAPABILITY.type ||
             options.mediaWants?.() !== undefined) &&
-          (entry.type !== ROAMING_CAPABILITY.type || roaming) &&
+          (entry.type !== ROAMING_CAPABILITY.type || roaming(entry.version)) &&
           (retainedReplay ||
             !isRetainedReplayRecord(entry)) &&
           entry.type !== MANAGED_TLS_CAPABILITY.type

@@ -2,6 +2,7 @@ import type { Conn, Database } from '#engine/store/db.ts';
 
 type Publication = { epoch: number; pending: number };
 const publications = new Map<string, WeakRef<Publication>>();
+const enlisted = new WeakMap<Conn, Set<Publication>>();
 const collected = new FinalizationRegistry<string>(
   function forgetPublication(path) {
     if (!publications.get(path)?.deref()) publications.delete(path);
@@ -26,6 +27,9 @@ export function stableAuthorityEpoch(state: Readonly<Publication>) {
 /** Enlist only writes that change the committed facade authority. */
 export function publishAuthorityAtCommit(server: Database, conn: Conn): void {
   const state = authorityPublication(server);
+  let states = enlisted.get(conn);
+  if (!states) enlisted.set(conn, states = new Set());
+  if (states.has(state)) return;
   conn.admit(Object.assign(function checkAuthorityPublication() {}, {
     permits: [{
       async run<T>(commit: () => Promise<T>): Promise<T> {
@@ -41,4 +45,5 @@ export function publishAuthorityAtCommit(server: Database, conn: Conn): void {
       },
     }],
   }));
+  states.add(state);
 }

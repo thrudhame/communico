@@ -16,6 +16,11 @@ import { deactivateUserRows } from '#engine/tenant/users.ts';
 import type { ErasureCut } from '#engine/room/state.ts';
 import { authUnavailable } from '#engine/tenant/account-auth.ts';
 import {
+  requireIssuedRoamingExpiry,
+  requireRestoredRoamingAccess,
+  roamingAccessByHash,
+} from './roaming-access.ts';
+import {
   legacySignatures,
   type RemoteSignatureCuts,
   retainLegacySignatures,
@@ -276,6 +281,24 @@ export async function assertDeviceOwner(
   ) ownerUnavailable();
 }
 
+/** A replica row may be removed locally, but it cannot emit an owner's
+ * public change. Test the exact row mapping, even when a newer winner exists. */
+export async function ownsDeviceRow(
+  conn: Conn,
+  localpart: string,
+  deviceId: string,
+  generation: number,
+): Promise<boolean> {
+  const identity = await tenantAuthority(conn);
+  if (!identity) return true;
+  const [mapping] = await conn.query(
+    'SELECT f.node,f.incarnation FROM authority_devices d JOIN authority_facts f ON f.id=d.incarnation WHERE d.localpart=? AND d.device_id=? AND d.generation=?',
+    [localpart, deviceId, generation],
+  );
+  return mapping?.node === identity.node &&
+    mapping.incarnation === identity.incarnation;
+}
+
 export async function recordDeviceCreation(
   conn: Conn,
   localpart: string,
@@ -394,17 +417,28 @@ export async function recordSession(
   localpart: string,
   deviceId: string | null,
   accessHash: string | null = null,
+  reusedIncarnation?: string,
 ): Promise<void> {
   const identity = await tenantAuthority(conn);
   if (!identity) return;
   let deviceIncarnation: string | null = null;
   if (deviceId !== null) {
-    await assertDeviceOwner(conn, localpart, deviceId);
+    if (reusedIncarnation === undefined) {
+      await assertDeviceOwner(conn, localpart, deviceId);
+    }
     const [mapping] = await conn.query(
       'SELECT incarnation FROM authority_devices WHERE localpart=? AND device_id=?',
       [localpart, deviceId],
     );
     if (!mapping) ownerUnavailable();
+    if (
+      reusedIncarnation !== undefined &&
+      (mapping.incarnation !== reusedIncarnation ||
+        (await registryDevice(conn, localpart, deviceId))?.id !==
+          reusedIncarnation)
+    ) {
+      ownerUnavailable();
+    }
     deviceIncarnation = String(mapping.incarnation);
   }
   const [access] = accessHash === null
@@ -601,9 +635,12 @@ export async function requireSessionAuthority(
   ) {
     invalid(true);
   }
+  await requireRestoredRoamingAccess(conn, hash, refresh);
   const session = await retainedSessionAuthority(conn, hash, refresh);
+  if (session && !refresh && await roamingAccessByHash(conn, hash)) return;
   // Unknown digests retain the normal lookup's null/401.
   assertSessionAuthorityOwner(identity, session);
+  if (session && !refresh) await requireIssuedRoamingExpiry(conn, hash);
 }
 
 export async function captureSessionAuthority(
@@ -836,6 +873,7 @@ export async function installSessionAuthority(
   view: { facts: AuthorityFact[]; sessions: SessionFact[] },
   erasureCuts?: Record<string, ErasureCut>,
   retiredEdgeIncarnations: readonly string[] = [],
+  reuseLocalDevice = false,
 ): Promise<void> {
   const identity = await tenantAuthority(conn);
   if (!identity) ownerUnavailable();
@@ -912,10 +950,14 @@ export async function installSessionAuthority(
       const device = facts.get(session.deviceIncarnation!);
       if (!device) collision();
       const fact = JSON.parse(device) as AuthorityFact;
+      const issuerOwned = fact.node === session.node &&
+        fact.incarnation === session.incarnation;
+      const receiverOwned = reuseLocalDevice && !session.refresh &&
+        fact.node === identity.node &&
+        fact.incarnation === identity.incarnation;
       if (
         fact.kind !== 'device' ||
-        fact.node !== session.node ||
-        fact.incarnation !== session.incarnation ||
+        (!issuerOwned && !receiverOwned) ||
         fact.deviceId !== session.deviceId
       ) collision();
     }
@@ -1059,7 +1101,9 @@ export async function installSessionAuthority(
     ) {
       const hash = String(row.token);
       try {
-        await requireSessionAuthority(conn, hash, table === 'refresh_tokens');
+        // Only definitive revocation removes rows here. A restored roaming
+        // session that is withheld, but not revoked, must remain recoverable.
+        await retainedSessionAuthority(conn, hash, table === 'refresh_tokens');
       } catch (error) {
         if (!(error instanceof MatrixError) || error.status !== 401) {
           throw error;

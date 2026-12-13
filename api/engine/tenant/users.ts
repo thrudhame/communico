@@ -11,6 +11,7 @@ import type { Conn } from '#engine/store/db.ts';
 import { nextCounter } from '#engine/tenant/accountdata.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
+  finishAccessPublication,
   hashToken,
   REFRESH_LIFETIME_MS,
   revokeDeviceTokens,
@@ -337,6 +338,7 @@ export async function loginUser(
     deviceId: string;
     displayName?: string;
     refresh: boolean;
+    signal?: AbortSignal;
   },
 ): Promise<
   { accessToken: string; refreshToken?: string; expiresInMs?: number }
@@ -347,7 +349,7 @@ export async function loginUser(
   const refreshHash = refreshToken === undefined
     ? null
     : await hashToken(refreshToken);
-  return await tenant.tx(async (tx) => {
+  const { response, publication } = await tenant.tx(async (tx) => {
     // A durable remove-wins tombstone is already a complete refusal. A newer
     // authentication snapshot cannot restore it, so a stale captured cut must
     // not mask that terminal result as temporary unavailability. Deactivation
@@ -360,19 +362,26 @@ export async function loginUser(
     if (phc === null || !verifyPassword(phc, params.password)) {
       throw new MatrixError(403, 'M_FORBIDDEN', 'invalid username or password');
     }
-    await tx.devices.upsert(
-      params.deviceId,
+    const reusedIncarnation = await tx.roaming.reuseDevice(
       params.localpart,
-      await tx.devices.byId(params.deviceId, params.localpart) === null
-        ? params.displayName ?? null
-        : null,
+      params.deviceId,
     );
+    if (!reusedIncarnation) {
+      await tx.devices.upsert(
+        params.deviceId,
+        params.localpart,
+        await tx.devices.byId(params.deviceId, params.localpart) === null
+          ? params.displayName ?? null
+          : null,
+      );
+    }
     await revokeDeviceTokens(tx, params.deviceId, params.localpart);
     await tx.tokens.insert(
       accessHash,
       params.localpart,
       params.deviceId,
       params.refresh ? Date.now() + REFRESH_LIFETIME_MS : null,
+      reusedIncarnation ?? undefined,
     );
     if (refreshHash !== null) {
       await tx.refresh.insert(
@@ -383,11 +392,23 @@ export async function loginUser(
       );
     }
     return {
-      accessToken,
-      refreshToken,
-      expiresInMs: params.refresh ? REFRESH_LIFETIME_MS : undefined,
+      publication: await tx.roaming.stage(params.localpart),
+      response: {
+        accessToken,
+        refreshToken,
+        expiresInMs: params.refresh ? REFRESH_LIFETIME_MS : undefined,
+      },
     };
   });
+  if (publication) {
+    await finishAccessPublication(
+      tenant,
+      accessHash,
+      publication,
+      params.signal,
+    );
+  }
+  return response;
 }
 
 /** The user's profile fields; null = no such user. Keys omitted when unset. */

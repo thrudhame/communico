@@ -1,18 +1,18 @@
-import { theApp } from '#engine/app.ts';
+import type { SessionIngress } from './session-ingress.ts';
 import { deactivateUser } from '#engine/tenant/users.ts';
 import { captureErasureCuts } from '#engine/tenant/erasure.ts';
 import type { UiaAuthorization } from '#engine/tenant/uia.ts';
 
 export async function deactivateAccount(
+  { tenant, store }: SessionIngress,
   localpart: string,
   erase: boolean,
   authorization?: UiaAuthorization,
 ): Promise<void> {
-  const app = theApp();
   await deactivateUser(
-    app.tenant,
+    tenant,
     localpart,
-    erase ? await captureErasureCuts(app.store) : undefined,
+    erase ? await captureErasureCuts(store) : undefined,
     authorization,
   );
 }

@@ -135,6 +135,9 @@ export const tableContracts = {
       // publication hints. counters also retains the legacy projection cut.
       'facade_link_applications',
       'roaming_link_cuts',
+      'roaming_access_cuts',
+      'roaming_access_marks',
+      'roaming_access_tokens',
       'key_bootstrap_publications',
       'device_creation_history',
       'device_stream_publications',

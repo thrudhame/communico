@@ -13,9 +13,21 @@ import {
   LinkError,
   type LinkRecord,
   type LiveActivity,
+  roamingCapability,
   type Stream,
   streamKey as key,
 } from './protocol.ts';
+
+function acceptsStream(hello: Hello, stream: Stream): boolean {
+  switch (roamingCapability(stream)?.version) {
+    case 1:
+      return !!hello.roaming;
+    case 2:
+      return !!hello.roamingAccess;
+    default:
+      return true;
+  }
+}
 
 type Peer =
   & Pick<
@@ -142,7 +154,7 @@ export class JournalReconciler {
     // A source disappearing on an unchanged incarnation is data loss, not an
     // empty stream to forget or silently replace with a new source identity.
     for (const held of incoming) {
-      if (isRoamingStream(held) && !hello.roaming) continue;
+      if (!acceptsStream(hello, held)) continue;
       if (!remoteOut.has(key(held))) {
         this.options.failed(
           new LinkError('LINK_DIVERGED', 'facade source stream disappeared'),
@@ -151,7 +163,7 @@ export class JournalReconciler {
       }
     }
     for (const stream of outgoing) {
-      if (isRoamingStream(stream) && !hello.roaming) continue;
+      if (!acceptsStream(hello, stream)) continue;
       this.start('out', stream, signal);
     }
     for (const stream of hello.outgoing) {
@@ -178,7 +190,7 @@ export class JournalReconciler {
             // A wake received during an admitted pass is retained. Its next pass
             // obtains fresh cuts, never the hello preceding the previous ACK.
             const current = await this.hello(signal);
-            if (isRoamingStream(stream) && !current.roaming) continue;
+            if (!acceptsStream(current, stream)) continue;
             if (direction === 'out') await this.push(stream, current, signal);
             else {
               const source = current.outgoing.find((entry) =>
@@ -527,7 +539,8 @@ export function startHomeLinkWorker(
       try {
         const hello = await reconciler.reconcile(signal, streams);
         if (
-          hello.roaming && options.publishRoaming && !publishing &&
+          (hello.roaming || hello.roamingAccess) && options.publishRoaming &&
+          !publishing &&
           !signal.aborted
         ) {
           publishing = options.publishRoaming(wake).catch((error) => {

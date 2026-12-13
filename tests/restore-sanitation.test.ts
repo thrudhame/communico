@@ -187,6 +187,7 @@ Deno.test('restore sanitation: purge consuming pools and old delivery authority,
         );
         const result = await candidate.tx(file, sanitizeRestoredTenant);
         assertEquals(result, {
+          roamingAccess: { disposition: 'withheld', heldDigests: 0 },
           oneTimeKeys: 1,
           fallbackKeys: 1,
           poolDevices: 1,
@@ -309,6 +310,7 @@ Deno.test('restore sanitation: consuming pools are fully purged across keyset ba
           assertEquals(await conn.query('SELECT * FROM one_time_keys'), []);
           assertEquals(await conn.query('SELECT * FROM fallback_keys'), []);
           assertEquals(await sanitizeRestoredTenant(conn), {
+            roamingAccess: { disposition: 'withheld', heldDigests: 0 },
             oneTimeKeys: 0,
             fallbackKeys: 0,
             poolDevices: 0,
