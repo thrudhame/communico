@@ -94,6 +94,7 @@ type Entry = {
   receipt: Receipt | null;
   revocation: Revocation | null;
   retiredAt: number | null;
+  retirementKind: 'ordinary' | 'seal' | null;
   restoreRetirementPending: boolean;
   revision: number;
 };
@@ -337,6 +338,10 @@ function entryFromRow(row: Record<string, unknown>): Entry {
     receipt: parsed<Receipt>(row.receipt_json),
     revocation: parsed<Revocation>(row.revocation_json),
     retiredAt: row.retired_ms == null ? null : integer(Number(row.retired_ms)),
+    retirementKind: row.retirement_kind === 'ordinary' ||
+        row.retirement_kind === 'seal'
+      ? row.retirement_kind
+      : null,
     restoreRetirementPending: Number(row.restore_retirement_pending) === 1,
   };
 }
@@ -865,12 +870,13 @@ export class Pairings {
     const prior = await entry(conn, retired);
     if (
       !prior.grant || hash(prior.grant) !== fingerprint ||
-      prior.retiredAt === null
+      prior.retiredAt === null || prior.retirementKind === null
     ) refused('retained grant differs');
     await this.checkArchiveReplacement(conn, prior.grant, replacement);
     return {
       ...prior.grant.body.transcript.body.key,
       retiredAt: prior.retiredAt,
+      retirementKind: prior.retirementKind,
     };
   }
 
@@ -911,7 +917,7 @@ export class Pairings {
           ) {
             await nextRevision(conn);
             await conn.execute(
-              'UPDATE facade_pairings SET retired_ms=?,restore_retirement_pending=0 WHERE id=?',
+              "UPDATE facade_pairings SET retired_ms=?,retirement_kind='ordinary',restore_retirement_pending=0 WHERE id=?",
               [retireAt, id],
             );
           }
@@ -925,8 +931,14 @@ export class Pairings {
         fenceTlsTransfers(this.db, id);
         const revision = await nextRevision(conn);
         await conn.execute(
-          "UPDATE facade_pairings SET state='revoked',revision=?,retired_ms=?,restore_retirement_pending=? WHERE id=?",
-          [revision, retireAt, retireAt === null ? 1 : 0, id],
+          "UPDATE facade_pairings SET state='revoked',revision=?,retired_ms=?,retirement_kind=?,restore_retirement_pending=? WHERE id=?",
+          [
+            revision,
+            retireAt,
+            retireAt === null ? null : 'ordinary',
+            retireAt === null ? 1 : 0,
+            id,
+          ],
         );
         return { ...current, revision };
       },
@@ -1148,10 +1160,14 @@ async function retireAtRestoreSeal(
   );
   if (!binding) refused('restore seal requires the bound archive');
   const prior = await entry(conn, String(binding.retired));
+  const alreadyRetired = prior.retirementKind === 'ordinary' &&
+    prior.retiredAt !== null && !prior.restoreRetirementPending;
+  const retiresAtSeal = prior.restoreRetirementPending &&
+    prior.retiredAt === null && prior.retirementKind === null;
   if (
     prior.side !== 'home' || prior.state !== 'revoked' || !prior.revocation ||
     !prior.grant || !prior.receipt || hash(prior.grant) !== seal.oldBinding ||
-    !prior.restoreRetirementPending || prior.retiredAt !== null ||
+    (!alreadyRetired && !retiresAtSeal) ||
     prior.node !== fresh.node ||
     prior.context.server !== fresh.context.server ||
     !fresh.grant ||
@@ -1164,9 +1180,10 @@ async function retireAtRestoreSeal(
     fresh.revision <= prior.revision
   ) refused('restore seal retirement differs');
   await captureSealedLocalCustody(conn, fresh.id, prior.id, seal.manifest);
+  if (alreadyRetired) return;
   await nextRevision(conn);
   await conn.execute(
-    'UPDATE facade_pairings SET retired_ms=?,restore_retirement_pending=0 WHERE id=?',
+    "UPDATE facade_pairings SET retired_ms=?,retirement_kind='seal',restore_retirement_pending=0 WHERE id=?",
     [
       integer(now),
       prior.id,
@@ -1252,4 +1269,10 @@ export async function homePublicKeys(
 export const RESTORE_KEY_RETIREMENT_SQL = `
 ALTER TABLE facade_pairings ADD COLUMN restore_retirement_pending INTEGER NOT NULL DEFAULT 0
   CHECK(restore_retirement_pending IN (0,1));
+`;
+
+export const KEY_RETIREMENT_KIND_SQL = `
+ALTER TABLE facade_pairings ADD COLUMN retirement_kind TEXT
+  CHECK(retirement_kind IS NULL OR (retirement_kind IN ('ordinary','seal') AND retired_ms IS NOT NULL));
+UPDATE facade_pairings SET retirement_kind='ordinary' WHERE retired_ms IS NOT NULL;
 `;

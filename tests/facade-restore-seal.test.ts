@@ -7,6 +7,9 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import { initializeNode } from '#engine/facade/identity.ts';
 import { homePublicKeys, Pairings } from '#engine/facade/pairing.ts';
 import { describePayload } from '#engine/backup/manifest.ts';
+import { createBackup } from '#engine/backup/bundle.ts';
+import { restoreBackup } from '#engine/backup/restore.ts';
+import { loadedConfig } from '#engine/config.ts';
 import { exportAccountAuth } from '#engine/facade/accounts.ts';
 import { homeVerificationKeys } from '#engine/facade/control.ts';
 import { HomeEgress } from '#engine/facade/home-egress.ts';
@@ -450,7 +453,15 @@ Deno.test('restore custody: only the exact application ACK completes the frozen 
   }
 });
 
-Deno.test('restore seal: enrollment completion contains the exact local manifest after restart', async function completionSeal() {
+Deno.test('restore seal: enrollment completion contains the exact local manifest after restart', async function sealRetiresKey() {
+  await completionSeal(null);
+});
+
+Deno.test('restore seal: an ordinary retirement survives confirmation and refuses sealed room replay', async function previouslyRetiredKey() {
+  await completionSeal(12);
+});
+
+async function completionSeal(priorCut: number | null) {
   const root = await Deno.makeTempDir({ prefix: 'seal-' });
   const tls = await facadeTls();
   const { homePin, facadePin: edgePin } = tls;
@@ -539,7 +550,9 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       };
     };
     const { key, oldBinding, oldGrant, oldSigner } = await enrollOld();
-    const revocation = await hp.revokeForRestore(old.id);
+    const revocation = priorCut === null
+      ? await hp.revokeForRestore(old.id)
+      : await hp.revoke(old.id, priorCut);
     const bundle = await hp.create({
       ...input,
       required: [...input.required, RESTORE_SEAL_CAPABILITY],
@@ -580,12 +593,12 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       edge.directory,
       roomFile,
     );
-    const localMessage = function localMessage(body: string) {
+    const localMessage = function localMessage(body: string, ts = 12) {
       return {
         type: 'm.room.message',
         sender: userId,
         content: { msgtype: 'm.text', body },
-        origin_server_ts: 12,
+        origin_server_ts: ts,
       };
     };
     const parent = await room.tx(function buildParent(tx) {
@@ -599,7 +612,7 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       ordinal: 1,
     }]);
     const child = await folded.room.tx(function buildChild(tx) {
-      return buildInTx(tx, roomId, localMessage('child'), oldSigner);
+      return buildInTx(tx, roomId, localMessage('child', 13), oldSigner);
     });
     assertEquals(child.prev_events, [parent.event_id]);
     const nonmember = await room.tx(function buildNonmember(tx) {
@@ -671,7 +684,7 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
         publicKey: tenant.publicB64,
       })).keys.find((entry) => entry.keyId === key)?.retiredAt;
     };
-    assertEquals(await retiredKey(), null);
+    assertEquals(await retiredKey(), priorCut);
     // Delivery can resume after the state change was committed but the signed
     // receipt was not. Its retry must reuse that receipt and not retire the key.
     const revocations = await home.server();
@@ -682,7 +695,7 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     for (const _delivery of [1, 2]) {
       await enrollLink(hp, old.id, tls.home);
       assertEquals((await oldIdentity.pairing.status())[0].state, 'revoked');
-      assertEquals(await retiredKey(), null);
+      assertEquals(await retiredKey(), priorCut);
       const [saved] = await revocations.query(
         'SELECT revocation_json FROM facade_pairings WHERE id=?',
         [old.id],
@@ -690,7 +703,7 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       assertEquals(JSON.parse(String(saved.revocation_json)), revocation);
     }
     await hp.revoke(old.id, 8);
-    assertEquals(await retiredKey(), null);
+    assertEquals(await retiredKey(), priorCut);
     const localDb = await edge.server();
     await localDb.tx(async function addReceipt(conn) {
       await writeArchivePrefix(conn, identity, []);
@@ -785,7 +798,7 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
           : { family: entry.family, id, digest };
       }),
     );
-    assertEquals(await retiredKey(), null);
+    assertEquals(await retiredKey(), priorCut);
     await edge.close();
     edge = await openStore(settings('edge'), { schemas });
     assertEquals(
@@ -833,10 +846,59 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       Error,
       'restore seal differs from its manifest',
     );
-    assertEquals(await retiredKey(), null);
-    await hp.confirm(bundle.id, retried, 9);
-    assertEquals(await retiredKey(), 9);
+    assertEquals(await retiredKey(), priorCut);
+    const confirmation = priorCut === null ? 9 : 14;
+    await hp.confirm(bundle.id, retried, confirmation);
+    assertEquals(await retiredKey(), priorCut ?? confirmation);
+    assertEquals(
+      (await hp.connection(bundle.id))?.state,
+      'paired',
+    );
     const homeDb = await home.server();
+    const loaded = loadedConfig();
+    const media = join(root, 'home-media');
+    await Deno.mkdir(media);
+    const backup = join(root, 'home-backup');
+    const sourceConfig = {
+      ...loaded.config,
+      server: { ...loaded.config.server, name: server },
+      store: { ...loaded.config.store, ...settings('home') },
+      media: { ...loaded.config.media, root: media },
+      federation: { ...loaded.config.federation, enabled: false },
+      backup: { ...loaded.config.backup, encrypt: false },
+    };
+    await createBackup(home, backup, {
+      ...loaded,
+      config: sourceConfig,
+      configPath: null,
+    });
+    const restoredConfig = {
+      ...sourceConfig,
+      store: { ...sourceConfig.store, ...settings('restored-home') },
+      media: { ...sourceConfig.media, root: join(root, 'restored-media') },
+    };
+    await restoreBackup(backup, {}, {
+      ...loaded,
+      config: restoredConfig,
+      configPath: null,
+    });
+    const restored = await openStore(restoredConfig.store, { schemas });
+    try {
+      const db = await restored.server();
+      const pairings = new Pairings(
+        db,
+        tenant.signer(),
+        tenant.publicB64,
+        homePin,
+      );
+      const key = await db.tx(function readRestoredRetirement(conn) {
+        return pairings.retiredReplayKey(conn, old.id, oldBinding, bundle.id);
+      });
+      assertEquals(key.retirementKind, priorCut === null ? 'seal' : 'ordinary');
+      assertEquals(key.retiredAt, priorCut ?? confirmation);
+    } finally {
+      await restored.close();
+    }
     const cut = await readCustodyCut(homeDb, bundle.id);
     assert(cut);
     const held = [uncertain.destination, localOnly.destination];
@@ -1162,12 +1224,22 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       await inRoom.receive(slot, records);
       assert(await receiver.apply(inRoom, roomStream, bundle.id));
       const applied = await inRoom.result(slot, 'in', roomStream, candidate);
-      assertEquals((applied?.result as ReplayResult)?.disposition, 'applied');
+      const refused = priorCut !== null;
+      assertEquals(
+        (applied?.result as ReplayResult)?.disposition,
+        refused ? 'refused' : 'applied',
+      );
+      if (refused) {
+        assertEquals(applied?.result, {
+          disposition: 'refused',
+          receipt: { roomId, reason: 'key retired before local mode' },
+        });
+      }
       await inRoom.receive(slot, records);
       assertEquals(await receiver.apply(inRoom, roomStream, bundle.id), false);
       assertEquals(
         (await room.tx((tx) => tx.events.getStatus(pdu.event_id!)))?.standing,
-        'accepted',
+        refused ? undefined : 'accepted',
       );
       after = candidate.sequence;
       await edgeDb.tx(function acceptFixtureResult(conn) {
@@ -1177,16 +1249,24 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
           applied!.result as ReplayResult,
         );
       });
+      if (refused) {
+        const saved = (await restoredReplayEntries(edgeDb)).find(
+          function exactRefusal(entry) {
+            return entry.id === localEvents[index].id;
+          },
+        );
+        assertEquals(saved?.result, applied?.result);
+      }
       await replay.hello(await fresh.captureReplicaBinding(), true);
     }
     const published = await (await home.room(roomId)).query(
       "SELECT event FROM changes WHERE kind='event' AND event IN (?,?) ORDER BY pos",
       [parent.event_id!, child.event_id!],
     );
-    assertEquals(published.map(({ event }) => event), [
-      parent.event_id!,
-      child.event_id!,
-    ]);
+    assertEquals(
+      published.map(({ event }) => event),
+      priorCut === null ? [parent.event_id!, child.event_id!] : [],
+    );
     assertEquals(
       await room.tx((tx) => tx.events.getStatus(nonmember.event_id!)),
       null,
@@ -1199,8 +1279,8 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       tenant.publicB64,
       homePin,
     );
-    await hp.confirm(bundle.id, first, 10);
-    assertEquals(await retiredKey(), 9);
+    await hp.confirm(bundle.id, first, confirmation + 1);
+    assertEquals(await retiredKey(), priorCut ?? confirmation);
     const changed = {
       ...first.body,
       seal: {
@@ -1220,7 +1300,7 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
       Error,
       'enrollment transcript collision',
     );
-    assertEquals(await retiredKey(), 9);
+    assertEquals(await retiredKey(), priorCut ?? confirmation);
   } finally {
     await oldTransport?.close();
     await oldStore.close();
@@ -1229,4 +1309,4 @@ Deno.test('restore seal: enrollment completion contains the exact local manifest
     await Deno.remove(root, { recursive: true });
     await tls.close();
   }
-});
+}

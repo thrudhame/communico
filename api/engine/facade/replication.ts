@@ -596,6 +596,13 @@ export class RoomReplicas {
                 manifest.oldBinding,
                 pairing,
               );
+              if (manifest.local && retired.retirementKind === 'ordinary') {
+                throw new LinkError(
+                  'LINK_BAD_RECORD',
+                  'key retired before local mode',
+                  400,
+                );
+              }
               return {
                 retired,
                 seal: await pairings.confirmedRestoreSeal(conn, pairing),
