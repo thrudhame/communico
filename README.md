@@ -724,10 +724,11 @@ same layered configuration as the server:
 # Equivalent: deno task backup -- /srv/backups/communico-2026-11-14
 ```
 
-Backup requires a running home server, not an independently enrolled facade.
-The CLI uses only its private admin socket,
-never opens live databases, and resolves relative destinations in the caller's
-working directory. The destination's parent must exist; the destination must
+Backup works on a running home server or enrolled facade through its private
+admin socket. A facade that is unenrolled or still serving in local restore mode
+cannot be backed up until it enrolls. The CLI never opens live databases and
+resolves relative destinations in the caller's working directory. The
+destination's parent must exist; the destination must
 not exist or overlap live data. The response is JSON with the published path,
 backup ID, measured storage-admission pause in milliseconds and encryption mode.
 Writes pause for the consistent whole-store cut, then resume while the bundle is

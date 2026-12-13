@@ -3,10 +3,12 @@ import { adminSocket } from '#engine/config.ts';
 import { facadeAuthRequest } from '#engine/facade/auth.ts';
 import { openFacadeRuntime } from '#engine/facade/runtime.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
+import { backupOperations } from './admin/backup.ts';
 import { facadeOperations } from './admin/facade.ts';
 import { tlsOperations } from './admin/facade-tls.ts';
 import { reportOperations } from './admin/reports.ts';
 import { operationHandler } from './admin/handler.ts';
+import { AdminError } from './admin/protocol.ts';
 import { startAdminHandler } from './admin/socket.ts';
 import type { ServerLifetime } from './server-lifetime.ts';
 import { config, configuredTlsProfile } from '#engine/config.ts';
@@ -105,6 +107,18 @@ export function localMatrixDrain(
       await Promise.all(active);
     },
   };
+}
+
+export async function requireFacadeBackupReady(
+  runtime: Pick<Awaited<ReturnType<typeof openFacadeRuntime>>, 'grantedTenant'>,
+): Promise<void> {
+  if (await runtime.grantedTenant() === null) {
+    throw new AdminError(
+      'UNAVAILABLE',
+      'facade backup requires active enrollment',
+      503,
+    );
+  }
 }
 
 export async function startFacade(
@@ -351,6 +365,12 @@ export async function startFacade(
           managed?.resume,
         ),
         ...reportOperations({ server: runtime.server }),
+        ...backupOperations(
+          { store: runtime.store },
+          function checkEnrollment() {
+            return requireFacadeBackupReady(runtime);
+          },
+        ),
         ...facadeOperations({
           role: 'facade',
           pairings: runtime.pairings,
