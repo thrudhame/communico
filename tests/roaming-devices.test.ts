@@ -54,6 +54,21 @@ async function login(f: RoamingHttp, side: typeof sides[number], id: string) {
   return result.body.access_token;
 }
 
+Deno.test('roaming v3 stages wake only the changed stream once', async function scopedRoamingWake() {
+  await withRoamingHttp(async function testScopedRoamingWake(f) {
+    const id = 'WAKE';
+    await login(f, 'home', id);
+    // Login commits its cut; waiting for the peer is not a second change.
+    const homeWake = { side: 'home' as const, streams: [f.streams.home] };
+    assertEquals(f.wakes.splice(0), [homeWake]);
+    assert(await updateDeviceName(f.home.tenant, 'alice', id, 'rename'));
+    assertEquals(f.wakes.splice(0), [homeWake]);
+    await f.transfer('home');
+    await f.transfer('home');
+    assertEquals(f.wakes, []);
+  }, true);
+});
+
 Deno.test('roaming device edit publishes authority at native commit', async function deviceAuthorityCommit() {
   await withRoamingHttp(async function testDeviceAuthority(f) {
     const id = 'EPOCH';

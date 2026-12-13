@@ -101,6 +101,7 @@ async function compose(
     home: { count: 0, next: Promise.withResolvers<void>() },
     edge: { count: 0, next: Promise.withResolvers<void>() },
   };
+  const wakes: { side: Side; streams?: readonly typeof forward[] }[] = [];
   await client.hello();
 
   const receive = async (side: Side) => {
@@ -187,7 +188,9 @@ async function compose(
           : connection.signal.aborted
           ? 'disconnected'
           : 'connected',
-      wake: () => {},
+      wake: function traceRoamingWake(streams?: readonly typeof forward[]) {
+        wakes.push({ side, streams });
+      },
       peerReceiptHead: async (stream, received) => {
         const source = other(side);
         await cuts[source].publish(f.pairing);
@@ -246,6 +249,8 @@ async function compose(
     apply,
     ack,
     transfer,
+    wakes,
+    streams: { home: forward, edge: reverse },
     async disconnect() {
       await f.cut();
       connection.abort();

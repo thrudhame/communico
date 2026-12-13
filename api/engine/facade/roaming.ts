@@ -68,6 +68,7 @@ import {
   roamingCapability,
   roamingStream,
   type Stream,
+  streamKey,
   text,
 } from './protocol.ts';
 import {
@@ -621,7 +622,7 @@ export class RoamingCuts {
     journal: Journal;
     readiness: ReplicaReadiness;
     status(): 'connected' | 'disconnected' | 'fenced';
-    wake(): void;
+    wake(streams: readonly Stream[]): void;
     peerReceiptHead?(stream: Stream, received: Cut): Promise<Cut>;
   }): RoamingAccessAuthority {
     const access = this.access;
@@ -699,7 +700,7 @@ export class RoamingCuts {
             throw unavailable();
           }
           if (wanted.sequence < heads.received.sequence) throw unavailable();
-          if (heads.applied.sequence < wanted.sequence) links.wake();
+          if (heads.applied.sequence < wanted.sequence) links.wake([stream]);
           await this.applied(
             links.journal,
             peer,
@@ -728,12 +729,12 @@ export class RoamingCuts {
         // The grant is prepared once, but a retry owns a fresh native attempt.
         const attempts = new WeakMap<Conn, {
           checked: Set<string>;
-          inserted: boolean;
+          streams: Map<string, Stream>;
         }>();
         function attempt(conn: Conn) {
           let state = attempts.get(conn);
           if (!state) {
-            state = { checked: new Set<string>(), inserted: false };
+            state = { checked: new Set<string>(), streams: new Map() };
             attempts.set(conn, state);
           }
           return state;
@@ -764,15 +765,20 @@ export class RoamingCuts {
           );
           const state = attempt(conn);
           state.checked.add(localpart);
-          state.inserted ||= inserted;
+          if (inserted) {
+            const stream = wireStream(view);
+            state.streams.set(streamKey(stream), stream);
+          }
           return view;
         };
         const publication = (view: RoamingView): AccessPublication => ({
           wait: async (signal = new AbortController().signal) => {
-            links.wake();
+            const stream = wireStream(view);
+            // A new v3 cut has already scheduled its stream at commit.
+            // Keep the legacy v2 wait kick, now scoped to its account.
+            if (version === 2) links.wake([stream]);
             try {
               return await links.readiness.wait(async (observe) => {
-                const stream = wireStream(view);
                 observe(view.pairing, stream.stream);
                 if (links.status() === 'fenced') {
                   throw new MatrixError(
@@ -943,7 +949,7 @@ export class RoamingCuts {
             for (const localpart of selected) {
               if (!state.checked.has(localpart)) await capture(conn, localpart);
             }
-            return state.inserted;
+            return [...state.streams.values()];
           },
         };
       },

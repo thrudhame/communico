@@ -3,6 +3,7 @@
 import type { Conn } from '#engine/store/db.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { DomainBinding } from '#engine/facade/domain-control.ts';
+import type { Stream } from '#engine/facade/protocol.ts';
 import { nextCounter } from './accountdata.ts';
 import { deviceById } from './devices.ts';
 import type { DeviceIdentity } from './devices.ts';
@@ -135,11 +136,11 @@ export type PreparedRoamingAccess = {
     localpart: string,
     digest: string,
   ): Promise<AccessPublication | null>;
-  reconcile(conn: Conn): Promise<boolean>;
+  reconcile(conn: Conn): Promise<readonly Stream[]>;
 };
 export type RoamingAccessAuthority = {
   prepare(): Promise<PreparedRoamingAccess>;
-  wake(): void;
+  wake(streams: readonly Stream[]): void;
   requireTransactionCut?(device: DeviceIdentity): Promise<void>;
 };
 

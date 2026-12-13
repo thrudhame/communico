@@ -338,7 +338,9 @@ Deno.test('an exact apply receipt cannot release a session refused by the peer',
         journal: f.hj,
         readiness: wait,
         status: () => 'connected',
-        wake: staged.resolve,
+        wake: function signalStaged() {
+          staged.resolve();
+        },
       }),
     });
     const reply = issueToken(issuer, 'alice', 'RACE').then(

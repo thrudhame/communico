@@ -1469,7 +1469,9 @@ export async function openTenant(
       roaming,
       publishRoamingAuthority,
     ));
-    const roamingChanged = conn.writes > 0 && await roaming?.reconcile(conn);
+    const roamingChanged = conn.writes > 0
+      ? await roaming?.reconcile(conn)
+      : undefined;
     const projectionRevision = projectionChanged
       ? await recordTenantProjection(conn)
       : 0;
@@ -1545,7 +1547,7 @@ export async function openTenant(
           (conn) => runTenantAttempt(conn, ingress, fn, roaming),
           transaction,
         );
-      if (roamingChanged) options.roaming?.wake();
+      if (roamingChanged?.length) options.roaming?.wake(roamingChanged);
       await tenantChangesCommitted(
         store,
         serverName,
