@@ -627,13 +627,45 @@ for (const creator of sides) {
         keys: { ['ed25519:' + id]: 'public-device-key' },
         signatures: {},
       };
+      async function latestCut(side: typeof sides[number]) {
+        const db = await f[side].store.tenant('logical.test');
+        const [row] = await db.query(
+          `SELECT sequence,signed_json FROM roaming_device_cuts
+           WHERE localpart='alice' AND source=? ORDER BY sequence DESC LIMIT 1`,
+          [writer === 'home' ? 'home' : nodeId],
+        );
+        assert(row);
+        return row;
+      }
+      const beforeUpload = await latestCut(writer);
       await f[writer].tenant.tx((tx) =>
         tx.e2ee.upload(
           device,
           validateUpload({ device_keys: key }, key.user_id, id, config().e2ee),
         )
       );
+      const writerDb = await f[writer].store.tenant('logical.test');
+      const writerKeys = await writerDb.tx((conn) =>
+        publicDeviceKeys(conn, 'alice')
+      );
+      assertEquals(writerKeys?.map((row) => JSON.parse(row.key_json)), [key]);
+      const afterUpload = await latestCut(writer);
+      const { deviceCut } = JSON.parse(String(afterUpload.signed_json)).body
+        .state;
+      const updates: { deviceId: string; keys?: unknown }[] = writer === 'home'
+        ? deviceCut.settled
+        : deviceCut.edits;
+      assertEquals(
+        updates.find((update) => update.deviceId === id)?.keys,
+        key,
+        'the committed signed cut must carry the public key',
+      );
+      assertEquals(
+        Number(afterUpload.sequence),
+        Number(beforeUpload.sequence) + 1,
+      );
       await f.transfer(writer);
+      assertEquals(await latestCut(creator), afterUpload);
       await f.transfer('home');
       for (const side of sides) {
         assertEquals(await name(side), 'peer name');

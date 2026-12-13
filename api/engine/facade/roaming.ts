@@ -879,7 +879,7 @@ export class RoamingCuts {
             });
             await capture(conn, device.localpart);
           },
-          editDevice: async (conn, device, edit) => {
+          editDevice: async function editRoamingDevice(conn, device, edit) {
             if (!access.devices || !await activated(conn, device.localpart)) {
               return false;
             }
@@ -893,6 +893,9 @@ export class RoamingCuts {
             const view = await capture(conn, device.localpart);
             if (!view) return false;
             await stageDeviceEdit(conn, view, device, edit);
+            // The first capture supplies the binding, not the post-edit view.
+            // Reconcile skips accounts already captured in this attempt.
+            await capture(conn, device.localpart);
             return true;
           },
           reuseDevice: async (conn, localpart, deviceId) => {
