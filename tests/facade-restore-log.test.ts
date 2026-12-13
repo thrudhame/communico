@@ -8824,6 +8824,16 @@ async function assertReconnectedCustody(f: {
   assert(
     (await custodyCut(homeDB, pairing))?.destinations.includes(destination),
   );
+  const retainedHead = (await client.hello()).outgoing.find(
+    function retainedDestination(stream) {
+      return stream.stream === retained.stream;
+    },
+  );
+  assertEquals(
+    retainedHead?.received.sequence,
+    2,
+    'a known local receipt and the next pending send must be placed without an intervening ACK',
+  );
   const delivery = dispatcher.localDelivery();
   const wire = f.peers.custody.wire;
   const original = {
@@ -8877,8 +8887,8 @@ async function assertReconnectedCustody(f: {
     }]);
     assertEquals(wire, beforeRetry);
     assertEquals(await delivery.recovery.select(destination), 'held');
-    // The replay publisher exposes one unsettled entry per destination. ACK
-    // the saved verdict before the next hello can offer the uncertain send.
+    // The stream places both immutable entries together. Home settles the
+    // saved verdict first and cannot propose the uncertain send past old work.
     await pass(retained);
     assertEquals(
       (await restoredReplayEntries(db)).find(({ id }) => id === f.definitive)
