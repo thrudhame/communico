@@ -397,6 +397,9 @@ async function importRoomManifest(
   function commit(operation: () => Promise<void>) {
     return withRoomReplicaCommit(manifest.roomId, input.attempt, operation);
   }
+  // Only ordinary suffixes require a previously installed room. Quarantine
+  // can advance the source cut without one; let ensure install the first
+  // eligible opening and record its phase in the same transaction.
   if (manifest.after > 0 && !input.quarantine) await roomHandle();
   const residents = new Map(Object.entries(manifest.residents));
   const pack = new Map<string, Pdu>();
@@ -468,7 +471,6 @@ async function importRoomManifest(
         residents.delete(id);
       }
     }
-    if (manifest.after > 0) await roomHandle();
   }
   const event = (id: string): Pdu =>
     pack.get(id) ?? unavailable('replica event is unavailable');

@@ -26,9 +26,14 @@ import {
   withRoamingHttp,
 } from './support/roaming-http.ts';
 import { createRoom } from '#engine/room/create.ts';
+import { finalizeBuilt } from '#engine/room/build.ts';
 import { openRoom } from '#engine/room/index.ts';
 import { exportRoomReplica, RoomReplicas } from '#engine/facade/replication.ts';
-import { exportReplicaRoom, importReplicaRoom } from '#engine/room/replica.ts';
+import {
+  exportReplicaRoom,
+  importReplicaRoom,
+  type ReplicaRoom,
+} from '#engine/room/replica.ts';
 import { quarantinedRoomOpening } from '#engine/room/replica-import.ts';
 import { acceptLocal, sendLocal } from '#engine/room/ingest.ts';
 import { setRoomHooks } from '#engine/room/hooks.ts';
@@ -38,6 +43,7 @@ import {
   verifyJson,
 } from '#engine/signing-primitives.js';
 import { redact } from '#engine/eventid.ts';
+import { getRulebook } from '#engine/rulebook/index.ts';
 import type { KeyResolver } from '#engine/room/deps.ts';
 import { project } from '#engine/server/project.ts';
 import { registerRoom } from '#engine/server/registry.ts';
@@ -518,6 +524,169 @@ Deno.test('reverse replica settles an entirely quarantined opening and its suffi
         results[index],
       );
     }
+  }, true);
+});
+
+Deno.test('reverse replica installs an independent opening after a quarantined cut', async function independentOpeningAfterQuarantine() {
+  setRoomHooks({ project, register: registerRoom, enroll: () => {} });
+  await withRoamingHttp(async function testIndependentOpening(f) {
+    const id = 'FIRST_OPENING';
+    const token = await login(f, 'home', id);
+    const { self, user, keys } = await sharedRoom(f);
+    const { pair, edge, home } = f;
+    const author = {
+      device: await deviceIdentity(edge.tenant, 'alice', id),
+      session: await hashToken(token),
+    };
+    const homeSigner = home.tenant.signer();
+    const { roomId } = await createRoom(
+      edge.store,
+      { creator: user },
+      homeSigner,
+    );
+    const source = await openRoom(edge.store, roomId);
+    const eligible = await exportReplicaRoom(source, self);
+    const [stay] = eligible.stays;
+    const { eventId: eligibleJoin, createId } = stay.opening;
+    const create = eligible.events.find((pdu) => pdu.event_id === createId)!;
+    const join = eligible.events.find((pdu) => pdu.event_id === eligibleJoin)!;
+    const { event_id: _id, ...raw } = join;
+
+    await f.disconnect();
+    await deleteDevices(home.tenant, 'alice', [id]);
+    // The two signed joins share the create, but neither depends on the other.
+    // Only this first branch is authored under the stale facade session.
+    const blocked = await finalizeBuilt(
+      { ...raw, origin_server_ts: join.origin_server_ts - 1 },
+      getRulebook(eligible.roomVersion),
+      edge.tenant.signer(author),
+    );
+    const blockedId = String(blocked.event_id);
+    assert(blockedId !== eligibleJoin);
+    const edgeDb = await edge.store.tenant(self);
+    const [proof] = await edgeDb.query(
+      'SELECT proof_json FROM roaming_room_admissions WHERE event_id=?',
+      [blockedId],
+    );
+    assert(proof);
+    const blockedStay = {
+      ...stay,
+      opening: { ...stay.opening, eventId: blockedId },
+    };
+    const firstManifest = {
+      ...eligible,
+      cut: 1,
+      stays: [blockedStay],
+      steps: [],
+      events: [create, blocked],
+      boundaries: [],
+    };
+    assert(eligible.cut > firstManifest.cut);
+    const stream = {
+      source: nodeId,
+      incarnation: pair.node.incarnation,
+      stream: 'room:' + roomId,
+    };
+    function appendManifest(
+      manifest: ReplicaRoom,
+      admissions?: Record<string, unknown>,
+    ) {
+      return pair.fj.append('home', {
+        ...stream,
+        type: 'room-replica',
+        version: 2,
+        operationId: `room:${pair.pairing}:${nodeId}:${roomId}:${manifest.cut}`,
+        payload: {
+          kind: 'room-replica',
+          manifest,
+          ...admissions && { admissions },
+        },
+      });
+    }
+    const first = await appendManifest(firstManifest, {
+      [blockedId]: JSON.parse(String(proof.proof_json)),
+    });
+    await f.reconnect();
+    const peer = await pair.connect();
+    const replicas = new RoomReplicas(home.store, pair.hp, self, keys);
+    const db = await home.store.tenant(self);
+    function evidence() {
+      return db.query(
+        'SELECT event_id,reason,pdu_json,proof_json FROM roaming_room_quarantine WHERE room_id=? ORDER BY event_id',
+        [roomId],
+      );
+    }
+    async function applyRecord(record: LinkRecord) {
+      const page = await peer.pull(record, record.sequence - 1);
+      await pair.hj.receive(nodeId, page.records);
+      assertEquals(await pair.hj.next(nodeId, record), record);
+      assert(await replicas.apply(pair.hj, record, pair.pairing));
+      assertEquals((await pair.hj.heads(nodeId, 'in', record)).applied, {
+        sequence: record.sequence,
+        hash: record.hash,
+      });
+      return await pair.hj.result(nodeId, 'in', record, record);
+    }
+    async function assertScope(cut: number, ready: boolean) {
+      assertEquals(
+        (await replicas.scopes(pair.pairing)).find(({ scope }) =>
+          scope === stream.stream
+        ),
+        { scope: stream.stream, cut, ready, pending: null },
+      );
+    }
+    const quarantined = await applyRecord(first);
+    await assertScope(firstManifest.cut, false);
+    assert(!(await home.store.rooms()).includes(roomId));
+    const original = await evidence();
+    assertEquals(original.length, 1);
+    assertEquals(original[0].event_id, blockedId);
+    assertEquals(original[0].pdu_json, canonicalJson(blocked));
+    assertEquals(original[0].proof_json, proof.proof_json);
+    assertEquals(quarantined, {
+      result: {
+        roomId,
+        cut: firstManifest.cut,
+        disposition: 'quarantined',
+        evidence: [{ eventId: blockedId, reason: original[0].reason }],
+      },
+    });
+
+    const second = await appendManifest({
+      ...eligible,
+      after: firstManifest.cut,
+      stays: [blockedStay, stay],
+      events: [...eligible.events, blocked],
+    });
+    const installed = await applyRecord(second);
+    assertEquals(installed, { result: { roomId, cut: eligible.cut } });
+    await assertScope(eligible.cut, true);
+    const replica = await openRoom(home.store, roomId);
+    const status = await replica.tx((tx) => tx.events.getStatus(eligibleJoin));
+    assertEquals(status?.standing, 'accepted');
+    assertEquals(status?.grounding, 'grounded');
+
+    const message = await sendLocal(source, {
+      type: 'm.room.message',
+      sender: user,
+      content: { msgtype: 'm.text', body: 'after the eligible opening' },
+    }, homeSigner);
+    const suffix = await exportReplicaRoom(source, self, eligible.cut);
+    await applyRecord(await appendManifest(suffix));
+    await assertScope(suffix.cut, true);
+    assertEquals(
+      (await replica.tx((tx) => tx.events.getStatus(message.eventId)))
+        ?.grounding,
+      'grounded',
+    );
+
+    const retry = await peer.pull(first, 0);
+    await pair.hj.receive(nodeId, retry.records);
+    assertEquals(await replicas.apply(pair.hj, first, pair.pairing), false);
+    assertEquals(await pair.hj.result(nodeId, 'in', first, first), quarantined);
+    assertEquals(await pair.hj.result(nodeId, 'in', second, second), installed);
+    assertEquals(await evidence(), original);
+    assertEquals(await replica.tx((tx) => tx.events.get(blockedId)), null);
   }, true);
 });
 
