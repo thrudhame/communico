@@ -37,6 +37,11 @@ import { LinkError, type LinkRecord } from '#engine/facade/protocol.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { facadeOperations } from '#root/api/admin/facade.ts';
 import type { Database } from '#engine/store/db.ts';
+import { Turso } from '#engine/store/ffi.ts';
+import {
+  authorityPublication,
+  stableAuthorityEpoch,
+} from '#engine/facade/authority-publication.ts';
 
 async function login(f: RoamingHttp, side: typeof sides[number], id: string) {
   const staged = f.waitForStage(side);
@@ -48,6 +53,47 @@ async function login(f: RoamingHttp, side: typeof sides[number], id: string) {
   assert(typeof result.body.access_token === 'string');
   return result.body.access_token;
 }
+
+Deno.test('roaming device edit publishes authority at native commit', async function deviceAuthorityCommit() {
+  await withRoamingHttp(async function testDeviceAuthority(f) {
+    const id = 'EPOCH';
+    await login(f, 'home', id);
+    // Settle the first-use marks before making the device-only suffix.
+    await f.transfer('home');
+    await f.transfer('edge');
+    await f.transfer('home');
+    assert(await updateDeviceName(f.home.tenant, 'alice', id, 'new name'));
+    await f.receive('home');
+
+    const publication = authorityPublication(f.edge.server);
+    const epoch = publication.epoch;
+    const observed: (number | undefined)[] = [];
+    const commit = Turso.prototype.commit;
+    Turso.prototype.commit = async function observeDeviceAuthority(handle) {
+      if (stableAuthorityEpoch(publication) !== undefined) {
+        return await commit.call(this, handle);
+      }
+      observed.push(stableAuthorityEpoch(publication));
+      await commit.call(this, handle);
+      observed.push(stableAuthorityEpoch(publication));
+    };
+    try {
+      await f.apply('home');
+    } finally {
+      Turso.prototype.commit = commit;
+    }
+    assertEquals(
+      (await f.edge.tenant.tx((tx) => tx.devices.byId(id, 'alice')))
+        ?.display_name,
+      'new name',
+    );
+    assertEquals(observed, [undefined, undefined]);
+    assertEquals(stableAuthorityEpoch(publication), epoch + 1);
+    await f.ack('home');
+    await f.transfer('home');
+    assertEquals(stableAuthorityEpoch(publication), epoch + 1);
+  }, true);
+});
 
 async function sharedRoom(f: RoamingHttp) {
   const self = f.home.tenant.serverName;

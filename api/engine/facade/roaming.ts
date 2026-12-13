@@ -1087,11 +1087,9 @@ export class RoamingCuts {
           await applyRoamingAccess(conn, view, { ...view.state, authority });
         // The v2 bootstrap also enables local access capture. Later cuts
         // that only retain a receipt do not change the local authority view.
-        if (
-          authority && (view.sequence === 1 || conn.writes > beforeAuthority)
-        ) {
-          publishAuthorityAtCommit(server, conn);
-        }
+        const accessChanged = authority &&
+          (view.sequence === 1 || conn.writes > beforeAuthority);
+        let devicesChanged = false;
         if (view.state.deviceCut) {
           if (!devicesSelected) {
             throw new LinkError(
@@ -1100,8 +1098,16 @@ export class RoamingCuts {
               503,
             );
           }
-          await applyDeviceCut(conn, view, view.state.deviceCut, previous);
+          devicesChanged = await applyDeviceCut(
+            conn,
+            view,
+            view.state.deviceCut,
+            previous,
+          );
           if (home) await captureCut(conn, grant, view.localpart, 3);
+        }
+        if (accessChanged || devicesChanged) {
+          publishAuthorityAtCommit(server, conn);
         }
         await conn.execute(
           `INSERT INTO ${table} VALUES(?,?,?,?,?,?,?,?)`,

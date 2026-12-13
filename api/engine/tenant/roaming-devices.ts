@@ -309,7 +309,7 @@ async function installPublicEdit(
   if (
     !row || row.incarnation !== edit.deviceIncarnation ||
     row.generation !== generation
-  ) return false;
+  ) return null;
   const key = edit.keys === undefined
     ? row.key_json
     : edit.keys === null
@@ -364,7 +364,7 @@ async function installPublicEdit(
       true,
     );
   }
-  return true;
+  return changed || inserted > 0;
 }
 
 export async function stageDeviceEdit(
@@ -447,21 +447,29 @@ export async function captureDeviceCut(
   return { edits, settled, through: edits.at(-1)?.sequence ?? after, receipts };
 }
 
+/** Report changes to the live public view, not to the retained evidence. */
 export async function applyDeviceCut(
   conn: Conn,
   binding: DomainBinding,
   cut: DeviceCut,
   previous: number,
-): Promise<void> {
+): Promise<boolean> {
   if (
     cut.edits.length
       ? cut.edits[0].sequence <= previous
       : cut.through !== previous
   ) invalid();
+  let changed = false;
   for (const edit of cut.settled) {
     const row = await deviceRow(conn, binding, edit.deviceId);
     if (row?.incarnation !== edit.deviceIncarnation) continue;
-    await installPublicEdit(conn, binding, edit, Number(row.generation));
+    const installed = await installPublicEdit(
+      conn,
+      binding,
+      edit,
+      Number(row.generation),
+    );
+    changed ||= installed === true;
   }
   for (const edit of cut.edits) {
     const args = [...source(binding), edit.sequence];
@@ -478,14 +486,17 @@ export async function applyDeviceCut(
       [edit.deviceIncarnation, binding.localpart, edit.deviceId],
     );
     if (!creation) invalid();
-    const applied = row?.incarnation === edit.deviceIncarnation &&
-      await installPublicEdit(conn, binding, edit, Number(row.generation));
+    const installed = row?.incarnation === edit.deviceIncarnation
+      ? await installPublicEdit(conn, binding, edit, Number(row.generation))
+      : null;
+    changed ||= installed === true;
     await conn.execute(
       'INSERT INTO roaming_device_edits VALUES(?,?,?,?,?,?,?,?)',
-      [...args, body, applied ? 'applied' : 'retired-incarnation'],
+      [...args, body, installed === null ? 'retired-incarnation' : 'applied'],
     );
   }
   for (const receipt of cut.receipts) {
     await retainClientReceipt(conn, binding, receipt);
   }
+  return changed;
 }
