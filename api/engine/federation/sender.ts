@@ -3,7 +3,7 @@
 // across restart. Only PDU work uses refusedmillihours expiry. A changed PDU
 // selection retires its envelope without expiring accepted reliable messages.
 import { config } from '#engine/config.ts';
-import { encodeEnvelope } from '#engine/federation-envelope.ts';
+import { encodeEnvelope, transactionPdu } from '#engine/federation-envelope.ts';
 import { onTenantStream } from '#engine/tenant/streams.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import { openRoom } from '#engine/room/index.ts';
@@ -468,11 +468,7 @@ export function startSender(
           const row = await tx.events.get(eventId);
           return row === null ? null : (JSON.parse(row.pdu) as Pdu);
         });
-      if (pdu === null) return null;
-      const wire = { ...(pdu as unknown as Record<string, unknown>) };
-      delete wire.event_id;
-      delete wire.unsigned;
-      return wire;
+      return pdu === null ? null : transactionPdu(pdu);
     } catch (e) {
       if (e instanceof Deno.errors.NotFound) return null;
       throw e;

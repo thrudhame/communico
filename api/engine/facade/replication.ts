@@ -646,8 +646,14 @@ export class RoomReplicas {
             retiredKey: retired.keyId,
             retiredAt: retired.retiredAt,
             sealedCandidateKeys: manifest.local && retainedKeys(true),
-            // Archived custody describes only the archive cut. Local-window
-            // sends are tracked by the restored facade's separate journal.
+            localDelivery: manifest.local
+              ? {
+                origin: self,
+                roomVersion: manifest.roomVersion,
+                peer,
+                incarnation: record.incarnation,
+              }
+              : undefined,
             delivery: !manifest.local && archiveConfig
               ? {
                 origin: self,

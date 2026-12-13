@@ -14,6 +14,7 @@ import type { sendEvent } from '#engine/client/write.ts';
 import { canSeeEventAt } from '#engine/client/visibility.ts';
 import type { setReceipt } from '#engine/receipts.ts';
 import { canonicalJson } from '#engine/canonical.ts';
+import { encodeEnvelope, transactionPdu } from '#engine/federation-envelope.ts';
 import { config as loadedConfig } from '#engine/config.ts';
 import { domainOf, localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
@@ -805,7 +806,21 @@ async function inspectLocalView(
               permit.admit,
             );
             for (const destination of built.destinations) {
-              if (await isClearLane(destination)) queued.push(destination);
+              if (await isBlocked(archiveServer, destination)) continue;
+              if (heldDestinations?.has(destination)) {
+                // Keep the exact send in author order, under the same commit
+                // as the PDU. Only the post-seal custody owner can send it.
+                await reserveLocalCustody(conn, identity, {
+                  destination,
+                  txnId: restoreTransactionId(identity.id),
+                  body: encodeEnvelope(
+                    serverName,
+                    pdu.origin_server_ts,
+                    [transactionPdu(pdu)],
+                    [],
+                  ),
+                });
+              } else queued.push(destination);
             }
             // Log ordinals must not alias ordinary projected room positions.
             await enqueueRoomDelivery(

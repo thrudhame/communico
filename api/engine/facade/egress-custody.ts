@@ -206,10 +206,10 @@ export async function captureSealedLocalCustody(
   manifest: LocalManifestEntry[],
 ) {
   const inherited = (await custodyCut(conn, retired))?.local ?? [];
-  const current = manifest.filter(function unsettledMember(
+  const current = manifest.filter(function localMember(
     fact,
   ): fact is LocalCustodyMember {
-    return fact.family === 'egress' && fact.unsettled;
+    return fact.family === 'egress';
   });
   // An empty new seal does not settle the previous replacement's work.
   // Keep the original member unchanged; replay must still prove its lineage.
@@ -234,6 +234,50 @@ export async function captureSealedLocalCustody(
     cut.archive,
     false,
     pending,
+  );
+}
+
+/** The cut is in owner order: older exact archive/home sends may still run,
+ * but only the first local member may settle before ordinary work resumes. */
+export async function requireLocalCustodyTurn(
+  conn: Conn,
+  pairing: string,
+  member: LocalCustodyMember,
+) {
+  const cut = await custodyCut(conn, pairing);
+  if (!cut?.published) throw custodyPending();
+  const exact = canonicalJson(member);
+  const lane = cut.local.filter(function sameDestination(fact) {
+    return fact.destination === member.destination;
+  });
+  if (
+    !lane.some(function sameMember(fact) {
+      return canonicalJson(fact) === exact;
+    })
+  ) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'exact sealed custody hold is missing',
+    );
+  }
+  if (canonicalJson(lane[0]) !== exact) throw custodyPending();
+  // Recording a verdict already obtained in local mode does not use the
+  // wire. The older lane remains held when the known result is applied.
+  if (
+    member.unsettled && (
+      cut.archive.some(function olderArchive(fact) {
+        return fact.destination === member.destination;
+      }) ||
+      (await pendingHomeCustody(conn, cut.retired)).includes(member.destination)
+    )
+  ) throw custodyPending();
+}
+
+function custodyPending() {
+  return new LinkError(
+    'LINK_UNAVAILABLE',
+    'egress awaits its destination owner',
+    503,
   );
 }
 

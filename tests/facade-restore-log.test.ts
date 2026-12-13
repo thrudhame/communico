@@ -250,6 +250,7 @@ import { serverSchema } from '#engine/server/schema.ts';
 import {
   completeBatch,
   enqueueEdu,
+  enqueueRoomDelivery,
   freezeBatch,
   frozenBatch,
   pendingEdus,
@@ -258,7 +259,11 @@ import {
   fanoutSigningChange,
   reconcileDeviceSubscriptions,
 } from '#engine/server/device-federation.ts';
-import { coversPdu } from '#engine/server/restore-pdu-coverage.ts';
+import {
+  coversPdu,
+  settleLocalPduDelivery,
+  uncoveredPduDestinations,
+} from '#engine/server/restore-pdu-coverage.ts';
 import {
   acceptDeviceDelta,
   acceptSigningUpdate,
@@ -2260,6 +2265,131 @@ Deno.test('restore log: reliable EDU identity is scoped to the original origin',
     ),
     null,
   );
+});
+
+Deno.test('restore log: only a successful exact local PDU receipt covers the outbox', async function coverExactLocalPdu() {
+  const root = await Deno.makeTempDir({ prefix: 'restore-local-coverage-' });
+  try {
+    const store = await openStore({
+      dir: root,
+      library: './.native/libturso_ffi.so',
+      checkpointlogbytes: 65536,
+      maxopenfiles: 8,
+      idleseconds: 300,
+    }, { schemas: { server: serverSchema } });
+    try {
+      const db = await store.server();
+      const journal = new Journal(db, [
+        ...LINK_SUPPORTED,
+        ...RETAINED_REPLAY_READERS,
+      ]);
+      const origin = 'home.test', room = '!room:home.test';
+      const peer = 'edge', incarnation = 'replacement';
+      const pdu = {
+        room_id: room,
+        sender: '@alice:home.test',
+        type: 'm.room.message',
+        content: { body: 'local' },
+      };
+      const event = await eventIdFor(pdu, '11');
+      const exact = encodeEnvelope(origin, 1, [pdu], []);
+      const roomRecord = await journal.append('home', {
+        ...RETAINED_ROOM_CAPABILITY,
+        source: peer,
+        incarnation,
+        stream: 'room:' + room,
+        operationId: `${RESTORE_OPERATION_PREFIX}room:${room}:${event}`,
+        payload: {
+          restore: { local: {} },
+          bytes: [JSON.stringify({ ...pdu, event_id: event })],
+        },
+      });
+      const verdicts = [
+        { destination: 'delivered.test', body: exact, pdus: { [event]: {} } },
+        {
+          destination: 'failed.test',
+          body: exact,
+          pdus: { [event]: { error: 'refused' } },
+        },
+        {
+          destination: 'different.test',
+          body: encodeEnvelope(origin, 1, [], []),
+          pdus: { [event]: {} },
+        },
+        { destination: 'late.test', body: exact, pdus: { [event]: {} } },
+      ];
+      await journal.receive(peer, [roomRecord]);
+      for (const [index, { destination, body, pdus }] of verdicts.entries()) {
+        const record = await journal.append('home', {
+          type: 'egress',
+          version: 1,
+          source: peer,
+          incarnation,
+          stream: 'retained-egress:' + destination,
+          operationId: 'coverage:' + destination,
+          payload: { custody: { body } },
+        });
+        await journal.receive(peer, [record]);
+        const result = {
+          disposition: 'applied',
+          receipt: { status: 200, pdus },
+        };
+        if (index === 3) {
+          await db.tx(async function projectBeforeReceipt(conn) {
+            const uncovered = await uncoveredPduDestinations(
+              conn,
+              room,
+              event,
+              ['late.test', 'never.test'],
+              { origin, peer, incarnation, roomVersion: '11' },
+            );
+            assertEquals(uncovered, ['late.test', 'never.test']);
+            await enqueueRoomDelivery(conn, room, 1, event, uncovered, 1);
+          });
+          await journal.applyServerRecord(
+            db,
+            peer,
+            record,
+            async function settleLateReceipt(conn) {
+              await settleLocalPduDelivery(conn, peer, incarnation, {
+                destination,
+                txnId: 'local',
+                body,
+              }, pdus);
+              return { result };
+            },
+          );
+        } else {await journal.applyServerRecord(
+            db,
+            peer,
+            record,
+            function saveReceipt() {
+              return Promise.resolve({ result });
+            },
+          );}
+      }
+      assertEquals(
+        await db.tx(function projectAfterReceipts(conn) {
+          return uncoveredPduDestinations(conn, room, event, [
+            'delivered.test',
+            'failed.test',
+            'different.test',
+          ], { origin, peer, incarnation, roomVersion: '11' });
+        }),
+        ['failed.test', 'different.test'],
+      );
+      assertEquals(
+        (await db.query('SELECT state FROM outbox ORDER BY destination')).map((
+          { state },
+        ) => state),
+        ['sent', 'pending'],
+      );
+    } finally {
+      await store.close();
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
 });
 
 Deno.test('restore log: custody settlement removes only the exact archive fact', async function settleExactArchiveCustody() {
@@ -7420,11 +7550,19 @@ async function assertLocalPeerSend(
       return entry.provenance === 'local' && entry.family === 'egress';
     },
   );
-  assertEquals(custody.length, 1, 'wire send has durable local custody');
-  const [{ resource, locator }] = custody;
-  assertEquals(resource, peers.clear.name);
-  assertEquals(locator.key, [event.path.split('/').at(-1)!]);
-  assertEquals(custody[0].custody.body, event.body);
+  const clear = custody.find(function delivered(entry) {
+    return entry.resource === peers.clear.name;
+  });
+  assert(clear, 'wire send has durable local custody');
+  assertEquals(clear.locator.key, [event.path.split('/').at(-1)!]);
+  assertEquals(clear.custody.body, event.body);
+  const held = custody.find(function deferred(entry) {
+    return entry.resource === peers.held.name;
+  });
+  assert(held, 'held peer must have pending durable local custody');
+  assertEquals(held.custody.verdict, null);
+  assertEquals(JSON.parse(held.custody.body).pdus, [event.pdu]);
+  assertEquals(custody.length, 2);
   assertEquals(peers.seen.size, 2);
   return answer.event_id as string;
 }
@@ -8694,6 +8832,22 @@ async function assertReconnectedCustody(f: {
   };
   assertEquals(wire.slice(-1), [original]);
   const beforeRetry = wire.slice();
+  const cut = await custodyCut(homeDB, pairing);
+  assert(cut);
+  // The old home may hold an exact send newer than the facade backup.
+  // Model its already-dispatched envelope with the response still outstanding.
+  const oldTransaction = 'retired-home-pending';
+  await homeDB.execute(
+    'INSERT INTO facade_egress(destination,txn_id,body,mode,pairing,fence) VALUES(?,?,?,?,?,?)',
+    [
+      destination,
+      oldTransaction,
+      encodeEnvelope(self, 1, [], []),
+      'direct',
+      cut.retired,
+      'retired-home-fence',
+    ],
+  );
   await db.tx(async function queueBothLanes(tx) {
     await enqueueEdu(tx, 'after-retained', destination, 'm.test', {
       sequence: 2,
@@ -8732,6 +8886,20 @@ async function assertReconnectedCustody(f: {
       { disposition: 'known', receipt: { status: 200, pdus: {} } },
     );
     assertEquals(wire, beforeRetry);
+    await pass(retained);
+    assertEquals(
+      (await homeJournal.page(slot, 'out', proposal, 0, f.limits)).records,
+      [],
+      'retained local custody must not propose ahead of old home custody',
+    );
+    assertEquals(wire, beforeRetry);
+    assertEquals(
+      await homeDB.execute(
+        'UPDATE facade_egress SET result_json=? WHERE pairing=? AND destination=? AND txn_id=? AND result_json IS NULL',
+        ['{"pdus":{}}', cut.retired, destination, oldTransaction],
+      ),
+      1,
+    );
     await pass(retained);
     await pass(proposal);
     assert(await dispatcher.apply(journal, proposal));

@@ -29,6 +29,7 @@ import {
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
 import { projectDeviceChangesThrough } from '#engine/server/project-tenant.ts';
+import { settleLocalPduDelivery } from '#engine/server/restore-pdu-coverage.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import type { StoreConfig } from '#engine/store/index.ts';
@@ -40,10 +41,12 @@ import {
 import {
   custodyCut,
   custodyFact,
+  pendingHomeCustody,
   publishBoundCustodyCut,
   publishCustodyCut,
   publishCustodySettlement,
   publishLocalCustodySettlement,
+  requireLocalCustodyTurn,
   retainArchiveVerdict,
 } from './egress-custody.ts';
 import type { Journal } from './journal.ts';
@@ -362,25 +365,19 @@ export class HomeEgress {
           400,
         );
       }
-      if (member.unsettled) {
-        const cut = await custodyCut(conn, pairing);
-        if (!cut?.published) pending();
-        if (
-          !cut.local.some(function exactPendingMember(fact) {
-            return canonicalJson(fact) === canonicalJson(member);
-          })
-        ) {
-          throw new LinkError(
-            'LINK_DIVERGED',
-            'exact sealed custody hold is missing',
-          );
-        }
-      }
+      await requireLocalCustodyTurn(conn, pairing, member);
+      return await pairings.retiredReplayKey(
+        conn,
+        claim.retired,
+        claim.oldBinding,
+        pairing,
+      );
     };
     // Dispatch is through the independent home-to-facade proposal stream.
     // Validate both before putting a proposal on that stream and at commit.
-    await this.db.tx(prove, { readOnly: true });
-    const wire = verdict ?? localCustodyVerdict(
+    const retired = await this.db.tx(prove, { readOnly: true });
+    const refused = !verdict && retired.retirementKind === 'ordinary';
+    const wire = refused ? null : verdict ?? localCustodyVerdict(
       await this.dispatchOnRoute(
         { peer, pairing },
         envelope,
@@ -388,12 +385,17 @@ export class HomeEgress {
         'retained-local',
       ),
     );
-    const result: ReplayResult = {
-      disposition: 'pdus' in wire
-        ? (verdict ? 'known' : 'applied')
-        : 'terminal',
-      receipt: wire,
-    };
+    const result: ReplayResult = wire
+      ? {
+        disposition: 'pdus' in wire
+          ? (verdict ? 'known' : 'applied')
+          : 'terminal',
+        receipt: wire,
+      }
+      : {
+        disposition: 'refused',
+        receipt: { reason: 'key retired before local mode' },
+      };
     const wake = this.changed.bind(undefined, peer);
     const wakeDestination = this.wakeDestination;
     return await journal.applyServerRecord(
@@ -402,7 +404,15 @@ export class HomeEgress {
       record,
       async function settleLocalCustody(conn) {
         await prove(conn);
-        if (!member.unsettled) return { result };
+        if (wire && 'pdus' in wire) {
+          await settleLocalPduDelivery(
+            conn,
+            peer,
+            record.incarnation,
+            envelope,
+            wire.pdus,
+          );
+        }
         const { settled, record: control } =
           await publishLocalCustodySettlement(
             conn,
@@ -516,7 +526,26 @@ export class HomeEgress {
         !exact && cut?.local.some(function owesLocalCustody(fact) {
           return fact.destination === destination;
         })
-      ) return 'held' as const;
+      ) {
+        if (
+          cut.published &&
+          (await pendingHomeCustody(this.db, retired.pairing)).includes(
+            destination,
+          )
+        ) {
+          const older = await frozenBatch(this.db, destination, true);
+          if (older) {
+            const { stream, proposalId } = proposalPlacement(retired, {
+              ...older,
+              destination,
+            });
+            if (await this.journal.outgoing(retired.peer, stream, proposalId)) {
+              continue;
+            }
+          }
+        }
+        return 'held' as const;
+      }
       if (cut && !exact) continue;
       if (cut && !cut.published) return 'held' as const;
       const bound = await readArchive(replacement.pairing);
@@ -1045,6 +1074,12 @@ export class HomeEgress {
       : { ...candidate, mode: selectedMode };
     const state = await this.routeState(peer, pairing);
     if (!prior && state !== 'live') pending();
+    if (
+      !prior && selection === 'ordinary' &&
+      (await custodyCut(this.db, pairing))?.destinations.includes(
+        candidate.destination,
+      )
+    ) pending();
     const proposal = prior?.record ?? await this.journal.append(peer, {
       ...stream,
       type: 'egress',

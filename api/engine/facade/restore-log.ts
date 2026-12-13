@@ -972,8 +972,10 @@ async function recordLocalEgressAck(
         400,
       );
     }
-    await completeRetainedBatch(conn, entry.custody);
   }
+  // A refused sealed send must release its old frozen selection too; only
+  // the home room replay may create a new obligation for a retained PDU.
+  await completeRetainedBatch(conn, entry.custody);
   await recordRestoreResult(conn, entry, final);
 }
 

@@ -38,6 +38,7 @@ import {
 import { finishRoomRemoval, type Removal } from '#engine/server/removal.ts';
 import { enqueueRoomDelivery } from '#engine/server/delivery.ts';
 import {
+  type LocalPduDelivery,
   type RetainedPduDelivery,
   uncoveredPduDestinations,
 } from './restore-pdu-coverage.ts';
@@ -1209,7 +1210,7 @@ type Prepared =
     | {
       kind: 'delivery';
       destinations: string[];
-      retained?: RetainedPduDelivery;
+      retained?: RetainedPduDelivery | LocalPduDelivery;
     }
     | { kind: 'signature' }
     // Retained evidence of a join that is no longer current is inert.
@@ -1521,7 +1522,7 @@ async function prepare(
         case 'delivery': {
           const data = JSON.parse(change.data) as {
             destinations?: unknown;
-            retained?: RetainedPduDelivery;
+            retained?: RetainedPduDelivery | LocalPduDelivery;
           };
           if (!Array.isArray(data.destinations)) {
             throw new Error(
