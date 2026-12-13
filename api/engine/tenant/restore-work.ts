@@ -339,6 +339,21 @@ export async function restoredTenantWork(
         'roaming_link_cuts',
         'pairing,grant_revision,localpart,source,sequence,record_hash,bootstrap_hash',
       ),
+      roamingAccessCuts: await inventoryRows(
+        db,
+        'roaming_access_cuts',
+        'pairing,grant_revision,localpart,source,sequence,record_hash,bootstrap_hash',
+      ),
+      roamingAccessMarks: await inventoryRows(
+        db,
+        'roaming_access_marks',
+        'pairing,grant_revision,localpart,kind',
+      ),
+      roamingAccessTokens: await inventoryRows(
+        db,
+        'roaming_access_tokens',
+        'pairing,grant_revision,localpart,source,incarnation,device_id,device_incarnation,expires_ms',
+      ),
       operations: await inventoryRows(
         db,
         'domain_operations',

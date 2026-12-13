@@ -4,6 +4,7 @@
 // event signer (stage 3b's Signer). One transaction per tx() call, every
 // data operation exposed inside it under its module's short name. The
 // store must have been opened with the tenant schema provider (R14).
+import { publishAuthorityAtCommit } from '#engine/facade/authority-publication.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { syncStreamHeads } from '#engine/tenant/streams.ts';
@@ -12,6 +13,12 @@ import type { Pdu } from '#engine/pdu.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import * as accountdata from '#engine/tenant/accountdata.ts';
 import * as auth from '#engine/tenant/auth.ts';
+import {
+  confirmRoamingAccess,
+  type PreparedRoamingAccess,
+  type RoamingAccessAuthority,
+  roamingAccessByHash,
+} from './roaming-access.ts';
 import type { AuthIntent, IngressAuthority } from '#engine/tenant/ingress.ts';
 import {
   recordLogoutBarrier,
@@ -151,6 +158,8 @@ function bind(
   changed: () => void = () => {},
   projectionChanged: () => void = () => {},
   ingress?: import('./ingress.ts').PreparedIngressAuthority,
+  roaming?: PreparedRoamingAccess,
+  publishRoamingAuthority?: () => Promise<void>,
 ) {
   const authorize = async (intent: AuthIntent) => {
     await ingress?.check(conn, intent);
@@ -181,6 +190,13 @@ function bind(
     admit: (check: import('#engine/store/commit.ts').CommitCheck) =>
       conn.admit(check),
     ingress: { check: authorize },
+    roaming: {
+      reuseDevice: (localpart: string, deviceId: string) =>
+        roaming?.reuseDevice(conn, localpart, deviceId),
+      stage: (localpart: string) => roaming?.stage(conn, localpart),
+      seal: (localpart: string, digest: string) =>
+        roaming?.seal(conn, localpart, digest),
+    },
     domains: {
       match: (operation: Parameters<typeof matchDomainFact>[1]) =>
         matchDomainFact(conn, operation),
@@ -638,6 +654,7 @@ function bind(
         localpart: string,
         deviceId: string | null,
         expiresMs: number | null,
+        reusedIncarnation?: string,
       ) =>
         (async () => {
           await authorize(
@@ -651,9 +668,11 @@ function bind(
             localpart,
             deviceId,
             expiresMs,
+            reusedIncarnation,
           );
         })(),
       byHash: (hash: string) => auth.accessTokenByHash(conn, hash),
+      roamingByHash: (hash: string) => roamingAccessByHash(conn, hash),
       ofUser: (localpart: string) => auth.accessTokensOfUser(conn, localpart),
       ofDevice: (deviceId: string, localpart: string) =>
         auth.accessTokensOfDevice(conn, deviceId, localpart),
@@ -689,8 +708,15 @@ function bind(
       deleteForUser: (localpart: string) =>
         auth.deleteRefreshTokensOfUser(conn, localpart),
       confirm: (hash: string) => auth.confirmRefreshToken(conn, hash),
-      confirmAccess: (hash: string, onRevocation?: () => void) =>
-        auth.confirmAccessToken(conn, hash, onRevocation),
+      confirmAccess: async function confirmAccess(
+        hash: string,
+        requireWrite?: () => void,
+      ) {
+        await auth.confirmAccessToken(conn, hash, requireWrite);
+        if (await confirmRoamingAccess(conn, hash, requireWrite)) {
+          await publishRoamingAuthority?.();
+        }
+      },
       replace: (hash: string, nextHash: string, accessHash: string) =>
         auth.replaceRefreshToken(conn, hash, nextHash, accessHash),
     },
@@ -1250,7 +1276,11 @@ export async function provisionTenant(
 export async function openTenant(
   store: Store,
   serverName: string,
-  options: { create?: boolean; ingress?: IngressAuthority } = {},
+  options: {
+    create?: boolean;
+    ingress?: IngressAuthority;
+    roaming?: RoamingAccessAuthority;
+  } = {},
 ): Promise<Tenant> {
   const db = await store.tenant(serverName, options);
   const { row, privateKey } = await db.tx(async (conn) => {
@@ -1314,18 +1344,33 @@ export async function openTenant(
     conn: Conn,
     ingress: Awaited<ReturnType<typeof prepareIngress>>,
     fn: (tenant: TenantTx) => Promise<T>,
+    roaming?: Awaited<
+      ReturnType<NonNullable<typeof options.roaming>['prepare']>
+    >,
   ) {
     let changed = false;
     let projectionChanged = false;
-    const result = await fn(bind(conn, serverName, () => {
-      changed = true;
-    }, () => {
-      projectionChanged = true;
-    }, ingress));
+    async function publishRoamingAuthority() {
+      publishAuthorityAtCommit(await store.server(), conn);
+    }
+    const result = await fn(bind(
+      conn,
+      serverName,
+      () => {
+        changed = true;
+      },
+      () => {
+        projectionChanged = true;
+      },
+      ingress,
+      roaming,
+      publishRoamingAuthority,
+    ));
+    const roamingChanged = conn.writes > 0 && await roaming?.reconcile(conn);
     const projectionRevision = projectionChanged
       ? await recordTenantProjection(conn)
       : 0;
-    return { result, changed, projectionRevision };
+    return { result, changed, projectionRevision, roamingChanged };
   }
 
   async function commitReplicaApplication<T>(
@@ -1374,10 +1419,13 @@ export async function openTenant(
       // Authority capture can consult other owners; it must precede Db
       // admission. The prepared capability revalidates against the attempt.
       const ingress = await prepareIngress();
-      const { result, changed, projectionRevision } = await db.tx(
-        (conn) => runTenantAttempt(conn, ingress, fn),
-        transaction,
-      );
+      const roaming = await options.roaming?.prepare();
+      const { result, changed, projectionRevision, roamingChanged } = await db
+        .tx(
+          (conn) => runTenantAttempt(conn, ingress, fn, roaming),
+          transaction,
+        );
+      if (roamingChanged) options.roaming?.wake();
       await tenantChangesCommitted(
         store,
         serverName,

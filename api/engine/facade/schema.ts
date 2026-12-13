@@ -16,3 +16,9 @@ CREATE TABLE publication_domain(singleton INTEGER PRIMARY KEY CHECK(singleton=1)
 export const ROAMING_CUT_SQL = `
 CREATE TABLE roaming_link_cuts(pairing TEXT NOT NULL,grant_revision INTEGER NOT NULL,localpart TEXT NOT NULL,source TEXT NOT NULL,sequence INTEGER NOT NULL,signed_json TEXT NOT NULL,record_hash TEXT,bootstrap_hash TEXT,PRIMARY KEY(pairing,grant_revision,localpart,source,sequence));
 `;
+
+export const ROAMING_ACCESS_SQL = `
+CREATE TABLE roaming_access_cuts(pairing TEXT NOT NULL,grant_revision INTEGER NOT NULL,localpart TEXT NOT NULL,source TEXT NOT NULL,sequence INTEGER NOT NULL,signed_json TEXT NOT NULL,record_hash TEXT,bootstrap_hash TEXT,PRIMARY KEY(pairing,grant_revision,localpart,source,sequence));
+CREATE TABLE roaming_access_marks(pairing TEXT NOT NULL,grant_revision INTEGER NOT NULL,localpart TEXT NOT NULL,digest TEXT NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(pairing,grant_revision,localpart,digest,kind));
+CREATE TABLE roaming_access_tokens(digest TEXT PRIMARY KEY NOT NULL,pairing TEXT NOT NULL,grant_revision INTEGER NOT NULL,localpart TEXT NOT NULL,source TEXT NOT NULL,incarnation TEXT NOT NULL,device_id TEXT NOT NULL,device_incarnation TEXT NOT NULL,expires_ms INTEGER);
+`;

@@ -1,6 +1,6 @@
 import { MatrixError } from '#engine/matrix-error.ts';
 import { consumeRefreshToken } from '#engine/tenant/auth.ts';
-import { theApp } from '#engine/app.ts';
+import { sessionIngress } from '#engine/client/session-ingress.ts';
 import { parseJson } from '#engine/operation-body.ts';
 
 // POST /_matrix/client/v3/refresh — rotate the token pair (spec v1.16
@@ -10,7 +10,7 @@ import { parseJson } from '#engine/operation-body.ts';
 // first public POST beyond login/register (plan §7).
 export default async function (
   request: import('@pathfinder/pathfinder').PathfinderRequest,
-  _context: import('@pathfinder/pathfinder').Context,
+  context: import('@pathfinder/pathfinder').Context,
 ) {
   const body = (await parseJson(request)) as Record<string, unknown>;
   const token = body.refresh_token;
@@ -21,7 +21,11 @@ export default async function (
       'refresh_token is required',
     );
   }
-  const rotated = await consumeRefreshToken(theApp().tenant, token);
+  const rotated = await consumeRefreshToken(
+    sessionIngress(context).tenant,
+    token,
+    request._raw.signal,
+  );
   return {
     access_token: rotated.accessToken,
     refresh_token: rotated.refreshToken,

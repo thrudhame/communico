@@ -238,23 +238,30 @@ export const EGRESS_NEVER_GRANTED_CAPABILITY: Capability = {
 };
 // Readiness of this record reader is not permission to roam at either ingress.
 export const ROAMING_CAPABILITY: Capability = { type: 'roaming', version: 1 };
-const ROAMING_STREAM_PREFIX = 'roaming:v1:';
-export const roamingStream = (user: string, grant: number) =>
-  `${ROAMING_STREAM_PREFIX}${grant}:${user}`;
-export const isRoamingStream = (stream: Stream) =>
-  stream.stream.startsWith(ROAMING_STREAM_PREFIX);
+export const ROAMING_ACCESS_CAPABILITY: Capability = {
+  type: 'roaming',
+  version: 2,
+};
+export const roamingStream = (user: string, grant: number, version = 1) =>
+  `roaming:v${version}:${grant}:${user}`;
+export function roamingCapability(stream: Stream): Capability | undefined {
+  if (stream.stream.startsWith('roaming:v1:')) return ROAMING_CAPABILITY;
+  if (stream.stream.startsWith('roaming:v2:')) return ROAMING_ACCESS_CAPABILITY;
+}
+export const isRoamingStream = (stream: Stream) => !!roamingCapability(stream);
 
-export function supportsRoaming(raw: unknown): boolean {
+export function supportsRoaming(raw: unknown, version = 1): boolean {
   return Array.isArray(raw) &&
     raw.some((entry) =>
       entry?.type === ROAMING_CAPABILITY.type &&
-      entry?.version === ROAMING_CAPABILITY.version
+      entry?.version === version
     );
 }
 
 export const LINK_SUPPORTED: readonly Capability[] = [
   ...LINK_CAPABILITIES,
   ROAMING_CAPABILITY,
+  ROAMING_ACCESS_CAPABILITY,
   EGRESS_NEVER_GRANTED_CAPABILITY,
   OWNER_CONTROL_CAPABILITY,
   OWNER_REPLACEMENT_CAPABILITY,
@@ -407,7 +414,11 @@ export function assertCapability(
   record: LinkRecord,
   supported: readonly Capability[],
 ): void {
-  if ((record.type === ROAMING_CAPABILITY.type) !== isRoamingStream(record)) {
+  const roaming = roamingCapability(record);
+  if (
+    (record.type === ROAMING_CAPABILITY.type) !== !!roaming ||
+    (roaming && roaming.version !== record.version)
+  ) {
     bad('roaming records must use their own versioned stream');
   }
   if (

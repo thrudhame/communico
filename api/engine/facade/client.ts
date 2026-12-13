@@ -21,7 +21,6 @@ import {
   EGRESS_NEVER_GRANTED_CAPABILITY,
   integer,
   isRetainedReplayRecord,
-  isRoamingStream,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
   LINK_VERSION,
@@ -36,6 +35,7 @@ import {
   recordOf,
   RETAINED_REPLAY_READERS,
   ROAMING_CAPABILITY,
+  roamingCapability,
   type Stream,
   streamOf,
   supportsRetainedReplay,
@@ -71,6 +71,7 @@ export type Hello = {
   mediaWants?: true;
   roaming?: true;
   retainedReplay?: true;
+  roamingAccess?: true;
   managedTls?: TlsProfile;
 };
 export type Cuts = { received: Cut; applied: Cut };
@@ -197,7 +198,7 @@ export class JournalClient {
   // TLS). Optional journal negotiation belongs only on journal exchanges.
   private journalEnvelope() {
     const supported = [
-      ...(supportsRoaming(this.readers) ? [ROAMING_CAPABILITY] : []),
+      ...this.readers.filter(({ type }) => type === ROAMING_CAPABILITY.type),
       ...(supportsRetainedReplay(this.readers) ? RETAINED_REPLAY_READERS : []),
     ];
     return {
@@ -246,19 +247,19 @@ export class JournalClient {
     retained = false,
   ) {
     await this.authorized();
-    const roaming = stream !== undefined && isRoamingStream(stream);
+    const roaming = stream && roamingCapability(stream);
     const envelope =
       retained || roaming || route === 'hello' || route === 'notices'
         ? this.journalEnvelope()
         : this.envelope();
     if (roaming) {
-      if (!supportsRoaming(this.readers)) {
+      if (!supportsRoaming(this.readers, roaming.version)) {
         throw new LinkError(
           'LINK_CAPABILITY_MISMATCH',
           'roaming reader unavailable',
         );
       }
-      envelope.required = [...LINK_CAPABILITIES, ROAMING_CAPABILITY];
+      envelope.required = [...LINK_CAPABILITIES, roaming];
     }
     const response = await this.wire.fetch(
       LINK_PREFIX + route,
@@ -287,7 +288,7 @@ export class JournalClient {
       );
     }
     const value = this.response(raw);
-    if (roaming && !supportsRoaming(value.required)) {
+    if (roaming && !supportsRoaming(value.required, roaming.version)) {
       throw new LinkError(
         'LINK_CAPABILITY_MISMATCH',
         'roaming response not negotiated',
@@ -424,16 +425,19 @@ export class JournalClient {
       const entry = object(raw);
       return { type: text(entry.type), version: integer(entry.version, 1) };
     });
-    const roaming = supportsRoaming(this.readers) && supportsRoaming(readers);
     this.#retainedReplay = supportsRetainedReplay(this.readers) &&
       supportsRetainedReplay(readers);
+    const negotiated = (version: number) =>
+      supportsRoaming(this.readers, version) &&
+      supportsRoaming(readers, version);
     // A rolled-back listener may enumerate retained optional journals. Do
     // not let an unavailable reader disable unrelated authenticated streams.
     const negotiatedHeads = (raw: unknown, home: boolean) =>
       heads(
-        roaming
-          ? raw
-          : list(raw).filter((entry) => !isRoamingStream(streamOf(entry))),
+        list(raw).filter((entry) => {
+          const cap = roamingCapability(streamOf(entry));
+          return !cap || negotiated(cap.version);
+        }),
         home,
       );
     const hello = {
@@ -477,8 +481,9 @@ export class JournalClient {
     );
     return {
       ...hello,
-      ...(roaming ? { roaming: true } as const : {}),
       ...(this.retainedReplay ? { retainedReplay: true } as const : {}),
+      ...(negotiated(1) ? { roaming: true } as const : {}),
+      ...(negotiated(2) ? { roamingAccess: true } as const : {}),
       ...(managedTls && { managedTls }),
       ...(mediaCopy ? { mediaCopy: true } as const : {}),
       ...(mediaWants ? { mediaWants: true } as const : {}),
@@ -676,6 +681,7 @@ export class JournalClient {
     head?: Cut,
   ): Promise<Acknowledgement> {
     this.stream(stream, true);
+    const roaming = roamingCapability(stream);
     const capabilities = records.map(recordOf).map(({ type, version }) => ({
       type,
       version,
@@ -690,7 +696,7 @@ export class JournalClient {
     const fields = {
       required: [...new Map([
         ...LINK_CAPABILITIES,
-        ...(isRoamingStream(stream) ? [ROAMING_CAPABILITY] : []),
+        ...(roaming ? [roaming] : []),
         ...capabilities,
       ].map((item) => [`${item.type}/${item.version}`, item])).values()],
       stream: streamOf(stream),

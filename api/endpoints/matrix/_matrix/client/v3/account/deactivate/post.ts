@@ -1,5 +1,5 @@
 import { parseJson } from '#engine/operation-body.ts';
-import { theApp } from '#engine/app.ts';
+import { sessionIngress } from '#engine/client/session-ingress.ts';
 import { deactivateAccount } from '#engine/client/account.ts';
 import { localpartOf } from '#engine/tenant/auth.ts';
 import { PASSWORD_FLOWS, requireUia, uiaAction } from '#engine/tenant/uia.ts';
@@ -25,7 +25,8 @@ export default async function (request: PathfinderRequest, context: Context) {
   if (body.erase !== undefined && typeof body.erase !== 'boolean') {
     throw new MatrixError(400, 'M_BAD_JSON', 'erase must be a boolean');
   }
-  const authorization = await requireUia(theApp().tenant, {
+  const ingress = sessionIngress(context);
+  const authorization = await requireUia(ingress.tenant, {
     body,
     flows: PASSWORD_FLOWS,
     caller,
@@ -33,6 +34,7 @@ export default async function (request: PathfinderRequest, context: Context) {
     action: uiaAction('deactivate', { erase: body.erase === true }),
   });
   await deactivateAccount(
+    ingress,
     localpartOf(caller),
     body.erase === true,
     authorization,

@@ -8,6 +8,7 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import { lookupToken, type TokenInfo } from '#engine/tenant/auth.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import { roomCompletion } from '#engine/client/completion.ts';
+import { sessionIngress } from '#engine/client/session-ingress.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import { localpartOf } from '#engine/ids.ts';
 
@@ -26,12 +27,13 @@ export function authenticatedDevice(context: Context): DeviceIdentity | null {
 
 export async function authorizeFull(
   request: PathfinderRequest,
+  context?: Context,
 ): Promise<AuthContext> {
   const header = request.headers.get('Authorization') ?? '';
   const token = /^Bearer (.+)$/.exec(header)?.[1] ??
     request.query.get('access_token');
   if (!token) throw new MatrixError(401, 'M_MISSING_TOKEN', 'no Bearer token');
-  const tenant = theApp().tenant;
+  const { tenant } = sessionIngress(context);
   const info = await lookupToken(tenant, token);
   if (info === null) {
     throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'token not recognized');
@@ -62,7 +64,7 @@ export async function authorize(request: PathfinderRequest): Promise<string> {
 }
 
 export default async function (request: PathfinderRequest, context: Context) {
-  const info = await authorizeFull(request);
+  const info = await authorizeFull(request, context);
   context.state.tenant = info.tenant;
   context.state.user = info.user_id;
   context.state.device = info.device_id ?? undefined;
