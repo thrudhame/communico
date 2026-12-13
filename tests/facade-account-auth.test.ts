@@ -49,7 +49,10 @@ import {
   lookupToken,
   revokeAllTokens,
 } from '#engine/tenant/auth.ts';
-import { captureSessionAuthority } from '#engine/tenant/session-authority.ts';
+import {
+  captureSessionAuthority,
+  recordRefreshReplacement,
+} from '#engine/tenant/session-authority.ts';
 import { deleteDevices } from '#engine/tenant/devices.ts';
 import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { insertMessage } from '#engine/tenant/todevice.ts';
@@ -1006,6 +1009,8 @@ Deno.test('facade session owner soft-logs out only an activated retired predeces
   const f = await fixture();
   try {
     const db = await f.edge.tenant('logical.test');
+    const refreshToken = 'retired-refresh';
+    const refreshHash = await hashToken(refreshToken);
     await db.tx(async function retainFixtureSessions(conn) {
       const [control] = await conn.query(
         'SELECT signed_json FROM facade_owner_controls WHERE pairing=?',
@@ -1030,9 +1035,14 @@ Deno.test('facade session owner soft-logs out only an activated retired predeces
           [hash, node, incarnation],
         );
       }
+      await conn.execute(
+        "INSERT INTO session_authority VALUES(?,?,?,'alice',NULL,NULL,'[]',1,?,NULL,1)",
+        [refreshHash, f.node.node, 'old-edge', 'old-access'],
+      );
+      await recordRefreshReplacement(conn, refreshHash, 'next', 'next-access');
     });
     const server = await f.edge.server();
-    const { ingress } = await f.guarded({
+    const { ingress, tenant } = await f.guarded({
       replicatecredentials: true,
       allowstaleauth: true,
       authmaxstalehours: 0,
@@ -1075,6 +1085,16 @@ Deno.test('facade session owner soft-logs out only an activated retired predeces
           hash: 'unknown',
           refresh: false,
         })
+      );
+      const retry = await assertRejects(
+        () => consumeRefreshToken(tenant, refreshToken),
+        MatrixError,
+      );
+      assertEquals(
+        [retry.status, retry.errcode, retry.responseBody().soft_logout],
+        sealed === f.bundle.id
+          ? [401, 'M_UNKNOWN_TOKEN', true]
+          : [503, 'M_UNAVAILABLE', undefined],
       );
     }
   } finally {

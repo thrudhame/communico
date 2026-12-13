@@ -559,7 +559,8 @@ async function retiredPredecessorSession(
   const rows = await conn.query(
     `SELECT 1 FROM session_authority s
        JOIN facade_owner_activation a
-       JOIN facade_owner_controls c USING(pairing,revision,body_hash)
+       JOIN facade_owner_controls c
+         ON c.pairing=a.pairing AND c.revision=a.revision AND c.body_hash=a.body_hash
        JOIN json_each(c.signed_json,'$.body.retiredEdgeIncarnations') retired
        WHERE a.pairing=? AND s.hash=? AND s.refresh=? AND s.node=? AND s.incarnation<>?
          AND retired.value=s.incarnation
