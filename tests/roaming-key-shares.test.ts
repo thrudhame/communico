@@ -660,6 +660,93 @@ Deno.test('an authenticated starter grant does not re-enter the upload size poli
   );
 });
 
+Deno.test('roaming starter waits for Edge capacity and reserves the available slot', async function roamingStarterCapacity() {
+  const previous = config().e2ee.maxonetimekeys;
+  setConfigForTests({ e2ee: { maxonetimekeys: 2 } });
+  try {
+    await withRoamingHttp(
+      async function exerciseStarterCapacity(f) {
+        const d = await device(f);
+        await f.reconcile();
+        const plain = 'curve25519';
+        assertEquals(
+          (await d.upload('edge', {
+            one_time_keys: {
+              [`${plain}:first`]: fakePublic(),
+              [`${plain}:second`]: fakePublic(),
+            },
+          })).status,
+          200,
+        );
+        await f.reconcile();
+        assertEquals(
+          (await d.uploadOtks('home', ['first', 'retained'])).status,
+          200,
+        );
+        await f.reconcile();
+        const rotated = `${algorithm}:capacity-spare`;
+        assertEquals(
+          (await d.upload('edge', {
+            fallback_keys: {
+              [rotated]: await d.sign({ key: fakePublic(), fallback: true }),
+            },
+          })).status,
+          200,
+          'a full pool must still accept a fallback-only upload',
+        );
+        assertEquals(
+          (await d.upload('home', {})).body.one_time_key_counts,
+          { [algorithm]: 2 },
+          'Home keeps both keys until Edge reserves capacity',
+        );
+        assertEquals((await d.claim('edge')).ids, [d.spare]);
+        assertEquals((await d.claim('edge', plain)).ids, [`${plain}:first`]);
+        await f.receive('edge', true);
+        await f.apply('edge', true); // Home receives the newly reserved slot.
+        await f.ack('edge', true);
+        await f.disconnect();
+        await f.reconnect(true); // Reopen Edge while the grant is in flight.
+        assertEquals(
+          (await d.upload('edge', {
+            one_time_keys: { [`${plain}:would-fill`]: fakePublic() },
+          })).status,
+          413,
+          'a concurrent upload cannot use the reserved slot',
+        );
+        assertEquals((await d.claim('home')).ids, [`${algorithm}:retained`]);
+        await f.reconcile();
+        assertEquals((await d.claim('edge')).ids, [`${algorithm}:first`]);
+        assertEquals((await d.claim('edge', plain)).ids, [`${plain}:second`]);
+
+        await f.reconcile(); // Home learns Edge spent the previous starter.
+        assertEquals(
+          (await d.uploadOtks('home', ['next', 'stay'])).status,
+          200,
+        );
+        await f.receive('home', true);
+        await f.apply('home', true); // Edge reserves another slot.
+        await f.ack('home', true);
+        assertEquals((await d.claim('home')).ids, [`${algorithm}:next`]);
+        await f.reconcile(); // No starter remains eligible; settle the offer.
+        assertEquals(
+          (await d.upload('edge', {
+            one_time_keys: {
+              [`${plain}:new-first`]: fakePublic(),
+              [`${plain}:new-second`]: fakePublic(),
+            },
+          })).status,
+          200,
+          'an unused reservation must release its slot',
+        );
+      },
+      true,
+      true,
+    );
+  } finally {
+    setConfigForTests({ e2ee: { maxonetimekeys: previous } });
+  }
+});
+
 Deno.test('roaming grant is fenced at source before apply and ambiguous restored copies are burned', async () => {
   await withRoamingHttp(
     async (f) => {

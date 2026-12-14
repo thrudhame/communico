@@ -93,7 +93,7 @@ import {
   beginKeyScope,
   type KeyFact,
   keyScopeMatches,
-  proposeRebalance,
+  prepareRebalance,
   stagedKeyScopes,
 } from '#engine/tenant/roaming-key-shares.ts';
 import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
@@ -1341,7 +1341,7 @@ export class RoamingCuts {
             publishAuthorityAtCommit(server, conn);
           }
           if (!await keyScopeMatches(conn, scope)) return null;
-          await proposeRebalance(conn, scope);
+          await prepareRebalance(conn, scope);
           if (!await pinKeyIntents(conn, binding)) return null;
           const [tail] = await conn.query(
             'SELECT MAX(pos) AS pos FROM roaming_key_intents WHERE localpart=? AND pairing=? AND revision=? AND published=0',

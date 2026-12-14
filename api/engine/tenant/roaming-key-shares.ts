@@ -2,6 +2,7 @@
 // material table is only a projection of that history, not an inventory copy.
 import type { Conn } from '#engine/store/db.ts';
 import { canonicalJson } from '#engine/canonical.ts';
+import { config } from '#engine/config.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { nextCounter } from './accountdata.ts';
 import { poolChanged } from './changes.ts';
@@ -35,6 +36,10 @@ CREATE TABLE roaming_key_intents(localpart TEXT NOT NULL,pairing TEXT NOT NULL,r
 CREATE TABLE roaming_spare_history(localpart TEXT NOT NULL,incarnation TEXT NOT NULL,algorithm TEXT NOT NULL,key_id TEXT NOT NULL,hash TEXT NOT NULL,revision INTEGER,edge_base INTEGER,PRIMARY KEY(localpart,incarnation,algorithm,key_id),UNIQUE(localpart,incarnation,algorithm,revision));
 `;
 
+export const ROAMING_KEY_STARTERS_SQL = `
+CREATE TABLE roaming_key_starters(localpart TEXT NOT NULL,pairing TEXT NOT NULL,revision INTEGER NOT NULL,incarnation TEXT NOT NULL,device_id TEXT NOT NULL,probe INTEGER NOT NULL,slots INTEGER NOT NULL,reported INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(localpart,pairing,revision,incarnation));
+`;
+
 export type KeyScope = {
   localpart: string;
   pairing: string;
@@ -47,6 +52,9 @@ export type KeyRef = Ref & { algorithm: string; id: string; hash: string };
 export type KeyFact =
   | { kind: 'bootstrap' }
   | { kind: 'probe' | 'report'; probe: number }
+  | (Ref & { kind: 'probe'; probe: number; slots: number })
+  | (Ref & { kind: 'report'; probe: number; slots: number })
+  | (Ref & { kind: 'settle'; probe: number })
   | { kind: 'fallback'; fact: FallbackFact }
   | (Ref & { kind: 'replacement'; proposal: FallbackProposal })
   | (KeyRef & { kind: 'upload' | 'allow' | 'deny' | 'legacy' | 'used' })
@@ -55,6 +63,7 @@ export type KeyFact =
     allocation: number;
     cohort: number;
     json: string;
+    probe?: number;
   });
 
 const rowArgs = (
@@ -66,6 +75,7 @@ const deviceArgs = (
   d: DeviceIdentity,
 ) => [d.localpart, d.deviceId, d.generation];
 const atDevice = 'localpart=? AND device_id=? AND generation=?';
+const atStarter = 'localpart=? AND pairing=? AND revision=? AND incarnation=?';
 const stagedWork = new WeakMap<Conn, Map<string, KeyScope>>();
 
 /** Only new inventory or intents in the current attempt can schedule export. */
@@ -100,7 +110,6 @@ async function readScope(conn: Conn, localpart: string) {
     ready: row.ready === 1,
     burned: row.burned === 1 || !compatible,
     isHome: owner?.node === 'home',
-    probe: row.probe === null ? null : Number(row.probe),
   };
 }
 
@@ -562,19 +571,36 @@ export async function uploadSharedKeys(
     await install(conn, device, ref, cohort, key.json);
     changed = true;
   }
-  const [pending] = await conn.query(
-    'SELECT COUNT(*) AS n FROM roaming_key_pending WHERE localpart=? AND incarnation=?',
-    [scope.localpart, scope.incarnation],
-  );
-  const [live] = await conn.query(
-    `SELECT COUNT(*) AS n FROM one_time_keys WHERE ${atDevice}`,
-    deviceArgs(device),
-  );
-  if (Number(pending.n) + Number(live.n) > limit) {
+  if (await occupiedKeySlots(conn, scope, device, scope.incarnation) > limit) {
     throw new MatrixError(413, 'M_TOO_LARGE', 'too many E2EE entries');
   }
   if (changed) recordKeyWork(conn, scope);
   return changed;
+}
+
+function starterArgs(scope: KeyScope, incarnation: string) {
+  return [scope.localpart, scope.pairing, scope.revision, incarnation];
+}
+
+async function occupiedKeySlots(
+  conn: Conn,
+  scope: KeyScope,
+  device: DeviceIdentity,
+  incarnation: string,
+) {
+  const [count] = await conn.query(
+    `SELECT
+      (SELECT COUNT(*) FROM roaming_key_pending WHERE localpart=? AND incarnation=?) +
+      (SELECT COUNT(*) FROM one_time_keys WHERE ${atDevice}) +
+      COALESCE((SELECT slots FROM roaming_key_starters WHERE ${atStarter} AND reported=1),0) AS n`,
+    [
+      scope.localpart,
+      incarnation,
+      ...deviceArgs(device),
+      ...starterArgs(scope, incarnation),
+    ],
+  );
+  return Number(count.n);
 }
 
 async function install(
@@ -614,44 +640,130 @@ export async function spendSharedKey(
   if (!scope.isHome) await enqueue(conn, scope, { ...ref, kind: 'used' });
 }
 
-async function candidates(conn: Conn, localpart: string) {
+async function candidates(conn: Conn, localpart: string, deviceId?: string) {
   // Transfer the oldest eligible home cohort for each algorithm, leaving a
   // local key where possible. Keep at most one starter in flight or live.
   return await conn.query(
     `SELECT p.device_id,p.generation,p.algorithm,p.key_id,p.upload_pos,p.key_json,k.incarnation,k.hash
     FROM one_time_keys p JOIN authority_devices a USING(localpart,device_id,generation)
     JOIN roaming_key_ids k ON k.localpart=p.localpart AND k.incarnation=a.incarnation AND k.algorithm=p.algorithm AND k.key_id=p.key_id
-    WHERE p.localpart=? AND k.owner='home' AND k.state='live'
+    WHERE p.localpart=? AND p.device_id=COALESCE(?,p.device_id) AND k.owner='home' AND k.state='live'
     AND NOT EXISTS (SELECT 1 FROM roaming_key_ids e WHERE e.localpart=k.localpart AND e.incarnation=k.incarnation AND e.algorithm=k.algorithm AND e.owner='edge' AND e.state='live')
     AND (SELECT COUNT(*) FROM one_time_keys q WHERE q.localpart=p.localpart AND q.device_id=p.device_id AND q.generation=p.generation AND q.algorithm=p.algorithm)>1
     ORDER BY p.device_id,p.algorithm,p.upload_pos,p.key_id`,
-    [localpart],
+    [localpart, deviceId ?? null],
   );
 }
 
-export async function proposeRebalance(conn: Conn, scope: KeyScope) {
+export async function prepareRebalance(conn: Conn, scope: KeyScope) {
   const state = await readScope(conn, scope.localpart);
-  if (
-    !state?.isHome || !state.ready || state.burned || state.probe !== null ||
-    !(await candidates(conn, scope.localpart)).length
-  ) return;
-  const probe = await nextCounter(conn, 'roaming_key_probe');
-  await conn.execute(
-    'UPDATE roaming_key_scopes SET probe=? WHERE localpart=?',
-    [probe, scope.localpart],
+  if (!state?.ready || state.burned) return;
+  if (!state.isHome) {
+    await reportStarters(conn, scope);
+    return;
+  }
+  const pending = await conn.query(
+    'SELECT incarnation FROM roaming_key_starters WHERE localpart=? AND pairing=? AND revision=?',
+    [scope.localpart, scope.pairing, scope.revision],
   );
-  await enqueue(conn, scope, { kind: 'probe', probe });
+  const active = new Set(pending.map((row) => String(row.incarnation)));
+  const requests = new Map<string, Ref & { algorithms: Set<string> }>();
+  for (const row of await candidates(conn, scope.localpart)) {
+    const incarnation = String(row.incarnation);
+    // An outstanding request on one device does not hold the others.
+    if (active.has(incarnation)) continue;
+    let request = requests.get(incarnation);
+    if (!request) {
+      request = {
+        deviceId: String(row.device_id),
+        incarnation,
+        algorithms: new Set(),
+      };
+      requests.set(incarnation, request);
+    }
+    request.algorithms.add(String(row.algorithm));
+  }
+  for (const { deviceId, incarnation, algorithms } of requests.values()) {
+    const request = {
+      deviceId,
+      incarnation,
+      probe: await nextCounter(conn, 'roaming_key_probe'),
+      slots: algorithms.size,
+    };
+    await saveStarterProbe(conn, scope, request);
+    await enqueue(conn, scope, { ...request, kind: 'probe' });
+  }
 }
 
-async function rebalance(conn: Conn, scope: KeyScope, probe: number) {
-  if (
-    !await conn.execute(
-      'UPDATE roaming_key_scopes SET probe=NULL WHERE localpart=? AND probe=?',
-      [scope.localpart, probe],
-    )
-  ) return;
+async function saveStarterProbe(
+  conn: Conn,
+  scope: KeyScope,
+  request: Ref & { probe: number; slots: number },
+) {
+  await conn.execute(
+    'INSERT INTO roaming_key_starters(localpart,pairing,revision,incarnation,device_id,probe,slots) VALUES(?,?,?,?,?,?,?)',
+    [
+      ...starterArgs(scope, request.incarnation),
+      request.deviceId,
+      request.probe,
+      request.slots,
+    ],
+  );
+}
+
+async function reportStarters(conn: Conn, scope: KeyScope) {
+  const waiting = await conn.query(
+    'SELECT incarnation,device_id,probe,slots FROM roaming_key_starters WHERE localpart=? AND pairing=? AND revision=? AND reported=0 ORDER BY probe',
+    [scope.localpart, scope.pairing, scope.revision],
+  );
+  for (const row of waiting) {
+    const ref = {
+      deviceId: String(row.device_id),
+      incarnation: String(row.incarnation),
+    };
+    const d = await exactDevice(conn, scope, ref);
+    if (!d) continue;
+    const remaining = config().e2ee.maxonetimekeys -
+      await occupiedKeySlots(conn, scope, d, ref.incarnation);
+    const slots = Math.min(Number(row.slots), remaining);
+    if (slots <= 0) continue;
+    const probe = Number(row.probe);
+    // A full device leaves its request pending, without emitting new probe
+    // traffic. Reserve across all algorithms before reporting any space.
+    await conn.execute(
+      `UPDATE roaming_key_starters SET slots=?,reported=1 WHERE ${atStarter} AND probe=?`,
+      [slots, ...starterArgs(scope, ref.incarnation), probe],
+    );
+    await enqueue(conn, scope, { ...ref, kind: 'report', probe, slots });
+  }
+}
+
+async function settleStarter(
+  conn: Conn,
+  scope: KeyScope,
+  ref: Ref & { probe: number },
+) {
+  await conn.execute(
+    `DELETE FROM roaming_key_starters WHERE ${atStarter} AND device_id=? AND probe=?`,
+    [...starterArgs(scope, ref.incarnation), ref.deviceId, ref.probe],
+  );
+}
+
+async function rebalance(
+  conn: Conn,
+  scope: KeyScope,
+  report: Ref & { probe: number; slots: number },
+) {
+  const [request] = await conn.query(
+    `SELECT slots FROM roaming_key_starters WHERE ${atStarter} AND device_id=? AND probe=? AND reported=0`,
+    [...starterArgs(scope, report.incarnation), report.deviceId, report.probe],
+  );
+  if (!request) return;
+  if (report.slots > Number(request.slots)) unavailable();
+  await settleStarter(conn, scope, report);
   const allocated = new Set<string>();
-  for (const row of await candidates(conn, scope.localpart)) {
+  for (const row of await candidates(conn, scope.localpart, report.deviceId)) {
+    if (allocated.size === report.slots) break;
     const ref = {
       deviceId: String(row.device_id),
       incarnation: String(row.incarnation),
@@ -659,36 +771,72 @@ async function rebalance(conn: Conn, scope: KeyScope, probe: number) {
       id: String(row.key_id),
       hash: String(row.hash),
     };
-    const group = canonicalJson([ref.incarnation, ref.algorithm]);
-    if (allocated.has(group)) continue;
+    if (
+      ref.incarnation !== report.incarnation || allocated.has(ref.algorithm)
+    ) continue;
     const d = await exactDevice(conn, scope, ref);
     if (!d) continue;
-    allocated.add(group);
-    const allocation = await nextCounter(conn, 'roaming_key_allocation');
-    // Source availability is fenced before this immutable intent can leave
-    // the transaction. No ACK or timeout can return this ID to the source.
-    await conn.execute(
-      `DELETE FROM one_time_keys WHERE ${atDevice} AND algorithm=? AND key_id=?`,
-      [...deviceArgs(d), ref.algorithm, ref.id],
-    );
-    // Fence reuploads in the legacy owner-pinned path as well.
-    await conn.execute(
-      'INSERT INTO key_consumptions VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING',
-      [...deviceArgs(d), ref.algorithm, ref.id, ref.hash],
-    );
-    await conn.execute(
-      `UPDATE roaming_key_ids SET owner='edge',allocation=? WHERE ${where}`,
-      [allocation, ...rowArgs(scope, ref)],
-    );
-    await enqueue(conn, scope, {
-      ...ref,
-      kind: 'grant',
-      allocation,
+    allocated.add(ref.algorithm);
+    await grantStarter(conn, scope, d, ref, report.probe, {
       cohort: Number(row.upload_pos),
       json: String(row.key_json),
     });
-    await poolChanged(conn, d);
   }
+  // Release any unused slots after all grants for this probe, in stream order.
+  await enqueue(conn, scope, {
+    kind: 'settle',
+    deviceId: report.deviceId,
+    incarnation: report.incarnation,
+    probe: report.probe,
+  });
+}
+
+async function grantStarter(
+  conn: Conn,
+  scope: KeyScope,
+  d: DeviceIdentity,
+  ref: KeyRef,
+  probe: number,
+  material: { cohort: number; json: string },
+) {
+  const allocation = await nextCounter(conn, 'roaming_key_allocation');
+  // Source availability is fenced before this immutable intent can leave
+  // the transaction. No ACK or timeout can return this ID to the source.
+  await conn.execute(
+    `DELETE FROM one_time_keys WHERE ${atDevice} AND algorithm=? AND key_id=?`,
+    [...deviceArgs(d), ref.algorithm, ref.id],
+  );
+  // Fence reuploads in the legacy owner-pinned path as well.
+  await conn.execute(
+    'INSERT INTO key_consumptions VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING',
+    [...deviceArgs(d), ref.algorithm, ref.id, ref.hash],
+  );
+  await conn.execute(
+    `UPDATE roaming_key_ids SET owner='edge',allocation=? WHERE ${where}`,
+    [allocation, ...rowArgs(scope, ref)],
+  );
+  await enqueue(conn, scope, {
+    ...ref,
+    ...material,
+    kind: 'grant',
+    allocation,
+    probe,
+  });
+  await poolChanged(conn, d);
+}
+
+async function consumeStarter(
+  conn: Conn,
+  scope: KeyScope,
+  fact: KeyRef & { probe?: number },
+) {
+  if (
+    fact.probe !== undefined &&
+    !await conn.execute(
+      `UPDATE roaming_key_starters SET slots=slots-1 WHERE ${atStarter} AND device_id=? AND probe=? AND reported=1 AND slots>0`,
+      [...starterArgs(scope, fact.incarnation), fact.deviceId, fact.probe],
+    )
+  ) unavailable();
 }
 
 async function exactDevice(conn: Conn, scope: KeyScope, ref: Ref) {
@@ -729,11 +877,28 @@ export async function applyKeyFact(
   if (fact.kind === 'probe') {
     // The report's journal position is after all locally committed upload
     // metadata and consumptions through this exact tenant transaction.
-    await enqueue(conn, scope, { ...fact, kind: 'report' });
+    if ('deviceId' in fact) {
+      await saveStarterProbe(conn, scope, fact);
+      await reportStarters(conn, scope);
+    } else {
+      await enqueue(conn, scope, { ...fact, kind: 'report' });
+    }
     return;
   }
   if (fact.kind === 'report') {
-    await rebalance(conn, scope, fact.probe);
+    if ('deviceId' in fact) {
+      await rebalance(conn, scope, fact);
+    } else {
+      // A retained legacy report establishes ordering but reserves no slots.
+      await conn.execute(
+        'UPDATE roaming_key_scopes SET probe=NULL WHERE localpart=? AND probe=?',
+        [scope.localpart, fact.probe],
+      );
+    }
+    return;
+  }
+  if (fact.kind === 'settle') {
+    await settleStarter(conn, scope, fact);
     return;
   }
   if (fact.kind === 'fallback') {
@@ -805,6 +970,11 @@ export async function applyKeyFact(
         `DELETE FROM roaming_key_pending WHERE ${where}`,
         args,
       );
+      await consumeStarter(conn, scope, fact);
+      if (
+        await occupiedKeySlots(conn, scope, d, fact.incarnation) >=
+          config().e2ee.maxonetimekeys
+      ) unavailable();
       const cohort = await nextCounter(conn, 'key_upload');
       await install(conn, d, fact, cohort, fact.json);
       await poolChanged(conn, d);
@@ -831,6 +1001,7 @@ export async function applyKeyFact(
       await poolChanged(conn, d);
     }
     await conn.execute(`DELETE FROM roaming_key_pending WHERE ${where}`, args);
+    if (fact.kind === 'deny') await reportStarters(conn, scope);
   }
 }
 

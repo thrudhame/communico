@@ -145,6 +145,7 @@ export const tableContracts = {
       'roaming_key_scopes',
       'roaming_key_ids',
       'roaming_key_pending',
+      'roaming_key_starters',
       'roaming_key_intents',
       'roaming_spare_history',
       'roaming_inbox_windows',
