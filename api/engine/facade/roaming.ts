@@ -643,10 +643,14 @@ export class RoamingCuts {
       );
   }
 
-  private async grant(pairing: string): Promise<Grant> {
+  private async grant(
+    pairing: string,
+    onRetired?: () => never,
+  ): Promise<Grant> {
     const connection = this.node
       ? null
       : await this.pairings.connection(pairing);
+    if (connection?.state === 'revoked') onRetired?.();
     const grant = this.node ? await this.pairings.active() : connection?.grant;
     const transcript = grant?.body.transcript.body;
     if (
@@ -873,7 +877,9 @@ export class RoamingCuts {
         ? Object.assign(
           async (d: DeviceIdentity, signal: AbortSignal | undefined) => {
             if (!selectsInboxDevice(d)) return null;
-            const grant = await this.grant(access.pairing);
+            // A retired grant cannot authorize a portable receipt transaction.
+            // Keep other binding failures distinct from inbox unavailability.
+            const grant = await this.grant(access.pairing, inboxUnavailable);
             const { context, incarnation } = grant.body.transcript.body;
             const peer = this.node ? 'home' : context.node;
             const stream: Stream = {
