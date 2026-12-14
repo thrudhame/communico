@@ -366,8 +366,7 @@ export async function applyRoamingAccess(
       sessions,
     },
     undefined,
-    [],
-    true,
+    { reuseLocalDevice: true },
   );
   for (const offer of state.devices) {
     const registered = await registryDevice(conn, localpart, offer.id);

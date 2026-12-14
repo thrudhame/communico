@@ -186,7 +186,7 @@ export async function installAccountAuth(
       view.localpart,
       view.authority,
       erasureCuts,
-      retiredEdgeIncarnations,
+      { pairedRecovery: true, retiredEdgeIncarnations },
     );
     if (view.deviceStreamFloor !== undefined) {
       await installDeviceStreamFloor(

@@ -366,6 +366,7 @@ function accountAuthOf(
         })),
       ],
       complete: true,
+      pairedRecovery: true,
     }),
   };
   if (canonicalJson(view) !== canonicalJson(raw)) {
@@ -651,6 +652,7 @@ export class AccountSnapshots {
           view.localpart,
           view.authority,
           cuts,
+          { pairedRecovery: true },
         );
         return {
           result: {
