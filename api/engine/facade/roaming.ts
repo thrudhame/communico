@@ -233,6 +233,16 @@ function captureChangesAuthority(
     canonicalJson(priorAccess) !== canonicalJson(nextAccess);
 }
 
+function sameCapturedState(previous: Snapshot, next: Snapshot): boolean {
+  if (next.deviceCut) {
+    // Edits and receipts are suffixes of retained evidence. An empty suffix
+    // after one that already carried work does not require another wire cut.
+    return !next.deviceCut.edits.length && !next.deviceCut.receipts.length &&
+      !captureChangesAuthority(previous, next);
+  }
+  return canonicalJson(previous) === canonicalJson(next);
+}
+
 function bad(message: string): never {
   throw new LinkError('LINK_BAD_RECORD', message, 400);
 }
@@ -759,28 +769,11 @@ export class RoamingCuts {
       state.deviceCut = await captureDeviceCut(
         conn,
         binding,
-        previous?.state.deviceCut?.through ?? 0,
+        previous?.state.deviceCut,
       );
-      // If no other state changed, the exact prior cut already owes these edits.
-      if (
-        previous?.state.deviceCut && !state.deviceCut.edits.length &&
-        binding.source !== 'home'
-      ) {
-        state.deviceCut.edits = previous.state.deviceCut.edits;
-        if (canonicalJson(previous.state) !== canonicalJson(state)) {
-          state.deviceCut.edits = [];
-        }
-      }
     }
-    if (
-      last &&
-      canonicalJson(JSON.parse(String(last.signed_json)).body.state) ===
-        canonicalJson(state)
-    ) {
-      return {
-        view: viewOf(JSON.parse(String(last.signed_json)).body, version),
-        inserted: false,
-      };
+    if (previous && sameCapturedState(previous.state, state)) {
+      return { view: previous, inserted: false };
     }
     const sequence = Number(last?.sequence ?? 0) + 1;
     const body = viewOf({
@@ -1210,7 +1203,7 @@ export class RoamingCuts {
               ...result,
               deviceId: device.deviceId,
               deviceIncarnation: String(mapping.incarnation),
-            });
+            }, true);
             await capture(conn, device.localpart);
           },
           editDevice: async function editRoamingDevice(conn, device, edit) {

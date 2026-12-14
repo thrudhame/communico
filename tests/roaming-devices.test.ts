@@ -18,6 +18,7 @@ import {
 } from '#engine/facade/accounts.ts';
 import { OwnerControls } from '#engine/facade/ownership.ts';
 import { readRoomRetirement } from '#engine/tenant/roaming-access.ts';
+import type { DeviceCut } from '#engine/tenant/roaming-devices.ts';
 import { roomRetirementReason } from '#engine/tenant/roaming-room-admission.ts';
 import {
   other,
@@ -401,6 +402,100 @@ for (const source of sides) {
     }, true);
   });
 }
+
+Deno.test('v3 receipt suffix carries each status once and deduplicates later retries', async function receiptSuffix() {
+  setRoomHooks({ project, register: registerRoom, enroll: () => {} });
+  await withRoamingHttp(async function exchangeReceipts(f) {
+    const id = 'RECEIPT_SUFFIX';
+    await login(f, 'home', id);
+    await f.transfer('edge');
+    await f.transfer('home');
+    const room = await sharedRoom(f);
+    const endpoint = {
+      kind: 'send',
+      roomId: room.roomId,
+      eventType: 'm.room.message',
+    } as const;
+    const content = { msgtype: 'm.text', body: 'prepared then accepted' };
+    const payload = transactionPayload(content);
+    const device = await deviceIdentity(f.edge.tenant, 'alice', id);
+    const remote = await deviceIdentity(f.home.tenant, 'alice', id);
+    const submission = transactionSubmission(
+      f.edge.tenant,
+      device,
+      endpoint,
+      'receipt-suffix',
+      payload,
+    )!;
+    const journal = f.pair.fj;
+    const stream = f.streams.edge;
+    let through =
+      (await journal.heads('home', 'out', stream)).received.sequence;
+    async function sentReceipts() {
+      await f.transfer('edge');
+      const page = await journal.page('home', 'out', stream, through, limits);
+      through = page.head.sequence;
+      return page.records.flatMap((record) =>
+        (record.payload as {
+          body: { state: { deviceCut: DeviceCut } };
+        }).body.state.deviceCut.receipts
+      );
+    }
+    function portableReceipt() {
+      return f.home.tenant.tx(async (tx) =>
+        await tx.txns.portable(
+          remote,
+          endpoint,
+          'receipt-suffix',
+          payload,
+          true,
+        )
+      );
+    }
+    const sent = await acceptLocal(
+      room.edge,
+      { type: endpoint.eventType, sender: room.user, content },
+      f.edge.tenant.signer(),
+      {
+        ...submission,
+        async prepare(...args) {
+          const prepared = await submission.prepare(...args);
+          assertEquals(
+            (await sentReceipts()).map(({ txnId, status }) => [txnId, status]),
+            [['receipt-suffix', 'prepared']],
+          );
+          const held = await assertRejects(portableReceipt, MatrixError);
+          assertEquals([held.status, held.errcode], [503, 'M_UNAVAILABLE']);
+          return prepared;
+        },
+      },
+    );
+    assertEquals(sent.standing, 'accepted');
+    assertEquals(
+      (await sentReceipts()).map(({ txnId, status, eventId }) => [
+        txnId,
+        status,
+        eventId,
+      ]),
+      [['receipt-suffix', 'accepted', sent.eventId]],
+    );
+    assertEquals(await portableReceipt(), sent.eventId);
+    const db = await f.edge.store.tenant(f.edge.tenant.serverName);
+    // The v64 migration initially marks previously signed receipts pending.
+    await db.execute(
+      'UPDATE roaming_client_receipts SET capture_pending=1 WHERE txn_id=?',
+      ['receipt-suffix'],
+    );
+    assertEquals(await f.cuts.edge.pin(f.pair.pairing, 'alice'), through);
+    assertEquals(await sentReceipts(), []);
+    await updateDeviceName(f.edge.tenant, 'alice', id, 'unrelated device edit');
+    const beforeEdit = through;
+    assertEquals(await sentReceipts(), []);
+    assertEquals(through, beforeEdit + 1);
+    assertEquals(await f.cuts.edge.pin(f.pair.pairing, 'alice'), through);
+    assertEquals(await portableReceipt(), sent.eventId);
+  }, true);
+});
 
 Deno.test('quarantined opening receipt names only retained evidence from the record', function quarantinedOpeningEvidence() {
   assertEquals(

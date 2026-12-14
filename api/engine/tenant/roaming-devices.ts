@@ -24,6 +24,11 @@ CREATE TABLE roaming_room_admissions(pairing TEXT NOT NULL,grant_revision INTEGE
 CREATE TABLE roaming_room_quarantine(room_id TEXT NOT NULL,event_id TEXT NOT NULL,reason TEXT NOT NULL,pdu_json TEXT NOT NULL,proof_json TEXT,PRIMARY KEY(room_id,event_id));
 `;
 
+export const ROAMING_RECEIPT_DELTA_SQL = `
+ALTER TABLE roaming_client_receipts ADD COLUMN capture_pending INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX roaming_client_receipts_pending ON roaming_client_receipts(pairing,grant_revision,localpart,source) WHERE capture_pending=1;
+`;
+
 export type PublicDeviceEdit = { name: string } | { keys: Json };
 export type DeviceEdit = PublicDeviceEdit & {
   sequence: number;
@@ -179,6 +184,7 @@ export async function retainClientReceipt(
   conn: Conn,
   binding: DomainBinding,
   receipt: ClientReceipt,
+  locallyAuthored: boolean,
 ) {
   const {
     deviceId,
@@ -213,15 +219,17 @@ export async function retainClientReceipt(
     ) invalid();
     if (retained.status !== status) {
       await conn.execute(
-        'UPDATE roaming_client_receipts SET status=? WHERE pairing=? AND grant_revision=? AND localpart=? AND device_id=? AND device_incarnation=? AND endpoint=? AND txn_id=? AND source=?',
-        [status, ...args],
+        'UPDATE roaming_client_receipts SET status=?,capture_pending=? WHERE pairing=? AND grant_revision=? AND localpart=? AND device_id=? AND device_incarnation=? AND endpoint=? AND txn_id=? AND source=?',
+        [status, Number(locallyAuthored), ...args],
       );
     }
     return;
   }
   await conn.execute(
-    'INSERT INTO roaming_client_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-    [...args, payloadHash, eventId, status],
+    `INSERT INTO roaming_client_receipts(
+      pairing,grant_revision,localpart,device_id,device_incarnation,endpoint,txn_id,source,payload_hash,event_id,status,capture_pending
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [...args, payloadHash, eventId, status, Number(locallyAuthored)],
   );
 }
 
@@ -396,13 +404,49 @@ export async function stageDeviceEdit(
   await installPublicEdit(conn, binding, edit, device.generation, true);
 }
 
+async function captureClientReceipts(
+  conn: Conn,
+  binding: DomainBinding,
+  previouslySigned: readonly ClientReceipt[],
+) {
+  const args = [...scope(binding), binding.source];
+  const pending = (await conn.query(
+    `SELECT device_id,device_incarnation,endpoint,txn_id,payload_hash,event_id,status
+    FROM roaming_client_receipts WHERE pairing=? AND grant_revision=? AND localpart=? AND source=? AND capture_pending=1
+    ORDER BY device_id,device_incarnation,endpoint,txn_id`,
+    args,
+  )).map((row) => ({
+    deviceId: String(row.device_id),
+    deviceIncarnation: String(row.device_incarnation),
+    endpoint: String(row.endpoint),
+    txnId: String(row.txn_id),
+    payloadHash: String(row.payload_hash),
+    eventId: String(row.event_id),
+    status: row.status as ClientReceipt['status'],
+  }));
+  if (!pending.length) return pending;
+  // This commits with the signed cut. A rollback leaves the receipt pending,
+  // and a later terminal transition queues the same identity again.
+  await conn.execute(
+    'UPDATE roaming_client_receipts SET capture_pending=0 WHERE pairing=? AND grant_revision=? AND localpart=? AND source=? AND capture_pending=1',
+    args,
+  );
+  // On upgrade the last v3 cut already includes the full previously signed
+  // history. Use its exact bytes rather than sending migrated rows again.
+  const signed = new Set(
+    previouslySigned.map((receipt) => canonicalJson(receipt)),
+  );
+  return pending.filter((receipt) => !signed.has(canonicalJson(receipt)));
+}
+
 /** Home publishes its complete current public view on its account cut. Edge
  * carries only immutable edits not yet named in an earlier signed cut. */
 export async function captureDeviceCut(
   conn: Conn,
   binding: DomainBinding,
-  after: number,
+  previous?: DeviceCut,
 ): Promise<DeviceCut> {
+  const after = previous?.through ?? 0;
   const edits: DeviceEdit[] = binding.source === 'home'
     ? []
     : (await conn.query(
@@ -430,20 +474,11 @@ export async function captureDeviceCut(
       });
     }
   }
-  const receipts = (await conn.query(
-    `SELECT device_id,device_incarnation,endpoint,txn_id,payload_hash,event_id,status
-    FROM roaming_client_receipts WHERE pairing=? AND grant_revision=? AND localpart=? AND source=?
-    ORDER BY device_id,device_incarnation,endpoint,txn_id`,
-    [...scope(binding), binding.source],
-  )).map((row) => ({
-    deviceId: String(row.device_id),
-    deviceIncarnation: String(row.device_incarnation),
-    endpoint: String(row.endpoint),
-    txnId: String(row.txn_id),
-    payloadHash: String(row.payload_hash),
-    eventId: String(row.event_id),
-    status: row.status as ClientReceipt['status'],
-  }));
+  const receipts = await captureClientReceipts(
+    conn,
+    binding,
+    previous?.receipts ?? [],
+  );
   return { edits, settled, through: edits.at(-1)?.sequence ?? after, receipts };
 }
 
@@ -496,7 +531,7 @@ export async function applyDeviceCut(
     );
   }
   for (const receipt of cut.receipts) {
-    await retainClientReceipt(conn, binding, receipt);
+    await retainClientReceipt(conn, binding, receipt, false);
   }
   return changed;
 }
