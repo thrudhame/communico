@@ -822,6 +822,67 @@ Deno.test('v4 reconciles durable export despite refused pointer repair without a
   );
 });
 
+Deno.test('v4 publishes the queued suffix despite refused pointer repair', async function roamingKeyExportSuffix() {
+  await withRoamingHttp(
+    async function exerciseKeyExportSuffix(f) {
+      const d = await device(f);
+      await f.reconcile();
+      assertEquals(
+        (await f.call('edge', 'account/whoami', d.token)).status,
+        200,
+      );
+      await f.transfer('edge');
+      const { fj, pairing } = f.pair;
+      const stream = f.keyStreams.edge;
+      const before = (await fj.heads('home', 'out', stream)).received.sequence;
+      const names = Array.from({ length: 129 }, (_, i) => `suffix-${i}`);
+      assertEquals((await d.uploadOtks('edge', names)).status, 200);
+
+      const wakes: (readonly Stream[])[] = [];
+      function wake(streams: readonly Stream[]) {
+        wakes.push(streams);
+      }
+      const original = Conn.prototype.execute;
+      const refused = new StoragePressureError();
+      let attempts = 0;
+      Conn.prototype.execute = function refuseKeyPointers(sql, values) {
+        if (sql.startsWith('UPDATE roaming_key_intents SET published')) {
+          attempts++;
+          assert(
+            attempts <= names.length,
+            'publication revisited the same batch',
+          );
+          return Promise.reject(refused);
+        }
+        return original.call(this, sql, values);
+      };
+      try {
+        assert(await f.cuts.edge.publish(pairing, wake));
+        assertEquals(
+          (await fj.heads('home', 'out', stream)).received.sequence,
+          before + names.length,
+        );
+        assertEquals(attempts, names.length);
+        attempts = 0;
+        assertEquals(await f.cuts.edge.publish(pairing, wake), false);
+        assertEquals(attempts, names.length);
+      } finally {
+        Conn.prototype.execute = original;
+      }
+      assertEquals(wakes, [[stream]]);
+      assertEquals(await f.cuts.edge.publish(pairing, wake), false);
+      const db = await f.edge.store.tenant(f.edge.tenant.serverName);
+      assertEquals(
+        await db.query('SELECT pos FROM roaming_key_intents WHERE published=0'),
+        [],
+      );
+      assertEquals(wakes, [[stream]]);
+    },
+    true,
+    true,
+  );
+});
+
 Deno.test('v4 bootstrap publishes authority and its reply only at the owning commit', async function roamingKeyAuthorityCommit() {
   await withRoamingHttp(
     async function exerciseKeyAuthority(f) {

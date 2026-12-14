@@ -1291,11 +1291,20 @@ export class RoamingCuts {
     const unchanged = signingFence(server);
     const remote = this.node ? 'home' : context.node;
     const canPublish = this.canPublish.bind(this);
+    const checkTenant = this.checkTenant.bind(this);
+    const serverName = this.tenant.serverName;
+    const queue = new Map<string, { after: number; through: number }>();
     for (const localpart of this.access.selected) {
+      queue.set(localpart, { after: 0, through: 0 });
+    }
+    // Append each account's continuation at the back of the current pass.
+    // New intents beyond the pinned prefix belong to a future publication.
+    for (const [localpart, cursor] of queue) {
+      queue.delete(localpart);
       if (!await server.tx((conn) => canPublish(conn, grant, localpart))) {
         continue;
       }
-      const work = await tenant.tx(async (conn) => {
+      const work = await tenant.tx(async function prepareKeyBatch(conn) {
         conn.admit(unchanged);
         const identity = await tenantAuthority(conn);
         const [control] = await conn.query(
@@ -1304,7 +1313,7 @@ export class RoamingCuts {
         );
         if (!identity || !control) return null;
         const binding = {
-          server: this.tenant.serverName,
+          server: serverName,
           localpart,
           pairing: context.id,
           grantRevision: grant.body.revision,
@@ -1312,7 +1321,7 @@ export class RoamingCuts {
           source: identity.node,
           incarnation: identity.incarnation,
         };
-        await this.checkTenant(conn, binding);
+        await checkTenant(conn, binding);
         const [applied] = await conn.query(
           `SELECT 1 FROM roaming_device_cuts WHERE ${where} AND sequence=1 AND bootstrap_hash IS NOT NULL`,
           [context.id, grant.body.revision, localpart, remote],
@@ -1325,19 +1334,31 @@ export class RoamingCuts {
           home: identity.homeIncarnation,
           edge: identity.edgeIncarnation,
         };
-        if (await beginKeyScope(conn, scope)) {
-          publishAuthorityAtCommit(server, conn);
+        const args = [localpart, scope.pairing, scope.revision];
+        let through = cursor.through;
+        if (!through) {
+          if (await beginKeyScope(conn, scope)) {
+            publishAuthorityAtCommit(server, conn);
+          }
+          if (!await keyScopeMatches(conn, scope)) return null;
+          await proposeRebalance(conn, scope);
+          if (!await pinKeyIntents(conn, binding)) return null;
+          const [tail] = await conn.query(
+            'SELECT MAX(pos) AS pos FROM roaming_key_intents WHERE localpart=? AND pairing=? AND revision=? AND published=0',
+            args,
+          );
+          through = Number(tail.pos ?? 0);
+        } else if (!await keyScopeMatches(conn, scope)) {
+          return null;
         }
-        if (!await keyScopeMatches(conn, scope)) return null;
-        await proposeRebalance(conn, scope);
-        if (!await pinKeyIntents(conn, binding)) return null;
         const rows = await conn.query(
-          'SELECT pos,payload,device_cut,owner_revision FROM roaming_key_intents WHERE localpart=? AND pairing=? AND revision=? AND published=0 ORDER BY pos LIMIT 128',
-          [localpart, scope.pairing, scope.revision],
+          'SELECT pos,payload,device_cut,owner_revision FROM roaming_key_intents WHERE localpart=? AND pairing=? AND revision=? AND published=0 AND pos>? AND pos<=? ORDER BY pos LIMIT 128',
+          [...args, cursor.after, through],
         );
-        return { binding, scope, rows };
+        return { binding, scope, rows, through };
       });
       if (!work) continue;
+      let after = cursor.after;
       for (const { pos, payload, device_cut, owner_revision } of work.rows) {
         const view: KeyView = {
           ...work.binding,
@@ -1365,6 +1386,9 @@ export class RoamingCuts {
           });
         });
         if (!record) break;
+        // A retained append is as durable as a new one. A refused tenant
+        // pointer stays repairable on the next invocation, behind this cursor.
+        after = view.pos;
         if (wasAppended(record)) records.push(record);
         await repairPublishedRoamingPointer(function repairKeyPointer() {
           return tenant.execute(
@@ -1372,6 +1396,13 @@ export class RoamingCuts {
             [localpart, work.scope.pairing, work.scope.revision, view.pos],
           );
         });
+      }
+      if (
+        work.rows.length &&
+        after === Number(work.rows.at(-1)!.pos) &&
+        after < work.through
+      ) {
+        queue.set(localpart, { after, through: work.through });
       }
     }
   }
