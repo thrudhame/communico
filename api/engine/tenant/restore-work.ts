@@ -266,6 +266,32 @@ export async function roamingKeyRestoreInventory(db: CapturedQuery) {
   };
 }
 
+/** Report old delivery work without making it eligible for live publication. */
+export async function roamingInboxRestoreInventory(db: CapturedQuery) {
+  return {
+    windows: await inventoryRows(
+      db,
+      'roaming_inbox_windows',
+      'scope,device,owner,epoch,json_array_length(page) AS targets',
+    ),
+    facts: await inventoryRows(
+      db,
+      'roaming_inbox_facts',
+      `scope,pos,published,owner_revision,json_extract(fact,'$.kind') AS kind`,
+    ),
+    receipts: await inventoryRows(
+      db,
+      'roaming_inbox_receipts',
+      'scope,device,receipt,confirmed,json_array_length(targets) AS targets',
+    ),
+    acknowledgements: await inventoryRows(
+      db,
+      'roaming_inbox_acks',
+      'device,target',
+    ),
+  };
+}
+
 /** Every retained command, including completed reconciliation work, is visible. */
 export async function restoredTenantWork(
   db: CapturedQuery,
@@ -410,6 +436,7 @@ export async function restoredTenantWork(
         'pairing,grant_revision,localpart,device_id,device_incarnation',
       ),
       roamingKeys: await roamingKeyRestoreInventory(db),
+      roamingInbox: await roamingInboxRestoreInventory(db),
       roamingClientReceipts: await inventoryRows(
         db,
         'roaming_client_receipts',

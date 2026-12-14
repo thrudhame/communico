@@ -21,7 +21,10 @@ import {
   stageArchiveBlob,
 } from '#engine/store/restore-archive.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
-import { roamingKeyRestoreInventory } from '#engine/tenant/restore-work.ts';
+import {
+  roamingInboxRestoreInventory,
+  roamingKeyRestoreInventory,
+} from '#engine/tenant/restore-work.ts';
 import { auditSnapshot } from './audit.ts';
 import type { Manifest } from './manifest.ts';
 import { type RestoreReport, writeRestoreReport } from './report.ts';
@@ -86,21 +89,26 @@ export async function prepareFacadeLogRestore(
           createNew: true,
           mode: 0o600,
         });
-        const { log, entries, denial, roamingKeysWithheld } =
-          await inspectSnapshot(
-            config.store,
-            archivedStore,
-            files,
-            unpack,
-            schemas,
-            (snapshot) =>
-              captureArchivePrefix(
-                snapshot,
-                archiveDigest,
-                manifest.serverName,
-                audit.tenants,
-              ),
-          );
+        const {
+          log,
+          entries,
+          denial,
+          roamingKeysWithheld,
+          roamingInboxWithheld,
+        } = await inspectSnapshot(
+          config.store,
+          archivedStore,
+          files,
+          unpack,
+          schemas,
+          (snapshot) =>
+            captureArchivePrefix(
+              snapshot,
+              archiveDigest,
+              manifest.serverName,
+              audit.tenants,
+            ),
+        );
         const byArchive = new Map(
           [...inherited].map(([archive, { files }]) => [archive, files]),
         );
@@ -192,6 +200,7 @@ export async function prepareFacadeLogRestore(
                 archivedCredentialsNotInstalled: true,
                 archivedClaimableKeysNotInstalled: true,
                 roamingKeysWithheld,
+                roamingInboxWithheld,
               },
               pendingWork: entries.map(({ id, family, resource, digest }) => ({
                 id,
@@ -378,5 +387,13 @@ async function captureArchivePrefix(
   };
   const roamingKeysWithheld = tenant &&
     await snapshot.read(tenant, roamingKeyRestoreInventory);
-  return { log, entries: [...byId.values()], denial, roamingKeysWithheld };
+  const roamingInboxWithheld = tenant &&
+    await snapshot.read(tenant, roamingInboxRestoreInventory);
+  return {
+    log,
+    entries: [...byId.values()],
+    denial,
+    roamingKeysWithheld,
+    roamingInboxWithheld,
+  };
 }

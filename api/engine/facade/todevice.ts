@@ -33,6 +33,7 @@ import {
   type TenantLinkReceipt,
 } from '#engine/tenant/link-applications.ts';
 import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
+import { materializeRoamingTargets } from '#engine/tenant/todevice-routing.ts';
 import { tenantAuthority } from '#engine/tenant/session-authority.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
 import { syncStreamHeads } from '#engine/tenant/streams.ts';
@@ -152,6 +153,7 @@ export class ToDeviceOperations {
       NodeIdentity,
       'node' | 'incarnation' | 'signer'
     >,
+    private readonly inboxSelected?: (localpart: string) => boolean,
   ) {}
 
   private async binding(pairing?: string) {
@@ -655,6 +657,29 @@ export class ToDeviceOperations {
             ? { kind: 'signed-cut' }
             : undefined,
         );
+        if (view.operation.kind === 'expansion' && this.inboxSelected) {
+          for (const target of view.operation.value.targets) {
+            const [row] = await conn.query(
+              `SELECT a.localpart,a.generation FROM authority_devices a JOIN devices d
+                ON d.localpart=a.localpart AND d.device_id=a.device_id AND d.generation=a.generation
+                WHERE a.incarnation=? AND a.device_id=?`,
+              [target.deviceIncarnation, target.deviceId],
+            );
+            if (!row || !this.inboxSelected(String(row.localpart))) continue;
+            await materializeRoamingTargets(
+              conn,
+              {
+                localpart: String(row.localpart),
+                deviceId: target.deviceId,
+                generation: Number(row.generation),
+              },
+              target.deviceIncarnation,
+              view.server,
+              1,
+              [target.targetId],
+            );
+          }
+        }
         const result = { operationId: view.operation.operationId };
         const inboxChanged =
           (await syncStreamHeads(conn)).inbox !== before.inbox;

@@ -141,6 +141,7 @@ export type PreparedRoamingAccess = {
   reconcile(conn: Conn): Promise<readonly Stream[]>;
 };
 export type RoamingAccessAuthority = {
+  inbox?: import('./roaming-inbox.ts').InboxAdmission;
   prepare(): Promise<PreparedRoamingAccess>;
   wake(streams: readonly Stream[]): void;
   requireTransactionCut?(device: DeviceIdentity): Promise<void>;

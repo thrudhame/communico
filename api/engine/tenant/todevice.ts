@@ -1,5 +1,19 @@
 // Inbox, send receipts and issued acknowledgments belong to the tenant file.
 import type { Conn } from '#engine/store/db.ts';
+import {
+  inboxDevice,
+  type InboxReceipt,
+  type InboxScope,
+  type InboxWindow,
+  receiptHash,
+  roamingPage,
+  scopeKey,
+  unconfirmedTargets,
+} from './roaming-inbox.ts';
+import {
+  materializeRoamingTargets,
+  pendingRetainedTargets,
+} from './todevice-routing.ts';
 import { changedColumns } from '#engine/store/changed.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import { deviceById, devicesOfUser } from '#engine/tenant/devices.ts';
@@ -448,6 +462,28 @@ export async function pendingMessages(
   )).length > 0;
 }
 
+export async function pendingRoamingMessages(
+  conn: Conn,
+  d: DeviceIdentity,
+  scope: InboxScope,
+  receipt: InboxReceipt | null,
+  server: string,
+) {
+  const incarnation = await inboxDevice(conn, d);
+  if (!incarnation) return false;
+  const excluded = receipt
+    ? await unconfirmedTargets(
+      conn,
+      scopeKey(scope),
+      incarnation,
+      receiptHash(receipt),
+    ) ?? []
+    : [];
+  // Held membership only determines replay order. It does not change what is eligible.
+  return (await roamingRows(conn, d, [], 1, excluded)).length > 0 ||
+    await pendingRetainedTargets(conn, d, incarnation, server, excluded);
+}
+
 /** Read and persist the issued cut in one transaction before HTTP can return it. */
 export async function deliverMessages(
   conn: Conn,
@@ -489,6 +525,122 @@ export async function deliverSliding(
     limits,
   );
   return { events: page.events, nextBatch };
+}
+
+/** Selected devices never invoke either legacy scalar ACK adapter. One
+ * exact-membership path owns publication for both client protocols. */
+export async function deliverRoaming<T>(
+  conn: Conn,
+  d: DeviceIdentity,
+  window: InboxWindow,
+  receipt: InboxReceipt | null,
+  server: string,
+  limits: KeyLimits,
+  take: number,
+  token: (cut: number, nonce: string) => { value: T; receipt: InboxReceipt },
+) {
+  const limit = Math.min(take, 100);
+  const publication = await roamingPage(
+    conn,
+    d,
+    window,
+    limit > 0 ? receipt : null,
+  );
+  const rows = limit === 0 ? [] : await projectRoamingPage(
+    conn,
+    d,
+    window.device,
+    server,
+    publication.held,
+    limit,
+  );
+  const events: Json[] = [], targets: string[] = [];
+  let cut = 0;
+  for (const row of rows) {
+    const event = JSON.parse(String(row.event_json));
+    if (
+      events.length &&
+      new TextEncoder().encode(JSON.stringify([...events, event])).length >
+        limits.maxrequestbytes
+    ) break;
+    events.push(event);
+    targets.push(String(row.source_id));
+    cut = Math.max(cut, Number(row.msg_pos));
+  }
+  const next = await publication.issue((nonce) => token(cut, nonce), targets);
+  return { events, next };
+}
+
+/** Project only material that might contribute to the selected page. Held
+ * members take priority, otherwise fill any room after existing inbox rows. */
+async function projectRoamingPage(
+  conn: Conn,
+  device: DeviceIdentity,
+  incarnation: string,
+  server: string,
+  held: string[],
+  limit: number,
+) {
+  if (held.length) {
+    await materializeRoamingTargets(
+      conn,
+      device,
+      incarnation,
+      server,
+      limit,
+      held,
+    );
+    const rows = await roamingRows(conn, device, held, limit, []);
+    if (rows.some((row) => held.includes(String(row.source_id)))) return rows;
+  }
+  const rows = await roamingRows(conn, device, [], limit, []);
+  if (rows.length === limit) return rows;
+  await materializeRoamingTargets(
+    conn,
+    device,
+    incarnation,
+    server,
+    limit - rows.length,
+    null,
+  );
+  return await roamingRows(conn, device, [], limit, []);
+}
+
+/** Replay a held page unchanged when possible. If none of its remaining
+ * members is present, other material can progress without erasing the page. */
+async function roamingRows(
+  conn: Conn,
+  d: DeviceIdentity,
+  held: string[],
+  limit: number,
+  excluded: string[],
+) {
+  if (held.length) {
+    const replay = await conn.query(
+      `SELECT i.msg_pos,i.source_id,i.event_json FROM json_each(?) j JOIN to_device_inbox i ON i.source_id=j.value
+      WHERE i.localpart=? AND i.device_id=? AND i.generation=? ORDER BY CAST(j.key AS INTEGER) LIMIT ?`,
+      [JSON.stringify(held), ...args(d), limit],
+    );
+    if (replay.length) return replay;
+  }
+  return conn.query(
+    `SELECT i.msg_pos,i.source_id,i.event_json FROM to_device_inbox i
+    WHERE i.localpart=? AND i.device_id=? AND i.generation=?
+    AND i.source_id NOT IN (SELECT value FROM json_each(?))
+    ORDER BY i.msg_pos LIMIT ?`,
+    [...args(d), JSON.stringify(excluded), limit],
+  );
+}
+
+/** Room reset rejects its position separately, after an exact portable
+ * receipt (if any) is checked at the normal authenticated commit boundary. */
+export async function confirmRoamingReceipt(
+  conn: Conn,
+  d: DeviceIdentity,
+  window: InboxWindow,
+  receipt: InboxReceipt,
+) {
+  await roamingPage(conn, d, window, receipt);
 }
 
 async function inboxPage(

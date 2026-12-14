@@ -7,7 +7,8 @@ export LC_ALL=C
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
 [[ $(hostname -s) = communico-interop && $(id -un) = tester ]] || die 'requires communico-interop as tester'
-[[ $# = 2 && ( $1 = preflight || $1 = replay ) ]] || die "usage: $0 preflight|replay <block-workspace>"
+[[ ( $# = 2 && ( $1 = preflight || $1 = replay ) ) || ( $# = 3 && $1 = replay && $3 = roaming ) ]] || die "usage: $0 preflight|replay <block-workspace> [roaming]"
+mode=${3:-capacity}
 src=$(pwd -P)
 run=$(dirname "$src")
 root=$(realpath -m -- "$2")
@@ -75,6 +76,12 @@ unmount_volume() {
 }
 mark() { sudo -n dmsetup message "$logger" 0 mark "$1"; }
 fixture() {
+  if [[ $mode = roaming ]]; then
+    (export COMMUNICO_EGRESS_ALLOWLIST=127.0.0.0/8,::1/128
+     timeout 120s deno run --allow-env --allow-net --allow-read --allow-write --allow-run=sudo,openssl --allow-ffi \
+       --allow-sys=uid,umask,ca,statfs tools/single-facade-power-cut.ts "$1" "$data_root" "$ledger" "${@:2}")
+    return
+  fi
   timeout 60s deno run --allow-env --allow-read --allow-write --allow-run=sudo --allow-ffi \
     --allow-sys=uid,umask,statfs tools/single-facade-power-cut.ts "$1" "$data_root" "$ledger" "${@:2}"
 }
@@ -105,7 +112,7 @@ sectors=$(sudo -n blockdev --getsz "$data")
 sudo -n mkfs.ext4 -q -F -m 0 -O quota -E quotatype=usrquota,lazy_itable_init=0,lazy_journal_init=0 "$data"
 mount_volume "$data"
 sudo -n install -d -m 700 -o "$(id -u)" -g "$(id -g)" "$data_root"
-fixture init
+if [[ $mode = capacity ]]; then fixture init; fi
 unmount_volume
 cp --sparse=always -- "$root/data.img" "$root/replay.img"
 
@@ -113,8 +120,10 @@ sudo -n dmsetup create "$logger" --table "0 $sectors log-writes $data $log"
 log_live=true
 mount_volume "/dev/mapper/$logger"
 mark start
-fixture record "$logger" 1
-
+if [[ $mode = roaming ]]; then
+  fixture roaming-record "$logger"
+else
+  fixture record "$logger" 1
 # Keep ordinary app capacity uncapped in both legs. Prove that the kernel is
 # enforcing each limit, not merely that the facade refuses a large request.
 kib=$(du -sk "$data_root" | cut -f1)
@@ -132,6 +141,7 @@ fixture pressure physical
 mark pressure-physical
 rm -- "$data_root/filler"
 fixture record "$logger" 3
+fi
 unmount_volume
 mark end
 sudo -n dmsetup remove "$logger"
@@ -158,11 +168,23 @@ with open(sys.argv[1]) as ledger:
         ack = json.loads(line)
         print(f"ack-{ack['step']}-{ack['id']}")
 PY
-test "$(wc -l < "$root/ack-marks")" -eq 21
+if [[ $mode = roaming ]]; then
+  wanted=4
+  verify=roaming-verify
+  missing='ACK_LOST roaming intake power-phone'
+else
+  wanted=21
+  verify=verify
+  missing='ACK_LOST control'
+fi
+test "$(wc -l < "$root/ack-marks")" -eq "$wanted"
 {
   printf '%s start\n' "$start"
   while IFS= read -r mark_name; do printf '%s %s\n' "$(entry_at "$mark_name")" "$mark_name"; done < "$root/ack-marks"
-  for point in pressure-quota pressure-physical end; do printf '%s %s\n' "$(entry_at "$point")" "$point"; done
+  if [[ $mode = capacity ]]; then
+    for point in pressure-quota pressure-physical; do printf '%s %s\n' "$(entry_at "$point")" "$point"; done
+  fi
+  printf '%s end\n' "$last"
   from=$((start + 1))
   # This trace is short: check every flush/FUA rather than sample the tail.
   while ((from < last)); do
@@ -191,7 +213,7 @@ check_cut() {
     unmount_volume || die 'cannot unmount recovery snapshot'
     sudo -n e2fsck -fn "$dev" || rc=1
     if ((rc == 0)) && mount_volume "$dev"; then
-      fixture verify "$expected" || rc=1
+      fixture "$verify" "$expected" || rc=1
       unmount_volume || die 'cannot unmount verification snapshot'
     else
       rc=1
@@ -209,7 +231,7 @@ check_cut() {
 # state. The failure must be the missing control write, not a mount/ABI error.
 check_cut seed 0 > "$root/seed.log" 2>&1
 if check_cut dropped-barrier 1 > "$root/control.log" 2>&1; then die 'positive control passed'; fi
-grep -Fq 'AssertionError: Values are not equal: ACK_LOST control' "$root/control.log" || die 'positive control did not detect missing ACK'
+grep -Fq "AssertionError: Values are not equal: $missing" "$root/control.log" || die 'positive control did not detect missing ACK'
 
 prior=-1 count=0 cuts=0 failures=0
 : > "$root/results.tsv"
@@ -230,4 +252,4 @@ while read -r point label; do
   cuts=$((cuts + 1))
 done < "$root/points.tsv"
 printf 'replay cuts=%s acks=%s failures=%s positive-control=ACK_LOST\n' "$cuts" "$count" "$failures"
-((count == 21 && failures == 0))
+((count == wanted && failures == 0))

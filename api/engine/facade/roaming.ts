@@ -66,6 +66,7 @@ import {
   ROAMING_ACCESS_CAPABILITY,
   ROAMING_CAPABILITY,
   ROAMING_DEVICES_CAPABILITY,
+  ROAMING_INBOX_CAPABILITY,
   ROAMING_KEYS_CAPABILITY,
   roamingCapability,
   roamingStream,
@@ -95,6 +96,99 @@ import {
 } from '#engine/tenant/roaming-key-shares.ts';
 import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
 import { syncStreamHeads } from '#engine/tenant/streams.ts';
+import { commitCheck } from '#engine/store/commit.ts';
+import {
+  inboxOperation,
+  inboxStream,
+  type InboxView,
+  verifyInboxRecord,
+} from './inbox-receipts.ts';
+import {
+  applyInboxFact,
+  type InboxAdmission,
+  inboxDevice,
+  type InboxFact,
+  inboxPermit,
+  type InboxScope,
+  inboxUnavailable,
+  requestInbox,
+  scopeKey,
+  stagedInboxScopes,
+} from '#engine/tenant/roaming-inbox.ts';
+import type { DeviceIdentity } from '#engine/tenant/devices.ts';
+
+async function readyInboxDevice(
+  conn: Conn,
+  scope: InboxScope,
+  peer: string,
+  d: DeviceIdentity,
+) {
+  const [bootstrap] = await conn.query(
+    `SELECT 1 FROM roaming_device_cuts WHERE ${where} AND sequence=1 AND bootstrap_hash IS NOT NULL`,
+    [scope.pairing, scope.revision, scope.localpart, peer],
+  );
+  return bootstrap ? await inboxDevice(conn, d) : null;
+}
+
+function selectedPairing(
+  selection: { pairing: string } | undefined,
+  pairing: string,
+) {
+  return selection?.pairing === pairing;
+}
+
+function localInboxStream(
+  scope: InboxScope,
+  server: string,
+  node?: Pick<NodeIdentity, 'node' | 'incarnation'>,
+): Stream {
+  return {
+    source: node?.node ?? 'home',
+    incarnation: node?.incarnation ?? scope.pairing,
+    stream: roamingStream(`@${scope.localpart}:${server}`, scope.revision, 5),
+  };
+}
+
+/** Find a release only after the exact invocation's receive floor. Keep the
+ * scan cursor in the waiter, not an ever-growing second durable request log. */
+export function inboxReleaseReader(
+  journal: Pick<Journal, 'heads' | 'page'>,
+  peer: string,
+  stream: Stream,
+  floor: number,
+  id: string,
+  device: string,
+) {
+  let after = floor;
+  let release: { sequence: number; epoch: number } | undefined;
+  return async function readInboxRelease() {
+    const heads = await journal.heads(peer, 'in', stream);
+    while (!release && after < heads.received.sequence) {
+      const page = await journal.page(peer, 'in', stream, after, {
+        maxItems: 128,
+        maxBytes: 1024 * 1024,
+      });
+      if (!page.records.length) break;
+      for (const record of page.records) {
+        after = record.sequence;
+        const fact = (record.payload as { body: InboxView }).body.fact;
+        if (
+          fact.kind === 'release' && fact.id === id && fact.device === device
+        ) {
+          release = { sequence: record.sequence, epoch: fact.epoch };
+          break;
+        }
+      }
+    }
+    return {
+      epoch: release && release.sequence <= heads.applied.sequence
+        ? release.epoch
+        : null,
+      received: release !== undefined,
+      applied: heads.applied.sequence,
+    };
+  };
+}
 
 type DeviceCreationOffer = {
   id: string;
@@ -377,6 +471,10 @@ export async function verifyRoamingRecord(
     // need this signature check before committing the received cut.
     return null;
   }
+  if (record.version === 5) {
+    await verifyInboxRecord(record, grant, source);
+    return null;
+  }
   const envelope = object(record.payload);
   const signed = {
     body: viewOf(envelope.body, record.version),
@@ -519,6 +617,7 @@ export class RoamingCuts {
       selected: ReadonlySet<string>;
       devices?: true;
       keys?: true;
+      inbox?: true;
     },
   ) {}
 
@@ -686,12 +785,31 @@ export class RoamingCuts {
 
   /** Composition is intentionally absent from the public runtime in this slice.
    * A selected pair fixture provides the very same health/readiness contract. */
+  private inspectInbox(
+    access: { pairing: string; selected: ReadonlySet<string> },
+    links: { status(): string; inboxLink?(): AbortSignal },
+  ): InboxAdmission['inspect'] {
+    return async (conn, device) => {
+      if (!access.selected.has(device.localpart)) return null;
+      if (links.status() === 'fenced' || !links.inboxLink?.()) return false;
+      const grant = await this.grant(access.pairing);
+      const peer = this.node ? 'home' : grant.body.transcript.body.context.node;
+      const scope = {
+        pairing: access.pairing,
+        revision: grant.body.revision,
+        localpart: device.localpart,
+      };
+      return await readyInboxDevice(conn, scope, peer, device) ? scope : null;
+    };
+  }
+
   admission(links: {
     journal: Journal;
     readiness: ReplicaReadiness;
     status(): 'connected' | 'disconnected' | 'fenced';
     wake(streams: readonly Stream[]): void;
     peerReceiptHead?(stream: Stream, received: Cut): Promise<Cut>;
+    inboxLink?(): AbortSignal;
   }): RoamingAccessAuthority {
     const access = this.access;
     if (!access) throw new TypeError('roaming access selection is required');
@@ -726,6 +844,96 @@ export class RoamingCuts {
     }
     return {
       wake: links.wake,
+      inbox: access.inbox
+        ? Object.assign(
+          async (d: DeviceIdentity, signal: AbortSignal | undefined) => {
+            if (!access.selected.has(d.localpart)) return null;
+            const grant = await this.grant(access.pairing);
+            const { context, incarnation } = grant.body.transcript.body;
+            const peer = this.node ? 'home' : context.node;
+            const stream: Stream = {
+              source: peer,
+              incarnation: this.node ? access.pairing : incarnation,
+              stream: roamingStream(
+                `@${d.localpart}:${context.server}`,
+                grant.body.revision,
+                5,
+              ),
+            };
+            const scope = {
+              pairing: access.pairing,
+              revision: grant.body.revision,
+              localpart: d.localpart,
+            };
+            const db = await this.store.tenant(context.server),
+              server = await this.store.server();
+            const unchanged = signingFence(server),
+              link = links.inboxLink?.(),
+              status = links.status();
+            if (status === 'fenced' || !link) inboxUnavailable();
+            const check = commitCheck(() => {
+              if (
+                links.status() !== status || links.inboxLink?.() !== link
+              ) inboxUnavailable();
+              return unchanged();
+            }, unchanged);
+            await server.tx((conn) =>
+              this.checkServer(conn, grant, d.localpart)
+            );
+            const id = crypto.randomUUID();
+            const floor = status === 'connected'
+              ? (await links.journal.heads(peer, 'in', stream)).received
+                .sequence
+              : 0;
+            const device = await db.tx(async (conn) => {
+              conn.admit(check);
+              const device = await readyInboxDevice(conn, scope, peer, d);
+              if (!device) return null;
+              if (status === 'connected') {
+                await requestInbox(conn, scope, device, id);
+              }
+              return device;
+            }, { signal, mode: 'immediate' });
+            if (!device) return null;
+            if (status === 'disconnected') {
+              return {
+                scope,
+                device,
+                epoch: null,
+                check,
+              };
+            }
+            links.wake([localInboxStream(scope, context.server, this.node)]);
+            const readRelease = inboxReleaseReader(
+              links.journal,
+              peer,
+              stream,
+              floor,
+              id,
+              device,
+            );
+            const epoch = await links.readiness.wait(async (observe) => {
+              observe(scope.pairing, stream.stream);
+              const proof = await readRelease();
+              const epoch = proof.epoch;
+              if (epoch !== null) {
+                return await db.tx(
+                  (conn) => inboxPermit(conn, scope, device, epoch),
+                  { readOnly: true },
+                );
+              }
+              throw new ReplicaCutPending(
+                scope.pairing,
+                stream.stream,
+                !proof.received,
+                proof.applied,
+              );
+            }, signal ?? AbortSignal.timeout(30000));
+            return { scope, device, epoch, check };
+          },
+          { inspect: this.inspectInbox(access, links) },
+        ) satisfies InboxAdmission
+        : undefined,
       requireTransactionCut: access.devices
         ? async (device) => {
           if (
@@ -918,6 +1126,7 @@ export class RoamingCuts {
             }
           },
         });
+        const localNode = this.node;
         return {
           admitRoomEvent: async (conn, author, eventId) => {
             const { device } = author;
@@ -1037,6 +1246,10 @@ export class RoamingCuts {
                 source: thisNode,
                 incarnation: scope.edge,
               });
+              state.streams.set(streamKey(stream), stream);
+            }
+            for (const scope of stagedInboxScopes(conn)) {
+              const stream = localInboxStream(scope, ctx.server, localNode);
               state.streams.set(streamKey(stream), stream);
             }
             return [...state.streams.values()];
@@ -1201,6 +1414,7 @@ export class RoamingCuts {
         }
       }
       await this.publishKeys(grant, records);
+      await this.publishInbox(grant, records);
     } finally {
       // The journal commit, not the tenant pointer repair, owns the wake.
       if (changed) notifyExportChange(records, changed);
@@ -1269,6 +1483,21 @@ export class RoamingCuts {
         changed,
       );
       return await journal.finishTenantStage(stage, tenant, receipt, keyResult);
+    }
+    if (record.version === 5) {
+      const receipt = await this.applyInbox(
+        tenant,
+        peer,
+        record,
+        grant,
+        changed,
+      );
+      return await journal.finishTenantStage(
+        stage,
+        tenant,
+        receipt,
+        roamingResult,
+      );
     }
     const signed = await verifyRoamingRecord(
       record,
@@ -1453,6 +1682,150 @@ export class RoamingCuts {
             applied: !!eligible,
             keyPoolChanged: (await syncStreamHeads(conn)).keyPools > before,
           },
+        };
+      },
+      {
+        committed: changed,
+        admit: async (conn) => {
+          conn.admit(unchanged);
+          await this.checkTenant(conn, view);
+        },
+      },
+    );
+  }
+
+  private async publishInbox(
+    grant: Grant,
+    records: LinkRecord[],
+  ): Promise<void> {
+    if (!this.access?.inbox) return;
+    const { context } = grant.body.transcript.body;
+    if (!selectedPairing(this.access, context.id)) return;
+    const server = await this.store.server(), unchanged = signingFence(server);
+    const tenant = await this.store.tenant(context.server);
+    const remote = this.node ? 'home' : context.node;
+    const checkServer = this.checkServer.bind(this);
+    for (const localpart of this.access.selected) {
+      await server.tx((conn) => this.checkServer(conn, grant, localpart));
+      const scope = scopeKey({
+        pairing: context.id,
+        revision: grant.body.revision,
+        localpart,
+      });
+      const work = await tenant.tx(async (conn) => {
+        conn.admit(unchanged);
+        const identity = await tenantAuthority(conn);
+        const [control] = await conn.query(
+          'SELECT revision FROM facade_owner_activation WHERE pairing=?',
+          [context.id],
+        );
+        if (!identity || !control) return null;
+        const view = {
+          server: context.server,
+          pairing: context.id,
+          grantRevision: grant.body.revision,
+          ownerRevision: Number(control.revision),
+          localpart,
+          source: identity.node,
+          incarnation: identity.incarnation,
+        };
+        await this.checkTenant(conn, view);
+        const rows = await conn.query(
+          'SELECT pos,fact,owner_revision FROM roaming_inbox_facts WHERE scope=? AND published=0 ORDER BY pos LIMIT 128',
+          [scope],
+        );
+        for (const row of rows) {
+          if (row.owner_revision !== null) continue;
+          await conn.execute(
+            'UPDATE roaming_inbox_facts SET owner_revision=? WHERE scope=? AND pos=? AND owner_revision IS NULL',
+            [view.ownerRevision, scope, Number(row.pos)],
+          );
+          row.owner_revision = view.ownerRevision;
+        }
+        return { view, rows };
+      }, { mode: 'immediate' });
+      if (!work) continue;
+      for (const row of work.rows) {
+        const view: InboxView = {
+          ...work.view,
+          pos: Number(row.pos),
+          ownerRevision: Number(row.owner_revision),
+          fact: JSON.parse(String(row.fact)) as InboxFact,
+        };
+        const payload = {
+          body: view,
+          signature: await (this.node ?? this.tenant).signer().sign(
+            canonicalJson(view),
+          ),
+        };
+        const record = await server.tx(async function appendInboxFact(conn) {
+          await checkServer(conn, grant, localpart);
+          await requireDomainControl(conn, view);
+          return await appendRecord(conn, remote, {
+            ...inboxStream(view),
+            ...ROAMING_INBOX_CAPABILITY,
+            operationId: inboxOperation(view),
+            payload,
+          });
+        });
+        if (wasAppended(record)) records.push(record);
+        await repairPublishedRoamingPointer(function repairInboxPointer() {
+          return tenant.execute(
+            'UPDATE roaming_inbox_facts SET published=1 WHERE scope=? AND pos=?',
+            [scope, view.pos],
+          );
+        });
+      }
+    }
+  }
+
+  private async applyInbox(
+    tenant: Database,
+    peer: string,
+    record: LinkRecord,
+    grant: Grant,
+    changed?: (streams: readonly Stream[]) => void,
+  ) {
+    const view = await verifyInboxRecord(record, grant, peer);
+    if (
+      !this.access?.inbox || this.access.pairing !== view.pairing ||
+      !this.access.selected.has(view.localpart)
+    ) {
+      throw new LinkError(
+        'LINK_UNAVAILABLE',
+        'roaming inbox is not selected',
+        503,
+      );
+    }
+    const server = await this.store.server(), unchanged = signingFence(server);
+    await server.tx(async (conn) => {
+      await this.checkServer(conn, grant, view.localpart);
+      await requireDomainControl(conn, view);
+    });
+    const scope: InboxScope = { ...view, revision: view.grantRevision };
+    const node = this.node;
+    return await commitLinkApplication(
+      tenant,
+      peer,
+      record,
+      async function applyRoamingInbox(conn) {
+        const [creation] = await conn.query(
+          "SELECT 1 FROM authority_facts WHERE id=? AND localpart=? AND kind='device'",
+          [view.fact.device, view.localpart],
+        );
+        if (!creation) {
+          throw new LinkError(
+            'LINK_UNAVAILABLE',
+            'inbox awaits device creation',
+            503,
+          );
+        }
+        await applyInboxFact(conn, scope, view.source, view.fact);
+        return {
+          result: { kind: 'roaming-inbox', pos: view.pos },
+          effect: stagedInboxScopes(conn).length
+            ? [localInboxStream(scope, view.server, node)]
+            : undefined,
         };
       },
       {

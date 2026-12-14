@@ -74,8 +74,32 @@ export type Hello = {
   roamingAccess?: true;
   roamingDevices?: true;
   roamingKeys?: true;
+  roamingInbox?: true;
   managedTls?: TlsProfile;
 };
+
+const roamingHelloFlags: Readonly<Partial<Record<number, keyof Hello>>> = {
+  1: 'roaming',
+  2: 'roamingAccess',
+  3: 'roamingDevices',
+  4: 'roamingKeys',
+  5: 'roamingInbox',
+};
+
+function roamingHelloCapabilities(negotiated: (version: number) => boolean) {
+  return Object.fromEntries(
+    Object.entries(roamingHelloFlags).filter(([version]) =>
+      negotiated(Number(version))
+    ).map(([, name]) => [name, true]),
+  );
+}
+
+export function acceptsStream(hello: Hello, stream: Stream): boolean {
+  const capability = roamingCapability(stream);
+  if (!capability) return true;
+  const flag = roamingHelloFlags[capability.version];
+  return flag !== undefined && hello[flag] === true;
+}
 export type Cuts = { received: Cut; applied: Cut };
 
 function list(raw: unknown): unknown[] {
@@ -484,10 +508,7 @@ export class JournalClient {
     return {
       ...hello,
       ...(this.retainedReplay ? { retainedReplay: true } as const : {}),
-      ...(negotiated(1) ? { roaming: true } as const : {}),
-      ...(negotiated(2) ? { roamingAccess: true } as const : {}),
-      ...(negotiated(3) ? { roamingDevices: true } as const : {}),
-      ...(negotiated(4) ? { roamingKeys: true } as const : {}),
+      ...roamingHelloCapabilities(negotiated),
       ...(managedTls && { managedTls }),
       ...(mediaCopy ? { mediaCopy: true } as const : {}),
       ...(mediaWants ? { mediaWants: true } as const : {}),

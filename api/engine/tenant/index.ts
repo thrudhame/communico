@@ -132,6 +132,7 @@ type TenantTransactionOptions = {
 };
 
 export type Tenant = {
+  readonly roamingInbox?: import('./roaming-inbox.ts').InboxAdmission;
   readonly ingress?: IngressAuthority;
   // The server name the tenant file was opened with.
   readonly serverName: string;
@@ -176,6 +177,7 @@ function bind(
   ingress?: import('./ingress.ts').PreparedIngressAuthority,
   roaming?: PreparedRoamingAccess,
   publishRoamingAuthority?: () => Promise<void>,
+  inbox?: import('./roaming-inbox.ts').InboxAdmission,
 ) {
   const authorize = async (intent: AuthIntent) => {
     await ingress?.check(conn, intent);
@@ -452,6 +454,33 @@ function bind(
     },
     syncDevice,
     toDevice: {
+      acknowledgeRoaming: (
+        d: devices.DeviceIdentity,
+        window: import('./roaming-inbox.ts').InboxWindow,
+        receipt: import('./roaming-inbox.ts').InboxReceipt,
+      ) => todevice.confirmRoamingReceipt(conn, d, window, receipt),
+      deliverRoaming: <T>(
+        d: devices.DeviceIdentity,
+        window: import('./roaming-inbox.ts').InboxWindow,
+        receipt: import('./roaming-inbox.ts').InboxReceipt | null,
+        take: number,
+        token: (
+          cut: number,
+          nonce: string,
+        ) => { value: T; receipt: import('./roaming-inbox.ts').InboxReceipt },
+      ) =>
+        mutation(() =>
+          todevice.deliverRoaming(
+            conn,
+            d,
+            window,
+            receipt,
+            serverName,
+            config().e2ee,
+            take,
+            token,
+          )
+        ),
       send: (
         d: devices.DeviceIdentity,
         server: string,
@@ -535,6 +564,22 @@ function bind(
         since: string | null,
         limit: number,
       ) => todevice.pendingSliding(conn, d, connection, since, limit),
+      async pendingSyncInbox(
+        d: devices.DeviceIdentity,
+        receipt: import('./roaming-inbox.ts').InboxReceipt | null,
+        legacy: () => Promise<boolean>,
+      ) {
+        const scope = await inbox?.inspect(conn, d);
+        if (scope === false) return false;
+        if (!scope) return await legacy();
+        return await todevice.pendingRoamingMessages(
+          conn,
+          d,
+          scope,
+          receipt,
+          serverName,
+        );
+      },
       head: () => todevice.inboxHead(conn),
     },
     e2ee: {
@@ -1516,6 +1561,7 @@ export async function openTenant(
       ingress,
       roaming,
       publishRoamingAuthority,
+      options.roaming?.inbox,
     ));
     const roamingChanged = conn.writes > 0
       ? await roaming?.reconcile(conn)
@@ -1548,6 +1594,7 @@ export async function openTenant(
   }
 
   const tenant: Tenant = {
+    roamingInbox: options.roaming?.inbox,
     ingress: options.ingress,
     commitReplicaApplication,
     requireTransactionCut: options.roaming?.requireTransactionCut,

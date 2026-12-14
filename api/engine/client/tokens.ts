@@ -14,11 +14,12 @@ export type StreamToken = {
   nSeq?: number;
   epoch?: string;
   domain?: string;
+  inboxReceipt?: string;
 };
 
 export type DurableStreamHeads = Omit<
   Required<StreamToken>,
-  'epoch' | 'domain' | 'tSeq'
+  'epoch' | 'domain' | 'tSeq' | 'inboxReceipt'
 >;
 
 /** Synapse's future-token recovery: clamp durable streams to allocated maxima.
@@ -48,11 +49,18 @@ export function parseStreamToken(raw: string | null): StreamToken | null {
     // Only the existing numeric grammar can inhabit an envelope. Requiring the
     // issued spelling prevents padding, JSON and shorthand aliases from hashing
     // into another token's inbox receipt. Domain validation is the consumer's job.
-    const cuts = parseLegacyToken(envelope.payload);
-    if (cuts === null || encodeStreamToken(cuts) !== envelope.payload) {
+    const match = /_q([a-f0-9]{32})$/.exec(envelope.payload);
+    const cuts = parseLegacyToken(
+      match ? envelope.payload.slice(0, match.index) : envelope.payload,
+    );
+    if (cuts === null) {
       return null;
     }
-    const token = { ...cuts, domain: envelope.domain };
+    const token = {
+      ...cuts,
+      domain: envelope.domain,
+      ...(match ? { inboxReceipt: match[1] } : {}),
+    };
     return encodeStreamToken(token) === raw ? token : null;
   }
   return parseLegacyToken(raw);
@@ -127,13 +135,17 @@ export function formatStreamToken(
   nSeq?: number,
   epoch?: string,
   domain?: string,
+  inboxReceipt?: string,
 ): string {
   const cuts =
     `s${eSeq}_p${pSeq}_t${tSeq}_r${rSeq}_a${aSeq}_d${dSeq}_m${mSeq}_k${kSeq}` +
     (nSeq === undefined ? '' : `_n${nSeq}`) +
     (epoch === undefined ? '' : `_z${epoch}`);
   if (domain === undefined) return cuts;
-  return formatPosition(domain, cuts);
+  return formatPosition(
+    domain,
+    cuts + (inboxReceipt === undefined ? '' : '_q' + inboxReceipt),
+  );
 }
 
 export function encodeStreamToken(t: StreamToken): string {
@@ -149,5 +161,6 @@ export function encodeStreamToken(t: StreamToken): string {
     t.nSeq,
     t.epoch,
     t.domain,
+    t.inboxReceipt,
   );
 }
