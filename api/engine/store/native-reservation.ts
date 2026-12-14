@@ -77,14 +77,21 @@ export async function reserveNativeWithFallback(
   undo = true,
   signal?: AbortSignal,
 ): Promise<NativeReservation> {
-  try {
-    return await capacity.reserveNative(path, creates, requested, undo, signal);
-  } catch (error) {
-    if (!(error instanceof StoragePressureError) || requested <= minimum) {
-      throw error;
+  if (requested > minimum) {
+    try {
+      return await capacity.tryReserveNativeOnce(
+        path,
+        creates,
+        requested,
+        undo,
+        signal,
+      );
+    } catch (error) {
+      // StorageBusyError is also pressure; only the minimum may queue.
+      if (!(error instanceof StoragePressureError)) throw error;
     }
-    return await capacity.reserveNative(path, creates, minimum, undo, signal);
   }
+  return await capacity.reserveNative(path, creates, minimum, undo, signal);
 }
 
 /** Baseline checkpoint grant before native reports a measured shortfall. */

@@ -775,6 +775,23 @@ export class Capacity {
     );
   }
 
+  /** Speculative grants can resample settled scratch without joining the FIFO. */
+  tryReserveNativeOnce(
+    path: string,
+    creates: number,
+    bytes: number,
+    undo = true,
+    signal?: AbortSignal,
+  ): Promise<NativeReservation> {
+    return this.tryClaim(
+      path,
+      nativeFootprint(creates, bytes, undo),
+      false,
+      storageHold(),
+      signal,
+    );
+  }
+
   /** A live transaction may try once, but may only queue after rollback. */
   tryReserveNative(
     path: string,

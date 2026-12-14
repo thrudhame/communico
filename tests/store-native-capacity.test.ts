@@ -8,7 +8,10 @@ import {
   reserveNativeWithFallback,
   writeFrames,
 } from '#engine/store/native-reservation.ts';
-import { StoragePressureError } from '#engine/store/pressure.ts';
+import {
+  StorageBusyError,
+  StoragePressureError,
+} from '#engine/store/pressure.ts';
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { dirname } from '@std/path';
 
@@ -76,7 +79,12 @@ Deno.test('native reservation fallback tries the exact minimum once under pressu
   try {
     const capacity = new Capacity([root], 3 * 4096, () => space);
     const reserve = capacity.reserveNative.bind(capacity);
+    const tryReserve = capacity.tryReserveNativeOnce.bind(capacity);
     const requested: unknown[] = [];
+    capacity.tryReserveNativeOnce = function observeSpeculation(...args) {
+      requested.push(args);
+      return tryReserve(...args);
+    };
     capacity.reserveNative = function observeReservation(...args) {
       requested.push(args);
       return reserve(...args);
@@ -99,15 +107,105 @@ Deno.test('native reservation fallback tries the exact minimum once under pressu
       [path, 0, 8192, false, signal],
     ]);
     requested.length = 0;
+    const minimum = await reserveNativeWithFallback(
+      capacity,
+      path,
+      0,
+      4096,
+      8192,
+      false,
+    );
+    minimum.release();
+    assertEquals(minimum.bytes, 8192);
     await assertRejects(
       () => reserveNativeWithFallback(capacity, path, 0, 16384, 16384, false),
       StoragePressureError,
     );
-    assertEquals(requested.length, 1);
+    assertEquals(requested, [
+      [path, 0, 8192, false, undefined],
+      [path, 0, 16384, false, undefined],
+    ]);
   } finally {
     await Deno.remove(root, { recursive: true });
   }
 });
+
+for (const kind of ['direct fallback', 'managed transaction'] as const) {
+  Deno.test(`native reservation contention: ${kind} completes before the concurrent reservation is released`, async function minimumFitsWhileHeld() {
+    const block = space.blockSize;
+    let available = space;
+    await fixture(async (db, ffi, capacity) => {
+      // Two file creations cost 10 blocks; work and undo cost 6 at the
+      // minimum or 8 when doubled. Leave 17 blocks after the concurrent grant.
+      available = { ...space, freeBytes: 25 * block };
+      const concurrent = await capacity.reserve(`${dirname(db.path)}/upload`, {
+        bytes: 8 * block,
+        inodes: 0,
+        metadataBlocks: 0,
+      });
+      const waitForRelease = capacity['waitForRelease'];
+      let completion: Promise<void> | undefined;
+      try {
+        await assertRejects(
+          () => capacity.tryReserveNative(db.path, 2, 4 * block),
+          StorageBusyError,
+        );
+        const minimum = await capacity.tryReserveNative(db.path, 2, 3 * block);
+        minimum.release();
+
+        // Race actual completion against entry to the FIFO's release wait.
+        // Neither outcome needs a timer or the concurrent grant to be released.
+        const queued = Promise.withResolvers<string>();
+        capacity['waitForRelease'] = function observeWait(...args) {
+          queued.resolve('waiting for the concurrent reservation');
+          return waitForRelease.apply(capacity, args);
+        };
+        completion = run();
+        assertEquals(
+          await Promise.race([
+            completion.then(() => 'completed'),
+            queued.promise,
+          ]),
+          'completed',
+        );
+      } finally {
+        capacity['waitForRelease'] = waitForRelease;
+        concurrent.release();
+        await completion?.catch(() => undefined);
+      }
+      assertEquals((await capacity.status()).filesystems[0].reservedBytes, 0);
+
+      async function run() {
+        if (kind === 'direct fallback') {
+          const grant = await reserveNativeWithFallback(
+            capacity,
+            db.path,
+            2,
+            4 * block,
+            3 * block,
+          );
+          grant.release();
+          assertEquals(grant.bytes - grant.undoBytes, 3 * block);
+          return;
+        }
+        const execute = ffi.execute.bind(ffi);
+        let writes = 0;
+        ffi.execute = function refuseFirstWrite(...args) {
+          return ++writes === 1
+            ? Promise.reject(
+              new StoreError(13, 'database is full', 'DatabaseFull', 3 * block),
+            )
+            : execute(...args);
+        };
+        await db.tx((conn) =>
+          conn.execute('INSERT INTO records VALUES (?)', [7])
+        );
+        assertEquals(writes, 2);
+        assertEquals(await db.query('SELECT n FROM records'), [{ n: 7 }]);
+      }
+    }, () => available);
+  });
+}
 
 Deno.test('guarded transaction commits when only the shortfall minimum fits', async function transactionUsesExactMinimum() {
   let available = space;
@@ -116,6 +214,7 @@ Deno.test('guarded transaction commits when only the shortfall minimum fits', as
     available = { ...space, freeBytes: 17 * block };
     const execute = ffi.execute.bind(ffi);
     const reserve = capacity.reserveNative.bind(capacity);
+    const tryReserve = capacity.tryReserveNativeOnce.bind(capacity);
     const order: string[] = [];
     let writes = 0;
     ffi.execute = function refuseFirstWrite(...args) {
@@ -126,19 +225,18 @@ Deno.test('guarded transaction commits when only the shortfall minimum fits', as
         )
         : execute(...args);
     };
-    capacity.reserveNative = function observeRetry(
-      path,
-      creates,
-      bytes,
-      ...args
-    ) {
-      order.push(`reserve ${bytes}`);
-      return reserve(path, creates, bytes, ...args);
+    capacity.tryReserveNativeOnce = function observeSpeculation(...args) {
+      order.push(`try ${args[2]}`);
+      return tryReserve(...args);
+    };
+    capacity.reserveNative = function observeRetry(...args) {
+      order.push(`reserve ${args[2]}`);
+      return reserve(...args);
     };
     await db.tx((conn) => conn.execute('INSERT INTO records VALUES (?)', [7]));
     assertEquals(order, [
       'write',
-      `reserve ${4 * block}`,
+      `try ${4 * block}`,
       `reserve ${3 * block}`,
       'write',
     ]);
@@ -161,17 +259,13 @@ Deno.test('guarded snapshot export checkpoints when the enlarged estimate exceed
     // The integer rows produce a larger MVCC log than the checkpoint's
     // actual page writes. Leave room for the latter and undo, but not 4x log.
     available = { ...space, freeBytes: 320 * 1024 };
-    const reserve = capacity.reserveNative.bind(capacity);
+    const tryReserve = capacity.tryReserveNativeOnce.bind(capacity);
     const refused: number[] = [];
-    capacity.reserveNative = async function observeRefusal(...args) {
+    capacity.tryReserveNativeOnce = async function observeRefusal(...args) {
       try {
-        return await reserve(...args);
+        return await tryReserve(...args);
       } catch (error) {
-        if (
-          error instanceof StoragePressureError && typeof args[2] === 'number'
-        ) {
-          refused.push(args[2]);
-        }
+        if (error instanceof StoragePressureError) refused.push(args[2]);
         throw error;
       }
     };
