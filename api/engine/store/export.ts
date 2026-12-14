@@ -5,6 +5,7 @@ import { type Row, type Turso, type Value } from '#engine/store/ffi.ts';
 import { publish, removeOwned } from '#engine/store/files.ts';
 import type { Capacity } from './capacity.ts';
 import {
+  checkpointFloorBytes,
   checkpointReservationBytes,
   growReservationBytes,
   NO_GROWTH,
@@ -95,20 +96,24 @@ async function exportStage(
     });
   async function checkpointStage(final: boolean, logBytes?: number) {
     const handle = writer!;
-    const seed = capacity
-      ? checkpointReservationBytes(
-        await size(path),
-        logBytes ?? await size(`${path}-log`),
+    let grant;
+    if (capacity) {
+      const dbBytes = await size(path);
+      const stagedLogBytes = logBytes ?? await size(`${path}-log`);
+      const seed = checkpointReservationBytes(
+        dbBytes,
+        stagedLogBytes,
         await size(`${path}-wal`),
-      )
-      : 0;
-    const grant = capacity && await reserveNativeWithFallback(
-      capacity,
-      path,
-      2,
-      Math.max(checkpointBudget?.requested ?? 0, seed),
-      Math.max(checkpointBudget?.minimum ?? 0, seed),
-    );
+      );
+      const floor = checkpointFloorBytes(dbBytes, stagedLogBytes);
+      grant = await reserveNativeWithFallback(
+        capacity,
+        path,
+        2,
+        Math.max(checkpointBudget?.requested ?? 0, seed),
+        Math.max(checkpointBudget?.minimum ?? 0, floor),
+      );
+    }
     try {
       if (grant) await ffi.setLimit(handle, grant, grant.undoBytes);
       const checkpoint = await ffi.checkpoint(handle, 'TRUNCATE');

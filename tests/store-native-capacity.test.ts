@@ -2,6 +2,7 @@ import { Capacity, type CapacityProbe } from '#engine/store/capacity.ts';
 import { Db } from '#engine/store/db.ts';
 import { StoreError, Turso } from '#engine/store/ffi.ts';
 import {
+  checkpointFloorBytes,
   checkpointReservationBytes,
   growReservationBytes,
   reserveNativeWithFallback,
@@ -53,6 +54,12 @@ Deno.test('native reservation growth doubles work without counting undo', functi
   assertEquals(growReservationBytes(12288, grant), 16384);
   assertEquals(growReservationBytes(20480, grant), 20480);
   assertEquals(growReservationBytes(4096, { ...grant, bytes: 8192 }), 4096);
+});
+
+Deno.test('checkpoint floor counts the database and one copy of the logical log', function checkpointFloorCountsBaseFootprint() {
+  const overhead = writeFrames('PRAGMA wal_checkpoint(TRUNCATE)');
+  assertEquals(checkpointFloorBytes(0, 0), overhead);
+  assertEquals(checkpointFloorBytes(8 * MiB, 2 * MiB), overhead + 10 * MiB);
 });
 
 Deno.test('checkpoint reservation counts MVCC conversion and existing WAL replay', function checkpointSeedCountsBothSidecars() {
@@ -136,6 +143,61 @@ Deno.test('guarded transaction commits when only the shortfall minimum fits', as
       'write',
     ]);
     assertEquals(await db.query('SELECT n FROM records'), [{ n: 7 }]);
+    assertEquals((await capacity.status()).filesystems[0].reservedBytes, 0);
+  }, () => available);
+});
+
+Deno.test('guarded snapshot export checkpoints when the enlarged estimate exceeds headroom', async function snapshotUsesCheckpointFloor() {
+  let available = space;
+  await fixture(async (db, ffi, capacity) => {
+    const count = 4096;
+    await db.execute(
+      `WITH RECURSIVE numbers(n) AS (
+        SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < ?
+      ) INSERT INTO records SELECT n FROM numbers`,
+      [count],
+    );
+
+    // The integer rows produce a larger MVCC log than the checkpoint's
+    // actual page writes. Leave room for the latter and undo, but not 4x log.
+    available = { ...space, freeBytes: 320 * 1024 };
+    const reserve = capacity.reserveNative.bind(capacity);
+    const refused: number[] = [];
+    capacity.reserveNative = async function observeRefusal(...args) {
+      try {
+        return await reserve(...args);
+      } catch (error) {
+        if (
+          error instanceof StoragePressureError && typeof args[2] === 'number'
+        ) {
+          refused.push(args[2]);
+        }
+        throw error;
+      }
+    };
+
+    const target = `${dirname(db.path)}/snapshot`;
+    await Deno.mkdir(target);
+    const output = `${target}/data.db`;
+    const snapshot = await db.readSnapshot();
+    try {
+      await snapshot.export(output);
+    } finally {
+      await snapshot.release();
+    }
+    assert(
+      2 * refused[0] > available.freeBytes,
+      `expected a checkpoint estimate that did not fit: ${refused}`,
+    );
+    const copy = await Db.open(ffi, output, MiB);
+    try {
+      assertEquals(
+        await copy.query('SELECT n FROM records ORDER BY n'),
+        Array.from({ length: count }, (_, i) => ({ n: i + 1 })),
+      );
+    } finally {
+      await copy.close();
+    }
     assertEquals((await capacity.status()).filesystems[0].reservedBytes, 0);
   }, () => available);
 });

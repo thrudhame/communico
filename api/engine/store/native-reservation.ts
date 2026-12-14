@@ -87,6 +87,14 @@ export async function reserveNativeWithFallback(
   }
 }
 
+/** Baseline checkpoint grant before native reports a measured shortfall. */
+export function checkpointFloorBytes(
+  dbBytes: number,
+  logBytes: number,
+): number {
+  return writeFrames('PRAGMA wal_checkpoint(TRUNCATE)') + dbBytes + logBytes;
+}
+
 export function checkpointReservationBytes(
   dbBytes: number,
   logBytes: number,
@@ -94,8 +102,7 @@ export function checkpointReservationBytes(
 ): number {
   // The MVCC log is rewritten as block-rounded WAL frames and then DB
   // pages. An existing WAL can also need replay after a deferred checkpoint.
-  return writeFrames('PRAGMA wal_checkpoint(TRUNCATE)') + dbBytes +
-    4 * logBytes + 2 * walBytes;
+  return checkpointFloorBytes(dbBytes, logBytes) + 3 * logBytes + 2 * walBytes;
 }
 
 export async function openNative(
