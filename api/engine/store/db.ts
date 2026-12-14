@@ -29,8 +29,11 @@ import type { Capacity, NativeReservation } from '#engine/store/capacity.ts';
 import { databaseFiles } from '#engine/store/layout.ts';
 import { publish } from '#engine/store/files.ts';
 import {
+  growReservationBytes,
   NO_GROWTH,
   openNative,
+  type ReservationGrowth,
+  reserveNativeWithFallback,
   shortfall,
   writeFrames,
 } from '#engine/store/native-reservation.ts';
@@ -67,7 +70,7 @@ export type ConflictStats = {
 const TRANSACTION_ATTEMPTS = 20;
 
 class DeferNativeWrite extends Error {
-  constructor(readonly bytes: number) {
+  constructor(readonly requested: number, readonly minimum = requested) {
     super();
   }
 }
@@ -75,7 +78,7 @@ class DeferNativeWrite extends Error {
 type Attempt<T> =
   | { kind: 'committed'; value: T }
   | { kind: 'retry'; error: StoreError | StoragePressureError }
-  | { kind: 'deferred'; bytes: number };
+  | { kind: 'deferred'; budget: ReservationGrowth };
 
 type SlotWaiter = {
   signal?: AbortSignal;
@@ -290,7 +293,7 @@ export class Db {
     readonly ffi: Turso,
     readonly path: string,
     private readonly handle: number,
-    checkpointlogbytes: number,
+    private readonly checkpointlogbytes: number,
     private readonly admission?: Admission,
     private readonly capacity?: Capacity,
     private readonly privateDatabase = false,
@@ -745,15 +748,17 @@ export class Db {
       }
     };
     try {
-      let requested: number | undefined;
+      let budget: ReservationGrowth | undefined;
       for (let attempt = 1;;) {
         const result = await (this.capacity
           ? storageScope(async () => {
-            const grant = requested !== undefined
-              ? await this.capacity!.reserveNative(
+            const grant = budget
+              ? await reserveNativeWithFallback(
+                this.capacity!,
                 this.path,
                 2,
-                requested,
+                budget.requested,
+                budget.minimum,
                 true,
                 signal,
               )
@@ -770,11 +775,11 @@ export class Db {
         if (result.kind === 'committed') return result.value;
         if (queued) {
           // The first attempt has released its native grant, slot and gate.
-          requested = undefined;
+          budget = undefined;
           continue;
         }
         if (result.kind === 'deferred') {
-          requested = result.bytes;
+          budget = result.budget;
           continue;
         }
         const error = result.error;
@@ -883,7 +888,12 @@ export class Db {
         },
         (error) => {
           const bytes = shortfall(error, lease);
-          if (bytes !== undefined) refused = new DeferNativeWrite(bytes);
+          if (bytes !== undefined) {
+            refused = new DeferNativeWrite(
+              growReservationBytes(bytes, lease!),
+              bytes,
+            );
+          }
         },
         this.scratchOwner !== undefined && grant === undefined,
       );
@@ -938,10 +948,19 @@ export class Db {
             ? new StoragePressureError(failure)
             : failure;
         }
-        const bytes = error instanceof DeferNativeWrite
-          ? error.bytes
-          : shortfall(error, lease);
-        if (bytes !== undefined) return { kind: 'deferred', bytes };
+        if (error instanceof DeferNativeWrite) {
+          return { kind: 'deferred', budget: error };
+        }
+        const minimum = shortfall(error, lease);
+        if (minimum !== undefined) {
+          return {
+            kind: 'deferred',
+            budget: {
+              requested: growReservationBytes(minimum, lease!),
+              minimum,
+            },
+          };
+        }
         if (error instanceof StoreError && error.conflict) {
           onConflict?.();
           return { kind: 'retry', error };
@@ -1067,6 +1086,7 @@ export class Db {
                     this.capacity,
                     dirname(dirname(this.path)),
                     this.scratchOwner,
+                    this.checkpointlogbytes,
                   )
                 );
               },

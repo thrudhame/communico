@@ -1,8 +1,10 @@
 import type { Capacity, NativeReservation } from './capacity.ts';
 import { StoreError, type Turso, type Value } from './ffi.ts';
-import { storageFailure } from './pressure.ts';
+import { storageFailure, StoragePressureError } from './pressure.ts';
 
 export const NO_GROWTH = { blockSize: 1, bytes: 0 };
+
+export type ReservationGrowth = { requested: number; minimum: number };
 
 const pageBytes = 4096; // Default pager size on the qualified pin.
 const frameHeaderBytes = 24;
@@ -57,6 +59,43 @@ export function shortfall(
     bytes !== undefined && Number.isSafeInteger(bytes) &&
     bytes > grant.bytes - grant.undoBytes
   ) return bytes;
+}
+
+export function growReservationBytes(
+  required: number,
+  grant: NativeReservation,
+): number {
+  return Math.max(required, 2 * (grant.bytes - grant.undoBytes));
+}
+
+export async function reserveNativeWithFallback(
+  capacity: Capacity,
+  path: string,
+  creates: number,
+  requested: number,
+  minimum: number,
+  undo = true,
+  signal?: AbortSignal,
+): Promise<NativeReservation> {
+  try {
+    return await capacity.reserveNative(path, creates, requested, undo, signal);
+  } catch (error) {
+    if (!(error instanceof StoragePressureError) || requested <= minimum) {
+      throw error;
+    }
+    return await capacity.reserveNative(path, creates, minimum, undo, signal);
+  }
+}
+
+export function checkpointReservationBytes(
+  dbBytes: number,
+  logBytes: number,
+  walBytes: number,
+): number {
+  // The MVCC log is rewritten as block-rounded WAL frames and then DB
+  // pages. An existing WAL can also need replay after a deferred checkpoint.
+  return writeFrames('PRAGMA wal_checkpoint(TRUNCATE)') + dbBytes +
+    4 * logBytes + 2 * walBytes;
 }
 
 export async function openNative(

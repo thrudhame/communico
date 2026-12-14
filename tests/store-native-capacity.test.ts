@@ -1,6 +1,12 @@
 import { Capacity, type CapacityProbe } from '#engine/store/capacity.ts';
 import { Db } from '#engine/store/db.ts';
 import { StoreError, Turso } from '#engine/store/ffi.ts';
+import {
+  checkpointReservationBytes,
+  growReservationBytes,
+  reserveNativeWithFallback,
+  writeFrames,
+} from '#engine/store/native-reservation.ts';
 import { StoragePressureError } from '#engine/store/pressure.ts';
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { dirname } from '@std/path';
@@ -34,6 +40,251 @@ const space = {
   freeInodes: 1024,
   blockSize: 4096,
 };
+
+Deno.test('native reservation growth doubles work without counting undo', function growOnlyWork() {
+  const grant = {
+    ...space,
+    bytes: 16384,
+    undoBytes: 8192,
+    creates: 2,
+    track() {},
+    release() {},
+  };
+  assertEquals(growReservationBytes(12288, grant), 16384);
+  assertEquals(growReservationBytes(20480, grant), 20480);
+  assertEquals(growReservationBytes(4096, { ...grant, bytes: 8192 }), 4096);
+});
+
+Deno.test('checkpoint reservation counts MVCC conversion and existing WAL replay', function checkpointSeedCountsBothSidecars() {
+  const overhead = writeFrames('PRAGMA wal_checkpoint(TRUNCATE)');
+  assertEquals(checkpointReservationBytes(0, 0, 0), overhead);
+  assertEquals(
+    checkpointReservationBytes(8 * MiB, 2 * MiB, MiB),
+    overhead + 18 * MiB,
+  );
+});
+
+Deno.test('native reservation fallback tries the exact minimum once under pressure', async function fallbackReservesTheMinimum() {
+  const root = await Deno.makeTempDir();
+  try {
+    const capacity = new Capacity([root], 3 * 4096, () => space);
+    const reserve = capacity.reserveNative.bind(capacity);
+    const requested: unknown[] = [];
+    capacity.reserveNative = function observeReservation(...args) {
+      requested.push(args);
+      return reserve(...args);
+    };
+    const path = `${root}/data.db`;
+    const signal = new AbortController().signal;
+    const grant = await reserveNativeWithFallback(
+      capacity,
+      path,
+      0,
+      16384,
+      8192,
+      false,
+      signal,
+    );
+    grant.release();
+    assertEquals(grant.bytes, 8192);
+    assertEquals(requested, [
+      [path, 0, 16384, false, signal],
+      [path, 0, 8192, false, signal],
+    ]);
+    requested.length = 0;
+    await assertRejects(
+      () => reserveNativeWithFallback(capacity, path, 0, 16384, 16384, false),
+      StoragePressureError,
+    );
+    assertEquals(requested.length, 1);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test('guarded transaction commits when only the shortfall minimum fits', async function transactionUsesExactMinimum() {
+  let available = space;
+  await fixture(async (db, ffi, capacity) => {
+    const block = space.blockSize;
+    available = { ...space, freeBytes: 17 * block };
+    const execute = ffi.execute.bind(ffi);
+    const reserve = capacity.reserveNative.bind(capacity);
+    const order: string[] = [];
+    let writes = 0;
+    ffi.execute = function refuseFirstWrite(...args) {
+      order.push('write');
+      return ++writes === 1
+        ? Promise.reject(
+          new StoreError(13, 'database is full', 'DatabaseFull', 3 * block),
+        )
+        : execute(...args);
+    };
+    capacity.reserveNative = function observeRetry(
+      path,
+      creates,
+      bytes,
+      ...args
+    ) {
+      order.push(`reserve ${bytes}`);
+      return reserve(path, creates, bytes, ...args);
+    };
+    await db.tx((conn) => conn.execute('INSERT INTO records VALUES (?)', [7]));
+    assertEquals(order, [
+      'write',
+      `reserve ${4 * block}`,
+      `reserve ${3 * block}`,
+      'write',
+    ]);
+    assertEquals(await db.query('SELECT n FROM records'), [{ n: 7 }]);
+    assertEquals((await capacity.status()).filesystems[0].reservedBytes, 0);
+  }, () => available);
+});
+
+Deno.test('reservation regression: a large snapshot checkpoints in one staging attempt', async function largeSnapshotCheckpointsInOnePass() {
+  await fixture(async (db, ffi, capacity) => {
+    await db.exec('ALTER TABLE records ADD COLUMN payload TEXT');
+    const prefix = 'payload '.repeat(600);
+    const count = 1024;
+    for (let start = 0; start < count; start += 128) {
+      const numbers = Array.from({ length: 128 }, (_, i) => start + i);
+      await db.execute(
+        `INSERT INTO records VALUES ${numbers.map(() => '(?, ?)').join(',')}`,
+        numbers.flatMap((n) => [n, `${prefix}${n}`]),
+      );
+    }
+    assert((await Deno.stat(`${db.path}-log`)).size > 4 * MiB);
+
+    const open = ffi.open.bind(ffi);
+    const checkpoint = ffi.checkpoint.bind(ffi);
+    const logSizes: number[] = [];
+    const shortfalls: number[] = [];
+    let stagingPath: string | undefined;
+    let attempts = 0;
+    ffi.open = function observeStagingOpen(path, ...args) {
+      if (path.includes('/.logical-')) {
+        stagingPath = path;
+        assert(
+          ++attempts <= 2,
+          `third staging attempt after checkpoint shortfalls: ${shortfalls}`,
+        );
+      }
+      return open(path, ...args);
+    };
+    ffi.checkpoint = async function observeStagingCheckpoint(...args) {
+      if (stagingPath) {
+        logSizes.push((await Deno.stat(`${stagingPath}-log`)).size);
+      }
+      try {
+        return await checkpoint(...args);
+      } catch (error) {
+        if (error instanceof StoreError && error.requiredWriteBytes) {
+          shortfalls.push(error.requiredWriteBytes);
+        }
+        throw error;
+      }
+    };
+
+    const target = `${dirname(db.path)}/snapshot`;
+    await Deno.mkdir(target);
+    const output = `${target}/data.db`;
+    const snapshot = await db.readSnapshot();
+    try {
+      await snapshot.export(output);
+    } finally {
+      await snapshot.release();
+      ffi.open = open;
+      ffi.checkpoint = checkpoint;
+    }
+    assertEquals(attempts, 1);
+    assertEquals(shortfalls, []);
+    assert(logSizes.length > 1);
+    assert(logSizes.slice(0, -1).every((bytes) => bytes >= MiB));
+    assert(Math.max(...logSizes) <= 2 * MiB, `checkpoint logs: ${logSizes}`);
+    const copy = await Db.open(ffi, output, MiB);
+    try {
+      const rows = await copy.query(
+        'SELECT n, payload FROM records ORDER BY n',
+      );
+      assertEquals(rows.length, count);
+      rows.forEach(({ n, payload }, i) => {
+        assertEquals(n, i);
+        assert(payload === `${prefix}${i}`, `restored payload for row ${i}`);
+      });
+      assertEquals((await capacity.status()).filesystems[0].reservedBytes, 0);
+    } finally {
+      await copy.close();
+    }
+  });
+});
+
+for (const kind of ['export', 'transaction'] as const) {
+  Deno.test(`reservation regression: ${kind} grows successive shortfalls geometrically`, async function shortfallsGrowGeometrically() {
+    await fixture(async (db, ffi) => {
+      const payload = 'x'.repeat(65536);
+      if (kind === 'export') {
+        await db.exec('ALTER TABLE records ADD COLUMN payload TEXT');
+        await db.execute('INSERT INTO records VALUES (7, ?)', [payload]);
+      }
+      const setLimit = ffi.setLimit.bind(ffi);
+      const execute = ffi.execute.bind(ffi);
+      const limits = new Map<number, number>();
+      const work: number[] = [];
+      ffi.setLimit = function observeWork(handle, grant, undo) {
+        limits.set(handle, grant.bytes - undo);
+        return setLimit(handle, grant, undo);
+      };
+      ffi.execute = function injectShortfall(handle, sql, values) {
+        if (/^INSERT INTO "?records"?/i.test(sql)) {
+          const current = limits.get(handle)!;
+          assert(current > 0);
+          work.push(current);
+          if (current < work[0] * 100) {
+            return Promise.reject(
+              new StoreError(
+                13,
+                'database is full',
+                'DatabaseFull',
+                current + 4096,
+              ),
+            );
+          }
+        }
+        return execute(handle, sql, values);
+      };
+      if (kind === 'export') {
+        const snapshot = await db.readSnapshot();
+        const target = `${dirname(db.path)}/snapshot`;
+        await Deno.mkdir(target);
+        const output = `${target}/data.db`;
+        try {
+          await snapshot.export(output);
+        } finally {
+          await snapshot.release();
+        }
+        const copy = await Db.open(ffi, output, MiB);
+        try {
+          assertEquals(await copy.query('SELECT n, payload FROM records'), [{
+            n: 7,
+            payload,
+          }]);
+        } finally {
+          await copy.close();
+        }
+      } else {
+        await db.tx((conn) =>
+          conn.execute('INSERT INTO records VALUES (?)', [7])
+        );
+        assertEquals(await db.query('SELECT n FROM records'), [{ n: 7 }]);
+      }
+      assert(
+        work.at(-1)! >= work[0] * 100,
+        `${kind} must reach the work target`,
+      );
+      assert(work.length <= 8, `${kind} took ${work.length} write attempts`);
+      for (let i = 1; i < work.length; i++) assert(work[i] >= 2 * work[i - 1]);
+    });
+  });
+}
 
 Deno.test('a live transaction rolls back before resampling storage after scratch settles', async function settledScratchDefersTheLiveWrite() {
   let observe: CapacityProbe = () => space;

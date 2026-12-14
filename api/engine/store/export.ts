@@ -5,8 +5,12 @@ import { type Row, type Turso, type Value } from '#engine/store/ffi.ts';
 import { publish, removeOwned } from '#engine/store/files.ts';
 import type { Capacity } from './capacity.ts';
 import {
+  checkpointReservationBytes,
+  growReservationBytes,
   NO_GROWTH,
   openNative,
+  type ReservationGrowth,
+  reserveNativeWithFallback,
   shortfall,
   writeFrames,
 } from './native-reservation.ts';
@@ -25,7 +29,7 @@ export type PreparedSnapshot = {
 const identifier = (name: string) => '"' + name.replaceAll('"', '""') + '"';
 
 class GrowCheckpoint extends Error {
-  constructor(readonly bytes: number) {
+  constructor(readonly budget: ReservationGrowth) {
     super();
   }
 }
@@ -38,8 +42,9 @@ export async function exportSnapshot(
   capacity?: Capacity,
   root = dirname(destination),
   scratchOwner?: number,
+  checkpointLogBytes?: number,
 ): Promise<void> {
-  let checkpointBytes = 0;
+  let checkpointBudget: ReservationGrowth | undefined;
   for (;;) {
     try {
       return await exportStage(
@@ -49,12 +54,13 @@ export async function exportSnapshot(
         destination,
         root,
         capacity,
-        checkpointBytes,
+        checkpointBudget,
         scratchOwner,
+        checkpointLogBytes,
       );
     } catch (error) {
       if (!(error instanceof GrowCheckpoint)) throw storageFailure(error);
-      checkpointBytes = error.bytes;
+      checkpointBudget = error.budget;
     }
   }
 }
@@ -66,8 +72,9 @@ async function exportStage(
   destination: string,
   root: string,
   capacity: Capacity | undefined,
-  checkpointBytes: number,
+  checkpointBudget: ReservationGrowth | undefined,
   scratchOwner?: number,
+  checkpointLogBytes = 0,
 ): Promise<void> {
   const staging = join(root, `.logical-${crypto.randomUUID()}.new`);
   const makeStage = () => Deno.mkdir(staging, { mode: 0o700 });
@@ -81,14 +88,66 @@ async function exportStage(
     writer = undefined;
     await ffi.closeConnection(handle);
   };
+  const size = async (path: string) =>
+    await Deno.stat(path).then((stat) => stat.size, (error) => {
+      if (error instanceof Deno.errors.NotFound) return 0;
+      throw error;
+    });
+  async function checkpointStage(final: boolean, logBytes?: number) {
+    const handle = writer!;
+    const seed = capacity
+      ? checkpointReservationBytes(
+        await size(path),
+        logBytes ?? await size(`${path}-log`),
+        await size(`${path}-wal`),
+      )
+      : 0;
+    const grant = capacity && await reserveNativeWithFallback(
+      capacity,
+      path,
+      2,
+      Math.max(checkpointBudget?.requested ?? 0, seed),
+      Math.max(checkpointBudget?.minimum ?? 0, seed),
+    );
+    try {
+      if (grant) await ffi.setLimit(handle, grant, grant.undoBytes);
+      const checkpoint = await ffi.checkpoint(handle, 'TRUNCATE');
+      if (checkpoint.some((row) => Number(row.busy ?? 0) !== 0)) {
+        throw new Error('private snapshot target checkpoint is busy');
+      }
+      if (final) await closeWriter();
+      else if (grant) await ffi.setLimit(handle, NO_GROWTH, 0);
+    } catch (error) {
+      if (writer !== undefined) await closeWriter();
+      const minimum = shortfall(error, grant);
+      if (minimum !== undefined) {
+        throw new GrowCheckpoint({
+          requested: growReservationBytes(minimum, grant!),
+          minimum,
+        });
+      }
+      throw error;
+    } finally {
+      grant?.release();
+    }
+  }
+  let estimatedLogBytes = 0;
   const write = async (
     sql: string,
     values?: readonly Value[],
   ) => {
     const handle = writer!;
-    let requested = writeFrames(sql, values);
+    const estimatedBytes = writeFrames(sql, values);
+    let requested = estimatedBytes;
+    let minimum = estimatedBytes;
     for (;;) {
-      const grant = await capacity?.reserveNative(path, 2, requested);
+      const grant = capacity && await reserveNativeWithFallback(
+        capacity,
+        path,
+        2,
+        requested,
+        minimum,
+      );
       try {
         if (grant) await ffi.setLimit(handle, grant, grant.undoBytes);
         await ffi.begin(handle, 'deferred');
@@ -108,16 +167,27 @@ async function exportStage(
           const bytes = shortfall(error, grant);
           if (bytes === undefined) throw error;
           await ffi.setLimit(handle, NO_GROWTH, 0);
-          requested = bytes;
+          minimum = bytes;
+          requested = growReservationBytes(bytes, grant!);
           continue;
         }
         if (grant) await ffi.setLimit(handle, NO_GROWTH, 0);
-        return;
+        break;
       } catch (error) {
         await closeWriter();
         throw error;
       } finally {
         grant?.release();
+      }
+    }
+    if (checkpointLogBytes > 0) {
+      estimatedLogBytes += estimatedBytes;
+      if (estimatedLogBytes >= checkpointLogBytes) {
+        estimatedLogBytes = await size(`${path}-log`);
+        if (estimatedLogBytes >= checkpointLogBytes) {
+          await checkpointStage(false, estimatedLogBytes);
+          estimatedLogBytes = 0;
+        }
       }
     }
   };
@@ -179,41 +249,7 @@ async function exportStage(
     for (const object of objects.filter((row) => row.type !== 'table')) {
       await write(String(object.sql));
     }
-    // A private checkpoint must book its own writes. Seed from the target's
-    // DB and log, not from the source DB or the filesystem's free space.
-    const size = async (file: string) =>
-      await Deno.stat(file)
-        .then((stat) => stat.size, (error) => {
-          if (error instanceof Deno.errors.NotFound) return 0;
-          throw error;
-        });
-    const grant = capacity && await capacity.reserveNative(
-      path,
-      2,
-      Math.max(
-        checkpointBytes,
-        writeFrames('PRAGMA wal_checkpoint(TRUNCATE)') + await size(path) +
-          await size(`${path}-log`),
-      ),
-    );
-    try {
-      if (grant) await ffi.setLimit(writer, grant, grant.undoBytes);
-      const checkpoint = await ffi.checkpoint(writer, 'TRUNCATE');
-      if (checkpoint.some((row) => Number(row.busy ?? 0) !== 0)) {
-        throw new Error('private snapshot target checkpoint is busy');
-      }
-      await closeWriter();
-    } catch (error) {
-      const bytes = shortfall(error, grant);
-      if (bytes !== undefined) throw new GrowCheckpoint(bytes);
-      throw error;
-    } finally {
-      try {
-        if (writer !== undefined) await closeWriter();
-      } finally {
-        grant?.release();
-      }
-    }
+    await checkpointStage(true);
     await ffi.closeFile(file, !!capacity);
     file = undefined;
     await publish(ffi, path, destination, capacity);
