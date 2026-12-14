@@ -5,7 +5,6 @@ import { facadeProcess } from '#tests/helpers/facade-process.ts';
 import { bounded, pause } from '#tests/helpers/server-process.ts';
 import { facadeTls } from '#tests/support/facade-tls.ts';
 import { adminCall } from '#tests/admin-client.ts';
-import { createBackup } from '#engine/backup/bundle.ts';
 import { loadConfig } from '#engine/config.ts';
 import { enrolledTenant, initializeNode } from '#engine/facade/identity.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
@@ -19,6 +18,8 @@ import { openStore } from '#engine/store/index.ts';
 import { restoreArchiveRoot } from '#engine/store/restore-archive.ts';
 import { openTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
+import { AdminError } from '#root/api/admin/protocol.ts';
+import { requireFacadeBackupReady } from '#root/api/facade.ts';
 
 const schemas = {
   server: serverSchema,
@@ -111,6 +112,46 @@ async function archiveEnrolledFacade(
   archive: string,
 ) {
   const oldSettings = await recoveryConfig(tls.dir, 'original', 'facade');
+  const retired = await enrollOriginalFacade(tls, homeSettings, oldSettings);
+  const original = await facadeProcess(
+    oldSettings.configPath,
+    'facade: link/local admin ready',
+    [],
+    { entrypoint: 'tests/fixtures/listener-child.ts' },
+  );
+  try {
+    const status = await adminCall(oldSettings.socket, 'status');
+    assertEquals(status.body.result.enrolled, true);
+    const port = await original.port('client');
+    const publicBackup = await fetch(`http://127.0.0.1:${port}/v1/backup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ destination: archive }),
+    });
+    assertEquals(publicBackup.status, 404);
+    await publicBackup.body?.cancel();
+    await assertRejects(() => Deno.stat(archive), Deno.errors.NotFound);
+
+    const backup = await operatorCommand(oldSettings.configPath, 'sh', [
+      'communico',
+      'backup',
+      archive,
+    ]).output();
+    assertEquals(backup.code, 0, new TextDecoder().decode(backup.stderr));
+    const result = JSON.parse(new TextDecoder().decode(backup.stdout));
+    assertEquals(result.path, archive);
+    assertEquals(result.encryption, 'none');
+    return retired;
+  } finally {
+    await original.stop();
+  }
+}
+
+async function enrollOriginalFacade(
+  tls: Awaited<ReturnType<typeof facadeTls>>,
+  homeSettings: Awaited<ReturnType<typeof recoveryConfig>>,
+  oldSettings: Awaited<ReturnType<typeof recoveryConfig>>,
+) {
   const home = await openStore(homeSettings.config.store, { schemas });
   try {
     const old = await openStore(oldSettings.config.store, { schemas });
@@ -150,7 +191,6 @@ async function archiveEnrolledFacade(
         await oldPairs.complete(pending.id, grant, tls.homePin),
       );
       await enrolledTenant(old, oldPairs, server, node);
-      await createBackup(old, archive, oldSettings);
       return pending.id;
     } finally {
       await old.close();
@@ -159,6 +199,59 @@ async function archiveEnrolledFacade(
     await home.close();
   }
 }
+
+async function assertBackupUnavailable(socket: string, destination: string) {
+  const { status, body } = await adminCall(socket, 'backup', { destination });
+  assertEquals(status, 503, JSON.stringify(body));
+  assertEquals(body, {
+    ok: false,
+    error: {
+      code: 'UNAVAILABLE',
+      message: 'facade backup requires active enrollment',
+    },
+  });
+  await assertRejects(() => Deno.stat(destination), Deno.errors.NotFound);
+}
+
+Deno.test('facade backup readiness: demands a live granted tenant', async function backupReadiness() {
+  const error = await assertRejects(
+    () =>
+      requireFacadeBackupReady({
+        grantedTenant: () => Promise.resolve(null),
+      }),
+    AdminError,
+    'facade backup requires active enrollment',
+  );
+  assertEquals(error.code, 'UNAVAILABLE');
+  assertEquals(error.status, 503);
+});
+
+Deno.test('facade backup CLI: unenrolled facade refuses backup on its admin socket', async function backupBeforeEnrollment() {
+  const tls = await facadeTls();
+  try {
+    const settings = await recoveryConfig(tls.dir, 'unpaired', 'facade');
+    const facade = await facadeProcess(
+      settings.configPath,
+      'facade: link/local admin ready',
+      [],
+      { entrypoint: 'tests/fixtures/listener-child.ts' },
+    );
+    try {
+      const status = await adminCall(settings.socket, 'status');
+      assertEquals(status.body.result.enrolled, false);
+      const invalid = await adminCall(settings.socket, 'backup', {
+        destination: '',
+      });
+      assertEquals(invalid.status, 400, JSON.stringify(invalid.body));
+      assertEquals(invalid.body.error.code, 'BAD_REQUEST');
+      await assertBackupUnavailable(settings.socket, join(tls.dir, 'refused'));
+    } finally {
+      await facade.stop();
+    }
+  } finally {
+    await tls.close();
+  }
+});
 
 Deno.test('facade restore CLI: replace retires the grant and only releases a bound pending pairing', async function replacePending() {
   const tls = await facadeTls();
@@ -303,6 +396,7 @@ Deno.test(
       assertEquals(before.body.result.matrix, true);
       assertEquals(before.body.result.enrolled, false);
       assertEquals(before.body.result.streams, []);
+      await assertBackupUnavailable(target.socket, join(tls.dir, 'refused'));
       const origin = `http://127.0.0.1:${port}`;
       await t.step(
         'local unauthenticated client versions',
