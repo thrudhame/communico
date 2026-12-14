@@ -99,6 +99,9 @@ async function compose(
     ),
   };
   const stream = `roaming:v${devices ? 3 : 2}:${f.revision}:@alice:${server}`;
+  f.selectDeviceReceiver(function edgeDeviceSelection(stream) {
+    return cuts.edge.deviceSelection(f.pairing, f.revision, stream);
+  });
   const forward = { source: 'home', incarnation: f.pairing, stream };
   const reverse = { source: nodeId, incarnation: f.node.incarnation, stream };
   const health = new AuthLinkHealth({ notify: 'sse', pollseconds: 30 });

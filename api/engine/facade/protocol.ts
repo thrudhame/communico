@@ -277,6 +277,23 @@ export function roamingCapability(stream: Stream): Capability | undefined {
 }
 export const isRoamingStream = (stream: Stream) => !!roamingCapability(stream);
 
+/** Being able to decode v3 does not admit its effects for an account. */
+export async function requireRoamingDeviceSelection(
+  stream: Stream,
+  selected: () => boolean | Promise<boolean> | undefined,
+): Promise<void> {
+  if (
+    roamingCapability(stream) === ROAMING_DEVICES_CAPABILITY &&
+    !await selected()
+  ) {
+    throw new LinkError(
+      'LINK_ROAMING_NOT_SELECTED',
+      'roaming devices are not selected',
+      503,
+    );
+  }
+}
+
 export function supportsRoaming(raw: unknown, version = 1): boolean {
   return Array.isArray(raw) &&
     raw.some((entry) =>

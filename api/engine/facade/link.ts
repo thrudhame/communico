@@ -22,8 +22,10 @@ import {
   negotiate,
   object,
   recordOf,
+  requireRoamingDeviceSelection,
   RETAINED_REPLAY_READERS,
   ROAMING_CAPABILITY,
+  ROAMING_DEVICES_CAPABILITY,
   roamingCapability,
   type Stream,
   streamOf,
@@ -232,6 +234,11 @@ export function linkHandler(options: {
   contacted?(): void;
   reconciled?(pairing: string): void;
   roamingReconciled?(pairing: string): void;
+  roamingDeviceSelection?(
+    pairing: string,
+    revision: number,
+    stream: Stream,
+  ): boolean | Promise<boolean>;
   received?(stream: Stream): void;
   retainedHeld?(stream: Stream): void;
   reconciling?(): (pairing: string, heads: unknown) => void;
@@ -704,6 +711,20 @@ export function linkHandler(options: {
       options.limits,
       retainedReplay,
     );
+    if (
+      records.length && roamingCapability(stream) === ROAMING_DEVICES_CAPABILITY
+    ) {
+      const { received } = await journal.heads('home', 'in', stream);
+      if (records.some((record) => record.sequence > received.sequence)) {
+        await requireRoamingDeviceSelection(stream, function selectedDevices() {
+          return options.roamingDeviceSelection?.(
+            id,
+            grant.body.revision,
+            stream,
+          );
+        });
+      }
+    }
     const head = body.head === undefined ? undefined : cutOf(body.head);
     if (head) {
       if (records.some((record) => record.sequence > head.sequence)) {

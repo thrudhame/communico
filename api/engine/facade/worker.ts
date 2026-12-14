@@ -13,6 +13,7 @@ import {
   LinkError,
   type LinkRecord,
   type LiveActivity,
+  requireRoamingDeviceSelection,
   type Stream,
   streamKey as key,
 } from './protocol.ts';
@@ -34,6 +35,7 @@ type Options = {
   tenantDeferredResults?: Database;
   prepareRetainedExports?(): Promise<void>;
   verifyRoaming?(records: readonly LinkRecord[]): Promise<void>;
+  roamingDeviceSelection?(stream: Stream): boolean | Promise<boolean>;
   roamingReceived?(streams: readonly Stream[]): void;
   failed(error: unknown, stream?: Stream): void;
   acknowledged?(stream: Stream): void;
@@ -288,7 +290,8 @@ export class JournalReconciler {
   }
 
   private async pull(stream: Heads, hello: Hello, signal?: AbortSignal) {
-    const { client, journal, limits } = this.options;
+    const options = this.options;
+    const { client, journal, limits } = options;
     const peer = client.peer.node;
     let held = await journal.heads(peer, 'in', stream);
     const legacy = !hello.retainedReplay;
@@ -299,6 +302,11 @@ export class JournalReconciler {
       : held.received;
     advance(readable, stream.received);
     let target = stream.received;
+    if (held.received.sequence < target.sequence) {
+      await requireRoamingDeviceSelection(stream, function selectedDevices() {
+        return options.roamingDeviceSelection?.(stream);
+      });
+    }
     while (held.received.sequence < target.sequence) {
       signal?.throwIfAborted();
       const page = await client.pull(stream, held.received.sequence, signal);

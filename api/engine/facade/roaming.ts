@@ -64,6 +64,7 @@ import {
   LinkError,
   type LinkRecord,
   object,
+  requireRoamingDeviceSelection,
   ROAMING_ACCESS_CAPABILITY,
   ROAMING_CAPABILITY,
   ROAMING_DEVICES_CAPABILITY,
@@ -621,6 +622,16 @@ export class RoamingCuts {
       inbox?: true;
     },
   ) {}
+
+  deviceSelection(pairing: string, revision: number, stream: Stream): boolean {
+    if (this.access?.pairing !== pairing || !this.access.devices) return false;
+    const prefix = `roaming:v3:${revision}:@`;
+    const suffix = ':' + this.tenant.serverName;
+    return stream.stream.startsWith(prefix) && stream.stream.endsWith(suffix) &&
+      this.access.selected.has(
+        stream.stream.slice(prefix.length, -suffix.length),
+      );
+  }
 
   private async grant(pairing: string): Promise<Grant> {
     const connection = this.node
@@ -1540,8 +1551,11 @@ export class RoamingCuts {
       await this.checkServer(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
     });
+    await requireRoamingDeviceSelection(
+      record,
+      () => this.deviceSelection(pairing, grant.body.revision, record),
+    );
     const captureCut = this.capture.bind(this, server);
-    const devicesSelected = this.access?.devices;
     const home = !this.node;
     const receipt = await commitLinkApplication(
       tenant,
@@ -1586,13 +1600,6 @@ export class RoamingCuts {
         let devicesChanged = false;
         let effect: readonly Stream[] | undefined;
         if (view.state.deviceCut) {
-          if (!devicesSelected) {
-            throw new LinkError(
-              'LINK_UNAVAILABLE',
-              'roaming devices are not selected',
-              503,
-            );
-          }
           devicesChanged = await applyDeviceCut(
             conn,
             view,
