@@ -56,6 +56,7 @@ import {
   ROAMING_CAPABILITY,
 } from './protocol.ts';
 import { RoamingCuts } from './roaming.ts';
+import { RoamingRuntime } from './roaming-runtime.ts';
 import { OwnerControls } from './ownership.ts';
 import { bindRole } from './role.ts';
 import { loadLinkTls } from './transport.ts';
@@ -231,6 +232,8 @@ export async function openFacadeRuntime(
   let managedTls: ManagedTls | undefined;
   let tenant: Tenant | undefined;
   let roamingPublication: Promise<boolean | void> | undefined;
+  let liveRoaming: RoamingRuntime | undefined;
+  let roamingTenant: Tenant | undefined;
   let mediaWants: FacadeMediaWants | undefined;
   const requireReadScope = async (scope: string, allowAbsent?: boolean) =>
     await new DirectoryReplicas(
@@ -435,6 +438,9 @@ export async function openFacadeRuntime(
       grant = await owner.active();
     } catch (error) {
       if (error instanceof LinkError && error.code === 'LINK_UNPAIRED') {
+        liveRoaming?.close();
+        liveRoaming = undefined;
+        roamingTenant = undefined;
         egressLoss?.dispose();
         egressLoss = undefined;
         mediaCache.bindOriginals(undefined);
@@ -465,6 +471,36 @@ export async function openFacadeRuntime(
       ? await capacity.duringStartup(recoverTenant)
       : await recoverTenant();
     if (closed) return;
+    const roamingPairing = grant.body.transcript.body.context.id;
+    if (
+      settings.phase === 'f2' &&
+      (roamingTenant !== tenant || liveRoaming?.pairing !== roamingPairing)
+    ) {
+      liveRoaming?.close();
+      roamingTenant = tenant;
+      liveRoaming = new RoamingRuntime(
+        store,
+        tenant,
+        owner,
+        roamingPairing,
+        'home',
+        {
+          journal,
+          readiness,
+          connected: () => authHealth.canDeliver(roamingPairing),
+          wake: (streams) => {
+            notices.changed(streams);
+            inbox?.wake(streams);
+          },
+          peerReceiptHead: (stream, received) =>
+            Promise.resolve(
+              authHealth.roamingHead(roamingPairing, stream.stream) ?? received,
+            ),
+        },
+        node,
+      );
+      await liveRoaming.refresh();
+    }
     watchEgressLoss(grant.body.transcript.body.context.id);
     if (caps.service('media')) {
       const pairing = grant.body.transcript.body.context.id;
@@ -702,8 +738,9 @@ export async function openFacadeRuntime(
           ? await new DeviceOperations(store, tenant!, await pairings(), node!)
             .apply(journal, stream)
           : settings.phase === 'f2' && isRoamingStream(stream)
-          ? await new RoamingCuts(store, tenant!, await pairings(), node!)
-            .apply(journal, stream, stream.incarnation)
+          ? await (liveRoaming?.apply(stream) ??
+            new RoamingCuts(store, tenant!, await pairings(), node!)
+              .apply(journal, stream, stream.incarnation))
           : settings.phase === 'f2' && isToDeviceStream(stream)
           ? await new ToDeviceOperations(
             store,
@@ -1270,17 +1307,30 @@ export async function openFacadeRuntime(
           inbox?.wake([stream]);
         },
         reconciled: (pairing) => authHealth.reconciled(pairing),
-        roamingReconciled: (pairing) => {
+        roamingAcknowledged: (pairing, stream) =>
+          readiness.applied(pairing, stream.stream),
+        roamingReconciled: (pairing, compatible) => {
+          const roaming = liveRoaming?.pairing === pairing
+            ? liveRoaming
+            : undefined;
+          roaming?.hello(compatible);
           if (roamingPublication || !tenant || !node || closed) return;
           const currentTenant = tenant, currentNode = node;
-          roamingPublication = pairings().then((registry) =>
-            new RoamingCuts(store, currentTenant, registry, currentNode)
-              .publish(pairing, notices.changed.bind(notices))
-          ).catch((error) => inbox?.failed(error)).finally(() =>
-            roamingPublication = undefined
-          );
+          const wake = notices.changed.bind(notices);
+          roamingPublication =
+            (roaming?.publish(wake) ?? pairings().then((registry) =>
+              new RoamingCuts(store, currentTenant, registry, currentNode)
+                .publish(pairing, wake)
+            )).catch((error) =>
+              inbox?.failed(error)
+            ).finally(() => roamingPublication = undefined);
         },
-        contacted: () => contacts.observe(server.path, Date.now()),
+        roamingDeviceSelection: (pairing, revision, stream) =>
+          liveRoaming?.pairing === pairing
+            ? liveRoaming.deviceSelection(stream, revision)
+            : false,
+        contacted: () =>
+          contacts.observe(server.path, Date.now()),
         reconciling: () => authHealth.reconciliation(),
         connected: (pairing, signal) => authHealth.connected(pairing, signal),
         signKeyDocument: async (raw) => await (await keyOwner()).cosign(raw),
@@ -1334,6 +1384,7 @@ export async function openFacadeRuntime(
     close: () =>
       closed ??= (async () => {
         readiness.close();
+        liveRoaming?.close();
         mediaCache.bindOriginals(undefined);
         await refreshing;
         await releaseRoomExports();

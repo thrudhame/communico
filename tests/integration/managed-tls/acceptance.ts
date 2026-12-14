@@ -108,6 +108,140 @@ const trust = (
   file: string,
 ) => ['--cacert', `${dir}/${file}`, '--capath', `${dir}/empty`];
 const edgeAddress = '--resolve';
+async function matrixCall(
+  role: Role,
+  route: string,
+  request: { token: string; logout?: boolean } | { device: string },
+) {
+  // Do not send the bearer through argv or the child diagnostic recorder.
+  const args = [
+    '--disable',
+    '--silent',
+    '--show-error',
+    '--max-time',
+    '15',
+    '--noproxy',
+    '*',
+    '--resolve',
+    `logical.test:443:${role === 'home' ? '192.168.90.2' : '127.0.0.2'}`,
+    ...trust('issued.pem'),
+    '--write-out',
+    '\n%{http_code}',
+  ];
+  let input: string;
+  if ('token' in request) {
+    args.push('--config', '-');
+    if (request.logout) args.push('--request', 'POST');
+    input = `header = ${
+      JSON.stringify('Authorization: Bearer ' + request.token)
+    }\n`;
+  } else {
+    args.push('--json', '@-');
+    input = JSON.stringify({
+      type: 'm.login.password',
+      identifier: { type: 'm.id.user', user: 'alice' },
+      password: 'pebble-fixture-password',
+      device_id: request.device,
+    });
+  }
+  args.push(`https://logical.test/_matrix/client/v3/${route}`);
+  const child = new Deno.Command('curl', {
+    args,
+    stdin: 'piped',
+    stdout: 'piped',
+    stderr: 'piped',
+  }).spawn();
+  const [output] = await Promise.all([
+    child.output(),
+    new Blob([input]).stream().pipeTo(child.stdin),
+  ]);
+  assertEquals(output.code, 0, `${role} ${route}: verified HTTPS`);
+  const text = new TextDecoder().decode(output.stdout);
+  return {
+    status: Number(text.slice(-3)),
+    body: JSON.parse(text.slice(0, -4)),
+  };
+}
+
+async function proofSameLogin() {
+  for (const from of ['home', 'facade'] as const) {
+    const to = from === 'home' ? 'facade' : 'home';
+    const device = `pebble_${from}`;
+    const login = await matrixCall(from, 'login', { device });
+    assertEquals(login.status, 200, `${from} real password login`);
+    const token = login.body.access_token;
+    assert(typeof token === 'string' && token.length > 0, 'missing bearer');
+    const expected = { user_id: '@alice:logical.test', device_id: device };
+    for (const role of [from, to] as const) {
+      const who = await matrixCall(role, 'account/whoami', { token });
+      assertEquals(
+        who.status,
+        200,
+        `${from} login on ${role}: same-login whoami`,
+      );
+      assertEquals(who.body, expected);
+    }
+    if (from === 'facade') {
+      assertEquals(
+        (await matrixCall(from, 'logout', { token, logout: true })).status,
+        200,
+      );
+      await wait('home observes facade logout', async () => {
+        const who = await matrixCall(to, 'account/whoami', { token });
+        if (who.status === 401) return true;
+        assertEquals(who.status, 200);
+      });
+    }
+  }
+  console.log(
+    'verified LAN and facade HTTPS: same-login whoami both ways; home observed revoke',
+  );
+}
+
+async function proofIncompleteBootstrap() {
+  await wait('home device bootstrap applied before readiness', async () => {
+    if (await read('home-device-bootstrap') === '1') return true;
+  });
+  const login = await matrixCall('home', 'login', { device: 'before_ready' });
+  assertEquals(login.status, 200);
+  const token = login.body.access_token;
+  assert(typeof token === 'string' && token.length > 0, 'missing bearer');
+  assertEquals(
+    (await matrixCall('home', 'account/whoami', { token })).status,
+    200,
+  );
+  const rejected = await matrixCall('facade', 'account/whoami', { token });
+  assertEquals(rejected.status, 401);
+  assertEquals(rejected.body.errcode, 'M_UNKNOWN_TOKEN');
+  await write('hold-roaming', '0');
+}
+
+async function proofIncompatibleBootstrap() {
+  await wait(
+    'authenticated hello with a missing readiness capability',
+    async () => {
+      if (await read('incompatible-hello') === '1') return true;
+    },
+  );
+  const login = await matrixCall('home', 'login', { device: 'incompatible' });
+  assertEquals(login.status, 200);
+  const token = login.body.access_token;
+  assert(typeof token === 'string' && token.length > 0, 'missing bearer');
+  assertEquals(
+    (await matrixCall('home', 'account/whoami', { token })).status,
+    200,
+  );
+  const rejected = await matrixCall('facade', 'account/whoami', { token });
+  assert(
+    rejected.status === 401 && rejected.body.errcode === 'M_UNKNOWN_TOKEN' ||
+      rejected.status === 503 && rejected.body.errcode === 'M_UNAVAILABLE',
+    JSON.stringify(rejected),
+  );
+  assertEquals(await read('home-device-bootstrap'), '0');
+  await write('incompatible-roaming', '0');
+  console.log('incompatible readiness capability keeps the login at Home');
+}
+
 async function served(role: Role = 'facade') {
   const reply = await curl(
     `https://logical.test${path}`,
@@ -185,7 +319,19 @@ const start = (role: Role) =>
 let facade: Awaited<ReturnType<typeof start>> | undefined;
 let home: Awaited<ReturnType<typeof start>> | undefined;
 try {
-  for (const name of ['clock', 'drop-ack', 'cut-link']) await write(name, '0');
+  for (
+    const name of [
+      'clock',
+      'drop-ack',
+      'cut-link',
+      'incompatible-hello',
+      'home-roaming-complete',
+      'facade-roaming-complete',
+      'home-device-bootstrap',
+    ]
+  ) await write(name, '0');
+  await write('incompatible-roaming', '1');
+  await write('hold-roaming', '1');
   for (
     const name of [
       'orders',
@@ -202,7 +348,7 @@ try {
       config(role),
       `[server]\nname="logical.test"\nrole="${role}"\nport=0\n[store]\ndir="${dir}/${role}"\n[media]\nroot="${dir}/${role}-media"\n[admin]\nsocket="${
         socket(role)
-      }"\n[federation]\nenabled=false\n[facade]\nphase="f2"\nnodeid="edge_a"\nurl="https://localhost:0"\nlinkport=0\nlinkcert="${tls.dir}/${role}.crt"\nlinkkey="${tls.dir}/${role}.key"\nlinkcacerts=["${tls.dir}/ca.crt"]\nacme="production"\npollseconds=1\nreconnectmaxseconds=1\n` +
+      }"\n[federation]\nenabled=false\n[facade]\nphase="f2"\nnodeid="edge_a"\nurl="https://localhost:0"\nlinkport=0\nlinkcert="${tls.dir}/${role}.crt"\nlinkkey="${tls.dir}/${role}.key"\nlinkcacerts=["${tls.dir}/ca.crt"]\nacme="production"\nnotify="poll"\nreplicatecredentials=true\npollseconds=1\nreconnectmaxseconds=1\n` +
         (role === 'home'
           ? `nodes=["edge_a"]\npairfile="${bundlefile}"\n[lanhttps]\nbind="192.168.90.2"\n`
           : ''),
@@ -309,6 +455,15 @@ try {
     );
   }
 
+  await proofIncompatibleBootstrap();
+  await proofIncompleteBootstrap();
+  await wait('reciprocal complete roaming bootstrap', async () => {
+    if (
+      await read('home-roaming-complete') === '1' &&
+      await read('facade-roaming-complete') === '1'
+    ) return true;
+  });
+  await proofSameLogin();
   await write('cut-link', '1');
   await moveClock((await nextRenewal(first)) + 50);
   const renewed = await wait('home-away renewal', async () => {

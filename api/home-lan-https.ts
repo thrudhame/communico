@@ -15,9 +15,9 @@ export function lanMatrixHandler(
 ): Deno.ServeHandler<Deno.NetAddr> {
   return function handleLanMatrix(request, info) {
     const path = new URL(request.url).pathname;
-    // The route owner may decode path segments. Never permit encoded separators
-    // or traversal on this narrower listener before dispatch to that owner.
-    if (!isLanMatrixRoute(path) || /%(?:25|2e|2f|5c)/i.test(path)) {
+    // Pathfinder matches the same URL pathname before decoding captures. An
+    // encoded character in a client parameter cannot change the namespace.
+    if (!isLanMatrixRoute(path)) {
       return Response.json({
         errcode: 'M_UNRECOGNIZED',
         error: 'Unrecognized request',

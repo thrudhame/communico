@@ -56,6 +56,11 @@ import {
 } from './media-replay.ts';
 import { HomeMediaWants } from './media-wants.ts';
 import { RoamingCuts } from './roaming.ts';
+import { RoamingRuntime } from './roaming-runtime.ts';
+import { canActivateRoaming, type Hello } from './client.ts';
+import { ReplicaReadiness } from './readiness.ts';
+import { AuthLinkHealth } from './auth.ts';
+import { ROAMING_READY_CAPABILITY } from './protocol.ts';
 import { ManagedTls, type ManagedTlsPolicy } from '#engine/tls/custody.ts';
 import { managedTlsPolicy as policyFor } from '#engine/tls/certificates.ts';
 import { distinctLanLink } from '#engine/tls/lan-policy.ts';
@@ -129,11 +134,14 @@ export async function startHomeLinks(
     pairings,
     storeDir: config().store.dir,
   });
+  const optIn = settings.phase === 'f2' && settings.nodes.length === 1 &&
+    !!config().lanhttps.bind;
   const readers = [
     ...LINK_SUPPORTED,
     ...(restoreIngress ? RETAINED_REPLAY_READERS : []),
   ].filter((entry) =>
-    settings.phase === 'f2' || entry.type !== ROAMING_CAPABILITY.type
+    (settings.phase === 'f2' || entry.type !== ROAMING_CAPABILITY.type) &&
+    (optIn || entry !== ROAMING_READY_CAPABILITY)
   );
   const journal = new Journal(app.server, readers);
   const controller = new AbortController();
@@ -163,6 +171,9 @@ export async function startHomeLinks(
   function wakeRoamingSettlement(streams: readonly Stream[]) {
     workers.get(streams[0].incarnation)?.wake(streams);
   }
+  const roamingHealth = new AuthLinkHealth({ ...settings, notify: 'poll' });
+  const roamingReadiness = new ReplicaReadiness(roamingHealth);
+  let liveRoaming: RoamingRuntime | undefined;
   const toDevice = new ToDeviceOperations(app.store, app.tenant, pairings);
   const roomReplicas = new RoomReplicas(
     app.store,
@@ -281,6 +292,10 @@ export async function startHomeLinks(
     await workers.get(id)?.close();
     workers.delete(id);
     clients.delete(id);
+    if (liveRoaming?.pairing === id) {
+      liveRoaming.close();
+      liveRoaming = undefined;
+    }
     let secret: string | undefined;
     if (peer.state !== 'revoked' && !peer.grant && !peer.transcript) {
       if (!settings.pairfile) {
@@ -332,6 +347,22 @@ export async function startHomeLinks(
           toDevice.ingress(origin, raw, undefined, id, view, routing)),
     });
     clients.set(id, client);
+    const pairRoaming = optIn
+      ? new RoamingRuntime(app.store, app.tenant, pairings, id, node, {
+        journal,
+        readiness: roamingReadiness,
+        connected: () => roamingHealth.canDeliver(id),
+        wake: (streams) => workers.get(id)?.wake(streams),
+        peerReceiptHead: async (stream, received) =>
+          (await client.pull(stream, received.sequence)).head,
+      })
+      : undefined;
+    liveRoaming = pairRoaming;
+    await pairRoaming?.refresh();
+    function observeHello(hello: Hello) {
+      roamingHealth.reconciled(id);
+      pairRoaming?.hello(canActivateRoaming(hello));
+    }
     workers.set(
       id,
       startHomeLinkWorker({
@@ -405,11 +436,15 @@ export async function startHomeLinks(
         notify: settings.notify as 'websocket' | 'sse' | 'poll',
         pollseconds: settings.pollseconds,
         reconnectmaxseconds: settings.reconnectmaxseconds,
+        observeHello,
         verifyRoaming: settings.phase === 'f2'
           ? (records) => roaming.verify(id, records)
           : undefined,
+        roamingDeviceSelection: pairRoaming &&
+          ((stream) => pairRoaming.deviceSelection(stream)),
         publishRoaming: settings.phase === 'f2'
-          ? (changed) => roaming.publish(id, changed)
+          ? (changed) =>
+            pairRoaming?.publish(changed) ?? roaming.publish(id, changed)
           : undefined,
         apply: (stream) =>
           restoreIngress && settings.phase === 'f2' &&
@@ -467,7 +502,8 @@ export async function startHomeLinks(
                 },
             )
             : settings.phase === 'f2' && isRoamingStream(stream)
-            ? roaming.apply(journal, stream, id, wakeRoamingSettlement)
+            ? pairRoaming?.apply(stream) ??
+              roaming.apply(journal, stream, id, wakeRoamingSettlement)
             : settings.phase === 'f2' && isToDeviceStream(stream)
             ? toDevice.apply(
               journal,
@@ -509,6 +545,10 @@ export async function startHomeLinks(
             : apply(node, stream),
         failed: (error) => failed(node, error),
         acknowledged: (stream) => {
+          if (isRoamingStream(stream)) {
+            roamingReadiness.applied(id, stream.stream);
+            workers.get(id)?.wake();
+          }
           if (stream.stream.startsWith('egress:')) {
             const destination = stream.stream.slice('egress:'.length);
             app.sender?.wake(destination);
@@ -733,6 +773,8 @@ export async function startHomeLinks(
       return closed ??= (async () => {
         clearInterval(timer);
         controller.abort();
+        liveRoaming?.close();
+        roamingReadiness.close();
         await scanning;
         await Promise.all(jobs.values());
         await Promise.all(

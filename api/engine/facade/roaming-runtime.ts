@@ -1,0 +1,161 @@
+import { bindRoamingAuthority, type Tenant } from '#engine/tenant/index.ts';
+import type { Store } from '#engine/store/index.ts';
+import type { Journal } from './journal.ts';
+import type { Pairings } from './pairing.ts';
+import type { NodeIdentity } from './identity.ts';
+import type { Stream } from './protocol.ts';
+import type { ReplicaReadiness } from './readiness.ts';
+import { RoamingCuts } from './roaming.ts';
+
+type Links = {
+  journal: Journal;
+  readiness: ReplicaReadiness;
+  connected(): boolean;
+  wake(streams: readonly Stream[]): void;
+  peerReceiptHead?: Parameters<RoamingCuts['admission']>[0]['peerReceiptHead'];
+};
+
+/** Production selection lives on the existing auth export/apply owners. A
+ * facade snapshot is only eligible to reply once the signed home device
+ * bootstrap has actually applied. */
+export class RoamingRuntime {
+  #compatible: boolean | undefined;
+  #binding = new AbortController();
+  #base: RoamingCuts;
+  #admissionCuts?: RoamingCuts;
+  #selected: ReadonlySet<string> = new Set();
+
+  constructor(
+    private readonly store: Store,
+    private readonly tenant: Tenant,
+    private readonly pairings: Pairings,
+    readonly pairing: string,
+    private readonly peer: string,
+    private readonly links: Links,
+    private readonly node?: NodeIdentity,
+  ) {
+    this.#base = new RoamingCuts(store, tenant, pairings, node);
+  }
+
+  hello(compatible: boolean) {
+    if (this.#compatible === compatible) return;
+    this.#compatible = compatible;
+    this.#binding.abort();
+    this.#binding = new AbortController();
+    this.links.readiness.bindingChanged();
+  }
+
+  close() {
+    this.hello(false);
+    bindRoamingAuthority(this.tenant, undefined);
+  }
+
+  private status() {
+    if (this.#compatible === false) return 'fenced' as const;
+    return this.#compatible && this.links.connected()
+      ? 'connected' as const
+      : 'disconnected' as const;
+  }
+
+  private cuts(selected: ReadonlySet<string>) {
+    return new RoamingCuts(this.store, this.tenant, this.pairings, this.node, {
+      pairing: this.pairing,
+      selected,
+      devices: true,
+      keys: true,
+      inbox: true,
+      complete: true,
+    });
+  }
+
+  private async selection() {
+    if (this.node) {
+      const tenant = await this.store.tenant(this.tenant.serverName);
+      const grant = await this.pairings.active();
+      return (await tenant.query(
+        'SELECT localpart FROM account_auth_snapshots WHERE pairing=? AND grant_revision=? ORDER BY localpart',
+        [this.pairing, grant.body.revision],
+      )).map((row) => String(row.localpart));
+    }
+    const server = await this.store.server();
+    return (await server.query(
+      "SELECT scope FROM facade_exports WHERE peer=? AND incarnation=? AND scope LIKE 'auth:@%' ORDER BY scope",
+      [this.peer, this.pairing],
+    )).map((row) => String(row.scope)).filter((scope) =>
+      scope.endsWith(':' + this.tenant.serverName)
+    ).map((scope) =>
+      scope.slice('auth:@'.length, -this.tenant.serverName.length - 1)
+    );
+  }
+
+  async refresh() {
+    const selected = new Set<string>();
+    for (const localpart of await this.selection()) {
+      if (
+        !this.node || await this.#base.selectedByHome(this.pairing, localpart)
+      ) {
+        selected.add(localpart);
+      }
+    }
+    if (
+      selected.size === this.#selected.size &&
+      [...selected].every((name) => this.#selected.has(name))
+    ) return;
+    this.#selected = selected;
+    this.#admissionCuts = this.cuts(selected);
+    const status = () => this.status();
+    const signal = () => this.#binding.signal;
+    bindRoamingAuthority(
+      this.tenant,
+      this.#admissionCuts.admission({
+        ...this.links,
+        status,
+        binding: signal,
+        inboxLink: signal,
+      }),
+    );
+  }
+
+  async apply(stream: Stream) {
+    // Selection on the facade initially consists of the applied home auth
+    // snapshot, so the first home v3 cut can establish roaming selection.
+    const cuts = this.#compatible === false
+      ? this.#base
+      : this.cuts(new Set(await this.selection()));
+    const applied = await cuts.apply(
+      this.links.journal,
+      stream,
+      this.pairing,
+      this.links.wake,
+    );
+    if (applied) this.links.readiness.applied(this.pairing, stream.stream);
+    return applied;
+  }
+
+  async deviceSelection(stream: Stream, revision?: number) {
+    const grant = this.node
+      ? await this.pairings.active()
+      : (await this.pairings.connection(this.pairing)).grant;
+    if (
+      !grant || (revision !== undefined && grant.body.revision !== revision)
+    ) {
+      return false;
+    }
+    return this.cuts(new Set(await this.selection())).deviceSelection(
+      this.pairing,
+      grant.body.revision,
+      stream,
+    );
+  }
+
+  async publish(changed: (streams: readonly Stream[]) => void) {
+    await this.refresh();
+    if (this.#compatible !== true || !this.#admissionCuts) {
+      return await this.#base.publish(this.pairing, changed);
+    }
+    for (const localpart of this.#selected) {
+      await this.#admissionCuts.pin(this.pairing, localpart);
+    }
+    return await this.#admissionCuts.publish(this.pairing, changed);
+  }
+}

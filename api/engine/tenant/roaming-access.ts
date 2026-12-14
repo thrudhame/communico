@@ -104,6 +104,7 @@ export type AccessPublication = {
   >;
 };
 export type PreparedRoamingAccess = {
+  accepts(conn: Conn, scope: Scope): Promise<boolean>;
   admitRoomEvent?(
     conn: Conn,
     author: RoomAuthor,
@@ -209,9 +210,14 @@ export async function confirmRoamingAccess(
   conn: Conn,
   digest: string,
   requireWrite?: () => void,
+  admission?: PreparedRoamingAccess,
 ) {
+  if (!admission) return false;
   const imported = await roamingAccessByHash(conn, digest);
-  if (!imported || await marked(conn, imported, digest, 'use')) return false;
+  if (
+    !imported || await marked(conn, imported, digest, 'use') ||
+    !await admission.accepts(conn, imported)
+  ) return false;
   requireWrite?.();
   return await markRoamingAccess(conn, imported, digest, 'use') > 0;
 }

@@ -233,7 +233,8 @@ export function linkHandler(options: {
   changed?(): Promise<void>;
   contacted?(): void;
   reconciled?(pairing: string): void;
-  roamingReconciled?(pairing: string): void;
+  roamingReconciled?(pairing: string, compatible: boolean): void;
+  roamingAcknowledged?(pairing: string, stream: Stream): void;
   roamingDeviceSelection?(
     pairing: string,
     revision: number,
@@ -583,9 +584,7 @@ export function linkHandler(options: {
     }
     if (route === 'hello') {
       options.reconciled?.(id);
-      if (roaming(1) || roaming(2) || roaming(3)) {
-        options.roamingReconciled?.(id);
-      }
+      options.roamingReconciled?.(id, [3, 4, 5, 6].every(roaming));
       await options.restoreReplay?.hello(binding, retainedReplay);
       const outgoing = await readableExports(
         id,
@@ -672,6 +671,7 @@ export function linkHandler(options: {
       if (settledRestore) {
         await options.restoreReplay?.changed();
       }
+      if (isRoamingStream(stream)) options.roamingAcknowledged?.(id, stream);
       return recordResponse(stream, { ack });
     }
     const stream = checkedStream(body.stream, 'home', id);

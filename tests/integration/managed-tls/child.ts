@@ -11,7 +11,10 @@ import { ServerLifetime } from '#root/api/server-lifetime.ts';
 import { closeApp, openApp } from '#engine/app.ts';
 import { appPort, config, configuredTlsProfile } from '#engine/config.ts';
 import { startHomeLinks } from '#engine/facade/home.ts';
+import { JournalClient } from '#engine/facade/client.ts';
+import { ROAMING_READY_CAPABILITY } from '#engine/facade/protocol.ts';
 import { LinkClient } from '#engine/facade/transport.ts';
+import { hashPassword } from '#engine/tenant/users.ts';
 import { managedTlsPolicy } from '#engine/tls/certificates.ts';
 import { TLS_EXCHANGE } from '#engine/tls/wire.ts';
 import { observeFixtureListeners } from '#tests/helpers/fixture-listeners.ts';
@@ -165,6 +168,45 @@ globalThis.fetch = async (input, init) => {
 };
 
 const dial = LinkClient.prototype.fetch;
+const push = JournalClient.prototype.push;
+JournalClient.prototype.push = async function (stream, ...args) {
+  if (stream.stream.startsWith('roaming:v6:') && read('hold-roaming') === '1') {
+    throw new Error('fixture holds the home readiness cut');
+  }
+  const result = await push.call(this, stream, ...args);
+  if (stream.stream.startsWith('roaming:v4:')) {
+    append('trace', `home key ACK ${result.applied.sequence}`);
+  }
+  if (stream.stream.startsWith('roaming:v3:') && result.applied.sequence >= 1) {
+    await Deno.writeTextFile(`${dir}/home-device-bootstrap`, '1');
+  }
+  if (
+    stream.stream.startsWith('roaming:v6:') && result.applied.sequence === 1
+  ) {
+    await Deno.writeTextFile(`${dir}/home-roaming-complete`, '1');
+  }
+  return result;
+};
+const pull = JournalClient.prototype.pull;
+JournalClient.prototype.pull = function (stream, ...args) {
+  if (stream.stream.startsWith('roaming:v6:') && read('hold-roaming') === '1') {
+    return Promise.reject(new Error('fixture holds the facade readiness cut'));
+  }
+  return pull.call(this, stream, ...args);
+};
+const acknowledge = JournalClient.prototype.ack;
+JournalClient.prototype.ack = async function (stream, ...args) {
+  const result = await acknowledge.call(this, stream, ...args);
+  if (stream.stream.startsWith('roaming:v4:')) {
+    append('trace', `facade key ACK ${result.applied.sequence}`);
+  }
+  if (
+    stream.stream.startsWith('roaming:v6:') && result.applied.sequence === 1
+  ) {
+    await Deno.writeTextFile(`${dir}/facade-roaming-complete`, '1');
+  }
+  return result;
+};
 LinkClient.prototype.fetch = async function (path, init) {
   if (edge) {
     append('unexpected', 'facade initiated a link dial');
@@ -172,6 +214,25 @@ LinkClient.prototype.fetch = async function (path, init) {
   }
   if (path.endsWith('notices')) throw new Error('notices disabled in fixture');
   if (read('cut-link').trim() === '1') throw new Error('link cut in fixture');
+  if (path.endsWith('/hello') && read('incompatible-roaming') === '1') {
+    const headers = new Headers(init?.headers);
+    const raw = headers.get('x-communico-link');
+    assert(raw);
+    const envelope = JSON.parse(raw);
+    envelope.supported = envelope.supported.filter(
+      function supportsBeforeReady(entry: typeof ROAMING_READY_CAPABILITY) {
+        return entry.type !== ROAMING_READY_CAPABILITY.type ||
+          entry.version !== ROAMING_READY_CAPABILITY.version;
+      },
+    );
+    headers.set('x-communico-link', JSON.stringify(envelope));
+    const response = await dial.call(this, path, {
+      ...init,
+      headers,
+    });
+    if (response.ok) await Deno.writeTextFile(`${dir}/incompatible-hello`, '1');
+    return response;
+  }
   const ack = path.endsWith(TLS_EXCHANGE) && init?.body &&
     JSON.parse(String(init.body)).ack?.issue;
   const drop = Number(read('drop-ack'));
@@ -224,6 +285,11 @@ if (edge) {
   const profile = configuredTlsProfile();
   assert(profile);
   const app = await openApp();
+  await app.tenant.tx(async function seedRoamingAccount(tx) {
+    if (await tx.users.byLocalpart('alice')) return;
+    await tx.users.insert('alice', 'Alice');
+    await tx.credentials.set('alice', hashPassword('pebble-fixture-password'));
+  });
   const links = await startHomeLinks(
     app,
     undefined,

@@ -33,7 +33,8 @@ import {
   revokeAllTokens,
   revokeToken,
 } from '#engine/tenant/auth.ts';
-import { openTenant } from '#engine/tenant/index.ts';
+import { bindRoamingAuthority, openTenant } from '#engine/tenant/index.ts';
+import { captureDeviceOperations } from '#engine/tenant/device-source.ts';
 import { captureSessionAuthority } from '#engine/tenant/session-authority.ts';
 import { withholdRestoredRoamingAccess } from '#engine/tenant/roaming-access.ts';
 import { hashPassword, loginUser } from '#engine/tenant/users.ts';
@@ -179,6 +180,46 @@ Deno.test('account authority round trip retains sessions issued on a reused home
     await sendAccountSnapshot();
   });
 });
+
+Deno.test('legacy device export skips a usable roaming replica and retains the local baseline', async () => {
+  await withRoamingHttp(async (f) => {
+    const home = await pendingLogin(f, 'home', 'HOME');
+    await f.transfer('home');
+    bearer(await home.reply);
+    const edge = await pendingLogin(f, 'edge', 'EDGE');
+    await f.transfer('edge');
+    bearer(await edge.reply);
+    const db = await f.edge.store.tenant(f.edge.tenant.serverName);
+    assertEquals(
+      (await db.query('SELECT device_id FROM devices ORDER BY device_id'))
+        .map((row) => row.device_id),
+      ['EDGE', 'HOME'],
+    );
+    const operations = await db.tx((conn) =>
+      captureDeviceOperations(conn, 'alice')
+    );
+    assertEquals(operations.map(({ deviceId }) => deviceId), ['EDGE']);
+  }, true);
+});
+
+function bindImportedFixture(
+  f: Pick<Awaited<ReturnType<typeof fixture>>, 'et' | 'ej'>,
+  edge: RoamingCuts,
+) {
+  const readiness = new ReplicaReadiness({
+    canDeliver: () => false,
+    onDeliveryLoss: () => () => {},
+  });
+  bindRoamingAuthority(
+    f.et,
+    edge.admission({
+      journal: f.ej,
+      readiness,
+      status: () => 'disconnected',
+      wake: () => {},
+    }),
+  );
+}
 
 async function pendingLogin(
   f: RoamingHttp,
@@ -573,6 +614,8 @@ Deno.test('applied roaming bootstrap authenticates the same access digest on the
     assertEquals(await edge.apply(f.ej, outbound, id), false);
     assertEquals(stableAuthorityEpoch(remote), remoteEpoch + 1);
     assertEquals((await lookupToken(f.ht, token))?.device_id, 'LAN');
+    assertEquals(await lookupToken(f.et, token), null);
+    bindImportedFixture(f, edge);
     const peer = await lookupToken(f.et, token);
     assertEquals(peer?.user_id, '@alice:logical.test');
     assertEquals(peer?.device_id, 'LAN');
@@ -926,6 +969,7 @@ for (const version of [2, 3] as const) {
         return records[0].sequence;
       };
       const bootstrap = await deliverHomeCut(edge, f.ej, 0);
+      bindImportedFixture(f, edge);
       assertEquals((await lookupToken(f.et, archived))?.device_id, 'LAN');
       assertEquals((await lookupToken(f.et, revoked))?.device_id, 'DESKTOP');
 
@@ -989,6 +1033,7 @@ for (const version of [2, 3] as const) {
         const journal = new Journal(await restored.server(), LINK_SUPPORTED);
         assertEquals(await lookupToken(ingress, fresh.accessToken), null);
         await deliverHomeCut(recovered, journal, bootstrap);
+        bindImportedFixture({ et: ingress, ej: journal }, recovered);
         assertEquals(
           (await lookupToken(ingress, fresh.accessToken))?.device_id,
           'LAPTOP',
@@ -1030,6 +1075,7 @@ Deno.test('a roaming access digest expires on its issuer as well as the peer', a
     });
     await f.ej.receive('home', records);
     assert(await edge.apply(f.ej, stream, f.bundle.id));
+    bindImportedFixture(f, edge);
     for (const ingress of [f.et, f.ht]) {
       const error = await assertRejects(
         () => lookupToken(ingress, token),

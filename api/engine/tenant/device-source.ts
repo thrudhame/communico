@@ -68,7 +68,8 @@ export async function deviceChangeOperation(
 
 /** First export, including an upgrade of an already active F2 owner, captures
  * current material under the registry's exact incarnation. Historical F1 or
- * pre-upgrade rows are never relabeled as globally bound source evidence. */
+ * pre-upgrade rows are never relabeled as globally bound source evidence.
+ * A complete foreign binding is a roaming replica, not a local baseline. */
 export async function captureDeviceOperations(
   conn: Conn,
   localpart: string,
@@ -77,8 +78,13 @@ export async function captureDeviceOperations(
   if (!identity) return [];
   for (
     const row of await conn.query(
-      "SELECT d.device_id,d.generation,a.incarnation FROM devices d LEFT JOIN authority_devices a ON a.localpart=d.localpart AND a.device_id=d.device_id AND a.generation=d.generation WHERE d.localpart=? AND NOT EXISTS(SELECT 1 FROM e2ee_changes c WHERE c.localpart=d.localpart AND c.device_id=d.device_id AND json_extract(c.payload,'$.operation.deviceIncarnation')=a.incarnation)",
-      [localpart],
+      `SELECT d.device_id,d.generation
+       FROM devices d
+       LEFT JOIN authority_devices a ON a.localpart=d.localpart AND a.device_id=d.device_id AND a.generation=d.generation
+       LEFT JOIN authority_facts f ON f.id=a.incarnation AND f.kind='device' AND f.localpart=d.localpart AND json_extract(f.payload,'$.deviceId')=d.device_id
+       WHERE d.localpart=? AND (f.id IS NULL OR (f.node=? AND f.incarnation=?))
+       AND NOT EXISTS(SELECT 1 FROM e2ee_changes c WHERE c.localpart=d.localpart AND c.device_id=d.device_id AND json_extract(c.payload,'$.operation.deviceIncarnation')=a.incarnation)`,
+      [localpart, identity.node, identity.incarnation],
     )
   ) {
     await appendDeviceChange(conn, {

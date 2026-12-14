@@ -477,7 +477,7 @@ export async function verifyRoamingRecord(
       'unsupported roaming record',
     );
   }
-  if (record.version === 4) {
+  if (record.version === 4 || record.version === 6) {
     await verifyKeyRecord(record, grant, source);
     // The v4 journal has its own owner below; inbound transport callers only
     // need this signature check before committing the received cut.
@@ -630,6 +630,8 @@ export class RoamingCuts {
       devices?: true;
       keys?: true;
       inbox?: true;
+      /** Production also requires the negotiated, reciprocal completion cut. */
+      complete?: true;
     },
   ) {}
 
@@ -705,9 +707,8 @@ export class RoamingCuts {
     if (this.node) await requireAccountSelection(conn, view);
   }
 
-  /** No runtime caller selects a roaming account in this slice. A future
-   * writer pins the baseline before publishing and appends newer owner cuts
-   * without replacing that baseline, even if the first response is lost. */
+  /** Pin the baseline before publishing; append newer owner cuts without
+   * replacing that baseline, even if the first response is lost. */
   async pin(pairing: string, requested: string) {
     const localpart = localpartOf(requested);
     const access = this.access?.pairing === pairing &&
@@ -807,8 +808,7 @@ export class RoamingCuts {
     return { view: body, inserted: true };
   }
 
-  /** Composition is intentionally absent from the public runtime in this slice.
-   * A selected pair fixture provides the very same health/readiness contract. */
+  /** Local sync admission uses the same durable readiness as access. */
   private inspectInbox(
     pairing: string,
     selects: InboxAdmission['selects'],
@@ -824,7 +824,10 @@ export class RoamingCuts {
         revision: grant.body.revision,
         localpart: device.localpart,
       };
-      return await readyInboxDevice(conn, scope, peer, device) ? scope : null;
+      return await this.completeBootstrap(conn, grant, device.localpart) &&
+          await readyInboxDevice(conn, scope, peer, device)
+        ? scope
+        : null;
     };
   }
 
@@ -832,6 +835,7 @@ export class RoamingCuts {
     journal: Journal;
     readiness: ReplicaReadiness;
     status(): 'connected' | 'disconnected' | 'fenced';
+    binding?(): AbortSignal;
     wake(streams: readonly Stream[]): void;
     peerReceiptHead?(stream: Stream, received: Cut): Promise<Cut>;
     inboxLink?(): AbortSignal;
@@ -918,6 +922,9 @@ export class RoamingCuts {
               : 0;
             const device = await db.tx(async (conn) => {
               conn.admit(check);
+              if (
+                !await this.completeBootstrap(conn, grant, d.localpart)
+              ) return null;
               const device = await readyInboxDevice(conn, scope, peer, d);
               if (!device) return null;
               if (status === 'connected') {
@@ -991,9 +998,13 @@ export class RoamingCuts {
             ),
           };
           const db = await this.store.tenant(this.tenant.serverName);
-          const [bootstrap] = await db.query(
-            `SELECT record_hash FROM ${table} WHERE ${where} AND sequence=1 AND bootstrap_hash IS NOT NULL`,
-            [access.pairing, grant.body.revision, device.localpart, peer],
+          const [bootstrap] = await db.tx(async (conn) =>
+            await this.completeBootstrap(conn, grant, device.localpart)
+              ? await conn.query(
+                `SELECT record_hash FROM ${table} WHERE ${where} AND sequence=1 AND bootstrap_hash IS NOT NULL`,
+                [access.pairing, grant.body.revision, device.localpart, peer],
+              )
+              : []
           );
           if (!bootstrap) return;
           const unavailable = () =>
@@ -1028,6 +1039,7 @@ export class RoamingCuts {
         }
         : undefined,
       prepare: async () => {
+        const binding = links.binding?.();
         const grant = await this.grant(access.pairing);
         const server = await this.store.server(),
           unchanged = signingFence(server);
@@ -1062,8 +1074,21 @@ export class RoamingCuts {
             `SELECT 1 FROM ${table} WHERE pairing=? AND grant_revision=? AND localpart=? AND source=? AND sequence=1 AND bootstrap_hash IS NOT NULL`,
             [access.pairing, grant.body.revision, localpart, remote],
           );
-          if (!peer) return false;
+          if (!peer || !await this.completeBootstrap(conn, grant, localpart)) {
+            return false;
+          }
           conn.admit(unchanged);
+          if (binding) {
+            conn.admit(commitCheck(() => {
+              if (binding.aborted) {
+                throw new MatrixError(
+                  503,
+                  'M_UNAVAILABLE',
+                  'roaming binding changed',
+                );
+              }
+            }));
+          }
           return true;
         };
         const captureCut = this.capture.bind(this, server);
@@ -1149,6 +1174,41 @@ export class RoamingCuts {
                   first.hash,
                   observe,
                 );
+                if (access.complete) {
+                  const ready = {
+                    ...stream,
+                    stream: roamingStream(
+                      `@${view.localpart}:${view.server}`,
+                      view.grantRevision,
+                      6,
+                    ),
+                  };
+                  observe(view.pairing, ready.stream);
+                  const ack =
+                    (await links.journal.acknowledged(remote, ready)).applied;
+                  if (!ack.sequence) {
+                    throw new ReplicaCutPending(
+                      view.pairing,
+                      ready.stream,
+                      true,
+                    );
+                  }
+                  const receipt = await links.journal.result(
+                    remote,
+                    'out',
+                    ready,
+                    ack,
+                  );
+                  if (
+                    ack.sequence !== 1 ||
+                    canonicalJson(receipt?.result) !==
+                      canonicalJson({ kind: 'roaming-ready' })
+                  ) {
+                    diverged(
+                      'ready acknowledgement does not match the bootstrap',
+                    );
+                  }
+                }
                 return accessReceipt(
                   (await links.journal.result(remote, 'out', stream, cut))
                     ?.result,
@@ -1166,6 +1226,11 @@ export class RoamingCuts {
         });
         const localNode = this.node;
         return {
+          accepts: async (conn, scope) =>
+            (!access.complete || links.status() !== 'fenced') &&
+            scope.pairing === access.pairing &&
+            scope.grantRevision === grant.body.revision &&
+            await activated(conn, scope.localpart),
           admitRoomEvent: async (conn, author, eventId) => {
             const { device } = author;
             if (
@@ -1295,6 +1360,109 @@ export class RoamingCuts {
         };
       },
     };
+  }
+
+  private async completeBootstrap(conn: Conn, grant: Grant, localpart: string) {
+    if (!this.access?.complete) return true;
+    const { context, incarnation } = grant.body.transcript.body;
+    const source = this.node ? 'home' : context.node;
+    const [receipt] = await conn.query(
+      `SELECT 1 FROM facade_link_applications WHERE peer=? AND source=? AND incarnation=? AND stream=? AND sequence=1 AND result_json=?`,
+      [
+        source,
+        source,
+        this.node ? context.id : incarnation,
+        roamingStream(
+          `@${localpart}:${context.server}`,
+          grant.body.revision,
+          6,
+        ),
+        canonicalJson({ kind: 'roaming-ready' }),
+      ],
+    );
+    return !!receipt;
+  }
+
+  /** Match the first home-selected v3 bootstrap, not an arbitrary auth row. */
+  async selectedByHome(pairing: string, localpart: string) {
+    const grant = await this.grant(pairing);
+    const [row] = await (await this.store.tenant(this.tenant.serverName)).query(
+      `SELECT 1 FROM roaming_device_cuts WHERE ${where} AND sequence=1 AND bootstrap_hash IS NOT NULL`,
+      [pairing, grant.body.revision, localpart, 'home'],
+    );
+    return !!row;
+  }
+
+  private async publishReady(grant: Grant, records: LinkRecord[]) {
+    if (!this.access?.complete) return;
+    const { context } = grant.body.transcript.body;
+    if (context.id !== this.access.pairing) return;
+    const server = await this.store.server();
+    const peer = this.node ? 'home' : context.node;
+    const source = this.node?.node ?? 'home';
+    const incarnation = this.node?.incarnation ?? context.id;
+    for (const localpart of this.access.selected) {
+      const stream = roamingStream(
+        `@${localpart}:${context.server}`,
+        grant.body.revision,
+        4,
+      );
+      const publishBootstrap = async (conn: Conn) => {
+        if (!await this.canPublish(conn, grant, localpart)) return;
+        // Only the exact v4 bootstrap's semantic terminal result witnesses
+        // completion. A later head, received-only cut or empty journal cannot.
+        const [row] = await conn.query(
+          `SELECT p.record_json
+           FROM facade_records r JOIN facade_record_payloads p ON p.id=r.id
+           WHERE r.peer=? AND r.direction='out' AND r.source=? AND r.incarnation=?
+           AND r.stream=?
+           AND json_extract(p.record_json,'$.payload.body.fact.kind')='bootstrap'
+           AND p.result_json=?
+           ORDER BY r.sequence LIMIT 1`,
+          [
+            peer,
+            source,
+            incarnation,
+            stream,
+            canonicalJson({ kind: 'roaming-key-share', applied: true }),
+          ],
+        );
+        if (!row) return;
+        const boot =
+          (JSON.parse(String(row.record_json)) as { payload: Signed<KeyView> })
+            .payload.body;
+        const view: KeyView = { ...boot, pos: 1 };
+        const readyStream = keyStream(view, 6);
+        if (
+          (await conn.query(
+            "SELECT 1 FROM facade_records WHERE peer=? AND direction='out' AND source=? AND incarnation=? AND stream=?",
+            [
+              peer,
+              readyStream.source,
+              readyStream.incarnation,
+              readyStream.stream,
+            ],
+          )).length
+        ) return;
+        await requireDomainControl(conn, view);
+        // The negotiated inbox owner starts with an empty retained window;
+        // this marker attests readiness to process its first exact request.
+        return await appendRecord(conn, peer, {
+          ...readyStream,
+          type: 'roaming',
+          version: 6,
+          operationId: 'ready:' + keyOperation(view),
+          payload: {
+            body: view,
+            signature: await (this.node ?? this.tenant).signer().sign(
+              canonicalJson(view),
+            ),
+          },
+        });
+      };
+      const record = await server.tx(publishBootstrap);
+      if (record && wasAppended(record)) records.push(record);
+    }
   }
 
   private async publishKeys(
@@ -1496,6 +1664,7 @@ export class RoamingCuts {
       }
       await this.publishKeys(grant, records);
       await this.publishInbox(grant, records);
+      await this.publishReady(grant, records);
     } finally {
       // The journal commit, not the tenant pointer repair, owns the wake.
       if (changed) notifyExportChange(records, changed);
@@ -1555,7 +1724,7 @@ export class RoamingCuts {
     }
     const server = await this.store.server(), unchanged = signingFence(server);
     const grant = await this.grant(pairing);
-    if (record.version === 4) {
+    if (record.version === 4 || record.version === 6) {
       const receipt = await this.applyKeys(
         tenant,
         peer,
@@ -1563,7 +1732,12 @@ export class RoamingCuts {
         grant,
         changed,
       );
-      return await journal.finishTenantStage(stage, tenant, receipt, keyResult);
+      return await journal.finishTenantStage(
+        stage,
+        tenant,
+        receipt,
+        record.version === 4 ? keyResult : roamingResult,
+      );
     }
     if (record.version === 5) {
       const receipt = await this.applyInbox(
@@ -1706,8 +1880,10 @@ export class RoamingCuts {
       grant,
       this.node ? 'home' : grant.body.transcript.body.context.node,
     );
+    const ready = record.version === 6;
     if (
       !this.access?.keys || !this.access.devices ||
+      (ready && !this.access.complete) ||
       this.access.pairing !== view.pairing ||
       !this.access.selected.has(view.localpart)
     ) {
@@ -1723,7 +1899,10 @@ export class RoamingCuts {
       await this.checkServer(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
     });
-    return await commitLinkApplication(
+    return await commitLinkApplication<
+      { kind: string; applied?: boolean; keyPoolChanged?: boolean },
+      readonly Stream[]
+    >(
       tenant,
       peer,
       record,
@@ -1740,12 +1919,27 @@ export class RoamingCuts {
           );
         }
         const scope = { ...view, revision: view.grantRevision };
+        if (ready) {
+          const [key] = await conn.query(
+            'SELECT ready FROM roaming_key_scopes WHERE localpart=?',
+            [view.localpart],
+          );
+          if (!key?.ready || !await keyScopeMatches(conn, scope)) {
+            throw new LinkError(
+              'LINK_UNAVAILABLE',
+              'ready receipt awaits reciprocal key scope',
+              503,
+            );
+          }
+          publishAuthorityAtCommit(server, conn);
+          return { result: { kind: 'roaming-ready' } };
+        }
         const started = await beginKeyScope(conn, scope);
         const eligible = await keyScopeMatches(conn, scope);
         const before = (await syncStreamHeads(conn)).keyPools;
-        const ready = eligible &&
+        const bootstrapApplied = eligible &&
           await applyKeyFact(conn, scope, view.source === 'home', view.fact);
-        if (started || ready) publishAuthorityAtCommit(server, conn);
+        if (started || bootstrapApplied) publishAuthorityAtCommit(server, conn);
         const [staged] = stagedKeyScopes(conn);
         const effect = staged && [keyStream({
           ...view,

@@ -1641,6 +1641,14 @@ name and does not follow the internal client DNS override. Home does not run an
 ACME client. Both roles expose status on their local Unix admin socket, and
 only home exposes rotation there.
 
+That opt-in lets a compatible one-facade F2 pair bootstrap roaming for the
+accounts selected by the home auth export. Hello negotiates support; it does
+not activate a session. The home-selected device cut and reciprocal key-share
+bootstrap precede a signed, durable readiness receipt covering the negotiated
+inbox owner. Until the receipt applies, imported digests are not login
+authority. Once ready, either ingress checks the same access digest against
+its local device and revocation state. Refresh stays with its issuer.
+
 Home generates and retains the Matrix HTTPS serving key and sends a protected
 copy over the paired link. Neither role derives it from its link identity, the
 facade's ACME account key, or Matrix signing keys. Only the facade contacts the

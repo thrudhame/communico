@@ -1,5 +1,6 @@
 import { assertEquals, assertThrows } from '@std/assert';
 import { ConfigError, loadConfig } from '#engine/config.ts';
+import { canActivateRoaming, type Hello } from '#engine/facade/client.ts';
 import {
   lanMatrixHandler,
   observeHomeLanTls,
@@ -20,6 +21,33 @@ const paired = {
   COMMUNICO_FACADE_PHASE: 'f2',
   COMMUNICO_FACADE_URL: 'https://link.example.test:9443',
 };
+
+Deno.test('activation negotiation requires devices, keys, inbox and readiness', () => {
+  const hello: Hello = {
+    revision: 1,
+    scopes: [],
+    incoming: [],
+    outgoing: [],
+    exportAcks: [],
+    roamingDevices: true,
+    roamingKeys: true,
+    roamingInbox: true,
+    roamingReady: true,
+  };
+  assertEquals(canActivateRoaming(hello), true);
+  for (
+    const name of [
+      'roamingDevices',
+      'roamingKeys',
+      'roamingInbox',
+      'roamingReady',
+    ] as const
+  ) {
+    const legacy = { ...hello };
+    delete legacy[name];
+    assertEquals(canActivateRoaming(legacy), false, name);
+  }
+});
 
 Deno.test('LAN HTTPS is off by default and supports concrete RFC1918 and ULA binds', () => {
   assertEquals(Reflect.get(load(), 'lanhttps'), { bind: '', port: 443 });
@@ -52,6 +80,7 @@ Deno.test('LAN handler dispatches client, media and client discovery only', asyn
     '/_matrix/client/versions',
     '/_matrix/media/v3/download/matrix.example.test/a',
     '/.well-known/matrix/client',
+    '/_matrix/client/v3/devices/desk%2Fwork%25%2E',
   ];
   for (const path of allowed) {
     assertEquals(
@@ -67,7 +96,7 @@ Deno.test('LAN handler dispatches client, media and client discovery only', asyn
   for (
     const path of [
       '/_matrix/client/../../v1/facade/tls/status',
-      '/_matrix/client/%2f..%2fkey',
+      '/_matrix/client/%2e%2e/%2e%2e/v1/facade/tls/status',
       '/_matrix/federation/v1/version',
       '/.well-known/matrix/server',
       '/.well-known/acme-challenge/token',

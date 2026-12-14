@@ -39,13 +39,14 @@ export const keyStream = (
     | 'server'
     | 'grantRevision'
   >,
+  version: 4 | 6 = 4,
 ) => ({
   source: view.source,
   incarnation: view.source === 'home' ? view.pairing : view.incarnation,
   stream: roamingStream(
     `@${view.localpart}:${view.server}`,
     view.grantRevision,
-    4,
+    version,
   ),
 });
 export const keyOperation = (view: KeyView) =>
@@ -157,7 +158,8 @@ export async function verifyKeyRecord(
   if (canonicalJson({ body: view, signature }) !== canonicalJson(envelope)) {
     bad();
   }
-  const stream = keyStream(view);
+  const ready = record.version === 6;
+  const stream = keyStream(view, ready ? 6 : 4);
   if (
     view.source !== source || view.edge !== incarnation ||
     (source !== 'home' && source !== context.node) ||
@@ -166,7 +168,11 @@ export async function verifyKeyRecord(
     view.grantRevision !== grant.body.revision ||
     record.source !== stream.source ||
     record.incarnation !== stream.incarnation ||
-    record.stream !== stream.stream || record.operationId !== keyOperation(view)
+    record.stream !== stream.stream ||
+    record.operationId !== (ready ? 'ready:' : '') + keyOperation(view) ||
+    (ready &&
+      (record.sequence !== 1 || view.pos !== 1 ||
+        view.fact.kind !== 'bootstrap'))
   ) bad();
   let valid = false;
   try {

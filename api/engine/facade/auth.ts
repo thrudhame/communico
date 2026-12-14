@@ -167,7 +167,7 @@ export class AuthLinkHealth {
       }
     }
     for (const [scope, next] of heads) {
-      if (!scope.startsWith('auth:')) continue;
+      if (!scope.startsWith('auth:') && !scope.startsWith('roaming:')) continue;
       const held = prior.get(scope)?.head;
       if (!held || next.sequence >= held.sequence) {
         prior.set(scope, { at: now, head: next });
@@ -186,6 +186,10 @@ export class AuthLinkHealth {
         }
       }
     }
+  }
+
+  roamingHead(pairing: string, stream: string): Cut | undefined {
+    return this.declarations.get(pairing)?.get(stream)?.head;
   }
 
   ready(
