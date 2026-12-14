@@ -806,16 +806,17 @@ export class RoamingCuts {
   /** Composition is intentionally absent from the public runtime in this slice.
    * A selected pair fixture provides the very same health/readiness contract. */
   private inspectInbox(
-    access: { pairing: string; selected: ReadonlySet<string> },
+    pairing: string,
+    selects: InboxAdmission['selects'],
     links: { status(): string; inboxLink?(): AbortSignal },
   ): InboxAdmission['inspect'] {
     return async (conn, device) => {
-      if (!access.selected.has(device.localpart)) return null;
+      if (!selects(device)) return null;
       if (links.status() === 'fenced' || !links.inboxLink?.()) return false;
-      const grant = await this.grant(access.pairing);
+      const grant = await this.grant(pairing);
       const peer = this.node ? 'home' : grant.body.transcript.body.context.node;
       const scope = {
-        pairing: access.pairing,
+        pairing,
         revision: grant.body.revision,
         localpart: device.localpart,
       };
@@ -833,6 +834,10 @@ export class RoamingCuts {
   }): RoamingAccessAuthority {
     const access = this.access;
     if (!access) throw new TypeError('roaming access selection is required');
+    const selected = access.selected;
+    function selectsInboxDevice(device: DeviceIdentity) {
+      return selected.has(device.localpart);
+    }
     const version = access.devices ? 3 : 2;
     const table = cutTable(version);
     if (access.devices && !this.node) {
@@ -867,7 +872,7 @@ export class RoamingCuts {
       inbox: access.inbox
         ? Object.assign(
           async (d: DeviceIdentity, signal: AbortSignal | undefined) => {
-            if (!access.selected.has(d.localpart)) return null;
+            if (!selectsInboxDevice(d)) return null;
             const grant = await this.grant(access.pairing);
             const { context, incarnation } = grant.body.transcript.body;
             const peer = this.node ? 'home' : context.node;
@@ -951,7 +956,14 @@ export class RoamingCuts {
             }, signal ?? AbortSignal.timeout(30000));
             return { scope, device, epoch, check };
           },
-          { inspect: this.inspectInbox(access, links) },
+          {
+            selects: selectsInboxDevice,
+            inspect: this.inspectInbox(
+              access.pairing,
+              selectsInboxDevice,
+              links,
+            ),
+          },
         ) satisfies InboxAdmission
         : undefined,
       requireTransactionCut: access.devices

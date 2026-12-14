@@ -523,6 +523,45 @@ Deno.test('roaming receipts acknowledge exact page members, not a connection, fo
   );
 });
 
+Deno.test('zero-limit roaming sliding sync publishes a position while the inbox is fenced', async () => {
+  await withRoamingHttp(
+    async (f) => {
+      await bindPair(f);
+      const token = await loginDevice(f, 'home', 'PHONE');
+      await submit(f, 'home', 'retained');
+      const issued = await slideInbox(f, 'home', token);
+      assertEquals(markers(issued), ['retained']);
+      await f.holdInbox();
+      const db = await f.home.store.tenant(f.home.tenant.serverName);
+      async function inboxState() {
+        return {
+          facts: await db.query(
+            'SELECT fact FROM roaming_inbox_facts ORDER BY pos',
+          ),
+          legacyAcks: await db.query('SELECT * FROM device_ack'),
+        };
+      }
+      const before = await inboxState();
+      f.fence();
+      const empty = await slideInbox(f, 'home', token, {
+        pos: String(issued.body.pos),
+        since: lastReceipt(issued),
+        limit: 0,
+      });
+      assertEquals(markers(empty), []);
+      assert(
+        typeof empty.body.pos === 'string' &&
+          empty.body.pos !== issued.body.pos,
+      );
+      assert(lastReceipt(empty) !== lastReceipt(issued));
+      assertEquals(await inboxState(), before);
+    },
+    true,
+    undefined,
+    true,
+  );
+});
+
 Deno.test('disconnected switch replays unconfirmed copies and retains new targets through received and applied reopen', async () => {
   await withRoamingHttp(
     async (f) => {

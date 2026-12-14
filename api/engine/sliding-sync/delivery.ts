@@ -25,7 +25,10 @@ export async function publishSlidingResponse(input: {
   const { tenant, domain, device, lease, state, response, toDevice, signal } =
     input;
   signal?.throwIfAborted();
-  const inbox = toDevice?.enabled
+  // An empty roaming page has no receipt authority and needs no peer window.
+  const emptyRoamingPage = toDevice?.enabled && toDevice.limit === 0 &&
+    tenant.roamingInbox?.selects(device);
+  const inbox = toDevice?.enabled && !emptyRoamingPage
     ? await tenant.roamingInbox?.(device, signal)
     : null;
   return await publishClientSync(
@@ -57,7 +60,7 @@ export async function publishSlidingResponse(input: {
           },
         );
         extensions.to_device = { next_batch: page.next, events: page.events };
-      } else if (toDevice?.enabled && privateStreams) {
+      } else if (toDevice?.enabled && privateStreams && !emptyRoamingPage) {
         // Neither a top-level pos nor a different connection's receipt can
         // acknowledge this inbox. Lease rejection below rolls back both effects.
         await tx.toDevice.acknowledgeSliding(
@@ -78,7 +81,7 @@ export async function publishSlidingResponse(input: {
           events: page.events,
         };
       } else if (toDevice?.enabled) {
-        // An unselected replica has no independent inbox publication window.
+        // Empty roaming pages and unselected replicas issue no inbox proof.
         extensions.to_device = {
           next_batch: formatPosition(domain, crypto.randomUUID()),
           events: [],
