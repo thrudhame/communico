@@ -1,5 +1,6 @@
 // C-S composition: tenant-local transactions and bounded signed origin requests.
 import { theApp } from '#engine/app.ts';
+import type { Tenant } from '#engine/tenant/index.ts';
 import { config } from '#engine/config.ts';
 import { domainOf, localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
@@ -39,6 +40,7 @@ export async function uploadKeys(
   deviceId: string | undefined,
   generation: number | undefined,
   body: unknown,
+  tenant: Tenant = theApp().tenant,
 ): Promise<Json> {
   if (deviceId === undefined || generation === undefined) {
     throw new MatrixError(
@@ -47,7 +49,6 @@ export async function uploadKeys(
       'an authenticated device is required',
     );
   }
-  const tenant = theApp().tenant;
   const input = validateUpload(body, userId, deviceId, config().e2ee);
   const counts = await tenant.tx((tx) =>
     tx.e2ee.upload(
@@ -159,8 +160,9 @@ async function composed(
   body: unknown,
   claim: boolean,
   signal?: AbortSignal,
+  localTenant: Tenant = theApp().tenant,
 ): Promise<Json> {
-  const app = theApp(), limits = config().e2ee;
+  const limits = config().e2ee;
   const parsed = claim
     ? claimRequest(body, limits)
     : queryRequest(body, limits);
@@ -176,12 +178,12 @@ async function composed(
     );
   }
   const local = parsed.filter(([user]) =>
-    domainOf(user) === app.tenant.serverName
+    domainOf(user) === localTenant.serverName
   );
   const groups = new Map<string, Requests>();
   for (const entry of parsed) {
     const origin = domainOf(entry[0])!;
-    if (origin === app.tenant.serverName) continue;
+    if (origin === localTenant.serverName) continue;
     if (!groups.has(origin)) groups.set(origin, []);
     groups.get(origin)!.push(entry);
   }
@@ -192,17 +194,17 @@ async function composed(
   const field = claim ? 'one_time_keys' : 'device_keys';
   const response = claim
     ? await localClaim(
-      app.tenant,
+      localTenant,
       local as Parameters<typeof localClaim>[1],
       limits,
       failures,
     )
     : await publicKeyRead(
-      app.replica?.withPublicKeyRead,
+      theApp().replica?.withPublicKeyRead,
       signal,
       () =>
         localQuery(
-          app.tenant,
+          localTenant,
           local as Parameters<typeof localQuery>[1],
           requester,
           limits,
@@ -222,6 +224,8 @@ async function composed(
       0,
     );
   }
+  if (!groups.size) return response;
+  const app = theApp();
   const iterator = groups.entries();
   const deadline = new AbortController();
   // Client timeout is a maximum; the configured transport ceiling still applies.
@@ -444,6 +448,7 @@ export async function queryKeys(
 export async function claimKeys(
   requester: string,
   body: unknown,
+  tenant?: Tenant,
 ): Promise<Json> {
-  return await composed(requester, body, true);
+  return await composed(requester, body, true, undefined, tenant);
 }

@@ -23,10 +23,43 @@ CREATE TABLE fallback_use_intents(localpart TEXT NOT NULL,edge_incarnation TEXT 
 export const FALLBACK_CONFIRMATION_SQL =
   'ALTER TABLE fallback_publications ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 1 CHECK(confirmed IN (0,1))';
 
-// Matrix defines signed_curve25519 as its signed Olm starter key format.
-const algorithm = 'signed_curve25519';
-type Spare = { id: string; key: Json };
-type Reference = {
+// Keep the signed-only legacy wire format. Only the roaming stream may carry
+// an explicit algorithm tag, for the plain Curve25519 spare.
+const signed = 'signed_curve25519';
+const plain = 'curve25519';
+export type FallbackAlgorithm = typeof signed | typeof plain;
+type AlgorithmTag = { algorithm?: typeof plain };
+export const FALLBACK_ROAMING_SQL = `
+ALTER TABLE fallback_publications RENAME TO signed_fallback_publications;
+CREATE TABLE fallback_publications(localpart TEXT NOT NULL,device_id TEXT NOT NULL,device_incarnation TEXT NOT NULL,home_incarnation TEXT NOT NULL,revision INTEGER NOT NULL,spare_json TEXT,confirmed INTEGER NOT NULL DEFAULT 1 CHECK(confirmed IN (0,1)),algorithm TEXT NOT NULL CHECK(algorithm IN ('signed_curve25519','curve25519')),PRIMARY KEY(localpart,device_id,device_incarnation,algorithm));
+INSERT INTO fallback_publications SELECT *, 'signed_curve25519' FROM signed_fallback_publications;
+DROP TABLE signed_fallback_publications;
+`;
+
+export function roamingFallbackAlgorithm(
+  value: string,
+): FallbackAlgorithm | null {
+  return value === signed || value === plain ? value : null;
+}
+
+export function fallbackAlgorithm(tag: AlgorithmTag): FallbackAlgorithm {
+  return tag.algorithm ?? signed;
+}
+
+export function fallbackAlgorithmTag(
+  algorithm: FallbackAlgorithm,
+): AlgorithmTag {
+  return algorithm === plain ? { algorithm: plain } : {};
+}
+
+function decodeAlgorithm(value: unknown, roaming: boolean): AlgorithmTag {
+  if (value === undefined) return {};
+  if (roaming && value === plain) return { algorithm: plain };
+  return invalid();
+}
+
+type Spare = { id: string; key: Json | string };
+type Reference = AlgorithmTag & {
   deviceId: string;
   deviceIncarnation: string;
   homeIncarnation: string;
@@ -54,9 +87,15 @@ function spareOf(
   raw: unknown,
   user: string,
   device: string,
+  algorithm: FallbackAlgorithm,
 ): Spare {
   if (typeof id !== 'string') invalid();
   keyId(algorithm + ':' + id);
+  if (algorithm === plain) {
+    if (typeof raw !== 'string') invalid();
+    matrixBase64(raw, 32);
+    return { id, key: raw };
+  }
   const key = object(raw, 'fallback key');
   if (key.fallback !== true) invalid();
   matrixBase64(key.key, 32);
@@ -75,7 +114,11 @@ function spareOf(
   };
 }
 
-export function fallbackFactOf(raw: unknown, user: string): FallbackFact {
+export function fallbackFactOf(
+  raw: unknown,
+  user: string,
+  roaming = false,
+): FallbackFact {
   const row = object(raw, 'fallback fact');
   const { deviceId, deviceIncarnation, homeIncarnation, revision } = row;
   if (
@@ -85,7 +128,13 @@ export function fallbackFactOf(raw: unknown, user: string): FallbackFact {
     typeof revision !== 'number' || !Number.isSafeInteger(revision) ||
     revision < 1
   ) invalid();
-  const ref = { deviceId, deviceIncarnation, homeIncarnation, revision };
+  const ref = {
+    ...decodeAlgorithm(row.algorithm, roaming),
+    deviceId,
+    deviceIncarnation,
+    homeIncarnation,
+    revision,
+  };
   let fact: FallbackFact;
   if (row.kind === 'publication') {
     const spare = row.spare === null
@@ -94,7 +143,8 @@ export function fallbackFactOf(raw: unknown, user: string): FallbackFact {
     fact = {
       ...ref,
       kind: 'publication',
-      spare: spare && spareOf(spare.id, spare.key, user, deviceId),
+      spare: spare &&
+        spareOf(spare.id, spare.key, user, deviceId, fallbackAlgorithm(ref)),
     };
   } else if (
     row.kind === 'used' && typeof row.id === 'string' && row.id &&
@@ -102,26 +152,53 @@ export function fallbackFactOf(raw: unknown, user: string): FallbackFact {
   ) fact = { ...ref, kind: 'used', id: row.id, hash: row.hash };
   else invalid();
   if (canonicalJson(fact) !== canonicalJson(raw)) invalid();
-  bounded(fact, config().e2ee.maxrequestbytes);
+  if (!roaming) bounded(fact, config().e2ee.maxrequestbytes);
   return fact;
 }
 
 async function activeSpare(
   conn: Conn,
   device: DeviceIdentity,
+  algorithm: FallbackAlgorithm,
 ): Promise<Spare | null> {
   const [row] = await conn.query(
-    `SELECT f.key_id,f.key_json,k.key_json AS device_keys,t.server_name
-       FROM fallback_keys f JOIN device_keys k USING(localpart,device_id,generation)
-       CROSS JOIN tenant t WHERE f.localpart=? AND f.device_id=? AND f.generation=? AND f.algorithm=?`,
+    `SELECT key_id,key_json FROM fallback_keys WHERE localpart=? AND device_id=? AND generation=? AND algorithm=?`,
     [device.localpart, device.deviceId, device.generation, algorithm],
+  );
+  if (!row) return null;
+  return await verifiedSpare(
+    conn,
+    device,
+    String(row.key_id),
+    JSON.parse(String(row.key_json)),
+    algorithm,
+  );
+}
+
+async function verifiedSpare(
+  conn: Conn,
+  device: DeviceIdentity,
+  id: string,
+  source: unknown,
+  algorithm: FallbackAlgorithm,
+) {
+  if (algorithm === plain) {
+    try {
+      return spareOf(id, source, '', device.deviceId, algorithm);
+    } catch {
+      return null;
+    }
+  }
+  const [row] = await conn.query(
+    `SELECT k.key_json AS device_keys,t.server_name FROM device_keys k CROSS JOIN tenant t
+    WHERE k.localpart=? AND k.device_id=? AND k.generation=?`,
+    [device.localpart, device.deviceId, device.generation],
   );
   if (!row) return null;
   const user = '@' + device.localpart + ':' + row.server_name;
   const signer = 'ed25519:' + device.deviceId;
   try {
-    const source = JSON.parse(String(row.key_json));
-    const spare = spareOf(row.key_id, source, user, device.deviceId);
+    const spare = spareOf(id, source, user, device.deviceId, algorithm);
     const pub = JSON.parse(String(row.device_keys)).keys?.[signer];
     const key = await importPublicKeyFromRaw(matrixBase64(pub, 32));
     // An unrecognized signed field would be stripped by spareOf and make
@@ -133,20 +210,43 @@ async function activeSpare(
   }
 }
 
-type Publication = Extract<FallbackFact, { kind: 'publication' }>;
+export type Publication = Extract<FallbackFact, { kind: 'publication' }>;
+export type FallbackProposal = AlgorithmTag & Spare & { revision: number };
+export function fallbackProposalOf(
+  value: unknown,
+  user: string,
+  device: string,
+): FallbackProposal {
+  const row = object(value, 'fallback proposal');
+  if (!Number.isSafeInteger(row.revision) || Number(row.revision) < 0) {
+    invalid();
+  }
+  const tag = decodeAlgorithm(row.algorithm, true);
+  const spare = spareOf(row.id, row.key, user, device, fallbackAlgorithm(tag));
+  const proposal = { ...tag, ...spare, revision: Number(row.revision) };
+  if (canonicalJson(proposal) !== canonicalJson(value)) invalid();
+  return proposal;
+}
 
-async function held(
+export async function heldFallback(
   conn: Conn,
   localpart: string,
   ref: Omit<Reference, 'revision'>,
   confirmedOnly = false,
 ) {
   const [row] = await conn.query(
-    'SELECT home_incarnation,revision,spare_json FROM fallback_publications WHERE localpart=? AND device_id=? AND device_incarnation=? AND (?=0 OR confirmed=1)',
-    [localpart, ref.deviceId, ref.deviceIncarnation, Number(confirmedOnly)],
+    'SELECT home_incarnation,revision,spare_json FROM fallback_publications WHERE localpart=? AND device_id=? AND device_incarnation=? AND algorithm=? AND (?=0 OR confirmed=1)',
+    [
+      localpart,
+      ref.deviceId,
+      ref.deviceIncarnation,
+      fallbackAlgorithm(ref),
+      Number(confirmedOnly),
+    ],
   );
   if (!row || row.home_incarnation !== ref.homeIncarnation) return;
   return {
+    ...fallbackAlgorithmTag(fallbackAlgorithm(ref)),
     deviceId: ref.deviceId,
     deviceIncarnation: ref.deviceIncarnation,
     homeIncarnation: ref.homeIncarnation,
@@ -162,7 +262,7 @@ async function retain(
   publication: Publication,
   confirmed = true,
 ) {
-  const old = await held(conn, localpart, publication);
+  const old = await heldFallback(conn, localpart, publication);
   if (old && old.revision >= publication.revision) {
     if (
       old.revision === publication.revision &&
@@ -171,8 +271,8 @@ async function retain(
     return;
   }
   await conn.execute(
-    `INSERT INTO fallback_publications(localpart,device_id,device_incarnation,home_incarnation,revision,spare_json,confirmed) VALUES(?,?,?,?,?,?,?)
-      ON CONFLICT(localpart,device_id,device_incarnation) DO UPDATE SET
+    `INSERT INTO fallback_publications(localpart,device_id,device_incarnation,home_incarnation,revision,spare_json,confirmed,algorithm) VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(localpart,device_id,device_incarnation,algorithm) DO UPDATE SET
       home_incarnation=excluded.home_incarnation,revision=excluded.revision,spare_json=excluded.spare_json,confirmed=excluded.confirmed`,
     [
       localpart,
@@ -182,6 +282,7 @@ async function retain(
       publication.revision,
       publication.spare === null ? null : canonicalJson(publication.spare),
       Number(confirmed),
+      fallbackAlgorithm(publication),
     ],
   );
 }
@@ -201,6 +302,11 @@ export async function withholdRestoredFallbacks(conn: Conn): Promise<void> {
 export async function refreshFallbackPublication(
   conn: Conn,
   device: DeviceIdentity,
+  roaming?: {
+    incarnation: string;
+    ensure?: boolean;
+    algorithm?: FallbackAlgorithm;
+  },
 ) {
   const owner = await tenantAuthority(conn);
   if (!owner || owner.node !== 'home') return;
@@ -214,24 +320,183 @@ export async function refreshFallbackPublication(
     device.deviceId,
   );
   if (
-    !creation || creation.incarnation !== owner.incarnation ||
-    creation.node !== 'home' || creation.id !== mapping?.incarnation ||
+    !creation || creation.id !== mapping?.incarnation ||
+    (roaming
+      ? creation.id !== roaming.incarnation
+      : creation.incarnation !== owner.incarnation ||
+        creation.node !== 'home') ||
     !await deviceExists(conn, device.deviceId, device.localpart)
   ) return;
+  const algorithm = roaming?.algorithm ?? signed;
   const ref = {
+    ...fallbackAlgorithmTag(algorithm),
     deviceId: device.deviceId,
     deviceIncarnation: creation.id,
     homeIncarnation: owner.incarnation,
   };
-  const previous = await held(conn, device.localpart, ref);
-  const spare = await activeSpare(conn, device);
-  if (canonicalJson(previous?.spare ?? null) === canonicalJson(spare)) return;
-  await retain(conn, device.localpart, {
+  const previous = await heldFallback(conn, device.localpart, ref);
+  const spare = await activeSpare(conn, device, algorithm);
+  if (
+    (previous || !roaming?.ensure) &&
+    canonicalJson(previous?.spare ?? null) === canonicalJson(spare)
+  ) return previous;
+  const publication = {
     ...ref,
-    kind: 'publication',
+    kind: 'publication' as const,
     spare,
     revision: await nextCounter(conn, 'fallback_publication'),
+  };
+  await retain(conn, device.localpart, publication);
+  return publication;
+}
+
+async function poolFallback(
+  conn: Conn,
+  device: DeviceIdentity,
+  ref: Omit<Reference, 'revision'>,
+  edge: string,
+) {
+  const publication = await heldFallback(conn, device.localpart, ref, true);
+  const use = publication && fallbackUse(publication);
+  if (!use) return false;
+  const [used] = await conn.query(
+    'SELECT 1 FROM fallback_use_intents WHERE localpart=? AND edge_incarnation IN (?,?) AND identity=?',
+    [device.localpart, edge, use.homeIncarnation, digest(use)],
+  );
+  return !used;
+}
+
+/** A use belongs to one published generation, not merely an algorithm. */
+export function fallbackUse(publication: Publication) {
+  const { spare, ...revision } = publication;
+  return spare
+    ? { ...revision, kind: 'used' as const, id: spare.id, hash: digest(spare) }
+    : null;
+}
+
+function recordFallbackUse(
+  conn: Conn,
+  localpart: string,
+  sourceIncarnation: string,
+  use: Extract<FallbackFact, { kind: 'used' }>,
+) {
+  return conn.execute(
+    'INSERT INTO fallback_use_intents VALUES(?,?,?,?) ON CONFLICT DO NOTHING',
+    [localpart, sourceIncarnation, digest(use), canonicalJson(use)],
+  );
+}
+
+export async function unusedPublishedFallbacks(
+  conn: Conn,
+  device: DeviceIdentity,
+  ref: Omit<Reference, 'revision' | 'algorithm'>,
+  edge: string,
+) {
+  const unused: string[] = [];
+  for (const algorithm of [plain, signed] as const) {
+    if (
+      await poolFallback(conn, device, {
+        ...ref,
+        ...fallbackAlgorithmTag(algorithm),
+      }, edge)
+    ) {
+      unused.push(algorithm);
+    }
+  }
+  return unused;
+}
+
+export async function prepareFallbackProposal(
+  conn: Conn,
+  device: DeviceIdentity,
+  ref: Omit<Reference, 'revision'>,
+  id: string,
+  json: string,
+) {
+  const spare = await verifiedSpare(
+    conn,
+    device,
+    id,
+    JSON.parse(json),
+    fallbackAlgorithm(ref),
+  );
+  if (!spare) return null;
+  const prior = await heldFallback(conn, device.localpart, ref);
+  return {
+    ...fallbackAlgorithmTag(fallbackAlgorithm(ref)),
+    ...spare,
+    revision: prior?.revision ?? 0,
+  };
+}
+
+export async function commitFallbackProposal(
+  conn: Conn,
+  device: DeviceIdentity,
+  ref: Omit<Reference, 'revision'>,
+  proposal: FallbackProposal,
+  expectedRevision: number,
+): Promise<
+  | {
+    publication: Publication;
+    replaced: { id: string; json: string } | null;
+  }
+  | 'declined'
+  | 'retry'
+  | 'conflict'
+> {
+  const prior = await heldFallback(conn, device.localpart, ref);
+  if ((prior?.revision ?? 0) !== expectedRevision) return 'declined';
+  const algorithm = fallbackAlgorithm(ref);
+  const valid = await verifiedSpare(
+    conn,
+    device,
+    proposal.id,
+    proposal.key,
+    algorithm,
+  );
+  if (!valid) return 'declined';
+  const args = [
+    device.localpart,
+    device.deviceId,
+    device.generation,
+    algorithm,
+  ];
+  // The active pool may predate roaming history (or even its publication).
+  // An exact retry must not revive its unused bit; conflicting bytes must
+  // neither overwrite the spare nor reserve its ID in roaming history.
+  const [active] = await conn.query(
+    'SELECT key_id,key_json FROM fallback_keys WHERE localpart=? AND device_id=? AND generation=? AND algorithm=?',
+    args,
+  );
+  if (active?.key_id === valid.id) {
+    const spare = await verifiedSpare(
+      conn,
+      device,
+      valid.id,
+      JSON.parse(String(active.key_json)),
+      algorithm,
+    );
+    return spare && digest(spare) === digest(valid) ? 'retry' : 'conflict';
+  }
+  if (prior?.spare?.id === valid.id) {
+    return digest(prior.spare) === digest(valid) ? 'retry' : 'conflict';
+  }
+  await conn.execute(
+    'INSERT INTO fallback_keys VALUES(?,?,?,?,?,?,0) ON CONFLICT(localpart,device_id,generation,algorithm) DO UPDATE SET key_id=excluded.key_id,key_json=excluded.key_json,used=0',
+    [...args, valid.id, canonicalJson(valid.key)],
+  );
+  const publication = await refreshFallbackPublication(conn, device, {
+    incarnation: ref.deviceIncarnation,
+    algorithm,
   });
+  if (!publication || publication.revision === expectedRevision) invalid();
+  await poolChanged(conn, device);
+  return {
+    publication,
+    replaced: active
+      ? { id: String(active.key_id), json: String(active.key_json) }
+      : null,
+  };
 }
 
 export async function captureFallbackFacts(
@@ -242,7 +507,7 @@ export async function captureFallbackFacts(
   if (!owner) return [];
   if (owner.node !== 'home') {
     return (await conn.query(
-      'SELECT payload FROM fallback_use_intents WHERE localpart=? AND edge_incarnation=? ORDER BY identity',
+      "SELECT payload FROM fallback_use_intents WHERE localpart=? AND edge_incarnation=? AND json_extract(payload,'$.algorithm') IS NULL ORDER BY identity",
       [localpart, owner.incarnation],
     )).map((row) => JSON.parse(String(row.payload)));
   }
@@ -262,8 +527,8 @@ export async function captureFallbackFacts(
   const result: Publication[] = [];
   for (
     const row of await conn.query(
-      'SELECT device_id,device_incarnation FROM fallback_publications WHERE localpart=? AND home_incarnation=? ORDER BY revision',
-      [localpart, owner.incarnation],
+      'SELECT device_id,device_incarnation FROM fallback_publications WHERE localpart=? AND home_incarnation=? AND algorithm=? ORDER BY revision',
+      [localpart, owner.incarnation, signed],
     )
   ) {
     const deviceId = String(row.device_id);
@@ -272,7 +537,7 @@ export async function captureFallbackFacts(
         row.device_incarnation ||
       !await deviceExists(conn, deviceId, localpart)
     ) continue;
-    const publication = await held(conn, localpart, {
+    const publication = await heldFallback(conn, localpart, {
       deviceId,
       deviceIncarnation: String(row.device_incarnation),
       homeIncarnation: owner.incarnation,
@@ -289,23 +554,25 @@ export async function claimPublishedFallback(
   ref: Omit<Reference, 'revision'>,
   requestedAlgorithm: string,
   edgeIncarnation: string,
+  device?: DeviceIdentity,
+  retainUse?: (fact: FallbackFact) => Promise<void>,
 ): Promise<Json | null> {
+  const algorithm = fallbackAlgorithm(ref);
   if (requestedAlgorithm !== algorithm) return null;
-  const publication = await held(conn, localpart, ref, true);
-  if (!publication?.spare) return null;
-  const { spare, ...revision } = publication;
-  const use = {
-    ...revision,
-    kind: 'used',
-    id: spare.id,
-    hash: digest(spare),
-  } as const;
+  const publication = await heldFallback(conn, localpart, ref, true);
+  const use = publication && fallbackUse(publication);
+  if (!publication?.spare || !use) return null;
+  const { spare } = publication;
   // This single monotone fact is both "used" and its durable export intent.
   // It commits in the claim transaction, before either HTTP adapter responds.
-  await conn.execute(
-    'INSERT INTO fallback_use_intents VALUES(?,?,?,?) ON CONFLICT DO NOTHING',
-    [localpart, edgeIncarnation, digest(use), canonicalJson(use)],
+  const changed = await recordFallbackUse(
+    conn,
+    localpart,
+    edgeIncarnation,
+    use,
   );
+  if (changed && device) await poolChanged(conn, device);
+  if (changed) await retainUse?.(use);
   return { [algorithm + ':' + spare.id]: spare.key };
 }
 
@@ -317,6 +584,7 @@ export async function importFallbackFact(
   source: string,
   fact: FallbackFact,
   confirmed: boolean,
+  roaming = false,
 ): Promise<boolean> {
   const owner = await tenantAuthority(conn);
   if (!owner) {
@@ -331,11 +599,25 @@ export async function importFallbackFact(
       source !== 'home' || owner.node === 'home' ||
       fact.homeIncarnation !== owner.homeIncarnation
     ) invalid();
+    const before = await heldFallback(conn, localpart, fact);
     await retain(conn, localpart, fact, confirmed);
-    return false;
+    return roaming && (before?.revision ?? 0) < fact.revision;
+  }
+  if (roaming && source === 'home' && owner.node !== 'home') {
+    if (fact.homeIncarnation !== owner.homeIncarnation) invalid();
+    const publication = await heldFallback(conn, localpart, fact, true);
+    const use = publication && fallbackUse(publication);
+    if (!use || canonicalJson(use) !== canonicalJson(fact)) return false;
+    // Home-origin observations are not local edge intents for the legacy exporter.
+    return await recordFallbackUse(
+      conn,
+      localpart,
+      owner.homeIncarnation,
+      use,
+    ) > 0;
   }
   if (owner.node !== 'home' || source !== owner.edgeNode) invalid();
-  return await retainFallbackUse(conn, localpart, fact) === 'applied';
+  return await retainFallbackUse(conn, localpart, fact, roaming) === 'applied';
 }
 
 /** Exact prior use is known only after matching the still-current owner spare.
@@ -344,6 +626,7 @@ export async function retainFallbackUse(
   conn: Conn,
   localpart: string,
   fact: Extract<FallbackFact, { kind: 'used' }>,
+  roaming = false,
 ): Promise<'applied' | 'known' | 'terminal'> {
   const owner = await tenantAuthority(conn);
   if (owner?.node !== 'home' || fact.homeIncarnation !== owner.incarnation) {
@@ -351,8 +634,9 @@ export async function retainFallbackUse(
   }
   const creation = await registryDevice(conn, localpart, fact.deviceId);
   if (
-    creation?.id !== fact.deviceIncarnation || creation.node !== 'home' ||
-    creation.incarnation !== owner.incarnation ||
+    creation?.id !== fact.deviceIncarnation || (!roaming &&
+      (creation.node !== 'home' ||
+        creation.incarnation !== owner.incarnation)) ||
     !await deviceExists(conn, fact.deviceId, localpart)
   ) return 'terminal';
   const device = await deviceById(conn, fact.deviceId, localpart);
@@ -362,13 +646,14 @@ export async function retainFallbackUse(
     deviceId: fact.deviceId,
     generation: device.generation,
   };
-  const publication = await held(conn, localpart, fact);
+  const publication = await heldFallback(conn, localpart, fact);
   if (
     publication?.revision !== fact.revision ||
     publication.spare?.id !== fact.id ||
     digest(publication.spare) !== fact.hash
   ) return 'terminal';
-  const spare = await activeSpare(conn, identity);
+  const algorithm = fallbackAlgorithm(fact);
+  const spare = await activeSpare(conn, identity, algorithm);
   if (!spare || digest(spare) !== fact.hash) return 'terminal';
   const changed = await conn.execute(
     'UPDATE fallback_keys SET used=1 WHERE localpart=? AND device_id=? AND generation=? AND algorithm=? AND used=0',

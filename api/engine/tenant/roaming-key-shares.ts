@@ -1,0 +1,843 @@
+// Tenant owner: a key ID has one home-authorized history. The claimable
+// material table is only a projection of that history, not an inventory copy.
+import type { Conn } from '#engine/store/db.ts';
+import { canonicalJson } from '#engine/canonical.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
+import { nextCounter } from './accountdata.ts';
+import { poolChanged } from './changes.ts';
+import { deviceById, type DeviceIdentity } from './devices.ts';
+import { materialHash as keyMaterialHash } from './e2ee.ts';
+import {
+  ownsDeviceRow,
+  registryDevice,
+  tenantAuthority,
+} from './session-authority.ts';
+import {
+  commitFallbackProposal,
+  type FallbackAlgorithm,
+  fallbackAlgorithm,
+  fallbackAlgorithmTag,
+  type FallbackFact,
+  type FallbackProposal,
+  fallbackUse,
+  heldFallback,
+  importFallbackFact,
+  prepareFallbackProposal,
+  refreshFallbackPublication,
+} from './fallback-publications.ts';
+
+export const ROAMING_KEY_SHARES_SQL = `
+CREATE TABLE roaming_key_scopes(localpart TEXT PRIMARY KEY,pairing TEXT NOT NULL,revision INTEGER NOT NULL,home TEXT NOT NULL,edge TEXT NOT NULL,ready INTEGER NOT NULL DEFAULT 0,burned INTEGER NOT NULL DEFAULT 0,probe INTEGER);
+CREATE TABLE roaming_key_ids(localpart TEXT NOT NULL,device_id TEXT NOT NULL,incarnation TEXT NOT NULL,algorithm TEXT NOT NULL,key_id TEXT NOT NULL,hash TEXT NOT NULL,owner TEXT NOT NULL,state TEXT NOT NULL,allocation INTEGER,PRIMARY KEY(localpart,incarnation,algorithm,key_id));
+CREATE INDEX roaming_key_allocations ON roaming_key_ids(localpart,incarnation,algorithm,owner,state,allocation);
+CREATE TABLE roaming_key_pending(localpart TEXT NOT NULL,incarnation TEXT NOT NULL,algorithm TEXT NOT NULL,key_id TEXT NOT NULL,cohort INTEGER NOT NULL,json TEXT NOT NULL,PRIMARY KEY(localpart,incarnation,algorithm,key_id));
+CREATE TABLE roaming_key_intents(localpart TEXT NOT NULL,pairing TEXT NOT NULL,revision INTEGER NOT NULL,pos INTEGER NOT NULL,payload TEXT NOT NULL,published INTEGER NOT NULL DEFAULT 0,device_cut INTEGER,owner_revision INTEGER,PRIMARY KEY(localpart,pairing,revision,pos));
+CREATE TABLE roaming_spare_history(localpart TEXT NOT NULL,incarnation TEXT NOT NULL,algorithm TEXT NOT NULL,key_id TEXT NOT NULL,hash TEXT NOT NULL,revision INTEGER,edge_base INTEGER,PRIMARY KEY(localpart,incarnation,algorithm,key_id),UNIQUE(localpart,incarnation,algorithm,revision));
+`;
+
+export type KeyScope = {
+  localpart: string;
+  pairing: string;
+  revision: number;
+  home: string;
+  edge: string;
+};
+export type Ref = { deviceId: string; incarnation: string };
+export type KeyRef = Ref & { algorithm: string; id: string; hash: string };
+export type KeyFact =
+  | { kind: 'bootstrap' }
+  | { kind: 'probe' | 'report'; probe: number }
+  | { kind: 'fallback'; fact: FallbackFact }
+  | (Ref & { kind: 'replacement'; proposal: FallbackProposal })
+  | (KeyRef & { kind: 'upload' | 'allow' | 'deny' | 'legacy' | 'used' })
+  | (KeyRef & {
+    kind: 'grant';
+    allocation: number;
+    cohort: number;
+    json: string;
+  });
+
+const rowArgs = (
+  scope: KeyScope,
+  ref: KeyRef,
+) => [scope.localpart, ref.incarnation, ref.algorithm, ref.id];
+const where = 'localpart=? AND incarnation=? AND algorithm=? AND key_id=?';
+const deviceArgs = (
+  d: DeviceIdentity,
+) => [d.localpart, d.deviceId, d.generation];
+const atDevice = 'localpart=? AND device_id=? AND generation=?';
+const stagedWork = new WeakMap<Conn, Map<string, KeyScope>>();
+
+/** Only new inventory or intents in the current attempt can schedule export. */
+export function stagedKeyScopes(conn: Conn): Iterable<KeyScope> {
+  return stagedWork.get(conn)?.values() ?? [];
+}
+
+function recordKeyWork(conn: Conn, scope: KeyScope) {
+  let staged = stagedWork.get(conn);
+  if (!staged) stagedWork.set(conn, staged = new Map());
+  staged.set(scope.localpart, scope);
+}
+
+async function readScope(conn: Conn, localpart: string) {
+  const [row] = await conn.query(
+    'SELECT * FROM roaming_key_scopes WHERE localpart=?',
+    [localpart],
+  );
+  if (!row) return null;
+  const scope = {
+    localpart,
+    pairing: String(row.pairing),
+    revision: Number(row.revision),
+    home: String(row.home),
+    edge: String(row.edge),
+  };
+  const owner = await tenantAuthority(conn);
+  const compatible = owner?.homeIncarnation === scope.home &&
+    owner.edgeIncarnation === scope.edge;
+  return {
+    ...scope,
+    ready: row.ready === 1,
+    burned: row.burned === 1 || !compatible,
+    isHome: owner?.node === 'home',
+    probe: row.probe === null ? null : Number(row.probe),
+  };
+}
+
+export async function keyPoolScope(conn: Conn, d: DeviceIdentity) {
+  const scope = await readScope(conn, d.localpart);
+  if (!scope) return null;
+  const ref = await registryDevice(conn, d.localpart, d.deviceId);
+  const [mapping] = await conn.query(
+    `SELECT incarnation FROM authority_devices WHERE ${atDevice}`,
+    deviceArgs(d),
+  );
+  if (!ref || ref.id !== mapping?.incarnation) return null;
+  const [user] = await conn.query(
+    'SELECT deactivated FROM users WHERE localpart=?',
+    [d.localpart],
+  );
+  if (user?.deactivated !== 0) return null;
+  return { ...scope, incarnation: ref.id };
+}
+
+export function unavailable(): never {
+  throw new MatrixError(503, 'M_UNAVAILABLE', 'roaming key owner unavailable');
+}
+function conflict(): never {
+  throw new MatrixError(
+    400,
+    'M_INVALID_PARAM',
+    'conflicting one-time key identity',
+  );
+}
+
+async function enqueue(conn: Conn, scope: KeyScope, fact: KeyFact) {
+  await conn.execute(
+    'INSERT INTO roaming_key_intents(localpart,pairing,revision,pos,payload) VALUES(?,?,?,?,?)',
+    [
+      scope.localpart,
+      scope.pairing,
+      scope.revision,
+      await nextCounter(conn, 'roaming_key_intent'),
+      canonicalJson(fact),
+    ],
+  );
+  recordKeyWork(conn, scope);
+}
+
+async function rememberSpare(
+  conn: Conn,
+  scope: KeyScope,
+  incarnation: string,
+  algorithm: FallbackAlgorithm,
+  id: string,
+  json: string,
+  revision: number | null = null,
+  edgeBase: number | null = null,
+) {
+  await conn.execute(
+    'INSERT INTO roaming_spare_history VALUES(?,?,?,?,?,?,?) ON CONFLICT(localpart,incarnation,algorithm,key_id) DO NOTHING',
+    [
+      scope.localpart,
+      incarnation,
+      algorithm,
+      id,
+      keyMaterialHash(json),
+      revision,
+      edgeBase,
+    ],
+  );
+}
+
+function spareRef(
+  scope: { home: string; incarnation: string },
+  device: DeviceIdentity,
+  algorithm: FallbackAlgorithm,
+) {
+  return {
+    ...fallbackAlgorithmTag(algorithm),
+    homeIncarnation: scope.home,
+    deviceIncarnation: scope.incarnation,
+    deviceId: device.deviceId,
+  };
+}
+
+export async function uploadSharedFallback(
+  conn: Conn,
+  device: DeviceIdentity,
+  algorithm: FallbackAlgorithm,
+  id: string,
+  json: string,
+) {
+  const scope = await keyPoolScope(conn, device);
+  if (!scope) return false;
+  if (scope.burned) unavailable();
+  const ref = spareRef(scope, device, algorithm);
+  const proposal = await prepareFallbackProposal(conn, device, ref, id, json);
+  if (!proposal) {
+    throw new MatrixError(
+      400,
+      'M_INVALID_PARAM',
+      'invalid roaming fallback material',
+    );
+  }
+  if (!scope.isHome) {
+    // The ordered home stream publishes both algorithm baselines before its
+    // bootstrap marker. Before then, a missing revision is not an empty pool.
+    if (!scope.ready) unavailable();
+    await enqueue(conn, scope, {
+      kind: 'replacement',
+      deviceId: device.deviceId,
+      incarnation: scope.incarnation,
+      proposal,
+    });
+    return true;
+  }
+  await replaceSpare(conn, scope, device, scope.incarnation, proposal, true);
+  return true;
+}
+
+/** A stale observed base is valid only in the current uninterrupted edge
+ * lineage. Apply already serializes the selected, authenticated v4 stream;
+ * a home publication or a different exact device/algorithm starts a new line. */
+export function replacementBase(
+  observed: number,
+  current: number,
+  edgeBase: number | null,
+  observedEdgeBase: number | null,
+) {
+  if (observed === current) {
+    return { expected: current, root: edgeBase ?? observed };
+  }
+  if (
+    observed < current && edgeBase !== null &&
+    (edgeBase === observed || edgeBase === observedEdgeBase)
+  ) {
+    return { expected: current, root: edgeBase };
+  }
+  return null;
+}
+
+async function proposalBase(
+  conn: Conn,
+  scope: KeyScope,
+  d: DeviceIdentity,
+  ref: ReturnType<typeof spareRef>,
+  proposal: FallbackProposal,
+  local: boolean,
+) {
+  const current = (await heldFallback(conn, d.localpart, ref))?.revision ?? 0;
+  if (local) return replacementBase(proposal.revision, current, null, null);
+  const args = [scope.localpart, ref.deviceIncarnation, fallbackAlgorithm(ref)];
+  const rows = await conn.query(
+    'SELECT revision,edge_base FROM roaming_spare_history WHERE localpart=? AND incarnation=? AND algorithm=? AND revision IN (?,?)',
+    [...args, current, proposal.revision],
+  );
+  return replacementBase(
+    proposal.revision,
+    current,
+    (rows.find((row) => row.revision === current)?.edge_base as
+      | number
+      | null) ?? null,
+    (rows.find((row) => row.revision === proposal.revision)?.edge_base as
+      | number
+      | null) ?? null,
+  );
+}
+
+async function replaceSpare(
+  conn: Conn,
+  scope: KeyScope,
+  d: DeviceIdentity,
+  incarnation: string,
+  proposal: FallbackProposal,
+  local = false,
+) {
+  const algorithm = fallbackAlgorithm(proposal);
+  const ref = spareRef({ ...scope, incarnation }, d, algorithm);
+  const json = canonicalJson(proposal.key);
+  const [old] = await conn.query(
+    'SELECT hash FROM roaming_spare_history WHERE localpart=? AND incarnation=? AND algorithm=? AND key_id=?',
+    [scope.localpart, incarnation, algorithm, proposal.id],
+  );
+  if (old) {
+    if (old.hash !== keyMaterialHash(json) && local) conflict();
+    return;
+  }
+  const base = await proposalBase(conn, scope, d, ref, proposal, local);
+  if (!base) {
+    if (local) unavailable();
+    return;
+  }
+  const result = await commitFallbackProposal(
+    conn,
+    d,
+    ref,
+    proposal,
+    base.expected,
+  );
+  if (typeof result === 'string') {
+    if (result === 'conflict' && local) conflict();
+    if (result === 'declined' && local) unavailable();
+    return;
+  }
+  const { publication, replaced } = result;
+  if (replaced) {
+    await rememberSpare(
+      conn,
+      scope,
+      incarnation,
+      algorithm,
+      replaced.id,
+      replaced.json,
+    );
+  }
+  await rememberSpare(
+    conn,
+    scope,
+    incarnation,
+    algorithm,
+    proposal.id,
+    json,
+    publication.revision,
+    local ? null : base.root,
+  );
+  await enqueue(conn, scope, { kind: 'fallback', fact: publication });
+}
+
+export async function retainSpareUse(
+  conn: Conn,
+  scope: KeyScope,
+  fact: FallbackFact,
+) {
+  await enqueue(conn, scope, { kind: 'fallback', fact });
+}
+
+/** Publish the first-use bit for the exact current home-owned spare. During
+ * bootstrap the same operation exports uses predating the roaming journal. */
+export async function publishHomeSpareUse(
+  conn: Conn,
+  scope: KeyScope & { incarnation: string },
+  device: DeviceIdentity,
+  algorithm: FallbackAlgorithm,
+) {
+  const publication = await heldFallback(
+    conn,
+    device.localpart,
+    spareRef(scope, device, algorithm),
+  );
+  const use = publication && fallbackUse(publication);
+  if (!use) return;
+  const [used] = await conn.query(
+    `SELECT 1 FROM fallback_keys WHERE ${atDevice} AND algorithm=? AND key_id=? AND used=1`,
+    [...deviceArgs(device), algorithm, use.id],
+  );
+  if (used) await retainSpareUse(conn, scope, use);
+}
+
+async function seedSpares(conn: Conn, scope: KeyScope) {
+  for (
+    const row of await conn.query(
+      'SELECT device_id,generation FROM devices WHERE localpart=?',
+      [scope.localpart],
+    )
+  ) {
+    const d = {
+      localpart: scope.localpart,
+      deviceId: String(row.device_id),
+      generation: Number(row.generation),
+    };
+    const state = await keyPoolScope(conn, d);
+    if (!state?.isHome) continue;
+    for (const algorithm of ['signed_curve25519', 'curve25519'] as const) {
+      const publication = await refreshFallbackPublication(conn, d, {
+        incarnation: state.incarnation,
+        ensure: true,
+        algorithm,
+      });
+      if (!publication) continue;
+      if (publication.spare) {
+        await rememberSpare(
+          conn,
+          scope,
+          state.incarnation,
+          algorithm,
+          publication.spare.id,
+          canonicalJson(publication.spare.key),
+          publication.revision,
+        );
+      }
+      await enqueue(conn, scope, { kind: 'fallback', fact: publication });
+      await publishHomeSpareUse(conn, state, d, algorithm);
+    }
+  }
+}
+
+async function remember(
+  conn: Conn,
+  scope: KeyScope,
+  ref: KeyRef,
+  owner: string,
+  state: string,
+  allocation?: number,
+) {
+  return await conn.execute(
+    'INSERT INTO roaming_key_ids VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING',
+    [
+      scope.localpart,
+      ref.deviceId,
+      ref.incarnation,
+      ref.algorithm,
+      ref.id,
+      ref.hash,
+      owner,
+      state,
+      allocation ?? null,
+    ],
+  );
+}
+
+// Seal the legacy owner's IDs before any peer upload can become claimable.
+// No legacy material crosses the link; only the old facade owner's IDs do.
+async function seedLegacy(conn: Conn, scope: KeyScope, isHome: boolean) {
+  const rows = await conn.query(
+    `SELECT device_id,generation,algorithm,key_id,key_json,NULL AS material_hash FROM one_time_keys WHERE localpart=?
+    UNION ALL SELECT device_id,generation,algorithm,key_id,NULL,material_hash FROM key_consumptions WHERE localpart=?`,
+    [scope.localpart, scope.localpart],
+  );
+  for (const row of rows) {
+    if (
+      !await ownsDeviceRow(
+        conn,
+        scope.localpart,
+        String(row.device_id),
+        Number(row.generation),
+      )
+    ) continue;
+    const [mapping] = await conn.query(
+      `SELECT incarnation FROM authority_devices WHERE ${atDevice}`,
+      [scope.localpart, row.device_id, row.generation],
+    );
+    if (!mapping) continue;
+    const ref = {
+      deviceId: String(row.device_id),
+      incarnation: String(mapping.incarnation),
+      algorithm: String(row.algorithm),
+      id: String(row.key_id),
+      hash: row.material_hash === null
+        ? keyMaterialHash(String(row.key_json))
+        : String(row.material_hash),
+    };
+    if (
+      await remember(
+        conn,
+        scope,
+        ref,
+        isHome ? 'home' : 'edge',
+        row.key_json === null ? 'spent' : 'live',
+      ) && !isHome
+    ) {
+      await enqueue(conn, scope, { ...ref, kind: 'legacy' });
+    }
+  }
+}
+
+export async function beginKeyScope(conn: Conn, scope: KeyScope) {
+  const owner = await tenantAuthority(conn);
+  if (
+    owner?.homeIncarnation !== scope.home ||
+    owner.edgeIncarnation !== scope.edge
+  ) return false;
+  const [existing] = await conn.query(
+    'SELECT 1 FROM roaming_key_scopes WHERE localpart=?',
+    [scope.localpart],
+  );
+  if (existing) return false;
+  if (
+    await conn.execute(
+      'INSERT INTO roaming_key_scopes(localpart,pairing,revision,home,edge) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING',
+      [
+        scope.localpart,
+        scope.pairing,
+        scope.revision,
+        scope.home,
+        scope.edge,
+      ],
+    )
+  ) {
+    await seedLegacy(conn, scope, owner.node === 'home');
+    if (owner.node !== 'home') {
+      await enqueue(conn, scope, { kind: 'bootstrap' });
+    }
+    return true;
+  }
+  return false;
+}
+
+export async function keyScopeMatches(conn: Conn, scope: KeyScope) {
+  const current = await readScope(conn, scope.localpart);
+  return current && !current.burned && current.pairing === scope.pairing &&
+    current.revision === scope.revision && current.home === scope.home &&
+    current.edge === scope.edge;
+}
+
+// Undefined means use the unchanged owner-pinned path. Once staged, all
+// uploads through either ingress must pass this identity owner.
+export async function uploadSharedKeys(
+  conn: Conn,
+  device: DeviceIdentity,
+  keys: readonly { algorithm: string; id: string; json: string }[],
+  limit: number,
+): Promise<boolean | undefined> {
+  const scope = await keyPoolScope(conn, device);
+  if (!scope) return;
+  if (scope.burned) unavailable();
+  if (
+    scope.isHome && !scope.ready &&
+    !await ownsDeviceRow(
+      conn,
+      device.localpart,
+      device.deviceId,
+      device.generation,
+    )
+  ) unavailable();
+  let changed = false, cohort: number | undefined;
+  for (const key of keys) {
+    const ref = {
+      deviceId: device.deviceId,
+      incarnation: scope.incarnation,
+      algorithm: key.algorithm,
+      id: key.id,
+      hash: keyMaterialHash(key.json),
+    };
+    const args = rowArgs(scope, ref);
+    const [known] = await conn.query(
+      `SELECT hash FROM roaming_key_ids WHERE ${where}`,
+      args,
+    );
+    if (known) {
+      if (known.hash !== ref.hash) conflict();
+      continue;
+    }
+    if (!scope.isHome) {
+      const [pending] = await conn.query(
+        `SELECT json FROM roaming_key_pending WHERE ${where}`,
+        args,
+      );
+      if (pending) {
+        if (keyMaterialHash(String(pending.json)) !== ref.hash) conflict();
+        continue;
+      }
+      cohort ??= await nextCounter(conn, 'key_upload');
+      await conn.execute(
+        'INSERT INTO roaming_key_pending VALUES(?,?,?,?,?,?)',
+        [...args, cohort, key.json],
+      );
+      await enqueue(conn, scope, { ...ref, kind: 'upload' });
+      continue;
+    }
+    cohort ??= await nextCounter(conn, 'key_upload');
+    await remember(conn, scope, ref, 'home', 'live');
+    await install(conn, device, ref, cohort, key.json);
+    changed = true;
+  }
+  const [pending] = await conn.query(
+    'SELECT COUNT(*) AS n FROM roaming_key_pending WHERE localpart=? AND incarnation=?',
+    [scope.localpart, scope.incarnation],
+  );
+  const [live] = await conn.query(
+    `SELECT COUNT(*) AS n FROM one_time_keys WHERE ${atDevice}`,
+    deviceArgs(device),
+  );
+  if (Number(pending.n) + Number(live.n) > limit) {
+    throw new MatrixError(413, 'M_TOO_LARGE', 'too many E2EE entries');
+  }
+  if (changed) recordKeyWork(conn, scope);
+  return changed;
+}
+
+async function install(
+  conn: Conn,
+  device: DeviceIdentity,
+  ref: KeyRef,
+  cohort: number,
+  json: string,
+) {
+  await conn.execute('INSERT INTO one_time_keys VALUES(?,?,?,?,?,?,?)', [
+    ...deviceArgs(device),
+    ref.algorithm,
+    ref.id,
+    cohort,
+    json,
+  ]);
+}
+
+export async function spendSharedKey(
+  conn: Conn,
+  d: DeviceIdentity,
+  key: { algorithm: string; id: string; hash: string },
+) {
+  const scope = await keyPoolScope(conn, d);
+  if (!scope) return;
+  const ref = { ...key, deviceId: d.deviceId, incarnation: scope.incarnation };
+  if (
+    !await conn.execute(
+      `UPDATE roaming_key_ids SET state='spent' WHERE ${where} AND hash=? AND owner=? AND state='live'`,
+      [
+        ...rowArgs(scope, ref),
+        ref.hash,
+        scope.isHome ? 'home' : 'edge',
+      ],
+    )
+  ) unavailable();
+  if (!scope.isHome) await enqueue(conn, scope, { ...ref, kind: 'used' });
+}
+
+async function candidates(conn: Conn, localpart: string) {
+  // Transfer the oldest eligible home cohort for each algorithm, leaving a
+  // local key where possible. Keep at most one starter in flight or live.
+  return await conn.query(
+    `SELECT p.device_id,p.generation,p.algorithm,p.key_id,p.upload_pos,p.key_json,k.incarnation,k.hash
+    FROM one_time_keys p JOIN authority_devices a USING(localpart,device_id,generation)
+    JOIN roaming_key_ids k ON k.localpart=p.localpart AND k.incarnation=a.incarnation AND k.algorithm=p.algorithm AND k.key_id=p.key_id
+    WHERE p.localpart=? AND k.owner='home' AND k.state='live'
+    AND NOT EXISTS (SELECT 1 FROM roaming_key_ids e WHERE e.localpart=k.localpart AND e.incarnation=k.incarnation AND e.algorithm=k.algorithm AND e.owner='edge' AND e.state='live')
+    AND (SELECT COUNT(*) FROM one_time_keys q WHERE q.localpart=p.localpart AND q.device_id=p.device_id AND q.generation=p.generation AND q.algorithm=p.algorithm)>1
+    ORDER BY p.device_id,p.algorithm,p.upload_pos,p.key_id`,
+    [localpart],
+  );
+}
+
+export async function proposeRebalance(conn: Conn, scope: KeyScope) {
+  const state = await readScope(conn, scope.localpart);
+  if (
+    !state?.isHome || !state.ready || state.burned || state.probe !== null ||
+    !(await candidates(conn, scope.localpart)).length
+  ) return;
+  const probe = await nextCounter(conn, 'roaming_key_probe');
+  await conn.execute(
+    'UPDATE roaming_key_scopes SET probe=? WHERE localpart=?',
+    [probe, scope.localpart],
+  );
+  await enqueue(conn, scope, { kind: 'probe', probe });
+}
+
+async function rebalance(conn: Conn, scope: KeyScope, probe: number) {
+  if (
+    !await conn.execute(
+      'UPDATE roaming_key_scopes SET probe=NULL WHERE localpart=? AND probe=?',
+      [scope.localpart, probe],
+    )
+  ) return;
+  const allocated = new Set<string>();
+  for (const row of await candidates(conn, scope.localpart)) {
+    const ref = {
+      deviceId: String(row.device_id),
+      incarnation: String(row.incarnation),
+      algorithm: String(row.algorithm),
+      id: String(row.key_id),
+      hash: String(row.hash),
+    };
+    const group = canonicalJson([ref.incarnation, ref.algorithm]);
+    if (allocated.has(group)) continue;
+    const d = await exactDevice(conn, scope, ref);
+    if (!d) continue;
+    allocated.add(group);
+    const allocation = await nextCounter(conn, 'roaming_key_allocation');
+    // Source availability is fenced before this immutable intent can leave
+    // the transaction. No ACK or timeout can return this ID to the source.
+    await conn.execute(
+      `DELETE FROM one_time_keys WHERE ${atDevice} AND algorithm=? AND key_id=?`,
+      [...deviceArgs(d), ref.algorithm, ref.id],
+    );
+    // Fence reuploads in the legacy owner-pinned path as well.
+    await conn.execute(
+      'INSERT INTO key_consumptions VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING',
+      [...deviceArgs(d), ref.algorithm, ref.id, ref.hash],
+    );
+    await conn.execute(
+      `UPDATE roaming_key_ids SET owner='edge',allocation=? WHERE ${where}`,
+      [allocation, ...rowArgs(scope, ref)],
+    );
+    await enqueue(conn, scope, {
+      ...ref,
+      kind: 'grant',
+      allocation,
+      cohort: Number(row.upload_pos),
+      json: String(row.key_json),
+    });
+    await poolChanged(conn, d);
+  }
+}
+
+async function exactDevice(conn: Conn, scope: KeyScope, ref: Ref) {
+  const row = await deviceById(conn, ref.deviceId, scope.localpart);
+  if (!row) return null;
+  const device = {
+    localpart: scope.localpart,
+    deviceId: ref.deviceId,
+    generation: row.generation,
+  };
+  const state = await keyPoolScope(conn, device);
+  return state?.incarnation === ref.incarnation ? device : null;
+}
+
+/** Only the signed link owner calls this, in the tenant apply/receipt tx. */
+export async function applyKeyFact(
+  conn: Conn,
+  scope: KeyScope,
+  fromHome: boolean,
+  fact: KeyFact,
+) {
+  const state = await readScope(conn, scope.localpart);
+  if (!state || state.burned) return;
+  if (fact.kind === 'bootstrap') {
+    if (!state.ready) {
+      await conn.execute(
+        'UPDATE roaming_key_scopes SET ready=1 WHERE localpart=?',
+        [scope.localpart],
+      );
+      if (!fromHome) {
+        await seedSpares(conn, scope);
+        await enqueue(conn, scope, fact);
+      }
+      return true;
+    }
+    return;
+  }
+  if (fact.kind === 'probe') {
+    // The report's journal position is after all locally committed upload
+    // metadata and consumptions through this exact tenant transaction.
+    await enqueue(conn, scope, { ...fact, kind: 'report' });
+    return;
+  }
+  if (fact.kind === 'report') {
+    await rebalance(conn, scope, fact.probe);
+    return;
+  }
+  if (fact.kind === 'fallback') {
+    const d = await exactDevice(conn, scope, {
+      deviceId: fact.fact.deviceId,
+      incarnation: fact.fact.deviceIncarnation,
+    });
+    if (
+      d &&
+      await importFallbackFact(
+        conn,
+        scope.localpart,
+        fromHome ? 'home' : (await tenantAuthority(conn))!.edgeNode,
+        fact.fact,
+        true,
+        true,
+      ) && fromHome
+    ) await poolChanged(conn, d);
+    return;
+  }
+  if (!('deviceId' in fact)) return;
+  const d = await exactDevice(conn, scope, fact);
+  if (fact.kind === 'replacement') {
+    if (d) await replaceSpare(conn, scope, d, fact.incarnation, fact.proposal);
+    return;
+  }
+  const args = rowArgs(scope, fact);
+  if (fact.kind === 'used') {
+    await conn.execute(
+      `UPDATE roaming_key_ids SET state='spent' WHERE ${where} AND hash=? AND owner='edge'`,
+      [...args, fact.hash],
+    );
+    return;
+  }
+  if (fact.kind === 'legacy') {
+    const creation = await registryDevice(conn, scope.localpart, fact.deviceId);
+    if (creation?.id === fact.incarnation && creation.node !== 'home') {
+      await remember(conn, scope, fact, 'edge', 'legacy');
+    }
+    return;
+  }
+  if (fact.kind === 'upload') {
+    const authorized = !!d &&
+      !!await remember(conn, scope, fact, 'edge', 'live');
+    if (authorized) {
+      await conn.execute(
+        'INSERT INTO key_consumptions VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING',
+        [...deviceArgs(d), fact.algorithm, fact.id, fact.hash],
+      );
+    }
+    const { deviceId, incarnation, algorithm, id, hash } = fact;
+    await enqueue(conn, scope, {
+      deviceId,
+      incarnation,
+      algorithm,
+      id,
+      hash,
+      kind: authorized ? 'allow' : 'deny',
+    });
+    return;
+  }
+  if (fact.kind === 'grant') {
+    if (
+      d && await remember(conn, scope, fact, 'edge', 'live', fact.allocation)
+    ) {
+      // The home granted a key whose pending facade retry may exist. It is
+      // the home version that won, and the pending copy never becomes live.
+      await conn.execute(
+        `DELETE FROM roaming_key_pending WHERE ${where}`,
+        args,
+      );
+      const cohort = await nextCounter(conn, 'key_upload');
+      await install(conn, d, fact, cohort, fact.json);
+      await poolChanged(conn, d);
+    }
+    return;
+  }
+  if (fact.kind === 'allow' || fact.kind === 'deny') {
+    const [pending] = await conn.query(
+      `SELECT cohort,json FROM roaming_key_pending WHERE ${where}`,
+      args,
+    );
+    if (!pending || keyMaterialHash(String(pending.json)) !== fact.hash) return;
+    if (
+      fact.kind === 'allow' && d &&
+      await remember(conn, scope, fact, 'edge', 'live')
+    ) {
+      await install(
+        conn,
+        d,
+        fact,
+        Number(pending.cohort),
+        String(pending.json),
+      );
+      await poolChanged(conn, d);
+    }
+    await conn.execute(`DELETE FROM roaming_key_pending WHERE ${where}`, args);
+  }
+}
+
+export async function burnRestoredShares(conn: Conn) {
+  await conn.execute('UPDATE roaming_key_scopes SET burned=1 WHERE burned=0');
+  await conn.execute(
+    "UPDATE roaming_key_ids SET state='spent' WHERE state='live'",
+  );
+  await conn.execute('DELETE FROM roaming_key_pending');
+}

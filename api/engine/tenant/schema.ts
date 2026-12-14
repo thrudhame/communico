@@ -41,6 +41,7 @@ import { UIA_BINDING_SQL } from '#engine/tenant/uia.ts';
 import { CLIENT_COMPLETION_SQL } from '#engine/tenant/completion.ts';
 import { PROFILE_FANOUT_SQL } from '#engine/tenant/profile-fanout.ts';
 import { KEY_CONSUMPTIONS_SQL } from '#engine/tenant/e2ee.ts';
+import { ROAMING_KEY_SHARES_SQL } from './roaming-key-shares.ts';
 import { DEVICE_OPERATIONS_SQL } from '#engine/tenant/device-operations.ts';
 import { RETAINED_KEY_CONSUMPTIONS_SQL } from '#engine/tenant/key-consumption-replay.ts';
 import {
@@ -69,6 +70,7 @@ import { TENANT_DEFERRED_RESULTS_SQL } from '#engine/facade/deferred-results.ts'
 import {
   FALLBACK_CONFIRMATION_SQL,
   FALLBACK_PUBLICATIONS_SQL,
+  FALLBACK_ROAMING_SQL,
 } from '#engine/tenant/fallback-publications.ts';
 import { BACKUP_DIGEST_SQL } from '#engine/tenant/backup-digest.ts';
 import { SLIDING_SYNC_SQL } from './sliding-sync.ts';
@@ -357,7 +359,7 @@ async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const tenantSchema: SchemaProvider = {
-  version: 62,
+  version: 63,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -417,8 +419,10 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(DEVICE_WIRE_RANGE_SQL);
     await db.exec(ROAMING_ACCESS_SQL);
     await db.exec(ROAMING_DEVICES_SQL);
+    await db.exec(ROAMING_KEY_SHARES_SQL + FALLBACK_ROAMING_SQL);
   },
   migrations: {
+    62: (conn) => conn.exec(ROAMING_KEY_SHARES_SQL + FALLBACK_ROAMING_SQL),
     61: (conn) => conn.exec(ROAMING_DEVICES_SQL),
     60: (conn) => conn.exec(ROAMING_ACCESS_SQL),
     59: (conn) => conn.exec(TENANT_DEFERRED_RESULTS_SQL),

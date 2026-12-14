@@ -66,6 +66,7 @@ import {
   ROAMING_ACCESS_CAPABILITY,
   ROAMING_CAPABILITY,
   ROAMING_DEVICES_CAPABILITY,
+  ROAMING_KEYS_CAPABILITY,
   roamingCapability,
   roamingStream,
   type Stream,
@@ -78,6 +79,22 @@ import {
   type ReplicaReadiness,
 } from './readiness.ts';
 import { signingFence } from './signing-authority.ts';
+import {
+  keyOperation,
+  keyStream,
+  type KeyView,
+  verifyKeyRecord,
+} from './key-shares.ts';
+import {
+  applyKeyFact,
+  beginKeyScope,
+  type KeyFact,
+  keyScopeMatches,
+  proposeRebalance,
+  stagedKeyScopes,
+} from '#engine/tenant/roaming-key-shares.ts';
+import { tenantChangesCommitted } from '#engine/tenant/hooks.ts';
+import { syncStreamHeads } from '#engine/tenant/streams.ts';
 
 type DeviceCreationOffer = {
   id: string;
@@ -281,22 +298,34 @@ async function publishedRoamingCut(
   return { sequence, hash };
 }
 
-async function repairPublishedRoamingPointer(
-  tenant: Database,
-  table: string,
-  view: RoamingView,
-  hash: string,
-) {
+async function repairPublishedRoamingPointer(write: () => Promise<number>) {
   try {
-    await tenant.execute(
-      `UPDATE ${table} SET record_hash=? WHERE ${where} AND sequence=?`,
-      [hash, ...rowKey(view), view.sequence],
-    );
+    await write();
   } catch (error) {
     // The immutable journal record is already durable. A missing pointer
     // remains eligible for repair without blocking later records or waiters.
     if (!isStoragePressure(error)) throw error;
   }
+}
+
+async function pinKeyIntents(conn: Conn, binding: DomainBinding) {
+  const args = [binding.localpart, binding.pairing, binding.grantRevision];
+  const [unpinned] = await conn.query(
+    'SELECT 1 FROM roaming_key_intents WHERE localpart=? AND pairing=? AND revision=? AND device_cut IS NULL LIMIT 1',
+    args,
+  );
+  if (!unpinned) return true;
+  const [cut] = await conn.query(
+    `SELECT sequence,record_hash FROM roaming_device_cuts WHERE ${where} ORDER BY sequence DESC LIMIT 1`,
+    rowKey(binding),
+  );
+  // Never pin against a newer device cut that has yet to reach the journal.
+  if (!cut?.record_hash) return false;
+  await conn.execute(
+    'UPDATE roaming_key_intents SET device_cut=?,owner_revision=? WHERE localpart=? AND pairing=? AND revision=? AND device_cut IS NULL',
+    [cut.sequence, binding.ownerRevision, ...args],
+  );
+  return true;
 }
 
 function accessReceipt(raw: unknown, view: RoamingView) {
@@ -341,6 +370,12 @@ export async function verifyRoamingRecord(
       'LINK_CAPABILITY_MISMATCH',
       'unsupported roaming record',
     );
+  }
+  if (record.version === 4) {
+    await verifyKeyRecord(record, grant, source);
+    // The v4 journal has its own owner below; inbound transport callers only
+    // need this signature check before committing the received cut.
+    return null;
   }
   const envelope = object(record.payload);
   const signed = {
@@ -483,6 +518,7 @@ export class RoamingCuts {
       pairing: string;
       selected: ReadonlySet<string>;
       devices?: true;
+      keys?: true;
     },
   ) {}
 
@@ -751,6 +787,7 @@ export class RoamingCuts {
           unchanged = signingFence(server);
         const ctx = grant.body.transcript.body.context;
         const remote = this.node ? 'home' : ctx.node;
+        const thisNode = this.node?.node ?? 'home';
         const selected = new Set<string>();
         await server.tx(async (conn) => {
           for (const localpart of access.selected) {
@@ -987,11 +1024,120 @@ export class RoamingCuts {
             for (const localpart of selected) {
               if (!state.checked.has(localpart)) await capture(conn, localpart);
             }
+            for (const scope of stagedKeyScopes(conn)) {
+              if (
+                !access.keys || scope.pairing !== access.pairing ||
+                scope.revision !== grant.body.revision ||
+                !selected.has(scope.localpart)
+              ) continue;
+              const stream = keyStream({
+                ...scope,
+                server: ctx.server,
+                grantRevision: scope.revision,
+                source: thisNode,
+                incarnation: scope.edge,
+              });
+              state.streams.set(streamKey(stream), stream);
+            }
             return [...state.streams.values()];
           },
         };
       },
     };
+  }
+
+  private async publishKeys(
+    grant: Grant,
+    records: LinkRecord[],
+  ): Promise<void> {
+    if (!this.access?.devices || !this.access.keys) return;
+    const { context } = grant.body.transcript.body;
+    if (context.id !== this.access.pairing) return;
+    const tenant = await this.store.tenant(this.tenant.serverName);
+    const server = await this.store.server();
+    const unchanged = signingFence(server);
+    const remote = this.node ? 'home' : context.node;
+    const checkServer = this.checkServer.bind(this);
+    for (const localpart of this.access.selected) {
+      await server.tx((conn) => this.checkServer(conn, grant, localpart));
+      const work = await tenant.tx(async (conn) => {
+        conn.admit(unchanged);
+        const identity = await tenantAuthority(conn);
+        const [control] = await conn.query(
+          'SELECT revision FROM facade_owner_activation WHERE pairing=?',
+          [context.id],
+        );
+        if (!identity || !control) return null;
+        const binding = {
+          server: this.tenant.serverName,
+          localpart,
+          pairing: context.id,
+          grantRevision: grant.body.revision,
+          ownerRevision: Number(control.revision),
+          source: identity.node,
+          incarnation: identity.incarnation,
+        };
+        await this.checkTenant(conn, binding);
+        const [applied] = await conn.query(
+          `SELECT 1 FROM roaming_device_cuts WHERE ${where} AND sequence=1 AND bootstrap_hash IS NOT NULL`,
+          [context.id, grant.body.revision, localpart, remote],
+        );
+        if (!applied) return null;
+        const scope = {
+          localpart,
+          pairing: context.id,
+          revision: grant.body.revision,
+          home: identity.homeIncarnation,
+          edge: identity.edgeIncarnation,
+        };
+        if (await beginKeyScope(conn, scope)) {
+          publishAuthorityAtCommit(server, conn);
+        }
+        if (!await keyScopeMatches(conn, scope)) return null;
+        await proposeRebalance(conn, scope);
+        if (!await pinKeyIntents(conn, binding)) return null;
+        const rows = await conn.query(
+          'SELECT pos,payload,device_cut,owner_revision FROM roaming_key_intents WHERE localpart=? AND pairing=? AND revision=? AND published=0 ORDER BY pos LIMIT 128',
+          [localpart, scope.pairing, scope.revision],
+        );
+        return { binding, scope, rows };
+      });
+      if (!work) continue;
+      for (const { pos, payload, device_cut, owner_revision } of work.rows) {
+        const view: KeyView = {
+          ...work.binding,
+          ownerRevision: Number(owner_revision),
+          deviceCut: Number(device_cut),
+          home: work.scope.home,
+          edge: work.scope.edge,
+          pos: Number(pos),
+          fact: JSON.parse(String(payload)) as KeyFact,
+        };
+        const signed = {
+          body: view,
+          signature: await (this.node ?? this.tenant).signer().sign(
+            canonicalJson(view),
+          ),
+        };
+        const record = await server.tx(async function appendKeyIntent(conn) {
+          await checkServer(conn, grant, localpart);
+          await requireDomainControl(conn, view);
+          return await appendRecord(conn, remote, {
+            ...keyStream(view),
+            ...ROAMING_KEYS_CAPABILITY,
+            operationId: keyOperation(view),
+            payload: signed,
+          });
+        });
+        if (wasAppended(record)) records.push(record);
+        await repairPublishedRoamingPointer(function repairKeyPointer() {
+          return tenant.execute(
+            'UPDATE roaming_key_intents SET published=1 WHERE localpart=? AND pairing=? AND revision=? AND pos=?',
+            [localpart, work.scope.pairing, work.scope.revision, view.pos],
+          );
+        });
+      }
+    }
   }
 
   /** Server journal append is idempotent after a crash. Tenant intent remains
@@ -1046,9 +1192,15 @@ export class RoamingCuts {
             return record;
           });
           if (wasAppended(record)) records.push(record);
-          await repairPublishedRoamingPointer(tenant, table, view, record.hash);
+          await repairPublishedRoamingPointer(function repairCutPointer() {
+            return tenant.execute(
+              `UPDATE ${table} SET record_hash=? WHERE ${where} AND sequence=?`,
+              [record.hash, ...rowKey(view), view.sequence],
+            );
+          });
         }
       }
+      await this.publishKeys(grant, records);
     } finally {
       // The journal commit, not the tenant pointer repair, owns the wake.
       if (changed) notifyExportChange(records, changed);
@@ -1077,6 +1229,20 @@ export class RoamingCuts {
     const { record } = stage;
     const tenant = await this.store.tenant(this.tenant.serverName);
     const prior = await readLinkApplication(tenant, peer, record);
+    const { store, tenant: { serverName } } = this;
+    async function keyResult(
+      application: { result: unknown; projectionRevision: number },
+    ) {
+      const { keyPoolChanged, ...result } = object(application.result);
+      await tenantChangesCommitted(
+        store,
+        serverName,
+        application.projectionRevision,
+        keyPoolChanged === true,
+        'replica',
+      );
+      return result;
+    }
     function roamingResult(application: { result: unknown }) {
       // Native room ordering is home-local evidence, not a wire position.
       const { roomRetirement: _local, ...result } = object(application.result);
@@ -1089,17 +1255,27 @@ export class RoamingCuts {
         stage,
         tenant,
         prior,
-        roamingResult,
+        record.version === 4 ? keyResult : roamingResult,
       );
     }
     const server = await this.store.server(), unchanged = signingFence(server);
     const grant = await this.grant(pairing);
+    if (record.version === 4) {
+      const receipt = await this.applyKeys(
+        tenant,
+        peer,
+        record,
+        grant,
+        changed,
+      );
+      return await journal.finishTenantStage(stage, tenant, receipt, keyResult);
+    }
     const signed = await verifyRoamingRecord(
       record,
       grant,
       this.node ? 'home' : grant.body.transcript.body.context.node,
     );
-    const view = signed.body;
+    const view = signed!.body;
     const table = cutTable(record.version);
     const accessSelected = this.access?.pairing === pairing &&
       this.access.selected.has(view.localpart);
@@ -1209,6 +1385,83 @@ export class RoamingCuts {
       tenant,
       receipt,
       roamingResult,
+    );
+  }
+
+  private async applyKeys(
+    tenant: Database,
+    peer: string,
+    record: LinkRecord,
+    grant: Grant,
+    changed?: (streams: readonly Stream[]) => void,
+  ) {
+    const view = await verifyKeyRecord(
+      record,
+      grant,
+      this.node ? 'home' : grant.body.transcript.body.context.node,
+    );
+    if (
+      !this.access?.keys || !this.access.devices ||
+      this.access.pairing !== view.pairing ||
+      !this.access.selected.has(view.localpart)
+    ) {
+      throw new LinkError(
+        'LINK_UNAVAILABLE',
+        'roaming key shares are not selected',
+        503,
+      );
+    }
+    const server = await this.store.server(), unchanged = signingFence(server);
+    const node = this.node;
+    await server.tx(async (conn) => {
+      await this.checkServer(conn, grant, view.localpart);
+      await requireDomainControl(conn, view);
+    });
+    return await commitLinkApplication(
+      tenant,
+      peer,
+      record,
+      async function applyKeyShare(conn) {
+        const [applied] = await conn.query(
+          `SELECT 1 FROM roaming_device_cuts WHERE ${where} AND sequence=? AND bootstrap_hash IS NOT NULL`,
+          [...rowKey(view), view.deviceCut],
+        );
+        if (!applied) {
+          throw new LinkError(
+            'LINK_UNAVAILABLE',
+            'key shares await device cut',
+            503,
+          );
+        }
+        const scope = { ...view, revision: view.grantRevision };
+        const started = await beginKeyScope(conn, scope);
+        const eligible = await keyScopeMatches(conn, scope);
+        const before = (await syncStreamHeads(conn)).keyPools;
+        const ready = eligible &&
+          await applyKeyFact(conn, scope, view.source === 'home', view.fact);
+        if (started || ready) publishAuthorityAtCommit(server, conn);
+        const [staged] = stagedKeyScopes(conn);
+        const effect = staged && [keyStream({
+          ...view,
+          source: node?.node ?? 'home',
+          incarnation: node?.incarnation ?? view.home,
+        })];
+        return {
+          effect,
+          result: {
+            kind: 'roaming-key-share',
+            applied: !!eligible,
+            keyPoolChanged: (await syncStreamHeads(conn)).keyPools > before,
+          },
+        };
+      },
+      {
+        committed: changed,
+        admit: async (conn) => {
+          conn.admit(unchanged);
+          await this.checkTenant(conn, view);
+        },
+      },
     );
   }
 

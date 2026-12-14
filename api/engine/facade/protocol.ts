@@ -256,6 +256,10 @@ export const ROAMING_DEVICES_CAPABILITY: Capability = {
   type: 'roaming',
   version: 3,
 };
+export const ROAMING_KEYS_CAPABILITY: Capability = {
+  type: 'roaming',
+  version: 4,
+};
 export const roamingStream = (user: string, grant: number, version = 1) =>
   `roaming:v${version}:${grant}:${user}`;
 export function roamingCapability(stream: Stream): Capability | undefined {
@@ -264,6 +268,7 @@ export function roamingCapability(stream: Stream): Capability | undefined {
   if (stream.stream.startsWith('roaming:v3:')) {
     return ROAMING_DEVICES_CAPABILITY;
   }
+  if (stream.stream.startsWith('roaming:v4:')) return ROAMING_KEYS_CAPABILITY;
 }
 export const isRoamingStream = (stream: Stream) => !!roamingCapability(stream);
 
@@ -281,6 +286,7 @@ export const LINK_SUPPORTED: readonly Capability[] = [
   ROAMING_CAPABILITY,
   ROAMING_ACCESS_CAPABILITY,
   ROAMING_DEVICES_CAPABILITY,
+  ROAMING_KEYS_CAPABILITY,
   EGRESS_NEVER_GRANTED_CAPABILITY,
   OWNER_CONTROL_CAPABILITY,
   OWNER_REPLACEMENT_CAPABILITY,

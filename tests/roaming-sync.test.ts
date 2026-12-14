@@ -230,6 +230,7 @@ for (const issuer of sides) {
           (extension.events as Json[]).map((e) => e.content),
           expected,
         );
+        assertEquals(ordinaryReply.body.device_unused_fallback_key_types, []);
         assertEquals(
           Object.hasOwn(e2ee, 'device_unused_fallback_key_types'),
           side === issuer,

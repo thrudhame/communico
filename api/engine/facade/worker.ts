@@ -26,6 +26,8 @@ function acceptsStream(hello: Hello, stream: Stream): boolean {
       return !!hello.roamingAccess;
     case 3:
       return !!hello.roamingDevices;
+    case 4:
+      return !!hello.roamingKeys;
     default:
       return true;
   }
