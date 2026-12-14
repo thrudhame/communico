@@ -2,9 +2,14 @@ import { assert } from '@std/assert';
 import { pathfinder } from '@pathfinder/pathfinder';
 import type { SessionIngress } from '#engine/client/session-ingress.ts';
 import { AuthLinkHealth, FacadeAuth } from '#engine/facade/auth.ts';
+import type { Journal } from '#engine/facade/journal.ts';
 import { RoamingCuts } from '#engine/facade/roaming.ts';
 import { ReplicaReadiness } from '#engine/facade/readiness.ts';
-import { openTenant } from '#engine/tenant/index.ts';
+import {
+  bindRoamingAuthority,
+  openTenant,
+  type Tenant,
+} from '#engine/tenant/index.ts';
 import type { AccessPublication } from '#engine/tenant/roaming-access.ts';
 import { limits, nodeId, server, withPair } from './roaming-pair.ts';
 import { createInboxPump } from './roaming-inbox-pump.ts';
@@ -13,6 +18,26 @@ export const password = 'roaming-fixture-password';
 export const sides = ['home', 'edge'] as const;
 export type Side = typeof sides[number];
 export const other = (side: Side): Side => side === 'home' ? 'edge' : 'home';
+
+export function bindDisconnectedRoaming(
+  tenant: Tenant,
+  journal: Journal,
+  cuts: RoamingCuts,
+) {
+  const readiness = new ReplicaReadiness({
+    canDeliver: () => false,
+    onDeliveryLoss: () => () => {},
+  });
+  bindRoamingAuthority(
+    tenant,
+    cuts.admission({
+      journal,
+      readiness,
+      status: () => 'disconnected',
+      wake: () => {},
+    }),
+  );
+}
 
 export async function listen(sessionIngress: SessionIngress) {
   const handle = await pathfinder({
@@ -268,10 +293,13 @@ async function compose(
         ...authority,
         async prepare() {
           const prepared = await authority.prepare();
+          if (!prepared) return undefined;
           return {
             ...prepared,
-            stage: async (...args) => hold(await prepared.stage(...args)),
-            seal: async (...args) => hold(await prepared.seal(...args)),
+            stage: async (...args) =>
+              hold(await prepared.stage?.(...args) ?? null),
+            seal: async (...args) =>
+              hold(await prepared.seal?.(...args) ?? null),
           };
         },
       },

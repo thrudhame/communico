@@ -197,7 +197,7 @@ function bind(
     }
     // Only the negotiated exact peer incarnation can publish room positions
     // at this ingress. The inbox and allocated pools have separate owners.
-    const replica = await roaming?.reuseDevice(conn, d.localpart, d.deviceId);
+    const replica = await roaming?.reuseDevice?.(conn, d.localpart, d.deviceId);
     if (!replica) await assertDeviceOwner(conn, d.localpart, d.deviceId);
     return { privateStreams: !replica };
   };
@@ -226,10 +226,10 @@ function bind(
     ingress: { check: authorize },
     roaming: {
       reuseDevice: (localpart: string, deviceId: string) =>
-        roaming?.reuseDevice(conn, localpart, deviceId),
-      stage: (localpart: string) => roaming?.stage(conn, localpart),
+        roaming?.reuseDevice?.(conn, localpart, deviceId),
+      stage: (localpart: string) => roaming?.stage?.(conn, localpart),
       seal: (localpart: string, digest: string) =>
-        roaming?.seal(conn, localpart, digest),
+        roaming?.seal?.(conn, localpart, digest),
     },
     domains: {
       match: (operation: Parameters<typeof matchDomainFact>[1]) =>
@@ -1580,7 +1580,7 @@ export async function openTenant(
       inbox,
     ));
     const roamingChanged = conn.writes > 0
-      ? await roaming?.reconcile(conn)
+      ? await roaming?.reconcile?.(conn)
       : undefined;
     const projectionRevision = projectionChanged
       ? await recordTenantProjection(conn)

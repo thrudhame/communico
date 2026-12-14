@@ -128,22 +128,22 @@ export type PreparedRoamingAccess = {
     device: DeviceIdentity,
     result: Omit<ClientReceipt, 'deviceId' | 'deviceIncarnation'>,
   ): Promise<void>;
-  reuseDevice(
+  reuseDevice?(
     conn: Conn,
     localpart: string,
     deviceId: string,
   ): Promise<string | null>;
-  stage(conn: Conn, localpart: string): Promise<AccessPublication | null>;
-  seal(
+  stage?(conn: Conn, localpart: string): Promise<AccessPublication | null>;
+  seal?(
     conn: Conn,
     localpart: string,
     digest: string,
   ): Promise<AccessPublication | null>;
-  reconcile(conn: Conn): Promise<readonly Stream[]>;
+  reconcile?(conn: Conn): Promise<readonly Stream[]>;
 };
 export type RoamingAccessAuthority = {
   inbox?: import('./roaming-inbox.ts').InboxAdmission;
-  prepare(): Promise<PreparedRoamingAccess>;
+  prepare(): Promise<PreparedRoamingAccess | undefined>;
   wake(streams: readonly Stream[]): void;
   requireTransactionCut?(device: DeviceIdentity): Promise<void>;
 };

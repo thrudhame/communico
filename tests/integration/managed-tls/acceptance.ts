@@ -113,7 +113,7 @@ async function matrixCall(
   route: string,
   request: { token: string; logout?: boolean } | { device: string },
 ) {
-  // Do not send the bearer through argv or the child diagnostic recorder.
+  // Credentials go through stdin; a login response can contain a bearer.
   const args = [
     '--disable',
     '--silent',
@@ -126,7 +126,7 @@ async function matrixCall(
     `logical.test:443:${role === 'home' ? '192.168.90.2' : '127.0.0.2'}`,
     ...trust('issued.pem'),
     '--write-out',
-    '\n%{http_code}',
+    '%{http_code}',
   ];
   let input: string;
   if ('token' in request) {
@@ -144,23 +144,29 @@ async function matrixCall(
       device_id: request.device,
     });
   }
-  args.push(`https://logical.test/_matrix/client/v3/${route}`);
-  const child = new Deno.Command('curl', {
-    args,
-    stdin: 'piped',
-    stdout: 'piped',
-    stderr: 'piped',
-  }).spawn();
-  const [output] = await Promise.all([
-    child.output(),
-    new Blob([input]).stream().pipeTo(child.stdin),
-  ]);
-  assertEquals(output.code, 0, `${role} ${route}: verified HTTPS`);
-  const text = new TextDecoder().decode(output.stdout);
-  return {
-    status: Number(text.slice(-3)),
-    body: JSON.parse(text.slice(0, -4)),
-  };
+  const bodyFile = await Deno.makeTempFile({ dir, prefix: 'matrix-body-' });
+  try {
+    const child = new DiagnosticCommand('curl', {
+      args: [
+        ...args,
+        '--output',
+        bodyFile,
+        `https://logical.test/_matrix/client/v3/${route}`,
+      ],
+      stdin: 'piped',
+    }).spawn();
+    const [output] = await Promise.all([
+      child.output(),
+      new Blob([input]).stream().pipeTo(child.stdin),
+    ]);
+    assertEquals(output.code, 0, `${role} ${route}: verified HTTPS`);
+    return {
+      status: Number(new TextDecoder().decode(output.stdout)),
+      body: JSON.parse(await Deno.readTextFile(bodyFile)),
+    };
+  } finally {
+    await Deno.remove(bodyFile);
+  }
 }
 
 async function proofSameLogin() {

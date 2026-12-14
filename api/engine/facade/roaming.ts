@@ -18,6 +18,7 @@ import {
   type AccessPublication,
   applyRoamingAccess,
   markRoamingAccess,
+  type PreparedRoamingAccess,
   type RoamingAccessAuthority,
 } from '#engine/tenant/roaming-access.ts';
 import {
@@ -649,14 +650,21 @@ export class RoamingCuts {
     pairing: string,
     onRetired?: () => never,
   ): Promise<Grant> {
-    const connection = this.node
-      ? null
-      : await this.pairings.connection(pairing);
-    if (connection?.state === 'revoked') onRetired?.();
-    const grant = this.node ? await this.pairings.active() : connection?.grant;
+    if (this.node) {
+      return this.boundGrant(pairing, await this.pairings.active());
+    }
+    const connection = await this.pairings.connection(pairing);
+    if (connection.state === 'revoked') onRetired?.();
+    return this.boundGrant(
+      pairing,
+      connection.state === 'paired' ? connection.grant : null,
+    );
+  }
+
+  private boundGrant(pairing: string, grant: Grant | null): Grant {
     const transcript = grant?.body.transcript.body;
     if (
-      !grant || !transcript || (!this.node && connection?.state !== 'paired') ||
+      !grant || !transcript ||
       transcript.context.id !== pairing ||
       transcript.context.server !== this.tenant.serverName ||
       (this.node &&
@@ -1040,17 +1048,36 @@ export class RoamingCuts {
         : undefined,
       prepare: async () => {
         const binding = links.binding?.();
-        const grant = await this.grant(access.pairing);
         const server = await this.store.server(),
           unchanged = signingFence(server);
+        const home = this.node
+          ? undefined
+          : await this.pairings.connection(access.pairing);
+        const awaitingSeal = home?.state === 'revoked' &&
+          home.restoreRetirementPending;
+        if (home?.state === 'revoked' && !awaitingSeal) return undefined;
+        const grant = this.boundGrant(
+          access.pairing,
+          home ? home.grant : await this.pairings.active(),
+        );
         const ctx = grant.body.transcript.body.context;
         const remote = this.node ? 'home' : ctx.node;
         const thisNode = this.node?.node ?? 'home';
         const selected = new Set<string>();
         await server.tx(async (conn) => {
+          unchanged();
           for (const localpart of access.selected) {
-            await this.checkServer(conn, grant, localpart);
-            selected.add(localpart);
+            if (!awaitingSeal) {
+              await this.checkServer(conn, grant, localpart);
+              selected.add(localpart);
+            } else if (
+              await accountExportSelected(conn, {
+                peer: ctx.node,
+                pairing: access.pairing,
+                server: ctx.server,
+                localpart,
+              })
+            ) selected.add(localpart);
           }
         });
         // The grant is prepared once, but a retry owns a fresh native attempt.
@@ -1091,6 +1118,14 @@ export class RoamingCuts {
           }
           return true;
         };
+        const accepts: PreparedRoamingAccess['accepts'] = async (conn, scope) =>
+          (!access.complete || links.status() !== 'fenced') &&
+          scope.pairing === access.pairing &&
+          scope.grantRevision === grant.body.revision &&
+          await activated(conn, scope.localpart);
+        // A revoked link cannot publish new authority. While the predecessor
+        // key is awaiting its restore seal, keep checking already-applied access.
+        if (awaitingSeal) return { accepts };
         const captureCut = this.capture.bind(this, server);
         const capture = async function captureActivated(
           conn: Conn,
@@ -1226,11 +1261,7 @@ export class RoamingCuts {
         });
         const localNode = this.node;
         return {
-          accepts: async (conn, scope) =>
-            (!access.complete || links.status() !== 'fenced') &&
-            scope.pairing === access.pairing &&
-            scope.grantRevision === grant.body.revision &&
-            await activated(conn, scope.localpart),
+          accepts,
           admitRoomEvent: async (conn, author, eventId) => {
             const { device } = author;
             if (
