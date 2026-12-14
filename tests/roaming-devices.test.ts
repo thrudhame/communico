@@ -11,7 +11,10 @@ import {
 import { deleteDevices, updateDeviceName } from '#engine/tenant/devices.ts';
 import { hashToken } from '#engine/tenant/auth.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
-import { publicDeviceKeys } from '#engine/tenant/device-operations.ts';
+import {
+  ownedDeviceGeneration,
+  publicDeviceKeys,
+} from '#engine/tenant/device-operations.ts';
 import {
   AccountSnapshots,
   exportSessionAuthority,
@@ -76,6 +79,23 @@ async function login(f: RoamingHttp, side: typeof sides[number], id: string) {
   assert(typeof result.body.access_token === 'string');
   return result.body.access_token;
 }
+
+Deno.test('public device generation requires the local node and incarnation', function publicDeviceGeneration() {
+  const identity = { node: 'home', incarnation: 'current' };
+  assertEquals(ownedDeviceGeneration({ ...identity }, identity, 42), 42);
+  assertEquals(
+    ownedDeviceGeneration({ ...identity, node: nodeId }, identity, 42),
+    undefined,
+  );
+  assertEquals(
+    ownedDeviceGeneration(
+      { ...identity, incarnation: 'previous' },
+      identity,
+      42,
+    ),
+    undefined,
+  );
+});
 
 Deno.test('roaming v3 stages wake only the changed stream once', async function scopedRoamingWake() {
   await withRoamingHttp(async function testScopedRoamingWake(f) {
@@ -1645,6 +1665,7 @@ for (const creator of sides) {
           .tx((conn) => publicDeviceKeys(conn, 'alice'));
         assert(keys !== null);
         assertEquals(keys.map((row) => JSON.parse(row.key_json)), [key]);
+        assertEquals(keys[0].generation !== undefined, side === creator);
       }
 
       await f.disconnect();
