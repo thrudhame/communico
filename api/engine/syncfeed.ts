@@ -3,6 +3,11 @@
 // published state, never the last event's own DAG state.
 import { theApp } from '#engine/app.ts';
 import { clientCompletion } from '#engine/client/completion.ts';
+import type { SessionIngress } from '#engine/client/session-ingress.ts';
+import {
+  type ClassicDelivery,
+  publishClassicSync,
+} from '#engine/client/sync-publication.ts';
 import { heldRoom, stateAtSeq } from '#engine/client/read.ts';
 import { admitState } from '#engine/client/state-admission.ts';
 import { StateDelivery } from '#engine/client/state-delivery.ts';
@@ -33,10 +38,6 @@ import {
 import { recoveryState } from '#engine/server/recovery.ts';
 import { syncStreamHeads } from '#engine/server/stream.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
-import {
-  acknowledgeClassicSync,
-  deliverClassicSync,
-} from '#engine/tenant/todevice.ts';
 import type { RoomRead } from '#engine/room/index.ts';
 import type { TenantRead } from '#engine/tenant/index.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
@@ -81,6 +82,7 @@ export interface SyncInputs {
   userId: string;
   deviceId: string | null;
   deviceGeneration?: number;
+  session?: string;
   signal?: AbortSignal;
   since: StreamToken | null;
   timeoutMs: number;
@@ -262,12 +264,13 @@ async function roomTimeline(
 }
 
 async function relevantChanged(
+  app: SessionIngress,
   i: SyncInputs,
   device: DeviceIdentity | null,
+  receipt: StreamToken | null,
 ): Promise<boolean> {
   if (i.since === null) return true;
   sweepTyping();
-  const app = theApp();
   if (
     await notificationChanged(app.server, i.userId, i.since.nSeq ?? 0)
   ) return true;
@@ -281,9 +284,11 @@ async function relevantChanged(
   if (lists.changed.length || lists.left.length) return true;
   if (
     device !== null &&
-    await app.tenant.tx(async (tx) =>
-      await tx.toDevice.pending(device) ||
-      (await tx.e2ee.status(device)).seq > i.since!.kSeq, {
+    await app.tenant.tx(async function privateStreamsChanged(tx) {
+      return (await tx.syncDevice(device)).privateStreams &&
+        (await tx.toDevice.pending(device, receipt) ||
+          (await tx.e2ee.status(device)).seq > i.since!.kSeq);
+    }, {
       readOnly: true,
       signal: i.signal,
     })
@@ -314,23 +319,26 @@ async function relevantChanged(
 }
 
 async function waitForRelevant(
+  app: SessionIngress,
   i: SyncInputs,
   device: DeviceIdentity | null,
+  receipt: StreamToken | null,
 ): Promise<void> {
   if (i.fullState || i.since === null || i.timeoutMs <= 0) return;
-  const app = theApp();
   await waitForSync(
     app,
     { timeoutMs: i.timeoutMs, signal: i.signal },
     async () => ({
-      relevant: await relevantChanged(i, device),
+      relevant: await relevantChanged(app, i, device, receipt),
       value: undefined,
     }),
   );
 }
 
-export async function syncFor(i: SyncInputs): Promise<Record<string, unknown>> {
-  const app = theApp();
+export async function syncFor(
+  i: SyncInputs,
+  app: SessionIngress = theApp(),
+): Promise<Record<string, unknown>> {
   const { domain, foreign } = await classicStreamDomain(
     app.server,
     i.since,
@@ -338,10 +346,11 @@ export async function syncFor(i: SyncInputs): Promise<Record<string, unknown>> {
       return localRestoreSealed(app.server);
     },
   );
+  const localpart = localpartOf(i.userId);
   const device = i.deviceId === null || i.deviceGeneration === undefined
     ? null
     : {
-      localpart: localpartOf(i.userId),
+      localpart,
       deviceId: i.deviceId,
       generation: i.deviceGeneration,
     };
@@ -349,11 +358,12 @@ export async function syncFor(i: SyncInputs): Promise<Record<string, unknown>> {
     app,
     device,
     i.signal,
-    'retry-retirement',
   );
-  const response = await assembleSync(i, domain, foreign);
-  await completion.retire();
-  return response;
+  return await assembleSync(i, app, domain, foreign, {
+    localpart,
+    device,
+    session: i.session,
+  }, completion.retireIn);
 }
 
 type ClassicSyncReset = 'epoch' | 'facade-gap' | null;
@@ -382,10 +392,13 @@ export async function classicDurableHeads(
 
 async function assembleSync(
   i: SyncInputs,
+  app: SessionIngress,
   domain: string,
   foreign: boolean,
+  identity: Parameters<typeof publishClassicSync>[1],
+  retire: Parameters<typeof publishClassicSync>[5],
 ): Promise<Record<string, unknown>> {
-  const app = theApp();
+  const { device } = identity;
   const epoch = (await recoveryState(app.server))?.epoch;
   const reset = foreign
     ? 'facade-gap'
@@ -395,11 +408,6 @@ async function assembleSync(
   // Resolve the entire delivery baseline BEFORE old inbox proofs or wait logic.
   // Equal numeric counters from another restore era never reestablish authority.
   if (reset !== null) i = { ...i, since: null, fullState: true };
-  const lp = localpartOf(i.userId);
-  const device: DeviceIdentity | null =
-    i.deviceId === null || i.deviceGeneration === undefined
-      ? null
-      : { localpart: lp, deviceId: i.deviceId, generation: i.deviceGeneration };
   // Legacy cuts remain original-home read baselines, not a reconstruction of
   // pre-domain deletion authority. Republish their retained inbox once under an
   // exact domain-bound receipt before accepting an acknowledgment.
@@ -413,16 +421,8 @@ async function assembleSync(
       ),
     };
   }
-  if (device !== null) {
-    // A repaired numeric baseline is not the exact receipt issued to a client.
-    // Never hash it into deletion authority, even if it equals an older receipt.
-    await acknowledgeClassicSync(
-      app.tenant,
-      device,
-      i.since === issuedSince ? issuedSince : null,
-      i.signal,
-    );
-  }
+  // A repaired read baseline is not the exact receipt issued to a client.
+  const receipt = i.since === issuedSince ? issuedSince : null;
   return await withPresenceSync(
     app.server,
     i.userId,
@@ -430,22 +430,24 @@ async function assembleSync(
     device ?? undefined,
     async function syncWithPresence() {
       sweepTyping();
-      await waitForRelevant(i, device);
+      await waitForRelevant(app, i, device, receipt);
       sweepTyping();
       return await assembleSyncView(i, domain, epoch, reset, {
         server: app.server,
         tenant: app.tenant,
         feed: publicationRead(app.server),
-        room: heldRoom,
+        room: (id) => heldRoom(id, app.store),
         capture: (fn) =>
           captureClassicSyncPresence(app.server, i.userId, fn, i.signal),
         typing: captureTyping,
         deliver: (now) =>
-          device === null ? emptySyncDelivery(now) : deliverClassicSync(
-            app.tenant,
-            device,
+          publishClassicSync(
+            app,
+            identity,
             now,
+            receipt,
             config().e2ee,
+            retire,
             i.signal,
           ),
         departure: (invite) =>
@@ -475,17 +477,9 @@ export type SyncView = {
   ): Promise<T>;
   local?: { head: number; changed(room: string, since: number): boolean };
   typing(rooms: string[]): ReturnType<typeof captureTyping>;
-  deliver(
-    now: StreamToken,
-  ):
-    | ReturnType<typeof deliverClassicSync>
-    | ReturnType<typeof emptySyncDelivery>;
+  deliver(now: StreamToken): ClassicDelivery | Promise<ClassicDelivery>;
   departure(invite: StoredInvite): Promise<Pdu | null>;
 };
-
-export function emptySyncDelivery(now: StreamToken) {
-  return { events: [], token: now, pools: { counts: {}, unused: [] } };
-}
 
 export async function assembleSyncView(
   i: SyncInputs,
@@ -582,8 +576,6 @@ export async function assembleSyncView(
     nSeq: snapshot.counters.get('notifications') ?? 0,
     ...(epoch === undefined ? {} : { epoch }),
   };
-  const delivery = await view.deliver(now);
-  const nextBatch = encodeStreamToken(delivery.token);
   const roomAccountData = accountSnapshot.rooms;
   const memberships = snapshot.memberships;
   const join: Record<string, unknown> = {},
@@ -717,7 +709,7 @@ export async function assembleSyncView(
     const result = await roomTimeline(
       room,
       i,
-      delivery.token,
+      now,
       left ? m.seq : now.eSeq,
       !left,
       reset,
@@ -772,8 +764,9 @@ export async function assembleSyncView(
       'sync',
     );
   const accountData = accountSnapshot.global;
+  const delivery = await view.deliver(now);
   return {
-    next_batch: nextBatch,
+    next_batch: encodeStreamToken(delivery.token),
     rooms: { join, invite, knock, leave },
     presence: {
       events: filterEvents(

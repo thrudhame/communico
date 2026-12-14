@@ -5,6 +5,7 @@ import { prepareFacadeLogRestore } from '#engine/backup/facade-archive.ts';
 import { bindReplacementArchive } from '#engine/backup/home-archive.ts';
 import { assertRestoreReport } from '#engine/backup/report.ts';
 import { restoreBackup } from '#engine/backup/restore.ts';
+import { publishClientSync } from '#engine/client/sync-publication.ts';
 import { loadedConfig } from '#engine/config.ts';
 import {
   AccountSnapshots,
@@ -37,9 +38,11 @@ import {
 import { startRestoreReplay } from '#engine/facade/restore-replay.ts';
 import { RoamingCuts } from '#engine/facade/roaming.ts';
 import { bindRole } from '#engine/facade/role.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 import { restoreArchiveRoot } from '#engine/store/restore-archive.ts';
 import { hashToken, revokeToken } from '#engine/tenant/auth.ts';
 import { openTenant } from '#engine/tenant/index.ts';
+import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { hashPassword, loginUser } from '#engine/tenant/users.ts';
 import { fixture } from './support/facade-device-link-fixture.ts';
 import { listen, password } from './support/roaming-http.ts';
@@ -168,12 +171,14 @@ Deno.test(
       await f.ej.receive('home', [applied]);
       assert(await oldEdge.apply(f.ej, forward, pairing));
 
+      const homeServer = await f.home.server();
+      const homeTenant = await openTenant(f.home, server, {
+        ingress: homeSessionIngress(homeServer, server),
+      });
       const homeHttp = await listen({
         store: f.home,
-        server: await f.home.server(),
-        tenant: await openTenant(f.home, server, {
-          ingress: homeSessionIngress(await f.home.server(), server),
-        }),
+        server: homeServer,
+        tenant: homeTenant,
       });
       listeners.push(homeHttp);
       const oldHttp = await listen({
@@ -286,7 +291,36 @@ Deno.test(
         200,
         'the facade seal alone has not yet retired the key at home',
       );
+      // Capture the authenticated identity before home learns about the seal.
+      const inFlight = {
+        localpart: 'alice',
+        device: await deviceIdentity(homeTenant, 'alice', 'EDGE'),
+        session: await hashToken(retired.accessToken),
+      };
       await f.hp.confirm(replacement.id, completed);
+      await t.step(
+        'in-flight sync publication honors the predecessor soft logout',
+        async () => {
+          const error = await assertRejects(
+            () =>
+              publishClientSync(
+                { tenant: homeTenant },
+                inFlight,
+                undefined,
+                function unexpectedPublication() {
+                  return Promise.reject(
+                    new Error('retired sync reached publication'),
+                  );
+                },
+              ),
+            MatrixError,
+          );
+          assertEquals(
+            [error.status, error.errcode, error.responseBody().soft_logout],
+            [401, 'M_UNKNOWN_TOKEN', true],
+          );
+        },
+      );
       await assertRestoreReport(edge);
       assertEquals(archive.digest, prepared.report.facadeLog?.archiveDigest);
       const oldBinding = prepared.report.facadeLog!.oldBinding;

@@ -1,9 +1,8 @@
 // Capture one authenticated client's causal obligations before selecting ANY
 // projected view. Transactions end before waits; only successful consumers retire.
 import type { Store } from '#engine/store/index.ts';
-import type { Tenant } from '#engine/tenant/index.ts';
+import type { Tenant, TenantTx } from '#engine/tenant/index.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
-import type { PendingCompletion } from '#engine/tenant/completion.ts';
 import { completionService } from '#engine/server/completion.ts';
 import type { CompletionCut } from '#engine/room/completion.ts';
 import { roomsFor } from '#engine/server/read.ts';
@@ -69,37 +68,36 @@ export async function clientCompletion(
   device: DeviceIdentity | null,
   signal?: AbortSignal,
   mode: 'required' | 'retry-retirement' = 'required',
-): Promise<{ retire(): Promise<void> }> {
+) {
   signal?.throwIfAborted();
   const captured = device === null
     ? []
     : await owner.tenant.tx((tx) => tx.completion.pending(device));
   await published(owner, captured, signal);
-  return {
-    retire: async () => {
-      signal?.throwIfAborted();
-      if (device !== null && captured.length) {
-        await retireClientCuts(owner, device, captured, signal, mode);
-      }
-    },
-  };
+  async function retireIn(tx: TenantTx) {
+    signal?.throwIfAborted();
+    if (device !== null) {
+      for (const target of captured) await tx.completion.retire(device, target);
+    }
+    signal?.throwIfAborted();
+  }
+  async function retire() {
+    signal?.throwIfAborted();
+    if (captured.length) {
+      await retireClientCuts(owner, retireIn, signal, mode);
+    }
+  }
+  return { retire, retireIn };
 }
 
 async function retireClientCuts(
   owner: Owner,
-  device: DeviceIdentity,
-  captured: readonly PendingCompletion[],
+  retire: (tx: TenantTx) => Promise<void>,
   signal: AbortSignal | undefined,
   mode: 'required' | 'retry-retirement',
 ) {
   try {
-    await owner.tenant.tx(async (tx) => {
-      signal?.throwIfAborted();
-      for (const target of captured) {
-        await tx.completion.retire(device, target);
-      }
-      signal?.throwIfAborted();
-    });
+    await owner.tenant.tx(retire, { signal });
   } catch (error) {
     if (mode === 'required' || !(error instanceof StoragePressureError)) {
       throw error;

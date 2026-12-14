@@ -6,7 +6,10 @@
 // refresh token → 401 M_UNKNOWN_TOKEN (refresh.yaml:89-101).
 import type { Conn } from '#engine/store/db.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { withAccountAuthClock } from '#engine/tenant/auth-clock.ts';
+import {
+  type AuthClockAttempt,
+  withAccountAuthClock,
+} from '#engine/tenant/auth-clock.ts';
 import type { Tenant, TenantTx } from '#engine/tenant/index.ts';
 import { deviceById } from '#engine/tenant/devices.ts';
 import {
@@ -372,18 +375,28 @@ export async function lookupToken(
     tenant.tx(async (tx) => {
       clock.settled = undefined;
       clock.required = false;
-      await tx.ingress.check({ kind: 'session', hash, refresh: false, clock });
-      const info = await tokenIdentity(
-        tx,
-        tenant.serverName,
-        await tx.tokens.byHash(hash) ?? await tx.tokens.roamingByHash(hash),
-      );
+      const info = await liveAccess(tx, tenant.serverName, hash, clock);
       if (info === null) return null;
       await tx.refresh.confirmAccess(hash, function requireAuthorityWrite() {
         clock.required = true;
       });
       return info;
     }, { session: { hash, refresh: false } })
+  );
+}
+
+/** Recheck the exact session without recording refresh first-use again. */
+export async function liveAccess(
+  tx: TenantTx,
+  serverName: string,
+  hash: string,
+  clock?: AuthClockAttempt,
+) {
+  await tx.ingress.check({ kind: 'session', hash, refresh: false, clock });
+  return await tokenIdentity(
+    tx,
+    serverName,
+    await tx.tokens.byHash(hash) ?? await tx.tokens.roamingByHash(hash),
   );
 }
 

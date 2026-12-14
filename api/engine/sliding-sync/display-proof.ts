@@ -20,17 +20,18 @@ const noProof: ProofFor = () => undefined;
 export async function captureDisplayProof(
   viewer: Viewer,
   joined: string[],
+  owner: Pick<ReturnType<typeof theApp>, 'store' | 'server'> = theApp(),
 ): Promise<ProofFor> {
   // Proof acquisition is an optimization, not a prerequisite for delivery.
   // The normal renderer still owns its reads and their error handling.
-  return await observeDisplayInputs(viewer, joined).catch(() => noProof);
+  return await observeDisplayInputs(viewer, joined, owner).catch(() => noProof);
 }
 
 async function observeDisplayInputs(
   viewer: Viewer,
   joined: string[],
+  { store, server }: Pick<ReturnType<typeof theApp>, 'store' | 'server'>,
 ): Promise<ProofFor> {
-  const { store, server } = theApp();
   if (!joined.length) return noProof;
   const serverCut = store.serverRevision();
   if (serverCut === undefined) return noProof;

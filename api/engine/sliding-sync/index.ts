@@ -19,9 +19,11 @@ import { captureTyping } from '#engine/typing.ts';
 import { waitForSync } from '#engine/sync-wait.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
+  localSlidingReceipt,
   requireSlidingDomain,
   slidingDomain,
 } from '#engine/client/positions.ts';
+import type { SessionIngress } from '#engine/client/session-ingress.ts';
 import type { Database } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { TenantRead } from '#engine/tenant/index.ts';
@@ -61,6 +63,7 @@ export type SlidingInput = {
   userId: string;
   deviceId: string | null;
   generation?: number;
+  session?: string;
   request: SlidingRequest;
   signal?: AbortSignal;
 };
@@ -88,22 +91,26 @@ export type LocalSlidingView = {
 export async function slidingSync(
   input: SlidingInput,
   local?: LocalSlidingView,
+  owner?: SessionIngress,
 ) {
-  const app = local === undefined ? theApp() : undefined;
+  const app = local === undefined ? owner ?? theApp() : undefined;
   const view = local ?? app!;
   const request = input.request, signal = input.signal;
   const toDevice = request.extensions.to_device;
   // Only the live inbox can validate or consume an inbox cursor.
+  const domain = local === undefined
+    ? await requireSlidingDomain(view.server, request.pos)
+    : slidingDomain(local.domain, false, request.pos);
   const liveInbox = local === undefined && toDevice?.enabled
-    ? toDevice
+    ? {
+      ...toDevice,
+      since: await localSlidingReceipt(
+        view.server,
+        request.pos,
+        toDevice.since,
+      ),
+    }
     : undefined;
-  function requireDomain(raw: string | null) {
-    return local === undefined
-      ? requireSlidingDomain(view.server, raw)
-      : slidingDomain(local.domain, false, raw);
-  }
-  const domain = await requireDomain(request.pos);
-  if (liveInbox) await requireDomain(liveInbox.since);
   if (input.deviceId === null) {
     throw new MatrixError(
       400,
@@ -125,12 +132,20 @@ export async function slidingSync(
     signal,
     async function runConnection() {
       const completion = app && await clientCompletion(app, device, signal);
-      const lease = local === undefined
+      const { lease, privateStreams } = local === undefined
         ? await view.tenant.tx(
-          (tx) => tx.slidingSync.begin(device, request.connId, request.pos),
+          async function beginLivePosition(tx) {
+            const scope = await tx.syncDevice(device);
+            const lease = await tx.slidingSync.begin(
+              device,
+              request.connId,
+              request.pos,
+            );
+            return { lease, ...scope };
+          },
           { signal },
         )
-        : await local.begin(device);
+        : { lease: await local.begin(device), privateStreams: false };
       const previous = lease.state as ConnectionState | null;
       async function deliver() {
         const captured = await waitForSync(
@@ -205,7 +220,7 @@ export async function slidingSync(
                   ),
                 )
                 : null,
-              inbox: liveInbox
+              inbox: liveInbox && privateStreams
                 ? await tx.toDevice.pendingSliding(
                   device,
                   lease.connection,
@@ -218,6 +233,7 @@ export async function slidingSync(
               snapshot: { ...server, ...tenant, userId: input.userId },
               since: previous?.eventCut,
               previousRooms: new Set(Object.keys(previous?.rooms ?? {})),
+              owner: app,
               read: read === undefined
                 ? undefined
                 : { ...read, tenant: view.tenant },
@@ -283,6 +299,7 @@ export async function slidingSync(
                 notifications,
                 read,
               },
+              app,
             );
             const receipts = new Map<string, ReceiptRow[]>();
             if (receiptRooms.size) {
@@ -371,7 +388,11 @@ export async function slidingSync(
               server: view.server,
               tenant: view.tenant,
               device,
-              readPools: app !== undefined,
+              keyPools: local !== undefined
+                ? 'archive'
+                : privateStreams
+                ? 'owned'
+                : 'peer',
               since: previous === null
                 ? null
                 : previous.e2ee?.deviceCut ?? previous.deviceBaseline,
@@ -408,17 +429,17 @@ export async function slidingSync(
           }
           return { ...captured.response, pos };
         }
-        const response = await publishSlidingResponse({
+        return await publishSlidingResponse({
           tenant: app!.tenant,
           domain,
           device,
+          session: input.session,
           lease,
           ...captured,
           toDevice: liveInbox,
+          retire: completion!.retireIn,
           signal,
         });
-        await completion!.retire();
-        return response;
       }
       return app === undefined ? await deliver() : await withPresenceSync(
         app.server,

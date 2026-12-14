@@ -28,6 +28,7 @@ import type {
   SessionAttempt,
 } from '#engine/tenant/ingress.ts';
 import {
+  assertDeviceOwner,
   ownsDeviceRow,
   recordLogoutBarrier,
   requireSessionAuthority,
@@ -127,6 +128,7 @@ type TenantTransactionOptions = {
   readOnly?: true;
   signal?: AbortSignal;
   session?: SessionAttempt;
+  mode?: 'immediate';
 };
 
 export type Tenant = {
@@ -185,6 +187,17 @@ function bind(
         ingress?.sessionRetirement,
       );
     }
+  };
+  const syncDevice = async (d: devices.DeviceIdentity) => {
+    const row = await devices.deviceById(conn, d.deviceId, d.localpart);
+    if (row?.generation !== d.generation) {
+      throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'device no longer exists');
+    }
+    // Only the negotiated exact peer incarnation can publish room positions
+    // at this ingress. Its inbox and private key pools retain their owner.
+    const replica = await roaming?.reuseDevice(conn, d.localpart, d.deviceId);
+    if (!replica) await assertDeviceOwner(conn, d.localpart, d.deviceId);
+    return { privateStreams: !replica };
   };
   const admittedDelay = async (id: string) => {
     const event = await delayedEvents.get(conn, id);
@@ -407,13 +420,15 @@ function bind(
         position: string | null,
         now = Date.now(),
       ) =>
-        slidingSync.beginPosition(
-          conn,
-          d,
-          name,
-          position,
-          config().slidingsync,
-          now,
+        syncDevice(d).then(() =>
+          slidingSync.beginPosition(
+            conn,
+            d,
+            name,
+            position,
+            config().slidingsync,
+            now,
+          )
         ),
       commit: (
         d: devices.DeviceIdentity,
@@ -422,17 +437,20 @@ function bind(
         now = Date.now(),
         domain?: string,
       ) =>
-        slidingSync.commitPosition(
-          conn,
-          d,
-          lease,
-          state,
-          config().slidingsync,
-          now,
-          domain,
+        syncDevice(d).then(() =>
+          slidingSync.commitPosition(
+            conn,
+            d,
+            lease,
+            state,
+            config().slidingsync,
+            now,
+            domain,
+          )
         ),
       prune: (now = Date.now()) => slidingSync.prunePositions(conn, now),
     },
+    syncDevice,
     toDevice: {
       send: (
         d: devices.DeviceIdentity,
@@ -509,7 +527,8 @@ function bind(
         limits: e2ee.KeyLimits,
         limit?: number,
       ) => todevice.deliverMessages(conn, d, token, limits, limit),
-      pending: (d: devices.DeviceIdentity) => todevice.pendingMessages(conn, d),
+      pending: (d: devices.DeviceIdentity, since?: StreamToken | null) =>
+        todevice.pendingMessages(conn, d, since),
       pendingSliding: (
         d: devices.DeviceIdentity,
         connection: string,

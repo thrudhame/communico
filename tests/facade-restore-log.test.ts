@@ -8322,6 +8322,7 @@ async function assertLocalSend(
           next_batch: next.pos,
           events: [],
         });
+        assertEquals(next.extensions.e2ee.device_unused_fallback_key_types, []);
         assertEquals(
           (await readRestoredSliding(base, roomId, bob, next.pos)).rooms,
           {},
@@ -8425,7 +8426,10 @@ async function readRestoredSliding(
         [roomId]: { timeline_limit: 10, required_state: [] },
       },
       ...(toDeviceSince === undefined ? {} : {
-        extensions: { to_device: { enabled: true, since: toDeviceSince } },
+        extensions: {
+          to_device: { enabled: true, since: toDeviceSince },
+          e2ee: { enabled: true },
+        },
       }),
     }),
   });
