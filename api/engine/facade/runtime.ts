@@ -714,6 +714,20 @@ export async function openFacadeRuntime(
     await drainResources([() => mediaCache.close(), () => store.close()]);
     throw error;
   }
+  async function applyAccountSnapshot(stream: Stream) {
+    const applied = await new AccountSnapshots(
+      store,
+      tenant!,
+      await pairings(),
+      await ownerControls(),
+    ).apply(journal, stream);
+    if (applied && liveRoaming?.pairing === stream.incarnation) {
+      await liveRoaming.refresh().catch((error) =>
+        inbox?.failed(error, stream)
+      );
+    }
+    return applied;
+  }
   if (caps.service('link-inbox')) {
     inbox = startInboxWorker({
       journal,
@@ -725,12 +739,7 @@ export async function openFacadeRuntime(
           : stream.stream === 'owner-control'
           ? await (await ownerControls()).apply(journal, stream)
           : settings.phase === 'f2' && stream.stream.startsWith('auth:')
-          ? await new AccountSnapshots(
-            store,
-            tenant!,
-            await pairings(),
-            await ownerControls(),
-          ).apply(journal, stream)
+          ? await applyAccountSnapshot(stream)
           : settings.phase === 'f2' && stream.stream.startsWith('domain:')
           ? await new DomainOperations(store, tenant!, await pairings(), node!)
             .apply(journal, stream)

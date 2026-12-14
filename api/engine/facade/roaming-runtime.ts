@@ -1,4 +1,5 @@
 import { bindRoamingAuthority, type Tenant } from '#engine/tenant/index.ts';
+import type { Database } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Journal } from './journal.ts';
 import type { Pairings } from './pairing.ts';
@@ -15,6 +16,29 @@ type Links = {
   peerReceiptHead?: Parameters<RoamingCuts['admission']>[0]['peerReceiptHead'];
 };
 
+/** A received auth record may still be waiting to apply on the Facade. */
+export async function selectAppliedAuthExports(
+  server: Database,
+  journal: Pick<Journal, 'acknowledgedAll'>,
+  peer: string,
+  pairing: string,
+  serverName: string,
+): Promise<string[]> {
+  const prefix = 'auth:@';
+  const suffix = ':' + serverName;
+  const rows = await server.query(
+    "SELECT scope FROM facade_exports WHERE peer=? AND incarnation=? AND scope LIKE 'auth:@%' ORDER BY scope",
+    [peer, pairing],
+  );
+  const streams = rows.map(({ scope }) => String(scope)).filter((scope) =>
+    scope.endsWith(suffix)
+  ).map((stream) => ({ source: 'home', incarnation: pairing, stream }));
+  const acknowledgments = await journal.acknowledgedAll(peer, streams);
+  return acknowledgments.filter(({ applied }) => applied.sequence > 0).map(
+    ({ stream }) => stream.slice(prefix.length, -suffix.length),
+  );
+}
+
 /** Production selection lives on the existing auth export/apply owners. A
  * facade snapshot is only eligible to reply once the signed home device
  * bootstrap has actually applied. */
@@ -24,6 +48,8 @@ export class RoamingRuntime {
   #base: RoamingCuts;
   #admissionCuts?: RoamingCuts;
   #selected: ReadonlySet<string> = new Set();
+  #refreshing = Promise.resolve();
+  #closed = false;
 
   constructor(
     private readonly store: Store,
@@ -46,6 +72,7 @@ export class RoamingRuntime {
   }
 
   close() {
+    this.#closed = true;
     this.hello(false);
     bindRoamingAuthority(this.tenant, undefined);
   }
@@ -77,18 +104,25 @@ export class RoamingRuntime {
         [this.pairing, grant.body.revision],
       )).map((row) => String(row.localpart));
     }
-    const server = await this.store.server();
-    return (await server.query(
-      "SELECT scope FROM facade_exports WHERE peer=? AND incarnation=? AND scope LIKE 'auth:@%' ORDER BY scope",
-      [this.peer, this.pairing],
-    )).map((row) => String(row.scope)).filter((scope) =>
-      scope.endsWith(':' + this.tenant.serverName)
-    ).map((scope) =>
-      scope.slice('auth:@'.length, -this.tenant.serverName.length - 1)
+    return await selectAppliedAuthExports(
+      await this.store.server(),
+      this.links.journal,
+      this.peer,
+      this.pairing,
+      this.tenant.serverName,
     );
   }
 
-  async refresh() {
+  refresh() {
+    // Auth application and publication can both ask for a fresh selection.
+    // An earlier snapshot must never overwrite one installed by a later read.
+    const refreshed = this.#refreshing.then(() => this.refreshSelection());
+    this.#refreshing = refreshed.then(() => {}, () => {});
+    return refreshed;
+  }
+
+  private async refreshSelection() {
+    if (this.#closed) return;
     const selected = new Set<string>();
     for (const localpart of await this.selection()) {
       if (
@@ -98,8 +132,8 @@ export class RoamingRuntime {
       }
     }
     if (
-      selected.size === this.#selected.size &&
-      [...selected].every((name) => this.#selected.has(name))
+      this.#closed || (selected.size === this.#selected.size &&
+        [...selected].every((name) => this.#selected.has(name)))
     ) return;
     this.#selected = selected;
     this.#admissionCuts = this.cuts(selected);

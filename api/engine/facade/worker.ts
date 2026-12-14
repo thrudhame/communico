@@ -436,6 +436,7 @@ export function startHomeLinkWorker(
   },
 ): {
   wake(streams?: readonly Stream[]): void;
+  wakeRoaming(): void;
   close(): Promise<void>;
   linkReady(): boolean;
 } {
@@ -618,6 +619,7 @@ export function startHomeLinkWorker(
   let closed: Promise<void> | undefined;
   return {
     wake,
+    wakeRoaming: requestRoamingPublication,
     linkReady: () => ready && !signal.aborted,
     close() {
       return closed ??= (async () => {
