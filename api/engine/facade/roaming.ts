@@ -47,6 +47,7 @@ import { createHash } from 'node:crypto';
 import { isStoragePressure } from '#engine/store/pressure.ts';
 import { publishAuthorityAtCommit } from './authority-publication.ts';
 import {
+  accountExportSelected,
   type DomainBinding,
   requireAccountExport,
   requireAccountSelection,
@@ -640,7 +641,7 @@ export class RoamingCuts {
     return grant;
   }
 
-  private async checkServer(conn: Conn, grant: Grant, localpart: string) {
+  private async checkServerGrant(conn: Conn, grant: Grant) {
     const { context } = grant.body.transcript.body;
     const [row] = await conn.query(
       'SELECT state,grant_json FROM facade_pairings WHERE id=? AND side=?',
@@ -649,6 +650,11 @@ export class RoamingCuts {
     if (row?.state !== 'paired' || row.grant_json !== canonicalJson(grant)) {
       mismatch('roaming grant changed');
     }
+    return context;
+  }
+
+  private async checkServer(conn: Conn, grant: Grant, localpart: string) {
+    const context = await this.checkServerGrant(conn, grant);
     if (!this.node) {
       await requireAccountExport(conn, {
         peer: context.node,
@@ -657,6 +663,16 @@ export class RoamingCuts {
         localpart,
       });
     }
+  }
+
+  private async canPublish(conn: Conn, grant: Grant, localpart: string) {
+    const context = await this.checkServerGrant(conn, grant);
+    return !!this.node || await accountExportSelected(conn, {
+      peer: context.node,
+      pairing: context.id,
+      server: context.server,
+      localpart,
+    });
   }
 
   private async checkTenant(conn: Conn, view: DomainBinding) {
@@ -1270,9 +1286,11 @@ export class RoamingCuts {
     const server = await this.store.server();
     const unchanged = signingFence(server);
     const remote = this.node ? 'home' : context.node;
-    const checkServer = this.checkServer.bind(this);
+    const canPublish = this.canPublish.bind(this);
     for (const localpart of this.access.selected) {
-      await server.tx((conn) => this.checkServer(conn, grant, localpart));
+      if (!await server.tx((conn) => canPublish(conn, grant, localpart))) {
+        continue;
+      }
       const work = await tenant.tx(async (conn) => {
         conn.admit(unchanged);
         const identity = await tenantAuthority(conn);
@@ -1333,7 +1351,7 @@ export class RoamingCuts {
           ),
         };
         const record = await server.tx(async function appendKeyIntent(conn) {
-          await checkServer(conn, grant, localpart);
+          if (!await canPublish(conn, grant, localpart)) return null;
           await requireDomainControl(conn, view);
           return await appendRecord(conn, remote, {
             ...keyStream(view),
@@ -1342,6 +1360,7 @@ export class RoamingCuts {
             payload: signed,
           });
         });
+        if (!record) break;
         if (wasAppended(record)) records.push(record);
         await repairPublishedRoamingPointer(function repairKeyPointer() {
           return tenant.execute(
@@ -1364,6 +1383,7 @@ export class RoamingCuts {
     const tenant = await this.store.tenant(this.tenant.serverName);
     const server = await this.store.server();
     const records: LinkRecord[] = [];
+    const deferred = new Set<string>();
     try {
       for (
         const version of this.access?.pairing === pairing
@@ -1382,8 +1402,11 @@ export class RoamingCuts {
             String(row.signed_json),
           );
           const view = signed.body;
+          if (deferred.has(view.localpart)) continue;
           const record = await server.tx(async (conn) => {
-            await this.checkServer(conn, grant, view.localpart);
+            if (!await this.canPublish(conn, grant, view.localpart)) {
+              return null;
+            }
             await requireDomainControl(conn, view);
             const record = await appendRecord(
               conn,
@@ -1404,6 +1427,11 @@ export class RoamingCuts {
             }
             return record;
           });
+          if (!record) {
+            // Keep this account's unpublished prefix intact for the next pass.
+            deferred.add(view.localpart);
+            continue;
+          }
           if (wasAppended(record)) records.push(record);
           await repairPublishedRoamingPointer(function repairCutPointer() {
             return tenant.execute(
@@ -1704,9 +1732,11 @@ export class RoamingCuts {
     const server = await this.store.server(), unchanged = signingFence(server);
     const tenant = await this.store.tenant(context.server);
     const remote = this.node ? 'home' : context.node;
-    const checkServer = this.checkServer.bind(this);
+    const canPublish = this.canPublish.bind(this);
     for (const localpart of this.access.selected) {
-      await server.tx((conn) => this.checkServer(conn, grant, localpart));
+      if (!await server.tx((conn) => canPublish(conn, grant, localpart))) {
+        continue;
+      }
       const scope = scopeKey({
         pairing: context.id,
         revision: grant.body.revision,
@@ -1759,7 +1789,7 @@ export class RoamingCuts {
           ),
         };
         const record = await server.tx(async function appendInboxFact(conn) {
-          await checkServer(conn, grant, localpart);
+          if (!await canPublish(conn, grant, localpart)) return null;
           await requireDomainControl(conn, view);
           return await appendRecord(conn, remote, {
             ...inboxStream(view),
@@ -1768,6 +1798,7 @@ export class RoamingCuts {
             payload,
           });
         });
+        if (!record) break;
         if (wasAppended(record)) records.push(record);
         await repairPublishedRoamingPointer(function repairInboxPointer() {
           return tenant.execute(

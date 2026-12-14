@@ -1,18 +1,21 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { canonicalJson } from '#engine/canonical.ts';
 import { createHash } from 'node:crypto';
+import { exportAccountAuth } from '#engine/facade/accounts.ts';
 import {
   EMPTY_CUT,
   LinkError,
   type LinkRecord,
   recordHash,
   ROAMING_INBOX_CAPABILITY,
+  roamingStream,
   streamOf,
 } from '#engine/facade/protocol.ts';
 import {
   ReplicaCutPending,
   ReplicaReadiness,
 } from '#engine/facade/readiness.ts';
+import { RoamingCuts } from '#engine/facade/roaming.ts';
 import { JournalReconciler } from '#engine/facade/worker.ts';
 import { issueToken, lookupToken } from '#engine/tenant/auth.ts';
 import { upsertDevice } from '#engine/tenant/devices.ts';
@@ -37,6 +40,57 @@ Deno.test('roaming peer negotiates a separate record family over an authenticate
 });
 
 const cutOfRecord = ({ sequence, hash }: LinkRecord) => ({ sequence, hash });
+
+Deno.test('a withdrawn v1 account retains its prefix without blocking an unrelated v2 cut', async function withdrawnAccountPublication() {
+  await withPair(async (f) => {
+    await f.selectAccount();
+    await exportAccountAuth(f.home, f.tenant, f.hp, f.pairing, 'bob', false);
+    const cuts = new RoamingCuts(f.home, f.tenant, f.hp, undefined, {
+      pairing: f.pairing,
+      selected: new Set(['bob']),
+    });
+    assertEquals(await cuts.pin(f.pairing, 'alice'), 1);
+    await upsertDevice(f.tenant, 'alice', 'first', 'First');
+    assertEquals(await cuts.pin(f.pairing, 'alice'), 2);
+    assertEquals(await cuts.pin(f.pairing, 'bob'), 1);
+    const home = await f.home.server();
+    const scope = `auth:@alice:${server}`;
+    const [selection] = await home.query(
+      'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+      [nodeId, f.pairing, scope],
+    );
+    assert(selection);
+    await home.execute(
+      'DELETE FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+      [nodeId, f.pairing, scope],
+    );
+    async function page(localpart: string, version: number) {
+      const stream = {
+        source: 'home',
+        incarnation: f.pairing,
+        stream: roamingStream(`@${localpart}:${server}`, f.revision, version),
+      };
+      return (await f.hj.page(nodeId, 'out', stream, 0, limits)).records;
+    }
+    await cuts.publish(f.pairing);
+    assertEquals((await page('bob', 2)).map((record) => record.sequence), [
+      1,
+    ]);
+    assertEquals(await page('alice', 1), []);
+
+    await home.execute(
+      'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?)',
+      [nodeId, f.pairing, scope, selection.source_cut],
+    );
+    await cuts.publish(f.pairing);
+    const restored = await page('alice', 1);
+    assertEquals(restored.map((record) => record.sequence), [1, 2]);
+    assertEquals(restored[1].previous, restored[0].hash);
+    assertEquals((await page('bob', 2)).map((record) => record.sequence), [
+      1,
+    ]);
+  });
+});
 
 Deno.test('inbox review: worker retains v5 facts for a v4 facade and still sends negotiated work', async () => {
   await withPair(async (f) => {
