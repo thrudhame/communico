@@ -206,6 +206,14 @@ export async function finishMediaWant(conn: Conn, id: string) {
   await conn.execute('DELETE FROM media_wants WHERE media_id = ?', [id]);
 }
 
+/** Use a caller-owned SQL column reference and bind the same pairing twice. */
+export function pairingMediaBackingSql(mediaIdColumn: string): string {
+  return `EXISTS (SELECT 1 FROM media_backing b
+    WHERE b.media_id = ${mediaIdColumn} AND b.pairing = ?)
+    OR EXISTS (SELECT 1 FROM media_export_confirmations c
+    WHERE c.media_id = ${mediaIdColumn} AND c.pairing = ?)`;
+}
+
 export async function mediaBacking(conn: Conn, id: string) {
   const [row] = await conn.query(
     'SELECT pairing, fingerprint FROM media_backing WHERE media_id = ?',

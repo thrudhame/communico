@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { basename, dirname, join } from '@std/path';
 import { createBackup } from '#engine/backup/bundle.ts';
+import { restoreBackup, verifyRestoreBundle } from '#engine/backup/restore.ts';
 import {
   prepareFacadeLogRestore,
   restoreArchivePaths,
@@ -277,7 +278,7 @@ import { signingUpload } from '#engine/e2ee-signing.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
 import { inspectSnapshot } from '#engine/store/inspect.ts';
 import { keyFor } from '#engine/store/layout.ts';
-import { openTenant } from '#engine/tenant/index.ts';
+import { openTenant, type Tenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import {
   deleteDevices,
@@ -343,6 +344,11 @@ async function withArchiveBindingFixture(
     retired: string;
     replacement: string;
   }) => Promise<void>,
+  beforeBackup?: (
+    tenant: Tenant,
+    pairing: string,
+    source: LoadedConfig,
+  ) => Promise<void>,
 ) {
   const root = await Deno.makeTempDir({ prefix: 'archive-binding-' });
   const base = loadedConfig();
@@ -403,7 +409,8 @@ async function withArchiveBindingFixture(
         node,
       );
       retired = await enrollArchiveFixture(hp, fp, slot);
-      await enrolledTenant(old, fp, self, slot);
+      const tenant = await enrolledTenant(old, fp, self, slot);
+      await beforeBackup?.(tenant, retired, source);
       await createBackup(old, bundle, source);
     } finally {
       await old.close();
@@ -438,6 +445,169 @@ async function withArchiveBindingFixture(
     await unlockFixtureArchiveRoots(root);
     await Deno.remove(root, { recursive: true });
   }
+}
+
+for (
+  const proof of [
+    'media_backing',
+    'media_export_confirmations',
+    'media_backing and prior-pairing confirmation',
+  ] as const
+) {
+  const name =
+    `restore log: backup and restore omit evicted media with ${proof}`;
+  Deno.test(name, async function restoreEvictedMedia(t) {
+    const id = 'evicted-original';
+    const priorPairingOriginal = 'prior-pairing-original';
+    const bytes = 'abc';
+    await withArchiveBindingFixture(async function restoreArchive(f) {
+      const verified = await verifyRestoreBundle(f.bundle, f.target);
+      assertEquals(verified.manifest.media, [{
+        tenant: f.target.config.server.name,
+        id: priorPairingOriginal,
+        path: 'media/' + priorPairingOriginal,
+      }]);
+      await assertRejects(
+        () => Deno.lstat(join(f.bundle, 'media', id)),
+        Deno.errors.NotFound,
+      );
+      await t.step('facade restore queues only unbacked media', async () => {
+        const { report } = await prepareFacadeLogRestore(f.bundle, f.target);
+        assert(Array.isArray(report.pendingWork));
+        assertEquals(
+          report.pendingWork.filter((entry) => entry.family === 'media').map((
+            entry,
+          ) => entry.id),
+          ['media:upload:' + priorPairingOriginal],
+        );
+      });
+      await t.step('home binds the verified archive', async () => {
+        assertEquals(
+          (await bindReplacementArchive(
+            f.bundle,
+            f.homeSettings,
+            f.home,
+            f.hp,
+            f.retired,
+            f.replacement,
+          )).digest,
+          verified.descriptor.sha256,
+        );
+      });
+      const offline = await restoreBackup(f.bundle, {}, {
+        ...f.target,
+        config: {
+          ...f.target.config,
+          store: {
+            ...f.target.config.store,
+            dir: f.target.config.store.dir + '-offline',
+          },
+          media: {
+            ...f.target.config.media,
+            root: f.target.config.media.root + '-offline',
+          },
+        },
+      });
+      assertEquals(
+        await Deno.readTextFile(join(offline.media, priorPairingOriginal)),
+        bytes,
+      );
+      await assertRejects(
+        () => Deno.lstat(join(offline.media, id)),
+        Deno.errors.NotFound,
+      );
+    }, async function seedMedia(tenant, pairing, source) {
+      const root = source.config.media.root;
+      await Deno.mkdir(root);
+      await Deno.writeTextFile(join(root, id), bytes);
+      await Deno.writeTextFile(join(root, priorPairingOriginal), bytes);
+      const digest = sha256(bytes);
+      await tenant.tx(async (tx) => {
+        await tx.users.insert('alice', 'Alice');
+        for (const mediaId of [id, priorPairingOriginal]) {
+          await tx.media.insert('alice', mediaId, 'uploaded', {
+            size_bytes: bytes.length,
+          });
+        }
+        await tx.media.recordExport(
+          priorPairingOriginal,
+          source.config.facade.nodeid,
+          digest,
+        );
+        assert(
+          await tx.media.confirmExport(
+            priorPairingOriginal,
+            'prior-pairing',
+            digest,
+          ),
+        );
+        if (proof !== 'media_export_confirmations') {
+          await tx.media.recordBacking(id, pairing, digest);
+        }
+        if (proof !== 'media_backing') {
+          await tx.media.recordExport(id, source.config.facade.nodeid, digest);
+          const confirmationPairing = proof === 'media_export_confirmations'
+            ? pairing
+            : 'prior-pairing';
+          assert(await tx.media.confirmExport(id, confirmationPairing, digest));
+        }
+      });
+      await Deno.remove(join(root, id));
+    });
+  });
+}
+
+Deno.test('restore log: backup refuses an evicted unbacked facade original', async function refuseEvictedOriginal() {
+  const id = 'unbacked-original';
+  await assertRejects(
+    () =>
+      withArchiveBindingFixture(
+        () => {
+          throw new Error('backup must fail before binding the archive');
+        },
+        async function seedUnbackedOriginal(tenant, _pairing, source) {
+          await Deno.mkdir(source.config.media.root);
+          await tenant.tx(async (tx) => {
+            await tx.users.insert('alice', 'Alice');
+            await tx.media.insert('alice', id, 'uploaded', { size_bytes: 3 });
+          });
+        },
+      ),
+    Deno.errors.NotFound,
+    id,
+  );
+});
+
+for (const proof of ['media_backing', 'media_export_confirmations'] as const) {
+  Deno.test(`restore log: backup refuses missing facade media with only prior-pairing ${proof}`, async function refusePriorPairingMedia() {
+    const id = 'prior-pairing-original';
+    let published = false;
+    try {
+      await withArchiveBindingFixture(async function checkUnexpectedBundle(f) {
+        published = true;
+        assertEquals((await readManifest(f.bundle)).media, []);
+        await prepareFacadeLogRestore(f.bundle, f.target);
+      }, async function seedPriorPairingMedia(tenant, _pairing, source) {
+        await Deno.mkdir(source.config.media.root);
+        const digest = sha256('abc');
+        await tenant.tx(async (tx) => {
+          await tx.users.insert('alice', 'Alice');
+          await tx.media.insert('alice', id, 'uploaded', { size_bytes: 3 });
+          await tx.media.recordExport(id, source.config.facade.nodeid, digest);
+          if (proof === 'media_backing') {
+            await tx.media.recordBacking(id, 'prior-pairing', digest);
+          } else {
+            assert(await tx.media.confirmExport(id, 'prior-pairing', digest));
+          }
+        });
+      });
+    } catch (error) {
+      if (published || !(error instanceof Deno.errors.NotFound)) throw error;
+      assert(error.message.includes(id), error.message);
+      return;
+    }
+    throw new Error('backup published without the replay payload');
+  });
 }
 
 async function afterManifestParse(bundle: string, run: () => Promise<void>) {

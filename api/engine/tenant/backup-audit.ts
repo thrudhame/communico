@@ -16,8 +16,13 @@ import {
 import type { Manifest } from '#engine/backup/manifest.ts';
 import { tenantProjectionSources } from '#engine/store/projection-sources.ts';
 import { completionCounterName } from './completion.ts';
+import { pairingMediaBackingSql } from './media.ts';
 
-export async function auditTenant(db: CapturedQuery, id: string) {
+export async function auditTenant(
+  db: CapturedQuery,
+  id: string,
+  activePairing: string | null = null,
+) {
   const rows = await db.query(
     'SELECT server_name,native_name,key_id,pubkey_b64,privkey_enc FROM tenant',
   );
@@ -153,8 +158,13 @@ export async function auditTenant(db: CapturedQuery, id: string) {
       }
     }
   }
+  const backing = activePairing === null
+    ? '0'
+    : pairingMediaBackingSql('m.media_id');
   const media = (await db.query(
-    "SELECT media_id,size_bytes FROM media WHERE state='uploaded' ORDER BY media_id",
+    `SELECT m.media_id,m.size_bytes,${backing} AS backed
+     FROM media m WHERE m.state='uploaded' ORDER BY m.media_id`,
+    activePairing === null ? [] : [activePairing, activePairing],
   )).map((m) => {
     if (
       typeof m.media_id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(m.media_id)
@@ -164,6 +174,7 @@ export async function auditTenant(db: CapturedQuery, id: string) {
       id: m.media_id,
       path: 'media/' + m.media_id,
       size: nonnegative(m.size_bytes, 'invalid local media size'),
+      backed: Number(m.backed) === 1,
     };
   });
   return { identity, heads, media };

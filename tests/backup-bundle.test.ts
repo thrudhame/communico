@@ -1,12 +1,14 @@
-import { assert, assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { join } from '@std/path';
 import { parse } from '@std/toml';
 import { closeApp, openApp } from '#engine/app.ts';
 import { loadConfig, loadedConfig, setConfigForTests } from '#engine/config.ts';
 import { openTenant } from '#engine/tenant/index.ts';
 import { createBackup } from '#engine/backup/bundle.ts';
+import { verifyBackupMediaInventory } from '#engine/backup/audit.ts';
 import { readManifest } from '#engine/backup/manifest.ts';
 import { openCipher } from '#engine/backup/encryption.ts';
+import { sha256 } from '#engine/facade/media-copy.ts';
 
 async function fixture() {
   const root = await Deno.makeTempDir({ prefix: 'bundle-' });
@@ -58,6 +60,7 @@ async function fixture() {
   return {
     root,
     app,
+    inactive,
     settings,
     close: async () => {
       await closeApp();
@@ -66,6 +69,57 @@ async function fixture() {
     },
   };
 }
+
+Deno.test('backup media inventory: backed payloads are optional, but present payloads must match', function verifyMediaInventory() {
+  const local = { tenant: 'local.test', id: 'local', path: 'media/local' };
+  const home = { tenant: 'local.test', id: 'home', path: 'media/home' };
+  const audit = [
+    { ...local, size: 3, backed: false },
+    { ...home, size: 5, backed: true },
+  ];
+  verifyBackupMediaInventory(audit, [local], new Map([[local.path, 3]]));
+  const sizes = new Map([[local.path, 3], [home.path, 5]]);
+  verifyBackupMediaInventory(audit, [home, local], sizes);
+
+  const message = 'restore uploaded media inventory mismatch';
+  assertThrows(
+    () => verifyBackupMediaInventory(audit, [home], sizes),
+    Error,
+    message,
+  );
+  assertThrows(
+    () =>
+      verifyBackupMediaInventory(
+        audit,
+        [local, { ...home, tenant: 'other.test' }],
+        sizes,
+      ),
+    Error,
+    message,
+  );
+  assertThrows(
+    () =>
+      verifyBackupMediaInventory(
+        audit,
+        [local, home],
+        new Map([[local.path, 3]]),
+      ),
+    Error,
+    message,
+  );
+  for (const item of audit) {
+    assertThrows(
+      () =>
+        verifyBackupMediaInventory(
+          audit,
+          [local, home],
+          new Map(sizes).set(item.path, item.size + 1),
+        ),
+      Error,
+      message,
+    );
+  }
+});
 
 Deno.test('backup bundle: exact running-store bundle includes immutable local media and portable deployment but no runtime/cache/environment secrets', async () => {
   const f = await fixture();
@@ -134,7 +188,11 @@ Deno.test('backup bundle: live-root overlap, symlink payloads and missing upload
     );
     await Deno.remove(join(f.root, 'media', 'uploaded'));
     const path = join(f.root, 'refused');
-    await assertRejects(() => createBackup(f.app.store, path, f.settings));
+    await assertRejects(
+      () => createBackup(f.app.store, path, f.settings),
+      Deno.errors.NotFound,
+      'uploaded',
+    );
     await assertRejects(() => Deno.lstat(path), Deno.errors.NotFound);
     await Deno.symlink(
       join(f.root, 'media', 'orphan'),
@@ -147,6 +205,28 @@ Deno.test('backup bundle: live-root overlap, symlink payloads and missing upload
       ),
       [],
     );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('backup bundle: a home store cannot omit missing media with a stray export confirmation', async function refuseMissingHomeMedia() {
+  const f = await fixture();
+  try {
+    const id = 'uploaded';
+    const digest = sha256('abc');
+    await f.inactive.tx(async (tx) => {
+      await tx.media.recordExport(id, 'edge', digest);
+      assert(await tx.media.confirmExport(id, 'stray-pairing', digest));
+    });
+    await Deno.remove(join(f.root, 'media', id));
+    const path = join(f.root, 'refused');
+    await assertRejects(
+      () => createBackup(f.app.store, path, f.settings),
+      Deno.errors.NotFound,
+      id,
+    );
+    await assertRejects(() => Deno.lstat(path), Deno.errors.NotFound);
   } finally {
     await f.close();
   }
