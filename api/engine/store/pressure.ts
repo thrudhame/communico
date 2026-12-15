@@ -8,9 +8,9 @@ export class StoragePressureError extends Error {
   }
 }
 
-/** Retry only after releasing any transaction or resources held by the caller. */
+/** Ordinary contention must unwind caller-held resources before retry. */
 export class StorageBusyError extends StoragePressureError {
-  constructor(readonly released: Promise<void>) {
+  constructor(readonly released: Promise<void>, readonly checkpoint = false) {
     super();
     this.name = 'StorageBusyError';
     this.message = 'Storage capacity is reserved by other work';

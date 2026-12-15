@@ -2057,22 +2057,26 @@ Deno.test('facade capacity: outstanding claims fence concurrent staging and chec
     assertEquals(order, [2, 3]);
     const checkpoint = await capacity.tryCheckpoint(path);
     assert(checkpoint);
+    const waitForRelease = capacity['waitForRelease'];
+    const waiting = Promise.withResolvers<string>();
+    capacity['waitForRelease'] = function observeWait(...args) {
+      waiting.resolve('waiting for checkpoint');
+      return waitForRelease.apply(capacity, args);
+    };
+    const fourth = new Admission().run(() =>
+      capacity.reserveStaging(media + '/fourth.part', 2 * MiB)
+    );
     try {
-      await assertRejects(
-        () =>
-          new Admission().run(() =>
-            capacity.reserveStaging(media + '/fourth.part', 2 * MiB)
-          ),
-        StorageBusyError,
+      assertEquals(
+        await Promise.race([fourth.then(() => 'admitted'), waiting.promise]),
+        'waiting for checkpoint',
       );
     } finally {
+      capacity['waitForRelease'] = waitForRelease;
       checkpoint.finish();
+      await fourth.then((lease) => lease.release(), () => {});
     }
-    const retry = await capacity.reserveStaging(
-      media + '/fourth.part',
-      2 * MiB,
-    );
-    retry.release();
+    await fourth;
     assertEquals((await capacity.status()).filesystems[1].reservedBytes, 0);
   } finally {
     await Deno.remove(root, { recursive: true });
