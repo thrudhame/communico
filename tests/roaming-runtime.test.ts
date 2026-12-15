@@ -3,6 +3,7 @@ import { closeApp, openApp } from '#engine/app.ts';
 import { setConfigForTests } from '#engine/config.ts';
 import { JournalClient } from '#engine/facade/client.ts';
 import { startHomeLinks } from '#engine/facade/home.ts';
+import type { InboxView } from '#engine/facade/inbox-receipts.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import { enrollLink } from '#engine/facade/link.ts';
 import { Pairings, type Signed } from '#engine/facade/pairing.ts';
@@ -14,9 +15,11 @@ import {
   type LinkRecord,
   object,
   roamingStream,
+  type Stream,
 } from '#engine/facade/protocol.ts';
 import { RoomReplicas } from '#engine/facade/replication.ts';
 import {
+  dispatchRoamingWake,
   RoamingRuntime,
   selectAppliedAuthExports,
   shouldBindRoamingAuthority,
@@ -48,6 +51,24 @@ import { facadeTls } from './support/facade-tls.ts';
 import { latch, watchdog } from './support/ordering.ts';
 import { listen, password } from './support/roaming-http.ts';
 import { nodeId, server, withPair } from './support/roaming-pair.ts';
+
+Deno.test('roaming wake dispatch publishes local facts before notifying other streams', function roamingWakeDispatch() {
+  const home = { source: 'home', incarnation: 'pairing' };
+  const user = `@alice:${server}`;
+  const inbox = { ...home, stream: roamingStream(user, 1, 5) };
+  const access = { ...home, stream: roamingStream(user, 1, 3) };
+  const inbound = { ...inbox, source: nodeId, incarnation: 'edge-inc' };
+  const auth = { ...home, stream: `auth:${user}` };
+  const calls: (string | readonly Stream[])[] = [];
+  const publish = () => calls.push('publish');
+  const notify = (streams: readonly Stream[]) => calls.push(streams);
+
+  dispatchRoamingWake([], publish, notify);
+  dispatchRoamingWake([inbox, access], publish, notify);
+  dispatchRoamingWake([inbound], publish, notify, 'home');
+  dispatchRoamingWake([auth, inbox, inbound, access], publish, notify, 'home');
+  assertEquals(calls, ['publish', [inbound], 'publish', [auth, inbound]]);
+});
 
 Deno.test('roaming authority binds on a compatible Facade hello with no accounts', function bindingOnEmptyHello() {
   const empty = new Set<string>();
@@ -102,12 +123,11 @@ Deno.test('home selection requires an applied ACK for a current auth export', as
   });
 });
 
-Deno.test('new account roams after the active facade applies its auth export', async function newAccountRoaming() {
-  const tls = await facadeTls();
-  const configFor = (side: 'home' | 'facade', url: string) => ({
+function liveRoamingConfig(dir: string, side: 'home' | 'facade', url: string) {
+  return {
     server: { name: server, role: side },
-    store: { dir: `${tls.dir}/${side}-store` },
-    media: { root: `${tls.dir}/${side}-media` },
+    store: { dir: `${dir}/${side}-store` },
+    media: { root: `${dir}/${side}-media` },
     federation: { enabled: false },
     facade: {
       phase: 'f2',
@@ -119,12 +139,16 @@ Deno.test('new account roams after the active facade applies its auth export', a
       pollseconds: 3600,
       reconnectmaxseconds: 3600,
       replicatecredentials: true,
-      linkcert: `${tls.dir}/${side}.crt`,
-      linkkey: `${tls.dir}/${side}.key`,
-      linkcacerts: [`${tls.dir}/ca.crt`],
+      linkcert: `${dir}/${side}.crt`,
+      linkkey: `${dir}/${side}.key`,
+      linkcacerts: [`${dir}/ca.crt`],
     },
     lanhttps: { bind: side === 'home' ? '192.168.90.2' : '' },
-  });
+  };
+}
+
+Deno.test('new account roams after the active facade applies its auth export', async function newAccountRoaming() {
+  const tls = await facadeTls();
   let edge: Awaited<ReturnType<typeof openFacadeRuntime>> | undefined;
   let transport: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
   let links: Awaited<ReturnType<typeof startHomeLinks>> | undefined;
@@ -148,10 +172,10 @@ Deno.test('new account roams after the active facade applies its auth export', a
       authorize: (pin, address) => edge!.authorize(pin, address),
       handle: (request, pin) => edge!.handle(request, pin),
     });
-    setConfigForTests(configFor('facade', transport.url));
+    setConfigForTests(liveRoamingConfig(tls.dir, 'facade', transport.url));
     edge = await openFacadeRuntime();
     await edge.initialize();
-    setConfigForTests(configFor('home', transport.url));
+    setConfigForTests(liveRoamingConfig(tls.dir, 'home', transport.url));
     const home = await openApp();
     homeOpened = true;
     const hp = new Pairings(
@@ -296,6 +320,184 @@ Deno.test('new account roams after the active facade applies its auth export', a
       setConfigForTests({});
       await tls.close();
     }
+  }
+});
+
+Deno.test('connected classic sync exchanges roaming inbox requests and releases at both ingresses', async function roamingSyncWakes() {
+  await using fixture = new AsyncDisposableStack();
+  const tls = await facadeTls();
+  fixture.defer(tls.close);
+  fixture.defer(() => setConfigForTests({}));
+  const transport = await startLinkTransport({
+    hostname: '127.0.0.1',
+    port: 0,
+    tls: tls.facade,
+    authorize: (pin, address) => edge.authorize(pin, address),
+    handle: (request, pin) => edge.handle(request, pin),
+  });
+  fixture.defer(transport.close);
+  setConfigForTests(liveRoamingConfig(tls.dir, 'facade', transport.url));
+  const edge = await openFacadeRuntime();
+  fixture.defer(edge.close);
+  await edge.initialize();
+  setConfigForTests(liveRoamingConfig(tls.dir, 'home', transport.url));
+  const home = await openApp();
+  fixture.defer(closeApp);
+  const hp = new Pairings(
+    home.server,
+    home.tenant.signer(),
+    home.tenant.publicB64,
+    tls.homePin,
+  );
+  const bundle = await hp.create({
+    node: nodeId,
+    url: transport.url,
+    facadePin: tls.facadePin,
+    expires: Date.now() + 60000,
+    required: [...LINK_CAPABILITIES],
+  });
+  const fp = await edge.pairings();
+  await fp.accept(bundle);
+  await enrollLink(hp, bundle.id, tls.home, bundle.secret);
+  const revision = (await fp.active()).body.revision;
+
+  const observations = new FacadeObservations();
+  const localpart = 'syncuser';
+  const subject = `@${localpart}:${server}`;
+  const stream = roamingStream(subject, revision, 5);
+  const releasePublished = latch();
+  const compatible = latch();
+  const domainReady = latch();
+  const complete = Journal.prototype.complete;
+  const ack = Journal.prototype.ack;
+  const hello = JournalClient.prototype.hello;
+  const push = JournalClient.prototype.push;
+  const publish = RoamingRuntime.prototype.publish;
+  let holdHello = false;
+  const hellos = new Set<ReturnType<typeof hello>>();
+  const publishing = new Set<Promise<boolean>>();
+  function inboxFact(record: LinkRecord) {
+    return (record.payload as Signed<InboxView>).body.fact;
+  }
+
+  // A later hello can recover a missing wake. Once the request starts its
+  // trip to the Facade, hold that recovery path until the release is exported.
+  JournalClient.prototype.hello = async function holdRecoveryHello(...args) {
+    if (holdHello) await releasePublished.wait;
+    const run = hello.apply(this, args).finally(() => hellos.delete(run));
+    hellos.add(run);
+    const result = await run;
+    if (result.roamingReady) compatible.release();
+    return result;
+  };
+  JournalClient.prototype.push = async function sendInboxRequest(...args) {
+    const [target, records] = args;
+    if (
+      !holdHello && target.source === 'home' && target.stream === stream &&
+      records.length > 0
+    ) {
+      holdHello = true;
+      // Drain publication already scheduled by earlier hello requests before
+      // the peer can apply this request and stage its release.
+      await Promise.allSettled(hellos);
+      while (publishing.size) await Promise.allSettled(publishing);
+    }
+    return await push.apply(this, args);
+  };
+  RoamingRuntime.prototype.publish = function observeInboxExport(changed) {
+    const run = publish.call(this, (streams) => {
+      if (streams.some((s) => s.source === nodeId && s.stream === stream)) {
+        releasePublished.release();
+      }
+      changed(streams);
+    }).finally(() => publishing.delete(run));
+    publishing.add(run);
+    return run;
+  };
+  Journal.prototype.ack = async function observeDomainReady(...args) {
+    const [peer, target] = args;
+    const result = await ack.apply(this, args);
+    if (
+      peer === nodeId && target.stream === `domain:${subject}` &&
+      result.applied.sequence > 0
+    ) domainReady.release();
+    return result;
+  };
+  Journal.prototype.complete = observeJournalCompletion(
+    complete,
+    (peer, record) => observations.accept({ kind: 'applied', peer, record }),
+    () => {},
+  );
+  fixture.defer(() => {
+    Journal.prototype.complete = complete;
+    Journal.prototype.ack = ack;
+    JournalClient.prototype.hello = hello;
+    JournalClient.prototype.push = push;
+    RoamingRuntime.prototype.publish = publish;
+  });
+  const links = await startHomeLinks(home);
+  fixture.defer(links.close);
+  fixture.defer(releasePublished.release);
+  await watchdog(compatible.wait, 'Home negotiates the account export format');
+  const { user_id: user, access_token: token } = await registerUser(
+    home.tenant,
+    { localpart, password, deviceId: 'HOME' },
+  );
+  assert(token);
+  const ready = roamingStream(user, revision, 6);
+  await watchdog(
+    Promise.all([
+      domainReady.wait,
+      ...['home', nodeId].map((source) =>
+        observations.applied(ready, (record) => record.source === source)
+      ),
+    ]),
+    'both ingresses apply roaming readiness and Facade applies account data',
+  );
+  const tenant = await edge.grantedTenant();
+  assert(tenant);
+  const homeHttp = await listen(home);
+  fixture.defer(homeHttp.close);
+  const edgeHttp = await listen({
+    tenant,
+    server: edge.server,
+    store: edge.store,
+  });
+  fixture.defer(edgeHttp.close);
+
+  const ingresses = [
+    { source: 'home', peer: nodeId, http: homeHttp },
+    { source: nodeId, peer: 'home', http: edgeHttp },
+  ];
+  for (const { source, peer, http } of ingresses) {
+    const after = observations.mark();
+    const { status, body } = await http.call('sync?timeout=0', token);
+    assertEquals(
+      status,
+      200,
+      `${source} classic sync: ${JSON.stringify(body)}`,
+    );
+    assert(typeof body.next_batch === 'string');
+    const request = inboxFact(
+      await watchdog(
+        observations.applied(
+          stream,
+          (record) =>
+            record.source === source && inboxFact(record).kind === 'request',
+          after,
+        ),
+        `${peer} applies ${source}'s inbox request`,
+      ),
+    );
+    assert(request.kind === 'request');
+    await watchdog(
+      observations.applied(stream, (record) => {
+        const fact = inboxFact(record);
+        return record.source === peer && fact.kind === 'release' &&
+          fact.id === request.id && fact.device === request.device;
+      }, after),
+      `${source} applies ${peer}'s matching inbox release`,
+    );
   }
 });
 

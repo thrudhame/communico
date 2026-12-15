@@ -56,7 +56,7 @@ import {
   ROAMING_CAPABILITY,
 } from './protocol.ts';
 import { RoamingCuts } from './roaming.ts';
-import { RoamingRuntime } from './roaming-runtime.ts';
+import { dispatchRoamingWake, RoamingRuntime } from './roaming-runtime.ts';
 import { OwnerControls } from './ownership.ts';
 import { bindRole } from './role.ts';
 import { loadLinkTls } from './transport.ts';
@@ -521,10 +521,16 @@ export async function openFacadeRuntime(
           journal,
           readiness,
           connected: () => authHealth.canDeliver(roamingPairing),
-          wake: (streams) => {
-            notices.changed(streams);
-            inbox?.wake(streams);
-          },
+          wake: (streams) =>
+            dispatchRoamingWake(
+              streams,
+              () => scheduleRoamingPublication(roamingPairing),
+              (pending) => {
+                notices.changed(pending);
+                inbox?.wake(pending);
+              },
+              identity.node,
+            ),
           schedulePublication: () => scheduleRoamingPublication(roamingPairing),
           peerReceiptHead: (stream, received) =>
             Promise.resolve(

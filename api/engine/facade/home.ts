@@ -56,7 +56,7 @@ import {
 } from './media-replay.ts';
 import { HomeMediaWants } from './media-wants.ts';
 import { RoamingCuts } from './roaming.ts';
-import { RoamingRuntime } from './roaming-runtime.ts';
+import { dispatchRoamingWake, RoamingRuntime } from './roaming-runtime.ts';
 import { canActivateRoaming, type Hello } from './client.ts';
 import { ReplicaReadiness } from './readiness.ts';
 import { AuthLinkHealth } from './auth.ts';
@@ -352,7 +352,13 @@ export async function startHomeLinks(
         journal,
         readiness: roamingReadiness,
         connected: () => roamingHealth.canDeliver(id),
-        wake: (streams) => workers.get(id)?.wake(streams),
+        wake: (streams) =>
+          dispatchRoamingWake(
+            streams,
+            () => workers.get(id)?.wakeRoaming(),
+            (pending) => workers.get(id)?.wake(pending),
+            'home',
+          ),
         peerReceiptHead: async (stream, received) =>
           (await client.pull(stream, received.sequence)).head,
       })

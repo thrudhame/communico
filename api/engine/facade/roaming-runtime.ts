@@ -4,7 +4,7 @@ import type { Store } from '#engine/store/index.ts';
 import type { Journal } from './journal.ts';
 import type { Pairings } from './pairing.ts';
 import type { NodeIdentity } from './identity.ts';
-import type { Stream } from './protocol.ts';
+import { isRoamingStream, type Stream } from './protocol.ts';
 import type { ReplicaReadiness } from './readiness.ts';
 import { RoamingCuts } from './roaming.ts';
 
@@ -16,6 +16,22 @@ type Links = {
   schedulePublication?(): void;
   peerReceiptHead?: Parameters<RoamingCuts['admission']>[0]['peerReceiptHead'];
 };
+
+/** Local roaming facts need a journal append before they can wake transport.
+ * Inbound receipt streams already address transport or the apply owner. */
+export function dispatchRoamingWake(
+  streams: readonly Stream[],
+  publish: () => void,
+  notify: (streams: readonly Stream[]) => void,
+  localSource?: string,
+): void {
+  const needsPublication = (stream: Stream) =>
+    (localSource === undefined || stream.source === localSource) &&
+    isRoamingStream(stream);
+  if (streams.some(needsPublication)) publish();
+  const pending = streams.filter((stream) => !needsPublication(stream));
+  if (pending.length) notify(pending);
+}
 
 export function shouldBindRoamingAuthority(
   compatibleFacade: boolean,
