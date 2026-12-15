@@ -12,22 +12,29 @@ import {
   LINK_SUPPORTED,
   LinkError,
   type LinkRecord,
+  object,
   roamingStream,
 } from '#engine/facade/protocol.ts';
+import { RoomReplicas } from '#engine/facade/replication.ts';
 import {
   RoamingRuntime,
   selectAppliedAuthExports,
+  shouldBindRoamingAuthority,
 } from '#engine/facade/roaming-runtime.ts';
 import { openFacadeRuntime } from '#engine/facade/runtime.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
 import { writeProtectedFile } from '#engine/facade/identity.ts';
+import { roomSchema } from '#engine/room/index.ts';
+import { serverSchema } from '#engine/server/schema.ts';
 import {
   b64encodeStd,
   exportPublicKeyRaw,
   generateSigningKeypair,
   signJson,
 } from '#engine/signing-primitives.js';
+import { openStore } from '#engine/store/index.ts';
 import type { Json } from '#engine/tenant/e2ee.ts';
+import { tenantSchema } from '#engine/tenant/index.ts';
 import type { DeviceCut } from '#engine/tenant/roaming-devices.ts';
 import type { SignatureOperation } from '#engine/tenant/signature-operations.ts';
 import { registerUser } from '#engine/tenant/users.ts';
@@ -41,6 +48,20 @@ import { facadeTls } from './support/facade-tls.ts';
 import { latch, watchdog } from './support/ordering.ts';
 import { listen, password } from './support/roaming-http.ts';
 import { nodeId, server, withPair } from './support/roaming-pair.ts';
+
+Deno.test('roaming authority binds on a compatible Facade hello with no accounts', function bindingOnEmptyHello() {
+  const empty = new Set<string>();
+  const alice = new Set(['alice']);
+  assertEquals(shouldBindRoamingAuthority(false, false, empty, empty), false);
+  assertEquals(shouldBindRoamingAuthority(true, false, empty, empty), true);
+  assertEquals(shouldBindRoamingAuthority(true, true, empty, empty), false);
+  assertEquals(shouldBindRoamingAuthority(true, true, empty, alice), true);
+  assertEquals(shouldBindRoamingAuthority(true, true, alice, empty), true);
+  assertEquals(
+    shouldBindRoamingAuthority(true, true, alice, new Set(['bob'])),
+    true,
+  );
+});
 
 Deno.test('home selection requires an applied ACK for a current auth export', async function appliedAuthSelection() {
   await withPair(async (f) => {
@@ -276,6 +297,250 @@ Deno.test('new account roams after the active facade applies its auth export', a
       await tls.close();
     }
   }
+});
+
+Deno.test('a new account sends a roaming room event on the active Facade link', async function newAccountRoomSend() {
+  await using fixture = new AsyncDisposableStack();
+  const tls = await facadeTls();
+  fixture.defer(tls.close);
+  const facadeConfig = `${tls.dir}/facade.toml`;
+  const socket = `${tls.dir}/facade.sock`;
+  const bundlefile = `${tls.dir}/bundle.json`;
+  const edgeStore = `${tls.dir}/facade-store`;
+  await Deno.writeTextFile(
+    facadeConfig,
+    `[server]\nname="${server}"\nrole="facade"\nport=0\n` +
+      `[store]\ndir="${edgeStore}"\n[admin]\nsocket="${socket}"\n` +
+      `[media]\nroot="${tls.dir}/facade-media"\n[federation]\nenabled=false\n` +
+      `[facade]\nphase="f2"\nnodeid="${nodeId}"\nurl="https://127.0.0.1:0"\nlinkport=0\n` +
+      `pairfile="${bundlefile}"\nlinkcert="${tls.dir}/facade.crt"\n` +
+      `linkkey="${tls.dir}/facade.key"\nlinkcacerts=["${tls.dir}/ca.crt"]\n` +
+      `notify="poll"\npollseconds=2\nreconnectmaxseconds=2\n`,
+  );
+  const edge = await facadeProcess(
+    facadeConfig,
+    'facade: link/local admin ready',
+  );
+  fixture.defer(edge.dispose);
+  const url = `https://127.0.0.1:${await edge.port('link')}`;
+  const homeConfig = {
+    server: { name: server },
+    store: { dir: `${tls.dir}/home-store` },
+    media: { root: `${tls.dir}/home-media` },
+    federation: { enabled: false },
+    facade: {
+      phase: 'f2' as const,
+      nodes: [nodeId],
+      url,
+      pairfile: bundlefile,
+      notify: 'poll' as const,
+      pollseconds: 2,
+      reconnectmaxseconds: 2,
+      linkcert: `${tls.dir}/home.crt`,
+      linkkey: `${tls.dir}/home.key`,
+      linkcacerts: [`${tls.dir}/ca.crt`],
+    },
+    lanhttps: { bind: '192.168.90.2' },
+  };
+  setConfigForTests(homeConfig);
+  fixture.defer(() => setConfigForTests({}));
+  const home = await openApp();
+  fixture.defer(closeApp);
+  const homeHttp = await listen(home);
+  fixture.defer(homeHttp.close);
+  const pairings = new Pairings(
+    home.server,
+    home.tenant.signer(),
+    home.tenant.publicB64,
+    tls.homePin,
+  );
+  const bundle = await pairings.create({
+    node: nodeId,
+    url,
+    facadePin: tls.facadePin,
+    expires: Date.now() + 60000,
+    required: [...LINK_CAPABILITIES],
+  });
+  await writeProtectedFile(bundlefile, JSON.stringify(bundle));
+  assertEquals(
+    (await adminCall(socket, 'facade/initialize')).status,
+    200,
+  );
+
+  const hello = latch();
+  const originalHello = JournalClient.prototype.hello;
+  JournalClient.prototype.hello = async function observeCompatibleHello(
+    ...args
+  ) {
+    const result = await originalHello.apply(this, args);
+    if (result.roamingReady) hello.release();
+    return result;
+  };
+  fixture.defer(() => {
+    JournalClient.prototype.hello = originalHello;
+  });
+  const homeObservations = new FacadeObservations();
+  const missingProof = Promise.withResolvers<LinkError>();
+  const errors: LinkError[] = [];
+  const originalApply = RoomReplicas.prototype.apply;
+  RoomReplicas.prototype.apply = async function observeRoomApply(...args) {
+    const [journal, stream] = args;
+    const record = await journal.next(nodeId, stream);
+    try {
+      const applied = await originalApply.apply(this, args);
+      if (applied && record) {
+        homeObservations.accept({ kind: 'applied', peer: nodeId, record });
+      }
+      return applied;
+    } catch (error) {
+      if (
+        error instanceof LinkError &&
+        error.message === 'room admission evidence missing'
+      ) {
+        errors.push(error);
+        missingProof.resolve(error);
+      }
+      throw error;
+    }
+  };
+  fixture.defer(() => {
+    RoomReplicas.prototype.apply = originalApply;
+  });
+  const links = await startHomeLinks(home);
+  fixture.defer(links.close);
+  await watchdog(hello.wait, 'compatible hello on the empty pair');
+  // A lost enrollment response can replay completion on the same binding.
+  // The already mounted client listener must keep the same roaming owner.
+  await enrollLink(pairings, bundle.id, tls.home);
+  const homeDb = await home.store.tenant(server);
+  assertEquals(await homeDb.query('SELECT localpart FROM users'), []);
+  const { user_id: user, access_token: homeToken } = await registerUser(
+    home.tenant,
+    { localpart: 'newuser', password, deviceId: 'HOME' },
+  );
+  assert(homeToken);
+  const { grant } = await pairings.connection(bundle.id);
+  assert(grant);
+  const ready = roamingStream(user, grant.body.revision, 6);
+  await watchdog(edge.observations.applied(ready), 'Facade applies v6');
+  const created = await homeHttp.call('createRoom', homeToken, {});
+  assertEquals(created.status, 200, JSON.stringify(created.body));
+  const roomId = created.body.room_id;
+  assert(typeof roomId === 'string');
+  const scope = `room:${roomId}`;
+  await watchdog(edge.observations.applied(scope), 'Facade applies room');
+
+  const port = await edge.port('client');
+  async function edgeCall(
+    path: string,
+    method: string,
+    body: unknown,
+    token?: string,
+  ) {
+    const response = await fetch(
+      `http://127.0.0.1:${port}/_matrix/client/v3/${path}`,
+      {
+        method,
+        headers: {
+          'content-type': 'application/json',
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10000),
+      },
+    );
+    return { status: response.status, body: await response.json() };
+  }
+  const login = await edgeCall('login', 'POST', {
+    type: 'm.login.password',
+    identifier: { type: 'm.id.user', user },
+    password,
+    device_id: 'EDGE',
+    refresh_token: true,
+  });
+  assertEquals(login.status, 200, JSON.stringify(login.body));
+  const edgeToken = login.body.access_token;
+  assert(typeof edgeToken === 'string');
+  const content = { algorithm: 'm.megolm.v1.aes-sha2', ciphertext: 'probe' };
+  const room = encodeURIComponent(roomId);
+  const sent = await edgeCall(
+    `rooms/${room}/send/m.room.encrypted/first`,
+    'PUT',
+    content,
+    edgeToken,
+  );
+  assertEquals(sent.status, 200, JSON.stringify(sent.body));
+  const eventId = sent.body.event_id;
+  assert(typeof eventId === 'string');
+  const applied = await watchdog(
+    Promise.race([
+      homeObservations.applied(scope, (record) => {
+        const manifest = object(object(record.payload).manifest);
+        return record.source === nodeId &&
+          (manifest.steps as { eventId: string }[]).some((step) =>
+            step.eventId === eventId
+          );
+      }),
+      missingProof.promise,
+    ]),
+    'Home applies the reverse room suffix',
+  );
+  const delivered = await homeHttp.call(
+    `rooms/${room}/event/${encodeURIComponent(eventId)}`,
+    homeToken,
+  );
+  await links.close();
+  await edge.stop();
+  const store = await openStore({
+    dir: edgeStore,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  }, {
+    schemas: { server: serverSchema, tenant: tenantSchema, room: roomSchema },
+  });
+  fixture.defer(() => store.close());
+  const edgeDb = await store.tenant(server);
+  const proofs = await edgeDb.query(
+    'SELECT proof_json FROM roaming_room_admissions WHERE pairing=? AND grant_revision=? AND event_id=?',
+    [bundle.id, grant.body.revision, eventId],
+  );
+  const receipts = await edgeDb.query(
+    'SELECT status FROM roaming_client_receipts WHERE pairing=? AND grant_revision=? AND event_id=?',
+    [bundle.id, grant.body.revision, eventId],
+  );
+  assertEquals({
+    applied: applied instanceof LinkError
+      ? [applied.status, applied.code, applied.message]
+      : true,
+    missingProofErrors: errors.length,
+    homeStatus: delivered.status,
+    admissions: proofs.length,
+    receipts: receipts.map(({ status }) => status),
+  }, {
+    applied: true,
+    missingProofErrors: 0,
+    homeStatus: 200,
+    admissions: 1,
+    receipts: ['accepted'],
+  });
+  assert(!(applied instanceof LinkError));
+  assertEquals(
+    object(object(applied.payload).admissions)[eventId],
+    JSON.parse(String(proofs[0].proof_json)),
+  );
+  assertEquals(delivered.body.content, content);
+  const timeline = await homeHttp.call(
+    `rooms/${room}/messages?dir=b`,
+    homeToken,
+  );
+  assertEquals(timeline.status, 200);
+  assert(
+    (timeline.body.chunk as { event_id: string }[]).some((event) =>
+      event.event_id === eventId
+    ),
+  );
 });
 
 Deno.test('home cross-signs a materialized facade roaming device through a public overlay', async function roamingSignatureOverlay() {

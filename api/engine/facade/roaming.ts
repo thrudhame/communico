@@ -1094,7 +1094,11 @@ export class RoamingCuts {
           return state;
         }
         const activated = async (conn: Conn, localpart: string) => {
-          if (!selected.has(localpart)) return false;
+          // The live Facade may enter this transaction before its runtime
+          // refresh sees a newly applied selection. The durable cut decides.
+          if (!(this.node && access.complete) && !selected.has(localpart)) {
+            return false;
+          }
           // Only activated accounts with a durable applied peer bootstrap take
           // part. Loss of transport alone does not erase that cut.
           const [peer] = await conn.query(

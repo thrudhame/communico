@@ -32,7 +32,11 @@ import {
 import { createRoom } from '#engine/room/create.ts';
 import { finalizeBuilt } from '#engine/room/build.ts';
 import { openRoom } from '#engine/room/index.ts';
-import { exportRoomReplica, RoomReplicas } from '#engine/facade/replication.ts';
+import {
+  exportRoomReplica,
+  RoomReplicas,
+  verifyReverseRoomAdmissions,
+} from '#engine/facade/replication.ts';
 import {
   exportReplicaRoom,
   importReplicaRoom,
@@ -354,6 +358,64 @@ async function sharedRoom(f: RoamingHttp) {
     keys,
   };
 }
+
+Deno.test('a proof-required event cannot advance its reverse room export', async function reverseRoomAdmissionRequired() {
+  setRoomHooks({ project, register: registerRoom, enroll: () => {} });
+  await withRoamingHttp(async (f) => {
+    const room = await sharedRoom(f);
+    const { edge, pair } = f;
+    const grant = await pair.fp.active();
+    const db = await edge.store.tenant(room.self);
+    const prior = await exportRoomReplica(
+      edge.store,
+      room.edge,
+      room.self,
+      'home',
+      pair.pairing,
+    );
+    assert(prior);
+    const cut = (await pair.fj.heads('home', 'out', prior)).received;
+    const event = await sendLocal(room.edge, {
+      type: 'm.room.message',
+      sender: room.user,
+      content: { msgtype: 'm.text', body: 'missing durable admission' },
+    }, edge.tenant.signer());
+    const manifest = await exportReplicaRoom(room.edge, room.self);
+    assert(manifest.events.some((pdu) => pdu.event_id === event.eventId));
+
+    for (
+      const operation of [
+        () =>
+          db.tx((conn) => verifyReverseRoomAdmissions(conn, grant, manifest)),
+        () =>
+          exportRoomReplica(
+            edge.store,
+            room.edge,
+            room.self,
+            'home',
+            pair.pairing,
+          ),
+      ]
+    ) {
+      const error = await assertRejects(
+        operation,
+        LinkError,
+        'room admission evidence missing',
+      );
+      assertEquals([error.status, error.code], [503, 'LINK_UNAVAILABLE']);
+    }
+    assertEquals((await pair.fj.heads('home', 'out', prior)).received, cut);
+    assertEquals(
+      await (await edge.store.server()).query(
+        'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+        ['home', pair.pairing, prior.stream],
+      ),
+      [{
+        source_cut: (prior.payload as { manifest: ReplicaRoom }).manifest.cut,
+      }],
+    );
+  }, true);
+});
 
 for (const source of sides) {
   Deno.test(`roaming receipt-only cuts from ${source} do not publish authority`, async function receiptOnlyAuthority() {

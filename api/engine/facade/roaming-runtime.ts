@@ -13,8 +13,19 @@ type Links = {
   readiness: ReplicaReadiness;
   connected(): boolean;
   wake(streams: readonly Stream[]): void;
+  schedulePublication?(): void;
   peerReceiptHead?: Parameters<RoamingCuts['admission']>[0]['peerReceiptHead'];
 };
+
+export function shouldBindRoamingAuthority(
+  compatibleFacade: boolean,
+  bound: boolean,
+  current: ReadonlySet<string>,
+  selected: ReadonlySet<string>,
+): boolean {
+  return (compatibleFacade && !bound) || current.size !== selected.size ||
+    [...selected].some((localpart) => !current.has(localpart));
+}
 
 /** A received auth record may still be waiting to apply on the Facade. */
 export async function selectAppliedAuthExports(
@@ -68,6 +79,7 @@ export class RoamingRuntime {
     this.#compatible = compatible;
     this.#binding.abort();
     this.#binding = new AbortController();
+    if (compatible && this.node) this.updateAdmission(this.#selected);
     this.links.readiness.bindingChanged();
   }
 
@@ -131,9 +143,22 @@ export class RoamingRuntime {
         selected.add(localpart);
       }
     }
+    if (this.#closed) return;
+    const added = [...selected].some((localpart) =>
+      !this.#selected.has(localpart)
+    );
+    this.updateAdmission(selected);
+    if (added && this.#compatible === true) this.links.schedulePublication?.();
+  }
+
+  private updateAdmission(selected: ReadonlySet<string>) {
     if (
-      this.#closed || (selected.size === this.#selected.size &&
-        [...selected].every((name) => this.#selected.has(name)))
+      !shouldBindRoamingAuthority(
+        !!this.node && this.#compatible === true,
+        this.#admissionCuts !== undefined,
+        this.#selected,
+        selected,
+      )
     ) return;
     this.#selected = selected;
     this.#admissionCuts = this.cuts(selected);
@@ -162,7 +187,10 @@ export class RoamingRuntime {
       this.pairing,
       this.links.wake,
     );
-    if (applied) this.links.readiness.applied(this.pairing, stream.stream);
+    if (applied) {
+      await this.refresh();
+      this.links.readiness.applied(this.pairing, stream.stream);
+    }
     return applied;
   }
 
