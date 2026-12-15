@@ -1,5 +1,9 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
-import { restoreTransactionId } from '#engine/facade/local-view.ts';
+import { formatPosition, formatStreamToken } from '#engine/client/tokens.ts';
+import {
+  localRoomStateReads,
+  restoreTransactionId,
+} from '#engine/facade/local-view.ts';
 import {
   allowLocalRestoreEntries,
   appendLocalRoomEvent,
@@ -13,7 +17,18 @@ import {
   writeArchivePrefix,
 } from '#engine/facade/restore-log.ts';
 import type { Pdu } from '#engine/pdu.ts';
+import { buildInTx, roomCreateId } from '#engine/room/build.ts';
+import { createRoom } from '#engine/room/create.ts';
+import { formatCursor, openRoom, roomSchema } from '#engine/room/index.ts';
+import { foldLocalRoom } from '#engine/room/local-cut.ts';
+import { invite, join } from '#engine/room/membership.ts';
+import { project } from '#engine/server/project.ts';
+import { publicationRead } from '#engine/server/read.ts';
+import { serverSchema } from '#engine/server/schema.ts';
+import { eventStreamMax } from '#engine/server/stream.ts';
 import { openStore } from '#engine/store/index.ts';
+import { openTenant } from '#engine/tenant/index.ts';
+import { tenantSchema } from '#engine/tenant/schema.ts';
 
 Deno.test('restore transaction IDs have a log-bound namespace', function restoreTransactionNamespace() {
   assertEquals(
@@ -24,6 +39,171 @@ Deno.test('restore transaction IDs have a log-bound namespace', function restore
     /^restore-log-two-[0-9a-f-]{36}$/.test(restoreTransactionId('log-two')),
     true,
   );
+});
+
+Deno.test('local restore state readers share the captured cut and ordinary visibility', async function localStateReaders() {
+  const dir = await Deno.makeTempDir({ prefix: 'facade-local-state-' });
+  const store = await openStore({
+    dir,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  }, {
+    schemas: { room: roomSchema, server: serverSchema, tenant: tenantSchema },
+  });
+  try {
+    const self = 'local-state.test';
+    const alice = '@alice:' + self;
+    const bob = '@bob:' + self;
+    const carol = '@carol:' + self;
+    const tenant = await openTenant(store, self, { create: true });
+    const signer = tenant.signer();
+    const { roomId } = await createRoom(store, {
+      creator: alice,
+      preset: 'private_chat',
+      name: 'Archived room',
+    }, signer);
+    const room = await openRoom(store, roomId);
+    await invite(room, alice, bob, signer);
+    const joined = await join(room, bob, signer, {
+      displayname: 'Archived Bob',
+    });
+    await project(store, roomId);
+    const server = await store.server();
+    const archived = {
+      head: await eventStreamMax(server),
+      domain: crypto.randomUUID(),
+    };
+    const event = await room.tx(async function buildOverlayMessage(tx) {
+      const stay = (await tx.segments.openStay())!.id;
+      const createId = (await roomCreateId(tx, stay))!;
+      const pdu = await buildInTx(tx, roomId, {
+        type: 'm.room.message',
+        sender: bob,
+        content: { msgtype: 'm.text', body: 'Committed during restore' },
+      }, signer);
+      return { id: pdu.event_id!, pdu, createId, stay, ordinal: 2 };
+    });
+    const overlay = await foldLocalRoom(room, [event]);
+    const head = archived.head + event.ordinal;
+    const [publication] = overlay.publications;
+    const local = { ...publication, room: roomId, seq: head };
+    const feed = publicationRead(server);
+    const joinPoint = await feed.byEvent(roomId, joined.eventId);
+    assert(joinPoint);
+    let selectedSeq: number | undefined;
+    const domain = crypto.randomUUID();
+    const readers = localRoomStateReads(function capturedRoom() {
+      return Promise.resolve({
+        room: overlay.room,
+        tenant,
+        server,
+        head,
+        domain,
+        feed: {
+          ...feed,
+          atSeq(id, seq) {
+            selectedSeq = seq;
+            return id === roomId && seq >= head
+              ? Promise.resolve(local)
+              : feed.atSeq(id, seq);
+          },
+          byEvent(id, eventId) {
+            return id === roomId && eventId === event.id
+              ? Promise.resolve(local)
+              : feed.byEvent(id, eventId);
+          },
+        },
+      });
+    }, archived);
+    const since = function since(at: number, id: string) {
+      return formatStreamToken(
+        at,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        undefined,
+        undefined,
+        id,
+      );
+    };
+    const bobProfile = async function bobProfile(at: string) {
+      const { chunk } = await readers.readMembers(
+        roomId,
+        alice,
+        new URLSearchParams({
+          at,
+          membership: 'join',
+          not_membership: 'leave',
+        }),
+      );
+      return chunk.find(({ state_key }) => state_key === bob)?.content;
+    };
+    assertEquals(
+      await bobProfile(since(joinPoint.seq - 1, archived.domain)),
+      undefined,
+    );
+    assertEquals(selectedSeq, joinPoint.seq - 1);
+    const expectedProfile = { membership: 'join', displayname: 'Archived Bob' };
+    assertEquals(
+      await bobProfile(since(archived.head, archived.domain)),
+      expectedProfile,
+    );
+    assertEquals(selectedSeq, archived.head);
+    assertEquals(await bobProfile(since(head - 1, domain)), expectedProfile);
+    assertEquals(selectedSeq, head - 1);
+    const cursor = await overlay.room.tx((tx) =>
+      tx.segments.positionOf(event.id)
+    );
+    assert(cursor);
+    assertEquals(
+      await bobProfile(formatPosition(domain, formatCursor(cursor))),
+      expectedProfile,
+    );
+    assertEquals(selectedSeq, head - 1);
+    for (
+      const at of [
+        since(head, domain),
+        since(0, crypto.randomUUID()),
+        since(head, archived.domain),
+      ]
+    ) {
+      assertEquals(await bobProfile(at), expectedProfile);
+      assertEquals(selectedSeq, head);
+    }
+    await assertRejects(
+      () => bobProfile(since(head + 1, domain)),
+      Error,
+      'unknown local state token',
+    );
+    assertEquals((await readers.readJoinedMembers(roomId, alice)).joined[bob], {
+      display_name: 'Archived Bob',
+      avatar_url: null,
+    });
+    const state = await readers.readRoomState(roomId, alice);
+    assertEquals(
+      state.find(({ state_key }) => state_key === bob)?.event_id,
+      joined.eventId,
+    );
+    assertEquals(state.find(({ type }) => type === 'm.room.name')?.content, {
+      name: 'Archived room',
+    });
+    for (
+      const read of [
+        () => readers.readMembers(roomId, carol, new URLSearchParams()),
+        () => readers.readJoinedMembers(roomId, carol),
+        () => readers.readRoomState(roomId, carol),
+      ]
+    ) await assertRejects(read, Error, 'not a member of');
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
 });
 
 Deno.test('local restore log retains the archive, gates the durable append and preserves the local suffix', async function appendLocalSuffix() {

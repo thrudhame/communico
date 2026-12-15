@@ -381,11 +381,16 @@ Deno.test(
       });
       listeners.push(edgeHttp);
 
-      await t.step('issuer access soft-logs out', () =>
-        softLogout(
-          edgeHttp.call('account/whoami', retired.accessToken),
-          'replacement issuer',
-        ));
+      await t.step(
+        'issuer access soft-logs out on whoami and room members',
+        async function retiredIssuerReads() {
+          for (
+            const route of ['account/whoami', 'rooms/!archived:test/members']
+          ) {
+            await softLogout(edgeHttp.call(route, retired.accessToken), route);
+          }
+        },
+      );
       await t.step('issuer refresh soft-logs out', () =>
         softLogout(
           edgeHttp.call('refresh', undefined, { refresh_token: oldRefresh }),
