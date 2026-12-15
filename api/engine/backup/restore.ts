@@ -16,7 +16,7 @@ import { rebaseRestoredDeviceStreams } from '#engine/tenant/changes.ts';
 import { invalidateRestoredDeviceCaches } from '#engine/server/remote-devices.ts';
 import { beginRecovery } from '#engine/server/recovery.ts';
 import { fenceRestoredFallbackReceipts } from '#engine/facade/journal.ts';
-import { auditSnapshot } from './audit.ts';
+import { auditSnapshot, verifyBackupMediaInventory } from './audit.ts';
 import {
   assertCompatible,
   describePayload,
@@ -120,16 +120,8 @@ export async function restoreBackup(
           if (
             JSON.stringify(audit.tenants) !== JSON.stringify(manifest.tenants)
           ) throw new Error('restore signing identity does not match manifest');
-          const expectedMedia = new Set(
-            manifest.media.map((m) => JSON.stringify([m.tenant, m.id, m.path])),
-          );
-          if (
-            audit.media.length !== expectedMedia.size ||
-            audit.media.some((m) =>
-              !expectedMedia.has(JSON.stringify([m.tenant, m.id, m.path])) ||
-              manifest.payloads.find((p) => p.path === m.path)?.size !== m.size
-            )
-          ) throw new Error('restore uploaded media inventory mismatch');
+          const sizes = new Map(manifest.payloads.map((p) => [p.path, p.size]));
+          verifyBackupMediaInventory(audit.media, manifest.media, sizes);
           verifiedArchivePayloads(manifest, audit.archive);
           const sanitation = [];
           for (

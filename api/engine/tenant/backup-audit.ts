@@ -154,7 +154,11 @@ export async function auditTenant(db: CapturedQuery, id: string) {
     }
   }
   const media = (await db.query(
-    "SELECT media_id,size_bytes FROM media WHERE state='uploaded' ORDER BY media_id",
+    `SELECT m.media_id,m.size_bytes,
+       EXISTS (SELECT 1 FROM media_backing b WHERE b.media_id = m.media_id)
+       OR EXISTS (SELECT 1 FROM media_export_confirmations c
+         WHERE c.media_id = m.media_id) AS backed
+     FROM media m WHERE m.state='uploaded' ORDER BY m.media_id`,
   )).map((m) => {
     if (
       typeof m.media_id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(m.media_id)
@@ -164,6 +168,7 @@ export async function auditTenant(db: CapturedQuery, id: string) {
       id: m.media_id,
       path: 'media/' + m.media_id,
       size: nonnegative(m.size_bytes, 'invalid local media size'),
+      backed: Number(m.backed) === 1,
     };
   });
   return { identity, heads, media };

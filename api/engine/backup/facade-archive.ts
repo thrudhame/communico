@@ -25,7 +25,7 @@ import {
   roamingInboxRestoreInventory,
   roamingKeyRestoreInventory,
 } from '#engine/tenant/restore-work.ts';
-import { auditSnapshot } from './audit.ts';
+import { auditSnapshot, verifyBackupMediaInventory } from './audit.ts';
 import type { Manifest } from './manifest.ts';
 import { type RestoreReport, writeRestoreReport } from './report.ts';
 import {
@@ -298,17 +298,8 @@ export async function auditFacadeArchive(
   if (JSON.stringify(audit.tenants) !== JSON.stringify(manifest.tenants)) {
     throw new Error('restore signing identity does not match manifest');
   }
-  const byMedia = new Set(
-    manifest.media.map((m) => JSON.stringify([m.tenant, m.id, m.path])),
-  );
   const sizes = new Map(manifest.payloads.map((p) => [p.path, p.size]));
-  if (
-    audit.media.length !== byMedia.size ||
-    audit.media.some((m) =>
-      !byMedia.has(JSON.stringify([m.tenant, m.id, m.path])) ||
-      sizes.get(m.path) !== m.size
-    )
-  ) throw new Error('restore uploaded media inventory mismatch');
+  verifyBackupMediaInventory(audit.media, manifest.media, sizes);
   verifiedArchivePayloads(manifest, audit.archive);
   const inherited = await verifyInheritedArchiveFiles(
     unpack,

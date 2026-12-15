@@ -310,6 +310,7 @@ Deno.test('backup audit: captured-only identity, streams and uploaded media incl
       id: 'cut-media',
       path: 'media/cut-media',
       size: 3,
+      backed: false,
     }]);
     assert(
       result.databases.some((db) => db.id === f.room && db.heads.changes > 0),

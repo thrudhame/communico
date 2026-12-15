@@ -47,7 +47,14 @@ export async function inventoryArchivePrefix(
       for (
         const fact of await snapshot.read(
           file,
-          (db) => archivedTenantFacts(db, file.id!, context.node, incarnation),
+          (db) =>
+            archivedTenantFacts(
+              db,
+              file.id!,
+              context.node,
+              incarnation,
+              context.id,
+            ),
         )
       ) {
         result.push(archiveInput(archive, 'store/' + file.path, fact));

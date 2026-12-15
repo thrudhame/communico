@@ -53,12 +53,14 @@ import {
 
 /** Read source-owned operations, never copied target projections or pools. A
  * media reservation is the native accepted pending row, bound to the issuing
- * node by the original MXC namespace. Completed bytes require export intent. */
+ * node by the original MXC namespace. Completed bytes require export intent
+ * still unconfirmed by the archived pairing. */
 export async function archivedTenantFacts(
   db: CapturedQuery,
   tenant: string,
   source: string,
   incarnation: string,
+  pairing: string,
 ): Promise<ArchiveFact[]> {
   const facts: ArchiveFact[] = await archivedCredentialFacts(
     db,
@@ -127,9 +129,14 @@ export async function archivedTenantFacts(
     });
   }
   for await (
-    const row of scan(db, 'media_exports', 'media_id,sha256', 'issuer=?', [
-      source,
-    ])
+    const row of scan(
+      db,
+      'media_exports',
+      'media_id,sha256',
+      `issuer=? AND NOT EXISTS (SELECT 1 FROM media_export_confirmations c
+        WHERE c.media_id = media_exports.media_id AND c.pairing = ?)`,
+      [source, pairing],
+    )
   ) {
     const id = String(row.media_id);
     facts.push({

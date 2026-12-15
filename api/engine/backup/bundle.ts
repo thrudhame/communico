@@ -99,7 +99,12 @@ export async function createBackup(
       const existing = copiedMedia.get(item.path);
       if (existing === undefined) {
         await rootDirectory(mediaRoot);
-        await copyPrivate(join(mediaRoot, item.id), target);
+        try {
+          await copyPrivate(join(mediaRoot, item.id), target);
+        } catch (error) {
+          if (item.backed && error instanceof Deno.errors.NotFound) continue;
+          throw error;
+        }
         if ((await Deno.stat(target)).size !== item.size) {
           throw new Error('backup local media size mismatch');
         }
