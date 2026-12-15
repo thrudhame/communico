@@ -153,6 +153,13 @@ const STALE_SCRATCH_SAMPLE = Symbol('stale scratch sample');
 /** Unlike a durable claim, this syscall can settle without any caller hold. */
 class ScratchBusyError extends StorageBusyError {}
 
+export function mayWaitForStorage(
+  guarded: boolean,
+  error: unknown,
+): error is StorageBusyError {
+  return error instanceof StorageBusyError && (!guarded || error.checkpoint);
+}
+
 function missing(error: unknown): boolean {
   return error instanceof Error && 'code' in error && error.code === 'ENOENT';
 }
@@ -927,30 +934,33 @@ export class Capacity {
       return await attempt();
     } catch (error) {
       signal?.throwIfAborted();
-      if (guarded || !(error instanceof StorageBusyError)) throw error;
+      if (!mayWaitForStorage(guarded, error)) throw error;
       release = error.released;
     }
-    // Only requests that actually encountered pressure enter the FIFO. A
-    // request that fits can proceed even if another device or a larger request
-    // is waiting for room. Retry only after the blocking capacity changes.
-    const ready = Promise.withResolvers<void>();
-    this.fifo.add(ready.resolve);
-    if (this.fifo.size === 1) ready.resolve();
+    // A guarded claim may wait for the checkpoint, but an ordinary FIFO
+    // predecessor can still need caller-held resources after it finishes.
+    const ready = guarded ? undefined : Promise.withResolvers<void>();
+    if (ready) {
+      this.fifo.add(ready.resolve);
+      if (this.fifo.size === 1) ready.resolve();
+    }
     try {
-      await abortable(signal, () => ready.promise);
+      if (ready) await abortable(signal, () => ready.promise);
       for (;;) {
         await this.waitForRelease(release, signal);
         try {
           return await attempt();
         } catch (error) {
-          if (!(error instanceof StorageBusyError)) throw error;
+          if (!mayWaitForStorage(guarded, error)) throw error;
           release = error.released;
         }
       }
     } finally {
-      const head = this.fifo.values().next().value === ready.resolve;
-      this.fifo.delete(ready.resolve);
-      if (head) this.fifo.values().next().value?.();
+      if (ready) {
+        const head = this.fifo.values().next().value === ready.resolve;
+        this.fifo.delete(ready.resolve);
+        if (head) this.fifo.values().next().value?.();
+      }
     }
   }
 
@@ -1013,8 +1023,9 @@ export class Capacity {
       signal?.throwIfAborted();
       await this.initialize();
       this.requireSettledAllocation();
-      const busy = () => new StorageBusyError(this.released.promise);
-      if (this.checkpointActive) throw busy();
+      const busy = (checkpoint = false) =>
+        new StorageBusyError(this.released.promise, checkpoint);
+      if (this.checkpointActive) throw busy(true);
       if (
         [
           footprint.bytes,
@@ -1057,10 +1068,8 @@ export class Capacity {
         space: Space,
       ): void => {
         signal?.throwIfAborted();
-        if (
-          this.checkpointActive ||
-          (mode === 'checkpoint-probe' && this.claims.size !== 0)
-        ) throw busy();
+        if (this.checkpointActive) throw busy(true);
+        if (mode === 'checkpoint-probe' && this.claims.size !== 0) throw busy();
         const device = String(space.device);
         this.requireSettledAllocation(device);
         const scratch = this.activeScratch(device);
@@ -1107,7 +1116,7 @@ export class Capacity {
       let inodes = footprint.inodes - inodesLeft;
       let physical = needs - space.freeBytes;
       let software = needs - budgetLeft;
-      if (this.checkpointActive) throw busy();
+      if (this.checkpointActive) throw busy(true);
       let local = this.claimsByDevice.get(device);
       if (physical > 0 || software > 0 || inodes > 0) {
         if (mode === 'startup-probe') throw new StoragePressureError();
@@ -1147,7 +1156,7 @@ export class Capacity {
         local = this.claimsByDevice.get(device);
         budgetLeft = budgetRemaining();
         inodesLeft = space.freeInodes ?? Infinity;
-        if (this.checkpointActive) throw busy();
+        if (this.checkpointActive) throw busy(true);
         if (
           needs > Math.min(space.freeBytes, budgetLeft) ||
           footprint.inodes > inodesLeft
@@ -1167,10 +1176,13 @@ export class Capacity {
             ? this.reserved + this.scratchReserved().bytes
             : local?.bytes ?? 0),
       );
+      if (this.checkpointActive) throw busy(true);
       if (
-        this.checkpointActive || needs > available ||
+        needs > available ||
         footprint.inodes > inodesLeft - (local?.inodes ?? 0)
-      ) throw busy();
+      ) {
+        throw busy();
+      }
       const paths = new Set([path, dirname(path)]);
       if (footprint.native) {
         paths.add(path + '-log');

@@ -1077,11 +1077,7 @@ export class Db {
                     new TypeError('backup destination is the source database'),
                   );
                 }
-                // Retention defers only source checkpoints, not transactions
-                // or other databases' checkpoints. Export occupies no pool
-                // slot and releases each grant before claiming the next, so
-                // it can wait for capacity unless an outer scope holds storage.
-                return exporting = storageScope(() =>
+                return exporting = withStorageHold(() =>
                   exportSnapshot(
                     this.ffi,
                     handle!,

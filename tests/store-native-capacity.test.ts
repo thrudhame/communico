@@ -1,4 +1,8 @@
-import { Capacity, type CapacityProbe } from '#engine/store/capacity.ts';
+import {
+  Capacity,
+  type CapacityProbe,
+  mayWaitForStorage,
+} from '#engine/store/capacity.ts';
 import { Db } from '#engine/store/db.ts';
 import { StoreError, Turso } from '#engine/store/ffi.ts';
 import { withStorageHold } from '#engine/store/holds.ts';
@@ -45,6 +49,19 @@ const space = {
   freeInodes: 1024,
   blockSize: 4096,
 };
+
+Deno.test('guarded storage can wait only for active checkpoint contention', function storageWaitPolicy() {
+  const released = Promise.resolve();
+  const ordinary = new StorageBusyError(released);
+  const checkpoint = new StorageBusyError(released, true);
+  assertEquals(ordinary.checkpoint, false);
+  assertEquals(mayWaitForStorage(false, ordinary), true);
+  assertEquals(mayWaitForStorage(false, checkpoint), true);
+  assertEquals(mayWaitForStorage(true, ordinary), false);
+  assertEquals(mayWaitForStorage(true, checkpoint), true);
+  assertEquals(mayWaitForStorage(false, new StoragePressureError()), false);
+  assertEquals(mayWaitForStorage(true, new Error()), false);
+});
 
 Deno.test('native reservation growth doubles work without counting undo', function growOnlyWork() {
   const grant = {
@@ -297,13 +314,63 @@ Deno.test('guarded snapshot export checkpoints when the enlarged estimate exceed
   }, () => available);
 });
 
+for (const outerHold of [false, true]) {
+  const context = outerHold ? ' under an outer storage hold' : '';
+  Deno.test(`snapshot export refuses a stalled reservation${context}`, async function exportDuringReservation() {
+    let available = space;
+    await fixture(async (db, _ffi, capacity) => {
+      const target = `${dirname(db.path)}/snapshot`;
+      await Deno.mkdir(target);
+      const output = `${target}/data.db`;
+      const snapshot = await db.readSnapshot();
+      try {
+        available = { ...space, freeBytes: MiB };
+        const upload = await capacity.reserve(`${dirname(db.path)}/upload`, {
+          bytes: MiB - space.blockSize,
+          inodes: 1,
+          metadataBlocks: 0,
+        });
+        const waitForRelease = capacity['waitForRelease'];
+        const waiting = Promise.withResolvers<string>();
+        capacity['waitForRelease'] = function observeWait(...args) {
+          waiting.resolve('waiting for the stalled reservation');
+          return waitForRelease.apply(capacity, args);
+        };
+        const exporting = outerHold
+          ? withStorageHold(() => snapshot.export(output))
+          : snapshot.export(output);
+        try {
+          assertEquals(
+            await Promise.race([
+              assertRejects(() => exporting, StorageBusyError).then(() =>
+                'refused'
+              ),
+              waiting.promise,
+            ]),
+            'refused',
+          );
+          await assertRejects(() => Deno.stat(output), Deno.errors.NotFound);
+        } finally {
+          capacity['waitForRelease'] = waitForRelease;
+          upload.release();
+          await exporting.catch(() => undefined);
+        }
+      } finally {
+        await snapshot.release();
+      }
+      assertEquals((await capacity.status()).filesystems[0].reservedBytes, 0);
+    }, () => available);
+  });
+}
+
 for (
-  const [outerHold, behavior] of [
+  const [contendedRetry, behavior] of [
     [false, 'waits for another database checkpoint'],
-    [true, 'refuses another database checkpoint under an outer storage hold'],
+    [true, 'refuses a stalled reservation after a checkpoint'],
   ] as const
 ) {
   Deno.test(`snapshot export ${behavior}`, async function exportDuringCheckpoint() {
+    let available = space;
     await fixture(async (db, ffi, capacity) => {
       const values = [1, 4, 7];
       await db.execute('INSERT INTO records VALUES (?), (?), (?)', values);
@@ -325,36 +392,68 @@ for (
           const checkpoint = await capacity.tryCheckpoint(other.path);
           assert(checkpoint);
           const waitForRelease = capacity['waitForRelease'];
-          const waiting = Promise.withResolvers<string>();
-          capacity['waitForRelease'] = function observeWait(...args) {
-            waiting.resolve('waiting');
+          const waiting = Promise.withResolvers<'waiting for checkpoint'>();
+          const retry = Promise.withResolvers<void>();
+          const waitingAgain = Promise.withResolvers<'waiting again'>();
+          let waits = 0;
+          capacity['waitForRelease'] = async function observeWait(...args) {
+            if (++waits === 1) {
+              waiting.resolve('waiting for checkpoint');
+              await retry.promise;
+            } else {
+              waitingAgain.resolve('waiting again');
+            }
             return waitForRelease.apply(capacity, args);
           };
-          let exporting: Promise<void>;
+          const exporting = snapshot.export(output);
+          const result = exporting.then(
+            () => 'published' as const,
+            (error: unknown) => error,
+          );
+          let upload;
           try {
-            exporting = outerHold
-              ? withStorageHold(() => snapshot.export(output))
-              : snapshot.export(output);
-            const result = outerHold
-              ? assertRejects(() => exporting, StorageBusyError).then(() =>
-                'refused'
-              )
-              : exporting.then(() => 'published');
-            // The lease stays active until export either refuses or waits.
             assertEquals(
               await Promise.race([result, waiting.promise]),
-              outerHold ? 'refused' : 'waiting',
+              'waiting for checkpoint',
             );
+            assertEquals(capacity['fifo'].size, 0);
             await assertRejects(() => Deno.stat(output), Deno.errors.NotFound);
+            checkpoint.finish('completed');
+            if (contendedRetry) {
+              // An independent upload takes capacity before the export retries.
+              available = { ...space, freeBytes: MiB };
+              upload = await capacity.reserve(`${otherDir}/upload`, {
+                bytes: MiB - space.blockSize,
+                inodes: 1,
+                metadataBlocks: 0,
+              });
+            }
+            retry.resolve();
+            if (contendedRetry) {
+              const outcome = await Promise.race([
+                result,
+                waitingAgain.promise,
+              ]);
+              assert(outcome instanceof StorageBusyError);
+              assertEquals(outcome.checkpoint, false);
+              await assertRejects(
+                () => Deno.stat(output),
+                Deno.errors.NotFound,
+              );
+            } else {
+              await exporting;
+            }
           } finally {
             capacity['waitForRelease'] = waitForRelease;
             checkpoint.finish('completed');
+            retry.resolve();
+            upload?.release();
+            await result;
           }
-          if (!outerHold) await exporting;
         } finally {
           await snapshot.release();
         }
-        if (!outerHold) {
+        if (!contendedRetry) {
           const copy = await Db.open(ffi, output, MiB);
           try {
             assertEquals(
@@ -369,7 +468,7 @@ for (
       } finally {
         await other.close();
       }
-    });
+    }, () => available);
   });
 }
 
