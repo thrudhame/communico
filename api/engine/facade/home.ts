@@ -56,10 +56,13 @@ import {
 } from './media-replay.ts';
 import { HomeMediaWants } from './media-wants.ts';
 import { RoamingCuts } from './roaming.ts';
-import { dispatchRoamingWake, RoamingRuntime } from './roaming-runtime.ts';
+import {
+  dispatchRoamingWake,
+  HomeLinkHealth,
+  RoamingRuntime,
+} from './roaming-runtime.ts';
 import { canActivateRoaming, type Hello } from './client.ts';
 import { ReplicaReadiness } from './readiness.ts';
-import { AuthLinkHealth } from './auth.ts';
 import { ROAMING_READY_CAPABILITY } from './protocol.ts';
 import { ManagedTls, type ManagedTlsPolicy } from '#engine/tls/custody.ts';
 import { managedTlsPolicy as policyFor } from '#engine/tls/certificates.ts';
@@ -171,9 +174,14 @@ export async function startHomeLinks(
   function wakeRoamingSettlement(streams: readonly Stream[]) {
     workers.get(streams[0].incarnation)?.wake(streams);
   }
-  const roamingHealth = new AuthLinkHealth({ ...settings, notify: 'poll' });
+  const roamingHealth = new HomeLinkHealth();
   const roamingReadiness = new ReplicaReadiness(roamingHealth);
   let liveRoaming: RoamingRuntime | undefined;
+  async function closeWorker(id: string) {
+    roamingHealth.setHealthy(id, false);
+    await workers.get(id)?.close();
+    workers.delete(id);
+  }
   const toDevice = new ToDeviceOperations(app.store, app.tenant, pairings);
   const roomReplicas = new RoomReplicas(
     app.store,
@@ -289,8 +297,7 @@ export async function startHomeLinks(
     toDeviceExports.delete(id);
     await membershipExports.get(id)?.close();
     membershipExports.delete(id);
-    await workers.get(id)?.close();
-    workers.delete(id);
+    await closeWorker(id);
     clients.delete(id);
     if (liveRoaming?.pairing === id) {
       liveRoaming.close();
@@ -366,7 +373,6 @@ export async function startHomeLinks(
     liveRoaming = pairRoaming;
     await pairRoaming?.refresh();
     function observeHello(hello: Hello) {
-      roamingHealth.reconciled(id);
       pairRoaming?.hello(canActivateRoaming(hello));
     }
     workers.set(
@@ -443,6 +449,7 @@ export async function startHomeLinks(
         pollseconds: settings.pollseconds,
         reconnectmaxseconds: settings.reconnectmaxseconds,
         observeHello,
+        observeHealth: (healthy) => roamingHealth.setHealthy(id, healthy),
         verifyRoaming: settings.phase === 'f2'
           ? (records) => roaming.verify(id, records)
           : undefined,
@@ -807,9 +814,7 @@ export async function startHomeLinks(
         await Promise.all(
           [...directoryExports.values()].map((directory) => directory.close()),
         );
-        await Promise.all(
-          [...workers.values()].map((worker) => worker.close()),
-        );
+        await Promise.all([...workers.keys()].map(closeWorker));
       })();
     },
   };

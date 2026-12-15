@@ -432,6 +432,7 @@ export function startHomeLinkWorker(
       changed: (streams: readonly Stream[]) => void,
     ): Promise<boolean>;
     observeHello?(hello: Hello): void;
+    observeHealth?(healthy: boolean): void;
     exchangeTls?(profile: TlsProfile, signal: AbortSignal): Promise<void>;
   },
 ): {
@@ -446,6 +447,11 @@ export function startHomeLinkWorker(
   let activityPending = false;
   let waiting: (() => void) | undefined;
   let ready = false;
+  function setReady(healthy: boolean) {
+    if (ready === healthy || (healthy && signal.aborted)) return;
+    ready = healthy;
+    options.observeHealth?.(healthy);
+  }
   function wake(streams?: readonly Stream[]) {
     if (streams?.length === 0) return;
     wakes.add(streams);
@@ -484,7 +490,7 @@ export function startHomeLinkWorker(
       ...(localRoaming ? { roamingReceived: localRoaming.wake } : {}),
     },
     wakeActivity,
-    (healthy) => ready = healthy,
+    setReady,
   );
   const periodic = setInterval(function periodicWake() {
     wake();
@@ -589,6 +595,7 @@ export function startHomeLinkWorker(
           }).finally(() => copying = undefined);
         }
       } catch (error) {
+        setReady(false);
         if (!signal.aborted) options.failed(error);
       }
     }
@@ -609,6 +616,8 @@ export function startHomeLinkWorker(
         }
       } catch (error) {
         if (!signal.aborted) options.failed(error);
+      } finally {
+        setReady(false);
       }
       if (!signal.aborted) {
         await delay(backoff, undefined, { signal }).catch(() => {});
@@ -625,6 +634,7 @@ export function startHomeLinkWorker(
       return closed ??= (async () => {
         clearInterval(periodic);
         controller.abort();
+        setReady(false);
         wake();
         await Promise.all([loop, notices]);
         await copying;

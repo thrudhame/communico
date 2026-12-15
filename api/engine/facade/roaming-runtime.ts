@@ -17,6 +17,32 @@ type Links = {
   peerReceiptHead?: Parameters<RoamingCuts['admission']>[0]['peerReceiptHead'];
 };
 
+/** Home owns the outbound worker and can observe delivery loss directly. */
+export class HomeLinkHealth {
+  private readonly healthy = new Set<string>();
+  private readonly waiters = new Map<string, Set<() => void>>();
+
+  canDeliver(pairing: string): boolean {
+    return this.healthy.has(pairing);
+  }
+
+  onDeliveryLoss(pairing: string, wake: () => void): () => void {
+    const waiters = this.waiters.get(pairing) ?? new Set<() => void>();
+    waiters.add(wake);
+    this.waiters.set(pairing, waiters);
+    return () => {
+      if (waiters.delete(wake) && !waiters.size) this.waiters.delete(pairing);
+    };
+  }
+
+  setHealthy(pairing: string, healthy: boolean): void {
+    if (healthy) this.healthy.add(pairing);
+    else if (this.healthy.delete(pairing)) {
+      for (const wake of [...(this.waiters.get(pairing) ?? [])]) wake();
+    }
+  }
+}
+
 /** Local roaming facts need a journal append before they can wake transport.
  * Inbound receipt streams already address transport or the apply owner. */
 export function dispatchRoamingWake(
