@@ -14,6 +14,7 @@ import { inspectSnapshot } from '#engine/store/inspect.ts';
 import { inventoryRestoredWork } from '#engine/backup/work.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { tenantSchema } from '#engine/tenant/index.ts';
+import { pairingMediaBackingSql } from '#engine/tenant/media.ts';
 import { roomSchema } from '#engine/room/schema.ts';
 
 Deno.test('backup audit: active facade pairing excludes home and inactive pairings', async function selectActiveFacadePairing() {
@@ -32,6 +33,35 @@ Deno.test('backup audit: active facade pairing excludes home and inactive pairin
        VALUES ('facade-paired','facade','edge','paired','{}')`,
     );
     assertEquals(await activeFacadePairing(db), 'facade-paired');
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('pairing media backing SQL matches either proof for the same item and pairing', async function testPairingMediaBacking() {
+  const f = await fixture();
+  try {
+    await f.app.tenant.tx(async (tx) => {
+      for (const id of ['backing', 'confirmed', 'unbacked']) {
+        await tx.media.insert('audit', id, 'uploaded', { size_bytes: 3 });
+        await tx.media.recordExport(id, 'edge', 'digest');
+      }
+      await tx.media.recordBacking('backing', 'active', 'digest');
+      assert(await tx.media.confirmExport('confirmed', 'active', 'digest'));
+      await tx.media.recordBacking('unbacked', 'prior', 'digest');
+      assert(await tx.media.confirmExport('unbacked', 'prior', 'digest'));
+    });
+    const db = await f.app.store.tenant(f.app.tenant.serverName);
+    const backed = pairingMediaBackingSql('item.media_id');
+    const sql = `SELECT item.media_id FROM media item WHERE (${backed})
+      ORDER BY item.media_id`;
+    assertEquals(await db.query(sql, ['active', 'active']), [
+      { media_id: 'backing' },
+      { media_id: 'confirmed' },
+    ]);
+    assertEquals(await db.query(sql, ['prior', 'prior']), [
+      { media_id: 'unbacked' },
+    ]);
   } finally {
     await f.close();
   }

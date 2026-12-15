@@ -447,8 +447,16 @@ async function withArchiveBindingFixture(
   }
 }
 
-for (const proof of ['media_backing', 'media_export_confirmations'] as const) {
-  Deno.test(`restore log: backup and restore omit evicted media with ${proof}`, async function restoreEvictedMedia() {
+for (
+  const proof of [
+    'media_backing',
+    'media_export_confirmations',
+    'media_backing and prior-pairing confirmation',
+  ] as const
+) {
+  const name =
+    `restore log: backup and restore omit evicted media with ${proof}`;
+  Deno.test(name, async function restoreEvictedMedia(t) {
     const id = 'evicted-original';
     const priorPairingOriginal = 'prior-pairing-original';
     const bytes = 'abc';
@@ -463,25 +471,29 @@ for (const proof of ['media_backing', 'media_export_confirmations'] as const) {
         () => Deno.lstat(join(f.bundle, 'media', id)),
         Deno.errors.NotFound,
       );
-      const { report } = await prepareFacadeLogRestore(f.bundle, f.target);
-      assert(Array.isArray(report.pendingWork));
-      assertEquals(
-        report.pendingWork.filter((entry) => entry.family === 'media').map((
-          entry,
-        ) => entry.id),
-        ['media:upload:' + priorPairingOriginal],
-      );
-      assertEquals(
-        (await bindReplacementArchive(
-          f.bundle,
-          f.homeSettings,
-          f.home,
-          f.hp,
-          f.retired,
-          f.replacement,
-        )).digest,
-        verified.descriptor.sha256,
-      );
+      await t.step('facade restore queues only unbacked media', async () => {
+        const { report } = await prepareFacadeLogRestore(f.bundle, f.target);
+        assert(Array.isArray(report.pendingWork));
+        assertEquals(
+          report.pendingWork.filter((entry) => entry.family === 'media').map((
+            entry,
+          ) => entry.id),
+          ['media:upload:' + priorPairingOriginal],
+        );
+      });
+      await t.step('home binds the verified archive', async () => {
+        assertEquals(
+          (await bindReplacementArchive(
+            f.bundle,
+            f.homeSettings,
+            f.home,
+            f.hp,
+            f.retired,
+            f.replacement,
+          )).digest,
+          verified.descriptor.sha256,
+        );
+      });
       const offline = await restoreBackup(f.bundle, {}, {
         ...f.target,
         config: {
@@ -529,11 +541,15 @@ for (const proof of ['media_backing', 'media_export_confirmations'] as const) {
             digest,
           ),
         );
-        if (proof === 'media_backing') {
+        if (proof !== 'media_export_confirmations') {
           await tx.media.recordBacking(id, pairing, digest);
-        } else {
+        }
+        if (proof !== 'media_backing') {
           await tx.media.recordExport(id, source.config.facade.nodeid, digest);
-          assert(await tx.media.confirmExport(id, pairing, digest));
+          const confirmationPairing = proof === 'media_export_confirmations'
+            ? pairing
+            : 'prior-pairing';
+          assert(await tx.media.confirmExport(id, confirmationPairing, digest));
         }
       });
       await Deno.remove(join(root, id));

@@ -46,6 +46,7 @@ import type { ArchiveFact } from '#engine/facade/restore-log.ts';
 import { archivedCredentialFacts } from '#engine/tenant/credential-replay.ts';
 import { keyConsumptionArchiveFact } from './key-consumption-replay.ts';
 import { archivedDeviceFacts } from './device-replay.ts';
+import { pairingMediaBackingSql } from './media.ts';
 import {
   tenantProjectionSources,
   tenantSource,
@@ -54,7 +55,7 @@ import {
 /** Read source-owned operations, never copied target projections or pools. A
  * media reservation is the native accepted pending row, bound to the issuing
  * node by the original MXC namespace. Completed bytes require export intent
- * still unconfirmed by the archived pairing. */
+ * with no backing for the archived pairing. */
 export async function archivedTenantFacts(
   db: CapturedQuery,
   tenant: string,
@@ -133,9 +134,8 @@ export async function archivedTenantFacts(
       db,
       'media_exports',
       'media_id,sha256',
-      `issuer=? AND NOT EXISTS (SELECT 1 FROM media_export_confirmations c
-        WHERE c.media_id = media_exports.media_id AND c.pairing = ?)`,
-      [source, pairing],
+      `issuer=? AND NOT (${pairingMediaBackingSql('media_exports.media_id')})`,
+      [source, pairing, pairing],
     )
   ) {
     const id = String(row.media_id);
