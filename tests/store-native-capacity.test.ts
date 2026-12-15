@@ -1,6 +1,7 @@
 import { Capacity, type CapacityProbe } from '#engine/store/capacity.ts';
 import { Db } from '#engine/store/db.ts';
 import { StoreError, Turso } from '#engine/store/ffi.ts';
+import { withStorageHold } from '#engine/store/holds.ts';
 import {
   checkpointFloorBytes,
   checkpointReservationBytes,
@@ -295,6 +296,82 @@ Deno.test('guarded snapshot export checkpoints when the enlarged estimate exceed
     assertEquals((await capacity.status()).filesystems[0].reservedBytes, 0);
   }, () => available);
 });
+
+for (
+  const [outerHold, behavior] of [
+    [false, 'waits for another database checkpoint'],
+    [true, 'refuses another database checkpoint under an outer storage hold'],
+  ] as const
+) {
+  Deno.test(`snapshot export ${behavior}`, async function exportDuringCheckpoint() {
+    await fixture(async (db, ffi, capacity) => {
+      const values = [1, 4, 7];
+      await db.execute('INSERT INTO records VALUES (?), (?), (?)', values);
+      const otherDir = `${dirname(dirname(db.path))}/other`;
+      await Deno.mkdir(otherDir);
+      const other = await Db.open(
+        ffi,
+        `${otherDir}/data.db`,
+        MiB,
+        undefined,
+        capacity,
+      );
+      try {
+        const target = `${dirname(db.path)}/snapshot`;
+        await Deno.mkdir(target);
+        const output = `${target}/data.db`;
+        const snapshot = await db.readSnapshot();
+        try {
+          const checkpoint = await capacity.tryCheckpoint(other.path);
+          assert(checkpoint);
+          const waitForRelease = capacity['waitForRelease'];
+          const waiting = Promise.withResolvers<string>();
+          capacity['waitForRelease'] = function observeWait(...args) {
+            waiting.resolve('waiting');
+            return waitForRelease.apply(capacity, args);
+          };
+          let exporting: Promise<void>;
+          try {
+            exporting = outerHold
+              ? withStorageHold(() => snapshot.export(output))
+              : snapshot.export(output);
+            const result = outerHold
+              ? assertRejects(() => exporting, StorageBusyError).then(() =>
+                'refused'
+              )
+              : exporting.then(() => 'published');
+            // The lease stays active until export either refuses or waits.
+            assertEquals(
+              await Promise.race([result, waiting.promise]),
+              outerHold ? 'refused' : 'waiting',
+            );
+            await assertRejects(() => Deno.stat(output), Deno.errors.NotFound);
+          } finally {
+            capacity['waitForRelease'] = waitForRelease;
+            checkpoint.finish('completed');
+          }
+          if (!outerHold) await exporting;
+        } finally {
+          await snapshot.release();
+        }
+        if (!outerHold) {
+          const copy = await Db.open(ffi, output, MiB);
+          try {
+            assertEquals(
+              await copy.query('SELECT n FROM records ORDER BY n'),
+              values.map((n) => ({ n })),
+            );
+          } finally {
+            await copy.close();
+          }
+        }
+        assertEquals((await capacity.status()).filesystems[0].reservedBytes, 0);
+      } finally {
+        await other.close();
+      }
+    });
+  });
+}
 
 Deno.test('reservation regression: a large snapshot checkpoints in one staging attempt', async function largeSnapshotCheckpointsInOnePass() {
   await fixture(async (db, ffi, capacity) => {
