@@ -17,7 +17,11 @@ import type { Manifest } from '#engine/backup/manifest.ts';
 import { tenantProjectionSources } from '#engine/store/projection-sources.ts';
 import { completionCounterName } from './completion.ts';
 
-export async function auditTenant(db: CapturedQuery, id: string) {
+export async function auditTenant(
+  db: CapturedQuery,
+  id: string,
+  activePairing: string | null = null,
+) {
   const rows = await db.query(
     'SELECT server_name,native_name,key_id,pubkey_b64,privkey_enc FROM tenant',
   );
@@ -153,12 +157,15 @@ export async function auditTenant(db: CapturedQuery, id: string) {
       }
     }
   }
-  const media = (await db.query(
-    `SELECT m.media_id,m.size_bytes,
-       EXISTS (SELECT 1 FROM media_backing b WHERE b.media_id = m.media_id)
+  const backing = activePairing === null ? '0' : `EXISTS (
+         SELECT 1 FROM media_backing b
+         WHERE b.media_id = m.media_id AND b.pairing = ?)
        OR EXISTS (SELECT 1 FROM media_export_confirmations c
-         WHERE c.media_id = m.media_id) AS backed
+         WHERE c.media_id = m.media_id AND c.pairing = ?)`;
+  const media = (await db.query(
+    `SELECT m.media_id,m.size_bytes,${backing} AS backed
      FROM media m WHERE m.state='uploaded' ORDER BY m.media_id`,
+    activePairing === null ? [] : [activePairing, activePairing],
   )).map((m) => {
     if (
       typeof m.media_id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(m.media_id)

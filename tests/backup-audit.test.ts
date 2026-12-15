@@ -5,7 +5,7 @@ import { createRoom } from '#engine/client/write.ts';
 import { config, setConfigForTests } from '#engine/config.ts';
 import { openTenant } from '#engine/tenant/index.ts';
 import { registerUser } from '#engine/tenant/users.ts';
-import { auditSnapshot } from '#engine/backup/audit.ts';
+import { activeFacadePairing, auditSnapshot } from '#engine/backup/audit.ts';
 import { describePayload } from '#engine/backup/manifest.ts';
 import { roomProjectionSources } from '#engine/store/projection-sources.ts';
 import { recoverServer } from '#engine/server/startup.ts';
@@ -15,6 +15,27 @@ import { inventoryRestoredWork } from '#engine/backup/work.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { tenantSchema } from '#engine/tenant/index.ts';
 import { roomSchema } from '#engine/room/schema.ts';
+
+Deno.test('backup audit: active facade pairing excludes home and inactive pairings', async function selectActiveFacadePairing() {
+  const f = await fixture();
+  try {
+    const db = f.app.server;
+    await db.execute(
+      `INSERT INTO facade_pairings(id,side,node,state,context_json) VALUES
+         ('home-paired','home','edge','paired','{}'),
+         ('facade-revoked','facade','edge','revoked','{}'),
+         ('facade-pending','facade','edge','pending','{}')`,
+    );
+    assertEquals(await activeFacadePairing(db), null);
+    await db.execute(
+      `INSERT INTO facade_pairings(id,side,node,state,context_json)
+       VALUES ('facade-paired','facade','edge','paired','{}')`,
+    );
+    assertEquals(await activeFacadePairing(db), 'facade-paired');
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('backup audit: ordinary valid v12 creation is audited without an upgrade journal', async () => {
   const f = await fixture();

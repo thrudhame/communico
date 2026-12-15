@@ -8,6 +8,7 @@ import { createBackup } from '#engine/backup/bundle.ts';
 import { verifyBackupMediaInventory } from '#engine/backup/audit.ts';
 import { readManifest } from '#engine/backup/manifest.ts';
 import { openCipher } from '#engine/backup/encryption.ts';
+import { sha256 } from '#engine/facade/media-copy.ts';
 
 async function fixture() {
   const root = await Deno.makeTempDir({ prefix: 'bundle-' });
@@ -59,6 +60,7 @@ async function fixture() {
   return {
     root,
     app,
+    inactive,
     settings,
     close: async () => {
       await closeApp();
@@ -203,6 +205,28 @@ Deno.test('backup bundle: live-root overlap, symlink payloads and missing upload
       ),
       [],
     );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('backup bundle: a home store cannot omit missing media with a stray export confirmation', async function refuseMissingHomeMedia() {
+  const f = await fixture();
+  try {
+    const id = 'uploaded';
+    const digest = sha256('abc');
+    await f.inactive.tx(async (tx) => {
+      await tx.media.recordExport(id, 'edge', digest);
+      assert(await tx.media.confirmExport(id, 'stray-pairing', digest));
+    });
+    await Deno.remove(join(f.root, 'media', id));
+    const path = join(f.root, 'refused');
+    await assertRejects(
+      () => createBackup(f.app.store, path, f.settings),
+      Deno.errors.NotFound,
+      id,
+    );
+    await assertRejects(() => Deno.lstat(path), Deno.errors.NotFound);
   } finally {
     await f.close();
   }
