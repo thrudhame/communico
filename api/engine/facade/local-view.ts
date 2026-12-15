@@ -3,8 +3,16 @@ import { createHash } from 'node:crypto';
 import { ARCHIVE_MANIFEST } from '#engine/backup/archive-payloads.ts';
 import { decodeManifest } from '#engine/backup/manifest.ts';
 import type { ClientAuthView } from '#engine/auth-context.ts';
+import { readPositionFor } from '#engine/client/room.ts';
 import type { LocalStartup } from '#engine/client/startup.ts';
-import type { StateView } from '#engine/client/state.ts';
+import {
+  admittedClientEvents,
+  joinedMemberProfiles,
+  memberRows,
+  type StateView,
+} from '#engine/client/state.ts';
+import { admitState } from '#engine/client/state-admission.ts';
+import { memberFilters } from '#engine/client/state-request.ts';
 import type {
   EventReadView,
   HistoryReadView,
@@ -27,6 +35,7 @@ import {
 } from '#engine/room/ingest.ts';
 import {
   capturedRoom,
+  parseCursor,
   type RoomRead,
   roomSchema,
   type RoomTx,
@@ -63,7 +72,11 @@ import {
 } from '#engine/server/read.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { recoveryState } from '#engine/server/recovery.ts';
-import { boundFutureToken } from '#engine/client/tokens.ts';
+import {
+  boundFutureToken,
+  parsePosition,
+  parseStreamToken,
+} from '#engine/client/tokens.ts';
 import {
   type LocalSlidingRead,
   type SlidingInput,
@@ -124,7 +137,7 @@ import {
   restoreLogIdentity,
 } from './restore-log.ts';
 
-type LocalView = {
+type LocalView = LocalRoomStateReads & {
   clientAuthView: ClientAuthView;
   localStartup: LocalStartup;
   stateView: StateView;
@@ -924,6 +937,11 @@ async function inspectLocalView(
           },
         },
         historyReadView: { captureRoom: captureHistoryRoom },
+        ...localRoomStateReads(captureHistoryRoom, {
+          domain: archivedPosition?.domain,
+          epoch: archivedEpoch,
+          head: base,
+        }),
         stateView: {
           tenant,
           requireRoom(roomId) {
@@ -940,6 +958,141 @@ async function inspectLocalView(
   } finally {
     await removeOwned(workspace);
   }
+}
+
+type HistoryCut = Awaited<ReturnType<HistoryReadView['captureRoom']>>;
+type ArchivePosition = { domain?: string; epoch?: string; head: number };
+
+export type LocalRoomStateReads = ReturnType<typeof localRoomStateReads>;
+
+export function localRoomStateReads(
+  captureRoom: HistoryReadView['captureRoom'],
+  archive: ArchivePosition,
+) {
+  return {
+    async readMembers(roomId: string, userId: string, query: URLSearchParams) {
+      const cut = await captureRoom(roomId);
+      const leaveAt = await readPositionFor(userId, roomId, cut);
+      const filters = memberFilters(query);
+      const raw = query.get('at');
+      const seq = raw === null ? cut.head : await localMemberSequence(
+        cut,
+        archive,
+        raw,
+      );
+      const admission = await admitState(
+        cut.room,
+        {
+          userId,
+          ceiling: leaveAt ?? cut.head,
+          point: { seq },
+          allowInvited: raw !== null,
+          keys: [['m.room.member', '*']],
+        },
+        cut.server,
+        cut.feed,
+      );
+      return {
+        chunk: await admittedClientEvents(
+          cut.room,
+          memberRows(admission.rows, filters),
+          userId,
+          cut.tenant,
+          admission,
+        ),
+      };
+    },
+    async readJoinedMembers(roomId: string, userId: string) {
+      const cut = await captureRoom(roomId);
+      if (await readPositionFor(userId, roomId, cut) !== null) {
+        throw new MatrixError(403, 'M_FORBIDDEN', 'not joined to ' + roomId);
+      }
+      const admission = await admitState(
+        cut.room,
+        {
+          userId,
+          ceiling: cut.head,
+          keys: [['m.room.member', '*']],
+        },
+        cut.server,
+        cut.feed,
+      );
+      return joinedMemberProfiles(
+        await admittedClientEvents(
+          cut.room,
+          admission.rows,
+          userId,
+          cut.tenant,
+          admission,
+        ),
+      );
+    },
+    async readRoomState(roomId: string, userId: string) {
+      const cut = await captureRoom(roomId);
+      const leaveAt = await readPositionFor(userId, roomId, cut);
+      const admission = await admitState(
+        cut.room,
+        {
+          userId,
+          ceiling: leaveAt ?? cut.head,
+        },
+        cut.server,
+        cut.feed,
+      );
+      return await admittedClientEvents(
+        cut.room,
+        admission.rows,
+        userId,
+        cut.tenant,
+        admission,
+      );
+    },
+  };
+}
+
+async function localMemberSequence(
+  cut: HistoryCut,
+  archive: ArchivePosition,
+  raw: string,
+) {
+  const token = parseStreamToken(raw);
+  if (token) {
+    if (token.domain === cut.domain) {
+      if (token.epoch === undefined && token.eSeq <= cut.head) {
+        return token.eSeq;
+      }
+      throw new MatrixError(
+        400,
+        'M_INVALID_PARAM',
+        'unknown local state token',
+      );
+    }
+    if (
+      token.domain !== undefined && token.domain === archive.domain &&
+      token.epoch === archive.epoch && token.eSeq <= archive.head
+    ) return token.eSeq;
+    // The lost facade's unproved sequence cannot index this restore's log.
+    return cut.head;
+  }
+  const position = parsePosition(raw);
+  const cursor = position === null ? null : parseCursor(position.payload);
+  if (position && cursor) {
+    if (position.domain !== cut.domain && position.domain !== archive.domain) {
+      return cut.head;
+    }
+    const row = await cut.room.tx((tx) =>
+      tx.segments.step({ ...cursor, inclusive: true }, 'f')
+    );
+    if (
+      row.kind === 'event' && row.cursor.segment === cursor.segment &&
+      row.cursor.offset === cursor.offset
+    ) {
+      const at = await cut.feed.byEvent(cut.room.id, row.event);
+      const head = position.domain === cut.domain ? cut.head : archive.head;
+      if (at !== null && at.seq <= head) return at.seq - 1;
+    }
+  }
+  throw new MatrixError(400, 'M_INVALID_PARAM', 'unknown state token');
 }
 
 export function restoreTransactionId(logId: string) {

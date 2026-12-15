@@ -7939,6 +7939,8 @@ async function assertWaitsForHome(
       ['POST', client + 'keys/upload', {
         one_time_keys: { 'curve25519:new': 'new-key' },
       }],
+      ['POST', client + 'keys/query', { device_keys: { [userId]: [] } }],
+      ['POST', client + 'login', { type: 'm.login.password' }],
       ['POST', client + 'keys/device_signing/upload', {}],
       ['POST', client + 'pushers/set', {
         app_id: 'test',
@@ -8172,6 +8174,120 @@ async function assertLocalStartup(
   );
 }
 
+async function assertLocalRoomReads(
+  base: string,
+  roomId: string,
+  bob: string,
+  carol: string,
+  nextBatch: string,
+  t: Deno.TestContext,
+) {
+  const room = `/rooms/${encodeURIComponent(roomId)}`;
+  const aliceId = '@alice:' + config().server.name;
+  const bobId = '@bob:' + config().server.name;
+  const at = '?not_membership=leave&at=' + encodeURIComponent(nextBatch);
+  const expected = [[aliceId, 'join'], [bobId, 'join']];
+  type StateEvent = {
+    type: string;
+    state_key: string;
+    content: Record<string, unknown>;
+  };
+  type MemberChunk = { chunk: StateEvent[] };
+  function memberships({ chunk }: MemberChunk) {
+    return chunk.map((
+      { state_key, content },
+    ) => [state_key, content.membership])
+      .sort();
+  }
+  async function read(
+    path: string,
+    status: number,
+    token: string | null = bob,
+  ) {
+    const response = await fetch(base + path, {
+      headers: token === null ? {} : { authorization: `Bearer ${token}` },
+    });
+    const body = await response.json();
+    assertEquals(response.status, status, `${path}: ${JSON.stringify(body)}`);
+    return body;
+  }
+  await t.step('local restore GET /whoami', async function whoami() {
+    assertEquals(await read('/account/whoami', 200), {
+      user_id: bobId,
+      device_id: 'LOCAL',
+    });
+    assertEquals(
+      (await read('/account/whoami', 401, null)).errcode,
+      'M_MISSING_TOKEN',
+    );
+  });
+  await t.step('local restore GET /members', async function members() {
+    assertEquals(
+      memberships(await read(`${room}/members${at}`, 200)),
+      expected,
+    );
+    assertEquals(
+      memberships(await read(`${room}/members?membership=join`, 200)),
+      expected,
+    );
+    assertEquals(
+      (await read(`${room}/members?not_membership=join`, 200)).chunk,
+      [],
+    );
+    const token = parseStreamToken(nextBatch)!;
+    const foreign = encodeStreamToken({
+      ...token,
+      domain: crypto.randomUUID(),
+    });
+    assertEquals(
+      memberships(
+        await read(
+          `${room}/members?at=${encodeURIComponent(foreign)}`,
+          200,
+        ),
+      ),
+      expected,
+    );
+    assertEquals(
+      (await read(`${room}/members?at=not-a-token`, 400)).errcode,
+      'M_INVALID_PARAM',
+    );
+  });
+  await t.step('local restore GET /joined_members', async function joined() {
+    const { joined } = await read(`${room}/joined_members`, 200);
+    assertEquals(Object.keys(joined).sort(), [aliceId, bobId]);
+    assertEquals(joined[bobId], { display_name: null, avatar_url: null });
+  });
+  await t.step('local restore GET /state', async function roomState() {
+    const state = await read(`${room}/state`, 200) as StateEvent[];
+    assertEquals(
+      state.find((event) => event.type === 'm.room.name')?.content,
+      { name: 'Original room on home' },
+    );
+    assertEquals(
+      memberships({
+        chunk: state.filter((event) => event.type === 'm.room.member'),
+      }),
+      expected,
+    );
+  });
+  await t.step(
+    'local room reads require membership and auth',
+    async function visibility() {
+      for (const path of [`members${at}`, 'joined_members', 'state']) {
+        assertEquals(
+          (await read(`${room}/${path}`, 403, carol)).errcode,
+          'M_FORBIDDEN',
+        );
+        assertEquals(
+          (await read(`${room}/${path}`, 401, null)).errcode,
+          'M_MISSING_TOKEN',
+        );
+      }
+    },
+  );
+}
+
 async function assertLocalSend(
   base: string,
   roomId: string,
@@ -8220,6 +8336,7 @@ async function assertLocalSend(
   assert(typeof event_id === 'string' && event_id.startsWith('$'));
   await assertLocalStartup(base, roomId, bob, carol, t);
   const snapshot = await readSync(bob);
+  await assertLocalRoomReads(base, roomId, bob, carol, snapshot.next_batch, t);
   const joined = snapshot.rooms.join[roomId];
   const delivered = joined.timeline.events.filter(
     (event: { event_id: string }) => event.event_id === event_id,

@@ -40,6 +40,7 @@ export function localMatrixRouteAllowed(method: string, path: string) {
       path === '/_matrix/client/v3/login' ||
       path === '/_matrix/client/r0/login' ||
       path === '/_matrix/client/v3/sync' ||
+      path === '/_matrix/client/v3/account/whoami' ||
       path === '/_matrix/client/v3/capabilities' ||
       path === '/_matrix/client/v3/voip/turnServer' ||
       /^\/_matrix\/client\/v3\/pushrules(?:\/?|\/global|\/global\/[^/]+\/[^/]+(?:\/(?:enabled|actions))?)$/
@@ -48,10 +49,11 @@ export function localMatrixRouteAllowed(method: string, path: string) {
       /^\/_matrix\/client\/v3\/user\/[^/]+\/(?:filter\/[^/]+|(?:rooms\/[^/]+\/)?account_data\/[^/]+)$/
         .test(path) ||
       /^\/_matrix\/client\/v3\/rooms\/[^/]+\/event\/[^/]+$/.test(path) ||
-      /^\/_matrix\/client\/v3\/rooms\/[^/]+\/(?:messages|context\/[^/]+)$/.test(
-        path,
-      ) ||
-      /^\/_matrix\/client\/v3\/rooms\/[^/]+\/state\/[^/]+(?:\/[^/]+)?$/
+      /^\/_matrix\/client\/v3\/rooms\/[^/]+\/(?:members|joined_members|messages|context\/[^/]+)$/
+        .test(
+          path,
+        ) ||
+      /^\/_matrix\/client\/v3\/rooms\/[^/]+\/state(?:\/[^/]+(?:\/[^/]+)?)?$/
         .test(path);
   }
   if (method === 'POST') {
