@@ -4052,14 +4052,20 @@ Deno.test('cold F2 public auth uses held authority offline and refuses strict or
       200,
     );
     assertEquals(
-      (await api(
+      await api(
         'facade',
         toDevicePath + '-wrong',
         originalRequest,
         registered.body.access_token,
         'PUT',
-      )).status,
-      503,
+      ),
+      {
+        status: 503,
+        body: {
+          errcode: 'M_UNAVAILABLE',
+          error: 'operation owner unavailable at this ingress',
+        },
+      },
     );
     const rotated = await api('facade', 'refresh', {
       refresh_token: session.body.refresh_token,

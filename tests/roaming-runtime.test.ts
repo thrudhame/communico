@@ -44,9 +44,11 @@ import {
   signJson,
 } from '#engine/signing-primitives.js';
 import { openStore } from '#engine/store/index.ts';
+import { deleteDevices } from '#engine/tenant/devices.ts';
 import type { Json } from '#engine/tenant/e2ee.ts';
 import { tenantSchema } from '#engine/tenant/index.ts';
 import type { DeviceCut } from '#engine/tenant/roaming-devices.ts';
+import type { AuthorityFact } from '#engine/tenant/session-authority.ts';
 import type { SignatureOperation } from '#engine/tenant/signature-operations.ts';
 import { registerUser } from '#engine/tenant/users.ts';
 import { adminCall } from './admin-client.ts';
@@ -950,7 +952,12 @@ Deno.test('a new account sends a roaming room event on the active Facade link', 
   );
 });
 
-Deno.test('home cross-signs a materialized facade roaming device through a public overlay', async function roamingSignatureOverlay() {
+Deno.test(
+  'roaming public overlay and encrypted to-device sends',
+  roamingDeviceOperations,
+);
+
+async function roamingDeviceOperations(t: Deno.TestContext) {
   await using fixture = new AsyncDisposableStack();
   const tls = await facadeTls();
   fixture.defer(tls.close);
@@ -1101,11 +1108,16 @@ Deno.test('home cross-signs a materialized facade roaming device through a publi
   assert(grant);
 
   const edgePort = await edge.port('client');
-  async function edgePost(path: string, body: unknown, token?: string) {
+  async function edgeCall(
+    path: string,
+    token?: string,
+    body?: unknown,
+    method = body === undefined ? 'GET' : 'POST',
+  ) {
     const response = await fetch(
       `http://127.0.0.1:${edgePort}/_matrix/client/v3/${path}`,
       {
-        method: 'POST',
+        method,
         headers: {
           'content-type': 'application/json',
           ...(token ? { authorization: `Bearer ${token}` } : {}),
@@ -1116,7 +1128,7 @@ Deno.test('home cross-signs a materialized facade roaming device through a publi
     );
     return { status: response.status, body: await response.json() };
   }
-  const login = await edgePost('login', {
+  const login = await edgeCall('login', undefined, {
     type: 'm.login.password',
     identifier: { type: 'm.id.user', user: 'alice' },
     password,
@@ -1126,7 +1138,7 @@ Deno.test('home cross-signs a materialized facade roaming device through a publi
   const edgeToken = login.body.access_token;
   assert(typeof edgeToken === 'string');
   assertEquals(
-    (await edgePost('keys/upload', { device_keys: edgeKeys }, edgeToken))
+    (await edgeCall('keys/upload', edgeToken, { device_keys: edgeKeys }))
       .status,
     200,
   );
@@ -1196,7 +1208,7 @@ Deno.test('home cross-signs a materialized facade roaming device through a publi
   for (
     const result of [
       await homeHttp.call('keys/query', homeToken, query),
-      await edgePost('keys/query', query, edgeToken),
+      await edgeCall('keys/query', edgeToken, query),
     ]
   ) {
     assertEquals(result.status, 200, JSON.stringify(result.body));
@@ -1206,4 +1218,67 @@ Deno.test('home cross-signs a materialized facade roaming device through a publi
     >;
     assertEquals(devices[user]?.EDGE?.signatures, edgeKeys.signatures);
   }
-});
+
+  const type = 'm.room.encrypted';
+  const path = `sendToDevice/${type}/room-key`;
+  const content = {
+    algorithm: 'm.olm.v1.curve25519-aes-sha2',
+    ciphertext: { recipient: { body: 'opaque', type: 0 } },
+  };
+  for (
+    const { name, call, sender, target, device } of [
+      {
+        name: 'Home',
+        call: homeHttp.call,
+        sender: edgeToken,
+        target: homeToken,
+        device: 'HOME',
+      },
+      {
+        name: 'Facade',
+        call: edgeCall,
+        sender: homeToken,
+        target: edgeToken,
+        device: 'EDGE',
+      },
+    ]
+  ) {
+    await t.step(
+      `roaming sendToDevice at ${name}`,
+      async function sendAcrossIngress() {
+        const body = { messages: { [user]: { [device]: content } } };
+        const accepted = { status: 200, body: {} };
+        assertEquals(await call(path, sender, body, 'PUT'), accepted);
+        assertEquals(await call(path, sender, body, 'PUT'), accepted);
+        const delivered = await call('sync?timeout=0', target);
+        assertEquals(delivered.status, 200, JSON.stringify(delivered.body));
+        assertEquals(delivered.body.to_device, {
+          events: [{ sender: user, type, content }],
+        });
+      },
+    );
+  }
+  await t.step(
+    'deleted roaming device cannot retry a to-device send',
+    async function rejectDeletedSender() {
+      const retired = edge.observations.applied(
+        roamingStream(user, grant.body.revision, 3),
+        (record) => {
+          const { state } = (record.payload as Signed<{
+            state: { authority: { facts: AuthorityFact[] } };
+          }>).body;
+          return state.authority.facts.some((fact) =>
+            fact.kind === 'delete' && fact.deviceId === 'HOME'
+          );
+        },
+      );
+      await deleteDevices(home.tenant, 'alice', ['HOME']);
+      await watchdog(retired, 'Facade applies Home device deletion');
+      const deleted = await edgeCall(path, homeToken, {
+        messages: { [user]: { EDGE: content } },
+      }, 'PUT');
+      assertEquals(deleted.status, 401, JSON.stringify(deleted.body));
+      assertEquals(deleted.body.errcode, 'M_UNKNOWN_TOKEN');
+    },
+  );
+}

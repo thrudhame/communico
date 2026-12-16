@@ -51,13 +51,18 @@ export async function listen(sessionIngress: SessionIngress) {
   }, handle);
   return {
     close: () => listener.shutdown(),
-    async call(route: string, token?: string, body?: unknown) {
+    async call(
+      route: string,
+      token?: string,
+      body?: unknown,
+      method = body === undefined ? 'GET' : 'POST',
+    ) {
       const response = await fetch(
         `http://127.0.0.1:${listener.addr.port}/_matrix/client/${
           route.startsWith('unstable/') ? route : 'v3/' + route
         }`,
         {
-          method: body === undefined ? 'GET' : 'POST',
+          method,
           headers: {
             ...(token ? { authorization: `Bearer ${token}` } : {}),
             ...(body === undefined

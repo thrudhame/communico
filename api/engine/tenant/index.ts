@@ -195,7 +195,7 @@ function bind(
     if (row?.generation !== d.generation) {
       throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'device no longer exists');
     }
-    // Only the negotiated exact peer incarnation can publish room positions
+    // Only the negotiated exact peer incarnation can sync or send to-device
     // at this ingress. The inbox and allocated pools have separate owners.
     const replica = await roaming?.reuseDevice?.(conn, d.localpart, d.deviceId);
     if (!replica) await assertDeviceOwner(conn, d.localpart, d.deviceId);
@@ -503,6 +503,9 @@ function bind(
               messages,
               limits,
               delivery,
+              async () => {
+                await syncDevice(d);
+              },
             ),
         ),
       receive: (

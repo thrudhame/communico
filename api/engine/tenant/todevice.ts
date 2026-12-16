@@ -139,8 +139,9 @@ export async function sendMessages(
   messages: Message[],
   limits: KeyLimits,
   delivery: DeliveryPolicy,
+  admitSender: () => Promise<void> = () => current(conn, d),
 ): Promise<void> {
-  await current(conn, d);
+  await admitSender();
   const receipt = [...args(d), type, txn];
   if (
     (await conn.query(
