@@ -68,7 +68,7 @@ import {
   installForgetInventory,
 } from '#engine/server/membership.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import { appendRecord, type Journal, readOutgoingRecord } from './journal.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import {
@@ -556,24 +556,42 @@ export class DomainOperations {
     const version = recordVersion(view);
     if (version > reader) mismatch('domain publication exceeds peer reader');
     const context = grant.body.transcript.body.context;
-    const signed = {
-      body: view,
-      signature: await (this.node?.signer() ?? this.tenant.signer()).sign(
-        canonicalJson(view),
-      ),
+    const stream = {
+      source: view.source,
+      incarnation: this.node ? view.incarnation : context.id,
+      stream: domainStream(view.localpart, context.server),
     };
+    const id = operationId(view);
+    const body = canonicalJson(view);
     return await (await this.store.server()).tx(async (conn) => {
       await this.selected(conn, grant, view.localpart);
       await requireDomainControl(conn, view);
       const peer = this.node ? 'home' : context.node;
-      const record = await appendRecord(conn, peer, {
-        source: view.source,
-        incarnation: this.node ? view.incarnation : context.id,
-        stream: domainStream(view.localpart, context.server),
+      // A repeated inventory or operation reuses the signed record instead
+      // of signing the same bytes again on each scheduled account scan.
+      const held = await readOutgoingRecord(conn, peer, stream, id);
+      if (
+        held &&
+        (held.stream !== stream.stream || held.type !== 'domain-operation' ||
+          held.version !== version ||
+          canonicalJson(object(held.payload).body) !== body)
+      ) {
+        throw new LinkError(
+          'LINK_DIVERGED',
+          'domain operation identity reused with changed content',
+        );
+      }
+      const record = held ?? await appendRecord(conn, peer, {
+        ...stream,
         type: 'domain-operation',
         version,
-        operationId: operationId(view),
-        payload: signed,
+        operationId: id,
+        payload: {
+          body: view,
+          signature: await (this.node?.signer() ?? this.tenant.signer()).sign(
+            body,
+          ),
+        },
       });
       if (backupCursor) {
         await this.storeBackupCursor(

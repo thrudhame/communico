@@ -612,6 +612,9 @@ export async function startHomeLinks(
     directoryExports.set(id, directory);
     directory.wake();
     if (settings.phase === 'f2') {
+      const refreshMs = settings.authmaxstalehours > 0
+        ? Math.max(1000, Math.floor(settings.authmaxstalehours * 3600000 / 2))
+        : Number.POSITIVE_INFINITY;
       authExports.set(
         id,
         startAccountExports({
@@ -627,12 +630,17 @@ export async function startHomeLinks(
               id,
               localpart,
               settings.replicatecredentials,
+              undefined,
+              refreshMs,
             );
-            // Negotiate the domain reader without holding account auth or keys.
+            // Domain progress is independent of auth freshness and can become
+            // available after hello or after a domain-only change.
             const reader = client.domainReaderVersion;
-            return reader === undefined
-              ? [auth]
-              : [auth, ...await domains.bootstrap(localpart, id, reader)];
+            const records = reader === undefined
+              ? []
+              : await domains.bootstrap(localpart, id, reader);
+            if (auth) records.unshift(auth);
+            return records;
           },
           changed: (streams) => workers.get(id)?.wake(streams),
           failed: (error) => failed(node, error),

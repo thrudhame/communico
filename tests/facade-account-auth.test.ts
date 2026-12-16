@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects, assertThrows } from '@std/assert';
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { config } from '#engine/config.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import {
@@ -39,6 +39,7 @@ import {
 import { MatrixError } from '#engine/matrix-error.ts';
 import { withAccountAuthClock } from '#engine/tenant/auth-clock.ts';
 import {
+  changePassword,
   deactivateUser,
   loginUser,
   registerUser,
@@ -407,6 +408,129 @@ function runAuthRequest(run: () => Promise<void>) {
     completed: Promise.resolve(),
   });
 }
+
+Deno.test('scheduled account auth export publishes changes and renewals without idle writes', async function scheduledAuthExports() {
+  const f = await fixture();
+  try {
+    const server = await f.home.server();
+    const tenant = await f.home.tenant(f.ht.serverName);
+    const now = Date.now();
+    const refreshMs = 60_000;
+    const emit = (time: number, localpart = 'alice') =>
+      exportAccountAuth(
+        f.home,
+        f.ht,
+        f.hp,
+        f.bundle.id,
+        localpart,
+        true,
+        time,
+        refreshMs,
+      );
+    const observeAlice = async function observeAlice() {
+      const [journal] = await server.query(
+        "SELECT COUNT(*) AS records FROM facade_records WHERE direction='out' AND incarnation=? AND stream=?",
+        [f.bundle.id, `auth:@alice:${f.ht.serverName}`],
+      );
+      const [counter] = await tenant.query(
+        "SELECT value FROM counters WHERE name='account_auth_source'",
+      );
+      const [source] = await tenant.query(
+        "SELECT * FROM account_auth_sources WHERE localpart='alice'",
+      );
+      return { records: journal.records, cut: counter.value, source };
+    };
+
+    assert(await emit(now));
+    const initial = await observeAlice();
+    const firstIdle = await emit(now + 1);
+    const lastIdle = await emit(now + refreshMs - 1);
+    assertEquals(await observeAlice(), initial, 'idle exports changed storage');
+    assertEquals([firstIdle, lastIdle], [null, null]);
+
+    assert(await emit(now + refreshMs), 'freshness renewal at the boundary');
+    const renewed = await observeAlice();
+    assertEquals(renewed.records, Number(initial.records) + 1);
+    assertEquals(renewed.cut, Number(initial.cut) + 1);
+    assertEquals(renewed.source.revision, initial.source.revision);
+    assertEquals(renewed.source.captured_ms, now + refreshMs);
+
+    await changePassword(f.ht, 'alice', 'new password', {
+      logoutDevices: false,
+    });
+    assert(
+      await emit(now + refreshMs + 1),
+      'password change exports immediately',
+    );
+    await loginUser(f.ht, {
+      localpart: 'alice',
+      password: 'new password',
+      deviceId: 'NEW',
+      refresh: false,
+    });
+    assert(
+      await emit(now + refreshMs + 2),
+      'session change exports immediately',
+    );
+    await deactivateUser(f.ht, 'alice');
+    assert(await emit(now + refreshMs + 3), 'deactivation exports immediately');
+    const changed = await observeAlice();
+    assertEquals(changed.records, Number(renewed.records) + 3);
+    assertEquals(changed.cut, Number(renewed.cut) + 3);
+    assertEquals(changed.source.revision, Number(renewed.source.revision) + 3);
+
+    await registerUser(f.ht, {
+      localpart: 'bob',
+      password: 'pw',
+      accessToken: null,
+    });
+    const first = await emit(now + refreshMs + 4, 'bob');
+    assert(first, 'new account exports immediately');
+    assertEquals(first.sequence, 1);
+    assertEquals((await observeAlice()).cut, Number(changed.cut) + 1);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('scheduled auth export retries a capture if journal append failed', async function retryUnpublishedAuth() {
+  const f = await fixture();
+  try {
+    const db = await f.home.server();
+    const now = Date.now();
+    const emit = (time: number) =>
+      exportAccountAuth(
+        f.home,
+        f.ht,
+        f.hp,
+        f.bundle.id,
+        'alice',
+        true,
+        time,
+        Number.POSITIVE_INFINITY,
+      );
+    assert(await emit(now));
+    await changePassword(f.ht, 'alice', 'new password', {
+      logoutDevices: false,
+    });
+    await db.exec(`
+      CREATE TRIGGER refuse_auth_fixture BEFORE INSERT ON facade_records
+      BEGIN SELECT RAISE(ABORT, 'fixture refused auth append'); END
+    `);
+    await assertRejects(
+      () => emit(now + 1),
+      Error,
+      'fixture refused auth append',
+    );
+    await db.exec('DROP TRIGGER refuse_auth_fixture');
+    const retried = await emit(now + 2);
+    assert(retried);
+    assertEquals(retried.sequence, 2);
+    assertEquals(await emit(now + 3), null);
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('request authority reads once within a request and afresh outside it', async () => {
   const f = await fixture();

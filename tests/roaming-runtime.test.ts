@@ -545,6 +545,7 @@ async function openLiveRoamingPair(
   return {
     edge,
     home,
+    hp,
     revision,
     transport,
     connect: () => openJournalClient(hp, bundle.id, tls.home),
@@ -553,7 +554,7 @@ async function openLiveRoamingPair(
 
 Deno.test('newborn login and revocation progress during routine poll auth ACKs', async function pollBootstrapAndRevocation() {
   await using fixture = new AsyncDisposableStack();
-  const { edge, home, revision, connect } = await openLiveRoamingPair(
+  const { edge, home, hp, revision, connect } = await openLiveRoamingPair(
     fixture,
     2,
     'poll',
@@ -672,6 +673,9 @@ Deno.test('newborn login and revocation progress during routine poll auth ACKs',
   const token = login.body.access_token;
   assert(typeof token === 'string');
   await watchdog(heldNewbornAuth.wait, 'newborn auth waiting to be delivered');
+  // Supply a deliberate unchanged freshness declaration. The runtime no
+  // longer produces one on every poll or unrelated tenant write.
+  await exportAccountAuth(home.store, home.tenant, hp, pairing, 'alice', true);
   await watchdog(routineACK.wait, 'selected account auth refresh acknowledged');
   allowNewbornAuth.release();
   await watchdog(newbornReady.wait, 'newborn account reaches ROAMING_READY');

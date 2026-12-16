@@ -83,16 +83,51 @@ export function authUnavailable(): never {
   );
 }
 
-export async function captureAccountAuth(
+export function accountAuthExportNeeded(
+  old: { material_hash: string; captured_ms: number } | undefined,
+  hash: string,
+  exportedCut: number,
+  now: number,
+  refreshMs?: number,
+): boolean {
+  return !old || exportedCut === 0 || old.material_hash !== hash ||
+    refreshMs === undefined || now - old.captured_ms >= refreshMs;
+}
+
+type AccountAuthBinding = Pick<
+  AccountAuth,
+  'server' | 'pairing' | 'grantRevision' | 'ownerRevision'
+>;
+
+type CaptureOptions = {
+  exportedCut?: number;
+  refreshMs?: number;
+  published?: Pick<AccountAuth, 'revision' | 'capturedMs'> | null;
+};
+
+export function captureAccountAuth(
   conn: Conn,
-  binding: Pick<
-    AccountAuth,
-    'server' | 'pairing' | 'grantRevision' | 'ownerRevision'
-  >,
+  binding: AccountAuthBinding,
   localpart: string,
   credentials: boolean,
   now: number,
-): Promise<AccountAuth> {
+): Promise<AccountAuth>;
+export function captureAccountAuth(
+  conn: Conn,
+  binding: AccountAuthBinding,
+  localpart: string,
+  credentials: boolean,
+  now: number,
+  options?: CaptureOptions,
+): Promise<AccountAuth | null>;
+export async function captureAccountAuth(
+  conn: Conn,
+  binding: AccountAuthBinding,
+  localpart: string,
+  credentials: boolean,
+  now: number,
+  options?: CaptureOptions,
+): Promise<AccountAuth | null> {
   const user = await userByLocalpart(conn, localpart);
   if (!user) authUnavailable();
   const phc = credentials && !user.deactivated
@@ -110,14 +145,38 @@ export async function captureAccountAuth(
     material: material(view),
     credentialRevision: await credentialRevision(conn, localpart),
   })).digest('hex');
-  const [old] = await conn.query(
+  const [row] = await conn.query(
     'SELECT revision,material_hash,captured_ms FROM account_auth_sources WHERE localpart=?',
     [localpart],
   );
+  const old = row && {
+    revision: Number(row.revision),
+    material_hash: String(row.material_hash),
+    captured_ms: Number(row.captured_ms),
+  };
   // A regressed home clock cannot mint a newer freshness declaration.
-  if (old && now < Number(old.captured_ms)) authUnavailable();
+  if (old && now < old.captured_ms) authUnavailable();
+  const published = options?.published;
+  // Tenant capture and journal append commit separately. An unpublished
+  // capture must never delay a retry, even if its material is now unchanged.
+  const lastExport = published === undefined
+    ? old
+    : published && old && published.revision === old.revision
+    ? { material_hash: old.material_hash, captured_ms: published.capturedMs }
+    : undefined;
+  if (
+    !accountAuthExportNeeded(
+      lastExport,
+      hash,
+      options?.exportedCut ?? 0,
+      now,
+      options?.refreshMs,
+    )
+  ) {
+    return null;
+  }
   const revision = old
-    ? Number(old.revision) + (old.material_hash === hash ? 0 : 1)
+    ? old.revision + (old.material_hash === hash ? 0 : 1)
     : 1;
   await conn.execute(
     'INSERT INTO account_auth_sources(localpart,revision,material_hash,captured_ms) VALUES(?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET revision=excluded.revision,material_hash=excluded.material_hash,captured_ms=excluded.captured_ms',

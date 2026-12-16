@@ -2443,12 +2443,8 @@ Deno.test('cold F2 link workers export account cuts and recover facade authority
     });
     // Real processes exchange live observations over the existing home-initiated
     // link. Ordinary/sliding consumers, not a durable journal ACK, prove receipt.
-    // Keep the selected auth cut finite while testing best-effort live input.
-    // Periodic auth refreshes otherwise keep superseding admission during the
-    // input lifetime. Hold the next page outside the producer transaction,
-    // then drain any auth record that already made it to the facade.
-    const liveAuth = await home.holdPublication('stream:auth:' + user);
-    await liveAuth.held();
+    // Drain the received auth prefix before testing best-effort live input.
+    // An unchanged account no longer produces a new cut on every scan.
     await finiteTail(edge, tls.dir + '/facade-auth.sock', ['auth:' + user]);
     const livePresence = 'presence/' + encodeURIComponent(user) + '/status';
     const liveTyping = roomPath + '/typing/' + encodeURIComponent(user);
@@ -2607,7 +2603,6 @@ Deno.test('cold F2 link workers export account cuts and recover facade authority
           e: { type: string; content: { user_ids?: string[] } },
         ) => e.type === 'm.typing' && e.content.user_ids?.includes(user)),
     );
-    await liveAuth.release();
     // The live consumers above serve applied publications while home runs.
     // A separate cold reopen proves private data and upgrade retry retention.
     const backupSuffix = {
@@ -4191,28 +4186,19 @@ Deno.test('cold F2 public auth uses held authority offline and refuses strict or
       event.kind === 'health' && event.pairing === pairing &&
       event.stream === 'auth:@outside:logical.test' && event.online
     );
-    // Keep the live connection, but fence the next source page before it can
-    // declare or deliver a newer auth cut. Strict admission requires a complete
-    // received prefix, not merely a previously completed reconciliation.
-    const strictPublication = await home.holdPublication(
-      'stream:auth:@outside:logical.test',
+    // Strict admission requires both the live connection and a complete
+    // received prefix. The unchanged account has no renewal due.
+    await finiteTail(edge, tls.dir + '/facade-public-auth.sock', [
+      'auth:@outside:logical.test',
+    ]);
+    assertEquals(
+      (await api(
+        'facade',
+        'login',
+        login('online-strict-device'),
+      )).status,
+      200,
     );
-    try {
-      await strictPublication.held();
-      await finiteTail(edge, tls.dir + '/facade-public-auth.sock', [
-        'auth:@outside:logical.test',
-      ]);
-      assertEquals(
-        (await api(
-          'facade',
-          'login',
-          login('online-strict-device'),
-        )).status,
-        200,
-      );
-    } finally {
-      await strictPublication.release();
-    }
     const connectedMark = edge.observations.mark();
     await home.stop();
     await edge.observations.wait(
