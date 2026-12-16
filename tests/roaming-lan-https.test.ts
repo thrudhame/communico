@@ -1,10 +1,14 @@
-import { assertEquals, assertThrows } from '@std/assert';
-import { ConfigError, loadConfig } from '#engine/config.ts';
+import { assert, assertEquals, assertThrows } from '@std/assert';
+import { ConfigError, loadConfig, setConfigForTests } from '#engine/config.ts';
 import { canActivateRoaming, type Hello } from '#engine/facade/client.ts';
+import { ManagedTls } from '#engine/tls/custody.ts';
 import {
   lanMatrixHandler,
   observeHomeLanTls,
+  startHomeLanHttps,
 } from '#root/api/home-lan-https.ts';
+import { latch, watchdog } from './support/ordering.ts';
+import { nodeId, server, withPair } from './support/roaming-pair.ts';
 
 function load(env: Record<string, string> = {}) {
   return loadConfig({
@@ -131,6 +135,73 @@ Deno.test('LAN status distinguishes absence from a listener failure', async () =
     }),
     { node: 'edge_a', ...status },
   );
+});
+
+Deno.test('LAN status clears a transient material error after a read without a new cut', async function recoverMaterialRead() {
+  await withPair(async (f) => {
+    const serverDb = await f.home.server();
+    const { grant } = await f.hp.connection(f.pairing);
+    assert(grant);
+    const custody = await ManagedTls.open({
+      profile: { name: server, environment: 'production' },
+      role: 'home',
+      db: serverDb,
+      storeDir: f.home.directory,
+      pairings: f.hp,
+      configuredNodes: [nodeId],
+      validate: () => Promise.resolve(),
+    });
+    const enteredRetry = latch();
+    const allowRetry = latch();
+    const nextRead = latch();
+    const serving = custody.serving.bind(custody);
+    let reads = 0;
+    custody.serving = async function transientFailure(...args) {
+      reads++;
+      if (reads === 1) throw new Error('fixture material read failed');
+      if (reads === 2) {
+        enteredRetry.release();
+        await allowRetry.wait;
+      } else {
+        nextRead.release();
+      }
+      return await serving(...args);
+    };
+    function unexpectedEgress(): Promise<never> {
+      throw new Error('LAN material reads do not dispatch egress');
+    }
+    const links = {
+      dispatch: unexpectedEgress,
+      selectEdus: unexpectedEgress,
+      recovery: undefined,
+      currentTls: () => Promise.resolve({ custody, pairings: f.hp, grant }),
+      close: () => Promise.resolve(),
+      rotateTls: undefined,
+      tlsStatus: () => Promise.resolve({ node: nodeId }),
+    };
+    const settings = {
+      server: { name: server },
+      lanhttps: { bind: '192.168.90.2' },
+    };
+    setConfigForTests(settings);
+    const lan = startHomeLanHttps(links, () => new Response());
+    assert(lan);
+    try {
+      await watchdog(enteredRetry.wait, 'material failure reported');
+      const before = await observeHomeLanTls(links, lan);
+      assertEquals(before.error, 'material');
+      assertEquals(before.listener, { ready: false, issue: null });
+      allowRetry.release();
+      await watchdog(nextRead.wait, 'successful material read processed');
+      const after = await observeHomeLanTls(links, lan);
+      assertEquals(after.listener, before.listener);
+      assertEquals(after.error, undefined);
+    } finally {
+      allowRetry.release();
+      await lan.close();
+      setConfigForTests({});
+    }
+  });
 });
 
 Deno.test('LAN HTTPS refuses unsafe bind and split-DNS link configurations', () => {

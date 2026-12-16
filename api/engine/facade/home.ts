@@ -366,6 +366,7 @@ export async function startHomeLinks(
             (pending) => workers.get(id)?.wake(pending),
             'home',
           ),
+        failed: (error) => failed(node, error),
         peerReceiptHead: async (stream, received) =>
           (await client.pull(stream, received.sequence)).head,
       })

@@ -1,8 +1,10 @@
-import { assert, assertEquals } from '@std/assert';
+import { assert, assertEquals, assertRejects } from '@std/assert';
+import { join } from '@std/path';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { closeApp, openApp } from '#engine/app.ts';
-import { setConfigForTests } from '#engine/config.ts';
+import { createBackup } from '#engine/backup/bundle.ts';
+import { config, loadedConfig, setConfigForTests } from '#engine/config.ts';
 import {
   AccountSnapshots,
   exportAccountAuth,
@@ -46,6 +48,7 @@ import { JournalReconciler } from '#engine/facade/worker.ts';
 import { writeProtectedFile } from '#engine/facade/identity.ts';
 import { roomSchema } from '#engine/room/index.ts';
 import { serverSchema } from '#engine/server/schema.ts';
+import { restoreArchiveRoot } from '#engine/store/restore-archive.ts';
 import {
   b64encodeStd,
   exportPublicKeyRaw,
@@ -60,6 +63,8 @@ import type { DeviceCut } from '#engine/tenant/roaming-devices.ts';
 import type { AuthorityFact } from '#engine/tenant/session-authority.ts';
 import type { SignatureOperation } from '#engine/tenant/signature-operations.ts';
 import { registerUser } from '#engine/tenant/users.ts';
+import { homeFacadeOperations } from '#root/api/admin/facade.ts';
+import { operationHandler } from '#root/api/admin/handler.ts';
 import { adminCall } from './admin-client.ts';
 import {
   FacadeObservations,
@@ -69,7 +74,13 @@ import {
 import { facadeTls } from './support/facade-tls.ts';
 import { latch, watchdog } from './support/ordering.ts';
 import { listen, password } from './support/roaming-http.ts';
-import { nodeId, server, withPair } from './support/roaming-pair.ts';
+import {
+  limits,
+  nodeId,
+  type pair,
+  server,
+  withPair,
+} from './support/roaming-pair.ts';
 
 Deno.test('home link health follows worker transitions for each pairing', async function homeLinkHealthTransitions() {
   const health = new HomeLinkHealth();
@@ -136,6 +147,89 @@ Deno.test('roaming authority binds on a compatible Facade hello with no accounts
     shouldBindRoamingAuthority(true, true, alice, new Set(['bob'])),
     true,
   );
+});
+
+async function stageHomeDeviceCut(
+  f: Awaited<ReturnType<typeof pair>>,
+  fixture: DisposableStack,
+) {
+  await f.selectAccount();
+  const source = new RoamingCuts(f.home, f.tenant, f.hp, undefined, {
+    pairing: f.pairing,
+    selected: new Set(['alice']),
+    devices: true,
+  });
+  await source.pin(f.pairing, 'alice');
+  await source.publish(f.pairing);
+  const stream = {
+    source: 'home',
+    incarnation: f.pairing,
+    stream: roamingStream(`@alice:${server}`, f.revision, 3),
+  };
+  const [record] = (await f.hj.page(nodeId, 'out', stream, 0, limits)).records;
+  assert(record);
+  await f.fj.receive('home', [record]);
+  const readiness = new ReplicaReadiness(new HomeLinkHealth());
+  fixture.defer(() => readiness.close());
+  const failures: [unknown, Stream | undefined][] = [];
+  const links = {
+    journal: f.fj,
+    readiness,
+    connected: () => true,
+    wake: () => {},
+    failed: (error: unknown, stream?: Stream) => failures.push([error, stream]),
+  };
+  const runtime = new RoamingRuntime(
+    f.facade,
+    await f.facadeTenant(),
+    f.fp,
+    f.pairing,
+    'home',
+    links,
+    f.node,
+  );
+  fixture.defer(() => runtime.close());
+  return { runtime, stream, record, readiness, failures };
+}
+
+Deno.test('incompatible roaming hello fences v3 intake and application', async function fenceIncompatibleIntake() {
+  await withPair(async (f) => {
+    using fixture = new DisposableStack();
+    const { runtime, stream } = await stageHomeDeviceCut(f, fixture);
+    runtime.hello(true);
+    assertEquals(await runtime.deviceSelection(stream, f.revision), true);
+    runtime.hello(false);
+    const refusal = await assertRejects(() => runtime.apply(stream), LinkError);
+    assertEquals(refusal.code, 'LINK_ROAMING_NOT_SELECTED');
+    assertEquals(await runtime.deviceSelection(stream, f.revision), false);
+    assertEquals((await f.fj.heads('home', 'in', stream)).applied, EMPTY_CUT);
+  });
+});
+
+Deno.test('a durable roaming apply notifies readiness when refresh fails', async function reportPostApplyFailure() {
+  await withPair(async (f) => {
+    using fixture = new DisposableStack();
+    const { runtime, stream, record, readiness, failures } =
+      await stageHomeDeviceCut(f, fixture);
+    runtime.hello(true);
+    const failure = new Error('transient selection refresh failure');
+    const refresh = runtime.refresh.bind(runtime);
+    runtime.refresh = () => Promise.reject(failure);
+    let notified = 0;
+    fixture.defer(readiness.onApplied(() => notified++));
+
+    const result = await runtime.apply(stream).catch((error) => error);
+    const applied = (await f.fj.heads('home', 'in', stream)).applied;
+    assertEquals(applied, { sequence: record.sequence, hash: record.hash });
+    assertEquals(
+      { result, notified, failures },
+      { result: true, notified: 1, failures: [[failure, stream]] },
+    );
+    assert(failures[0][0] === failure);
+    runtime.refresh = refresh;
+    assertEquals(await runtime.apply(stream), false, 'exact replay is settled');
+    assertEquals(notified, 1);
+  });
 });
 
 Deno.test('home selection requires an applied ACK for a current auth export', async function appliedAuthSelection() {
@@ -517,6 +611,7 @@ async function openLiveRoamingPair(
       notify,
     ),
   );
+  const facadeSettings = loadedConfig();
   const edge = await openFacadeRuntime();
   fixture.defer(edge.close);
   await edge.initialize();
@@ -531,16 +626,20 @@ async function openLiveRoamingPair(
     home.tenant.publicB64,
     tls.homePin,
   );
-  const bundle = await hp.create({
-    node: nodeId,
-    url: transport.url,
-    facadePin: tls.facadePin,
-    expires: Date.now() + 60000,
-    required: [...LINK_CAPABILITIES],
-  });
   const fp = await edge.pairings();
-  await fp.accept(bundle);
-  await enrollLink(hp, bundle.id, tls.home, bundle.secret);
+  async function enroll() {
+    const bundle = await hp.create({
+      node: nodeId,
+      url: transport.url,
+      facadePin: tls.facadePin,
+      expires: Date.now() + 60000,
+      required: [...LINK_CAPABILITIES],
+    });
+    await fp.accept(bundle);
+    await enrollLink(hp, bundle.id, tls.home, bundle.secret);
+    return bundle;
+  }
+  const bundle = await enroll();
   const revision = (await fp.active()).body.revision;
   return {
     edge,
@@ -548,9 +647,112 @@ async function openLiveRoamingPair(
     hp,
     revision,
     transport,
+    tls,
+    facadeSettings,
+    enroll,
     connect: () => openJournalClient(hp, bundle.id, tls.home),
   };
 }
+
+Deno.test('LAN HTTPS admin pairing and replacement both reject the public hostname', async function rejectCollidingReplacement() {
+  await using fixture = new AsyncDisposableStack();
+  const { edge, home, hp, connect, tls, facadeSettings } =
+    await openLiveRoamingPair(fixture);
+  const { pairing: retired } = (await connect()).peer;
+  const archive = join(tls.dir, 'backup');
+  await Deno.mkdir(facadeSettings.config.media.root, { recursive: true });
+  await createBackup(edge.store, archive, facadeSettings);
+  const archiveRoot = restoreArchiveRoot(config().store.dir);
+  fixture.defer(async () => {
+    try {
+      await Deno.chmod(archiveRoot, 0o700);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  });
+  const handler = operationHandler(homeFacadeOperations(home));
+  const bundlefile = join(tls.dir, 'replacement.json');
+  const body = {
+    node: nodeId,
+    url: `https://${server}:9443`,
+    facadePin: tls.facadePin,
+    expires: Date.now() + 60000,
+    bundlefile,
+  };
+  async function request(operation: string, input: typeof body) {
+    const result = await handler(
+      new Request(`http://localhost/v1/facade/${operation}`, {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }),
+    );
+    return { status: result.status, body: await result.json() };
+  }
+  const refused = {
+    status: 400,
+    body: {
+      ok: false,
+      error: {
+        code: 'BAD_REQUEST',
+        message: 'LAN HTTPS requires a distinct facade link hostname',
+      },
+    },
+  };
+  assertEquals(await request('pair', body), refused);
+  const replacement = { ...body, retired, archive, fenced: true };
+  const result = await request('replace', replacement);
+  assertEquals(
+    { status: result.status, state: (await hp.connection(retired)).state },
+    { status: 400, state: 'paired' },
+  );
+  assertEquals(result, refused);
+  await assertRejects(() => Deno.stat(bundlefile), Deno.errors.NotFound);
+});
+
+Deno.test('a retired pairing wake cannot replace the active Facade publication', async function keepActivePublication() {
+  await using fixture = new AsyncDisposableStack();
+  const { edge, hp, connect, tls, enroll } = await openLiveRoamingPair(fixture);
+  const originalAdmission = RoamingCuts.prototype.admission;
+  type Wake = Parameters<typeof originalAdmission>[0]['wake'];
+  const wakes = new Set<Wake>();
+  RoamingCuts.prototype.admission = function captureWake(links) {
+    wakes.add(links.wake);
+    return originalAdmission.call(this, links);
+  };
+  fixture.defer(() => {
+    RoamingCuts.prototype.admission = originalAdmission;
+  });
+  const originalPublish = RoamingRuntime.prototype.publish;
+  const publications: string[] = [];
+  RoamingRuntime.prototype.publish = function recordPublication() {
+    publications.push(this.pairing);
+    return Promise.resolve(false);
+  };
+  fixture.defer(() => {
+    RoamingRuntime.prototype.publish = originalPublish;
+  });
+  const retired = await connect();
+  await retired.hello();
+  const fp = await edge.pairings();
+  await fp.retire(await hp.revoke(retired.peer.pairing), tls.homePin);
+  await edge.changed();
+  const active = await enroll();
+  await (await openJournalClient(hp, active.id, tls.home)).hello();
+  assertEquals(publications, [retired.peer.pairing, active.id]);
+  assertEquals(wakes.size, 2);
+  const [retiredWake, activeWake] = wakes;
+  const stream = (incarnation: string): Stream => ({
+    source: nodeId,
+    incarnation,
+    stream: roamingStream(`@alice:${server}`, 1, 3),
+  });
+
+  // Both callbacks run before the scheduler's queued microtask drains.
+  activeWake([stream(active.id)]);
+  retiredWake([stream(retired.peer.pairing)]);
+  await Promise.resolve();
+  assertEquals(publications, [retired.peer.pairing, active.id, active.id]);
+});
 
 Deno.test('newborn login and revocation progress during routine poll auth ACKs', async function pollBootstrapAndRevocation() {
   await using fixture = new AsyncDisposableStack();

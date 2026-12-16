@@ -14,6 +14,7 @@ type Links = {
   readiness: ReplicaReadiness;
   connected(): boolean;
   wake(streams: readonly Stream[]): void;
+  failed?(error: unknown, stream?: Stream): void;
   schedulePublication?(): void;
   peerReceiptHead?: Parameters<RoamingCuts['admission']>[0]['peerReceiptHead'];
 };
@@ -252,13 +253,14 @@ export class RoamingRuntime {
       this.links.wake,
     );
     if (applied) {
-      await this.refresh();
+      await this.refresh().catch((error) => this.links.failed?.(error, stream));
       this.links.readiness.applied(this.pairing, stream.stream);
     }
     return applied;
   }
 
   async deviceSelection(stream: Stream, revision?: number) {
+    if (this.#compatible === false) return false;
     const grant = this.node
       ? await this.pairings.active()
       : (await this.pairings.connection(this.pairing)).grant;

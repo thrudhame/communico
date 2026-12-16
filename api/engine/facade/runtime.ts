@@ -428,7 +428,7 @@ export async function openFacadeRuntime(
       node!,
     );
   function scheduleRoamingPublication(pairing: string) {
-    if (!tenant || !node || closed) return;
+    if (!tenant || !node || closed || pairing !== tenantPairing) return;
     pendingRoamingPairing = pairing;
     roamingPublication ??= Promise.resolve().then(
       async function publishRoaming() {
@@ -531,6 +531,7 @@ export async function openFacadeRuntime(
               },
               identity.node,
             ),
+          failed: (error, stream) => inbox?.failed(error, stream),
           schedulePublication: () => scheduleRoamingPublication(roamingPairing),
           peerReceiptHead: (stream, received) =>
             Promise.resolve(

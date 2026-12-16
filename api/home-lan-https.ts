@@ -52,12 +52,16 @@ export function startHomeLanHttps(
   function applied() {
     report(undefined);
   }
+  function read() {
+    if (error === 'material') report(undefined);
+  }
   const close = followManagedMaterial(
     https,
     current,
     () => true,
     report,
     applied,
+    read,
   );
   function status() {
     return { listener: https.status(), error, lanEnabled: true };
