@@ -1420,7 +1420,6 @@ export async function openFacadeRuntime(
     close: () =>
       closed ??= (async () => {
         readiness.close();
-        liveRoaming?.close();
         mediaCache.bindOriginals(undefined);
         await refreshing;
         await releaseRoomExports();
@@ -1431,6 +1430,7 @@ export async function openFacadeRuntime(
         await inbox?.close();
         await restoreReplay?.close();
         await roamingPublication;
+        liveRoaming?.close();
         await deactivation?.close();
         await profileFanout?.close();
         await releaseServices();

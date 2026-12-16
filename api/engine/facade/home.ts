@@ -558,7 +558,7 @@ export async function startHomeLinks(
             : apply(node, stream),
         failed: (error) => failed(node, error),
         acknowledged: (stream) => {
-          if (pairRoaming && stream.stream.startsWith('auth:@')) {
+          if (pairRoaming?.needsAuthWake(stream.stream)) {
             workers.get(id)?.wakeRoaming();
           }
           if (isRoamingStream(stream)) {

@@ -1,13 +1,19 @@
 import { assert, assertEquals } from '@std/assert';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { closeApp, openApp } from '#engine/app.ts';
 import { setConfigForTests } from '#engine/config.ts';
+import {
+  AccountSnapshots,
+  exportAccountAuth,
+} from '#engine/facade/accounts.ts';
 import { AuthLinkHealth } from '#engine/facade/auth.ts';
 import { JournalClient, openJournalClient } from '#engine/facade/client.ts';
 import { startHomeLinks } from '#engine/facade/home.ts';
 import type { InboxView } from '#engine/facade/inbox-receipts.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import { enrollLink } from '#engine/facade/link.ts';
+import { OwnerControls } from '#engine/facade/ownership.ts';
 import { Pairings, type Signed } from '#engine/facade/pairing.ts';
 import {
   EMPTY_CUT,
@@ -28,10 +34,12 @@ import { RoomReplicas } from '#engine/facade/replication.ts';
 import {
   dispatchRoamingWake,
   HomeLinkHealth,
+  needsAuthBootstrapWake,
   RoamingRuntime,
   selectAppliedAuthExports,
   shouldBindRoamingAuthority,
 } from '#engine/facade/roaming-runtime.ts';
+import { RoamingCuts } from '#engine/facade/roaming.ts';
 import { openFacadeRuntime } from '#engine/facade/runtime.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
 import { JournalReconciler } from '#engine/facade/worker.ts';
@@ -166,6 +174,115 @@ Deno.test('home selection requires an applied ACK for a current auth export', as
     );
     assertEquals((await f.hj.acknowledged(nodeId, auth)).applied, cut);
     assertEquals(await selected(), []);
+  });
+});
+
+Deno.test('only auth for an unselected local account needs a bootstrap wake', function authBootstrapWake() {
+  const selected = new Set(['alice']);
+  assertEquals(
+    needsAuthBootstrapWake(selected, `auth:@bob:${server}`, server),
+    true,
+  );
+  assertEquals(
+    needsAuthBootstrapWake(selected, `auth:@alice:${server}`, server),
+    false,
+  );
+  assertEquals(
+    needsAuthBootstrapWake(selected, `domain:@bob:${server}`, server),
+    false,
+  );
+  assertEquals(
+    needsAuthBootstrapWake(selected, 'auth:@bob:other.test', server),
+    false,
+  );
+  assertEquals(
+    needsAuthBootstrapWake(selected, `auth:@:${server}`, server),
+    false,
+  );
+  assertEquals(
+    needsAuthBootstrapWake(selected, 'auth:@bob:extra:logical.test', server),
+    false,
+  );
+  assertEquals(
+    needsAuthBootstrapWake(selected, 'auth:@bob:[::1]:8448', '[::1]:8448'),
+    true,
+  );
+});
+
+Deno.test('roaming publication pins each selected account once', async function pinSelectedAccounts() {
+  await withPair(async (f) => {
+    using fixture = new DisposableStack();
+    await f.selectAccount();
+    const alice = {
+      source: 'home',
+      incarnation: f.pairing,
+      stream: `auth:@alice:${server}`,
+    };
+    async function acknowledgeAccount(stream: Stream) {
+      const { received, applied, results } = await f.client.push(
+        stream,
+        [],
+        EMPTY_CUT,
+      );
+      await f.hj.ack(nodeId, stream, received, applied, results);
+    }
+    await acknowledgeAccount(alice);
+    const readiness = new ReplicaReadiness(new HomeLinkHealth());
+    fixture.defer(() => readiness.close());
+    const roaming = new RoamingRuntime(
+      f.home,
+      f.tenant,
+      f.hp,
+      f.pairing,
+      nodeId,
+      { journal: f.hj, readiness, connected: () => true, wake: () => {} },
+    );
+    fixture.defer(() => roaming.close());
+    roaming.hello(true);
+    const pins: string[] = [];
+    const originalPin = RoamingCuts.prototype.pin;
+    RoamingCuts.prototype.pin = async function countAccountPins(pairing, user) {
+      const result = await originalPin.call(this, pairing, user);
+      pins.push(user);
+      return result;
+    };
+    fixture.defer(() => {
+      RoamingCuts.prototype.pin = originalPin;
+    });
+
+    await roaming.publish(() => {});
+    await roaming.publish(() => {});
+    const afterRepeat = [...pins];
+    const bob = await exportAccountAuth(
+      f.home,
+      f.tenant,
+      f.hp,
+      f.pairing,
+      'bob',
+      false,
+    );
+    await f.client.push(bob, [bob], EMPTY_CUT);
+    const owners = new OwnerControls(
+      await f.facade.server(),
+      await f.facade.tenant(server),
+      f.fp,
+      f.node,
+    );
+    assert(
+      await new AccountSnapshots(
+        f.facade,
+        await f.facadeTenant(),
+        f.fp,
+        owners,
+      ).apply(f.fj, bob),
+    );
+    await acknowledgeAccount(bob);
+    await roaming.publish(() => {});
+    await roaming.publish(() => {});
+    assertEquals({ afterRepeat, pins }, {
+      afterRepeat: ['alice'],
+      pins: ['alice', 'bob'],
+    });
   });
 });
 
@@ -433,6 +550,203 @@ async function openLiveRoamingPair(
     connect: () => openJournalClient(hp, bundle.id, tls.home),
   };
 }
+
+Deno.test('newborn login and revocation progress during routine poll auth ACKs', async function pollBootstrapAndRevocation() {
+  await using fixture = new AsyncDisposableStack();
+  const { edge, home, revision, connect } = await openLiveRoamingPair(
+    fixture,
+    2,
+    'poll',
+  );
+  const { pairing } = (await connect()).peer;
+  const existing = ['alice', 'bob'];
+  const user = `@newborn:${server}`;
+  const newbornAuth = `auth:${user}`;
+  const newAccess: Stream = {
+    source: 'home',
+    incarnation: pairing,
+    stream: roamingStream(user, revision, 3),
+  };
+  const firstReady = new Map(existing.map((localpart) => [
+    roamingStream(`@${localpart}:${server}`, revision, 6),
+    latch(),
+  ]));
+  const routineAuth = new Set(
+    existing.map((name) => `auth:@${name}:${server}`),
+  );
+  const routineACK = latch();
+  const newbornReady = latch();
+  const revocation = latch();
+  const allowNewbornAuth = latch();
+  const heldNewbornAuth = latch();
+  const journal = new Journal(home.server, LINK_SUPPORTED);
+  let watchingRefresh = false;
+  let revocationAfter = Infinity;
+  const wakes: string[] = [];
+  const authPush = new AsyncLocalStorage<string>();
+
+  // Attribute publication requests to the auth reconciliation that spawned
+  // them. Parallel poll and roaming-stream wakes are allowed to publish.
+  const originalPush = JournalReconciler.prototype['push'];
+  JournalReconciler.prototype['push'] = function traceAuthPush(...args) {
+    const { stream } = args[0];
+    return watchingRefresh && routineAuth.has(stream)
+      ? authPush.run(stream, () => originalPush.apply(this, args))
+      : originalPush.apply(this, args);
+  };
+  const originalPublish = RoamingRuntime.prototype.publish;
+  RoamingRuntime.prototype.publish = function observeAuthWake(changed) {
+    const stream = authPush.getStore();
+    if (stream) wakes.push(stream);
+    return originalPublish.call(this, changed);
+  };
+  const originalWirePush = JournalClient.prototype.push;
+  JournalClient.prototype.push = async function holdNewbornAuth(...args) {
+    if (args[0].stream === newbornAuth) {
+      heldNewbornAuth.release();
+      await allowNewbornAuth.wait;
+    }
+    return await originalWirePush.apply(this, args);
+  };
+  const originalAck = Journal.prototype.ack;
+  Journal.prototype.ack = async function observeBootstrapAcks(...args) {
+    const [peer, stream] = args;
+    const routine = peer === nodeId && authPush.getStore() === stream.stream;
+    const before = routine
+      ? (await this.acknowledged(peer, stream)).applied.sequence
+      : 0;
+    const result = await originalAck.apply(this, args);
+    if (peer !== nodeId || result.applied.sequence <= before) return result;
+    firstReady.get(stream.stream)?.release();
+    if (routine && heldNewbornAuth.released) routineACK.release();
+    if (stream.stream === roamingStream(user, revision, 6)) {
+      newbornReady.release();
+    }
+    if (
+      stream.stream === newAccess.stream &&
+      result.applied.sequence > revocationAfter
+    ) revocation.release();
+    return result;
+  };
+  fixture.defer(() => {
+    JournalReconciler.prototype['push'] = originalPush;
+    RoamingRuntime.prototype.publish = originalPublish;
+    JournalClient.prototype.push = originalWirePush;
+    Journal.prototype.ack = originalAck;
+    authPush.disable();
+  });
+  for (const localpart of existing) {
+    await registerUser(home.tenant, { localpart, password });
+  }
+  const links = await startHomeLinks(home);
+  fixture.defer(links.close);
+  fixture.defer(allowNewbornAuth.release);
+  await watchdog(
+    Promise.all([...firstReady.values()].map((item) => item.wait)),
+    'both existing accounts reach ROAMING_READY',
+  );
+
+  const homeHttp = await listen(home);
+  fixture.defer(homeHttp.close);
+  const tenant = await edge.grantedTenant();
+  assert(tenant);
+  const edgeHttp = await listen({
+    tenant,
+    server: edge.server,
+    store: edge.store,
+  });
+  fixture.defer(edgeHttp.close);
+  watchingRefresh = true;
+  await registerUser(home.tenant, {
+    localpart: 'newborn',
+    password,
+    accessToken: null,
+  });
+  const login = await homeHttp.call('login', undefined, {
+    type: 'm.login.password',
+    identifier: { type: 'm.id.user', user },
+    password,
+    device_id: 'NEWBORN',
+  });
+  assertEquals(login.status, 200);
+  const token = login.body.access_token;
+  assert(typeof token === 'string');
+  await watchdog(heldNewbornAuth.wait, 'newborn auth waiting to be delivered');
+  await watchdog(routineACK.wait, 'selected account auth refresh acknowledged');
+  allowNewbornAuth.release();
+  await watchdog(newbornReady.wait, 'newborn account reaches ROAMING_READY');
+  const whoami = await edgeHttp.call('account/whoami', token);
+  assertEquals([whoami.status, whoami.body.user_id], [200, user]);
+
+  revocationAfter = (await journal.heads(nodeId, 'out', newAccess)).received
+    .sequence;
+  const logout = await homeHttp.call('logout', token, {});
+  assertEquals(logout.status, 200);
+  await watchdog(revocation.wait, 'Facade acknowledges the newer v3 cut');
+  const revoked = await edgeHttp.call('account/whoami', token);
+  assertEquals([revoked.status, revoked.body.errcode], [
+    401,
+    'M_UNKNOWN_TOKEN',
+  ]);
+  await links.close();
+  assertEquals(
+    [...new Set(wakes)],
+    [],
+    'routine auth ACK scheduled publication',
+  );
+});
+
+Deno.test('Facade shutdown drains an admitted roaming readiness apply', async function drainRoamingApplyOnClose() {
+  await using fixture = new AsyncDisposableStack();
+  const { edge, home, revision } = await openLiveRoamingPair(
+    fixture,
+    2,
+    'poll',
+  );
+  const ready = roamingStream(`@alice:${server}`, revision, 6);
+  const journal = new Journal(edge.server, LINK_SUPPORTED);
+  const entered = latch();
+  const release = latch();
+  const order: string[] = [];
+  let applied: boolean | string | undefined;
+  const originalApply = RoamingRuntime.prototype.apply;
+  RoamingRuntime.prototype.apply = async function holdReadyApply(stream) {
+    if (
+      stream.source !== 'home' || stream.stream !== ready || entered.released
+    ) {
+      return await originalApply.call(this, stream);
+    }
+    const record = await journal.next('home', stream);
+    if (!record) return await originalApply.call(this, stream);
+    entered.release();
+    await release.wait;
+    try {
+      const result = await originalApply.call(this, stream);
+      applied = (await journal.heads('home', 'in', stream)).applied.hash ===
+        record.hash;
+      order.push('applied');
+      return result;
+    } catch (error) {
+      applied = error instanceof Error ? error.message : String(error);
+      throw error;
+    }
+  };
+  fixture.defer(() => {
+    RoamingRuntime.prototype.apply = originalApply;
+  });
+  await registerUser(home.tenant, { localpart: 'alice', password });
+  const links = await startHomeLinks(home);
+  fixture.defer(links.close);
+  fixture.defer(release.release);
+  await watchdog(entered.wait, 'Facade inbox enters the v6 apply');
+  const closing = edge.close().then(() => order.push('closed'));
+  release.release();
+  await watchdog(closing, 'Facade drains the held inbox apply before closing');
+  assertEquals({ applied, order }, {
+    applied: true,
+    order: ['applied', 'closed'],
+  });
+});
 
 Deno.test(
   'poll delivery health refreshes on each authenticated journal RPC',

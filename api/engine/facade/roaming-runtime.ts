@@ -1,3 +1,4 @@
+import { splitId } from '#engine/ids.ts';
 import { bindRoamingAuthority, type Tenant } from '#engine/tenant/index.ts';
 import type { Database } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
@@ -69,6 +70,17 @@ export function shouldBindRoamingAuthority(
     [...selected].some((localpart) => !current.has(localpart));
 }
 
+/** Only the first applied auth export for an account needs a bootstrap wake. */
+export function needsAuthBootstrapWake(
+  selected: ReadonlySet<string>,
+  stream: string,
+  serverName: string,
+): boolean {
+  if (!stream.startsWith('auth:@')) return false;
+  const { localpart, server } = splitId(stream.slice('auth:'.length));
+  return server === serverName && localpart !== '' && !selected.has(localpart);
+}
+
 /** A received auth record may still be waiting to apply on the Facade. */
 export async function selectAppliedAuthExports(
   server: Database,
@@ -101,6 +113,7 @@ export class RoamingRuntime {
   #base: RoamingCuts;
   #admissionCuts?: RoamingCuts;
   #selected: ReadonlySet<string> = new Set();
+  #pinned = new Set<string>();
   #refreshing = Promise.resolve();
   #closed = false;
 
@@ -127,6 +140,7 @@ export class RoamingRuntime {
 
   close() {
     this.#closed = true;
+    this.#pinned.clear();
     this.hello(false);
     bindRoamingAuthority(this.tenant, undefined);
   }
@@ -173,6 +187,14 @@ export class RoamingRuntime {
     const refreshed = this.#refreshing.then(() => this.refreshSelection());
     this.#refreshing = refreshed.then(() => {}, () => {});
     return refreshed;
+  }
+
+  needsAuthWake(stream: string): boolean {
+    return needsAuthBootstrapWake(
+      this.#selected,
+      stream,
+      this.tenant.serverName,
+    );
   }
 
   private async refreshSelection() {
@@ -254,12 +276,15 @@ export class RoamingRuntime {
 
   async publish(changed: (streams: readonly Stream[]) => void) {
     await this.refresh();
-    if (this.#compatible !== true || !this.#admissionCuts) {
+    const cuts = this.#admissionCuts;
+    if (this.#compatible !== true || !cuts) {
       return await this.#base.publish(this.pairing, changed);
     }
     for (const localpart of this.#selected) {
-      await this.#admissionCuts.pin(this.pairing, localpart);
+      if (this.#pinned.has(localpart)) continue;
+      await cuts.pin(this.pairing, localpart);
+      if (!this.#closed) this.#pinned.add(localpart);
     }
-    return await this.#admissionCuts.publish(this.pairing, changed);
+    return await cuts.publish(this.pairing, changed);
   }
 }
