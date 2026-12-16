@@ -2,8 +2,11 @@ import { assert, assertEquals, assertRejects } from '@std/assert';
 import { formatPosition, formatStreamToken } from '#engine/client/tokens.ts';
 import {
   localRoomStateReads,
+  queryArchivedKeys,
   restoreTransactionId,
 } from '#engine/facade/local-view.ts';
+import { config } from '#engine/config.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 import {
   allowLocalRestoreEntries,
   appendLocalRoomEvent,
@@ -29,6 +32,34 @@ import { eventStreamMax } from '#engine/server/stream.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
+
+Deno.test('archived key query validates input before opening an archive read', async function validateArchivedKeyQuery() {
+  const limits = { ...config().e2ee, maxkeys: 1, maxrequestbytes: 128 };
+  const reader = {
+    serverName: 'local.test',
+    tx() {
+      throw new Error('invalid query reached the archive');
+    },
+    readOnly() {
+      throw new Error('invalid query reached the archive');
+    },
+  };
+  const user = '@alice:local.test';
+  for (
+    const [body, status, errcode] of [
+      [{ device_keys: { [user]: 'D' } }, 400, 'M_BAD_JSON'],
+      [{ device_keys: {}, timeout: null }, 400, 'M_BAD_JSON'],
+      [{ device_keys: { [user]: ['A', 'B'] } }, 413, 'M_TOO_LARGE'],
+      [{ device_keys: { [user]: ['D'.repeat(128)] } }, 413, 'M_TOO_LARGE'],
+    ] as const
+  ) {
+    const error = await assertRejects(
+      () => queryArchivedKeys(reader, reader, user, body, limits),
+      MatrixError,
+    );
+    assertEquals([error.status, error.errcode], [status, errcode]);
+  }
+});
 
 Deno.test('restore transaction IDs have a log-bound namespace', function restoreTransactionNamespace() {
   assertEquals(

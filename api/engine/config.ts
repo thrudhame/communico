@@ -733,6 +733,10 @@ export function appPort(): number {
   return config().server.port;
 }
 
+export function allowLocalRestoreKeysQuery(): boolean {
+  return config().facade.allowlocalrestorekeysquery;
+}
+
 export function configuredTlsProfile(c: Config = config()) {
   const { acme: environment } = c.facade;
   if (environment === 'off') return;

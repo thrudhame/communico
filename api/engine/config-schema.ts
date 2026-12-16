@@ -45,6 +45,7 @@ export const SCHEMA = {
     maxofflinedays: 'int',
     replicatecredentials: 'bool',
     allowstaleauth: 'bool',
+    allowlocalrestorekeysquery: 'bool',
     authmaxstalehours: 'int',
     batchmaxbytes: 'int',
     batchmaxitems: 'int',

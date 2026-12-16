@@ -4,7 +4,7 @@ import type { Tenant } from '#engine/tenant/index.ts';
 import { config } from '#engine/config.ts';
 import { domainOf, localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { type Json, object, validateUpload } from '#engine/tenant/e2ee.ts';
+import { type Json, validateUpload } from '#engine/tenant/e2ee.ts';
 import * as wire from '#engine/e2ee-wire.ts';
 import { optionalField } from '#engine/net/json.ts';
 import {
@@ -14,6 +14,7 @@ import {
 } from '#engine/net/upstream-error.ts';
 import {
   claimRequest,
+  keyRequestTimeout,
   localClaim,
   localQuery,
   publicKeyRead,
@@ -166,17 +167,7 @@ async function composed(
   const parsed = claim
     ? claimRequest(body, limits)
     : queryRequest(body, limits);
-  const requestedTimeout = object(body, 'body').timeout;
-  const timeout = requestedTimeout === undefined ? 10_000 : requestedTimeout;
-  if (
-    typeof timeout !== 'number' || !Number.isSafeInteger(timeout) || timeout < 0
-  ) {
-    throw new MatrixError(
-      400,
-      'M_BAD_JSON',
-      'timeout must be nonnegative integer milliseconds',
-    );
-  }
+  const timeout = keyRequestTimeout(body);
   const local = parsed.filter(([user]) =>
     domainOf(user) === localTenant.serverName
   );

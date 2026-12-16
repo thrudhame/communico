@@ -94,6 +94,10 @@ replicatecredentials = true
 # Permit held auth/status/barrier cuts while home is offline. This cannot make
 # revocations instantly visible across a partition. COMMUNICO_FACADE_ALLOWSTALEAUTH
 allowstaleauth = true
+# Serve archived public device and cross-signing keys to clients in local restore.
+# False pauses encrypted sends that require a key query until replacement enrollment.
+# COMMUNICO_FACADE_ALLOWLOCALRESTOREKEYSQUERY
+allowlocalrestorekeysquery = true
 # Maximum age of the applied home auth cut in hours; zero is unlimited.
 # Unrelated link contact does not refresh it. COMMUNICO_FACADE_AUTHMAXSTALEHOURS
 authmaxstalehours = 0

@@ -22,6 +22,7 @@ import type { sendEvent } from '#engine/client/write.ts';
 import { canSeeEventAt } from '#engine/client/visibility.ts';
 import type { setReceipt } from '#engine/receipts.ts';
 import { canonicalJson } from '#engine/canonical.ts';
+import { keyRequestTimeout, localQuery, queryRequest } from '#engine/e2ee.ts';
 import { encodeEnvelope, transactionPdu } from '#engine/federation-envelope.ts';
 import { config as loadedConfig } from '#engine/config.ts';
 import { domainOf, localpartOf } from '#engine/ids.ts';
@@ -62,6 +63,7 @@ import {
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
 import { relationOf } from '#engine/server/project.ts';
+import { readRemoteKeyCut } from '#engine/server/remote-devices.ts';
 import { receiptOperations } from '#engine/server/receipt-operations.ts';
 import {
   type FeedRow,
@@ -84,7 +86,7 @@ import {
 } from '#engine/sliding-sync/index.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { Store, StoreConfig } from '#engine/store/index.ts';
-import type { CapturedQuery } from '#engine/store/inspect.ts';
+import type { CapturedOwner, CapturedQuery } from '#engine/store/inspect.ts';
 import { inspectSnapshot } from '#engine/store/inspect.ts';
 import { removeOwned } from '#engine/store/files.ts';
 import {
@@ -96,7 +98,13 @@ import { getAccountData } from '#engine/tenant/accountdata.ts';
 import { loadFilter } from '#engine/tenant/filters.ts';
 import { getPublicProfile } from '#engine/tenant/profiles.ts';
 import { rulesetFor } from '#engine/tenant/pushrules.ts';
-import { capturedTenant } from '#engine/tenant/index.ts';
+import {
+  bounded,
+  type Json,
+  type KeyLimits,
+  limitEntries,
+} from '#engine/tenant/e2ee.ts';
+import { capturedTenant, type TenantRead } from '#engine/tenant/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { beginPosition, commitPosition } from '#engine/tenant/sliding-sync.ts';
 import type { Signer } from '#engine/room/signer.ts';
@@ -143,6 +151,7 @@ type LocalView = LocalRoomStateReads & {
   stateView: StateView;
   eventReadView: EventReadView;
   historyReadView: HistoryReadView;
+  queryKeys(requester: string, body: unknown): Promise<Json>;
   prepareRoomSigner(): Promise<Signer>;
   sendEvent: typeof sendEvent;
   setTyping: typeof setClientTyping;
@@ -150,6 +159,60 @@ type LocalView = LocalRoomStateReads & {
   syncFor(input: SyncInputs): Promise<Record<string, unknown>>;
   slidingSync(input: SlidingInput): ReturnType<typeof slidingSync>;
 };
+
+/** Query the same public-key views as live clients, from a fixed archive cut. */
+export async function queryArchivedKeys(
+  tenant: TenantRead,
+  server: Pick<CapturedOwner, 'readOnly'>,
+  requester: string,
+  body: unknown,
+  limits: KeyLimits,
+): Promise<Json> {
+  const entries = queryRequest(body, limits);
+  keyRequestTimeout(body);
+  const local = entries.filter(([user]) =>
+    domainOf(user) === tenant.serverName
+  );
+  const remote = entries.filter(([user]) =>
+    domainOf(user) !== tenant.serverName
+  );
+  const failures: Json = Object.create(null);
+  const response = await localQuery(tenant, local, requester, limits, failures);
+  if (!remote.length) return response;
+  const fields = ['device_keys', 'master_keys', 'self_signing_keys'] as const;
+  let count = Object.values(response.device_keys as Json).reduce<number>(
+    (sum, keys) => sum + Object.keys(keys as Json).length,
+    0,
+  );
+  for (
+    const field of ['master_keys', 'self_signing_keys', 'user_signing_keys']
+  ) {
+    count += Object.keys(response[field] as Json).length;
+  }
+  await server.readOnly(async function readArchivedRemoteKeys(conn) {
+    for (const [user, ids] of remote) {
+      const { cached } = await readRemoteKeyCut(conn, user, ids, requester);
+      if (cached === null) {
+        failures[domainOf(user)!] = {
+          errcode: 'M_UNAVAILABLE',
+          error: 'remote keys unavailable',
+        };
+        continue;
+      }
+      for (const field of fields) {
+        const value = (cached[field] as Json | undefined)?.[user];
+        if (value === undefined) continue;
+        count += field === 'device_keys'
+          ? Object.keys(value as Json).length
+          : 1;
+        limitEntries(count, limits.maxkeys);
+        (response[field] as Json)[user] = value;
+      }
+    }
+  });
+  bounded(response, limits.maxrequestbytes);
+  return response;
+}
 
 /** Only the inspection owner opens database files. The app receives scoped
  * readers, never a replica identity, write transaction or archived worker. */
@@ -937,6 +1000,15 @@ async function inspectLocalView(
           },
         },
         historyReadView: { captureRoom: captureHistoryRoom },
+        queryKeys(requester, body) {
+          return queryArchivedKeys(
+            tenant,
+            server,
+            requester,
+            body,
+            loadedConfig().e2ee,
+          );
+        },
         ...localRoomStateReads(captureHistoryRoom, {
           domain: archivedPosition?.domain,
           epoch: archivedEpoch,

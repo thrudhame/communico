@@ -4,11 +4,14 @@
 import { assert, assertEquals, assertThrows } from '@std/assert';
 import { dirname } from '@std/path';
 import {
+  allowLocalRestoreKeysQuery,
   coerceEnv,
   ConfigError,
   formatShellExports,
   loadConfig,
+  loadedConfig,
   resolvePaths,
+  setConfigForTests,
 } from '#engine/config.ts';
 
 const FULL = `[backup]
@@ -94,6 +97,7 @@ mailboxmaxagedays = 0
 maxofflinedays = 0
 replicatecredentials = true
 allowstaleauth = true
+allowlocalrestorekeysquery = true
 authmaxstalehours = 0
 batchmaxbytes = 12500000
 batchmaxitems = 1000
@@ -1015,7 +1019,7 @@ Deno.test('public directory settings use complete defaults and strict leaf-wise 
   }
 });
 
-Deno.test('155 leaves total across the sections (the surface tripwire)', async () => {
+Deno.test('156 leaves total across the sections (the surface tripwire)', async () => {
   const dir = await writeTree({ 'defaults/communico.toml': FULL });
   const loaded = loadConfig({
     defaultsPath: `${dir}/defaults/communico.toml`,
@@ -1037,7 +1041,7 @@ Deno.test('155 leaves total across the sections (the surface tripwire)', async (
     ['server', 6],
     ['admin', 2],
     ['backup', 2],
-    ['facade', 25],
+    ['facade', 26],
     ['wellknown', 9],
     ['turn', 5],
     ['matrixrtc', 1],
@@ -1059,7 +1063,7 @@ Deno.test('155 leaves total across the sections (the surface tripwire)', async (
   ]);
   assertEquals(
     counts.reduce((total, [, n]) => total + n, 0),
-    155,
+    156,
     'the whole config surface includes discovery, TURN, HTTP administrators, backup and facade role',
   );
 });
@@ -1238,6 +1242,40 @@ Deno.test('media resource limits layer independently, cache retention is off/unl
       );
     }
   } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('local restore keys query uses a strict layered boolean', async function localRestoreKeysQueryConfig() {
+  const defaultsPath = 'defaults/communico.toml';
+  const name = 'COMMUNICO_FACADE_ALLOWLOCALRESTOREKEYSQUERY';
+  const dir = await Deno.makeTempDir();
+  const configPath = `${dir}/communico.toml`;
+  const prior = loadedConfig().config;
+  try {
+    const shipped = loadConfig({ defaultsPath, configPath: null, env: {} });
+    assertEquals(shipped.config.facade.allowlocalrestorekeysquery, true);
+    await Deno.writeTextFile(
+      configPath,
+      '[facade]\nallowlocalrestorekeysquery = false\n',
+    );
+    const overlay = loadConfig({ defaultsPath, configPath, env: {} });
+    setConfigForTests(overlay.config);
+    assertEquals(allowLocalRestoreKeysQuery(), false);
+    const env = loadConfig({
+      defaultsPath,
+      configPath,
+      env: { [name]: 'true' },
+    });
+    setConfigForTests(env.config);
+    assertEquals(allowLocalRestoreKeysQuery(), true);
+    assert(
+      loadFail({ defaultsPath, configPath, env: { [name]: '1' } }).some(
+        (message) => message.includes(name),
+      ),
+    );
+  } finally {
+    setConfigForTests(prior);
     await Deno.remove(dir, { recursive: true });
   }
 });
