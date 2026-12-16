@@ -16,12 +16,22 @@ import {
   startInboxWorker,
 } from '#engine/facade/worker.ts';
 import { enrollLink, linkHandler } from '#engine/facade/link.ts';
-import { RetainedSelection } from '#engine/facade/restore-replay.ts';
+import {
+  deviceAuthScope,
+  domainScopeHint,
+  isRetainedPlaced,
+  RetainedSelection,
+  startRestoreReplay,
+  toDeviceAuthScope,
+} from '#engine/facade/restore-replay.ts';
 import { Journal } from '#engine/facade/journal.ts';
 import { NoticeHub, sseMessages } from '#engine/facade/notices.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import {
+  type ArchiveInput,
   archiveInput,
+  recordRetainedArchiveFile,
+  RESTORE_OPERATION_PREFIX,
   restoredReplayEntries,
   writeArchivePrefix,
 } from '#engine/facade/restore-log.ts';
@@ -40,6 +50,9 @@ import {
 import { LinkClient, startLinkTransport } from '#engine/facade/transport.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
+import { keyFor } from '#engine/store/layout.ts';
+import { restoreArchiveRoot } from '#engine/store/restore-archive.ts';
+import { sha256 } from '#engine/facade/media-copy.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { facadeTls } from './support/facade-tls.ts';
 
@@ -537,6 +550,392 @@ Deno.test('retained selection orders placement through commit and skips placemen
   }
 });
 
+Deno.test('restore replay: placement is specific to the outgoing home source and incarnation', async function retainedPlacementLookup() {
+  const f = await fixture();
+  try {
+    const db = await f.facade().server();
+    const record = {
+      source: 'edge_a',
+      incarnation: 'current',
+      stream: 'room:placed',
+      type: 'control',
+      version: 1,
+      operationId: 'restore-log:placed',
+      payload: 1,
+    };
+    const binding = {
+      node: record.source,
+      nodeIncarnation: record.incarnation,
+    };
+    const another = new Journal(db, LINK_CAPABILITIES);
+    const incoming = await f.hj.append('edge_a', record);
+    await f.fj.receive('home', [incoming]);
+    await another.append('not-home', record);
+    await f.fj.append('home', { ...record, incarnation: 'retired' });
+    await f.fj.append('home', { ...record, source: 'other' });
+    assertEquals(
+      await isRetainedPlaced(db, binding, record.operationId),
+      false,
+    );
+    await f.fj.append('home', record);
+    assertEquals(await isRetainedPlaced(db, binding, record.operationId), true);
+    assertEquals(
+      await isRetainedPlaced(db, binding, 'restore-log:other'),
+      false,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore replay: device scope hints require a matching server and a localpart', function deviceScopeHints() {
+  const server = 'logical.test:8448';
+  assertEquals(
+    deviceAuthScope(JSON.stringify([server, 'alice']), server),
+    `auth:@alice:${server}`,
+  );
+  assertEquals(
+    deviceAuthScope(JSON.stringify([server, 'alice', 'D']), server),
+    `auth:@alice:${server}`,
+  );
+  for (
+    const resource of [
+      '{',
+      '{}',
+      'null',
+      '["elsewhere","alice"]',
+      `["${server}",1]`,
+    ]
+  ) {
+    assertEquals(deviceAuthScope(resource, server), undefined);
+  }
+});
+
+Deno.test('restore replay: to-device scope hints follow the operation or transaction locator', function toDeviceScopeHints() {
+  const server = 'logical.test';
+  const transaction = '["bob","D",1,"m.test","T"]';
+  const scope = function hint(table: string, id: string, resource: string) {
+    return toDeviceAuthScope(
+      archiveInput('archive', 'store/tenant.db', {
+        family: 'todevice',
+        id,
+        key: [table, id],
+        resource,
+        bytes: '{}',
+      }),
+      server,
+    );
+  };
+  assertEquals(
+    scope('to_device_operations', 'operation', `["${server}","alice","route"]`),
+    `auth:@alice:${server}`,
+  );
+  assertEquals(
+    scope('to_device_transactions', transaction, transaction),
+    `auth:@bob:${server}`,
+  );
+  assertEquals(
+    scope('to_device_operations', 'operation', '["foreign.test","alice"]'),
+    undefined,
+  );
+  assertEquals(
+    scope('to_device_transactions', 'not-json', 'not-json'),
+    undefined,
+  );
+  assertEquals(scope('to_device_transactions', '[1]', '[1]'), undefined);
+  assertEquals(scope('other', transaction, transaction), undefined);
+});
+
+Deno.test('restore replay: domain scope hints require a local domain stream', function domainScopeHints() {
+  const server = 'logical.test:8448';
+  const stream = `domain:@alice:${server}`;
+  assertEquals(domainScopeHint(stream, server), stream);
+  assertEquals(
+    domainScopeHint('domain:@alice:logical.test', server),
+    undefined,
+  );
+  assertEquals(domainScopeHint(`auth:@alice:${server}`, server), undefined);
+  assertEquals(
+    domainScopeHint(`domain:@alice:${server}.other`, server),
+    undefined,
+  );
+});
+
+async function seedReplayCopyFixture(
+  f: Awaited<ReturnType<typeof fixture>>,
+  entries: readonly ArchiveInput[],
+) {
+  const db = await f.facade().server();
+  const directory = restoreArchiveRoot(f.facade().directory);
+  const bytes = 'archive copy probe';
+  const digest = sha256(bytes);
+  await Deno.mkdir(directory);
+  await Deno.writeTextFile(`${directory}/${digest}`, bytes);
+  await db.tx(async function seedCopyProbe(conn) {
+    await writeArchivePrefix(conn, {
+      id: 'copy-probe',
+      archiveDigest: 'archive',
+      oldBinding: 'historical',
+    }, entries);
+    for (
+      const path of new Set(entries.flatMap(({ locator }) => locator.files))
+    ) {
+      await recordRetainedArchiveFile(conn, 'archive', {
+        path,
+        size: bytes.length,
+        sha256: digest,
+      });
+    }
+  });
+  return db;
+}
+
+for (const route of ['hello', 'ack'] as const) {
+  Deno.test(`restore replay: HTTP /${route} returns while archive copy is parked`, async function linkDuringArchiveCopy() {
+    const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
+    const options: {
+      restoreReplay?: ReturnType<typeof startRestoreReplay>;
+    } = {};
+    const f = await fixture(readers, options);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const open = Deno.open;
+    let request: Promise<unknown> | undefined;
+    let scan: Promise<void> | undefined;
+    const interrupted = new Error('archive copy probe');
+    try {
+      const bundle = await f.create();
+      await f.fp.accept(bundle);
+      await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+      const client = await openJournalClient(
+        f.hp,
+        bundle.id,
+        f.tls.home,
+        readers,
+      );
+      assert((await client.hello()).retainedReplay);
+      const { binding } = await f.fp.captureAuthorizedHome(
+        bundle.id,
+        f.tls.homePin,
+      );
+      const slow = archiveInput('archive', 'store/server/data.db', {
+        id: 'ingress:slow',
+        family: 'ingress',
+        resource: 'slow.test',
+        key: ['facade_ingress', 'slow.test', 'slow'],
+        bytes: '{}',
+      });
+      const settled = archiveInput('archive', 'store/server/data.db', {
+        id: 'ingress:settled',
+        family: 'ingress',
+        resource: 'settled.test',
+        key: ['facade_ingress', 'settled.test', 'settled'],
+        bytes: '{}',
+        dependencies: [slow.id],
+      });
+      const db = await seedReplayCopyFixture(f, [slow, settled]);
+      const failures: unknown[] = [];
+      const replay = startRestoreReplay(db, {
+        store: f.facadeConfig,
+        directory: f.facade().directory,
+        requireScope: () => Promise.resolve(),
+        changed() {},
+        blocked(_entry, error) {
+          failures.push(error);
+        },
+      });
+      options.restoreReplay = replay;
+      f.restartLink();
+      Deno.open = async function parkArchiveCopy(path, options) {
+        if (String(path).includes('/.replay-')) {
+          entered.resolve();
+          await release.promise;
+          throw interrupted;
+        }
+        return await open(path, options);
+      };
+
+      if (route === 'hello') {
+        const hello = client.hello();
+        request = Promise.allSettled([hello]);
+        await testDeadline(entered.promise);
+        assert((await testDeadline(hello)).retainedReplay);
+      } else {
+        const record = await f.fj.append('home', {
+          source: binding.node,
+          incarnation: binding.nodeIncarnation,
+          stream: 'ingress:' + settled.resource,
+          ...RETAINED_INGRESS_CAPABILITY,
+          operationId: RESTORE_OPERATION_PREFIX + settled.id,
+          payload: { restore: { id: settled.id, digest: settled.digest } },
+        });
+        await f.hj.receive(binding.node, [record]);
+        const receipt = { disposition: 'applied', receipt: {} } as const;
+        await f.hj.complete(binding.node, record, record, receipt);
+        const ack = await f.hj.acknowledgement(
+          binding.node,
+          record,
+          EMPTY_CUT,
+          { maxBytes: 10000, maxItems: 10 },
+        );
+        scan = replay.hello(binding, true);
+        await testDeadline(entered.promise);
+        const confirming = client.ack(record, ack);
+        request = confirming;
+        assertEquals(await testDeadline(confirming), {
+          received: ack.received,
+          applied: ack.applied,
+        });
+        assertEquals((await restoredReplayEntries(db))[1].result, receipt);
+      }
+      assertEquals(
+        failures,
+        [],
+        'archive copy is still parked after the HTTP response',
+      );
+      release.resolve();
+      await replay.changed();
+      assert(
+        failures.length > 0 && failures.every((error) => error === interrupted),
+      );
+    } finally {
+      release.resolve();
+      await Promise.allSettled([request, scan]);
+      await options.restoreReplay?.close();
+      Deno.open = open;
+      await f.close();
+    }
+  });
+}
+
+for (const placed of [false, true]) {
+  const state = placed ? 'placed entries' : 'unready scopes';
+  Deno.test(`restore replay: ${state} skip archive copies`, async function skipArchiveCopy() {
+    const f = await fixture([...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS]);
+    const open = Deno.open;
+    try {
+      const bundle = await f.create();
+      await f.fp.accept(bundle);
+      await enrollLink(f.hp, bundle.id, f.tls.home, bundle.secret);
+      const { binding } = await f.fp.captureAuthorizedHome(
+        bundle.id,
+        f.tls.homePin,
+      );
+      const { server } = binding;
+      const serverFile = 'store/server/data.db';
+      const tenant = `store/tenants/${await keyFor(server)}/data.db`;
+      const room = '!archived:' + server;
+      const entries = [
+        archiveInput('archive', serverFile, {
+          id: 'domain-probe',
+          family: 'domain',
+          resource: 'domain:@domain:' + server,
+          key: ['domain-operation', 'domain-probe'],
+          bytes: '{}',
+        }),
+        archiveInput('archive', serverFile, {
+          id: 'absent-domain-probe',
+          family: 'domain',
+          resource: 'domain:@absent:' + server,
+          key: ['domain-operation', 'absent-domain-probe'],
+          bytes: '{}',
+        }),
+        archiveInput('archive', tenant, {
+          id: 'device:device_operations:device-probe',
+          family: 'device',
+          resource: JSON.stringify([server, 'device']),
+          key: ['device_operations', 'device-probe'],
+          bytes: '{}',
+        }),
+        archiveInput('archive', tenant, {
+          id: 'todevice:to_device_operations:todevice-probe',
+          family: 'todevice',
+          resource: JSON.stringify([server, 'sender']),
+          key: ['to_device_operations', 'todevice-probe'],
+          bytes: '{}',
+        }),
+        ...(placed
+          ? [
+            archiveInput(
+              'archive',
+              `store/rooms/${await keyFor(room)}/data.db`,
+              {
+                id: `room:${room}:$probe`,
+                family: 'room',
+                resource: room,
+                key: ['$probe'],
+                bytes: '{}',
+              },
+            ),
+          ]
+          : []),
+      ];
+      const db = await seedReplayCopyFixture(f, entries);
+      if (placed) {
+        for (const entry of entries) {
+          await f.fj.append('home', {
+            source: binding.node,
+            incarnation: binding.nodeIncarnation,
+            stream: 'placed:' + entry.family,
+            type: 'control',
+            version: 1,
+            operationId: RESTORE_OPERATION_PREFIX + entry.id,
+            payload: null,
+          });
+        }
+      }
+      let copies = 0;
+      Deno.open = function observeArchiveCopy(path, options) {
+        if (String(path).includes('/.replay-')) {
+          copies++;
+          throw new Error('unexpected archive copy');
+        }
+        return open(path, options);
+      };
+      const scopes: string[] = [];
+      const failures: unknown[] = [];
+      const replay = startRestoreReplay(db, {
+        store: f.facadeConfig,
+        directory: f.facade().directory,
+        requireScope(scope) {
+          scopes.push(scope);
+          if (placed) return Promise.resolve();
+          return Promise.reject(
+            scope === `domain:@absent:${server}`
+              ? new MatrixError(404, 'M_NOT_FOUND', 'scope absent')
+              : new MatrixError(503, 'M_UNAVAILABLE', 'scope not applied'),
+          );
+        },
+        changed() {},
+        blocked(_entry, error) {
+          failures.push(error);
+        },
+      });
+      await replay.hello(binding, true);
+      await replay.changed();
+      await replay.close();
+      assertEquals(copies, 0, `${state} must not copy archive DBs`);
+      assertEquals(failures, []);
+      assertEquals(
+        scopes,
+        placed ? [] : [
+          `domain:@domain:${server}`,
+          `domain:@absent:${server}`,
+          `auth:@device:${server}`,
+          `auth:@sender:${server}`,
+          `domain:@domain:${server}`,
+          `domain:@absent:${server}`,
+          `auth:@device:${server}`,
+          `auth:@sender:${server}`,
+        ],
+      );
+    } finally {
+      Deno.open = open;
+      await f.close();
+    }
+  });
+}
+
 Deno.test('retained journal ACK settles the exact restore entry with its owner result', async () => {
   const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
   const wakes: unknown[] = [];
@@ -909,14 +1308,17 @@ async function fixture(
   } = {},
 ) {
   const tls = await facadeTls();
+  const storeConfig = (side: string) => ({
+    dir: tls.dir + '/' + side,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  });
   const open = (side: string) =>
-    openStore({
-      dir: tls.dir + '/' + side,
-      library: './.native/libturso_ffi.so',
-      checkpointlogbytes: 65536,
-      maxopenfiles: 8,
-      idleseconds: 300,
-    }, { schemas: { server: serverSchema, tenant: tenantSchema } });
+    openStore(storeConfig(side), {
+      schemas: { server: serverSchema, tenant: tenantSchema },
+    });
   let home = await open('home');
   let facade = await open('facade');
   let tenant = await openTenant(home, 'logical.test', { create: true });
@@ -991,6 +1393,7 @@ async function fixture(
   return {
     tls,
     notices,
+    facadeConfig: storeConfig('facade'),
     home: () => home,
     facade: () => facade,
     loseNextAck() {

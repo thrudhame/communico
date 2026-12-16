@@ -219,6 +219,10 @@ export async function enrollLink(
   await pairings.confirm(id, response.receipt);
 }
 
+type RestoreReplay = ReturnType<
+  typeof import('./restore-replay.ts').startRestoreReplay
+>;
+
 export function linkHandler(options: {
   server: string;
   node: string;
@@ -227,9 +231,9 @@ export function linkHandler(options: {
   journal: Journal;
   limits: PageLimits;
   notices?: NoticeHub;
-  restoreReplay?: ReturnType<
-    typeof import('./restore-replay.ts').startRestoreReplay
-  >;
+  restoreReplay?:
+    & Omit<RestoreReplay, 'select' | 'wake'>
+    & Partial<Pick<RestoreReplay, 'select' | 'wake'>>;
   changed?(): Promise<void>;
   contacted?(): void;
   reconciled?(pairing: string): void;
@@ -588,7 +592,10 @@ export function linkHandler(options: {
     }
     if (route === 'hello') {
       options.roamingReconciled?.(id, [3, 4, 5, 6].every(roaming));
-      await options.restoreReplay?.hello(binding, retainedReplay);
+      const replay = options.restoreReplay;
+      await (replay?.select
+        ? replay.select(binding, retainedReplay)
+        : replay?.hello(binding, retainedReplay));
       const outgoing = await readableExports(
         id,
         await activeStreams('out'),
@@ -672,7 +679,9 @@ export function linkHandler(options: {
       // A capable reader may ACK an ordinary prefix on the same stream.
       // Only a durable restore result can unblock another restore entry.
       if (settledRestore) {
-        await options.restoreReplay?.changed();
+        const replay = options.restoreReplay;
+        if (replay?.wake) replay.wake();
+        else await replay?.changed();
       }
       if (isRoamingStream(stream)) options.roamingAcknowledged?.(id, stream);
       return recordResponse(stream, { ack });

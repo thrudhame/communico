@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer';
 import { canonicalJson } from '#engine/canonical.ts';
 import { join } from '@std/path';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { safeException } from '#engine/request-diagnostics.ts';
 import {
   readArchivedIngress,
   readArchivedMembership,
@@ -166,6 +167,68 @@ const serverFile: SnapshotFile = {
   path: 'server/data.db',
 };
 
+/** Placement already verified the immutable sealed entry for this source. */
+export async function isRetainedPlaced(
+  db: CapturedQuery,
+  binding: Pick<SelectedBinding, 'node' | 'nodeIncarnation'>,
+  operationId: string,
+): Promise<boolean> {
+  const rows = await db.query(
+    "SELECT 1 FROM facade_records WHERE peer='home' AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
+    [binding.node, binding.nodeIncarnation, operationId],
+  );
+  return rows.length > 0;
+}
+
+/** Scope hints can defer I/O. Publication still verifies the archived input. */
+export function deviceAuthScope(resource: string, server: string) {
+  try {
+    const key: unknown = JSON.parse(resource);
+    if (Array.isArray(key) && key[0] === server && typeof key[1] === 'string') {
+      return 'auth:@' + key[1] + ':' + server;
+    }
+  } catch {
+    // Without a hint, let the exact archived input determine the scope.
+  }
+}
+
+export function toDeviceAuthScope(
+  entry: Pick<StoredReplayEntry, 'resource' | 'locator'>,
+  server: string,
+) {
+  const [table, id] = entry.locator.key;
+  if (table === 'to_device_operations') {
+    return deviceAuthScope(entry.resource, server);
+  }
+  if (table === 'to_device_transactions') {
+    try {
+      const key: unknown = JSON.parse(id);
+      if (Array.isArray(key) && typeof key[0] === 'string') {
+        return 'auth:@' + key[0] + ':' + server;
+      }
+    } catch {
+      // A malformed hint does not replace locator verification.
+    }
+  }
+}
+
+export function domainScopeHint(resource: string, server: string) {
+  if (resource.startsWith('domain:@') && resource.endsWith(':' + server)) {
+    return resource;
+  }
+}
+
+async function requireDomainScope(app: ReplayApp, scope: string) {
+  try {
+    await app.requireScope(scope, false);
+    return true;
+  } catch (error) {
+    // An independent domain bootstrap may not have a stream at all yet.
+    if (error instanceof MatrixError && error.status === 404) return false;
+    throw error;
+  }
+}
+
 async function readSourceBinding(
   db: CapturedQuery,
   identity: LogIdentity,
@@ -268,6 +331,8 @@ async function publishCredential(
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
 ) {
+  const operationId = RESTORE_OPERATION_PREFIX + entry.id;
+  if (await isRetainedPlaced(db, binding, operationId)) return false;
   const [table, key, localpart] = entry.locator.key;
   const suffix = '@' + localpart + ':' + binding.server;
   if (
@@ -315,7 +380,7 @@ async function publishCredential(
   };
   return await placeRetained(db, binding, stillNegotiated, {
     stream: entry.resource,
-    operationId: RESTORE_OPERATION_PREFIX + entry.id,
+    operationId,
     payload: {
       kind: 'retained-credential',
       restore: { id: entry.id, digest: entry.digest },
@@ -334,6 +399,8 @@ async function publishDomain(
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
 ) {
+  const operationId = RESTORE_OPERATION_PREFIX + entry.id;
+  if (await isRetainedPlaced(db, binding, operationId)) return false;
   const [owner, id] = entry.locator.key;
   const server = entry.locator.owner === 'store/' + serverFile.path;
   if (
@@ -341,6 +408,10 @@ async function publishDomain(
     entry.id !== id
   ) {
     throw new Error('retained domain locator differs');
+  }
+  const scope = domainScopeHint(entry.resource, binding.server);
+  if (scope !== undefined && !await requireDomainScope(app, scope)) {
+    return false;
   }
   const { claim, original } = await readSourceArchiveOwner(
     db,
@@ -378,16 +449,10 @@ async function publishDomain(
     domainAccount(original, binding.server),
     binding.server,
   );
-  try {
-    await app.requireScope(stream, false);
-  } catch (error) {
-    // An independent domain bootstrap may not have a stream at all yet.
-    if (error instanceof MatrixError && error.status === 404) return false;
-    throw error;
-  }
+  if (!await requireDomainScope(app, stream)) return false;
   return await placeRetained(db, binding, stillNegotiated, {
     stream,
-    operationId: RESTORE_OPERATION_PREFIX + id,
+    operationId,
     payload: {
       kind: 'retained-domain',
       restore: {
@@ -412,6 +477,8 @@ async function publishDevice(
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
 ) {
+  const operationId = RESTORE_OPERATION_PREFIX + entry.id;
+  if (await isRetainedPlaced(db, binding, operationId)) return false;
   const key = entry.locator.key;
   const consumption = key[0] === 'key_consumptions';
   if (
@@ -422,6 +489,8 @@ async function publishDevice(
   ) {
     throw new Error('retained device locator differs');
   }
+  const scope = deviceAuthScope(entry.resource, binding.server);
+  if (scope !== undefined) await app.requireScope(scope, false);
   const { claim, original } = await readSourceArchiveOwner(
     db,
     app,
@@ -457,7 +526,7 @@ async function publishDevice(
   await app.requireScope('auth:' + suffix, false);
   return await placeRetained(db, binding, stillNegotiated, {
     stream: 'devices:' + suffix,
-    operationId: RESTORE_OPERATION_PREFIX + entry.id,
+    operationId,
     payload: {
       kind: consumption ? 'retained-key-consumption' : 'retained-device-fact',
       restore: { id: entry.id, digest: entry.digest },
@@ -476,12 +545,16 @@ async function publishToDevice(
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
 ) {
+  const operationId = RESTORE_OPERATION_PREFIX + entry.id;
+  if (await isRetainedPlaced(db, binding, operationId)) return false;
   const locator = entry.locator.key;
   if (
     locator.length !== 2 || entry.id !== toDeviceEntryId(locator[0], locator[1])
   ) {
     throw new Error('retained to-device locator differs');
   }
+  const scope = toDeviceAuthScope(entry, binding.server);
+  if (scope !== undefined) await app.requireScope(scope, false);
   const { claim, original } = await readSourceArchiveOwner(
     db,
     app,
@@ -508,7 +581,7 @@ async function publishToDevice(
   await app.requireScope('auth:' + suffix, false);
   return await placeRetained(db, binding, stillNegotiated, {
     stream: 'to-device:' + suffix,
-    operationId: RESTORE_OPERATION_PREFIX + entry.id,
+    operationId,
     payload: {
       kind: 'retained-to-device',
       claim,
@@ -528,6 +601,8 @@ async function publishMembership(
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
 ) {
+  const operationId = RESTORE_OPERATION_PREFIX + entry.id;
+  if (await isRetainedPlaced(db, binding, operationId)) return false;
   const [owner, operation] = entry.locator.key;
   const stream = entry.resource;
   await app.requireScope(stream, false);
@@ -562,7 +637,7 @@ async function publishMembership(
   }
   return await placeRetained(db, binding, stillNegotiated, {
     stream,
-    operationId: RESTORE_OPERATION_PREFIX + entry.id,
+    operationId,
     payload: {
       kind,
       restore: { id: entry.id, digest: entry.digest },
@@ -653,6 +728,9 @@ async function publishIngress(
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
 ): Promise<boolean> {
+  const operationId = RESTORE_OPERATION_PREFIX + entry.id;
+  if (await isRetainedPlaced(db, binding, operationId)) return false;
+  // Room scopes are only known after reading the original signed envelope.
   const payload = await readIngressInput(db, app, identity, entry, binding);
   const row = JSON.parse(payload.bytes);
   const { transaction } = await verifyIngressRequest(
@@ -665,7 +743,7 @@ async function publishIngress(
   }
   return await placeRetained(db, binding, stillNegotiated, {
     stream: 'ingress:' + payload.origin,
-    operationId: RESTORE_OPERATION_PREFIX + entry.id,
+    operationId,
     payload,
     ...RETAINED_INGRESS_CAPABILITY,
   });
@@ -688,10 +766,7 @@ async function placeRetained(
       if (!await binding.matches(conn, 'exact')) return false;
       let placed = false;
       for (const item of Array.isArray(record) ? record : [record]) {
-        const [held] = await conn.query(
-          "SELECT 1 FROM facade_records WHERE peer='home' AND direction='out' AND source=? AND incarnation=? AND operation_id=?",
-          [binding.node, binding.nodeIncarnation, item.operationId],
-        );
+        const held = await isRetainedPlaced(conn, binding, item.operationId);
         await appendRecord(conn, 'home', {
           ...item,
           source: binding.node,
@@ -747,6 +822,7 @@ async function publishLocalCustody(
   entries: readonly LocalEgress[],
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
+  claims: Map<string, ArchiveClaim>,
 ) {
   if (!await localRestoreSealed(db)) return false;
   const stream = 'retained-egress:' + entries[0].resource;
@@ -756,7 +832,6 @@ async function publishLocalCustody(
   )).map(function identityOf(row) {
     return text(row.operation_id);
   }));
-  const claims = new Map<string, ArchiveClaim>();
   const records: RetainedRecord[] = [];
   for (const entry of entries) {
     const operationId = RESTORE_OPERATION_PREFIX + entry.id;
@@ -801,6 +876,8 @@ async function publishRoom(
   stillNegotiated: RetainedPlacement,
 ): Promise<boolean> {
   const [entry] = unit;
+  const operationId = RESTORE_OPERATION_PREFIX + entry.id;
+  if (await isRetainedPlaced(db, binding, operationId)) return false;
   const roomId = entry.resource, stream = 'room:' + roomId;
   await app.requireScope(stream, true);
   const roomFile: SnapshotFile = {
@@ -893,7 +970,7 @@ async function publishRoom(
     );
     return await placeRetained(db, binding, stillNegotiated, {
       stream,
-      operationId: RESTORE_OPERATION_PREFIX + entry.id,
+      operationId,
       payload,
       ...RETAINED_ROOM_CAPABILITY,
     });
@@ -1119,6 +1196,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       if (!identity) return;
       const entries = await restoredReplayEntries(log);
       const negotiated = selection.placement(binding);
+      const custodyClaims = new Map<string, ArchiveClaim>();
       for (const lane of localCustodyPrefixes(entries)) {
         try {
           if (
@@ -1129,6 +1207,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
               lane,
               binding,
               negotiated,
+              custodyClaims,
             )
           ) app.changed();
         } catch (error) {
@@ -1282,6 +1361,21 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
     return running ??= Promise.resolve().then(runScans);
   }
 
+  function wake(): void {
+    if (closed) return;
+    dirty = true;
+    running ??= Promise.resolve().then(runScans).catch(
+      function reportScanFailure(error) {
+        console.warn('facade restore replay scan failed', safeException(error));
+      },
+    );
+  }
+
+  async function select(binding: SelectedBinding, supported: boolean) {
+    await selection.select(supported ? binding : null);
+    wake();
+  }
+
   async function hello(binding: SelectedBinding, supported: boolean) {
     await selection.select(supported ? binding : null);
     return changed();
@@ -1294,5 +1388,5 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
     await running;
   }
 
-  return { hello, changed, exchangeMedia, close };
+  return { select, wake, hello, changed, exchangeMedia, close };
 }
