@@ -127,7 +127,12 @@ Deno.test('a key answer cannot cross a tracking or device freshness change', asy
   try {
     const db = await store.server();
     const external = await remoteKeyCut(db, user, [], observer);
-    assertEquals(external, { revision: null, cached: null, mode: 'direct' });
+    assertEquals(external, {
+      revision: null,
+      signingRevision: null,
+      cached: null,
+      mode: 'direct',
+    });
     await requireCurrentRemoteKeyCuts(
       db,
       observer,
@@ -159,6 +164,7 @@ Deno.test('a key answer cannot cross a tracking or device freshness change', asy
     const fresh = await remoteKeyCut(db, user, [], observer);
     assertEquals(await remoteKeyCut(db, user, null, observer), {
       ...fresh,
+      signingRevision: null,
       cached: null,
     });
     assert(fresh.cached);

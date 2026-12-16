@@ -484,6 +484,7 @@ export async function installDeviceSnapshot(
 
 type RemoteKeyCut = {
   revision: number | null;
+  signingRevision: number | null;
   cached: Json | null;
   mode: 'stale' | 'direct' | 'cached';
 };
@@ -585,12 +586,18 @@ export async function readRemoteKeyCut(
   const s = await state(tx, user);
   const mode = await remoteKeyMode(tx, user, requester, s);
   if (s === null || mode !== 'cached' || queryIds === null) {
-    return { revision: s?.revision ?? null, cached: null, mode };
+    return {
+      revision: s?.revision ?? null,
+      signingRevision: null,
+      cached: null,
+      mode,
+    };
   }
   const keys = await deviceKeys(tx, user, queryIds, requester);
   const signing = await signingState(tx, user);
   return {
     revision: s.revision,
+    signingRevision: signing.revision,
     mode,
     cached: {
       device_keys: { [user]: keys },

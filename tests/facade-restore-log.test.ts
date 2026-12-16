@@ -272,6 +272,7 @@ import {
   cachedDeviceKeys,
   installDeviceSnapshot,
   recoveryCut,
+  withRemoteSigningState,
 } from '#engine/server/remote-devices.ts';
 import { deviceDelta, remoteDeviceSnapshot } from '#engine/e2ee-remote.ts';
 import { publicSigning } from '#engine/e2ee-public-signing.ts';
@@ -8191,6 +8192,7 @@ async function archiveKeyFixture(
   const alice = '@alice:' + tenant.serverName;
   const carol = '@carol:' + tenant.serverName;
   const cachedUser = '@cached:' + remote.name;
+  const staleSignatureUser = '@stale-signature:' + remote.name;
   const limits = config().e2ee;
   function deviceKey(user: string, publicKey: string) {
     return {
@@ -8213,8 +8215,7 @@ async function archiveKeyFixture(
       keys: { [masterId]: masterPub },
       signatures: {},
     };
-    async function subordinate(usage: string) {
-      const pair = await generateSigningKeypair() as CryptoKeyPair;
+    async function subordinate(usage: string, pair: CryptoKeyPair) {
       const pub = b64encodeStd(await exportPublicKeyRaw(pair.publicKey));
       const key = {
         user_id: user,
@@ -8223,15 +8224,22 @@ async function archiveKeyFixture(
       };
       return await signJson(key, user, masterId, masterPair.privateKey);
     }
+    const userSigner = await generateSigningKeypair() as CryptoKeyPair;
     return {
-      master_key: master,
-      self_signing_key: await subordinate('self_signing'),
-      user_signing_key: await subordinate('user_signing'),
+      keys: {
+        master_key: master,
+        self_signing_key: await subordinate(
+          'self_signing',
+          await generateSigningKeypair() as CryptoKeyPair,
+        ),
+        user_signing_key: await subordinate('user_signing', userSigner),
+      },
+      userSigner,
     };
   }
   const device = deviceKey(alice, tenant.publicB64);
-  const localSigning = await signingKeys(alice);
-  const otherSigning = await signingKeys(carol);
+  const { keys: localSigning, userSigner } = await signingKeys(alice);
+  const { keys: otherSigning } = await signingKeys(carol);
   const owner = await deviceIdentity(tenant, 'alice', 'LOCAL');
   await tenant.tx(async function seedLocalKeys(tx) {
     await tx.e2ee.upload(
@@ -8262,36 +8270,72 @@ async function archiveKeyFixture(
       false,
     );
   });
-  const cached = deviceKey(cachedUser, remote.publicB64);
-  const { master_key, self_signing_key } = await signingKeys(cachedUser);
   const server = await store.server();
-  const hint = {
-    user_id: cachedUser,
-    stream_id: 1,
-    prev_id: [],
-    device_id: 'LOCAL',
-    keys: cached,
-  };
-  await acceptDeviceDelta(server, deviceDelta(hint, limits), limits);
-  const cut = await recoveryCut(server, cachedUser);
-  assert(cut);
-  assert(
-    await installDeviceSnapshot(
-      server,
-      cut,
-      remoteDeviceSnapshot(
-        {
-          user_id: cachedUser,
-          stream_id: 1,
-          devices: [{ device_id: 'LOCAL', keys: cached }],
-          master_key,
-          self_signing_key,
-        },
-        cachedUser,
+  async function cacheSignedRemoteKeys(user: string) {
+    const cached = deviceKey(user, remote.publicB64);
+    const { keys: { master_key, self_signing_key } } = await signingKeys(user);
+    const hint = {
+      user_id: user,
+      stream_id: 1,
+      prev_id: [],
+      device_id: 'LOCAL',
+      keys: cached,
+    };
+    await acceptDeviceDelta(server, deviceDelta(hint, limits), limits);
+    const cut = await recoveryCut(server, user);
+    assert(cut);
+    assert(
+      await installDeviceSnapshot(
+        server,
+        cut,
+        remoteDeviceSnapshot(
+          {
+            user_id: user,
+            stream_id: 1,
+            devices: [{ device_id: 'LOCAL', keys: cached }],
+            master_key,
+            self_signing_key,
+          },
+          user,
+          limits,
+        ),
         limits,
       ),
-      limits,
-    ),
+    );
+    const signedMaster = await signJson(
+      structuredClone(master_key),
+      alice,
+      Object.keys(localSigning.user_signing_key.keys)[0],
+      userSigner.privateKey,
+    );
+    const revision = await withRemoteSigningState(
+      server,
+      user,
+      async (state) =>
+        await tenant.tx(async (tx) => {
+          const signers = await tx.keySignatures.basis('alice');
+          assertEquals(
+            await tx.keySignatures.upload('alice', alice, [{
+              user,
+              id: Object.values(master_key.keys)[0],
+              json: signedMaster,
+              remote: { json: master_key, revision: state.revision, signers },
+            }]),
+            { failures: {} },
+          );
+          return state.revision;
+        }),
+    );
+    return { cached, master_key, self_signing_key, signedMaster, revision };
+  }
+  const cached = await cacheSignedRemoteKeys(cachedUser);
+  const staleSignature = await cacheSignedRemoteKeys(staleSignatureUser);
+  // Keep the same master key bytes so only the revision invalidates the signature.
+  await server.tx((tx) =>
+    tx.execute(
+      'UPDATE remote_signing_keys SET revision=? WHERE user_id=?',
+      [staleSignature.revision + 1, staleSignatureUser],
+    )
   );
   return {
     alice,
@@ -8299,8 +8343,8 @@ async function archiveKeyFixture(
     cachedUser,
     device,
     cached,
-    master_key,
-    self_signing_key,
+    staleSignatureUser,
+    staleSignature,
     localSigning,
     otherSigning,
   };
@@ -8311,11 +8355,19 @@ async function assertArchivedKeysHttp(
   target: LoadedConfig,
   server: Awaited<ReturnType<typeof startFacade>>['runtime']['server'],
   token: string,
+  outsiderToken: string,
   fixture: Awaited<ReturnType<typeof archiveKeyFixture>>,
   cachedPeer: Awaited<ReturnType<typeof startFakeServer>>,
   uncachedPeer: Awaited<ReturnType<typeof startFakeServer>>,
 ) {
-  const { alice, carol, cachedUser, localSigning, otherSigning } = fixture;
+  const {
+    alice,
+    carol,
+    cachedUser,
+    staleSignatureUser,
+    localSigning,
+    otherSigning,
+  } = fixture;
   const route = origin + '/_matrix/client/v3/keys/query';
   const enabled = target.config.facade.allowlocalrestorekeysquery;
   const archiveRoot = restoreArchiveRoot(target.config.store.dir);
@@ -8350,6 +8402,7 @@ async function assertArchivedKeysHttp(
         [alice]: [],
         [carol]: [],
         [cachedUser]: ['LOCAL'],
+        [staleSignatureUser]: [],
         ['@missing:' + uncachedPeer.name]: [],
       },
     }),
@@ -8367,17 +8420,24 @@ async function assertArchivedKeysHttp(
     const { unsigned: _unsigned, ...device } = answer.device_keys[alice].LOCAL;
     assertEquals(device, fixture.device);
     assertEquals(answer.device_keys[cachedUser], {
-      LOCAL: { ...fixture.cached, unsigned: {} },
+      LOCAL: { ...fixture.cached.cached, unsigned: {} },
     });
+    assertEquals(
+      answer.master_keys[cachedUser],
+      fixture.cached.signedMaster,
+      'Alice sees her stored signature on the cached remote master key',
+    );
     assertEquals(answer.master_keys, {
       [alice]: localSigning.master_key,
       [carol]: otherSigning.master_key,
-      [cachedUser]: fixture.master_key,
+      [cachedUser]: fixture.cached.signedMaster,
+      [staleSignatureUser]: fixture.staleSignature.master_key,
     });
     assertEquals(answer.self_signing_keys, {
       [alice]: localSigning.self_signing_key,
       [carol]: otherSigning.self_signing_key,
-      [cachedUser]: fixture.self_signing_key,
+      [cachedUser]: fixture.cached.self_signing_key,
+      [staleSignatureUser]: fixture.staleSignature.self_signing_key,
     });
     assertEquals(answer.user_signing_keys, {
       [alice]: localSigning.user_signing_key,
@@ -8389,6 +8449,19 @@ async function assertArchivedKeysHttp(
       },
     });
     assertEquals(answer.one_time_keys, undefined);
+    const outsider = await fetch(route, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${outsiderToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ device_keys: { [cachedUser]: ['LOCAL'] } }),
+    });
+    const otherAnswer = await outsider.json();
+    assertEquals(outsider.status, 200, JSON.stringify(otherAnswer));
+    assertEquals(otherAnswer.master_keys, {
+      [cachedUser]: fixture.cached.master_key,
+    });
   } else assertEquals(answer.errcode, 'M_UNAVAILABLE');
   assertEquals(cachedPeer.requests, []);
   assertEquals(uncachedPeer.requests, []);
@@ -9838,6 +9911,7 @@ async function assertLocalArchiveHistory(
         target,
         facade.runtime.server,
         token,
+        outsiderToken,
         held.keys,
         ...held.keyPeers,
       );

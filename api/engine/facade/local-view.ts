@@ -189,9 +189,17 @@ export async function queryArchivedKeys(
   ) {
     count += Object.keys(response[field] as Json).length;
   }
+  const remoteMasters: Array<
+    { user: string; key: Json; signingRevision: number }
+  > = [];
   await server.readOnly(async function readArchivedRemoteKeys(conn) {
     for (const [user, ids] of remote) {
-      const { cached } = await readRemoteKeyCut(conn, user, ids, requester);
+      const { cached, signingRevision } = await readRemoteKeyCut(
+        conn,
+        user,
+        ids,
+        requester,
+      );
       if (cached === null) {
         failures[domainOf(user)!] = {
           errcode: 'M_UNAVAILABLE',
@@ -206,10 +214,31 @@ export async function queryArchivedKeys(
           ? Object.keys(value as Json).length
           : 1;
         limitEntries(count, limits.maxkeys);
-        (response[field] as Json)[user] = value;
+        if (field === 'master_keys') {
+          remoteMasters.push({
+            user,
+            key: value as Json,
+            signingRevision: signingRevision!,
+          });
+        } else (response[field] as Json)[user] = value;
       }
     }
   });
+  if (remoteMasters.length) {
+    await tenant.tx(async function mergeArchivedRemoteSignatures(tx) {
+      const masters = response.master_keys as Json;
+      for (const { user, key, signingRevision } of remoteMasters) {
+        const id = Object.keys(key.keys as Json)[0].slice(8);
+        masters[user] = await tx.keySignatures.remoteView(
+          key,
+          user,
+          id,
+          requester,
+          signingRevision,
+        );
+      }
+    }, { readOnly: true });
+  }
   bounded(response, limits.maxrequestbytes);
   return response;
 }
