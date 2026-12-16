@@ -714,6 +714,16 @@ Deno.test('cold F2 link workers export account cuts and recover facade authority
     }, {
       schemas: { server: serverSchema, tenant: tenantSchema, room: roomSchema },
     });
+  function preflight(port: number, path: string, method: string) {
+    return fetch(`http://127.0.0.1:${port}/_matrix/client/v3/${path}`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'https://client.test',
+        'access-control-request-method': method,
+        'access-control-request-headers': 'content-type, authorization',
+      },
+    });
+  }
   try {
     edge = await process(file('facade'), 'facade: link/local admin ready');
     linkPort = await edge.port('link');
@@ -920,6 +930,37 @@ Deno.test('cold F2 link workers export account cuts and recover facade authority
         );
     });
     facadePort = await edge.port('client');
+    for (
+      const [role, port] of [['Home', homePort], [
+        'Facade',
+        facadePort,
+      ]] as const
+    ) {
+      const login = await preflight(port, 'login', 'POST');
+      assertEquals([login.status, await login.text()], [204, ''], role);
+      assertEquals(login.headers.get('access-control-allow-origin'), '*');
+    }
+    const roomPreflight = await preflight(
+      facadePort,
+      roomPath + '/send/m.room.encrypted/txn',
+      'PUT',
+    );
+    assertEquals(roomPreflight.status, 204);
+    assertEquals(roomPreflight.headers.get('access-control-allow-origin'), '*');
+
+    const disallowed = await preflight(facadePort, 'login', 'DELETE');
+    assertEquals(disallowed.status, 405);
+    assertEquals((await disallowed.json()).errcode, 'M_UNRECOGNIZED');
+    const bare = await fetch(
+      `http://127.0.0.1:${facadePort}/_matrix/client/v3/login`,
+      { method: 'OPTIONS' },
+    );
+    assertEquals(bare.status, 405);
+    assertEquals((await bare.json()).errcode, 'M_UNRECOGNIZED');
+    const homeOnly = await preflight(facadePort, 'room_keys/version', 'POST');
+    assertEquals(homeOnly.status, 503);
+    assertEquals((await homeOnly.json()).errcode, 'M_UNAVAILABLE');
+
     await home.stop();
     await edge.stop();
     // Join every admitted receive before selecting the offline key-stream cut.

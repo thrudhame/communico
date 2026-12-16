@@ -19,7 +19,10 @@ import { closeApp, openReplicaApp, prepareAppRecovery } from '#engine/app.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
 import { pathfinder } from '@pathfinder/pathfinder';
-import type { Scope } from '#engine/facade/capabilities.ts';
+import {
+  corsPreflightMethod,
+  type Scope,
+} from '#engine/facade/capabilities.ts';
 import {
   facadeVersions,
   type MatrixDiscovery,
@@ -69,11 +72,8 @@ export function localMatrixRouteAllowed(method: string, path: string) {
 }
 
 export function localMatrixRequestAllowed(request: Request) {
-  const method = request.method === 'OPTIONS' && request.headers.has('origin')
-    ? request.headers.get('access-control-request-method')
-    : request.method;
-  return method !== null &&
-    localMatrixRouteAllowed(method, new URL(request.url).pathname);
+  const method = corsPreflightMethod(request) ?? request.method;
+  return localMatrixRouteAllowed(method, new URL(request.url).pathname);
 }
 
 function localMatrixUnavailable() {
