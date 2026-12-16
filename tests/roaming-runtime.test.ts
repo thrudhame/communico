@@ -2,7 +2,8 @@ import { assert, assertEquals } from '@std/assert';
 import { setTimeout as delay } from 'node:timers/promises';
 import { closeApp, openApp } from '#engine/app.ts';
 import { setConfigForTests } from '#engine/config.ts';
-import { JournalClient } from '#engine/facade/client.ts';
+import { AuthLinkHealth } from '#engine/facade/auth.ts';
+import { JournalClient, openJournalClient } from '#engine/facade/client.ts';
 import { startHomeLinks } from '#engine/facade/home.ts';
 import type { InboxView } from '#engine/facade/inbox-receipts.ts';
 import { Journal } from '#engine/facade/journal.ts';
@@ -173,6 +174,7 @@ function liveRoamingConfig(
   side: 'home' | 'facade',
   url: string,
   pollseconds = 3600,
+  notify: 'websocket' | 'poll' = 'websocket',
 ) {
   return {
     server: { name: server, role: side },
@@ -184,8 +186,8 @@ function liveRoamingConfig(
       nodeid: nodeId,
       nodes: side === 'home' ? [nodeId] : [],
       url,
-      notify: 'websocket',
-      // Let the real writers and link notices progress without periodic scans.
+      notify,
+      // By default, let the writers and link notices progress without scans.
       pollseconds,
       reconnectmaxseconds: 3600,
       replicatecredentials: true,
@@ -376,6 +378,7 @@ Deno.test('new account roams after the active facade applies its auth export', a
 async function openLiveRoamingPair(
   fixture: AsyncDisposableStack,
   pollseconds?: number,
+  notify: 'websocket' | 'poll' = 'websocket',
 ) {
   const tls = await facadeTls();
   fixture.defer(tls.close);
@@ -388,12 +391,20 @@ async function openLiveRoamingPair(
     handle: (request, pin) => edge.handle(request, pin),
   });
   fixture.defer(transport.close);
-  setConfigForTests(liveRoamingConfig(tls.dir, 'facade', transport.url));
+  setConfigForTests(
+    liveRoamingConfig(
+      tls.dir,
+      'facade',
+      transport.url,
+      notify === 'poll' ? pollseconds : undefined,
+      notify,
+    ),
+  );
   const edge = await openFacadeRuntime();
   fixture.defer(edge.close);
   await edge.initialize();
   setConfigForTests(
-    liveRoamingConfig(tls.dir, 'home', transport.url, pollseconds),
+    liveRoamingConfig(tls.dir, 'home', transport.url, pollseconds, notify),
   );
   const home = await openApp();
   fixture.defer(closeApp);
@@ -414,8 +425,68 @@ async function openLiveRoamingPair(
   await fp.accept(bundle);
   await enrollLink(hp, bundle.id, tls.home, bundle.secret);
   const revision = (await fp.active()).body.revision;
-  return { edge, home, revision, transport };
+  return {
+    edge,
+    home,
+    revision,
+    transport,
+    connect: () => openJournalClient(hp, bundle.id, tls.home),
+  };
 }
+
+Deno.test(
+  'poll delivery health refreshes on each authenticated journal RPC',
+  async function pollJournalContacts(t) {
+    await using fixture = new AsyncDisposableStack();
+    const { connect } = await openLiveRoamingPair(fixture, 1, 'poll');
+    const client = await connect();
+    const { node, incarnation, pairing } = client.peer;
+    const incoming = {
+      source: 'home',
+      incarnation: pairing,
+      stream: 'poll-contact',
+    };
+    const outgoing = { source: node, incarnation, stream: incoming.stream };
+    const originalReconciled = AuthLinkHealth.prototype.reconciled;
+    const originalReceive = Journal.prototype.receive;
+    const contacts: string[] = [];
+    let contactsAtReceipt: string[] = [];
+    AuthLinkHealth.prototype.reconciled = function recordContact(id) {
+      contacts.push(id);
+      originalReconciled.call(this, id);
+    };
+    Journal.prototype.receive = function beforeReceipt(...args) {
+      contactsAtReceipt = contacts.slice();
+      return originalReceive.apply(this, args);
+    };
+    fixture.defer(() => {
+      AuthLinkHealth.prototype.reconciled = originalReconciled;
+      Journal.prototype.receive = originalReceive;
+    });
+
+    await t.step('hello refreshes delivery health', async () => {
+      await client.hello();
+      assertEquals(contacts.splice(0), [pairing]);
+    });
+    await t.step('push refreshes before journal receipt', async () => {
+      await client.push(incoming, [], EMPTY_CUT);
+      assertEquals(contacts.splice(0), [pairing]);
+      assertEquals(contactsAtReceipt, [pairing]);
+    });
+    await t.step('pull refreshes delivery health', async () => {
+      await client.pull(outgoing, 0);
+      assertEquals(contacts.splice(0), [pairing]);
+    });
+    await t.step('ack refreshes delivery health', async () => {
+      await client.ack(outgoing, {
+        received: EMPTY_CUT,
+        applied: EMPTY_CUT,
+        results: [],
+      });
+      assertEquals(contacts.splice(0), [pairing]);
+    });
+  },
+);
 
 Deno.test('connected classic sync exchanges roaming inbox requests and releases at both ingresses', async function roamingSyncWakes() {
   await using fixture = new AsyncDisposableStack();
@@ -560,6 +631,39 @@ Deno.test('connected classic sync exchanges roaming inbox requests and releases 
   }
 });
 
+function observePendingInbox(
+  fixture: AsyncDisposableStack,
+  stream: string,
+  pending: () => void,
+) {
+  const original = ReplicaReadiness.prototype.wait;
+  ReplicaReadiness.prototype.wait = function observeInboxWait<T>(
+    read: (observe: ObserveCut) => Promise<T>,
+    request: AbortSignal,
+    remoteDeadline?: AbortSignal,
+  ): Promise<T> {
+    return (original<T>).call(
+      this,
+      async function readInboxCut(observe) {
+        try {
+          return await read(observe);
+        } catch (error) {
+          if (
+            error instanceof ReplicaCutPending && error.needsHome &&
+            error.stream === stream
+          ) pending();
+          throw error;
+        }
+      },
+      request,
+      remoteDeadline,
+    );
+  };
+  fixture.defer(() => {
+    ReplicaReadiness.prototype.wait = original;
+  });
+}
+
 Deno.test('home roaming sync survives a poll boundary and wakes on actual notice loss', async function homeSyncLinkHealth() {
   await using fixture = new AsyncDisposableStack();
   const pollseconds = 1;
@@ -577,7 +681,6 @@ Deno.test('home roaming sync survives a poll boundary and wakes on actual notice
   const originalNotices = JournalClient.prototype.notices;
   const originalComplete = Journal.prototype.complete;
   const originalReconcile = JournalReconciler.prototype.reconcile;
-  const originalWait = ReplicaReadiness.prototype.wait;
   let reconciling: ReturnType<typeof originalReconcile> | undefined;
   let held:
     | { pending: ReturnType<typeof latch>; resume: ReturnType<typeof latch> }
@@ -608,33 +711,11 @@ Deno.test('home roaming sync survives a poll boundary and wakes on actual notice
       ? held.resume.wait.then(() => originalReconcile.apply(this, args))
       : originalReconcile.apply(this, args);
   };
-  ReplicaReadiness.prototype.wait = function observeInboxWait<T>(
-    read: (observe: ObserveCut) => Promise<T>,
-    request: AbortSignal,
-    remoteDeadline?: AbortSignal,
-  ): Promise<T> {
-    return (originalWait<T>).call(
-      this,
-      async function readInboxCut(observe) {
-        try {
-          return await read(observe);
-        } catch (error) {
-          if (
-            error instanceof ReplicaCutPending && error.needsHome &&
-            error.stream === inboxStream
-          ) held?.pending.release();
-          throw error;
-        }
-      },
-      request,
-      remoteDeadline,
-    );
-  };
+  observePendingInbox(fixture, inboxStream, () => held?.pending.release());
   fixture.defer(() => {
     JournalClient.prototype.notices = originalNotices;
     Journal.prototype.complete = originalComplete;
     JournalReconciler.prototype.reconcile = originalReconcile;
-    ReplicaReadiness.prototype.wait = originalWait;
   });
 
   const links = await startHomeLinks(home);
@@ -703,6 +784,134 @@ Deno.test('home roaming sync survives a poll boundary and wakes on actual notice
   // any network failure.
   const unavailable = await cut.result;
   assertEquals(unavailable, {
+    status: 503,
+    body: { errcode: 'M_UNAVAILABLE', error: 'replica unavailable' },
+  });
+});
+
+Deno.test('facade roaming sync survives poll jitter and wakes when the poll link is cut', async function facadeSyncPollHealth() {
+  await using fixture = new AsyncDisposableStack();
+  const pollseconds = 1;
+  const { edge, home, revision, transport, connect } =
+    await openLiveRoamingPair(
+      fixture,
+      pollseconds,
+      'poll',
+    );
+  const observations = new FacadeObservations();
+  const localpart = 'syncuser';
+  const subject = `@${localpart}:${server}`;
+  const inboxStream = roamingStream(subject, revision, 5);
+  const ready = roamingStream(subject, revision, 6);
+  const originalComplete = Journal.prototype.complete;
+  const originalReconcile = JournalReconciler.prototype.reconcile;
+  let owner: JournalReconciler | undefined;
+  let reconciling: ReturnType<typeof originalReconcile> | undefined;
+  let held:
+    | { pending: ReturnType<typeof latch>; resume: ReturnType<typeof latch> }
+    | undefined;
+  Journal.prototype.complete = observeJournalCompletion(
+    originalComplete,
+    (peer, record) => observations.accept({ kind: 'applied', peer, record }),
+    () => {},
+  );
+  JournalReconciler.prototype.reconcile = function holdNextPoll(...args) {
+    const gate = held;
+    owner = this;
+    return reconciling = gate
+      ? gate.resume.wait.then(() => originalReconcile.apply(this, args))
+      : originalReconcile.apply(this, args);
+  };
+  observePendingInbox(fixture, inboxStream, () => held?.pending.release());
+  fixture.defer(() => {
+    Journal.prototype.complete = originalComplete;
+    JournalReconciler.prototype.reconcile = originalReconcile;
+  });
+
+  const links = await startHomeLinks(home);
+  fixture.defer(links.close);
+  const { access_token: token } = await registerUser(home.tenant, {
+    localpart,
+    password,
+    deviceId: 'HOME',
+  });
+  assert(token);
+  await watchdog(
+    Promise.all([
+      ...['home', nodeId].map((source) =>
+        observations.applied(ready, (record) => record.source === source)
+      ),
+      observations.applied(
+        `domain:${subject}`,
+        (record) => record.source === 'home',
+      ),
+    ]),
+    'both poll-mode ingresses apply roaming readiness',
+  );
+  const tenant = await edge.grantedTenant();
+  assert(tenant);
+  const http = await listen({ tenant, server: edge.server, store: edge.store });
+  fixture.defer(http.close);
+  const client = await connect();
+
+  async function holdSync() {
+    const gate = { pending: latch(), resume: latch() };
+    const previous = reconciling;
+    held = gate;
+    fixture.defer(gate.resume.release);
+    await previous;
+    assert(owner);
+    await owner.drain();
+    await client.hello();
+    const result = http.call('sync?timeout=0', token);
+    const settled = latch();
+    void result.then(settled.release, settled.release);
+    await watchdog(
+      Promise.race([
+        gate.pending.wait,
+        result.then(({ status, body }) => {
+          throw new Error(
+            `Facade sync before inbox wait: ${status} ${JSON.stringify(body)}`,
+          );
+        }),
+      ]),
+      'Facade waits for its exact v5 inbox release',
+    );
+    return { result, settled, resume: gate.resume.release };
+  }
+
+  const after = observations.mark();
+  const healthy = await holdSync();
+  // The next real reconciliation arrives just after the configured cadence.
+  await delay(pollseconds * 1000 + 150);
+  held = undefined;
+  healthy.resume();
+  const { status, body } = await healthy.result;
+  assertEquals(status, 200, `healthy Facade sync: ${JSON.stringify(body)}`);
+  assert(typeof body.next_batch === 'string');
+  const request = await observations.applied(
+    inboxStream,
+    (record) =>
+      record.source === nodeId &&
+      (record.payload as Signed<InboxView>).body.fact.kind === 'request',
+    after,
+  );
+  const fact = (request.payload as Signed<InboxView>).body.fact;
+  assert(fact.kind === 'request');
+  await watchdog(
+    observations.applied(inboxStream, (record) => {
+      const release = (record.payload as Signed<InboxView>).body.fact;
+      return record.source === 'home' && release.kind === 'release' &&
+        release.id === fact.id && release.device === fact.device;
+    }, after),
+    'Facade applies the matching v5 release',
+  );
+
+  const cut = await holdSync();
+  await transport.close();
+  await delay(pollseconds * 1000 + 150);
+  assertEquals(cut.settled.released, false, 'still within the delivery window');
+  assertEquals(await cut.result, {
     status: 503,
     body: { errcode: 'M_UNAVAILABLE', error: 'replica unavailable' },
   });

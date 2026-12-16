@@ -347,6 +347,10 @@ export function linkHandler(options: {
       );
     }
     options.contacted?.();
+    // The authenticated journal RPC proves contact before any journal work.
+    if (route === 'hello' || route === 'records' || route === 'ack') {
+      options.reconciled?.(id);
+    }
     const response = (value: Record<string, unknown>) =>
       (route === TLS_EXCHANGE ? tlsResponse : Response.json)({
         protocol: LINK_VERSION,
@@ -583,7 +587,6 @@ export function linkHandler(options: {
       return Response.json(await read());
     }
     if (route === 'hello') {
-      options.reconciled?.(id);
       options.roamingReconciled?.(id, [3, 4, 5, 6].every(roaming));
       await options.restoreReplay?.hello(binding, retainedReplay);
       const outgoing = await readableExports(
@@ -739,7 +742,6 @@ export function linkHandler(options: {
         received = true;
       },
     });
-    options.reconciled?.(id);
     // Empty and replayed pages poll durable results without adding inbox work.
     if (received) {
       if (options.received) options.received(stream);

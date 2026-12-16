@@ -62,6 +62,7 @@ import {
   AuthLinkHealth,
   FacadeAuth,
   facadeAuthRequest,
+  pollDeliveryWindowMs,
 } from '#engine/facade/auth.ts';
 import { Conn } from '#engine/store/db.ts';
 import { consumeRefreshToken } from '#engine/tenant/auth.ts';
@@ -2090,6 +2091,34 @@ Deno.test('auth health binds asynchronous reconciliation evidence to its origina
     assertEquals(health.ready('pair', scope, next), true);
     second.abort();
     assertEquals(health.ready('pair', scope, next), false);
+  }
+});
+
+Deno.test('poll delivery health window spans two configured cadences', function pollDeliveryWindow() {
+  assertEquals(pollDeliveryWindowMs(1), 2000);
+  assertEquals(pollDeliveryWindowMs(5), 10000);
+});
+
+Deno.test('poll delivery health tolerates one missed cadence and expires at the second', function pollDeliveryExpiry() {
+  const health = new AuthLinkHealth({ notify: 'poll', pollseconds: 1 });
+  const clock = performance.now;
+  let now = 100;
+  performance.now = () => now;
+  try {
+    health.reconciled('pair');
+    now = 1101;
+    assertEquals(health.canDeliver('pair'), true, 'past one poll cadence');
+    assertEquals(health.canDeliver('other-pair'), false);
+    now = 2099;
+    assertEquals(health.canDeliver('pair'), true);
+    now = 2100;
+    assertEquals(
+      health.canDeliver('pair'),
+      false,
+      'two cadences without contact',
+    );
+  } finally {
+    performance.now = clock;
   }
 });
 
