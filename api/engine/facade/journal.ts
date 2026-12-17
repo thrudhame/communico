@@ -298,6 +298,43 @@ export async function readOutgoingRecord(
   return held ? recordOf(JSON.parse(String(held.record_json))) : null;
 }
 
+/** Load one export cut without taking the append path or marking it as news. */
+export async function readOutgoingRecords(
+  conn: Conn,
+  peer: string,
+  source: string,
+  incarnation: string,
+  streams: readonly string[],
+  operationIds: readonly string[],
+): Promise<Map<string, LinkRecord>> {
+  if (!operationIds.length) return new Map();
+  const slots = streams.map(() => '?').join(',');
+  const rows = await conn.query(
+    `SELECT r.operation_id,p.record_json FROM json_each(?) ids CROSS JOIN facade_records r INDEXED BY facade_records_operation CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=? AND r.direction='out' AND r.source=? AND r.incarnation=? AND r.operation_id=CAST(ids.value AS TEXT) AND r.stream IN (${slots})`,
+    [JSON.stringify(operationIds), peer, source, incarnation, ...streams],
+  );
+  return new Map(rows.map((row) => [
+    String(row.operation_id),
+    recordOf(JSON.parse(String(row.record_json))),
+  ]));
+}
+
+/** Reuse the signature only for the same immutable envelope. */
+export function retainedSignedRecord(
+  existing: ReadonlyMap<string, LinkRecord>,
+  expected: Omit<Append, 'payload'>,
+  body: string,
+): LinkRecord | undefined {
+  const record = existing.get(expected.operationId);
+  if (
+    record &&
+    (!sameStream(record, expected) || record.type !== expected.type ||
+      record.version !== expected.version ||
+      canonicalJson(object(record.payload).body) !== body)
+  ) diverged('operation identity reused with changed content');
+  return record;
+}
+
 export async function appendRecord(
   conn: Conn,
   peer: string,

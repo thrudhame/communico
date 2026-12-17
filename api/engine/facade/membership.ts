@@ -55,7 +55,12 @@ import {
   requireSelectionReady,
 } from './domain-control.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import {
+  appendRecord,
+  type Journal,
+  readOutgoingRecords,
+  retainedSignedRecord,
+} from './journal.ts';
 import {
   type ReadRetainedMembership,
   retainedMembershipKeys,
@@ -161,6 +166,20 @@ function applicationId(peer: string, record: LinkRecord): string {
 
 function bootstrapScope(binding: DomainBinding) {
   return 'membership-bootstrap:' + canonicalJson(binding);
+}
+
+const bootstrapping = new Map<string, Promise<void>>();
+
+/** One schedule at a time may invalidate and re-declare a directory prefix. */
+async function serializeBootstrap<T>(key: string, run: () => Promise<T>) {
+  const pending = (bootstrapping.get(key) ?? Promise.resolve()).then(run);
+  const settled = pending.then(() => undefined, () => undefined);
+  bootstrapping.set(key, settled);
+  try {
+    return await pending;
+  } finally {
+    if (bootstrapping.get(key) === settled) bootstrapping.delete(key);
+  }
 }
 
 /** The directory describes journal positions, never source operation counters.
@@ -901,78 +920,155 @@ export class MembershipOperations {
    * prior incarnations. This supplies evidence, not a scope-ready declaration or
    * an application receipt. Ordinary export never echoes imported authorship. */
   async bootstrap(localpart: string, pairing: string): Promise<LinkRecord[]> {
+    return (await this.bootstrapWithCompletion(localpart, pairing)).records;
+  }
+
+  /** Directory publication also needs to see a newly completed empty prefix. */
+  async bootstrapWithCompletion(localpart: string, pairing: string) {
     if (this.node) mismatch('only home may attest membership history');
+    const server = await this.store.server();
+    return await serializeBootstrap(
+      canonicalJson([server.path, pairing, localpart]),
+      () => this.bootstrapInOrder(server, localpart, pairing),
+    );
+  }
+
+  private async bootstrapInOrder(
+    server: Database,
+    localpart: string,
+    pairing: string,
+  ) {
     const { grant, source, binding } = await this.exportBinding(
       localpart,
       pairing,
     );
-    const server = await this.store.server(), unchanged = signingFence(server);
-    const operations = await server.tx(async (conn) => {
+    const peer = grant.body.transcript.body.context.node;
+    const scope = bootstrapScope(binding);
+    const userId = '@' + localpart + ':' + binding.server;
+    const stream = 'membership:' + userId;
+    const unchanged = signingFence(server);
+    const admit = async (conn: Conn) => {
       conn.admit(unchanged);
       await this.selected(conn, grant, localpart);
       await requireDomainControl(conn, binding);
-      await conn.execute(
-        'DELETE FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
-        [
-          grant.body.transcript.body.context.node,
-          pairing,
-          bootstrapScope(binding),
-        ],
+    };
+    async function readDeclaredCut(conn: Conn) {
+      const [row] = await conn.query(
+        'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+        [peer, pairing, scope],
       );
-      const userId = '@' + localpart + ':' + binding.server;
+      return row ? Number(row.source_cut) : undefined;
+    }
+    async function complete(conn: Conn, declared: number | undefined) {
+      const [head] = await conn.query(
+        "SELECT received FROM facade_streams WHERE peer=? AND direction='out' AND source='home' AND incarnation=? AND stream=?",
+        [peer, pairing, stream],
+      );
+      const cut = Number(head?.received ?? 0);
+      if (cut === declared) return false;
+      await conn.execute(
+        'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
+        [peer, pairing, scope, cut],
+      );
+      return true;
+    }
+
+    const prepared = await server.tx(async (conn) => {
+      await admit(conn);
       for (
         const row of await conn.query(
           'SELECT room_id FROM prejoin_memberships WHERE user_id=?',
           [userId],
         )
       ) {
+        // The source owner captures legacy display rows, but performs no writes
+        // when the exact display is already recorded in its semantic frontier.
         await recordMembershipOperation(conn, String(row.room_id), userId);
       }
-      return await membershipOperations(conn, userId);
-    });
-    // Compute the complete schedule before any append/cut. Historical evidence
-    // and current authorship share this journal, so two separate export passes
-    // could deadlock its first successor on history queued behind that head.
-    const ordered = bootstrapOrder(operations);
-    const records: LinkRecord[] = [];
-    for (const operation of ordered) {
-      const view = viewOf({
-        ...binding,
-        kind: operation.source === source.node &&
-            operation.incarnation === source.incarnation
-          ? 'membership-operation'
-          : 'membership-history',
-        operation,
+      const operations = await membershipOperations(conn, userId);
+      const entries = operations.map((operation) => {
+        const view = viewOf({
+          ...binding,
+          kind: operation.source === source.node &&
+              operation.incarnation === source.incarnation
+            ? 'membership-operation'
+            : 'membership-history',
+          operation,
+        });
+        const append = {
+          source: view.source,
+          incarnation: pairing,
+          stream,
+          type: 'membership-operation',
+          version: 1,
+          operationId: operationId(view),
+        };
+        return { operation, view, append };
       });
-      const record = await this.append(view, grant, unchanged, true);
+      const existing = await readOutgoingRecords(
+        conn,
+        peer,
+        source.node,
+        pairing,
+        [stream],
+        entries.map(({ append }) => append.operationId),
+      );
+      const schedule = new Map(entries.map(({ operation, view, append }) => [
+        operation,
+        {
+          view,
+          record: retainedSignedRecord(existing, append, canonicalJson(view)),
+        },
+      ]));
+      const declared = await readDeclaredCut(conn);
+      const pending = [...schedule.values()].some(({ record }) => !record);
+      if (pending && declared !== undefined) {
+        // Hide the old declaration before any part of the new cut is
+        // published, even when missing predecessors make that cut incomplete.
+        await conn.execute(
+          'DELETE FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+          [peer, pairing, scope],
+        );
+      }
+      // Historical and current facts share a journal. Order the full cut
+      // before appending so a new successor cannot overtake its predecessor.
+      let ordered: MembershipOperation[];
+      try {
+        ordered = bootstrapOrder(operations);
+      } catch (error) {
+        // Surface unavailable history after committing the invalidation.
+        return { error };
+      }
+      const updated = !pending && await complete(conn, declared);
+      return {
+        schedule: ordered.map((operation) => schedule.get(operation)!),
+        pending,
+        updated,
+      };
+    });
+    if ('error' in prepared) throw prepared.error;
+
+    const records: LinkRecord[] = [];
+    for (const { view, record: held } of prepared.schedule) {
+      const record = held ?? await this.append(view, grant, unchanged, true);
       if (record) records.push(record);
     }
-    // Only the completed ordered schedule may declare inventory completeness.
-    // A partial append, missing history or changed authority leaves no new
-    // declaration. This also commits the otherwise indistinguishable zero case.
-    await server.tx(async (conn) => {
-      conn.admit(unchanged);
-      await this.selected(conn, grant, localpart);
-      await requireDomainControl(conn, binding);
-      const [head] = await conn.query(
-        "SELECT received FROM facade_streams WHERE peer=? AND direction='out' AND source='home' AND incarnation=? AND stream=?",
-        [
-          grant.body.transcript.body.context.node,
-          pairing,
-          'membership:@' + localpart + ':' + binding.server,
-        ],
-      );
-      await conn.execute(
-        'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?) ON CONFLICT(peer,incarnation,scope) DO UPDATE SET source_cut=excluded.source_cut',
-        [
-          grant.body.transcript.body.context.node,
-          pairing,
-          bootstrapScope(binding),
-          Number(head?.received ?? 0),
-        ],
-      );
+    if (!prepared.pending) return { records, updated: prepared.updated };
+
+    const scheduled = new Set(
+      prepared.schedule.map(({ view }) => view.operation.operationId),
+    );
+    const updated = await server.tx(async (conn) => {
+      await admit(conn);
+      // A newer source operation may have started another pass while this
+      // schedule was appending. Do not declare that incomplete cut.
+      const current = await membershipOperations(conn, userId);
+      if (current.some(({ operationId }) => !scheduled.has(operationId))) {
+        return false;
+      }
+      return await complete(conn, await readDeclaredCut(conn));
     });
-    return records;
+    return { records, updated };
   }
 
   private async append(
