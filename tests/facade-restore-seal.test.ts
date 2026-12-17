@@ -492,6 +492,7 @@ async function completionSeal(priorCut: number | null, abandonFirst = false) {
   let edge = await openStore(settings('edge'), { schemas });
   const oldStore = await openStore(settings('old'), { schemas });
   let oldTransport: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
+  let replayWorker: ReturnType<typeof startRestoreReplay> | undefined;
   async function edgePairings(store = edge) {
     const db = await store.server();
     const node = await initializeNode(db, server, slot);
@@ -1016,7 +1017,7 @@ async function completionSeal(priorCut: number | null, abandonFirst = false) {
         errors.push(String(error));
       },
     };
-    const replay = startRestoreReplay(edgeDb, replayApp);
+    const replay = replayWorker = startRestoreReplay(edgeDb, replayApp);
     const fresh = (await edgePairings()).pairing;
     const binding = await fresh.captureReplicaBinding();
     const edgeCustody = new Journal(edgeDb, RETAINED_REPLAY_READERS);
@@ -1350,6 +1351,7 @@ async function completionSeal(priorCut: number | null, abandonFirst = false) {
   } finally {
     await oldTransport?.close();
     await oldStore.close();
+    await replayWorker?.close();
     await edge.close();
     await home.close();
     await Deno.remove(root, { recursive: true });

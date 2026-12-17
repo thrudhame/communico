@@ -14,8 +14,14 @@ import { readArchivedRoomInput } from '#engine/room/restore-work.ts';
 import type { Database } from '#engine/store/db.ts';
 import { removeOwned } from '#engine/store/files.ts';
 import type { SnapshotFile, StoreConfig } from '#engine/store/index.ts';
-import { type CapturedQuery, inspectSnapshot } from '#engine/store/inspect.ts';
+import {
+  type CapturedFile,
+  type CapturedQuery,
+  inspectSnapshot,
+  openCapturedSession,
+} from '#engine/store/inspect.ts';
 import { keyFor } from '#engine/store/layout.ts';
+import { canonicalRoot } from '#engine/store/ownership.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import {
   readArchivedToDevice,
@@ -35,6 +41,7 @@ import {
   readArchivedCredential,
 } from '#engine/tenant/credential-replay.ts';
 import {
+  archiveBlobName,
   copyVerifiedArchiveDb,
   restoreArchiveRoot,
 } from '#engine/store/restore-archive.ts';
@@ -79,7 +86,6 @@ import {
   text,
 } from './protocol.ts';
 import {
-  type ArchiveClaim,
   findLocalRoomPdu,
   loadArchiveFile,
   localRestoreSealed,
@@ -229,6 +235,20 @@ async function requireDomainScope(app: ReplayApp, scope: string) {
   }
 }
 
+function checkSourceLineage(
+  original: SourceBinding,
+  identity: LogIdentity,
+  entry: StoredReplayEntry,
+  binding: SelectedBinding,
+) {
+  const { context } = original.grant.body.transcript.body;
+  if (
+    (entry.locator.archive === identity.archiveDigest &&
+      original.fingerprint !== identity.oldBinding) ||
+    context.id === binding.id || context.node !== binding.node
+  ) throw new Error('retained archive lineage differs');
+}
+
 async function readSourceBinding(
   db: CapturedQuery,
   identity: LogIdentity,
@@ -236,13 +256,233 @@ async function readSourceBinding(
   binding: SelectedBinding,
 ) {
   const original = await archivedFacadeBinding(db, binding.server);
-  const { context } = original.grant.body.transcript.body;
-  if (
-    (entry.locator.archive === identity.archiveDigest &&
-      original.fingerprint !== identity.oldBinding) ||
-    context.id === binding.id || context.node !== binding.node
-  ) throw new Error('retained archive lineage differs');
+  checkSourceLineage(original, identity, entry, binding);
   return original;
+}
+
+const replaySchemas = {
+  server: serverSchema,
+  tenant: tenantSchema,
+  room: roomSchema,
+};
+type SourceBinding = Awaited<ReturnType<typeof archivedFacadeBinding>>;
+type BlobStat = Pick<Deno.FileInfo, 'dev' | 'ino' | 'size' | 'mtime'>;
+
+export function archiveBlobStatKey(stat: BlobStat): string {
+  return JSON.stringify([
+    stat.dev,
+    stat.ino,
+    stat.size,
+    stat.mtime?.getTime() ?? null,
+  ]);
+}
+
+type ArchiveDb = {
+  path: string;
+  size: number;
+  digest: string;
+  statKey: string;
+};
+
+type ReplayArchive = {
+  workspace: string;
+  session: Awaited<ReturnType<typeof openCapturedSession>>;
+  files: Map<string, ArchiveDb & { file: CapturedFile }>;
+  bindings: Map<string, SourceBinding>;
+};
+
+async function archiveDb(
+  db: CapturedQuery,
+  directory: string,
+  entry: StoredReplayEntry,
+  path: string,
+): Promise<ArchiveDb> {
+  if (!entry.locator.files.includes(path)) {
+    throw new Error('restore archive payload is not referenced');
+  }
+  const [file] = await db.query(
+    'SELECT size,digest FROM facade_restore_archive_files WHERE archive=? AND path=?',
+    [entry.locator.archive, path],
+  );
+  if (!file) throw new Error('restore archive payload is missing');
+  const digest = archiveBlobName(String(file.digest));
+  const stat = await Deno.lstat(join(directory, digest));
+  if (!stat.isFile) throw new Error('backup source must be a regular file');
+  return {
+    path,
+    size: Number(file.size),
+    digest,
+    statKey: archiveBlobStatKey(stat),
+  };
+}
+
+/** Coordinate scans and media requests so no reader can race session eviction. */
+class ReplayArchiveCache {
+  private readonly archives = new Map<string, ReplayArchive>();
+  private readonly directory: string;
+  private tail = Promise.resolve();
+  private closing?: Promise<void>;
+
+  constructor(private readonly app: ReplayApp) {
+    this.directory = restoreArchiveRoot(app.directory);
+  }
+
+  get closed(): boolean {
+    return this.closing !== undefined;
+  }
+
+  private enqueue<T>(job: () => Promise<T>): Promise<T> {
+    const result = this.tail.then(job);
+    this.tail = result.then(() => {}, () => {});
+    return result;
+  }
+
+  private async open(archive: string): Promise<ReplayArchive> {
+    const workspace = await Deno.makeTempDir({
+      dir: this.app.directory,
+      prefix: '.replay-',
+    });
+    try {
+      const session = await openCapturedSession(
+        this.app.store,
+        workspace,
+        replaySchemas,
+      );
+      const opened: ReplayArchive = {
+        workspace,
+        session,
+        files: new Map(),
+        bindings: new Map(),
+      };
+      this.archives.set(archive, opened);
+      return opened;
+    } catch (error) {
+      await removeOwned(workspace);
+      throw error;
+    }
+  }
+
+  private async evict(digest: string): Promise<void> {
+    const archive = this.archives.get(digest);
+    if (!archive) return;
+    this.archives.delete(digest);
+    try {
+      await archive.session.close();
+    } finally {
+      await removeOwned(archive.workspace);
+    }
+  }
+
+  private async acquire(
+    db: CapturedQuery,
+    entry: StoredReplayEntry,
+    files: readonly SnapshotFile[],
+  ) {
+    const digest = entry.locator.archive;
+    try {
+      const directory = await canonicalRoot(this.directory);
+      const inputs = [];
+      for (const file of files) {
+        inputs.push(
+          await archiveDb(db, directory, entry, 'store/' + file.path),
+        );
+      }
+      let archive = this.archives.get(digest);
+      // Decide eviction for the whole read before giving it either file.
+      if (
+        inputs.some(function hasChanged(input) {
+          const saved = archive?.files.get(input.path);
+          return saved && (saved.size !== input.size ||
+            saved.digest !== input.digest || saved.statKey !== input.statKey);
+        })
+      ) {
+        await this.evict(digest);
+        archive = undefined;
+      }
+      archive ??= await this.open(digest);
+      const mounted = [];
+      for (const [index, input] of inputs.entries()) {
+        let saved = archive.files.get(input.path);
+        if (!saved) {
+          const target = join(archive.workspace, input.path);
+          await loadArchiveFile(
+            db,
+            directory,
+            entry,
+            input.path,
+            async function copyArchiveDb(fd) {
+              await copyVerifiedArchiveDb(fd, target);
+              if (
+                archiveBlobStatKey(await fd.stat()) !== input.statKey ||
+                archiveBlobStatKey(
+                    await Deno.lstat(join(directory, input.digest)),
+                  ) !== input.statKey
+              ) {
+                throw new Error(
+                  'restore archive payload changed while copying',
+                );
+              }
+            },
+          );
+          const file = await archive.session.mount(
+            join(archive.workspace, 'store'),
+            files[index],
+          );
+          await Deno.remove(target);
+          saved = { ...input, file };
+          archive.files.set(input.path, saved);
+        }
+        mounted.push(saved);
+      }
+      return { archive, mounted };
+    } catch (error) {
+      await this.evict(digest);
+      throw error;
+    }
+  }
+
+  readSource<T>(
+    db: CapturedQuery,
+    identity: LogIdentity,
+    entry: StoredReplayEntry,
+    binding: SelectedBinding,
+    file: SnapshotFile,
+    read: (owner: CapturedQuery, binding: SourceBinding) => Promise<T>,
+  ): Promise<T> {
+    if (this.closed) {
+      return Promise.reject(new Error('replay archive cache is closed'));
+    }
+    return this.enqueue(async () => {
+      const files = file.kind === 'server' ? [serverFile] : [serverFile, file];
+      const { archive, mounted } = await this.acquire(db, entry, files);
+      const server = mounted[0];
+      const key = canonicalJson([server.statKey, binding.fingerprint]);
+      let original = archive.bindings.get(key);
+      if (!original) {
+        original = await archive.session.read(
+          server.file,
+          (owner) => readSourceBinding(owner, identity, entry, binding),
+        );
+        archive.bindings.set(key, original);
+      } else {
+        checkSourceLineage(original, identity, entry, binding);
+      }
+      return await archive.session.read(
+        mounted.at(-1)!.file,
+        (owner) => read(owner, original),
+      );
+    });
+  }
+
+  close(): Promise<void> {
+    return this.closing ??= this.enqueue(async () => {
+      const outcomes = await Promise.allSettled(
+        Array.from(this.archives.keys(), (digest) => this.evict(digest)),
+      );
+      const failed = outcomes.find((result) => result.status === 'rejected');
+      if (failed) throw failed.reason;
+    });
+  }
 }
 
 async function readSourceServerArchive<T>(
@@ -252,6 +492,7 @@ async function readSourceServerArchive<T>(
   entry: StoredReplayEntry,
   binding: SelectedBinding,
   read: (owner: CapturedQuery, grant: Grant) => Promise<T>,
+  cache: ReplayArchiveCache,
 ) {
   return await readSourceArchiveOwner(
     db,
@@ -261,6 +502,7 @@ async function readSourceServerArchive<T>(
     binding,
     serverFile,
     read,
+    cache,
   );
 }
 
@@ -272,11 +514,48 @@ async function readSourceArchiveOwner<T>(
   binding: SelectedBinding,
   file: SnapshotFile,
   read: (owner: CapturedQuery, grant: Grant) => Promise<T>,
+  cache?: ReplayArchiveCache,
 ) {
   const path = 'store/' + file.path;
   if (entry.locator.owner !== path) {
     throw new Error('retained server locator differs');
   }
+  return await readReplayArchive(
+    db,
+    app,
+    identity,
+    entry,
+    binding,
+    file,
+    async function readSourceOwner(owner, original) {
+      const { context } = original.grant.body.transcript.body;
+      return {
+        claim: {
+          archive: entry.locator.archive,
+          retired: context.id,
+          oldBinding: original.fingerprint,
+        },
+        original: await read(owner, original.grant),
+      };
+    },
+    cache,
+  );
+}
+
+async function readReplayArchive<T>(
+  db: CapturedQuery,
+  app: ReplayApp,
+  identity: LogIdentity,
+  entry: StoredReplayEntry,
+  binding: SelectedBinding,
+  file: SnapshotFile,
+  read: (owner: CapturedQuery, binding: SourceBinding) => Promise<T>,
+  cache?: ReplayArchiveCache,
+): Promise<T> {
+  if (cache && !cache.closed) {
+    return await cache.readSource(db, identity, entry, binding, file, read);
+  }
+  // A retry for a settled media entry still needs its original proof.
   const workspace = await Deno.makeTempDir({
     dir: app.directory,
     prefix: '.replay-',
@@ -298,24 +577,16 @@ async function readSourceArchiveOwner<T>(
       join(workspace, 'store'),
       files,
       workspace,
-      { server: serverSchema, tenant: tenantSchema },
-      async function readSourceOwner(snapshot) {
+      replaySchemas,
+      async function inspectSource(snapshot) {
         const original = await snapshot.read(
           snapshot.files[0],
           (owner) => readSourceBinding(owner, identity, entry, binding),
         );
-        const { context } = original.grant.body.transcript.body;
-        return {
-          claim: {
-            archive: entry.locator.archive,
-            retired: context.id,
-            oldBinding: original.fingerprint,
-          },
-          original: await snapshot.read(
-            snapshot.files.at(-1)!,
-            (owner) => read(owner, original.grant),
-          ),
-        };
+        return await snapshot.read(
+          snapshot.files.at(-1)!,
+          (owner) => read(owner, original),
+        );
       },
     );
   } finally {
@@ -330,6 +601,7 @@ async function publishCredential(
   entry: StoredReplayEntry,
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
+  cache: ReplayArchiveCache,
 ) {
   const operationId = RESTORE_OPERATION_PREFIX + entry.id;
   if (await isRetainedPlaced(db, binding, operationId)) return false;
@@ -365,6 +637,7 @@ async function publishCredential(
         localpart,
       );
     },
+    cache,
   );
   if (
     !original ||
@@ -398,6 +671,7 @@ async function publishDomain(
   entry: StoredReplayEntry,
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
+  cache: ReplayArchiveCache,
 ) {
   const operationId = RESTORE_OPERATION_PREFIX + entry.id;
   if (await isRetainedPlaced(db, binding, operationId)) return false;
@@ -438,6 +712,7 @@ async function publishDomain(
       }
       return readArchivedRegisterOperation(db, context.node, incarnation, id);
     },
+    cache,
   );
   if (
     !original || original.stream !== entry.resource ||
@@ -476,6 +751,7 @@ async function publishDevice(
   entry: StoredReplayEntry,
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
+  cache: ReplayArchiveCache,
 ) {
   const operationId = RESTORE_OPERATION_PREFIX + entry.id;
   if (await isRetainedPlaced(db, binding, operationId)) return false;
@@ -514,6 +790,7 @@ async function publishDevice(
         )
         : readArchivedDevice(owner, context.node, incarnation, key));
     },
+    cache,
   );
   if (
     !original ||
@@ -544,6 +821,7 @@ async function publishToDevice(
   entry: StoredReplayEntry,
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
+  cache: ReplayArchiveCache,
 ) {
   const operationId = RESTORE_OPERATION_PREFIX + entry.id;
   if (await isRetainedPlaced(db, binding, operationId)) return false;
@@ -570,6 +848,7 @@ async function publishToDevice(
       const { context, incarnation } = grant.body.transcript.body;
       return readArchivedToDevice(owner, context.node, incarnation, locator);
     },
+    cache,
   );
   if (
     !original ||
@@ -600,6 +879,7 @@ async function publishMembership(
   entry: StoredReplayEntry,
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
+  cache: ReplayArchiveCache,
 ) {
   const operationId = RESTORE_OPERATION_PREFIX + entry.id;
   if (await isRetainedPlaced(db, binding, operationId)) return false;
@@ -628,6 +908,7 @@ async function publishMembership(
     function readMembership(owner, grant) {
       return readArchivedMembership(owner, grant, kind, operation);
     },
+    cache,
   );
   if (
     original?.stream !== stream ||
@@ -654,6 +935,7 @@ async function readIngressInput(
   identity: LogIdentity,
   entry: StoredReplayEntry,
   binding: SelectedBinding,
+  cache: ReplayArchiveCache,
 ) {
   const [owner, origin, txnId] = entry.locator.key;
   const path = 'store/' + serverFile.path;
@@ -661,63 +943,27 @@ async function readIngressInput(
     entry.locator.owner !== path || owner !== 'facade_ingress' ||
     entry.locator.key.length !== 3 || entry.resource !== origin
   ) throw new Error('retained ingress locator differs');
-  const workspace = await Deno.makeTempDir({
-    dir: app.directory,
-    prefix: '.replay-',
-  });
-  try {
-    await loadArchiveFile(
-      db,
-      restoreArchiveRoot(app.directory),
-      entry,
-      path,
-      (fd) => copyVerifiedArchiveDb(fd, join(workspace, path)),
-    );
-    return await inspectSnapshot(
-      app.store,
-      join(workspace, 'store'),
-      [serverFile],
-      workspace,
-      { server: serverSchema },
-      (snapshot) =>
-        snapshot.read(
-          snapshot.files[0],
-          async function readIngressOwner(archive) {
-            const original = await readSourceBinding(
-              archive,
-              identity,
-              entry,
-              binding,
-            );
-            const { context } = original.grant.body.transcript.body;
-            const bytes = await readArchivedIngress(
-              archive,
-              original.grant,
-              origin,
-              txnId,
-            );
-            if (
-              bytes === null ||
-              createHash('sha256').update(bytes).digest('hex') !== entry.digest
-            ) throw new Error('retained ingress bytes differ');
-            return {
-              kind: 'retained-ingress',
-              restore: { id: entry.id, digest: entry.digest },
-              claim: {
-                archive: entry.locator.archive,
-                retired: context.id,
-                oldBinding: original.fingerprint,
-              },
-              origin,
-              txnId,
-              bytes,
-            };
-          },
-        ),
-    );
-  } finally {
-    await removeOwned(workspace);
-  }
+  const { claim, original: bytes } = await readSourceServerArchive(
+    db,
+    app,
+    identity,
+    entry,
+    binding,
+    (archive, grant) => readArchivedIngress(archive, grant, origin, txnId),
+    cache,
+  );
+  if (
+    bytes === null ||
+    createHash('sha256').update(bytes).digest('hex') !== entry.digest
+  ) throw new Error('retained ingress bytes differ');
+  return {
+    kind: 'retained-ingress',
+    restore: { id: entry.id, digest: entry.digest },
+    claim,
+    origin,
+    txnId,
+    bytes,
+  };
 }
 
 async function publishIngress(
@@ -727,11 +973,19 @@ async function publishIngress(
   entry: StoredReplayEntry,
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
+  cache: ReplayArchiveCache,
 ): Promise<boolean> {
   const operationId = RESTORE_OPERATION_PREFIX + entry.id;
   if (await isRetainedPlaced(db, binding, operationId)) return false;
   // Room scopes are only known after reading the original signed envelope.
-  const payload = await readIngressInput(db, app, identity, entry, binding);
+  const payload = await readIngressInput(
+    db,
+    app,
+    identity,
+    entry,
+    binding,
+    cache,
+  );
   const row = JSON.parse(payload.bytes);
   const { transaction } = await verifyIngressRequest(
     payload.txnId,
@@ -822,7 +1076,7 @@ async function publishLocalCustody(
   entries: readonly LocalEgress[],
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
-  claims: Map<string, ArchiveClaim>,
+  cache: ReplayArchiveCache,
 ) {
   if (!await localRestoreSealed(db)) return false;
   const stream = 'retained-egress:' + entries[0].resource;
@@ -837,21 +1091,17 @@ async function publishLocalCustody(
     const operationId = RESTORE_OPERATION_PREFIX + entry.id;
     // A sealed entry is immutable and placement already verified its archive.
     if (placed.has(operationId)) continue;
-    const source = canonicalJson([entry.locator.archive, entry.locator.owner]);
-    let claim = claims.get(source);
-    if (!claim) {
-      ({ claim } = await readSourceServerArchive(
-        db,
-        app,
-        identity,
-        entry,
-        binding,
-        function sourceBindingOnly() {
-          return Promise.resolve();
-        },
-      ));
-      claims.set(source, claim);
-    }
+    const { claim } = await readSourceServerArchive(
+      db,
+      app,
+      identity,
+      entry,
+      binding,
+      function sourceBindingOnly() {
+        return Promise.resolve();
+      },
+      cache,
+    );
     records.push({
       ...RETAINED_EGRESS_CAPABILITY,
       stream,
@@ -874,6 +1124,7 @@ async function publishRoom(
   unit: readonly StoredReplayEntry[],
   binding: SelectedBinding,
   stillNegotiated: RetainedPlacement,
+  cache: ReplayArchiveCache,
 ): Promise<boolean> {
   const [entry] = unit;
   const operationId = RESTORE_OPERATION_PREFIX + entry.id;
@@ -894,89 +1145,64 @@ async function publishRoom(
       member.id === stream + ':' + member.locator.key[0]
     )
   ) throw new Error('retained room locator differs');
-  const workspace = await Deno.makeTempDir({
-    dir: app.directory,
-    prefix: '.replay-',
-  });
-  try {
-    const files = [serverFile, roomFile];
-    for (const file of files) {
-      const path = 'store/' + file.path;
-      await loadArchiveFile(
-        db,
-        restoreArchiveRoot(app.directory),
-        entry,
-        path,
-        (fd) => copyVerifiedArchiveDb(fd, join(workspace, path)),
+  const payload = await readReplayArchive(
+    db,
+    app,
+    identity,
+    entry,
+    binding,
+    roomFile,
+    async function loadRoomEvidence(archive, original) {
+      const { context, key } = original.grant.body.transcript.body;
+      const local = entry.provenance === 'local' && entry.family === 'room'
+        ? entry.room
+        : undefined;
+      async function readLocal(id: string) {
+        if (id === entry.locator.key[0]) return local?.pdu;
+        return (await findLocalRoomPdu(db, roomId, id))?.pdu;
+      }
+      if (local && (unit.length !== 1 || entry.locator.unit)) {
+        throw new Error('retained local room unit differs');
+      }
+      const input = await readArchivedRoomInput(
+        archive,
+        unit.map((member) => member.locator.key[0]),
+        local && readLocal,
       );
-    }
-    const payload = await inspectSnapshot(
-      app.store,
-      join(workspace, 'store'),
-      files,
-      workspace,
-      { server: serverSchema, room: roomSchema },
-      async function loadRoomEvidence(snapshot) {
-        const original = await snapshot.read(
-          snapshot.files[0],
-          (archive) => readSourceBinding(archive, identity, entry, binding),
-        );
-        const { context, key } = original.grant.body.transcript.body;
-        const local = entry.provenance === 'local' && entry.family === 'room'
-          ? entry.room
-          : undefined;
-        async function readLocal(id: string) {
-          if (id === entry.locator.key[0]) return local?.pdu;
-          return (await findLocalRoomPdu(db, roomId, id))?.pdu;
-        }
-        if (local && (unit.length !== 1 || entry.locator.unit)) {
-          throw new Error('retained local room unit differs');
-        }
-        const input = await snapshot.read(
-          snapshot.files[1],
-          (archive) =>
-            readArchivedRoomInput(
-              archive,
-              unit.map((member) => member.locator.key[0]),
-              local && readLocal,
-            ),
-        );
-        const members = unit.map(({ id, digest }) => ({ id, digest }));
-        if (
-          !input.bytes.every((bytes, index) =>
-            createHash('sha256').update(bytes).digest('hex') ===
-              members[index].digest &&
-            typeof JSON.parse(bytes).signatures?.[binding.server]
-                ?.[key.keyId] === 'string'
-          )
-        ) throw new Error('retained room bytes differ');
-        return {
-          kind: 'retained-room',
-          roomId,
-          restore: {
-            ...members[0],
-            ...(entry.locator.unit ? { members } : {}),
-            ...(local
-              ? {
-                local: { archive: entry.locator.archive, log: local.logId },
-              }
-              : {}),
-          },
-          retired: context.id,
-          oldBinding: original.fingerprint,
-          ...input,
-        };
-      },
-    );
-    return await placeRetained(db, binding, stillNegotiated, {
-      stream,
-      operationId,
-      payload,
-      ...RETAINED_ROOM_CAPABILITY,
-    });
-  } finally {
-    await removeOwned(workspace);
-  }
+      const members = unit.map(({ id, digest }) => ({ id, digest }));
+      if (
+        !input.bytes.every((bytes, index) =>
+          createHash('sha256').update(bytes).digest('hex') ===
+            members[index].digest &&
+          typeof JSON.parse(bytes).signatures?.[binding.server]
+              ?.[key.keyId] === 'string'
+        )
+      ) throw new Error('retained room bytes differ');
+      return {
+        kind: 'retained-room',
+        roomId,
+        restore: {
+          ...members[0],
+          ...(entry.locator.unit ? { members } : {}),
+          ...(local
+            ? {
+              local: { archive: entry.locator.archive, log: local.logId },
+            }
+            : {}),
+        },
+        retired: context.id,
+        oldBinding: original.fingerprint,
+        ...input,
+      };
+    },
+    cache,
+  );
+  return await placeRetained(db, binding, stillNegotiated, {
+    stream,
+    operationId,
+    payload,
+    ...RETAINED_ROOM_CAPABILITY,
+  });
 }
 
 export async function retainedMediaPage(
@@ -1013,6 +1239,8 @@ export async function retainedMediaPage(
  * source ACKs trigger new scans of durable state, including skipped entries. */
 export function startRestoreReplay(log: Database, app: ReplayApp) {
   const selection = new RetainedSelection();
+  let archiveCache = new ReplayArchiveCache(app);
+  const mediaRequests = new Set<Promise<unknown>>();
   let running: Promise<void> | undefined;
   let dirty = false;
   let closed = false;
@@ -1021,6 +1249,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
     binding: SelectedBinding,
     identity: LogIdentity,
     entry: StoredReplayEntry,
+    cache: ReplayArchiveCache,
   ) {
     const { claim, original } = await readSourceArchiveOwner(
       log,
@@ -1041,6 +1270,9 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
           entry.locator.key,
         );
       },
+      entry.result === null || entry.result.disposition === 'waiting'
+        ? cache
+        : undefined,
     );
     if (
       !original || original.digest !== entry.digest ||
@@ -1055,7 +1287,8 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
     };
   }
 
-  async function exchangeMedia(
+  async function exchangeMediaRequest(
+    cache: ReplayArchiveCache,
     binding: SelectedBinding,
     route: MediaCopyRoute,
     body: Record<string, unknown>,
@@ -1086,7 +1319,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
         batch,
         { maxItems, maxBytes },
         async function readReadyMediaOffer(entry) {
-          const offer = await mediaOffer(binding, identity, entry);
+          const offer = await mediaOffer(binding, identity, entry, cache);
           await app.requireScope(
             'auth:@' + offer.manifest.owner + ':' + binding.server,
             true,
@@ -1101,7 +1334,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       entry.family === 'media' && entry.id === body.retained
     );
     if (!entry) return bad('unknown retained media entry');
-    const offer = await mediaOffer(binding, identity, entry);
+    const offer = await mediaOffer(binding, identity, entry, cache);
     const { manifest } = offer;
     const mark = retainedMediaMark(offer);
     if (manifest.id !== body.id || mark !== digest(body.fingerprint)) {
@@ -1187,6 +1420,32 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
     );
   }
 
+  async function exchangeMedia(
+    binding: SelectedBinding,
+    route: MediaCopyRoute,
+    body: Record<string, unknown>,
+    exports: FacadeMediaExports,
+    limits: PageLimits,
+  ) {
+    if (closed) {
+      throw new LinkError('LINK_UNAVAILABLE', 'restore replay is closed', 503);
+    }
+    const request = exchangeMediaRequest(
+      archiveCache,
+      binding,
+      route,
+      body,
+      exports,
+      limits,
+    );
+    mediaRequests.add(request);
+    try {
+      return await request;
+    } finally {
+      mediaRequests.delete(request);
+    }
+  }
+
   async function publishReady() {
     do {
       dirty = false;
@@ -1195,8 +1454,17 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       const identity = await restoreLogIdentity(log);
       if (!identity) return;
       const entries = await restoredReplayEntries(log);
+      if (
+        entries.every((entry) =>
+          entry.result !== null && entry.result.disposition !== 'waiting'
+        )
+      ) {
+        const settled = archiveCache;
+        archiveCache = new ReplayArchiveCache(app);
+        await settled.close();
+        return;
+      }
       const negotiated = selection.placement(binding);
-      const custodyClaims = new Map<string, ArchiveClaim>();
       for (const lane of localCustodyPrefixes(entries)) {
         try {
           if (
@@ -1207,7 +1475,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
               lane,
               binding,
               negotiated,
-              custodyClaims,
+              archiveCache,
             )
           ) app.changed();
         } catch (error) {
@@ -1219,7 +1487,15 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       for (const [entry] of nextReplayBatch(entries, 'domain')) {
         try {
           if (
-            await publishDomain(log, app, identity, entry, binding, negotiated)
+            await publishDomain(
+              log,
+              app,
+              identity,
+              entry,
+              binding,
+              negotiated,
+              archiveCache,
+            )
           ) {
             app.changed();
           }
@@ -1240,6 +1516,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
               entry,
               binding,
               negotiated,
+              archiveCache,
             )
           ) {
             app.changed();
@@ -1261,6 +1538,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
               entry,
               binding,
               negotiated,
+              archiveCache,
             )
           ) app.changed();
         } catch (error) {
@@ -1280,6 +1558,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
               entry,
               binding,
               negotiated,
+              archiveCache,
             )
           ) app.changed();
         } catch (error) {
@@ -1299,6 +1578,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
               entry,
               binding,
               negotiated,
+              archiveCache,
             )
           ) app.changed();
         } catch (error) {
@@ -1318,6 +1598,7 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
               entry,
               binding,
               negotiated,
+              archiveCache,
             )
           ) app.changed();
         } catch (error) {
@@ -1330,7 +1611,15 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
       for (const unit of nextReplayBatch(entries, 'room')) {
         try {
           if (
-            await publishRoom(log, app, identity, unit, binding, negotiated)
+            await publishRoom(
+              log,
+              app,
+              identity,
+              unit,
+              binding,
+              negotiated,
+              archiveCache,
+            )
           ) {
             app.changed();
           }
@@ -1385,7 +1674,12 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
   async function close() {
     closed = true;
     unwatch?.();
-    await running;
+    try {
+      await running;
+    } finally {
+      await Promise.allSettled(mediaRequests);
+      await archiveCache.close();
+    }
   }
 
   return { select, wake, hello, changed, exchangeMedia, close };
