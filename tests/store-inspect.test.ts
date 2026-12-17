@@ -1,5 +1,5 @@
 import { assertEquals, assertRejects, assertStrictEquals } from '@std/assert';
-import { join } from '@std/path';
+import { dirname, join } from '@std/path';
 import { openStore } from '#engine/store/index.ts';
 import { inspectSnapshot, openCapturedSession } from '#engine/store/inspect.ts';
 import { describePayload } from '#engine/backup/manifest.ts';
@@ -245,6 +245,75 @@ Deno.test('captured session lazily mounts once, reads only, and drains on close'
       }
       assertEquals(await read, [{ v: '0' }]);
       await assertRejects(() => Deno.stat(path), Deno.errors.NotFound);
+    } finally {
+      await session.close();
+    }
+  } finally {
+    await store.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test('captured session unmount drains a read and permits a fresh mount', async function capturedSessionUnmount() {
+  const root = await Deno.makeTempDir({ prefix: 'captured-unmount-' });
+  const options = {
+    dir: join(root, 'live'),
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  };
+  const store = await openStore(options);
+  try {
+    await store.room('!inspect:example.test', { create: true });
+    const input = join(root, 'cut');
+    const { files } = await store.snapshot(input);
+    const room = files.find((file) => file.kind === 'rooms')!;
+    const server = files.find((file) => file.kind === 'server')!;
+    const session = await openCapturedSession(options, root, {});
+    try {
+      const scratch = [...Deno.readDirSync(root)].find((entry) =>
+        entry.name.startsWith('.inspect-')
+      )!;
+      const path = join(root, scratch.name, room.path);
+      const file = await session.mount(input, room);
+      const owner = session.owner(file);
+      const serverOwner = session.owner(await session.mount(input, server));
+      const entered = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      const read = owner.readOnly(async (conn) => {
+        entered.resolve();
+        await finish.promise;
+        return await conn.query('SELECT 1 AS value');
+      });
+      await entered.promise;
+      try {
+        const unmounted = session.unmount(room.path);
+        await assertRejects(
+          () => owner.query('SELECT 1'),
+          Error,
+          'unknown file',
+        );
+        await Deno.stat(path);
+        finish.resolve();
+        await unmounted;
+      } finally {
+        finish.resolve();
+        await read;
+      }
+      assertEquals(await read, [{ value: 1 }]);
+      await assertRejects(() => Deno.stat(dirname(path)), Deno.errors.NotFound);
+      await assertRejects(() => owner.query('SELECT 1'), Error, 'unknown file');
+      assertEquals(await serverOwner.query('SELECT 1 AS value'), [{
+        value: 1,
+      }]);
+      const remounted = await session.mount(input, room);
+      assertEquals(remounted === file, false);
+      assertEquals(await session.owner(remounted).query('SELECT 1 AS value'), [
+        { value: 1 },
+      ]);
+      await session.unmount(room.path);
+      assertEquals((await Deno.stat(join(input, room.path))).isFile, true);
     } finally {
       await session.close();
     }

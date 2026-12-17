@@ -1419,27 +1419,25 @@ export async function openFacadeRuntime(
     },
     keyDocument: async () => await (await keyOwner()).document(),
     close: () =>
-      closed ??= (async () => {
-        readiness.close();
-        mediaCache.bindOriginals(undefined);
-        await refreshing;
-        await releaseRoomExports();
-        await authExports?.close();
-        await keyExports?.close();
-        await toDeviceExports?.close();
-        await membershipExports?.close();
-        await inbox?.close();
-        await restoreReplay?.close();
-        await roamingPublication;
-        liveRoaming?.close();
-        await deactivation?.close();
-        await profileFanout?.close();
-        await releaseServices();
-        await drainResources([
-          () => contacts.close(),
-          () => mediaCache.close(),
-          () => store.close(),
-        ]);
-      })(),
+      closed ??= drainResources([
+        () => readiness.close(),
+        () => mediaCache.bindOriginals(undefined),
+        () => refreshing,
+        releaseRoomExports,
+        () => authExports?.close(),
+        () => keyExports?.close(),
+        () => toDeviceExports?.close(),
+        () => membershipExports?.close(),
+        () => inbox?.close(),
+        () => restoreReplay?.close(),
+        () => roamingPublication,
+        () => liveRoaming?.close(),
+        () => deactivation?.close(),
+        () => profileFanout?.close(),
+        releaseServices,
+        () => contacts.close(),
+        () => mediaCache.close(),
+        () => store.close(),
+      ]),
   };
 }

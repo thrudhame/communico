@@ -27,9 +27,19 @@ type CapturedReadStore = CapturedStore & {
 };
 type CapturedSession = Omit<CapturedReadStore, 'files'> & {
   mount(root: string, file: SnapshotFile): Promise<CapturedFile>;
+  unmount(path: string): Promise<void>;
   close(): Promise<void>;
 };
 type CaptureConfig = Pick<StoreConfig, 'library' | 'checkpointlogbytes'>;
+type MountedFile = {
+  db?: Db;
+  reads: Set<Promise<unknown>>;
+};
+
+async function closeMountedFile({ db, reads }: MountedFile): Promise<void> {
+  await Promise.allSettled(reads);
+  await db?.close();
+}
 
 async function canonicalDirectory(path: string): Promise<string> {
   path = resolve(path);
@@ -117,22 +127,28 @@ async function openCapture(
     ffi.close();
     throw error;
   }
-  const active = new Set<Promise<unknown>>();
-  const mounted = new Map<CapturedFile, Db | undefined>();
+  const mounted = new Map<CapturedFile, MountedFile>();
   const mounts = new Map<string, {
     root: string;
     file: SnapshotFile;
     task: Promise<CapturedFile>;
   }>();
+  const unmounts = new Map<string, Promise<void>>();
   let closing: Promise<void> | undefined;
 
   async function mount(
     root: string,
     file: SnapshotFile,
   ): Promise<CapturedFile> {
-    if (closing) throw new Error('captured store is closed');
     root = resolve(root);
+    file = { ...file };
     const path = file.path;
+    while (true) {
+      if (closing) throw new Error('captured store is closed');
+      const unmounting = unmounts.get(path);
+      if (!unmounting) break;
+      await unmounting;
+    }
     const previous = mounts.get(path);
     if (previous) {
       if (
@@ -143,7 +159,6 @@ async function openCapture(
       }
       return await previous.task;
     }
-    file = { ...file };
     const task = (async function mountVerifiedFile() {
       const capture = await verifyCapturedFile(
         ffi,
@@ -154,18 +169,44 @@ async function openCapture(
         schemas,
       );
       if (!keepMounted) await capture.db.close();
-      mounted.set(capture.file, keepMounted ? capture.db : undefined);
+      mounted.set(capture.file, {
+        db: keepMounted ? capture.db : undefined,
+        reads: new Set(),
+      });
       return capture.file;
     })();
     mounts.set(path, { root, file, task });
-    active.add(task);
     try {
       return await task;
     } catch (error) {
       mounts.delete(path);
       throw error;
+    }
+  }
+
+  async function unmount(path: string): Promise<void> {
+    if (closing) return await closing;
+    const unmounting = unmounts.get(path);
+    if (unmounting) return await unmounting;
+    const mount = mounts.get(path);
+    if (!mount) return;
+
+    const task = mount.task.then(async function releaseMount(file) {
+      const owned = mounted.get(file)!;
+      mounts.delete(path);
+      mounted.delete(file);
+      try {
+        await closeMountedFile(owned);
+      } finally {
+        // Each validated database path owns its directory and all sidecars.
+        await removeOwned(dirname(join(scratch, file.path)));
+      }
+    });
+    unmounts.set(path, task);
+    try {
+      await task;
     } finally {
-      active.delete(task);
+      unmounts.delete(path);
     }
   }
 
@@ -174,9 +215,12 @@ async function openCapture(
     fn: (conn: Conn) => Promise<T>,
   ): Promise<T> {
     if (closing) throw new Error('captured store is closed');
-    if (!mounted.has(file)) throw new Error('captured store: unknown file');
+    const owned = mounted.get(file);
+    if (!owned || unmounts.has(file.path)) {
+      throw new Error('captured store: unknown file');
+    }
     const task = (async function readMountedFile() {
-      const held = mounted.get(file);
+      const held = owned.db;
       const db = held ?? await Db.open(
         ffi,
         join(scratch, file.path),
@@ -188,11 +232,11 @@ async function openCapture(
         if (!held) await db.close();
       }
     })();
-    active.add(task);
+    owned.reads.add(task);
     try {
       return await task;
     } finally {
-      active.delete(task);
+      owned.reads.delete(task);
     }
   }
 
@@ -204,10 +248,13 @@ async function openCapture(
   }
 
   async function closeCapture() {
-    await Promise.allSettled(active);
+    await Promise.allSettled([
+      ...Array.from(mounts.values(), ({ task }) => task),
+      ...unmounts.values(),
+    ]);
     try {
       const outcomes = await Promise.allSettled(
-        Array.from(mounted.values(), (db) => db?.close()),
+        Array.from(mounted.values(), closeMountedFile),
       );
       const failures = outcomes.filter((result) =>
         result.status === 'rejected'
@@ -231,6 +278,7 @@ async function openCapture(
 
   return {
     mount,
+    unmount,
     owner,
     read(file, fn) {
       return readOnly(

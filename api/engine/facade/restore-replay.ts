@@ -291,6 +291,8 @@ type ReplayArchive = {
   bindings: Map<string, SourceBinding>;
 };
 
+export const MAX_MOUNTED_ROOMS = 16;
+
 async function archiveDb(
   db: CapturedQuery,
   directory: string,
@@ -323,7 +325,10 @@ class ReplayArchiveCache {
   private tail = Promise.resolve();
   private closing?: Promise<void>;
 
-  constructor(private readonly app: ReplayApp) {
+  constructor(
+    private readonly app: ReplayApp,
+    private readonly maxMountedRooms: number,
+  ) {
     this.directory = restoreArchiveRoot(app.directory);
   }
 
@@ -373,6 +378,34 @@ class ReplayArchiveCache {
     }
   }
 
+  private async unmountRoom(archive: ReplayArchive, path: string) {
+    const mounted = archive.files.get(path)!;
+    archive.files.delete(path);
+    await archive.session.unmount(mounted.file.path);
+  }
+
+  private async makeRoomMountSpace(archive: ReplayArchive) {
+    // Map order is least to most recently used for room files.
+    const rooms = [...archive.files.values()].filter(({ file }) =>
+      file.kind === 'rooms'
+    );
+    if (rooms.length >= this.maxMountedRooms) {
+      await this.unmountRoom(archive, rooms[0].path);
+    }
+  }
+
+  prune(activePaths: ReadonlySet<string>): Promise<void> {
+    return this.enqueue(async () => {
+      for (const archive of this.archives.values()) {
+        for (const [path, { file }] of archive.files) {
+          if (file.kind === 'rooms' && !activePaths.has(path)) {
+            await this.unmountRoom(archive, path);
+          }
+        }
+      }
+    });
+  }
+
   private async acquire(
     db: CapturedQuery,
     entry: StoredReplayEntry,
@@ -402,8 +435,16 @@ class ReplayArchiveCache {
       archive ??= await this.open(digest);
       const mounted = [];
       for (const [index, input] of inputs.entries()) {
+        const source = files[index];
         let saved = archive.files.get(input.path);
-        if (!saved) {
+        if (saved) {
+          if (source.kind === 'rooms') {
+            // Reinsert the hit so it is most recently used.
+            archive.files.delete(input.path);
+            archive.files.set(input.path, saved);
+          }
+        } else {
+          if (source.kind === 'rooms') await this.makeRoomMountSpace(archive);
           const target = join(archive.workspace, input.path);
           await loadArchiveFile(
             db,
@@ -426,7 +467,7 @@ class ReplayArchiveCache {
           );
           const file = await archive.session.mount(
             join(archive.workspace, 'store'),
-            files[index],
+            source,
           );
           await Deno.remove(target);
           saved = { ...input, file };
@@ -1237,9 +1278,13 @@ export async function retainedMediaPage(
 
 /** Authenticated hello starts the scan for its pairing. Scope application and
  * source ACKs trigger new scans of durable state, including skipped entries. */
-export function startRestoreReplay(log: Database, app: ReplayApp) {
+export function startRestoreReplay(
+  log: Database,
+  app: ReplayApp,
+  { maxMountedRooms = MAX_MOUNTED_ROOMS }: { maxMountedRooms?: number } = {},
+) {
   const selection = new RetainedSelection();
-  let archiveCache = new ReplayArchiveCache(app);
+  let archiveCache = new ReplayArchiveCache(app, maxMountedRooms);
   const mediaRequests = new Set<Promise<unknown>>();
   let running: Promise<void> | undefined;
   let dirty = false;
@@ -1449,21 +1494,22 @@ export function startRestoreReplay(log: Database, app: ReplayApp) {
   async function publishReady() {
     do {
       dirty = false;
-      const binding = selection.current();
-      if (!binding) return;
       const identity = await restoreLogIdentity(log);
-      if (!identity) return;
-      const entries = await restoredReplayEntries(log);
-      if (
-        entries.every((entry) =>
-          entry.result !== null && entry.result.disposition !== 'waiting'
-        )
-      ) {
+      const entries = identity ? await restoredReplayEntries(log) : [];
+      const unresolved = entries.filter((entry) =>
+        entry.result === null || entry.result.disposition === 'waiting'
+      );
+      if (!identity || !unresolved.length) {
         const settled = archiveCache;
-        archiveCache = new ReplayArchiveCache(app);
+        archiveCache = new ReplayArchiveCache(app, maxMountedRooms);
         await settled.close();
         return;
       }
+      await archiveCache.prune(
+        new Set(unresolved.flatMap((entry) => entry.locator.files)),
+      );
+      const binding = selection.current();
+      if (!binding) return;
       const negotiated = selection.placement(binding);
       for (const lane of localCustodyPrefixes(entries)) {
         try {

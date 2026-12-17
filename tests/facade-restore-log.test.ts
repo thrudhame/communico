@@ -129,6 +129,7 @@ import {
 } from '#engine/facade/membership.ts';
 import {
   archiveBlobStatKey,
+  MAX_MOUNTED_ROOMS,
   retainedMediaPage,
   RetainedSelection,
   startRestoreReplay,
@@ -153,6 +154,8 @@ import { archivedMediaDependencies } from '#engine/room/restore-work.ts';
 import { MediaCache } from '#engine/media/cache.ts';
 import { openJournalClient } from '#engine/facade/client.ts';
 import { NoticeHub } from '#engine/facade/notices.ts';
+import { ReplicaReadiness } from '#engine/facade/readiness.ts';
+import { openFacadeRuntime } from '#engine/facade/runtime.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
 import { JournalReconciler } from '#engine/facade/worker.ts';
 import { facadeTls } from './support/facade-tls.ts';
@@ -466,7 +469,20 @@ Deno.test('restore log: archive blob stat key identifies an exact file version',
   }
 });
 
-for (const scenario of ['settle', 'tamper', 'close'] as const) {
+Deno.test('restore log: replay archive defaults to sixteen mounted rooms per archive', function mountedRoomBudget() {
+  assertEquals(MAX_MOUNTED_ROOMS, 16);
+});
+
+for (
+  const scenario of [
+    'settle',
+    'tamper',
+    'close',
+    'prune',
+    'lru',
+    'unselected',
+  ] as const
+) {
   Deno.test(`restore log: replay archive cache (${scenario})`, async function replayArchiveCache() {
     await withArchiveBindingFixture(async function replayFixture(f) {
       await prepareFacadeLogRestore(f.bundle, f.target);
@@ -496,31 +512,55 @@ for (const scenario of ['settle', 'tamper', 'close'] as const) {
         assert(entries.some((entry) => entry.family === 'domain'));
         assert(entries.some((entry) => entry.family === 'device'));
         const rooms = entries.filter((entry) => entry.family === 'room');
+        const roomOwners = [
+          ...new Set(rooms.map((entry) => entry.locator.owner)),
+        ];
+        const [firstRoom, secondRoom, thirdRoom] = [
+          ...new Set(rooms.map((entry) => entry.resource)),
+        ];
         assert(
           rooms.length > 2,
           'room genesis and subsequent entries are needed',
         );
         const errors: unknown[] = [];
+        let allowThirdRoom = false;
+        const replayOptions = scenario === 'lru' ? { maxMountedRooms: 2 } : {};
         const replay = startRestoreReplay(db, {
           store: config,
           directory: store.directory,
-          requireScope: () => Promise.resolve(),
+          requireScope(scope) {
+            if (
+              scenario === 'lru' && scope === `room:${thirdRoom}` &&
+              !allowThirdRoom
+            ) throw new MatrixError(503, 'M_UNAVAILABLE', 'scope pending');
+            return Promise.resolve();
+          },
           changed() {},
           blocked(_entry, error) {
             errors.push(error);
           },
-        });
+        }, replayOptions);
         const copies = new Map<string, number>();
+        const closedBeforeCopy = new Map<string, string[]>();
         let integrityChecks = 0;
         let bindingReads = 0;
         const open = Deno.open, query = Db.prototype.query;
-        const connQuery = Conn.prototype.query;
+        const connQuery = Conn.prototype.query, close = Db.prototype.close;
+        const closedRooms: string[] = [];
+        Db.prototype.close = async function observeRoomClose() {
+          const room = this.path.match(
+            /\/\.replay-[^/]+\/\.inspect-[^/]+\/(rooms\/[^/]+\/data\.db)$/,
+          );
+          await close.call(this);
+          if (room) closedRooms.push('store/' + room[1]);
+        };
         Deno.open = function countCopies(path, options) {
           const match = String(path).match(
             /\/\.replay-[^/]+\/store\/(.+\/data\.db)$/,
           );
           if (options?.createNew && match) {
             copies.set(match[1], (copies.get(match[1]) ?? 0) + 1);
+            closedBeforeCopy.set('store/' + match[1], [...closedRooms]);
           }
           return open(path, options);
         };
@@ -542,6 +582,43 @@ for (const scenario of ['settle', 'tamper', 'close'] as const) {
             entry.name.startsWith('.replay-')
           ).map((entry) => entry.name);
         };
+        const mountedArchives = async function mountedArchives(
+          owners: string[],
+        ) {
+          const [workspace] = replayDirectories();
+          assert(workspace);
+          const directory = join(store.directory, workspace);
+          const [inspect] = [...Deno.readDirSync(directory)].filter((entry) =>
+            entry.name.startsWith('.inspect-')
+          );
+          assert(inspect);
+          const mounted = [];
+          for (const owner of owners) {
+            const path = join(
+              directory,
+              inspect.name,
+              owner.slice('store/'.length),
+            );
+            try {
+              if ((await Deno.stat(path)).isFile) mounted.push(owner);
+            } catch (error) {
+              if (!(error instanceof Deno.errors.NotFound)) throw error;
+            }
+          }
+          return mounted;
+        };
+        const recordKnown = async function recordKnown(
+          entries: StoredReplayEntry[],
+        ) {
+          await db.tx(async function recordResults(conn) {
+            for (const entry of entries) {
+              await recordRestoreResult(conn, entry, {
+                disposition: 'known',
+                receipt: { id: entry.id },
+              });
+            }
+          });
+        };
         const settlePublished = async function settlePublished(
           pending: StoredReplayEntry[],
         ) {
@@ -551,23 +628,66 @@ for (const scenario of ['settle', 'tamper', 'close'] as const) {
           const ready = pending.filter(({ id, unit }) =>
             placed.has(RESTORE_OPERATION_PREFIX + (unit ?? id))
           );
-          await db.tx(async function recordResults(conn) {
-            for (const entry of ready) {
-              await recordRestoreResult(conn, entry, {
-                disposition: 'known',
-                receipt: { id: entry.id },
-              });
-            }
-          });
+          await recordKnown(ready);
           return pending.filter((entry) => !ready.includes(entry));
         };
         try {
           await replay.hello(binding, true);
           assertEquals(errors, []);
-          let pending = await settlePublished(entries);
+          const toSettle = scenario === 'lru'
+            ? entries.filter((entry) => entry.resource === firstRoom)
+            : entries;
+          let pending = await settlePublished(toSettle);
           assert(pending.some((entry) => entry.family === 'room'));
-          assert(pending.length < entries.length);
-          if (scenario === 'settle') {
+          assert(pending.length < toSettle.length);
+          if (scenario === 'prune') {
+            const [first, second] = roomOwners;
+            const owners = ['store/server/data.db', first, second];
+            assertEquals(await mountedArchives(owners), owners);
+            await recordKnown(
+              pending.filter((entry) => entry.locator.owner === first),
+            );
+            await replay.changed();
+            assertEquals(errors, []);
+            assertEquals(await mountedArchives(owners), [owners[0], second]);
+            assertEquals(closedRooms, [first]);
+            assert(
+              (await restoredReplayEntries(db)).some((entry) =>
+                entry.locator.owner === second && entry.result === null
+              ),
+            );
+          } else if (scenario === 'lru') {
+            const first = rooms.find((entry) =>
+              entry.resource === firstRoom
+            )!.locator.owner;
+            const second = rooms.find((entry) =>
+              entry.resource === secondRoom
+            )!.locator.owner;
+            const third = rooms.find((entry) =>
+              entry.resource === thirdRoom
+            )!.locator.owner;
+            const owners = ['store/server/data.db', first, second, third];
+            assertEquals(await mountedArchives(owners), owners.slice(0, 3));
+            allowThirdRoom = true;
+            // Room one's next unit hits the cache; room two's placed head is skipped.
+            await replay.changed();
+            assertEquals(errors, []);
+            assertEquals(await mountedArchives(owners), [
+              owners[0],
+              first,
+              third,
+            ]);
+            assertEquals(closedRooms, [second]);
+            assertEquals(closedBeforeCopy.get(third), [second]);
+            assertEquals(copies.get(first.slice('store/'.length)), 1);
+          } else if (scenario === 'unselected') {
+            assertEquals(replayDirectories().length, 1);
+            await replay.hello(binding, false);
+            assertEquals(replayDirectories().length, 1);
+            await recordKnown(pending);
+            await replay.changed();
+            assertEquals(replayDirectories(), []);
+          } else if (scenario === 'settle') {
             for (
               let scan = 0;
               pending.length && scan < entries.length;
@@ -636,6 +756,7 @@ for (const scenario of ['settle', 'tamper', 'close'] as const) {
         } finally {
           Deno.open = open;
           Db.prototype.query = query;
+          Db.prototype.close = close;
           Conn.prototype.query = connQuery;
           await replay.close();
         }
@@ -670,7 +791,9 @@ for (const scenario of ['settle', 'tamper', 'close'] as const) {
       await upsertDevice(tenant, 'alice', 'REPLAY');
       await updateDeviceName(tenant, 'alice', 'REPLAY', 'Archive device');
       const sender = '@alice:' + name;
-      for (const name of ['First archive room', 'Second archive room']) {
+      const roomNames = ['First archive room', 'Second archive room'];
+      if (scenario === 'lru') roomNames.push('Third archive room');
+      for (const name of roomNames) {
         const { roomId } = await createRoom(store, {
           creator: sender,
           preset: 'private_chat',
@@ -686,6 +809,56 @@ for (const scenario of ['settle', 'tamper', 'close'] as const) {
     });
   });
 }
+
+Deno.test('restore log: runtime releases its store when restore replay close fails', async function restoreReplayCloseFailure() {
+  await withArchiveBindingFixture(async function runtimeCloseFixture(f) {
+    await prepareFacadeLogRestore(f.bundle, f.target);
+    const tls = await facadeTls();
+    const prior = loadedConfig();
+    const onApplied = ReplicaReadiness.prototype.onApplied;
+    const failure = new Error('restore replay cleanup failed');
+    try {
+      setConfigForTests({
+        ...f.target.config,
+        facade: {
+          ...f.target.config.facade,
+          phase: 'f2',
+          linkcert: join(tls.dir, 'facade.crt'),
+          linkkey: join(tls.dir, 'facade.key'),
+          linkcacerts: [join(tls.dir, 'ca.crt')],
+        },
+      });
+      ReplicaReadiness.prototype.onApplied = function faultReplayCleanup(wake) {
+        const unwatch = onApplied.call(this, wake);
+        return function failReplayUnwatch() {
+          unwatch();
+          throw failure;
+        };
+      };
+      const runtime = await openFacadeRuntime();
+      try {
+        assertEquals(
+          await assertRejects(() => runtime.close(), Error, failure.message),
+          failure,
+        );
+        const reopened = await openStore(f.target.config.store, {
+          schemas: {
+            server: serverSchema,
+            tenant: tenantSchema,
+            room: roomSchema,
+          },
+        });
+        await reopened.close();
+      } finally {
+        await runtime.store.close();
+      }
+    } finally {
+      ReplicaReadiness.prototype.onApplied = onApplied;
+      setConfigForTests(prior.config);
+      await tls.close();
+    }
+  });
+});
 
 for (
   const proof of [
