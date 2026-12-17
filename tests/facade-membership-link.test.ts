@@ -15,6 +15,7 @@ import { Journal } from '#engine/facade/journal.ts';
 import { startInboxWorker } from '#engine/facade/worker.ts';
 import { replicationProgress } from '#engine/facade/progress.ts';
 import {
+  membershipExportPrefix,
   MembershipOperations,
   startMembershipExports,
 } from '#engine/facade/membership.ts';
@@ -74,6 +75,7 @@ import {
   openHistoricalJournalForSeed,
   sealHistoricalJournalSeed,
 } from './fixtures/historical-journal.ts';
+import { observeFacadeExport } from './support/facade-export-observation.ts';
 
 async function fixture(historicalHome = false, applyAccount = true) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-membership-link-' });
@@ -3578,6 +3580,142 @@ Deno.test('membership history: home attests exact retained foreign dots without 
       history,
       'exact bootstrap retries retain journal identity',
     );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('idle membership bootstrap keeps the directory prefix continuously declared', async () => {
+  const f = await fixture();
+  try {
+    const pairing = f.bundle.id;
+    const server = await f.home.server();
+    const { grant } = await f.hp.connection(pairing);
+    assert(grant);
+    const prefix = (localpart: string) =>
+      server.tx((conn) => membershipExportPrefix(conn, grant, localpart));
+
+    // A prejoin written before semantic capture must be recovered once.
+    await server.execute(
+      'INSERT INTO prejoin_memberships(room_id,user_id,event_id,room_version,event_json,invite_room_state,origin,received_ms,status,seq) VALUES(?,?,?,?,?,?,?,?,?,?)',
+      [
+        '!legacy:remote.test',
+        '@alice:logical.test',
+        '$legacy',
+        '11',
+        '{}',
+        '[]',
+        'remote.test',
+        1,
+        'pending',
+        1,
+      ],
+    );
+    const records = await f.hs.bootstrap('alice', pairing);
+    assertEquals(records.length, 1);
+    await exportAccountAuth(f.home, f.ht, f.hp, pairing, 'bob', false);
+    assertEquals(await f.hs.bootstrapWithCompletion('bob', pairing), {
+      records: [],
+      updated: true,
+    });
+    assertEquals(await prefix('bob'), 0);
+    assertEquals(await prefix('alice'), 1);
+
+    const observe = observeFacadeExport(f.home, f.ht);
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        assertEquals(await f.hs.bootstrap('alice', pairing), records);
+        assertEquals(await f.hs.bootstrapWithCompletion('bob', pairing), {
+          records: [],
+          updated: false,
+        });
+        assertEquals(await prefix('alice'), 1);
+        assertEquals(await prefix('bob'), 0);
+      }
+      assertEquals(observe.calls, { signed: 0, appends: 0, writes: [] });
+    } finally {
+      observe.restore();
+    }
+
+    const next = await source(f, 2, 'home', '!new:remote.test');
+    const observeNext = observeFacadeExport(f.home, f.ht, async () => {
+      await assertRejects(
+        () => prefix('alice'),
+        LinkError,
+        'awaits membership',
+      );
+    });
+    try {
+      const updated = await f.hs.bootstrap('alice', pairing);
+      assertEquals(updated[0], records[0]);
+      assertEquals(updated[1].sequence, 2);
+      assertEquals(
+        (updated[1].payload as { body: { operation: MembershipOperation } })
+          .body
+          .operation,
+        next,
+      );
+      assertEquals(observeNext.calls.signed, 1);
+      assertEquals(await prefix('alice'), 2);
+    } finally {
+      observeNext.restore();
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('membership bootstrap resume keeps partial appends hidden from the directory', async () => {
+  const f = await fixture();
+  try {
+    const pairing = f.bundle.id;
+    const server = await f.home.server();
+    const { grant } = await f.hp.connection(pairing);
+    assert(grant);
+    const prefix = () =>
+      server.tx((conn) => membershipExportPrefix(conn, grant, 'alice'));
+    await f.hs.bootstrap('alice', pairing);
+    assertEquals(await prefix(), 0);
+    await source(f, 1, 'home');
+    const next = await source(f, 2, 'home', '!next:remote.test');
+
+    let observed = 0;
+    const interrupted = observeFacadeExport(f.home, f.ht, async () => {
+      observed++;
+      await assertRejects(prefix, LinkError, 'awaits membership');
+      if (observed === 2) throw new Error('interrupted signing');
+    });
+    try {
+      await assertRejects(
+        () => f.hs.bootstrap('alice', pairing),
+        Error,
+        'interrupted signing',
+      );
+    } finally {
+      interrupted.restore();
+    }
+    assertEquals(
+      await server.query(
+        "SELECT sequence FROM facade_records WHERE direction='out' AND stream=?",
+        [next.stream],
+      ),
+      [{ sequence: 1 }],
+    );
+    await assertRejects(prefix, LinkError, 'awaits membership');
+
+    const resumed = observeFacadeExport(f.home, f.ht);
+    try {
+      const first = f.hs.bootstrapWithCompletion('alice', pairing);
+      const retry = f.hs.bootstrapWithCompletion('alice', pairing);
+      const [completed, replayed] = await Promise.all([first, retry]);
+      assertEquals(completed.updated, true);
+      assertEquals(replayed, { records: completed.records, updated: false });
+      assertEquals(completed.records.map(({ sequence }) => sequence), [1, 2]);
+      assertEquals(resumed.calls.signed, 1);
+      assertEquals(await prefix(), 2);
+    } finally {
+      resumed.restore();
+    }
   } finally {
     await f.close();
   }

@@ -76,7 +76,12 @@ import {
   requireDomainControl,
 } from './domain-control.ts';
 import type { NodeIdentity } from './identity.ts';
-import { appendRecord, type Journal } from './journal.ts';
+import {
+  appendRecord,
+  type Journal,
+  readOutgoingRecords,
+  retainedSignedRecord,
+} from './journal.ts';
 import type { OwnerControl } from './ownership.ts';
 import type { Grant, Pairings } from './pairing.ts';
 import {
@@ -652,15 +657,11 @@ export class DeviceOperations {
       pairing,
       (conn) => captureFallbackFacts(conn, localpart),
     );
-    const records = [];
-    for (const fact of facts) {
-      records.push(
-        await publish(
-          viewOf({ ...binding, kind: 'device-fallback', fact }),
-        ),
-      );
-    }
-    return records;
+    return await publish(
+      facts.map((fact) =>
+        viewOf({ ...binding, kind: 'device-fallback', fact })
+      ),
+    );
   }
 
   async exportPublications(localpart: string, pairing?: string) {
@@ -680,7 +681,7 @@ export class DeviceOperations {
       pairing,
       (conn) => captureKeyHistory(conn, localpart),
     );
-    const records = [];
+    const views: KeyEnvelope[] = [];
     const manifest = {} as KeyManifest;
     for (const kind of Object.keys(keyKinds) as KeyKind[]) {
       manifest[kind] = history[kind].map(({ operationId, payloadHash }) => ({
@@ -704,15 +705,11 @@ export class DeviceOperations {
               }
               : {}),
           });
-        records.push(await publish(view));
+        views.push(view);
       }
     }
-    records.push(
-      await publish(
-        viewOf({ ...binding, kind: 'key-bootstrap', manifest }),
-      ),
-    );
-    return records;
+    views.push(viewOf({ ...binding, kind: 'key-bootstrap', manifest }));
+    return await publish(views);
   }
 
   private async captureKeyExport<T>(
@@ -739,7 +736,7 @@ export class DeviceOperations {
         );
       }
       return JSON.parse(String(row.signed_json)).body as OwnerControl;
-    });
+    }, { readOnly: true });
     const source = control.nodes.find((node) =>
       node.node === (this.node?.node ?? 'home')
     );
@@ -767,19 +764,13 @@ export class DeviceOperations {
         return await capture(conn, binding);
       },
     );
-    // An empty capture still claims this exact account and control cut.
-    await server.tx(admitExport);
-    const signer = this.node?.signer() ?? this.tenant.signer();
     const peer = this.node ? 'home' : context.node;
     const incarnation = this.node ? binding.incarnation : context.id;
-    async function publish(view: KeyEnvelope) {
-      const signed = {
-        body: view,
-        signature: await signer.sign(canonicalJson(view)),
-      };
-      return await server.tx(async (conn) => {
-        await admitExport(conn);
-        return await appendRecord(conn, peer, {
+    const signer = this.node?.signer() ?? this.tenant.signer();
+    async function publish(views: readonly KeyEnvelope[]) {
+      const entries = views.map((view) => ({
+        view,
+        append: {
           source: binding.source,
           incarnation,
           stream: streamName(view.kind, localpart, binding.server),
@@ -791,9 +782,37 @@ export class DeviceOperations {
             ? 2
             : 1,
           operationId: operationId(view),
-          payload: signed,
+        },
+      }));
+      // Even an empty or entirely retained export must check the current cut.
+      const existing = await server.tx(async (conn) => {
+        await admitExport(conn);
+        return await readOutgoingRecords(
+          conn,
+          peer,
+          binding.source,
+          incarnation,
+          [...new Set(entries.map(({ append }) => append.stream))],
+          entries.map(({ append }) => append.operationId),
+        );
+      }, { readOnly: true });
+      const records: LinkRecord[] = [];
+      for (const { view, append } of entries) {
+        const body = canonicalJson(view);
+        const held = retainedSignedRecord(existing, append, body);
+        if (held) {
+          records.push(held);
+          continue;
+        }
+        const payload = { body: view, signature: await signer.sign(body) };
+        const record = await server.tx(async (conn) => {
+          await admitExport(conn);
+          return await appendRecord(conn, peer, { ...append, payload });
         });
-      });
+        existing.set(append.operationId, record);
+        records.push(record);
+      }
+      return records;
     }
     return { binding, value, publish };
   }
@@ -824,12 +843,9 @@ export class DeviceOperations {
         }
       },
     );
-    const records = [];
-    for (const operation of operations) {
-      const view = viewOf({ ...binding, kind, operation });
-      records.push(await publish(view));
-    }
-    return records;
+    return await publish(
+      operations.map((operation) => viewOf({ ...binding, kind, operation })),
+    );
   }
 
   private async applyRetainedDevice(

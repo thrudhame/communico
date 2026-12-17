@@ -3,8 +3,12 @@ import {
   appendRecord,
   fenceRestoredFallbackReceipts,
   Journal,
+  readOutgoingRecords,
   receivedFence,
+  retainedSignedRecord,
+  wasAppended,
 } from '#engine/facade/journal.ts';
+import { canonicalJson } from '#engine/canonical.ts';
 import {
   EMPTY_CUT,
   LinkError,
@@ -55,6 +59,60 @@ function rewrite(record: LinkRecord, patch: Partial<LinkRecord>) {
   const { hash: _hash, ...body } = { ...record, ...patch };
   return { ...body, hash: recordHash(body) };
 }
+
+Deno.test('bulk outgoing lookup reuses only exact signed records from the selected cut', async () => {
+  await fixture(async (store, journal) => {
+    const body = { roster: [] };
+    const entry = input('first', { body, signature: 'signed' });
+    const first = await journal.append('edge', entry);
+    const other = await journal.append('edge', {
+      ...input('other-stream'),
+      stream: 'other',
+    });
+    await journal.append('edge', input('unrequested'));
+    await journal.append('another-peer', input('different-peer'));
+    await journal.append('edge', {
+      ...input('different-source'),
+      source: 'previous-home',
+    });
+    await journal.append('edge', {
+      ...input('different-incarnation'),
+      incarnation: 'previous-store',
+    });
+    await journal.receive('edge', [rewrite(first, { operationId: 'inbound' })]);
+    const server = await store.server();
+    const retained = await server.tx((conn) =>
+      readOutgoingRecords(
+        conn,
+        'edge',
+        stream.source,
+        stream.incarnation,
+        ['control', 'other'],
+        [
+          'first',
+          'other-stream',
+          'different-peer',
+          'different-source',
+          'different-incarnation',
+          'inbound',
+        ],
+      )
+    );
+    assertEquals(
+      retained,
+      new Map([['first', first], ['other-stream', other]]),
+    );
+    const held = retainedSignedRecord(retained, entry, canonicalJson(body));
+    assertEquals(held, first);
+    assert(held && !wasAppended(held));
+    assertThrows(
+      () =>
+        retainedSignedRecord(retained, entry, canonicalJson({ changed: 1 })),
+      LinkError,
+      'operation identity reused with changed content',
+    );
+  });
+});
 
 Deno.test('acknowledgedAll preserves request order and exact stream identity', async function testAcknowledgedAll() {
   await fixture(async (_store, journal) => {

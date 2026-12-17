@@ -16,7 +16,7 @@ import { exportKeyRoster, refreshRetiredKeyDocument } from './control.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import { type JournalClient, openJournalClient } from './client.ts';
 import { certificatePin, readProtectedFile } from './identity.ts';
-import { Journal } from './journal.ts';
+import { Journal, wasAppended } from './journal.ts';
 import { enrollLink } from './link.ts';
 import { Pairings } from './pairing.ts';
 import { RoomReplicas, startRoomExports } from './replication.ts';
@@ -681,6 +681,7 @@ export async function startHomeLinks(
           failed: (error) => failed(node, error),
         }),
       );
+      const bootstrapped = new Set<string>();
       membershipExports.set(
         id,
         startMembershipExports({
@@ -690,9 +691,16 @@ export async function startHomeLinks(
           pollseconds: settings.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
           emit: async function exportMembership(localpart) {
-            const records = await memberships.bootstrap(localpart, id);
+            const { records, updated } = await memberships
+              .bootstrapWithCompletion(localpart, id);
             // Directory completeness also depends on the durable empty inventory.
-            directoryExports.get(id)?.wake();
+            if (
+              updated || !bootstrapped.has(localpart) ||
+              records.some(wasAppended)
+            ) {
+              bootstrapped.add(localpart);
+              directoryExports.get(id)?.wake();
+            }
             return records;
           },
           changed: (streams) => workers.get(id)?.wake(streams),

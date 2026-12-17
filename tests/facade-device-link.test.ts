@@ -89,6 +89,7 @@ import {
 } from '#engine/signing-primitives.js';
 import { fixture } from './support/facade-device-link-fixture.ts';
 import { createBackup } from '#engine/backup/bundle.ts';
+import { observeFacadeExport } from './support/facade-export-observation.ts';
 
 // Pause the real owner at deterministic cross-file boundaries. Revocation runs
 // in the test task, never as a nested server transaction in the owner callback.
@@ -2481,6 +2482,51 @@ async function signatureInput(
   assert(operation);
   return operation;
 }
+
+Deno.test('idle device exports reuse signed records and publish changed facts immediately', async () => {
+  const f = await fixture(true);
+  const observe = observeFacadeExport(f.home, f.ht);
+  try {
+    const pairing = f.bundle.id;
+    const previous = await f.hs.bootstrap('alice', pairing);
+    await signatureInput(f);
+    await f.ht.tx((tx) =>
+      tx.e2ee.snapshot('alice', '@alice:logical.test', config().e2ee)
+    );
+    const changes = await f.hs.exportChanges('alice', pairing, true);
+    const after = await f.hs.bootstrap('alice', pairing);
+    const oldIds = new Set(previous.map((record) => record.operationId));
+    const newTypes = new Set(
+      changes.filter((record) => !oldIds.has(record.operationId)).map(
+        (record) => record.type,
+      ),
+    );
+    for (
+      const type of [
+        'device-operation',
+        'signing-operation',
+        'signature-operation',
+        'device-publication',
+      ]
+    ) assert(newTypes.has(type), type);
+    assert(
+      after.some((record) =>
+        record.type === 'key-bootstrap' && !oldIds.has(record.operationId)
+      ),
+    );
+
+    observe.calls.signed = observe.calls.appends = 0;
+    observe.calls.writes.length = 0;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assertEquals(await f.hs.exportChanges('alice', pairing, true), changes);
+      assertEquals(await f.hs.bootstrap('alice', pairing), after);
+    }
+    assertEquals(observe.calls, { signed: 0, appends: 0, writes: [] });
+  } finally {
+    observe.restore();
+    await f.close();
+  }
+});
 
 Deno.test('semantic key bootstrap: exact complete manifest waits for independently drained facts and survives cold ACK loss', async () => {
   const f = await fixture(true);
