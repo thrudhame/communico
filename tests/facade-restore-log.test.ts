@@ -185,6 +185,7 @@ import { reliableIdentity } from '#engine/server/restore-edu-coverage.ts';
 import {
   b64encodeStd,
   exportPublicKeyRaw,
+  generateSigningKeypair,
   importPublicKeyFromRaw,
   matrixBase64,
   signJson,
@@ -271,6 +272,7 @@ import {
   cachedDeviceKeys,
   installDeviceSnapshot,
   recoveryCut,
+  withRemoteSigningState,
 } from '#engine/server/remote-devices.ts';
 import { deviceDelta, remoteDeviceSnapshot } from '#engine/e2ee-remote.ts';
 import { publicSigning } from '#engine/e2ee-public-signing.ts';
@@ -7947,6 +7949,31 @@ Deno.test('restore log: local sliding sync opens only its exact POST route', fun
   assertEquals(localMatrixRouteAllowed('POST', `${route}/other`), false);
 });
 
+Deno.test('restore log: only the exact client key query and its preflight follow the toggle', function localKeysQueryGate() {
+  const route = '/_matrix/client/v3/keys/query';
+  for (const enabled of [true, false]) {
+    assertEquals(localMatrixRouteAllowed('POST', route, enabled), enabled);
+    const preflight = new Request(`https://edge.test${route}`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'https://client.test',
+        'access-control-request-method': 'POST',
+      },
+    });
+    assertEquals(localMatrixRequestAllowed(preflight, enabled), enabled);
+    assert(!localMatrixRouteAllowed('GET', route, enabled));
+    for (
+      const denied of [
+        `${route}/other`,
+        '/_matrix/client/v3/login',
+        '/_matrix/client/v3/keys/claim',
+        '/_matrix/client/v3/keys/upload',
+        '/_matrix/federation/v1/user/keys/query',
+      ]
+    ) assert(!localMatrixRouteAllowed('POST', denied, enabled));
+  }
+});
+
 Deno.test('restore log: local preflights use the same route admission as the requested method', function localPreflightRouteGate() {
   const url = 'https://edge.test/_matrix/client/v3/sync?timeout=0';
   assert(localMatrixRequestAllowed(
@@ -8049,6 +8076,11 @@ async function assertLocalPeerReads(
           undefined,
         ],
         ['GET', prefix + 'media/download/unknown', undefined],
+        [
+          'POST',
+          prefix + 'user/keys/query',
+          JSON.stringify({ device_keys: {} }),
+        ],
         ['GET', prefix + 'version', undefined],
       ] as const
     ) {
@@ -8109,7 +8141,6 @@ async function assertWaitsForHome(
       ['POST', client + 'keys/upload', {
         one_time_keys: { 'curve25519:new': 'new-key' },
       }],
-      ['POST', client + 'keys/query', { device_keys: { [userId]: [] } }],
       ['POST', client + 'login', { type: 'm.login.password' }],
       ['POST', client + 'keys/device_signing/upload', {}],
       ['POST', client + 'pushers/set', {
@@ -8122,6 +8153,9 @@ async function assertWaitsForHome(
       }],
       ['POST', '/_matrix/federation/v1/user/keys/claim', {
         one_time_keys: { [userId]: { LOCAL: 'curve25519' } },
+      }],
+      ['POST', '/_matrix/federation/v1/user/keys/query', {
+        device_keys: { [userId]: [] },
       }],
       ['PUT', client + `rooms/${room}/send/m.room.member/held`, {
         membership: 'leave',
@@ -8148,6 +8182,292 @@ async function assertWaitsForHome(
   assertEquals(await runtime.authorize(oldHomePin, '127.0.0.1'), false);
   assertEquals((await runtime.status()).streams, []);
   assertEquals(await restoredReplayEntries(runtime.server), before);
+}
+
+async function archiveKeyFixture(
+  store: Store,
+  tenant: Tenant,
+  remote: Awaited<ReturnType<typeof startFakeServer>>,
+) {
+  const alice = '@alice:' + tenant.serverName;
+  const carol = '@carol:' + tenant.serverName;
+  const cachedUser = '@cached:' + remote.name;
+  const staleSignatureUser = '@stale-signature:' + remote.name;
+  const limits = config().e2ee;
+  function deviceKey(user: string, publicKey: string) {
+    return {
+      user_id: user,
+      device_id: 'LOCAL',
+      algorithms: ['m.olm.v1.curve25519-aes-sha2'],
+      keys: { 'ed25519:LOCAL': publicKey },
+      signatures: {},
+    };
+  }
+  async function signingKeys(user: string) {
+    const masterPair = await generateSigningKeypair() as CryptoKeyPair;
+    const masterPub = b64encodeStd(
+      await exportPublicKeyRaw(masterPair.publicKey),
+    );
+    const masterId = 'ed25519:' + masterPub;
+    const master = {
+      user_id: user,
+      usage: ['master'],
+      keys: { [masterId]: masterPub },
+      signatures: {},
+    };
+    async function subordinate(usage: string, pair: CryptoKeyPair) {
+      const pub = b64encodeStd(await exportPublicKeyRaw(pair.publicKey));
+      const key = {
+        user_id: user,
+        usage: [usage],
+        keys: { ['ed25519:' + pub]: pub },
+      };
+      return await signJson(key, user, masterId, masterPair.privateKey);
+    }
+    const userSigner = await generateSigningKeypair() as CryptoKeyPair;
+    return {
+      keys: {
+        master_key: master,
+        self_signing_key: await subordinate(
+          'self_signing',
+          await generateSigningKeypair() as CryptoKeyPair,
+        ),
+        user_signing_key: await subordinate('user_signing', userSigner),
+      },
+      userSigner,
+    };
+  }
+  const device = deviceKey(alice, tenant.publicB64);
+  const { keys: localSigning, userSigner } = await signingKeys(alice);
+  const { keys: otherSigning } = await signingKeys(carol);
+  const owner = await deviceIdentity(tenant, 'alice', 'LOCAL');
+  await tenant.tx(async function seedLocalKeys(tx) {
+    await tx.e2ee.upload(
+      owner,
+      validateUpload(
+        {
+          device_keys: device,
+          one_time_keys: { 'curve25519:archived': 'archived-key' },
+        },
+        alice,
+        'LOCAL',
+        limits,
+      ),
+    );
+    assertEquals((await tx.e2ee.status(owner)).counts.curve25519, 1);
+    await tx.crossSigning.upload(
+      'alice',
+      alice,
+      signingUpload(localSigning, alice, limits),
+      '{}',
+      false,
+    );
+    await tx.crossSigning.upload(
+      'carol',
+      carol,
+      signingUpload(otherSigning, carol, limits),
+      '{}',
+      false,
+    );
+  });
+  const server = await store.server();
+  async function cacheSignedRemoteKeys(user: string) {
+    const cached = deviceKey(user, remote.publicB64);
+    const { keys: { master_key, self_signing_key } } = await signingKeys(user);
+    const hint = {
+      user_id: user,
+      stream_id: 1,
+      prev_id: [],
+      device_id: 'LOCAL',
+      keys: cached,
+    };
+    await acceptDeviceDelta(server, deviceDelta(hint, limits), limits);
+    const cut = await recoveryCut(server, user);
+    assert(cut);
+    assert(
+      await installDeviceSnapshot(
+        server,
+        cut,
+        remoteDeviceSnapshot(
+          {
+            user_id: user,
+            stream_id: 1,
+            devices: [{ device_id: 'LOCAL', keys: cached }],
+            master_key,
+            self_signing_key,
+          },
+          user,
+          limits,
+        ),
+        limits,
+      ),
+    );
+    const signedMaster = await signJson(
+      structuredClone(master_key),
+      alice,
+      Object.keys(localSigning.user_signing_key.keys)[0],
+      userSigner.privateKey,
+    );
+    const revision = await withRemoteSigningState(
+      server,
+      user,
+      async (state) =>
+        await tenant.tx(async (tx) => {
+          const signers = await tx.keySignatures.basis('alice');
+          assertEquals(
+            await tx.keySignatures.upload('alice', alice, [{
+              user,
+              id: Object.values(master_key.keys)[0],
+              json: signedMaster,
+              remote: { json: master_key, revision: state.revision, signers },
+            }]),
+            { failures: {} },
+          );
+          return state.revision;
+        }),
+    );
+    return { cached, master_key, self_signing_key, signedMaster, revision };
+  }
+  const cached = await cacheSignedRemoteKeys(cachedUser);
+  const staleSignature = await cacheSignedRemoteKeys(staleSignatureUser);
+  // Keep the same master key bytes so only the revision invalidates the signature.
+  await server.tx((tx) =>
+    tx.execute(
+      'UPDATE remote_signing_keys SET revision=? WHERE user_id=?',
+      [staleSignature.revision + 1, staleSignatureUser],
+    )
+  );
+  return {
+    alice,
+    carol,
+    cachedUser,
+    device,
+    cached,
+    staleSignatureUser,
+    staleSignature,
+    localSigning,
+    otherSigning,
+  };
+}
+
+async function assertArchivedKeysHttp(
+  origin: string,
+  target: LoadedConfig,
+  server: Awaited<ReturnType<typeof startFacade>>['runtime']['server'],
+  token: string,
+  outsiderToken: string,
+  fixture: Awaited<ReturnType<typeof archiveKeyFixture>>,
+  cachedPeer: Awaited<ReturnType<typeof startFakeServer>>,
+  uncachedPeer: Awaited<ReturnType<typeof startFakeServer>>,
+) {
+  const {
+    alice,
+    carol,
+    cachedUser,
+    staleSignatureUser,
+    localSigning,
+    otherSigning,
+  } = fixture;
+  const route = origin + '/_matrix/client/v3/keys/query';
+  const enabled = target.config.facade.allowlocalrestorekeysquery;
+  const archiveRoot = restoreArchiveRoot(target.config.store.dir);
+  const files = (await retainedArchiveFiles(server)).filter(({ path }) =>
+    path.startsWith('store/server/') || path.startsWith('store/tenants/')
+  );
+  assertEquals(files.length, 2);
+  const preflight = await fetch(route, {
+    method: 'OPTIONS',
+    headers: {
+      origin: 'https://client.test',
+      'access-control-request-method': 'POST',
+      'access-control-request-headers': 'authorization',
+    },
+  });
+  if (enabled) {
+    assert(preflight.ok);
+    assertEquals(preflight.headers.get('access-control-allow-origin'), '*');
+    await preflight.body?.cancel();
+  } else {
+    assertEquals(preflight.status, 503);
+    assertEquals((await preflight.json()).errcode, 'M_UNAVAILABLE');
+  }
+  const query = await fetch(route, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      device_keys: {
+        [alice]: [],
+        [carol]: [],
+        [cachedUser]: ['LOCAL'],
+        [staleSignatureUser]: [],
+        ['@missing:' + uncachedPeer.name]: [],
+      },
+    }),
+  });
+  const answer = await query.json();
+  assertEquals(query.status, enabled ? 200 : 503, JSON.stringify(answer));
+  if (enabled) {
+    const anonymous = await fetch(route, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ device_keys: { [alice]: [] } }),
+    });
+    assertEquals(anonymous.status, 401);
+    assertEquals((await anonymous.json()).errcode, 'M_MISSING_TOKEN');
+    const { unsigned: _unsigned, ...device } = answer.device_keys[alice].LOCAL;
+    assertEquals(device, fixture.device);
+    assertEquals(answer.device_keys[cachedUser], {
+      LOCAL: { ...fixture.cached.cached, unsigned: {} },
+    });
+    assertEquals(
+      answer.master_keys[cachedUser],
+      fixture.cached.signedMaster,
+      'Alice sees her stored signature on the cached remote master key',
+    );
+    assertEquals(answer.master_keys, {
+      [alice]: localSigning.master_key,
+      [carol]: otherSigning.master_key,
+      [cachedUser]: fixture.cached.signedMaster,
+      [staleSignatureUser]: fixture.staleSignature.master_key,
+    });
+    assertEquals(answer.self_signing_keys, {
+      [alice]: localSigning.self_signing_key,
+      [carol]: otherSigning.self_signing_key,
+      [cachedUser]: fixture.cached.self_signing_key,
+      [staleSignatureUser]: fixture.staleSignature.self_signing_key,
+    });
+    assertEquals(answer.user_signing_keys, {
+      [alice]: localSigning.user_signing_key,
+    });
+    assertEquals(answer.failures, {
+      [uncachedPeer.name]: {
+        errcode: 'M_UNAVAILABLE',
+        error: 'remote keys unavailable',
+      },
+    });
+    assertEquals(answer.one_time_keys, undefined);
+    const outsider = await fetch(route, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${outsiderToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ device_keys: { [cachedUser]: ['LOCAL'] } }),
+    });
+    const otherAnswer = await outsider.json();
+    assertEquals(outsider.status, 200, JSON.stringify(otherAnswer));
+    assertEquals(otherAnswer.master_keys, {
+      [cachedUser]: fixture.cached.master_key,
+    });
+  } else assertEquals(answer.errcode, 'M_UNAVAILABLE');
+  assertEquals(cachedPeer.requests, []);
+  assertEquals(uncachedPeer.requests, []);
+  for (const { sha256 } of files) {
+    assertEquals((await describePayload(archiveRoot, sha256)).sha256, sha256);
+  }
 }
 
 async function assertLocalStartup(
@@ -9487,7 +9807,15 @@ async function assertLocalArchiveHistory(
   token: string,
   outsiderToken: string,
   local?: { bobToken: string; signing: Parameters<typeof assertLocalSend>[6] },
-  held?: { userId: string; oldHomePin: string },
+  held?: {
+    userId: string;
+    oldHomePin: string;
+    keys: Awaited<ReturnType<typeof archiveKeyFixture>>;
+    keyPeers: [
+      Awaited<ReturnType<typeof startFakeServer>>,
+      Awaited<ReturnType<typeof startFakeServer>>,
+    ];
+  },
   peerReads = false,
   peers?: Awaited<ReturnType<typeof restorePeerFixture>>,
   peerTyping = false,
@@ -9507,7 +9835,7 @@ async function assertLocalArchiveHistory(
       ...target.config,
       server: { ...target.config.server, port: 0 },
       admin: { ...target.config.admin, socket: join(tls.dir, 'a.sock') },
-      federation: peerReads || peers
+      federation: peerReads || peers || held
         ? {
           ...target.config.federation,
           enabled: true,
@@ -9578,6 +9906,15 @@ async function assertLocalArchiveHistory(
       );
     }
     if (held !== undefined) {
+      await assertArchivedKeysHttp(
+        `http://127.0.0.1:${port}`,
+        target,
+        facade.runtime.server,
+        token,
+        outsiderToken,
+        held.keys,
+        ...held.keyPeers,
+      );
       await assertWaitsForHome(
         `http://127.0.0.1:${port}`,
         roomId,
@@ -9802,6 +10139,8 @@ async function exerciseArchiveIntake(
   let historyRoom: string;
   let archivedTokens: { member: string; outsider: string } | undefined;
   let local: Parameters<typeof assertLocalArchiveHistory>[5];
+  let heldKeys: Parameters<typeof assertLocalArchiveHistory>[6];
+  const keyPeers: Awaited<ReturnType<typeof startFakeServer>>[] = [];
   let oldPairing: string;
   let departedRoom = '';
   let peers: Awaited<ReturnType<typeof restorePeerFixture>> | undefined;
@@ -9871,19 +10210,21 @@ async function exerciseArchiveIntake(
             outsider: await issueToken(facadeTenant, 'carol', 'LOCAL'),
           };
           if (held) {
-            const device = await deviceIdentity(facadeTenant, 'alice', 'LOCAL');
-            await facadeTenant.tx(async function archiveOneTimeKey(tx) {
-              await tx.e2ee.upload(
-                device,
-                validateUpload(
-                  { one_time_keys: { 'curve25519:archived': 'archived-key' } },
-                  creator,
-                  'LOCAL',
-                  config().e2ee,
-                ),
-              );
-              assertEquals((await tx.e2ee.status(device)).counts.curve25519, 1);
-            });
+            const fakePeer = () =>
+              startFakeServer({
+                ourKeyDoc: () =>
+                  Promise.resolve({ server_name: serverName, verify_keys: {} }),
+              });
+            const cached = await fakePeer();
+            keyPeers.push(cached);
+            const uncached = await fakePeer();
+            keyPeers.push(uncached);
+            heldKeys = {
+              userId: creator,
+              oldHomePin: homePin,
+              keys: await archiveKeyFixture(edge, facadeTenant, cached),
+              keyPeers: [cached, uncached],
+            };
           }
           if (localWrite) {
             await facadeTenant.tx(async function archiveBobStartupState(tx) {
@@ -10101,9 +10442,7 @@ async function exerciseArchiveIntake(
         archivedTokens!.member,
         archivedTokens!.outsider,
         local,
-        held
-          ? { userId: '@alice:' + serverName, oldHomePin: homePin }
-          : undefined,
+        heldKeys,
         peerReads,
         peers,
         peerTyping,
@@ -10117,6 +10456,26 @@ async function exerciseArchiveIntake(
           : undefined,
         typeof liveSealRace === 'string' ? liveSealRace : undefined,
       );
+      if (heldKeys) {
+        await assertLocalArchiveHistory(
+          t,
+          {
+            ...target,
+            config: {
+              ...target.config,
+              facade: {
+                ...target.config.facade,
+                allowlocalrestorekeysquery: false,
+              },
+            },
+          },
+          historyRoom,
+          archivedTokens!.member,
+          archivedTokens!.outsider,
+          undefined,
+          heldKeys,
+        );
+      }
       return;
     }
     const restored = await openStore(target.config.store, { schemas });
@@ -10950,6 +11309,7 @@ async function exerciseArchiveIntake(
       await repeated.close();
     }
   } finally {
+    await Promise.all(keyPeers.map((peer) => peer.close()));
     if (peers) {
       await Promise.all(
         [peers.clear, peers.held, peers.unrelated].map((peer) => peer.close()),

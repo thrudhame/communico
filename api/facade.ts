@@ -1,5 +1,5 @@
 // Local/public adapter composition stays outside engine domain owners.
-import { adminSocket } from '#engine/config.ts';
+import { adminSocket, allowLocalRestoreKeysQuery } from '#engine/config.ts';
 import { facadeAuthRequest } from '#engine/facade/auth.ts';
 import { openFacadeRuntime } from '#engine/facade/runtime.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
@@ -32,7 +32,11 @@ import { requestFailure } from '#engine/request-diagnostics.ts';
 import { managedTlsPolicy } from '#engine/tls/certificates.ts';
 import { type FacadeTlsFixture, startFacadeTls } from './facade-tls.ts';
 
-export function localMatrixRouteAllowed(method: string, path: string) {
+export function localMatrixRouteAllowed(
+  method: string,
+  path: string,
+  allowKeysQuery = false,
+) {
   if (method === 'GET') {
     // Discovery depends only on running config/code; it does not assert that
     // a mutable cut is current or admit a new password login.
@@ -60,7 +64,8 @@ export function localMatrixRouteAllowed(method: string, path: string) {
         .test(path);
   }
   if (method === 'POST') {
-    return path ===
+    return (allowKeysQuery && path === '/_matrix/client/v3/keys/query') ||
+      path ===
         '/_matrix/client/unstable/org.matrix.simplified_msc3575/sync' ||
       /^\/_matrix\/client\/v3\/user\/[^/]+\/filter$/.test(path) ||
       /^\/_matrix\/client\/v3\/rooms\/[^/]+\/receipt\/m\.read\/[^/]+$/
@@ -71,9 +76,16 @@ export function localMatrixRouteAllowed(method: string, path: string) {
       .test(path);
 }
 
-export function localMatrixRequestAllowed(request: Request) {
+export function localMatrixRequestAllowed(
+  request: Request,
+  allowKeysQuery = false,
+) {
   const method = corsPreflightMethod(request) ?? request.method;
-  return localMatrixRouteAllowed(method, new URL(request.url).pathname);
+  return localMatrixRouteAllowed(
+    method,
+    new URL(request.url).pathname,
+    allowKeysQuery,
+  );
 }
 
 function localMatrixUnavailable() {
@@ -312,6 +324,7 @@ export async function startFacade(
         serverName(),
       );
       if (localView) {
+        const allowKeysQuery = allowLocalRestoreKeysQuery();
         const discovery: typeof localView.app & MatrixDiscovery = localView.app;
         const matrix = await pathfinder({
           roots: ['api/endpoints/matrix/'],
@@ -328,7 +341,7 @@ export async function startFacade(
             return localRestoreSealed(runtime.server);
           },
           function handleLocalMatrix(request, info) {
-            return localMatrixRequestAllowed(request)
+            return localMatrixRequestAllowed(request, allowKeysQuery)
               ? matrix(request, info)
               : localMatrixUnavailable();
           },

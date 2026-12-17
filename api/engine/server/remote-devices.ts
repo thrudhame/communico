@@ -484,6 +484,7 @@ export async function installDeviceSnapshot(
 
 type RemoteKeyCut = {
   revision: number | null;
+  signingRevision: number | null;
   cached: Json | null;
   mode: 'stale' | 'direct' | 'cached';
 };
@@ -573,23 +574,36 @@ export async function remoteKeyCut(
   queryIds: string[] | null,
   requester: string,
 ): Promise<RemoteKeyCut> {
-  return await db.tx(async (tx) => {
-    const s = await state(tx, user);
-    const mode = await remoteKeyMode(tx, user, requester, s);
-    if (s === null || mode !== 'cached' || queryIds === null) {
-      return { revision: s?.revision ?? null, cached: null, mode };
-    }
-    const keys = await deviceKeys(tx, user, queryIds, requester);
-    const signing = await signingState(tx, user);
+  return await db.tx((tx) => readRemoteKeyCut(tx, user, queryIds, requester));
+}
+
+export async function readRemoteKeyCut(
+  tx: Conn,
+  user: string,
+  queryIds: string[] | null,
+  requester: string,
+): Promise<RemoteKeyCut> {
+  const s = await state(tx, user);
+  const mode = await remoteKeyMode(tx, user, requester, s);
+  if (s === null || mode !== 'cached' || queryIds === null) {
     return {
-      revision: s.revision,
+      revision: s?.revision ?? null,
+      signingRevision: null,
+      cached: null,
       mode,
-      cached: {
-        device_keys: { [user]: keys },
-        ...signingViews(signing.keys, user, requester),
-      },
     };
-  });
+  }
+  const keys = await deviceKeys(tx, user, queryIds, requester);
+  const signing = await signingState(tx, user);
+  return {
+    revision: s.revision,
+    signingRevision: signing.revision,
+    mode,
+    cached: {
+      device_keys: { [user]: keys },
+      ...signingViews(signing.keys, user, requester),
+    },
+  };
 }
 
 async function deviceKeys(

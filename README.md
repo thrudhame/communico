@@ -1048,6 +1048,17 @@ one-time keys, device/cross-signing changes, and push delivery do not run in
 local mode. Clients may have to retry requests or reset sync when the fresh
 replica takes over. Keep client crypto stores and recovery secrets.
 
+By default (`facade.allowlocalrestorekeysquery = true`), client `POST
+/_matrix/client/v3/keys/query` serves archived public device and cross-signing
+keys during local restore, so clients with the necessary encryption sessions
+can keep sending encrypted messages. Remote users are served from the archived
+cache; cache misses are reported without contacting other servers. Set
+`facade.allowlocalrestorekeysquery = false` (or
+`COMMUNICO_FACADE_ALLOWLOCALRESTOREKEYSQUERY=false`) to return `503
+M_UNAVAILABLE` on client key queries and pause encrypted sends that need a
+query until replacement enrollment. Key claims, uploads and federation key
+queries remain unavailable in local restore.
+
 **Replay and limits.** Home compares the retained archive's own work and the
 sealed local log with its current state. It keeps exact results it already
 knows and applies eligible missing work through the normal owners, without

@@ -2,7 +2,7 @@
 // partitions before calling it. No network is performed under a tenant gate.
 import { domainOf, localpartOf } from '#engine/ids.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import type { Tenant } from '#engine/tenant/index.ts';
+import type { Tenant, TenantRead } from '#engine/tenant/index.ts';
 import {
   bounded,
   type Json,
@@ -82,7 +82,23 @@ export function claimRequest(body: unknown, limits: KeyLimits): Claim {
   limitEntries(count, limits.maxkeys);
   return parsed;
 }
-export function ownUsers(tenant: Tenant, entries: [string, unknown][]): void {
+export function keyRequestTimeout(body: unknown): number {
+  const { timeout = 10_000 } = object(body, 'body');
+  if (
+    typeof timeout !== 'number' || !Number.isSafeInteger(timeout) || timeout < 0
+  ) {
+    throw new MatrixError(
+      400,
+      'M_BAD_JSON',
+      'timeout must be nonnegative integer milliseconds',
+    );
+  }
+  return timeout;
+}
+export function ownUsers(
+  tenant: Pick<TenantRead, 'serverName'>,
+  entries: [string, unknown][],
+): void {
   for (const [user] of entries) {
     if (domainOf(user) !== tenant.serverName) {
       throw new MatrixError(
@@ -94,7 +110,7 @@ export function ownUsers(tenant: Tenant, entries: [string, unknown][]): void {
   }
 }
 export async function localQuery(
-  tenant: Tenant,
+  tenant: TenantRead,
   entries: Query,
   requester: string,
   limits: KeyLimits,
@@ -126,6 +142,7 @@ export async function localQuery(
         requester,
       );
       for (const [field, value] of Object.entries(view)) {
+        if (field === 'user_signing_keys' && requester !== user) continue;
         signing[field][user] = value;
         limitEntries(++count, limits.maxkeys);
       }
