@@ -587,9 +587,48 @@ exposes a copy of the shared HTTPS key, not home's Matrix signing keys. Isolate
 and replace the compromised facade, rotate the key, and arrange CA revocation as
 appropriate; deleting a local key does not revoke a certificate.
 
-Do not use split DNS as automatic failover for existing client sessions. A
-facade-origin token does not move to home; pointing a phone already signed in to
-the facade at an internal override does not make its session roam.
+Home keeps its usual `.home` URL over plain HTTP. To opt in to a separate
+LAN-only HTTPS listener, set a concrete RFC1918 IPv4 or ULA IPv6 address in the
+home config and leave the facade on production managed TLS:
+
+```toml
+[lanhttps]
+bind = "192.168.90.2"
+port = 443
+```
+
+Leave the link on its own DNS name (for example, `link.example.org` when the
+public client name is `matrix.example.org`) with its existing certificate and
+pin. The link name must still resolve to the facade from home. Only trusted
+LAN clients should be allowed to reach the home HTTPS port; do not forward it
+on your router. Confirm `lan: "ready"` with `deno task facade-tls -- status`
+on home before making a LAN A/AAAA override for the public client name. Keep
+external DNS pointing to the facade. Avoid returning an external AAAA record
+alongside an internal A override. The LAN listener uses the same public name
+and serves only Matrix client, media and client discovery routes.
+
+Home can serve its last valid chain while the link is down; at expiry it
+withdraws LAN HTTPS rather than downgrading that session to HTTP. The `.home`
+listener remains available. Bring the link back so home can pull the current
+chain. To undo the setup, remove the internal DNS override, allow cached DNS
+answers to expire, then set `lanhttps.bind = ""` and restart home. Disable the
+LAN listener before switching both roles back to manual TLS.
+
+For one opted-in F2 home/facade pair, a device signed in on the public HTTPS
+URL can use the same access session on either address after both sides
+complete roaming bootstrap for the selected account. Upgrade both sides
+before switching DNS. TLS readiness alone is not roaming readiness: verify a
+test device's `account/whoami` with the same bearer through each verified
+HTTPS address before enabling the LAN override. Keep refresh at the issuing
+ingress. A sync may restart once when the ingress changes. During a link
+outage, new logins stay local until the link catches up; a logout or block at
+one ingress may not take effect at the other until then. Without opt-in or a
+compatible completed pair, logins remain local. This does not provide
+automatic network failover for clients or roaming across several facades.
+
+Set up encryption for a new account on Home over LAN first. Initial
+cross-signing identity upload and creation of a key-backup version require
+Home. After setup, verify or roam to devices on the facade.
 
 ## Facade replication progress
 

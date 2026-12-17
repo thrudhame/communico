@@ -195,9 +195,9 @@ function bind(
     if (row?.generation !== d.generation) {
       throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'device no longer exists');
     }
-    // Only the negotiated exact peer incarnation can publish room positions
+    // Only the negotiated exact peer incarnation can sync or send to-device
     // at this ingress. The inbox and allocated pools have separate owners.
-    const replica = await roaming?.reuseDevice(conn, d.localpart, d.deviceId);
+    const replica = await roaming?.reuseDevice?.(conn, d.localpart, d.deviceId);
     if (!replica) await assertDeviceOwner(conn, d.localpart, d.deviceId);
     return { privateStreams: !replica };
   };
@@ -226,10 +226,10 @@ function bind(
     ingress: { check: authorize },
     roaming: {
       reuseDevice: (localpart: string, deviceId: string) =>
-        roaming?.reuseDevice(conn, localpart, deviceId),
-      stage: (localpart: string) => roaming?.stage(conn, localpart),
+        roaming?.reuseDevice?.(conn, localpart, deviceId),
+      stage: (localpart: string) => roaming?.stage?.(conn, localpart),
       seal: (localpart: string, digest: string) =>
-        roaming?.seal(conn, localpart, digest),
+        roaming?.seal?.(conn, localpart, digest),
     },
     domains: {
       match: (operation: Parameters<typeof matchDomainFact>[1]) =>
@@ -503,6 +503,9 @@ function bind(
               messages,
               limits,
               delivery,
+              async () => {
+                await syncDevice(d);
+              },
             ),
         ),
       receive: (
@@ -796,7 +799,11 @@ function bind(
           );
         })(),
       byHash: (hash: string) => auth.accessTokenByHash(conn, hash),
-      roamingByHash: (hash: string) => roamingAccessByHash(conn, hash),
+      roamingByHash: async (hash: string) => {
+        if (!roaming) return null;
+        const held = await roamingAccessByHash(conn, hash);
+        return held && await roaming.accepts(conn, held) ? held : null;
+      },
       ofUser: (localpart: string) => auth.accessTokensOfUser(conn, localpart),
       ofDevice: (deviceId: string, localpart: string) =>
         auth.accessTokensOfDevice(conn, deviceId, localpart),
@@ -837,7 +844,7 @@ function bind(
         requireWrite?: () => void,
       ) {
         await auth.confirmAccessToken(conn, hash, requireWrite);
-        if (await confirmRoamingAccess(conn, hash, requireWrite)) {
+        if (await confirmRoamingAccess(conn, hash, requireWrite, roaming)) {
           await publishRoamingAuthority?.();
         }
       },
@@ -1469,6 +1476,17 @@ export async function provisionTenant(
   return await openTenant(store, serverName, options);
 }
 
+const roamingAuthorities = new WeakMap<Tenant, RoamingAccessAuthority>();
+
+/** Composition happens after tenant provisioning, on the exact request owner. */
+export function bindRoamingAuthority(
+  tenant: Tenant,
+  authority?: RoamingAccessAuthority,
+) {
+  if (authority) roamingAuthorities.set(tenant, authority);
+  else roamingAuthorities.delete(tenant);
+}
+
 export async function openTenant(
   store: Store,
   serverName: string,
@@ -1543,6 +1561,7 @@ export async function openTenant(
     roaming?: Awaited<
       ReturnType<NonNullable<typeof options.roaming>['prepare']>
     >,
+    inbox?: NonNullable<typeof options.roaming>['inbox'],
   ) {
     let changed = false;
     let projectionChanged = false;
@@ -1561,10 +1580,10 @@ export async function openTenant(
       ingress,
       roaming,
       publishRoamingAuthority,
-      options.roaming?.inbox,
+      inbox,
     ));
     const roamingChanged = conn.writes > 0
-      ? await roaming?.reconcile(conn)
+      ? await roaming?.reconcile?.(conn)
       : undefined;
     const projectionRevision = projectionChanged
       ? await recordTenantProjection(conn)
@@ -1594,10 +1613,15 @@ export async function openTenant(
   }
 
   const tenant: Tenant = {
-    roamingInbox: options.roaming?.inbox,
+    get roamingInbox() {
+      return (roamingAuthorities.get(tenant) ?? options.roaming)?.inbox;
+    },
     ingress: options.ingress,
     commitReplicaApplication,
-    requireTransactionCut: options.roaming?.requireTransactionCut,
+    get requireTransactionCut() {
+      return (roamingAuthorities.get(tenant) ?? options.roaming)
+        ?.requireTransactionCut;
+    },
     roamingDuplicateTransactions: (pairing) =>
       db.tx((conn) => duplicateClientTransactions(conn, pairing)),
     serverName,
@@ -1609,20 +1633,23 @@ export async function openTenant(
     signer: (author) => ({
       serverName,
       keyId: 'ed25519:' + String(row.key_id),
-      recordRoomAdmission: author && options.roaming
-        ? async (pdu) => {
-          if (pdu.sender !== '@' + author.device.localpart + ':' + serverName) {
-            throw new MatrixError(
-              403,
-              'M_FORBIDDEN',
-              'room admission sender mismatch',
+      recordRoomAdmission:
+        author && (roamingAuthorities.get(tenant) ?? options.roaming)
+          ? async (pdu) => {
+            if (
+              pdu.sender !== '@' + author.device.localpart + ':' + serverName
+            ) {
+              throw new MatrixError(
+                403,
+                'M_FORBIDDEN',
+                'room admission sender mismatch',
+              );
+            }
+            await tenant.tx(async (tx) =>
+              await tx.txns.admitRoomEvent(author, String(pdu.event_id))
             );
           }
-          await tenant.tx(async (tx) =>
-            await tx.txns.admitRoomEvent(author, String(pdu.event_id))
-          );
-        }
-        : undefined,
+          : undefined,
       sign: async (canonical: string) => {
         const signature = await crypto.subtle.sign(
           { name: 'Ed25519' },
@@ -1636,13 +1663,15 @@ export async function openTenant(
       // Authority capture can consult other owners; it must precede Db
       // admission. The prepared capability revalidates against the attempt.
       const ingress = await prepareIngress(transaction?.session);
-      const roaming = await options.roaming?.prepare();
+      const authority = roamingAuthorities.get(tenant) ?? options.roaming;
+      const roaming = await authority?.prepare();
       const { result, changed, projectionRevision, roamingChanged } = await db
         .tx(
-          (conn) => runTenantAttempt(conn, ingress, fn, roaming),
+          (conn) =>
+            runTenantAttempt(conn, ingress, fn, roaming, authority?.inbox),
           transaction,
         );
-      if (roamingChanged?.length) options.roaming?.wake(roamingChanged);
+      if (roamingChanged?.length) authority?.wake(roamingChanged);
       await tenantChangesCommitted(
         store,
         serverName,

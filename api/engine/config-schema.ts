@@ -22,6 +22,7 @@ export const SCHEMA = {
     users: 'list',
   },
   backup: { encrypt: 'bool', passphrasefile: 'string' },
+  lanhttps: { bind: 'string', port: 'int' },
   facade: {
     acme: 'string',
     phase: 'string',

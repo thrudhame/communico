@@ -366,6 +366,7 @@ function accountAuthOf(
         })),
       ],
       complete: true,
+      pairedRecovery: true,
     }),
   };
   if (canonicalJson(view) !== canonicalJson(raw)) {
@@ -437,6 +438,25 @@ function committedAccountPrefix(
   };
 }
 
+export function exportAccountAuth(
+  store: Store,
+  tenant: Tenant,
+  pairings: Pairings,
+  pairing: string,
+  localpart: string,
+  credentials: boolean,
+  now?: number,
+): Promise<LinkRecord>;
+export function exportAccountAuth(
+  store: Store,
+  tenant: Tenant,
+  pairings: Pairings,
+  pairing: string,
+  localpart: string,
+  credentials: boolean,
+  now?: number,
+  refreshMs?: number,
+): Promise<LinkRecord | null>;
 export async function exportAccountAuth(
   store: Store,
   tenant: Tenant,
@@ -445,7 +465,8 @@ export async function exportAccountAuth(
   localpart: string,
   credentials: boolean,
   now = Date.now(),
-) {
+  refreshMs?: number,
+): Promise<LinkRecord | null> {
   const connection = await pairings.connection(pairing);
   const grant = connection.grant;
   if (connection.state !== 'paired' || !grant) {
@@ -474,20 +495,55 @@ export async function exportAccountAuth(
         503,
       );
     }
+    const ownerRevision = Number(activation.revision);
+    const grantRevision = grant.body.revision;
+    const authOperation = (cut: number) =>
+      `auth:${pairing}:${localpart}:${cut}`;
+    const [published] = refreshMs !== undefined && after > 0
+      ? await server.query(
+        `SELECT json_extract(p.record_json,'$.payload.signed.body.revision') AS revision,
+                json_extract(p.record_json,'$.payload.signed.body.capturedMs') AS captured_ms
+         FROM facade_records r INDEXED BY facade_records_operation
+         CROSS JOIN facade_record_payloads p ON p.id=r.id
+         WHERE r.peer=? AND r.direction='out' AND r.source='home'
+           AND r.incarnation=? AND r.operation_id=? AND r.stream=?
+           AND json_extract(p.record_json,'$.payload.signed.body.grantRevision')=?
+           AND json_extract(p.record_json,'$.payload.signed.body.ownerRevision')=?`,
+        [
+          connection.context.node,
+          pairing,
+          authOperation(after),
+          scope,
+          grantRevision,
+          ownerRevision,
+        ],
+      )
+      : [];
     const view = await (await store.tenant(tenant.serverName)).tx((conn) =>
       captureAccountAuth(
         conn,
         {
           server: tenant.serverName,
           pairing,
-          grantRevision: grant.body.revision,
-          ownerRevision: Number(activation.revision),
+          grantRevision,
+          ownerRevision,
         },
         localpart,
         credentials,
         now,
+        {
+          exportedCut: after,
+          refreshMs,
+          published: published
+            ? {
+              revision: Number(published.revision),
+              capturedMs: Number(published.captured_ms),
+            }
+            : null,
+        },
       )
     );
+    if (!view) return null;
     const signed = {
       body: view,
       signature: await tenant.signer().sign(canonicalJson(view)),
@@ -512,7 +568,7 @@ export async function exportAccountAuth(
         stream: scope,
         type: 'account-auth',
         version: 1,
-        operationId: `auth:${pairing}:${localpart}:${view.sourceCut}`,
+        operationId: authOperation(view.sourceCut),
         payload: { after, signed },
       });
       await conn.execute(
@@ -651,6 +707,7 @@ export class AccountSnapshots {
           view.localpart,
           view.authority,
           cuts,
+          { pairedRecovery: true },
         );
         return {
           result: {

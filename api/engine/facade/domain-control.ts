@@ -15,17 +15,18 @@ export function requireSelectionReady(selected: boolean, message: string) {
   if (!selected) throw new LinkError('LINK_UNAVAILABLE', message, 503);
 }
 
-/** Home's selected export is a dependency just like the destination's applied
- * auth snapshot. Call on the server connection, after checking the grant. */
-export async function requireAccountExport(
+type AccountExportScope = {
+  peer: string;
+  pairing: string;
+  server: string;
+  localpart: string;
+};
+
+/** Read on the server connection after checking the exact grant. */
+export async function accountExportSelected(
   conn: Conn,
-  selection: {
-    peer: string;
-    pairing: string;
-    server: string;
-    localpart: string;
-  },
-) {
+  selection: AccountExportScope,
+): Promise<boolean> {
   const [row] = await conn.query(
     'SELECT 1 FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
     [
@@ -34,8 +35,17 @@ export async function requireAccountExport(
       'auth:@' + selection.localpart + ':' + selection.server,
     ],
   );
+  return !!row;
+}
+
+/** Home's selected export is a dependency just like the destination's applied
+ * auth snapshot. Call on the server connection, after checking the grant. */
+export async function requireAccountExport(
+  conn: Conn,
+  selection: AccountExportScope,
+) {
   requireSelectionReady(
-    !!row,
+    await accountExportSelected(conn, selection),
     'account not selected: awaiting home auth export',
   );
 }

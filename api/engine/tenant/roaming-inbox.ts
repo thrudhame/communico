@@ -70,6 +70,7 @@ export type InboxAdmission =
     signal: AbortSignal | undefined,
   ) => Promise<InboxWindow | null>)
   & {
+    selects(device: DeviceIdentity): boolean;
     inspect(
       conn: Conn,
       device: DeviceIdentity,

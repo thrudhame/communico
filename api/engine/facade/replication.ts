@@ -230,6 +230,66 @@ async function roomAdmissionTenant(store: Store, self: string) {
   }
 }
 
+async function rejectMissingRoomAdmission(
+  conn: Conn,
+  pairing: string,
+  revision: number,
+  localpart: string,
+) {
+  const [required] = await conn.query(
+    `SELECT 1 FROM roaming_device_cuts
+     WHERE pairing=? AND grant_revision=? AND localpart=? AND source='home'
+     AND sequence=1`,
+    [pairing, revision, localpart],
+  );
+  if (required) {
+    throw new LinkError(
+      'LINK_UNAVAILABLE',
+      'room admission evidence missing',
+      503,
+    );
+  }
+}
+
+/** A reverse manifest must carry every proof the Home reader will require. */
+export async function verifyReverseRoomAdmissions(
+  conn: Conn,
+  grant: Grant,
+  manifest: Pick<ReplicaRoom, 'events' | 'roomVersion'>,
+): Promise<Record<string, unknown>> {
+  const { context, key } = grant.body.transcript.body;
+  const { id: pairing, server: self, home } = context;
+  const { revision } = grant.body;
+  const admissions: Record<string, unknown> = Object.create(null);
+  for (const event of manifest.events) {
+    if (domainOf(event.sender) !== self) continue;
+    const id = String(event.event_id);
+    const [held] = await conn.query(
+      'SELECT proof_json FROM roaming_room_admissions WHERE pairing=? AND grant_revision=? AND event_id=?',
+      [pairing, revision, id],
+    );
+    if (held) {
+      admissions[id] = JSON.parse(String(held.proof_json));
+    } else if (
+      await facadeRoomAuthor(
+        event,
+        self,
+        home,
+        key,
+        () => Promise.resolve(manifest.roomVersion),
+      )
+    ) {
+      await rejectMissingRoomAdmission(
+        conn,
+        pairing,
+        revision,
+        localpartOf(event.sender),
+      );
+    }
+  }
+  return admissions;
+}
+
 export async function exportRoomReplica(
   store: Store,
   room: Room,
@@ -288,24 +348,12 @@ export async function exportRoomReplica(
       wireVersion === 2,
     );
     if (prior && manifest.cut === after) return null;
-    const admissions: Record<string, unknown> = Object.create(null);
-    if (reverse) {
-      const tenant = await roomAdmissionTenant(store, self);
-      await tenant?.tx(async (conn) => {
-        for (const event of manifest.events) {
-          if (domainOf(event.sender) !== self) continue;
-          const [held] = await conn.query(
-            'SELECT proof_json FROM roaming_room_admissions WHERE pairing=? AND grant_revision=? AND event_id=?',
-            [pairing, grant.body.revision, String(event.event_id)],
-          );
-          if (held) {
-            admissions[String(event.event_id)] = JSON.parse(
-              String(held.proof_json),
-            );
-          }
-        }
-      });
-    }
+    const tenant = reverse ? await roomAdmissionTenant(store, self) : null;
+    const admissions = tenant
+      ? await tenant.tx((conn) =>
+        verifyReverseRoomAdmissions(conn, grant, manifest)
+      )
+      : {};
     const result = await db.tx(async (conn) => {
       const [currentBinding] = await conn.query(
         'SELECT state,revision,grant_json FROM facade_pairings WHERE id=? AND side=?',
@@ -893,18 +941,12 @@ export class RoomReplicas {
           );
         }
         if (!supplied) {
-          if (
-            facadeAuthored && (await conn.query(
-              `SELECT 1 FROM roaming_device_cuts
-            WHERE pairing=? AND grant_revision=? AND localpart=? AND source='home'
-            AND sequence=1`,
-              [context.id, grant.body.revision, localpartOf(pdu.sender)],
-            )).length
-          ) {
-            throw new LinkError(
-              'LINK_UNAVAILABLE',
-              'room admission evidence missing',
-              503,
+          if (facadeAuthored) {
+            await rejectMissingRoomAdmission(
+              conn,
+              context.id,
+              grant.body.revision,
+              localpartOf(pdu.sender),
             );
           }
           continue;

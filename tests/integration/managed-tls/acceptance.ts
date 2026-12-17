@@ -28,7 +28,7 @@ type State = {
   leaf: { issue: number; serial: string } | null;
   nextRenewal: number | null;
   delivery: 'none' | 'pending' | 'acknowledged';
-  lan: 'off';
+  lan: 'off' | 'waiting' | 'ready';
 };
 const socket = (role: Role) => `${dir}/${role}.sock`;
 const call = (role: Role, op: string, body: unknown = {}) =>
@@ -108,11 +108,151 @@ const trust = (
   file: string,
 ) => ['--cacert', `${dir}/${file}`, '--capath', `${dir}/empty`];
 const edgeAddress = '--resolve';
-async function served() {
+async function matrixCall(
+  role: Role,
+  route: string,
+  request: { token: string; logout?: boolean } | { device: string },
+) {
+  // Credentials go through stdin; a login response can contain a bearer.
+  const args = [
+    '--disable',
+    '--silent',
+    '--show-error',
+    '--max-time',
+    '15',
+    '--noproxy',
+    '*',
+    '--resolve',
+    `logical.test:443:${role === 'home' ? '192.168.90.2' : '127.0.0.2'}`,
+    ...trust('issued.pem'),
+    '--write-out',
+    '%{http_code}',
+  ];
+  let input: string;
+  if ('token' in request) {
+    args.push('--config', '-');
+    if (request.logout) args.push('--request', 'POST');
+    input = `header = ${
+      JSON.stringify('Authorization: Bearer ' + request.token)
+    }\n`;
+  } else {
+    args.push('--json', '@-');
+    input = JSON.stringify({
+      type: 'm.login.password',
+      identifier: { type: 'm.id.user', user: 'alice' },
+      password: 'pebble-fixture-password',
+      device_id: request.device,
+    });
+  }
+  const bodyFile = await Deno.makeTempFile({ dir, prefix: 'matrix-body-' });
+  try {
+    const child = new DiagnosticCommand('curl', {
+      args: [
+        ...args,
+        '--output',
+        bodyFile,
+        `https://logical.test/_matrix/client/v3/${route}`,
+      ],
+      stdin: 'piped',
+    }).spawn();
+    const [output] = await Promise.all([
+      child.output(),
+      new Blob([input]).stream().pipeTo(child.stdin),
+    ]);
+    assertEquals(output.code, 0, `${role} ${route}: verified HTTPS`);
+    return {
+      status: Number(new TextDecoder().decode(output.stdout)),
+      body: JSON.parse(await Deno.readTextFile(bodyFile)),
+    };
+  } finally {
+    await Deno.remove(bodyFile);
+  }
+}
+
+async function proofSameLogin() {
+  for (const from of ['home', 'facade'] as const) {
+    const to = from === 'home' ? 'facade' : 'home';
+    const device = `pebble_${from}`;
+    const login = await matrixCall(from, 'login', { device });
+    assertEquals(login.status, 200, `${from} real password login`);
+    const token = login.body.access_token;
+    assert(typeof token === 'string' && token.length > 0, 'missing bearer');
+    const expected = { user_id: '@alice:logical.test', device_id: device };
+    for (const role of [from, to] as const) {
+      const who = await matrixCall(role, 'account/whoami', { token });
+      assertEquals(
+        who.status,
+        200,
+        `${from} login on ${role}: same-login whoami`,
+      );
+      assertEquals(who.body, expected);
+    }
+    if (from === 'facade') {
+      assertEquals(
+        (await matrixCall(from, 'logout', { token, logout: true })).status,
+        200,
+      );
+      await wait('home observes facade logout', async () => {
+        const who = await matrixCall(to, 'account/whoami', { token });
+        if (who.status === 401) return true;
+        assertEquals(who.status, 200);
+      });
+    }
+  }
+  console.log(
+    'verified LAN and facade HTTPS: same-login whoami both ways; home observed revoke',
+  );
+}
+
+async function proofIncompleteBootstrap() {
+  await wait('home device bootstrap applied before readiness', async () => {
+    if (await read('home-device-bootstrap') === '1') return true;
+  });
+  const login = await matrixCall('home', 'login', { device: 'before_ready' });
+  assertEquals(login.status, 200);
+  const token = login.body.access_token;
+  assert(typeof token === 'string' && token.length > 0, 'missing bearer');
+  assertEquals(
+    (await matrixCall('home', 'account/whoami', { token })).status,
+    200,
+  );
+  const rejected = await matrixCall('facade', 'account/whoami', { token });
+  assertEquals(rejected.status, 401);
+  assertEquals(rejected.body.errcode, 'M_UNKNOWN_TOKEN');
+  await write('hold-roaming', '0');
+}
+
+async function proofIncompatibleBootstrap() {
+  await wait(
+    'authenticated hello with a missing readiness capability',
+    async () => {
+      if (await read('incompatible-hello') === '1') return true;
+    },
+  );
+  const login = await matrixCall('home', 'login', { device: 'incompatible' });
+  assertEquals(login.status, 200);
+  const token = login.body.access_token;
+  assert(typeof token === 'string' && token.length > 0, 'missing bearer');
+  assertEquals(
+    (await matrixCall('home', 'account/whoami', { token })).status,
+    200,
+  );
+  const rejected = await matrixCall('facade', 'account/whoami', { token });
+  assert(
+    rejected.status === 401 && rejected.body.errcode === 'M_UNKNOWN_TOKEN' ||
+      rejected.status === 503 && rejected.body.errcode === 'M_UNAVAILABLE',
+    JSON.stringify(rejected),
+  );
+  assertEquals(await read('home-device-bootstrap'), '0');
+  await write('incompatible-roaming', '0');
+  console.log('incompatible readiness capability keeps the login at Home');
+}
+
+async function served(role: Role = 'facade') {
   const reply = await curl(
     `https://logical.test${path}`,
     edgeAddress,
-    'logical.test:443:127.0.0.2',
+    `logical.test:443:${role === 'home' ? '192.168.90.2' : '127.0.0.2'}`,
     ...trust('issued.pem'),
     '-w',
     '%{http_code}\n%{certs}',
@@ -137,7 +277,6 @@ async function homeLeaf(leaf: Leaf, ack: boolean) {
       home.leaf?.serial !== leaf.serial ||
       home.delivery !== (ack ? 'acknowledged' : 'pending')
     ) return;
-    assertEquals(home.lan, 'off');
     assertEquals(home.active?.spkiSha256, leaf.spki);
     // Check the exact DER in the protected home store, not just matching
     // serials or a response produced by the facade.
@@ -152,6 +291,13 @@ async function homeLeaf(leaf: Leaf, ack: boolean) {
       }
     }
     throw new Error('home acknowledged an absent or different leaf');
+  });
+}
+
+async function waitForServedLeaf(role: Role, leaf: Leaf, label: string) {
+  return await wait(label, async () => {
+    const servedLeaf = await served(role);
+    if (servedLeaf?.fingerprint === leaf.fingerprint) return servedLeaf;
   });
 }
 const report = (label: string, leaf: Leaf) =>
@@ -179,7 +325,19 @@ const start = (role: Role) =>
 let facade: Awaited<ReturnType<typeof start>> | undefined;
 let home: Awaited<ReturnType<typeof start>> | undefined;
 try {
-  for (const name of ['clock', 'drop-ack']) await write(name, '0');
+  for (
+    const name of [
+      'clock',
+      'drop-ack',
+      'cut-link',
+      'incompatible-hello',
+      'home-roaming-complete',
+      'facade-roaming-complete',
+      'home-device-bootstrap',
+    ]
+  ) await write(name, '0');
+  await write('incompatible-roaming', '1');
+  await write('hold-roaming', '1');
   for (
     const name of [
       'orders',
@@ -196,8 +354,10 @@ try {
       config(role),
       `[server]\nname="logical.test"\nrole="${role}"\nport=0\n[store]\ndir="${dir}/${role}"\n[media]\nroot="${dir}/${role}-media"\n[admin]\nsocket="${
         socket(role)
-      }"\n[federation]\nenabled=false\n[facade]\nphase="f2"\nnodeid="edge_a"\nurl="https://127.0.0.1:0"\nlinkport=0\nlinkcert="${tls.dir}/${role}.crt"\nlinkkey="${tls.dir}/${role}.key"\nlinkcacerts=["${tls.dir}/ca.crt"]\nacme="production"\npollseconds=1\nreconnectmaxseconds=1\n` +
-        (role === 'home' ? `nodes=["edge_a"]\npairfile="${bundlefile}"\n` : ''),
+      }"\n[federation]\nenabled=false\n[facade]\nphase="f2"\nnodeid="edge_a"\nurl="https://localhost:0"\nlinkport=0\nlinkcert="${tls.dir}/${role}.crt"\nlinkkey="${tls.dir}/${role}.key"\nlinkcacerts=["${tls.dir}/ca.crt"]\nacme="production"\nnotify="poll"\nreplicatecredentials=true\npollseconds=1\nreconnectmaxseconds=1\n` +
+        (role === 'home'
+          ? `nodes=["edge_a"]\npairfile="${bundlefile}"\n[lanhttps]\nbind="192.168.90.2"\n`
+          : ''),
     );
   }
   facade = await start('facade');
@@ -239,7 +399,7 @@ try {
   assertEquals(
     (await call('home', 'pair', {
       node: 'edge_a',
-      url: `https://127.0.0.1:${port}`,
+      url: `https://localhost:${port}`,
       facadePin: tls.facadePin,
       expires: Date.now() + 300_000,
       bundlefile,
@@ -273,9 +433,44 @@ try {
   const initial = await homeLeaf(first, true);
   assertEquals(await orders(), ['new']);
   report('initial + home ACK', first);
+  assertEquals(
+    await wait('initial verified home LAN HTTPS', () => served('home')),
+    first,
+  );
+  assertEquals((await state('home')).lan, 'ready');
+  for (
+    const denied of [
+      '/.well-known/matrix/server',
+      '/.well-known/acme-challenge/invalid',
+      '/_matrix/federation/v1/version',
+      '/_matrix/key/v2/server',
+      '/v1/facade/tls/status',
+      '/v1/facade/tls/rotate',
+    ]
+  ) {
+    assertEquals(
+      await curl(
+        `https://logical.test${denied}`,
+        '--resolve',
+        'logical.test:443:192.168.90.2',
+        ...trust('issued.pem'),
+        '-w',
+        '%{http_code}',
+      ),
+      { code: 0, text: '404' },
+    );
+  }
 
-  await home.stop();
-  home = undefined;
+  await proofIncompatibleBootstrap();
+  await proofIncompleteBootstrap();
+  await wait('reciprocal complete roaming bootstrap', async () => {
+    if (
+      await read('home-roaming-complete') === '1' &&
+      await read('facade-roaming-complete') === '1'
+    ) return true;
+  });
+  await proofSameLogin();
+  await write('cut-link', '1');
   await moveClock((await nextRenewal(first)) + 50);
   const renewed = await wait('home-away renewal', async () => {
     const leaf = await served();
@@ -286,17 +481,22 @@ try {
   await facade.stop();
   facade = await start('facade');
   assertEquals(await wait('renewal survives facade restart', served), renewed);
+  assertEquals(await served('home'), first);
   // Stop the reconnecting home after the first post-commit ACK response is
   // lost so we can prove the leaf survived reopen while still unconfirmed.
   const issue = initial.leaf!.issue + 1;
   await write('drop-ack', String(issue));
-  home = await start('home');
+  await write('cut-link', '0');
   await wait(
     'real ACK response lost at committed cut',
     async () => (await read('lost-ack')).trim() || undefined,
   );
   assertEquals((await state('facade')).delivery, 'acknowledged');
   await homeLeaf(renewed, false);
+  assertEquals(
+    await waitForServedLeaf('home', renewed, 'renewed LAN HTTPS before ACK'),
+    renewed,
+  );
   await home.stop();
   home = await start('home');
   await homeLeaf(renewed, false);
@@ -355,6 +555,10 @@ try {
   await home.stop();
   home = await start('home');
   await homeLeaf(rotated, true);
+  assertEquals(
+    await wait('rotated LAN HTTPS after reopen', () => served('home')),
+    rotated,
+  );
   assertEquals(await orders(), ['new', 'renewal', 'new', 'renewal']);
   assertEquals(await read('unexpected'), '');
   report('same candidate + durable rotated leaf and ACK after reopen', rotated);

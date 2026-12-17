@@ -321,6 +321,35 @@ async function fixture(
   };
 }
 
+Deno.test('domain bootstrap reuses unchanged signed records and still sends domain-only changes', async function reuseDomainBootstrap() {
+  const f = await fixture();
+  try {
+    const bootstrap = () => f.hs.bootstrap('alice', f.bundle.id);
+    const initial = await bootstrap();
+    assert(initial.length > 0);
+    await f.toEdge(initial);
+
+    let signatures = 0;
+    const originalSigner = f.ht.signer;
+    f.ht.signer = function countDomainSignatures(...args) {
+      signatures++;
+      return originalSigner.apply(this, args);
+    };
+    assertEquals(await bootstrap(), initial);
+    assertEquals(signatures, 0, 'unchanged domain records were signed again');
+
+    await putAccountData(f.ht, 'alice', '', 'domain.suffix', { ready: true });
+    await f.toEdge(await bootstrap());
+    assert(signatures > 0);
+    assertEquals(
+      await getAccountData(f.et, 'alice', '', 'domain.suffix'),
+      { ready: true },
+    );
+  } finally {
+    await f.close();
+  }
+});
+
 async function activityFixture() {
   const f = await fixture();
   await upsertDevice(f.ht, 'alice', 'LAN', 'LAN');

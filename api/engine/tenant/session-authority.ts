@@ -764,6 +764,7 @@ export function validateSessionAuthority(
   options: {
     sources?: readonly { node: string; incarnation: string }[];
     complete?: boolean;
+    pairedRecovery?: boolean;
   } = {},
 ): { facts: AuthorityFact[]; sessions: SessionFact[] } {
   const object = (value: unknown) =>
@@ -882,10 +883,8 @@ export function validateSessionAuthority(
         ? undefined
         : facts.get(session.deviceIncarnation);
       if (
-        (session.deviceId !== null && (!device || device.kind !== 'device' ||
-          device.node !== session.node ||
-          device.incarnation !== session.incarnation ||
-          device.deviceId !== session.deviceId)) ||
+        (session.deviceId !== null &&
+          !matchesSessionDevice(session, device, options.pairedRecovery)) ||
         session.barriers.some((id) => facts.get(id)?.kind !== 'barrier')
       ) collision();
     }
@@ -900,27 +899,55 @@ export function validateSessionAuthority(
   return view;
 }
 
+function matchesSessionDevice(
+  session: SessionFact,
+  device: AuthorityFact | undefined,
+  pairedRecovery = false,
+  receiver?: AuthorityIdentity,
+): boolean {
+  if (
+    device?.kind !== 'device' || device.localpart !== session.localpart ||
+    device.deviceId !== session.deviceId
+  ) return false;
+  if (
+    device.node === session.node && device.incarnation === session.incarnation
+  ) return true;
+  // Protected recovery can reference either enrolled owner. The caller still
+  // verifies the sources; installing this evidence never issues credentials.
+  if (pairedRecovery) {
+    return device.node !== session.node &&
+      (device.node === 'home' || session.node === 'home');
+  }
+  // The negotiated access stream may only reuse the receiver's own creation.
+  return !!receiver && !session.refresh && device.node === receiver.node &&
+    device.incarnation === receiver.incarnation;
+}
+
 export async function installSessionAuthority(
   conn: Conn,
   localpart: string,
   view: { facts: AuthorityFact[]; sessions: SessionFact[] },
   erasureCuts?: Record<string, ErasureCut>,
-  retiredEdgeIncarnations: readonly string[] = [],
-  reuseLocalDevice = false,
+  options: {
+    retiredEdgeIncarnations?: readonly string[];
+    pairedRecovery?: boolean;
+    reuseLocalDevice?: boolean;
+  } = {},
 ): Promise<void> {
   const identity = await tenantAuthority(conn);
   if (!identity) ownerUnavailable();
+  const sources = [
+    { node: 'home', incarnation: identity.homeIncarnation },
+    { node: identity.edgeNode, incarnation: identity.edgeIncarnation },
+    // Only authenticated complete home account snapshots can supply these.
+    // Reverse admission and token/device ownership use the active identity.
+    ...(options.retiredEdgeIncarnations ?? []).map((incarnation) => ({
+      node: identity.edgeNode,
+      incarnation,
+    })),
+  ];
   validateSessionAuthority(localpart, view, {
-    sources: [
-      { node: 'home', incarnation: identity.homeIncarnation },
-      { node: identity.edgeNode, incarnation: identity.edgeIncarnation },
-      // Only authenticated complete home account snapshots can supply these.
-      // Reverse admission and token/device ownership use the active identity.
-      ...retiredEdgeIncarnations.map((incarnation) => ({
-        node: identity.edgeNode,
-        incarnation,
-      })),
-    ],
+    sources,
   });
   const [beforeNews] = await conn.query(
     "SELECT value FROM counters WHERE name='e2ee_changes'",
@@ -984,15 +1011,17 @@ export async function installSessionAuthority(
       const device = facts.get(session.deviceIncarnation!);
       if (!device) collision();
       const fact = JSON.parse(device) as AuthorityFact;
-      const issuerOwned = fact.node === session.node &&
-        fact.incarnation === session.incarnation;
-      const receiverOwned = reuseLocalDevice && !session.refresh &&
-        fact.node === identity.node &&
-        fact.incarnation === identity.incarnation;
+      const pairedRecovery = options.pairedRecovery && sources.some(
+        (source) =>
+          source.node === fact.node && source.incarnation === fact.incarnation,
+      );
       if (
-        fact.kind !== 'device' ||
-        (!issuerOwned && !receiverOwned) ||
-        fact.deviceId !== session.deviceId
+        !matchesSessionDevice(
+          session,
+          fact,
+          pairedRecovery,
+          options.reuseLocalDevice ? identity : undefined,
+        )
       ) collision();
     }
     for (const barrier of session.barriers) {

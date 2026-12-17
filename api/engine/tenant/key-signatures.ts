@@ -32,7 +32,10 @@ import { appendSigningChange } from '#engine/tenant/cross-signing.ts';
 import { ownerSigningViews } from '#engine/tenant/cross-signing.ts';
 import { encodeEnvelope } from '#engine/federation-envelope.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { tenantAuthority } from '#engine/tenant/session-authority.ts';
+import {
+  ownsDeviceRow,
+  tenantAuthority,
+} from '#engine/tenant/session-authority.ts';
 import { appendSignatureOperation } from '#engine/tenant/signature-operations.ts';
 
 export type SignatureTarget = {
@@ -253,7 +256,15 @@ export async function uploadSignatures(
       json: target.json,
       material,
     }, signers);
-    if (deviceRows.length && row.generation === undefined) {
+    if (
+      deviceRows.length && (row.generation === undefined ||
+        !await ownsDeviceRow(
+          conn,
+          localpart,
+          target.id,
+          Number(row.generation),
+        ))
+    ) {
       if (!signatureOperation) {
         throw new Error('public device overlay lacks source intent');
       }

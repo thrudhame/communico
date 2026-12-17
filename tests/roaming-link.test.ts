@@ -1,18 +1,23 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { canonicalJson } from '#engine/canonical.ts';
 import { createHash } from 'node:crypto';
+import { exportAccountAuth } from '#engine/facade/accounts.ts';
 import {
   EMPTY_CUT,
   LinkError,
   type LinkRecord,
   recordHash,
+  requireRoamingDeviceSelection,
   ROAMING_INBOX_CAPABILITY,
+  roamingStream,
+  type Stream,
   streamOf,
 } from '#engine/facade/protocol.ts';
 import {
   ReplicaCutPending,
   ReplicaReadiness,
 } from '#engine/facade/readiness.ts';
+import { RoamingCuts } from '#engine/facade/roaming.ts';
 import { JournalReconciler } from '#engine/facade/worker.ts';
 import { issueToken, lookupToken } from '#engine/tenant/auth.ts';
 import { upsertDevice } from '#engine/tenant/devices.ts';
@@ -37,6 +42,176 @@ Deno.test('roaming peer negotiates a separate record family over an authenticate
 });
 
 const cutOfRecord = ({ sequence, hash }: LinkRecord) => ({ sequence, hash });
+
+Deno.test('device selection is required only for v3 intake', async function deviceSelectionPolicy() {
+  const binding = { source: 'home', incarnation: 'pairing' };
+  const v3 = { ...binding, stream: roamingStream('@alice:logical.test', 1, 3) };
+  const unavailable = await assertRejects(
+    () => requireRoamingDeviceSelection(v3, () => undefined),
+    LinkError,
+  );
+  assertEquals([unavailable.code, unavailable.status], [
+    'LINK_ROAMING_NOT_SELECTED',
+    503,
+  ]);
+  await requireRoamingDeviceSelection(v3, () => true);
+  await requireRoamingDeviceSelection(
+    { ...binding, stream: roamingStream('@alice:logical.test', 1, 2) },
+    function unexpectedSelectionCheck() {
+      throw new Error('v2 intake must not consult device selection');
+    },
+  );
+});
+
+for (const sender of ['home', 'facade'] as const) {
+  Deno.test(`v3 reader support does not admit an unselected receiver: ${sender}`, async function checkDeviceSelection() {
+    await withPair(async function deviceSelectionFixture(f) {
+      await f.selectAccount();
+      const homeSelected = new Set(sender === 'home' ? ['alice'] : []);
+      const edgeSelected = new Set(sender === 'facade' ? ['alice'] : []);
+      const home = new RoamingCuts(f.home, f.tenant, f.hp, undefined, {
+        pairing: f.pairing,
+        selected: homeSelected,
+        devices: true,
+      });
+      const edge = new RoamingCuts(
+        f.facade,
+        await f.facadeTenant(),
+        f.fp,
+        f.node,
+        { pairing: f.pairing, selected: edgeSelected, devices: true },
+      );
+      const name = roamingStream(`@alice:${server}`, f.revision, 3);
+      f.selectDeviceReceiver(function edgeReady(stream) {
+        return edge.deviceSelection(f.pairing, f.revision, stream);
+      });
+      const outgoing = sender === 'home' ? f.hj : f.fj;
+      const source = sender === 'home' ? home : edge;
+      const peer = sender === 'home' ? nodeId : 'home';
+      const receiver = sender === 'home' ? f.fj : f.hj;
+      const binding = {
+        source: sender === 'home' ? 'home' : nodeId,
+        incarnation: sender === 'home' ? f.pairing : f.node.incarnation,
+        stream: name,
+      };
+      await source.pin(f.pairing, 'alice');
+      await source.publish(f.pairing);
+      const [record] = (await outgoing.page(peer, 'out', binding, 0, limits))
+        .records;
+      assert(record);
+      const ordinary = await f.hj.append(nodeId, {
+        source: 'home',
+        incarnation: f.pairing,
+        stream: 'selection-control',
+        type: 'control',
+        version: 1,
+        operationId: 'selection-control',
+        payload: {},
+      });
+      const failures: unknown[] = [];
+      const options = {
+        journal: f.hj,
+        client: f.client,
+        limits,
+        apply: (stream: Stream) => home.apply(f.hj, stream, f.pairing),
+        verifyRoaming: (records: readonly LinkRecord[]) =>
+          home.verify(f.pairing, records),
+        roamingDeviceSelection: function homeReady(stream: Stream) {
+          return home.deviceSelection(f.pairing, f.revision, stream);
+        },
+        failed: (error: unknown) => failures.push(error),
+      };
+      const worker = new JournalReconciler(options);
+      assertEquals((await worker.reconcile()).roamingDevices, true);
+      await worker.drain();
+      assertEquals(
+        (await f.fj.heads('home', 'in', ordinary)).received,
+        cutOfRecord(ordinary),
+      );
+      assertEquals(
+        (await receiver.heads(binding.source, 'in', binding)).received,
+        EMPTY_CUT,
+      );
+      assertEquals(
+        failures.map((failure) => {
+          assert(failure instanceof LinkError);
+          return [failure.status, failure.code];
+        }),
+        [[503, 'LINK_ROAMING_NOT_SELECTED']],
+      );
+      failures.length = 0;
+      homeSelected.add('alice');
+      edgeSelected.add('alice');
+      await worker.reconcile();
+      await worker.drain();
+      if (sender === 'home') {
+        assert(await edge.apply(f.fj, binding, f.pairing));
+        await worker.reconcile();
+        await worker.drain();
+      }
+      assertEquals(failures, []);
+      assertEquals(
+        (await receiver.heads(binding.source, 'in', binding)).applied,
+        cutOfRecord(record),
+      );
+      assertEquals(
+        (await outgoing.acknowledged(peer, binding)).applied,
+        cutOfRecord(record),
+      );
+    });
+  });
+}
+
+Deno.test('a withdrawn v1 account retains its prefix without blocking an unrelated v2 cut', async function withdrawnAccountPublication() {
+  await withPair(async (f) => {
+    await f.selectAccount();
+    await exportAccountAuth(f.home, f.tenant, f.hp, f.pairing, 'bob', false);
+    const cuts = new RoamingCuts(f.home, f.tenant, f.hp, undefined, {
+      pairing: f.pairing,
+      selected: new Set(['bob']),
+    });
+    assertEquals(await cuts.pin(f.pairing, 'alice'), 1);
+    await upsertDevice(f.tenant, 'alice', 'first', 'First');
+    assertEquals(await cuts.pin(f.pairing, 'alice'), 2);
+    assertEquals(await cuts.pin(f.pairing, 'bob'), 1);
+    const home = await f.home.server();
+    const scope = `auth:@alice:${server}`;
+    const [selection] = await home.query(
+      'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+      [nodeId, f.pairing, scope],
+    );
+    assert(selection);
+    await home.execute(
+      'DELETE FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+      [nodeId, f.pairing, scope],
+    );
+    async function page(localpart: string, version: number) {
+      const stream = {
+        source: 'home',
+        incarnation: f.pairing,
+        stream: roamingStream(`@${localpart}:${server}`, f.revision, version),
+      };
+      return (await f.hj.page(nodeId, 'out', stream, 0, limits)).records;
+    }
+    await cuts.publish(f.pairing);
+    assertEquals((await page('bob', 2)).map((record) => record.sequence), [
+      1,
+    ]);
+    assertEquals(await page('alice', 1), []);
+
+    await home.execute(
+      'INSERT INTO facade_exports(peer,incarnation,scope,source_cut) VALUES(?,?,?,?)',
+      [nodeId, f.pairing, scope, selection.source_cut],
+    );
+    await cuts.publish(f.pairing);
+    const restored = await page('alice', 1);
+    assertEquals(restored.map((record) => record.sequence), [1, 2]);
+    assertEquals(restored[1].previous, restored[0].hash);
+    assertEquals((await page('bob', 2)).map((record) => record.sequence), [
+      1,
+    ]);
+  });
+});
 
 Deno.test('inbox review: worker retains v5 facts for a v4 facade and still sends negotiated work', async () => {
   await withPair(async (f) => {

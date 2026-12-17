@@ -14,212 +14,9 @@ import {
   setConfigForTests,
 } from '#engine/config.ts';
 
-const FULL = `[backup]
-encrypt = false
-passphrasefile = ""
-
-[matrixrtc]
-livekitserviceurl = ""
-
-[directory]
-allowanonymous = false
-
-[delayedevents]
-maxdelayms = 0
-maxperuser = 100
-
-[peeking]
-maxevents = 50
-maxtimeoutms = 30000
-
-[openid]
-tokenseconds = 3600
-
-[uia]
-sessionseconds = 172800
-maxsessions = 10000
-
-[slidingsync]
-connectionseconds = 604800
-maxconnections = 10000
-maxconnectionsperdevice = 16
-maxsnapshotbytes = 8388608
-maxtimeoutms = 30000
-
-[hierarchy]
-pagesize = 50
-maxpagesize = 100
-maxdepth = 0
-sessionseconds = 300
-maxsessions = 1000
-maxsessionsperuser = 100
-maxrooms = 10000
-
-[server]
-name = "localhost"
-role = "home"
-port = 8008
-shutdowngraceseconds = 10
-maxrequestbytes = 13107200
-admincontact = ""
-
-[push]
-readretentiondays = 30
-deliverygiveuphours = 24
-blocklist = []
-allowlist = []
-cacerts = []
-
-[admin]
-socket = ""
-users = []
-
-[facade]
-acme = "off"
-phase = "f1"
-nodes = []
-url = ""
-nodeid = ""
-pairfile = ""
-linkport = 8449
-linkcert = ""
-linkkey = ""
-linkcacerts = []
-homecidrs = []
-notify = "websocket"
-pollseconds = 5
-reconnectmaxseconds = 10
-outbound = "direct"
-replicaterooms = "local"
-storagebudgetbytes = -1
-mailboxmaxbytes = 0
-mailboxmaxagedays = 0
-maxofflinedays = 0
-replicatecredentials = true
-allowstaleauth = true
-allowlocalrestorekeysquery = true
-authmaxstalehours = 0
-batchmaxbytes = 12500000
-batchmaxitems = 1000
-
-[wellknown]
-client = ""
-clientextra = "{}"
-clientmaxage = 3600
-identity = ""
-[wellknown.support]
-page = ""
-[wellknown.support.admin]
-mxids = []
-emails = []
-[wellknown.support.security]
-mxids = []
-emails = []
-
-[turn]
-uris = []
-secret = ""
-username = ""
-password = ""
-ttl = 3600
-
-[media]
-root = "./.media"
-maxbytes = 52428800
-timeoutms = 30000
-maxfetches = 4
-maxredirects = 5
-maxpixels = 32000000
-maxdimension = 10000
-thumbnailms = 5000
-thumbnailworkers = 2
-maxvariants = 32
-cleanupseconds = 3600
-blocklist = []
-allowlist = []
-[media.cache]
-maxbytes = 0
-[media.cache.remote]
-maxagedays = 0
-unopenedday = 0
-maxbytes = 0
-[media.cache.thumbnail]
-maxagedays = 0
-unopenedday = 0
-maxbytes = 0
-
-[e2ee]
-maxrequestbytes = 1048576
-maxkeybytes = 65536
-maxkeys = 1000
-maxonetimekeys = 10000
-maxinboxmessages = 10000
-maxdestinationmessages = 1000
-maxbackupsessions = 100000
-maxbackupversions = 100
-maxbackupbytes = 67108864
-
-[encryption]
-allowunencryptedcreation = false
-allowunencryptedjoining = true
-allowunencryptedmessages = false
-allowunencryptedreactions = true
-
-[preview]
-enabled = false
-maxbytes = 10485760
-blocklist = []
-allowlist = []
-
-[egress]
-blocklist = []
-allowlist = []
-
-[federation]
-enabled = true
-port = 8448
-cert = "config/federation.crt"
-key = "config/federation.key"
-cacerts = []
-keyvalidityhours = 168
-keychange = "warn"
-mode = "open"
-serveserverwellknown = false
-wellknown = ""
-wellknownmaxage = 86400
-connectms = 5000
-timeoutms = 30000
-maxbytes = 1048576
-wellknownhours = 24
-wellknownmaxhours = 48
-wellknownerrorhours = 1
-keyfailminutes = 5
-witnesses = 3
-pendingmax = 10000
-pendingdays = 30
-lookups = "known"
-publicrooms = false
-discoveryservers = 3
-missingwaitms = 750
-missinglimit = 10
-missingbudgetms = 8000
-missingmax = 20
-backfillbatch = 50
-backfillmax = 100
-bulkmaxbytes = 67108864
-backoffstartmillihours = 125
-backoffmaxmillihours = 256000
-refusedmillihours = 256000
-ungroundedmillihours = 256000
-txnhours = 24
-
-[store]
-dir = "./.store"
-library = "./.native/libturso_ffi.so"
-checkpointlogbytes = 4120000
-maxopenfiles = 256
-idleseconds = 300
-`;
+const FULL = await Deno.readTextFile(
+  new URL('../defaults/communico.toml', import.meta.url),
+);
 
 async function writeTree(
   files: Record<string, string>,
@@ -623,9 +420,10 @@ Deno.test('[preview] enabled bool strictness; blocklist list; malformed CIDR', a
   const empty = loadConfig({
     defaultsPath,
     configPath: null,
-    env: {},
+    env: { COMMUNICO_PREVIEW_BLOCKLIST: '' },
   });
   assertEquals(empty.config.preview.blocklist, []);
+  assertEquals(empty.sources['preview.blocklist'], 'env');
   assertEquals(empty.config.preview.allowlist, []);
   assertEquals(empty.config.preview.enabled, false);
   assertEquals(empty.config.preview.maxbytes, 10485760);
@@ -656,7 +454,7 @@ Deno.test('[federation] 33 leaves, env names, enum/cap validation', async () => 
   assertEquals(f.witnesses, 3);
   assertEquals(f.pendingmax, 10000);
   assertEquals(f.pendingdays, 30);
-  assertEquals(f.lookups, 'known');
+  assertEquals(f.lookups, 'all');
   assertEquals(f.missingwaitms, 750);
   assertEquals(f.missinglimit, 10);
   assertEquals(f.missingbudgetms, 8000);
@@ -1019,7 +817,7 @@ Deno.test('public directory settings use complete defaults and strict leaf-wise 
   }
 });
 
-Deno.test('156 leaves total across the sections (the surface tripwire)', async () => {
+Deno.test('158 leaves total across the sections (the surface tripwire)', async () => {
   const dir = await writeTree({ 'defaults/communico.toml': FULL });
   const loaded = loadConfig({
     defaultsPath: `${dir}/defaults/communico.toml`,
@@ -1041,6 +839,7 @@ Deno.test('156 leaves total across the sections (the surface tripwire)', async (
     ['server', 6],
     ['admin', 2],
     ['backup', 2],
+    ['lanhttps', 2],
     ['facade', 26],
     ['wellknown', 9],
     ['turn', 5],
@@ -1063,7 +862,7 @@ Deno.test('156 leaves total across the sections (the surface tripwire)', async (
   ]);
   assertEquals(
     counts.reduce((total, [, n]) => total + n, 0),
-    156,
+    158,
     'the whole config surface includes discovery, TURN, HTTP administrators, backup and facade role',
   );
 });

@@ -3,6 +3,7 @@ import type { Tenant } from '#engine/tenant/index.ts';
 import type { ConflictSelector } from '#engine/tenant/conflicts.ts';
 import { config, loadedConfig } from '#engine/config.ts';
 import { bindReplacementArchive } from '#engine/backup/home-archive.ts';
+import { distinctLanLink } from '#engine/tls/lan-policy.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import {
   certificatePin,
@@ -54,6 +55,17 @@ function conflictSelector(body: Body): ConflictSelector {
       );
   }
 }
+
+function requireDistinctLanLink(url: string) {
+  const { lanhttps, server } = config();
+  if (lanhttps.bind && !distinctLanLink(url, server.name)) {
+    throw new AdminError(
+      'BAD_REQUEST',
+      'LAN HTTPS requires a distinct facade link hostname',
+    );
+  }
+}
+
 export function facadeOperations(
   deps: Dependencies,
 ): Record<string, Operation> {
@@ -139,10 +151,12 @@ export function facadeOperations(
   if (deps.role === 'home') {
     operations['/v1/facade/pair'] = async (body) => {
       const bundlefile = text(body, 'bundlefile');
+      const url = text(body, 'url');
+      requireDistinctLanLink(url);
       const pairings = await deps.pairings();
       const bundle = await pairings.create({
         node: text(body, 'node'),
-        url: text(body, 'url'),
+        url,
         facadePin: text(body, 'facadePin'),
         expires: integer(body.expires, 1),
         required: [...LINK_CAPABILITIES],
@@ -251,6 +265,7 @@ async function replaceFacade(
       'replace the enrolled facade in its configured F2 node slot',
     );
   }
+  requireDistinctLanLink(url);
   await pairings.revokeForRestore(retired);
   const bundle = await pairings.create({
     node,

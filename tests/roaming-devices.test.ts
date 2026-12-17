@@ -11,13 +11,17 @@ import {
 import { deleteDevices, updateDeviceName } from '#engine/tenant/devices.ts';
 import { hashToken } from '#engine/tenant/auth.ts';
 import { validateUpload } from '#engine/tenant/e2ee.ts';
-import { publicDeviceKeys } from '#engine/tenant/device-operations.ts';
+import {
+  ownedDeviceGeneration,
+  publicDeviceKeys,
+} from '#engine/tenant/device-operations.ts';
 import {
   AccountSnapshots,
   exportSessionAuthority,
 } from '#engine/facade/accounts.ts';
 import { OwnerControls } from '#engine/facade/ownership.ts';
 import { readRoomRetirement } from '#engine/tenant/roaming-access.ts';
+import type { DeviceCut } from '#engine/tenant/roaming-devices.ts';
 import { roomRetirementReason } from '#engine/tenant/roaming-room-admission.ts';
 import {
   other,
@@ -28,7 +32,11 @@ import {
 import { createRoom } from '#engine/room/create.ts';
 import { finalizeBuilt } from '#engine/room/build.ts';
 import { openRoom } from '#engine/room/index.ts';
-import { exportRoomReplica, RoomReplicas } from '#engine/facade/replication.ts';
+import {
+  exportRoomReplica,
+  RoomReplicas,
+  verifyReverseRoomAdmissions,
+} from '#engine/facade/replication.ts';
 import {
   exportReplicaRoom,
   importReplicaRoom,
@@ -75,6 +83,23 @@ async function login(f: RoamingHttp, side: typeof sides[number], id: string) {
   assert(typeof result.body.access_token === 'string');
   return result.body.access_token;
 }
+
+Deno.test('public device generation requires the local node and incarnation', function publicDeviceGeneration() {
+  const identity = { node: 'home', incarnation: 'current' };
+  assertEquals(ownedDeviceGeneration({ ...identity }, identity, 42), 42);
+  assertEquals(
+    ownedDeviceGeneration({ ...identity, node: nodeId }, identity, 42),
+    undefined,
+  );
+  assertEquals(
+    ownedDeviceGeneration(
+      { ...identity, incarnation: 'previous' },
+      identity,
+      42,
+    ),
+    undefined,
+  );
+});
 
 Deno.test('roaming v3 stages wake only the changed stream once', async function scopedRoamingWake() {
   await withRoamingHttp(async function testScopedRoamingWake(f) {
@@ -334,6 +359,64 @@ async function sharedRoom(f: RoamingHttp) {
   };
 }
 
+Deno.test('a proof-required event cannot advance its reverse room export', async function reverseRoomAdmissionRequired() {
+  setRoomHooks({ project, register: registerRoom, enroll: () => {} });
+  await withRoamingHttp(async (f) => {
+    const room = await sharedRoom(f);
+    const { edge, pair } = f;
+    const grant = await pair.fp.active();
+    const db = await edge.store.tenant(room.self);
+    const prior = await exportRoomReplica(
+      edge.store,
+      room.edge,
+      room.self,
+      'home',
+      pair.pairing,
+    );
+    assert(prior);
+    const cut = (await pair.fj.heads('home', 'out', prior)).received;
+    const event = await sendLocal(room.edge, {
+      type: 'm.room.message',
+      sender: room.user,
+      content: { msgtype: 'm.text', body: 'missing durable admission' },
+    }, edge.tenant.signer());
+    const manifest = await exportReplicaRoom(room.edge, room.self);
+    assert(manifest.events.some((pdu) => pdu.event_id === event.eventId));
+
+    for (
+      const operation of [
+        () =>
+          db.tx((conn) => verifyReverseRoomAdmissions(conn, grant, manifest)),
+        () =>
+          exportRoomReplica(
+            edge.store,
+            room.edge,
+            room.self,
+            'home',
+            pair.pairing,
+          ),
+      ]
+    ) {
+      const error = await assertRejects(
+        operation,
+        LinkError,
+        'room admission evidence missing',
+      );
+      assertEquals([error.status, error.code], [503, 'LINK_UNAVAILABLE']);
+    }
+    assertEquals((await pair.fj.heads('home', 'out', prior)).received, cut);
+    assertEquals(
+      await (await edge.store.server()).query(
+        'SELECT source_cut FROM facade_exports WHERE peer=? AND incarnation=? AND scope=?',
+        ['home', pair.pairing, prior.stream],
+      ),
+      [{
+        source_cut: (prior.payload as { manifest: ReplicaRoom }).manifest.cut,
+      }],
+    );
+  }, true);
+});
+
 for (const source of sides) {
   Deno.test(`roaming receipt-only cuts from ${source} do not publish authority`, async function receiptOnlyAuthority() {
     setRoomHooks({ project, register: registerRoom, enroll: () => {} });
@@ -401,6 +484,100 @@ for (const source of sides) {
     }, true);
   });
 }
+
+Deno.test('v3 receipt suffix carries each status once and deduplicates later retries', async function receiptSuffix() {
+  setRoomHooks({ project, register: registerRoom, enroll: () => {} });
+  await withRoamingHttp(async function exchangeReceipts(f) {
+    const id = 'RECEIPT_SUFFIX';
+    await login(f, 'home', id);
+    await f.transfer('edge');
+    await f.transfer('home');
+    const room = await sharedRoom(f);
+    const endpoint = {
+      kind: 'send',
+      roomId: room.roomId,
+      eventType: 'm.room.message',
+    } as const;
+    const content = { msgtype: 'm.text', body: 'prepared then accepted' };
+    const payload = transactionPayload(content);
+    const device = await deviceIdentity(f.edge.tenant, 'alice', id);
+    const remote = await deviceIdentity(f.home.tenant, 'alice', id);
+    const submission = transactionSubmission(
+      f.edge.tenant,
+      device,
+      endpoint,
+      'receipt-suffix',
+      payload,
+    )!;
+    const journal = f.pair.fj;
+    const stream = f.streams.edge;
+    let through =
+      (await journal.heads('home', 'out', stream)).received.sequence;
+    async function sentReceipts() {
+      await f.transfer('edge');
+      const page = await journal.page('home', 'out', stream, through, limits);
+      through = page.head.sequence;
+      return page.records.flatMap((record) =>
+        (record.payload as {
+          body: { state: { deviceCut: DeviceCut } };
+        }).body.state.deviceCut.receipts
+      );
+    }
+    function portableReceipt() {
+      return f.home.tenant.tx(async (tx) =>
+        await tx.txns.portable(
+          remote,
+          endpoint,
+          'receipt-suffix',
+          payload,
+          true,
+        )
+      );
+    }
+    const sent = await acceptLocal(
+      room.edge,
+      { type: endpoint.eventType, sender: room.user, content },
+      f.edge.tenant.signer(),
+      {
+        ...submission,
+        async prepare(...args) {
+          const prepared = await submission.prepare(...args);
+          assertEquals(
+            (await sentReceipts()).map(({ txnId, status }) => [txnId, status]),
+            [['receipt-suffix', 'prepared']],
+          );
+          const held = await assertRejects(portableReceipt, MatrixError);
+          assertEquals([held.status, held.errcode], [503, 'M_UNAVAILABLE']);
+          return prepared;
+        },
+      },
+    );
+    assertEquals(sent.standing, 'accepted');
+    assertEquals(
+      (await sentReceipts()).map(({ txnId, status, eventId }) => [
+        txnId,
+        status,
+        eventId,
+      ]),
+      [['receipt-suffix', 'accepted', sent.eventId]],
+    );
+    assertEquals(await portableReceipt(), sent.eventId);
+    const db = await f.edge.store.tenant(f.edge.tenant.serverName);
+    // The v64 migration initially marks previously signed receipts pending.
+    await db.execute(
+      'UPDATE roaming_client_receipts SET capture_pending=1 WHERE txn_id=?',
+      ['receipt-suffix'],
+    );
+    assertEquals(await f.cuts.edge.pin(f.pair.pairing, 'alice'), through);
+    assertEquals(await sentReceipts(), []);
+    await updateDeviceName(f.edge.tenant, 'alice', id, 'unrelated device edit');
+    const beforeEdit = through;
+    assertEquals(await sentReceipts(), []);
+    assertEquals(through, beforeEdit + 1);
+    assertEquals(await f.cuts.edge.pin(f.pair.pairing, 'alice'), through);
+    assertEquals(await portableReceipt(), sent.eventId);
+  }, true);
+});
 
 Deno.test('quarantined opening receipt names only retained evidence from the record', function quarantinedOpeningEvidence() {
   assertEquals(
@@ -1550,6 +1727,7 @@ for (const creator of sides) {
           .tx((conn) => publicDeviceKeys(conn, 'alice'));
         assert(keys !== null);
         assertEquals(keys.map((row) => JSON.parse(row.key_json)), [key]);
+        assertEquals(keys[0].generation !== undefined, side === creator);
       }
 
       await f.disconnect();

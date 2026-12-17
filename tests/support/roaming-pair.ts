@@ -18,6 +18,7 @@ import {
   EMPTY_CUT,
   LINK_CAPABILITIES,
   LINK_SUPPORTED,
+  type Stream,
 } from '#engine/facade/protocol.ts';
 import { RoamingCuts } from '#engine/facade/roaming.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
@@ -102,15 +103,25 @@ export async function pair(
     );
   let fj = await facadeJournal();
   const hj = new Journal(await home.server(), LINK_SUPPORTED);
-  const handler = () =>
-    (skew === 'legacy-facade' ? legacyLink : linkHandler)({
+  let deviceReceiver: ((stream: Stream) => boolean) | undefined;
+  const handler = () => {
+    const options = {
       server,
       node: nodeId,
       incarnation: node.incarnation,
       journal: fj,
       limits,
       pairings: () => Promise.resolve(fp),
-    });
+      roamingDeviceSelection: function deviceSelection(
+        _pairing: string,
+        _revision: number,
+        stream: Stream,
+      ) {
+        return deviceReceiver?.(stream) ?? false;
+      },
+    };
+    return (skew === 'legacy-facade' ? legacyLink : linkHandler)(options);
+  };
   let handle = handler();
   const listen = (port: number) =>
     startLinkTransport({
@@ -157,6 +168,9 @@ export async function pair(
       },
       pairing: bundle.id,
       revision: (await fp.active()).body.revision,
+      selectDeviceReceiver(receiver: (stream: Stream) => boolean) {
+        deviceReceiver = receiver;
+      },
       get facade() {
         return facade;
       },

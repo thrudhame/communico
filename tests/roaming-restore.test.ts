@@ -45,7 +45,11 @@ import { openTenant } from '#engine/tenant/index.ts';
 import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { hashPassword, loginUser } from '#engine/tenant/users.ts';
 import { fixture } from './support/facade-device-link-fixture.ts';
-import { listen, password } from './support/roaming-http.ts';
+import {
+  bindDisconnectedRoaming,
+  listen,
+  password,
+} from './support/roaming-http.ts';
 import { limits, nodeId, server } from './support/roaming-pair.ts';
 
 const alice = '@alice:' + server;
@@ -167,14 +171,17 @@ Deno.test(
       await f.hj.receive(nodeId, [oldCut]);
       assert(await home.apply(f.hj, reverse, pairing));
       await home.publish(pairing);
-      const applied = await exactCut(f.hj, nodeId, forward);
-      await f.ej.receive('home', [applied]);
+      const bootstrap = await exactCut(f.hj, nodeId, forward);
+      await f.ej.receive('home', [bootstrap]);
       assert(await oldEdge.apply(f.ej, forward, pairing));
 
       const homeServer = await f.home.server();
       const homeTenant = await openTenant(f.home, server, {
         ingress: homeSessionIngress(homeServer, server),
       });
+      const oldEdgeTenant = await openTenant(f.edge, server);
+      bindDisconnectedRoaming(homeTenant, f.hj, home);
+      bindDisconnectedRoaming(oldEdgeTenant, f.ej, oldEdge);
       const homeHttp = await listen({
         store: f.home,
         server: homeServer,
@@ -184,7 +191,7 @@ Deno.test(
       const oldHttp = await listen({
         store: f.edge,
         server: await f.edge.server(),
-        tenant: f.et,
+        tenant: oldEdgeTenant,
       });
       listeners.push(oldHttp);
       for (const ingress of [oldHttp, homeHttp]) {
@@ -197,6 +204,12 @@ Deno.test(
         (await oldHttp.call('account/whoami', issued.accessToken)).status,
         200,
       );
+      // Authentication records first use. Apply that suffix before setting up
+      // the deliberately received-but-unapplied cut below.
+      await home.publish(pairing);
+      const applied = await exactCut(f.hj, nodeId, forward, bootstrap.sequence);
+      await f.ej.receive('home', [applied]);
+      assert(await oldEdge.apply(f.ej, forward, pairing));
       const edgeOnly = await loginUser(f.et, {
         localpart: 'alice',
         deviceId: 'EDGE-ARCHIVE-ONLY',
@@ -287,6 +300,11 @@ Deno.test(
       assert(completed.body.seal);
       assertEquals(await localRestoreReplacement(edgeDb), replacement.id);
       assertEquals(
+        (await homeHttp.call('account/whoami', issued.accessToken)).status,
+        200,
+        'link revocation must leave ordinary home sessions available',
+      );
+      assertEquals(
         (await homeHttp.call('account/whoami', retired.accessToken)).status,
         200,
         'the facade seal alone has not yet retired the key at home',
@@ -374,10 +392,18 @@ Deno.test(
         allowstaleauth: true,
         authmaxstalehours: 1,
       });
+      const edgeTenant = await openTenant(edge, server, {
+        ingress: facadeAuth,
+      });
+      const receiver = new RoamingCuts(edge, tenant, fp, node, {
+        ...scope,
+        pairing: replacement.id,
+      });
+      bindDisconnectedRoaming(edgeTenant, journal, receiver);
       const edgeHttp = await listen({
         store: edge,
         server: edgeDb,
-        tenant: await openTenant(edge, server, { ingress: facadeAuth }),
+        tenant: edgeTenant,
       });
       listeners.push(edgeHttp);
 
@@ -578,7 +604,6 @@ Deno.test(
             undefined,
             selected,
           );
-          const receiver = new RoamingCuts(edge, tenant, fp, node, selected);
           const binding = {
             source: 'home',
             incarnation: replacement.id,

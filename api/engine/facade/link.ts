@@ -22,8 +22,10 @@ import {
   negotiate,
   object,
   recordOf,
+  requireRoamingDeviceSelection,
   RETAINED_REPLAY_READERS,
   ROAMING_CAPABILITY,
+  ROAMING_DEVICES_CAPABILITY,
   roamingCapability,
   type Stream,
   streamOf,
@@ -231,7 +233,13 @@ export function linkHandler(options: {
   changed?(): Promise<void>;
   contacted?(): void;
   reconciled?(pairing: string): void;
-  roamingReconciled?(pairing: string): void;
+  roamingReconciled?(pairing: string, compatible: boolean): void;
+  roamingAcknowledged?(pairing: string, stream: Stream): void;
+  roamingDeviceSelection?(
+    pairing: string,
+    revision: number,
+    stream: Stream,
+  ): boolean | Promise<boolean>;
   received?(stream: Stream): void;
   retainedHeld?(stream: Stream): void;
   reconciling?(): (pairing: string, heads: unknown) => void;
@@ -339,6 +347,10 @@ export function linkHandler(options: {
       );
     }
     options.contacted?.();
+    // The authenticated journal RPC proves contact before any journal work.
+    if (route === 'hello' || route === 'records' || route === 'ack') {
+      options.reconciled?.(id);
+    }
     const response = (value: Record<string, unknown>) =>
       (route === TLS_EXCHANGE ? tlsResponse : Response.json)({
         protocol: LINK_VERSION,
@@ -575,10 +587,7 @@ export function linkHandler(options: {
       return Response.json(await read());
     }
     if (route === 'hello') {
-      options.reconciled?.(id);
-      if (roaming(1) || roaming(2) || roaming(3)) {
-        options.roamingReconciled?.(id);
-      }
+      options.roamingReconciled?.(id, [3, 4, 5, 6].every(roaming));
       await options.restoreReplay?.hello(binding, retainedReplay);
       const outgoing = await readableExports(
         id,
@@ -665,6 +674,7 @@ export function linkHandler(options: {
       if (settledRestore) {
         await options.restoreReplay?.changed();
       }
+      if (isRoamingStream(stream)) options.roamingAcknowledged?.(id, stream);
       return recordResponse(stream, { ack });
     }
     const stream = checkedStream(body.stream, 'home', id);
@@ -704,6 +714,20 @@ export function linkHandler(options: {
       options.limits,
       retainedReplay,
     );
+    if (
+      records.length && roamingCapability(stream) === ROAMING_DEVICES_CAPABILITY
+    ) {
+      const { received } = await journal.heads('home', 'in', stream);
+      if (records.some((record) => record.sequence > received.sequence)) {
+        await requireRoamingDeviceSelection(stream, function selectedDevices() {
+          return options.roamingDeviceSelection?.(
+            id,
+            grant.body.revision,
+            stream,
+          );
+        });
+      }
+    }
     const head = body.head === undefined ? undefined : cutOf(body.head);
     if (head) {
       if (records.some((record) => record.sequence > head.sequence)) {
@@ -718,7 +742,6 @@ export function linkHandler(options: {
         received = true;
       },
     });
-    options.reconciled?.(id);
     // Empty and replayed pages poll durable results without adding inbox work.
     if (received) {
       if (options.received) options.received(stream);
