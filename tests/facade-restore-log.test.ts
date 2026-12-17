@@ -151,6 +151,7 @@ import { reserveMedia, uploadMedia } from '#engine/media.ts';
 import { archivedMediaDependencies } from '#engine/room/restore-work.ts';
 import { MediaCache } from '#engine/media/cache.ts';
 import { openJournalClient } from '#engine/facade/client.ts';
+import { NoticeHub } from '#engine/facade/notices.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
 import { JournalReconciler } from '#engine/facade/worker.ts';
 import { facadeTls } from './support/facade-tls.ts';
@@ -3202,6 +3203,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
   const otherBundle = join(root, 'other-backup');
   const stores: Store[] = [];
   let transport: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
+  let replayWorker: ReturnType<typeof startRestoreReplay> | undefined;
   async function fixtureStore(config: LoadedConfig) {
     const store = await openStore(config.config.store, { schemas });
     stores.push(store);
@@ -4445,11 +4447,14 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     const freshMediaRoot = freshSettings.config.media.root;
     const freshCache = new MediaCache(restored, freshMediaRoot);
     const media: { exports?: FacadeMediaExports } = {};
-    const replay = startRestoreReplay(restored, {
+    const notices = new NoticeHub();
+    const replay = replayWorker = startRestoreReplay(restored, {
       store: freshSettings.config.store,
       directory: fresh.directory,
       requireScope: (scope, absent) => scopes.requireScope(scope, absent),
-      changed() {},
+      changed() {
+        notices.changed();
+      },
       blocked(entry, error) {
         replayErrors.push({ id: entry.id, resource: entry.resource, error });
       },
@@ -4466,6 +4471,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
         pairings: () => Promise.resolve(replacement),
         journal: sender,
         limits,
+        notices,
         restoreReplay: replay,
         mediaExports: () => media.exports,
       }),
@@ -5308,6 +5314,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       );
     };
     await client.hello();
+    await replay.changed();
     const checkRestoredMedia = async function checkRestoredMedia() {
       const homeMediaRoot = homeSettings.config.media.root;
       const mediaCopy = new HomeMediaCopies(tenant, homeMediaRoot);
@@ -5543,6 +5550,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
         completion,
       );
       await client.hello();
+      await replay.changed();
       await copyRetained();
       assertEquals(mediaFailures, [confirmationLost]);
       assertEquals(
@@ -5810,21 +5818,54 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
         throw error;
       },
     });
-    await reconciler.reconcile();
-    await reconciler.drain();
-    assertEquals(replayErrors, []);
+    const replayPass = async function replayPass() {
+      // This fixture has no running Home worker. Drain facade publication
+      // before asking the next Home pass to discover its outgoing heads.
+      await replay.changed();
+      await reconciler.reconcile();
+      await reconciler.drain();
+    };
+    const nextToDeviceEntries = async function nextToDeviceEntries() {
+      return nextReplayBatch(await restoredReplayEntries(restored), 'todevice')
+        .flat().map(({ id }) => id);
+    };
     const linkStream = {
       source: slot,
       incarnation: node.incarnation,
       stream: 'ingress:' + linkOrigin.name,
     };
-    assertEquals(
-      (await sender.heads('home', 'out', linkStream)).received.sequence,
-      2,
-      'the final source ACK must wake placement of the next same-origin entry',
-    );
-    await reconciler.reconcile();
-    await reconciler.drain();
+    const noticeAbort = new AbortController();
+    const updates = client.notices('sse', noticeAbort.signal);
+    const nextIngressNotice = async function nextIngressNotice() {
+      for await (const { heads } of updates) {
+        const head = heads.find(({ stream }) => stream === linkStream.stream);
+        if (head?.head.sequence === 2) return head.head;
+      }
+      throw new Error('restore notice stream closed');
+    };
+    try {
+      const initial = await watchdog(updates.next(), 'initial retained heads');
+      assert(!initial.done);
+      assertEquals(
+        initial.value.heads.find(({ stream }) => stream === linkStream.stream)
+          ?.head.sequence,
+        1,
+      );
+      await reconciler.reconcile();
+      await reconciler.drain();
+      assertEquals(
+        await watchdog(
+          nextIngressNotice(),
+          'final source ACK wakes the next retained ingress notice',
+        ),
+        (await sender.heads('home', 'out', linkStream)).received,
+      );
+    } finally {
+      noticeAbort.abort();
+      await updates.return(undefined).catch(() => {});
+    }
+    assertEquals(replayErrors, []);
+    await replayPass();
     assertEquals(
       delivered.filter((type) => type.startsWith('m.archive_link')),
       ['m.archive_link', 'm.archive_link_next'],
@@ -5923,8 +5964,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       },
     });
     try {
-      await reconciler.reconcile();
-      await reconciler.drain();
+      await replayPass();
       assertEquals(
         await clientRouteIds(homeTenant),
         [],
@@ -5936,8 +5976,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
         'before the inbox owner commits there is no final ACK',
       );
       loseInboxOwner = false;
-      await reconciler.reconcile();
-      await reconciler.drain();
+      await replayPass();
       const inboxAfterCommit = await homeTenant.query(
         "SELECT device_id,source_id FROM to_device_inbox WHERE json_extract(event_json,'$.content.ciphertext')=?",
         [originalMessage],
@@ -5967,13 +6006,21 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
         'lost ACK leaves the exact inbox result unresolved',
       );
       loseInboxFinal = false;
-      await reconciler.reconcile();
-      await reconciler.drain();
+      await replayPass();
       assertEquals(
         inboxAcks.at(-1),
         inboxAcks[0],
         'retry returns the same applied receipt',
       );
+      // A retained ACK releases the next member of that resource on a later
+      // publication pass. Drive those passes until no ready entries advance.
+      let pendingInbox = await nextToDeviceEntries();
+      while (pendingInbox.length > 0) {
+        await replayPass();
+        const next = await nextToDeviceEntries();
+        if (canonicalJson(next) === canonicalJson(pendingInbox)) break;
+        pendingInbox = next;
+      }
       assertEquals(
         await clientRouteIds(homeTenant),
         clientRoutes,
@@ -6164,8 +6211,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       }
       roomFailures.length = 0;
       setRoomHooks(serverRoomHooks);
-      await reconciler.reconcile();
-      await reconciler.drain();
+      await replayPass();
       assertEquals(
         roomFailures.some(({ error }) => error === projectionLost),
         false,
@@ -6199,8 +6245,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     for (const predecessor of roomEntries) {
       if (predecessor.locator.key[0] === attachment.eventId) break;
       if (predecessor.unit !== undefined) continue;
-      await reconciler.reconcile();
-      await reconciler.drain();
+      await replayPass();
       assertEquals(
         (await restoredReplayEntries(restored)).find(({ id }) =>
           id === predecessor.id
@@ -6228,8 +6273,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       1,
       'the settled media and genesis must release exact attachment placement',
     );
-    await reconciler.reconcile();
-    await reconciler.drain();
+    await replayPass();
     assertEquals(
       (await restoredReplayEntries(restored)).find(({ id }) =>
         RESTORE_OPERATION_PREFIX + id === attachmentOperation
@@ -6284,8 +6328,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     ) => entry.family === 'room' && entry.resource === knownRoomId);
     assert(knownEntries.length > 2);
     for (const _entry of knownEntries) {
-      await reconciler.reconcile();
-      await reconciler.drain();
+      await replayPass();
     }
     const knownResults = (await restoredReplayEntries(restored)).filter((
       { id },
@@ -6338,8 +6381,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       await describePayload(bundle, 'manifest.json'),
       archivedBeforeReplay,
     );
-    await reconciler.reconcile();
-    await reconciler.drain();
+    await replayPass();
     const inviteReceipts = await inviteReceiptRows();
     assertEquals(
       inviteReceipts.map(({ result_json }) => JSON.parse(String(result_json))),
@@ -6425,8 +6467,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     let completedDeviceFacts = await restoredReplayEntries(restored);
     for (const _entry of archivedDeviceEntries) {
       if (!nextReplayBatch(completedDeviceFacts, 'device').length) break;
-      await reconciler.reconcile();
-      await reconciler.drain();
+      await replayPass();
       completedDeviceFacts = await restoredReplayEntries(restored);
     }
     const overlayResults = completedDeviceFacts.filter(({ locator }) =>
@@ -6716,8 +6757,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     };
     await replay.changed();
     for (const expected of ['applied', 'refused']) {
-      await reconciler.reconcile();
-      await reconciler.drain();
+      await replayPass();
       assert(
         (await resultsFor(logoutStream)).some((result) =>
           result?.disposition === expected
@@ -6817,8 +6857,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       }),
       'ordinary domain operations retain the v1 signed bytes',
     );
-    await reconciler.reconcile();
-    await reconciler.drain();
+    await replayPass();
     const domainKey = JSON.stringify([
       'account-data',
       'domain',
@@ -6858,8 +6897,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     }
     assertEquals((await waitingReceipts())[0]?.disposition, 'waiting');
     loseDomainFinal = true;
-    await reconciler.reconcile();
-    await reconciler.drain();
+    await replayPass();
     assertEquals(finalAcks.length, 1);
     assertEquals((await waitingReceipts())[0]?.disposition, 'waiting');
     assertEquals(
@@ -6870,11 +6908,8 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
       [{ applied: 1 }],
     );
     loseDomainFinal = false;
-    await reconciler.reconcile();
-    await reconciler.drain();
-    await replay.changed();
-    await reconciler.reconcile();
-    await reconciler.drain();
+    await replayPass();
+    await replayPass();
     assertEquals(
       (await waitingReceipts()).map((result) => result?.disposition),
       ['applied', 'applied'],
@@ -6896,6 +6931,7 @@ async function boundArchiveReplay(swappedReceipt: boolean) {
     );
   } finally {
     await transport?.close();
+    await replayWorker?.close();
     await Promise.all(stores.map((store) => store.close()));
     await tls.close();
     await unlockFixtureArchiveRoots(root, ['home', 'fresh']);
@@ -9345,6 +9381,7 @@ async function assertReconnectedCustody(f: {
   store: Store;
   db: Awaited<ReturnType<Store['server']>>;
   journal: Journal;
+  replay: ReturnType<typeof startRestoreReplay>;
   limits: { maxItems: number; maxBytes: number };
   readers: typeof LINK_SUPPORTED;
   peers: Awaited<ReturnType<typeof restorePeerFixture>>;
@@ -9435,6 +9472,7 @@ async function assertReconnectedCustody(f: {
   assert(
     (await custodyCut(homeDB, pairing))?.destinations.includes(destination),
   );
+  await f.replay.changed();
   const retainedHead = (await client.hello()).outgoing.find(
     function retainedDestination(stream) {
       return stream.stream === retained.stream;
@@ -9608,6 +9646,7 @@ async function assertLateLocalCustody(
       status: 403,
     });
   let link: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
+  let replayWorker: ReturnType<typeof startRestoreReplay> | undefined;
   try {
     const tenant = await openTenant(home, target.config.server.name);
     const hp = new Pairings(
@@ -9625,7 +9664,7 @@ async function assertLateLocalCustody(
     const readers = [...LINK_SUPPORTED, ...RETAINED_REPLAY_READERS];
     const journal = new Journal(runtime.server, readers);
     const limits = { maxItems: 10, maxBytes: 1024 * 1024 };
-    const replay = startRestoreReplay(runtime.server, {
+    const replay = replayWorker = startRestoreReplay(runtime.server, {
       store: target.config.store,
       directory: runtime.store.directory,
       async requireScope() {},
@@ -9768,6 +9807,7 @@ async function assertLateLocalCustody(
         store: runtime.store,
         db: runtime.server,
         journal,
+        replay,
         limits,
         readers,
         peers,
@@ -9796,6 +9836,7 @@ async function assertLateLocalCustody(
   } finally {
     peers.custody.release.resolve();
     await link?.close();
+    await replayWorker?.close();
     await home.close();
   }
 }
@@ -10724,11 +10765,15 @@ async function exerciseArchiveIntake(
         await createBackup(restored, secondBundle, target);
         if (sealedArchive) {
           const binding = await fp.captureReplicaBinding();
+          let serverCopies = 0;
+          const publishedAfterCopies: number[] = [];
           const publisher = startRestoreReplay(server, {
             store: target.config.store,
             directory: restored.directory,
             async requireScope() {},
-            changed() {},
+            changed() {
+              publishedAfterCopies.push(serverCopies);
+            },
             blocked(entry, error) {
               if (entry.family === 'egress') throw error;
             },
@@ -10770,8 +10815,26 @@ async function exerciseArchiveIntake(
           assertEquals(local.length, 2);
           await publisher.hello(binding, false);
           await assertPublication(false);
-          await publisher.hello(binding, true);
+          const open = Deno.open;
+          Deno.open = function countServerCopies(path, options) {
+            if (
+              String(path).includes('/.replay-') &&
+              String(path).endsWith('/store/server/data.db')
+            ) serverCopies++;
+            return open(path, options);
+          };
+          try {
+            await publisher.hello(binding, true);
+          } finally {
+            Deno.open = open;
+            await publisher.close();
+          }
           await assertPublication(true);
+          assertEquals(
+            publishedAfterCopies.slice(0, 2),
+            [1, 1],
+            'the first two custody lanes must share one archive server copy',
+          );
         }
         assertEquals(
           (await readManifest(secondBundle)).archive,
