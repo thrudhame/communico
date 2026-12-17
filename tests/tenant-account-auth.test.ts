@@ -3,6 +3,7 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import {
+  accountAuthExportNeeded,
   accountAuthSupersedes,
   captureAccountAuth,
   installAccountAuth,
@@ -23,6 +24,40 @@ const binding = {
   ownerRevision: 1,
 };
 const permissive = { allowstaleauth: true, authmaxstalehours: 0 };
+
+Deno.test('account auth export is needed for a first cut, changed material or renewal', function accountAuthExportDecision() {
+  const old = { material_hash: 'current', captured_ms: 1000 };
+  const refreshMs = 100;
+  assertEquals(
+    accountAuthExportNeeded(undefined, 'current', 1, 1000, refreshMs),
+    true,
+  );
+  assertEquals(
+    accountAuthExportNeeded(old, 'current', 0, 1000, refreshMs),
+    true,
+  );
+  assertEquals(
+    accountAuthExportNeeded(old, 'changed', 1, 1000, refreshMs),
+    true,
+  );
+  assertEquals(
+    accountAuthExportNeeded(old, 'current', 1, 1099, refreshMs),
+    false,
+  );
+  assertEquals(
+    accountAuthExportNeeded(old, 'current', 1, 1100, refreshMs),
+    true,
+  );
+  assertEquals(
+    accountAuthExportNeeded(old, 'current', 1, 1101, refreshMs),
+    true,
+  );
+  assertEquals(
+    accountAuthExportNeeded(old, 'current', 1, 1101, Infinity),
+    false,
+  );
+  assertEquals(accountAuthExportNeeded(old, 'current', 1, 1000), true);
+});
 
 Deno.test('account auth migration upgrades actual tenant22 to the same schema as fresh23 without changing credentials', async () => {
   const dir = await Deno.makeTempDir({ prefix: 'auth-upgrade-' });

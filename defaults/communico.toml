@@ -40,6 +40,12 @@ encrypt = false
 # COMMUNICO_BACKUP_PASSPHRASEFILE
 passphrasefile = ""
 
+[lanhttps]
+# Explicit private IP on home; empty keeps the ordinary HTTP listener only.
+# COMMUNICO_LANHTTPS_BIND / PORT
+bind = ""
+port = 443
+
 [facade]
 # Managed TLS environment. Set the same mode on home and its single facade.
 # COMMUNICO_FACADE_ACME

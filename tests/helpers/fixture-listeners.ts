@@ -12,8 +12,8 @@ export async function fixtureLink(config: string, port: number) {
   await Deno.writeTextFile(
     config,
     text.replace(
-      /url="https:\/\/127\.0\.0\.1:\d+"/,
-      `url="https://127.0.0.1:${port}"`,
+      /url="https:\/\/(127\.0\.0\.1|localhost):\d+"/,
+      (_match, host) => `url="https://${host}:${port}"`,
     ),
   );
 }

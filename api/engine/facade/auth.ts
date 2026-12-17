@@ -31,6 +31,11 @@ import { noticeHeads } from './notices.ts';
 import { type Pairings, retiredFacadeIncarnations } from './pairing.ts';
 import { type Cut, LinkError } from './protocol.ts';
 
+/** One poll cadence for the next contact, one for reconciliation jitter. */
+export function pollDeliveryWindowMs(pollseconds: number): number {
+  return 2 * pollseconds * 1000;
+}
+
 export class AuthLinkHealth {
   private readonly delivery = new Map<string, {
     until: number;
@@ -68,12 +73,13 @@ export class AuthLinkHealth {
     return held;
   }
 
-  /** Poll has no disconnect event. Only a subscribed, remotely missing cut
-   * needs a one-shot notification at the existing freshness boundary. */
+  /** Poll has no disconnect event. A subscribed, remotely missing cut
+   * needs a one-shot notification when authenticated contact expires. */
   reconciled(pairing: string): void {
     if (this.settings.notify !== 'poll') return;
     const held = this.deliveryAt(pairing);
-    held.until = performance.now() + this.settings.pollseconds * 1000;
+    held.until = performance.now() +
+      pollDeliveryWindowMs(this.settings.pollseconds);
     this.armDeliveryExpiry(pairing);
   }
 
@@ -167,7 +173,7 @@ export class AuthLinkHealth {
       }
     }
     for (const [scope, next] of heads) {
-      if (!scope.startsWith('auth:')) continue;
+      if (!scope.startsWith('auth:') && !scope.startsWith('roaming:')) continue;
       const held = prior.get(scope)?.head;
       if (!held || next.sequence >= held.sequence) {
         prior.set(scope, { at: now, head: next });
@@ -186,6 +192,10 @@ export class AuthLinkHealth {
         }
       }
     }
+  }
+
+  roamingHead(pairing: string, stream: string): Cut | undefined {
+    return this.declarations.get(pairing)?.get(stream)?.head;
   }
 
   ready(

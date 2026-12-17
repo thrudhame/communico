@@ -18,6 +18,7 @@ import { parseCidr } from './preview/cidr.ts';
 import { validateNumbers } from './config-numbers.ts';
 import { splitServerName } from './federation/server-name.ts';
 import { profileOf } from './tls/wire.ts';
+import { lanHttpsProblems } from './tls/lan-policy.ts';
 
 export type { Config } from './config-schema.ts';
 export { envNameOf, leaves, SCHEMA } from './config-schema.ts';
@@ -331,6 +332,7 @@ export function loadConfig(opts: {
     }
   }
   const selected = built as Config;
+  problems.push(...lanHttpsProblems(selected));
   const mode = selected.facade?.acme;
   if (mode === 'production' || mode === 'staging') {
     try {

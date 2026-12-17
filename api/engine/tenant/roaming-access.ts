@@ -104,6 +104,7 @@ export type AccessPublication = {
   >;
 };
 export type PreparedRoamingAccess = {
+  accepts(conn: Conn, scope: Scope): Promise<boolean>;
   admitRoomEvent?(
     conn: Conn,
     author: RoomAuthor,
@@ -127,22 +128,22 @@ export type PreparedRoamingAccess = {
     device: DeviceIdentity,
     result: Omit<ClientReceipt, 'deviceId' | 'deviceIncarnation'>,
   ): Promise<void>;
-  reuseDevice(
+  reuseDevice?(
     conn: Conn,
     localpart: string,
     deviceId: string,
   ): Promise<string | null>;
-  stage(conn: Conn, localpart: string): Promise<AccessPublication | null>;
-  seal(
+  stage?(conn: Conn, localpart: string): Promise<AccessPublication | null>;
+  seal?(
     conn: Conn,
     localpart: string,
     digest: string,
   ): Promise<AccessPublication | null>;
-  reconcile(conn: Conn): Promise<readonly Stream[]>;
+  reconcile?(conn: Conn): Promise<readonly Stream[]>;
 };
 export type RoamingAccessAuthority = {
   inbox?: import('./roaming-inbox.ts').InboxAdmission;
-  prepare(): Promise<PreparedRoamingAccess>;
+  prepare(): Promise<PreparedRoamingAccess | undefined>;
   wake(streams: readonly Stream[]): void;
   requireTransactionCut?(device: DeviceIdentity): Promise<void>;
 };
@@ -209,9 +210,14 @@ export async function confirmRoamingAccess(
   conn: Conn,
   digest: string,
   requireWrite?: () => void,
+  admission?: PreparedRoamingAccess,
 ) {
+  if (!admission) return false;
   const imported = await roamingAccessByHash(conn, digest);
-  if (!imported || await marked(conn, imported, digest, 'use')) return false;
+  if (
+    !imported || await marked(conn, imported, digest, 'use') ||
+    !await admission.accepts(conn, imported)
+  ) return false;
   requireWrite?.();
   return await markRoamingAccess(conn, imported, digest, 'use') > 0;
 }
@@ -366,8 +372,7 @@ export async function applyRoamingAccess(
       sessions,
     },
     undefined,
-    [],
-    true,
+    { reuseLocalDevice: true },
   );
   for (const offer of state.devices) {
     const registered = await registryDevice(conn, localpart, offer.id);

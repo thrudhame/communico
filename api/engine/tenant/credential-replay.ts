@@ -198,7 +198,7 @@ export async function reconcileArchivedCredential(
     proof.localpart,
     { facts: [revocation], sessions: [] },
     erasureCuts,
-    [revocation.incarnation],
+    { retiredEdgeIncarnations: [revocation.incarnation] },
   );
   return { disposition: 'applied', receipt: { id: revocation.id } };
 }

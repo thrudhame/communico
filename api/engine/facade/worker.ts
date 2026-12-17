@@ -13,6 +13,7 @@ import {
   LinkError,
   type LinkRecord,
   type LiveActivity,
+  requireRoamingDeviceSelection,
   type Stream,
   streamKey as key,
 } from './protocol.ts';
@@ -34,6 +35,7 @@ type Options = {
   tenantDeferredResults?: Database;
   prepareRetainedExports?(): Promise<void>;
   verifyRoaming?(records: readonly LinkRecord[]): Promise<void>;
+  roamingDeviceSelection?(stream: Stream): boolean | Promise<boolean>;
   roamingReceived?(streams: readonly Stream[]): void;
   failed(error: unknown, stream?: Stream): void;
   acknowledged?(stream: Stream): void;
@@ -288,7 +290,8 @@ export class JournalReconciler {
   }
 
   private async pull(stream: Heads, hello: Hello, signal?: AbortSignal) {
-    const { client, journal, limits } = this.options;
+    const options = this.options;
+    const { client, journal, limits } = options;
     const peer = client.peer.node;
     let held = await journal.heads(peer, 'in', stream);
     const legacy = !hello.retainedReplay;
@@ -299,6 +302,11 @@ export class JournalReconciler {
       : held.received;
     advance(readable, stream.received);
     let target = stream.received;
+    if (held.received.sequence < target.sequence) {
+      await requireRoamingDeviceSelection(stream, function selectedDevices() {
+        return options.roamingDeviceSelection?.(stream);
+      });
+    }
     while (held.received.sequence < target.sequence) {
       signal?.throwIfAborted();
       const page = await client.pull(stream, held.received.sequence, signal);
@@ -423,10 +431,13 @@ export function startHomeLinkWorker(
     publishRoaming?(
       changed: (streams: readonly Stream[]) => void,
     ): Promise<boolean>;
+    observeHello?(hello: Hello): void;
+    observeHealth?(healthy: boolean): void;
     exchangeTls?(profile: TlsProfile, signal: AbortSignal): Promise<void>;
   },
 ): {
   wake(streams?: readonly Stream[]): void;
+  wakeRoaming(): void;
   close(): Promise<void>;
   linkReady(): boolean;
 } {
@@ -436,6 +447,11 @@ export function startHomeLinkWorker(
   let activityPending = false;
   let waiting: (() => void) | undefined;
   let ready = false;
+  function setReady(healthy: boolean) {
+    if (ready === healthy || (healthy && signal.aborted)) return;
+    ready = healthy;
+    options.observeHealth?.(healthy);
+  }
   function wake(streams?: readonly Stream[]) {
     if (streams?.length === 0) return;
     wakes.add(streams);
@@ -474,7 +490,7 @@ export function startHomeLinkWorker(
       ...(localRoaming ? { roamingReceived: localRoaming.wake } : {}),
     },
     wakeActivity,
-    (healthy) => ready = healthy,
+    setReady,
   );
   const periodic = setInterval(function periodicWake() {
     wake();
@@ -546,6 +562,7 @@ export function startHomeLinkWorker(
       if (!reconcile) continue;
       try {
         const hello = await reconciler.reconcile(signal, streams);
+        options.observeHello?.(hello);
         if (hello.roaming || hello.roamingAccess || hello.roamingDevices) {
           // Reconciliation may consume a wake after the current publication
           // scanned its sources. Latch that intent in the publication owner,
@@ -578,6 +595,7 @@ export function startHomeLinkWorker(
           }).finally(() => copying = undefined);
         }
       } catch (error) {
+        setReady(false);
         if (!signal.aborted) options.failed(error);
       }
     }
@@ -598,6 +616,8 @@ export function startHomeLinkWorker(
         }
       } catch (error) {
         if (!signal.aborted) options.failed(error);
+      } finally {
+        setReady(false);
       }
       if (!signal.aborted) {
         await delay(backoff, undefined, { signal }).catch(() => {});
@@ -608,11 +628,13 @@ export function startHomeLinkWorker(
   let closed: Promise<void> | undefined;
   return {
     wake,
+    wakeRoaming: requestRoamingPublication,
     linkReady: () => ready && !signal.aborted,
     close() {
       return closed ??= (async () => {
         clearInterval(periodic);
         controller.abort();
+        setReady(false);
         wake();
         await Promise.all([loop, notices]);
         await copying;

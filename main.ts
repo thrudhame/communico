@@ -12,6 +12,10 @@ import { ServerLifetime } from '#root/api/server-lifetime.ts';
 import { startFacade } from '#root/api/facade.ts';
 import { startHomeLinks } from '#engine/facade/home.ts';
 import { boundIngressReaders } from '#engine/backup/home-archive.ts';
+import {
+  observeHomeLanTls,
+  startHomeLanHttps,
+} from '#root/api/home-lan-https.ts';
 
 const lifetime = new ServerLifetime();
 let fatal = false;
@@ -114,6 +118,10 @@ if (config().server.role === 'facade') {
 } else {
   await Deno.mkdir(mediaRoot(), { recursive: true });
   const app = await openApp();
+  const matrix = await pathfinder({
+    roots: ['api/endpoints/matrix/'],
+    app: { sessionIngress: app },
+  });
   let links: Awaited<ReturnType<typeof startHomeLinks>>;
   try {
     links = await startHomeLinks(
@@ -131,13 +139,22 @@ if (config().server.role === 'facade') {
         }
         : undefined,
     );
+    const lan = startHomeLanHttps(links, matrix);
+    drainManaged = lan?.close;
     stopRuntime = async () => {
+      await lan?.close();
       await links.close();
       await closeApp();
     };
-    admin = await startAdmin(app, undefined, lifetime, links);
+    admin = await startAdmin(app, undefined, lifetime, {
+      ...links,
+      tlsStatus() {
+        return observeHomeLanTls(links, lan);
+      },
+    });
   } catch (error) {
-    await closeStore();
+    if (stopRuntime) await stopRuntime();
+    else await closeStore();
     throw error;
   }
 
@@ -162,11 +179,6 @@ if (config().server.role === 'facade') {
   } else {
     console.log('federation: disabled');
   }
-
-  const matrix = await pathfinder({
-    roots: ['api/endpoints/matrix/'],
-    app: { sessionIngress: app },
-  });
 
   servers.push(
     Deno.serve(

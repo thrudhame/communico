@@ -285,6 +285,19 @@ export function wasAppended(record: LinkRecord): boolean {
   return appendedRecords.has(record);
 }
 
+export async function readOutgoingRecord(
+  conn: Conn,
+  peer: string,
+  stream: Pick<Stream, 'source' | 'incarnation'>,
+  operationId: string,
+): Promise<LinkRecord | null> {
+  const [held] = await conn.query(
+    "SELECT p.record_json FROM facade_records r INDEXED BY facade_records_operation CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=? AND r.direction='out' AND r.source=? AND r.incarnation=? AND r.operation_id=?",
+    [peer, stream.source, stream.incarnation, operationId],
+  );
+  return held ? recordOf(JSON.parse(String(held.record_json))) : null;
+}
+
 export async function appendRecord(
   conn: Conn,
   peer: string,
@@ -296,12 +309,8 @@ export async function appendRecord(
   const type = text(input.type);
   const version = integer(input.version, 1);
   const payload = JSON.parse(canonicalJson(input.payload));
-  const held = await conn.query(
-    "SELECT p.record_json FROM facade_records r INDEXED BY facade_records_operation CROSS JOIN facade_record_payloads p ON p.id=r.id WHERE r.peer=? AND r.direction='out' AND r.source=? AND r.incarnation=? AND r.operation_id=?",
-    [peer, stream.source, stream.incarnation, operationId],
-  );
-  if (held.length) {
-    const record = recordOf(JSON.parse(String(held[0].record_json)));
+  const record = await readOutgoingRecord(conn, peer, stream, operationId);
+  if (record) {
     if (
       !sameStream(stream, record) || record.type !== type ||
       record.version !== version ||
@@ -321,15 +330,15 @@ export async function appendRecord(
     operationId,
     payload,
   };
-  const record = { ...next, hash: recordHash(next) };
+  const appended = { ...next, hash: recordHash(next) };
   await ensureStream(conn, peer, 'out', stream);
-  await insert(conn, peer, 'out', record, canonicalJson(record));
+  await insert(conn, peer, 'out', appended, canonicalJson(appended));
   await conn.execute(
     'UPDATE facade_streams SET received=?,received_hash=? WHERE peer=? AND direction=? AND source=? AND incarnation=? AND stream=?',
-    [record.sequence, record.hash, ...key(peer, 'out', stream)],
+    [appended.sequence, appended.hash, ...key(peer, 'out', stream)],
   );
-  appendedRecords.add(record);
-  return record;
+  appendedRecords.add(appended);
+  return appended;
 }
 
 class TenantRecordStage {

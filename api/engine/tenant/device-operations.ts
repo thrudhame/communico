@@ -18,6 +18,7 @@ import {
 import { type Json, object, validateUpload } from '#engine/tenant/e2ee.ts';
 import { appendImportedKeyNotice } from '#engine/tenant/changes.ts';
 import {
+  type AuthorityIdentity,
   registryDevice,
   tenantAuthority,
 } from '#engine/tenant/session-authority.ts';
@@ -264,8 +265,21 @@ export async function publicDeviceValues(
   );
 }
 
-/** Current execution rows contribute public metadata only while their exact
- * local incarnation is live. Reads never manufacture export operations. */
+/** A local row's generation is authoring authority only at its creation's
+ * owning node and incarnation. */
+export function ownedDeviceGeneration(
+  creation: Pick<AuthorityIdentity, 'node' | 'incarnation'>,
+  identity: Pick<AuthorityIdentity, 'node' | 'incarnation'>,
+  generation: number,
+): number | undefined {
+  return creation.node === identity.node &&
+      creation.incarnation === identity.incarnation
+    ? generation
+    : undefined;
+}
+
+/** Live execution rows contribute public metadata, including active roaming
+ * replicas. Reads never manufacture export operations. */
 async function localPublicDevices(conn: Conn, localpart: string) {
   const identity = await tenantAuthority(conn);
   if (!identity) return [];
@@ -273,7 +287,7 @@ async function localPublicDevices(conn: Conn, localpart: string) {
     device_id: string;
     display_name: string | null;
     key_json: string | null;
-    generation: number;
+    generation: number | undefined;
   }[] = [];
   for (
     const row of await conn.query(
@@ -303,18 +317,22 @@ async function localPublicDevices(conn: Conn, localpart: string) {
         row.incarnation,
       ],
     );
-    if (
-      !removed.length && creation?.id === row.incarnation &&
-      (row.roaming === 1 || (creation.node === identity.node &&
-        creation.incarnation === identity.incarnation))
-    ) {
+    if (removed.length || !creation || creation.id !== row.incarnation) {
+      continue;
+    }
+    const generation = ownedDeviceGeneration(
+      creation,
+      identity,
+      Number(row.generation),
+    );
+    if (row.roaming === 1 || generation !== undefined) {
       result.push({
         device_id: String(row.device_id),
         display_name: row.display_name === null
           ? null
           : String(row.display_name),
         key_json: row.key_json === null ? null : String(row.key_json),
-        generation: Number(row.generation),
+        generation,
       });
     }
   }
@@ -392,7 +410,7 @@ export async function publicDeviceKeys(conn: Conn, localpart: string) {
           ? null
           : String(row.display_name),
         key_json: String(row.key_json),
-        generation: Number(row.generation),
+        generation: row.generation,
       });
     }
   }

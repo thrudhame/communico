@@ -4,6 +4,8 @@ import { RoamingCuts } from '#engine/facade/roaming.ts';
 import { authorityPublication } from '#engine/facade/authority-publication.ts';
 import { Conn } from '#engine/store/db.ts';
 import { StoragePressureError } from '#engine/store/pressure.ts';
+import { acknowledgeOnRoomReset } from '#engine/client/sync-publication.ts';
+import { LinkError } from '#engine/facade/protocol.ts';
 import { deviceIdentity } from '#engine/tenant/txns.ts';
 import { inboxDevice, scopeKey } from '#engine/tenant/roaming-inbox.ts';
 import { roamingInboxRestoreInventory } from '#engine/tenant/restore-work.ts';
@@ -331,7 +333,91 @@ for (const mode of ['ordinary', 'sliding'] as const) {
       true,
     );
   });
+
+  Deno.test(`inbox review: ${mode} room reset survives a retired pairing`, async () => {
+    await withRoamingHttp(
+      async (f) => {
+        await bindPair(f);
+        const token = await loginDevice(f, 'home', 'PHONE');
+        await submit(f, 'home', 'unacknowledged');
+        await exchangeTargets(f);
+        const issued = mode === 'ordinary'
+          ? await syncInbox(f, 'edge', token)
+          : await slideInbox(f, 'edge', token);
+        assertEquals(markers(issued), ['unacknowledged']);
+        await f.holdInbox();
+        const inbox = f.home.tenant.roamingInbox;
+        assert(inbox);
+        const seen: string[] = [];
+        // Authentication precedes the reset's optional inbox grant. Retire
+        // between them to exercise the grant, not the authentication failure.
+        const retireBeforeInboxWindow: typeof inbox = Object.assign(
+          async function retireBeforeInboxWindow(
+            ...args: Parameters<typeof inbox>
+          ) {
+            await f.pair.hp.revoke(f.pair.pairing);
+            seen.push('retired');
+            return await inbox(...args);
+          },
+          inbox,
+        );
+        Object.defineProperty(f.home.tenant, 'roamingInbox', {
+          value: retireBeforeInboxWindow,
+        });
+        const receipt = lastReceipt(issued);
+        const reset = mode === 'ordinary'
+          ? await syncInbox(f, 'home', token, receipt)
+          : await slideInbox(f, 'home', token, {
+            pos: String(issued.body.pos),
+            since: receipt,
+          });
+        assertEquals(seen, ['retired']);
+        assertEquals(reset.status, 400, JSON.stringify(reset.body));
+        assertEquals(reset.body.errcode, 'M_UNKNOWN_POS');
+        for (const side of [f.home, f.edge]) {
+          const db = await side.store.tenant(side.tenant.serverName);
+          assertEquals(
+            await db.query('SELECT target FROM roaming_inbox_acks'),
+            [],
+          );
+        }
+      },
+      true,
+      undefined,
+      true,
+    );
+  });
 }
+
+Deno.test('inbox room reset propagates an identity mismatch for a non-retired grant', async () => {
+  await withRoamingHttp(
+    async (f) => {
+      await bindPair(f);
+      await loginDevice(f, 'home', 'PHONE');
+      const device = await deviceIdentity(f.home.tenant, 'alice', 'PHONE');
+      const { hp, pairing } = f.pair;
+      const binding = await hp.connection(pairing);
+      Object.defineProperty(hp, 'connection', {
+        value: function incompletePairing() {
+          return Promise.resolve({ ...binding, state: 'granting' });
+        },
+      });
+      const error = await assertRejects(
+        () =>
+          acknowledgeOnRoomReset(f.home, device, undefined, undefined, {
+            kind: 'ordinary',
+            token: 'unused-receipt',
+          }),
+        LinkError,
+        'inactive roaming grant',
+      );
+      assertEquals(error.code, 'LINK_IDENTITY_MISMATCH');
+    },
+    true,
+    undefined,
+    true,
+  );
+});
 
 Deno.test('inbox review: connected handovers leave no live request rows once issued receipts are returned', async () => {
   await withRoamingHttp(
@@ -516,6 +602,45 @@ Deno.test('roaming receipts acknowledge exact page members, not a connection, fo
         pos: String(next.body.pos),
       });
       assertEquals(markers(await syncInbox(f, 'home', login)), []);
+    },
+    true,
+    undefined,
+    true,
+  );
+});
+
+Deno.test('zero-limit roaming sliding sync publishes a position while the inbox is fenced', async () => {
+  await withRoamingHttp(
+    async (f) => {
+      await bindPair(f);
+      const token = await loginDevice(f, 'home', 'PHONE');
+      await submit(f, 'home', 'retained');
+      const issued = await slideInbox(f, 'home', token);
+      assertEquals(markers(issued), ['retained']);
+      await f.holdInbox();
+      const db = await f.home.store.tenant(f.home.tenant.serverName);
+      async function inboxState() {
+        return {
+          facts: await db.query(
+            'SELECT fact FROM roaming_inbox_facts ORDER BY pos',
+          ),
+          legacyAcks: await db.query('SELECT * FROM device_ack'),
+        };
+      }
+      const before = await inboxState();
+      f.fence();
+      const empty = await slideInbox(f, 'home', token, {
+        pos: String(issued.body.pos),
+        since: lastReceipt(issued),
+        limit: 0,
+      });
+      assertEquals(markers(empty), []);
+      assert(
+        typeof empty.body.pos === 'string' &&
+          empty.body.pos !== issued.body.pos,
+      );
+      assert(lastReceipt(empty) !== lastReceipt(issued));
+      assertEquals(await inboxState(), before);
     },
     true,
     undefined,

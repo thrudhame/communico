@@ -430,6 +430,14 @@ const FACADE_SERVICES = new Set([
   'egress',
 ]);
 
+export function corsPreflightMethod(request: Request): string | null {
+  if (request.method !== 'OPTIONS' || !request.headers.has('origin')) {
+    return null;
+  }
+  return request.headers.get('access-control-request-method')?.trim()
+    .toUpperCase() || null;
+}
+
 export function capabilities(role: string, phase = 'f1') {
   if (role !== 'home' && role !== 'facade') {
     throw new TypeError('unknown runtime role');
@@ -460,6 +468,8 @@ export function capabilities(role: string, phase = 'f1') {
       if (role === 'home') return null;
       const url = new URL(request.url);
       const path = url.pathname;
+      const preflight = corsPreflightMethod(request);
+      const method = preflight ?? request.method;
       const matching = (phase === 'f2'
         ? [
           ...F1_PUBLIC,
@@ -475,10 +485,12 @@ export function capabilities(role: string, phase = 'f1') {
         ]
         : F1_PUBLIC)
         .filter((rule) => rule.path.test(path));
-      const rule = matching.find((rule) => rule.method === request.method);
+      const rule = matching.find((rule) => rule.method === method);
+      // Preflight checks the route; the actual request still needs its query.
       if (
         !rule ||
-        (rule.requiredQuery && !url.searchParams.get(rule.requiredQuery))
+        (!preflight && rule.requiredQuery &&
+          !url.searchParams.get(rule.requiredQuery))
       ) {
         return Response.json({
           errcode: 'M_UNRECOGNIZED',

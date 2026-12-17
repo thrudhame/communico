@@ -2,9 +2,14 @@ import { assert } from '@std/assert';
 import { pathfinder } from '@pathfinder/pathfinder';
 import type { SessionIngress } from '#engine/client/session-ingress.ts';
 import { AuthLinkHealth, FacadeAuth } from '#engine/facade/auth.ts';
+import type { Journal } from '#engine/facade/journal.ts';
 import { RoamingCuts } from '#engine/facade/roaming.ts';
 import { ReplicaReadiness } from '#engine/facade/readiness.ts';
-import { openTenant } from '#engine/tenant/index.ts';
+import {
+  bindRoamingAuthority,
+  openTenant,
+  type Tenant,
+} from '#engine/tenant/index.ts';
 import type { AccessPublication } from '#engine/tenant/roaming-access.ts';
 import { limits, nodeId, server, withPair } from './roaming-pair.ts';
 import { createInboxPump } from './roaming-inbox-pump.ts';
@@ -13,6 +18,26 @@ export const password = 'roaming-fixture-password';
 export const sides = ['home', 'edge'] as const;
 export type Side = typeof sides[number];
 export const other = (side: Side): Side => side === 'home' ? 'edge' : 'home';
+
+export function bindDisconnectedRoaming(
+  tenant: Tenant,
+  journal: Journal,
+  cuts: RoamingCuts,
+) {
+  const readiness = new ReplicaReadiness({
+    canDeliver: () => false,
+    onDeliveryLoss: () => () => {},
+  });
+  bindRoamingAuthority(
+    tenant,
+    cuts.admission({
+      journal,
+      readiness,
+      status: () => 'disconnected',
+      wake: () => {},
+    }),
+  );
+}
 
 export async function listen(sessionIngress: SessionIngress) {
   const handle = await pathfinder({
@@ -26,13 +51,18 @@ export async function listen(sessionIngress: SessionIngress) {
   }, handle);
   return {
     close: () => listener.shutdown(),
-    async call(route: string, token?: string, body?: unknown) {
+    async call(
+      route: string,
+      token?: string,
+      body?: unknown,
+      method = body === undefined ? 'GET' : 'POST',
+    ) {
       const response = await fetch(
         `http://127.0.0.1:${listener.addr.port}/_matrix/client/${
           route.startsWith('unstable/') ? route : 'v3/' + route
         }`,
         {
-          method: body === undefined ? 'GET' : 'POST',
+          method,
           headers: {
             ...(token ? { authorization: `Bearer ${token}` } : {}),
             ...(body === undefined
@@ -99,6 +129,9 @@ async function compose(
     ),
   };
   const stream = `roaming:v${devices ? 3 : 2}:${f.revision}:@alice:${server}`;
+  f.selectDeviceReceiver(function edgeDeviceSelection(stream) {
+    return cuts.edge.deviceSelection(f.pairing, f.revision, stream);
+  });
   const forward = { source: 'home', incarnation: f.pairing, stream };
   const reverse = { source: nodeId, incarnation: f.node.incarnation, stream };
   const health = new AuthLinkHealth({ notify: 'sse', pollseconds: 30 });
@@ -265,10 +298,13 @@ async function compose(
         ...authority,
         async prepare() {
           const prepared = await authority.prepare();
+          if (!prepared) return undefined;
           return {
             ...prepared,
-            stage: async (...args) => hold(await prepared.stage(...args)),
-            seal: async (...args) => hold(await prepared.seal(...args)),
+            stage: async (...args) =>
+              hold(await prepared.stage?.(...args) ?? null),
+            seal: async (...args) =>
+              hold(await prepared.seal?.(...args) ?? null),
           };
         },
       },

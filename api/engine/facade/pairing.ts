@@ -1079,6 +1079,7 @@ export class Pairings {
     state: string;
     grant: Grant | null;
     transcript: Transcript | null;
+    restoreRetirementPending: boolean;
   }> {
     if (this.node) refused('facade cannot initiate a link');
     const row = await entry(this.db, id);
@@ -1094,6 +1095,7 @@ export class Pairings {
       state: row.state,
       grant: row.grant,
       transcript: row.transcript,
+      restoreRetirementPending: row.restoreRetirementPending,
     };
   }
 

@@ -36,7 +36,44 @@ import {
   requireSessionAuthority,
   retiredPredecessorSession,
   tenantAuthority,
+  validateSessionAuthority,
 } from '#engine/tenant/session-authority.ts';
+
+Deno.test('complete account recovery accepts an enrolled issuer on the other owner device', function pairedRecoveryDevice() {
+  const home = { node: 'home', incarnation: 'home-store' };
+  const edge = { node: 'edge', incarnation: 'edge-store' };
+  const device = {
+    ...home,
+    id: '["home","home-store",1]',
+    seq: 1,
+    localpart: 'alice',
+    kind: 'device' as const,
+    deviceId: 'LAN',
+  };
+  const view = {
+    facts: [device],
+    sessions: [{
+      ...edge,
+      localpart: 'alice',
+      deviceId: device.deviceId,
+      deviceIncarnation: device.id,
+      hash: '1'.repeat(64),
+      barriers: [],
+      refresh: false,
+      accessHash: null,
+      nextHash: null,
+      revision: 1,
+    }],
+  };
+  assertEquals(
+    validateSessionAuthority('alice', view, {
+      sources: [home, edge],
+      complete: true,
+      pairedRecovery: true,
+    }),
+    view,
+  );
+});
 
 async function fixture() {
   const dir = await Deno.makeTempDir({ prefix: 'session-authority-' });
@@ -248,7 +285,7 @@ Deno.test('session authority: an archived device revocation cannot displace a re
         'alice',
         { facts: [creation], sessions: [] },
         undefined,
-        ['retired-store'],
+        { retiredEdgeIncarnations: ['retired-store'] },
       )
     );
     assertEquals(

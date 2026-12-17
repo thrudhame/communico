@@ -76,6 +76,7 @@ export type Hello = {
   roamingKeys?: true;
   roamingInbox?: true;
   managedTls?: TlsProfile;
+  roamingReady?: true;
 };
 
 const roamingHelloFlags: Readonly<Partial<Record<number, keyof Hello>>> = {
@@ -84,7 +85,13 @@ const roamingHelloFlags: Readonly<Partial<Record<number, keyof Hello>>> = {
   3: 'roamingDevices',
   4: 'roamingKeys',
   5: 'roamingInbox',
+  6: 'roamingReady',
 };
+
+export function canActivateRoaming(hello: Hello): boolean {
+  return !!(hello.roamingDevices && hello.roamingKeys && hello.roamingInbox &&
+    hello.roamingReady);
+}
 
 function roamingHelloCapabilities(negotiated: (version: number) => boolean) {
   return Object.fromEntries(
