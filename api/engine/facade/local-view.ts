@@ -143,6 +143,7 @@ import {
   requireOpenRestoreLog,
   reserveLocalCustody,
   restoreLogIdentity,
+  restoreLogWriteTx,
 } from './restore-log.ts';
 
 type LocalView = LocalRoomStateReads & {
@@ -486,9 +487,12 @@ async function inspectLocalView(
         envelope: DispatchEnvelope,
         verdict: LocalCustodyVerdict,
       ) {
-        const completed = await db.tx(function finishDispatch(conn) {
-          return finishLocalCustody(conn, identity, envelope, verdict);
-        });
+        const completed = await restoreLogWriteTx(
+          db,
+          function finishDispatch(conn) {
+            return finishLocalCustody(conn, identity, envelope, verdict);
+          },
+        );
         if (!completed) {
           // Retained replay owns this exact batch now. Neither success nor a
           // refusal can change its frozen rows or the ordinary peer ladder.
@@ -515,7 +519,7 @@ async function inspectLocalView(
             throw unavailable('archived federation lane awaits home');
           }
           const signer = await prepareRoomSigner();
-          const saved = await db.tx(function reserve(conn) {
+          const saved = await restoreLogWriteTx(db, function reserve(conn) {
             return reserveLocalCustody(conn, identity, envelope);
           });
           if (saved) {
@@ -623,7 +627,7 @@ async function inspectLocalView(
               return roomReadAt(cut);
             },
             begin(device) {
-              return db.tx(function beginLocalPosition(conn) {
+              return restoreLogWriteTx(db, function beginLocalPosition(conn) {
                 signal?.throwIfAborted();
                 return beginPosition(
                   conn,
@@ -634,24 +638,28 @@ async function inspectLocalView(
                   Date.now(),
                   requireUnsealed,
                 );
-              }, { mode: 'immediate', signal });
+              }, { signal });
             },
             publish(device, lease, state) {
-              return db.tx(async function publishLocalPosition(conn) {
-                signal?.throwIfAborted();
-                const pos = await commitPosition(
-                  conn,
-                  device,
-                  lease,
-                  state,
-                  limits,
-                  Date.now(),
-                  identity.id,
-                  requireUnsealed,
-                );
-                signal?.throwIfAborted();
-                return pos;
-              }, { mode: 'immediate', signal });
+              return restoreLogWriteTx(
+                db,
+                async function publishLocalPosition(conn) {
+                  signal?.throwIfAborted();
+                  const pos = await commitPosition(
+                    conn,
+                    device,
+                    lease,
+                    state,
+                    limits,
+                    Date.now(),
+                    identity.id,
+                    requireUnsealed,
+                  );
+                  signal?.throwIfAborted();
+                  return pos;
+                },
+                { signal },
+              );
             },
           });
           if (cut !== undefined) {
@@ -670,74 +678,78 @@ async function inspectLocalView(
           }
           const archival = archivedRoom(roomId);
           if (archival === null) throw roomMissing(roomId);
-          const committed = await db.tx(async function appendReceipt(conn) {
-            const cut = await readRestoreCut(conn, 'local-room');
-            const entries = localRoomEntries(cut, roomId, identity);
-            const { room } = await materializedRoom(archival, entries);
-            return await room.tx(async function admitReceipt(tx) {
-              const stay = await tx.segments.openStay();
-              const group = stay === null
-                ? null
-                : await tx.state.current(stay.id);
-              const state = group === null
-                ? new Map<string, string>()
-                : await tx.state.groupMap(group);
-              const users = await joinedRoomUsers(tx, state);
-              const membershipEvent = state.get('m.room.member\0' + userId);
-              if (!users.has(userId) || membershipEvent === undefined) {
-                throw new MatrixError(
-                  403,
-                  'M_FORBIDDEN',
-                  'not joined to ' + roomId,
+          const committed = await restoreLogWriteTx(
+            db,
+            async function appendReceipt(conn) {
+              const cut = await readRestoreCut(conn, 'local-room');
+              const entries = localRoomEntries(cut, roomId, identity);
+              const { room } = await materializedRoom(archival, entries);
+              return await room.tx(async function admitReceipt(tx) {
+                const stay = await tx.segments.openStay();
+                const group = stay === null
+                  ? null
+                  : await tx.state.current(stay.id);
+                const state = group === null
+                  ? new Map<string, string>()
+                  : await tx.state.groupMap(group);
+                const users = await joinedRoomUsers(tx, state);
+                const membershipEvent = state.get('m.room.member\0' + userId);
+                if (!users.has(userId) || membershipEvent === undefined) {
+                  throw new MatrixError(
+                    403,
+                    'M_FORBIDDEN',
+                    'not joined to ' + roomId,
+                  );
+                }
+                if (
+                  !await canSeeEventAt(userId, tx, eventId, group ?? undefined)
+                ) {
+                  throw new MatrixError(
+                    404,
+                    'M_NOT_FOUND',
+                    'event not found in room',
+                  );
+                }
+                if (opts.threadId === null) {
+                  throw new MatrixError(
+                    400,
+                    'M_INVALID_PARAM',
+                    'thread_id must be a non-empty string',
+                  );
+                }
+                const threadId = receiptThreadId(opts.threadId);
+                const archived = receiptRelationRead(archiveServer, roomId);
+                const local = new Map(
+                  entries.map(({ room }) => [room.pdu.event_id!, room.pdu]),
                 );
-              }
-              if (
-                !await canSeeEventAt(userId, tx, eventId, group ?? undefined)
-              ) {
-                throw new MatrixError(
-                  404,
-                  'M_NOT_FOUND',
-                  'event not found in room',
+                await requireReceiptThread(
+                  localReceiptRelations(tx, archived, local),
+                  eventId,
+                  threadId,
                 );
-              }
-              if (opts.threadId === null) {
-                throw new MatrixError(
-                  400,
-                  'M_INVALID_PARAM',
-                  'thread_id must be a non-empty string',
+                const mark = {
+                  roomId,
+                  userId,
+                  receiptType: type,
+                  eventIds: [eventId],
+                  ts: Date.now(),
+                  threadId,
+                  admission: { membershipEvent },
+                };
+                const history = await receiptOperations(archiveServer, userId);
+                const audience = await clearRoomAudience(users);
+                const ordinal = await appendLocalReceipt(
+                  conn,
+                  identity,
+                  binding.node,
+                  mark,
+                  history,
                 );
-              }
-              const threadId = receiptThreadId(opts.threadId);
-              const archived = receiptRelationRead(archiveServer, roomId);
-              const local = new Map(
-                entries.map(({ room }) => [room.pdu.event_id!, room.pdu]),
-              );
-              await requireReceiptThread(
-                localReceiptRelations(tx, archived, local),
-                eventId,
-                threadId,
-              );
-              const mark = {
-                roomId,
-                userId,
-                receiptType: type,
-                eventIds: [eventId],
-                ts: Date.now(),
-                threadId,
-                admission: { membershipEvent },
-              };
-              const history = await receiptOperations(archiveServer, userId);
-              const audience = await clearRoomAudience(users);
-              const ordinal = await appendLocalReceipt(
-                conn,
-                identity,
-                binding.node,
-                mark,
-                history,
-              );
-              return { mark, ordinal, audience };
-            });
-          }, { signal: opts.signal });
+                return { mark, ordinal, audience };
+              });
+            },
+            { signal: opts.signal },
+          );
           for (const destination of committed.audience) {
             edus.queueReceipt(destination, committed.mark, committed.ordinal);
           }
@@ -795,149 +807,152 @@ async function inspectLocalView(
             };
           const endpoint = { kind: 'send', roomId, eventType: type } as const;
           const queued: string[] = [];
-          const result = await db.tx(async function appendSend(conn) {
-            const cut = await readRestoreCut(conn, 'local-room');
-            const entries = localRoomEntries(cut, roomId, identity);
-            if (device !== undefined) {
-              const previous = await tenant.tx(
-                async function archivedReceipt(tx) {
-                  const completed = await tx.txns.lookup(
-                    device,
-                    endpoint,
-                    txnId,
-                  );
-                  return {
-                    completed,
-                    pending: completed === null &&
-                      await tx.txns.submission(device, endpoint, txnId) !==
-                        null,
-                  };
-                },
-              );
-              if (previous.completed !== null) {
-                return { event_id: previous.completed };
+          const result = await restoreLogWriteTx(
+            db,
+            async function appendSend(conn) {
+              const cut = await readRestoreCut(conn, 'local-room');
+              const entries = localRoomEntries(cut, roomId, identity);
+              if (device !== undefined) {
+                const previous = await tenant.tx(
+                  async function archivedReceipt(tx) {
+                    const completed = await tx.txns.lookup(
+                      device,
+                      endpoint,
+                      txnId,
+                    );
+                    return {
+                      completed,
+                      pending: completed === null &&
+                        await tx.txns.submission(device, endpoint, txnId) !==
+                          null,
+                    };
+                  },
+                );
+                if (previous.completed !== null) {
+                  return { event_id: previous.completed };
+                }
+                if (previous.pending) {
+                  throw unavailable('archived send awaits home');
+                }
+                const retry = entries.find(({ room }) => {
+                  const txn = room.transaction;
+                  return room.pdu.type === type && txn?.id === txnId &&
+                    txn.device.localpart === device.localpart &&
+                    txn.device.deviceId === device.deviceId &&
+                    txn.device.generation === device.generation;
+                });
+                if (retry !== undefined) {
+                  return { event_id: retry.room.pdu.event_id! };
+                }
               }
-              if (previous.pending) {
-                throw unavailable('archived send awaits home');
-              }
-              const retry = entries.find(({ room }) => {
-                const txn = room.transaction;
-                return room.pdu.type === type && txn?.id === txnId &&
-                  txn.device.localpart === device.localpart &&
-                  txn.device.deviceId === device.deviceId &&
-                  txn.device.generation === device.generation;
-              });
-              if (retry !== undefined) {
-                return { event_id: retry.room.pdu.event_id! };
-              }
-            }
-            if (
-              (await membershipOf(archiveServer, roomId, userId))
-                ?.membership !== 'join'
-            ) {
-              throw new MatrixError(
-                403,
-                'M_FORBIDDEN',
-                'not joined to ' + roomId,
-              );
-            }
-            const permit = await prepareRoomSigner();
-            if (permit.admit === undefined) {
-              throw new Error('archive permit lacks commit fence');
-            }
-            const { room: current } = await materializedRoom(room, entries);
-            const built = await current.tx(async function authorLocal(tx) {
-              const partial = { type, sender: userId, content };
-              await assertLocalAnnotation(tx, partial);
-              // buildInTx registers its permit at the caller's actual writer,
-              // not at the immutable archive's read boundary.
-              const pdu = await buildInTx(
-                {
-                  ...tx,
-                  admit: (check) => conn.admit(check),
-                },
-                roomId,
-                partial,
-                permit,
-              );
-              const admission = await evaluateLocalEvent(
-                tx,
-                roomId,
-                pdu,
-                permit,
-              );
-              if (admission.standing !== 'accepted') {
+              if (
+                (await membershipOf(archiveServer, roomId, userId))
+                  ?.membership !== 'join'
+              ) {
                 throw new MatrixError(
                   403,
-                  'M_STATE_REJECT',
-                  'event is not authorized at the local room cut',
+                  'M_FORBIDDEN',
+                  'not joined to ' + roomId,
                 );
               }
-              const destinations = heldDestinations === null
-                ? []
-                : await eventDeliveryDestinations(
-                  tx,
-                  admission.before,
-                  pdu,
-                  admission.eventId,
-                  serverName,
-                );
-              return { pdu, destinations, ...admission };
-            });
-            const { eventId, pdu, createId, stay } = built;
-            if (createId === null) {
-              throw new Error('local event has no held create');
-            }
-            const ordinal = await appendLocalRoomEvent(
-              conn,
-              identity,
-              owner,
-              roomId,
-              eventId,
-              {
-                pdu,
-                createId,
-                stay,
-                ...(device === undefined ? {} : {
-                  transaction: {
-                    device,
-                    id: txnId,
-                    bodyDigest: createHash('sha256').update(
-                      canonicalJson(content),
-                    ).digest('hex'),
+              const permit = await prepareRoomSigner();
+              if (permit.admit === undefined) {
+                throw new Error('archive permit lacks commit fence');
+              }
+              const { room: current } = await materializedRoom(room, entries);
+              const built = await current.tx(async function authorLocal(tx) {
+                const partial = { type, sender: userId, content };
+                await assertLocalAnnotation(tx, partial);
+                // buildInTx registers its permit at the caller's actual writer,
+                // not at the immutable archive's read boundary.
+                const pdu = await buildInTx(
+                  {
+                    ...tx,
+                    admit: (check) => conn.admit(check),
                   },
-                }),
-              },
-              permit.admit,
-            );
-            for (const destination of built.destinations) {
-              if (await isBlocked(archiveServer, destination)) continue;
-              if (heldDestinations?.has(destination)) {
-                // Keep the exact send in author order, under the same commit
-                // as the PDU. Only the post-seal custody owner can send it.
-                await reserveLocalCustody(conn, identity, {
-                  destination,
-                  txnId: restoreTransactionId(identity.id),
-                  body: encodeEnvelope(
+                  roomId,
+                  partial,
+                  permit,
+                );
+                const admission = await evaluateLocalEvent(
+                  tx,
+                  roomId,
+                  pdu,
+                  permit,
+                );
+                if (admission.standing !== 'accepted') {
+                  throw new MatrixError(
+                    403,
+                    'M_STATE_REJECT',
+                    'event is not authorized at the local room cut',
+                  );
+                }
+                const destinations = heldDestinations === null
+                  ? []
+                  : await eventDeliveryDestinations(
+                    tx,
+                    admission.before,
+                    pdu,
+                    admission.eventId,
                     serverName,
-                    pdu.origin_server_ts,
-                    [transactionPdu(pdu)],
-                    [],
-                  ),
-                });
-              } else queued.push(destination);
-            }
-            // Log ordinals must not alias ordinary projected room positions.
-            await enqueueRoomDelivery(
-              conn,
-              roomId,
-              -ordinal,
-              eventId,
-              queued,
-              Date.now(),
-            );
-            return { event_id: eventId };
-          }, { mode: 'immediate' });
+                  );
+                return { pdu, destinations, ...admission };
+              });
+              const { eventId, pdu, createId, stay } = built;
+              if (createId === null) {
+                throw new Error('local event has no held create');
+              }
+              const ordinal = await appendLocalRoomEvent(
+                conn,
+                identity,
+                owner,
+                roomId,
+                eventId,
+                {
+                  pdu,
+                  createId,
+                  stay,
+                  ...(device === undefined ? {} : {
+                    transaction: {
+                      device,
+                      id: txnId,
+                      bodyDigest: createHash('sha256').update(
+                        canonicalJson(content),
+                      ).digest('hex'),
+                    },
+                  }),
+                },
+                permit.admit,
+              );
+              for (const destination of built.destinations) {
+                if (await isBlocked(archiveServer, destination)) continue;
+                if (heldDestinations?.has(destination)) {
+                  // Keep the exact send in author order, under the same commit
+                  // as the PDU. Only the post-seal custody owner can send it.
+                  await reserveLocalCustody(conn, identity, {
+                    destination,
+                    txnId: restoreTransactionId(identity.id),
+                    body: encodeEnvelope(
+                      serverName,
+                      pdu.origin_server_ts,
+                      [transactionPdu(pdu)],
+                      [],
+                    ),
+                  });
+                } else queued.push(destination);
+              }
+              // Log ordinals must not alias ordinary projected room positions.
+              await enqueueRoomDelivery(
+                conn,
+                roomId,
+                -ordinal,
+                eventId,
+                queued,
+                Date.now(),
+              );
+              return { event_id: eventId };
+            },
+          );
           for (const destination of queued) sender!.wake(destination);
           return result;
         },
@@ -1011,10 +1026,13 @@ async function inspectLocalView(
             }, { readOnly: true });
           },
           storeFilter(device, doc) {
-            return db.tx(async function publishRestoreFilter(conn) {
-              await requireOpenRestoreLog(conn, identity);
-              return await storeLocalFilter(conn, identity.id, device, doc);
-            }, { mode: 'immediate' });
+            return restoreLogWriteTx(
+              db,
+              async function publishRestoreFilter(conn) {
+                await requireOpenRestoreLog(conn, identity);
+                return await storeLocalFilter(conn, identity.id, device, doc);
+              },
+            );
           },
         },
         eventReadView: {
