@@ -7,7 +7,7 @@ import {
 import { createHash } from 'node:crypto';
 import { scan } from '#engine/backup/checks.ts';
 import type { CapturedQuery } from '#engine/store/inspect.ts';
-import type { Conn } from '#engine/store/db.ts';
+import type { Conn, Database } from '#engine/store/db.ts';
 import type { Row } from '#engine/store/ffi.ts';
 import type { CommitCheck } from '#engine/store/commit.ts';
 import type { Pdu } from '#engine/pdu.ts';
@@ -608,6 +608,22 @@ CREATE TABLE facade_retired_session_digests(
   PRIMARY KEY(log,digest,refresh,predecessor),
   FOREIGN KEY(log) REFERENCES facade_restore_log(id)
 );`;
+
+export type RestoreLogWriteOptions = Omit<
+  NonNullable<Parameters<Database['tx']>[1]>,
+  'mode' | 'readOnly'
+>;
+
+/** Every local restore mutation and restore sealing must take the same
+ * immediate write boundary so MVCC snapshot isolation cannot interleave
+ * disjoint writes to facade_restore_entries and facade_restore_seal. */
+export function restoreLogWriteTx<T>(
+  db: Database,
+  fn: (conn: Conn) => Promise<T>,
+  options?: RestoreLogWriteOptions,
+): Promise<T> {
+  return db.tx(fn, { ...options, mode: 'immediate' });
+}
 
 export async function localRestoreSealed(db: CapturedQuery) {
   return (await localRestoreReplacement(db)) !== undefined;

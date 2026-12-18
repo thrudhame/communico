@@ -23,6 +23,7 @@ import {
   type ArchiveClaim,
   type LocalManifestEntry,
   restoreLogIdentity,
+  restoreLogWriteTx,
   type RestoreSeal,
   restoreSealOf,
   sealLocalRestore,
@@ -700,6 +701,7 @@ export class Pairings {
         publishAuthorityAtCommit(this.db, conn);
         return receipt;
       },
+      (write) => restoreLogWriteTx(this.db, write),
     );
   }
 

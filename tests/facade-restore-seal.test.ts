@@ -48,6 +48,7 @@ import {
   appendLocalRoomEvent,
   finishLocalCustody,
   localRestoreSealed,
+  type LogIdentity,
   recordRestoreAck,
   recordRestoreResult,
   recordRetainedArchiveFile,
@@ -55,12 +56,14 @@ import {
   reserveLocalCustody,
   RESTORE_OPERATION_PREFIX,
   restoredReplayEntries,
+  restoreLogWriteTx,
   sealedLocalDispatch,
   sealLocalRestore,
   writeArchivePrefix,
 } from '#engine/facade/restore-log.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import { FederationHttpError } from '#engine/federation/client.ts';
+import type { Pdu } from '#engine/pdu.ts';
 import { buildInTx, roomCreateId } from '#engine/room/build.ts';
 import { createRoom } from '#engine/room/create.ts';
 import { openRoom } from '#engine/room/index.ts';
@@ -76,7 +79,9 @@ import {
 import { project } from '#engine/server/project.ts';
 import { receiptOperations } from '#engine/server/receipt-operations.ts';
 import { serverSchema } from '#engine/server/schema.ts';
-import type { Conn, Database } from '#engine/store/db.ts';
+import { applySchema } from '#engine/store/create.ts';
+import { type Conn, type Database, Db } from '#engine/store/db.ts';
+import { StoreError, Turso } from '#engine/store/ffi.ts';
 import { openStore } from '#engine/store/index.ts';
 import { keyFor } from '#engine/store/layout.ts';
 import {
@@ -468,6 +473,500 @@ Deno.test('restore seal: an ordinary retirement survives confirmation and refuse
 Deno.test('restore seal: replacing an abandoned replacement uses ordinary retirement', async function replaceAfterAbandonment() {
   await completionSeal(12, true);
 });
+
+const raceLibrary = './.native/libturso_ffi.so';
+const raceServer = 'seal.example';
+const raceSlot = 'replacement';
+const raceHomePin = 'a'.repeat(64);
+const raceEdgePin = 'b'.repeat(64);
+const raceVerdict = { status: 200 as const, pdus: {} };
+
+type RestoreWriter = 'finish custody' | 'reserve custody' | 'event' | 'receipt';
+type RaceOrder = 'seal first' | 'writer first';
+
+function localWriter(
+  writer: RestoreWriter,
+  identity: LogIdentity,
+  envelope: { destination: string; txnId: string; body: string },
+) {
+  const userId = '@alice:' + raceServer;
+  const roomId = '!room:' + raceServer;
+  const pdu: Pdu = {
+    type: 'm.room.message',
+    room_id: roomId,
+    sender: userId,
+    content: { msgtype: 'm.text', body: 'local message' },
+    prev_events: ['$parent'],
+    auth_events: ['$create'],
+    depth: 2,
+    origin_server_ts: 12,
+    hashes: { sha256: 'fixture' },
+    signatures: {},
+    event_id: '$local',
+  };
+  return async function write(conn: Conn) {
+    switch (writer) {
+      case 'finish custody':
+        return await finishLocalCustody(conn, identity, envelope, raceVerdict);
+      case 'reserve custody':
+        return await reserveLocalCustody(conn, identity, envelope);
+      case 'event':
+        return await appendLocalRoomEvent(
+          conn,
+          identity,
+          `store/rooms/${await keyFor(roomId)}/data.db`,
+          roomId,
+          pdu.event_id!,
+          { pdu, stay: 1, createId: '$create' },
+          function commitRoomFixture() {},
+        );
+      case 'receipt':
+        return await appendLocalReceipt(conn, identity, raceSlot, {
+          roomId,
+          userId,
+          receiptType: 'm.read',
+          threadId: null,
+          eventIds: ['$parent'],
+          ts: 12,
+          admission: { membershipEvent: '$join' },
+        }, []);
+    }
+  };
+}
+
+async function raceRestoreTransactions<A, B>(
+  ffi: Turso,
+  seal: () => Promise<A>,
+  write: () => Promise<B>,
+  order: RaceOrder,
+  written: Promise<void>,
+  release: () => void,
+) {
+  const begin = ffi.begin;
+  const excluded = Promise.withResolvers<void>();
+  let sawConflict = false;
+  let sealing = order === 'seal first' ? seal() : undefined;
+  let writing = order === 'writer first' ? write() : undefined;
+  const running = sealing ?? writing!;
+  try {
+    await Promise.race([
+      written,
+      running.then(function committedTooEarly() {
+        throw new Error(
+          'first restore transaction committed before its barrier',
+        );
+      }),
+    ]);
+    ffi.begin = async function observeSecondBegin(conn, mode) {
+      try {
+        await begin.call(this, conn, mode);
+      } catch (error) {
+        if (error instanceof StoreError && error.conflict) {
+          sawConflict = true;
+          excluded.resolve();
+        }
+        throw error;
+      }
+    };
+    // The first has written, but cannot commit. Wait for its contender either
+    // to be refused at native BEGIN or to finish under an overlapping snapshot.
+    const contending = order === 'seal first'
+      ? (writing = write())
+      : (sealing = seal());
+    await Promise.race([
+      excluded.promise,
+      contending.then(() => {}, () => {}),
+    ]);
+  } finally {
+    release();
+    await Promise.allSettled([sealing, writing]);
+    ffi.begin = begin;
+  }
+  const [sealResult, writeResult] = await Promise.allSettled([
+    sealing!,
+    writing!,
+  ]);
+  return { sealResult, writeResult, sawConflict };
+}
+
+async function applyRacingCustody(
+  home: Database,
+  edge: Database,
+  pairings: Pairings,
+  replacement: string,
+  retired: string,
+  claim: { archive: string; oldBinding: string; log: string },
+  entry: Extract<Awaited<ReturnType<typeof restoredReplayEntries>>[number], {
+    family: 'egress';
+    provenance: 'local';
+  }>,
+) {
+  await home.tx(function publishCut(conn) {
+    return publishBoundCustodyCut(conn, raceSlot, replacement);
+  });
+  const outgoing = new Journal(edge, RETAINED_REPLAY_READERS);
+  const incoming = new Journal(home, RETAINED_REPLAY_READERS);
+  const binding = await pairings.captureReplicaBinding(replacement);
+  const stream = {
+    source: raceSlot,
+    incarnation: binding.nodeIncarnation,
+    stream: 'retained-egress:' + entry.resource,
+  };
+  const record = await outgoing.append('home', {
+    ...RETAINED_EGRESS_CAPABILITY,
+    ...stream,
+    operationId: RESTORE_OPERATION_PREFIX + entry.id,
+    payload: {
+      restore: { id: entry.id, digest: entry.digest },
+      source: { ...claim, retired },
+      custody: entry.custody,
+    },
+  });
+  await incoming.receive(raceSlot, [record]);
+  const owner = new HomeEgress(
+    home,
+    pairings,
+    incoming,
+    [raceSlot],
+    'direct',
+    function noArchiveFact(): never {
+      throw new Error('local custody cannot fall back to archive proof');
+    },
+    function changed() {},
+  );
+  assert(
+    await owner.applyLocalCustody(incoming, stream, raceSlot, replacement),
+  );
+  return (await incoming.result(raceSlot, 'in', stream, record))?.result;
+}
+
+async function restoreSealRace(writer: RestoreWriter, order: RaceOrder) {
+  const root = await Deno.makeTempDir({ prefix: 'seal-race-' });
+  const ffi = new Turso(raceLibrary);
+  const edge = await Db.open(ffi, join(root, 'data.db'), 2 ** 20);
+  const schemas = {
+    server: serverSchema,
+    tenant: tenantSchema,
+    room: roomSchema,
+  };
+  const settings = {
+    library: raceLibrary,
+    checkpointlogbytes: 2 ** 20,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  };
+  const home = await openStore({ ...settings, dir: join(root, 'home') }, {
+    schemas,
+  });
+  const old = await openStore({ ...settings, dir: join(root, 'old') }, {
+    schemas,
+  });
+  try {
+    await applySchema(edge, serverSchema);
+    const tenant = await openTenant(home, raceServer, { create: true });
+    const homeDb = await home.server();
+    const hp = new Pairings(
+      homeDb,
+      tenant.signer(),
+      tenant.publicB64,
+      raceHomePin,
+    );
+    const oldDb = await old.server();
+    const oldNode = await initializeNode(oldDb, raceServer, raceSlot);
+    const predecessor = new Pairings(
+      oldDb,
+      oldNode.signer(),
+      oldNode.publicKey,
+      raceEdgePin,
+      oldNode,
+    );
+    const input = {
+      node: raceSlot,
+      url: 'https://localhost:8448',
+      facadePin: raceEdgePin,
+      expires: Date.now() + 60_000,
+      required: [...LINK_CAPABILITIES],
+    };
+    const previous = await hp.create(input);
+    await predecessor.accept(previous);
+    const oldGrant = await hp.grant(
+      previous.id,
+      await predecessor.challenge(previous.id, previous.secret, raceHomePin),
+    );
+    await hp.confirm(
+      previous.id,
+      await predecessor.complete(previous.id, oldGrant, raceHomePin),
+    );
+    // This fixture makes an unsettled handoff finish without any remote I/O.
+    // Home must prove the exact member before it can record the retirement.
+    await hp.revoke(previous.id, 8);
+    const bundle = await hp.create({
+      ...input,
+      required: [...input.required, RESTORE_SEAL_CAPABILITY],
+    });
+    const identity = {
+      id: 'race',
+      archiveDigest: 'c'.repeat(64),
+      oldBinding: createHash('sha256').update(canonicalJson(oldGrant)).digest(
+        'hex',
+      ),
+    };
+    await homeDb.tx(async function bindRace(conn) {
+      await bindSealFixture(
+        conn,
+        hp,
+        oldGrant,
+        bundle.id,
+        identity.archiveDigest,
+      );
+      await captureBoundCustody(conn, bundle.id, previous.id, []);
+    });
+    const envelope = {
+      destination: 'peer.example',
+      txnId: 'restore-race-1',
+      body: canonicalJson({ origin: raceServer, pdus: [] }),
+    };
+    await edge.tx(async function initializeRaceLog(conn) {
+      await writeArchivePrefix(conn, identity, []);
+      if (writer === 'finish custody') {
+        await reserveLocalCustody(conn, identity, envelope);
+      }
+    });
+    const node = await initializeNode(edge, raceServer, raceSlot);
+    const signer = node.signer();
+    const written = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const fp = new Pairings(
+      edge,
+      {
+        ...signer,
+        async sign(bytes) {
+          if (
+            order === 'seal first' &&
+            JSON.parse(bytes).kind === 'facade-enrollment-receipt'
+          ) {
+            written.resolve();
+            await release.promise;
+          }
+          return await signer.sign(bytes);
+        },
+      },
+      node.publicKey,
+      raceEdgePin,
+      node,
+    );
+    await fp.accept(bundle);
+    const grant = await hp.grant(
+      bundle.id,
+      await fp.challenge(bundle.id, bundle.secret, raceHomePin),
+    );
+    const seal = () => fp.complete(bundle.id, grant, raceHomePin);
+    const mutate = localWriter(writer, identity, envelope);
+    const write = () =>
+      restoreLogWriteTx(edge, async function writeLocalRestore(conn) {
+        const result = await mutate(conn);
+        if (order === 'writer first') {
+          written.resolve();
+          await release.promise;
+        }
+        return result;
+      });
+    const {
+      sealResult: sealing,
+      writeResult: writing,
+      sawConflict,
+    } = await raceRestoreTransactions(
+      ffi,
+      seal,
+      write,
+      order,
+      written.promise,
+      release.resolve,
+    );
+    assert(
+      sawConflict,
+      'expected native immediate lock exclusion between contenders',
+    );
+    if (sealing.status === 'rejected') throw sealing.reason;
+    const receipt = sealing.value;
+    assert(receipt.body.seal);
+    await hp.confirm(bundle.id, receipt, 9);
+
+    const entries = await restoredReplayEntries(edge);
+    const manifest = entries.map(function member(entry) {
+      assert(entry.provenance === 'local');
+      const { id, digest, family } = entry;
+      return family === 'egress'
+        ? {
+          id,
+          digest,
+          family,
+          destination: entry.resource,
+          unsettled: entry.custody.verdict === null,
+        }
+        : { id, digest, family };
+    });
+    const [entry] = entries;
+    let applied: unknown;
+    if (entry?.provenance === 'local' && entry.family === 'egress') {
+      try {
+        applied = await applyRacingCustody(
+          homeDb,
+          edge,
+          hp,
+          bundle.id,
+          previous.id,
+          {
+            archive: identity.archiveDigest,
+            oldBinding: identity.oldBinding,
+            log: identity.id,
+          },
+          entry,
+        );
+      } catch (error) {
+        throw new Error(
+          `signed manifest ${
+            canonicalJson(receipt.body.seal.manifest)
+          } differs from rows ${
+            canonicalJson(manifest)
+          }; both transactions committed: ${writing.status === 'fulfilled'}`,
+          {
+            cause: error,
+          },
+        );
+      }
+    }
+    assertEquals(receipt.body.seal.manifest, manifest);
+    if (writer === 'finish custody') {
+      assert(entry?.provenance === 'local' && entry.family === 'egress');
+      const settled = order === 'writer first';
+      assertEquals(writing, { status: 'fulfilled', value: settled });
+      assertEquals(entry.custody.verdict, settled ? raceVerdict : null);
+      assertEquals(
+        applied,
+        settled ? { disposition: 'known', receipt: raceVerdict } : {
+          disposition: 'refused',
+          receipt: { reason: 'key retired before local mode' },
+        },
+      );
+    } else if (order === 'writer first') {
+      assertEquals(writing.status, 'fulfilled');
+      assertEquals(entries.length, 1);
+    } else {
+      assert(writing.status === 'rejected');
+      assert(writing.reason instanceof MatrixError);
+      assertEquals(writing.reason.status, 503);
+      assertEquals(writing.reason.errcode, 'M_UNAVAILABLE');
+      assertEquals(
+        writing.reason.message,
+        'M_UNAVAILABLE: local restore is sealed',
+      );
+      assertEquals(entries, []);
+    }
+  } finally {
+    await old.close();
+    await home.close();
+    await edge.close();
+    ffi.close();
+    await Deno.remove(root, { recursive: true });
+  }
+}
+
+Deno.test('restoreLogWriteTx: enforces immediate mode and serializes disjoint writers', async function restoreLogWriteTxUnit() {
+  const seen: unknown[] = [];
+  const abort = new AbortController();
+  const admit = function check() {};
+  const stub: Database = {
+    path: 'stub',
+    tx(fn, options) {
+      seen.push(options);
+      return fn({} as Conn);
+    },
+    query() {
+      return Promise.resolve([]);
+    },
+    execute() {
+      return Promise.resolve(0);
+    },
+    exec() {
+      return Promise.resolve();
+    },
+  };
+  assertEquals(
+    await restoreLogWriteTx(stub, () => Promise.resolve('default')),
+    'default',
+  );
+  assertEquals(
+    await restoreLogWriteTx(stub, () => Promise.resolve('opts'), {
+      signal: abort.signal,
+      admit,
+    }),
+    'opts',
+  );
+  assertEquals(seen, [
+    { mode: 'immediate' },
+    { signal: abort.signal, admit, mode: 'immediate' },
+  ]);
+
+  const root = await Deno.makeTempDir({ prefix: 'restore-write-tx-' });
+  const ffi = new Turso(raceLibrary);
+  const db = await Db.open(ffi, join(root, 'data.db'), 2 ** 20);
+  try {
+    await db.exec(
+      'CREATE TABLE left_rows(v INTEGER); CREATE TABLE right_rows(v INTEGER);',
+    );
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const {
+      sealResult: first,
+      writeResult: second,
+      sawConflict,
+    } = await raceRestoreTransactions(
+      ffi,
+      () =>
+        restoreLogWriteTx(db, async function firstWriter(conn) {
+          await conn.execute('INSERT INTO left_rows VALUES(1)');
+          entered.resolve();
+          await release.promise;
+          return 'first';
+        }),
+      () =>
+        restoreLogWriteTx(db, async function secondWriter(conn) {
+          const rows = await conn.query('SELECT v FROM left_rows');
+          await conn.execute('INSERT INTO right_rows VALUES(?)', [rows.length]);
+          return rows.length;
+        }),
+      'seal first',
+      entered.promise,
+      release.resolve,
+    );
+    assert(sawConflict);
+    assertEquals(first, { status: 'fulfilled', value: 'first' });
+    assertEquals(second, { status: 'fulfilled', value: 1 });
+    assertEquals(await db.query('SELECT v FROM right_rows'), [{ v: 1 }]);
+  } finally {
+    await db.close();
+    ffi.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+for (
+  const writer of [
+    'finish custody',
+    'reserve custody',
+    'event',
+    'receipt',
+  ] as const
+) {
+  for (const order of ['seal first', 'writer first'] as const) {
+    Deno.test(`restore seal race: ${writer}, ${order}`, async function serializedRestoreWrites() {
+      for (let iteration = 0; iteration < 3; iteration++) {
+        await restoreSealRace(writer, order);
+      }
+    });
+  }
+}
 
 async function completionSeal(priorCut: number | null, abandonFirst = false) {
   const root = await Deno.makeTempDir({ prefix: 'seal-' });
