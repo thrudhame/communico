@@ -66,17 +66,21 @@ async function unlockFixtureArchives(dir: string) {
   }
 }
 
-async function softLogout(reply: ReturnType<Listener['call']>, label: string) {
+async function retiredLogout(
+  reply: ReturnType<Listener['call']>,
+  label: string,
+) {
   const { status, body } = await reply;
   assertEquals(
     { status, errcode: body.errcode, softLogout: body.soft_logout },
     {
       status: 401,
       errcode: 'M_UNKNOWN_TOKEN',
-      softLogout: true,
+      softLogout: undefined,
     },
     label,
   );
+  assert(!Object.hasOwn(body, 'soft_logout'), label);
 }
 
 async function exactCut(
@@ -317,7 +321,7 @@ Deno.test(
       };
       await f.hp.confirm(replacement.id, completed);
       await t.step(
-        'in-flight sync publication honors the predecessor soft logout',
+        'in-flight sync publication honors the predecessor hard logout',
         async () => {
           const error = await assertRejects(
             () =>
@@ -333,10 +337,12 @@ Deno.test(
               ),
             MatrixError,
           );
+          const body = error.responseBody();
           assertEquals(
-            [error.status, error.errcode, error.responseBody().soft_logout],
-            [401, 'M_UNKNOWN_TOKEN', true],
+            [error.status, error.errcode, body.soft_logout],
+            [401, 'M_UNKNOWN_TOKEN', undefined],
           );
+          assert(!Object.hasOwn(body, 'soft_logout'));
         },
       );
       await assertRestoreReport(edge);
@@ -408,14 +414,33 @@ Deno.test(
       listeners.push(edgeHttp);
 
       await t.step(
-        'issuer access soft-logs out on whoami, room members and key query',
+        'retired access hard-logs out at home and on the replacement',
         async function retiredIssuerReads() {
           for (
-            const route of ['account/whoami', 'rooms/!archived:test/members']
+            const [side, ingress] of [['home', homeHttp], [
+              'replacement',
+              edgeHttp,
+            ]] as const
           ) {
-            await softLogout(edgeHttp.call(route, retired.accessToken), route);
+            for (
+              const route of [
+                'account/whoami',
+                'sync?timeout=0',
+                `user/${encodeURIComponent(alice)}/account_data/m.direct`,
+              ]
+            ) {
+              await retiredLogout(
+                ingress.call(route, retired.accessToken),
+                `${side} ${route}`,
+              );
+            }
           }
-          await softLogout(
+          const members = 'rooms/!archived:test/members';
+          await retiredLogout(
+            edgeHttp.call(members, retired.accessToken),
+            `replacement ${members}`,
+          );
+          await retiredLogout(
             edgeHttp.call('keys/query', retired.accessToken, {
               device_keys: { [alice]: [] },
             }),
@@ -423,20 +448,23 @@ Deno.test(
           );
         },
       );
-      await t.step('issuer refresh soft-logs out', () =>
-        softLogout(
+      await t.step('retired issuer refresh hard-logs out', () =>
+        retiredLogout(
           edgeHttp.call('refresh', undefined, { refresh_token: oldRefresh }),
           'replacement refresh',
         ));
-      await t.step('peer access soft-logs out', () =>
-        softLogout(
-          homeHttp.call('account/whoami', retired.accessToken),
-          'surviving peer',
-        ));
+      await t.step(
+        'retired facade refresh stays unknown at home',
+        () =>
+          retiredLogout(
+            homeHttp.call('refresh', undefined, { refresh_token: oldRefresh }),
+            'home refresh',
+          ),
+      );
       await t.step(
         'archive-only access is denied, but unknown refresh is not a soft logout',
         async () => {
-          await softLogout(
+          await retiredLogout(
             edgeHttp.call('account/whoami', edgeOnly.accessToken),
             'archive-only access',
           );
@@ -464,7 +492,7 @@ Deno.test(
           LinkError,
           'inactive roaming grant',
         );
-        await softLogout(
+        await retiredLogout(
           homeHttp.call('account/whoami', retired.accessToken),
           'after repeated cut',
         );
@@ -513,7 +541,7 @@ Deno.test(
             ),
             [],
           );
-          await softLogout(
+          await retiredLogout(
             edgeHttp.call('account/whoami', retired.accessToken),
             'replacement issuer after sealed replay',
           );
@@ -657,11 +685,11 @@ Deno.test(
             tenant: await openTenant(restored, server, { ingress }),
           });
           listeners.push(listener);
-          await softLogout(
+          await retiredLogout(
             listener.call('account/whoami', edgeOnly.accessToken),
             'restored archive-only access',
           );
-          await softLogout(
+          await retiredLogout(
             listener.call('refresh', undefined, { refresh_token: oldRefresh }),
             'restored predecessor refresh',
           );
@@ -685,6 +713,26 @@ Deno.test(
               refreshHash,
             ]),
             [],
+          );
+        },
+      );
+      await t.step(
+        'replacement password login issues a usable session with a new device',
+        async function freshReplacementLogin() {
+          const login = await edgeHttp.call('login', undefined, {
+            type: 'm.login.password',
+            identifier: { type: 'm.id.user', user: 'alice' },
+            password,
+          });
+          assertEquals(login.status, 200);
+          const { access_token: access, device_id: device } = login.body;
+          assert(typeof access === 'string');
+          assert(typeof device === 'string' && device.length > 0);
+          assert(device !== 'EDGE');
+          const whoami = await edgeHttp.call('account/whoami', access);
+          assertEquals(
+            [whoami.status, whoami.body.user_id, whoami.body.device_id],
+            [200, alice, device],
           );
         },
       );

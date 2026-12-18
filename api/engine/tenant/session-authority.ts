@@ -665,7 +665,7 @@ export async function requireSessionAuthority(
       retirement,
     )
   ) {
-    invalid(true);
+    invalid();
   }
   if (!identity) return;
   await requireRestoredRoamingAccess(conn, hash, refresh);

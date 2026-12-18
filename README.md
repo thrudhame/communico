@@ -1026,10 +1026,10 @@ ordinary `restore` command is not this procedure.
    the pairing secret out of logs and remove the files from both roles after
    enrollment. Completion seals local mode once; home retires the old Matrix
    signing key at confirmation. Loss of the link after sealing does not
-   switch the facade back to the archive. Users sign in again on the
-   replacement: sessions were issued by the lost facade incarnation and
-   do not become sessions of the replacement. The replacement asks clients
-   to sign in again without discarding their local data (Matrix soft logout).
+   switch the facade back to the archive. Retired sessions from the lost facade
+   receive `401 M_UNKNOWN_TOKEN` without `soft_logout: true` (Matrix hard
+   logout). Clients sign in fresh on the replacement with a new device ID
+   and restore encrypted history from key backup using their recovery key.
 
 **Local mode.** An existing eligible archived session can sync, read permitted
 history, and send supported non-membership events. Keep it signed in: a new

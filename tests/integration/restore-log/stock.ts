@@ -678,22 +678,29 @@ async function run() {
           alice.access_token,
         )).ok,
     );
-    const oldSessionResponses = [];
-    for (
-      const path of [
-        'account/whoami',
-        'sync?timeout=0',
-        `user/${encodeURIComponent(bob.user_id)}/account_data/m.direct`,
-      ]
-    ) {
-      const { status, body } = await matrix(
-        edgeUrl,
-        path,
-        'GET',
-        undefined,
-        bobSession.access_token,
-      );
-      oldSessionResponses.push([status, body.errcode, body.soft_logout]);
+    for (const [side, url] of [['home', newHome], ['replacement', edgeUrl]]) {
+      for (
+        const path of [
+          'account/whoami',
+          'sync?timeout=0',
+          `user/${encodeURIComponent(bob.user_id)}/account_data/m.direct`,
+        ]
+      ) {
+        const { status, body } = await matrix(
+          url,
+          path,
+          'GET',
+          undefined,
+          bobSession.access_token,
+        );
+        const label = `${side} ${path}`;
+        assertEquals(
+          [status, body.errcode, body.soft_logout],
+          [401, 'M_UNKNOWN_TOKEN', undefined],
+          label,
+        );
+        assert(!Object.hasOwn(body, 'soft_logout'), label);
+      }
     }
     const homeSession = await matrix(
       edgeUrl,
@@ -702,11 +709,6 @@ async function run() {
       undefined,
       bob.access_token,
     );
-    assertEquals(oldSessionResponses, [
-      [401, 'M_UNKNOWN_TOKEN', true],
-      [401, 'M_UNKNOWN_TOKEN', true],
-      [401, 'M_UNKNOWN_TOKEN', true],
-    ]);
     assertEquals(homeSession.status, 503);
     assertEquals(homeSession.body.errcode, 'M_UNAVAILABLE');
     const successor = await send(
@@ -726,6 +728,9 @@ async function run() {
     );
     assertEquals(newSession.user_id, bobSession.user_id);
     assert(newSession.access_token !== bobSession.access_token);
+    assert(
+      newSession.device_id && newSession.device_id !== bobSession.device_id,
+    );
     await browser.openRoom(roomName);
     await browser.rendered(successorText, successor);
     await browser.rendered(localText, localId);
