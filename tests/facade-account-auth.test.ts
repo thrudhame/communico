@@ -1130,7 +1130,7 @@ Deno.test('irreversible deactivation refuses login even when a captured auth cut
   }
 });
 
-Deno.test('facade session owner soft-logs out only an activated retired predecessor after the matching restore seal', async function retiredSessionResponse() {
+Deno.test('facade session owner hard-logs out only an activated retired predecessor after the matching restore seal', async function retiredSessionResponse() {
   const f = await fixture();
   try {
     const db = await f.edge.tenant('logical.test');
@@ -1197,12 +1197,14 @@ Deno.test('facade session owner soft-logs out only an activated retired predeces
           MatrixError,
         );
         const retired = sealed === f.bundle.id && hash === 'retired';
+        const body = error.responseBody();
         assertEquals(
-          [error.status, error.errcode, error.responseBody().soft_logout],
+          [error.status, error.errcode, body.soft_logout],
           retired
-            ? [401, 'M_UNKNOWN_TOKEN', true]
+            ? [401, 'M_UNKNOWN_TOKEN', undefined]
             : [503, 'M_UNAVAILABLE', undefined],
         );
+        if (retired) assert(!Object.hasOwn(body, 'soft_logout'));
       }
       await db.tx((conn) =>
         prepared.check(conn, {
@@ -1215,12 +1217,14 @@ Deno.test('facade session owner soft-logs out only an activated retired predeces
         () => consumeRefreshToken(tenant, refreshToken),
         MatrixError,
       );
+      const body = retry.responseBody();
       assertEquals(
-        [retry.status, retry.errcode, retry.responseBody().soft_logout],
+        [retry.status, retry.errcode, body.soft_logout],
         sealed === f.bundle.id
-          ? [401, 'M_UNKNOWN_TOKEN', true]
+          ? [401, 'M_UNKNOWN_TOKEN', undefined]
           : [503, 'M_UNAVAILABLE', undefined],
       );
+      if (sealed === f.bundle.id) assert(!Object.hasOwn(body, 'soft_logout'));
     }
   } finally {
     await f.close();
