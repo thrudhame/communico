@@ -5,9 +5,11 @@ import { extractBearer } from './auth.ts';
 import { adminHeaders, adminHttpError } from './errors.ts';
 import { enforceOrigin } from './origin.ts';
 import { type AdminHttpDependencies, dispatchAdminRoute } from './routes.ts';
+import { operatorRoutes } from './routes-ops.ts';
 
 export function createAdminHttpHandler(app: App, deps: AdminHttpDependencies) {
   const limiter = new LoginRateLimiter();
+  const operator = operatorRoutes(app, deps);
   return async function adminHttpHandler(
     request: Request,
     info?: Deno.ServeHandlerInfo,
@@ -23,6 +25,7 @@ export function createAdminHttpHandler(app: App, deps: AdminHttpDependencies) {
         request,
         transport,
         address: remoteAddress(info),
+        operator,
       });
     } catch (error) {
       response = adminHttpError(request, error);

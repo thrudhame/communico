@@ -15,12 +15,7 @@ import { homeFacadeOperations } from './facade.ts';
 import { operationHandler } from './handler.ts';
 import { startAdminHandler } from './socket.ts';
 import type { ServerLifetime } from '#root/api/server-lifetime.ts';
-import { type TlsObservation, tlsOperations } from './facade-tls.ts';
-
-type HomeTlsAdmin = {
-  tlsStatus?: () => Promise<TlsObservation>;
-  rotateTls?: () => Promise<{ generation: number; spkiSha256: string }>;
-};
+import { type HomeTlsAdmin, tlsOperations } from './facade-tls.ts';
 
 export function adminHandler(
   app: App,

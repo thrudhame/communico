@@ -12,10 +12,15 @@ export class ServerLifetime {
 
   wrap<A extends Deno.Addr>(
     name: string,
-    handler: Deno.ServeHandler<A>,
+    handler: (
+      request: Request,
+      info: Deno.ServeHandlerInfo<A>,
+      transport: Request,
+    ) => Response | Promise<Response>,
+    unavailable = () => this.#unavailable(name),
   ): Deno.ServeHandler<A> {
     return async (request, info) => {
-      if (this.#draining) return this.#unavailable(name);
+      if (this.#draining) return unavailable();
       this.#active.set(name, (this.#active.get(name) ?? 0) + 1);
       const handlerDone = Promise.withResolvers<void>();
       this.#handlers.add(handlerDone.promise);
@@ -62,12 +67,14 @@ export class ServerLifetime {
         release();
       });
       try {
-        const response = await handler(operation, info);
+        // Upgrades need the original Deno request, even though ordinary
+        // handler work uses the copy owned by this cancellation boundary.
+        const response = await handler(operation, info, request);
         if (this.#cancelled && signal.aborted) {
           // Adapters may render cancellation themselves (including a generic
           // 500). Shutdown owns its retryable wire outcome, for every listener.
           await response.body?.cancel();
-          return this.#unavailable(name);
+          return unavailable();
         }
         if (response.body === null) return response;
         // Handler completion is not response completion. Own returned streams
@@ -79,7 +86,7 @@ export class ServerLifetime {
         own(response.body.pipeTo(output.writable, { signal }));
         return new Response(output.readable, response);
       } catch (error) {
-        if (this.#cancelled && signal.aborted) return this.#unavailable(name);
+        if (this.#cancelled && signal.aborted) return unavailable();
         // A router/materializer failure can escape its own outcome renderer.
         // Preserve correlation before Deno's final fallback turns it into 500.
         requestFailure(operation, error);

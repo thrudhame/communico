@@ -31,7 +31,6 @@ export function upgradeAdminEvents(
     );
   }
   const { socket, response } = upgrade;
-  const ended = Promise.withResolvers<void>();
   const pending = new Set<AdminEventTopic>();
   let flush: ReturnType<typeof setTimeout> | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -116,10 +115,7 @@ export function upgradeAdminEvents(
   function onEnd(): void {
     close(1000);
     // Keep ownership of any in-flight check until it releases its DB work.
-    void Promise.resolve(checking).finally(function release() {
-      unsubscribe();
-      ended.resolve();
-    });
+    void Promise.resolve(checking).finally(unsubscribe);
   }
 
   function onEvent(event: AdminEvent): void | Promise<void> {
@@ -137,7 +133,8 @@ export function upgradeAdminEvents(
         return;
       case 'shutdown':
         close(1001);
-        return ended.promise;
+        // Drain DB work; a client may never acknowledge the close frame.
+        return checking;
     }
   }
 

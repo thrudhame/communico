@@ -9,6 +9,7 @@ import {
   revokeAdminSession,
 } from '#engine/admin/sessions.ts';
 import { config } from '#engine/config.ts';
+import type { HomeTlsAdmin } from '#root/api/admin/facade-tls.ts';
 import { buildSessionCookie, extractSessionToken } from './auth.ts';
 import { AdminHttpError } from './errors.ts';
 import { upgradeAdminEvents } from './events.ts';
@@ -19,6 +20,8 @@ export type AdminHttpDependencies = {
   events: AdminEventBus;
   version: string;
   now?: () => number;
+  tls?: HomeTlsAdmin;
+  address?: () => { bind: string; port: number };
 };
 
 export type RouteContext = {
@@ -28,6 +31,7 @@ export type RouteContext = {
   request: Request;
   transport: Request;
   address: string;
+  operator(request: Request): Promise<Response | null>;
 };
 
 const API = '/api/v1';
@@ -42,7 +46,15 @@ export async function dispatchAdminRoute(ctx: RouteContext): Promise<Response> {
     return Response.json({
       product: 'communico',
       apiVersion: 1,
-      features: ['sessions', 'events'],
+      features: [
+        'sessions',
+        'events',
+        'status',
+        'rooms',
+        'reports',
+        'federation',
+        'facade',
+      ],
       role: 'home',
       originAllowed: isAllowedOrigin(
         request,
@@ -181,5 +193,7 @@ async function authenticatedRoute(
       },
     );
   }
+  const result = await ctx.operator(request);
+  if (result) return result;
   throw new AdminHttpError(404, 'not_found', 'Unknown admin route');
 }

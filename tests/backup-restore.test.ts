@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { join } from '@std/path';
 import { closeApp, openApp } from '#engine/app.ts';
+import { createAdminSession } from '#engine/admin/sessions.ts';
 import { loadConfig, loadedConfig, setConfigForTests } from '#engine/config.ts';
 import { createBackup } from '#engine/backup/bundle.ts';
 import { restoreBackup } from '#engine/backup/restore.ts';
@@ -55,6 +56,12 @@ async function fixture(encrypted = false) {
     password: 'pw',
     deviceId: 'PHONE',
   });
+  await createAdminSession(
+    app.server,
+    { userId: user.user_id, localpart: 'alice' },
+    { deviceName: 'Panel', userAgent: '', nowMs: Date.now() },
+    cfg,
+  );
   const device = await deviceIdentity(app.tenant, 'alice', 'PHONE');
   await (await app.store.tenant(app.tenant.serverName)).tx((tx) =>
     uploadKeys(
@@ -156,6 +163,10 @@ for (const encrypted of [false, true]) {
         );
         setConfigForTests(restored.config);
         const app = await openApp(restored.config.store);
+        assertEquals(
+          await app.server.query('SELECT id FROM admin_sessions'),
+          [],
+        );
         assertEquals(app.tenant.keyId, f.manifest.tenants[0].keyId);
         assertEquals(app.tenant.publicB64, f.manifest.tenants[0].publicKey);
         const db = await app.store.tenant(app.tenant.serverName);
