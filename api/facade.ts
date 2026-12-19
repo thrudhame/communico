@@ -10,6 +10,7 @@ import { reportOperations } from './admin/reports.ts';
 import { operationHandler } from './admin/handler.ts';
 import { AdminError } from './admin/protocol.ts';
 import { startAdminHandler } from './admin/socket.ts';
+import { reloadConfigOperation } from './admin/config.ts';
 import type { ServerLifetime } from './server-lifetime.ts';
 import { config, configuredTlsProfile } from '#engine/config.ts';
 import { appPort, serverName } from '#engine/config.ts';
@@ -399,6 +400,7 @@ export async function startFacade(
           },
         }),
         '/v1/status': status,
+        '/v1/config/reload': reloadConfigOperation,
       }),
       adminSocket(),
       lifetime,

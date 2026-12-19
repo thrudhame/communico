@@ -35,6 +35,9 @@ type SavedState = {
 };
 
 let saved: SavedState | undefined;
+// The text identifies the file generation published by the writer. A burst
+// of notifications for that generation is already covered by its inline reload.
+let writtenText: string | null = null;
 const subscribers = new Set<(result: ConfigReload) => void>();
 
 export function subscribeConfigReload(
@@ -129,7 +132,9 @@ export function planConfigReload(
   };
 }
 
-export function reloadConfig(): ConfigReload {
+export function reloadConfig(
+  { source }: { source?: 'watch' | 'write' } = {},
+): ConfigReload {
   const before = configState();
   const atMs = Date.now();
   const running = loadedConfig();
@@ -151,14 +156,6 @@ export function reloadConfig(): ConfigReload {
       removedAdminUsers,
     } = planConfigReload(running, candidate);
     const revision = overlayRevision(candidate.overlay);
-    publishReloadedConfig({ config: next, sources, defaultsPath, configPath });
-    saved = {
-      savedConfig: candidate.config,
-      savedSources: candidate.sources,
-      revision,
-      pendingRestart,
-      lastReloadError: null,
-    };
     result = {
       ok: true,
       atMs,
@@ -168,8 +165,24 @@ export function reloadConfig(): ConfigReload {
       removedAdminUsers,
       changedRestartRequired: pendingRestart,
     };
+    if (
+      source === 'watch' && writtenText !== null &&
+      candidate.text === writtenText && !before.lastReloadError &&
+      JSON.stringify(candidate.config) === JSON.stringify(before.savedConfig) &&
+      JSON.stringify(candidate.sources) === JSON.stringify(before.savedSources)
+    ) return result;
+    writtenText = source === 'write' ? candidate.text : null;
+    publishReloadedConfig({ config: next, sources, defaultsPath, configPath });
+    saved = {
+      savedConfig: candidate.config,
+      savedSources: candidate.sources,
+      revision,
+      pendingRestart,
+      lastReloadError: null,
+    };
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
+    writtenText = null;
     saved = {
       savedConfig: before.savedConfig,
       savedSources: before.savedSources,
