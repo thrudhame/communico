@@ -35,7 +35,7 @@ export type RouteContext = {
   transport: Request;
   address: string;
   warnings: AdminWarnings;
-  operator(request: Request): Promise<Response | null>;
+  operator(request: Request, actorUserId: string): Promise<Response | null>;
 };
 
 const API = '/api/v1';
@@ -60,6 +60,7 @@ export async function dispatchAdminRoute(ctx: RouteContext): Promise<Response> {
         'facade',
         'config',
         'warnings',
+        'users',
       ],
       role: 'home',
       originAllowed: isAllowedOrigin(
@@ -206,7 +207,7 @@ async function authenticatedRoute(
     ctx.warnings,
     deps.events,
     deps.now ?? Date.now,
-  ) ?? await ctx.operator(request);
+  ) ?? await ctx.operator(request, userId);
   if (result) return result;
   throw new AdminHttpError(404, 'not_found', 'Unknown admin route');
 }

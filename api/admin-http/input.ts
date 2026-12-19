@@ -52,3 +52,36 @@ export function decodePathPart(part: string): string {
     throw new AdminHttpError(400, 'invalid_path', 'Malformed path parameter');
   }
 }
+
+export function adminQueryInteger(
+  params: URLSearchParams,
+  field: string,
+  fallback: number,
+  min: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number {
+  const raw = params.get(field);
+  if (raw === null) return fallback;
+  const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new AdminHttpError(
+      400,
+      'invalid_query',
+      `${field} must be an integer from ${min} to ${max}`,
+    );
+  }
+  return value;
+}
+
+export function adminBodyBoolean(
+  body: Body,
+  field: string,
+  fallback: boolean,
+): boolean {
+  const value = body[field];
+  if (value === undefined) return fallback;
+  if (typeof value !== 'boolean') {
+    throw new AdminHttpError(400, 'invalid_body', `${field} must be a boolean`);
+  }
+  return value;
+}

@@ -107,6 +107,14 @@ export type ProfileRow = {
   deactivated: boolean;
 };
 
+function profileRow(row: Record<string, unknown>): ProfileRow {
+  return {
+    display_name: row.display_name == null ? null : String(row.display_name),
+    avatar_url: row.avatar_url == null ? null : String(row.avatar_url),
+    deactivated: row.deactivated === 1,
+  };
+}
+
 export async function userByLocalpart(
   conn: Conn,
   localpart: string,
@@ -115,14 +123,68 @@ export async function userByLocalpart(
     'SELECT display_name, avatar_url, deactivated FROM users WHERE localpart = ?',
     [localpart],
   );
-  if (rows.length === 0) return null;
+  return rows.length === 0 ? null : profileRow(rows[0]);
+}
+
+export type UserSummaryRow = ProfileRow & {
+  localpart: string;
+  deviceCount: number;
+  sessionCount: number;
+};
+
+const USER_SUMMARY_COLUMNS =
+  `u.localpart,u.display_name,u.avatar_url,u.deactivated,
+  (SELECT COUNT(*) FROM devices d WHERE d.localpart=u.localpart) AS device_count,
+  (SELECT COUNT(*) FROM access_tokens t WHERE t.localpart=u.localpart) AS session_count`;
+
+function userSummaryRow(row: Record<string, unknown>): UserSummaryRow {
   return {
-    display_name: rows[0].display_name == null
-      ? null
-      : String(rows[0].display_name),
-    avatar_url: rows[0].avatar_url == null ? null : String(rows[0].avatar_url),
-    deactivated: rows[0].deactivated === 1,
+    ...profileRow(row),
+    localpart: String(row.localpart),
+    deviceCount: Number(row.device_count),
+    sessionCount: Number(row.session_count),
   };
+}
+
+export async function userSummary(
+  conn: Conn,
+  localpart: string,
+): Promise<UserSummaryRow | null> {
+  const [row] = await conn.query(
+    `SELECT ${USER_SUMMARY_COLUMNS} FROM users u WHERE u.localpart=?`,
+    [localpart],
+  );
+  return row ? userSummaryRow(row) : null;
+}
+
+export type UserSummaryPageOptions = {
+  search: string;
+  includeDeactivated: boolean;
+  limit: number;
+  offset: number;
+};
+
+export async function userSummaryPage(
+  conn: Conn,
+  serverName: string,
+  { search, includeDeactivated, limit, offset }: UserSummaryPageOptions,
+): Promise<{ rows: UserSummaryRow[]; total: number }> {
+  const where = `FROM users u WHERE (? OR u.deactivated=0)
+    AND (?='' OR instr(lower('@' || u.localpart || ':' || ?),lower(?))>0
+      OR instr(lower(coalesce(u.display_name,'')),lower(?))>0)`;
+  const filter = [
+    Number(includeDeactivated),
+    search,
+    serverName,
+    search,
+    search,
+  ];
+  const [count] = await conn.query(`SELECT COUNT(*) AS total ${where}`, filter);
+  const rows = await conn.query(
+    `SELECT ${USER_SUMMARY_COLUMNS} ${where} ORDER BY u.localpart LIMIT ? OFFSET ?`,
+    [...filter, limit, offset],
+  );
+  return { rows: rows.map(userSummaryRow), total: Number(count.total) };
 }
 
 export async function setUserDisplayName(
@@ -466,6 +528,7 @@ export async function changePassword(
     keepToken?: string;
     logoutDevices: boolean;
     authorization?: UiaAuthorization;
+    requireActive?: boolean;
   },
 ): Promise<void> {
   const keepHash = opts.keepToken === undefined
@@ -480,6 +543,15 @@ export async function changePassword(
           logoutDevices: opts.logoutDevices,
         }),
       });
+    }
+    if (opts.requireActive) {
+      const account = await tx.users.byLocalpart(localpart);
+      if (!account) {
+        throw new MatrixError(404, 'M_NOT_FOUND', 'User not found');
+      }
+      if (account.deactivated) {
+        throw new MatrixError(403, 'M_USER_DEACTIVATED', 'User is deactivated');
+      }
     }
     await tx.credentials.set(localpart, hashPassword(newPassword));
     if (!opts.logoutDevices) return;
