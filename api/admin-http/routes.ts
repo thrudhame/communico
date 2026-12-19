@@ -2,6 +2,7 @@ import type { App } from '#engine/app.ts';
 import { signInAdmin } from '#engine/admin/auth.ts';
 import type { AdminEventBus } from '#engine/admin/events.ts';
 import type { LoginRateLimiter } from '#engine/admin/login-rate.ts';
+import type { AdminWarnings } from '#engine/admin/warnings.ts';
 import {
   type AdminAuthentication,
   authenticateAdminSession,
@@ -15,6 +16,7 @@ import { AdminHttpError } from './errors.ts';
 import { upgradeAdminEvents } from './events.ts';
 import { decodePathPart, readAdminBody } from './input.ts';
 import { isAllowedOrigin, isWebSocketUpgrade } from './origin.ts';
+import { dispatchConfigRoute } from './routes-config.ts';
 
 export type AdminHttpDependencies = {
   events: AdminEventBus;
@@ -22,6 +24,7 @@ export type AdminHttpDependencies = {
   now?: () => number;
   tls?: HomeTlsAdmin;
   address?: () => { bind: string; port: number };
+  warnings?: AdminWarnings;
 };
 
 export type RouteContext = {
@@ -31,6 +34,7 @@ export type RouteContext = {
   request: Request;
   transport: Request;
   address: string;
+  warnings: AdminWarnings;
   operator(request: Request): Promise<Response | null>;
 };
 
@@ -54,6 +58,8 @@ export async function dispatchAdminRoute(ctx: RouteContext): Promise<Response> {
         'reports',
         'federation',
         'facade',
+        'config',
+        'warnings',
       ],
       role: 'home',
       originAllowed: isAllowedOrigin(
@@ -89,7 +95,7 @@ function authenticate(ctx: RouteContext, token: string | null, touch = true) {
       ctx.app.tenant,
       token,
       (ctx.deps.now ?? Date.now)(),
-      config(),
+      config,
       { touch },
     )
     : null;
@@ -193,7 +199,14 @@ async function authenticatedRoute(
       },
     );
   }
-  const result = await ctx.operator(request);
+  const result = await dispatchConfigRoute(
+    request,
+    pathname,
+    userId,
+    ctx.warnings,
+    deps.events,
+    deps.now ?? Date.now,
+  ) ?? await ctx.operator(request);
   if (result) return result;
   throw new AdminHttpError(404, 'not_found', 'Unknown admin route');
 }

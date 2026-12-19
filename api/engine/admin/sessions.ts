@@ -116,7 +116,7 @@ export async function authenticateAdminSession(
   tenant: Tenant,
   token: string,
   nowMs: number,
-  cfg: Config,
+  currentConfig: () => Config,
   { touch = true } = {},
 ): Promise<AdminAuthentication | null> {
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
@@ -129,7 +129,7 @@ export async function authenticateAdminSession(
   const userId = String(row.user_id);
   const localpart = String(row.localpart);
   const session = sessionFromRow(row);
-  const profile = isConfiguredAdmin(userId, cfg)
+  const profile = isConfiguredAdmin(userId, currentConfig())
     ? await tenant.tx((tx) => tx.users.byLocalpart(localpart))
     : null;
   if (!profile || profile.deactivated) {
@@ -147,6 +147,11 @@ export async function authenticateAdminSession(
     );
     if (!updated) return null;
     session.lastUsedAtMs = Number(updated.last_used_at_ms);
+  }
+  // Authorization may have changed during tenant lookup or session touch.
+  if (!isConfiguredAdmin(userId, currentConfig())) {
+    await revokeAdminSession(db, session.id, userId);
+    return null;
   }
   return { user: adminUser({ userId, localpart }, profile), session };
 }

@@ -11,6 +11,7 @@ import { federationOperations } from './federation.ts';
 import { roomOperations } from './rooms.ts';
 import { reportOperations } from './reports.ts';
 import { backupOperations } from './backup.ts';
+import { reloadConfigOperation } from './config.ts';
 import { homeFacadeOperations } from './facade.ts';
 import { operationHandler } from './handler.ts';
 import { startAdminHandler } from './socket.ts';
@@ -27,6 +28,7 @@ export function adminHandler(
     ...roomOperations(app),
     ...reportOperations(app),
     ...backupOperations(app),
+    '/v1/config/reload': reloadConfigOperation,
     ...homeFacadeOperations(app),
     ...tlsOperations(
       'home',

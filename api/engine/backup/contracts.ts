@@ -322,6 +322,7 @@ export const tableContracts = {
       'facade_egress_never_granted',
       'facade_egress_device_deferrals',
       'publication_domain',
+      'admin_warning_dismissals',
       ...causal,
     ],
     // Cache metadata is preserved; existing restore/startup owners invalidate

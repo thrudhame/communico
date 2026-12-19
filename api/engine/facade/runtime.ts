@@ -558,7 +558,9 @@ export async function openFacadeRuntime(
         },
         capacity,
         readiness,
-        config().media.timeoutms,
+        function remoteMediaTimeout() {
+          return config().media.timeoutms;
+        },
         mediaCache,
       );
     }
