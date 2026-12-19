@@ -36,7 +36,10 @@ export function adminHttpError(request: Request, error: unknown): Response {
   ) {
     if (error.status >= 500) requestFailure(request, error);
     const code = error instanceof MatrixError ? error.errcode : error.code;
-    return Response.json({ code, message: error.message }, {
+    const message = error.status >= 500
+      ? 'Internal server error'
+      : error.message;
+    return Response.json({ code, message }, {
       status: error.status,
     });
   }

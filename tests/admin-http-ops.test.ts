@@ -221,10 +221,18 @@ Deno.test('admin HTTP operator routes reuse durable rooms, reports, federation a
           { resolution: 'reviewed' },
         );
         assertEquals(resolved.report.resolution, 'reviewed');
-        assertEquals((await call('/reports?status=resolved')).reports, [
-          resolved.report,
-        ]);
-        assertEquals(topics.splice(0), ['reports']);
+        const resolvedWithoutNote = await call(
+          `/reports/${tail.reports[0].id}/resolve`,
+          'POST',
+          {},
+        );
+        assert(typeof resolvedWithoutNote.report.resolvedMs === 'number');
+        assertEquals(resolvedWithoutNote.report.resolution, null);
+        assertEquals(
+          (await call('/reports?status=resolved')).reports.length,
+          2,
+        );
+        assertEquals(topics.splice(0), ['reports', 'reports']);
       },
     );
     await t.step(
