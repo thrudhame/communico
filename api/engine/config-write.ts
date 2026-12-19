@@ -216,6 +216,18 @@ export function patchOverlayConfig({ expectedRevision, changes, actorUserId }: {
     if (!renamed) Deno.removeSync(staged);
   }
   const result = reloadConfig({ source: 'write' });
-  if (!result.ok || result.revision !== nextRevision) throw conflict();
+  if (!result.ok) {
+    throw new AdminHttpError(
+      500,
+      'reload_failed',
+      'Configuration saved to disk, but live reload failed',
+      {
+        committed: true,
+        revision: nextRevision,
+        problems: configState().lastReloadError?.problems ?? [],
+      },
+    );
+  }
+  if (result.revision !== nextRevision) throw conflict();
   return configState();
 }

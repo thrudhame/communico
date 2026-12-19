@@ -9,13 +9,31 @@ function watchLocation(target: string) {
   let dir = dirname(match);
   for (;;) {
     try {
-      if (Deno.statSync(dir).isDirectory) return { dir, match };
+      const info = Deno.statSync(dir);
+      if (info.isDirectory) {
+        return {
+          dir,
+          match,
+          dev: info.dev,
+          ino: info.ino,
+        };
+      }
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
     match = dir;
     dir = dirname(dir);
   }
+}
+
+function sameWatchDirectory(
+  a: ReturnType<typeof watchLocation>,
+  b: ReturnType<typeof watchLocation>,
+): boolean {
+  if (a.dir !== b.dir || a.match !== b.match) return false;
+  if (a.dev !== null && b.dev !== null && a.dev !== b.dev) return false;
+  if (a.ino !== null && b.ino !== null && a.ino !== b.ino) return false;
+  return true;
 }
 
 export function startConfigWatcher(): () => void {
@@ -38,7 +56,7 @@ export function startConfigWatcher(): () => void {
 
   function onDiskChange() {
     const next = watchLocation(targetPath);
-    if (next.dir !== location.dir) {
+    if (!sameWatchDirectory(next, location)) {
       const replacement = Deno.watchFs(next.dir, { recursive: false });
       watcher.close();
       watcher = replacement;
@@ -53,7 +71,8 @@ export function startConfigWatcher(): () => void {
       if (closed || owner !== watcher) return;
       if (
         !event.paths.some(function isTarget(path) {
-          return resolve(path) === location.match;
+          const resolved = resolve(path);
+          return resolved === location.match || resolved === location.dir;
         })
       ) continue;
       clearTimeout(timer);
