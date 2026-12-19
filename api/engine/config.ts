@@ -169,6 +169,42 @@ function walkUnknown(
   }
 }
 
+function adminHttpProblems(cfg: Config): string[] {
+  const problems: string[] = [];
+  const http = cfg.admin?.http;
+  if (!http) return problems;
+  if (typeof http.bind === 'string' && http.bind !== '') {
+    if (cfg.server?.role === 'facade') {
+      problems.push('config: admin.http.bind is only supported on home nodes');
+    }
+    if (/[\s\p{Cc}]/u.test(http.bind)) {
+      problems.push(
+        'config: admin.http.bind (COMMUNICO_ADMIN_HTTP_BIND): whitespace and control characters are not allowed',
+      );
+    }
+  }
+  for (const origin of http.origins ?? []) {
+    if (!isExactHttpOrigin(origin)) {
+      problems.push(
+        `config: admin.http.origins (COMMUNICO_ADMIN_HTTP_ORIGINS): expected an exact HTTP(S) origin, got ${
+          display(origin)
+        }`,
+      );
+    }
+  }
+  return problems;
+}
+
+function isExactHttpOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    return (url.protocol === 'http:' || url.protocol === 'https:') &&
+      origin === url.origin && !origin.includes('*');
+  } catch {
+    return false;
+  }
+}
+
 function readToml(
   path: string,
 ): { ok: true; value: Record<string, unknown> } | {
@@ -332,7 +368,7 @@ export function loadConfig(opts: {
     }
   }
   const selected = built as Config;
-  problems.push(...lanHttpsProblems(selected));
+  problems.push(...lanHttpsProblems(selected), ...adminHttpProblems(selected));
   const mode = selected.facade?.acme;
   if (mode === 'production' || mode === 'staging') {
     try {
@@ -644,7 +680,9 @@ export type ConfigPatch = {
     maxrequestbytes?: number;
     admincontact?: string;
   };
-  admin?: Partial<Config['admin']>;
+  admin?: Partial<Omit<Config['admin'], 'http'>> & {
+    http?: Partial<Config['admin']['http']>;
+  };
   media?: Partial<Omit<Config['media'], 'cache'>> & {
     cache?: {
       maxbytes?: number;
