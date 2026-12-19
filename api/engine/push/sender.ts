@@ -114,18 +114,27 @@ export async function startPushSender(deps: Deps): Promise<PushSender> {
   const { store, tenant } = deps;
   const server = await store.server();
   const now = deps.now ?? Date.now, random = deps.random ?? Math.random;
-  const giveUpMs = deps.giveUpMs ?? config().push.deliverygiveuphours * 3600000;
-  const policy = deps.send ? null : gatewayPolicy(server);
-  const send = deps.send ??
-    ((url, payload, signal) => sendGateway(url, payload, signal, policy!));
+  const send = deps.send ?? sendWithCurrentPolicy;
   const abort = new AbortController();
   const active = new Map<string, Promise<void>>();
   let scanning: Promise<void> | null = null;
   let cursor = '';
 
+  function giveUpMs(): number {
+    return deps.giveUpMs ?? config().push.deliverygiveuphours * 3600000;
+  }
+
+  function sendWithCurrentPolicy(
+    url: string,
+    payload: unknown,
+    signal: AbortSignal,
+  ) {
+    return sendGateway(url, payload, signal, gatewayPolicy(server));
+  }
+
   async function deliver(target: PushTarget): Promise<void> {
     let work = await server.tx((tx) =>
-      preparePushWork(tx, target, now(), giveUpMs)
+      preparePushWork(tx, target, now(), giveUpMs())
     );
     if (!work.event && !work.badge) return;
     const shown = work.event
@@ -151,7 +160,7 @@ export async function startPushSender(deps: Deps): Promise<PushSender> {
       return;
     }
     const latest = await server.tx((tx) =>
-      preparePushWork(tx, target, now(), giveUpMs)
+      preparePushWork(tx, target, now(), giveUpMs())
     );
     // Only the event we rendered is admitted; a suppressed event can expose the
     // next pending event, which needs its own viewer-aware rendering next pass.
@@ -203,12 +212,13 @@ export async function startPushSender(deps: Deps): Promise<PushSender> {
     }
     if (abort.signal.aborted) return;
     const at = now();
+    const expiry = at - giveUpMs();
     const rows = await server.query(
       `SELECT t.* FROM push_targets t WHERE t.tenant=? AND t.state='active' AND t.incarnation>? AND (
       EXISTS (SELECT 1 FROM push_delivery d WHERE d.incarnation=t.incarnation AND d.state='pending' AND (d.next_ms<=? OR d.created_ms<=?)) OR
       EXISTS (SELECT 1 FROM push_badges b WHERE b.incarnation=t.incarnation AND b.revision>MAX(b.sent_revision,b.expired_revision) AND (b.next_ms<=? OR b.created_ms<=?)))
       ORDER BY t.incarnation LIMIT 32`,
-      [tenant.serverName, cursor, at, at - giveUpMs, at, at - giveUpMs],
+      [tenant.serverName, cursor, at, expiry, at, expiry],
     );
     if (!rows.length) {
       cursor = '';

@@ -118,21 +118,20 @@ async function defaultSrv(
   }
 }
 
-// The extra CA bundles for outbound TLS: PEM paths in the config, PEM
-// content here, read once at startup (the client shares this loader).
-let _cacertsPem: string[] | null = null;
+// The client shares this loader; a changed path list invalidates the memo.
+let caCache: { paths: string[]; pem: string[] } | null = null;
 
 export function caCertsPem(): string[] {
-  if (_cacertsPem !== null) return _cacertsPem;
-  _cacertsPem = config().federation.cacerts.map((p) =>
-    Deno.readTextFileSync(p)
-  );
-  return _cacertsPem;
+  const paths = config().federation.cacerts;
+  if (caCache?.paths !== paths) {
+    caCache = { paths, pem: paths.map((path) => Deno.readTextFileSync(path)) };
+  }
+  return caCache.pem;
 }
 
 /** Tests setConfigForTests after the first read — drop the memo. */
 export function resetCaCertsForTests(): void {
-  _cacertsPem = null;
+  caCache = null;
 }
 
 async function defaultWellKnownGet(

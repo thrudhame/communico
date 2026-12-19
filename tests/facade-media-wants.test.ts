@@ -121,7 +121,7 @@ async function fixture() {
       limits,
       capacity,
       readiness,
-      3000,
+      () => 3000,
       cache,
     );
     const sender = new HomeMediaWants(source, homeRoot);

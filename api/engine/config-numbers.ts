@@ -115,12 +115,25 @@ export const INTEGER_DOMAINS = {
   'federation.txnhours': { min: 1, scale: 3600000 },
 } satisfies Record<IntPaths<typeof SCHEMA>, Domain>;
 
+export function integerBounds(node: string, now: number) {
+  const domains: Record<string, Domain> = INTEGER_DOMAINS;
+  if (!Object.hasOwn(domains, node)) return;
+  const { min, scale = 1, timer = false, max = Number.MAX_SAFE_INTEGER } =
+    domains[node];
+  const limit = timer
+    ? 2147483647
+    : scale > 1
+    ? Number.MAX_SAFE_INTEGER - now
+    : Number.MAX_SAFE_INTEGER;
+  return { min, max: Math.min(max, Math.floor(limit / scale)) };
+}
+
 export function validateNumbers(
   built: Partial<Config>,
   now = Date.now(),
 ): string[] {
   const problems: string[] = [];
-  for (const [node, domain] of Object.entries(INTEGER_DOMAINS)) {
+  for (const node of Object.keys(INTEGER_DOMAINS)) {
     const value = node.split('.').reduce<unknown>(
       (obj, key) =>
         obj && typeof obj === 'object'
@@ -129,18 +142,7 @@ export function validateNumbers(
       built,
     );
     if (typeof value !== 'number') continue; // Missing/type errors belong to coercion.
-    const { min, scale = 1, timer = false, max = Number.MAX_SAFE_INTEGER } =
-      domain as Domain;
-    const ceiling = Math.min(
-      max,
-      Math.floor(
-        (timer
-          ? 2147483647
-          : scale > 1
-          ? Number.MAX_SAFE_INTEGER - now
-          : Number.MAX_SAFE_INTEGER) / scale,
-      ),
-    );
+    const { min, max: ceiling } = integerBounds(node, now)!;
     if (!Number.isSafeInteger(value) || value < min || value > ceiling) {
       const minimum = min === 1 ? '> 0 (>= 1)' : `>= ${min}`;
       problems.push(
