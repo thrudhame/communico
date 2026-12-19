@@ -1,0 +1,59 @@
+import type { App } from '#engine/app.ts';
+import { config } from '#engine/config.ts';
+import { hashPassword, verifyPassword } from '#engine/tenant/users.ts';
+import { AdminHttpError } from './errors.ts';
+import {
+  type AdminAuthentication,
+  adminUser,
+  createAdminSession,
+  isConfiguredAdmin,
+  normalizeAdminLoginUser,
+} from './sessions.ts';
+
+let dummyPasswordHash: string | undefined;
+
+export async function signInAdmin(
+  app: App,
+  input: {
+    username: string;
+    password: string;
+    deviceName: string;
+    userAgent: string;
+    nowMs: number;
+  },
+): Promise<AdminAuthentication & { token: string }> {
+  const cfg = config();
+  if (cfg.admin.users.length === 0) {
+    throw new AdminHttpError(
+      403,
+      'admin_disabled',
+      'No admin users configured',
+    );
+  }
+  const identity = normalizeAdminLoginUser(
+    input.username,
+    app.tenant.serverName,
+  );
+  const account = identity && isConfiguredAdmin(identity.userId, cfg)
+    ? await app.tenant.tx(async (tx) => {
+      const profile = await tx.users.byLocalpart(identity.localpart);
+      if (!profile || profile.deactivated) return null;
+      const hash = await tx.credentials.hash(identity.localpart);
+      return hash ? { profile, hash } : null;
+    })
+    : null;
+  // Always perform password verification, even for an ineligible account.
+  dummyPasswordHash ??= hashPassword(crypto.randomUUID());
+  const verified = verifyPassword(
+    account?.hash ?? dummyPasswordHash,
+    input.password,
+  );
+  if (
+    !identity || !account || !verified ||
+    !isConfiguredAdmin(identity.userId, config())
+  ) {
+    throw new AdminHttpError(401, 'invalid_credentials', 'Invalid credentials');
+  }
+  const user = adminUser(identity, account.profile);
+  return { user, ...await createAdminSession(app.server, user, input, cfg) };
+}
