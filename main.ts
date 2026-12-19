@@ -1,5 +1,6 @@
 import { appPort, config, ConfigError, loadedConfig } from '#engine/config.ts';
 import { startConfigWatcher } from '#engine/config-watch.ts';
+import { subscribeConfigReload } from '#engine/config-reload.ts';
 import { closeApp, openApp, startFederationServices } from '#engine/app.ts';
 import {
   listBlocks,
@@ -133,6 +134,7 @@ if (config().server.role === 'facade') {
     app: { sessionIngress: app },
   });
   let links: Awaited<ReturnType<typeof startHomeLinks>>;
+  let unsubscribeConfigEvents: (() => void) | undefined;
   try {
     links = await startHomeLinks(
       app,
@@ -152,6 +154,8 @@ if (config().server.role === 'facade') {
     const lan = startHomeLanHttps(links, matrix);
     drainManaged = lan?.close;
     stopRuntime = async () => {
+      unsubscribeConfigEvents?.();
+      unsubscribeConfigEvents = undefined;
       await adminHttp?.close();
       await lan?.close();
       await links.close();
@@ -167,6 +171,17 @@ if (config().server.role === 'facade') {
       version: metadata.version,
       tls,
     });
+    if (adminHttp) {
+      const { events, warnings } = adminHttp;
+      unsubscribeConfigEvents = subscribeConfigReload(
+        function refreshAdmin(result) {
+          for (const user of result.removedAdminUsers) events.revokeUser(user);
+          if (result.ok) warnings.update(config());
+          events.emit('config');
+          events.emit('warnings');
+        },
+      );
+    }
     admin = await startAdmin(app, undefined, lifetime, tls);
   } catch (error) {
     if (stopRuntime) await stopRuntime();

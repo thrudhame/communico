@@ -627,6 +627,16 @@ CREATE INDEX admin_sessions_user ON admin_sessions(user_id);
 CREATE INDEX admin_sessions_expires ON admin_sessions(expires_at_ms);
 `;
 
+const ADMIN_WARNING_DISMISSALS_SQL = `
+CREATE TABLE admin_warning_dismissals(
+  user_id TEXT NOT NULL,
+  warning_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  dismissed_at_ms INTEGER NOT NULL,
+  PRIMARY KEY(user_id, warning_id)
+);
+`;
+
 async function repairServerCounterCeilings(conn: Conn): Promise<void> {
   await repairCounterCeilings(
     conn,
@@ -647,7 +657,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 86,
+  version: 87,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -740,6 +750,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(REMOTE_DEVICE_STREAM_HISTORY_SQL);
     await db.exec(REPLICA_STAGE_SQL);
     await db.exec(ADMIN_SESSIONS_SQL);
+    await db.exec(ADMIN_WARNING_DISMISSALS_SQL);
     await initDirectoryRankState(db, true);
   },
   migrations: {
@@ -869,5 +880,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     83: (conn) => conn.exec(KEY_RETIREMENT_KIND_SQL),
     84: (conn) => conn.exec(RETIRED_SESSION_DIGESTS_SQL),
     85: (conn) => conn.exec(ADMIN_SESSIONS_SQL),
+    86: (conn) => conn.exec(ADMIN_WARNING_DISMISSALS_SQL),
   },
 };
