@@ -2,7 +2,11 @@ import { assert, assertEquals, assertThrows } from '@std/assert';
 import { CONFIG_LEAVES, configLeafMeta } from '#engine/config-meta.ts';
 import { overlayRevision, planConfigReload } from '#engine/config-reload.ts';
 import { ConfigError, loadConfig, setConfigForTests } from '#engine/config.ts';
-import { caCertsPem } from '#engine/federation/resolve.ts';
+import {
+  caCertsPem,
+  invalidateCaCertsOnReload,
+  resetCaCertsForTests,
+} from '#engine/federation/resolve.ts';
 import { parse } from '@std/toml';
 import { overlayChanges, overlayComments } from '#engine/config-write.ts';
 import { AdminHttpError } from '#engine/admin/errors.ts';
@@ -99,22 +103,29 @@ Deno.test('reload planning refuses a live value incompatible with the boot ident
   );
 });
 
-Deno.test('federation CA reads follow the active configuration snapshot', () => {
+Deno.test('federation CA reads refresh on live configuration reload', () => {
   const dir = Deno.makeTempDirSync({ prefix: 'config-ca-' });
   try {
     const first = `${dir}/first.pem`;
     const second = `${dir}/second.pem`;
     Deno.writeTextFileSync(first, 'first');
     Deno.writeTextFileSync(second, 'second');
+    resetCaCertsForTests();
     setConfigForTests({ federation: { cacerts: [first] } });
     assertEquals(caCertsPem(), ['first']);
-    setConfigForTests({ federation: { cacerts: [second] } });
-    assertEquals(caCertsPem(), ['second']);
+    // Failed reloads keep the active memoized CA bundle.
     Deno.writeTextFileSync(first, 'first renewed');
-    setConfigForTests({ federation: { cacerts: [first] } });
+    invalidateCaCertsOnReload({ ok: false });
+    assertEquals(caCertsPem(), ['first']);
+    // Successful live reloads refresh both in-place rotations and path changes.
+    invalidateCaCertsOnReload({ ok: true });
     assertEquals(caCertsPem(), ['first renewed']);
+    setConfigForTests({ federation: { cacerts: [second] } });
+    invalidateCaCertsOnReload({ ok: true });
+    assertEquals(caCertsPem(), ['second']);
   } finally {
     setConfigForTests({});
+    resetCaCertsForTests();
     Deno.removeSync(dir, { recursive: true });
   }
 });

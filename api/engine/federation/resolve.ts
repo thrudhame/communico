@@ -14,6 +14,7 @@
 // Ported from doltgres; one repair: the well-known fetch reads the
 // configured cacerts FILES (the old code passed the paths as PEM).
 import { config } from '#engine/config.ts';
+import { subscribeConfigReload } from '#engine/config-reload.ts';
 import { b32decode, isKeyName } from '#engine/signing-primitives.js';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { lookupPeer, type PeerRow } from './peers.ts';
@@ -118,20 +119,27 @@ async function defaultSrv(
   }
 }
 
-// The client shares this loader; a changed path list invalidates the memo.
-let caCache: { paths: string[]; pem: string[] } | null = null;
+// The client shares this loader; live config reload invalidates the memo when
+// federation.cacerts changes.
+let _cacertsPem: string[] | null = null;
+
+export function invalidateCaCertsOnReload(result: { ok: boolean }): void {
+  if (result.ok) _cacertsPem = null;
+}
+
+subscribeConfigReload(invalidateCaCertsOnReload);
 
 export function caCertsPem(): string[] {
-  const paths = config().federation.cacerts;
-  if (caCache?.paths !== paths) {
-    caCache = { paths, pem: paths.map((path) => Deno.readTextFileSync(path)) };
-  }
-  return caCache.pem;
+  if (_cacertsPem !== null) return _cacertsPem;
+  _cacertsPem = config().federation.cacerts.map((path) =>
+    Deno.readTextFileSync(path)
+  );
+  return _cacertsPem;
 }
 
 /** Tests setConfigForTests after the first read — drop the memo. */
 export function resetCaCertsForTests(): void {
-  caCache = null;
+  _cacertsPem = null;
 }
 
 async function defaultWellKnownGet(

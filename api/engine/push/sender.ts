@@ -114,6 +114,9 @@ export async function startPushSender(deps: Deps): Promise<PushSender> {
   const { store, tenant } = deps;
   const server = await store.server();
   const now = deps.now ?? Date.now, random = deps.random ?? Math.random;
+  let policyState = deps.send
+    ? null
+    : { push: config().push, policy: gatewayPolicy(server) };
   const send = deps.send ?? sendWithCurrentPolicy;
   const abort = new AbortController();
   const active = new Map<string, Promise<void>>();
@@ -124,12 +127,20 @@ export async function startPushSender(deps: Deps): Promise<PushSender> {
     return deps.giveUpMs ?? config().push.deliverygiveuphours * 3600000;
   }
 
+  function currentPolicy() {
+    const push = config().push;
+    if (policyState === null || policyState.push !== push) {
+      policyState = { push, policy: gatewayPolicy(server) };
+    }
+    return policyState.policy;
+  }
+
   function sendWithCurrentPolicy(
     url: string,
     payload: unknown,
     signal: AbortSignal,
   ) {
-    return sendGateway(url, payload, signal, gatewayPolicy(server));
+    return sendGateway(url, payload, signal, currentPolicy());
   }
 
   async function deliver(target: PushTarget): Promise<void> {

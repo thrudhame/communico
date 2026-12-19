@@ -38,7 +38,7 @@ clientmaxage = 12
     await Deno.mkdir(`${dir}/watched`);
     await Deno.symlink(path, watched);
   }
-  const child = new Deno.Command(Deno.execPath(), {
+  const child = new DiagnosticCommand(Deno.execPath(), {
     args: metadata.tasks.start.split(' ').slice(1),
     env: { COMMUNICO_CONFIG: watched, DENO_NO_PROMPT: '1', ...options.env },
     stdout: 'piped',
