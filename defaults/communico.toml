@@ -31,7 +31,9 @@ socket = ""
 users = []
 
 [admin.http]
-# Dedicated home-only HTTP listener. Empty disables it.
+# Dedicated home-only plaintext HTTP listener. Empty disables it.
+# Bind 127.0.0.1 behind a TLS reverse proxy on untrusted networks; use
+# non-loopback binds only on a trusted private LAN.
 # COMMUNICO_ADMIN_HTTP_BIND / COMMUNICO_ADMIN_HTTP_PORT
 bind = ""
 port = 8009

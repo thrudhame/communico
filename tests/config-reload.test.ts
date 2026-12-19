@@ -78,6 +78,31 @@ Deno.test('reload planning preserves startup values, switches live values and re
   assertEquals(planConfigReload(running, running).pendingRestart, []);
 });
 
+Deno.test('reload planning preserves restart-leaf source when value matches default', () => {
+  const running = loadConfig({
+    defaultsPath,
+    configPath: null,
+    env: {
+      COMMUNICO_SERVER_ROLE: 'facade',
+      COMMUNICO_SERVER_NAME: 'matrix.example.org',
+      COMMUNICO_FACADE_ACME: 'production',
+    },
+  });
+  const candidate = loadConfig({
+    defaultsPath,
+    configPath: null,
+    env: {
+      COMMUNICO_SERVER_ROLE: 'facade',
+      COMMUNICO_SERVER_NAME: 'matrix.example.org',
+      COMMUNICO_FACADE_ACME: 'off',
+      COMMUNICO_FEDERATION_CERT: running.config.federation.cert,
+    },
+  });
+  const planned = planConfigReload(running, candidate);
+  assertEquals(planned.sources['federation.cert'], 'defaults');
+  assertEquals(planned.pendingRestart, ['facade.acme']);
+});
+
 Deno.test('reload planning refuses a live value incompatible with the boot identity', () => {
   const running = loadConfig({
     defaultsPath,

@@ -222,14 +222,15 @@ Deno.test('real Admin HTTP closes 4401 on PATCH and external admin.users demotio
       type: 'changed',
       topics: ['config', 'warnings'],
     });
-    const afterPatch = await bobAdmin.request('session');
-    assertEquals((await afterPatch.json()).authenticated, false);
-
+    // Re-add Bob without Bob presenting the old cookie while removed; the
+    // server must already have deleted Bob's persisted session rows on reload.
     await save(aliceAdmin, { 'admin.users': [alice, bob] });
     assertEquals(await aliceEvents.frame(), {
       type: 'changed',
       topics: ['config', 'warnings'],
     });
+    const afterReadd = await bobAdmin.request('session');
+    assertEquals((await afterReadd.json()).authenticated, false);
     const session = await signIn(server, 'bob', false);
     rejoined = eventClient(session.base, {
       Origin: session.base,

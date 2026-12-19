@@ -18,6 +18,11 @@ export function buildSessionCookie(
   token: string,
   maxAgeSeconds: number,
 ): string {
-  const secure = new URL(request.url).protocol === 'https:' ? '; Secure' : '';
+  const origin = request.headers.get('Origin');
+  // Origin has already been validated against request.url.origin or admin.http.origins.
+  const secure = new URL(request.url).protocol === 'https:' ||
+      (origin !== null && origin.startsWith('https://'))
+    ? '; Secure'
+    : '';
   return `${SESSION_COOKIE}${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}${secure}`;
 }

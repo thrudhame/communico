@@ -97,20 +97,17 @@ export function planConfigReload(
   for (const { key, path } of CONFIG_LEAVES) {
     const activeValue = getByPath(running.config, path);
     const savedValue = getByPath(candidate.config, path);
-    if (JSON.stringify(activeValue) === JSON.stringify(savedValue)) continue;
-    switch (configApply(key)) {
-      case 'restart':
-        pendingRestart.push(key);
-        setByPath(next, path, activeValue);
-        sources[key] = running.sources[key];
-        break;
-      case 'live':
-        changedLive.push(key);
-        break;
-      case 'unused':
-        changedUnused.push(key);
-        break;
+    const mode = configApply(key);
+    if (mode === 'restart') {
+      sources[key] = running.sources[key];
+      if (JSON.stringify(activeValue) === JSON.stringify(savedValue)) continue;
+      pendingRestart.push(key);
+      setByPath(next, path, activeValue);
+      continue;
     }
+    if (JSON.stringify(activeValue) === JSON.stringify(savedValue)) continue;
+    if (mode === 'live') changedLive.push(key);
+    else changedUnused.push(key);
   }
   if (pendingRestart.length) {
     const problems = configValueProblems(next, sources);
