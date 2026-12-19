@@ -1,6 +1,8 @@
 import type { AdminEventBus, AdminEventTopic } from '#engine/admin/events.ts';
 import type { App } from '#engine/app.ts';
 import { config, configuredTlsProfile } from '#engine/config.ts';
+import { LinkError } from '#engine/facade/protocol.ts';
+import { MatrixError } from '#engine/matrix-error.ts';
 import { listReports, resolveReport } from '#engine/server/reports.ts';
 import { homeFacadeOperations } from '#root/api/admin/facade.ts';
 import {
@@ -12,7 +14,12 @@ import {
   saveOperatorBlock,
   saveOperatorPeer,
 } from '#root/api/admin/federation.ts';
-import { type Body, type Operation, text } from '#root/api/admin/protocol.ts';
+import {
+  AdminError,
+  type Body,
+  type Operation,
+  text,
+} from '#root/api/admin/protocol.ts';
 import { roomOperations } from '#root/api/admin/rooms.ts';
 import { AdminHttpError } from './errors.ts';
 import { decodePathPart, readAdminBody } from './input.ts';
@@ -77,7 +84,7 @@ export function operatorRoutes(app: App, deps: OperatorDependencies) {
         resolveReport(
           app.server,
           decimal(text(body, 'id')),
-          text(body, 'resolution'),
+          body.resolution === undefined ? undefined : text(body, 'resolution'),
         ),
       'reports',
       ['resolution'],
@@ -196,8 +203,24 @@ export function operatorRoutes(app: App, deps: OperatorDependencies) {
         ? await readAdminBody(request, route.fields)
         : undefined;
       const query = route.query?.(url.searchParams);
-      const result = await route.operation({ ...body, ...query, ...path });
-      if (route.topic) deps.events.emit(route.topic);
+      let result: unknown;
+      let mutated = false;
+      try {
+        result = await route.operation({ ...body, ...query, ...path });
+        mutated = true;
+      } catch (error) {
+        // 4xx validation/precondition rejections do not mutate; unexpected
+        // failures (e.g., partial rooms/purge I/O failure) may retain progress.
+        const clientRejection =
+          (error instanceof AdminError && error.status < 500) ||
+          (error instanceof LinkError && error.status < 500) ||
+          (error instanceof MatrixError && error.status < 500) ||
+          (error instanceof AdminHttpError && error.status < 500);
+        if (!clientRejection) mutated = true;
+        throw error;
+      } finally {
+        if (mutated && route.topic) deps.events.emit(route.topic);
+      }
       return Response.json(
         route.key ? { [route.key]: result ?? null } : result,
         { status: route.status ?? 200 },

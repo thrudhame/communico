@@ -8,7 +8,10 @@ import {
 import WebSocket from 'ws';
 import { AdminEventBus } from '#engine/admin/events.ts';
 import { AdminHttpError } from '#engine/admin/errors.ts';
-import { LoginRateLimiter } from '#engine/admin/login-rate.ts';
+import {
+  LoginRateLimiter,
+  rateLimitAddressKey,
+} from '#engine/admin/login-rate.ts';
 import {
   normalizeAdminLoginUser,
   pruneExpiredAdminSessions,
@@ -20,6 +23,8 @@ import {
   extractBearer,
   extractSessionToken,
 } from '#root/api/admin-http/auth.ts';
+import { adminHttpError } from '#root/api/admin-http/errors.ts';
+import { AdminError } from '#root/api/admin/protocol.ts';
 import { createAdminHttpHandler } from '#root/api/admin-http/index.ts';
 import { enforceOrigin, isAllowedOrigin } from '#root/api/admin-http/origin.ts';
 import { startHttp } from '#tests/http-app.ts';
@@ -517,4 +522,88 @@ Deno.test('admin events delivers hello, coalesces changes and closes revoked or 
       await http.close();
     }
   }
+});
+
+Deno.test('admin session cookie sets Secure for HTTPS reverse-proxy Origin and omits it for plain HTTP', () => {
+  const proxied = new Request('http://127.0.0.1:8009/api/v1/session', {
+    method: 'POST',
+    headers: { Origin: 'https://admin.example' },
+  });
+  assert(buildSessionCookie(proxied, 'tok', 60).includes('; Secure'));
+  const lan = new Request('http://192.168.1.10:8009/api/v1/session', {
+    method: 'POST',
+    headers: { Origin: 'http://192.168.1.10:8009' },
+  });
+  assert(!buildSessionCookie(lan, 'tok', 60).includes('; Secure'));
+});
+
+Deno.test('adminHttpError masks 5xx operator error messages while preserving 4xx feedback', async () => {
+  const request = new Request('http://127.0.0.1:8009/api/v1/status');
+  const fiveHundred = adminHttpError(
+    request,
+    new AdminError('LINK_BROKEN', 'internal secret authority detail', 502),
+  );
+  assertEquals(fiveHundred.status, 502);
+  assertEquals(await fiveHundred.json(), {
+    code: 'LINK_BROKEN',
+    message: 'Internal server error',
+  });
+  const fourHundred = adminHttpError(
+    request,
+    new AdminError('BAD_REQUEST', 'missing pattern', 400),
+  );
+  assertEquals(fourHundred.status, 400);
+  assertEquals(await fourHundred.json(), {
+    code: 'BAD_REQUEST',
+    message: 'missing pattern',
+  });
+});
+
+Deno.test('login rate limiter groups IPv6 by /64 and evicts low-pressure buckets instead of global lockout', async () => {
+  assertEquals(
+    rateLimitAddressKey('2001:db8:abcd:12::1'),
+    '2001:0db8:abcd:0012::/64',
+  );
+  assertEquals(
+    rateLimitAddressKey('2001:db8:abcd:12:ffff::99'),
+    '2001:0db8:abcd:0012::/64',
+  );
+  assertEquals(rateLimitAddressKey('::ffff:192.0.2.5'), '192.0.2.5');
+  assertEquals(rateLimitAddressKey('127.0.0.1'), '127.0.0.1');
+
+  const limiter = new LoginRateLimiter();
+  const reject = () =>
+    Promise.reject(
+      new AdminHttpError(401, 'invalid_credentials', 'Invalid credentials'),
+    );
+  for (let i = 0; i < 10; i++) {
+    await assertRejects(
+      () => limiter.attempt(`2001:db8:1:2::${i + 1}`, 1000, reject),
+      AdminHttpError,
+    );
+  }
+  const blocked = await assertRejects(
+    () =>
+      limiter.attempt('2001:db8:1:2::999', 1000, () => Promise.resolve('ok')),
+    AdminHttpError,
+  );
+  assertEquals(blocked.status, 429);
+
+  // Saturate 1,024 distinct IPv4 addresses with 1 failure each; a brand-new address still succeeds.
+  const saturated = new LoginRateLimiter();
+  for (let i = 0; i < 1024; i++) {
+    await assertRejects(
+      () =>
+        saturated.attempt(
+          `10.0.${Math.floor(i / 256)}.${i % 256}`,
+          2000,
+          reject,
+        ),
+      AdminHttpError,
+    );
+  }
+  assertEquals(
+    await saturated.attempt('192.0.2.42', 2000, () => Promise.resolve('ok')),
+    'ok',
+  );
 });
