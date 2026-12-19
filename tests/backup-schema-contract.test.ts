@@ -1,4 +1,5 @@
 import { assertEquals, assertRejects } from '@std/assert';
+import { clearRestoredAdminSessions } from '#engine/admin/sessions.ts';
 import {
   auditTableClassifications,
   auditTables,
@@ -97,6 +98,19 @@ for (const migrated of [false, true]) {
         ] as const
       ) {
         if (kind === 'server') {
+          await db.tx(async (conn) => {
+            await conn.execute(
+              `INSERT INTO admin_sessions
+               (id,token_hash,user_id,localpart,created_at_ms,last_used_at_ms,expires_at_ms)
+               VALUES ('session','digest','@admin:schema.test','admin',1,1,2)`,
+            );
+            assertEquals(
+              (await conn.query('SELECT id FROM admin_sessions')).length,
+              1,
+            );
+            await clearRestoredAdminSessions(conn);
+            assertEquals(await conn.query('SELECT id FROM admin_sessions'), []);
+          });
           // Receipt evidence survives fresh/upgrade backup cuts. Reading a
           // restored row must not reset this timestamp to the restore clock.
           const columns = await db.query('PRAGMA table_info(presence)');

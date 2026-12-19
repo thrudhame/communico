@@ -22,7 +22,12 @@ export type TlsObservation = {
   error?: ErrorCause;
 };
 
-/** Only the two Unix socket composition roots mount these operations. */
+export type HomeTlsAdmin = {
+  tlsStatus?: () => Promise<TlsObservation>;
+  rotateTls?: () => Promise<{ generation: number; spkiSha256: string }>;
+};
+
+/** Shared by the local operator transports for the given role. */
 export function tlsOperations(
   role: 'home' | 'facade',
   profile: TlsProfile | undefined,

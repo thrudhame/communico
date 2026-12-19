@@ -3,7 +3,7 @@
 // fast fresh/migrated-schema test and captured-file audit both enforce it.
 // Every registered table is retained in the atomic database cut. Domain audits
 // below additionally check source references, allocators and identity. Restore
-// sanitation remains owned by backup/sanitize.ts, never this inventory.
+// sanitation is invoked by the restore owner, never by this inventory.
 import type { CapturedQuery } from '#engine/store/inspect.ts';
 import { auditFailure } from './checks.ts';
 
@@ -327,6 +327,7 @@ export const tableContracts = {
     // Cache metadata is preserved; existing restore/startup owners invalidate
     // remote keys and reconcile disposable media bytes, not accepted work.
     restored: [
+      'admin_sessions',
       'remote_device_users',
       'remote_device_keys',
       'media_cache',

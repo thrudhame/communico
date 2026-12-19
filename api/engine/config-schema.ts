@@ -20,6 +20,12 @@ export const SCHEMA = {
   admin: {
     socket: 'string',
     users: 'list',
+    http: {
+      bind: 'string',
+      port: 'int',
+      origins: 'list',
+      sessionseconds: 'int',
+    },
   },
   backup: { encrypt: 'bool', passphrasefile: 'string' },
   lanhttps: { bind: 'string', port: 'int' },

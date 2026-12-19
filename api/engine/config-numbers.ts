@@ -19,6 +19,8 @@ export const INTEGER_DOMAINS = {
   'lanhttps.port': { min: 1, max: 65535 },
   'server.shutdowngraceseconds': { min: 0, scale: 1000, timer: true },
   'server.maxrequestbytes': positive,
+  'admin.http.port': { min: 0, max: 65535 },
+  'admin.http.sessionseconds': { min: 60, scale: 1000 },
   'facade.linkport': { min: 0, max: 65535 },
   'facade.pollseconds': { ...seconds, timer: true },
   'facade.reconnectmaxseconds': { ...seconds, timer: true },

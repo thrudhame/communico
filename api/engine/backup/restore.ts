@@ -11,6 +11,7 @@ import { checkBuildInfo } from '#engine/store/build.ts';
 import { roomSchema } from '#engine/room/schema.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { serverSchema } from '#engine/server/schema.ts';
+import { clearRestoredAdminSessions } from '#engine/admin/sessions.ts';
 import { sanitizeRestoredTenant } from '#engine/tenant/restore.ts';
 import { rebaseRestoredDeviceStreams } from '#engine/tenant/changes.ts';
 import { invalidateRestoredDeviceCaches } from '#engine/server/remote-devices.ts';
@@ -142,6 +143,7 @@ export async function restoreBackup(
           const recovery = await candidate.tx(
             server,
             async (conn) => {
+              await clearRestoredAdminSessions(conn);
               await fenceRestoredFallbackReceipts(conn);
               return {
                 state: await beginRecovery(conn),
