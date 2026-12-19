@@ -1,0 +1,256 @@
+# Admin HTTP API v1
+
+## Listener
+
+The optional Admin HTTP API runs on a dedicated home-server listener. Enable it
+in `config/communico.toml` (or the overlay selected by `COMMUNICO_CONFIG`):
+
+```toml
+[admin]
+users = ["@alice:matrix.example"]
+
+[admin.http]
+bind = "127.0.0.1"
+port = 8009
+origins = []
+sessionseconds = 604800
+```
+
+The default `bind = ""` disables this listener. Its routes are absent on the
+Matrix client, federation and LAN HTTPS listeners and on facade nodes. The
+private Unix admin socket remains available independently. Host-path
+operations such as backup, federation certificate writes, facade enrollment
+and conflict export remain on the Unix socket. TLS resume is a facade-only
+Unix socket operation; the home Admin HTTP API exposes TLS status and rotation.
+
+## Authentication and Origin
+
+Option B uses an existing local Matrix account whose full MXID is in
+`[admin] users`. Sign-in verifies its Matrix password. Admin sessions have
+separate opaque tokens stored as hashes in the server database. Matrix client
+access tokens cannot authenticate Admin HTTP. An expired session, removal from
+`admin.users`, and account deactivation all invalidate admin access. Restoring
+a backup does not reinstate admin sessions. `sessionseconds` controls new
+sessions (default seven days, minimum 60 seconds).
+
+| # | Client  | How to sign in and authenticate                                                                                                                                                                                                                                                               |
+| - | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1 | Browser | `POST /api/v1/session` with `username`, `password`, optional `deviceName`, and `use: "cookie"` (the default). Send an allowed `Origin`. Subsequent requests use `communico_admin_session` (`HttpOnly; SameSite=Strict; Path=/`, with `Max-Age` and `Secure` when the request URL uses HTTPS). |
+| 2 | CLI     | `POST /api/v1/session` with the same fields and `use: "bearer"`. Supply an allowed `Origin` or an explicit placeholder `Authorization: Bearer bootstrap` for this public sign-in only. The response includes `token`. On authenticated routes send `Authorization: Bearer <token>`.           |
+
+`username` can be a localpart or a full local MXID. Any `Authorization` header
+takes precedence over the cookie, including an invalid header.
+
+For every method other than `GET`, `HEAD` and `OPTIONS`, the request `Origin`
+must exactly match the request URL's origin or an entry in `admin.http.origins`.
+An HTTP request with an explicit Bearer header may omit `Origin`; a supplied
+Origin must still match. Every WebSocket upgrade requires a matching `Origin`,
+including upgrades with Bearer credentials. `null` and `*` are never accepted.
+Use canonical HTTP(S) origins without credentials, paths, queries, fragments
+or trailing slashes. The allowlist is for Origin validation; the listener does
+not itself serve cross-origin CORS responses.
+
+## Discovery, sessions and WebSocket events
+
+Paths in the tables below are relative to `/api/v1`. All routes require an
+admin session except `GET /discovery`, `GET /session` and `POST /session`.
+
+| # | Method and path        | Request                                              | Success                                                                                                                      |
+| - | ---------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| 1 | `GET /discovery`       | Optional `Origin` for discovery                      | `200 { product, version, apiVersion, features, serverName, role, originAllowed, signIn }`                                    |
+| 2 | `GET /session`         | Optional session                                     | `200 { authenticated: false, signIn, serverName, version }` or `{ authenticated: true, user, session, serverName, version }` |
+| 3 | `POST /session`        | `{ username, password, deviceName?, use? }`          | `201 { user, session }` and `Set-Cookie` for cookie use, or `201 { user, session, token }` for Bearer use                    |
+| 4 | `DELETE /session`      | Empty                                                | `204`, clears the cookie and closes the session's event sockets                                                              |
+| 5 | `GET /sessions`        | None                                                 | `200 { sessions }`, listing the caller's unexpired sessions                                                                  |
+| 6 | `DELETE /sessions/:id` | Empty                                                | `204`, revokes the caller's selected session and closes its event sockets                                                    |
+| 7 | `GET /events`          | WebSocket upgrade, credentials and matching `Origin` | `101`                                                                                                                        |
+
+Discovery returns `product: "communico"`, `apiVersion: 1`, `role: "home"`, and
+the available feature names: `sessions`, `events`, `status`, `rooms`, `reports`,
+`federation`, `facade`, `config`, `warnings`, `users`, `storage`, and `logs`.
+`signIn` is `"login"` or `"disabled"`; `originAllowed` is false when the
+supplied Origin is absent or does not match. The session `user` has `userId`,
+`localpart`, `displayName` and `avatarUrl`. A `session` has `id`, `deviceName`,
+`userAgent`, `createdAtMs`, `lastUsedAtMs` and `expiresAtMs`.
+
+The first WebSocket message is
+`{"type":"hello","bootId":"<uuid>","heartbeatMs":25000}`. Changes are sent
+as `{"type":"changed","topics":["users","config"]}` (example topics),
+coalesced over 150 ms. Topics are `federation`, `rooms`, `reports`, `facade`,
+`config`, `users`, `storage` and `warnings`. Frames are invalidation hints;
+fetch the corresponding REST data after a change or reconnect. The server
+sends `{"type":"ping"}` on heartbeats; the client need not reply
+with an application message. A revoked, deactivated, expired or demoted
+session closes with `4401`; server shutdown closes with `1001`. A new `bootId`
+means the in-memory log sequence has restarted.
+
+## Server status, rooms and reports
+
+| # | Method and path             | Request                                                                                                                            | Success                                                                               |
+| - | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| 1 | `GET /status`               | None                                                                                                                               | `200 { status: { server, version, uptimeSeconds, role, adminHttp: { bind, port } } }` |
+| 2 | `GET /rooms`                | Optional `purgeable=true` (default false, lists all)                                                                               | `200 { rooms }`                                                                       |
+| 3 | `POST /rooms/:roomId/drop`  | Empty                                                                                                                              | `200 { result }`                                                                      |
+| 4 | `POST /rooms/purge`         | `{ olderThanMs? }`, a timestamp in milliseconds or `null` for no age filter                                                        | `200 { result }`                                                                      |
+| 5 | `GET /reports`              | Optional `status` (`open` or `resolved`), `kind` (`event`, `room` or `user`), `after` (report ID), `limit` (default 100, max 1000) | `200 { reports, nextAfter }`; `nextAfter` is `null` at the end                        |
+| 6 | `POST /reports/:id/resolve` | `{ resolution }` (string)                                                                                                          | `200 { report }`                                                                      |
+
+## Federation
+
+| #  | Method and path                              | Request                                                                              | Success                           |
+| -- | -------------------------------------------- | ------------------------------------------------------------------------------------ | --------------------------------- |
+| 1  | `GET /federation/blocks`                     | None                                                                                 | `200 { blocks }`                  |
+| 2  | `POST /federation/blocks`                    | `{ pattern, note? }`                                                                 | `201 { block }`                   |
+| 3  | `DELETE /federation/blocks/:pattern`         | Empty                                                                                | `200 { result }`                  |
+| 4  | `GET /federation/peers`                      | None                                                                                 | `200 { peers }`                   |
+| 5  | `POST /federation/peers`                     | `{ name, trust, host?, port?, pin?, note? }`; `trust` is `ca`, `pinned` or `keyname` | `201 { peer }`                    |
+| 6  | `DELETE /federation/peers/:name`             | Empty                                                                                | `200 { result }`                  |
+| 7  | `GET /federation/pending`                    | None                                                                                 | `200 { pending }`                 |
+| 8  | `POST /federation/pending/:name/approve`     | `{ host?, port? }`                                                                   | `200 { result }`                  |
+| 9  | `POST /federation/pending/:name/reject`      | `{ block? }` (boolean, default false)                                                | `200 { result }`                  |
+| 10 | `GET /federation/keys`                       | Optional `name` (to include changes for that server)                                 | `200 { servers, changes }`        |
+| 11 | `POST /federation/keys/:name/forget`         | Empty                                                                                | `200 { result }`                  |
+| 12 | `POST /federation/keys/:name/accept`         | Empty                                                                                | `200 { result }`                  |
+| 13 | `GET /federation/outbox`                     | Optional `destination`                                                               | `200 { outbox }`                  |
+| 14 | `POST /federation/outbox/:destination/retry` | Empty                                                                                | `200 { result: null }`            |
+| 15 | `POST /federation/outbox/:destination/prune` | Empty                                                                                | `200 { result }` (number removed) |
+
+## Facade and TLS
+
+| # | Method and path           | Request                                                                                                    | Success                                                                            |
+| - | ------------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| 1 | `GET /facade/status`      | None                                                                                                       | `200 { facade }`                                                                   |
+| 2 | `GET /facade/replication` | Optional `scopes` (comma-separated)                                                                        | `200 { replication }`                                                              |
+| 3 | `GET /facade/conflicts`   | `kind` (`account-data`, `profile` or `push-rules`) and `localpart`; `roomId` and `type` for `account-data` | `200 { conflicts }`                                                                |
+| 4 | `POST /facade/revoke`     | `{ pairing }` (ID)                                                                                         | `200 { result: { id, revision } }`                                                 |
+| 5 | `GET /facade/tls/status`  | None                                                                                                       | `200 { tls }`                                                                      |
+| 6 | `POST /facade/tls/rotate` | Empty                                                                                                      | `200 { result: { generation, spkiSha256 } }` if managed TLS rotation is configured |
+
+## Settings and warnings
+
+| # | Method and path              | Request                                                                                                           | Success                                                          |
+| - | ---------------------------- | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| 1 | `GET /config`                | None                                                                                                              | `200` settings view                                              |
+| 2 | `PATCH /config`              | `{ expectedRevision, changes }`; `changes` maps dotted leaf names to values or `null` to remove the overlay entry | `200` updated settings view                                      |
+| 3 | `POST /config/reload`        | Empty                                                                                                             | `200` reloaded settings view                                     |
+| 4 | `GET /warnings`              | None                                                                                                              | `200 { warnings }` (active warnings not dismissed by the caller) |
+| 5 | `POST /warnings/:id/dismiss` | Empty                                                                                                             | `204`, dismisses the current warning occurrence for the caller   |
+
+The settings view is
+`{ settings, revision, pendingRestart, restartRequired, lastReloadError }`.
+A setting includes `key`, `type`, `apply`, `section`, `description`, `secret`,
+`env`, `source`, `savedSource`, `value` and `savedValue`; it can include `unit`,
+`min`, `max` and `allowed`. The `value` is active; `savedValue` is the effective
+value of the saved configuration. Secret settings return `null` for both
+values, with an `isSet` flag. `apply` is `live`, `restart` or `unused`.
+`pendingRestart` lists the restart-bound leaves whose saved values differ from
+the active values. `lastReloadError` is `null` or `{ ok: false, atMs, problems }`.
+
+`communico.toml` is the single source of truth for the editable settings.
+Precedence is shipped `defaults/communico.toml`, then the operator overlay
+(normally `config/communico.toml`), then `COMMUNICO_*` environment overrides.
+The API validates and atomically updates the operator overlay, then calls the
+same reload owner used by manual file edits, `SIGHUP` and the explicit Unix
+socket and HTTP reload routes. Shipped defaults and environment overrides
+cannot be edited through the API. `revision` is an opaque revision of the
+saved overlay; send the revision read by the editor to avoid overwriting
+other changes. On `config_conflict`, fetch a fresh view before retrying.
+
+The file watcher handles atomic replacements of the overlay. A valid reload
+publishes all live changes together. Restart-bound values stay active until
+restart, and invalid files leave the last valid configuration running.
+The settings API refuses changes that would remove the acting admin from
+`admin.users`; an operator editing the file directly can still change it.
+
+`media_cache_unlimited` is active when the global byte cap is zero and either
+the remote or thumbnail byte cap is zero. Its response fields are `id`,
+`fingerprint`, `message` and `settings`. A dismissal belongs to that admin and
+the current warning occurrence; a changed or reactivated warning appears again.
+
+## Local users and Matrix devices
+
+| # | Method and path                           | Request                                                                                                                          | Success                                  |
+| - | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| 1 | `GET /users`                              | Optional `search`, `includeDeactivated` (`true` or `false`, default false), `limit` (default 100, max 500), `offset` (default 0) | `200 { users, offset, limit, total }`    |
+| 2 | `POST /users`                             | `{ username, password, displayName? }`; `username` is a localpart                                                                | `201 { user }` with an empty device list |
+| 3 | `GET /users/:userId`                      | None                                                                                                                             | `200 { user }`, including `devices`      |
+| 4 | `POST /users/:userId/password`            | `{ password, logoutDevices? }`; defaults to `true`                                                                               | `204`                                    |
+| 5 | `POST /users/:userId/deactivate`          | `{ erase? }`; defaults to `false`                                                                                                | `204`                                    |
+| 6 | `GET /users/:userId/devices`              | None                                                                                                                             | `200 { devices }`                        |
+| 7 | `DELETE /users/:userId/devices/:deviceId` | Empty                                                                                                                            | `204`                                    |
+
+User paths take an exact full local MXID. User lists are ordered by localpart;
+search matches a literal substring of the MXID or display name (ASCII
+case-insensitive). `total` counts the filtered set before offset and limit.
+A summary has `userId`, `localpart`, `displayName`, `avatarUrl`,
+`deactivated`, `isAdmin`, `deviceCount` and `sessionCount`. `isAdmin` indicates
+membership in the configured allowlist; deactivated users still cannot sign in.
+Each device has `deviceId`, `displayName` and `sessionCount`. Counts refer to
+stored Matrix access-token rows, excluding separate admin sessions.
+
+Creating an account issues no token and does not change the admin allowlist.
+Password reset can revoke the account's Matrix devices and sessions. Deleting
+a device uses the Matrix device deletion cascade. Deactivation clears Matrix
+credentials and sessions, revokes all admin sessions for the account and
+closes its event sockets. `erase` additionally requests Matrix account
+erasure. The acting admin cannot deactivate their own account.
+
+## Storage and log diagnostics
+
+| # | Method and path | Request                                                                | Success                                                |
+| - | --------------- | ---------------------------------------------------------------------- | ------------------------------------------------------ |
+| 1 | `GET /storage`  | None                                                                   | `200 { storage: { store, media, filesystem, cache } }` |
+| 2 | `GET /logs`     | Optional `after` (sequence, default 0), `limit` (default 100, max 500) | `200 { entries, nextAfter, droppedBefore }`            |
+
+`store` and each of `media.local`, `media.remote` and `media.thumbnail` contain
+`{ files, bytes }` for regular files. The scan skips symlinks and treats missing
+subtrees as empty. It also counts the current flat upload layout and classifies
+files in the shared cache directory using the cache index. Counts measure
+logical file sizes at scan time; the cache counts omit unindexed files.
+`filesystem` reports `{ totalBytes, freeBytes, availableBytes }` for the
+store filesystem, or `null` if the store directory is absent. Available bytes
+exclude filesystem reservations. `cache` contains the active `maxbytes`,
+`remote.maxbytes` and `thumbnail.maxbytes` cap values (zero means unlimited).
+
+Log entries are `{ seq, atMs, level, source, message }` in increasing sequence
+order, strictly after `after`. The process retains at most 1,000 entries.
+Reuse `nextAfter` for the next poll; it stays at the supplied cursor when no
+entries are returned. `droppedBefore` is `null` until the first overwrite, then
+the first retained sequence. If `after + 1` is lower than `droppedBefore`, those
+older entries are no longer available. Start again from `after=0` after a
+server restart. The log contains curated lifecycle, configuration reload and
+admin sign-in/sign-out notices. It does not include passwords, tokens or raw
+request data and is not a persistent audit trail.
+
+## Request and error format
+
+Send JSON objects on writes. Unknown fields are rejected. An empty request
+in the tables accepts no body or `{}`. Percent-encode each path parameter as
+one segment, including any slash that is part of the ID. Discovery uses
+`Cache-Control: no-store`; other routes use `private, no-store`.
+
+Errors have the JSON shape `{ "code": "...", "message": "..." }` with optional
+`details`. Use the status and `code` for control flow; messages are for people.
+
+| #  | HTTP status | Code                                                            | Meaning                                                                          |
+| -- | ----------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| 1  | 400         | `invalid_json`, `invalid_body`, `invalid_path`, `invalid_query` | Invalid request syntax or arguments                                              |
+| 2  | 400         | `invalid_upgrade`                                               | Malformed WebSocket handshake                                                    |
+| 3  | 400         | `invalid_config`, `admin_self_lockout`                          | Invalid settings or an edit that would remove the caller's admin access          |
+| 4  | 400         | `invalid_user_id`, `cannot_deactivate_self`                     | A target must be a full local MXID, and self-deactivation is refused             |
+| 5  | 401         | `unauthenticated`, `invalid_credentials`                        | No current admin session, or sign-in rejected without disclosing account status  |
+| 6  | 403         | `origin_not_allowed`, `admin_disabled`                          | Origin policy refused the request, or no admin users are configured              |
+| 7  | 404         | `not_found`                                                     | Unknown route or missing user, device, owned session or active warning           |
+| 8  | 409         | `config_conflict`, `env_overridden`                             | Saved revision conflict, or the setting is controlled by an environment variable |
+| 9  | 409         | `user_exists`, `user_deactivated`                               | The localpart is taken or password reset targets a deactivated account           |
+| 10 | 413         | `payload_too_large`                                             | Body exceeds `server.maxrequestbytes`                                            |
+| 11 | 426         | `upgrade_required`                                              | `/events` requires a WebSocket upgrade                                           |
+| 12 | 429         | `rate_limited`                                                  | Too many sign-in attempts; honor `Retry-After` in seconds                        |
+| 13 | 500         | `internal_error`                                                | Unexpected server error                                                          |
+| 14 | 503         | `unavailable`                                                   | Server is draining                                                               |
+
+Shared operator operations can also return their own codes, such as
+`BAD_REQUEST` for invalid operator fields, `M_INVALID_PARAM` for an invalid
+report filter or ID, `M_NOT_FOUND` for an unknown report, `TLS_DISABLED` when
+managed TLS rotation is unavailable, or `LINK_*` for facade link errors. They
+use the same error envelope and retain their operation's HTTP status.

@@ -194,6 +194,8 @@ Deno.test('admin HTTP discovery, body limits, sign-in, session ownership and exp
         'config',
         'warnings',
         'users',
+        'storage',
+        'logs',
       ],
       serverName,
       role: 'home',

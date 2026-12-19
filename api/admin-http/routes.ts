@@ -2,6 +2,7 @@ import type { App } from '#engine/app.ts';
 import { signInAdmin } from '#engine/admin/auth.ts';
 import type { AdminEventBus } from '#engine/admin/events.ts';
 import type { LoginRateLimiter } from '#engine/admin/login-rate.ts';
+import type { AdminLogBuffer } from '#engine/admin/logs.ts';
 import type { AdminWarnings } from '#engine/admin/warnings.ts';
 import {
   type AdminAuthentication,
@@ -25,6 +26,7 @@ export type AdminHttpDependencies = {
   tls?: HomeTlsAdmin;
   address?: () => { bind: string; port: number };
   warnings?: AdminWarnings;
+  logs?: AdminLogBuffer;
 };
 
 export type RouteContext = {
@@ -61,6 +63,8 @@ export async function dispatchAdminRoute(ctx: RouteContext): Promise<Response> {
         'config',
         'warnings',
         'users',
+        'storage',
+        'logs',
       ],
       role: 'home',
       originAllowed: isAllowedOrigin(

@@ -1,4 +1,6 @@
 import type { AdminEventBus, AdminEventTopic } from '#engine/admin/events.ts';
+import { ADMIN_LOG_PAGE, type AdminLogBuffer } from '#engine/admin/logs.ts';
+import { adminStorageStats } from '#engine/admin/storage.ts';
 import {
   ADMIN_USERS_PAGE,
   createAdminUser,
@@ -49,6 +51,7 @@ type Route = {
 
 type OperatorDependencies = {
   events: AdminEventBus;
+  logs: AdminLogBuffer;
   version: string;
   tls?: HomeTlsAdmin;
   address?: () => { bind: string; port: number };
@@ -65,6 +68,7 @@ export function operatorRoutes(app: App, deps: OperatorDependencies) {
     deps.tls?.rotateTls,
   );
   const started = performance.now();
+  const storage = adminStorageStats(app);
   const routes: Record<string, Route> = {
     'GET /status': read(function status() {
       const { bind, port } = deps.address?.() ?? config().admin.http;
@@ -264,6 +268,12 @@ export function operatorRoutes(app: App, deps: OperatorDependencies) {
       [],
       { status: 204 },
     ),
+    'GET /storage': read(storage, 'storage'),
+    'GET /logs': read(
+      (body) => deps.logs.page(Number(body.after), Number(body.limit)),
+      undefined,
+      logsQuery,
+    ),
   };
   const matchers = Object.entries(routes).map(function matcher([key, route]) {
     const [method, path] = key.split(' ');
@@ -352,6 +362,19 @@ function usersQuery(params: URLSearchParams): Body {
       ADMIN_USERS_PAGE.maxLimit,
     ),
     offset: adminQueryInteger(params, 'offset', 0, 0),
+  };
+}
+
+function logsQuery(params: URLSearchParams): Body {
+  return {
+    after: adminQueryInteger(params, 'after', 0, 0),
+    limit: adminQueryInteger(
+      params,
+      'limit',
+      ADMIN_LOG_PAGE.limit,
+      1,
+      ADMIN_LOG_PAGE.maxLimit,
+    ),
   };
 }
 
