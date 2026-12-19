@@ -1,5 +1,6 @@
 import type { App } from '#engine/app.ts';
 import { AdminEventBus } from '#engine/admin/events.ts';
+import { AdminLogBuffer } from '#engine/admin/logs.ts';
 import { AdminWarnings } from '#engine/admin/warnings.ts';
 import { config } from '#engine/config.ts';
 import { adminHeaders } from './errors.ts';
@@ -18,9 +19,11 @@ type Lifetime = {
 export function startAdminHttp(
   app: App,
   lifetime: Lifetime,
-  deps: Omit<AdminHttpDependencies, 'events' | 'address' | 'warnings'> & {
-    events?: AdminEventBus;
-  },
+  deps:
+    & Omit<AdminHttpDependencies, 'events' | 'address' | 'warnings' | 'logs'>
+    & {
+      events?: AdminEventBus;
+    },
 ) {
   const cfg = config();
   const { bind, port } = cfg.admin.http;
@@ -30,11 +33,13 @@ export function startAdminHttp(
   }
   const events = deps.events ?? new AdminEventBus();
   const warnings = new AdminWarnings(app.server, cfg);
+  const logs = new AdminLogBuffer();
   let actualPort = port;
   const handler = createAdminHttpHandler(app, {
     ...deps,
     events,
     warnings,
+    logs,
     address: () => ({ bind, port: actualPort }),
   });
   const server = Deno.serve({
@@ -47,6 +52,7 @@ export function startAdminHttp(
         ? `[${bind}]`
         : bind;
       console.log(`admin-http: listening on http://${host}:${actualPort}`);
+      logs.record('adminListening');
     },
   }, lifetime.wrap('admin-http', handler, unavailable));
   let closing: Promise<void> | undefined;
@@ -57,7 +63,7 @@ export function startAdminHttp(
       },
     );
   }
-  return { server, close, events, warnings };
+  return { server, close, events, warnings, logs };
 }
 
 function unavailable(): Response {

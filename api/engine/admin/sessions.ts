@@ -180,6 +180,13 @@ export async function revokeAdminSession(
   )) > 0;
 }
 
+export async function revokeAdminUserSessions(
+  db: Database,
+  userId: string,
+): Promise<void> {
+  await db.execute('DELETE FROM admin_sessions WHERE user_id=?', [userId]);
+}
+
 export function pruneExpiredAdminSessions(
   db: Pick<Conn, 'execute'>,
   nowMs: number,
