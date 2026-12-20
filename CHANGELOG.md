@@ -37,9 +37,11 @@ fenced disaster recovery, an optional authenticated Admin HTTP API with live
   `HttpOnly; SameSite=Strict` cookie or Bearer sessions, strict Origin CSRF
   checks, WebSocket `/api/v1/events` live invalidation (`hello`/`4401`),
   single-source-of-truth `communico.toml` overlay writer with `Deno.watchFs` +
-  `SIGHUP` live reload across all 162 settings, per-admin media-cache warning
-  dismissal, local user/device management, storage stats, redacted 1,000-entry
-  log ring, and `docs/API-ADMIN.md` (`41c5e5cc`, `79ee76d6`, `313764d8`).
+  `SIGHUP` live reload for runtime settings across all 162 leaves (with
+  restart-bound settings tracked as restart-required until restart), per-admin
+  media-cache warning dismissal, local user/device management, storage stats,
+  redacted 1,000-entry log ring, and `docs/API-ADMIN.md` (`41c5e5cc`,
+  `79ee76d6`, `313764d8`).
 - **Optional Admin UI:** Independent SolidJS 2 + Vite 8 + Plain CSS browser
   console served optionally from `web/dist/` on `[admin.http]` covering
   Sign-in, Overview, live 162-leaf Settings, Users & Matrix devices,
