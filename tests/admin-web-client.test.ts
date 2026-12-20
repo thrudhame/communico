@@ -20,8 +20,20 @@ import { filterLogs } from '#root/web/src/client/log-view.ts';
 import { storageFigures } from '#root/web/src/client/overview.ts';
 import { createRoomsClient } from '#root/web/src/client/rooms.ts';
 import {
+  featuredSettings,
+  formatSettingEdit,
+  sectionLabel,
+  settingLabel,
+  zeroMeansUnlimited,
+} from '#root/web/src/client/settings-presentation.ts';
+import {
+  createSettingsView,
+  type SettingsState,
+} from '#root/web/src/client/settings-view.ts';
+import {
   createSettingsStore,
   filterSettings,
+  formatSettingList,
   settingSections,
   validateSetting,
 } from '#root/web/src/client/settings.ts';
@@ -155,6 +167,15 @@ Deno.test('hash routes preserve Settings deep links and the event socket keeps t
   assertEquals(parseAdminHash('#/settings?section=media'), {
     page: 'settings',
     section: 'media',
+  });
+  assertEquals(
+    routeHref('settings', undefined, 'pending'),
+    '#/settings?filter=pending',
+  );
+  assertEquals(parseAdminHash(routeHref('settings', 'media', 'pending')), {
+    page: 'settings',
+    section: 'media',
+    filter: 'pending',
   });
   assertEquals(parseAdminHash('#/bogus?section=media'), { page: 'overview' });
   assertEquals(parseAdminHash(''), { page: 'overview' });
@@ -645,6 +666,8 @@ Deno.test('settings filter every documented leaf using server metadata', () => {
   const view = configFixture(leaves);
   assertEquals(leaves.length, 162);
   const sections = settingSections(view);
+  assertEquals(sections.includes('media.cache'), false);
+  assertEquals(sections.includes('wellknown'), true);
   assertEquals(
     sections.flatMap((section) =>
       filterSettings(view, { section }).map((leaf) => leaf.key)
@@ -661,6 +684,10 @@ Deno.test('settings filter every documented leaf using server metadata', () => {
     query: 'MAXBYTES cap',
   });
   assertEquals(matches.map((leaf) => leaf.key), ['media.cache.maxbytes']);
+  assertEquals(
+    filterSettings(view, { section: 'media' }).map(({ key }) => key),
+    leaves.filter(({ key }) => key.startsWith('media.')).map(({ key }) => key),
+  );
   const port = setting({
     key: 'server.port',
     section: 'server',
@@ -678,6 +705,223 @@ Deno.test('settings filter every documented leaf using server metadata', () => {
     filterSettings(pending, { overridesOnly: true, apply: 'live' }),
     [],
   );
+});
+
+Deno.test('settings presentation prioritizes the featured rows and redacts secret actions', () => {
+  const root = setting({ key: 'media.root' });
+  const cap = setting({
+    unit: 'bytes',
+    description: 'Cache cap; 0 is unlimited.',
+  });
+  assertEquals(featuredSettings([root, cap]), [cap, root]);
+  assertEquals(settingLabel(cap), 'Cache limit');
+  assertEquals(sectionLabel('turn'), 'TURN');
+  assertEquals(zeroMeansUnlimited(cap), true);
+  assertEquals(
+    formatSettingEdit({ key: 'turn.secret', action: 'replace-secret' }),
+    'Replace secret',
+  );
+  assertEquals(
+    formatSettingEdit({
+      key: 'admin.users',
+      action: 'set',
+      value: ['@alice:example.org'],
+    }),
+    'Set to ["@alice:example.org"]',
+  );
+});
+
+Deno.test('numeric and list editors keep raw text separate from exactly what Save sends', async () => {
+  const { api, reply, last } = mockApi();
+  const settings = createSettingsStore(api);
+  const cap = setting({ max: 8192 });
+  const list = setting({
+    key: 'push.cacerts',
+    type: 'list',
+    value: [],
+    savedValue: [],
+  });
+  const view = configFixture([cap, list]);
+  reply(view);
+  await settings.refresh();
+  settings.stageText(cap.key, '4096');
+  settings.stageText(cap.key, '8193');
+  settings.stageText(list.key, '/etc/a.pem\n\n/etc/b,c.pem\n');
+  assertEquals(settings.diff(), [{
+    key: list.key,
+    action: 'set',
+    value: ['/etc/a.pem', '/etc/b,c.pem'],
+  }]);
+  assertEquals(settings.textEdits.get(cap.key), {
+    text: '8193',
+    error: `${cap.key}: Enter a whole number (minimum 0, maximum 8192).`,
+  });
+  await assertRejects(() => settings.save(), Error, 'Correct invalid settings');
+  settings.stageText(cap.key, '');
+  assertEquals(
+    settings.textEdits.get(cap.key)?.error,
+    `${cap.key}: Enter a whole number.`,
+  );
+  settings.stageText(cap.key, '8192');
+  reply(view);
+  await settings.save();
+  assertEquals(last(), ['PATCH', '/api/v1/config', {
+    expectedRevision: view.revision,
+    changes: { [list.key]: ['/etc/a.pem', '/etc/b,c.pem'], [cap.key]: 8192 },
+  }]);
+  assertEquals(settings.textEdits.size, 0);
+  settings.stageText(cap.key, '42');
+  settings.discard();
+  assertEquals(settings.diff(), []);
+  assertEquals(settings.textEdits.size, 0);
+});
+
+Deno.test('the list editor preserves commas, spaces, quoted values and line breaks', async () => {
+  const { api, reply } = mockApi();
+  const settings = createSettingsStore(api);
+  const items = ['a,b', '  spaced  ', 'a\nb', '', '"literal quotes"'];
+  const value = [...items, '/etc/new.pem'];
+  const settingList = setting({
+    key: 'push.cacerts',
+    type: 'list',
+    value: items,
+    savedValue: items,
+    source: 'config',
+    savedSource: 'config',
+  });
+  reply(configFixture([settingList]));
+  await settings.refresh();
+  settings.stageText(settingList.key, formatSettingList(items));
+  assertEquals(settings.diff(), []);
+  settings.stageText(
+    settingList.key,
+    `${formatSettingList(items)}\n/etc/new.pem`,
+  );
+  assertEquals(settings.diff(), [{
+    key: settingList.key,
+    action: 'set',
+    value,
+  }]);
+  settings.stageText(settingList.key, '"unterminated');
+  assertEquals(
+    settings.textEdits.get(settingList.key)?.error,
+    `${settingList.key}: Check the quoted list item.`,
+  );
+  assertEquals(settings.diff(), []);
+});
+
+Deno.test('settings coalesces live invalidations during writes and reports authoritative reload problems', async () => {
+  const { api, calls, replies, reply } = mockApi();
+  const cap = setting();
+  const initial = configFixture([cap]);
+  let latest!: SettingsState;
+  let observe: ((state: SettingsState) => void) | undefined;
+  const workflow = createSettingsView(api, (state) => {
+    latest = state;
+    observe?.(state);
+  }, (error) => (error as Error).message);
+  function waitFor(predicate: (state: SettingsState) => boolean) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    observe = (state) => {
+      if (predicate(state)) resolve();
+    };
+    return promise;
+  }
+  reply(initial);
+  const started = waitFor((state) => state.view !== null && !state.request);
+  workflow.start();
+  await started;
+  workflow.stage(cap.key, 4096);
+  const write = Promise.withResolvers<Response>();
+  replies.push(write.promise);
+  const saved = workflow.save();
+  workflow.refresh();
+  workflow.refresh();
+  assertEquals(calls.map(({ method }) => method), ['GET', 'PATCH']);
+  const active = {
+    ...cap,
+    source: 'config',
+    savedSource: 'config',
+    value: 4096,
+    savedValue: 4096,
+  } as Setting;
+  const next = configFixture([active], 'revision-2');
+  reply(next);
+  const refreshed = waitFor((state) => calls.length === 3 && !state.request);
+  write.resolve(Response.json(next));
+  await saved;
+  await refreshed;
+  assertEquals(latest.diff, []);
+  const problems = ['media.cache.maxbytes must be an integer'];
+  reply({
+    code: 'invalid_config',
+    message: 'Invalid configuration',
+    details: { problems },
+  }, { status: 400 });
+  reply({ ...next, lastReloadError: { ok: false, atMs: 10, problems } });
+  const reloaded = waitFor((state) =>
+    !!state.view?.lastReloadError && !state.request
+  );
+  await workflow.reload();
+  await reloaded;
+  assertEquals(latest.view?.lastReloadError?.problems, problems);
+  assertEquals(latest.error, undefined);
+  assertEquals(calls.map(({ method, path }) => [method, path]), [
+    ['GET', '/api/v1/config'],
+    ['PATCH', '/api/v1/config'],
+    ['GET', '/api/v1/config'],
+    ['POST', '/api/v1/config/reload'],
+    ['GET', '/api/v1/config'],
+  ]);
+  workflow.clear();
+});
+
+Deno.test('settings rejects the newly environment-locked edit and keeps the other draft', async () => {
+  const { api, reply } = mockApi();
+  const cap = setting();
+  const other = setting({ key: 'media.maxbytes' });
+  const ready = Promise.withResolvers<void>();
+  const refreshed = Promise.withResolvers<void>();
+  let latest!: SettingsState;
+  const workflow = createSettingsView(api, (state) => {
+    latest = state;
+    if (state.view?.revision === 'revision-1' && !state.request) {
+      ready.resolve();
+    }
+    if (state.view?.revision === 'revision-2' && !state.request) {
+      refreshed.resolve();
+    }
+  }, (error) => (error as Error).message);
+  reply(configFixture([cap, other]));
+  workflow.start();
+  await ready.promise;
+  workflow.stage(cap.key, 4096);
+  workflow.stage(other.key, 8192);
+  const message = `${cap.key} is set by ${cap.env}`;
+  reply({
+    code: 'env_overridden',
+    message,
+    details: { key: cap.key, env: cap.env },
+  }, {
+    status: 409,
+  });
+  reply(configFixture([
+    {
+      ...cap,
+      value: 1024,
+      savedValue: 1024,
+      source: 'env',
+      savedSource: 'env',
+    } as Setting,
+    other,
+  ], 'revision-2'));
+  await workflow.save();
+  await refreshed.promise;
+  assertEquals(latest.error?.message, message);
+  assertEquals(latest.error?.key, cap.key);
+  assertEquals(latest.view?.settings[0].source, 'env');
+  assertEquals(latest.diff, [{ key: other.key, action: 'set', value: 8192 }]);
+  workflow.clear();
 });
 
 Deno.test('settings stage typed edits and expose a redacted diff before saving the expected revision', async () => {

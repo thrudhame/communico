@@ -15,6 +15,10 @@ export type SettingsFilter = {
   pendingRestart?: boolean;
 };
 
+export function topLevelSection(section: string): string {
+  return section.split('.', 1)[0];
+}
+
 export function filterSettings(
   view: SettingsView,
   filter: SettingsFilter = {},
@@ -25,7 +29,8 @@ export function filterSettings(
   const pending = new Set(view.pendingRestart);
   return view.settings.filter(function matches(setting) {
     const searchable = `${setting.key} ${setting.description}`.toLowerCase();
-    return (!filter.section || setting.section === filter.section) &&
+    return (!filter.section || setting.section === filter.section ||
+      topLevelSection(setting.section) === filter.section) &&
       (!filter.apply || filter.apply === 'all' ||
         setting.apply === filter.apply) &&
       (!filter.overridesOnly || setting.savedSource !== 'defaults' ||
@@ -36,10 +41,15 @@ export function filterSettings(
 }
 
 export function settingSections(view: SettingsView): string[] {
-  return [...new Set(view.settings.map((setting) => setting.section))];
+  return [
+    ...new Set(
+      view.settings.map((setting) => topLevelSection(setting.section)),
+    ),
+  ].sort();
 }
 
 type DraftValue = SettingValue | null;
+export type SettingsTextEdit = { text: string; error?: string };
 export type SettingsDiff =
   | { key: string; action: 'reset' | 'replace-secret' | 'clear-secret' }
   | { key: string; action: 'set'; value: SettingValue };
@@ -47,10 +57,31 @@ export type SettingsSave =
   | { status: 'unchanged' | 'saved'; view: SettingsView }
   | { status: 'conflict'; view: SettingsView; conflictingKeys: string[] };
 
-function equalValue(a: DraftValue, b: DraftValue): boolean {
+export function equalSettingValue(a: DraftValue, b: DraftValue): boolean {
   if (a === b) return true;
   return Array.isArray(a) && Array.isArray(b) &&
     a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
+export function formatSettingList(items: readonly string[]): string {
+  return items.map(function line(item) {
+    // Keep ordinary values readable while making the line format reversible.
+    return item.trimStart().startsWith('"') || /[\r\n]/.test(item) ||
+        !item.trim()
+      ? JSON.stringify(item)
+      : item;
+  }).join('\n');
+}
+
+function parseSettingList(text: string): string[] {
+  return text.split(/\r?\n/).filter((line) => line.trim() !== '').map(
+    function item(line) {
+      if (!line.trimStart().startsWith('"')) return line;
+      const value: unknown = JSON.parse(line);
+      if (typeof value === 'string') return value;
+      throw new TypeError('Expected a quoted list item');
+    },
+  );
 }
 
 export function validateSetting(setting: Setting, value: DraftValue): void {
@@ -76,7 +107,15 @@ export function validateSetting(setting: Setting, value: DraftValue): void {
       if (
         (setting.min !== undefined && value < setting.min) ||
         (setting.max !== undefined && value > setting.max)
-      ) throw new RangeError(`${setting.key} is outside its allowed range`);
+      ) {
+        const bounds = [
+          setting.min === undefined ? '' : `minimum ${setting.min}`,
+          setting.max === undefined ? '' : `maximum ${setting.max}`,
+        ].filter(Boolean).join(', ');
+        throw new RangeError(
+          `${setting.key}: Enter a whole number (${bounds}).`,
+        );
+      }
       return;
     case 'string':
       if (typeof value !== 'string') throw wrong;
@@ -92,7 +131,7 @@ function isUnchanged(setting: Setting, value: DraftValue) {
   }
   if (value === null) return setting.savedSource === 'defaults';
   return !setting.secret && setting.savedSource === 'config' &&
-    equalValue(setting.savedValue, value);
+    equalSettingValue(setting.savedValue, value);
 }
 
 function describeEdit(setting: Setting, value: DraftValue): SettingsDiff {
@@ -113,15 +152,16 @@ function savedSettingChanged(
     after.source === 'env' ||
     (after.secret
       ? changedRevision || !before.secret || before.isSet !== after.isSet
-      : !equalValue(before.savedValue, after.savedValue));
+      : !equalSettingValue(before.savedValue, after.savedValue));
 }
 
 export function createSettingsStore(api: AdminApi) {
   let view: SettingsView | null = null;
   let leaves = new Map<string, Setting>();
-  let busy = false;
+  let request: 'refresh' | 'reload' | 'save' | undefined;
   let generation = 0;
   const draft = new Map<string, DraftValue>();
+  const textEdits = new Map<string, SettingsTextEdit>();
 
   function apply(next: SettingsView) {
     const previous = leaves;
@@ -129,38 +169,85 @@ export function createSettingsStore(api: AdminApi) {
     const conflictingKeys: string[] = [];
     view = next;
     leaves = new Map(next.settings.map((setting) => [setting.key, setting]));
-    for (const [key, value] of draft) {
+    for (const key of new Set([...draft.keys(), ...textEdits.keys()])) {
       const before = previous.get(key)!;
       const after = leaves.get(key);
       if (!after || savedSettingChanged(before, after, changedRevision)) {
         // The wire masks secrets, so a changed revision cannot prove that a
         // staged secret is still based on the saved one. Require fresh intent.
-        draft.delete(key);
+        removeEdit(key);
         conflictingKeys.push(key);
-      } else if (isUnchanged(after, value)) draft.delete(key);
+      }
     }
     return conflictingKeys;
   }
 
   function checkIdle() {
-    if (busy) throw new Error('A settings request is already in progress');
+    if (request) throw new Error('A settings request is already in progress');
+  }
+
+  function checkEditable() {
+    if (request !== 'refresh') checkIdle();
+  }
+
+  function removeEdit(key: string) {
+    draft.delete(key);
+    textEdits.delete(key);
   }
 
   function stage(key: string, value: DraftValue) {
-    checkIdle();
+    checkEditable();
     const setting = leaves.get(key);
     if (!setting) throw new TypeError(`Unknown configuration leaf: ${key}`);
     validateSetting(setting, value);
-    if (isUnchanged(setting, value)) draft.delete(key);
-    else {draft.set(
+    removeEdit(key);
+    if (!isUnchanged(setting, value)) {
+      draft.set(
         key,
         value && typeof value === 'object' ? Object.freeze([...value]) : value,
-      );}
+      );
+    }
+  }
+
+  function stageText(key: string, text: string) {
+    checkEditable();
+    const setting = leaves.get(key);
+    if (!setting || setting.secret || setting.type === 'bool') {
+      throw new TypeError(`No text editor for ${key}`);
+    }
+    if (setting.source === 'env' || setting.savedSource === 'env') {
+      throw new TypeError(`${key} is controlled by ${setting.env}`);
+    }
+    try {
+      const value = setting.type === 'list'
+        ? parseSettingList(text)
+        : setting.type === 'int'
+        ? (text.trim() ? Number(text) : NaN)
+        : text;
+      stage(key, value);
+      textEdits.set(key, { text });
+    } catch (error) {
+      removeEdit(key);
+      textEdits.set(key, {
+        text,
+        error: setting.type === 'list'
+          ? `${key}: Check the quoted list item.`
+          : setting.type === 'int' && error instanceof TypeError
+          ? `${key}: Enter a whole number.`
+          : (error as Error).message,
+      });
+    }
   }
 
   function unstage(key: string) {
-    checkIdle();
-    draft.delete(key);
+    checkEditable();
+    removeEdit(key);
+  }
+
+  function discard() {
+    checkEditable();
+    draft.clear();
+    textEdits.clear();
   }
 
   function diff(): SettingsDiff[] {
@@ -190,22 +277,25 @@ export function createSettingsStore(api: AdminApi) {
   ) {
     checkIdle();
     const current = generation;
-    busy = true;
+    request = route === 'GET /config' ? 'refresh' : 'reload';
     try {
       const next = await api.request(route, { signal });
       ensureCurrent(current, signal);
       return { view: next, conflictingKeys: apply(next) };
     } finally {
-      if (current === generation) busy = false;
+      if (current === generation) request = undefined;
     }
   }
 
   async function save(signal?: AbortSignal): Promise<SettingsSave> {
     checkIdle();
     if (!view) throw new Error('Load settings before saving');
+    if ([...textEdits.values()].some((edit) => edit.error)) {
+      throw new Error('Correct invalid settings before saving');
+    }
     if (!draft.size) return { status: 'unchanged', view };
     const current = generation;
-    busy = true;
+    request = 'save';
     try {
       const next = await api.request('PATCH /config', {
         body: {
@@ -216,6 +306,7 @@ export function createSettingsStore(api: AdminApi) {
       });
       ensureCurrent(current, signal);
       draft.clear();
+      textEdits.clear();
       apply(next);
       return { status: 'saved', view: next };
     } catch (error) {
@@ -228,14 +319,14 @@ export function createSettingsStore(api: AdminApi) {
       ensureCurrent(current, signal);
       return { status: 'conflict', view: next, conflictingKeys: apply(next) };
     } finally {
-      if (current === generation) busy = false;
+      if (current === generation) request = undefined;
     }
   }
 
   function clear() {
     generation++;
-    busy = false;
-    draft.clear();
+    request = undefined;
+    discard();
     leaves.clear();
     view = null;
   }
@@ -244,11 +335,16 @@ export function createSettingsStore(api: AdminApi) {
     get view() {
       return view;
     },
-    get busy() {
-      return busy;
+    get request() {
+      return request;
+    },
+    get textEdits(): ReadonlyMap<string, SettingsTextEdit> {
+      return new Map(textEdits);
     },
     stage,
+    stageText,
     unstage,
+    discard,
     diff,
     refresh,
     reload,

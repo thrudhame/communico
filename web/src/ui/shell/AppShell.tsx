@@ -5,12 +5,13 @@ import type {
 } from '../../client/admin-console.ts';
 import type { AuthState } from '../../client/auth.ts';
 import type { AdminPage } from '../../client/navigation.ts';
-import { routeHref } from '../../platform/router.ts';
+import { navigateAdmin, routeHref } from '../../platform/router.ts';
 import { Button } from '../primitives/Button.tsx';
 import { Icon, type IconName } from '../primitives/Icon.tsx';
 import { LogsScreen } from '../screens/LogsScreen.tsx';
 import { OverviewScreen } from '../screens/OverviewScreen.tsx';
 import { RouteStub } from '../screens/RouteStub.tsx';
+import { SettingsScreen } from '../screens/SettingsScreen.tsx';
 import { AdminSessionsSheet } from './AdminSessionsSheet.tsx';
 import { Brand } from './Brand.tsx';
 
@@ -83,6 +84,7 @@ type ShellActions = Pick<
   | 'chooseSession'
   | 'confirmRevoke'
   | 'signOut'
+  | 'settings'
 >;
 
 export function AppShell(props: {
@@ -150,6 +152,14 @@ export function AppShell(props: {
             <LogsScreen
               state={props.state.logs}
               onFilter={props.actions.setLogFilter}
+            />
+          </Match>
+          <Match when={props.state.route.page === 'settings'}>
+            <SettingsScreen
+              state={props.state.settings}
+              route={props.state.route}
+              actions={props.actions.settings}
+              onRoute={navigateAdmin}
             />
           </Match>
         </Switch>

@@ -13,6 +13,7 @@ import { SignInScreen } from './ui/shell/SignInScreen.tsx';
 import './ui/tokens.css';
 import './ui/primitives.css';
 import './ui/layout.css';
+import './ui/settings.css';
 
 function App() {
   const [snapshot, publish] = createSignal<ConsoleState>();
