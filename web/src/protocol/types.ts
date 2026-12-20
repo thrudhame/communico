@@ -456,7 +456,7 @@ export type AdminRoutes = {
   'GET /reports': Route<ReportsPage, { query?: ReportsQuery }>;
   'POST /reports/:id/resolve': Route<
     { report: Report },
-    { params: { id: number }; body: { resolution: string } }
+    { params: { id: number }; body: { resolution?: string } }
   >;
   'GET /federation/blocks': Route<{ blocks: FederationBlock[] }>;
   'POST /federation/blocks': Route<

@@ -1,5 +1,5 @@
 import type { AdminApi } from './api.ts';
-import { createFacadeClient } from './facade.ts';
+import { createFacadeClient, tlsStateLabels } from './facade.ts';
 import { createFederationClient } from './federation.ts';
 import { createWarningsClient } from './warnings.ts';
 import type {
@@ -29,25 +29,6 @@ export type OverviewState = {
   statusUnavailable?: boolean;
   warningsBusy?: boolean;
   error?: string;
-};
-
-const tlsLabels: Record<string, string> = {
-  off: 'Off',
-  manual: 'Manual',
-  production: 'Production',
-  staging: 'Staging',
-  revoked: 'Revoked',
-  waitingForPairing: 'Waiting for pairing',
-  expired: 'Expired',
-  rateLimited: 'Rate limited',
-  paused: 'Paused',
-  renewalFailed: 'Renewal failed',
-  noHomeKey: 'Waiting for home key',
-  waitingForIssuance: 'Waiting for issuance',
-  renewalDue: 'Renewal due',
-  waitingForListener: 'Waiting for listener',
-  homeDeliveryPending: 'Delivery pending',
-  ready: 'Active',
 };
 
 export function createOverview(
@@ -132,7 +113,8 @@ export function createOverview(
     }
     if (!topics || topics.includes('facade') || topics.includes('config')) {
       void read('tls', async (signal) => ({
-        tls: tlsLabels[(await facade.tlsStatus(signal)).tls.state] ?? 'Unknown',
+        tls: tlsStateLabels[(await facade.tlsStatus(signal)).tls.state] ??
+          'Unknown',
       }));
     }
   }

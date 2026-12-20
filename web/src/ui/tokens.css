@@ -26,6 +26,7 @@
   --meter-cache: #00878c;
   --glass: rgb(245 251 255 / 88%);
   --glass-detail: rgb(245 251 255 / 81%);
+  --glass-detail-wash: rgb(186 230 232 / 65%);
   --sheet-edge: #b2d8e5;
   --shadow-sheet: 0 0.5rem 2rem rgb(8 28 64 / 19%);
   --sheet-blur: blur(1rem);

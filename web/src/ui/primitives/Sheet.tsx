@@ -6,6 +6,7 @@ export function Sheet(props: {
   title: string;
   subtitle?: string;
   appearance?: 'detail' | 'plain';
+  class?: string;
   busy?: boolean;
   onDismiss(): void;
   children: JSX.Element;
@@ -45,7 +46,7 @@ export function Sheet(props: {
   return (
     <dialog
       ref={dialog}
-      class={['sheet', `sheet--${props.appearance ?? 'plain'}`]}
+      class={['sheet', `sheet--${props.appearance ?? 'plain'}`, props.class]}
       aria-labelledby={heading}
       onCancel={cancel}
       onMouseDown={onBackdrop}

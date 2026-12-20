@@ -6,12 +6,17 @@ import type {
 import type { AuthState } from '../../client/auth.ts';
 import type { AdminPage } from '../../client/navigation.ts';
 import { navigateAdmin, routeHref } from '../../platform/router.ts';
+import { OperationDialog } from '../components/OperationsControls.tsx';
 import { Button } from '../primitives/Button.tsx';
 import { Icon, type IconName } from '../primitives/Icon.tsx';
+import { FacadeScreen } from '../screens/FacadeScreen.tsx';
+import { FederationScreen } from '../screens/FederationScreen.tsx';
 import { LogsScreen } from '../screens/LogsScreen.tsx';
 import { OverviewScreen } from '../screens/OverviewScreen.tsx';
-import { RouteStub } from '../screens/RouteStub.tsx';
+import { ReportsScreen } from '../screens/ReportsScreen.tsx';
+import { RoomsScreen } from '../screens/RoomsScreen.tsx';
 import { SettingsScreen } from '../screens/SettingsScreen.tsx';
+import { UsersScreen } from '../screens/UsersScreen.tsx';
 import { AdminSessionsSheet } from './AdminSessionsSheet.tsx';
 import { Brand } from './Brand.tsx';
 
@@ -85,6 +90,7 @@ type ShellActions = Pick<
   | 'confirmRevoke'
   | 'signOut'
   | 'settings'
+  | 'operations'
 >;
 
 export function AppShell(props: {
@@ -133,14 +139,7 @@ export function AppShell(props: {
         </div>
       </header>
       <main class='workspace'>
-        <Switch
-          fallback={
-            <RouteStub
-              title={pages[props.state.route.page].title}
-              section={props.state.route.section}
-            />
-          }
-        >
+        <Switch>
           <Match when={props.state.route.page === 'overview'}>
             <OverviewScreen
               state={props.state.overview}
@@ -162,6 +161,42 @@ export function AppShell(props: {
               onRoute={navigateAdmin}
             />
           </Match>
+          <Match when={props.state.route.page === 'users'}>
+            <UsersScreen
+              state={props.state.operations}
+              operatorId={props.identity.user.userId}
+              actions={props.actions.operations.users}
+              onRetry={props.actions.operations.refresh}
+            />
+          </Match>
+          <Match when={props.state.route.page === 'rooms'}>
+            <RoomsScreen
+              state={props.state.operations}
+              actions={props.actions.operations.rooms}
+              onRetry={props.actions.operations.refresh}
+            />
+          </Match>
+          <Match when={props.state.route.page === 'reports'}>
+            <ReportsScreen
+              state={props.state.operations}
+              actions={props.actions.operations.reports}
+              onRetry={props.actions.operations.refresh}
+            />
+          </Match>
+          <Match when={props.state.route.page === 'federation'}>
+            <FederationScreen
+              state={props.state.operations}
+              actions={props.actions.operations.federation}
+              onRetry={props.actions.operations.refresh}
+            />
+          </Match>
+          <Match when={props.state.route.page === 'facade'}>
+            <FacadeScreen
+              state={props.state.operations}
+              actions={props.actions.operations.facade}
+              onRetry={props.actions.operations.refresh}
+            />
+          </Match>
         </Switch>
       </main>
       <Show when={props.state.sessions}>
@@ -178,6 +213,11 @@ export function AppShell(props: {
           />
         )}
       </Show>
+      <OperationDialog
+        state={props.state.operations.mutation}
+        onClose={props.actions.operations.mutation.close}
+        onSubmit={props.actions.operations.mutation.submit}
+      />
     </div>
   );
 }

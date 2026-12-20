@@ -28,7 +28,11 @@ export function createRoomsClient(api: AdminApi) {
     return api.request('GET /reports', { query, signal });
   }
 
-  function resolveReport(id: number, resolution: string, signal?: AbortSignal) {
+  function resolveReport(
+    id: number,
+    resolution?: string,
+    signal?: AbortSignal,
+  ) {
     return api.request('POST /reports/:id/resolve', {
       params: { id },
       body: { resolution },
