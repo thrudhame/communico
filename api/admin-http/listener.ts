@@ -4,6 +4,7 @@ import { AdminLogBuffer } from '#engine/admin/logs.ts';
 import { AdminRemovalRevoker } from '#engine/admin/sessions.ts';
 import { AdminWarnings } from '#engine/admin/warnings.ts';
 import { config } from '#engine/config.ts';
+import { loadAdminAssets } from './assets.ts';
 import { adminHeaders } from './errors.ts';
 import { createAdminHttpHandler } from './index.ts';
 import type { AdminHttpDependencies } from './routes.ts';
@@ -23,7 +24,7 @@ export function startAdminHttp(
   deps:
     & Omit<
       AdminHttpDependencies,
-      'events' | 'address' | 'warnings' | 'logs' | 'revocations'
+      'events' | 'address' | 'warnings' | 'logs' | 'revocations' | 'assets'
     >
     & {
       events?: AdminEventBus;
@@ -46,6 +47,10 @@ export function startAdminHttp(
     revocations,
     warnings,
     logs,
+    assets: loadAdminAssets().catch(function unavailableAssets(error: unknown) {
+      console.warn('admin-http: unable to load Admin UI bundle:', error);
+      return null;
+    }),
     address: () => ({ bind, port: actualPort }),
   });
   const server = Deno.serve({

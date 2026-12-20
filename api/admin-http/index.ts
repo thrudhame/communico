@@ -3,6 +3,7 @@ import { LoginRateLimiter } from '#engine/admin/login-rate.ts';
 import { AdminLogBuffer } from '#engine/admin/logs.ts';
 import { AdminWarnings } from '#engine/admin/warnings.ts';
 import { config } from '#engine/config.ts';
+import { dispatchAdminAssets } from './assets.ts';
 import { extractBearer } from './auth.ts';
 import { adminHeaders, adminHttpError } from './errors.ts';
 import { enforceOrigin } from './origin.ts';
@@ -21,6 +22,8 @@ export function createAdminHttpHandler(app: App, deps: AdminHttpDependencies) {
   ): Promise<Response> {
     let response: Response;
     try {
+      const asset = dispatchAdminAssets(request, deps.assets);
+      if (asset) return await asset;
       enforceOrigin(request, extractBearer(request) !== null, config());
       response = await dispatchAdminRoute({
         app,

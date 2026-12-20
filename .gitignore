@@ -17,3 +17,5 @@ complement/.test-status
 /.native/
 /.native-cache/
 /.store/
+/web/dist/
+/web/node_modules/

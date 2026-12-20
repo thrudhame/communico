@@ -1,0 +1,984 @@
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
+import { CONFIG_LEAVES, configLeafMeta } from '#engine/config-meta.ts';
+import { createAdminApi } from '#root/web/src/client/api.ts';
+import { createAuthStore } from '#root/web/src/client/auth.ts';
+import {
+  createEventStream,
+  decodeEventFrame,
+  type OpenEventSocket,
+} from '#root/web/src/client/events.ts';
+import { createFacadeClient } from '#root/web/src/client/facade.ts';
+import { createFederationClient } from '#root/web/src/client/federation.ts';
+import { createLogTail } from '#root/web/src/client/logs.ts';
+import { createRoomsClient } from '#root/web/src/client/rooms.ts';
+import {
+  createSettingsStore,
+  filterSettings,
+  settingSections,
+  validateSetting,
+} from '#root/web/src/client/settings.ts';
+import { createUsersClient } from '#root/web/src/client/users.ts';
+import { createWarningsClient } from '#root/web/src/client/warnings.ts';
+import { adminUrl } from '#root/web/src/platform/http.ts';
+import {
+  AdminRequestError,
+  decodeError,
+  retryAfter,
+} from '#root/web/src/protocol/errors.ts';
+import {
+  formatBytes,
+  formatDuration,
+  formatTimestamp,
+  formatUptime,
+} from '#root/web/src/protocol/format.ts';
+import type {
+  AdminWarning,
+  Discovery,
+  LogEntry,
+  ServerStatus,
+  SessionIdentity,
+  Setting,
+  SettingsView,
+} from '#root/web/src/protocol/types.ts';
+
+type Recorded = {
+  method: string;
+  path: string;
+  body: unknown;
+  init: RequestInit;
+};
+
+function mockApi() {
+  const calls: Recorded[] = [];
+  const replies: (Response | Promise<Response>)[] = [];
+  const api = createAdminApi(function mock(path, init) {
+    calls.push({
+      method: init.method!,
+      path,
+      body: init.body && JSON.parse(String(init.body)),
+      init,
+    });
+    init.signal?.throwIfAborted();
+    return Promise.resolve(
+      replies.shift() ?? new Response(null, { status: 204 }),
+    );
+  }, () => 0);
+  function reply(value: unknown, init?: ResponseInit) {
+    replies.push(Response.json(value, init));
+  }
+  function last() {
+    const { method, path, body } = calls.at(-1)!;
+    return [method, path, body];
+  }
+  return { api, calls, replies, reply, last };
+}
+
+function apiError(code: string, status: number) {
+  return Response.json({ code, message: 'Rejected' }, { status });
+}
+
+const identity: SessionIdentity = {
+  user: {
+    userId: '@alice:example.org',
+    localpart: 'alice',
+    displayName: null,
+    avatarUrl: null,
+  },
+  session: {
+    id: 'our-session',
+    deviceName: 'desk',
+    userAgent: 'test',
+    createdAtMs: 1,
+    lastUsedAtMs: 2,
+    expiresAtMs: 3,
+  },
+};
+const discovery: Discovery = {
+  product: 'communico',
+  role: 'home',
+  apiVersion: 1,
+  features: ['events', 'sessions'],
+  originAllowed: false,
+  signIn: 'disabled',
+  serverName: 'example.org',
+  version: 'test',
+};
+const loginFields = { username: 'alice', password: 'test-password' };
+
+Deno.test('protocol formats bytes, durations, uptime and timestamps without platform state', () => {
+  assertEquals(formatBytes(0), '0 B');
+  assertEquals(formatBytes(1536), '1.5 KiB');
+  assertEquals(formatBytes(2 ** 40), '1 TiB');
+  assertEquals(formatBytes(Infinity), 'Unavailable');
+  assertEquals(formatDuration(90_062_300), '1d 1h 1m 2s');
+  assertEquals(formatDuration(-13_450), '-13s');
+  assertEquals(formatUptime(60.4), '1m');
+  assertEquals(formatUptime(0), '0s');
+  assertEquals(formatDuration(NaN), 'Unavailable');
+  assertEquals(formatTimestamp(NaN), 'Unavailable');
+  assertEquals(formatTimestamp(0, 'en-GB', 'UTC'), '1 Jan 1970, 00:00:00');
+});
+
+Deno.test('HTTP reports structured errors and Retry-After, forwards cancellation and keeps cookies same-origin', async () => {
+  const { api, calls, reply, replies, last } = mockApi();
+  const controller = new AbortController();
+  const status: ServerStatus = {
+    server: 'example.org',
+    version: 'test',
+    role: 'home',
+    uptimeSeconds: 1,
+    adminHttp: { bind: '127.0.0.1', port: 8009 },
+  };
+  reply({ status });
+  assertEquals(await api.status(controller.signal), { status });
+  assertEquals(last(), ['GET', '/api/v1/status', undefined]);
+  assertEquals(calls[0].init.signal, controller.signal);
+  assertEquals(calls[0].init.credentials, 'same-origin');
+  assertEquals(calls[0].init.mode, 'same-origin');
+  assertEquals(calls[0].init.redirect, 'error');
+  assertEquals(new Headers(calls[0].init.headers).has('Authorization'), false);
+
+  reply({
+    code: 'rate_limited',
+    message: 'Retry later',
+    details: { retryAfterSeconds: 10 },
+  }, {
+    status: 429,
+    headers: { 'Retry-After': '10' },
+  });
+  const rateError = await assertRejects(
+    () => api.request('POST /session', { body: loginFields }),
+    AdminRequestError,
+  );
+  assertEquals(rateError.code, 'rate_limited');
+  assertEquals(rateError.details, { retryAfterSeconds: 10 });
+  assertEquals(rateError.retryAfterSeconds, 10);
+  assertEquals(retryAfter('Thu, 01 Jan 1970 00:00:15 GMT', 10_100), 5);
+  assertEquals(retryAfter('Thu, 01 Jan 1970 00:00:15 GMT', 16_000), 0);
+  for (const invalid of [null, '', '-1', '0.5', '9999999999999999999']) {
+    assertEquals(retryAfter(invalid, 0), null);
+  }
+  assertEquals(
+    decodeError(
+      { code: 'LINK_NEW_ERROR', message: 'Refused', details: [] },
+      409,
+    ),
+    {
+      code: 'LINK_NEW_ERROR',
+      message: 'Refused',
+    },
+  );
+  replies.push(new Response('<html>unavailable</html>', { status: 502 }));
+  const proxyError = await assertRejects(
+    () => api.storage(),
+    AdminRequestError,
+  );
+  assertEquals(proxyError.code, 'http_error');
+  assertEquals(proxyError.status, 502);
+  controller.abort();
+  await assertRejects(() => api.status(controller.signal), DOMException);
+  await assertRejects(() =>
+    api.request('DELETE /sessions/:id', {
+      params: { id: '..' },
+    }), TypeError);
+  assertEquals(await api.request('DELETE /session'), undefined);
+  assertEquals(
+    adminUrl('/api/v1/session', 'https://example.org/console/#/overview').href,
+    'https://example.org/console/api/v1/session',
+  );
+});
+
+Deno.test('auth reads discovery and session, uses cookie login, refreshes 401 and handles 4401', async () => {
+  const { api, reply, replies, last } = mockApi();
+  const auth = createAuthStore(api);
+  const states: string[] = [];
+  const unsubscribe = auth.subscribe((state) => states.push(state.status));
+  reply(discovery);
+  reply({ authenticated: false, signIn: 'disabled' });
+  assertEquals(await auth.load(), {
+    status: 'signed-out',
+    discovery,
+    signIn: 'disabled',
+    reason: null,
+  });
+  replies.push(apiError('invalid_credentials', 401));
+  await assertRejects(() => auth.signIn(loginFields), AdminRequestError);
+  assertEquals(last(), ['POST', '/api/v1/session', {
+    ...loginFields,
+    use: 'cookie',
+  }]);
+  assertEquals(states, ['signed-out']);
+
+  reply(identity, { status: 201 });
+  assertEquals(await auth.signIn(loginFields), {
+    status: 'signed-in',
+    discovery,
+    ...identity,
+  });
+  reply({ sessions: [identity.session] });
+  assertEquals(await auth.sessions(), { sessions: [identity.session] });
+  await auth.revokeSession('other/id');
+  assertEquals(last(), ['DELETE', '/api/v1/sessions/other%2Fid', undefined]);
+
+  replies.push(apiError('unauthenticated', 401));
+  await assertRejects(() => api.status(), AdminRequestError);
+  assertEquals(auth.state, {
+    status: 'signed-out',
+    discovery,
+    signIn: 'login',
+    reason: 'session-ended',
+  });
+  replies.push(apiError('admin_disabled', 403));
+  await assertRejects(() => auth.signIn(loginFields), AdminRequestError);
+  const disabled = auth.state;
+  assert(disabled.status === 'signed-out');
+  assertEquals(disabled.signIn, 'disabled');
+
+  reply(discovery);
+  reply({ authenticated: true, ...identity });
+  await auth.load();
+  auth.sessionEnded();
+  assertEquals(auth.state.status, 'signed-out');
+  reply(identity);
+  await auth.signIn(loginFields);
+  await auth.revokeSession(identity.session.id);
+  assertEquals(last(), ['DELETE', '/api/v1/session', undefined]);
+  assertEquals(auth.state, {
+    status: 'signed-out',
+    discovery,
+    signIn: 'login',
+    reason: 'manual',
+  });
+  unsubscribe();
+  auth.dispose();
+});
+
+Deno.test('a stale 401 from an older session cannot sign out a newer session', async () => {
+  const { api, reply, replies } = mockApi();
+  const auth = createAuthStore(api);
+  reply(identity);
+  await auth.signIn(loginFields);
+  const delayed = Promise.withResolvers<Response>();
+  replies.push(delayed.promise);
+  const rejected = assertRejects(() => api.storage(), AdminRequestError);
+  await auth.signOut();
+  reply({ ...identity, session: { ...identity.session, id: 'new' } });
+  await auth.signIn(loginFields);
+  delayed.resolve(apiError('unauthenticated', 401));
+  await rejected;
+  assert(auth.state.status === 'signed-in');
+  assertEquals(auth.state.session.id, 'new');
+  auth.dispose();
+});
+
+function eventHarness(options: {
+  onBoot?(bootId: string): void;
+  onSessionEnded?(): void;
+  checkSession?(): Promise<boolean>;
+} = {}) {
+  type Handlers = Parameters<OpenEventSocket>[0];
+  const sockets: Handlers[] = [];
+  const tasks = new Set<{ callback: () => void; delay: number }>();
+  const boots: string[] = [];
+  const changes: string[][] = [];
+  const notices: string[] = [];
+  const stream = createEventStream({
+    open(handlers) {
+      sockets.push(handlers);
+      return function disconnect() {
+        notices.push('close');
+      };
+    },
+    onBoot(id) {
+      boots.push(id);
+      options.onBoot?.(id);
+    },
+    onChanged(topics) {
+      changes.push([...topics]);
+    },
+    onReconnect() {
+      notices.push('reconnect');
+    },
+    onSessionEnded() {
+      notices.push('session-ended');
+      options.onSessionEnded?.();
+    },
+    checkSession: options.checkSession,
+    schedule(callback, delay) {
+      const task = { callback, delay };
+      tasks.add(task);
+      return function cancel() {
+        tasks.delete(task);
+      };
+    },
+  });
+  function run(delay: number) {
+    const task = [...tasks].find((task) => task.delay === delay);
+    assert(task, `Expected a scheduled callback at delay ${delay}`);
+    tasks.delete(task);
+    task.callback();
+  }
+  function frame(data: unknown) {
+    sockets.at(-1)!.message(JSON.stringify(data));
+  }
+  function hello(bootId: string) {
+    frame({ type: 'hello', bootId, heartbeatMs: 25_000 });
+  }
+  function close(code: number) {
+    sockets.at(-1)!.close(code);
+  }
+  return {
+    stream,
+    sockets,
+    tasks,
+    boots,
+    changes,
+    notices,
+    run,
+    frame,
+    hello,
+    close,
+  };
+}
+
+Deno.test('events require hello, coalesce topics, cap reconnects and stop permanently on 4401', async () => {
+  const { api, reply } = mockApi();
+  const auth = createAuthStore(api);
+  reply(identity);
+  await auth.signIn(loginFields);
+  const {
+    stream,
+    sockets,
+    tasks,
+    boots,
+    changes,
+    notices,
+    run,
+    frame,
+    hello,
+    close,
+  } = eventHarness({ onSessionEnded: auth.sessionEnded });
+  assertEquals(decodeEventFrame('not JSON'), null);
+  assertEquals(
+    decodeEventFrame('{"type":"hello","heartbeatMs":0,"bootId":"boot"}'),
+    null,
+  );
+  assertEquals(decodeEventFrame('{"type":"ping"}'), { type: 'ping' });
+  stream.start();
+  assertEquals(stream.state.status, 'connecting');
+  frame({ type: 'changed', topics: ['config'] });
+  assertEquals(changes, []);
+  hello('boot-one');
+  frame({ type: 'ping' });
+  frame({ type: 'changed', topics: ['config', 'users', 1, 'future'] });
+  frame({ type: 'changed', topics: ['users', 'rooms'] });
+  run(150);
+  assertEquals(changes, [['config', 'users', 'rooms']]);
+  assertEquals(boots, ['boot-one']);
+
+  close(1001);
+  assertEquals(stream.state.status, 'reconnecting');
+  for (const delay of [1000, 2000, 4000, 8000, 15_000]) {
+    run(delay);
+    close(1006);
+  }
+  run(15_000);
+  hello('boot-one');
+  assertEquals(boots, ['boot-one']);
+  assertEquals(notices.at(-1), 'reconnect');
+  close(1006);
+  run(1000);
+  hello('boot-two');
+  sockets[0].close(4401);
+  assertEquals(auth.state.status, 'signed-in');
+  close(4401);
+  assertEquals(stream.state.status, 'stopped');
+  assertEquals(tasks.size, 0);
+  assertEquals(notices.at(-1), 'session-ended');
+  assertEquals(boots, ['boot-one', 'boot-two']);
+  assertEquals(auth.state.status, 'signed-out');
+  auth.dispose();
+});
+
+Deno.test('events reconnect when the hello or subsequent heartbeat stops', () => {
+  const { stream, run, hello, frame, sockets, tasks } = eventHarness();
+  stream.start();
+  run(50_000);
+  run(1000);
+  assertEquals(sockets.length, 2);
+  hello('boot');
+  frame({ type: 'ping' });
+  assertEquals(tasks.size, 1);
+  run(50_000);
+  assertEquals(stream.state.status, 'reconnecting');
+  stream.stop();
+  assertEquals(tasks.size, 0);
+});
+
+function setting(overrides: Partial<Setting> = {}): Setting {
+  return {
+    key: 'media.cache.maxbytes',
+    type: 'int',
+    apply: 'live',
+    section: 'media.cache',
+    description: 'Maximum cache bytes',
+    env: 'COMMUNICO_MEDIA_CACHE_MAXBYTES',
+    secret: false,
+    value: 0,
+    savedValue: 0,
+    min: 0,
+    source: 'defaults',
+    savedSource: 'defaults',
+    ...overrides,
+  } as Setting;
+}
+
+function configFixture(
+  settings: Setting[],
+  revision = 'revision-1',
+): SettingsView {
+  const pendingRestart = ['server.port'].filter((key) =>
+    settings.some((leaf) => leaf.key === key && leaf.value !== leaf.savedValue)
+  );
+  return {
+    settings,
+    revision,
+    pendingRestart,
+    restartRequired: pendingRestart.length !== 0,
+    lastReloadError: null,
+  };
+}
+
+Deno.test('settings filter every documented leaf using server metadata', () => {
+  const leaves = CONFIG_LEAVES.map(function fixture(leaf): Setting {
+    const { type, secret, ...meta } = configLeafMeta(leaf);
+    const shared = {
+      ...meta,
+      key: leaf.key,
+      env: `COMMUNICO_${leaf.key.replaceAll('.', '_').toUpperCase()}`,
+      source: 'defaults',
+      savedSource: 'defaults',
+    } as const;
+    if (secret) {
+      return {
+        ...shared,
+        type: 'string',
+        secret: true,
+        value: null,
+        savedValue: null,
+        isSet: false,
+      };
+    }
+    switch (type) {
+      case 'int':
+        return { ...shared, type, secret, value: 0, savedValue: 0 };
+      case 'bool':
+        return { ...shared, type, secret, value: false, savedValue: false };
+      case 'list':
+        return { ...shared, type, secret, value: [], savedValue: [] };
+      case 'string':
+        return { ...shared, type, secret, value: '', savedValue: '' };
+    }
+  });
+  const view = configFixture(leaves);
+  assertEquals(leaves.length, 162);
+  const sections = settingSections(view);
+  assertEquals(
+    sections.flatMap((section) =>
+      filterSettings(view, { section }).map((leaf) => leaf.key)
+    ).sort(),
+    leaves.map((leaf) => leaf.key).sort(),
+  );
+  assertEquals(filterSettings(view).length, 162);
+  assertEquals(
+    filterSettings(view, { apply: 'unused' }).map((leaf) => leaf.key),
+    ['facade.replicaterooms', 'facade.mailboxmaxagedays'],
+  );
+  const matches = filterSettings(view, {
+    section: 'media.cache',
+    query: 'MAXBYTES cap',
+  });
+  assertEquals(matches.map((leaf) => leaf.key), ['media.cache.maxbytes']);
+  const port = setting({
+    key: 'server.port',
+    section: 'server',
+    apply: 'restart',
+    value: 8008,
+    savedValue: 8009,
+    savedSource: 'config',
+  });
+  const pending = configFixture([setting(), port]);
+  assertEquals(
+    filterSettings(pending, { pendingRestart: true, overridesOnly: true }),
+    [port],
+  );
+  assertEquals(
+    filterSettings(pending, { overridesOnly: true, apply: 'live' }),
+    [],
+  );
+});
+
+Deno.test('settings stage typed edits and expose a redacted diff before saving the expected revision', async () => {
+  const { api, reply, last } = mockApi();
+  const settings = createSettingsStore(api);
+  const max = setting();
+  const port = setting({
+    key: 'server.port',
+    section: 'server',
+    apply: 'restart',
+    value: 8008,
+    savedValue: 8008,
+    savedSource: 'config',
+    min: 1,
+    max: 65535,
+  });
+  const secret = setting({
+    key: 'turn.secret',
+    type: 'string',
+    secret: true,
+    value: null,
+    savedValue: null,
+    isSet: true,
+    source: 'config',
+    savedSource: 'config',
+  });
+  const locked = setting({
+    key: 'media.cache.remote.maxbytes',
+    source: 'env',
+    savedSource: 'env',
+  });
+  const addresses = setting({
+    key: 'admin.http.origins',
+    type: 'list',
+    value: ['https://home.example'],
+    savedValue: ['https://home.example'],
+    source: 'config',
+    savedSource: 'config',
+  });
+  const role = setting({
+    key: 'server.role',
+    type: 'string',
+    value: 'home',
+    savedValue: 'home',
+    allowed: ['home', 'facade'],
+  });
+  const enabled = setting({
+    key: 'federation.enabled',
+    type: 'bool',
+    value: true,
+    savedValue: true,
+  });
+  const view = configFixture([
+    max,
+    port,
+    secret,
+    locked,
+    addresses,
+    role,
+    enabled,
+  ]);
+  reply(view);
+  await settings.refresh();
+  assertEquals((await settings.save()).status, 'unchanged');
+  assertThrows(() => settings.stage(locked.key, null), TypeError);
+  assertThrows(() => settings.stage(max.key, '5'), TypeError);
+  assertThrows(
+    () => settings.stage(max.key, Number.MAX_SAFE_INTEGER + 1),
+    TypeError,
+  );
+  assertThrows(() => settings.stage(port.key, 65_536), RangeError);
+  assertThrows(() => validateSetting(role, 'other'), RangeError);
+  assertThrows(() => validateSetting(enabled, 1), TypeError);
+  assertThrows(() => validateSetting(addresses, true), TypeError);
+  settings.stage(addresses.key, ['https://home.example']);
+  assertEquals(settings.diff(), []);
+  settings.stage(max.key, 4096);
+  settings.stage(port.key, null);
+  settings.stage(secret.key, '');
+  assertEquals(settings.diff().at(-1), {
+    key: secret.key,
+    action: 'clear-secret',
+  });
+  settings.stage(secret.key, 'new-test-secret');
+  settings.stage(enabled.key, false);
+  settings.unstage(enabled.key);
+  const additionalOrigins = ['https://one.example'];
+  settings.stage(addresses.key, additionalOrigins);
+  additionalOrigins.push('https://two.example');
+  assertEquals(settings.diff(), [
+    { key: max.key, action: 'set', value: 4096 },
+    { key: port.key, action: 'reset' },
+    { key: secret.key, action: 'replace-secret' },
+    { key: addresses.key, action: 'set', value: ['https://one.example'] },
+  ]);
+  const saved = configFixture([
+    setting({ value: 4096, savedValue: 4096, savedSource: 'config' }),
+  ], 'revision-2');
+  reply(saved);
+  assertEquals(await settings.save(), { status: 'saved', view: saved });
+  assertEquals(last(), ['PATCH', '/api/v1/config', {
+    expectedRevision: view.revision,
+    changes: {
+      [max.key]: 4096,
+      [port.key]: null,
+      [secret.key]: 'new-test-secret',
+      [addresses.key]: ['https://one.example'],
+    },
+  }]);
+  assertEquals(settings.diff(), []);
+});
+
+Deno.test('settings 409 retains only non-conflicting edits for review, without an automatic retry', async () => {
+  const { api, calls, reply, replies, last } = mockApi();
+  const settings = createSettingsStore(api);
+  const limit = setting();
+  const port = setting({ key: 'server.port', value: 8008, savedValue: 8008 });
+  const secret = setting({
+    key: 'turn.secret',
+    type: 'string',
+    secret: true,
+    value: null,
+    savedValue: null,
+    isSet: true,
+  });
+  const original = configFixture([limit, port, secret]);
+  const changed = configFixture([
+    limit,
+    { ...port, savedValue: 8118 } as Setting,
+    secret,
+  ], 'revision-2');
+  reply(original);
+  await settings.refresh();
+  settings.stage(limit.key, 512);
+  settings.stage(port.key, 8009);
+  settings.stage(secret.key, 'replacement');
+  replies.push(apiError('config_conflict', 409));
+  reply(changed);
+  assertEquals(await settings.save(), {
+    status: 'conflict',
+    view: changed,
+    conflictingKeys: [port.key, secret.key],
+  });
+  assertEquals(last(), ['GET', '/api/v1/config', undefined]);
+  assertEquals(calls.map((call) => call.method), ['GET', 'PATCH', 'GET']);
+  assertEquals(settings.diff(), [{
+    key: limit.key,
+    action: 'set',
+    value: 512,
+  }]);
+  reply(changed);
+  await settings.save();
+  assertEquals(last(), ['PATCH', '/api/v1/config', {
+    expectedRevision: 'revision-2',
+    changes: { [limit.key]: 512 },
+  }]);
+  reply(changed);
+  await settings.reload();
+  assertEquals(last(), ['POST', '/api/v1/config/reload', undefined]);
+});
+
+function notice(seq: number): LogEntry {
+  return {
+    seq,
+    atMs: seq,
+    level: 'info',
+    source: 'server',
+    message: 'Test notice',
+  };
+}
+
+Deno.test('log polling tails the cursor, detects gaps and discards an old-boot response', async () => {
+  const { api, replies, reply, last } = mockApi();
+  const logs = createLogTail(api);
+  const { stream, run, hello, close } = eventHarness({
+    onBoot: logs.setBootId,
+  });
+  stream.start();
+  hello('first');
+  reply({ entries: [notice(5)], nextAfter: 5, droppedBefore: 5 });
+  await logs.poll(undefined, 25);
+  assertEquals(last(), ['GET', '/api/v1/logs?after=0&limit=25', undefined]);
+  assertEquals(logs.state.gap, true);
+  const stale = Promise.withResolvers<Response>();
+  replies.push(stale.promise);
+  const oldPoll = logs.poll();
+  assertEquals(last(), ['GET', '/api/v1/logs?after=5', undefined]);
+  close(1001);
+  run(1000);
+  hello('second');
+  reply({ entries: [notice(1)], nextAfter: 1, droppedBefore: null });
+  await logs.poll();
+  assertEquals(last(), ['GET', '/api/v1/logs?after=0', undefined]);
+  stale.resolve(
+    Response.json({ entries: [notice(6)], nextAfter: 6, droppedBefore: 5 }),
+  );
+  await oldPoll;
+  assertEquals(logs.state, {
+    bootId: 'second',
+    entries: [notice(1)],
+    nextAfter: 1,
+    droppedBefore: null,
+    gap: false,
+  });
+  stream.stop();
+});
+
+Deno.test('warnings dismiss then refresh the current occurrence', async () => {
+  const { api, reply, replies, calls } = mockApi();
+  const warnings = createWarningsClient(api);
+  const active: AdminWarning = {
+    id: 'media_cache_unlimited',
+    fingerprint: '0:0:0',
+    message: 'Uncapped',
+    settings: [],
+  };
+  reply({ warnings: [active] });
+  assertEquals(await warnings.list(), { warnings: [active] });
+  replies.push(new Response(null, { status: 204 }));
+  const changed = { ...active, fingerprint: '0:0:64' };
+  reply({ warnings: [changed] });
+  assertEquals(await warnings.dismiss(active.id), { warnings: [changed] });
+  assertEquals(calls.map(({ method, path }) => [method, path]), [
+    ['GET', '/api/v1/warnings'],
+    ['POST', '/api/v1/warnings/media_cache_unlimited/dismiss'],
+    ['GET', '/api/v1/warnings'],
+  ]);
+});
+
+Deno.test('users and devices encode exact identifiers and preserve false and zero options', async () => {
+  const { api, calls } = mockApi();
+  const users = createUsersClient(api);
+  const id = '@pat/ops:example.org';
+  await users.list({
+    search: 'Pat Ops',
+    includeDeactivated: false,
+    offset: 0,
+    limit: 50,
+  });
+  await users.create({
+    username: 'pat',
+    password: 'test-password',
+    displayName: 'Pat',
+  });
+  await users.get(id);
+  await users.resetPassword(id, {
+    password: 'different-password',
+    logoutDevices: false,
+  });
+  await users.deactivate(id, false);
+  await users.devices(id);
+  await users.revokeDevice(id, 'phone/1');
+  assertEquals(calls.map(({ method, path, body }) => [method, path, body]), [
+    [
+      'GET',
+      '/api/v1/users?search=Pat+Ops&includeDeactivated=false&offset=0&limit=50',
+      undefined,
+    ],
+    ['POST', '/api/v1/users', {
+      username: 'pat',
+      password: 'test-password',
+      displayName: 'Pat',
+    }],
+    ['GET', '/api/v1/users/%40pat%2Fops%3Aexample.org', undefined],
+    ['POST', '/api/v1/users/%40pat%2Fops%3Aexample.org/password', {
+      password: 'different-password',
+      logoutDevices: false,
+    }],
+    ['POST', '/api/v1/users/%40pat%2Fops%3Aexample.org/deactivate', {
+      erase: false,
+    }],
+    ['GET', '/api/v1/users/%40pat%2Fops%3Aexample.org/devices', undefined],
+    [
+      'DELETE',
+      '/api/v1/users/%40pat%2Fops%3Aexample.org/devices/phone%2F1',
+      undefined,
+    ],
+  ]);
+});
+
+Deno.test('federation client covers blocks, peers, pending, keys and outbox routes', async () => {
+  const { api, calls } = mockApi();
+  const fed = createFederationClient(api);
+  const name = 'peer.example:8448';
+  const peer = { name, trust: 'ca' as const, host: null, port: 8448 };
+  await fed.blocks();
+  await fed.saveBlock('*.blocked', 'test');
+  await fed.removeBlock('p/r');
+  await fed.peers();
+  await fed.savePeer(peer);
+  await fed.removePeer(name);
+  await fed.pending();
+  await fed.approve(name, { host: 'edge.example', port: 8448 });
+  await fed.reject(name, true);
+  await fed.keys(name);
+  await fed.forgetKeys(name);
+  await fed.acceptKeys(name);
+  await fed.outbox(name);
+  await fed.retry(name);
+  await fed.prune(name);
+  const encoded = 'peer.example%3A8448';
+  assertEquals(
+    calls.map((
+      { method, path, body },
+    ) => [method, path.slice('/api/v1/federation'.length), body]),
+    [
+      ['GET', '/blocks', undefined],
+      ['POST', '/blocks', { pattern: '*.blocked', note: 'test' }],
+      ['DELETE', '/blocks/p%2Fr', undefined],
+      ['GET', '/peers', undefined],
+      ['POST', '/peers', peer],
+      ['DELETE', `/peers/${encoded}`, undefined],
+      ['GET', '/pending', undefined],
+      ['POST', `/pending/${encoded}/approve`, {
+        host: 'edge.example',
+        port: 8448,
+      }],
+      ['POST', `/pending/${encoded}/reject`, { block: true }],
+      ['GET', `/keys?name=${encoded}`, undefined],
+      ['POST', `/keys/${encoded}/forget`, undefined],
+      ['POST', `/keys/${encoded}/accept`, undefined],
+      ['GET', `/outbox?destination=${encoded}`, undefined],
+      ['POST', `/outbox/${encoded}/retry`, undefined],
+      ['POST', `/outbox/${encoded}/prune`, undefined],
+    ],
+  );
+});
+
+Deno.test('rooms, reports, facade and TLS use the documented query and mutation shapes', async () => {
+  const { api, calls } = mockApi();
+  const rooms = createRoomsClient(api);
+  const facade = createFacadeClient(api);
+  await rooms.list(true);
+  await rooms.drop('!room/id:example.org');
+  await rooms.purge(null);
+  await rooms.reports({ status: 'open', kind: 'event', after: 12, limit: 100 });
+  await rooms.resolveReport(12, 'Resolved');
+  await facade.status();
+  await facade.replication(['room:!id', 'public:@admin:example']);
+  await facade.conflicts({
+    kind: 'account-data',
+    localpart: 'alice',
+    roomId: '!room:id',
+    type: 'm.tag',
+  });
+  await facade.revoke('pairing');
+  await facade.tlsStatus();
+  await facade.rotateTls();
+  assertEquals(
+    calls.map((
+      { method, path, body },
+    ) => [method, path.slice('/api/v1'.length), body]),
+    [
+      ['GET', '/rooms?purgeable=true', undefined],
+      ['POST', '/rooms/!room%2Fid%3Aexample.org/drop', undefined],
+      ['POST', '/rooms/purge', { olderThanMs: null }],
+      ['GET', '/reports?status=open&kind=event&after=12&limit=100', undefined],
+      ['POST', '/reports/12/resolve', { resolution: 'Resolved' }],
+      ['GET', '/facade/status', undefined],
+      [
+        'GET',
+        '/facade/replication?scopes=room%3A%21id%2Cpublic%3A%40admin%3Aexample',
+        undefined,
+      ],
+      [
+        'GET',
+        '/facade/conflicts?kind=account-data&localpart=alice&roomId=%21room%3Aid&type=m.tag',
+        undefined,
+      ],
+      ['POST', '/facade/revoke', { pairing: 'pairing' }],
+      ['GET', '/facade/tls/status', undefined],
+      ['POST', '/facade/tls/rotate', undefined],
+    ],
+  );
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+    assertThrows(() => rooms.purge(bad), RangeError);
+  }
+});
+
+Deno.test('auth keeps active sign-in on stale 401 and does not mask 401 after same-session refresh', async () => {
+  const { api, replies, reply } = mockApi();
+  const auth = createAuthStore(api);
+  const active = {
+    authenticated: true,
+    user: {
+      userId: '@admin:example.org',
+      localpart: 'admin',
+      displayName: 'Admin',
+      avatarUrl: null,
+    },
+    session: {
+      id: 'sess-1',
+      deviceName: 'Browser',
+      userAgent: 'Test',
+      createdAtMs: 1,
+      lastUsedAtMs: 2,
+      expiresAtMs: 9999,
+      isCurrent: true,
+    },
+    serverName: 'example.org',
+    version: '0.1.0-dev',
+  };
+  const disc = {
+    product: 'communico',
+    version: '0.1.0-dev',
+    apiVersion: 1,
+    features: ['sessions'],
+    serverName: 'example.org',
+    role: 'home',
+    originAllowed: false,
+    signIn: 'login',
+  };
+  reply(disc);
+  reply(active);
+  await auth.load();
+  assertEquals(auth.state.status, 'signed-in');
+
+  // Start an authenticated read, refresh the SAME session, then let the read 401.
+  const pendingRead = Promise.withResolvers<Response>();
+  replies.push(pendingRead.promise);
+  const readPromise = api.request('GET /status');
+  reply(disc);
+  reply(active);
+  await auth.load();
+  pendingRead.resolve(apiError('unauthenticated', 401));
+  await assertRejects(() => readPromise);
+  assertEquals(auth.state.status, 'signed-out');
+
+  // A stale 401 arriving while signIn() is in flight must not cancel the new session.
+  const pendingLogin = Promise.withResolvers<Response>();
+  replies.push(pendingLogin.promise);
+  const signInPromise = auth.signIn({ username: 'admin', password: 'secret' });
+  auth.sessionEnded();
+  pendingLogin.resolve(
+    Response.json({
+      user: active.user,
+      session: { ...active.session, id: 'sess-2' },
+    }, { status: 201 }),
+  );
+  await signInPromise;
+  assertEquals(auth.state.status, 'signed-in');
+  if (auth.state.status === 'signed-in') {
+    assertEquals(auth.state.session.id, 'sess-2');
+  }
+});
+
+Deno.test('event stream checks session and ends on expired handshake close 1006', async () => {
+  let ended = 0;
+  let checks = 0;
+  const { stream, close } = eventHarness({
+    checkSession: () => {
+      checks++;
+      return Promise.resolve(false);
+    },
+    onSessionEnded: () => {
+      ended++;
+    },
+  });
+  stream.start();
+  close(1006);
+  await Promise.resolve();
+  await Promise.resolve();
+  assertEquals(checks, 1);
+  assertEquals(ended, 1);
+  assertEquals(stream.state.status, 'stopped');
+});
