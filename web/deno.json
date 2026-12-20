@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "jsx": "preserve",
+    "jsxImportSource": "@solidjs/web",
+    "strict": true
+  },
+  "nodeModulesDir": "auto",
+  "lock": { "path": "./deno.lock", "frozen": true },
+  "imports": {
+    "vite": "npm:vite@8.2.0",
+    "@solidjs/vite-plugin": "npm:@solidjs/vite-plugin@3.0.0-next.47",
+    "@solidjs/compiler": "npm:@solidjs/compiler@2.0.0-rc.13",
+    "solid-js": "npm:solid-js@2.0.0-rc.13",
+    "@solidjs/web": "npm:@solidjs/web@2.0.0-rc.13",
+    "@solidjs/signals": "npm:@solidjs/signals@2.0.0-rc.13"
+  },
+  "tasks": {
+    "build": "deno run --frozen --cached-only -A npm:vite@8.2.0 build",
+    "check": "deno check --frozen --cached-only vite.config.ts src",
+    "lint": "deno lint",
+    "fmt": "deno fmt"
+  },
+  "fmt": {
+    "singleQuote": true,
+    "proseWrap": "preserve",
+    "exclude": ["dist", "node_modules"]
+  },
+  "lint": { "exclude": ["dist", "node_modules"] }
+}

@@ -1,0 +1,22 @@
+:root {
+  color-scheme: light;
+  --bg-surface: #ffffff;
+  --bg-rail: #eff5fc;
+  --fg-primary: #081c40;
+  --fg-secondary: #425777;
+  --fg-applied: #526581;
+  --bg-action: #0766d8;
+  --fg-action: #ffffff;
+  --bg-night: #0a2240;
+  --fg-night: #ffffff;
+  --fg-live: #72dfb7;
+  --bg-warning: #fff5e5;
+  --fg-warning: #874a0b;
+  --bg-danger: #b4232c;
+  --fg-danger: #ffffff;
+
+  background: var(--bg-surface);
+  color: var(--fg-primary);
+  font-family: system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}

@@ -13,6 +13,7 @@ import {
 } from '#engine/admin/sessions.ts';
 import { config } from '#engine/config.ts';
 import type { HomeTlsAdmin } from '#root/api/admin/facade-tls.ts';
+import type { AdminAssets } from './assets.ts';
 import { buildSessionCookie, extractSessionToken } from './auth.ts';
 import { AdminHttpError } from './errors.ts';
 import { upgradeAdminEvents } from './events.ts';
@@ -28,6 +29,7 @@ export type AdminHttpDependencies = {
   address?: () => { bind: string; port: number };
   warnings?: AdminWarnings;
   logs?: AdminLogBuffer;
+  assets?: Promise<AdminAssets | null>;
   revocations?: Pick<
     AdminRemovalRevoker,
     'pendingRemovedAtMs' | 'revision' | 'trackIssuance'
