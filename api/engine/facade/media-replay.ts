@@ -170,14 +170,15 @@ export async function reconcileRetainedMedia(
   let after = '';
   for (;;) {
     signal?.throwIfAborted();
+    const pageLimits = { maxItems: limits.maxItems, maxBytes: limits.maxBytes };
     const { manifests } = await pull('media-manifests', {
       after,
-      ...limits,
+      ...pageLimits,
       retained: true,
     }, signal);
     if (
-      !Array.isArray(manifests) || manifests.length > limits.maxItems ||
-      sizeOf(manifests) > limits.maxBytes
+      !Array.isArray(manifests) || manifests.length > pageLimits.maxItems ||
+      sizeOf(manifests) > pageLimits.maxBytes
     ) {
       return bad('invalid retained media manifest page');
     }
@@ -211,6 +212,9 @@ export async function reconcileRetainedMedia(
             offer.manifest,
             nativeMark,
             async function pullRetainedChunk(route, fields, signal) {
+              const requestMaxBytes = typeof fields.maxBytes === 'number'
+                ? fields.maxBytes
+                : limits.maxBytes;
               const { chunk: raw } = await pull(route, {
                 ...fields,
                 ...identity,
@@ -218,7 +222,7 @@ export async function reconcileRetainedMedia(
               const { retained, ...chunk } = object(raw);
               if (
                 retained !== identity.retained ||
-                chunk.fingerprint !== mark || sizeOf(raw) > limits.maxBytes
+                chunk.fingerprint !== mark || sizeOf(raw) > requestMaxBytes
               ) {
                 return bad('retained media chunk identity changed');
               }

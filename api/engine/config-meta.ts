@@ -85,17 +85,17 @@ const DEFINITIONS = {
   ],
   'facade.notify': ['restart', 'Transport for replication notices.'],
   'facade.pollseconds': [
-    'restart',
+    'live',
     'Polling interval for durable replication cuts.',
     'seconds',
   ],
   'facade.reconnectmaxseconds': [
-    'restart',
+    'live',
     'Maximum facade link reconnect delay.',
     'seconds',
   ],
   'facade.outbound': [
-    'restart',
+    'live',
     'Owner of outbound Matrix federation delivery.',
   ],
   'facade.replicaterooms': [
@@ -103,7 +103,7 @@ const DEFINITIONS = {
     'Validated room replication scope; not consumed at runtime.',
   ],
   'facade.storagebudgetbytes': [
-    'restart',
+    'live',
     'Facade storage cap; -1 uses 99%, 0 is unlimited.',
     'bytes',
   ],
@@ -123,11 +123,11 @@ const DEFINITIONS = {
     'days',
   ],
   'facade.replicatecredentials': [
-    'restart',
+    'live',
     'Export selected account password verifiers to the paired facade.',
   ],
   'facade.allowstaleauth': [
-    'restart',
+    'live',
     'Allow retained authorization cuts during a home outage.',
   ],
   'facade.allowlocalrestorekeysquery': [
@@ -135,16 +135,16 @@ const DEFINITIONS = {
     'Serve retained public keys in local facade restore.',
   ],
   'facade.authmaxstalehours': [
-    'restart',
+    'live',
     'Maximum age of the applied home auth cut; 0 is unlimited.',
     'hours',
   ],
   'facade.batchmaxbytes': [
-    'restart',
+    'live',
     'Replication page byte target; oversized singletons stay whole.',
     'bytes',
   ],
-  'facade.batchmaxitems': ['restart', 'Replication page item target.', 'items'],
+  'facade.batchmaxitems': ['live', 'Replication page item target.', 'items'],
   'wellknown.client': [
     'live',
     'Public Matrix client URL; empty disables client discovery.',
@@ -294,11 +294,11 @@ const DEFINITIONS = {
   'media.maxdimension': ['live', 'Maximum thumbnail dimension.', 'pixels'],
   'media.thumbnailms': ['live', 'Thumbnail decoder deadline.', 'milliseconds'],
   'media.thumbnailworkers': [
-    'restart',
+    'live',
     'Maximum concurrent thumbnail workers.',
   ],
   'media.maxvariants': [
-    'restart',
+    'live',
     'Maximum cached thumbnail variants per media ID.',
   ],
   'media.cleanupseconds': [
@@ -429,13 +429,13 @@ const DEFINITIONS = {
   'store.dir': ['restart', 'Native data-store root.'],
   'store.library': ['restart', 'Native Turso library path.'],
   'store.checkpointlogbytes': [
-    'restart',
+    'live',
     'Logical log threshold for a checkpoint barrier.',
     'bytes',
   ],
-  'store.maxopenfiles': ['restart', 'Maximum room and tenant files kept hot.'],
+  'store.maxopenfiles': ['live', 'Maximum room and tenant files kept hot.'],
   'store.idleseconds': [
-    'restart',
+    'live',
     'Time an unused database file remains open.',
     'seconds',
   ],

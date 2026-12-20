@@ -13,6 +13,11 @@ import {
   SupersededProfile,
 } from '#engine/tenant/profile-fanout.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import {
+  type DynamicOption,
+  resolveOption,
+  scheduleDynamicInterval,
+} from '#engine/dynamic-interval.ts';
 
 export type ProfileFanoutFailure = {
   room: string | null;
@@ -222,7 +227,10 @@ export class ProfileFanoutWork {
 }
 
 export function startProfileFanout(
-  options: Dependencies & { pollseconds: number; failed(error: unknown): void },
+  options: Dependencies & {
+    pollseconds: DynamicOption<number>;
+    failed(error: unknown): void;
+  },
 ) {
   const work = new ProfileFanoutWork(options);
   let stopped = false, dirty = false;
@@ -252,13 +260,17 @@ export function startProfileFanout(
   const unproject = onProjected((store) => {
     if (store === options.store) wake();
   });
-  const timer = setInterval(wake, options.pollseconds * 1000);
+  const timer = scheduleDynamicInterval(
+    wake,
+    () => resolveOption(options.pollseconds) * 1000,
+    { reloadOn: ['facade.pollseconds'] },
+  );
   wake();
   return {
     drain: (localpart?: string) => work.drain(localpart),
     async close() {
       stopped = true;
-      clearInterval(timer);
+      timer.close();
       untenant();
       unproject();
       await running;

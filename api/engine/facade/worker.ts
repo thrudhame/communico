@@ -1,6 +1,11 @@
 // One asynchronous owner per stream. A blocked domain holds only its own apply
 // cut; hello reconciliation and unrelated streams continue independently.
 import { setTimeout as delay } from 'node:timers/promises';
+import {
+  type DynamicOption,
+  resolveOption,
+  scheduleDynamicInterval,
+} from '#engine/dynamic-interval.ts';
 import { acceptsStream, type Hello, type JournalClient } from './client.ts';
 import type { Heads, Journal, PageLimits } from './journal.ts';
 import type { TlsProfile } from '#engine/tls/wire.ts';
@@ -424,8 +429,8 @@ export class JournalReconciler {
 export function startHomeLinkWorker(
   options: Options & {
     notify: 'websocket' | 'sse' | 'poll';
-    pollseconds: number;
-    reconnectmaxseconds: number;
+    pollseconds: DynamicOption<number>;
+    reconnectmaxseconds: DynamicOption<number>;
     copyMedia?(signal: AbortSignal): Promise<void>;
     deliverMedia?(signal: AbortSignal): Promise<void>;
     publishRoaming?(
@@ -492,9 +497,13 @@ export function startHomeLinkWorker(
     wakeActivity,
     setReady,
   );
-  const periodic = setInterval(function periodicWake() {
-    wake();
-  }, options.pollseconds * 1000);
+  const periodic = scheduleDynamicInterval(
+    function periodicWake() {
+      wake();
+    },
+    () => resolveOption(options.pollseconds) * 1000,
+    { reloadOn: ['facade.pollseconds'] },
+  );
   let copying: Promise<void> | undefined;
   let delivering: Promise<void> | undefined;
   let publishing: Promise<void> | undefined;
@@ -602,16 +611,19 @@ export function startHomeLinkWorker(
   })();
   const notices = (async () => {
     if (options.notify === 'poll') return;
-    let backoff = Math.min(options.pollseconds, options.reconnectmaxseconds) *
-      1000;
+    const initialBackoffMs = () =>
+      Math.min(
+        resolveOption(options.pollseconds),
+        resolveOption(options.reconnectmaxseconds),
+      ) * 1000;
+    let backoff = initialBackoffMs();
     while (!signal.aborted) {
       try {
         wake(); // A reconnect never trusts that every notice was delivered.
         for await (
           const notice of options.client.notices(options.notify, signal)
         ) {
-          backoff = Math.min(options.pollseconds, options.reconnectmaxseconds) *
-            1000;
+          backoff = initialBackoffMs();
           wake(notice.streams);
         }
       } catch (error) {
@@ -620,8 +632,10 @@ export function startHomeLinkWorker(
         setReady(false);
       }
       if (!signal.aborted) {
-        await delay(backoff, undefined, { signal }).catch(() => {});
-        backoff = Math.min(backoff * 2, options.reconnectmaxseconds * 1000);
+        const maxMs = resolveOption(options.reconnectmaxseconds) * 1000;
+        const waitMs = Math.min(backoff, maxMs);
+        await delay(waitMs, undefined, { signal }).catch(() => {});
+        backoff = Math.min(waitMs * 2, maxMs);
       }
     }
   })();
@@ -632,7 +646,7 @@ export function startHomeLinkWorker(
     linkReady: () => ready && !signal.aborted,
     close() {
       return closed ??= (async () => {
-        clearInterval(periodic);
+        periodic.close();
         controller.abort();
         setReady(false);
         wake();
@@ -654,7 +668,7 @@ export function startHomeLinkWorker(
 type InboxOptions = {
   journal: Pick<Journal, 'streams' | 'heads'>;
   peer: string;
-  pollseconds: number;
+  pollseconds: DynamicOption<number>;
   apply(stream: Stream): Promise<boolean>;
   changed(stream: Stream): void;
   failed(error: unknown, stream?: Stream, after?: number): void;
@@ -760,7 +774,11 @@ export class InboxWorker {
         }
       })();
     }
-    const timer = setInterval(() => void scan(), options.pollseconds * 1000);
+    const timer = scheduleDynamicInterval(
+      () => void scan(),
+      () => resolveOption(options.pollseconds) * 1000,
+      { reloadOn: ['facade.pollseconds'] },
+    );
     void scan();
     let closed: Promise<void> | undefined;
     this.wake = function wakeInbox(streams) {
@@ -769,7 +787,7 @@ export class InboxWorker {
     this.close = () => {
       return closed ??= (async () => {
         stopped = true;
-        clearInterval(timer);
+        timer.close();
         await scanning;
         await Promise.all(running.values());
       })();

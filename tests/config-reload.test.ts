@@ -25,7 +25,20 @@ Deno.test('every schema leaf has honest metadata and integer bounds', () => {
     if (meta.type === 'int') assert(meta.min! <= meta.max!);
   }
   assertEquals(entries['server.name'].apply, 'restart');
-  assertEquals(entries['facade.allowstaleauth'].apply, 'restart');
+  assertEquals(entries['facade.allowstaleauth'].apply, 'live');
+  assertEquals(entries['media.thumbnailworkers'].apply, 'live');
+  assertEquals(entries['media.maxvariants'].apply, 'live');
+  assertEquals(entries['store.checkpointlogbytes'].apply, 'live');
+  assertEquals(entries['store.maxopenfiles'].apply, 'live');
+  assertEquals(entries['store.idleseconds'].apply, 'live');
+  assertEquals(entries['facade.pollseconds'].apply, 'live');
+  assertEquals(entries['facade.reconnectmaxseconds'].apply, 'live');
+  assertEquals(entries['facade.outbound'].apply, 'live');
+  assertEquals(entries['facade.storagebudgetbytes'].apply, 'live');
+  assertEquals(entries['facade.replicatecredentials'].apply, 'live');
+  assertEquals(entries['facade.authmaxstalehours'].apply, 'live');
+  assertEquals(entries['facade.batchmaxbytes'].apply, 'live');
+  assertEquals(entries['facade.batchmaxitems'].apply, 'live');
   assertEquals(entries['media.cleanupseconds'].apply, 'live');
   assertEquals(entries['facade.mailboxmaxagedays'].apply, 'unused');
   assertEquals(entries['facade.replicaterooms'].apply, 'unused');

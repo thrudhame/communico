@@ -500,13 +500,17 @@ export class HomeMediaCopies {
     let after = '';
     for (;;) {
       signal?.throwIfAborted();
+      const pageLimits = {
+        maxItems: limits.maxItems,
+        maxBytes: limits.maxBytes,
+      };
       const { manifests: raw } = await pull('media-manifests', {
         after,
-        ...limits,
+        ...pageLimits,
       }, signal);
       if (
-        !Array.isArray(raw) || raw.length > limits.maxItems ||
-        sizeOf(raw) > limits.maxBytes
+        !Array.isArray(raw) || raw.length > pageLimits.maxItems ||
+        sizeOf(raw) > pageLimits.maxBytes
       ) {
         return bad('invalid media manifest page');
       }
@@ -718,16 +722,17 @@ export class HomeMediaCopies {
         if (offset === 0) await syncDir(this.root);
         while (offset < m.size) {
           signal?.throwIfAborted();
+          const maxBytes = limits.maxBytes;
           const { chunk: raw } = await pull('media-chunk', {
             id: m.id,
             fingerprint: mark,
             offset,
-            maxBytes: limits.maxBytes,
+            maxBytes,
           }, signal);
           const chunk = object(raw);
           if (
             chunk.id !== m.id || chunk.fingerprint !== mark ||
-            chunk.offset !== offset || sizeOf(chunk) > limits.maxBytes
+            chunk.offset !== offset || sizeOf(chunk) > maxBytes
           ) {
             diverged('media chunk range or fingerprint changed');
           }

@@ -9,6 +9,11 @@ import { onProjected } from '#engine/server/project.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import { onTenantStream } from '#engine/tenant/streams.ts';
+import {
+  type DynamicOption,
+  resolveOption,
+  scheduleDynamicInterval,
+} from '#engine/dynamic-interval.ts';
 
 type Dependencies = {
   store: Store;
@@ -75,7 +80,7 @@ export async function runDeactivationWork(
 }
 
 export function startDeactivationWork(
-  options: Dependencies & { pollseconds: number },
+  options: Dependencies & { pollseconds: DynamicOption<number> },
 ) {
   let stopped = false, dirty = false;
   let running: Promise<void> | undefined;
@@ -104,13 +109,17 @@ export function startDeactivationWork(
   const unproject = onProjected((store) => {
     if (store === options.store) wake();
   });
-  const timer = setInterval(wake, options.pollseconds * 1000);
+  const timer = scheduleDynamicInterval(
+    wake,
+    () => resolveOption(options.pollseconds) * 1000,
+    { reloadOn: ['facade.pollseconds'] },
+  );
   wake();
   return {
     wake,
     async close() {
       stopped = true;
-      clearInterval(timer);
+      timer.close();
       untenant();
       unproject();
       await running;

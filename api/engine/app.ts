@@ -9,6 +9,7 @@
 // app store (4b), engine tests keep opening schema-less stores without
 // it.
 import { config, serverName } from '#engine/config.ts';
+import { subscribeStoreConfigReload } from '#engine/dynamic-interval.ts';
 import { assertRestoreReport } from '#engine/backup/report.ts';
 import { bindRole } from '#engine/facade/role.ts';
 import { homeVerificationKeys } from '#engine/facade/control.ts';
@@ -189,6 +190,7 @@ export async function openApp(storeConfig?: StoreConfig): Promise<App> {
   const services: (() => void | Promise<void>)[] = [];
   const stopServices = () => drainResources(services.splice(0).reverse());
   try {
+    services.push(subscribeStoreConfigReload(store));
     await assertRestoreReport(store);
     const server = await store.server();
     const tenant = await openTenant(store, serverName(), {
@@ -215,7 +217,7 @@ export async function openApp(storeConfig?: StoreConfig): Promise<App> {
     const profileFanout = startProfileFanout({
       store,
       tenant,
-      pollseconds: config().facade.pollseconds,
+      pollseconds: () => config().facade.pollseconds,
       prepareSigner: () => Promise.resolve(tenant.signer()),
       failed: (error) => console.error('profile fanout pending:', error),
     });
@@ -252,7 +254,7 @@ export async function openApp(storeConfig?: StoreConfig): Promise<App> {
     const deactivation = startDeactivationWork({
       store,
       tenant,
-      pollseconds: config().facade.pollseconds,
+      pollseconds: () => config().facade.pollseconds,
       prepareSigner: () => Promise.resolve(tenant.signer()),
       wake: (destination) => app.sender?.wake(destination),
       failed: (error) => console.error('account deactivation pending:', error),

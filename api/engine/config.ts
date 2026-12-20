@@ -752,6 +752,7 @@ export type ConfigPatch = {
     blocklist?: string[];
     allowlist?: string[];
   };
+  store?: Partial<Config['store']>;
   federation?: {
     enabled?: boolean;
     port?: number;

@@ -32,7 +32,12 @@ import type { FileKind } from '#engine/store/layout.ts';
 import { type GateStats } from '#engine/store/gate.ts';
 import { type CheckpointFilesystem, Turso } from '#engine/store/ffi.ts';
 import { databaseFiles, serverDirectory } from '#engine/store/layout.ts';
-import { type Lease, Pool, type SnapshotSource } from '#engine/store/pool.ts';
+import {
+  type Lease,
+  Pool,
+  type PoolOptions,
+  type SnapshotSource,
+} from '#engine/store/pool.ts';
 import { prepareStoreScratch } from '#engine/store/scratch.ts';
 import {
   ensureWatermarks,
@@ -94,6 +99,14 @@ export class Store implements StartupStore {
 
   server(): Promise<Database> {
     return Promise.resolve(this.serverOperations);
+  }
+
+  reconfigure(next: Partial<PoolOptions>): void {
+    if (this.stopped) return;
+    this.pool.reconfigure(next);
+    if (next.checkpointlogbytes !== undefined) {
+      this.serverDb.setCheckpointLogBytes(next.checkpointlogbytes);
+    }
   }
 
   capacityStatus() {

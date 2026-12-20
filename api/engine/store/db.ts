@@ -293,7 +293,7 @@ export class Db {
     readonly ffi: Turso,
     readonly path: string,
     private readonly handle: number,
-    private readonly checkpointlogbytes: number,
+    private checkpointlogbytes: number,
     private readonly admission?: Admission,
     private readonly capacity?: Capacity,
     private readonly privateDatabase = false,
@@ -312,6 +312,11 @@ export class Db {
       async () =>
         !!this.capacity && (await ffi.recoveryState(handle)).logMissing,
     );
+  }
+
+  setCheckpointLogBytes(bytes: number): void {
+    this.gate.setThreshold(bytes);
+    this.checkpointlogbytes = bytes;
   }
 
   private checkpointEnabled(): boolean {
@@ -494,7 +499,7 @@ export class Db {
         );
       }
       if (
-        db.ffi !== ffi || db.gate.threshold !== checkpointlogbytes ||
+        db.ffi !== ffi ||
         db.privateDatabase !== privateDatabase ||
         db.scratchOwner !== scratchOwner ||
         (admission !== undefined && db.admission !== admission) ||
