@@ -70,16 +70,16 @@ export function scheduleDynamicInterval(
 ): DynamicInterval {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let armedAt = 0;
+  let cycleStartAt = Date.now();
 
   function schedule(delayOverride?: number) {
     if (stopped) return;
     if (timer !== undefined) clearTimeout(timer);
+    if (delayOverride === undefined) cycleStartAt = Date.now();
     const delay = Math.max(
       1,
       Math.trunc(delayOverride ?? resolveOption(intervalMs)),
     );
-    armedAt = Date.now();
     timer = setTimeout(function dynamicIntervalTick() {
       timer = undefined;
       if (stopped) return;
@@ -91,7 +91,7 @@ export function scheduleDynamicInterval(
 
   function rearm() {
     if (stopped) return;
-    const elapsed = Math.max(0, Date.now() - armedAt);
+    const elapsed = Math.max(0, Date.now() - cycleStartAt);
     const remaining = Math.max(
       1,
       Math.trunc(resolveOption(intervalMs)) - elapsed,

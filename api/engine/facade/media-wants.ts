@@ -489,14 +489,18 @@ export class HomeMediaWants {
   ) {
     let after = '';
     for (;;) {
+      const pageLimits = {
+        maxItems: limits.maxItems,
+        maxBytes: limits.maxBytes,
+      };
       const { wanted } = await push(
         'media-wanted',
-        { after, ...limits },
+        { after, ...pageLimits },
         signal,
       );
       if (
-        !Array.isArray(wanted) || wanted.length > limits.maxItems ||
-        sizeOf(wanted) > limits.maxBytes
+        !Array.isArray(wanted) || wanted.length > pageLimits.maxItems ||
+        sizeOf(wanted) > pageLimits.maxBytes
       ) return bad('invalid wanted media page');
       if (!wanted.length) return;
       for (const raw of wanted) {
