@@ -171,6 +171,7 @@ export type OperationsState = {
 export const initialOperations: OperationsState = {
   users: {},
   user: {},
+  selectedUser: undefined,
   userSearch: '',
   includeDeactivated: false,
   purgeable: false,
