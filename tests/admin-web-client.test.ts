@@ -274,6 +274,7 @@ Deno.test('a stale 401 from an older session cannot sign out a newer session', a
 function eventHarness(options: {
   onBoot?(bootId: string): void;
   onSessionEnded?(): void;
+  checkSession?(): Promise<boolean>;
 } = {}) {
   type Handlers = Parameters<OpenEventSocket>[0];
   const sockets: Handlers[] = [];
@@ -302,6 +303,7 @@ function eventHarness(options: {
       notices.push('session-ended');
       options.onSessionEnded?.();
     },
+    checkSession: options.checkSession,
     schedule(callback, delay) {
       const task = { callback, delay };
       tasks.add(task);
@@ -888,4 +890,95 @@ Deno.test('rooms, reports, facade and TLS use the documented query and mutation 
       ['POST', '/facade/tls/rotate', undefined],
     ],
   );
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+    assertThrows(() => rooms.purge(bad), RangeError);
+  }
+});
+
+Deno.test('auth keeps active sign-in on stale 401 and does not mask 401 after same-session refresh', async () => {
+  const { api, replies, reply } = mockApi();
+  const auth = createAuthStore(api);
+  const active = {
+    authenticated: true,
+    user: {
+      userId: '@admin:example.org',
+      localpart: 'admin',
+      displayName: 'Admin',
+      avatarUrl: null,
+    },
+    session: {
+      id: 'sess-1',
+      deviceName: 'Browser',
+      userAgent: 'Test',
+      createdAtMs: 1,
+      lastUsedAtMs: 2,
+      expiresAtMs: 9999,
+      isCurrent: true,
+    },
+    serverName: 'example.org',
+    version: '0.1.0-dev',
+  };
+  const disc = {
+    product: 'communico',
+    version: '0.1.0-dev',
+    apiVersion: 1,
+    features: ['sessions'],
+    serverName: 'example.org',
+    role: 'home',
+    originAllowed: false,
+    signIn: 'login',
+  };
+  reply(disc);
+  reply(active);
+  await auth.load();
+  assertEquals(auth.state.status, 'signed-in');
+
+  // Start an authenticated read, refresh the SAME session, then let the read 401.
+  const pendingRead = Promise.withResolvers<Response>();
+  replies.push(pendingRead.promise);
+  const readPromise = api.request('GET /status');
+  reply(disc);
+  reply(active);
+  await auth.load();
+  pendingRead.resolve(apiError('unauthenticated', 401));
+  await assertRejects(() => readPromise);
+  assertEquals(auth.state.status, 'signed-out');
+
+  // A stale 401 arriving while signIn() is in flight must not cancel the new session.
+  const pendingLogin = Promise.withResolvers<Response>();
+  replies.push(pendingLogin.promise);
+  const signInPromise = auth.signIn({ username: 'admin', password: 'secret' });
+  auth.sessionEnded();
+  pendingLogin.resolve(
+    Response.json({
+      user: active.user,
+      session: { ...active.session, id: 'sess-2' },
+    }, { status: 201 }),
+  );
+  await signInPromise;
+  assertEquals(auth.state.status, 'signed-in');
+  if (auth.state.status === 'signed-in') {
+    assertEquals(auth.state.session.id, 'sess-2');
+  }
+});
+
+Deno.test('event stream checks session and ends on expired handshake close 1006', async () => {
+  let ended = 0;
+  let checks = 0;
+  const { stream, close } = eventHarness({
+    checkSession: () => {
+      checks++;
+      return Promise.resolve(false);
+    },
+    onSessionEnded: () => {
+      ended++;
+    },
+  });
+  stream.start();
+  close(1006);
+  await Promise.resolve();
+  await Promise.resolve();
+  assertEquals(checks, 1);
+  assertEquals(ended, 1);
+  assertEquals(stream.state.status, 'stopped');
 });

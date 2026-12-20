@@ -20,6 +20,7 @@ export function createAuthStore(api: AdminApi) {
   let state: AuthState = { status: 'unchecked', discovery: null };
   let generation = 0;
   let mutating = false;
+  let signingIn = false;
   const listeners = new Set<(state: AuthState) => void>();
   const unsubscribe = api.onUnauthorized(sessionEnded);
 
@@ -52,6 +53,7 @@ export function createAuthStore(api: AdminApi) {
 
   /** Called by either an authenticated request's 401 or the event socket's 4401. */
   function sessionEnded() {
+    if (signingIn) return;
     if (state.status !== 'signed-out') signedOut('session-ended');
   }
 
@@ -66,7 +68,9 @@ export function createAuthStore(api: AdminApi) {
     if (generation !== current) return state;
     if (session.authenticated) {
       const { user, session: active } = session;
-      api.sessionChanged();
+      if (state.status !== 'signed-in' || state.session.id !== active.id) {
+        api.sessionChanged();
+      }
       publish({ status: 'signed-in', discovery, user, session: active });
     } else {
       const reason = state.status === 'signed-in'
@@ -94,6 +98,7 @@ export function createAuthStore(api: AdminApi) {
 
   async function signIn(fields: SignInFields, signal?: AbortSignal) {
     const current = beginMutation();
+    signingIn = true;
     api.sessionChanged();
     try {
       const { user, session } = await api.request('POST /session', {
@@ -121,6 +126,7 @@ export function createAuthStore(api: AdminApi) {
       }
       throw error;
     } finally {
+      signingIn = false;
       mutating = false;
     }
   }

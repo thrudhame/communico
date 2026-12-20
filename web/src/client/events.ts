@@ -20,6 +20,7 @@ type EventOptions = {
   onBoot(bootId: string): void;
   onReconnect(): void;
   onSessionEnded(): void;
+  checkSession?(): Promise<boolean>;
   onState?(state: EventState): void;
   schedule?: Schedule;
 };
@@ -166,9 +167,26 @@ export function createEventStream(options: EventOptions) {
         if (code === 4401) {
           stop();
           options.onSessionEnded();
-        } else {
-          reconnect();
+          return;
         }
+        const handshakeFailed = state.status !== 'live';
+        if (handshakeFailed && options.checkSession) {
+          disconnect();
+          const afterDisconnect = generation;
+          void options.checkSession().then((authenticated) => {
+            if (generation !== afterDisconnect) return;
+            if (!authenticated) {
+              stop();
+              options.onSessionEnded();
+            } else {
+              reconnect();
+            }
+          }, () => {
+            if (generation === afterDisconnect) reconnect();
+          });
+          return;
+        }
+        reconnect();
       },
     };
     try {
