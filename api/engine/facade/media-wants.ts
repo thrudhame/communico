@@ -70,7 +70,7 @@ export class FacadeMediaWants {
     private readonly limits: PageLimits,
     private readonly capacity: Capacity,
     private readonly readiness: ReplicaReadiness,
-    private readonly remoteWaitMs: number,
+    private readonly remoteWaitMs: () => number,
     private readonly cache: MediaCache,
   ) {}
 
@@ -115,7 +115,7 @@ export class FacadeMediaWants {
   }
 
   async read(id: string, pairing: string, signal: AbortSignal): Promise<void> {
-    const remote = AbortSignal.timeout(this.remoteWaitMs);
+    const remote = AbortSignal.timeout(this.remoteWaitMs());
     let reader: Reader | undefined;
     let readers: Set<Reader> | undefined;
     try {

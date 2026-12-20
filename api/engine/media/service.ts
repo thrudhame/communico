@@ -101,7 +101,9 @@ function responseHeaders(
 
 export class MediaService {
   private cache: Promise<MediaCache> | null = null;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private maintenance: Promise<void> | undefined;
+  private closing = false;
   private thumbnails = new ThumbnailWorkers();
   constructor(
     private db: Db,
@@ -121,11 +123,7 @@ export class MediaService {
         try {
           await cache.start();
           await cache.cleanup(config().media.cache);
-          this.timer = setInterval(() => {
-            void cache.cleanup(config().media.cache).catch((error) =>
-              console.error('media cache maintenance failed:', error)
-            );
-          }, config().media.cleanupseconds * 1000);
+          this.scheduleMaintenance(cache);
           return cache;
         } catch (error) {
           if (!this.localCache) await cache.close();
@@ -139,12 +137,37 @@ export class MediaService {
     }
     return this.cache;
   }
+  private scheduleMaintenance(cache: MediaCache): void {
+    if (this.closing) return;
+    this.timer = setTimeout(
+      this.startMaintenance.bind(this, cache),
+      config().media.cleanupseconds * 1000,
+    );
+  }
+
+  private startMaintenance(cache: MediaCache): void {
+    this.timer = undefined;
+    this.maintenance = this.maintain(cache);
+  }
+
+  private async maintain(cache: MediaCache): Promise<void> {
+    try {
+      await cache.cleanup(config().media.cache);
+    } catch (error) {
+      console.error('media cache maintenance failed:', error);
+    } finally {
+      this.maintenance = undefined;
+      this.scheduleMaintenance(cache);
+    }
+  }
+
   async close(): Promise<void> {
+    this.closing = true;
+    clearTimeout(this.timer);
     this.thumbnails.close();
-    if (this.timer !== null) clearInterval(this.timer);
     if (this.cache !== null) {
       const cache = await this.cache;
-      if (this.timer !== null) clearInterval(this.timer);
+      await this.maintenance;
       if (!this.localCache) await cache.close();
     }
   }

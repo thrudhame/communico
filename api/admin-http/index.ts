@@ -1,5 +1,6 @@
 import type { App } from '#engine/app.ts';
 import { LoginRateLimiter } from '#engine/admin/login-rate.ts';
+import { AdminWarnings } from '#engine/admin/warnings.ts';
 import { config } from '#engine/config.ts';
 import { extractBearer } from './auth.ts';
 import { adminHeaders, adminHttpError } from './errors.ts';
@@ -9,6 +10,7 @@ import { operatorRoutes } from './routes-ops.ts';
 
 export function createAdminHttpHandler(app: App, deps: AdminHttpDependencies) {
   const limiter = new LoginRateLimiter();
+  const warnings = deps.warnings ?? new AdminWarnings(app.server, config());
   const operator = operatorRoutes(app, deps);
   return async function adminHttpHandler(
     request: Request,
@@ -25,6 +27,7 @@ export function createAdminHttpHandler(app: App, deps: AdminHttpDependencies) {
         request,
         transport,
         address: remoteAddress(info),
+        warnings,
         operator,
       });
     } catch (error) {

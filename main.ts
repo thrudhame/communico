@@ -1,4 +1,6 @@
 import { appPort, config, ConfigError, loadedConfig } from '#engine/config.ts';
+import { startConfigWatcher } from '#engine/config-watch.ts';
+import { subscribeConfigReload } from '#engine/config-reload.ts';
 import { closeApp, openApp, startFederationServices } from '#engine/app.ts';
 import {
   listBlocks,
@@ -23,6 +25,11 @@ const lifetime = new ServerLifetime();
 let fatal = false;
 let closing: Promise<void> | undefined;
 let stopRuntime: () => Promise<void> = closeApp;
+let stopConfigWatcher: (() => void) | undefined;
+function closeConfigWatcher(): void {
+  stopConfigWatcher?.();
+  stopConfigWatcher = undefined;
+}
 function closeStore(): Promise<void> {
   return closing ??= stopRuntime();
 }
@@ -30,6 +37,7 @@ function closeStore(): Promise<void> {
 function fail(reason: unknown, context: string) {
   if (fatal) Deno.exit(1);
   fatal = true;
+  closeConfigWatcher();
   // Defer Deno's immediate fatal default only for bounded cleanup. Continuing
   // to serve, recovering from the rejection or exiting successfully is forbidden.
   console.error('fatal: ' + context);
@@ -126,6 +134,7 @@ if (config().server.role === 'facade') {
     app: { sessionIngress: app },
   });
   let links: Awaited<ReturnType<typeof startHomeLinks>>;
+  let unsubscribeConfigEvents: (() => void) | undefined;
   try {
     links = await startHomeLinks(
       app,
@@ -145,10 +154,16 @@ if (config().server.role === 'facade') {
     const lan = startHomeLanHttps(links, matrix);
     drainManaged = lan?.close;
     stopRuntime = async () => {
+      unsubscribeConfigEvents?.();
+      unsubscribeConfigEvents = undefined;
       await adminHttp?.close();
       await lan?.close();
       await links.close();
-      await closeApp();
+      try {
+        await adminHttp?.revocations.drain();
+      } finally {
+        await closeApp();
+      }
     };
     const tls = {
       ...links,
@@ -160,6 +175,19 @@ if (config().server.role === 'facade') {
       version: metadata.version,
       tls,
     });
+    if (adminHttp) {
+      const { events, revocations, warnings } = adminHttp;
+      unsubscribeConfigEvents = subscribeConfigReload(
+        function refreshAdmin(result) {
+          for (const user of result.removedAdminUsers) {
+            revocations.schedule(user, result.atMs);
+          }
+          if (result.ok) warnings.update(config());
+          events.emit('config');
+          events.emit('warnings');
+        },
+      );
+    }
     admin = await startAdmin(app, undefined, lifetime, tls);
   } catch (error) {
     if (stopRuntime) await stopRuntime();
@@ -217,6 +245,7 @@ let stopping = false;
 async function shutdown(): Promise<void> {
   if (stopping) return;
   stopping = true;
+  closeConfigWatcher();
   console.log('shutdown: draining');
   const managed = drainManaged?.();
   const remaining = await lifetime.drain(config().server.shutdowngraceseconds);
@@ -240,3 +269,4 @@ async function shutdown(): Promise<void> {
 }
 Deno.addSignalListener('SIGINT', () => void shutdown());
 Deno.addSignalListener('SIGTERM', () => void shutdown());
+stopConfigWatcher = startConfigWatcher();

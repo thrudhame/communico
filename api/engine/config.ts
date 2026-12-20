@@ -19,6 +19,7 @@ import { validateNumbers } from './config-numbers.ts';
 import { splitServerName } from './federation/server-name.ts';
 import { profileOf } from './tls/wire.ts';
 import { lanHttpsProblems } from './tls/lan-policy.ts';
+import { CONFIG_ENUMS, isSecretConfigLeaf } from './config-meta.ts';
 
 export type { Config } from './config-schema.ts';
 export { envNameOf, leaves, SCHEMA } from './config-schema.ts';
@@ -39,15 +40,32 @@ export function resolvePaths(
   env: Record<string, string>,
 ): { defaultsPath: string; configPath: string | null } {
   const defaultsPath = join(cwd, 'defaults/communico.toml');
-  if (Object.hasOwn(env, 'COMMUNICO_CONFIG')) {
-    return { defaultsPath, configPath: env.COMMUNICO_CONFIG };
-  }
-  const conventional = join(cwd, 'config/communico.toml');
+  const { targetPath, required } = configLocation(cwd, env);
+  return {
+    defaultsPath,
+    configPath: overlayPath(targetPath, required),
+  };
+}
+
+function configLocation(cwd: string, env: Record<string, string>) {
+  const required = Object.hasOwn(env, 'COMMUNICO_CONFIG');
+  const targetPath = required
+    ? resolve(cwd, env.COMMUNICO_CONFIG)
+    : join(cwd, 'config/communico.toml');
+  return { targetPath, required };
+}
+
+export function overlayPath(
+  targetPath: string,
+  required: boolean,
+): string | null {
+  if (required) return targetPath;
   try {
-    Deno.statSync(conventional);
-    return { defaultsPath, configPath: conventional };
-  } catch {
-    return { defaultsPath, configPath: null };
+    Deno.statSync(targetPath);
+    return targetPath;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return null;
+    throw new ConfigError([`config: ${targetPath}: overlay file not readable`]);
   }
 }
 
@@ -77,7 +95,7 @@ export function coerceEnv(
   }
 }
 
-function tomlTypeOk(type: LeafType, value: unknown): boolean {
+export function tomlTypeOk(type: LeafType, value: unknown): boolean {
   switch (type) {
     case 'string':
       return typeof value === 'string';
@@ -96,7 +114,7 @@ function display(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function getByPath(obj: unknown, path: string[]): unknown {
+export function getByPath(obj: unknown, path: readonly string[]): unknown {
   let cur = obj;
   for (const p of path) {
     if (cur === null || typeof cur !== 'object' || Array.isArray(cur)) {
@@ -108,9 +126,9 @@ function getByPath(obj: unknown, path: string[]): unknown {
   return cur;
 }
 
-function setByPath(
+export function setByPath(
   obj: Record<string, unknown>,
-  path: string[],
+  path: readonly string[],
   value: unknown,
 ): void {
   let cur = obj;
@@ -207,33 +225,53 @@ function isExactHttpOrigin(origin: string): boolean {
 
 function readToml(
   path: string,
-): { ok: true; value: Record<string, unknown> } | {
+): { ok: true; value: Record<string, unknown>; text: string } | {
   ok: false;
-  kind: 'missing' | 'parse';
+  kind: 'missing' | 'read' | 'parse';
   detail: string;
 } {
   let text: string;
   try {
     text = Deno.readTextFileSync(path);
-  } catch {
-    return { ok: false, kind: 'missing', detail: path };
+  } catch (error) {
+    return {
+      ok: false,
+      kind: error instanceof Deno.errors.NotFound ? 'missing' : 'read',
+      detail: path,
+    };
   }
   try {
     const value = parse(text);
     if (value === null || typeof value !== 'object' || Array.isArray(value)) {
       return { ok: false, kind: 'parse', detail: 'not a table' };
     }
-    return { ok: true, value: value as Record<string, unknown> };
-  } catch (e) {
-    return { ok: false, kind: 'parse', detail: String(e) };
+    return { ok: true, value: value as Record<string, unknown>, text };
+  } catch {
+    // Parser diagnostics can echo input, including write-only values.
+    return { ok: false, kind: 'parse', detail: 'invalid TOML' };
   }
+}
+
+export function readConfigOverlay(path: string | null): {
+  overlay: Record<string, unknown>;
+  text: string | null;
+} {
+  if (path === null) return { overlay: {}, text: null };
+  const input = readToml(path);
+  if (input.ok) return { overlay: input.value, text: input.text };
+  const message = input.kind === 'parse'
+    ? `parse error: ${input.detail}`
+    : input.kind === 'missing'
+    ? 'missing overlay file'
+    : 'overlay file not readable';
+  throw new ConfigError([`config: ${path}: ${message}`]);
 }
 
 export function loadConfig(opts: {
   defaultsPath: string;
   configPath: string | null;
   env: Record<string, string>;
-}): { config: Config; sources: Record<string, Source> } {
+}) {
   const problems: string[] = [];
   const { env } = opts;
 
@@ -243,25 +281,22 @@ export function loadConfig(opts: {
     defaultsObj = defaultsRead.value;
   } else if (defaultsRead.kind === 'missing') {
     problems.push(`config: ${opts.defaultsPath}: missing defaults file`);
-  } else if (defaultsRead.kind === 'parse') {
+  } else if (defaultsRead.kind === 'read') {
+    problems.push(`config: ${opts.defaultsPath}: defaults file not readable`);
+  } else {
     problems.push(
       `config: ${opts.defaultsPath}: parse error: ${defaultsRead.detail}`,
     );
   }
 
-  let configObj: Record<string, unknown> = {};
-  if (opts.configPath !== null) {
-    const configRead = readToml(opts.configPath);
-    if (configRead.ok) {
-      configObj = configRead.value;
-    } else if (configRead.kind === 'missing') {
-      problems.push(`config: ${opts.configPath}: missing overlay file`);
-    } else {
-      problems.push(
-        `config: ${opts.configPath}: parse error: ${configRead.detail}`,
-      );
-    }
+  let input: ReturnType<typeof readConfigOverlay> = { overlay: {}, text: null };
+  try {
+    input = readConfigOverlay(opts.configPath);
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    problems.push(...error.problems);
   }
+  const configObj = input.overlay;
 
   if (defaultsRead.ok) {
     walkUnknown(defaultsObj, SCHEMA, [], opts.defaultsPath, problems);
@@ -314,7 +349,7 @@ export function loadConfig(opts: {
       if (!tomlTypeOk(type, fromConfig)) {
         problems.push(
           `config: ${node} (${envName}): expected ${type}, got ${
-            display(fromConfig)
+            isSecretConfigLeaf(node) ? '[redacted]' : display(fromConfig)
           } (from config)`,
         );
         continue;
@@ -328,7 +363,7 @@ export function loadConfig(opts: {
       if (!tomlTypeOk(type, fromDefaults)) {
         problems.push(
           `config: ${node} (${envName}): expected ${type}, got ${
-            display(fromDefaults)
+            isSecretConfigLeaf(node) ? '[redacted]' : display(fromDefaults)
           } (from defaults)`,
         );
         continue;
@@ -342,28 +377,28 @@ export function loadConfig(opts: {
     );
   }
 
-  problems.push(...validateNumbers(built as Partial<Config>));
-  for (
-    const [node, allowed] of [
-      ['server.role', ['home', 'facade']],
-      ['facade.acme', ['off', 'production', 'staging']],
-      ['facade.phase', ['f1', 'f2']],
-      ['facade.notify', ['websocket', 'sse', 'poll']],
-      ['facade.outbound', ['direct', 'facade']],
-      ['facade.replicaterooms', ['local']],
-    ] as const
-  ) {
-    const [section, leaf] = node.split('.');
-    const value = (built[section] as Record<string, unknown> | undefined)
-      ?.[leaf];
+  problems.push(...configValueProblems(built as Config, sources));
+  if (problems.length > 0) throw new ConfigError(problems);
+  return { config: built as Config, sources, ...input };
+}
+
+export function configValueProblems(
+  config: Config,
+  sources: Record<string, Source>,
+): string[] {
+  const built = config as Record<string, unknown>;
+  const problems = validateNumbers(config);
+  for (const [node, allowed] of Object.entries(CONFIG_ENUMS)) {
+    const path = node.split('.');
+    const value = getByPath(built, path);
     if (
       typeof value === 'string' &&
       !(allowed as readonly string[]).includes(value)
     ) {
       problems.push(
-        `config: ${node} (${envNameOf([section, leaf])}): expected one of ${
+        `config: ${node} (${envNameOf(path)}): expected one of ${
           allowed.join(', ')
-        }`,
+        }${path[0] === 'federation' ? `, got ${display(value)}` : ''}`,
       );
     }
   }
@@ -481,19 +516,6 @@ export function loadConfig(opts: {
   ) {
     const f = federation as Record<string, unknown>;
     const envOf = (leaf: string) => envNameOf(['federation', leaf]);
-    const enumLeaf = (leaf: string, allowed: string[]) => {
-      const v = f[leaf];
-      if (typeof v === 'string' && !allowed.includes(v)) {
-        problems.push(
-          `config: federation.${leaf} (${envOf(leaf)}): expected one of ${
-            allowed.join(', ')
-          }, got ${display(v)}`,
-        );
-      }
-    };
-    enumLeaf('keychange', ['accept', 'warn', 'block']);
-    enumLeaf('mode', ['open', 'closed']);
-    enumLeaf('lookups', ['all', 'known', 'none']);
     const name = (built.server as Record<string, unknown> | undefined)?.name;
     if (
       f.serveserverwellknown === true && f.wellknown === '' &&
@@ -597,8 +619,7 @@ export function loadConfig(opts: {
       problems.push((error as Error).message);
     }
   }
-  if (problems.length > 0) throw new ConfigError(problems);
-  return { config: built as Config, sources };
+  return problems;
 }
 
 function shellQuote(value: string): string {
@@ -626,12 +647,21 @@ export type LoadedConfig = {
 
 let _loaded: LoadedConfig | undefined;
 let _base: Config | undefined;
+let _bootInput:
+  & ReturnType<typeof configLocation>
+  & Pick<ReturnType<typeof loadConfig>, 'overlay' | 'config' | 'sources'>;
 
 function ensureLoaded(): LoadedConfig {
   if (_loaded) return _loaded;
   const env = Deno.env.toObject();
-  const { defaultsPath, configPath } = resolvePaths(Deno.cwd(), env);
-  const { config, sources } = loadConfig({ defaultsPath, configPath, env });
+  const cwd = Deno.cwd();
+  const { defaultsPath, configPath } = resolvePaths(cwd, env);
+  const { config, sources, overlay } = loadConfig({
+    defaultsPath,
+    configPath,
+    env,
+  });
+  _bootInput = { ...configLocation(cwd, env), config, sources, overlay };
   _base = structuredClone(config);
   _loaded = { config, sources, defaultsPath, configPath };
   return _loaded;
@@ -644,6 +674,15 @@ export function config(): Config {
 
 export function loadedConfig(): LoadedConfig {
   return ensureLoaded();
+}
+
+export function bootConfigInput() {
+  const { defaultsPath } = ensureLoaded();
+  return { ..._bootInput, defaultsPath };
+}
+
+export function publishReloadedConfig(loaded: LoadedConfig): void {
+  _loaded = loaded;
 }
 
 export type ConfigPatch = {
