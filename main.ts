@@ -10,7 +10,6 @@ import {
 import { pathfinder } from '@pathfinder/pathfinder';
 import { mediaRoot } from '#engine/media.ts';
 import { startAdmin } from '#root/api/admin/index.ts';
-import { revokeAdminUserSessions } from '#engine/admin/sessions.ts';
 import { startAdminHttp } from '#root/api/admin-http/listener.ts';
 import metadata from '#root/deno.json' with { type: 'json' };
 import { ServerLifetime } from '#root/api/server-lifetime.ts';
@@ -162,7 +161,11 @@ if (config().server.role === 'facade') {
       await adminHttp?.close();
       await lan?.close();
       await links.close();
-      await closeApp();
+      try {
+        await adminHttp?.revocations.drain();
+      } finally {
+        await closeApp();
+      }
     };
     const tls = {
       ...links,
@@ -175,28 +178,15 @@ if (config().server.role === 'facade') {
       tls,
     });
     if (adminHttp) {
-      const { events, warnings, logs } = adminHttp;
+      const { events, revocations, warnings, logs } = adminHttp;
       unsubscribeConfigEvents = subscribeConfigReload(
         function refreshAdmin(result) {
           logs.record(
             result.ok ? 'configReloaded' : 'configRejected',
             result.atMs,
           );
-          if (result.removedAdminUsers.length > 0) {
-            void Promise.all(
-              result.removedAdminUsers.map((user) =>
-                revokeAdminUserSessions(app.server, user)
-              ),
-            ).catch((error) =>
-              console.error(
-                'admin-http: failed to revoke removed admin sessions:',
-                error,
-              )
-            ).finally(() => {
-              for (const user of result.removedAdminUsers) {
-                events.revokeUser(user);
-              }
-            });
+          for (const user of result.removedAdminUsers) {
+            revocations.schedule(user, result.atMs);
           }
           if (result.ok) warnings.update(config());
           events.emit('config');

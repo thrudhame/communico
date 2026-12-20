@@ -4,6 +4,7 @@ import { hashPassword, verifyPassword } from '#engine/tenant/users.ts';
 import { AdminHttpError } from './errors.ts';
 import {
   type AdminAuthentication,
+  type AdminRemovalRevoker,
   adminUser,
   createAdminSession,
   isConfiguredAdmin,
@@ -22,6 +23,7 @@ export async function signInAdmin(
     userAgent: string;
     nowMs: number;
   },
+  revocations?: Pick<AdminRemovalRevoker, 'trackIssuance'>,
 ): Promise<AdminAuthentication & { token: string }> {
   const cfg = config();
   if (cfg.admin.users.length === 0) {
@@ -56,7 +58,9 @@ export async function signInAdmin(
     throw new AdminHttpError(401, 'invalid_credentials', 'Invalid credentials');
   }
   const user = adminUser(identity, account.profile);
-  const issued = await createAdminSession(app.server, user, input, cfg);
+  const issuance = createAdminSession(app.server, user, input, cfg);
+  const issued = await (revocations?.trackIssuance(user.userId, issuance) ??
+    issuance);
   // Deactivation may have committed and swept the old sessions between
   // credential verification and this insert into a different database.
   const profile = await app.tenant.tx((tx) =>
