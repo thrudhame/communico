@@ -77,12 +77,12 @@ export async function addPeer(
     addedBy: string;
     note?: string | null;
   },
-): Promise<void> {
+): Promise<PeerRow> {
   const pin = opts.pin !== undefined ? opts.pin : null;
   const note = opts.note !== undefined ? opts.note : null;
-  await server.tx(async (tx) => {
-    await tx.execute(
-      'INSERT INTO federation_peers(name, host, port, trust, pin_spki_sha256, added_ms, added_by, note) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET host = excluded.host, port = excluded.port, trust = excluded.trust, pin_spki_sha256 = excluded.pin_spki_sha256, added_ms = excluded.added_ms, added_by = excluded.added_by, note = excluded.note',
+  return await server.tx(async (tx) => {
+    const [saved] = await tx.query(
+      'INSERT INTO federation_peers(name, host, port, trust, pin_spki_sha256, added_ms, added_by, note) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET host = excluded.host, port = excluded.port, trust = excluded.trust, pin_spki_sha256 = excluded.pin_spki_sha256, added_ms = excluded.added_ms, added_by = excluded.added_by, note = excluded.note RETURNING *',
       [
         opts.name,
         opts.host,
@@ -99,6 +99,7 @@ export async function addPeer(
       "DELETE FROM federation_pending WHERE name = ? AND kind IN ('inbound', 'outbound')",
       [opts.name],
     );
+    return peerOf(saved);
   });
 }
 
@@ -178,11 +179,12 @@ export async function addBlock(
   server: Db,
   pattern: string,
   note: string | null,
-): Promise<void> {
-  await server.execute(
-    'INSERT INTO federation_blocks(pattern, added_ms, note) VALUES(?,?,?) ON CONFLICT(pattern) DO UPDATE SET added_ms = excluded.added_ms, note = excluded.note',
+): Promise<BlockRow> {
+  const [saved] = await server.query(
+    'INSERT INTO federation_blocks(pattern, added_ms, note) VALUES(?,?,?) ON CONFLICT(pattern) DO UPDATE SET added_ms = excluded.added_ms, note = excluded.note RETURNING *',
     [pattern, Date.now(), note],
   );
+  return blockOf(saved);
 }
 
 export async function removeBlock(
@@ -200,11 +202,15 @@ export async function listBlocks(server: Db): Promise<BlockRow[]> {
   const rows = await server.query(
     'SELECT pattern, added_ms, note FROM federation_blocks ORDER BY added_ms',
   );
-  return rows.map((row) => ({
+  return rows.map(blockOf);
+}
+
+function blockOf(row: Record<string, unknown>): BlockRow {
+  return {
     pattern: String(row.pattern),
     added_ms: Number(row.added_ms),
     note: row.note === null ? null : String(row.note),
-  }));
+  };
 }
 
 // --- the door log -----------------------------------------------------------

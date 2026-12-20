@@ -25,10 +25,23 @@ admincontact = ""
 # The parent directory must exist and belong to the server user.
 # COMMUNICO_ADMIN_SOCKET
 socket = ""
-# Full local Matrix user IDs permitted to inspect other users with client whois.
+# Full local Matrix user IDs permitted to use Admin HTTP and client whois.
 # No HTTP administrators by default; this does not change the private Unix API.
 # COMMUNICO_ADMIN_USERS
 users = []
+
+[admin.http]
+# Dedicated home-only plaintext HTTP listener. Empty disables it.
+# Bind 127.0.0.1 behind a TLS reverse proxy on untrusted networks; use
+# non-loopback binds only on a trusted private LAN.
+# COMMUNICO_ADMIN_HTTP_BIND / COMMUNICO_ADMIN_HTTP_PORT
+bind = ""
+port = 8009
+# Additional exact HTTP(S) browser origins, with no trailing slash.
+# COMMUNICO_ADMIN_HTTP_ORIGINS
+origins = []
+# Lifetime of a new admin session, in seconds. COMMUNICO_ADMIN_HTTP_SESSIONSECONDS
+sessionseconds = 604800
 
 [backup]
 # Optional standard OpenPGP AES256 payload encryption; requires GnuPG when on.

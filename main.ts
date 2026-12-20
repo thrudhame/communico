@@ -8,6 +8,8 @@ import {
 import { pathfinder } from '@pathfinder/pathfinder';
 import { mediaRoot } from '#engine/media.ts';
 import { startAdmin } from '#root/api/admin/index.ts';
+import { startAdminHttp } from '#root/api/admin-http/listener.ts';
+import metadata from '#root/deno.json' with { type: 'json' };
 import { ServerLifetime } from '#root/api/server-lifetime.ts';
 import { startFacade } from '#root/api/facade.ts';
 import { startHomeLinks } from '#engine/facade/home.ts';
@@ -102,6 +104,7 @@ try {
 }
 
 let admin: { shutdown(): Promise<void> };
+let adminHttp: ReturnType<typeof startAdminHttp> = null;
 let drainManaged: (() => Promise<void> | undefined) | undefined;
 const servers: Deno.HttpServer[] = [];
 if (config().server.role === 'facade') {
@@ -142,16 +145,22 @@ if (config().server.role === 'facade') {
     const lan = startHomeLanHttps(links, matrix);
     drainManaged = lan?.close;
     stopRuntime = async () => {
+      await adminHttp?.close();
       await lan?.close();
       await links.close();
       await closeApp();
     };
-    admin = await startAdmin(app, undefined, lifetime, {
+    const tls = {
       ...links,
       tlsStatus() {
         return observeHomeLanTls(links, lan);
       },
+    };
+    adminHttp = startAdminHttp(app, lifetime, {
+      version: metadata.version,
+      tls,
     });
+    admin = await startAdmin(app, undefined, lifetime, tls);
   } catch (error) {
     if (stopRuntime) await stopRuntime();
     else await closeStore();
@@ -219,6 +228,7 @@ async function shutdown(): Promise<void> {
   await Promise.all([
     ...servers.map((server) => server.shutdown()),
     admin.shutdown(),
+    adminHttp?.close(),
     managed,
   ]);
   await lifetime.settled();

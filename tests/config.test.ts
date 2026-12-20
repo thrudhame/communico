@@ -6,6 +6,7 @@ import { dirname } from '@std/path';
 import {
   allowLocalRestoreKeysQuery,
   coerceEnv,
+  config,
   ConfigError,
   formatShellExports,
   loadConfig,
@@ -70,6 +71,94 @@ Deno.test('merge order: defaults < config < env', async () => {
   assertEquals(fromEnv.sources['server.port'], 'env');
   assertEquals(fromEnv.config.server.name, 'localhost');
   assertEquals(fromEnv.sources['server.name'], 'defaults');
+});
+
+Deno.test('admin HTTP defaults, nested overlay and environment precedence', async () => {
+  const dir = await writeTree({
+    'defaults/communico.toml': FULL,
+    'config/communico.toml':
+      '[admin.http]\nbind = "127.0.0.1"\nport = 0\norigins = ["https://admin.example"]\nsessionseconds = 60\n',
+  });
+  const defaultsPath = dir + '/defaults/communico.toml';
+  try {
+    assertEquals(
+      loadConfig({ defaultsPath, configPath: null, env: {} }).config.admin.http,
+      { bind: '', port: 8009, origins: [], sessionseconds: 604800 },
+    );
+    const loaded = loadConfig({
+      defaultsPath,
+      configPath: dir + '/config/communico.toml',
+      env: { COMMUNICO_ADMIN_HTTP_PORT: '65535' },
+    });
+    assertEquals(loaded.config.admin.http, {
+      bind: '127.0.0.1',
+      port: 65535,
+      origins: ['https://admin.example'],
+      sessionseconds: 60,
+    });
+    assertEquals(loaded.sources['admin.http.bind'], 'config');
+    assertEquals(loaded.sources['admin.http.port'], 'env');
+    const original = config().admin;
+    setConfigForTests({ admin: { http: { port: 0 } } });
+    assertEquals(config().admin, {
+      ...original,
+      http: { ...original.http, port: 0 },
+    });
+  } finally {
+    setConfigForTests({});
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('admin HTTP validates the bind, port, session lifetime and exact origins', () => {
+  const defaultsPath = 'defaults/communico.toml';
+  const configPath = null;
+  const violations = [
+    ['BIND', '127.0.0.1 ', 'whitespace'],
+    ['BIND', '127.0.0.1\u007f', 'control characters'],
+    ['PORT', '65536', 'admin.http.port'],
+    ['PORT', '-1', 'admin.http.port'],
+    ['SESSIONSECONDS', '59', 'admin.http.sessionseconds'],
+    [
+      'SESSIONSECONDS',
+      String(Number.MAX_SAFE_INTEGER),
+      'admin.http.sessionseconds',
+    ],
+    ...[
+      '*',
+      'null',
+      'https://*.example',
+      'https://example/',
+      'https://example/?q=1',
+      'https://example/#fragment',
+      'https://admin@example',
+      'https://example:443',
+      'ftp://example',
+    ].map((origin) => ['ORIGINS', origin, 'exact HTTP(S) origin']),
+  ];
+  for (const [leaf, value, problem] of violations) {
+    const env = { [`COMMUNICO_ADMIN_HTTP_${leaf}`]: value };
+    assert(
+      loadFail({ defaultsPath, configPath, env }).some((error) =>
+        error.includes(problem)
+      ),
+      `${leaf} accepted ${JSON.stringify(value)}`,
+    );
+  }
+  const env = { COMMUNICO_SERVER_ROLE: 'facade' };
+  assertEquals(
+    loadConfig({ defaultsPath, configPath, env }).config.admin.http.bind,
+    '',
+  );
+  assert(
+    loadFail({
+      defaultsPath,
+      configPath,
+      env: { ...env, COMMUNICO_ADMIN_HTTP_BIND: 'localhost' },
+    }).some((error) =>
+      error.includes('admin.http.bind is only supported on home nodes')
+    ),
+  );
 });
 
 Deno.test('shared request size limit layers and rejects zero/negative values', async () => {
@@ -817,7 +906,7 @@ Deno.test('public directory settings use complete defaults and strict leaf-wise 
   }
 });
 
-Deno.test('158 leaves total across the sections (the surface tripwire)', async () => {
+Deno.test('162 leaves total across the sections (the surface tripwire)', async () => {
   const dir = await writeTree({ 'defaults/communico.toml': FULL });
   const loaded = loadConfig({
     defaultsPath: `${dir}/defaults/communico.toml`,
@@ -837,7 +926,7 @@ Deno.test('158 leaves total across the sections (the surface tripwire)', async (
   ): [string, number] => [name, countLeaves(leaves)]);
   assertEquals(counts, [
     ['server', 6],
-    ['admin', 2],
+    ['admin', 6],
     ['backup', 2],
     ['lanhttps', 2],
     ['facade', 26],
@@ -862,7 +951,7 @@ Deno.test('158 leaves total across the sections (the surface tripwire)', async (
   ]);
   assertEquals(
     counts.reduce((total, [, n]) => total + n, 0),
-    158,
+    162,
     'the whole config surface includes discovery, TURN, HTTP administrators, backup and facade role',
   );
 });

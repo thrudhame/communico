@@ -36,26 +36,35 @@ function address(body: Body) {
   return { host, port: port as number | null };
 }
 
+export function saveOperatorBlock(app: App, b: Body) {
+  return addBlock(app.server, text(b, 'pattern'), optionalText(b, 'note'));
+}
+
+export function saveOperatorPeer(app: App, b: Body) {
+  const trust = text(b, 'trust');
+  if (trust !== 'ca' && trust !== 'pinned' && trust !== 'keyname') {
+    throw new AdminError('BAD_REQUEST', 'invalid trust');
+  }
+  return addPeer(app.server, {
+    name: text(b, 'name'),
+    ...address(b),
+    trust,
+    pin: optionalText(b, 'pin'),
+    note: optionalText(b, 'note'),
+    addedBy: 'operator',
+  });
+}
+
 export function federationOperations(app: App): Record<string, Operation> {
   const db = app.server;
   return {
-    '/v1/federation-block/add': (b) =>
-      addBlock(db, text(b, 'pattern'), optionalText(b, 'note')),
+    '/v1/federation-block/add': async (b) => {
+      await saveOperatorBlock(app, b);
+    },
     '/v1/federation-block/remove': (b) => removeBlock(db, text(b, 'pattern')),
     '/v1/federation-block/list': () => listBlocks(db),
-    '/v1/federation-peer/add': (b) => {
-      const trust = text(b, 'trust');
-      if (trust !== 'ca' && trust !== 'pinned' && trust !== 'keyname') {
-        throw new AdminError('BAD_REQUEST', 'invalid trust');
-      }
-      return addPeer(db, {
-        name: text(b, 'name'),
-        ...address(b),
-        trust,
-        pin: optionalText(b, 'pin'),
-        note: optionalText(b, 'note'),
-        addedBy: 'operator',
-      });
+    '/v1/federation-peer/add': async (b) => {
+      await saveOperatorPeer(app, b);
     },
     '/v1/federation-peer/remove': (b) => removePeer(db, text(b, 'name')),
     '/v1/federation-peer/list': () => listPeers(db),
