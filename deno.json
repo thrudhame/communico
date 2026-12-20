@@ -2,7 +2,7 @@
   "private": true,
   "name": "Communico",
   "description": "Matrix Homeserver for the rest of us",
-  "version": "0.1.0-dev",
+  "version": "0.1.0",
   "tasks": {
     "build:web": "deno task --cwd web build",
     "check:web": "deno task --cwd web check",
