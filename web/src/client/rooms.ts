@@ -15,6 +15,12 @@ export function createRoomsClient(api: AdminApi) {
 
   // The server subtracts olderThanMs from its current time.
   function purge(olderThanMs?: number | null, signal?: AbortSignal) {
+    if (
+      typeof olderThanMs === 'number' &&
+      (!Number.isFinite(olderThanMs) || olderThanMs < 0)
+    ) {
+      throw new RangeError('olderThanMs must be a finite non-negative number');
+    }
     return api.request('POST /rooms/purge', { body: { olderThanMs }, signal });
   }
 

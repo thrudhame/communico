@@ -16,8 +16,8 @@
     "@solidjs/signals": "npm:@solidjs/signals@2.0.0-rc.13"
   },
   "tasks": {
-    "build": "deno run --frozen --cached-only -A npm:vite@8.2.0 build",
-    "check": "deno check --frozen --cached-only vite.config.ts src",
+    "build": "deno run --frozen -A npm:vite@8.2.0 build",
+    "check": "deno check --frozen vite.config.ts src",
     "lint": "deno lint",
     "fmt": "deno fmt"
   },
