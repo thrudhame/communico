@@ -300,23 +300,33 @@ await nav('settings', 'Settings');
 await chooseOption('Section', 'media');
 const cache = `${settingsRow('media.cache.maxbytes')} input`;
 const workers = `${settingsRow('media.thumbnailworkers')} input`;
+const mediaRoot = `${settingsRow('media.root')} input`;
 await expect(
   contains(settingsRow('media.maxbytes'), 'COMMUNICO_MEDIA_MAXBYTES'),
 );
 await fill(cache, '8192');
+await fill(workers, '4');
 await click(button('Save changes', '.settings'));
 await expect(`!${query('.settings-review')}`);
+await expect(`!${query('.settings-restart')}`);
 const parseDisk = async () => parse(await Deno.readTextFile(server.path));
 const disk = (await parseDisk()).media as {
   cache: { maxbytes: number };
   thumbnailworkers: number;
+  root?: string;
 };
 assertEquals(disk.cache.maxbytes, 8192);
-await fill(workers, '4');
+assertEquals(disk.thumbnailworkers, 4);
+const initialRoot = await evaluate<string>(`${query(mediaRoot)}.value`);
+await fill(mediaRoot, `${initialRoot}-next`);
 await click(button('Save changes', '.settings'));
-await expect(contains(settingsRow('media.thumbnailworkers'), 'Active: 2'));
-await expect(`${query(workers)}.value === '4'`);
-await expect(contains('.settings-restart__item', 'media.thumbnailworkers'));
+await expect(
+  contains(settingsRow('media.root'), `Active: ${JSON.stringify(initialRoot)}`),
+);
+await expect(
+  `${query(mediaRoot)}.value === ${JSON.stringify(`${initialRoot}-next`)}`,
+);
+await expect(contains('.settings-restart__item', 'media.root'));
 const preEdit = await evaluate<number>('adminFrames.length');
 const valid = await Deno.readTextFile(server.path);
 assert(valid.includes('8192'));

@@ -20,7 +20,15 @@ export type GateStats = {
   lastLogBytes: number;
 };
 
+function checkedThreshold(threshold: number): number {
+  if (!Number.isSafeInteger(threshold) || threshold < 1) {
+    throw new TypeError('checkpointlogbytes must be a positive safe integer');
+  }
+  return threshold;
+}
+
 export class Gate extends EventTarget {
+  private _threshold: number;
   private active = 0;
   private paused = false;
   private checkpointing = false;
@@ -42,7 +50,7 @@ export class Gate extends EventTarget {
 
   constructor(
     readonly path: string,
-    readonly threshold: number,
+    threshold: number,
     private readonly checkpoint: (
       started: () => void,
     ) => Promise<Row[] | undefined>,
@@ -51,9 +59,15 @@ export class Gate extends EventTarget {
       Promise.resolve(false),
   ) {
     super();
-    if (!Number.isSafeInteger(threshold) || threshold < 1) {
-      throw new TypeError('checkpointlogbytes must be a positive safe integer');
-    }
+    this._threshold = checkedThreshold(threshold);
+  }
+
+  get threshold(): number {
+    return this._threshold;
+  }
+
+  setThreshold(threshold: number): void {
+    this._threshold = checkedThreshold(threshold);
   }
 
   stats(): GateStats {

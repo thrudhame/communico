@@ -1,6 +1,7 @@
 // Home proposes exact frozen bytes through its initiated link. A retained
 // dispatch/result loss can only retry that envelope, never select a new owner.
 import { canonicalJson } from '#engine/canonical.ts';
+import { type DynamicOption, resolveOption } from '#engine/dynamic-interval.ts';
 import { sendVerdicts } from '#engine/federation/responses.ts';
 import type { SenderDeps } from '#engine/federation/sender.ts';
 import { splitId } from '#engine/ids.ts';
@@ -319,7 +320,7 @@ export class HomeEgress {
     private readonly pairings: Pairings,
     private readonly journal: Journal,
     private readonly nodes: readonly string[],
-    private readonly mode: EgressEnvelope['mode'],
+    private readonly mode: DynamicOption<EgressEnvelope['mode']>,
     private readonly direct: Dispatch,
     private readonly changed: (
       peer: string,
@@ -921,7 +922,11 @@ export class HomeEgress {
         return await this.reconcileRetired(route, replacement, candidate);
       }
     }
-    return await this.dispatchOnRoute(route, candidate, this.mode);
+    return await this.dispatchOnRoute(
+      route,
+      candidate,
+      resolveOption(this.mode),
+    );
   }
 
   private async replacement(retired: Route): Promise<Route | null> {

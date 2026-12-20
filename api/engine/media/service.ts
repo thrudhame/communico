@@ -117,7 +117,7 @@ export class MediaService {
         const cache = this.localCache ?? new MediaCache(
           this.db,
           config().media.root,
-          config().media.maxvariants,
+          () => config().media.maxvariants,
           this.capacity,
         );
         try {

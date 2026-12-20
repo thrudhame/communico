@@ -2,6 +2,11 @@
 // selects node IDs. A stalled peer never serializes another peer's enrollment.
 import type { App } from '#engine/app.ts';
 import { config, configuredTlsProfile } from '#engine/config.ts';
+import { subscribeConfigReload } from '#engine/config-reload.ts';
+import {
+  livePageLimits,
+  scheduleDynamicInterval,
+} from '#engine/dynamic-interval.ts';
 import {
   proveRetainedMedia,
   readBoundCredential,
@@ -85,10 +90,7 @@ export async function startHomeLinks(
   const settings = config().facade;
   const media = new HomeMediaCopies(app.tenant, config().media.root);
   const wants = new HomeMediaWants(app.tenant, config().media.root);
-  const limits = {
-    maxItems: settings.batchmaxitems,
-    maxBytes: settings.batchmaxbytes,
-  };
+  const limits = livePageLimits();
   if (!capabilities(config().server.role).service('link-client')) {
     throw new LinkError(
       'LINK_IDENTITY_MISMATCH',
@@ -243,7 +245,7 @@ export async function startHomeLinks(
     pairings,
     journal,
     settings.nodes,
-    settings.outbound as 'direct' | 'facade',
+    () => config().facade.outbound as 'direct' | 'facade',
     (envelope) => dispatchBatch(app.server, app.tenant.signer(), envelope),
     function wakeEgress(_peer, streams) {
       // Both egress records are from the frozen route's one pairing.
@@ -447,8 +449,8 @@ export async function startHomeLinks(
           : undefined,
         // The configuration owner already validates this enum at load.
         notify: settings.notify as 'websocket' | 'sse' | 'poll',
-        pollseconds: settings.pollseconds,
-        reconnectmaxseconds: settings.reconnectmaxseconds,
+        pollseconds: () => config().facade.pollseconds,
+        reconnectmaxseconds: () => config().facade.reconnectmaxseconds,
         observeHello,
         observeHealth: (healthy) => roamingHealth.setHealthy(id, healthy),
         verifyRoaming: settings.phase === 'f2'
@@ -613,24 +615,25 @@ export async function startHomeLinks(
     directoryExports.set(id, directory);
     directory.wake();
     if (settings.phase === 'f2') {
-      const refreshMs = settings.authmaxstalehours > 0
-        ? Math.max(1000, Math.floor(settings.authmaxstalehours * 3600000 / 2))
-        : Number.POSITIVE_INFINITY;
       authExports.set(
         id,
         startAccountExports({
           store: app.store,
           tenant: app.tenant,
-          pollseconds: settings.pollseconds,
+          pollseconds: () => config().facade.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
           emit: async (localpart) => {
+            const live = config().facade;
+            const refreshMs = live.authmaxstalehours > 0
+              ? Math.max(1000, Math.floor(live.authmaxstalehours * 3600000 / 2))
+              : Number.POSITIVE_INFINITY;
             const auth = await exportAccountAuth(
               app.store,
               app.tenant,
               pairings,
               id,
               localpart,
-              settings.replicatecredentials,
+              live.replicatecredentials,
               undefined,
               refreshMs,
             );
@@ -654,7 +657,7 @@ export async function startHomeLinks(
         startAccountExports({
           store: app.store,
           tenant: app.tenant,
-          pollseconds: settings.pollseconds,
+          pollseconds: () => config().facade.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
           emit: async (localpart) => {
             const records = await devices.exportChanges(
@@ -673,7 +676,7 @@ export async function startHomeLinks(
         startAccountExports({
           store: app.store,
           tenant: app.tenant,
-          pollseconds: settings.pollseconds,
+          pollseconds: () => config().facade.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
           emit: (localpart) =>
             toDevice.export(localpart, id, client.retainedReplay),
@@ -688,7 +691,7 @@ export async function startHomeLinks(
           store: app.store,
           server: app.server,
           tenant: app.tenant,
-          pollseconds: settings.pollseconds,
+          pollseconds: () => config().facade.pollseconds,
           users: () => app.tenant.tx((tx) => tx.publicReplica.users()),
           emit: async function exportMembership(localpart) {
             const { records, updated } = await memberships
@@ -735,7 +738,22 @@ export async function startHomeLinks(
         scanning = undefined;
       }
     })();
-  const timer = setInterval(() => void scan(), settings.pollseconds * 1000);
+  const timer = scheduleDynamicInterval(
+    () => void scan(),
+    () => config().facade.pollseconds * 1000,
+    { reloadOn: ['facade.pollseconds'] },
+  );
+  const stopReload = subscribeConfigReload(function onHomeLinkConfigReload(
+    result,
+  ) {
+    if (!result.ok) return;
+    if (
+      result.changedLive.includes('facade.replicatecredentials') ||
+      result.changedLive.includes('facade.authmaxstalehours')
+    ) {
+      for (const accounts of authExports.values()) accounts.wake();
+    }
+  });
   await scan();
   let closed: Promise<void> | undefined;
   const selectedTlsPairing = async () => {
@@ -804,7 +822,8 @@ export async function startHomeLinks(
     }),
     close() {
       return closed ??= (async () => {
-        clearInterval(timer);
+        stopReload();
+        timer.close();
         controller.abort();
         liveRoaming?.close();
         roamingReadiness.close();

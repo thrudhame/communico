@@ -1,6 +1,12 @@
 // Independent node composition: no application singleton, home tenant genesis,
 // public Matrix listener, or home-only worker is needed for local enrollment.
 import { config, serverName } from '#engine/config.ts';
+import { subscribeConfigReload } from '#engine/config-reload.ts';
+import {
+  livePageLimits,
+  storageBudgetFor,
+  subscribeStoreConfigReload,
+} from '#engine/dynamic-interval.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { splitId } from '#engine/ids.ts';
 import { drainResources } from '#engine/lifetime.ts';
@@ -122,7 +128,12 @@ export async function openFacadeRuntime(
 ) {
   const settings = config().facade;
   const caps = capabilities(config().server.role, settings.phase);
-  const authHealth = new AuthLinkHealth(settings);
+  const authHealth = new AuthLinkHealth({
+    notify: settings.notify,
+    get pollseconds() {
+      return config().facade.pollseconds;
+    },
+  });
   const readiness = new ReplicaReadiness(authHealth);
   if (!caps.service('link-server')) {
     throw new LinkError(
@@ -138,11 +149,10 @@ export async function openFacadeRuntime(
     server: serverName(),
     node: settings.nodeid,
   };
-  const cap = settings.storagebudgetbytes;
   const mediaRoot = config().media.root;
   const capacity = new Capacity(
     [storeConfig.dir, mediaRoot],
-    cap === -1 ? undefined : cap === 0 ? null : cap,
+    storageBudgetFor(settings.storagebudgetbytes),
   );
   // openStore runs this after the server schema check and before recovery. Even
   // a facade with no media routes owns its verified, reclaimable cache.
@@ -161,7 +171,7 @@ export async function openFacadeRuntime(
         const mediaCache = new MediaCache(
           server,
           mediaRoot,
-          config().media.maxvariants,
+          () => config().media.maxvariants,
           capacity,
         );
         const homeAddresses = new HomeAddresses(server);
@@ -490,7 +500,17 @@ export async function openFacadeRuntime(
     // captured by the Matrix listener while its binding is unchanged.
     if (!tenant || tenantPairing !== roamingPairing) {
       const ingress = settings.phase === 'f2'
-        ? new FacadeAuth(server, owner, node, authHealth, settings)
+        ? new FacadeAuth(server, owner, node, authHealth, {
+          get replicatecredentials() {
+            return config().facade.replicatecredentials;
+          },
+          get allowstaleauth() {
+            return config().facade.allowstaleauth;
+          },
+          get authmaxstalehours() {
+            return config().facade.authmaxstalehours;
+          },
+        })
         : undefined;
       const recoverTenant = () =>
         enrolledTenant(
@@ -548,14 +568,12 @@ export async function openFacadeRuntime(
       mediaCache.bindOriginals(pairing);
       const pending = pendingOriginals.get(pairing);
       if (pending) await restoreRolledBackOriginals(pairing, pending);
+      const limits = livePageLimits();
       mediaWants ??= new FacadeMediaWants(
         tenant,
         mediaRoot,
         identity.node,
-        {
-          maxItems: settings.batchmaxitems,
-          maxBytes: settings.batchmaxbytes,
-        },
+        limits,
         capacity,
         readiness,
         function remoteMediaTimeout() {
@@ -568,7 +586,7 @@ export async function openFacadeRuntime(
       deactivation = startDeactivationWork({
         store,
         tenant,
-        pollseconds: settings.pollseconds,
+        pollseconds: () => config().facade.pollseconds,
         prepareSigner: async () => (await keyOwner()).prepareSigner(),
         wake: (destination) => {
           sender?.wake(destination);
@@ -586,7 +604,7 @@ export async function openFacadeRuntime(
       profileFanout = startProfileFanout({
         store,
         tenant,
-        pollseconds: settings.pollseconds,
+        pollseconds: () => config().facade.pollseconds,
         room: async (roomId) => {
           await new DirectoryReplicas(server, owner, identity.server)
             .requireScope('room:' + roomId);
@@ -609,7 +627,7 @@ export async function openFacadeRuntime(
       authExports = startAccountExports({
         store,
         tenant,
-        pollseconds: settings.pollseconds,
+        pollseconds: () => config().facade.pollseconds,
         users: async () =>
           (await (await store.tenant(identity.server)).query(
             'SELECT localpart FROM account_auth_snapshots ORDER BY localpart',
@@ -645,7 +663,7 @@ export async function openFacadeRuntime(
       keyExports = startAccountExports({
         store,
         tenant,
-        pollseconds: settings.pollseconds,
+        pollseconds: () => config().facade.pollseconds,
         users: async () =>
           (await (await store.tenant(identity.server)).query(
             'SELECT localpart FROM account_auth_snapshots ORDER BY localpart',
@@ -667,7 +685,7 @@ export async function openFacadeRuntime(
       toDeviceExports = startAccountExports({
         store,
         tenant,
-        pollseconds: settings.pollseconds,
+        pollseconds: () => config().facade.pollseconds,
         users: async () =>
           (await (await store.tenant(identity.server)).query(
             'SELECT localpart FROM account_auth_snapshots ORDER BY localpart',
@@ -690,7 +708,7 @@ export async function openFacadeRuntime(
         store,
         server,
         tenant,
-        pollseconds: settings.pollseconds,
+        pollseconds: () => config().facade.pollseconds,
         users: async () =>
           (await (await store.tenant(identity.server)).query(
             'SELECT localpart FROM account_auth_snapshots ORDER BY localpart',
@@ -775,7 +793,7 @@ export async function openFacadeRuntime(
     inbox = startInboxWorker({
       journal,
       peer: 'home',
-      pollseconds: settings.pollseconds,
+      pollseconds: () => config().facade.pollseconds,
       apply: async (stream) =>
         stream.stream === 'control'
           ? await (await keyOwner()).apply(journal, stream)
@@ -906,6 +924,15 @@ export async function openFacadeRuntime(
       },
     ]);
   };
+  const stopStoreReload = subscribeStoreConfigReload(store);
+  const stopBudgetReload = subscribeConfigReload(
+    function onFacadeBudgetReload(result) {
+      if (
+        !result.ok || !result.changedLive.includes('facade.storagebudgetbytes')
+      ) return;
+      capacity.setBudget(storageBudgetFor(config().facade.storagebudgetbytes));
+    },
+  );
   return {
     store,
     server,
@@ -1123,7 +1150,8 @@ export async function openFacadeRuntime(
     },
     async passwordLogin() {
       if (
-        !tenant || settings.phase !== 'f2' || !settings.replicatecredentials
+        !tenant || settings.phase !== 'f2' ||
+        !config().facade.replicatecredentials
       ) return false;
       await (await pairings()).active();
       const rows = await (await store.tenant(identity.server)).query(
@@ -1340,16 +1368,15 @@ export async function openFacadeRuntime(
           await openManagedTls();
           return managedTls!;
         },
-        limits: {
-          maxItems: settings.batchmaxitems,
-          maxBytes: settings.batchmaxbytes,
-        },
+        limits: livePageLimits(),
         mediaExports: settings.phase === 'f2'
           ? () =>
-            tenant && new FacadeMediaExports(tenant, identity.node, {
-              maxItems: settings.batchmaxitems,
-              maxBytes: settings.batchmaxbytes,
-            }, mediaCache)
+            tenant && new FacadeMediaExports(
+              tenant,
+              identity.node,
+              livePageLimits(),
+              mediaCache,
+            )
           : undefined,
         mediaWants: () => mediaWants,
         notices,
@@ -1422,6 +1449,8 @@ export async function openFacadeRuntime(
     keyDocument: async () => await (await keyOwner()).document(),
     close: () =>
       closed ??= drainResources([
+        stopStoreReload,
+        stopBudgetReload,
         () => readiness.close(),
         () => mediaCache.bindOriginals(undefined),
         () => refreshing,

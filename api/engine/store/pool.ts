@@ -56,7 +56,8 @@ type Admit = <T>(fn: () => Promise<T>) => Promise<T>;
 export class Pool {
   private readonly entries = new Map<string, Entry>();
   readonly errors: Error[] = [];
-  private readonly sweeper: ReturnType<typeof setInterval>;
+  private options: PoolOptions;
+  private sweeper!: ReturnType<typeof setInterval>;
   private readonly providers: Record<FileKind, SchemaProvider>;
   private closed = false;
   private queue: Promise<unknown> = Promise.resolve();
@@ -182,7 +183,7 @@ export class Pool {
   constructor(
     private readonly ffi: Turso,
     private readonly root: string,
-    private readonly options: PoolOptions,
+    options: PoolOptions,
     providers: Partial<Record<FileKind, SchemaProvider>> = {},
     private readonly admission?: Admission,
     private readonly capacity?: import('./capacity.ts').Capacity,
@@ -193,6 +194,12 @@ export class Pool {
       tenants: providers.tenants ?? EMPTY_SCHEMA,
     };
     if (
+      !Number.isSafeInteger(options.checkpointlogbytes) ||
+      options.checkpointlogbytes < 1
+    ) {
+      throw new TypeError('checkpointlogbytes must be a positive safe integer');
+    }
+    if (
       !Number.isSafeInteger(options.maxopenfiles) || options.maxopenfiles < 1
     ) {
       throw new TypeError('maxopenfiles must be a positive safe integer');
@@ -202,11 +209,58 @@ export class Pool {
     ) {
       throw new TypeError('idleseconds must be a positive safe integer');
     }
+    this.options = { ...options };
+    this.armSweeper();
+  }
+
+  private armSweeper(): void {
     this.sweeper = setInterval(
       () => this.idleSweep(),
-      Math.max(1, Math.floor(options.idleseconds / 2)) * 1000,
+      Math.max(1, Math.floor(this.options.idleseconds / 2)) * 1000,
     );
     Deno.unrefTimer(Number(this.sweeper));
+  }
+
+  reconfigure(next: Partial<PoolOptions>): void {
+    const checkpointlogbytes = next.checkpointlogbytes ??
+      this.options.checkpointlogbytes;
+    const maxopenfiles = next.maxopenfiles ?? this.options.maxopenfiles;
+    const idleseconds = next.idleseconds ?? this.options.idleseconds;
+    if (
+      !Number.isSafeInteger(checkpointlogbytes) || checkpointlogbytes < 1
+    ) {
+      throw new TypeError('checkpointlogbytes must be a positive safe integer');
+    }
+    if (!Number.isSafeInteger(maxopenfiles) || maxopenfiles < 1) {
+      throw new TypeError('maxopenfiles must be a positive safe integer');
+    }
+    if (!Number.isSafeInteger(idleseconds) || idleseconds < 1) {
+      throw new TypeError('idleseconds must be a positive safe integer');
+    }
+    if (this.closed) return;
+    const prev = this.options;
+    this.options = { checkpointlogbytes, maxopenfiles, idleseconds };
+    if (checkpointlogbytes !== prev.checkpointlogbytes) {
+      for (const entry of this.entries.values()) {
+        entry.db.setCheckpointLogBytes(checkpointlogbytes);
+      }
+    }
+    if (idleseconds !== prev.idleseconds) {
+      clearInterval(this.sweeper);
+      this.armSweeper();
+    }
+    if (maxopenfiles < prev.maxopenfiles) {
+      void this.locked(() => {
+        if (!this.closed) this.evictToLimit();
+      }).catch((error) =>
+        this.errors.push(
+          error instanceof Error ? error : new Error(String(error)),
+        )
+      );
+    }
+    if (idleseconds < prev.idleseconds) {
+      this.idleSweep();
+    }
   }
 
   get size(): number {
@@ -525,6 +579,7 @@ export class Pool {
                     `removed ${kind} database: ${id}`,
                   );
                 }
+                db.setCheckpointLogBytes(this.options.checkpointlogbytes);
                 const lease = this.lease(key, {
                   db,
                   leases: 0,

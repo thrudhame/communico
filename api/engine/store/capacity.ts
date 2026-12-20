@@ -214,10 +214,15 @@ export class Capacity {
 
   constructor(
     private readonly roots: readonly string[],
-    private readonly budget?: number | null,
+    private budget?: number | null,
     private readonly probe?: CapacityProbe,
     private readonly probeSpaceSync?: (path: string) => Space,
   ) {}
+
+  setBudget(budget?: number | null): void {
+    this.budget = budget;
+    this.notifyRelease();
+  }
 
   /** Bounded, awaited recovery may exceed an explicit software budget. Physical
    * grants, native bounds, and accounting stay in force. Revoke the permit even

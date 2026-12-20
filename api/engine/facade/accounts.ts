@@ -1,6 +1,11 @@
 // Pinned-link adapter for home-authorized credential/status snapshots. The
 // tenant owner installs semantic state; journal ACK follows its durable commit.
 import { createHash } from 'node:crypto';
+import {
+  type DynamicOption,
+  resolveOption,
+  scheduleDynamicInterval,
+} from '#engine/dynamic-interval.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
@@ -1097,7 +1102,7 @@ export class AccountSnapshots {
 export function startAccountExports(options: {
   store: Store;
   tenant: Tenant;
-  pollseconds: number;
+  pollseconds: DynamicOption<number>;
   users(): Promise<string[]>;
   emit(localpart: string): Promise<ExportResult>;
   changed(streams: readonly Stream[]): void;
@@ -1153,7 +1158,11 @@ export function startAccountExports(options: {
       name === options.tenant.serverName
     ) wake();
   });
-  const timer = setInterval(wake, options.pollseconds * 1000);
+  const timer = scheduleDynamicInterval(
+    wake,
+    () => resolveOption(options.pollseconds) * 1000,
+    { reloadOn: ['facade.pollseconds'] },
+  );
   let closed: Promise<void> | undefined;
   wake();
   return {
@@ -1161,7 +1170,7 @@ export function startAccountExports(options: {
     close: () =>
       closed ??= (async () => {
         stopped = true;
-        clearInterval(timer);
+        timer.close();
         untenant();
         await scanning;
         await Promise.all(running.values());

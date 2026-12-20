@@ -16,6 +16,7 @@ import { isStoragePressure, storageFailure } from '#engine/store/pressure.ts';
 import { withStorageHold } from '#engine/store/holds.ts';
 import { abortable } from '#engine/net/abort.ts';
 import { lstatSync } from 'node:fs';
+import { type DynamicOption, resolveOption } from '#engine/dynamic-interval.ts';
 
 export type Retention = {
   maxagedays: number;
@@ -107,7 +108,7 @@ export class MediaCache {
   constructor(
     private db: Db,
     private root: string,
-    private maxVariants = 32,
+    private maxVariants: DynamicOption<number> = 32,
     private capacity?: Capacity,
   ) {
     this.directory = mediaCacheDirectory(root);
@@ -458,7 +459,7 @@ export class MediaCache {
             row.media_id === id.mediaId
           ).length
           : await thumbnailVariantCount(this.db, id.origin, id.mediaId);
-        if (variants + reserved.size >= this.maxVariants) {
+        if (variants + reserved.size >= resolveOption(this.maxVariants)) {
           throw new MatrixError(
             429,
             'M_LIMIT_EXCEEDED',
