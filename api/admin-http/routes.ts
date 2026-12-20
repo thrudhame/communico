@@ -5,6 +5,7 @@ import type { LoginRateLimiter } from '#engine/admin/login-rate.ts';
 import type { AdminWarnings } from '#engine/admin/warnings.ts';
 import {
   type AdminAuthentication,
+  type AdminRemovalRevoker,
   authenticateAdminSession,
   listAdminSessions,
   revokeAdminSession,
@@ -25,6 +26,10 @@ export type AdminHttpDependencies = {
   tls?: HomeTlsAdmin;
   address?: () => { bind: string; port: number };
   warnings?: AdminWarnings;
+  revocations?: Pick<
+    AdminRemovalRevoker,
+    'pendingRemovedAtMs' | 'revision' | 'trackIssuance'
+  >;
 };
 
 export type RouteContext = {
@@ -96,7 +101,7 @@ function authenticate(ctx: RouteContext, token: string | null, touch = true) {
       token,
       (ctx.deps.now ?? Date.now)(),
       config,
-      { touch },
+      { touch, revocations: ctx.deps.revocations },
     )
     : null;
 }
@@ -127,7 +132,7 @@ async function login(ctx: RouteContext): Promise<Response> {
         deviceName,
         userAgent: request.headers.get('User-Agent') ?? '',
         nowMs,
-      }),
+      }, deps.revocations),
   );
   if (use === 'bearer') {
     return Response.json({ user, session, token }, { status: 201 });

@@ -6,6 +6,7 @@ import {
   assertThrows,
 } from '@std/assert';
 import { eventClient } from '#tests/helpers/admin-events.ts';
+import { bounded } from '#tests/helpers/server-process.ts';
 import { AdminEventBus } from '#engine/admin/events.ts';
 import { AdminHttpError } from '#engine/admin/errors.ts';
 import {
@@ -13,6 +14,9 @@ import {
   rateLimitAddressKey,
 } from '#engine/admin/login-rate.ts';
 import {
+  AdminRemovalRevoker,
+  authenticateAdminSession,
+  createAdminSession,
   normalizeAdminLoginUser,
   pruneExpiredAdminSessions,
 } from '#engine/admin/sessions.ts';
@@ -374,6 +378,158 @@ Deno.test('admin HTTP discovery, body limits, sign-in, session ownership and exp
     await events.close();
     setConfigForTests({});
     await http.close();
+  }
+});
+
+Deno.test('admin HTTP denies sessions at a pending removal cutoff after re-add', async () => {
+  const http = await startHttp();
+  const events = new AdminEventBus();
+  const userId = `@alice:${http.app.tenant.serverName}`;
+  const user = { userId, localpart: 'alice' };
+  const retryStarted = Promise.withResolvers<void>();
+  const allowDelete = Promise.withResolvers<void>();
+  let attempts = 0;
+  const revocations = new AdminRemovalRevoker({
+    async execute(sql, values) {
+      if (++attempts === 1) throw new Error('test: temporary deletion failure');
+      retryStarted.resolve();
+      await allowDelete.promise;
+      return await http.app.server.execute(sql, values);
+    },
+  }, events);
+  let announcedCutoff: number | undefined;
+  events.subscribe(function rememberCutoff(event) {
+    if (event.type === 'revokeUser' && event.userId === userId) {
+      announcedCutoff = revocations.pendingRemovedAtMs(userId);
+    }
+  });
+  const handler = createAdminHttpHandler(http.app, {
+    events,
+    version: 'test-version',
+    now: () => 101,
+    revocations,
+  });
+  async function authenticated(token: string) {
+    const response = await handler(
+      new Request(`${ORIGIN}/api/v1/session`, {
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+    );
+    assertEquals(response.status, 200);
+    return (await response.json()).authenticated;
+  }
+  try {
+    await http.registerTestUser(user.localpart, ADMIN.password);
+    setConfigForTests({ admin: { users: [userId] } });
+    const old = await createAdminSession(http.app.server, user, {
+      deviceName: '',
+      userAgent: '',
+      nowMs: 100,
+    }, config());
+    // Pause a no-touch authentication with an old DB snapshot (as used by
+    // WebSocket revalidation) until after the pending marker has cleared.
+    const captured = Promise.withResolvers<void>();
+    const returnSnapshot = Promise.withResolvers<void>();
+    const staleRead = authenticateAdminSession(
+      {
+        ...http.app.server,
+        async query(sql, values) {
+          const rows = await http.app.server.query(sql, values);
+          if (sql.includes('token_hash=')) {
+            captured.resolve();
+            await returnSnapshot.promise;
+          }
+          return rows;
+        },
+      },
+      http.app.tenant,
+      old.token,
+      101,
+      config,
+      { touch: false, revocations },
+    );
+    try {
+      await bounded(captured.promise);
+      setConfigForTests({ admin: { users: [] } });
+      revocations.schedule(userId, 100);
+      assertEquals(announcedCutoff, 100);
+      setConfigForTests({ admin: { users: [userId] } });
+      await bounded(retryStarted.promise);
+      const login = await handler(
+        new Request(`${ORIGIN}/api/v1/session`, {
+          method: 'POST',
+          headers: { Origin: ORIGIN },
+          body: JSON.stringify({ ...ADMIN, use: 'bearer' }),
+        }),
+      );
+      assertEquals(login.status, 201);
+      const { token: freshToken } = await login.json();
+      assertEquals(await authenticated(old.token), false);
+      assertEquals(await authenticated(freshToken), true);
+      assertEquals(
+        await http.app.server.query(
+          'SELECT id FROM admin_sessions WHERE id=?',
+          [
+            old.session.id,
+          ],
+        ),
+        [{ id: old.session.id }],
+      );
+
+      allowDelete.resolve();
+      await revocations.drain();
+      assertEquals(attempts, 2);
+      assertEquals(revocations.pendingRemovedAtMs(userId), undefined);
+      assertEquals(await authenticated(old.token), false);
+      assertEquals(await authenticated(freshToken), true);
+    } finally {
+      returnSnapshot.resolve();
+      assertEquals(await staleRead, null);
+    }
+  } finally {
+    allowDelete.resolve();
+    await revocations.drain();
+    await events.close();
+    setConfigForTests({});
+    await http.close();
+  }
+});
+
+Deno.test('admin removal drain waits for an admitted insert and sweeps the newest cutoff', async () => {
+  const userId = '@alice:example.test';
+  const issued = Promise.withResolvers<void>();
+  const firstDelete = Promise.withResolvers<void>();
+  const firstSettled = Promise.withResolvers<void>();
+  const cutoffs: unknown[] = [];
+  const revocations = new AdminRemovalRevoker({
+    async execute(_sql, values) {
+      cutoffs.push(values?.[1]);
+      if (cutoffs.length === 1) {
+        firstDelete.resolve();
+        await firstSettled.promise;
+      }
+      return 1;
+    },
+  }, new AdminEventBus());
+  const issuance = revocations.trackIssuance(userId, issued.promise);
+  try {
+    revocations.schedule(userId, 100);
+    await Promise.resolve();
+    assertEquals(cutoffs, []);
+    issued.resolve();
+    await bounded(firstDelete.promise);
+    revocations.schedule(userId, 200);
+    const drained = revocations.drain();
+    assertEquals(revocations.pendingRemovedAtMs(userId), 200);
+    firstSettled.resolve();
+    await drained;
+    assertEquals(cutoffs, [100, 200]);
+    assertEquals(revocations.pendingRemovedAtMs(userId), undefined);
+  } finally {
+    issued.resolve();
+    firstSettled.resolve();
+    await issuance;
+    await revocations.drain();
   }
 });
 

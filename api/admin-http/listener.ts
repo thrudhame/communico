@@ -1,5 +1,6 @@
 import type { App } from '#engine/app.ts';
 import { AdminEventBus } from '#engine/admin/events.ts';
+import { AdminRemovalRevoker } from '#engine/admin/sessions.ts';
 import { AdminWarnings } from '#engine/admin/warnings.ts';
 import { config } from '#engine/config.ts';
 import { adminHeaders } from './errors.ts';
@@ -18,9 +19,14 @@ type Lifetime = {
 export function startAdminHttp(
   app: App,
   lifetime: Lifetime,
-  deps: Omit<AdminHttpDependencies, 'events' | 'address' | 'warnings'> & {
-    events?: AdminEventBus;
-  },
+  deps:
+    & Omit<
+      AdminHttpDependencies,
+      'events' | 'address' | 'warnings' | 'revocations'
+    >
+    & {
+      events?: AdminEventBus;
+    },
 ) {
   const cfg = config();
   const { bind, port } = cfg.admin.http;
@@ -29,11 +35,13 @@ export function startAdminHttp(
     throw new Error('admin.http.bind is only supported on home nodes');
   }
   const events = deps.events ?? new AdminEventBus();
+  const revocations = new AdminRemovalRevoker(app.server, events);
   const warnings = new AdminWarnings(app.server, cfg);
   let actualPort = port;
   const handler = createAdminHttpHandler(app, {
     ...deps,
     events,
+    revocations,
     warnings,
     address: () => ({ bind, port: actualPort }),
   });
@@ -57,7 +65,7 @@ export function startAdminHttp(
       },
     );
   }
-  return { server, close, events, warnings };
+  return { server, close, events, revocations, warnings };
 }
 
 function unavailable(): Response {

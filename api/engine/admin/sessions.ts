@@ -7,6 +7,7 @@ import { hashToken } from '#engine/tenant/auth.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 import { checkLocalpart, type ProfileRow } from '#engine/tenant/users.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import type { AdminEventBus } from './events.ts';
 
 type AdminIdentity = { userId: string; localpart: string };
 
@@ -117,9 +118,13 @@ export async function authenticateAdminSession(
   token: string,
   nowMs: number,
   currentConfig: () => Config,
-  { touch = true } = {},
+  { touch = true, revocations }: {
+    touch?: boolean;
+    revocations?: Pick<AdminRemovalRevoker, 'pendingRemovedAtMs' | 'revision'>;
+  } = {},
 ): Promise<AdminAuthentication | null> {
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
+  let revision = revocations?.revision;
   const [row] = await db.query(
     `SELECT user_id,localpart,${SESSION_COLUMNS}
      FROM admin_sessions WHERE token_hash=? AND expires_at_ms>?`,
@@ -129,6 +134,11 @@ export async function authenticateAdminSession(
   const userId = String(row.user_id);
   const localpart = String(row.localpart);
   const session = sessionFromRow(row);
+  function pendingRemoval(): boolean {
+    const removedAtMs = revocations?.pendingRemovedAtMs(userId);
+    return removedAtMs !== undefined && session.createdAtMs <= removedAtMs;
+  }
+  if (pendingRemoval()) return null;
   const profile = isConfiguredAdmin(userId, currentConfig())
     ? await tenant.tx((tx) => tx.users.byLocalpart(localpart))
     : null;
@@ -148,6 +158,18 @@ export async function authenticateAdminSession(
     if (!updated) return null;
     session.lastUsedAtMs = Number(updated.last_used_at_ms);
   }
+  // The initial row may come from a snapshot that predates a successful sweep.
+  // Recheck existence if pending revocations cleared during this authentication.
+  while (revision !== revocations?.revision) {
+    if (pendingRemoval()) return null;
+    revision = revocations?.revision;
+    const [current] = await db.query(
+      'SELECT 1 FROM admin_sessions WHERE id=?',
+      [session.id],
+    );
+    if (!current) return null;
+  }
+  if (pendingRemoval()) return null;
   // Authorization may have changed during tenant lookup or session touch.
   if (!isConfiguredAdmin(userId, currentConfig())) {
     await revokeAdminSession(db, session.id, userId);
@@ -183,8 +205,137 @@ export async function revokeAdminSession(
 export function revokeAdminUserSessions(
   db: Pick<Conn, 'execute'>,
   userId: string,
+  removedAtMs?: number,
 ): Promise<number> {
+  if (removedAtMs !== undefined) {
+    return db.execute(
+      'DELETE FROM admin_sessions WHERE user_id=? AND created_at_ms<=?',
+      [userId, removedAtMs],
+    );
+  }
   return db.execute('DELETE FROM admin_sessions WHERE user_id=?', [userId]);
+}
+
+const FIRST_REMOVAL_RETRY_MS = 100;
+const MAX_REMOVAL_RETRY_MS = 5000;
+
+type PendingRemoval = {
+  removedAtMs: number;
+  generation: number;
+  delayMs: number;
+  work?: Promise<void>;
+  timer?: ReturnType<typeof setTimeout>;
+};
+
+export class AdminRemovalRevoker {
+  #pending = new Map<string, PendingRemoval>();
+  #issuing = new Map<string, Set<Promise<unknown>>>();
+  #revision = 0;
+  #closed = false;
+  #draining?: Promise<void>;
+
+  constructor(
+    private readonly db: Pick<Database, 'execute'>,
+    private readonly events: Pick<AdminEventBus, 'revokeUser'>,
+  ) {}
+
+  get revision(): number {
+    return this.#revision;
+  }
+
+  pendingRemovedAtMs(userId: string): number | undefined {
+    return this.#pending.get(userId)?.removedAtMs;
+  }
+
+  // A login admitted just before a demotion can still be inserting its row.
+  // The sweep waits for that insert so a late commit cannot resurrect it.
+  trackIssuance<T>(userId: string, issuance: Promise<T>): Promise<T> {
+    const issuing = this.#issuing.get(userId) ?? new Set<Promise<unknown>>();
+    this.#issuing.set(userId, issuing);
+    issuing.add(issuance);
+    return issuance.finally(() => {
+      issuing.delete(issuance);
+      if (issuing.size === 0) this.#issuing.delete(userId);
+    });
+  }
+
+  schedule(userId: string, removedAtMs: number): void {
+    if (this.#closed) throw new Error('admin removal revoker is closed');
+    const pending = this.#pending.get(userId) ?? {
+      removedAtMs,
+      generation: 0,
+      delayMs: FIRST_REMOVAL_RETRY_MS,
+    };
+    pending.removedAtMs = Math.max(pending.removedAtMs, removedAtMs);
+    pending.generation++;
+    this.#pending.set(userId, pending);
+    this.events.revokeUser(userId);
+    if (!pending.work && pending.timer === undefined) {
+      this.#start(userId, pending);
+    }
+  }
+
+  close(): void {
+    this.#closed = true;
+    for (const pending of this.#pending.values()) {
+      clearTimeout(pending.timer);
+      pending.timer = undefined;
+    }
+  }
+
+  /** Stop timers, settle in-flight deletes and flush any remaining cutoffs. */
+  drain(): Promise<void> {
+    this.close();
+    return this.#draining ??= this.#flush();
+  }
+
+  async #flush(): Promise<void> {
+    await Promise.allSettled([...this.#pending.values()].map((p) => p.work));
+    const results = await Promise.allSettled(
+      [...this.#pending].map(([userId, pending]) =>
+        this.#delete(userId, pending)
+      ),
+    );
+    const failures = results.filter((result) => result.status === 'rejected');
+    if (failures.length) {
+      throw new AggregateError(
+        failures.map((failure) => failure.reason),
+        'admin-http: removed admin sessions remain pending at shutdown',
+      );
+    }
+  }
+
+  async #delete(userId: string, pending: PendingRemoval): Promise<void> {
+    const { removedAtMs, generation } = pending;
+    await Promise.allSettled(this.#issuing.get(userId) ?? []);
+    await revokeAdminUserSessions(this.db, userId, removedAtMs);
+    if (pending.generation === generation) {
+      this.#pending.delete(userId);
+      this.#revision++;
+    }
+  }
+
+  #start(userId: string, pending: PendingRemoval): void {
+    pending.work = this.#delete(userId, pending);
+    void pending.work.then(() => {
+      pending.work = undefined;
+      if (!this.#closed && this.#pending.get(userId) === pending) {
+        this.#start(userId, pending);
+      }
+    }, (error) => {
+      pending.work = undefined;
+      console.error(
+        'admin-http: failed to revoke removed admin sessions:',
+        error,
+      );
+      if (this.#closed) return;
+      pending.timer = setTimeout(() => {
+        pending.timer = undefined;
+        this.#start(userId, pending);
+      }, pending.delayMs);
+      pending.delayMs = Math.min(pending.delayMs * 2, MAX_REMOVAL_RETRY_MS);
+    });
+  }
 }
 
 export function pruneExpiredAdminSessions(
