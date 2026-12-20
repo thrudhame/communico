@@ -15,9 +15,16 @@ type ButtonProps =
     | 'aria-haspopup'
     | 'aria-expanded'
     | 'aria-checked'
+    | 'aria-pressed'
   >
   & {
-    variant?: 'primary' | 'quiet' | 'link' | 'danger' | 'danger-link';
+    variant?:
+      | 'primary'
+      | 'quiet'
+      | 'outline'
+      | 'link'
+      | 'danger'
+      | 'danger-link';
   };
 
 export function Button(props: ButtonProps) {
@@ -32,6 +39,7 @@ export function Button(props: ButtonProps) {
       aria-haspopup={props['aria-haspopup']}
       aria-expanded={props['aria-expanded']}
       aria-checked={props['aria-checked']}
+      aria-pressed={props['aria-pressed']}
       class={['button', `button--${props.variant ?? 'quiet'}`, props.class]}
     >
       {props.children}

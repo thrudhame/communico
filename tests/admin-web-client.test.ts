@@ -17,6 +17,18 @@ import { createFacadeClient } from '#root/web/src/client/facade.ts';
 import { createFederationClient } from '#root/web/src/client/federation.ts';
 import { createLogTail } from '#root/web/src/client/logs.ts';
 import { filterLogs } from '#root/web/src/client/log-view.ts';
+import {
+  createOperationRead,
+  type OperationRead,
+} from '#root/web/src/client/operation-view.ts';
+import {
+  createOperations,
+  initialOperations,
+  matrixDeviceIcon,
+  outboxDestinations,
+  peerOverrides,
+  serverKeyName,
+} from '#root/web/src/client/operations.ts';
 import { storageFigures } from '#root/web/src/client/overview.ts';
 import { createRoomsClient } from '#root/web/src/client/rooms.ts';
 import {
@@ -99,6 +111,102 @@ function mockApi() {
 function apiError(code: string, status: number) {
   return Response.json({ code, message: 'Rejected' }, { status });
 }
+
+Deno.test('operations reads coalesce invalidations and ignore superseded results', async () => {
+  let view: OperationRead<string> = {};
+  let requests = 0;
+  const first = Promise.withResolvers<string>();
+  const second = Promise.withResolvers<string>();
+  const latest = Promise.withResolvers<string>();
+  let firstSignal: AbortSignal | undefined;
+  const read = createOperationRead<string>((next) => view = next, String);
+  read.select((signal) => {
+    firstSignal = signal;
+    return first.promise;
+  });
+  read.select(() => [second.promise, latest.promise][requests++]);
+  void read.refresh();
+  void read.refresh();
+  assert(firstSignal?.aborted);
+  first.resolve('stale');
+  await first.promise;
+  assertEquals(view, { data: undefined, loading: true });
+  second.resolve('second');
+  await second.promise;
+  assertEquals(requests, 2);
+  assertEquals(view, { data: 'second', loading: true });
+  latest.resolve('latest');
+  await latest.promise;
+  assertEquals(view, { data: 'latest' });
+  read.clear();
+  await read.refresh();
+  assertEquals(view, {});
+  assertEquals(requests, 2);
+});
+
+Deno.test('operations preserve wire values and expose mutation errors inline', async () => {
+  const { api, last, replies, reply } = mockApi();
+  let state = initialOperations;
+  const operations = createOperations(
+    api,
+    (next) => state = next,
+    String,
+    () => '@alice:test',
+  );
+  operations.users.createUser();
+  replies.push(apiError('user_exists', 409));
+  const account = { username: 'lena', password: 'original', displayName: '' };
+  await operations.mutation.submit(account);
+  assertEquals(
+    state.mutation.error,
+    'That username already exists on this server.',
+  );
+  assertEquals(last(), ['POST', '/api/v1/users', {
+    username: 'lena',
+    password: 'original',
+  }]);
+  assertEquals(state.mutation.dialog?.title, 'Create user');
+  operations.rooms.purgeRooms();
+  await operations.mutation.submit({ age: 'Infinity' });
+  assertEquals(
+    state.mutation.error,
+    'olderThanMs must be a finite non-negative number',
+  );
+  reply({ result: [] });
+  await operations.mutation.submit({ age: '' });
+  assertEquals(last(), ['POST', '/api/v1/rooms/purge', { olderThanMs: null }]);
+  assertEquals(state.mutation, {});
+
+  assertEquals(peerOverrides({ host: ' edge.test ', port: '8448' }), {
+    host: 'edge.test',
+    port: 8448,
+  });
+  assertEquals(peerOverrides({ host: ' ', port: '' }), {
+    host: undefined,
+    port: undefined,
+  });
+  assertEquals(serverKeyName('{"server_name":"edge.test"}'), 'edge.test');
+  assertEquals(serverKeyName('{'), undefined);
+  assertEquals(matrixDeviceIcon('Phone'), 'phone');
+  assertEquals(matrixDeviceIcon(null), 'laptop');
+  const intent = { what: 'invite', user_id: '@someone:test', candidates: [] };
+  const row = {
+    id: 'one',
+    destination: 'a.test',
+    addedMs: 1,
+    kind: 'intent',
+    eventId: null,
+    intent,
+    expiresMs: null,
+    inflightTxn: null,
+  } as const;
+  assertEquals(
+    outboxDestinations({ rows: [row, { ...row, id: 'two' }], statuses: [] }),
+    [
+      { destination: 'a.test', queued: 2 },
+    ],
+  );
+});
 
 const identity: SessionIdentity = {
   user: {

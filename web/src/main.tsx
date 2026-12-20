@@ -14,6 +14,7 @@ import './ui/tokens.css';
 import './ui/primitives.css';
 import './ui/layout.css';
 import './ui/settings.css';
+import './ui/operations.css';
 
 function App() {
   const [snapshot, publish] = createSignal<ConsoleState>();

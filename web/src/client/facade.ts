@@ -1,5 +1,24 @@
-import type { ConflictSelector } from '../protocol/types.ts';
+import type { ConflictSelector, TlsStatus } from '../protocol/types.ts';
 import type { AdminApi } from './api.ts';
+
+export const tlsStateLabels: Record<TlsStatus['state'], string> = {
+  off: 'Off',
+  manual: 'Manual',
+  production: 'Production',
+  staging: 'Staging',
+  revoked: 'Revoked',
+  waitingForPairing: 'Waiting for pairing',
+  expired: 'Expired',
+  rateLimited: 'Rate limited',
+  paused: 'Paused',
+  renewalFailed: 'Renewal failed',
+  noHomeKey: 'Waiting for home key',
+  waitingForIssuance: 'Waiting for issuance',
+  renewalDue: 'Renewal due',
+  waitingForListener: 'Waiting for listener',
+  homeDeliveryPending: 'Delivery pending',
+  ready: 'Active',
+};
 
 export function createFacadeClient(api: AdminApi) {
   function status(signal?: AbortSignal) {

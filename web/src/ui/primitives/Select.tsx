@@ -6,6 +6,7 @@ export function Select(props: {
   options: readonly { value: string; label: string }[];
   value: string;
   disabled?: boolean;
+  name?: string;
   onChange(value: string): void;
 }) {
   function changed(event: Event & { currentTarget: HTMLSelectElement }) {
@@ -22,6 +23,7 @@ export function Select(props: {
         <Icon name='chevronDown' />
       </span>
       <select
+        name={props.name}
         aria-label={props.label}
         disabled={props.disabled}
         onChange={changed}

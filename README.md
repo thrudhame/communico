@@ -1164,7 +1164,8 @@ accept optional `reason` and integer `score`; room/user reports require a string
 revealing whether an account exists. Reports do not automatically redact, ban or
 send anything to other servers, and never copy event content or decrypt messages.
 
-Reports are durable server data, available only through the private admin socket:
+Reports are durable server data, available in the Admin UI or through the private
+admin socket:
 
 ```sh
 curl --unix-socket /srv/communico/admin.sock -H 'Content-Type: application/json' \
@@ -1177,7 +1178,33 @@ List accepts `kind` (`event`, `room`, `user`), `status` (`open`, `resolved`),
 `limit` (1-1000) and `from` (the prior page's numeric `next`). With no filters it
 lists all reports, oldest first. Resolution is idempotent: the first resolution
 and its timestamp are retained. Reports are not deleted on resolution.
-Admin UI: TODO.
+
+### Admin UI
+
+Build the optional browser console from the repository root with
+`deno task build:web`. On a home node, configure `communico.toml`:
+
+```toml
+[admin]
+users = ["@alice:example.com"]
+
+[admin.http]
+bind = "127.0.0.1"
+port = 8009
+```
+
+Open `http://127.0.0.1:8009/` and sign in with the password of an existing local
+Matrix account listed in `[admin] users`. Admin sessions are separate from
+Matrix client sessions. For remote access, put the loopback listener behind a
+TLS reverse proxy; see [Admin HTTP API](docs/API-ADMIN.md) for origin settings.
+
+Communico watches `communico.toml`. Live settings apply when the file changes,
+including when saved through the UI. Settings marked Restart are saved for the
+next start. The UI refreshes as the server reports changes.
+
+Headless and swarm nodes can leave `[admin.http].bind` empty (the default) and
+omit the web build. The private `admin.sock` remains available. A configured
+listener without `web/dist/` serves the Admin HTTP API without the browser UI.
 
 ### Recovering facade conflict values
 

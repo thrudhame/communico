@@ -3,6 +3,11 @@ import { type AuthState, createAuthStore } from './auth.ts';
 import { createEventStream, type OpenEventSocket } from './events.ts';
 import { createLogView, type LogsState } from './log-view.ts';
 import type { AdminRoute } from './navigation.ts';
+import {
+  createOperations,
+  initialOperations,
+  type OperationsState,
+} from './operations.ts';
 import { createOverview, type OverviewState } from './overview.ts';
 import { createSettingsView, type SettingsState } from './settings-view.ts';
 import { AdminRequestError } from '../protocol/errors.ts';
@@ -74,6 +79,7 @@ export type ConsoleState = {
   overview: OverviewState;
   logs: LogsState;
   settings: SettingsState;
+  operations: OperationsState;
   sessions: SessionsState | null;
   signInBusy: boolean;
   signInError?: string;
@@ -105,6 +111,7 @@ export function createAdminConsole(
       following: false,
     },
     settings: { view: null, diff: [], textEdits: new Map() },
+    operations: initialOperations,
     sessions: null,
     signInBusy: false,
     retryAfter: 0,
@@ -130,12 +137,20 @@ export function createAdminConsole(
     (view) => update({ settings: view }),
     explain,
   );
+  const operations = createOperations(
+    api,
+    (view) => update({ operations: view }),
+    explain,
+    () =>
+      state.auth.status === 'signed-in' ? state.auth.user.userId : undefined,
+  );
   let refreshOnLive = false;
   const events = createEventStream({
     open,
     onChanged(topics) {
       overview.refresh(topics);
       if (topics.includes('config')) settings.refresh();
+      operations.refresh(topics);
       void logs.refresh();
     },
     onBoot: logs.onBoot,
@@ -166,6 +181,7 @@ export function createAdminConsole(
           refreshOnLive = false;
           overview.refresh();
           settings.refresh();
+          operations.refresh();
         }
         void logs.refresh();
       }
@@ -176,6 +192,7 @@ export function createAdminConsole(
     if (state.route.page === 'overview') overview.start();
     if (state.route.page === 'logs') logs.start();
     if (state.route.page === 'settings') settings.start();
+    operations.start(state.route.page);
   }
 
   function setRoute(route: AdminRoute) {
@@ -185,6 +202,7 @@ export function createAdminConsole(
     overview.stop();
     logs.stop();
     settings.stop();
+    operations.stop();
     startPage();
   }
 
@@ -196,6 +214,7 @@ export function createAdminConsole(
       events.start();
       overview.refresh();
       settings.refresh();
+      operations.refresh();
       if (state.sessions) void loadSessions();
     } else {
       events.stop();
@@ -214,6 +233,7 @@ export function createAdminConsole(
       overview.clear();
       logs.clear();
       settings.clear();
+      operations.stop();
       closeSessions();
     }
   });
@@ -351,6 +371,7 @@ export function createAdminConsole(
     overview.clear();
     logs.clear();
     settings.clear();
+    operations.stop();
     closeSessions();
   }
 
@@ -372,5 +393,6 @@ export function createAdminConsole(
     dismissWarning: overview.dismissWarning,
     setLogFilter: logs.setFilter,
     settings,
+    operations,
   };
 }
