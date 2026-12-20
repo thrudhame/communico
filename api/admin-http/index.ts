@@ -1,5 +1,6 @@
 import type { App } from '#engine/app.ts';
 import { LoginRateLimiter } from '#engine/admin/login-rate.ts';
+import { AdminLogBuffer } from '#engine/admin/logs.ts';
 import { AdminWarnings } from '#engine/admin/warnings.ts';
 import { config } from '#engine/config.ts';
 import { extractBearer } from './auth.ts';
@@ -11,7 +12,8 @@ import { operatorRoutes } from './routes-ops.ts';
 export function createAdminHttpHandler(app: App, deps: AdminHttpDependencies) {
   const limiter = new LoginRateLimiter();
   const warnings = deps.warnings ?? new AdminWarnings(app.server, config());
-  const operator = operatorRoutes(app, deps);
+  const logs = deps.logs ?? new AdminLogBuffer();
+  const operator = operatorRoutes(app, { ...deps, logs });
   return async function adminHttpHandler(
     request: Request,
     info?: Deno.ServeHandlerInfo,
@@ -33,12 +35,28 @@ export function createAdminHttpHandler(app: App, deps: AdminHttpDependencies) {
     } catch (error) {
       response = adminHttpError(request, error);
     }
+    recordSessionNotice(logs, request, response.status, deps.now ?? Date.now);
     adminHeaders(
       response.headers,
       response.headers.get('Cache-Control') ?? undefined,
     );
     return response;
   };
+}
+
+function recordSessionNotice(
+  logs: AdminLogBuffer,
+  request: Request,
+  status: number,
+  now: () => number,
+): void {
+  if (request.method !== 'POST' && request.method !== 'DELETE') return;
+  if (new URL(request.url).pathname !== '/api/v1/session') return;
+  if (request.method === 'POST') {
+    logs.record(status === 201 ? 'signIn' : 'signInRejected', now());
+  } else {
+    logs.record(status === 204 ? 'signOut' : 'signOutRejected', now());
+  }
 }
 
 function remoteAddress(info?: Deno.ServeHandlerInfo): string {

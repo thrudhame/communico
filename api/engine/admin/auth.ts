@@ -9,6 +9,7 @@ import {
   createAdminSession,
   isConfiguredAdmin,
   normalizeAdminLoginUser,
+  revokeAdminSession,
 } from './sessions.ts';
 
 let dummyPasswordHash: string | undefined;
@@ -60,5 +61,16 @@ export async function signInAdmin(
   const issuance = createAdminSession(app.server, user, input, cfg);
   const issued = await (revocations?.trackIssuance(user.userId, issuance) ??
     issuance);
+  // Deactivation may have committed and swept the old sessions between
+  // credential verification and this insert into a different database.
+  const profile = await app.tenant.tx((tx) =>
+    tx.users.byLocalpart(user.localpart)
+  );
+  if (
+    !profile || profile.deactivated || !isConfiguredAdmin(user.userId, config())
+  ) {
+    await revokeAdminSession(app.server, issued.session.id, user.userId);
+    throw new AdminHttpError(401, 'invalid_credentials', 'Invalid credentials');
+  }
   return { user, ...issued };
 }

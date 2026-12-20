@@ -2,6 +2,7 @@ import type { App } from '#engine/app.ts';
 import { signInAdmin } from '#engine/admin/auth.ts';
 import type { AdminEventBus } from '#engine/admin/events.ts';
 import type { LoginRateLimiter } from '#engine/admin/login-rate.ts';
+import type { AdminLogBuffer } from '#engine/admin/logs.ts';
 import type { AdminWarnings } from '#engine/admin/warnings.ts';
 import {
   type AdminAuthentication,
@@ -26,6 +27,7 @@ export type AdminHttpDependencies = {
   tls?: HomeTlsAdmin;
   address?: () => { bind: string; port: number };
   warnings?: AdminWarnings;
+  logs?: AdminLogBuffer;
   revocations?: Pick<
     AdminRemovalRevoker,
     'pendingRemovedAtMs' | 'revision' | 'trackIssuance'
@@ -40,7 +42,7 @@ export type RouteContext = {
   transport: Request;
   address: string;
   warnings: AdminWarnings;
-  operator(request: Request): Promise<Response | null>;
+  operator(request: Request, actorUserId: string): Promise<Response | null>;
 };
 
 const API = '/api/v1';
@@ -65,6 +67,9 @@ export async function dispatchAdminRoute(ctx: RouteContext): Promise<Response> {
         'facade',
         'config',
         'warnings',
+        'users',
+        'storage',
+        'logs',
       ],
       role: 'home',
       originAllowed: isAllowedOrigin(
@@ -211,7 +216,7 @@ async function authenticatedRoute(
     ctx.warnings,
     deps.events,
     deps.now ?? Date.now,
-  ) ?? await ctx.operator(request);
+  ) ?? await ctx.operator(request, userId);
   if (result) return result;
   throw new AdminHttpError(404, 'not_found', 'Unknown admin route');
 }

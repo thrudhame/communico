@@ -50,6 +50,11 @@ export async function mediaCacheKey(id: CacheIdentity): Promise<string> {
     .join('');
 }
 const BLOB = /^[a-f0-9]{64}-[a-f0-9-]{36}\.blob$/;
+
+export function mediaCacheDirectory(root: string): string {
+  return root + '/cache';
+}
+
 type Pending = {
   run: Promise<CachedMedia>;
   controller: AbortController;
@@ -105,7 +110,7 @@ export class MediaCache {
     private maxVariants = 32,
     private capacity?: Capacity,
   ) {
-    this.directory = root + '/cache';
+    this.directory = mediaCacheDirectory(root);
   }
   private locked<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.lane.then(fn);

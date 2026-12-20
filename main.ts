@@ -22,6 +22,7 @@ import {
 } from '#root/api/home-lan-https.ts';
 
 const lifetime = new ServerLifetime();
+let adminHttp: ReturnType<typeof startAdminHttp> = null;
 let fatal = false;
 let closing: Promise<void> | undefined;
 let stopRuntime: () => Promise<void> = closeApp;
@@ -37,6 +38,7 @@ function closeStore(): Promise<void> {
 function fail(reason: unknown, context: string) {
   if (fatal) Deno.exit(1);
   fatal = true;
+  adminHttp?.logs.record('serverFatal');
   closeConfigWatcher();
   // Defer Deno's immediate fatal default only for bounded cleanup. Continuing
   // to serve, recovering from the rejection or exiting successfully is forbidden.
@@ -45,6 +47,7 @@ function fail(reason: unknown, context: string) {
   lifetime.abort();
   const timer = setTimeout(() => Deno.exit(1), 2000);
   void lifetime.settled().then(closeStore).then(() => {
+    adminHttp?.logs.record('serverStopped');
     console.error('fatal: store closed');
     clearTimeout(timer);
     Deno.exit(1);
@@ -112,7 +115,6 @@ try {
 }
 
 let admin: { shutdown(): Promise<void> };
-let adminHttp: ReturnType<typeof startAdminHttp> = null;
 let drainManaged: (() => Promise<void> | undefined) | undefined;
 const servers: Deno.HttpServer[] = [];
 if (config().server.role === 'facade') {
@@ -176,9 +178,13 @@ if (config().server.role === 'facade') {
       tls,
     });
     if (adminHttp) {
-      const { events, revocations, warnings } = adminHttp;
+      const { events, revocations, warnings, logs } = adminHttp;
       unsubscribeConfigEvents = subscribeConfigReload(
         function refreshAdmin(result) {
+          logs.record(
+            result.ok ? 'configReloaded' : 'configRejected',
+            result.atMs,
+          );
           for (const user of result.removedAdminUsers) {
             revocations.schedule(user, result.atMs);
           }
@@ -237,6 +243,7 @@ if (config().server.role === 'facade') {
       }, lifetime.wrap('federation', matrix)),
     );
   }
+  adminHttp?.logs.record('serverReady');
 }
 
 // Stop admission first; keep transports readable until admitted work drains.
@@ -246,11 +253,13 @@ async function shutdown(): Promise<void> {
   if (stopping) return;
   stopping = true;
   closeConfigWatcher();
+  adminHttp?.logs.record('serverDraining');
   console.log('shutdown: draining');
   const managed = drainManaged?.();
   const remaining = await lifetime.drain(config().server.shutdowngraceseconds);
   const forced = Object.keys(remaining).length !== 0;
   if (forced) {
+    adminHttp?.logs.record('serverForced');
     console.error('shutdown: forced aborts', JSON.stringify(remaining));
   }
   await lifetime.close();
@@ -264,6 +273,7 @@ async function shutdown(): Promise<void> {
   if (fatal) return;
   await closeStore();
   if (fatal) return;
+  adminHttp?.logs.record('serverStopped');
   console.log('shutdown: store closed');
   Deno.exit(0);
 }

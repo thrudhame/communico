@@ -706,6 +706,9 @@ function bind(
         mutation(() => users.insertUser(conn, localpart, displayName)),
       byLocalpart: (localpart: string) =>
         users.userByLocalpart(conn, localpart),
+      summary: (localpart: string) => users.userSummary(conn, localpart),
+      summaryPage: (options: users.UserSummaryPageOptions) =>
+        users.userSummaryPage(conn, serverName, options),
       setDisplayName: (localpart: string, name: string | null) =>
         mutation(() => users.setUserDisplayName(conn, localpart, name)),
       setAvatarUrl: (localpart: string, url: string | null) =>
