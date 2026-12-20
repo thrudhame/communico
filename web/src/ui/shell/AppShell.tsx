@@ -1,0 +1,173 @@
+import { For, Match, Show, Switch } from 'solid-js';
+import type {
+  ConsoleState,
+  createAdminConsole,
+} from '../../client/admin-console.ts';
+import type { AuthState } from '../../client/auth.ts';
+import type { AdminPage } from '../../client/navigation.ts';
+import { routeHref } from '../../platform/router.ts';
+import { Button } from '../primitives/Button.tsx';
+import { Icon, type IconName } from '../primitives/Icon.tsx';
+import { LogsScreen } from '../screens/LogsScreen.tsx';
+import { OverviewScreen } from '../screens/OverviewScreen.tsx';
+import { RouteStub } from '../screens/RouteStub.tsx';
+import { AdminSessionsSheet } from './AdminSessionsSheet.tsx';
+import { Brand } from './Brand.tsx';
+
+const pages: Record<AdminPage, { title: string; icon: IconName }> = {
+  overview: { title: 'Overview', icon: 'overview' },
+  users: { title: 'Users', icon: 'user' },
+  rooms: { title: 'Rooms', icon: 'rooms' },
+  reports: { title: 'Reports', icon: 'document' },
+  federation: { title: 'Federation', icon: 'globe' },
+  facade: { title: 'Facade & TLS', icon: 'shield' },
+  logs: { title: 'Logs', icon: 'document' },
+  settings: { title: 'Settings', icon: 'settings' },
+};
+const work: readonly AdminPage[] = ['overview', 'users', 'rooms', 'reports'];
+const server: readonly AdminPage[] = ['federation', 'facade', 'logs'];
+
+function NavLink(props: { page: AdminPage; active: AdminPage }) {
+  const item = () => pages[props.page];
+  return (
+    <a
+      class='nav-row'
+      href={routeHref(props.page)}
+      aria-label={item().title}
+      aria-current={props.active === props.page ? 'page' : undefined}
+    >
+      <Icon name={item().icon} />
+      <span>{item().title}</span>
+    </a>
+  );
+}
+
+function Rail(props: { active: AdminPage }) {
+  return (
+    <nav class='rail' aria-label='Admin navigation'>
+      <Brand />
+      <ul>
+        <For each={work}>
+          {(page) => (
+            <li>
+              <NavLink page={page} active={props.active} />
+            </li>
+          )}
+        </For>
+      </ul>
+      <ul>
+        <For each={server}>
+          {(page) => (
+            <li>
+              <NavLink page={page} active={props.active} />
+            </li>
+          )}
+        </For>
+      </ul>
+      <ul class='rail__foot'>
+        <li>
+          <NavLink page='settings' active={props.active} />
+        </li>
+      </ul>
+    </nav>
+  );
+}
+
+type ShellActions = Pick<
+  ReturnType<typeof createAdminConsole>,
+  | 'dismissWarning'
+  | 'setLogFilter'
+  | 'openSessions'
+  | 'closeSessions'
+  | 'loadSessions'
+  | 'chooseSession'
+  | 'confirmRevoke'
+  | 'signOut'
+>;
+
+export function AppShell(props: {
+  state: ConsoleState;
+  identity: Extract<AuthState, { status: 'signed-in' }>;
+  actions: ShellActions;
+}) {
+  const serverName = () => props.identity.discovery?.serverName ?? 'Communico';
+  const operator = () =>
+    props.identity.user.displayName || props.identity.user.localpart;
+
+  return (
+    <div class='admin-shell'>
+      <Rail active={props.state.route.page} />
+      <header class='topbar'>
+        <div class='topbar__server'>
+          <Icon name='server' />
+          <span title={serverName()}>{serverName()}</span>
+        </div>
+        <div class='topbar__operator'>
+          <p
+            class={[
+              'live-beacon',
+              props.state.connection === 'Live' && 'live-beacon--active',
+            ]}
+            role='status'
+          >
+            <Icon name='live' />
+            <span>{props.state.connection}</span>
+          </p>
+          <Button
+            class='operator-button'
+            aria-label={`Admin sessions for ${operator()}`}
+            aria-haspopup='dialog'
+            aria-expanded={props.state.sessions ? 'true' : 'false'}
+            onClick={props.actions.openSessions}
+          >
+            <span class='operator-button__avatar'>
+              <Icon name='user' />
+            </span>
+            <span class='operator-button__name' title={operator()}>
+              {operator()}
+            </span>
+            <Icon name='chevronDown' />
+          </Button>
+        </div>
+      </header>
+      <main class='workspace'>
+        <Switch
+          fallback={
+            <RouteStub
+              title={pages[props.state.route.page].title}
+              section={props.state.route.section}
+            />
+          }
+        >
+          <Match when={props.state.route.page === 'overview'}>
+            <OverviewScreen
+              state={props.state.overview}
+              serverName={serverName()}
+              onDismissWarning={props.actions.dismissWarning}
+            />
+          </Match>
+          <Match when={props.state.route.page === 'logs'}>
+            <LogsScreen
+              state={props.state.logs}
+              onFilter={props.actions.setLogFilter}
+            />
+          </Match>
+        </Switch>
+      </main>
+      <Show when={props.state.sessions}>
+        {(sessions) => (
+          <AdminSessionsSheet
+            state={sessions()}
+            userId={props.identity.user.userId}
+            currentId={props.identity.session.id}
+            onClose={props.actions.closeSessions}
+            onReload={props.actions.loadSessions}
+            onChoose={props.actions.chooseSession}
+            onConfirm={props.actions.confirmRevoke}
+            onSignOut={props.actions.signOut}
+          />
+        )}
+      </Show>
+    </div>
+  );
+}

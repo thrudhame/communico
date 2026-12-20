@@ -1,5 +1,11 @@
 import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { CONFIG_LEAVES, configLeafMeta } from '#engine/config-meta.ts';
+import {
+  createAdminConsole,
+  describeRequestError,
+  retrySeconds,
+  sessionPresentation,
+} from '#root/web/src/client/admin-console.ts';
 import { createAdminApi } from '#root/web/src/client/api.ts';
 import { createAuthStore } from '#root/web/src/client/auth.ts';
 import {
@@ -10,6 +16,8 @@ import {
 import { createFacadeClient } from '#root/web/src/client/facade.ts';
 import { createFederationClient } from '#root/web/src/client/federation.ts';
 import { createLogTail } from '#root/web/src/client/logs.ts';
+import { filterLogs } from '#root/web/src/client/log-view.ts';
+import { storageFigures } from '#root/web/src/client/overview.ts';
 import { createRoomsClient } from '#root/web/src/client/rooms.ts';
 import {
   createSettingsStore,
@@ -20,6 +28,8 @@ import {
 import { createUsersClient } from '#root/web/src/client/users.ts';
 import { createWarningsClient } from '#root/web/src/client/warnings.ts';
 import { adminUrl } from '#root/web/src/platform/http.ts';
+import { parseAdminHash, routeHref } from '#root/web/src/platform/router.ts';
+import { adminSocketUrl } from '#root/web/src/platform/websocket.ts';
 import {
   AdminRequestError,
   decodeError,
@@ -30,6 +40,7 @@ import {
   formatDuration,
   formatTimestamp,
   formatUptime,
+  formatUptimeLabel,
 } from '#root/web/src/protocol/format.ts';
 import type {
   AdminWarning,
@@ -108,15 +119,166 @@ const loginFields = { username: 'alice', password: 'test-password' };
 Deno.test('protocol formats bytes, durations, uptime and timestamps without platform state', () => {
   assertEquals(formatBytes(0), '0 B');
   assertEquals(formatBytes(1536), '1.5 KiB');
+  assertEquals(formatBytes(24_000_000_000, 'decimal'), '24 GB');
   assertEquals(formatBytes(2 ** 40), '1 TiB');
   assertEquals(formatBytes(Infinity), 'Unavailable');
   assertEquals(formatDuration(90_062_300), '1d 1h 1m 2s');
   assertEquals(formatDuration(-13_450), '-13s');
   assertEquals(formatUptime(60.4), '1m');
   assertEquals(formatUptime(0), '0s');
+  assertEquals(
+    formatUptimeLabel(18 * 86_400 + 4 * 3600 + 32),
+    '18 days, 4 hours',
+  );
+  assertEquals(formatUptimeLabel(60), '1 minute');
   assertEquals(formatDuration(NaN), 'Unavailable');
   assertEquals(formatTimestamp(NaN), 'Unavailable');
   assertEquals(formatTimestamp(0, 'en-GB', 'UTC'), '1 Jan 1970, 00:00:00');
+});
+
+Deno.test('hash routes preserve Settings deep links and the event socket keeps the listener mount', () => {
+  for (
+    const page of [
+      'overview',
+      'settings',
+      'users',
+      'rooms',
+      'reports',
+      'federation',
+      'facade',
+      'logs',
+    ] as const
+  ) {
+    assertEquals(parseAdminHash(routeHref(page)), { page });
+  }
+  assertEquals(routeHref('settings', 'media'), '#/settings?section=media');
+  assertEquals(parseAdminHash('#/settings?section=media'), {
+    page: 'settings',
+    section: 'media',
+  });
+  assertEquals(parseAdminHash('#/bogus?section=media'), { page: 'overview' });
+  assertEquals(parseAdminHash(''), { page: 'overview' });
+  assertEquals(
+    adminSocketUrl('https://admin.example/panel/#/logs').href,
+    'wss://admin.example/panel/api/v1/events',
+  );
+  assertEquals(
+    adminSocketUrl('http://admin.example/#/overview').href,
+    'ws://admin.example/api/v1/events',
+  );
+});
+
+Deno.test('Overview counts only remote and thumbnail bytes against the store volume', () => {
+  const usage = { files: 1, bytes: 16 };
+  const storage = {
+    store: { files: 2, bytes: 24 },
+    media: {
+      local: usage,
+      remote: { files: 1, bytes: 8 },
+      thumbnail: { files: 1, bytes: 4 },
+    },
+    filesystem: { totalBytes: 100, freeBytes: 68, availableBytes: 64 },
+    cache: { maxbytes: 0, remote: { maxbytes: 0 }, thumbnail: { maxbytes: 0 } },
+  };
+  assertEquals(storageFigures(storage), {
+    storeBytes: 24,
+    cacheBytes: 12,
+    volumeBytes: 100,
+  });
+  assertEquals(storageFigures({ ...storage, filesystem: null }).volumeBytes, 0);
+});
+
+Deno.test('the Console ignores absent Origin on discovery and handles real mutation errors and socket revocation', async () => {
+  const { api, reply, replies, calls } = mockApi();
+  let socket: Parameters<OpenEventSocket>[0] | undefined;
+  const admin = createAdminConsole(
+    api,
+    (handlers) => {
+      socket = handlers;
+      return () => {};
+    },
+    'https://admin.example',
+    () => {},
+  );
+  try {
+    admin.setRoute({ page: 'settings', section: 'media' });
+    reply({ ...discovery, signIn: 'login' });
+    reply({ authenticated: false, signIn: 'login' });
+    await admin.start();
+    assertEquals(admin.state.auth.status, 'signed-out');
+    assertEquals(admin.state.signInError, undefined);
+
+    replies.push(apiError('origin_not_allowed', 403));
+    await admin.signIn(loginFields);
+    assert(admin.state.signInError?.includes('https://admin.example'));
+    assert(admin.state.signInError?.includes('admin.http.origins'));
+    reply({ code: 'rate_limited', message: 'Try later' }, {
+      status: 429,
+      headers: { 'Retry-After': '30' },
+    });
+    await admin.signIn(loginFields);
+    assertEquals(admin.state.retryAfter > 0, true);
+    const total = calls.length;
+    await admin.signIn(loginFields);
+    assertEquals(calls.length, total);
+    assertEquals(retrySeconds(20_000, 11_100), 9);
+    assertEquals(retrySeconds(20_000, 20_000), 0);
+  } finally {
+    admin.dispose();
+  }
+
+  const current = createAdminConsole(
+    api,
+    (handlers) => {
+      socket = handlers;
+      return () => {};
+    },
+    'https://admin.example',
+    () => {},
+  );
+  try {
+    current.setRoute({ page: 'users' });
+    reply({ ...discovery, signIn: 'login' });
+    reply({ authenticated: false, signIn: 'login' });
+    await current.start();
+    reply(identity);
+    await current.signIn(loginFields);
+    assert(socket);
+    socket.message('{"type":"hello","bootId":"start","heartbeatMs":25000}');
+    assertEquals(current.state.connection, 'Live');
+    current.setOnline(false);
+    assertEquals(current.state.connection, 'Offline');
+    current.setOnline(true);
+    socket.close(4401);
+    assertEquals(current.state.auth.status, 'signed-out');
+    assertEquals(current.state.connection, 'Offline');
+    assertEquals(current.state.sessions, null);
+  } finally {
+    current.dispose();
+  }
+});
+
+Deno.test('sign-in and session presentation use server codes, names and genuine device metadata', () => {
+  const invalid = new AdminRequestError(401, {
+    code: 'invalid_credentials',
+    message: 'Rejected',
+  });
+  assertEquals(
+    describeRequestError(invalid, 'http://localhost'),
+    'Invalid username or password.',
+  );
+  assertEquals(sessionPresentation(identity.session), {
+    mobile: false,
+    label: 'desk',
+  });
+  const userAgent = 'Mozilla/5.0 (iPhone) Mobile/15E148 Safari/604.1';
+  assertEquals(
+    sessionPresentation({ ...identity.session, deviceName: '', userAgent }),
+    {
+      mobile: true,
+      label: 'Safari on iPhone',
+    },
+  );
 });
 
 Deno.test('HTTP reports structured errors and Retry-After, forwards cancellation and keeps cookies same-origin', async () => {
@@ -684,6 +846,17 @@ function notice(seq: number): LogEntry {
     message: 'Test notice',
   };
 }
+
+Deno.test('log level and source filters intersect without changing order or the original tail', () => {
+  const first = notice(1);
+  const second: LogEntry = { ...notice(2), level: 'warn', source: 'config' };
+  const third: LogEntry = { ...notice(3), source: 'admin-auth' };
+  const log = [first, second, third];
+  assertEquals(filterLogs(log, { level: 'info', source: '' }), [first, third]);
+  assertEquals(filterLogs(log, { level: 'warn', source: 'config' }), [second]);
+  assertEquals(filterLogs(log, { level: 'warn', source: 'admin-auth' }), []);
+  assertEquals(filterLogs(log, { level: '', source: '' }), log);
+});
 
 Deno.test('log polling tails the cursor, detects gaps and discards an old-boot response', async () => {
   const { api, replies, reply, last } = mockApi();

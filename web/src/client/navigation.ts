@@ -1,0 +1,13 @@
+export const adminPages = [
+  'overview',
+  'users',
+  'rooms',
+  'reports',
+  'federation',
+  'facade',
+  'logs',
+  'settings',
+] as const;
+
+export type AdminPage = typeof adminPages[number];
+export type AdminRoute = { page: AdminPage; section?: string };

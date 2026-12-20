@@ -9,10 +9,17 @@ const foregroundsByBackground = {
     '--bg-action',
     '--bg-danger',
   ],
-  '--bg-rail': ['--fg-primary', '--fg-secondary', '--fg-applied'],
+  '--bg-rail': [
+    '--fg-primary',
+    '--fg-secondary',
+    '--fg-applied',
+    '--fg-selected',
+  ],
+  '--bg-selected': ['--fg-selected'],
   '--bg-action': ['--fg-action'],
   '--bg-night': ['--fg-night', '--fg-live'],
-  '--bg-warning': ['--fg-warning'],
+  '--bg-warning': ['--fg-warning', '--fg-primary', '--bg-action'],
+  '--bg-warning-pill': ['--fg-warning'],
   '--bg-danger': ['--fg-danger'],
 };
 
