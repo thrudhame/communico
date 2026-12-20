@@ -122,6 +122,7 @@ export function createAdminConsole(
     explain,
   );
   const logs = createLogView(api, (view) => update({ logs: view }), explain);
+  let recoveredOverview = false;
   const events = createEventStream({
     open,
     onChanged(topics) {
@@ -134,6 +135,12 @@ export function createAdminConsole(
       if (state.sessions && !sessionMutation) void loadSessions();
     },
     onSessionEnded: auth.sessionEnded,
+    async checkSession() {
+      const session = await api.request('GET /session', {
+        signal: lifetime.signal,
+      });
+      return session.authenticated;
+    },
     onState(event) {
       const connection = event.status === 'live'
         ? 'Live'
@@ -141,8 +148,17 @@ export function createAdminConsole(
         ? 'Offline'
         : 'Reconnecting';
       update({ connection });
-      if (event.status === 'reconnecting') overview.invalidateStatus();
-      if (event.status === 'live') void logs.refresh();
+      if (event.status === 'reconnecting') {
+        recoveredOverview = true;
+        overview.invalidateStatus();
+      }
+      if (event.status === 'live') {
+        if (recoveredOverview) {
+          recoveredOverview = false;
+          overview.refresh();
+        }
+        void logs.refresh();
+      }
     },
   });
 

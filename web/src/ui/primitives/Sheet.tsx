@@ -48,7 +48,7 @@ export function Sheet(props: {
       class={['sheet', `sheet--${props.appearance ?? 'plain'}`]}
       aria-labelledby={heading}
       onCancel={cancel}
-      onClick={onBackdrop}
+      onMouseDown={onBackdrop}
     >
       <header class='sheet__title'>
         <h2 id={heading} tabindex={-1} autofocus>{props.title}</h2>
