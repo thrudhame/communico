@@ -7,16 +7,32 @@ import {
 export function parseAdminHash(hash: string): AdminRoute {
   const [path, search] = hash.replace(/^#\//, '').split('?', 2);
   const page = adminPages.find((page) => page === path) ?? 'overview';
-  const section = page === 'settings' &&
-    new URLSearchParams(search).get('section');
-  return section ? { page, section } : { page };
+  if (page !== 'settings') return { page };
+  const params = new URLSearchParams(search);
+  const section = params.get('section');
+  return {
+    page,
+    ...(section && { section }),
+    ...(params.get('filter') === 'pending' && { filter: 'pending' }),
+  };
 }
 
-export function routeHref(page: AdminPage, section?: string): string {
-  const query = page === 'settings' && section
-    ? `?${new URLSearchParams({ section })}`
-    : '';
+export function routeHref(
+  page: AdminPage,
+  section?: string,
+  filter?: AdminRoute['filter'],
+): string {
+  const params = new URLSearchParams();
+  if (page === 'settings') {
+    if (section) params.set('section', section);
+    if (filter) params.set('filter', filter);
+  }
+  const query = params.size ? `?${params}` : '';
   return `#/${page}${query}`;
+}
+
+export function navigateAdmin(route: AdminRoute) {
+  globalThis.location.hash = routeHref(route.page, route.section, route.filter);
 }
 
 export function watchAdminHash(

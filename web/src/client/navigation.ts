@@ -10,4 +10,8 @@ export const adminPages = [
 ] as const;
 
 export type AdminPage = typeof adminPages[number];
-export type AdminRoute = { page: AdminPage; section?: string };
+export type AdminRoute = {
+  page: AdminPage;
+  section?: string;
+  filter?: 'pending';
+};

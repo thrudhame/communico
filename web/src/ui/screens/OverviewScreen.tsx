@@ -105,7 +105,7 @@ export function OverviewScreen(props: {
           <StatusBanner>
             Restart required to apply saved changes:{' '}
             <code>{props.state.config?.pendingRestart.join(', ')}</code>.{' '}
-            <a href={routeHref('settings')}>Settings</a>
+            <a href={routeHref('settings', undefined, 'pending')}>Settings</a>
           </StatusBanner>
         </Show>
         <Show when={props.state.error}>
