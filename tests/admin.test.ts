@@ -1,5 +1,6 @@
 import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
 import { assert, assertEquals, assertRejects } from '@std/assert';
+import metadata from '#root/deno.json' with { type: 'json' };
 import { startAdmin } from '#root/api/admin/index.ts';
 import { startHttp } from '#tests/http-app.ts';
 import { adminSocket, loadConfig } from '#engine/config.ts';
@@ -65,7 +66,7 @@ Deno.test('admin status, private socket, stale/live ownership and public isolati
       const result = await call(path);
       assert(result.ok);
       assertEquals(result.result.server, http.app.tenant.serverName);
-      assertEquals(result.result.version, '0.1.0-dev');
+      assertEquals(result.result.version, metadata.version);
       assert(result.result.uptime >= 0);
     });
     await t.step('mode 0600 and umask restored', async () => {
