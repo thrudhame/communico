@@ -1,0 +1,20 @@
+[Unit]
+Description=Communico Matrix homeserver
+After=network.target
+
+[Service]
+User=communico
+Group=communico
+StateDirectory=communico
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/communico
+ExecStart=/usr/local/bin/communico serve
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

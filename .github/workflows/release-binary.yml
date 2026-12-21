@@ -1,0 +1,88 @@
+name: Standalone Linux binaries
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and smoke test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      RUSTUP_TOOLCHAIN: '1.99.1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: '2.9.7'
+      - name: Check release version
+        if: github.ref_type == 'tag'
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$GITHUB_REF_NAME" = "v$(jq -r .version deno.json)"
+      - name: Build native library and Admin UI
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          deno task native
+          deno task build:web
+      - name: Compile and verify the binary
+        run: |
+          export TMPDIR="$RUNNER_TEMP/communico-tmp"
+          export TURSO_TMPDIR="$TMPDIR"
+          mkdir -p "$TMPDIR"
+          arch="${{ matrix.arch }}"
+          sh tools/build-binary.sh
+          sh tools/smoke-binary.sh "dist/communico-linux-$arch" "$RUNNER_TEMP/communico-smoke"
+          cd dist
+          sha256sum -c "communico-linux-$arch.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.ref_type == 'tag'
+        with:
+          name: communico-linux-${{ matrix.arch }}
+          path: |
+            dist/communico-linux-${{ matrix.arch }}
+            dist/communico-linux-${{ matrix.arch }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Attach binaries to GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: communico-linux-*
+          merge-multiple: true
+      - name: Publish verified binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat communico-linux-x86_64.sha256 communico-linux-arm64.sha256 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          if ! gh release view --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > /dev/null; then
+            gh release create --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" \
+              --verify-tag --generate-notes
+          fi
+          gh release upload --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" \
+            communico-linux-x86_64 communico-linux-arm64 SHA256SUMS
