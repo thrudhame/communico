@@ -71,8 +71,10 @@ export async function openBrowser(initialScript?: string) {
     stdout: 'piped',
     stderr: 'piped',
   }).spawn();
-  void child.stdout.pipeTo(new WritableStream()).catch(() => {});
-  void child.stderr.pipeTo(new WritableStream()).catch(() => {});
+  const drains = Promise.allSettled([
+    child.stdout.pipeTo(new WritableStream()),
+    child.stderr.pipeTo(new WritableStream()),
+  ]);
   const renders: string[] = [];
   let socket: WebSocket | undefined;
   let id = 0;
@@ -202,6 +204,7 @@ export async function openBrowser(initialScript?: string) {
         child.kill('SIGKILL');
         await status;
       }
+      await drains;
       await Deno.remove(profile, { recursive: true });
     }
   }

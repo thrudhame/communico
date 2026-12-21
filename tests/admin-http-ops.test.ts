@@ -429,7 +429,7 @@ Deno.test('admin HTTP operator routes reuse durable rooms, reports, federation a
           400,
         );
         assertEquals(pairHostPath.code, 'invalid_body');
-        assert(String(pairHostPath.message ?? '').includes('path'));
+        assertEquals(pairHostPath.message, 'Unknown field in JSON body');
         assertEquals(topics, []);
       },
     );

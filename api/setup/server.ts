@@ -206,8 +206,17 @@ export async function runSetupMode(
   function stopSetupOnSignal() {
     if (shuttingDown) return;
     shuttingDown = true;
-    void Promise.allSettled([listener.shutdown(), disposeFacade()]).finally(
-      () => Deno.exit(0),
+    void Promise.allSettled([listener.shutdown(), disposeFacade()]).then(
+      (results) => {
+        let failed = false;
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            failed = true;
+            console.error('setup shutdown cleanup failed:', result.reason);
+          }
+        }
+        Deno.exit(failed ? 1 : 0);
+      },
     );
   }
   Deno.addSignalListener('SIGINT', stopSetupOnSignal);
