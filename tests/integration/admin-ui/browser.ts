@@ -1,4 +1,5 @@
 import { assert } from '@std/assert';
+import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
 import { bounded, pause } from '#tests/helpers/server-process.ts';
 
 export async function waitFor<T>(
@@ -53,7 +54,7 @@ export async function openBrowser(initialScript?: string) {
     dir: root,
     prefix: 'admin-chromium-',
   });
-  const child = new Deno.Command('/usr/bin/chromium', {
+  const child = new DiagnosticCommand('/usr/bin/chromium', {
     args: [
       '--headless',
       '--no-sandbox',

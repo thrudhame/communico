@@ -409,7 +409,7 @@ Deno.test('admin HTTP operator routes reuse durable rooms, reports, federation a
           const path of [
             '/backup',
             '/federation-cert/write',
-            '/facade/pair',
+            '/facade/begin',
             '/facade/initialize',
             '/facade/accept',
             '/facade/replace',
@@ -422,6 +422,11 @@ Deno.test('admin HTTP operator routes reuse durable rooms, reports, federation a
             'not_found',
           );
         }
+        assertEquals(
+          (await call('/facade/pair', 'POST', { path: '/host-only' }, 400))
+            .code,
+          'invalid_body',
+        );
         assertEquals(topics, []);
       },
     );
