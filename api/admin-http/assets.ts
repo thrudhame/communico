@@ -1,4 +1,9 @@
 import { extname, join } from '@std/path';
+import {
+  bundledPath,
+  isCompiledBinary,
+  resolveAdminDistPath,
+} from '#engine/runtime-paths.ts';
 import { adminHeaders } from './errors.ts';
 
 const assetPrefix = '/_ui/assets/';
@@ -51,9 +56,12 @@ function manifestPaths(manifest: Record<string, ManifestEntry>): Set<string> {
   return paths;
 }
 
-async function readBundleFile(root: string, path: string) {
+async function readBundleFile(root: string, path: string, embedded: boolean) {
   const file = join(root, path);
-  if (await Deno.realPath(file) !== file || !(await Deno.stat(file)).isFile) {
+  if (
+    !safeAssetPath(path) || !(await Deno.lstat(file)).isFile ||
+    (!embedded && await Deno.realPath(file) !== file)
+  ) {
     throw new Error(`Admin UI bundle entry must be a regular file: ${path}`);
   }
   return await Deno.readFile(file);
@@ -92,26 +100,29 @@ function serveIndex(
 
 /** Snapshot the built bundle at listener startup. Request paths never reach the filesystem. */
 export async function loadAdminAssets(
-  dist = 'web/dist',
+  dist = resolveAdminDistPath(Deno.cwd()),
 ): Promise<AdminAssets | null> {
+  const embedded = isCompiledBinary() && dist === bundledPath('web/dist');
   let root: string, manifest: Uint8Array, index: Uint8Array<ArrayBuffer>;
   try {
-    root = await Deno.realPath(dist);
-    manifest = await readBundleFile(root, 'manifest.json');
-    index = await readBundleFile(root, 'index.html');
+    root = embedded ? dist : await Deno.realPath(dist);
+    manifest = await readBundleFile(root, 'manifest.json', embedded);
+    index = await readBundleFile(root, 'index.html', embedded);
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return null;
     throw error;
   }
   const paths = manifestPaths(JSON.parse(new TextDecoder().decode(manifest)));
-  const favicon = await readBundleFile(root, 'favicon.ico').catch((error) => {
-    if (error instanceof Deno.errors.NotFound) return null;
-    throw error;
-  });
+  const favicon = await readBundleFile(root, 'favicon.ico', embedded).catch(
+    (error) => {
+      if (error instanceof Deno.errors.NotFound) return null;
+      throw error;
+    },
+  );
   if (favicon) paths.add('favicon.ico');
   const assets = new Map<string, Asset>();
   for (const path of paths) {
-    const bytes = await readBundleFile(root, path);
+    const bytes = await readBundleFile(root, path, embedded);
     const digest = await crypto.subtle.digest('SHA-256', bytes);
     assets.set(`/${path}`, {
       bytes,

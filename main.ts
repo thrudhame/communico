@@ -13,6 +13,7 @@ import {
   listPending,
 } from '#engine/federation/peers.ts';
 import { pathfinder } from '@pathfinder/pathfinder';
+import { resolveMatrixRoutesPath } from '#engine/runtime-paths.ts';
 import { mediaRoot } from '#engine/media.ts';
 import { startAdmin } from '#root/api/admin/index.ts';
 import { startAdminHttp } from '#root/api/admin-http/listener.ts';
@@ -145,7 +146,7 @@ if (config().server.role === 'facade') {
   await Deno.mkdir(mediaRoot(), { recursive: true });
   const app = setupApp ?? await openApp();
   const matrix = await pathfinder({
-    roots: ['api/endpoints/matrix/'],
+    roots: [resolveMatrixRoutesPath(Deno.cwd())],
     app: { sessionIngress: app },
   });
   let links: Awaited<ReturnType<typeof startHomeLinks>>;

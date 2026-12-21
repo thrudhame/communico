@@ -5,9 +5,6 @@ server-server APIs, and a private local admin API.
 
 See [HOW-IT-WORKS.md](HOW-IT-WORKS.md) for the current architecture.
 
-The running server owns its Turso store. Start it with `deno task start` after
-building the native library in the project test environment.
-
 The former Doltgres implementation is preserved on `doltgres` at
 `2d3944abaed7571fd8fe24a532860bd134a46d15`. Current integration tests live on
 this branch under `tests/`.
@@ -18,6 +15,61 @@ Parking does not change the browser's first-class homeserver expectation or
 choose its storage engine. E2EE server APIs cover device and one-time/fallback
 keys, durable to-device delivery, device lists, federation, cross-signing and
 encrypted key backup. Clients own encryption, private keys and decryption.
+
+## Quick Start: Linux binary in an LXC or on a systemd host
+
+Use a glibc-based Linux system such as Debian 13 or Ubuntu 24.04. The release
+binary includes the Setup Wizard, Admin UI, Matrix routes and native Turso
+library. Deno, Node and Rust are only needed to build it.
+
+Inside the LXC or on the installation host, run these commands as root.
+Set `tag` to a version with Linux binaries on the
+[Releases page](https://github.com/thrudhame/communico/releases).
+
+```sh
+tag=vX.Y.Z
+case "$(uname -m)" in
+  x86_64) arch=x86_64 ;;
+  aarch64) arch=arm64 ;;
+  *) echo 'Supported architectures: x86_64 and arm64' >&2; exit 1 ;;
+esac
+binary=communico-linux-$arch
+release=https://github.com/thrudhame/communico/releases/download/$tag
+curl -fLO "$release/$binary" &&
+  curl -fLO "$release/SHA256SUMS" &&
+  awk -v binary="$binary" '$2 == binary' SHA256SUMS | sha256sum -c - &&
+  install -m 0755 "$binary" /usr/local/bin/communico &&
+  communico --version
+```
+
+Install the service and start Communico:
+
+```sh
+(getent passwd communico >/dev/null ||
+  useradd --system --user-group --home-dir /var/lib/communico \
+    --shell /usr/sbin/nologin communico) &&
+  curl -fLo communico.service \
+    "https://raw.githubusercontent.com/thrudhame/communico/$tag/deploy/systemd/communico.service" &&
+  install -m 0644 communico.service /etc/systemd/system/communico.service &&
+  systemctl daemon-reload &&
+  systemctl enable --now communico &&
+  journalctl -u communico -f
+```
+
+On a trusted network, open `http://<server-ip>/` and follow the Setup Wizard.
+The service runs as the `communico` user and can bind port 80. First setup
+writes `/var/lib/communico/config/communico.toml`; the store and media use
+that same working directory by default. After setup, the Matrix listener
+uses port 8008 and the Admin UI uses the address and port chosen in the wizard.
+
+For an interactive launch without systemd, run `communico` as an unprivileged
+user from a dedicated writable directory. Set `COMMUNICO_SETUP_PORT=8000` to
+choose an explicit non-privileged setup port. Run `communico --help` for the
+operator commands. Run them as the server user, from the same working directory
+and with the same configuration overrides as the running server.
+
+For source development, run `deno task native` and `deno task build:web`
+before `deno task start` in the project test environment.
 
 ## Client data and sync
 

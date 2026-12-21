@@ -49,7 +49,9 @@ export function verifyBackupMediaInventory(
 }
 
 export async function auditSnapshot(
-  config: Pick<StoreConfig, 'library' | 'checkpointlogbytes'>,
+  config:
+    & Pick<StoreConfig, 'library' | 'checkpointlogbytes'>
+    & Partial<Pick<StoreConfig, 'dir'>>,
   root: string,
   files: readonly SnapshotFile[],
   serverName: string,

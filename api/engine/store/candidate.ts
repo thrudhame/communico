@@ -1,6 +1,7 @@
 // Private restore candidate access. Unlike openStore, this lifecycle neither
 // discovers/creates databases nor executes startup hooks, projection or workers.
 import { dirname, join, resolve } from '@std/path';
+import { resolveNativeLibrary } from '#engine/runtime-paths.ts';
 import { checkBuildInfo } from './build.ts';
 import { EMPTY_SCHEMA, ensureSchema, integrityCheck } from './create.ts';
 import { type Conn, Db } from './db.ts';
@@ -17,7 +18,9 @@ export type CandidateStore = Omit<CapturedStore, 'files'> & {
 };
 
 export async function withCandidateStore<T>(
-  config: Pick<StoreConfig, 'library' | 'checkpointlogbytes'>,
+  config:
+    & Pick<StoreConfig, 'library' | 'checkpointlogbytes'>
+    & Partial<Pick<StoreConfig, 'dir'>>,
   root: string,
   files: readonly SnapshotFile[],
   schemas: StoreSchemas,
@@ -27,7 +30,9 @@ export async function withCandidateStore<T>(
   if (!(await Deno.lstat(root)).isDirectory) {
     throw new Error('restore candidate root missing');
   }
-  const ffi = new Turso(config.library);
+  const ffi = new Turso(
+    await resolveNativeLibrary(config.library, config.dir ?? root),
+  );
   const candidates: CandidateFile[] = [];
   const queues = new Map<CandidateFile, Promise<unknown>>();
   let active = true;

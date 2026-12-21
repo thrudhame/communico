@@ -4,6 +4,7 @@
 // database kind takes a schema provider (R14); the server file always
 // carries the store's watermark tables under the provider's own tables.
 import { dirname, join } from '@std/path';
+import { resolveNativeLibrary } from '#engine/runtime-paths.ts';
 import { publish, removeOwned } from '#engine/store/files.ts';
 import {
   assertNoPromotion,
@@ -488,7 +489,9 @@ export async function openStore(
     beforeStartup?(store: Store): Promise<unknown>;
   } = {},
 ): Promise<Store> {
-  const ffi = new Turso(config.library, options.capacityOwner?.startupPermit);
+  config = { ...config, dir: await canonicalRoot(config.dir) };
+  const library = await resolveNativeLibrary(config.library, config.dir);
+  const ffi = new Turso(library, options.capacityOwner?.startupPermit);
   let serverDb: Db | undefined;
   let pool: Pool | undefined;
   let ownership: number | undefined;
@@ -497,7 +500,6 @@ export async function openStore(
   const admission = new Admission();
   try {
     checkBuildInfo(await ffi.buildInfo());
-    config = { ...config, dir: await canonicalRoot(config.dir) };
     await Deno.mkdir(dirname(config.dir), { recursive: true, mode: 0o700 });
     ownership = await ffi.lockStore(
       await ownershipPath(config.dir),

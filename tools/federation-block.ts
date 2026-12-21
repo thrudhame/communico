@@ -15,9 +15,9 @@ function usage(): never {
   Deno.exit(2);
 }
 
-if (import.meta.main) {
-  await runCli(async () => {
-    const [cmd, ...rest] = cliArgs();
+export function command(args: string[]): Promise<void> {
+  return runCli(async () => {
+    const [cmd, ...rest] = args;
     if (cmd === 'add') {
       const pattern = rest[0];
       if (pattern === undefined) usage();
@@ -46,3 +46,5 @@ if (import.meta.main) {
     } else usage();
   });
 }
+
+if (import.meta.main) await command(cliArgs());

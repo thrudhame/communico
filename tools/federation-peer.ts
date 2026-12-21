@@ -64,9 +64,9 @@ function renderPeer(p: PeerRow): string {
   return `${p.name}  ${addr}  trust=${p.trust}${pin}  added_by=${p.added_by}${note}`;
 }
 
-if (import.meta.main) {
-  await runCli(async () => {
-    const [cmd, ...rest] = cliArgs();
+export function command(args: string[]): Promise<void> {
+  return runCli(async () => {
+    const [cmd, ...rest] = args;
     const flags: Record<string, string> = {}, positionals: string[] = [];
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i];
@@ -130,3 +130,5 @@ if (import.meta.main) {
     } else usage();
   });
 }
+
+if (import.meta.main) await command(cliArgs());

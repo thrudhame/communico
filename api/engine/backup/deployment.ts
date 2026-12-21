@@ -10,6 +10,10 @@ import {
   SCHEMA,
 } from '#engine/config.ts';
 import type { Manifest } from './manifest.ts';
+import {
+  defaultNativeLibrary,
+  isCompiledBinary,
+} from '#engine/runtime-paths.ts';
 
 function readNode(root: unknown, path: string[]): unknown {
   let value = root;
@@ -64,10 +68,13 @@ export async function restoreDeployment(
   }
   writeNode(config, ['server', 'name'], manifest.serverName);
   writeNode(config, ['store', 'dir'], finalRoot);
+  const library = settings.config.store.library;
   writeNode(
     config,
     ['store', 'library'],
-    resolve(settings.config.store.library),
+    isCompiledBinary() && library === defaultNativeLibrary
+      ? library
+      : resolve(library),
   );
   writeNode(config, ['media', 'root'], finalMedia);
   writeNode(

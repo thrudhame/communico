@@ -16,6 +16,8 @@ complement/.test-status
 # Native engine output/cache and operator database files
 /.native/
 /.native-cache/
+/.communico-native/
+/dist/
 /.store/
 /web/dist/
 /web/node_modules/

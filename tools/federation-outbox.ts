@@ -25,9 +25,9 @@ function relative(ms: number | null, now: number, expiry = false): string {
   return ms > now ? `in ${magnitude}` : `${magnitude} ago`;
 }
 
-if (import.meta.main) {
-  await runCli(async () => {
-    const [cmd, arg] = cliArgs();
+export function command(args: string[]): Promise<void> {
+  return runCli(async () => {
+    const [cmd, arg] = args;
     if (cmd === 'list') {
       const { rows, statuses } = await adminRequest<Review>(
         'federation-outbox/list',
@@ -81,3 +81,5 @@ if (import.meta.main) {
     } else usage();
   });
 }
+
+if (import.meta.main) await command(cliArgs());
