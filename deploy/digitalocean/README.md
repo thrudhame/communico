@@ -10,9 +10,10 @@ The first-run wizard uses plain HTTP and is open to anyone who can reach it.
 Before creating a Droplet, set up a [DigitalOcean Cloud Firewall](https://docs.digitalocean.com/products/networking/firewalls/how-to/create/)
 for the `communico-facade-setup` tag. Allow inbound TCP 80 only from your
 trusted setup machine's public IP, TCP 8443 from Home, and TCP 22 from your
-administration IP if you use SSH. Allow outbound DNS and HTTPS so cloud-init
-can fetch packages and the release. Use a trusted network for the browser and
-keep both pairing codes private.
+administration IP if you use SSH. Allow outbound DNS, HTTP (TCP 80 for Ubuntu
+APT mirrors), and HTTPS (TCP 443) so cloud-init can fetch packages and the
+release. Use a trusted network for the browser and keep both pairing codes
+private.
 
 ## Option 1: Paste User Data in the DigitalOcean Control Panel
 
