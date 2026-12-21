@@ -47,7 +47,7 @@ export function resolvePaths(
   };
 }
 
-function configLocation(cwd: string, env: Record<string, string>) {
+export function configLocation(cwd: string, env: Record<string, string>) {
   const required = Object.hasOwn(env, 'COMMUNICO_CONFIG');
   const targetPath = required
     ? resolve(cwd, env.COMMUNICO_CONFIG)
@@ -240,6 +240,12 @@ function readToml(
       detail: path,
     };
   }
+  return parseToml(text);
+}
+
+function parseToml(text: string):
+  | { ok: true; value: Record<string, unknown>; text: string }
+  | { ok: false; kind: 'parse'; detail: string } {
   try {
     const value = parse(text);
     if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -267,11 +273,33 @@ export function readConfigOverlay(path: string | null): {
   throw new ConfigError([`config: ${path}: ${message}`]);
 }
 
-export function loadConfig(opts: {
+type ConfigInput = {
   defaultsPath: string;
   configPath: string | null;
   env: Record<string, string>;
-}) {
+};
+
+export function loadConfig(opts: ConfigInput) {
+  return loadConfigInput(opts, () => readConfigOverlay(opts.configPath));
+}
+
+export function validateConfigText(
+  opts: ConfigInput & { configPath: string },
+  text: string,
+) {
+  return loadConfigInput(opts, () => {
+    const parsed = parseToml(text);
+    if (parsed.ok) return { overlay: parsed.value, text };
+    throw new ConfigError([
+      `config: ${opts.configPath}: parse error: ${parsed.detail}`,
+    ]);
+  });
+}
+
+function loadConfigInput(
+  opts: ConfigInput,
+  readOverlay: () => ReturnType<typeof readConfigOverlay>,
+) {
   const problems: string[] = [];
   const { env } = opts;
 
@@ -291,7 +319,7 @@ export function loadConfig(opts: {
 
   let input: ReturnType<typeof readConfigOverlay> = { overlay: {}, text: null };
   try {
-    input = readConfigOverlay(opts.configPath);
+    input = readOverlay();
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
     problems.push(...error.problems);
@@ -307,7 +335,7 @@ export function loadConfig(opts: {
 
   for (const key of Object.keys(env)) {
     if (!key.startsWith('COMMUNICO_')) continue;
-    if (key === 'COMMUNICO_CONFIG') continue;
+    if (processOptions.has(key)) continue;
     const rest = key.slice('COMMUNICO_'.length);
     const parts = rest.toLowerCase().split('_');
     if (
@@ -645,6 +673,15 @@ export type LoadedConfig = {
   configPath: string | null;
 };
 
+// Process controls, rather than leaves in the runtime configuration.
+const processOptions = new Set([
+  'COMMUNICO_CONFIG',
+  'COMMUNICO_SETUP',
+  'COMMUNICO_SETUP_BIND',
+  'COMMUNICO_SETUP_PORT',
+  'COMMUNICO_SETUP_ROLE',
+]);
+
 let _loaded: LoadedConfig | undefined;
 let _base: Config | undefined;
 let _bootInput:
@@ -673,6 +710,12 @@ export function config(): Config {
 }
 
 export function loadedConfig(): LoadedConfig {
+  return ensureLoaded();
+}
+
+/** Re-read boot inputs before handing a newly configured process to its runtime. */
+export function reloadBootConfig(): LoadedConfig {
+  _loaded = undefined;
   return ensureLoaded();
 }
 

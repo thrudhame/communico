@@ -33,6 +33,7 @@ import {
   text,
 } from '#root/api/admin/protocol.ts';
 import { roomOperations } from '#root/api/admin/rooms.ts';
+import { homePairingOperation } from '#root/api/setup/pair-home.ts';
 import { AdminHttpError } from './errors.ts';
 import {
   adminBodyBoolean,
@@ -182,6 +183,9 @@ export function operatorRoutes(app: App, deps: OperatorDependencies) {
       'federation',
     ),
     'GET /facade/status': read(facade['/v1/facade/status'], 'facade'),
+    'POST /facade/pair': write(homePairingOperation(app), 'facade', [
+      'facadeCode',
+    ], { status: 201 }),
     'GET /facade/replication': read(
       facade['/v1/facade/replication'],
       'replication',

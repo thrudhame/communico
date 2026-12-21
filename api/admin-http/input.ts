@@ -6,8 +6,9 @@ type Body = Record<string, unknown>;
 export async function readAdminBody(
   request: Request,
   allowed: readonly string[],
+  maxBytes = config().server.maxrequestbytes,
 ): Promise<Body> {
-  let remaining = config().server.maxrequestbytes;
+  let remaining = maxBytes;
   const length = request.headers.get('Content-Length');
   if (length && /^\d+$/.test(length) && Number(length) > remaining) {
     throw payloadTooLarge();

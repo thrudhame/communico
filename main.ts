@@ -1,7 +1,12 @@
 import { appPort, config, ConfigError, loadedConfig } from '#engine/config.ts';
 import { startConfigWatcher } from '#engine/config-watch.ts';
 import { subscribeConfigReload } from '#engine/config-reload.ts';
-import { closeApp, openApp, startFederationServices } from '#engine/app.ts';
+import {
+  type App,
+  closeApp,
+  openApp,
+  startFederationServices,
+} from '#engine/app.ts';
 import {
   listBlocks,
   listPeers,
@@ -14,6 +19,7 @@ import { startAdminHttp } from '#root/api/admin-http/listener.ts';
 import metadata from '#root/deno.json' with { type: 'json' };
 import { ServerLifetime } from '#root/api/server-lifetime.ts';
 import { startFacade } from '#root/api/facade.ts';
+import { needsInitialSetup, runSetupMode } from '#root/api/setup/index.ts';
 import { startHomeLinks } from '#engine/facade/home.ts';
 import { boundIngressReaders } from '#engine/backup/home-archive.ts';
 import {
@@ -63,7 +69,14 @@ globalThis.addEventListener('unhandledrejection', (event) => {
   fail(event.reason, 'unhandled rejection');
 });
 
+let setupApp: App | undefined;
 try {
+  const env = Deno.env.toObject();
+  const setup = needsInitialSetup(Deno.cwd(), env);
+  if (setup) {
+    const result = await runSetupMode(setup, lifetime, env);
+    if (result.role === 'home') setupApp = result.app;
+  }
   const loaded = loadedConfig();
   const absDefaults = Deno.realPathSync(loaded.defaultsPath);
   const absConfig = loaded.configPath === null
@@ -130,7 +143,7 @@ if (config().server.role === 'facade') {
   );
 } else {
   await Deno.mkdir(mediaRoot(), { recursive: true });
-  const app = await openApp();
+  const app = setupApp ?? await openApp();
   const matrix = await pathfinder({
     roots: ['api/endpoints/matrix/'],
     app: { sessionIngress: app },
