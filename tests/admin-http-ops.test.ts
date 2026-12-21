@@ -422,11 +422,14 @@ Deno.test('admin HTTP operator routes reuse durable rooms, reports, federation a
             'not_found',
           );
         }
-        assertEquals(
-          (await call('/facade/pair', 'POST', { path: '/host-only' }, 400))
-            .code,
-          'invalid_body',
+        const pairHostPath = await call(
+          '/facade/pair',
+          'POST',
+          { facadeCode: 'communico-facade-v1:x', path: '/host-only' },
+          400,
         );
+        assertEquals(pairHostPath.code, 'invalid_body');
+        assert(String(pairHostPath.message ?? '').includes('path'));
         assertEquals(topics, []);
       },
     );

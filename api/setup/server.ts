@@ -200,11 +200,13 @@ export async function runSetupMode(
       port === 80 ? '' : `:${port}`
     } to configure Communico`,
   );
+  let disposing: Promise<void> | undefined;
+  const disposeFacade = () => disposing ??= facade.dispose();
   let shuttingDown = false;
   function stopSetupOnSignal() {
     if (shuttingDown) return;
     shuttingDown = true;
-    void Promise.allSettled([listener.shutdown(), facade.dispose()]).finally(
+    void Promise.allSettled([listener.shutdown(), disposeFacade()]).finally(
       () => Deno.exit(0),
     );
   }
@@ -224,6 +226,6 @@ export async function runSetupMode(
     // The successful response has already been sent, including Set-Cookie.
     // Tear down the temporary listener before main binds the live ports.
     await listener.shutdown();
-    await facade.dispose();
+    await disposeFacade();
   }
 }

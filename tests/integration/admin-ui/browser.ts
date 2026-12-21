@@ -68,9 +68,11 @@ export async function openBrowser(initialScript?: string) {
       `--user-data-dir=${profile}`,
       'about:blank',
     ],
-    stdout: 'null',
-    stderr: 'null',
+    stdout: 'piped',
+    stderr: 'piped',
   }).spawn();
+  void child.stdout.pipeTo(new WritableStream()).catch(() => {});
+  void child.stderr.pipeTo(new WritableStream()).catch(() => {});
   const renders: string[] = [];
   let socket: WebSocket | undefined;
   let id = 0;
