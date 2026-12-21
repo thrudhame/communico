@@ -30,10 +30,15 @@ export function writeInitialConfig(
   defaultsPath: string,
   overlay: Record<string, unknown>,
   env: Record<string, string>,
-  validate?: (loaded: ReturnType<typeof validateConfigText>) => void,
 ) {
   const loaded = validateInitialConfig(targetPath, defaultsPath, overlay, env);
-  validate?.(loaded);
+  publishInitialConfig(targetPath, loaded.text);
+}
+
+export function publishInitialConfig(
+  targetPath: string,
+  validatedText: string,
+) {
   const dir = dirname(targetPath);
   Deno.mkdirSync(dir, { recursive: true });
   const staged = Deno.makeTempFileSync({
@@ -42,11 +47,10 @@ export function writeInitialConfig(
     suffix: '.toml',
   });
   try {
-    Deno.writeTextFileSync(staged, loaded.text);
+    Deno.writeTextFileSync(staged, validatedText);
     Deno.chmodSync(staged, 0o640);
     using file = Deno.openSync(staged, { read: true });
     file.syncSync();
-    const { dev, ino } = file.statSync();
     try {
       // A hard link publishes the already synced file atomically, with the
       // no-replace guarantee that a stat followed by rename cannot provide.
@@ -59,14 +63,6 @@ export function writeInitialConfig(
         'Setup configuration already exists',
       );
     }
-    return function rollback() {
-      try {
-        const info = Deno.lstatSync(targetPath);
-        if (info.dev === dev && info.ino === ino) Deno.removeSync(targetPath);
-      } catch (error) {
-        if (!(error instanceof Deno.errors.NotFound)) throw error;
-      }
-    };
   } finally {
     Deno.removeSync(staged);
   }

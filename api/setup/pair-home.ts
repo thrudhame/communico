@@ -105,7 +105,6 @@ async function createHomePairing(
 
   const storeDir = config().store.dir;
   const tlsDir = join(resolve(storeDir), 'facade-tls');
-  const peerPath = join(tlsDir, `peer-${node}.crt`);
   const useConfiguredKey = Boolean(settings.linkcert && settings.linkkey);
   if (Boolean(settings.linkcert) !== Boolean(settings.linkkey)) {
     throw new AdminHttpError(
@@ -122,7 +121,6 @@ async function createHomePairing(
   ).toString();
   const changes: Record<string, unknown> = {
     'facade.nodes': nodes,
-    'facade.linkcacerts': [...new Set([...settings.linkcacerts, peerPath])],
     ...(generated && {
       'facade.linkcert': generated.certPath,
       'facade.linkkey': generated.keyPath,
@@ -138,7 +136,11 @@ async function createHomePairing(
     defaultsPath,
     overlayChanges(
       overlay,
-      { ...changes, 'facade.pairfile': settings.pairfile },
+      {
+        ...changes,
+        'facade.linkcacerts': settings.linkcacerts,
+        'facade.pairfile': settings.pairfile,
+      },
       env,
     ),
     env,
@@ -158,51 +160,50 @@ async function createHomePairing(
     required: [...LINK_CAPABILITIES],
   });
   const pairfile = wizardPairingPath(storeDir, bundle.id);
+  const peerPath = join(tlsDir, `peer-${node}-${bundle.id}.crt`);
   let copiedBundle = false;
   let copiedCert = false;
+  let restartRequired: boolean;
   try {
     await Deno.mkdir(tlsDir, { recursive: true, mode: 0o700 });
-    copiedCert = await savePeerCert(peerPath, facadeCertPem);
+    await Deno.writeTextFile(peerPath, facadeCertPem, {
+      createNew: true,
+      mode: 0o644,
+    });
+    copiedCert = true;
     await writeProtectedFile(pairfile, canonicalJson(bundle));
     copiedBundle = true;
     const result = patchOverlayConfig({
       expectedRevision: revision,
-      changes: { ...changes, 'facade.pairfile': pairfile },
+      changes: {
+        ...changes,
+        'facade.linkcacerts': [...new Set([...settings.linkcacerts, peerPath])],
+        'facade.pairfile': pairfile,
+      },
       actorUserId,
     });
-    return {
-      ok: true,
-      id: bundle.id,
-      node,
-      homeCode: encodeHomeEnrollmentCode({ bundle, homeCertPem }),
-      restartRequired: result.pendingRestart.some((key) =>
-        key.startsWith('facade.')
-      ),
-    };
+    restartRequired = result.pendingRestart.some((key) =>
+      key.startsWith('facade.')
+    );
   } catch (error) {
-    // An inline reload can fail after publication. Keep the saved enrollment
-    // intact so the same disk image can still start and be inspected.
-    if (error instanceof AdminHttpError && error.details?.committed === true) {
+    if (
+      !(error instanceof AdminHttpError && error.code === 'reload_failed' &&
+        error.details?.committed === true)
+    ) {
+      await pairings.revoke(bundle.id);
+      if (copiedBundle) await Deno.remove(pairfile);
+      if (copiedCert) await Deno.remove(peerPath);
       throw error;
     }
-    await pairings.revoke(bundle.id);
-    if (copiedBundle) await Deno.remove(pairfile);
-    if (copiedCert) await Deno.remove(peerPath);
-    throw error;
+    // The saved config and credentials can boot even if inline reload failed.
+    // Return the code so the operator can still enroll the facade.
+    restartRequired = true;
   }
-}
-
-async function savePeerCert(path: string, cert: string): Promise<boolean> {
-  try {
-    await Deno.writeTextFile(path, cert, { createNew: true, mode: 0o644 });
-    return true;
-  } catch (error) {
-    if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
-    if (await Deno.readTextFile(path) === cert) return false;
-    throw new AdminHttpError(
-      409,
-      'link_certificate_exists',
-      'A different certificate is already saved for this node ID',
-    );
-  }
+  return {
+    ok: true,
+    id: bundle.id,
+    node,
+    homeCode: encodeHomeEnrollmentCode({ bundle, homeCertPem }),
+    restartRequired,
+  };
 }

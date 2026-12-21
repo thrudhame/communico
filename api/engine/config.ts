@@ -688,20 +688,47 @@ let _bootInput:
   & ReturnType<typeof configLocation>
   & Pick<ReturnType<typeof loadConfig>, 'overlay' | 'config' | 'sources'>;
 
+function installBootConfig(
+  { defaultsPath, configPath }: Pick<
+    LoadedConfig,
+    'defaultsPath' | 'configPath'
+  >,
+  location: ReturnType<typeof configLocation>,
+  { config, sources, overlay }: ReturnType<typeof loadConfig>,
+): LoadedConfig {
+  _bootInput = { ...location, config, sources, overlay };
+  _base = structuredClone(config);
+  _loaded = { config, sources, defaultsPath, configPath };
+  return _loaded;
+}
+
 function ensureLoaded(): LoadedConfig {
   if (_loaded) return _loaded;
   const env = Deno.env.toObject();
   const cwd = Deno.cwd();
   const { defaultsPath, configPath } = resolvePaths(cwd, env);
-  const { config, sources, overlay } = loadConfig({
-    defaultsPath,
-    configPath,
-    env,
-  });
-  _bootInput = { ...configLocation(cwd, env), config, sources, overlay };
-  _base = structuredClone(config);
-  _loaded = { config, sources, defaultsPath, configPath };
-  return _loaded;
+  return installBootConfig(
+    { defaultsPath, configPath },
+    configLocation(cwd, env),
+    loadConfig({ defaultsPath, configPath, env }),
+  );
+}
+
+/** Give the first app its validated config while the setup listener still owns boot. */
+export function stageInitialBootConfig(
+  opts: ConfigInput & { configPath: string },
+  validated: ReturnType<typeof loadConfig>,
+) {
+  const previous = { loaded: _loaded, base: _base, input: _bootInput };
+  installBootConfig(opts, {
+    targetPath: opts.configPath,
+    required: Object.hasOwn(opts.env, 'COMMUNICO_CONFIG'),
+  }, validated);
+  return function discardStagedConfig() {
+    _loaded = previous.loaded;
+    _base = previous.base;
+    _bootInput = previous.input;
+  };
 }
 
 /** Memoized accessor. Pure tests that only call loadConfig never hit this. */

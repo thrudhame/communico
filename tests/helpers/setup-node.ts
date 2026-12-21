@@ -1,5 +1,5 @@
 import { assert } from '@std/assert';
-import { join } from '@std/path';
+import { fromFileUrl, join } from '@std/path';
 import metadata from '#root/deno.json' with { type: 'json' };
 import { DiagnosticCommand } from './child-diagnostics.ts';
 import { bounded, pause } from './server-process.ts';
@@ -12,9 +12,23 @@ export function freeSetupPort() {
   return listener.addr.port;
 }
 
-export async function setupNode(role: 'home' | 'facade') {
+export async function setupNode(
+  role: 'home' | 'facade',
+  { withoutAssets = false, configFailure }: {
+    withoutAssets?: boolean;
+    configFailure?: 'publication' | 'reload';
+  } = {},
+) {
   const dir = await Deno.makeTempDir({ prefix: `${role}-` });
   const config = join(dir, 'communico.toml');
+  const repo = fromFileUrl(new URL('../../', import.meta.url));
+  if (withoutAssets) {
+    await Deno.mkdir(join(dir, 'defaults'));
+    await Deno.copyFile(
+      join(repo, 'defaults/communico.toml'),
+      join(dir, 'defaults/communico.toml'),
+    );
+  }
   const socket = join(dir, 'admin.sock');
   const env = {
     PATH: Deno.env.get('PATH') ?? '',
@@ -24,6 +38,7 @@ export async function setupNode(role: 'home' | 'facade') {
     DENO_DIR: Deno.env.get('DENO_DIR') ??
       join(Deno.env.get('HOME') ?? dir, '.cache/deno'),
     DENO_NO_PROMPT: '1',
+    ...(configFailure && { DENO_TEST_SETUP_FAILURE: configFailure }),
     NO_COLOR: '1',
     COMMUNICO_CONFIG: config,
     COMMUNICO_SETUP_PORT: '0',
@@ -39,8 +54,19 @@ export async function setupNode(role: 'home' | 'facade') {
   let active: ReturnType<typeof launch> | undefined;
 
   function launch() {
+    const args = metadata.tasks.start.split(' ').slice(1);
+    if (configFailure) {
+      args[args.length - 1] = 'tests/fixtures/setup-config-failure.ts';
+    }
     const child = new DiagnosticCommand(Deno.execPath(), {
-      args: metadata.tasks.start.split(' ').slice(1),
+      ...(withoutAssets && { cwd: dir }),
+      args: withoutAssets
+        ? [
+          ...args.slice(0, -1),
+          `--config=${join(repo, 'deno.json')}`,
+          join(repo, 'main.ts'),
+        ]
+        : args,
       clearEnv: true,
       env,
     }).spawn();

@@ -53,6 +53,9 @@ export function listenForSetup(
 type SetupResult = { role: 'home'; app: App } | { role: 'facade' };
 const SETUP = '/api/v1/setup/';
 
+const missingAssetsHint =
+  'Communico Setup UI is unavailable. From the source checkout, run deno task build:web and restart Communico, or create config/communico.toml (or your COMMUNICO_CONFIG path) to configure it manually.';
+
 function allowAdminHandoff(request: Request, response: Response) {
   const csp = response.headers.get('Content-Security-Policy');
   if (!csp) return;
@@ -77,7 +80,12 @@ export async function runSetupMode(
     configPath: null,
     env,
   });
-  const assets = Promise.resolve(await loadAdminAssets());
+  const bundle = await loadAdminAssets().catch((error: unknown) => {
+    console.warn('setup: unable to load Admin UI bundle:', error);
+    return null;
+  });
+  if (!bundle) console.warn(`setup: ${missingAssetsHint}`);
+  const assets = Promise.resolve(bundle);
   const initial = Promise.withResolvers<SetupResult>();
   const { freeBytes, suggestedGiB } = suggestMediaCacheBytes(
     inspectFreeDiskBytes(config.store.dir),
@@ -86,19 +94,37 @@ export async function runSetupMode(
   let busy = false;
   let finished = false;
   const signal = lifetime.controller.signal;
+  const target = setupListenTarget(env);
   const listener = listenForSetup(
-    setupListenTarget(env),
+    target,
     signal,
     async (request, info) => {
       let response: Response;
       try {
+        const url = new URL(request.url);
+        const method = request.method;
+        if (
+          !bundle && url.pathname === '/' &&
+          (method === 'GET' || method === 'HEAD')
+        ) {
+          const headers = new Headers({
+            'Content-Type': 'text/plain; charset=utf-8',
+          });
+          adminHeaders(headers);
+          return new Response(
+            method === 'HEAD' ? null : missingAssetsHint + '\n',
+            {
+              status: 503,
+              headers,
+            },
+          );
+        }
         const asset = dispatchAdminAssets(request, assets);
         if (asset) {
           const result = await asset;
           allowAdminHandoff(request, result);
           return result;
         }
-        const url = new URL(request.url);
         const route = `${request.method} ${url.pathname}`;
         if (route === `GET ${SETUP}status`) {
           response = Response.json({
@@ -135,7 +161,7 @@ export async function runSetupMode(
                 setup,
                 env,
                 config.server.maxrequestbytes,
-                listener.addr.port,
+                { hostname: target.hostname, port: listener.addr.port },
               );
               finished = true;
               const complete = () =>
@@ -163,7 +189,6 @@ export async function runSetupMode(
       return response;
     },
   );
-  const target = setupListenTarget(env);
   const host = target.hostname === '0.0.0.0' || target.hostname === '::'
     ? '<server-ip>'
     : target.hostname.includes(':')

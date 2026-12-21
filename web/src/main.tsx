@@ -1,15 +1,26 @@
 import { render } from '@solidjs/web';
-import { createEffect, createSignal, onCleanup, Show } from 'solid-js';
+import {
+  createEffect,
+  createSignal,
+  Match,
+  onCleanup,
+  Show,
+  Switch,
+} from 'solid-js';
 import {
   type ConsoleState,
   createAdminConsole,
 } from './client/admin-console.ts';
 import { createAdminApi } from './client/api.ts';
-import type { SetupDefaults } from './client/setup.ts';
+import { readSetupStatus } from './client/setup.ts';
 import { browserAdminFetch } from './platform/http.ts';
 import { watchAdminHash } from './platform/router.ts';
 import { openAdminSocket, watchBrowserOnline } from './platform/websocket.ts';
+import type { SetupStatus } from './protocol/types.ts';
+import { Button } from './ui/primitives/Button.tsx';
+import { StatusBanner } from './ui/primitives/StatusBanner.tsx';
 import { AppShell } from './ui/shell/AppShell.tsx';
+import { Brand } from './ui/shell/Brand.tsx';
 import { SignInScreen } from './ui/shell/SignInScreen.tsx';
 import { SetupFlow } from './ui/setup/SetupFlow.tsx';
 import './ui/tokens.css';
@@ -60,16 +71,62 @@ function App() {
   );
 }
 
-const root = document.getElementById('app');
-async function boot(root: HTMLElement) {
+function Bootstrap() {
   const api = createAdminApi(browserAdminFetch);
-  const status = await api.request('GET /setup/status', {
-    signal: AbortSignal.timeout(5000),
-  }).catch(() => null);
-  if (status?.setupRequired === true) {
-    const defaults: SetupDefaults = status;
-    render(() => <SetupFlow api={api} defaults={defaults} />, root);
-  } else render(App, root);
+  const [status, setStatus] = createSignal<SetupStatus>();
+  const [failed, setFailed] = createSignal(false);
+  const lifetime = new AbortController();
+  onCleanup(() => lifetime.abort());
+  const setup = () => {
+    const confirmed = status();
+    return confirmed?.setupRequired === true ? confirmed : undefined;
+  };
+
+  async function detectSetup() {
+    setFailed(false);
+    const signal = AbortSignal.any([
+      lifetime.signal,
+      AbortSignal.timeout(5000),
+    ]);
+    try {
+      const confirmed = await readSetupStatus(api, signal);
+      if (!lifetime.signal.aborted) setStatus(confirmed);
+    } catch {
+      if (!lifetime.signal.aborted) setFailed(true);
+    }
+  }
+  createEffect(() => true, () => void detectSetup());
+
+  return (
+    <Switch
+      fallback={
+        <main class='sign-in'>
+          <section class='sign-in__sheet' aria-label='Communico startup'>
+            <Brand />
+            <Show
+              when={failed()}
+              fallback={<p role='status'>Checking setup status...</p>}
+            >
+              <StatusBanner>
+                Could not check Communico's setup status.
+              </StatusBanner>
+              <Button variant='primary' onClick={detectSetup}>
+                Retry connection
+              </Button>
+            </Show>
+          </section>
+        </main>
+      }
+    >
+      <Match when={setup()}>
+        {(defaults) => <SetupFlow api={api} defaults={defaults()} />}
+      </Match>
+      <Match when={status()?.setupRequired === false}>
+        <App />
+      </Match>
+    </Switch>
+  );
 }
 
-if (root) void boot(root);
+const root = document.getElementById('app');
+if (root) render(Bootstrap, root);

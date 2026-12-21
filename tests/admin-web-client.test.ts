@@ -53,6 +53,7 @@ import {
   createSetupFlow,
   firstAdminBind,
   publicMatrixUrl,
+  readSetupStatus,
   type SetupState,
   setupStepLabel,
 } from '#root/web/src/client/setup.ts';
@@ -130,6 +131,46 @@ const setupDefaults = {
     tiersGiB: [1, 2, 5, 10, 25, 50],
   },
 };
+
+Deno.test('setup chooses an Admin UI bind in the browser host address family', () => {
+  assertEquals(firstAdminBind('http://[::1]:8000/'), '::1');
+  assertEquals(firstAdminBind('http://[0:0:0:0:0:0:0:1]/'), '::1');
+  assertEquals(firstAdminBind('http://[2001:db8::8]:8000/'), '::');
+  assertEquals(firstAdminBind('http://[fd00::15]/'), '::');
+  assertEquals(firstAdminBind('http://127.0.0.2/'), '127.0.0.1');
+  assertEquals(firstAdminBind('http://127.example/'), '0.0.0.0');
+});
+
+Deno.test('setup detection only selects live Admin for a confirmed false or legacy 404', async () => {
+  const { api, replies, reply } = mockApi();
+  const signal = new AbortController().signal;
+  replies.push(apiError('unavailable', 503));
+  await assertRejects(() => readSetupStatus(api, signal), AdminRequestError);
+  reply({});
+  await assertRejects(
+    () => readSetupStatus(api, signal),
+    Error,
+    'Invalid setup status',
+  );
+  const offline = createAdminApi(() =>
+    Promise.reject(new TypeError('Offline'))
+  );
+  await assertRejects(() => readSetupStatus(offline, signal), TypeError);
+  await assertRejects(
+    () =>
+      readSetupStatus(
+        api,
+        AbortSignal.abort(new DOMException('Timed out', 'TimeoutError')),
+      ),
+    DOMException,
+  );
+  reply(setupDefaults);
+  assertEquals(await readSetupStatus(api, signal), setupDefaults);
+  reply({ setupRequired: false });
+  assertEquals(await readSetupStatus(api, signal), { setupRequired: false });
+  replies.push(apiError('not_found', 404));
+  assertEquals(await readSetupStatus(api, signal), { setupRequired: false });
+});
 
 Deno.test('Home setup keeps edits and only navigates once the live Admin UI answers', async () => {
   const { api, last, reply } = mockApi();

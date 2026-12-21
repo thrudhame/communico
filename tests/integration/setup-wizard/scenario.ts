@@ -18,9 +18,26 @@ await using home = await setupNode('home');
 const setup = await home.startSetup();
 const adminPort = freeSetupPort();
 const admin = `http://127.0.0.1:${adminPort}`;
-await using browser = await openBrowser();
+await using browser = await openBrowser(`(() => {
+  if (location.origin !== ${JSON.stringify(setup)}) return;
+  const fetchLive = window.fetch.bind(window);
+  window.setupRequests = [];
+  window.fetch = (request, options) => {
+    const path = new URL(request, location.href).pathname;
+    window.setupRequests.push(path);
+    if (path === '/api/v1/setup/status' && window.setupRequests.length === 1) {
+      return Promise.resolve(new Response('temporarily unavailable', { status: 503 }));
+    }
+    return fetchLive(request, options);
+  };
+})()`);
 
 await browser.goto(setup);
+await browser.expect(contains('[role="status"]', 'Could not check Communico'));
+assertEquals(await browser.evaluate(`window.setupRequests`), [
+  '/api/v1/setup/status',
+]);
+await browser.click(button('Retry connection'));
 await browser.expect(contains('h1', 'Welcome to Communico'));
 await browser.expect(contains('.setup-step', 'Step 1 of 4'));
 await browser.capture(`${output}/setup-welcome-lighthouse.png`);

@@ -77,12 +77,31 @@ export function setupAdminUrl(page: string, port: number): string {
 }
 
 export function firstAdminBind(page: string): string {
-  const { hostname } = new URL(page);
-  if (hostname === '[::1]') return '::1';
-  if (hostname === 'localhost' || hostname.startsWith('127.')) {
+  const hostname = new URL(page).hostname.replace(/^\[|\]$/g, '');
+  if (hostname.includes(':')) return hostname === '::1' ? '::1' : '::';
+  if (hostname === 'localhost' || /^127(?:\.\d+){3}$/.test(hostname)) {
     return '127.0.0.1';
   }
   return '0.0.0.0';
+}
+
+export async function readSetupStatus(
+  api: AdminApi,
+  signal: AbortSignal,
+): Promise<SetupStatus> {
+  try {
+    const status = await api.request('GET /setup/status', { signal });
+    if (status?.setupRequired === true || status?.setupRequired === false) {
+      return status;
+    }
+    throw new Error('Invalid setup status');
+  } catch (error) {
+    if (error instanceof AdminRequestError && error.status === 404) {
+      // Older live Admin HTTP listeners do not have the setup route.
+      return { setupRequired: false };
+    }
+    throw error;
+  }
 }
 
 export function publicMatrixUrl(draft: SetupDraft) {
