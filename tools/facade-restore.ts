@@ -32,8 +32,8 @@ async function prepareFencedFacade(args: string[]) {
   }));
 }
 
-if (import.meta.main) {
-  await runCli(function restore() {
-    return prepareFencedFacade(cliArgs());
-  });
+export function command(args: string[]): Promise<void> {
+  return runCli(() => prepareFencedFacade(args));
 }
+
+if (import.meta.main) await command(cliArgs());

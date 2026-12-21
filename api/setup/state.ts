@@ -1,8 +1,8 @@
 import { configLocation, loadConfig, overlayPath } from '#engine/config.ts';
-import { join } from '@std/path';
+import { resolveDefaultsPath } from '#engine/runtime-paths.ts';
 
 export function needsInitialSetup(cwd: string, env: Record<string, string>) {
-  const defaultsPath = join(cwd, 'defaults/communico.toml');
+  const defaultsPath = resolveDefaultsPath(cwd);
   loadConfig({ defaultsPath, configPath: null, env: {} });
   const { targetPath } = configLocation(cwd, env);
   if (

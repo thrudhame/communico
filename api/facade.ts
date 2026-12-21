@@ -20,6 +20,7 @@ import { closeApp, openReplicaApp, prepareAppRecovery } from '#engine/app.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { LinkError } from '#engine/facade/protocol.ts';
 import { pathfinder } from '@pathfinder/pathfinder';
+import { resolveMatrixRoutesPath } from '#engine/runtime-paths.ts';
 import {
   corsPreflightMethod,
   type Scope,
@@ -225,7 +226,7 @@ export async function startFacade(
         facadePasswordLogin: runtime.passwordLogin,
       };
       const matrix = await pathfinder({
-        roots: ['api/endpoints/matrix/'],
+        roots: [resolveMatrixRoutesPath(Deno.cwd())],
         app: discovery,
       });
       discovery.facadeVersions = await facadeVersions(
@@ -328,7 +329,7 @@ export async function startFacade(
         const allowKeysQuery = allowLocalRestoreKeysQuery();
         const discovery: typeof localView.app & MatrixDiscovery = localView.app;
         const matrix = await pathfinder({
-          roots: ['api/endpoints/matrix/'],
+          roots: [resolveMatrixRoutesPath(Deno.cwd())],
           app: discovery,
         });
         // Keep the ordinary facade's protocol negotiation across the cut;

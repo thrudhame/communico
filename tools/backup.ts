@@ -1,9 +1,8 @@
 import { resolve } from '@std/path';
 import { adminRequest, cliArgs, runCli } from '#root/tools/admin-client.ts';
 
-if (import.meta.main) {
-  await runCli(async () => {
-    const args = cliArgs();
+export function command(args: string[]): Promise<void> {
+  return runCli(async () => {
     if (args.length !== 1 || args[0] === '' || args[0].startsWith('--')) {
       console.error('usage: deno task backup -- <destination>');
       Deno.exit(2);
@@ -16,3 +15,5 @@ if (import.meta.main) {
     ));
   });
 }
+
+if (import.meta.main) await command(cliArgs());

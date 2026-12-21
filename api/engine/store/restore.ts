@@ -2,6 +2,7 @@
 // candidates and completes its report before requesting promotion. No app,
 // database startup hook or worker is opened here.
 import { basename, dirname, join } from '@std/path';
+import { resolveNativeLibrary } from '#engine/runtime-paths.ts';
 import { checkBuildInfo } from './build.ts';
 import { removeOwned, syncPath, syncTree } from './files.ts';
 import { Turso } from './ffi.ts';
@@ -231,7 +232,7 @@ export async function withRestoreTarget<T>(
   }
   await Deno.mkdir(dirname(store), { recursive: true, mode: 0o700 });
   await Deno.mkdir(dirname(media), { recursive: true, mode: 0o700 });
-  const ffi = new Turso(config.library);
+  const ffi = new Turso(await resolveNativeLibrary(config.library, store));
   const journalPath = promotionPath(store);
   let ownership: number | undefined;
   const roots: Root[] = [];

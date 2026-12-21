@@ -22,9 +22,9 @@ function usage(): never {
   Deno.exit(2);
 }
 
-if (import.meta.main) {
-  await runCli(async () => {
-    const [cmd, name] = cliArgs();
+export function command(args: string[]): Promise<void> {
+  return runCli(async () => {
+    const [cmd, name] = args;
     if (cmd === 'list') {
       const result = await review(name !== undefined ? name : null);
       for (const s of result.servers) {
@@ -58,3 +58,5 @@ if (import.meta.main) {
     } else usage();
   });
 }
+
+if (import.meta.main) await command(cliArgs());

@@ -5,9 +5,10 @@
   "version": "0.1.0",
   "tasks": {
     "build:web": "deno task --cwd web build",
+    "build:binary": "sh tools/build-binary.sh",
     "check:web": "deno task --cwd web check",
     "native": "sh tools/native-build.sh",
-    "check": "deno fmt --check && deno lint && deno check main.ts api/ tests/ tools/",
+    "check": "deno fmt --check && deno lint && deno check cli.ts main.ts api/ tests/ tools/",
     "start": "deno --env --allow-net --allow-env --allow-read --allow-write --allow-ffi --allow-sys=uid,umask,ca,statfs --allow-run=openssl,gpg,gpgconf main.ts",
     "fmt": "deno fmt",
     "test": "COMMUNICO_ENCRYPTION_ALLOWUNENCRYPTEDCREATION=true COMMUNICO_ENCRYPTION_ALLOWUNENCRYPTEDJOINING=true COMMUNICO_ENCRYPTION_ALLOWUNENCRYPTEDMESSAGES=true COMMUNICO_EGRESS_ALLOWLIST=127.0.0.0/8,::1/128 deno test --allow-net --allow-env --allow-read --allow-write --allow-run --allow-ffi --allow-sys=uid,umask,ca,statfs tests/*.test.ts tests/rulebook/*.test.ts",

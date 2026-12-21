@@ -31,8 +31,8 @@ async function replaceFencedFacade(args: string[]) {
   ));
 }
 
-if (import.meta.main) {
-  await runCli(function replace() {
-    return replaceFencedFacade(cliArgs());
-  });
+export function command(args: string[]): Promise<void> {
+  return runCli(() => replaceFencedFacade(args));
 }
+
+if (import.meta.main) await command(cliArgs());

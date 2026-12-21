@@ -2,6 +2,7 @@
 // opened, integrity checked and (when requested) migrated. No startup hooks,
 // discovery, identity creation or background workers run during inspection.
 import { dirname, join, resolve } from '@std/path';
+import { resolveNativeLibrary } from '#engine/runtime-paths.ts';
 import { checkBuildInfo } from './build.ts';
 import { EMPTY_SCHEMA, ensureSchema, integrityCheck } from './create.ts';
 import { type Conn, Db } from './db.ts';
@@ -30,7 +31,9 @@ type CapturedSession = Omit<CapturedReadStore, 'files'> & {
   unmount(path: string): Promise<void>;
   close(): Promise<void>;
 };
-type CaptureConfig = Pick<StoreConfig, 'library' | 'checkpointlogbytes'>;
+type CaptureConfig =
+  & Pick<StoreConfig, 'library' | 'checkpointlogbytes'>
+  & Partial<Pick<StoreConfig, 'dir'>>;
 type MountedFile = {
   db?: Db;
   reads: Set<Promise<unknown>>;
@@ -118,7 +121,9 @@ async function openCapture(
   keepMounted: boolean,
 ): Promise<CapturedSession> {
   workspace = await canonicalDirectory(workspace);
-  const ffi = new Turso(config.library);
+  const ffi = new Turso(
+    await resolveNativeLibrary(config.library, config.dir ?? workspace),
+  );
   let scratch: string;
   try {
     checkBuildInfo(await ffi.buildInfo());

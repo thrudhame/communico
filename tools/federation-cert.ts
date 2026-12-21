@@ -9,4 +9,8 @@ export async function writeFederationCert(): Promise<void> {
   );
 }
 
-if (import.meta.main) await runCli(writeFederationCert);
+export function command(): Promise<void> {
+  return runCli(writeFederationCert);
+}
+
+if (import.meta.main) await command();

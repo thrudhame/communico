@@ -20,6 +20,7 @@ import { splitServerName } from './federation/server-name.ts';
 import { profileOf } from './tls/wire.ts';
 import { lanHttpsProblems } from './tls/lan-policy.ts';
 import { CONFIG_ENUMS, isSecretConfigLeaf } from './config-meta.ts';
+import { resolveDefaultsPath } from './runtime-paths.ts';
 
 export type { Config } from './config-schema.ts';
 export { envNameOf, leaves, SCHEMA } from './config-schema.ts';
@@ -39,7 +40,7 @@ export function resolvePaths(
   cwd: string,
   env: Record<string, string>,
 ): { defaultsPath: string; configPath: string | null } {
-  const defaultsPath = join(cwd, 'defaults/communico.toml');
+  const defaultsPath = resolveDefaultsPath(cwd);
   const { targetPath, required } = configLocation(cwd, env);
   return {
     defaultsPath,

@@ -8,9 +8,9 @@ function usage(): never {
   Deno.exit(2);
 }
 
-if (import.meta.main) {
-  await runCli(async () => {
-    const [cmd, ...rest] = cliArgs();
+export function command(args: string[]): Promise<void> {
+  return runCli(async () => {
+    const [cmd, ...rest] = args;
     if (cmd === 'list') {
       const purgeable = rest.includes('--purgeable');
       const rows = await adminRequest<OperatorRoom[]>('rooms/list', {
@@ -55,3 +55,5 @@ if (import.meta.main) {
     } else usage();
   });
 }
+
+if (import.meta.main) await command(cliArgs());

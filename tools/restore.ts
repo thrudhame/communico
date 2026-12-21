@@ -1,9 +1,8 @@
 import { restoreBackup } from '#engine/backup/restore.ts';
 import { cliArgs, runCli } from '#root/tools/admin-client.ts';
 
-if (import.meta.main) {
-  await runCli(async () => {
-    const args = cliArgs();
+export function command(args: string[]): Promise<void> {
+  return runCli(async () => {
     const replace = args.includes('--replace');
     const paths = args.filter((arg) => arg !== '--replace');
     if (
@@ -19,3 +18,5 @@ if (import.meta.main) {
     console.log(JSON.stringify(summary));
   });
 }
+
+if (import.meta.main) await command(cliArgs());

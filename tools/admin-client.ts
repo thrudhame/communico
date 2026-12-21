@@ -2,8 +2,9 @@
 import { request } from 'node:http';
 import { adminSocket } from '#engine/config.ts';
 
-export const cliArgs = () =>
-  Deno.args[0] === '--' ? Deno.args.slice(1) : Deno.args;
+export function cliArgs(args = Deno.args): string[] {
+  return args[0] === '--' ? args.slice(1) : args;
+}
 
 async function send<T>(operation: string, body: unknown): Promise<T> {
   const socket = adminSocket();
