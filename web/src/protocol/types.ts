@@ -494,7 +494,24 @@ export type AdminRoutes = {
     Result<number>,
     Destination
   >;
+  'GET /setup/status': Route<SetupStatus>;
+  'POST /setup/home': Route<
+    { ok: true; role: 'home'; adminPort: number; adminBind: string },
+    { body: HomeSetupFields }
+  >;
+  'POST /setup/facade/prepare': Route<
+    { ok: true; facadeCode: string; nodeId: string; facadePin: string },
+    { body: FacadeSetupFields }
+  >;
+  'POST /setup/facade/complete': Route<
+    { ok: true; role: 'facade'; message: string },
+    { body: { homeCode: string } }
+  >;
   'GET /facade/status': Route<{ facade: FacadePairing[] }>;
+  'POST /facade/pair': Route<
+    FacadePairReply,
+    { body: { facadeCode: string } }
+  >;
   'GET /facade/replication': Route<
     { replication: ReplicationProgress },
     { query?: { scopes?: string } }
@@ -529,4 +546,43 @@ export type AdminRoutes = {
   >;
   'GET /storage': Route<{ storage: Storage }>;
   'GET /logs': Route<LogPage, { query?: { after?: number; limit?: number } }>;
+};
+
+export type SetupStatus =
+  | { setupRequired: false }
+  | {
+    setupRequired: true;
+    defaultRole: 'home' | 'facade';
+    listenPort: number;
+    adminPort: number;
+    disk: { freeBytes: number; suggestedGiB: number; tiersGiB: number[] };
+  };
+
+export type HomeSetupFields = {
+  serverName: string;
+  publicUrl: string;
+  username: string;
+  displayName?: string;
+  password: string;
+  mediaCacheBytes: number;
+  adminBind: string;
+  adminPort: number;
+  allowUnencryptedCreation: boolean;
+  federationEnabled: boolean;
+};
+
+export type FacadeSetupFields = {
+  serverName: string;
+  nodeId: string;
+  url: string;
+  linkPort: number;
+  acme: 'production' | 'staging' | 'off';
+};
+
+export type FacadePairReply = {
+  ok: true;
+  id: string;
+  node: string;
+  homeCode: string;
+  restartRequired: boolean;
 };

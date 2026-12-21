@@ -1,6 +1,6 @@
 import type { JSX } from '@solidjs/web';
 import { createEffect, createUniqueId, onCleanup, Show } from 'solid-js';
-import { IconButton } from './Button.tsx';
+import { Button, IconButton } from './Button.tsx';
 
 export function Sheet(props: {
   title: string;
@@ -8,6 +8,8 @@ export function Sheet(props: {
   appearance?: 'detail' | 'plain';
   class?: string;
   busy?: boolean;
+  leading?: JSX.Element;
+  closeText?: string;
   onDismiss(): void;
   children: JSX.Element;
 }) {
@@ -52,13 +54,28 @@ export function Sheet(props: {
       onMouseDown={onBackdrop}
     >
       <header class='sheet__title'>
+        {props.leading}
         <h2 id={heading} tabindex={-1} autofocus>{props.title}</h2>
-        <IconButton
-          icon='close'
-          label={`Close ${props.title}`}
-          onClick={dismiss}
-          disabled={props.busy}
-        />
+        <Show
+          when={props.closeText}
+          fallback={
+            <IconButton
+              icon='close'
+              label={`Close ${props.title}`}
+              onClick={dismiss}
+              disabled={props.busy}
+            />
+          }
+        >
+          <Button
+            class='sheet__close'
+            variant='outline'
+            onClick={dismiss}
+            disabled={props.busy}
+          >
+            {props.closeText}
+          </Button>
+        </Show>
         <Show when={props.subtitle}>
           <p>{props.subtitle}</p>
         </Show>

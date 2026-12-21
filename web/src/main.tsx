@@ -5,11 +5,13 @@ import {
   createAdminConsole,
 } from './client/admin-console.ts';
 import { createAdminApi } from './client/api.ts';
+import type { SetupDefaults } from './client/setup.ts';
 import { browserAdminFetch } from './platform/http.ts';
 import { watchAdminHash } from './platform/router.ts';
 import { openAdminSocket, watchBrowserOnline } from './platform/websocket.ts';
 import { AppShell } from './ui/shell/AppShell.tsx';
 import { SignInScreen } from './ui/shell/SignInScreen.tsx';
+import { SetupFlow } from './ui/setup/SetupFlow.tsx';
 import './ui/tokens.css';
 import './ui/primitives.css';
 import './ui/layout.css';
@@ -59,4 +61,15 @@ function App() {
 }
 
 const root = document.getElementById('app');
-if (root) render(App, root);
+async function boot(root: HTMLElement) {
+  const api = createAdminApi(browserAdminFetch);
+  const status = await api.request('GET /setup/status', {
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => null);
+  if (status?.setupRequired === true) {
+    const defaults: SetupDefaults = status;
+    render(() => <SetupFlow api={api} defaults={defaults} />, root);
+  } else render(App, root);
+}
+
+if (root) void boot(root);

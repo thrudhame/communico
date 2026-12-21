@@ -25,10 +25,103 @@ import { Button } from '../primitives/Button.tsx';
 import { DataTable } from '../primitives/DataTable.tsx';
 import { Icon } from '../primitives/Icon.tsx';
 import { Select } from '../primitives/Select.tsx';
+import { Sheet } from '../primitives/Sheet.tsx';
+import { CopyCode } from '../setup/CopyCode.tsx';
+import { SetupMark } from '../setup/SetupMarks.tsx';
 import { ScreenTitle } from './ScreenTitle.tsx';
 
 type FacadeActions = ReturnType<typeof createOperations>['facade'];
 const conflictOptions = operationOptions(conflictKinds);
+
+function PairFacadeSheet(props: {
+  state: NonNullable<OperationsState['pairingSheet']>;
+  actions: FacadeActions;
+}) {
+  function submit(event: SubmitEvent & { currentTarget: HTMLFormElement }) {
+    const { facadeCode } = submitFields(event);
+    void props.actions.generateHomeCode(facadeCode);
+  }
+  return (
+    <Sheet
+      title='Pair a facade'
+      subtitle={props.state.reply
+        ? `${props.state.reply.node} added. Finish enrollment on the facade.`
+        : 'Paste the code from the new facade to add it to Home.'}
+      class='setup-surface setup-pair-sheet'
+      appearance='detail'
+      closeText='Close'
+      busy={props.state.busy}
+      onDismiss={props.actions.closePairing}
+      leading={
+        <div class='setup-pair-marks' role='img' aria-label='Facade to Home'>
+          <SetupMark role='facade' />
+          <svg viewBox='0 0 32 24' aria-hidden='true'>
+            <path
+              d='M2 12h26m-9-9 9 9-9 9'
+              fill='none'
+              stroke='currentColor'
+              stroke-width='2.5'
+              stroke-linecap='round'
+              stroke-linejoin='round'
+            />
+          </svg>
+          <SetupMark role='home' />
+        </div>
+      }
+    >
+      <Show
+        when={props.state.reply}
+        fallback={
+          <form class='setup-form' onSubmit={submit}>
+            <label class='setup-field'>
+              Facade Pairing Code
+              <textarea
+                name='facadeCode'
+                rows={4}
+                placeholder='communico-facade-v1:...'
+                required
+                spellcheck={false}
+              />
+            </label>
+            <Show when={props.state.error}>
+              <p class='setup-feedback' role='alert'>{props.state.error}</p>
+            </Show>
+            <Button type='submit' variant='primary' disabled={props.state.busy}>
+              {props.state.busy ? 'Generating...' : 'Generate Home code'}
+            </Button>
+          </form>
+        }
+      >
+        {(reply) => (
+          <div class='setup-form'>
+            <div class='setup-field'>
+              <CopyCode
+                label='Home Enrollment Code'
+                value={reply().homeCode}
+                rows={4}
+              />
+              <small>
+                Paste this code into the facade wizard to finish pairing.
+              </small>
+            </div>
+            <Show when={reply().restartRequired}>
+              <p class='setup-warning'>
+                <strong>Restart Home to start the link.</strong>{' '}
+                Generating a code does not restart Home.
+              </p>
+            </Show>
+          </div>
+        )}
+      </Show>
+      <Show when={!props.state.reply}>
+        <p class='setup-warning'>
+          <strong>First facade?</strong>{' '}
+          Adding a new node can require a Home restart to start the link.
+        </p>
+      </Show>
+    </Sheet>
+  );
+}
 
 function FacadeStatus(props: {
   pairings: FacadePairing[];
@@ -315,6 +408,16 @@ export function FacadeScreen(props: {
         value={props.state.facadeTab}
         onChange={props.actions.selectFacade}
       />
+      <Show when={props.state.facadeTab === 'status'}>
+        <div class='facade__pair-actions'>
+          <Button variant='primary' onClick={props.actions.openPairing}>
+            Pair a facade
+          </Button>
+        </div>
+      </Show>
+      <Show when={props.state.pairingSheet}>
+        {(state) => <PairFacadeSheet state={state()} actions={props.actions} />}
+      </Show>
       <ReadNotice state={props.state.facade} onRetry={props.onRetry} />
       <Show when={status()}>
         {(data) => (

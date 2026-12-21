@@ -40,6 +40,10 @@ export function createFacadeClient(api: AdminApi) {
     return api.request('POST /facade/revoke', { body: { pairing }, signal });
   }
 
+  function pair(facadeCode: string, signal?: AbortSignal) {
+    return api.request('POST /facade/pair', { body: { facadeCode }, signal });
+  }
+
   function tlsStatus(signal?: AbortSignal) {
     return api.request('GET /facade/tls/status', { signal });
   }
@@ -48,5 +52,5 @@ export function createFacadeClient(api: AdminApi) {
     return api.request('POST /facade/tls/rotate', { signal });
   }
 
-  return { status, replication, conflicts, revoke, tlsStatus, rotateTls };
+  return { status, replication, conflicts, revoke, pair, tlsStatus, rotateTls };
 }
