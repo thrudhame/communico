@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.2] - 2026-12-21
+
+### Fix
+
+Fixes the multi-arch Buildx image export conflict in the tag-driven Docker
+publish workflow so both `linux/amd64` and `linux/arm64` OCI images publish to
+GHCR alongside the standalone Linux binaries.
+
+- Remove the conflicting `outputs: type=image,oci-mediatypes=false` override in
+  `.github/workflows/docker.yml` and disable provenance/SBOM attestations
+  explicitly (`6290eec8`).
+
 ## [0.1.1] - 2026-12-21
 
 ### Feature
