@@ -84,5 +84,5 @@ jobs:
             gh release create --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" \
               --verify-tag --generate-notes
           fi
-          gh release upload --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" \
+          gh release upload --clobber --repo "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" \
             communico-linux-x86_64 communico-linux-arm64 SHA256SUMS
