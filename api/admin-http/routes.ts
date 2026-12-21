@@ -14,7 +14,11 @@ import {
 import { config } from '#engine/config.ts';
 import type { HomeTlsAdmin } from '#root/api/admin/facade-tls.ts';
 import type { AdminAssets } from './assets.ts';
-import { buildSessionCookie, extractSessionToken } from './auth.ts';
+import {
+  buildSessionCookie,
+  clearSetupCookie,
+  extractSessionToken,
+} from './auth.ts';
 import { AdminHttpError } from './errors.ts';
 import { upgradeAdminEvents } from './events.ts';
 import { decodePathPart, readAdminBody } from './input.ts';
@@ -53,6 +57,7 @@ export async function dispatchAdminRoute(ctx: RouteContext): Promise<Response> {
   const { app, deps, request } = ctx;
   const pathname = new URL(request.url).pathname;
   const route = `${request.method} ${pathname}`;
+  if (route === `GET ${API}/setup/status`) return liveSetupStatus(request);
   const signIn = config().admin.users.length > 0 ? 'login' : 'disabled';
   const identity = { version: deps.version, serverName: app.tenant.serverName };
   if (route === `GET ${API}/discovery`) {
@@ -98,6 +103,20 @@ export async function dispatchAdminRoute(ctx: RouteContext): Promise<Response> {
     throw new AdminHttpError(401, 'unauthenticated', 'Sign in required');
   }
   return await authenticatedRoute(ctx, auth, token, pathname, route);
+}
+
+function liveSetupStatus(request: Request): Response {
+  const headers = new Headers({ Vary: 'Origin' });
+  const origin = request.headers.get('Origin');
+  const source = origin && URL.parse(origin);
+  const target = new URL(request.url);
+  // Setup and Admin HTTP can use different ports. This public status has no
+  // credentials or configuration and is readable only from the same host.
+  if (
+    source && source.origin === origin && source.protocol === target.protocol &&
+    source.hostname === target.hostname
+  ) headers.set('Access-Control-Allow-Origin', origin!);
+  return Response.json({ setupRequired: false }, { headers });
 }
 
 function authenticate(ctx: RouteContext, token: string | null, touch = true) {
@@ -147,10 +166,12 @@ async function login(ctx: RouteContext): Promise<Response> {
   const ttlSeconds = Math.floor(
     (session.expiresAtMs - session.createdAtMs) / 1000,
   );
-  return Response.json({ user, session }, {
+  const response = Response.json({ user, session }, {
     status: 201,
     headers: { 'Set-Cookie': buildSessionCookie(request, token, ttlSeconds) },
   });
+  clearSetupCookie(request, response.headers);
+  return response;
 }
 
 async function authenticatedRoute(
@@ -166,10 +187,12 @@ async function authenticatedRoute(
     await readAdminBody(request, []);
     await revokeAdminSession(app.server, auth.session.id, userId);
     deps.events.revokeSession(auth.session.id);
-    return new Response(null, {
+    const response = new Response(null, {
       status: 204,
       headers: { 'Set-Cookie': buildSessionCookie(request, '', 0) },
     });
+    clearSetupCookie(request, response.headers);
+    return response;
   }
   if (route === `GET ${API}/sessions`) {
     return Response.json({

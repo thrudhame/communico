@@ -66,10 +66,10 @@ function matchesEtag(value: string | null, etag: string): boolean {
   }) ?? false;
 }
 
-function serveAsset(request: Request, asset: Asset): Response {
+function serveAsset(request: Request, asset: Asset, cache?: string): Response {
   const { bytes, contentType, etag } = asset;
   const headers = new Headers({ 'Content-Type': contentType, ETag: etag });
-  adminHeaders(headers, 'public, max-age=31536000, immutable');
+  adminHeaders(headers, cache ?? 'public, max-age=31536000, immutable');
   if (matchesEtag(request.headers.get('If-None-Match'), etag)) {
     return new Response(null, { status: 304, headers });
   }
@@ -104,6 +104,11 @@ export async function loadAdminAssets(
     throw error;
   }
   const paths = manifestPaths(JSON.parse(new TextDecoder().decode(manifest)));
+  const favicon = await readBundleFile(root, 'favicon.ico').catch((error) => {
+    if (error instanceof Deno.errors.NotFound) return null;
+    throw error;
+  });
+  if (favicon) paths.add('favicon.ico');
   const assets = new Map<string, Asset>();
   for (const path of paths) {
     const bytes = await readBundleFile(root, path);
@@ -118,7 +123,13 @@ export async function loadAdminAssets(
   return function serve(request, path) {
     if (path === '/') return serveIndex(request, index);
     const asset = assets.get(path);
-    return asset ? serveAsset(request, asset) : null;
+    return asset
+      ? serveAsset(
+        request,
+        asset,
+        path === '/favicon.ico' ? 'no-cache' : undefined,
+      )
+      : null;
   };
 }
 
@@ -130,7 +141,8 @@ export function dispatchAdminAssets(
   // Do not percent-decode or resolve dot segments when looking up published paths.
   const path = /^[a-z]+:\/\/[^/?#]+([^?#]*)/i.exec(request.url)?.[1];
   if (
-    path !== '/' && path !== '/_ui/assets' && !path?.startsWith(assetPrefix)
+    path !== '/' && path !== '/favicon.ico' && path !== '/_ui/assets' &&
+    !path?.startsWith(assetPrefix)
   ) return null;
   return serveAdminPath(request, path, bundle);
 }

@@ -4,6 +4,7 @@ import type {
   Device,
   EventTopic,
   FacadePairing,
+  FacadePairReply,
   FederationBlock,
   FederationKeys,
   FederationOutbox,
@@ -165,6 +166,7 @@ export type OperationsState = {
   keySearch: string;
   facade: OperationRead<FacadeData>;
   facadeTab: FacadeTab;
+  pairingSheet?: { busy?: boolean; reply?: FacadePairReply; error?: string };
   mutation: OperationMutation;
 };
 
@@ -202,6 +204,7 @@ export function createOperations(
   let active: AdminPage | undefined;
   let conflictQuery: ConflictSelector | undefined;
   let reportCursors = [0];
+  let pairingRequest: AbortController | undefined;
 
   function update(patch: Partial<OperationsState>) {
     state = { ...state, ...patch };
@@ -671,6 +674,48 @@ export function createOperations(
     });
   }
 
+  function openPairing() {
+    if (
+      active === 'facade' && state.facadeTab === 'status' && !state.pairingSheet
+    ) {
+      update({ pairingSheet: {} });
+    }
+  }
+
+  function closePairing() {
+    if (!pairingRequest) update({ pairingSheet: undefined });
+  }
+
+  async function generateHomeCode(input: string) {
+    if (!state.pairingSheet || state.pairingSheet.reply || pairingRequest) {
+      return;
+    }
+    const facadeCode = input.trim();
+    if (!facadeCode.startsWith('communico-facade-v1:')) {
+      update({
+        pairingSheet: {
+          error: 'Paste a Facade Pairing Code from the new facade.',
+        },
+      });
+      return;
+    }
+    const controller = new AbortController();
+    pairingRequest = controller;
+    update({ pairingSheet: { busy: true } });
+    try {
+      const reply = await facadeApi.pair(facadeCode, controller.signal);
+      if (controller.signal.aborted) return;
+      update({ pairingSheet: { reply } });
+      refresh();
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        update({ pairingSheet: { error: explain(error) } });
+      }
+    } finally {
+      if (pairingRequest === controller) pairingRequest = undefined;
+    }
+  }
+
   function rotateTls(tls: TlsStatus) {
     if (!canRotateTls(tls)) return;
     mutation.open({
@@ -691,6 +736,8 @@ export function createOperations(
     reports.clear();
     federation.clear();
     facade.clear();
+    pairingRequest?.abort();
+    pairingRequest = undefined;
     mutation.clear();
     conflictQuery = undefined;
     reportCursors = [0];
@@ -747,6 +794,14 @@ export function createOperations(
       retryOutbox,
       pruneOutbox,
     },
-    facade: { selectFacade, lookupConflict, revokePairing, rotateTls },
+    facade: {
+      selectFacade,
+      lookupConflict,
+      revokePairing,
+      rotateTls,
+      openPairing,
+      closePairing,
+      generateHomeCode,
+    },
   };
 }

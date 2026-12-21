@@ -43,7 +43,7 @@ type CdpMessage = {
   error?: { message: string };
 };
 
-export async function openBrowser() {
+export async function openBrowser(initialScript?: string) {
   const root = Deno.env.get('TMPDIR');
   assert(
     root && root.startsWith('/home/'),
@@ -247,6 +247,11 @@ export async function openBrowser() {
           }
         };`,
     });
+    if (initialScript) {
+      await send('Page.addScriptToEvaluateOnNewDocument', {
+        source: initialScript,
+      });
+    }
     return {
       evaluate,
       expect,

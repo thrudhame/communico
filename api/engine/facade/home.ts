@@ -20,7 +20,11 @@ import { capabilities } from './capabilities.ts';
 import { exportKeyRoster, refreshRetiredKeyDocument } from './control.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import { type JournalClient, openJournalClient } from './client.ts';
-import { certificatePin, readProtectedFile } from './identity.ts';
+import {
+  certificatePin,
+  readProtectedFile,
+  wizardPairingPath,
+} from './identity.ts';
 import { Journal, wasAppended } from './journal.ts';
 import { enrollLink } from './link.ts';
 import { Pairings } from './pairing.ts';
@@ -307,24 +311,11 @@ export async function startHomeLinks(
     }
     let secret: string | undefined;
     if (peer.state !== 'revoked' && !peer.grant && !peer.transcript) {
-      if (!settings.pairfile) {
-        throw new LinkError(
-          'LINK_UNPAIRED',
-          'pending enrollment needs its protected bundle',
-          503,
-        );
-      }
-      const bundle = object(
-        JSON.parse(await readProtectedFile(settings.pairfile)),
+      secret = await enrollmentSecret(
+        config().store.dir,
+        settings.pairfile,
+        id,
       );
-      if (bundle.id !== id) {
-        throw new LinkError(
-          'LINK_IDENTITY_MISMATCH',
-          'configured bundle belongs to another pairing',
-          403,
-        );
-      }
-      secret = text(bundle.secret);
     }
     await enrollLink(pairings, id, tls, secret, controller.signal);
     if (peer.state === 'revoked') await managedTls?.retired();
@@ -854,4 +845,40 @@ export async function startHomeLinks(
       })();
     },
   };
+}
+
+async function enrollmentSecret(
+  storeDir: string,
+  configured: string,
+  id: string,
+) {
+  // A Home can generate several codes before its first restart. The configured
+  // file points to the latest; the registry ID selects the other wizard files.
+  let data: string | undefined;
+  if (/^[a-f0-9-]{36}$/.test(id)) {
+    try {
+      data = await readProtectedFile(wizardPairingPath(storeDir, id));
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  }
+  if (data === undefined) {
+    if (!configured) {
+      throw new LinkError(
+        'LINK_UNPAIRED',
+        'pending enrollment needs its protected bundle',
+        503,
+      );
+    }
+    data = await readProtectedFile(configured);
+  }
+  const bundle = object(JSON.parse(data));
+  if (bundle.id !== id) {
+    throw new LinkError(
+      'LINK_IDENTITY_MISMATCH',
+      'configured bundle belongs to another pairing',
+      403,
+    );
+  }
+  return text(bundle.secret);
 }

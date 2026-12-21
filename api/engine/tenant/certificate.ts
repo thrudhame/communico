@@ -16,6 +16,7 @@ export async function writeCertificate(
   nativeName: string,
   certPath: string,
   keyPath: string,
+  options: { subjectAltName?: string; certMode?: number } = {},
 ) {
   const der = new Uint8Array(
     await crypto.subtle.exportKey('pkcs8', privateKey),
@@ -28,7 +29,12 @@ export async function writeCertificate(
     [];
   let complete = false;
   try {
-    for (const [path, mode] of [[certPath, 0o644], [keyPath, 0o600]] as const) {
+    for (
+      const [path, mode] of [[certPath, options.certMode ?? 0o644], [
+        keyPath,
+        0o600,
+      ]] as const
+    ) {
       let file;
       try {
         file = await Deno.open(path, { createNew: true, write: true, mode });
@@ -55,6 +61,9 @@ export async function writeCertificate(
         `/CN=${nativeName}`,
         '-days',
         '3650',
+        ...(options.subjectAltName
+          ? ['-addext', `subjectAltName=${options.subjectAltName}`]
+          : []),
       ],
       stderr: 'null',
     }).output();

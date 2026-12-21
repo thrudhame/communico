@@ -49,6 +49,14 @@ import {
   settingSections,
   validateSetting,
 } from '#root/web/src/client/settings.ts';
+import {
+  createSetupFlow,
+  firstAdminBind,
+  publicMatrixUrl,
+  readSetupStatus,
+  type SetupState,
+  setupStepLabel,
+} from '#root/web/src/client/setup.ts';
 import { createUsersClient } from '#root/web/src/client/users.ts';
 import { createWarningsClient } from '#root/web/src/client/warnings.ts';
 import { adminUrl } from '#root/web/src/platform/http.ts';
@@ -111,6 +119,200 @@ function mockApi() {
 function apiError(code: string, status: number) {
   return Response.json({ code, message: 'Rejected' }, { status });
 }
+
+const setupDefaults = {
+  setupRequired: true as const,
+  defaultRole: 'home' as const,
+  listenPort: 1234,
+  adminPort: 8009,
+  disk: {
+    freeBytes: 90 * 1024 ** 3,
+    suggestedGiB: 10,
+    tiersGiB: [1, 2, 5, 10, 25, 50],
+  },
+};
+
+Deno.test('setup chooses an Admin UI bind in the browser host address family', () => {
+  assertEquals(firstAdminBind('http://[::1]:8000/'), '::1');
+  assertEquals(firstAdminBind('http://[0:0:0:0:0:0:0:1]/'), '::1');
+  assertEquals(firstAdminBind('http://[2001:db8::8]:8000/'), '::');
+  assertEquals(firstAdminBind('http://[fd00::15]/'), '::');
+  assertEquals(firstAdminBind('http://127.0.0.2/'), '127.0.0.1');
+  assertEquals(firstAdminBind('http://127.example/'), '0.0.0.0');
+});
+
+Deno.test('setup detection only selects live Admin for a confirmed false or legacy 404', async () => {
+  const { api, replies, reply } = mockApi();
+  const signal = new AbortController().signal;
+  replies.push(apiError('unavailable', 503));
+  await assertRejects(() => readSetupStatus(api, signal), AdminRequestError);
+  reply({});
+  await assertRejects(
+    () => readSetupStatus(api, signal),
+    Error,
+    'Invalid setup status',
+  );
+  const offline = createAdminApi(() =>
+    Promise.reject(new TypeError('Offline'))
+  );
+  await assertRejects(() => readSetupStatus(offline, signal), TypeError);
+  await assertRejects(
+    () =>
+      readSetupStatus(
+        api,
+        AbortSignal.abort(new DOMException('Timed out', 'TimeoutError')),
+      ),
+    DOMException,
+  );
+  reply(setupDefaults);
+  assertEquals(await readSetupStatus(api, signal), setupDefaults);
+  reply({ setupRequired: false });
+  assertEquals(await readSetupStatus(api, signal), { setupRequired: false });
+  replies.push(apiError('not_found', 404));
+  assertEquals(await readSetupStatus(api, signal), { setupRequired: false });
+});
+
+Deno.test('Home setup keeps edits and only navigates once the live Admin UI answers', async () => {
+  const { api, last, reply } = mockApi();
+  const ready = Promise.withResolvers<void>();
+  const probing = Promise.withResolvers<string>();
+  let state: SetupState | undefined;
+  let destination: string | undefined;
+  const setup = createSetupFlow(
+    api,
+    setupDefaults,
+    'http://127.0.0.1:1234/',
+    (value) => state = value,
+    (url) => {
+      probing.resolve(url);
+      return ready.promise;
+    },
+    (url) => destination = url,
+  );
+  assertEquals(firstAdminBind('http://home.example/'), '0.0.0.0');
+  assertEquals(firstAdminBind('http://[::1]/'), '::1');
+  assertEquals(setupStepLabel(setup.state), 'Step 1 of 4');
+  await setup.submit();
+  setup.edit({ serverName: 'haven.example' });
+  assertEquals(publicMatrixUrl(setup.state), 'https://haven.example');
+  setup.edit({ urlOverride: true, customUrl: 'https://matrix.haven.example' });
+  await setup.submit();
+  setup.edit({ username: 'mira', password: 'x', confirmation: 'y' });
+  await setup.submit();
+  assertEquals(state?.step, 'account');
+  assertEquals(state?.error, 'Passwords do not match.');
+  setup.back();
+  assertEquals(setup.state.customUrl, 'https://matrix.haven.example');
+  await setup.submit();
+  setup.edit({ confirmation: 'x' });
+  await setup.submit();
+  assertEquals(setupStepLabel(setup.state), 'Step 4 of 4');
+  setup.edit({ mediaGiB: '2.5', adminPort: '8015' });
+  reply({ ok: true, role: 'home', adminPort: 8015, adminBind: '127.0.0.1' });
+  const handingOff = setup.submit();
+  assertEquals(await probing.promise, 'http://127.0.0.1:8015/');
+  assertEquals(last(), ['POST', '/api/v1/setup/home', {
+    serverName: 'haven.example',
+    publicUrl: 'https://matrix.haven.example',
+    username: 'mira',
+    password: 'x',
+    mediaCacheBytes: 2.5 * 1024 ** 3,
+    adminBind: '127.0.0.1',
+    adminPort: 8015,
+    allowUnencryptedCreation: false,
+    federationEnabled: false,
+  }]);
+  assertEquals(destination, undefined);
+  assertEquals(setup.state.password, '');
+  ready.resolve();
+  await handingOff;
+  assertEquals(destination, 'http://127.0.0.1:8015/');
+});
+
+Deno.test('Facade setup keeps the pairing step on rejection and clears the codes on completion', async () => {
+  const { api, reply, replies, last } = mockApi();
+  const setup = createSetupFlow(
+    api,
+    { ...setupDefaults, defaultRole: 'facade' },
+    'http://edge.example/',
+    () => {},
+    () => Promise.resolve(),
+    () => {},
+  );
+  assertEquals(setupStepLabel(setup.state), 'Step 1 of 3');
+  await setup.submit();
+  setup.edit({
+    facadeDomain: 'haven.example',
+    facadeUrl: 'https://edge.haven.example:8443',
+    acme: 'off',
+  });
+  reply({
+    ok: true,
+    facadeCode: 'communico-facade-v1:stub',
+    nodeId: 'edge_1',
+    facadePin: 'fixture',
+  });
+  await setup.submit();
+  assertEquals(last(), ['POST', '/api/v1/setup/facade/prepare', {
+    serverName: 'haven.example',
+    url: 'https://edge.haven.example:8443',
+    acme: 'off',
+    linkPort: 8443,
+    nodeId: 'edge_1',
+  }]);
+  assertEquals(setup.state.facadeCode, 'communico-facade-v1:stub');
+  setup.edit({ homeCode: ' wrong ' });
+  replies.push(apiError('invalid_pairing_code', 400));
+  await setup.submit();
+  assertEquals(setup.state.step, 'pair');
+  assertEquals(setup.state.error, 'Rejected');
+  assertEquals(last(), ['POST', '/api/v1/setup/facade/complete', {
+    homeCode: 'wrong',
+  }]);
+  setup.edit({ homeCode: 'communico-home-v1:stub' });
+  reply({
+    ok: true,
+    role: 'facade',
+    message: 'Facade is live. Setup port is closing.',
+  });
+  await setup.submit();
+  assertEquals(setup.state.step, 'live');
+  assertEquals(setup.state.facadeCode, undefined);
+  assertEquals(setup.state.homeCode, '');
+});
+
+Deno.test('Home pairing sheet submits a trimmed code and retains the returned restart notice', async () => {
+  const { api, reply, last } = mockApi();
+  const snapshot = { operations: initialOperations };
+  const operations = createOperations(
+    api,
+    (operations) => snapshot.operations = operations,
+    String,
+    () => undefined,
+  );
+  reply({ facade: [] });
+  reply({ tls: { mode: 'off', state: 'off' } });
+  operations.start('facade');
+  operations.facade.openPairing();
+  await operations.facade.generateHomeCode('wrong');
+  assert(snapshot.operations.pairingSheet?.error);
+  const result = {
+    ok: true,
+    id: 'p1',
+    node: 'edge_1',
+    homeCode: 'communico-home-v1:stub',
+    restartRequired: true,
+  };
+  reply(result);
+  reply({ facade: [] });
+  reply({ tls: { mode: 'off', state: 'off' } });
+  await operations.facade.generateHomeCode(' communico-facade-v1:stub\n');
+  assertEquals(snapshot.operations.pairingSheet?.reply, result);
+  assertEquals(last()[0], 'GET');
+  operations.facade.closePairing();
+  assertEquals(snapshot.operations.pairingSheet, undefined);
+  operations.stop();
+});
 
 Deno.test('operations reads coalesce invalidations and ignore superseded results', async () => {
   let view: OperationRead<string> = {};

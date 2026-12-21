@@ -1,6 +1,7 @@
 // Explicit facade initialization, never the home tenant's implicit genesis.
 // Neither this owner nor its status view exports private material.
 import { createHash, X509Certificate } from 'node:crypto';
+import { join, resolve } from '@std/path';
 import type { Database } from '#engine/store/db.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import {
@@ -267,6 +268,10 @@ export function certificatePin(pem: string | Uint8Array): string {
   return createHash('sha256').update(
     new X509Certificate(pem).publicKey.export({ type: 'spki', format: 'der' }),
   ).digest('hex');
+}
+
+export function wizardPairingPath(storeDir: string, id: string): string {
+  return join(resolve(storeDir), 'facade-tls', `pairing-${id}.json`);
 }
 
 /** Never overwrite an operator's existing file, including a symlink. */

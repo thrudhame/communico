@@ -1,0 +1,216 @@
+import {
+  dispatchAdminAssets,
+  loadAdminAssets,
+} from '#root/api/admin-http/assets.ts';
+import {
+  adminHeaders,
+  AdminHttpError,
+  adminHttpError,
+} from '#root/api/admin-http/errors.ts';
+import type { ServerLifetime } from '#root/api/server-lifetime.ts';
+import type { App } from '#engine/app.ts';
+import { ConfigError, loadConfig } from '#engine/config.ts';
+import {
+  inspectFreeDiskBytes,
+  MEDIA_CACHE_TIERS_GIB,
+  suggestMediaCacheBytes,
+} from './disk.ts';
+import { setupFacade } from './facade.ts';
+import { setupHome } from './home.ts';
+import { type InitialSetup, setupListenTarget } from './state.ts';
+
+type Serve = (
+  options: Deno.ServeTcpOptions,
+  handler: Deno.ServeHandler<Deno.NetAddr>,
+) => Deno.HttpServer<Deno.NetAddr>;
+
+export function listenForSetup(
+  target: ReturnType<typeof setupListenTarget>,
+  signal: AbortSignal,
+  handler: Deno.ServeHandler<Deno.NetAddr>,
+  serve: Serve = Deno.serve,
+) {
+  const { hostname, preferredPort, fallbackPort } = target;
+  if (
+    !Number.isInteger(preferredPort) || preferredPort < 0 ||
+    preferredPort > 65535
+  ) {
+    throw new ConfigError([
+      'COMMUNICO_SETUP_PORT must be an integer from 0 to 65535',
+    ]);
+  }
+  const options = { hostname, port: preferredPort, signal, onListen() {} };
+  try {
+    return serve(options, handler);
+  } catch (error) {
+    if (
+      !(error instanceof Deno.errors.PermissionDenied) || fallbackPort === null
+    ) throw error;
+    return serve({ ...options, port: fallbackPort }, handler);
+  }
+}
+
+type SetupResult = { role: 'home'; app: App } | { role: 'facade' };
+const SETUP = '/api/v1/setup/';
+
+const missingAssetsHint =
+  'Communico Setup UI is unavailable. From the source checkout, run deno task build:web and restart Communico, or create config/communico.toml (or your COMMUNICO_CONFIG path) to configure it manually.';
+
+function allowAdminHandoff(request: Request, response: Response) {
+  const csp = response.headers.get('Content-Security-Policy');
+  if (!csp) return;
+  const { protocol, hostname } = new URL(request.url);
+  if (!/^(?:[a-z0-9.-]+|\[[a-f0-9:]+\])$/i.test(hostname)) return;
+  response.headers.set(
+    'Content-Security-Policy',
+    csp.replace(
+      "connect-src 'self'",
+      `connect-src 'self' ${protocol}//${hostname}:*`,
+    ),
+  );
+}
+
+export async function runSetupMode(
+  setup: InitialSetup,
+  lifetime: ServerLifetime,
+  env = Deno.env.toObject(),
+): Promise<SetupResult> {
+  const { config } = loadConfig({
+    defaultsPath: setup.defaultsPath,
+    configPath: null,
+    env,
+  });
+  const bundle = await loadAdminAssets().catch((error: unknown) => {
+    console.warn('setup: unable to load Admin UI bundle:', error);
+    return null;
+  });
+  if (!bundle) console.warn(`setup: ${missingAssetsHint}`);
+  const assets = Promise.resolve(bundle);
+  const initial = Promise.withResolvers<SetupResult>();
+  const { freeBytes, suggestedGiB } = suggestMediaCacheBytes(
+    inspectFreeDiskBytes(config.store.dir),
+  );
+  const facade = setupFacade(config, setup, env);
+  let busy = false;
+  let finished = false;
+  const signal = lifetime.controller.signal;
+  const target = setupListenTarget(env);
+  const listener = listenForSetup(
+    target,
+    signal,
+    async (request, info) => {
+      let response: Response;
+      try {
+        const url = new URL(request.url);
+        const method = request.method;
+        if (
+          !bundle && url.pathname === '/' &&
+          (method === 'GET' || method === 'HEAD')
+        ) {
+          const headers = new Headers({
+            'Content-Type': 'text/plain; charset=utf-8',
+          });
+          adminHeaders(headers);
+          return new Response(
+            method === 'HEAD' ? null : missingAssetsHint + '\n',
+            {
+              status: 503,
+              headers,
+            },
+          );
+        }
+        const asset = dispatchAdminAssets(request, assets);
+        if (asset) {
+          const result = await asset;
+          allowAdminHandoff(request, result);
+          return result;
+        }
+        const route = `${request.method} ${url.pathname}`;
+        if (route === `GET ${SETUP}status`) {
+          response = Response.json({
+            setupRequired: true,
+            defaultRole: setup.defaultRole,
+            listenPort: listener.addr.port,
+            adminPort: config.admin.http.port,
+            disk: { freeBytes, suggestedGiB, tiersGiB: MEDIA_CACHE_TIERS_GIB },
+          });
+        } else if (
+          route === `POST ${SETUP}home` ||
+          route === `POST ${SETUP}facade/prepare` ||
+          route === `POST ${SETUP}facade/complete`
+        ) {
+          if (request.headers.get('Origin') !== url.origin) {
+            throw new AdminHttpError(
+              403,
+              'origin_not_allowed',
+              'Origin not allowed',
+            );
+          }
+          if (busy || finished) {
+            throw new AdminHttpError(
+              409,
+              'setup_busy',
+              'Setup is already in progress',
+            );
+          }
+          busy = true;
+          try {
+            if (route === `POST ${SETUP}home`) {
+              const outcome = await setupHome(
+                request,
+                setup,
+                env,
+                config.server.maxrequestbytes,
+                { hostname: target.hostname, port: listener.addr.port },
+              );
+              finished = true;
+              const complete = () =>
+                initial.resolve({ role: 'home', app: outcome.app });
+              void info.completed.then(complete, complete);
+              response = outcome.response;
+            } else if (route === `POST ${SETUP}facade/prepare`) {
+              response = await facade.prepare(request);
+            } else {
+              response = await facade.complete(request, listener.addr.port);
+              finished = true;
+              const complete = () => initial.resolve({ role: 'facade' });
+              void info.completed.then(complete, complete);
+            }
+          } finally {
+            busy = false;
+          }
+        } else {
+          throw new AdminHttpError(404, 'not_found', 'Unknown setup route');
+        }
+      } catch (error) {
+        response = adminHttpError(request, error);
+      }
+      adminHeaders(response.headers);
+      return response;
+    },
+  );
+  const host = target.hostname === '0.0.0.0' || target.hostname === '::'
+    ? '<server-ip>'
+    : target.hostname.includes(':')
+    ? `[${target.hostname}]`
+    : target.hostname;
+  const port = listener.addr.port;
+  console.log(
+    `setup: open http://${host}${
+      port === 80 ? '' : `:${port}`
+    } to configure Communico`,
+  );
+  try {
+    return await Promise.race([
+      initial.promise,
+      listener.finished.then(() => {
+        throw new Error('Setup listener stopped before completion');
+      }),
+    ]);
+  } finally {
+    // The successful response has already been sent, including Set-Cookie.
+    // Tear down the temporary listener before main binds the live ports.
+    await listener.shutdown();
+    await facade.dispose();
+  }
+}

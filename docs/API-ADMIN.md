@@ -41,6 +41,10 @@ sessions (default seven days, minimum 60 seconds).
 `username` can be a localpart or a full local MXID. Any `Authorization` header
 takes precedence over the cookie, including an invalid header.
 
+The first Home setup issues `communico_admin` with the same cookie attributes.
+It authenticates the same admin session when the browser moves from the setup
+port to Admin HTTP.
+
 For every method other than `GET`, `HEAD` and `OPTIONS`, the request `Origin`
 must exactly match the request URL's origin or an entry in `admin.http.origins`.
 An HTTP request with an explicit Bearer header may omit `Origin`; a supplied
@@ -48,12 +52,13 @@ Origin must still match. Every WebSocket upgrade requires a matching `Origin`,
 including upgrades with Bearer credentials. `null` and `*` are never accepted.
 Use canonical HTTP(S) origins without credentials, paths, queries, fragments
 or trailing slashes. The allowlist is for Origin validation; the listener does
-not itself serve cross-origin CORS responses.
+not itself serve cross-origin CORS responses for authenticated routes.
 
 ## Discovery, sessions and WebSocket events
 
 Paths in the tables below are relative to `/api/v1`. All routes require an
-admin session except `GET /discovery`, `GET /session` and `POST /session`.
+admin session except `GET /discovery`, `GET /session`, `POST /session` and
+`GET /setup/status`.
 
 | # | Method and path        | Request                                              | Success                                                                                                                      |
 | - | ---------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
@@ -64,6 +69,7 @@ admin session except `GET /discovery`, `GET /session` and `POST /session`.
 | 5 | `GET /sessions`        | None                                                 | `200 { sessions }`, listing the caller's unexpired sessions                                                                  |
 | 6 | `DELETE /sessions/:id` | Empty                                                | `204`, revokes the caller's selected session and closes its event sockets                                                    |
 | 7 | `GET /events`          | WebSocket upgrade, credentials and matching `Origin` | `101`                                                                                                                        |
+| 8 | `GET /setup/status`    | None                                                 | `200 { setupRequired: false }` on the live Home Admin HTTP listener                                                          |
 
 Discovery returns `product: "communico"`, `apiVersion: 1`, `role: "home"`, and
 the available feature names: `sessions`, `events`, `status`, `rooms`, `reports`,
@@ -125,6 +131,16 @@ means the in-memory log sequence has restarted.
 | 4 | `POST /facade/revoke`     | `{ pairing }` (ID)                                                                                         | `200 { result: { id, revision } }`                                                 |
 | 5 | `GET /facade/tls/status`  | None                                                                                                       | `200 { tls }`                                                                      |
 | 6 | `POST /facade/tls/rotate` | Empty                                                                                                      | `200 { result: { generation, spkiSha256 } }` if managed TLS rotation is configured |
+| 7 | `POST /facade/pair`       | `{ facadeCode }`, the `communico-facade-v1:` code from the facade setup wizard                             | `201 { ok: true, id, node, homeCode, restartRequired }`                            |
+
+Pairing requires the normal admin session and Origin checks. Home verifies the
+facade link certificate against its pin and URL, saves it in `facade.linkcacerts`,
+creates Home link credentials if needed, and adds the node to `facade.nodes`.
+The response `homeCode` is a `communico-home-v1:` code containing the enrollment
+bundle and Home's public link certificate. Paste it into the facade wizard.
+The code contains a short-lived enrollment secret. Home keeps a protected copy
+per pairing for its restart. `restartRequired` reports pending facade settings;
+generating a code does not restart Home. Managed ACME TLS requires one facade.
 
 ## Settings and warnings
 
