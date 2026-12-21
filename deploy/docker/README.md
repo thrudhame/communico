@@ -11,13 +11,15 @@ docker compose -p communico-home -f docker-compose.home.yml up -d
 ```
 
 Open `http://127.0.0.1:8080/` for the Setup Wizard. If the container runs on a
-remote host, forward that port over SSH. Choose `0.0.0.0` and port `8009` for
-the Admin UI bind **inside** the container; the template publishes it only on
-the host's loopback. After setup, the Admin UI is at `http://127.0.0.1:8009/`
-and Matrix is at `http://127.0.0.1:8008/`. Put a TLS reverse proxy in front of
-Matrix for clients outside the host, using the public HTTPS URL you entered in
-the wizard. If the runtime does not allow binding port 80 inside the container,
-start with `SETUP_CONTAINER_PORT=8000`; the host URL stays the same.
+remote host, forward port `8080` over SSH for setup, plus `8009` (Admin UI) and
+`8008` (Matrix) if you want direct loopback access afterward. Choose `0.0.0.0`
+and port `8009` for the Admin UI bind **inside** the container; the template
+publishes it only on the host's loopback. After setup, the Admin UI is at
+`http://127.0.0.1:8009/` and Matrix is at `http://127.0.0.1:8008/`. Put a TLS
+reverse proxy in front of Matrix for clients outside the host, using the public
+HTTPS URL you entered in the wizard. If the runtime does not allow binding port
+80 inside the container, start with `SETUP_CONTAINER_PORT=8000`; the host URL
+stays the same.
 
 ## Facade
 
@@ -27,8 +29,10 @@ docker compose -p communico-facade -f docker-compose.facade.yml up -d
 
 Open `http://127.0.0.1:8080/` (or use SSH forwarding) and follow the Facade
 enrollment steps. Leave the pinned Home-to-Facade link on `8443` for this
-template. Stop Home's temporary setup listener or set `FACADE_HTTP_PORT` to
-a different host port if you are setting up both roles on one host.
+template. If you run both Compose stacks on the same host, set
+`FACADE_HTTP_PORT` to a free host port (for example `8081`) and open
+`http://127.0.0.1:8081/` instead, since Home's Compose mapping keeps port `8080`
+published while the Home container is running.
 
 If using managed TLS, after enrollment set `FACADE_HTTP_BIND=0.0.0.0` and
 `FACADE_HTTP_PORT=80` in your Compose `.env` and repeat `up -d`. Public

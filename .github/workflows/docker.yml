@@ -26,6 +26,7 @@ jobs:
     outputs:
       release: ${{ steps.tags.outputs.release }}
       latest: ${{ steps.tags.outputs.latest }}
+      minor_latest: ${{ steps.tags.outputs.minor_latest }}
       major_latest: ${{ steps.tags.outputs.major_latest }}
       candidate: ${{ steps.tags.outputs.candidate }}
     steps:
@@ -49,6 +50,7 @@ jobs:
             {
               echo 'release=false'
               echo 'latest=false'
+              echo 'minor_latest=false'
               echo 'major_latest=false'
               echo "candidate=$CANDIDATE"
             } >> "$GITHUB_OUTPUT"
@@ -58,14 +60,17 @@ jobs:
           tag="$GITHUB_REF_NAME"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$tag" = "v$(jq -r .version deno.json)"
-          major="${tag#v}"
-          major="${major%%.*}"
+          ver="${tag#v}"
+          major="${ver%%.*}"
+          minor="${ver%.*}"
           versions=$(git tag --list | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)
           top=$(printf '%s\n' "$versions" | tail -n 1)
+          top_minor=$(printf '%s\n' "$versions" | grep -E "^v${minor//./\\.}\." | tail -n 1)
           top_major=$(printf '%s\n' "$versions" | grep -E "^v${major}\." | tail -n 1)
           {
             echo 'release=true'
             echo "latest=$([[ "$tag" == "$top" ]] && echo true || echo false)"
+            echo "minor_latest=$([[ "$tag" == "$top_minor" ]] && echo true || echo false)"
             echo "major_latest=$([[ "$major" != 0 && "$tag" == "$top_major" ]] && echo true || echo false)"
           } >> "$GITHUB_OUTPUT"
 
@@ -104,7 +109,7 @@ jobs:
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}},enable=${{ needs.order.outputs.release }}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.order.outputs.release }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.order.outputs.minor_latest }}
             type=semver,pattern={{major}},enable=${{ needs.order.outputs.major_latest }}
             type=raw,value=latest,enable=${{ needs.order.outputs.latest }}
             type=raw,value=${{ needs.order.outputs.candidate }},enable=${{ github.event_name == 'workflow_dispatch' }}
