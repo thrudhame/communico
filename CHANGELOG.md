@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.1.1] - 2026-12-21
+
+### Feature
+
+This release makes Communico turnkey to install and configure on bare-metal
+hosts, Linux containers, Docker/Podman, and DigitalOcean droplets, while
+converting 14 runtime tuning knobs from restart-required to live reload.
+
+- **First-run Web Setup Wizard (Home Lighthouse + Facade Buoy):** Automatically
+  opens a zero-token browser setup wizard on port 80 (falling back to 8000 if
+  unprivileged) when no `communico.toml` exists. Guides Home setup (domain,
+  public URL, first admin account with automatic sign-in, disk-space ladder
+  media cache cap, encryption and federation toggles) and zero-SSH Facade
+  enrollment (auto-generated link mTLS certs, two-copy pairing codes between
+  Home's Admin UI and the Facade wizard, permanent closure of Setup Mode, and
+  cleaned-up Lighthouse and Buoy logos) (`ae0ce80e`, `6cbe33cd`).
+- **Self-run standalone Linux binaries:** Single `communico-linux-x86_64` and
+  `communico-linux-arm64` executables embedding `defaults/communico.toml`,
+  built `web/dist/` Admin UI and Setup Wizard, Matrix route modules, thumbnail
+  worker, unified operator CLI subcommands, and `libturso_ffi.so` (unpacked
+  into a private `0700` owner-verified cache), plus systemd service and
+  automated GitHub Release publishing with `SHA256SUMS` (`66537ff8`).
+- **Unified Docker / Podman OCI images (Home + Facade):** Multi-stage
+  `Dockerfile` (`linux/amd64` and `linux/arm64`) with rootless-Podman-safe
+  entrypoint, dual Setup/Live healthcheck, Compose templates for both Home and
+  Facade, CI smoke tests, and tag-driven GHCR/Docker Hub publishing
+  (`63684e1f`).
+- **DigitalOcean one-click Facade deployment:** Turnkey cloud-init template
+  (`deploy/digitalocean/cloud-init-facade.yaml`), `doctl` droplet launcher,
+  DigitalOcean Marketplace 1-Click Packer recipe, and pairing guide
+  (`091fa42d`).
+- **Live reload for 14 additional runtime settings:** Converted
+  `media.thumbnailworkers`, `media.maxvariants`, `store.checkpointlogbytes`,
+  `store.maxopenfiles`, `store.idleseconds`, and nine `facade.*` tuning knobs
+  (`pollseconds`, `reconnectmaxseconds`, `outbound`, `storagebudgetbytes`,
+  `replicatecredentials`, `allowstaleauth`, `authmaxstalehours`,
+  `batchmaxbytes`, `batchmaxitems`) from restart-required to live reload
+  (`5fec0527`).
+
 ## [0.1.0] - 2026-12-20
 
 Initial release of Communico, a self-hosted Matrix homeserver built on Deno and
