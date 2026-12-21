@@ -2,6 +2,7 @@ import { assert, assertEquals, assertMatch } from '@std/assert';
 import { join, resolve } from '@std/path';
 import { parse } from '@std/yaml';
 import { loadConfig } from '#engine/config.ts';
+import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
 
 const deployment = 'deploy/docker';
 const entrypoint = 'entrypoint.sh';
@@ -14,7 +15,7 @@ function run(
   args: string[] = [],
   env: Record<string, string> = {},
 ) {
-  return new Deno.Command('/bin/sh', {
+  return new DiagnosticCommand('/bin/sh', {
     args: [script, ...args],
     clearEnv: true,
     env: { PATH: Deno.env.get('PATH')!, ...env },

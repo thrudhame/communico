@@ -6,6 +6,7 @@ import {
 } from '@std/assert';
 import { join } from '@std/path';
 import { parse } from '@std/yaml';
+import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
 
 const deployment = 'deploy/digitalocean';
 const launcher = join(deployment, 'create-droplet.sh');
@@ -26,7 +27,7 @@ async function config() {
 }
 
 function runBash(args: string[], env: Record<string, string>) {
-  return new Deno.Command('/bin/bash', {
+  return new DiagnosticCommand('/bin/bash', {
     args,
     clearEnv: true,
     env,

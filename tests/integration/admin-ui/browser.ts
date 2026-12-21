@@ -1,4 +1,5 @@
 import { assert } from '@std/assert';
+import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
 import { bounded, pause } from '#tests/helpers/server-process.ts';
 
 export async function waitFor<T>(
@@ -53,7 +54,7 @@ export async function openBrowser(initialScript?: string) {
     dir: root,
     prefix: 'admin-chromium-',
   });
-  const child = new Deno.Command('/usr/bin/chromium', {
+  const child = new DiagnosticCommand('/usr/bin/chromium', {
     args: [
       '--headless',
       '--no-sandbox',
@@ -67,9 +68,13 @@ export async function openBrowser(initialScript?: string) {
       `--user-data-dir=${profile}`,
       'about:blank',
     ],
-    stdout: 'null',
-    stderr: 'null',
+    stdout: 'piped',
+    stderr: 'piped',
   }).spawn();
+  const drains = Promise.allSettled([
+    child.stdout.pipeTo(new WritableStream()),
+    child.stderr.pipeTo(new WritableStream()),
+  ]);
   const renders: string[] = [];
   let socket: WebSocket | undefined;
   let id = 0;
@@ -199,6 +204,7 @@ export async function openBrowser(initialScript?: string) {
         child.kill('SIGKILL');
         await status;
       }
+      await drains;
       await Deno.remove(profile, { recursive: true });
     }
   }

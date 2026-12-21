@@ -409,7 +409,7 @@ Deno.test('admin HTTP operator routes reuse durable rooms, reports, federation a
           const path of [
             '/backup',
             '/federation-cert/write',
-            '/facade/pair',
+            '/facade/begin',
             '/facade/initialize',
             '/facade/accept',
             '/facade/replace',
@@ -422,6 +422,14 @@ Deno.test('admin HTTP operator routes reuse durable rooms, reports, federation a
             'not_found',
           );
         }
+        const pairHostPath = await call(
+          '/facade/pair',
+          'POST',
+          { facadeCode: 'communico-facade-v1:x', path: '/host-only' },
+          400,
+        );
+        assertEquals(pairHostPath.code, 'invalid_body');
+        assertEquals(pairHostPath.message, 'Unknown field in JSON body');
         assertEquals(topics, []);
       },
     );
