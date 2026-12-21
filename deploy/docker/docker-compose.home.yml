@@ -1,0 +1,18 @@
+services:
+  communico:
+    image: ghcr.io/thrudhame/communico:latest
+    restart: unless-stopped
+    environment:
+      COMMUNICO_SETUP_PORT: '${SETUP_CONTAINER_PORT:-80}'
+    healthcheck:
+      test: ['CMD', '/usr/local/bin/communico-healthcheck.sh']
+    ports:
+      - '127.0.0.1:${SETUP_HOST_PORT:-8080}:${SETUP_CONTAINER_PORT:-80}'
+      - '127.0.0.1:8008:8008'
+      - '127.0.0.1:8009:8009'
+    volumes:
+      # When replacing this with a bind mount on SELinux, use ./data:/data:Z.
+      - communico-data:/data
+
+volumes:
+  communico-data:

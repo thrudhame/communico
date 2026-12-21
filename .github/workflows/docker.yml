@@ -1,0 +1,128 @@
+name: Docker
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Candidate image tag, e.g. 1.4.0-rc1 (publishes only this tag)'
+        required: true
+        type: string
+
+# Keep the tag decision and the push in one serialized publication.
+concurrency:
+  group: docker-publish
+  queue: max
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  order:
+    name: Decide which tags to publish
+    runs-on: ubuntu-24.04
+    outputs:
+      release: ${{ steps.tags.outputs.release }}
+      latest: ${{ steps.tags.outputs.latest }}
+      minor_latest: ${{ steps.tags.outputs.minor_latest }}
+      major_latest: ${{ steps.tags.outputs.major_latest }}
+      candidate: ${{ steps.tags.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Check tag and calculate moving aliases
+        id: tags
+        env:
+          CANDIDATE: ${{ inputs.tag }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ ! "$CANDIDATE" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ||
+                  "$CANDIDATE" == latest ||
+                  "$CANDIDATE" =~ ^v?[0-9]+(\.[0-9]+){0,2}$ ]]; then
+              echo 'Use a Docker tag distinct from release tags, e.g. 1.4.0-rc1' >&2
+              exit 1
+            fi
+            {
+              echo 'release=false'
+              echo 'latest=false'
+              echo 'minor_latest=false'
+              echo 'major_latest=false'
+              echo "candidate=$CANDIDATE"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$tag" = "v$(jq -r .version deno.json)"
+          ver="${tag#v}"
+          major="${ver%%.*}"
+          minor="${ver%.*}"
+          versions=$(git tag --list | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)
+          top=$(printf '%s\n' "$versions" | tail -n 1)
+          top_minor=$(printf '%s\n' "$versions" | grep -E "^v${minor//./\\.}\." | tail -n 1)
+          top_major=$(printf '%s\n' "$versions" | grep -E "^v${major}\." | tail -n 1)
+          {
+            echo 'release=true'
+            echo "latest=$([[ "$tag" == "$top" ]] && echo true || echo false)"
+            echo "minor_latest=$([[ "$tag" == "$top_minor" ]] && echo true || echo false)"
+            echo "major_latest=$([[ "$major" != 0 && "$tag" == "$top_major" ]] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+  image:
+    name: Publish multi-platform image
+    needs: order
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        if: vars.DOCKERHUB_USERNAME != ''
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        id: meta
+        with:
+          images: |
+            ghcr.io/thrudhame/communico
+            name=docker.io/${{ vars.DOCKERHUB_USERNAME }}/communico,enable=${{ vars.DOCKERHUB_USERNAME != '' }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},enable=${{ needs.order.outputs.release }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.order.outputs.minor_latest }}
+            type=semver,pattern={{major}},enable=${{ needs.order.outputs.major_latest }}
+            type=raw,value=latest,enable=${{ needs.order.outputs.latest }}
+            type=raw,value=${{ needs.order.outputs.candidate }},enable=${{ github.event_name == 'workflow_dispatch' }}
+      # The standalone-binary workflow creates the GitHub Release and attaches assets.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          outputs: type=image,oci-mediatypes=false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: |
+            type=gha,scope=container-amd64
+            type=gha,scope=container-release
+          cache-to: type=gha,scope=container-release,mode=max

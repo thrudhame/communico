@@ -1,0 +1,20 @@
+services:
+  communico:
+    image: ghcr.io/thrudhame/communico:latest
+    restart: unless-stopped
+    environment:
+      COMMUNICO_SETUP_ROLE: facade
+    healthcheck:
+      test: ['CMD', '/usr/local/bin/communico-healthcheck.sh']
+    ports:
+      # Keep the Setup Wizard private. Publish TCP 80 for ACME after enrollment.
+      - '${FACADE_HTTP_BIND:-127.0.0.1}:${FACADE_HTTP_PORT:-8080}:80'
+      - '${FACADE_HTTPS_PORT:-443}:443'
+      - '8443:8443'
+      - '8448:8448'
+    volumes:
+      # When replacing this with a bind mount on SELinux, use ./data:/data:Z.
+      - communico-data:/data
+
+volumes:
+  communico-data:
