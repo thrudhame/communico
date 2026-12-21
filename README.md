@@ -71,6 +71,22 @@ and with the same configuration overrides as the running server.
 For source development, run `deno task native` and `deno task build:web`
 before `deno task start` in the project test environment.
 
+## Quick Start: Docker or Podman
+
+From this repository, start a Home node with a persistent data volume:
+
+```sh
+cd deploy/docker
+docker compose -p communico-home -f docker-compose.home.yml up -d
+```
+
+Use `podman compose` in place of `docker compose` for rootless Podman. Open
+`http://127.0.0.1:8080/` and follow the Setup Wizard. To reach the Admin UI on
+the published port `8009`, choose `0.0.0.0` and `8009` for its bind inside the
+container. The template keeps Setup, Matrix (`8008`) and Admin UI on the
+host's loopback. For Facade enrollment, TLS, and volume ownership, see the
+[Docker and Podman guide](deploy/docker/README.md).
+
 ## Client data and sync
 
 `/_matrix/client/versions` advertises v1.1 through v1.16, individually and
