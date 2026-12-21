@@ -1,0 +1,100 @@
+#cloud-config
+packages:
+  - ca-certificates
+  - curl
+  - openssl
+  - gnupg
+  - ufw
+  - libcap2-bin
+
+write_files:
+  - path: /etc/systemd/system/communico-facade.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Communico Facade
+      Wants=network-online.target
+      After=network-online.target
+
+      [Service]
+      User=communico
+      Group=communico
+      WorkingDirectory=/var/lib/communico
+      Environment=COMMUNICO_CONFIG=/var/lib/communico/communico.toml
+      Environment=COMMUNICO_SETUP_ROLE=facade
+      ExecStart=/usr/local/bin/communico
+      Restart=on-failure
+      RestartSec=2
+      TimeoutStopSec=60
+      AmbientCapabilities=CAP_NET_BIND_SERVICE
+      CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+      NoNewPrivileges=yes
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/update-motd.d/99-communico-facade
+    permissions: '0755'
+    # Keep the console-paste template self-contained. See packer/first-boot-motd.sh.
+    content: |
+      #!/bin/sh
+
+      printf '\nCommunico Facade\n'
+      if [ -f /var/lib/communico/communico.toml ]; then
+        printf '%s\n' 'Check live status: systemctl status communico-facade'
+      else
+        public_ip=$(curl --fail --silent --max-time 2 --noproxy '*' \
+          http://169.254.169.254/metadata/v1/interfaces/public/0/ipv4/address) || public_ip=
+        printf 'Open http://%s/ to pair your Communico Facade\n' "${public_ip:-<public-ip>}"
+      fi
+
+  - path: /var/lib/cloud/instance/communico-facade-install.sh
+    permissions: '0700'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+
+      release=https://github.com/thrudhame/communico/releases/latest/download
+      binary=communico-linux-x86_64
+      download_dir=$(mktemp -d)
+      trap 'rm -rf -- "$download_dir"' EXIT
+      cd "$download_dir"
+
+      curl_args=(--silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3)
+      curl "${curl_args[@]}" --fail --output "$binary" "$release/$binary"
+      checksum_status=$(curl "${curl_args[@]}" --output release-checksums \
+        --write-out '%{http_code}' "$release/$binary.sha256")
+      case "$checksum_status" in
+        200) ;;
+        404)
+          # The GitHub release workflow currently publishes a combined manifest.
+          curl "${curl_args[@]}" --fail --output release-checksums "$release/SHA256SUMS"
+          ;;
+        *) printf 'Could not download the release checksum (HTTP %s).\n' "$checksum_status" >&2; exit 1 ;;
+      esac
+      awk -v name="$binary" '$2 == name { print; found++ } END { exit (found != 1) }' \
+        release-checksums > "$binary.sha256"
+      sha256sum -c --strict "$binary.sha256"
+
+      getent passwd communico >/dev/null ||
+        useradd --system --user-group --home-dir /var/lib/communico \
+          --shell /usr/sbin/nologin communico
+      install -d -o communico -g communico -m 0750 /var/lib/communico
+      install -m 0755 "$binary" /usr/local/bin/communico
+      setcap cap_net_bind_service=+ep /usr/local/bin/communico
+
+      for port in 22 80 443 8443 8448; do
+        ufw allow "$port/tcp"
+      done
+      ufw --force enable
+
+      systemctl daemon-reload
+      if [[ ${1:-} == image ]]; then
+        # Start the wizard on the instance launched from the snapshot.
+        systemctl enable communico-facade.service
+      else
+        systemctl enable --now communico-facade.service
+      fi
+
+runcmd:
+  - [/var/lib/cloud/instance/communico-facade-install.sh]

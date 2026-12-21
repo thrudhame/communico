@@ -87,6 +87,11 @@ container. The template keeps Setup, Matrix (`8008`) and Admin UI on the
 host's loopback. For Facade enrollment, TLS, and volume ownership, see the
 [Docker and Podman guide](deploy/docker/README.md).
 
+## Quick Start: DigitalOcean Facade
+
+The [DigitalOcean Facade guide](deploy/digitalocean/README.md) shows how to
+launch a ready-to-pair Facade using the Control Panel, `doctl`, or a Packer image.
+
 ## Client data and sync
 
 `/_matrix/client/versions` advertises v1.1 through v1.16, individually and
