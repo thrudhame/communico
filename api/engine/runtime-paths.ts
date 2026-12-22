@@ -12,12 +12,21 @@ export function bundledPath(...parts: string[]): string {
   return resolve(import.meta.dirname!, '../..', ...parts);
 }
 
-function preferLocalPath(cwd: string, path: string): string {
+function skipLocalProbe(error: unknown, compiled: boolean): boolean {
+  return error instanceof Deno.errors.NotFound ||
+    (compiled && error instanceof Deno.errors.PermissionDenied);
+}
+
+export function preferLocalPath(
+  cwd: string,
+  path: string,
+  compiled = isCompiledBinary(),
+): string {
   const local = join(cwd, path);
   try {
     Deno.lstatSync(local);
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return bundledPath(path);
+    if (skipLocalProbe(error, compiled)) return bundledPath(path);
     // Let the consumer diagnose an unreadable local override.
   }
   return local;
@@ -30,18 +39,23 @@ export function resolveDefaultsPath(cwd: string): string {
 export function resolveAdminDistPath(cwd: string): string {
   // Source launches intentionally serve no UI if this instance has no build.
   const dist = 'web/dist';
-  return isCompiledBinary() ? preferLocalPath(cwd, dist) : join(cwd, dist);
+  return isCompiledBinary()
+    ? preferLocalPath(cwd, dist, true)
+    : join(cwd, dist);
 }
 
 export function resolveMatrixRoutesPath(cwd: string): string {
   return preferLocalPath(cwd, 'api/endpoints/matrix');
 }
 
-async function nativeFileExists(path: string): Promise<boolean> {
+async function nativeFileExists(
+  path: string,
+  compiled = isCompiledBinary(),
+): Promise<boolean> {
   try {
     return (await Deno.stat(path)).isFile;
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return false;
+    if (skipLocalProbe(error, compiled)) return false;
     throw error;
   }
 }

@@ -1,10 +1,11 @@
-import { assert, assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { join } from '@std/path';
 import {
   bundledPath,
   defaultNativeLibrary,
   extractNativeLibrary,
   isCompiledBinary,
+  preferLocalPath,
   resolveAdminDistPath,
   resolveDefaultsPath,
   resolveMatrixRoutesPath,
@@ -44,6 +45,34 @@ Deno.test('source runtime keeps local defaults and resolves bundled routes', asy
   } finally {
     await Deno.remove(cwd, { recursive: true });
   }
+});
+
+Deno.test({
+  name:
+    'compiled runtime falls back from an unreadable cwd while source retains its overrides',
+  // Root can traverse mode 000 directories.
+  ignore: Deno.uid() === 0,
+  async fn() {
+    const cwd = await Deno.makeTempDir({ prefix: 'runtime-paths-denied-' });
+    try {
+      await Deno.chmod(cwd, 0o000);
+      for (
+        const asset of [
+          'defaults/communico.toml',
+          'web/dist',
+          'api/endpoints/matrix',
+        ]
+      ) {
+        const local = join(cwd, asset);
+        assertThrows(() => Deno.lstatSync(local), Deno.errors.PermissionDenied);
+        assertEquals(preferLocalPath(cwd, asset, true), bundledPath(asset));
+        assertEquals(preferLocalPath(cwd, asset, false), local);
+      }
+    } finally {
+      await Deno.chmod(cwd, 0o700);
+      await Deno.remove(cwd);
+    }
+  },
 });
 
 Deno.test('native extraction publishes one complete hash-named library outside the store', async () => {

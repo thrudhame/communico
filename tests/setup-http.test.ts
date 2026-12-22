@@ -258,7 +258,13 @@ Deno.test('Home and two pending Facades enroll over mTLS after a Home restart', 
     const saved = parse(await Deno.readTextFile(facade.config)).facade as {
       pairfile: string;
       linkcacerts: string[];
+      phase: string;
+      replicatecredentials: boolean;
+      allowstaleauth: boolean;
     };
+    assertEquals(saved.phase, 'f2');
+    assertEquals(saved.replicatecredentials, true);
+    assertEquals(saved.allowstaleauth, true);
     assertEquals((await Deno.stat(saved.pairfile)).mode! & 0o777, 0o600);
     assertEquals(
       certificatePin(await Deno.readTextFile(saved.linkcacerts[0])),
@@ -269,8 +275,16 @@ Deno.test('Home and two pending Facades enroll over mTLS after a Home restart', 
     pairfile: string;
     linkcacerts: string[];
     nodes: string[];
+    phase: string;
+    outbound: string;
+    replicatecredentials: boolean;
+    allowstaleauth: boolean;
   };
   assertEquals(saved.nodes, ['edge_1', 'edge_2']);
+  assertEquals(saved.phase, 'f2');
+  assertEquals(saved.outbound, 'facade');
+  assertEquals(saved.replicatecredentials, true);
+  assertEquals(saved.allowstaleauth, true);
   assertEquals(saved.linkcacerts.length, 2);
   assert(saved.pairfile.endsWith(`pairing-${ids[1]}.json`));
   for (const id of ids) {
@@ -438,7 +452,7 @@ Deno.test('a revoked facade can re-enroll under the same node ID with a new link
         facade.some((entry: { id: string; state: string }) =>
           entry.id === id && entry.state === 'paired'
         )
-      ) return;
+      ) return server;
       assert(
         Date.now() < deadline,
         `Node was not paired after restart: ${
@@ -449,7 +463,55 @@ Deno.test('a revoked facade can re-enroll under the same node ID with a new link
     }
   }
   const original = await enroll(first);
-  await restartAndWait(original.id);
+  const restarted = await restartAndWait(original.id);
+  const userId = `@${setupHomeFields.username}:${setupHomeFields.serverName}`;
+  const scopes = [`auth:${userId}`, `domain:${userId}`];
+  const query = new URLSearchParams({ scopes: scopes.join(',') });
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    const response = await adminRequest(`replication?${query}`);
+    const body = await response.json();
+    assertEquals(response.status, 200, JSON.stringify(body));
+    if (
+      scopes.every((scope) =>
+        body.replication.streams.some((stream: {
+          incarnation: string;
+          scope: string;
+          direction: string;
+          ready: boolean;
+        }) =>
+          stream.incarnation === original.id && stream.scope === scope &&
+          stream.direction === 'out' && stream.ready
+        )
+      )
+    ) break;
+    assert(
+      Date.now() < deadline,
+      `Facade must apply auth and domain scopes: ${
+        JSON.stringify(body.replication)
+      }\n${restarted.log.slice(-5000)}\n${first.process.log.slice(-5000)}`,
+    );
+    await pause(50);
+  }
+  const [, matrixPort] = await first.process.waitLog(
+    /Listening on http:\/\/(?:0\.0\.0\.0|localhost|\[::\]):(\d+)/,
+  );
+  const login = await fetch(
+    `http://127.0.0.1:${matrixPort}/_matrix/client/v3/login`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'm.login.password',
+        identifier: { type: 'm.id.user', user: setupHomeFields.username },
+        password: setupHomeFields.password,
+      }),
+    },
+  );
+  const session = await login.json();
+  assertEquals(login.status, 200, session.error);
+  assertEquals(session.user_id, userId);
+  assert(typeof session.access_token === 'string' && session.access_token);
   const revoked = await adminRequest('revoke', { pairing: original.id });
   assertEquals(revoked.status, 200, await revoked.text());
   await first.process.stop();

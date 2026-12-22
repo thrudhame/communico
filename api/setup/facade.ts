@@ -1,7 +1,7 @@
 import { readAdminBody } from '#root/api/admin-http/input.ts';
 import { AdminHttpError } from '#engine/admin/errors.ts';
 import { canonicalJson } from '#engine/canonical.ts';
-import { type Config, reloadBootConfig } from '#engine/config.ts';
+import { type Config, envNameOf, reloadBootConfig } from '#engine/config.ts';
 import {
   initializeNode,
   loadNode,
@@ -199,7 +199,20 @@ export function setupFacade(
     const name = details.serverName;
     const overlay = {
       server: { role: 'facade', name },
-      facade: link,
+      facade: {
+        ...link,
+        ...(!Object.hasOwn(env, envNameOf(['facade', 'phase'])) && {
+          phase: 'f2',
+        }),
+        ...(!Object.hasOwn(
+          env,
+          envNameOf(['facade', 'replicatecredentials']),
+        ) &&
+          { replicatecredentials: true }),
+        ...(!Object.hasOwn(env, envNameOf(['facade', 'allowstaleauth'])) && {
+          allowstaleauth: true,
+        }),
+      },
       federation: { enabled: false },
     };
     const effective =

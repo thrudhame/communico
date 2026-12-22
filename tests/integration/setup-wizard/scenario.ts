@@ -159,8 +159,25 @@ await facade.process.waitLog(/facade: link\/local admin ready/);
 await assertSetupPortClosed(edgeSetup);
 const edgeConfig = parse(await Deno.readTextFile(facade.config));
 assertEquals(edgeConfig.server, { role: 'facade', name: setupDomain });
-const { pairfile } = edgeConfig.facade as { pairfile: string };
+const { pairfile, phase, replicatecredentials, allowstaleauth } = edgeConfig
+  .facade as {
+    pairfile: string;
+    phase: string;
+    replicatecredentials: boolean;
+    allowstaleauth: boolean;
+  };
+assertEquals({ phase, replicatecredentials, allowstaleauth }, {
+  phase: 'f2',
+  replicatecredentials: true,
+  allowstaleauth: true,
+});
 assertEquals((await Deno.stat(pairfile)).mode! & 0o777, 0o600);
+const pairedHomeConfig = parse(await Deno.readTextFile(home.config)).facade as {
+  phase: string;
+  outbound: string;
+};
+assertEquals(pairedHomeConfig.phase, 'f2');
+assertEquals(pairedHomeConfig.outbound, 'facade');
 
 const restarted = await home.start();
 await restarted.waitLog(/admin-http: listening/);

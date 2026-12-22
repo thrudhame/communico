@@ -76,7 +76,7 @@ async function createHomePairing(
       'Facade link certificate does not match its URL',
     );
   }
-  const { savedConfig, revision } = configState();
+  const { savedConfig, savedSources, revision } = configState();
   const settings = savedConfig.facade;
   const nodes = [...new Set([...settings.nodes, node])];
   if ((acme !== 'off' || settings.acme !== 'off') && nodes.length > 1) {
@@ -126,6 +126,21 @@ async function createHomePairing(
       'facade.linkkey': generated.keyPath,
     }),
     ...(acme !== 'off' && acme !== settings.acme && { 'facade.acme': acme }),
+    // Use saved provenance so a second enrollment cannot overwrite edits
+    // already written for the next restart.
+    ...((savedSources['facade.phase'] === 'defaults' ||
+      (savedSources['facade.phase'] !== 'env' && settings.phase === 'f1')) && {
+      'facade.phase': 'f2',
+    }),
+    ...(savedSources['facade.outbound'] === 'defaults' && {
+      'facade.outbound': 'facade',
+    }),
+    ...(savedSources['facade.replicatecredentials'] === 'defaults' && {
+      'facade.replicatecredentials': true,
+    }),
+    ...(savedSources['facade.allowstaleauth'] === 'defaults' && {
+      'facade.allowstaleauth': true,
+    }),
   };
   const { targetPath, defaultsPath, required } = bootConfigInput();
   const env = Deno.env.toObject();
