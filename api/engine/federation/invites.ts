@@ -27,6 +27,7 @@ import { canonicalJson } from '#engine/canonical.ts';
 import { createHash } from 'node:crypto';
 import { config } from '#engine/config.ts';
 import { eventIdFor, redact } from '#engine/eventid.ts';
+import { waitForRoomReplicaReady } from '#engine/facade/invite-readiness.ts';
 import { retryReplicaAdmission } from '#engine/facade/readiness.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { eventMaterial, verify } from '#engine/room/verify.ts';
@@ -421,6 +422,7 @@ async function performOutboundInvite(
   try {
     let merged = attempt.response;
     if (merged === null) {
+      await waitForRoomReplicaReady(deps.store, deps.server, roomId);
       const res = await federationRequest(deps.server, deps.signer, {
         room: { store: deps.store, id: roomId, participation: true },
         destination: remote,
