@@ -16,6 +16,23 @@ choose its storage engine. E2EE server APIs cover device and one-time/fallback
 keys, durable to-device delivery, device lists, federation, cross-signing and
 encrypted key backup. Clients own encryption, private keys and decryption.
 
+## Screenshots
+
+| First-run Setup Wizard (Lighthouse)                                                                         | Facade Node Enrollment (Buoy)                                                                     |
+| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| ![First-run Setup Wizard](docs/screenshots/setup-welcome.webp)                                              | ![Buoy Facade Setup](docs/screenshots/setup-facade.webp)                                          |
+| Zero-config browser onboarding on port 80 with automatic admin sign-in and disk-sized media cache defaults. | Pair a public Facade edge node over mTLS with two copy-paste codes and optional managed ACME TLS. |
+
+| Admin Overview                                                                                          | Paired Facade & Roaming Status                                                                                    |
+| ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| ![Admin UI Overview](docs/screenshots/admin-overview.webp)                                              | ![Facade and TLS Status](docs/screenshots/admin-facade.webp)                                                      |
+| Live server health, Turso store and media cache footprint, federation peers, and paired Facade summary. | Active `f2` interactive Facade roaming with live replication progress, conflict inspection, and zero-SSH pairing. |
+
+| Federation Trust & Peers                                                                                          | Live-Reloadable Settings                                                                                  |
+| ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| ![Federation Peers](docs/screenshots/admin-federation.webp)                                                       | ![Live Settings Reload](docs/screenshots/admin-settings-live.webp)                                        |
+| Manage CA-verified and SPKI-pinned federation peers, blocks, pending approvals, server keys, and outbox delivery. | Edit `communico.toml` from the browser with clear Live vs. Restart badges and zero-downtime live reloads. |
+
 ## Quick Start: Linux binary in an LXC or on a systemd host
 
 Use a glibc-based Linux system such as Debian 13 or Ubuntu 24.04. The release
