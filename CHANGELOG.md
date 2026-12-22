@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.1.3] - 2026-12-22
+
+### Fix
+
+Addresses three real-world findings uncovered during the 3-node `v0.1.2` field
+test (Home LXC, DigitalOcean Facade, and DigitalOcean Docker Remote Home):
+
+- **Interactive `f2` Facade defaults on wizard pairing:** Home pairing and the
+  Buoy Facade Setup Wizard now configure `facade.phase = "f2"`,
+  `facade.replicatecredentials = true`, `facade.allowstaleauth = true`, and
+  (on Home) `facade.outbound = "facade"` unless explicitly overridden, so newly
+  paired facades support login, room writes, E2EE, and Home-outage resilience
+  out of the box (`04a827a6`).
+- **Unreadable working directory fallback in standalone binaries:** Compiled
+  binaries now fall back to embedded defaults, Admin UI assets, Matrix routes,
+  and unpacked native Turso storage when `cwd` returns `PermissionDenied` (such
+  as `sudo -u communico /usr/local/bin/communico ...` from `/root`)
+  (`04a827a6`).
+- **Pre-invite room replica readiness:** Home now waits boundedly for
+  `directory` and `room:<roomId>` replication to paired facades before sending
+  outbound federated invites, preventing `404 scope not found` races on
+  immediate remote `make_join` (`04a827a6`).
+
 ## [0.1.2] - 2026-12-21
 
 ### Fix
