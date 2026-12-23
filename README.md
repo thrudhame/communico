@@ -58,6 +58,10 @@ just signs in with a Matrix app like Element X.
 
 ## Install Communico
 
+**Running Proxmox in your homelab?** Get Communico up and running with a
+[one-line install script](https://scripts-underground.org/lxc/communico/).
+Finish setup in your browser.
+
 **Try it on this computer** or go straight to
 [Linux service setup](docs/INSTALL.md#linux-service)
 or [Docker and Podman](docs/INSTALL.md#docker-and-podman).

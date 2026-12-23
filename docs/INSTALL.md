@@ -1,9 +1,17 @@
 # Installing Communico
 
 To try Communico on your computer, use the [quick start](../README.md#install-communico).
-For a persistent installation, choose a [Linux service](#linux-service) or
+For a persistent installation, choose [Proxmox VE](#proxmox-ve),
+a [Linux service](#linux-service) or
 [Docker and Podman](#docker-and-podman). Then set up
 [Matrix discovery](#matrix-discovery) for your domain.
+
+## Proxmox VE
+
+Copy the [one-line install script from Scripts Underground](https://scripts-underground.org/lxc/communico/)
+and run it in the Proxmox VE host shell. It creates an LXC and installs
+Communico. From your trusted network, open `http://<container-ip>/` to finish
+setup in your browser. For a Home server, keep that address for the Admin UI.
 
 ## Run the binary directly
 
