@@ -10,16 +10,40 @@ Linux amd64 and arm64. Start from this directory with Docker Compose or replace
 docker compose -p communico-home -f docker-compose.home.yml up -d
 ```
 
-Open `http://127.0.0.1:8080/` for the Setup Wizard. If the container runs on a
-remote host, forward port `8080` over SSH for setup, plus `8009` (Admin UI) and
-`8008` (Matrix) if you want direct loopback access afterward. Choose `0.0.0.0`
-and port `8009` for the Admin UI bind **inside** the container; the template
-publishes it only on the host's loopback. After setup, the Admin UI is at
-`http://127.0.0.1:8009/` and Matrix is at `http://127.0.0.1:8008/`. Put a TLS
-reverse proxy in front of Matrix for clients outside the host, using the public
-HTTPS URL you entered in the wizard. If the runtime does not allow binding port
-80 inside the container, start with `SETUP_CONTAINER_PORT=8000`; the host URL
-stays the same.
+The wizard listens on port `80` inside the container by default. Publish it
+on any free host port. The supplied Compose file uses `8080` on loopback,
+which also works when rootless Podman cannot publish low host ports.
+
+1. Open `http://127.0.0.1:8080/` and choose **Home server**.
+2. In **Essential settings**, set **Admin UI bind** to `0.0.0.0` and **Port**
+   to `80` (the container port). The host mapping keeps access local.
+3. Click **Finish & start server**. In v0.1.3, the Admin link uses the
+   container port. If it drops `:8080`, reopen `http://127.0.0.1:8080/`
+   to reach your dashboard.
+
+### Choose a host port
+
+Set `SETUP_HOST_PORT` in `deploy/docker/.env` before starting Compose.
+Keep that setting when recreating the container. With `docker run` or
+`podman run`, use `-p` followed by the mapping below.
+
+| # | `SETUP_HOST_PORT`         | Host IP:host port:container port | Setup and Admin URL       |
+| - | ------------------------- | -------------------------------- | ------------------------- |
+| 1 | `8080` (template default) | `127.0.0.1:8080:80`              | `http://127.0.0.1:8080/`  |
+| 2 | `80`                      | `127.0.0.1:80:80`                | `http://127.0.0.1/`       |
+| 3 | `12345`                   | `127.0.0.1:12345:80`             | `http://127.0.0.1:12345/` |
+
+If the runtime restricts binding port `80` **inside** the container, set
+`SETUP_CONTAINER_PORT=8000` in `.env` and choose `8000` in the wizard too.
+The host URL stays the same. The template also publishes `8009` for Home
+installations already using that Admin port. Keep your existing mappings
+and saved settings when upgrading.
+
+For a remote host, forward the published port over SSH, for example
+`ssh -N -L 8080:127.0.0.1:8080 user@server`. Use the same tunnel for setup
+and Admin. Matrix runs separately at `http://127.0.0.1:8008/` on the host.
+For external clients, put a TLS reverse proxy in front of Matrix using the
+public HTTPS URL you entered in the wizard.
 
 ## Facade
 
@@ -29,10 +53,10 @@ docker compose -p communico-facade -f docker-compose.facade.yml up -d
 
 Open `http://127.0.0.1:8080/` (or use SSH forwarding) and follow the Facade
 enrollment steps. Leave the pinned Home-to-Facade link on `8443` for this
-template. If you run both Compose stacks on the same host, set
+template. If Home already uses host port `8080`, set
 `FACADE_HTTP_PORT` to a free host port (for example `8081`) and open
-`http://127.0.0.1:8081/` instead, since Home's Compose mapping keeps port `8080`
-published while the Home container is running.
+`http://127.0.0.1:8081/` instead. For managed TLS on the same host, leave
+host port `80` available for Facade.
 
 If using managed TLS, after enrollment set `FACADE_HTTP_BIND=0.0.0.0` and
 `FACADE_HTTP_PORT=80` in your Compose `.env` and repeat `up -d`. Public

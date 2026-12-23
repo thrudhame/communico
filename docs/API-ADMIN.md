@@ -2,8 +2,10 @@
 
 ## Listener
 
-The optional Admin HTTP API runs on a dedicated home-server listener. Enable it
-in `config/communico.toml` (or the overlay selected by `COMMUNICO_CONFIG`):
+The Admin HTTP API shares the Home Admin UI listener, separate from Matrix
+on `8008`. Use the [Admin UI address](ADMINISTRATION.md#admin-ui) as the API
+base. This loopback example uses `8009` in `config/communico.toml` (or the
+overlay selected by `COMMUNICO_CONFIG`):
 
 ```toml
 [admin]
@@ -42,8 +44,8 @@ sessions (default seven days, minimum 60 seconds).
 takes precedence over the cookie, including an invalid header.
 
 The first Home setup issues `communico_admin` with the same cookie attributes.
-It authenticates the same admin session when the browser moves from the setup
-port to Admin HTTP.
+It authenticates the admin session when the wizard hands over to Admin HTTP,
+including when both use the same port.
 
 For every method other than `GET`, `HEAD` and `OPTIONS`, the request `Origin`
 must exactly match the request URL's origin or an entry in `admin.http.origins`.

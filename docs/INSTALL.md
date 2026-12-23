@@ -5,6 +5,23 @@ For a persistent installation, choose a [Linux service](#linux-service) or
 [Docker and Podman](#docker-and-podman). Then set up
 [Matrix discovery](#matrix-discovery) for your domain.
 
+## Run the binary directly
+
+For a local trial, follow the [quick start](../README.md#install-communico).
+It uses `127.0.0.1:8000` so you can run as a regular user. To choose another
+free port, change `COMMUNICO_SETUP_PORT` and enter that same number in
+**Essential settings** next to **Admin UI bind**. In v0.1.3 the wizard
+suggests `8009` unless you override it.
+
+Look for `setup: open` in the terminal on first launch. After setup or a
+restart, look for `admin-http: listening on` to find the Admin UI address.
+The later `Listening on` line for `8008` is for Matrix clients.
+If the Admin address shows `0.0.0.0`, use the server's IP in your browser.
+Restart with `./communico` from the same directory.
+
+Without an explicit setup port, Communico tries `80` and falls back to `8000`
+only if permission is denied. If the port is already in use, choose a free one.
+
 ## Linux service
 
 These steps work in an LXC or on a host running systemd.
@@ -33,7 +50,7 @@ curl -fLO "$release/$binary" &&
   communico --version
 ```
 
-Install the service and start Communico:
+Install the service:
 
 ```sh
 (getent passwd communico >/dev/null ||
@@ -42,38 +59,65 @@ Install the service and start Communico:
   curl -fLo communico.service \
     "https://raw.githubusercontent.com/thrudhame/communico/$tag/deploy/systemd/communico.service" &&
   install -m 0644 communico.service /etc/systemd/system/communico.service &&
-  systemctl daemon-reload &&
-  systemctl enable --now communico &&
+  systemctl daemon-reload
+```
+
+For packaged installs, you can [pin the Admin port](#pin-the-admin-port-for-a-packaged-home-installation)
+now. Otherwise, choose it in the wizard. Start Communico:
+
+```sh
+systemctl enable --now communico &&
   journalctl -u communico -f
 ```
 
-On a trusted network, open `http://<server-ip>/` and follow the Setup Wizard.
-The service runs as the `communico` user and can bind port 80. First setup
-writes `/var/lib/communico/config/communico.toml`; the store and media use
-that same working directory by default. After setup, the Matrix listener
-uses port 8008 and the Admin UI uses the address and port chosen in the wizard.
+On a trusted LAN, open `http://<server-ip>/` and choose **Home server**.
+For a dedicated server or LXC, set **Port** next to **Admin UI bind** to
+`80` in **Essential settings**. Use the server's LAN address for the bind,
+or `0.0.0.0` if all interfaces are restricted to your trusted network.
+The service can bind port 80 as the `communico` user. When you finish, the
+wizard closes and the Admin UI takes over at **the same URL**. Matrix clients
+use a separate listener on `8008`.
 
-For an interactive launch without systemd, run `communico` as an unprivileged
-user from a dedicated writable directory. Set `COMMUNICO_SETUP_PORT=8000` to
-choose an explicit non-privileged setup port. Run `communico --help` for the
-operator commands. Run them as the server user, from the same working directory
-and with the same configuration overrides as the running server.
+The wizard writes `/var/lib/communico/config/communico.toml`. Creating that
+file beforehand skips setup. The store and media also live under
+`/var/lib/communico` by default. Run `communico --help` for operator commands.
+Run them as the service user from that directory with the same overrides.
+
+### Pin the Admin port for a packaged Home installation
+
+To supply port 80 in v0.1.3 without a manual wizard edit, add this systemd
+drop-in **before the first start** using `systemctl edit communico`:
+
+```ini
+[Service]
+Environment=COMMUNICO_ADMIN_HTTP_PORT=80
+```
+
+This is a persistent override. It takes precedence over both the wizard
+and TOML on every start. To change it, edit the service override and restart
+Communico. Removing it restores the port saved in TOML. For an editable
+choice, use the wizard alone. Keep existing units, overrides and saved ports
+when upgrading.
 
 ## Docker and Podman
 
-From this repository, start a Home node with a persistent data volume:
+Home setup listens on port `80` **inside the container** by default. You
+choose the host port. From the repository root, start a Home node with a
+persistent volume using the supplied Compose file:
 
 ```sh
 cd deploy/docker
 docker compose -p communico-home -f docker-compose.home.yml up -d
 ```
 
-Use `podman compose` in place of `docker compose` for rootless Podman. Open
-`http://127.0.0.1:8080/` and follow the Setup Wizard. To reach the Admin UI on
-the published port `8009`, choose `0.0.0.0` and `8009` for its bind inside the
-container. The template keeps Setup, Matrix (`8008`) and Admin UI on the
-host's loopback. For Facade enrollment, TLS, and volume ownership, see the
-[Docker and Podman guide](../deploy/docker/README.md).
+Use `podman compose` for Podman. The supplied mapping is `8080:80` on host
+loopback. Open `http://127.0.0.1:8080/`. In **Essential settings**, choose
+`0.0.0.0` and port `80` inside the container. After setup, reopen the same
+host URL if v0.1.3 offers a link without `:8080`. To use `http://127.0.0.1/`
+instead, set `SETUP_HOST_PORT=80` before starting Compose.
+
+See the [Docker and Podman guide](../deploy/docker/README.md#home) for
+custom mappings, remote access, Facade enrollment and volume ownership.
 
 ## DigitalOcean Facade
 

@@ -4,7 +4,14 @@
 
 The [Linux release](INSTALL.md#linux-service) includes the browser console.
 If building from source, run `deno task build:web` from the repository root.
-On a home node, configure `communico.toml`:
+The Home wizard saves the Admin UI address. If you chose port `80` on a
+dedicated server, return to `http://<server-ip>/`. For containers, use the
+[published host port](../deploy/docker/README.md#home).
+
+For an existing Home installation, this example in `communico.toml` uses
+loopback port `8009` for a local reverse proxy. Use your configured port.
+An [environment override](INSTALL.md#pin-the-admin-port-for-a-packaged-home-installation)
+takes precedence over the file.
 
 ```toml
 [admin]
@@ -15,7 +22,7 @@ bind = "127.0.0.1"
 port = 8009
 ```
 
-Open `http://127.0.0.1:8009/` and sign in with the password of an existing local
+In this example, open `http://127.0.0.1:8009/` and sign in as an existing local
 Matrix account listed in `[admin] users`. Admin sessions are separate from
 Matrix client sessions. For remote access, put the loopback listener behind a
 TLS reverse proxy; see [Admin HTTP API](API-ADMIN.md) for origin settings.
