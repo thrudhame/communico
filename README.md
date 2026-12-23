@@ -70,12 +70,13 @@ or [Docker and Podman](docs/INSTALL.md#docker-and-podman).
 
    ```sh
    chmod +x communico
-   COMMUNICO_SETUP_BIND=127.0.0.1 COMMUNICO_SETUP_PORT=8080 ./communico
+   COMMUNICO_SETUP_BIND=127.0.0.1 COMMUNICO_SETUP_PORT=8000 ./communico
    ```
 
-3. Leave the terminal open. Visit [http://127.0.0.1:8080](http://127.0.0.1:8080/)
+3. Leave the terminal open. Visit [http://127.0.0.1:8000/](http://127.0.0.1:8000/)
    and choose **Home server**. Pick a domain you control (it's permanent)
-   and create your first account. The wizard signs you in to the dashboard.
+   and create your first account. In **Essential settings**, set the Admin UI
+   port to `8000` to keep using the same address for your dashboard.
 
 ## Make yourself at home
 
