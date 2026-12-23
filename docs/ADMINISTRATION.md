@@ -1,0 +1,140 @@
+# Administering Communico
+
+## Admin UI
+
+The [Linux release](INSTALL.md#linux-service) includes the browser console.
+If building from source, run `deno task build:web` from the repository root.
+On a home node, configure `communico.toml`:
+
+```toml
+[admin]
+users = ["@alice:example.com"]
+
+[admin.http]
+bind = "127.0.0.1"
+port = 8009
+```
+
+Open `http://127.0.0.1:8009/` and sign in with the password of an existing local
+Matrix account listed in `[admin] users`. Admin sessions are separate from
+Matrix client sessions. For remote access, put the loopback listener behind a
+TLS reverse proxy; see [Admin HTTP API](API-ADMIN.md) for origin settings.
+
+Communico watches `communico.toml`.
+[Live settings](screenshots/admin-settings-live.webp) apply when the file
+changes, including when saved through the UI. Settings marked Restart are saved
+for the next start. The UI refreshes as the server reports changes.
+
+Headless and swarm nodes can leave `[admin.http].bind` empty (the default) and
+omit the web build. The private `admin.sock` remains available. A configured
+listener without `web/dist/` serves the Admin HTTP API without the browser UI.
+
+## Configuration and request limits
+
+Configuration uses [`defaults/communico.toml`](../defaults/communico.toml), an optional
+`config/communico.toml` overlay and `COMMUNICO_*` environment overrides.
+`deno task config` prints the merged settings; it does not initialize storage.
+The shipped defaults file is required even with a complete environment. Every
+numeric setting has explicit safe-integer bounds; durations are checked after
+unit conversion, including the signed 32-bit limit for timer delays. Invalid
+settings fail startup rather than wrapping a timer or rounding a value.
+
+Non-upload request bodies are limited before JSON parsing to 12.5 MiB by
+`server.maxrequestbytes` (`COMMUNICO_SERVER_MAXREQUESTBYTES`). Operators can
+override the positive byte limit through the same configuration layers.
+Oversized requests return HTTP 413 `M_TOO_LARGE`. Media uploads retain the
+separate `media.maxbytes` limit. Report reasons have no separate field cap.
+
+## Operator tools
+
+The tools require the server to be running with the same configuration. They
+use HTTP/JSON over its private Unix socket, never open store files and never
+load the native library. The admin API is separate from the public listeners.
+
+`[admin] socket` (or `COMMUNICO_ADMIN_SOCKET`) overrides the socket path. The
+default empty value resolves to `admin.sock` beside the store root, for example
+`/srv/communico/admin.sock` for `/srv/communico/store`. Its parent must exist and
+belong to the server user; the socket is created mode 0600 and removed on clean
+shutdown. Run tools as that same user.
+
+| # | Task                                 | Operations                                                                                                   |
+| - | ------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| 1 | `deno task federation-block -- ...`  | `add <glob> [--note <text>]`, `remove <glob>`, `list`                                                        |
+| 2 | `deno task federation-peer -- ...`   | `add`, `remove`, `list`, `pending`, `approve`, `reject [--block]`; invoke without arguments for full grammar |
+| 3 | `deno task federation-key -- ...`    | `list [<name>]`, `forget <name>`, `accept <name>`                                                            |
+| 4 | `deno task federation-outbox -- ...` | `list [<destination>]`, `retry <destination>`, `prune <destination>`                                         |
+| 5 | `deno task federation-cert`          | Write the configured certificate/key from the tenant identity; refuse existing outputs                       |
+| 6 | `deno task rooms -- ...`             | `list [--purgeable]`, `purge [--older-than <ms>]`, `drop <roomId>`                                           |
+| 7 | `deno task backup -- <destination>`  | Publish a whole-server bundle through the running owner; see [Backup and restore](BACKUP.md)                 |
+
+The shared launcher grants read/env access, write access to the socket, and
+`--allow-net=unix:<config-resolved-absolute-socket-path>`, which Deno requires
+even for local IPC. It grants no TCP/DNS access or FFI permission. Socket paths
+containing commas or newlines cannot be represented by this Deno permission
+allowlist and are rejected before launching a tool.
+
+For initial certificate generation, start with federation disabled, run
+`deno task federation-cert`, then restart with federation enabled. A generated
+certificate takes effect on the next start. The private key is mode 0600.
+
+Room listings show `stay <id>` or `archived`. Outbox listings use composite
+`#<room>:<pos>` PDU ids and composite reject-invite ids, with in-flight transaction
+ids shown only while the running sender owns the request. PDU expiry is derived
+from its queued timestamp and configured lifespan; reject-invite jobs have no
+expiry in the current core. CLI punctuation uses ASCII.
+
+## Content reports
+
+Authenticated clients can report events in rooms they are currently joined to,
+rooms without joining them, and local users without sharing a room. Event reports
+accept optional `reason` and integer `score`; room/user reports require a string
+`reason` (empty is allowed). Unknown/nonlocal user reports return success without
+revealing whether an account exists. Reports do not automatically redact, ban or
+send anything to other servers, and never copy event content or decrypt messages.
+
+Reports are durable server data, available in the Admin UI or through the private
+admin socket:
+
+```sh
+curl --unix-socket /srv/communico/admin.sock -H 'Content-Type: application/json' \
+  -d '{"status":"open","limit":100}' http://localhost/v1/reports/list
+curl --unix-socket /srv/communico/admin.sock -H 'Content-Type: application/json' \
+  -d '{"id":1,"resolution":"Reviewed"}' http://localhost/v1/reports/resolve
+```
+
+List accepts `kind` (`event`, `room`, `user`), `status` (`open`, `resolved`),
+`limit` (1-1000) and `from` (the prior page's numeric `next`). With no filters it
+lists all reports, oldest first. Resolution is idempotent: the first resolution
+and its timestamp are retained. Reports are not deleted on resolution.
+
+## Server lifecycle
+
+SIGTERM and SIGINT stop admission on all listeners. Admitted handlers and
+response bodies have `[server] shutdowngraceseconds` (default 10) to finish.
+New requests receive 503 or a refused connection. At the deadline remaining
+transports are aborted and their per-listener counts are logged. The store
+closes after the listeners. A clean drain exits 0; forced aborts exit non-zero.
+Admin socket paths are limited to 107 UTF-8 bytes after absolute resolution.
+
+Unhandled promise rejections are fatal. The server logs
+`fatal: unhandled rejection` and the reason/stack, immediately stops serving,
+and allows at most two seconds for store cleanup before exiting non-zero.
+A second unhandled rejection exits immediately. Run the server under a
+supervisor that restarts failed processes, for example:
+
+```ini
+[Unit]
+Description=Communico Matrix homeserver
+After=network.target
+
+[Service]
+User=communico
+WorkingDirectory=/srv/communico
+ExecStart=/usr/bin/deno task start
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
+```

@@ -79,7 +79,7 @@ without needing a binary download. To offer a public 1-Click App, follow the
 4. Copy the **Home code** back into the Buoy wizard and choose **Complete &
    start facade**. Restart Home as prompted and check that **Facade & TLS**
    shows the Facade as paired.
-5. For [managed HTTPS](../../README.md#managed-facade-https), allow public
+5. For [managed HTTPS](../../docs/FACADE.md#managed-facade-https), allow public
    TCP 80 for ACME and TCP 443 for HTTPS after setup closes. Allow public TCP
    8448 if you use a separate federation listener. Keep TCP 8443 reachable
    from Home.
