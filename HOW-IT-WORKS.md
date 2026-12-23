@@ -2,7 +2,8 @@
 
 This guide describes the current server tree. Source pointers are relative to
 this repository and refer to the commit containing this guide. For commands,
-configuration paths and operator procedures, start with [README.md](README.md).
+configuration paths and operator procedures, start with the
+[administration guide](docs/ADMINISTRATION.md).
 
 ## Files and ownership
 
@@ -1599,8 +1600,9 @@ Configuration layers shipped TOML, an optional overlay and environment leaves;
 unknown nodes and wrong types are errors. Signals stop admission, drain all
 listeners within the configured grace and close storage last. Unhandled
 rejections log a fatal marker and allow at most two seconds for cleanup before
-non-zero exit. See README for socket paths, certificate bootstrap and a
-supervisor example.
+non-zero exit. See [operator tools](docs/ADMINISTRATION.md#operator-tools)
+for socket paths and certificate bootstrap, and
+[server lifecycle](docs/ADMINISTRATION.md#server-lifecycle) for a supervisor example.
 (`api/engine/config.ts:1-5`, `api/engine/config.ts:135-165`,
 `api/engine/config.ts:253-301`, `main.ts:20-42`, `main.ts:139-162`)
 
@@ -1749,6 +1751,6 @@ inspection and pointer checks, not a new runtime or conformance run.
 Browser homeserver/native sync, home/VPS sync, store-image adoption,
 announce digests, WebRTC/WebTransport and Model B remain parked/future work.
 That does not demote the browser homeserver promise or choose its storage
-engine. E2EE remains core product scope; current implementation status and
-the distinction from these parked tracks are summarized in README.
-(`README.md:15-20`)
+engine. E2EE remains core product scope. See
+[client data and sync](docs/MATRIX.md#client-data-and-sync) for current support
+and [development notes](docs/DEVELOPMENT.md#development-notes) for future work.
