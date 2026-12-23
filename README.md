@@ -88,6 +88,11 @@ Your domain is part of everyone's Matrix address. If you choose `haven.example`
 and create an account for Mira, her address is `@mira:haven.example`. She
 can give that address to friends just like an email address.
 
+You can switch between Matrix apps or use several at once with the same
+account, like FluffyChat on your phone and Cinny in your browser. To read
+older encrypted messages in a new app, you may need to verify it from
+another device or use your recovery key.
+
 Communico keeps accounts, rooms and uploaded files on the machine you run it
 on. With the commands above, they live in the folder you started it from.
 To start it again, run `./communico` from that same folder.
