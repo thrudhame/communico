@@ -11,8 +11,9 @@ docker compose -p communico-home -f docker-compose.home.yml up -d
 ```
 
 The wizard listens on port `80` inside the container by default. Publish it
-on any free host port. The supplied Compose file uses `8080` on loopback,
-which also works when rootless Podman cannot publish low host ports.
+on a free host port. The supplied Compose file already publishes `8008`
+and `8009`, so choose a different port for setup and Admin. It uses `8080`
+on loopback by default, which also works with rootless Podman.
 
 1. Open `http://127.0.0.1:8080/` and choose **Home server**.
 2. In **Essential settings**, set **Admin UI bind** to `0.0.0.0` and **Port**
@@ -25,7 +26,8 @@ which also works when rootless Podman cannot publish low host ports.
 
 Set `SETUP_HOST_PORT` in `deploy/docker/.env` before starting Compose.
 Keep that setting when recreating the container. With `docker run` or
-`podman run`, use `-p` followed by the mapping below.
+`podman run`, use `-p` followed by a mapping below for setup and Admin.
+Add `-p 127.0.0.1:8008:8008` to publish Matrix separately.
 
 | # | `SETUP_HOST_PORT`         | Host IP:host port:container port | Setup and Admin URL       |
 | - | ------------------------- | -------------------------------- | ------------------------- |

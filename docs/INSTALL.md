@@ -102,8 +102,9 @@ when upgrading.
 ## Docker and Podman
 
 Home setup listens on port `80` **inside the container** by default. You
-choose the host port. From the repository root, start a Home node with a
-persistent volume using the supplied Compose file:
+choose the host port. The supplied Compose file already publishes `8008`
+and `8009`, so choose a different host port for setup and Admin.
+From the repository root, start a Home node with a persistent volume:
 
 ```sh
 cd deploy/docker
