@@ -1,50 +1,143 @@
-# communico
+# Communico
 
-A Matrix homeserver with a Turso event-store core, Matrix client-server and
-server-server APIs, and a private local admin API.
+**Matrix homeserver for the rest of us.**
 
-See [HOW-IT-WORKS.md](HOW-IT-WORKS.md) for the current architecture.
+Running your own messaging server shouldn't have to become a second job.
+With Communico, you can give your family, friends or community a place to
+chat on your own domain. You manage the server in a browser. Everyone else
+just signs in with a Matrix app like Element X.
 
-The former Doltgres implementation is preserved on `doltgres` at
-`2d3944abaed7571fd8fe24a532860bd134a46d15`. Current integration tests live on
-this branch under `tests/`.
+[Skip to installation](#install-communico)
 
-Browser homeserver/native sync, home/VPS sync, store-image adoption, announce
-digests and WebRTC/WebTransport are parked; Model B is a future expansion.
-Parking does not change the browser's first-class homeserver expectation or
-choose its storage engine. E2EE server APIs cover device and one-time/fallback
-keys, durable to-device delivery, device lists, federation, cross-signing and
-encrypted key backup. Clients own encryption, private keys and decryption.
+<table>
+  <thead>
+    <tr>
+      <th width="26%">What you might be thinking</th>
+      <th>How Communico helps</th>
+      <th width="25%">Click to enlarge</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>"I'm not a sysadmin."</td>
+      <td>Run a single Linux executable. The setup wizard walks you through choosing your domain and creating your first account in a browser.</td>
+      <td align="center"><a href="docs/screenshots/setup-welcome.webp"><img src="docs/screenshots/setup-welcome.webp" width="176" alt="Setup wizard with Home server selected"></a></td>
+    </tr>
+    <tr>
+      <td>"I don't want to maintain a database server."</td>
+      <td>The database is built in. The dashboard shows how much disk space your server and its media cache use.</td>
+      <td align="center"><a href="docs/screenshots/admin-overview.webp"><img src="docs/screenshots/admin-overview.webp" width="176" alt="Dashboard showing storage and media cache usage"></a></td>
+    </tr>
+    <tr>
+      <td>"I can't open ports on my home router."</td>
+      <td>Pair your Home server with a public server called a Facade. Home connects out to the Facade, and your friends connect there too.</td>
+      <td align="center"><a href="docs/screenshots/setup-facade.webp"><img src="docs/screenshots/setup-facade.webp" width="176" alt="Facade setup with a public address and automatic HTTPS"></a></td>
+    </tr>
+    <tr>
+      <td>"I want my family and friends to use it."</td>
+      <td>Create an account for each person. They can chat on their phones or computers. New chat rooms on your server use end-to-end encryption by default.</td>
+      <td align="center"><a href="docs/screenshots/admin-users.webp"><img src="docs/screenshots/admin-users.webp" width="176" alt="User directory with a Create user button and individual Matrix IDs"></a></td>
+    </tr>
+    <tr>
+      <td>"What if I lose my server?"</td>
+      <td>Use the built-in <a href="#backup-and-restore">backup and restore commands</a> to recover accounts, rooms and uploads on another machine. You can also encrypt your backups.</td>
+      <td align="center"><a href="docs/screenshots/admin-backup.webp"><img src="docs/screenshots/admin-backup.webp" width="176" alt="Backup settings with optional encryption and a passphrase file"></a></td>
+    </tr>
+    <tr>
+      <td>"I don't want another cloud subscription."</td>
+      <td>Run Home on a Linux machine you already own. You can keep chats on your local network without renting a server.</td>
+      <td align="center"><a href="docs/screenshots/setup-home.webp"><img src="docs/screenshots/setup-home.webp" width="176" alt="Home setup ready to start with encryption on and federation off"></a></td>
+    </tr>
+    <tr>
+      <td>"My friends already use other Matrix servers."</td>
+      <td>Turn on federation to share rooms and exchange messages across servers. Your friends can keep their existing accounts.</td>
+      <td align="center"><a href="docs/screenshots/admin-federation.webp"><img src="docs/screenshots/admin-federation.webp" width="176" alt="Federation panel listing other Matrix servers"></a></td>
+    </tr>
+  </tbody>
+</table>
 
-## Screenshots
+## Install Communico
 
-| First-run Setup Wizard (Lighthouse)                                                                         | Facade Node Enrollment (Buoy)                                                                     |
-| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| ![First-run Setup Wizard](docs/screenshots/setup-welcome.webp)                                              | ![Buoy Facade Setup](docs/screenshots/setup-facade.webp)                                          |
-| Zero-config browser onboarding on port 80 with automatic admin sign-in and disk-sized media cache defaults. | Pair a public Facade edge node over mTLS with two copy-paste codes and optional managed ACME TLS. |
+**Try it on this computer** or go straight to
+[Linux service setup](#quick-start-linux-binary-in-an-lxc-or-on-a-systemd-host)
+or [Docker and Podman](#quick-start-docker-or-podman).
 
-| Admin Overview                                                                                          | Paired Facade & Roaming Status                                                                                    |
-| ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| ![Admin UI Overview](docs/screenshots/admin-overview.webp)                                              | ![Facade and TLS Status](docs/screenshots/admin-facade.webp)                                                      |
-| Live server health, Turso store and media cache footprint, federation peers, and paired Facade summary. | Active `f2` interactive Facade roaming with live replication progress, conflict inspection, and zero-SSH pairing. |
+1. Download Communico v0.1.3 for Linux:
+   [Intel/AMD 64-bit](https://github.com/thrudhame/communico/releases/download/v0.1.3/communico-linux-x86_64)
+   or [ARM64](https://github.com/thrudhame/communico/releases/download/v0.1.3/communico-linux-arm64).
+   Save it as `communico` in a new private folder in your home directory.
+2. Open a terminal in that folder and run:
 
-| Federation Trust & Peers                                                                                          | Live-Reloadable Settings                                                                                  |
-| ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| ![Federation Peers](docs/screenshots/admin-federation.webp)                                                       | ![Live Settings Reload](docs/screenshots/admin-settings-live.webp)                                        |
-| Manage CA-verified and SPKI-pinned federation peers, blocks, pending approvals, server keys, and outbox delivery. | Edit `communico.toml` from the browser with clear Live vs. Restart badges and zero-downtime live reloads. |
+   ```sh
+   chmod +x communico
+   COMMUNICO_SETUP_BIND=127.0.0.1 COMMUNICO_SETUP_PORT=8080 ./communico
+   ```
 
-## Quick Start: Linux binary in an LXC or on a systemd host
+3. Leave the terminal open. Visit [http://127.0.0.1:8080](http://127.0.0.1:8080/)
+   and choose **Home server**. Pick a domain you control (it's permanent)
+   and create your first account. The wizard signs you in to the dashboard.
+
+## Make yourself at home
+
+Your domain is part of everyone's Matrix address. If you choose `haven.example`
+and create an account for Mira, her address is `@mira:haven.example`. She
+can give that address to friends just like an email address.
+
+Communico keeps accounts, rooms and uploaded files on the machine you run it
+on. With the commands above, they live in the folder you started it from.
+To start it again, run `./communico` from that same folder.
+
+## Stay in control
+
+In the [Admin UI](#admin-ui), open **Users** to create accounts or sign a lost
+phone out. **Overview** shows how much space you're using. If disk space is
+tight, you can [limit the media cache](#media-privacy-and-caching) without
+deleting anyone's uploads.
+
+## Privacy by default
+
+New chat rooms you create on Communico use end-to-end encryption by default.
+Your devices encrypt and decrypt the messages. The servers still see room
+names, who's in each room and when each person sends a message.
+[See what stays visible](#what-end-to-end-encryption-does-not-hide).
+
+## Take home with you
+
+Want to check messages away from home? You can make Home reachable over
+[HTTPS on your domain](#matrix-discovery), or [pair it with a Facade](deploy/digitalocean/README.md)
+if you can't open ports on your router.
+
+The Facade runs on a public machine you trust. It stores copies of selected
+account and room data. With [roaming set up](#managed-facade-https), your
+phone can use the same sign-in on home Wi-Fi and on mobile data.
+
+## Be part of something bigger
+
+Your book club can share a room even if every member uses a different Matrix
+server. That's federation. Once you've set up [server discovery](#matrix-discovery)
+and enabled federation, invite people by their Matrix addresses. If you only
+want people on your own server to chat together, leave federation off.
+
+## Plan for the unexpected
+
+You can [back up a running server](#backup-and-restore) and restore it on
+another machine. Keep a copy off the server. Everyone should also save their
+Matrix recovery key: a server backup alone can't unlock encrypted messages.
+
+## Installation guides
+
+### Quick Start: Linux binary in an LXC or on a systemd host
 
 Use a glibc-based Linux system such as Debian 13 or Ubuntu 24.04. The release
 binary includes the Setup Wizard, Admin UI, Matrix routes and native Turso
 library. Deno, Node and Rust are only needed to build it.
 
 Inside the LXC or on the installation host, run these commands as root.
-Set `tag` to a version with Linux binaries on the
+To use a different version, choose a tag with Linux binaries on the
 [Releases page](https://github.com/thrudhame/communico/releases).
 
 ```sh
-tag=vX.Y.Z
+tag=v0.1.3
 case "$(uname -m)" in
   x86_64) arch=x86_64 ;;
   aarch64) arch=arm64 ;;
@@ -88,7 +181,7 @@ and with the same configuration overrides as the running server.
 For source development, run `deno task native` and `deno task build:web`
 before `deno task start` in the project test environment.
 
-## Quick Start: Docker or Podman
+### Quick Start: Docker or Podman
 
 From this repository, start a Home node with a persistent data volume:
 
@@ -104,12 +197,20 @@ container. The template keeps Setup, Matrix (`8008`) and Admin UI on the
 host's loopback. For Facade enrollment, TLS, and volume ownership, see the
 [Docker and Podman guide](deploy/docker/README.md).
 
-## Quick Start: DigitalOcean Facade
+### Quick Start: DigitalOcean Facade
 
 The [DigitalOcean Facade guide](deploy/digitalocean/README.md) shows how to
 launch a ready-to-pair Facade using the Control Panel, `doctl`, or a Packer image.
+You can [check the pairing](docs/screenshots/admin-facade.webp) in the Admin UI.
 
 ## Client data and sync
+
+Communico supports the Matrix client-server and server-server APIs. See
+[How it works](HOW-IT-WORKS.md) for the Turso event store and private admin API.
+
+E2EE server APIs cover device and one-time/fallback keys, durable to-device
+delivery, device lists, federation, cross-signing and encrypted key backup.
+Clients own encryption, private keys and decryption.
 
 `/_matrix/client/versions` advertises v1.1 through v1.16, individually and
 cumulatively. [MATRIX-VERSIONS.md](MATRIX-VERSIONS.md) records the endpoint and
@@ -1288,9 +1389,10 @@ Matrix account listed in `[admin] users`. Admin sessions are separate from
 Matrix client sessions. For remote access, put the loopback listener behind a
 TLS reverse proxy; see [Admin HTTP API](docs/API-ADMIN.md) for origin settings.
 
-Communico watches `communico.toml`. Live settings apply when the file changes,
-including when saved through the UI. Settings marked Restart are saved for the
-next start. The UI refreshes as the server reports changes.
+Communico watches `communico.toml`.
+[Live settings](docs/screenshots/admin-settings-live.webp) apply when the file
+changes, including when saved through the UI. Settings marked Restart are saved
+for the next start. The UI refreshes as the server reports changes.
 
 Headless and swarm nodes can leave `[admin.http].bind` empty (the default) and
 omit the web build. The private `admin.sock` remains available. A configured
@@ -1364,3 +1466,14 @@ TimeoutStopSec=60
 [Install]
 WantedBy=multi-user.target
 ```
+
+## Development notes
+
+The former Doltgres implementation is preserved on `doltgres` at
+`2d3944abaed7571fd8fe24a532860bd134a46d15`. Current integration tests live on
+this branch under `tests/`.
+
+Browser homeserver/native sync, home/VPS sync, store-image adoption, announce
+digests and WebRTC/WebTransport are parked; Model B is a future expansion.
+Parking does not change the browser's first-class homeserver expectation or
+choose its storage engine.
