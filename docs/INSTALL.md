@@ -109,13 +109,19 @@ when upgrading.
 
 ## Docker and Podman
 
+On Windows or macOS, install and start [Docker Desktop](https://docs.docker.com/desktop/).
+On Windows, use Linux containers (the default).
+
+Save [docker-compose.home.yml](https://raw.githubusercontent.com/thrudhame/communico/main/deploy/docker/docker-compose.home.yml)
+in a new folder. Open a terminal in that folder. If you already have the
+repository, open a terminal in `deploy/docker` instead.
+
 Home setup listens on port `80` **inside the container** by default. You
 choose the host port. The supplied Compose file already publishes `8008`
 and `8009`, so choose a different host port for setup and Admin.
-From the repository root, start a Home node with a persistent volume:
+Start a Home server with a persistent volume:
 
 ```sh
-cd deploy/docker
 docker compose -p communico-home -f docker-compose.home.yml up -d
 ```
 
@@ -123,7 +129,8 @@ Use `podman compose` for Podman. The supplied mapping is `8080:80` on host
 loopback. Open `http://127.0.0.1:8080/`. In **Essential settings**, choose
 `0.0.0.0` and port `80` inside the container. After setup, reopen the same
 host URL if v0.1.3 offers a link without `:8080`. To use `http://127.0.0.1/`
-instead, set `SETUP_HOST_PORT=80` before starting Compose.
+instead, put `SETUP_HOST_PORT=80` in a file named `.env` next to
+`docker-compose.home.yml` before starting Compose.
 
 See the [Docker and Podman guide](../deploy/docker/README.md#home) for
 custom mappings, remote access, Facade enrollment and volume ownership.
