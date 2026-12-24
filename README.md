@@ -20,7 +20,7 @@ just signs in with a Matrix app like Element X.
   <tbody>
     <tr>
       <td>"I'm not a sysadmin."</td>
-      <td>Run a single Linux executable. The setup wizard walks you through choosing your domain and creating your first account in a browser.</td>
+      <td>The setup wizard guides you through each step in your browser. You can create accounts and change settings there, too.</td>
       <td align="center"><a href="docs/screenshots/setup-welcome.webp"><img src="docs/screenshots/setup-welcome.webp" width="176" alt="Setup wizard with Home server selected"></a></td>
     </tr>
     <tr>
@@ -62,9 +62,11 @@ just signs in with a Matrix app like Element X.
 [one-line install script](https://scripts-underground.org/lxc/communico/).
 Finish setup in your browser.
 
-**Try it on this computer** or go straight to
-[Linux service setup](docs/INSTALL.md#linux-service)
-or [Docker and Podman](docs/INSTALL.md#docker-and-podman).
+**On Windows or macOS?** Use [Docker Desktop](docs/INSTALL.md#docker-and-podman)
+to run Communico on your computer.
+
+**On Linux?** Follow the steps below, [set up a service](docs/INSTALL.md#linux-service)
+or use [Docker or Podman](docs/INSTALL.md#docker-and-podman).
 
 1. Download Communico v0.1.3 for Linux:
    [Intel/AMD 64-bit](https://github.com/thrudhame/communico/releases/download/v0.1.3/communico-linux-x86_64)
