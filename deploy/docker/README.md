@@ -24,7 +24,8 @@ on loopback by default, which also works with rootless Podman.
 
 ### Choose a host port
 
-Set `SETUP_HOST_PORT` in `deploy/docker/.env` before starting Compose.
+Before starting Compose, set `SETUP_HOST_PORT` in a file named `.env`
+in the same folder as `docker-compose.home.yml`.
 Keep that setting when recreating the container. With `docker run` or
 `podman run`, use `-p` followed by a mapping below for setup and Admin.
 Add `-p 127.0.0.1:8008:8008` to publish Matrix separately.
