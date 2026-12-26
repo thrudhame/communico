@@ -3,7 +3,12 @@
 // Schema providers own each database kind's domain tables; the store owns
 // the meta table and upgrades only explicitly supported versions (R14).
 import { basename, join } from '@std/path';
-import { type Conn, type Database, Db } from '#engine/store/db.ts';
+import {
+  type Conn,
+  type Database,
+  Db,
+  hasDbCloseError,
+} from '#engine/store/db.ts';
 import { type Row, Turso } from '#engine/store/ffi.ts';
 import { databaseFiles } from '#engine/store/layout.ts';
 import type { Admission } from '#engine/store/admission.ts';
@@ -157,6 +162,11 @@ export async function integrityCheck(db: Database): Promise<void> {
   }
 }
 
+/** Failed staging is disposable only when no native close is uncertain. */
+export function mayDiscardFailedStaging(error: unknown): boolean {
+  return !hasDbCloseError(error);
+}
+
 export async function createDatabase(
   ffi: Turso,
   parent: string,
@@ -228,7 +238,10 @@ export async function createDatabase(
     } else await publish();
     return final;
   } catch (error) {
-    if (options.discardOnFailure || options.capacity) {
+    if (
+      (options.discardOnFailure || options.capacity) &&
+      mayDiscardFailedStaging(error)
+    ) {
       try {
         if (options.capacity) {
           await options.capacity.remove(temporary, { recursive: true });
