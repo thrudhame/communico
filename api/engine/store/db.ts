@@ -10,6 +10,7 @@ import {
 } from '#engine/store/ffi.ts';
 import { Gate } from '#engine/store/gate.ts';
 import { Writers } from '#engine/store/writers.ts';
+import { CommitOrder } from '#engine/store/commit-order.ts';
 import { isReadQuery } from '#engine/store/read-sql.ts';
 import {
   isStoragePressure,
@@ -57,6 +58,20 @@ export class StoreConflictError extends StoreError {
     this.name = 'StoreConflictError';
     this.cause = cause;
   }
+}
+
+export class DbCloseError extends Error {
+  constructor(readonly path: string, cause: unknown) {
+    super(`failed to close database: ${path}`, { cause });
+    this.name = 'DbCloseError';
+  }
+}
+
+/** Whether an open/close failure contains an uncertain native close. */
+export function hasDbCloseError(error: unknown): boolean {
+  if (error instanceof DbCloseError) return true;
+  return error instanceof AggregateError &&
+    error.errors.some(hasDbCloseError);
 }
 
 export type ConflictStats = {
@@ -264,6 +279,7 @@ export class Db {
   private revision = 0n;
   private writers = 0;
   private readonly writeAdmission?: Writers;
+  private readonly commitOrder = new CommitOrder();
 
   /** A process/open-file lifetime and commit revision, not a durable cursor. */
   get stableRevision(): string | undefined {
@@ -279,6 +295,7 @@ export class Db {
   private closed = false;
   private checkpointUnavailable = false;
   private closingTask?: Promise<void>;
+  private registration?: Promise<Db>;
   private readonly waiters: SlotWaiter[] = [];
   private readonly openings = new Set<Promise<void>>();
   private usersDrained?: () => void;
@@ -510,7 +527,12 @@ export class Db {
       db.references++;
       return db;
     }
-    const opened = openNative(ffi, path, capacity, scratchOwner).then(
+    const opened: Promise<Db> = openNative(
+      ffi,
+      path,
+      capacity,
+      scratchOwner,
+    ).then(
       async (handle) => {
         const db = new Db(
           ffi,
@@ -522,6 +544,7 @@ export class Db {
           privateDatabase,
           scratchOwner,
         );
+        db.registration = opened;
         try {
           if (capacity && (await ffi.recoveryState(handle)).pending) {
             db.gate.requireCheckpoint();
@@ -542,7 +565,14 @@ export class Db {
           }
           return db;
         } catch (error) {
-          await db.shutdown();
+          try {
+            await db.shutdown();
+          } catch (close) {
+            throw new AggregateError(
+              [error, close],
+              'database setup and close failed',
+            );
+          }
           throw storageFailure(error);
         }
       },
@@ -551,7 +581,11 @@ export class Db {
     try {
       return await opened;
     } catch (error) {
-      this.openFiles.delete(path);
+      if (
+        this.openFiles.get(path) === opened && !hasDbCloseError(error)
+      ) {
+        this.openFiles.delete(path);
+      }
       throw error;
     }
   }
@@ -591,10 +625,18 @@ export class Db {
     }
   }
 
+  // A fresh connection may read sqlite_stat1 in its own native transaction.
+  private connect(signal?: AbortSignal): Promise<number> {
+    return this.commitOrder.shared(
+      () => this.ffi.connect(this.handle, !!this.capacity),
+      signal,
+    );
+  }
+
   private async openConnection(): Promise<void> {
     let connection: number;
     try {
-      connection = await this.ffi.connect(this.handle, !!this.capacity);
+      connection = await this.connect();
     } catch (error) {
       this.connections--;
       this.nextSlotWaiter()?.reject(error);
@@ -647,7 +689,7 @@ export class Db {
         // not waiting for another owner to release a slot.
         this.connections++;
         try {
-          connection = await this.ffi.connect(this.handle, !!this.capacity);
+          connection = await this.connect(signal);
         } catch (error) {
           this.connections--;
           this.openVacantSlots();
@@ -685,7 +727,10 @@ export class Db {
     }
     this.users++;
     const held = this.capacity !== undefined && storageHeld();
-    const writers = options.readOnly ? undefined : this.writeAdmission;
+    // Even a read-only immediate transaction holds native writer ownership.
+    const writers = options.readOnly && options.mode !== 'immediate'
+      ? undefined
+      : this.writeAdmission;
     const signal = options.signal;
     let queued: ReturnType<Writers['enqueue']> | undefined;
     let serialized = false;
@@ -904,8 +949,16 @@ export class Db {
       );
       try {
         options.signal?.throwIfAborted();
-        await this.ffi.begin(handle, options.mode ?? 'concurrent');
+        if (options.mode === 'immediate') {
+          await this.commitOrder.immediate(
+            () => this.ffi.begin(handle!, 'immediate'),
+            options.signal,
+          );
+        } else {
+          await this.ffi.begin(handle, options.mode ?? 'concurrent');
+        }
         if (options.signal) {
+          // admit checks now (after BEGIN) and again before COMMIT.
           connection.admit(() => options.signal!.throwIfAborted());
         }
         if (options.admit) connection.admit(options.admit);
@@ -921,7 +974,7 @@ export class Db {
           acknowledge(value);
           if (writing) this.revision++;
         };
-        const commit = () =>
+        const checkedCommit = () =>
           commitAdmitted(checks, async function confirmCommit() {
             await commitNative();
             // This is the durable result, even if returning through a permit,
@@ -929,6 +982,8 @@ export class Db {
             committed = true;
             finish(result);
           });
+        const commit = () =>
+          this.commitOrder.shared(checkedCommit, options.signal);
         if (this.admission) {
           await this.admission.run(commit);
         } else {
@@ -1051,7 +1106,7 @@ export class Db {
       })();
     try {
       releaseGate = await this.gate.retain();
-      handle = await this.ffi.connect(this.handle, !!this.capacity);
+      handle = await this.connect();
       return {
         pin: async () => {
           if (released || pinned) {
@@ -1192,32 +1247,41 @@ export class Db {
   }
 
   private async shutdown(): Promise<void> {
-    // Refuse the slot queue, but let admitted work that already owns other
-    // capabilities finish (e.g. a snapshot entering the gate or a checkpoint).
-    const error = new Error('database is closing or closed');
-    for (const waiter of this.waiters.splice(0)) {
-      waiter.detach();
-      waiter.reject(error);
+    try {
+      // Refuse the slot queue, but let admitted work that already owns other
+      // capabilities finish (e.g. a snapshot entering the gate or a checkpoint).
+      const error = new Error('database is closing or closed');
+      for (const waiter of this.waiters.splice(0)) {
+        waiter.detach();
+        waiter.reject(error);
+      }
+      if (this.users) {
+        await new Promise<void>((wake) => this.usersDrained = wake);
+        this.usersDrained = undefined;
+      }
+      // An aborted/rejected waiter may have left a native open in flight.
+      await Promise.all(this.openings);
+      while (this.idle.length) {
+        await this.ffi.closeConnection(this.idle[this.idle.length - 1]);
+        this.idle.pop();
+        this.connections--;
+      }
+      await this.ffi.closeFile(this.handle, !!this.capacity);
+      this.capacity?.refresh(
+        this.path,
+        this.path + '-log',
+        this.path + '-wal',
+        dirname(this.path),
+      );
+    } catch (error) {
+      throw new DbCloseError(this.path, error);
     }
-    if (this.users) {
-      await new Promise<void>((wake) => this.usersDrained = wake);
-      this.usersDrained = undefined;
-    }
-    // An aborted/rejected waiter may have left a native open in flight.
-    await Promise.all(this.openings);
-    while (this.idle.length) {
-      await this.ffi.closeConnection(this.idle[this.idle.length - 1]);
-      this.idle.pop();
-      this.connections--;
-    }
-    await this.ffi.closeFile(this.handle, !!this.capacity);
-    this.capacity?.refresh(
-      this.path,
-      this.path + '-log',
-      this.path + '-wal',
-      dirname(this.path),
-    );
     this.closed = true;
-    Db.openFiles.delete(this.path);
+    if (
+      this.registration !== undefined &&
+      Db.openFiles.get(this.path) === this.registration
+    ) {
+      Db.openFiles.delete(this.path);
+    }
   }
 }
