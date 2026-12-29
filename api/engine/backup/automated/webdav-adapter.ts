@@ -100,16 +100,19 @@ function decodedPathSegments(url: URL): string[] {
 
 export function parseWebDavPropfindXml(xml: string): string[] {
   const hrefs: string[] = [];
-  const stack: string[] = [];
+  const stack: { uri: string; local: string }[] = [];
   let href: string | null = null;
   const parser = new SaxesParser({ xmlns: true });
   parser.on('error', () => {
     throw new Error('malformed WebDAV multistatus');
   });
   parser.on('opentag', (node) => {
-    const parent = stack[stack.length - 1] ?? '';
-    stack.push(node.local);
-    if (node.local === 'href' && parent === 'response') href = '';
+    const isDavResponseHref = stack.length === 2 &&
+      stack[0].uri === 'DAV:' && stack[0].local === 'multistatus' &&
+      stack[1].uri === 'DAV:' && stack[1].local === 'response' &&
+      node.uri === 'DAV:' && node.local === 'href';
+    stack.push({ uri: node.uri, local: node.local });
+    if (isDavResponseHref) href = '';
   });
   const text = (value: string) => {
     if (href !== null) href += value;
@@ -117,8 +120,13 @@ export function parseWebDavPropfindXml(xml: string): string[] {
   parser.on('text', text);
   parser.on('cdata', text);
   parser.on('closetag', () => {
-    const local = stack.pop();
-    if (local !== 'href' || href === null) return;
+    const closed = stack.pop();
+    if (
+      href === null || closed === undefined || closed.uri !== 'DAV:' ||
+      closed.local !== 'href'
+    ) {
+      return;
+    }
     hrefs.push(href.trim());
     href = null;
   });

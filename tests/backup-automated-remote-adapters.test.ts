@@ -599,13 +599,17 @@ Deno.test('remote backup XML parsers handle namespaces and escaped content', () 
   );
 });
 
-Deno.test('WebDAV PROPFIND parser ignores nested lock token hrefs', () => {
+Deno.test('WebDAV PROPFIND parser ignores nested lock token and extension hrefs', () => {
   const hrefs = parseWebDavPropfindXml(
     '<D:multistatus xmlns:D="DAV:"><D:response>' +
       '<D:href>/dav/team%231/backup/</D:href>' +
-      '<D:propstat><D:prop><D:lockdiscovery><D:activelock>' +
+      '<D:propstat><D:prop>' +
+      '<D:lockdiscovery><D:activelock>' +
       '<D:locktoken><D:href>urn:uuid:lock-token</D:href></D:locktoken>' +
-      '</D:activelock></D:lockdiscovery></D:prop></D:propstat>' +
+      '</D:activelock></D:lockdiscovery>' +
+      '<X:response xmlns:X="urn:example">' +
+      '<X:href>urn:uuid:extension-token</X:href></X:response>' +
+      '</D:prop></D:propstat>' +
       '</D:response></D:multistatus>',
   );
   assertEquals(hrefs, ['/dav/team%231/backup/']);
