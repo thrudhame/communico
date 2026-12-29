@@ -170,6 +170,7 @@ export type AutomatedBackupRuntimeOptions = {
   now?: () => number;
   notificationSinks?: NotificationSinks;
   backoff?: BackoffPolicy;
+  onDestinationRemoved?: (destinationId: string) => void;
 };
 
 type PendingChallenge = {
@@ -298,6 +299,7 @@ export class AutomatedBackupRuntime {
   private readonly now: () => number;
   private readonly notificationSinks: NotificationSinks;
   private readonly backoff: BackoffPolicy;
+  private readonly onDestinationRemoved?: (destinationId: string) => void;
   private readonly incidents = new BackupIncidentTracker();
   private readonly challenges = new Map<string, PendingChallenge>();
   private readonly queues = new Map<string, RunRequest[]>();
@@ -325,6 +327,7 @@ export class AutomatedBackupRuntime {
     this.now = options.now ?? Date.now;
     this.notificationSinks = options.notificationSinks ?? {};
     this.backoff = options.backoff ?? defaultBackoff;
+    this.onDestinationRemoved = options.onDestinationRemoved;
   }
 
   static async open(
@@ -777,6 +780,7 @@ export class AutomatedBackupRuntime {
       // Keep the local recovery catalog and every repository object/commit.
     });
     await this.store.deleteIndex(destinationId);
+    this.onDestinationRemoved?.(destinationId);
     this.interruptQueued(destinationId, 'Backup destination was removed.');
   }
 
@@ -847,6 +851,7 @@ export class AutomatedBackupRuntime {
       }
     });
     await this.store.deleteIndex(destinationId);
+    this.onDestinationRemoved?.(destinationId);
     await this.store.update((state) => {
       const current = this.requireDestination(state, destinationId);
       state.catalog = state.catalog.filter((point) =>

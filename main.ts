@@ -319,6 +319,7 @@ if (config().server.role === 'facade') {
       store: backupStore,
       capture: storeCapture(app, backupStateDir, liveArchive),
       protectedRoots: [app.store.directory, mediaRoot()],
+      onDestinationRemoved: (id) => liveArchive?.forgetDestination(id),
       notificationSinks: {
         admin: () => adminHttp?.events.emit('backups'),
       },

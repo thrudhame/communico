@@ -34,7 +34,8 @@ export const LML2_DESCRIPTOR_PATH = 'store-lml2/descriptor.json';
 const BASE_CHUNK_BYTES = 128 * 1024;
 const EXTENT_SLICE_BYTES = 64 * 1024;
 const DEFAULT_LIMIT_BYTES = 32 * 1024 * 1024;
-const MAX_DESCRIPTOR_BYTES = 64 * 1024 * 1024;
+export const MAX_DESCRIPTOR_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_MAX_FILE_EXTENTS = 256;
 const sha256Pattern = /^[0-9a-f]{64}$/;
 const decimalPattern = /^(?:0|[1-9][0-9]*)$/;
 const saltPattern = /^[0-9a-f]{16}$/;
@@ -509,6 +510,8 @@ export class LiveLogArchiveSession {
     private readonly spool: string,
     private readonly ffi: Turso,
     private readonly compat: ArchiveBuildCompat,
+    private readonly maxDescriptorBytes: number,
+    private readonly maxFileExtents: number,
   ) {}
 
   static async open(options: {
@@ -516,6 +519,8 @@ export class LiveLogArchiveSession {
     spoolDir: string;
     libraryPath?: string;
     limitBytes?: number;
+    maxDescriptorBytes?: number;
+    maxFileExtents?: number;
   }): Promise<LiveLogArchiveSession | null> {
     const libraryPath = options.libraryPath ?? defaultLibraryPath();
     const ffi = new Turso(libraryPath);
@@ -523,6 +528,18 @@ export class LiveLogArchiveSession {
       ffi.close();
       return null;
     }
+    const maxDescriptorBytes = options.maxDescriptorBytes ??
+      MAX_DESCRIPTOR_BYTES;
+    const maxFileExtents = options.maxFileExtents ?? DEFAULT_MAX_FILE_EXTENTS;
+    requireProof(
+      Number.isSafeInteger(maxDescriptorBytes) && maxDescriptorBytes > 0 &&
+        maxDescriptorBytes <= MAX_DESCRIPTOR_BYTES,
+      'invalid maximum LML2 descriptor byte limit',
+    );
+    requireProof(
+      Number.isSafeInteger(maxFileExtents) && maxFileExtents > 0,
+      'invalid maximum LML2 file extent count',
+    );
     let started = false;
     let root = '';
     let spool = '';
@@ -546,7 +563,14 @@ export class LiveLogArchiveSession {
         limit: options.limitBytes ?? DEFAULT_LIMIT_BYTES,
       });
       started = true;
-      return new LiveLogArchiveSession(root, spool, ffi, compat);
+      return new LiveLogArchiveSession(
+        root,
+        spool,
+        ffi,
+        compat,
+        maxDescriptorBytes,
+        maxFileExtents,
+      );
     } catch (error) {
       try {
         if (started) await ffi.archive({ op: 'stop', root });
@@ -556,6 +580,10 @@ export class LiveLogArchiveSession {
       }
       throw error;
     }
+  }
+
+  forgetDestination(destinationId: string): void {
+    this.destinations.delete(destinationId);
   }
 
   async close(): Promise<void> {
@@ -699,6 +727,7 @@ export class LiveLogArchiveSession {
     const existing = state.files.get(path);
     const stale = existing !== undefined && (
       existing.arm !== position.arm || !sameSource(existing, position) ||
+      existing.extents.length >= this.maxFileExtents ||
       (position.arm === existing.arm && before(existing.cursor, {
         generation: position.discarded,
         offset: position.released,
@@ -1136,10 +1165,21 @@ export class LiveLogArchiveSession {
             }
           }
         }
+        const descriptorBytes = new TextEncoder().encode(
+          canonicalJson(descriptor),
+        );
+        if (descriptorBytes.length > this.maxDescriptorBytes) {
+          for (const file of descriptor.files) {
+            if (file.extents.length > 0) state.reseedPaths.add(file.path);
+          }
+          throw new Error(
+            `LML2 archive descriptor (${descriptorBytes.length} bytes) exceeds maximum recovery limit (${this.maxDescriptorBytes} bytes)`,
+          );
+        }
         addItem({
           path: LML2_DESCRIPTOR_PATH,
           scope: 'store-lml2:descriptor',
-          plaintext: new TextEncoder().encode(canonicalJson(descriptor)),
+          plaintext: descriptorBytes,
         });
         const managedAfter = await captureManagedHttps({
           storeDir: store.directory,
