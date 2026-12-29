@@ -77,9 +77,39 @@ type Reachability = {
   protectedPointIds: string[];
 };
 
-type CoordinationScope = {
-  active: boolean;
-};
+const repositoryCoordination = new AsyncLocalStorage<Set<string>>();
+const repositoryQueues = new Map<string, Promise<void>>();
+
+async function acquireRepositoryQueue<T>(
+  key: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const active = repositoryCoordination.getStore();
+  if (active?.has(key)) return await fn();
+  const turn = Promise.withResolvers<void>();
+  const previous = repositoryQueues.get(key) ?? Promise.resolve();
+  const tail = previous.then(() => turn.promise);
+  repositoryQueues.set(key, tail);
+  await previous;
+  const nextActive = new Set(active);
+  nextActive.add(key);
+  try {
+    return await repositoryCoordination.run(nextActive, fn);
+  } finally {
+    if (repositoryQueues.get(key) === tail) repositoryQueues.delete(key);
+    turn.resolve();
+  }
+}
+
+export async function runExclusiveRepository<T>(
+  adapter: BackupDestinationAdapter,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return await acquireRepositoryQueue(
+    adapter.id,
+    () => adapter.runExclusive ? adapter.runExclusive(fn) : fn(),
+  );
+}
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -366,8 +396,6 @@ export async function verifyMountDevice(
 export class LocalBackupAdapter implements BackupDestinationAdapter {
   readonly id: string;
   readonly root: string;
-  private readonly coordination = new AsyncLocalStorage<CoordinationScope>();
-  private exclusiveTail: Promise<void> = Promise.resolve();
 
   constructor(
     root: string,
@@ -377,19 +405,8 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
     this.id = this.root;
   }
 
-  async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.coordination.getStore()?.active) return await fn();
-    const turn = Promise.withResolvers<void>();
-    const previous = this.exclusiveTail;
-    this.exclusiveTail = previous.then(() => turn.promise);
-    await previous;
-    const scope = { active: true };
-    try {
-      return await this.coordination.run(scope, fn);
-    } finally {
-      scope.active = false;
-      turn.resolve();
-    }
+  runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    return acquireRepositoryQueue(this.root, fn);
   }
 
   private async checkMount(): Promise<void> {
@@ -795,10 +812,8 @@ export async function sweepUnreachableObjects(
   adapter: BackupDestinationAdapter,
   writerPublicKeyB64: string,
 ): Promise<SweepResult> {
-  if (adapter.runExclusive) {
-    return await adapter.runExclusive(() =>
-      sweepUnreachableObjectsCoordinated(adapter, writerPublicKeyB64)
-    );
-  }
-  return await sweepUnreachableObjectsCoordinated(adapter, writerPublicKeyB64);
+  return await runExclusiveRepository(
+    adapter,
+    () => sweepUnreachableObjectsCoordinated(adapter, writerPublicKeyB64),
+  );
 }
