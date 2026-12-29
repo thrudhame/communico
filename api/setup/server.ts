@@ -17,6 +17,7 @@ import {
 } from './disk.ts';
 import { setupFacade } from './facade.ts';
 import { setupHome } from './home.ts';
+import { handleSetupRestoreRequest } from './restore.ts';
 import {
   formatBrowserUrl,
   initialAdminBindDefault,
@@ -86,6 +87,11 @@ export async function runSetupMode(
     configPath: null,
     env,
   });
+  const recoveryBootstrapCode = Array.from(
+    crypto.getRandomValues(new Uint8Array(32)),
+    (byte) => byte.toString(16).padStart(2, '0'),
+  ).join('');
+  console.log(`setup: recovery bootstrap code: ${recoveryBootstrapCode}`);
   const adminBind = initialAdminBindDefault(config, sources, env);
   const bundle = await loadAdminAssets().catch((error: unknown) => {
     console.warn('setup: unable to load Admin UI bundle:', error);
@@ -100,6 +106,7 @@ export async function runSetupMode(
   const facade = setupFacade(config, setup, env);
   let busy = false;
   let finished = false;
+  let restoredApp: App | undefined;
   const signal = lifetime.controller.signal;
   const target = setupListenTarget(env);
   const listener = listenForSetup(
@@ -149,7 +156,9 @@ export async function runSetupMode(
         } else if (
           route === `POST ${SETUP}home` ||
           route === `POST ${SETUP}facade/prepare` ||
-          route === `POST ${SETUP}facade/complete`
+          route === `POST ${SETUP}facade/complete` ||
+          route === `POST ${SETUP}restore/inspect` ||
+          route === `POST ${SETUP}restore/apply`
         ) {
           if (request.headers.get('Origin') !== url.origin) {
             throw new AdminHttpError(
@@ -180,6 +189,24 @@ export async function runSetupMode(
                 initial.resolve({ role: 'home', app: outcome.app });
               void info.completed.then(complete, complete);
               response = outcome.response;
+            } else if (route.startsWith(`POST ${SETUP}restore/`)) {
+              response = await handleSetupRestoreRequest(request, info, {
+                setup,
+                config,
+                env,
+                setupAddress: {
+                  hostname: target.hostname,
+                  port: listener.addr.port,
+                },
+                recoveryBootstrapCode,
+                onRestored: (app) => restoredApp = app,
+              });
+              if (restoredApp !== undefined) {
+                finished = true;
+                const app = restoredApp;
+                const complete = () => initial.resolve({ role: 'home', app });
+                void info.completed.then(complete, complete);
+              }
             } else if (route === `POST ${SETUP}facade/prepare`) {
               response = await facade.prepare(request);
             } else {

@@ -12,6 +12,7 @@ type RequestInput = {
   params?: Readonly<Record<string, string | number>>;
   query?: Readonly<Record<string, string | number | boolean | undefined>>;
   body?: unknown;
+  headers?: Record<string, string>;
   signal?: AbortSignal;
 };
 type Input<R extends HttpRoute> = AdminRoutes[R]['input'] & {
@@ -48,7 +49,8 @@ export function createAdminApi(
       : [input: Input<R>]
   ): Promise<AdminRoutes[R]['response']> {
     const epoch = sessionEpoch;
-    const { params, query, body, signal } = (args[0] ?? {}) as RequestInput;
+    const { params, query, body, headers, signal } =
+      (args[0] ?? {}) as RequestInput;
     const [method, pattern] = route.split(' ');
     const path = pattern.replace(/:([a-zA-Z]+)/g, function pathPart(_, name) {
       const value = String(params?.[name] ?? '');
@@ -72,6 +74,7 @@ export function createAdminApi(
         headers: {
           Accept: 'application/json',
           ...(hasBody && { 'Content-Type': 'application/json' }),
+          ...headers,
         },
         body: hasBody ? JSON.stringify(body) : undefined,
         signal,

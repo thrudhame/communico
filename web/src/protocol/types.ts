@@ -449,6 +449,18 @@ export type BackupKitChallenge = {
   checklist: BackupKitChecklist;
 };
 export type BackupRecoveryKit = BackupKitChecklist & { identity: string };
+export type BackupRecoveryPreview = {
+  pointId: string;
+  role: BackupRole;
+  cutAt: string;
+  lossWindowMs: number;
+  itemCount: number;
+  totalBytes: number;
+  counts: { rooms: number; accounts: number; media: number };
+  configCategories: string[];
+  externalDependencies: string[];
+  includesManagedHttpsKeys: boolean;
+};
 export type BackupRetiredRecoveryEpoch = {
   epoch: number;
   recipient: string;
@@ -859,6 +871,20 @@ export type AdminRoutes = {
     { ok: true; role: 'home'; adminPort: number; adminBind: string },
     { body: HomeSetupFields }
   >;
+  'POST /setup/restore/inspect': Route<
+    SetupRestoreInspection,
+    {
+      body: SetupRestoreInspectFields;
+      headers: { 'X-Communico-Recovery-Code': string };
+    }
+  >;
+  'POST /setup/restore/apply': Route<
+    SetupRestoreResult,
+    {
+      body: SetupRestoreApplyFields;
+      headers: { 'X-Communico-Recovery-Code': string };
+    }
+  >;
   'POST /setup/facade/prepare': Route<
     { ok: true; facadeCode: string; nodeId: string; facadePin: string },
     { body: FacadeSetupFields }
@@ -1022,6 +1048,37 @@ export type HomeSetupFields = {
   adminPort: number;
   allowUnencryptedCreation: boolean;
   federationEnabled: boolean;
+};
+
+export type SetupRestoreInspectFields = {
+  target: BackupDestinationTarget;
+  kit: BackupRecoveryKit;
+  pointId?: string;
+};
+
+export type SetupRestoreApplyFields =
+  & SetupRestoreInspectFields
+  & Omit<HomeSetupFields, 'username' | 'displayName' | 'password'>
+  & {
+    replace: true;
+    oldServerFenced: true;
+    restoreManagedHttpsKeys?: boolean;
+    adminUsers?: string[];
+  };
+
+export type SetupRestoreInspection = {
+  preview: BackupRecoveryPreview;
+  availablePoints: string[];
+  storeDir: string;
+};
+
+export type SetupRestoreResult = {
+  role: 'home';
+  serverName: string;
+  adminPort: number;
+  pointId: string;
+  restoredManagedHttpsKeys: boolean;
+  reportPath: string;
 };
 
 export type FacadeSetupFields = {

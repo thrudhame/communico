@@ -1,12 +1,16 @@
 import type { AdminApi } from './api.ts';
 import { AdminRequestError } from '../protocol/errors.ts';
 import type {
+  BackupDestinationTarget,
+  BackupRecoveryKit,
+  BackupRecoveryPreview,
   FacadeSetupFields,
   HomeSetupFields,
   SetupStatus,
 } from '../protocol/types.ts';
 
 export type SetupDefaults = Extract<SetupStatus, { setupRequired: true }>;
+export type RestoreDestinationKind = BackupDestinationTarget['kind'];
 type SetupStep =
   | 'welcome'
   | 'domain'
@@ -14,9 +18,11 @@ type SetupStep =
   | 'settings'
   | 'details'
   | 'pair'
+  | 'restore-source'
+  | 'restore-preview'
   | 'live';
 export type SetupDraft = {
-  role: SetupDefaults['defaultRole'];
+  role: SetupDefaults['defaultRole'] | 'restore';
   serverName: string;
   customUrl: string;
   urlOverride: boolean;
@@ -35,14 +41,26 @@ export type SetupDraft = {
   linkPort: string;
   acme: FacadeSetupFields['acme'];
   homeCode: string;
+  recoveryCode: string;
+  recoveryKit?: BackupRecoveryKit;
+  recoveryKitName: string;
+  restoreTarget: BackupDestinationTarget;
+  pointId: string;
+  restoreManagedHttpsKeys: boolean;
+  oldServerFenced: boolean;
+  adminUsers: string;
 };
 
 export type SetupState = SetupDraft & {
   step: SetupStep;
   busy: boolean;
+  trustedTransport: boolean;
   error?: string;
   facadeCode?: string;
   adminUrl?: string;
+  restorePreview?: BackupRecoveryPreview;
+  availablePoints: string[];
+  restoreStoreDir: string;
 };
 
 const GIB = 1024 ** 3;
@@ -53,6 +71,8 @@ const steps = {
   settings: 4,
   details: 2,
   pair: 3,
+  'restore-source': 2,
+  'restore-preview': 3,
 };
 const previous: Partial<Record<SetupStep, SetupStep>> = {
   domain: 'welcome',
@@ -60,12 +80,64 @@ const previous: Partial<Record<SetupStep, SetupStep>> = {
   settings: 'account',
   details: 'welcome',
   pair: 'details',
+  'restore-source': 'welcome',
+  'restore-preview': 'restore-source',
 };
 
+export function isTrustedSetupTransport(page: string): boolean {
+  try {
+    const url = new URL(page);
+    if (url.protocol === 'https:') return true;
+    if (url.protocol !== 'http:') return false;
+    const hostname = url.hostname.toLowerCase();
+    return hostname === 'localhost' || hostname === '127.0.0.1' ||
+      hostname === '[::1]' || hostname === '::1';
+  } catch {
+    return false;
+  }
+}
+
+export function emptyRestoreTarget(
+  kind: RestoreDestinationKind,
+): BackupDestinationTarget {
+  if (kind === 'local' || kind === 'smb' || kind === 'nfs') {
+    return {
+      kind,
+      root: '',
+      expectedDev: null,
+      sameMachineWarning: false,
+    };
+  }
+  if (kind === 's3') {
+    return {
+      kind,
+      config: {
+        endpoint: '',
+        bucket: '',
+        region: '',
+        accessKeyId: '',
+        secretAccessKey: '',
+      },
+    };
+  }
+  if (kind === 'webdav') {
+    return { kind, config: { baseUrl: '' } };
+  }
+  return {
+    kind,
+    config: {
+      host: '',
+      username: '',
+      hostKeySha256: '',
+      rootPath: '',
+    },
+  };
+}
+
 export function setupStepLabel(state: SetupState) {
-  return state.step === 'live'
-    ? 'Setup complete'
-    : `Step ${steps[state.step]} of ${state.role === 'home' ? 4 : 3}`;
+  if (state.step === 'live') return 'Setup complete';
+  const total = state.role === 'home' ? 4 : 3;
+  return `Step ${steps[state.step]} of ${total}`;
 }
 
 export function setupAdminUrl(
@@ -144,6 +216,11 @@ export function setupError(error: unknown) {
   return 'Could not reach the setup listener.';
 }
 
+function restoredAdminUsers(draft: SetupDraft): string[] | undefined {
+  const users = draft.adminUsers.split(/[\s,]+/).filter(Boolean);
+  return users.length === 0 ? undefined : users;
+}
+
 export function createSetupFlow(
   api: AdminApi,
   defaults: SetupDefaults,
@@ -154,9 +231,11 @@ export function createSetupFlow(
 ) {
   const controller = new AbortController();
   const { signal } = controller;
+  const trustedTransport = isTrustedSetupTransport(page);
   let state: SetupState = {
     step: 'welcome',
     busy: false,
+    trustedTransport,
     role: defaults.defaultRole,
     serverName: '',
     customUrl: '',
@@ -176,6 +255,15 @@ export function createSetupFlow(
     linkPort: '8443',
     acme: 'production',
     homeCode: '',
+    recoveryCode: '',
+    recoveryKitName: '',
+    restoreTarget: emptyRestoreTarget('local'),
+    pointId: '',
+    restoreManagedHttpsKeys: false,
+    oldServerFenced: false,
+    adminUsers: '',
+    availablePoints: [],
+    restoreStoreDir: '',
   };
 
   function update(patch: Partial<SetupState>) {
@@ -195,11 +283,104 @@ export function createSetupFlow(
     }
   }
 
+  function clearRestoreSecrets(): Partial<SetupState> {
+    return {
+      recoveryCode: '',
+      recoveryKit: undefined,
+      recoveryKitName: '',
+      restoreTarget: emptyRestoreTarget('local'),
+    };
+  }
+
+  function restoreCredentials() {
+    if (!trustedTransport) {
+      update({ error: 'Restore requires HTTPS or loopback HTTP.' });
+      return null;
+    }
+    if (!state.recoveryCode || !state.recoveryKit) {
+      update({ error: 'Enter the console code and choose a recovery kit.' });
+      return null;
+    }
+    return {
+      body: {
+        target: state.restoreTarget,
+        kit: state.recoveryKit,
+      },
+      headers: { 'X-Communico-Recovery-Code': state.recoveryCode },
+    };
+  }
+
+  async function loadRecoveryKit(file: {
+    name: string;
+    text: () => Promise<string>;
+  }): Promise<void> {
+    if (!trustedTransport || state.busy || state.adminUrl) return;
+    try {
+      const parsed: unknown = JSON.parse(await file.text());
+      if (
+        parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)
+      ) {
+        throw new Error('not an object');
+      }
+      update({
+        recoveryKit: parsed as BackupRecoveryKit,
+        recoveryKitName: file.name,
+        error: undefined,
+      });
+    } catch {
+      update({
+        recoveryKit: undefined,
+        recoveryKitName: '',
+        error: 'The recovery kit must be a valid JSON file.',
+      });
+    }
+  }
+
+  async function inspectRestore(pointId?: string): Promise<void> {
+    if (signal.aborted || state.busy || state.adminUrl) return;
+    const credentials = restoreCredentials();
+    if (!credentials) return;
+    update({ busy: true, error: undefined });
+    try {
+      const inspected = await api.request('POST /setup/restore/inspect', {
+        body: {
+          ...credentials.body,
+          ...(pointId ? { pointId } : {}),
+        },
+        headers: credentials.headers,
+        signal,
+      });
+      update({
+        step: 'restore-preview',
+        restorePreview: inspected.preview,
+        availablePoints: inspected.availablePoints,
+        restoreStoreDir: inspected.storeDir,
+        pointId: inspected.preview.pointId,
+        restoreManagedHttpsKeys: false,
+      });
+    } catch (error) {
+      update({ error: setupError(error) });
+    } finally {
+      update({ busy: false });
+    }
+  }
+
+  async function selectRestorePoint(pointId: string): Promise<void> {
+    if (!pointId || pointId === state.pointId) return;
+    await inspectRestore(pointId);
+  }
+
   async function submit() {
     if (signal.aborted || state.busy || state.adminUrl) return;
     switch (state.step) {
       case 'welcome':
-        return update({ step: state.role === 'home' ? 'domain' : 'details' });
+        return update({
+          step: state.role === 'home'
+            ? 'domain'
+            : state.role === 'restore'
+            ? 'restore-source'
+            : 'details',
+        });
       case 'domain':
         return update({ step: 'account' });
       case 'account': {
@@ -209,6 +390,8 @@ export function createSetupFlow(
         }
         return update({ step: 'settings' });
       }
+      case 'restore-source':
+        return await inspectRestore();
       case 'live':
         return;
     }
@@ -221,6 +404,42 @@ export function createSetupFlow(
         });
         const adminUrl = setupAdminUrl(page, adminPort, defaults.listenPort);
         update({ adminUrl, password: '', confirmation: '' });
+        await waitForHome(adminUrl, signal);
+        if (!signal.aborted) navigate(adminUrl);
+      } else if (state.step === 'restore-preview') {
+        const credentials = restoreCredentials();
+        if (!credentials) return;
+        if (!state.oldServerFenced) {
+          return update({
+            error:
+              'Confirm that the old server and its backup jobs are stopped.',
+          });
+        }
+        const restored = await api.request('POST /setup/restore/apply', {
+          body: {
+            ...credentials.body,
+            pointId: state.pointId,
+            replace: true,
+            oldServerFenced: true,
+            serverName: state.serverName.trim(),
+            publicUrl: publicMatrixUrl(state).trim(),
+            mediaCacheBytes: Math.round(Number(state.mediaGiB) * GIB),
+            adminBind: state.adminBind.trim(),
+            adminPort: Number(state.adminPort),
+            allowUnencryptedCreation: !state.encrypt,
+            federationEnabled: state.federation,
+            restoreManagedHttpsKeys: state.restoreManagedHttpsKeys,
+            adminUsers: restoredAdminUsers(state),
+          },
+          headers: credentials.headers,
+          signal,
+        });
+        const adminUrl = setupAdminUrl(
+          page,
+          restored.adminPort,
+          defaults.listenPort,
+        );
+        update({ adminUrl, ...clearRestoreSecrets() });
         await waitForHome(adminUrl, signal);
         if (!signal.aborted) navigate(adminUrl);
       } else if (state.step === 'details') {
@@ -260,6 +479,8 @@ export function createSetupFlow(
     edit,
     back,
     submit,
+    loadRecoveryKit,
+    selectRestorePoint,
     dispose: () => controller.abort(),
   };
 }

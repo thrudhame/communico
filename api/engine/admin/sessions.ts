@@ -348,6 +348,8 @@ export function pruneExpiredAdminSessions(
 }
 
 /** A restored backup must never reinstate an operator's old login. */
-export async function clearRestoredAdminSessions(conn: Conn): Promise<void> {
+export async function clearRestoredAdminSessions(
+  conn: Pick<Conn, 'execute'>,
+): Promise<void> {
   await conn.execute('DELETE FROM admin_sessions');
 }
