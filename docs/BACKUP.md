@@ -1,10 +1,92 @@
 # Backup and restore
 
-Back up a running server, then [restore it offline](#restore-a-server).
-If you lost a paired Facade, use the
-[Facade replacement procedure](#replace-a-lost-f2-facade-with-its-recovery-log) instead.
+## Automated encrypted backups
 
-## Create a backup
+Open **Admin > Backups** to create and confirm a server recovery kit. The
+browser generates the private identity locally and uploads only its public
+recipient. Save `communico-recovery-kit.txt` offline, private, and separate
+from the server and every backup repository. This is the server recovery key;
+it does not replace each user's own encrypted chat history recovery key.
+Replacing a kit starts a new recovery epoch. Keep the previous kit until a
+backup from the new epoch passes a storage check.
+
+Add local paths, mounted SMB or NFS shares, S3-compatible storage, SFTP, or
+WebDAV destinations. SMB and NFS shares must already be mounted. Each
+destination has its own schedule, including presets as frequent as every 15
+minutes, and its own recent/hourly/daily/weekly/monthly retention and optional
+storage budget. Native Turso LML2 log archiving captures incremental changes
+without staging a full store copy, reuses unchanged objects, and falls back to
+a snapshot when required.
+
+Destination cards show the last protected cut, next run, health, and space
+usage. Run a backup manually, pause or resume a schedule, test read-only and
+writer access, verify stored objects, or practice a restore with the saved kit.
+Configure Admin, Matrix, webhook, or ntfy notifications and an external
+heartbeat. Protection is considered stale after 24 hours by default.
+
+Managed HTTPS certificates and ACME keys are excluded by default. The
+**Include managed HTTPS certificates and ACME keys** option applies to new
+recovery points and avoids certificate re-issuance on restore. Enable it only
+after considering that anyone holding both the recovery kit and repository can
+decrypt the server's serving TLS private keys.
+
+## Guided recovery
+
+### Initial Setup
+
+On the Setup Welcome screen, choose **Restore from backup** to recover an
+existing Home server before creating a new identity. Use HTTPS or loopback
+HTTP, such as an SSH loopback forward; plain LAN HTTP is refused. Enter the
+console recovery bootstrap code printed as `setup: recovery bootstrap code:`,
+choose the backup destination, and load the recovery kit. Inspection is
+read-only. Then select a recovery point and the replacement settings.
+
+Initial Setup restores Home backups only; use the CLI for Facade recovery. It
+does not create a new administrator or password. You can grant Admin access to
+existing active local Matrix accounts from the restored server. If the point
+contains managed HTTPS private keys, restoring them requires explicit opt-in.
+Before applying the restore, stop and fence the old server, its backup jobs,
+and its public routes so two writers never share one Matrix identity.
+
+### Recovery CLI
+
+Use `communico backup-recover` offline. Choose exactly one of
+`--destination <root>` for a local repository or
+`--destination-config <json>` for a JSON file containing a
+`DestinationTarget` or a `DestinationRecord`. The target can be local, SMB,
+NFS, S3, WebDAV, or SFTP.
+
+```sh
+# Read-only inspection; --point is optional.
+communico backup-recover inspect --destination /srv/backups/communico \
+  --kit /srv/secrets/communico-recovery-kit.txt
+
+# Isolated practice restore into an empty candidate directory.
+communico backup-recover practice --destination /srv/backups/communico \
+  --kit /srv/secrets/communico-recovery-kit.txt \
+  --candidate /srv/recovery/practice
+
+# Replacement restore; both confirmations are required.
+communico backup-recover restore --destination /srv/backups/communico \
+  --kit /srv/secrets/communico-recovery-kit.txt \
+  --target /srv/communico/store --replace --fenced
+```
+
+All three actions accept `--retired-keys <json>` for retired public writer keys
+or recovery epoch objects. Replacement also accepts `--state-dir <dir>` and
+`--retention-dir <dir>`. Add `--restore-managed-https-keys` to `practice` or
+`restore` only when intentionally recovering managed HTTPS private keys from a
+point that contains them. The commands print JSON results.
+
+## Legacy format-1 backup and restore
+
+The sections below preserve the original format-1 `communico backup` and
+`communico restore` procedures. Back up a running server, then
+[restore it offline](#restore-a-server). If you lost a paired Facade, use the
+[Facade replacement procedure](#replace-a-lost-f2-facade-with-its-recovery-log)
+instead.
+
+### Create a backup
 
 Run these commands from the installation directory as the server user, with the
 same layered configuration as the server:
@@ -28,7 +110,7 @@ bundle, not a copy of live database files or an unfinished private staging tree.
 For measurements of the impact on live traffic, see
 [Online backup performance](BACKUP-PERFORMANCE.md).
 
-### File descriptor limits
+#### File descriptor limits
 
 Size the service's file-descriptor limit for the complete backup inventory, not
 `store.maxopenfiles`: a common cut must retain every room, tenant and the server
@@ -41,7 +123,7 @@ already-open sources share their native owner. Inspect the running process's
 backup, and set the supervisor's `LimitNOFILE` or launch-shell `ulimit -n`
 accordingly. `maxopenfiles` only sizes the ordinary idle cache, not this cut.
 
-## What the backup includes
+### What the backup includes
 
 The format-1 bundle includes database files, signing private keys, password
 hashes, uploaded local media, effective configuration, the original operator
@@ -62,7 +144,7 @@ TLS identity requires its normal re-enrollment flow.
 The bundle excludes [managed TLS files](#managed-tls-files). Back them up
 separately at the same recovery point.
 
-## Encrypt a backup
+### Encrypt a backup
 
 `backup.encrypt` defaults to false. To use standard OpenPGP AES256 encryption,
 install GnuPG (`gpg` and `gpgconf`) for the server and set:
@@ -80,7 +162,7 @@ contains identifiers and operational metadata. Encryption does not securely
 erase plaintext staging from the filesystem. Protect and copy the complete
 bundle off-machine with your own scheduling/storage tools.
 
-## Restore a server
+### Restore a server
 
 Restore is explicit and offline. Stop and fence the original installation
 before serving another copy of the same Matrix identity, including on another
@@ -92,7 +174,7 @@ COMMUNICO_CONFIG=/srv/communico/config/restore.toml \
 # Equivalent: deno task restore -- <bundle> [--replace]
 ```
 
-### Managed TLS files
+#### Managed TLS files
 
 The ordinary bundle preserves managed TLS database metadata, not the serving
 keys or certificate files in `store.dir/managed-tls`. If this state is in use,
@@ -109,7 +191,7 @@ or mismatched referenced file blocks managed TLS rather than generating a new
 key. Recover the matching snapshot; home does not recover its key from the
 facade. Do not copy a private key into the ordinary backup bundle.
 
-### Verify the restore and start the server
+#### Verify the restore and start the server
 
 Target parents must be writable by the server user; missing parents are created
 where permitted. Restore verifies the exact bundle, supported
@@ -136,7 +218,7 @@ never an automatic restore and refuses a missing or modified required report.
 After that durable report boundary, retained delayed, push and federation work
 resumes with normal semantics; there is no additional approval flag.
 
-### Recovery limits
+#### Recovery limits
 
 An older archive cannot recover post-cut messages, credentials/revocations,
 cancellations, peer acknowledgments or client private keys. Old credentials and
