@@ -1,6 +1,7 @@
 import type { AdminApi } from './api.ts';
 import { type AuthState, createAuthStore } from './auth.ts';
 import {
+  BackupClientValidationError,
   type BackupsState,
   createBackupsView,
   initialBackupsState,
@@ -19,6 +20,11 @@ import { AdminRequestError } from '../protocol/errors.ts';
 import type { AdminSession, SignInFields } from '../protocol/types.ts';
 
 export function describeRequestError(error: unknown, origin: string): string {
+  if (
+    error instanceof BackupClientValidationError || error instanceof RangeError
+  ) {
+    return error.message;
+  }
   if (!(error instanceof AdminRequestError)) {
     return 'Could not reach the admin listener.';
   }

@@ -20,6 +20,7 @@ import {
   schedulePreset,
   scheduleWallTime,
   sortedTimelinePoints,
+  takeSelectedFile,
 } from '../../client/backups.ts';
 import type {
   BackupCatalogPoint,
@@ -128,10 +129,10 @@ function RecoveryKitSheet(props: {
                 type='file'
                 accept='.txt,text/plain'
                 disabled={busy()}
-                onChange={(event) =>
-                  void props.actions.confirmKit(
-                    event.currentTarget.files?.[0] ?? undefined,
-                  )}
+                onChange={(event) => {
+                  const file = takeSelectedFile(event.currentTarget);
+                  void props.actions.confirmKit(file);
+                }}
               />
             </label>
           </div>
@@ -1434,12 +1435,15 @@ function DestinationDialog(
   function drill(event: FormSubmit) {
     event.preventDefault();
     if (dialog().kind !== 'drill') return;
+    const input = event.currentTarget.elements.namedItem('kit');
+    const file = input instanceof HTMLInputElement
+      ? takeSelectedFile(input)
+      : undefined;
     const data = new FormData(event.currentTarget);
-    const file = data.get('kit');
     void props.actions.drillDestination(
       dialog().destinationId,
       String(data.get('pointId') ?? ''),
-      file instanceof File ? file : undefined,
+      file,
     );
   }
   return (

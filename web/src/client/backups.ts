@@ -64,6 +64,26 @@ export const backupJobPhaseLabels = {
 export const insecureBackupOriginMessage =
   'Recovery keys and practice restores require HTTPS or loopback HTTP. Plain LAN HTTP is not allowed. Use HTTPS, an SSH loopback forward (ssh -L local-port:127.0.0.1:remote-port user@server), or the local Communico CLI.';
 
+export class BackupClientValidationError extends TypeError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BackupClientValidationError';
+  }
+}
+
+async function backupValidation<T>(
+  operation: () => T | Promise<T>,
+): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error instanceof BackupClientValidationError) throw error;
+    throw new BackupClientValidationError(
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
 export function containsRecoveryIdentity(value: unknown): boolean {
   if (typeof value === 'string') return recoveryIdentityPattern.test(value);
   if (Array.isArray(value)) return value.some(containsRecoveryIdentity);
@@ -78,7 +98,7 @@ export function containsRecoveryIdentity(value: unknown): boolean {
 
 export function assertNoRecoveryIdentity(value: unknown): void {
   if (containsRecoveryIdentity(value)) {
-    throw new TypeError(
+    throw new BackupClientValidationError(
       'A recovery kit private identity is not allowed in this request.',
     );
   }
@@ -447,41 +467,45 @@ export function checklistFromAnchor(
   };
 }
 
-export async function parseRecoveryKit(
+export function parseRecoveryKit(
   text: string,
 ): Promise<BackupRecoveryKit> {
-  const value: unknown = JSON.parse(text);
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new TypeError('The recovery kit must be a JSON object.');
-  }
-  const record = value as Record<string, unknown>;
-  if (Object.keys(record).sort().join('\n') !== kitKeys.join('\n')) {
-    throw new TypeError('The recovery kit has missing or unknown fields.');
-  }
-  if (record.format !== 1) {
-    throw new TypeError('The recovery kit format is not supported.');
-  }
-  if (record.role !== 'home' && record.role !== 'facade') {
-    throw new TypeError('The recovery kit role is invalid.');
-  }
-  for (const key of kitKeys) {
-    if (key === 'format' || key === 'role') continue;
-    if (typeof record[key] !== 'string' || record[key] === '') {
-      throw new TypeError(`The recovery kit requires ${key}.`);
+  return backupValidation(async () => {
+    const value: unknown = JSON.parse(text);
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      throw new TypeError('The recovery kit must be a JSON object.');
     }
-  }
-  const kit = record as unknown as BackupRecoveryKit;
-  if (await identityToRecipient(kit.identity) !== kit.recipient) {
-    throw new TypeError(
-      'The recovery kit recipient does not match its identity.',
-    );
-  }
-  if (await recipientFingerprint(kit.recipient) !== kit.recipientFingerprint) {
-    throw new TypeError(
-      'The recovery kit recipient fingerprint does not match.',
-    );
-  }
-  return kit;
+    const record = value as Record<string, unknown>;
+    if (Object.keys(record).sort().join('\n') !== kitKeys.join('\n')) {
+      throw new TypeError('The recovery kit has missing or unknown fields.');
+    }
+    if (record.format !== 1) {
+      throw new TypeError('The recovery kit format is not supported.');
+    }
+    if (record.role !== 'home' && record.role !== 'facade') {
+      throw new TypeError('The recovery kit role is invalid.');
+    }
+    for (const key of kitKeys) {
+      if (key === 'format' || key === 'role') continue;
+      if (typeof record[key] !== 'string' || record[key] === '') {
+        throw new TypeError(`The recovery kit requires ${key}.`);
+      }
+    }
+    const kit = record as unknown as BackupRecoveryKit;
+    if (await identityToRecipient(kit.identity) !== kit.recipient) {
+      throw new TypeError(
+        'The recovery kit recipient does not match its identity.',
+      );
+    }
+    if (
+      await recipientFingerprint(kit.recipient) !== kit.recipientFingerprint
+    ) {
+      throw new TypeError(
+        'The recovery kit recipient fingerprint does not match.',
+      );
+    }
+    return kit;
+  });
 }
 
 export function kitMatchesChecklist(
@@ -505,19 +529,21 @@ function decodeChallengeBytes(encoded: string): Uint8Array {
   return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
-export async function decryptKitChallenge(
+export function decryptKitChallenge(
   challenge: BackupKitChallenge['encryptedChallenge'],
   identity: string,
 ): Promise<string> {
-  if (await identityToRecipient(identity) !== challenge.recipient) {
-    throw new TypeError('The recovery kit does not match this challenge.');
-  }
-  const decrypter = new Decrypter();
-  decrypter.addIdentity(identity);
-  return await decrypter.decrypt(
-    decodeChallengeBytes(challenge.ciphertextB64),
-    'text',
-  );
+  return backupValidation(async () => {
+    if (await identityToRecipient(identity) !== challenge.recipient) {
+      throw new TypeError('The recovery kit does not match this challenge.');
+    }
+    const decrypter = new Decrypter();
+    decrypter.addIdentity(identity);
+    return await decrypter.decrypt(
+      decodeChallengeBytes(challenge.ciphertextB64),
+      'text',
+    );
+  });
 }
 
 function required(fields: OperationValues, name: string): string {
@@ -529,6 +555,20 @@ function required(fields: OperationValues, name: string): string {
 function optional(fields: OperationValues, name: string): string | undefined {
   const value = fields[name]?.trim() ?? '';
   return value || undefined;
+}
+
+function requiredCredential(fields: OperationValues, name: string): string {
+  const value = fields[name] ?? '';
+  if (value === '') throw new RangeError(`${name} is required.`);
+  return value;
+}
+
+function optionalCredential(
+  fields: OperationValues,
+  name: string,
+): string | undefined {
+  const value = fields[name] ?? '';
+  return value === '' ? undefined : value;
 }
 
 function integer(
@@ -664,8 +704,8 @@ function targetFromFields(fields: OperationValues): BackupDestinationTarget {
         region: required(fields, 'region'),
         prefix: optional(fields, 'prefix'),
         accessKeyId: required(fields, 'accessKeyId'),
-        secretAccessKey: required(fields, 'secretAccessKey'),
-        sessionToken: optional(fields, 'sessionToken'),
+        secretAccessKey: requiredCredential(fields, 'secretAccessKey'),
+        sessionToken: optionalCredential(fields, 'sessionToken'),
         pathStyle: fields.pathStyle === 'on',
       },
     };
@@ -676,8 +716,8 @@ function targetFromFields(fields: OperationValues): BackupDestinationTarget {
       config: {
         baseUrl: required(fields, 'baseUrl'),
         username: optional(fields, 'username'),
-        password: optional(fields, 'password'),
-        bearerToken: optional(fields, 'bearerToken'),
+        password: optionalCredential(fields, 'password'),
+        bearerToken: optionalCredential(fields, 'bearerToken'),
       },
     };
   }
@@ -688,9 +728,9 @@ function targetFromFields(fields: OperationValues): BackupDestinationTarget {
         host: required(fields, 'host'),
         port: optionalInteger(fields, 'port', 1),
         username: required(fields, 'username'),
-        password: optional(fields, 'password'),
-        privateKey: optional(fields, 'privateKey'),
-        passphrase: optional(fields, 'passphrase'),
+        password: optionalCredential(fields, 'password'),
+        privateKey: optionalCredential(fields, 'privateKey'),
+        passphrase: optionalCredential(fields, 'passphrase'),
         hostKeySha256: required(fields, 'hostKeySha256'),
         rootPath: required(fields, 'rootPath'),
         connectTimeoutMs: optionalInteger(fields, 'connectTimeoutMs', 1),
@@ -748,7 +788,7 @@ export function notificationInputFromFields(
       id: 'webhook',
       kind: 'webhook',
       url: required(fields, 'webhookUrl'),
-      bearerToken: optional(fields, 'webhookToken'),
+      bearerToken: optionalCredential(fields, 'webhookToken'),
     });
   }
   if (fields.ntfyChannel === 'on') {
@@ -757,13 +797,13 @@ export function notificationInputFromFields(
       kind: 'ntfy',
       url: required(fields, 'ntfyUrl'),
       topic: optional(fields, 'ntfyTopic'),
-      bearerToken: optional(fields, 'ntfyToken'),
+      bearerToken: optionalCredential(fields, 'ntfyToken'),
     });
   }
   const heartbeat: BackupHeartbeat | null = fields.heartbeatEnabled === 'on'
     ? {
       url: required(fields, 'heartbeatUrl'),
-      bearerToken: optional(fields, 'heartbeatToken'),
+      bearerToken: optionalCredential(fields, 'heartbeatToken'),
     }
     : null;
   const staleAfterHours = Number(required(fields, 'staleAfterHours'));
@@ -811,9 +851,20 @@ const browser = globalThis as unknown as {
   open?: (url: string, target: string) => BrowserPrintWindow | null;
 };
 
+export function takeSelectedFile(input: {
+  readonly files: { item(index: number): File | null } | null;
+  value: string;
+}): File | undefined {
+  const file = input.files?.item(0) ?? undefined;
+  input.value = '';
+  return file;
+}
+
 function browserDownload(name: string, text: string): void {
   const document = browser.document;
-  if (!document) throw new TypeError('Browser downloads are unavailable.');
+  if (!document) {
+    throw new BackupClientValidationError('Browser downloads are unavailable.');
+  }
   const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
   const anchor = document.createElement('a');
   anchor.href = url;
@@ -825,7 +876,13 @@ function browserDownload(name: string, text: string): void {
 }
 
 export type BackupKitView = {
-  step: 'generating' | 'download' | 'reopen' | 'confirming' | 'blocked';
+  step:
+    | 'generating'
+    | 'download'
+    | 'reopen'
+    | 'confirming'
+    | 'blocked'
+    | 'error';
   rotate: boolean;
   challenge?: BackupKitChallenge;
   error?: string;
@@ -878,6 +935,7 @@ export function createBackupsView(
   let lifetime = new AbortController();
   let pointsScope: AbortController | undefined;
   let pendingKit: PendingKit | undefined;
+  let comparisonSequence = 0;
 
   function update(patch: Partial<BackupsState>) {
     state = { ...state, ...patch };
@@ -913,6 +971,7 @@ export function createBackupsView(
   }
 
   async function refresh(): Promise<void> {
+    const signal = lifetime.signal;
     if (!active) return;
     if (refreshing) {
       invalidated = true;
@@ -921,8 +980,8 @@ export function createBackupsView(
     refreshing = true;
     update({ loading: state.status === undefined, error: undefined });
     try {
-      const status = await client.status(lifetime.signal);
-      if (lifetime.signal.aborted) return;
+      const status = await client.status(signal);
+      if (signal.aborted) return;
       const timelineId = status.destinations.some((destination) =>
           destination.id === state.timelineId
         )
@@ -941,37 +1000,41 @@ export function createBackupsView(
         });
       }
     } catch (error) {
-      if (!lifetime.signal.aborted) {
+      if (!signal.aborted) {
         update({ loading: false, error: explain(error) });
       }
     } finally {
-      refreshing = false;
-      if (invalidated && active && !lifetime.signal.aborted) {
-        invalidated = false;
-        void refresh();
+      if (!signal.aborted) {
+        refreshing = false;
+        if (invalidated && active) {
+          invalidated = false;
+          void refresh();
+        }
       }
     }
   }
 
   async function perform<T>(
     key: string,
-    operation: () => Promise<T>,
+    operation: (signal: AbortSignal) => Promise<T>,
     notice?: (result: T) => string,
   ): Promise<T | undefined> {
-    if (state.busy.includes(key) || lifetime.signal.aborted) return undefined;
+    const signal = lifetime.signal;
+    if (state.busy.includes(key) || signal.aborted) return undefined;
     setBusy(key, true);
     update({ error: undefined, notice: undefined });
     try {
-      const result = await operation();
-      if (lifetime.signal.aborted) return undefined;
+      const result = await operation(signal);
+      if (signal.aborted) return undefined;
       update({ notice: notice?.(result) });
       await refresh();
+      if (signal.aborted) return undefined;
       return result;
     } catch (error) {
-      if (!lifetime.signal.aborted) update({ error: explain(error) });
+      if (!signal.aborted) update({ error: explain(error) });
       return undefined;
     } finally {
-      setBusy(key, false);
+      if (!signal.aborted) setBusy(key, false);
     }
   }
 
@@ -986,6 +1049,7 @@ export function createBackupsView(
 
   function clear() {
     active = false;
+    comparisonSequence++;
     refreshing = false;
     invalidated = false;
     lifetime.abort();
@@ -1005,6 +1069,7 @@ export function createBackupsView(
   }
 
   function saveDestination(fields: OperationValues) {
+    const viewSignal = lifetime.signal;
     const destinationId = state.editor?.destinationId;
     if (destinationId === undefined) return Promise.resolve(undefined);
     const existing = state.status?.destinations.find((destination) =>
@@ -1012,11 +1077,11 @@ export function createBackupsView(
     );
     return perform(
       'destination-save',
-      async () => {
+      async (signal) => {
         if (destinationId === null) {
           return await client.addDestination(
             addDestinationFromFields(fields),
-            lifetime.signal,
+            signal,
           );
         }
         if (!existing) {
@@ -1025,40 +1090,41 @@ export function createBackupsView(
         return await client.updateDestination(
           destinationId,
           updateDestinationFromFields(fields),
-          lifetime.signal,
+          signal,
         );
       },
       () =>
         destinationId === null ? 'Destination added.' : 'Destination saved.',
     )
       .then((result) => {
+        if (viewSignal.aborted) return undefined;
         if (result) update({ editor: undefined });
         return result;
       });
   }
 
   function runDestination(destination: BackupDestination) {
-    return perform(`run:${destination.id}`, async () => {
-      return await client.run(destination.id, {}, lifetime.signal);
+    return perform(`run:${destination.id}`, async (signal) => {
+      return await client.run(destination.id, {}, signal);
     }, (result) => `Backup ${result.job.phase}.`);
   }
 
   function retryDestination(destination: BackupDestination) {
-    return perform(`run:${destination.id}`, async () => {
+    return perform(`run:${destination.id}`, async (signal) => {
       if (destination.paused) {
-        await client.resume(destination.id, lifetime.signal);
+        await client.resume(destination.id, signal);
       }
-      return await client.run(destination.id, {}, lifetime.signal);
+      return await client.run(destination.id, {}, signal);
     }, (result) => `Backup ${result.job.phase}.`);
   }
 
   function togglePause(destination: BackupDestination) {
     return perform(
       `pause:${destination.id}`,
-      async () => {
+      async (signal) => {
         return destination.paused
-          ? await client.resume(destination.id, lifetime.signal)
-          : await client.pause(destination.id, lifetime.signal);
+          ? await client.resume(destination.id, signal)
+          : await client.pause(destination.id, signal);
       },
       () => destination.paused ? 'Destination resumed.' : 'Destination paused.',
     );
@@ -1067,8 +1133,8 @@ export function createBackupsView(
   function cancelDestination(destinationId: string) {
     return perform(
       `cancel:${destinationId}`,
-      async () => {
-        return await client.cancel(destinationId, lifetime.signal);
+      async (signal) => {
+        return await client.cancel(destinationId, signal);
       },
       (result) =>
         result.cancelled ? 'Backup run cancelled.' : 'No active run to cancel.',
@@ -1081,10 +1147,10 @@ export function createBackupsView(
   ) {
     return perform(
       `test:${destinationId}:${mode}`,
-      async () => {
+      async (signal) => {
         return mode === 'read_only'
-          ? await client.testReadOnly(destinationId, lifetime.signal)
-          : await client.testWriter(destinationId, lifetime.signal);
+          ? await client.testReadOnly(destinationId, signal)
+          : await client.testWriter(destinationId, signal);
       },
       ({ report }) =>
         report.ok
@@ -1098,8 +1164,8 @@ export function createBackupsView(
   function scrubDestination(destinationId: string) {
     return perform(
       `scrub:${destinationId}`,
-      async () => {
-        return await client.scrub(destinationId, undefined, lifetime.signal);
+      async (signal) => {
+        return await client.scrub(destinationId, undefined, signal);
       },
       ({ scrub }) =>
         scrub.ok
@@ -1114,6 +1180,7 @@ export function createBackupsView(
 
   function selectTimeline(destinationId: string) {
     if (destinationId === state.timelineId) return Promise.resolve();
+    comparisonSequence++;
     pointsScope?.abort();
     update({
       timelineId: destinationId,
@@ -1126,6 +1193,7 @@ export function createBackupsView(
   }
 
   function toggleCompare(pointId: string) {
+    comparisonSequence++;
     const compareIds = state.compareIds.includes(pointId)
       ? state.compareIds.filter((candidate) => candidate !== pointId)
       : [...state.compareIds.slice(-1), pointId];
@@ -1142,25 +1210,36 @@ export function createBackupsView(
         left.sequence - right.sequence
       );
     if (selected.length !== 2) return Promise.resolve(undefined);
-    return perform(`compare:${destinationId}`, async () => {
+    const olderPointId = selected[0].pointId;
+    const newerPointId = selected[1].pointId;
+    const sequence = ++comparisonSequence;
+    return perform(`compare:${destinationId}`, async (signal) => {
       const response = await client.compare(
         destinationId,
-        selected[0].pointId,
-        selected[1].pointId,
-        lifetime.signal,
+        olderPointId,
+        newerPointId,
+        signal,
       );
+      if (
+        signal.aborted || sequence !== comparisonSequence ||
+        state.timelineId !== destinationId || state.compareIds.length !== 2 ||
+        !state.compareIds.includes(olderPointId) ||
+        !state.compareIds.includes(newerPointId)
+      ) {
+        return undefined;
+      }
       update({ comparison: response.comparison });
       return response.comparison;
     });
   }
 
   function setPointPinned(point: BackupCatalogPoint) {
-    return perform(`pin:${point.pointId}`, async () => {
+    return perform(`pin:${point.pointId}`, async (signal) => {
       return await client.setPinned(
         point.destinationId,
         point.pointId,
         !point.pinned,
-        lifetime.signal,
+        signal,
       );
     }, () => point.pinned ? 'Point unpinned.' : 'Point pinned.');
   }
@@ -1176,10 +1255,12 @@ export function createBackupsView(
   }
 
   function removeDestination(destinationId: string) {
-    return perform('dialog:remove', async () => {
-      return await client.removeDestination(destinationId, lifetime.signal);
+    const viewSignal = lifetime.signal;
+    return perform('dialog:remove', async (signal) => {
+      return await client.removeDestination(destinationId, signal);
     }, () => 'Connection removed. Repository backups were kept.').then(
       (result) => {
+        if (viewSignal.aborted) return undefined;
         if (result !== undefined || state.error === undefined) {
           update({ dialog: undefined });
         }
@@ -1189,19 +1270,21 @@ export function createBackupsView(
   }
 
   function eraseDestination(destinationId: string, confirmId: string) {
+    const viewSignal = lifetime.signal;
     return perform(
       'dialog:erase',
-      async () => {
+      async (signal) => {
         if (confirmId !== destinationId) {
           throw new RangeError(
             `Type ${destinationId} exactly to erase this repository.`,
           );
         }
-        return await client.erase(destinationId, confirmId, lifetime.signal);
+        return await client.erase(destinationId, confirmId, signal);
       },
       () => 'Repository erased. The destination connection remains configured.',
     )
       .then((result) => {
+        if (viewSignal.aborted) return undefined;
         if (result !== undefined || state.error === undefined) {
           update({ dialog: undefined });
         }
@@ -1214,9 +1297,10 @@ export function createBackupsView(
     pointId: string,
     file: File | undefined,
   ) {
+    const viewSignal = lifetime.signal;
     return perform(
       'dialog:drill',
-      async () => {
+      async (signal) => {
         if (!trustedBackupOrigin(options.origin)) {
           throw new RangeError(insecureBackupOriginMessage);
         }
@@ -1230,7 +1314,7 @@ export function createBackupsView(
           destinationId,
           pointId,
           kitText,
-          lifetime.signal,
+          signal,
         );
       },
       ({ drill }) =>
@@ -1243,23 +1327,24 @@ export function createBackupsView(
           }`,
     )
       .then((result) => {
+        if (viewSignal.aborted) return undefined;
         if (result?.drill.ok) update({ dialog: undefined });
         return result;
       });
   }
 
   function saveNotifications(fields: OperationValues) {
-    return perform('notifications-save', async () => {
+    return perform('notifications-save', async (signal) => {
       return await client.updateNotifications(
         notificationInputFromFields(fields),
-        lifetime.signal,
+        signal,
       );
     }, () => 'Notification settings saved.');
   }
 
   function sendTestNotification(destinationId: string) {
-    return perform('notifications-test', async () => {
-      return await client.testNotification(destinationId, lifetime.signal);
+    return perform('notifications-test', async (signal) => {
+      return await client.testNotification(destinationId, signal);
     }, ({ deliveries }) => {
       const succeeded = deliveries.filter((delivery) => delivery.ok).length;
       return `Test notification: ${succeeded}/${deliveries.length} deliveries succeeded.`;
@@ -1267,10 +1352,12 @@ export function createBackupsView(
   }
 
   async function downloadPendingKit(): Promise<void> {
+    const signal = lifetime.signal;
     const pending = pendingKit;
     if (!pending?.kitText) return;
     try {
       await download('communico-recovery-kit.txt', pending.kitText);
+      if (signal.aborted) return;
       pendingKit = { challenge: pending.challenge };
       update({
         kit: {
@@ -1280,6 +1367,7 @@ export function createBackupsView(
         },
       });
     } catch (error) {
+      if (signal.aborted) return;
       update({
         kit: {
           step: 'download',
@@ -1292,6 +1380,7 @@ export function createBackupsView(
   }
 
   function beginKit() {
+    const viewSignal = lifetime.signal;
     if (!trustedBackupOrigin(options.origin)) {
       update({
         kit: {
@@ -1304,27 +1393,41 @@ export function createBackupsView(
     }
     const rotate = !!state.status?.anchor;
     update({ kit: { step: 'generating', rotate }, error: undefined });
-    return perform('kit', async () => {
-      const identity = await generateX25519Identity();
-      const recipient = await identityToRecipient(identity);
+    return perform('kit', async (signal) => {
+      const identity = await backupValidation(() => generateX25519Identity());
+      const recipient = await backupValidation(() =>
+        identityToRecipient(identity)
+      );
       const challenge = rotate
-        ? await client.rotate(recipient, lifetime.signal)
-        : await client.challenge(recipient, lifetime.signal);
+        ? await client.rotate(recipient, signal)
+        : await client.challenge(recipient, signal);
+      signal.throwIfAborted();
       if (challenge.encryptedChallenge.recipient !== recipient) {
-        throw new TypeError(
+        throw new BackupClientValidationError(
           'The server returned a challenge for another recipient.',
         );
       }
       const kit: BackupRecoveryKit = { ...challenge.checklist, identity };
       if (!kitMatchesChecklist(kit, challenge.checklist)) {
-        throw new TypeError(
+        throw new BackupClientValidationError(
           'The server returned inconsistent recovery metadata.',
         );
       }
       pendingKit = { challenge, kitText: formatRecoveryKit(kit) };
       update({ kit: { step: 'download', rotate, challenge } });
       await downloadPendingKit();
+      signal.throwIfAborted();
       return challenge;
+    }).then((result) => {
+      if (viewSignal.aborted) return undefined;
+      if (
+        result === undefined && state.error && state.kit?.step === 'generating'
+      ) {
+        update({
+          kit: { step: 'error', rotate, error: state.error },
+        });
+      }
+      return result;
     });
   }
 
@@ -1336,6 +1439,7 @@ export function createBackupsView(
   }
 
   function confirmKit(file: File | undefined) {
+    const viewSignal = lifetime.signal;
     const pending = pendingKit;
     if (!pending) return Promise.resolve(undefined);
     update({
@@ -1347,14 +1451,14 @@ export function createBackupsView(
     });
     return perform(
       'kit-confirm',
-      async () => {
+      async (signal) => {
         if (!file) throw new RangeError('Re-open the saved recovery kit file.');
         if (file.size > 64 * 1024) {
           throw new RangeError('The recovery kit file is unexpectedly large.');
         }
         const kit = await parseRecoveryKit(await file.text());
         if (!kitMatchesChecklist(kit, pending.challenge.checklist)) {
-          throw new TypeError(
+          throw new BackupClientValidationError(
             'This file is not the recovery kit for the pending challenge.',
           );
         }
@@ -1366,12 +1470,13 @@ export function createBackupsView(
         return await client.confirmKit(
           pending.challenge.challengeId,
           response,
-          lifetime.signal,
+          signal,
         );
       },
       () => 'Recovery kit confirmed. Automated backups are ready to configure.',
     )
       .then((result) => {
+        if (viewSignal.aborted) return undefined;
         if (result) {
           pendingKit = undefined;
           update({ kit: undefined });

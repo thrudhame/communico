@@ -38,9 +38,11 @@ import {
   schedulePreset,
   scheduleWallTime,
   sortedTimelinePoints,
+  takeSelectedFile,
   trustedBackupOrigin,
   updateDestinationFromFields,
 } from '#root/web/src/client/backups.ts';
+import { describeRequestError } from '#root/web/src/client/admin-console.ts';
 import { createAdminApi } from '#root/web/src/client/api.ts';
 import type {
   BackupCatalogPoint,
@@ -85,6 +87,16 @@ function mockApi() {
     return [method, path, body];
   }
   return { api, calls, replies, reply, replyWith, last };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
 }
 
 async function fingerprint(recipient: string): Promise<string> {
@@ -743,6 +755,266 @@ Deno.test('backup presentations use cut time, actual bytes and honest budget rem
     }, 'offsite'),
     undefined,
   );
+});
+
+Deno.test('backup validation keeps local messages while fetch failures stay connection errors', async () => {
+  const origin = 'https://admin.example';
+  const explain = (error: unknown) => describeRequestError(error, origin);
+  const { api, calls, replyWith } = mockApi();
+  const view = createBackupsView(api, () => {}, explain, {
+    origin,
+    download: () => {},
+  });
+
+  view.openEditor();
+  await view.saveDestination(baseFields({ name: '' }));
+  assertEquals(view.state.error, 'name is required.');
+  assertEquals(calls.length, 0);
+
+  replyWith(async (call) => {
+    const body = call.body as { recipient: string };
+    return Response.json(await challengeFor(body.recipient));
+  });
+  await view.beginKit();
+  await view.confirmKit(new File(['{}'], 'communico-recovery-kit.txt'));
+  assertEquals(
+    view.state.kit?.error,
+    'The recovery kit has missing or unknown fields.',
+  );
+  assertEquals(calls.length, 1);
+  assertEquals(
+    describeRequestError(new TypeError('Failed to fetch'), origin),
+    'Could not reach the admin listener.',
+  );
+  assertEquals(
+    describeRequestError(
+      new TypeError('NetworkError when attempting to fetch resource.'),
+      origin,
+    ),
+    'Could not reach the admin listener.',
+  );
+  view.clear();
+});
+
+Deno.test('backup credentials preserve whitespace verbatim and omit only empty secrets', () => {
+  const secret = ' secret ';
+  const s3 = addDestinationFromFields(baseFields({
+    kind: 's3',
+    endpoint: 'https://s3.example.test',
+    bucket: 'backups',
+    region: 'test-1',
+    accessKeyId: 'access',
+    secretAccessKey: secret,
+    sessionToken: secret,
+  }));
+  assertEquals(
+    s3.target.kind === 's3' && s3.target.config.secretAccessKey,
+    secret,
+  );
+  assertEquals(
+    s3.target.kind === 's3' && s3.target.config.sessionToken,
+    secret,
+  );
+
+  const webdav = addDestinationFromFields(baseFields({
+    kind: 'webdav',
+    baseUrl: 'https://dav.example.test/backups',
+    password: secret,
+    bearerToken: secret,
+  }));
+  assertEquals(
+    webdav.target.kind === 'webdav' && webdav.target.config.password,
+    secret,
+  );
+  assertEquals(
+    webdav.target.kind === 'webdav' && webdav.target.config.bearerToken,
+    secret,
+  );
+
+  const sftp = addDestinationFromFields(baseFields({
+    kind: 'sftp',
+    host: 'backup.example.test',
+    username: 'backup',
+    password: secret,
+    passphrase: secret,
+    privateKey: secret,
+    hostKeySha256: 'SHA256:fingerprint',
+    rootPath: '/srv/communico-backup',
+  }));
+  assertEquals(
+    sftp.target.kind === 'sftp' && sftp.target.config.password,
+    secret,
+  );
+  assertEquals(
+    sftp.target.kind === 'sftp' && sftp.target.config.passphrase,
+    secret,
+  );
+  assertEquals(
+    sftp.target.kind === 'sftp' && sftp.target.config.privateKey,
+    secret,
+  );
+
+  const notifications = notificationInputFromFields({
+    webhookChannel: 'on',
+    webhookUrl: 'https://notify.example/hook',
+    webhookToken: secret,
+    ntfyChannel: 'on',
+    ntfyUrl: 'https://ntfy.example',
+    ntfyToken: secret,
+    heartbeatEnabled: 'on',
+    heartbeatUrl: 'https://health.example/heartbeat',
+    heartbeatToken: secret,
+    staleAfterHours: '1',
+  });
+  assertEquals(notifications.channels, [
+    {
+      id: 'webhook',
+      kind: 'webhook',
+      url: 'https://notify.example/hook',
+      bearerToken: secret,
+    },
+    {
+      id: 'ntfy',
+      kind: 'ntfy',
+      url: 'https://ntfy.example',
+      topic: undefined,
+      bearerToken: secret,
+    },
+  ]);
+  assertEquals(notifications.heartbeat?.bearerToken, secret);
+  assertThrows(
+    () =>
+      addDestinationFromFields(baseFields({
+        kind: 's3',
+        endpoint: 'https://s3.example.test',
+        bucket: 'backups',
+        region: 'test-1',
+        accessKeyId: 'access',
+        secretAccessKey: '',
+      })),
+    RangeError,
+    'secretAccessKey is required.',
+  );
+});
+
+Deno.test('clear discards an in-flight refresh from the previous view lifetime', async () => {
+  const { api, calls, replyWith } = mockApi();
+  const pending = deferred<Response>();
+  replyWith(() => pending.promise);
+  const published: unknown[] = [];
+  const view = createBackupsView(
+    api,
+    (state) => published.push(state),
+    String,
+    { origin: 'https://admin.example', download: () => {} },
+  );
+
+  const starting = view.start();
+  assertEquals(calls.length, 1);
+  view.clear();
+  const publicationsAfterClear = published.length;
+  pending.resolve(Response.json(status));
+  await starting;
+
+  assertEquals(view.state.status, undefined);
+  assertEquals(view.state.points, []);
+  assertEquals(calls.length, 1);
+  assertEquals(published.length, publicationsAfterClear);
+});
+
+Deno.test('comparison ignores a response after the timeline destination changes', async () => {
+  const { api, reply, replyWith } = mockApi();
+  const other = { ...destination, id: 'secondary', name: 'Secondary' };
+  const newer = {
+    ...point,
+    pointId: 'point-2',
+    sequence: 2,
+    cutAt: '2026-12-29T01:00:00.000Z',
+  };
+  const retentionPreview = {
+    retiring: [],
+    keepingCount: 2,
+    budgetExceeded: false,
+    shortfallBytes: 0,
+  };
+  reply({ ...status, destinations: [destination, other] });
+  reply({ points: [point, newer], retentionPreview });
+  const view = createBackupsView(api, () => {}, String, {
+    origin: 'https://admin.example',
+    download: () => {},
+  });
+  await view.start();
+  view.stop();
+  view.toggleCompare(point.pointId);
+  view.toggleCompare(newer.pointId);
+
+  const pending = deferred<Response>();
+  replyWith(() => pending.promise);
+  const comparing = view.compareSelected();
+  reply({ points: [], retentionPreview });
+  await view.selectTimeline(other.id);
+  pending.resolve(Response.json({
+    comparison: {
+      cutAtDeltaMs: 3_600_000,
+      roomsDelta: 1,
+      accountsDelta: 2,
+      mediaDelta: 3,
+      addedConfigCategories: [],
+      removedConfigCategories: [],
+      uniqueBytesDelta: 4,
+      sharedBytesDelta: 5,
+      totalBytesDelta: 9,
+    },
+  }));
+  await comparing;
+
+  assertEquals(view.state.timelineId, other.id);
+  assertEquals(view.state.compareIds, []);
+  assertEquals(view.state.comparison, undefined);
+  view.clear();
+});
+
+Deno.test('kit challenge failure leaves an actionable error and permits close and retry', async () => {
+  const { api, reply, replyWith } = mockApi();
+  const view = createBackupsView(
+    api,
+    () => {},
+    (error) => describeRequestError(error, 'https://admin.example'),
+    { origin: 'https://admin.example', download: () => {} },
+  );
+  reply({
+    code: 'challenge_unavailable',
+    message: 'Recovery kit challenge failed.',
+  }, { status: 503 });
+
+  await view.beginKit();
+  assertEquals(view.state.kit?.step, 'error');
+  assertEquals(view.state.kit?.error, 'Recovery kit challenge failed.');
+  view.closeKit();
+  assertEquals(view.state.kit, undefined);
+
+  replyWith(async (call) => {
+    const body = call.body as { recipient: string };
+    return Response.json(await challengeFor(body.recipient));
+  });
+  await view.beginKit();
+  assertEquals(view.state.kit?.step, 'reopen');
+  view.clear();
+});
+
+Deno.test('selected file inputs clear their value so the same path can be retried', () => {
+  const file = new File(['kit'], 'communico-recovery-kit.txt');
+  const input = {
+    files: { item: () => file },
+    value: '',
+  };
+
+  input.value = '/same/recovery-kit.txt';
+  assertEquals(takeSelectedFile(input), file);
+  assertEquals(input.value, '');
+  input.value = '/same/recovery-kit.txt';
+  assertEquals(takeSelectedFile(input), file);
+  assertEquals(input.value, '');
 });
 
 async function productionScripts(directory: URL): Promise<string[]> {
