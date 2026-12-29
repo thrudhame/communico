@@ -173,7 +173,8 @@
 }
 
 .setup-surface input:not([type='checkbox'], [type='radio']),
-.setup-surface textarea {
+.setup-surface textarea,
+.setup-surface select {
   inline-size: 100%;
   min-inline-size: 0;
   min-block-size: var(--control-height);
@@ -187,6 +188,7 @@
 
 .setup-surface textarea,
 .setup-surface input:is([type='number'], [type='url']),
+.setup-surface select,
 .setup-mono {
   font-family: ui-monospace, monospace;
   font-size: 0.94em;
@@ -294,6 +296,36 @@
   display: grid;
   grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
   gap: 0.8em;
+}
+
+.setup-guidance,
+.setup-restore-meta {
+  display: grid;
+  gap: 0.8em;
+}
+
+.setup-restore-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65em;
+  margin: 0;
+}
+
+.setup-restore-summary > div {
+  padding: 0.65em 0.8em;
+  border: 1px solid var(--line-control);
+  border-radius: 0.65em;
+  background: var(--bg-surface);
+}
+
+.setup-restore-summary dt {
+  color: var(--fg-secondary);
+  font-size: 0.85em;
+}
+
+.setup-restore-summary dd {
+  margin: 0;
+  font-weight: 650;
 }
 
 .setup-warning,

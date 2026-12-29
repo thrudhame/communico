@@ -33,10 +33,11 @@ export function isCanonicalManagedHttpsItem(
 export function managedHttpsRestorePath(
   path: string,
   scope: string,
+  storePrefixed = false,
 ): string | null {
   if (!isCanonicalManagedHttpsItem(path, scope)) return null;
   const name = canonicalNameFromPath(path)!;
-  return 'managed-tls/' + name;
+  return (storePrefixed ? 'store/managed-tls/' : 'managed-tls/') + name;
 }
 
 export function isCanonicalManagedHttpsPrivateKeyItem(

@@ -497,6 +497,196 @@ Deno.test('guided recovery: practice restore is private, complete and isolated f
   });
 });
 
+Deno.test('guided recovery: contiguous chunks restore one logical file in index order', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    const parts = [
+      encoder.encode('first chunk;'),
+      encoder.encode('second chunk;'),
+      encoder.encode('third chunk'),
+    ];
+    const basePath = 'store/rooms/room-one/data.db';
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'point-one',
+      sequence: 1,
+      items: [1, 0, 2].map((chunk) => ({
+        path: `${basePath}#chunk=${chunk}`,
+        scope: 'rooms/room-one',
+        plaintext: parts[chunk],
+      })),
+    });
+    const preview = await inspectBackupDestination({ adapter, kit });
+    assertEquals(preview.itemCount, 1);
+    assertEquals(
+      preview.totalBytes,
+      parts.reduce((sum, part) => sum + part.length, 0),
+    );
+    const restored = await runPracticeRestore({
+      adapter,
+      kit,
+      candidateDir: join(root, 'candidate'),
+    });
+    assertEquals(
+      await Deno.readFile(join(restored.candidateDir, basePath)),
+      encoder.encode('first chunk;second chunk;third chunk'),
+    );
+    assertEquals(
+      await directoryEntryCount(join(
+        restored.candidateDir,
+        'store/rooms/room-one',
+      )),
+      1,
+    );
+  });
+});
+
+Deno.test('guided recovery: malformed, duplicate, gapped, mixed and managed chunks are rejected', async () => {
+  await withTempRoot(async (root) => {
+    const basePath = 'store/rooms/room-one/data.db';
+    const managed = managedHttpsItems()[0];
+    const cases: { name: string; items: TestItem[]; error: string }[] = [
+      {
+        name: 'gap',
+        items: [0, 2].map((chunk) => ({
+          path: `${basePath}#chunk=${chunk}`,
+          scope: 'rooms/room-one',
+          plaintext: encoder.encode(String(chunk)),
+        })),
+        error: 'not contiguous',
+      },
+      {
+        name: 'missing zero',
+        items: [{
+          path: `${basePath}#chunk=1`,
+          scope: 'rooms/room-one',
+          plaintext: encoder.encode('one'),
+        }],
+        error: 'not contiguous',
+      },
+      {
+        name: 'duplicate',
+        items: [0, 0].map((chunk) => ({
+          path: `${basePath}#chunk=${chunk}`,
+          scope: 'rooms/room-one',
+          plaintext: encoder.encode(String(chunk)),
+        })),
+        error: 'duplicate',
+      },
+      {
+        name: 'mixed',
+        items: [
+          {
+            path: basePath,
+            scope: 'rooms/room-one',
+            plaintext: encoder.encode('whole'),
+          },
+          {
+            path: `${basePath}#chunk=0`,
+            scope: 'rooms/room-one',
+            plaintext: encoder.encode('part'),
+          },
+        ],
+        error: 'mixes chunked and unchunked',
+      },
+      {
+        name: 'malformed',
+        items: [{
+          path: `${basePath}#chunk=abc`,
+          scope: 'rooms/room-one',
+          plaintext: encoder.encode('bad'),
+        }],
+        error: 'malformed chunk suffix',
+      },
+      {
+        name: 'managed https',
+        items: [{
+          path: managed.path + '#chunk=0',
+          scope: managed.scope,
+          plaintext: managed.plaintext,
+        }],
+        error: 'must not be chunked',
+      },
+    ];
+    for (const [index, testCase] of cases.entries()) {
+      const caseRoot = join(root, String(index));
+      await Deno.mkdir(caseRoot);
+      const adapter = new LocalBackupAdapter(join(caseRoot, 'repository'));
+      const { writer, kit } = await makeWriterAndKit();
+      await publishPoint({
+        adapter,
+        writer,
+        kit,
+        pointId: 'point-one',
+        sequence: 1,
+        items: testCase.items,
+      });
+      await assertRejects(
+        () =>
+          runPracticeRestore({
+            adapter,
+            kit,
+            candidateDir: join(caseRoot, 'candidate'),
+            restoreManagedHttpsKeys: true,
+          }),
+        Error,
+        testCase.error,
+        testCase.name,
+      );
+      assertFalse(await pathExists(join(caseRoot, 'candidate')), testCase.name);
+    }
+  });
+});
+
+Deno.test('guided recovery: store-prefixed managed HTTPS material lands in the TlsFiles directory', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'point-one',
+      sequence: 1,
+      items: [
+        {
+          path: 'store/server/data.db#chunk=0',
+          scope: 'server',
+          plaintext: encoder.encode('server database'),
+        },
+        ...managedHttpsItems(),
+      ],
+    });
+    const restored = await runPracticeRestore({
+      adapter,
+      kit,
+      candidateDir: join(root, 'candidate'),
+      restoreManagedHttpsKeys: true,
+    });
+    const storeDir = join(restored.candidateDir, 'store');
+    for (const item of managedHttpsItems()) {
+      const target = managedHttpsRestorePath(item.path, item.scope, true)!;
+      assertEquals(target, 'store/managed-tls/' + basename(item.path));
+      assertEquals(
+        await Deno.readFile(join(restored.candidateDir, target)),
+        item.plaintext,
+      );
+      assertEquals(
+        (await Deno.stat(join(restored.candidateDir, target))).mode! & 0o777,
+        0o600,
+      );
+    }
+    assertEquals(
+      (await Deno.stat(join(storeDir, 'managed-tls'))).mode! & 0o777,
+      0o700,
+    );
+    assertEquals(await new TlsFiles(storeDir).check(), true);
+  });
+});
+
 Deno.test('guided recovery: managed HTTPS keys are inspectable but restored only by explicit opt-in', async () => {
   await withTempRoot(async (root) => {
     const adapter = new LocalBackupAdapter(join(root, 'repository'));
