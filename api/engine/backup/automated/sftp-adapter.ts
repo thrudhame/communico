@@ -276,6 +276,7 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
   ): Promise<T> {
     const client = new Client();
     let setupComplete = false;
+    let closed = false;
     let reportError: (error: Error) => void = () => {};
     const errored = new Promise<never>((_resolve, reject) => {
       reportError = (error) => reject(error);
@@ -289,9 +290,13 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
         ),
       );
     };
+    const onClose = () => {
+      closed = true;
+      reportClose();
+    };
     client.on('error', reportError);
     client.on('end', reportClose);
-    client.on('close', reportClose);
+    client.on('close', onClose);
     let readyListener: () => void = () => {};
     let setupTimer: ReturnType<typeof setTimeout> | undefined;
     let operationTimer: ReturnType<typeof setTimeout> | undefined;
@@ -352,12 +357,19 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
     } finally {
       if (setupTimer !== undefined) clearTimeout(setupTimer);
       if (operationTimer !== undefined) clearTimeout(operationTimer);
-      if (timedOut) client.destroy();
-      else client.end();
+      if (!closed) {
+        const ignoreShutdownError = () => {};
+        client.on('error', ignoreShutdownError);
+        client.once('close', () => {
+          client.removeListener('error', ignoreShutdownError);
+        });
+      }
       client.removeListener('error', reportError);
       client.removeListener('end', reportClose);
-      client.removeListener('close', reportClose);
+      client.removeListener('close', onClose);
       client.removeListener('ready', readyListener);
+      if (timedOut) client.destroy();
+      else client.end();
     }
   }
 
@@ -640,7 +652,15 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
     }
     const ids: string[] = [];
     for (const entry of entries) {
-      if (!entry.attrs.isFile() || !entry.filename.endsWith(suffix)) continue;
+      if (entry.filename === '.' || entry.filename === '..') continue;
+      if (!entry.filename.endsWith(suffix)) continue;
+      if (
+        typeof entry.attrs?.mode !== 'number' ||
+        (entry.attrs.mode & 0o170000) === 0
+      ) {
+        throw new Error('SFTP directory entry is missing file type mode');
+      }
+      if (!entry.attrs.isFile()) continue;
       const id = entry.filename.slice(
         0,
         entry.filename.length - suffix.length,

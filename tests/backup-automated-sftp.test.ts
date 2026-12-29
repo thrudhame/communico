@@ -68,6 +68,7 @@ type Operation = {
 type FakeSftpOptions = {
   ignoreOpenDir?: boolean;
   ignoreSftpSetup?: boolean;
+  omitFileModeInReaddir?: boolean;
 };
 
 type OpenHandle = {
@@ -338,11 +339,16 @@ async function startFakeSftp(options: FakeSftpOptions = {}) {
       const prefix = open.path.endsWith('/') ? open.path : open.path + '/';
       const names = [...files.keys()]
         .filter((path) => parentPath(path) === open.path)
-        .map((path) => ({
-          filename: path.slice(prefix.length),
-          longname: '',
-          attrs: attributes(path),
-        }))
+        .map((path) => {
+          const attrs = attributes(path);
+          return {
+            filename: path.slice(prefix.length),
+            longname: '',
+            attrs: options.omitFileModeInReaddir
+              ? { ...attrs, mode: 0 }
+              : attrs,
+          };
+        })
         .sort((left, right) => left.filename.localeCompare(right.filename));
       sftp.name(reqId, names);
     });
@@ -661,6 +667,33 @@ Deno.test('SFTP adapter enforces the deadline during SFTP subsystem setup', asyn
       () => withWaitDeadline(adapter.listCommits(), 5_000),
       Error,
       'SFTP setup timed out after 150 ms',
+    );
+  } finally {
+    await fake.stop();
+  }
+});
+
+Deno.test('SFTP adapter fails closed when readdir omits file type mode', async () => {
+  const fake = await startFakeSftp({ omitFileModeInReaddir: true });
+  try {
+    const adapter = new SftpBackupAdapter({
+      host: '127.0.0.1',
+      port: fake.port,
+      username,
+      password,
+      hostKeySha256: hostFingerprint,
+      rootPath,
+      connectTimeoutMs: 5_000,
+    });
+    const writer = await generateWriterKeyPair();
+    await adapter.publishCommit(
+      'point-hidden',
+      await makeCommit(writer, 'point-hidden'),
+    );
+    await assertRejects(
+      () => adapter.listCommits(),
+      Error,
+      'missing file type mode',
     );
   } finally {
     await fake.stop();

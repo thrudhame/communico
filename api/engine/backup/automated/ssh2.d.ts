@@ -128,7 +128,7 @@ export interface SFTPWrapper {
 export class Client {
   on(event: 'error', listener: (err: Error) => void): this;
   on(event: 'end' | 'close', listener: () => void): this;
-  once(event: 'ready', listener: () => void): this;
+  once(event: 'ready' | 'close', listener: () => void): this;
   removeListener(event: 'error', listener: (err: Error) => void): this;
   removeListener(event: 'end' | 'close' | 'ready', listener: () => void): this;
   sftp(cb: (err: Error | null | undefined, sftp: SFTPWrapper) => void): void;
