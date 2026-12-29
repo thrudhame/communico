@@ -99,6 +99,24 @@ Deno.test('backup kit: generation, strict parsing and checklist redaction', asyn
     () =>
       parseRecoveryKit(JSON.stringify({
         ...kit,
+        writerPublicKeyB64: '!',
+      })),
+    Error,
+    'invalid base64',
+  );
+  await assertRejects(
+    () =>
+      parseRecoveryKit(JSON.stringify({
+        ...kit,
+        writerPublicKeyB64: 'AAAA',
+      })),
+    Error,
+    'invalid base64',
+  );
+  await assertRejects(
+    () =>
+      parseRecoveryKit(JSON.stringify({
+        ...kit,
         recipientFingerprint: '0'.repeat(64),
       })),
     Error,
