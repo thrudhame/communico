@@ -22,6 +22,7 @@ import { AutomatedBackupRuntime } from '#engine/backup/automated/runtime.ts';
 import {
   isCanonicalManagedHttpsItem,
   isCanonicalManagedHttpsPrivateKeyItem,
+  managedHttpsRestorePath,
 } from '#engine/backup/automated/managed-https.ts';
 import { BackupStateStore } from '#engine/backup/automated/state.ts';
 import {
@@ -252,7 +253,12 @@ function assertManagedHttpsKeyExcluded(ref: ManifestObjectRef): void {
       'non-canonical managed HTTPS private keys are never eligible for restore',
     );
   }
-  if (path.startsWith('managed-https/') || scope.startsWith('managed-https:')) {
+  if (
+    path.startsWith('managed-https/') ||
+    scope.startsWith('managed-https:') ||
+    path.startsWith('managed-tls/') ||
+    scope.startsWith('managed-tls:')
+  ) {
     throw new Error('managed HTTPS items must use a canonical path and scope');
   }
 }
@@ -585,8 +591,12 @@ async function restoreItem(
     kit.identity,
   );
   const reader = plaintext.getReader();
-  const { path, file } = await prepareItemFile(candidateRoot, ref.path);
-  const managedHttps = isCanonicalManagedHttpsItem(ref.path, ref.scope);
+  const mappedManagedHttps = managedHttpsRestorePath(ref.path, ref.scope);
+  const managedHttps = mappedManagedHttps !== null;
+  const { path, file } = await prepareItemFile(
+    candidateRoot,
+    mappedManagedHttps ?? ref.path,
+  );
   if (managedHttps) await Deno.chmod(dirname(path), 0o700);
   const hash = createHash('sha256');
   let plaintextBytes = 0;

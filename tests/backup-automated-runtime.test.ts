@@ -22,6 +22,7 @@ import {
 import {
   captureManagedHttps,
   isCanonicalManagedHttpsFileName,
+  mergeManagedHttpsCaptures,
 } from '#engine/backup/automated/managed-https.ts';
 import type { RetentionPolicy } from '#engine/backup/automated/retention-policy.ts';
 import type { DestinationSchedule } from '#engine/backup/automated/schedule.ts';
@@ -452,6 +453,42 @@ Deno.test('backup capture: managed HTTPS staging is opt-in, canonical and lazy',
     assert(isCanonicalManagedHttpsFileName(keyName));
     assertFalse(isCanonicalManagedHttpsFileName('private-key.pem'));
     assertFalse(isCanonicalManagedHttpsFileName('key-' + 'A'.repeat(64)));
+
+    // Staging before and after a concurrent rotation preserves both the retired
+    // key and the newly activated key across the snapshot boundary.
+    const stageDir = join(root, 'stage-managed');
+    const beforeRotation = await captureManagedHttps({
+      storeDir,
+      includeManagedHttpsKeys: true,
+      signal,
+      stageDir,
+    });
+    const nextKeyName = 'key-' + 'f'.repeat(64);
+    const nextKeyBytes = encoder.encode('rotated-serving-key');
+    await Deno.writeFile(join(managedDir, nextKeyName), nextKeyBytes, {
+      mode: 0o600,
+    });
+    await Deno.remove(join(managedDir, keyName));
+    const afterRotation = await captureManagedHttps({
+      storeDir,
+      includeManagedHttpsKeys: true,
+      signal,
+      stageDir,
+    });
+    const merged = mergeManagedHttpsCaptures(beforeRotation, afterRotation);
+    assertEquals(
+      await merged.items.find((item) =>
+        item.path === 'managed-https/' + keyName
+      )!
+        .readPlaintext!(),
+      keyBytes,
+    );
+    assertEquals(
+      await merged.items.find((item) =>
+        item.path === 'managed-https/' + nextKeyName
+      )!.readPlaintext!(),
+      nextKeyBytes,
+    );
 
     await Deno.chmod(managedDir, 0o755);
     assertEquals(

@@ -18,7 +18,9 @@ import {
   runPracticeRestore,
   runReplacementRestore,
 } from '#engine/backup/automated/recovery.ts';
+import { managedHttpsRestorePath } from '#engine/backup/automated/managed-https.ts';
 import { createRecoveryHttpHandler } from '#engine/backup/automated/recovery-http.ts';
+import { TlsFiles } from '#engine/tls/files.ts';
 import {
   type BackupDestinationAdapter,
   LocalBackupAdapter,
@@ -534,15 +536,20 @@ Deno.test('guided recovery: managed HTTPS keys are inspectable but restored only
     assertEquals(practiced.includesManagedHttpsKeys, true);
     assertEquals(practiced.restoredManagedHttpsKeys, true);
     for (const item of managedHttpsItems()) {
-      const path = join(practiced.candidateDir, item.path);
+      const target = managedHttpsRestorePath(item.path, item.scope)!;
+      const path = join(practiced.candidateDir, target);
       assertEquals(await Deno.readFile(path), item.plaintext);
       assertEquals((await Deno.stat(path)).mode! & 0o777, 0o600);
     }
     assertEquals(
-      (await Deno.stat(join(practiced.candidateDir, 'managed-https'))).mode! &
+      (await Deno.stat(join(practiced.candidateDir, 'managed-tls'))).mode! &
         0o777,
       0o700,
     );
+    assertFalse(
+      await pathExists(join(practiced.candidateDir, 'managed-https')),
+    );
+    assertEquals(await new TlsFiles(practiced.candidateDir).check(), true);
 
     const targetDir = join(root, 'target');
     await Deno.mkdir(targetDir);
@@ -576,14 +583,17 @@ Deno.test('guided recovery: managed HTTPS keys are inspectable but restored only
       true,
     );
     for (const item of managedHttpsItems()) {
-      const path = join(targetDir, item.path);
+      const target = managedHttpsRestorePath(item.path, item.scope)!;
+      const path = join(targetDir, target);
       assertEquals(await Deno.readFile(path), item.plaintext);
       assertEquals((await Deno.stat(path)).mode! & 0o777, 0o600);
     }
     assertEquals(
-      (await Deno.stat(join(targetDir, 'managed-https'))).mode! & 0o777,
+      (await Deno.stat(join(targetDir, 'managed-tls'))).mode! & 0o777,
       0o700,
     );
+    assertFalse(await pathExists(join(targetDir, 'managed-https')));
+    assertEquals(await new TlsFiles(targetDir).check(), true);
   });
 });
 
@@ -595,6 +605,7 @@ Deno.test('guided recovery: traversal, absolute, NUL and managed HTTPS key items
       'safe/../../escape',
       'safe\0name',
       'config/managed-https/private-key.pem',
+      'managed-tls/key-' + 'a'.repeat(64),
     ];
     for (const [index, badPath] of badPaths.entries()) {
       const caseRoot = join(root, String(index));
@@ -611,6 +622,8 @@ Deno.test('guided recovery: traversal, absolute, NUL and managed HTTPS key items
           path: badPath,
           scope: badPath.includes('managed-https')
             ? 'managed-https:private-key'
+            : badPath.startsWith('managed-tls/')
+            ? 'managed-tls:key'
             : 'test',
           plaintext: encoder.encode('must not escape'),
         }],
@@ -623,7 +636,10 @@ Deno.test('guided recovery: traversal, absolute, NUL and managed HTTPS key items
           restoreManagedHttpsKeys: true,
         })
       );
-      if (badPath === 'config/managed-https/private-key.pem') {
+      if (
+        badPath === 'config/managed-https/private-key.pem' ||
+        badPath.startsWith('managed-tls/')
+      ) {
         await assertRejects(
           () =>
             runReplacementRestore({
@@ -1132,11 +1148,18 @@ Deno.test('guided recovery CLI: managed HTTPS practice and replacement restores 
     assertEquals(restored.code, 0, decoder.decode(restored.stderr));
     const report = JSON.parse(decoder.decode(restored.stdout));
     assertEquals(report.restoredManagedHttpsKeys, true);
+    const firstManaged = managedHttpsItems()[0];
     assertEquals(
-      (await Deno.stat(join(targetDir, managedHttpsItems()[0].path))).mode! &
+      (await Deno.stat(
+        join(
+          targetDir,
+          managedHttpsRestorePath(firstManaged.path, firstManaged.scope)!,
+        ),
+      )).mode! &
         0o777,
       0o600,
     );
+    assertEquals(await new TlsFiles(targetDir).check(), true);
   });
 });
 

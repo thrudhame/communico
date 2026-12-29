@@ -30,6 +30,15 @@ export function isCanonicalManagedHttpsItem(
   return name !== null && scope === 'managed-https:' + name;
 }
 
+export function managedHttpsRestorePath(
+  path: string,
+  scope: string,
+): string | null {
+  if (!isCanonicalManagedHttpsItem(path, scope)) return null;
+  const name = canonicalNameFromPath(path)!;
+  return 'managed-tls/' + name;
+}
+
 export function isCanonicalManagedHttpsPrivateKeyItem(
   path: string,
   scope: string,
@@ -130,6 +139,42 @@ async function readStagedFile(
   return await Deno.readFile(path);
 }
 
+async function stageManagedHttpsEntry(
+  storeDir: string,
+  stageDir: string,
+  name: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const stagedPath = join(stageDir, name);
+  try {
+    const existing = await Deno.lstat(stagedPath);
+    if (!existing.isSymlink && existing.isFile) return stagedPath;
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  const bytes = await readManagedHttpsFile(storeDir, name, signal);
+  await writeStagedFile(stagedPath, bytes);
+  return stagedPath;
+}
+
+export function mergeManagedHttpsCaptures(
+  first: ManagedHttpsCaptureResult,
+  second: ManagedHttpsCaptureResult,
+): ManagedHttpsCaptureResult {
+  const byPath = new Map<string, CaptureItem>();
+  for (const item of first.items) byPath.set(item.path, item);
+  for (const item of second.items) {
+    if (!byPath.has(item.path)) byPath.set(item.path, item);
+  }
+  const items = [...byPath.values()].sort((left, right) =>
+    left.path.localeCompare(right.path)
+  );
+  return {
+    items,
+    configCategories: items.length === 0 ? [] : ['managed-https'],
+  };
+}
+
 export async function captureManagedHttps(options: {
   storeDir: string;
   includeManagedHttpsKeys: boolean;
@@ -163,13 +208,12 @@ export async function captureManagedHttps(options: {
       if (stat.isSymlink || !stat.isFile) continue;
       const name = entry.name;
       if (options.stageDir !== undefined) {
-        const bytes = await readManagedHttpsFile(
+        const stagedPath = await stageManagedHttpsEntry(
           options.storeDir,
+          options.stageDir,
           name,
           options.signal,
         );
-        const stagedPath = join(options.stageDir, name);
-        await writeStagedFile(stagedPath, bytes);
         items.push({
           path: 'managed-https/' + name,
           scope: 'managed-https:' + name,

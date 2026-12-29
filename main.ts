@@ -34,7 +34,10 @@ import {
   type CaptureSource,
 } from '#engine/backup/automated/runtime.ts';
 import { BackupStateStore } from '#engine/backup/automated/state.ts';
-import { captureManagedHttps } from '#engine/backup/automated/managed-https.ts';
+import {
+  captureManagedHttps,
+  mergeManagedHttpsCaptures,
+} from '#engine/backup/automated/managed-https.ts';
 import {
   observeHomeLanTls,
   startHomeLanHttps,
@@ -79,6 +82,16 @@ function storeCapture(app: App, stateDir: string): CaptureSource {
     });
     let retained = false;
     try {
+      const managedStageDir = join(stage, 'managed-https');
+      // Capture canonical managed-tls material across both sides of the store
+      // snapshot cut so keys rotated during capture are never missing from the
+      // backup point that references them.
+      const managedBefore = await captureManagedHttps({
+        storeDir: app.store.directory,
+        includeManagedHttpsKeys,
+        signal,
+        stageDir: managedStageDir,
+      });
       const snapshotRoot = join(stage, 'store');
       const snapshot = await app.store.snapshot(snapshotRoot);
       const items: CaptureItem[] = [];
@@ -104,12 +117,16 @@ function storeCapture(app: App, stateDir: string): CaptureSource {
           });
         }
       }
-      const managedHttps = await captureManagedHttps({
+      const managedAfter = await captureManagedHttps({
         storeDir: app.store.directory,
         includeManagedHttpsKeys,
         signal,
-        stageDir: join(stage, 'managed-https'),
+        stageDir: managedStageDir,
       });
+      const managedHttps = mergeManagedHttpsCaptures(
+        managedBefore,
+        managedAfter,
+      );
       items.push(...managedHttps.items);
       signal.throwIfAborted();
       retained = true;
