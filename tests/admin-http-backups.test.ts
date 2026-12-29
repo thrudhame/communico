@@ -55,8 +55,12 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
   try {
     await http.registerTestUser('operator', PASSWORD);
     let revision = 0;
-    const capture: CaptureSource = ({ destinationId, cutAt }) =>
-      Promise.resolve({
+    const captureOptions: boolean[] = [];
+    const capture: CaptureSource = (
+      { destinationId, cutAt, includeManagedHttpsKeys },
+    ) => {
+      captureOptions.push(includeManagedHttpsKeys);
+      return Promise.resolve({
         cutAt,
         items: [{
           path: `rooms/${destinationId}/events`,
@@ -66,6 +70,7 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
         counts: { rooms: 1, accounts: 1, media: 0 },
         configCategories: ['server', 'rooms'],
       });
+    };
     const notificationCalls: string[] = [];
     const fetcher: typeof fetch = (input) => {
       notificationCalls.push(String(input));
@@ -218,6 +223,7 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
         );
         const routes: [string, string][] = [
           ['GET', '/backups/status'],
+          ['PUT', '/backups/options'],
           ['POST', '/backups/kit/challenge'],
           ['POST', '/backups/kit/confirm'],
           ['GET', '/backups/kit/checklist'],
@@ -255,7 +261,51 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
           assertEquals(result.code, 'unauthenticated');
         }
         assertEquals(topics, []);
-        assertEquals((await readOnly('/backups/status')).anchor, null);
+        const status = await readOnly('/backups/status');
+        assertEquals(status.anchor, null);
+        assertEquals(status.includeManagedHttpsKeys, false);
+      },
+    );
+
+    await t.step(
+      'managed HTTPS backup options require booleans and persist across on/off toggles',
+      async () => {
+        await rejected('/backups/options', 'PUT', {});
+        await rejected('/backups/options', 'PUT', {
+          includeManagedHttpsKeys: 'true',
+        });
+        await rejected('/backups/options', 'PUT', {
+          includeManagedHttpsKeys: true,
+          unknown: false,
+        });
+        assertEquals(captureOptions, []);
+
+        const enabled = await mutate('/backups/options', 'PUT', {
+          includeManagedHttpsKeys: true,
+        });
+        assertEquals(enabled, { includeManagedHttpsKeys: true });
+        assertEquals(
+          (await readOnly('/backups/status')).includeManagedHttpsKeys,
+          true,
+        );
+        const disabled = await mutate('/backups/options', 'PUT', {
+          includeManagedHttpsKeys: false,
+        });
+        assertEquals(disabled, { includeManagedHttpsKeys: false });
+        assertEquals(
+          (await readOnly('/backups/status')).includeManagedHttpsKeys,
+          false,
+        );
+        await mutate('/backups/options', 'PUT', {
+          includeManagedHttpsKeys: true,
+        });
+        assertEquals(
+          JSON.parse(
+            await Deno.readTextFile(join(store.stateDir, 'state.json')),
+          )
+            .includeManagedHttpsKeys,
+          true,
+        );
       },
     );
 
@@ -450,6 +500,7 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
           label: 'manual-one',
         });
         assertEquals(run.job.phase, 'published');
+        assertEquals(captureOptions, [true]);
         firstPointId = runtime!.store.state.destinations[0].runtime
           .lastProtectedPointId!;
         assert(firstPointId);

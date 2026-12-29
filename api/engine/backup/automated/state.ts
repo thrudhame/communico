@@ -153,6 +153,7 @@ export type CatalogPoint = {
 
 export type AutomatedBackupState = {
   format: 1;
+  includeManagedHttpsKeys: boolean;
   indexKeyB64: string;
   anchor: RecoveryKitAnchor | null;
   destinations: DestinationRecord[];
@@ -311,6 +312,11 @@ export function validateAutomatedBackupState(
   if (state.format !== 1) {
     throw new Error('unsupported automated backup state format');
   }
+  if (typeof state.includeManagedHttpsKeys !== 'boolean') {
+    throw new Error(
+      'automated backup state includeManagedHttpsKeys must be a boolean',
+    );
+  }
   assertNoRecoveryIdentity(state);
   decodeIndexKey(state.indexKeyB64);
   if (state.anchor !== null) validateAnchor(state.anchor);
@@ -375,6 +381,7 @@ export function emptyDestinationRuntime(
 export function initialAutomatedBackupState(): AutomatedBackupState {
   return {
     format: 1,
+    includeManagedHttpsKeys: false,
     indexKeyB64: Buffer.from(generateIndexKey()).toString('base64'),
     anchor: null,
     destinations: [],
@@ -513,6 +520,7 @@ export function redactState(
   })();
   return {
     format: 1,
+    includeManagedHttpsKeys: state.includeManagedHttpsKeys,
     anchor: state.anchor === null
       ? null
       : clone(anchor) as RedactedRecoveryKitAnchor,
@@ -630,6 +638,9 @@ export class BackupStateStore {
       const parsed = JSON.parse(await Deno.readTextFile(path)) as unknown;
       assertNoRecoveryIdentity(parsed);
       const state = parsed as AutomatedBackupState;
+      if (state.includeManagedHttpsKeys === undefined) {
+        state.includeManagedHttpsKeys = false;
+      }
       validateAutomatedBackupState(state);
       await Deno.chmod(path, 0o600);
       this.current = state;

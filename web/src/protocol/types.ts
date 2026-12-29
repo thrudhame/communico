@@ -680,6 +680,7 @@ export type BackupNotificationsInput = {
 };
 export type BackupStatus = {
   format: 1;
+  includeManagedHttpsKeys: boolean;
   anchor: BackupKitAnchor | null;
   destinations: BackupDestination[];
   catalog: BackupCatalogPoint[];
@@ -904,6 +905,10 @@ export type AdminRoutes = {
     { params: { userId: string; deviceId: string } }
   >;
   'GET /backups/status': Route<BackupStatus>;
+  'PUT /backups/options': Route<
+    { includeManagedHttpsKeys: boolean },
+    { body: { includeManagedHttpsKeys: boolean } }
+  >;
   'POST /backups/kit/challenge': Route<
     BackupKitChallenge,
     { body: { recipient: string } }

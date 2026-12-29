@@ -24,12 +24,16 @@ const valueOptions = new Set([
   '--state-dir',
   '--target',
 ]);
-const flagOptions = new Set(['--fenced', '--replace']);
+const flagOptions = new Set([
+  '--fenced',
+  '--replace',
+  '--restore-managed-https-keys',
+]);
 
 const usage = `usage:
   communico backup-recover inspect (--destination <root> | --destination-config <json>) --kit <kit.json> [--point <id>] [--retired-keys <json>]
-  communico backup-recover practice (--destination <root> | --destination-config <json>) --kit <kit.json> --candidate <empty-dir> [--point <id>] [--retired-keys <json>]
-  communico backup-recover restore (--destination <root> | --destination-config <json>) --kit <kit.json> --target <dir> --replace --fenced [--point <id>] [--state-dir <dir>] [--retention-dir <dir>] [--retired-keys <json>]
+  communico backup-recover practice (--destination <root> | --destination-config <json>) --kit <kit.json> --candidate <empty-dir> [--point <id>] [--retired-keys <json>] [--restore-managed-https-keys]
+  communico backup-recover restore (--destination <root> | --destination-config <json>) --kit <kit.json> --target <dir> --replace --fenced [--point <id>] [--state-dir <dir>] [--retention-dir <dir>] [--retired-keys <json>] [--restore-managed-https-keys]
 
 Destination config JSON is a DestinationTarget (local, smb, nfs, s3, webdav or sftp), or a DestinationRecord containing one. Retired keys JSON is an array of public keys or recovery epoch objects.`;
 
@@ -178,12 +182,16 @@ async function execute(args: string[]): Promise<void> {
   if (parsed.action === 'inspect') {
     assertAllowedOptions(parsed, common);
   } else if (parsed.action === 'practice') {
-    assertAllowedOptions(parsed, [...common, '--candidate']);
+    assertAllowedOptions(
+      parsed,
+      [...common, '--candidate'],
+      ['--restore-managed-https-keys'],
+    );
   } else if (parsed.action === 'restore') {
     assertAllowedOptions(
       parsed,
       [...common, '--target', '--state-dir', '--retention-dir'],
-      ['--replace', '--fenced'],
+      ['--replace', '--fenced', '--restore-managed-https-keys'],
     );
   } else {
     throw new Error(usage);
@@ -214,6 +222,9 @@ async function execute(args: string[]): Promise<void> {
         adapter,
         kit,
         candidateDir,
+        restoreManagedHttpsKeys: parsed.flags.has(
+          '--restore-managed-https-keys',
+        ),
         ...(pointId === undefined ? {} : { pointId }),
         ...retired,
       }),
@@ -245,6 +256,9 @@ async function execute(args: string[]): Promise<void> {
       retentionDir,
       replace: true,
       oldServerFenced: true,
+      restoreManagedHttpsKeys: parsed.flags.has(
+        '--restore-managed-https-keys',
+      ),
       ...(pointId === undefined ? {} : { pointId }),
       ...retired,
     }),

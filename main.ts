@@ -35,6 +35,10 @@ import {
 } from '#engine/backup/automated/runtime.ts';
 import { BackupStateStore } from '#engine/backup/automated/state.ts';
 import {
+  captureManagedHttps,
+  mergeManagedHttpsCaptures,
+} from '#engine/backup/automated/managed-https.ts';
+import {
   observeHomeLanTls,
   startHomeLanHttps,
 } from '#root/api/home-lan-https.ts';
@@ -70,7 +74,7 @@ async function readCaptureChunk(
 }
 
 function storeCapture(app: App, stateDir: string): CaptureSource {
-  return async function capture({ signal, cutAt }) {
+  return async function capture({ signal, cutAt, includeManagedHttpsKeys }) {
     signal.throwIfAborted();
     const stage = await Deno.makeTempDir({
       dir: stateDir,
@@ -78,6 +82,16 @@ function storeCapture(app: App, stateDir: string): CaptureSource {
     });
     let retained = false;
     try {
+      const managedStageDir = join(stage, 'managed-https');
+      // Capture canonical managed-tls material across both sides of the store
+      // snapshot cut so keys rotated during capture are never missing from the
+      // backup point that references them.
+      const managedBefore = await captureManagedHttps({
+        storeDir: app.store.directory,
+        includeManagedHttpsKeys,
+        signal,
+        stageDir: managedStageDir,
+      });
       const snapshotRoot = join(stage, 'store');
       const snapshot = await app.store.snapshot(snapshotRoot);
       const items: CaptureItem[] = [];
@@ -103,6 +117,17 @@ function storeCapture(app: App, stateDir: string): CaptureSource {
           });
         }
       }
+      const managedAfter = await captureManagedHttps({
+        storeDir: app.store.directory,
+        includeManagedHttpsKeys,
+        signal,
+        stageDir: managedStageDir,
+      });
+      const managedHttps = mergeManagedHttpsCaptures(
+        managedBefore,
+        managedAfter,
+      );
+      items.push(...managedHttps.items);
       signal.throwIfAborted();
       retained = true;
       return {
@@ -114,7 +139,7 @@ function storeCapture(app: App, stateDir: string): CaptureSource {
             .length,
           media: 0,
         },
-        configCategories: ['store'],
+        configCategories: ['store', ...managedHttps.configCategories],
         cleanup: async () => {
           await Deno.remove(stage, { recursive: true });
         },

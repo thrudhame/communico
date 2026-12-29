@@ -19,6 +19,11 @@ import {
   LocalBackupAdapter,
 } from '#engine/backup/automated/repository.ts';
 import { AutomatedBackupRuntime } from '#engine/backup/automated/runtime.ts';
+import {
+  isCanonicalManagedHttpsItem,
+  isCanonicalManagedHttpsPrivateKeyItem,
+  managedHttpsRestorePath,
+} from '#engine/backup/automated/managed-https.ts';
 import { BackupStateStore } from '#engine/backup/automated/state.ts';
 import {
   drillBackupPoint,
@@ -51,11 +56,13 @@ export type BackupRecoveryPreview = {
   counts: { rooms: number; accounts: number; media: number };
   configCategories: string[];
   externalDependencies: string[];
+  includesManagedHttpsKeys: boolean;
 };
 
 export type PracticeRestoreReport = BackupRecoveryPreview & {
   candidateDir: string;
   activated: false;
+  restoredManagedHttpsKeys: boolean;
 };
 
 export type ReplacementRestoreReport = BackupRecoveryPreview & {
@@ -66,10 +73,12 @@ export type ReplacementRestoreReport = BackupRecoveryPreview & {
   previousTargetDir: string | null;
   reportPath: string;
   automatedBackupState: 'not_protected_after_restore' | null;
+  restoredManagedHttpsKeys: boolean;
 };
 
 export type PracticeRestoreOptions = RecoveryReadOptions & {
   candidateDir: string;
+  restoreManagedHttpsKeys?: boolean;
 };
 
 export type ReplacementRestoreOptions = RecoveryReadOptions & {
@@ -78,6 +87,7 @@ export type ReplacementRestoreOptions = RecoveryReadOptions & {
   stateDir?: string;
   replace: boolean;
   oldServerFenced: boolean;
+  restoreManagedHttpsKeys?: boolean;
 };
 
 type VerifiedRecoveryPoint = {
@@ -229,14 +239,27 @@ function validateRecoveryPath(path: string): string[] {
 }
 
 function assertManagedHttpsKeyExcluded(ref: ManifestObjectRef): void {
+  if (isCanonicalManagedHttpsItem(ref.path, ref.scope)) return;
   const path = ref.path.toLowerCase();
   const scope = ref.scope.toLowerCase();
   const managed = /(^|[/_.-])managed-(https|tls)([/_.-]|$)/.test(path) ||
     /(^|[:/_.-])managed-(https|tls)([:/_.-]|$)/.test(scope);
   const privateKey = /(^|[/_.-])private[-_.]?key([/_.-]|$)/.test(path) ||
-    /(^|\/)key-[^/]+$/.test(path) || scope.includes('private-key');
+    /(^|\/)key-[^/]+$/.test(path) ||
+    /(^|\/)acme-(production|staging)\.pk8$/.test(path) ||
+    scope.includes('private-key');
   if (managed && privateKey) {
-    throw new Error('managed HTTPS private keys are not eligible for restore');
+    throw new Error(
+      'non-canonical managed HTTPS private keys are never eligible for restore',
+    );
+  }
+  if (
+    path.startsWith('managed-https/') ||
+    scope.startsWith('managed-https:') ||
+    path.startsWith('managed-tls/') ||
+    scope.startsWith('managed-tls:')
+  ) {
+    throw new Error('managed HTTPS items must use a canonical path and scope');
   }
 }
 
@@ -264,6 +287,7 @@ function summarizeManifest(manifest: EncryptedBackupManifest): Pick<
   | 'counts'
   | 'configCategories'
   | 'externalDependencies'
+  | 'includesManagedHttpsKeys'
 > {
   const rooms = new Set<string>();
   const accounts = new Set<string>();
@@ -271,6 +295,7 @@ function summarizeManifest(manifest: EncryptedBackupManifest): Pick<
   const configCategories = new Set<string>();
   const externalDependencies = new Set<string>();
   let totalBytes = 0;
+  let includesManagedHttpsKeys = false;
 
   for (const ref of manifest.objects) {
     totalBytes += ref.plaintextBytes;
@@ -297,6 +322,12 @@ function summarizeManifest(manifest: EncryptedBackupManifest): Pick<
     if (/^(config|configuration|deployment)$/i.test(root)) {
       if (id !== undefined) configCategories.add(id);
     }
+    if (isCanonicalManagedHttpsItem(ref.path, ref.scope)) {
+      if (isCanonicalManagedHttpsPrivateKeyItem(ref.path, ref.scope)) {
+        includesManagedHttpsKeys = true;
+      }
+      configCategories.add('managed-https');
+    }
     if (/^external(-dependencies?)?$/i.test(root)) {
       externalDependencies.add(segments.slice(1).join('/') || ref.scope);
     }
@@ -318,6 +349,7 @@ function summarizeManifest(manifest: EncryptedBackupManifest): Pick<
     },
     configCategories: [...configCategories].sort(),
     externalDependencies: [...externalDependencies].sort(),
+    includesManagedHttpsKeys,
   };
 }
 
@@ -559,7 +591,13 @@ async function restoreItem(
     kit.identity,
   );
   const reader = plaintext.getReader();
-  const { path, file } = await prepareItemFile(candidateRoot, ref.path);
+  const mappedManagedHttps = managedHttpsRestorePath(ref.path, ref.scope);
+  const managedHttps = mappedManagedHttps !== null;
+  const { path, file } = await prepareItemFile(
+    candidateRoot,
+    mappedManagedHttps ?? ref.path,
+  );
+  if (managedHttps) await Deno.chmod(dirname(path), 0o700);
   const hash = createHash('sha256');
   let plaintextBytes = 0;
   let failure: unknown;
@@ -594,6 +632,7 @@ async function restoreItem(
   if (hash.digest('hex') !== ref.plaintextSha256) {
     throw new Error('plaintext SHA-256 mismatch');
   }
+  if (managedHttps) await Deno.chmod(path, 0o600);
   return plaintextBytes;
 }
 
@@ -605,10 +644,36 @@ async function removeOwned(path: string): Promise<void> {
   }
 }
 
-async function stageRecoveryItems(
-  options: RecoveryReadOptions & { candidateDir: string },
+function assertManagedHttpsRestoreOptIn(
+  options: { restoreManagedHttpsKeys?: boolean },
   verified: VerifiedRecoveryPoint,
-): Promise<{ candidateDir: string; totalBytes: number }> {
+): boolean {
+  const containsPrivateKeys = verified.manifest.objects.some((ref) =>
+    isCanonicalManagedHttpsPrivateKeyItem(ref.path, ref.scope)
+  );
+  if (containsPrivateKeys && options.restoreManagedHttpsKeys !== true) {
+    throw new Error(
+      'managed HTTPS private keys require explicit opt-in: set restoreManagedHttpsKeys: true or pass --restore-managed-https-keys',
+    );
+  }
+  return containsPrivateKeys && options.restoreManagedHttpsKeys === true;
+}
+
+async function stageRecoveryItems(
+  options: RecoveryReadOptions & {
+    candidateDir: string;
+    restoreManagedHttpsKeys?: boolean;
+  },
+  verified: VerifiedRecoveryPoint,
+): Promise<{
+  candidateDir: string;
+  totalBytes: number;
+  restoredManagedHttpsKeys: boolean;
+}> {
+  const restoredManagedHttpsKeys = assertManagedHttpsRestoreOptIn(
+    options,
+    verified,
+  );
   assertOutsideRepository(options.adapter, [options.candidateDir]);
   const candidateDir = await preparePrivateCandidate(options.candidateDir);
   try {
@@ -624,7 +689,7 @@ async function stageRecoveryItems(
     if (totalBytes !== verified.preview.totalBytes) {
       throw new Error('restored plaintext inventory is incomplete');
     }
-    return { candidateDir, totalBytes };
+    return { candidateDir, totalBytes, restoredManagedHttpsKeys };
   } catch (error) {
     await removeOwned(candidateDir);
     throw error;
@@ -640,6 +705,7 @@ export async function runPracticeRestore(
     ...verified.preview,
     candidateDir: staged.candidateDir,
     activated: false,
+    restoredManagedHttpsKeys: staged.restoredManagedHttpsKeys,
   };
 }
 
@@ -823,7 +889,7 @@ async function runReplacementRestoreExclusive(
     throw new Error('recovery retention directory already exists');
   }
 
-  await stageRecoveryItems(
+  const staged = await stageRecoveryItems(
     { ...options, candidateDir: stagingDir },
     verified,
   );
@@ -846,6 +912,7 @@ async function runReplacementRestoreExclusive(
     automatedBackupState: options.stateDir === undefined
       ? null
       : 'not_protected_after_restore',
+    restoredManagedHttpsKeys: staged.restoredManagedHttpsKeys,
   };
   try {
     await writePrivateJson(
