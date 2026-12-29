@@ -34,6 +34,7 @@ import {
   type CaptureSource,
 } from '#engine/backup/automated/runtime.ts';
 import { BackupStateStore } from '#engine/backup/automated/state.ts';
+import { LiveLogArchiveSession } from '#engine/backup/automated/log-archive.ts';
 import {
   captureManagedHttps,
   mergeManagedHttpsCaptures,
@@ -73,7 +74,14 @@ async function readCaptureChunk(
   }
 }
 
-function storeCapture(app: App, stateDir: string): CaptureSource {
+function storeCapture(
+  app: App,
+  stateDir: string,
+  liveArchive: LiveLogArchiveSession | null,
+): CaptureSource {
+  if (liveArchive !== null) {
+    return liveArchive.createCaptureSource(app.store, { stateDir });
+  }
   return async function capture({ signal, cutAt, includeManagedHttpsKeys }) {
     signal.throwIfAborted();
     const stage = await Deno.makeTempDir({
@@ -155,6 +163,7 @@ let adminHttp: ReturnType<typeof startAdminHttp> = null;
 let fatal = false;
 let closing: Promise<void> | undefined;
 let stopRuntime: () => Promise<void> = closeApp;
+let liveArchive: LiveLogArchiveSession | null = null;
 let cancelBackupRuns: () => Promise<void> = () => Promise.resolve();
 let stopConfigWatcher: (() => void) | undefined;
 function closeConfigWatcher(): void {
@@ -162,7 +171,15 @@ function closeConfigWatcher(): void {
   stopConfigWatcher = undefined;
 }
 function closeStore(): Promise<void> {
-  return closing ??= stopRuntime();
+  return closing ??= (async () => {
+    try {
+      await stopRuntime();
+    } finally {
+      const archive = liveArchive;
+      liveArchive = null;
+      await archive?.close();
+    }
+  })();
 }
 
 function fail(reason: unknown, context: string) {
@@ -271,7 +288,25 @@ if (config().server.role === 'facade') {
   );
 } else {
   await Deno.mkdir(mediaRoot(), { recursive: true });
-  const app = setupApp ?? await openApp();
+  const backupStateDir = join(
+    dirname(config().store.dir),
+    'automated-backups',
+  );
+  if (setupApp === undefined) {
+    liveArchive = await LiveLogArchiveSession.open({
+      storeDir: config().store.dir,
+      spoolDir: join(backupStateDir, 'lml2-spool'),
+      libraryPath: config().store.library,
+    });
+  }
+  let app: App;
+  try {
+    app = setupApp ?? await openApp();
+  } catch (error) {
+    await liveArchive?.close();
+    liveArchive = null;
+    throw error;
+  }
   const matrix = await pathfinder({
     roots: [resolveMatrixRoutesPath(Deno.cwd())],
     app: { sessionIngress: app },
@@ -279,15 +314,12 @@ if (config().server.role === 'facade') {
   let links: Awaited<ReturnType<typeof startHomeLinks>>;
   let unsubscribeConfigEvents: (() => void) | undefined;
   try {
-    const backupStateDir = join(
-      dirname(app.store.directory),
-      'automated-backups',
-    );
     const backupStore = await BackupStateStore.open(backupStateDir);
     const backups = await AutomatedBackupRuntime.open({
       store: backupStore,
-      capture: storeCapture(app, backupStateDir),
+      capture: storeCapture(app, backupStateDir, liveArchive),
       protectedRoots: [app.store.directory, mediaRoot()],
+      onDestinationRemoved: (id) => liveArchive?.forgetDestination(id),
       notificationSinks: {
         admin: () => adminHttp?.events.emit('backups'),
       },
@@ -354,8 +386,7 @@ if (config().server.role === 'facade') {
     }
     admin = await startAdmin(app, undefined, lifetime, tls);
   } catch (error) {
-    if (stopRuntime) await stopRuntime();
-    else await closeStore();
+    await closeStore();
     throw error;
   }
 

@@ -9,6 +9,7 @@ import {
 } from '@std/path';
 import {
   type BackupRole,
+  decryptBackupBytes,
   decryptBackupStream,
   type RecoveryKit,
   verifyCommitRecord,
@@ -25,6 +26,11 @@ import {
   managedHttpsRestorePath,
 } from '#engine/backup/automated/managed-https.ts';
 import { BackupStateStore } from '#engine/backup/automated/state.ts';
+import {
+  LML2_DESCRIPTOR_PATH,
+  replayLml2ArchivePoint,
+  validateLml2ArchiveDescriptor,
+} from '#engine/backup/automated/log-archive.ts';
 import {
   drillBackupPoint,
   type EncryptedBackupManifest,
@@ -43,6 +49,7 @@ export type RecoveryReadOptions = {
   pointId?: string;
   retiredEpochs?: readonly RecoveryWriterEpoch[];
   retiredWriterPublicKeys?: readonly string[];
+  nativeLibraryPath?: string;
   now?: () => number;
 };
 
@@ -402,6 +409,7 @@ function summarizeManifest(
     if (/^(config|configuration|deployment)$/i.test(root)) {
       if (id !== undefined) configCategories.add(id);
     }
+    if (root === 'store-lml2') configCategories.add('store');
     if (isCanonicalManagedHttpsItem(ref.path, ref.scope)) {
       if (isCanonicalManagedHttpsPrivateKeyItem(ref.path, ref.scope)) {
         includesManagedHttpsKeys = true;
@@ -430,6 +438,41 @@ function summarizeManifest(
     configCategories: [...configCategories].sort(),
     externalDependencies: [...externalDependencies].sort(),
     includesManagedHttpsKeys,
+  };
+}
+
+async function readLml2Summary(
+  options: RecoveryReadOptions,
+  manifest: EncryptedBackupManifest,
+): Promise<{ rooms: number; accounts: number } | null> {
+  const ref = manifest.objects.find((object) =>
+    object.path === LML2_DESCRIPTOR_PATH
+  );
+  if (!ref) return null;
+  const ciphertext = await options.adapter.getObject(ref.objectId);
+  if (
+    ciphertext.length !== ref.ciphertextBytes ||
+    createHash('sha256').update(ciphertext).digest('hex') !==
+      ref.ciphertextSha256
+  ) {
+    throw new Error('LML2 descriptor ciphertext verification failed');
+  }
+  const plaintext = await decryptBackupBytes(ciphertext, options.kit.identity);
+  if (
+    plaintext.length !== ref.plaintextBytes ||
+    createHash('sha256').update(plaintext).digest('hex') !== ref.plaintextSha256
+  ) {
+    throw new Error('LML2 descriptor plaintext verification failed');
+  }
+  const descriptor = validateLml2ArchiveDescriptor(
+    JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext)),
+  );
+  return {
+    rooms:
+      descriptor.files.filter((file) => file.path.startsWith('rooms/')).length,
+    accounts:
+      descriptor.files.filter((file) => file.path.startsWith('tenants/'))
+        .length,
   };
 }
 
@@ -549,6 +592,9 @@ async function readVerifiedRecoveryPoint(
     );
   }
   const items = validateManifestItems(drill.manifest);
+  const summary = summarizeManifest(items);
+  const lml2 = await readLml2Summary(options, drill.manifest);
+  if (lml2) summary.counts = { ...summary.counts, ...lml2 };
   const now = (options.now ?? Date.now)();
   if (!Number.isFinite(now)) throw new Error('recovery clock is invalid');
   return {
@@ -560,7 +606,7 @@ async function readVerifiedRecoveryPoint(
       role: drill.manifest.role,
       cutAt: drill.manifest.cutAt,
       lossWindowMs: Math.max(0, now - Date.parse(drill.manifest.cutAt)),
-      ...summarizeManifest(items),
+      ...summary,
     },
   };
 }
@@ -772,7 +818,7 @@ async function stageRecoveryItems(
   try {
     let totalBytes = 0;
     const hasStorePrefix = verified.manifest.objects.some((ref) =>
-      ref.path.startsWith('store/')
+      ref.path.startsWith('store/') || ref.path.startsWith('store-lml2/')
     );
     for (const item of verified.items) {
       totalBytes += await restoreItem(
@@ -785,6 +831,12 @@ async function stageRecoveryItems(
     }
     if (totalBytes !== verified.preview.totalBytes) {
       throw new Error('restored plaintext inventory is incomplete');
+    }
+    if (await pathExists(join(candidateDir, LML2_DESCRIPTOR_PATH))) {
+      await replayLml2ArchivePoint({
+        candidateDir,
+        libraryPath: options.nativeLibraryPath,
+      });
     }
     return { candidateDir, totalBytes, restoredManagedHttpsKeys };
   } catch (error) {

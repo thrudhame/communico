@@ -1,4 +1,10 @@
-import { assert, assertEquals, assertFalse, assertThrows } from '@std/assert';
+import {
+  assert,
+  assertEquals,
+  assertFalse,
+  assertRejects,
+  assertThrows,
+} from '@std/assert';
 import { join } from '@std/path';
 import {
   AuthenticatedObjectIndex,
@@ -222,6 +228,113 @@ Deno.test('backup verification: publish, reuse, storage scrub and restore drill'
     assert(secondScrub.ok, JSON.stringify(secondScrub.failures));
     const secondDrill = await drillBackupPoint(adapter, 'point-two', kit);
     assert(secondDrill.ok, JSON.stringify(secondDrill.failures));
+  });
+});
+
+Deno.test('backup verification: known plaintext reuses without reads and verifies misses', async () => {
+  await withTempRoot(async (workspace) => {
+    const adapter = new LocalBackupAdapter(join(workspace, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    const index = new AuthenticatedObjectIndex(generateIndexKey());
+    const plaintext = testBytes(16 * 1024 + 17);
+    const common = {
+      adapter,
+      repositoryId: 'repository-test',
+      role: 'home' as const,
+      cutAt: '2026-12-28T12:00:00.000Z',
+      recipient: kit.recipient,
+      writerKeyId: writer.keyId,
+      writerPrivateKeyPkcs8B64: writer.privateKeyPkcs8B64,
+    };
+    const seeded = await publishEncryptedPoint({
+      ...common,
+      pointId: 'point-known-seed',
+      sequence: 1,
+      items: [{
+        path: 'store-lml2/base/chunk',
+        scope: 'store-lml2:base',
+        plaintext,
+      }],
+      index,
+    });
+    const knownPlaintext = {
+      sha256: seeded.manifest.objects[0].plaintextSha256,
+      bytes: plaintext.length,
+    };
+    let reads = 0;
+    const reused = await publishEncryptedPoint({
+      ...common,
+      pointId: 'point-known-hit',
+      sequence: 2,
+      items: [{
+        path: 'store-lml2/base/chunk',
+        scope: 'store-lml2:base',
+        knownPlaintext,
+        readPlaintext: () => {
+          reads++;
+          return Promise.resolve(plaintext);
+        },
+      }],
+      index,
+    });
+    assertEquals(reads, 0);
+    assertEquals(reused.reusedObjects, 1);
+    assertEquals(reused.uploadedObjects, 0);
+    assertEquals(
+      reused.manifest.objects[0].objectId,
+      seeded.manifest.objects[0].objectId,
+    );
+    assertEquals(reused.manifest.objects[0].plaintextBytes, plaintext.length);
+    assertEquals(
+      reused.manifest.objects[0].plaintextSha256,
+      knownPlaintext.sha256,
+    );
+
+    const missed = await publishEncryptedPoint({
+      ...common,
+      pointId: 'point-known-miss',
+      sequence: 3,
+      items: [{
+        path: 'store-lml2/base/chunk',
+        scope: 'store-lml2:base',
+        knownPlaintext,
+        readPlaintext: () => {
+          reads++;
+          return Promise.resolve(plaintext);
+        },
+      }],
+      index: new AuthenticatedObjectIndex(generateIndexKey()),
+    });
+    assertEquals(reads, 1);
+    assertEquals(missed.reusedObjects, 0);
+    assertEquals(missed.uploadedObjects, 1);
+    assertEquals(missed.manifest.objects[0].plaintextBytes, plaintext.length);
+    assertEquals(
+      missed.manifest.objects[0].plaintextSha256,
+      knownPlaintext.sha256,
+    );
+
+    await assertRejects(
+      () =>
+        publishEncryptedPoint({
+          ...common,
+          pointId: 'point-known-mismatch',
+          sequence: 4,
+          items: [{
+            path: 'store-lml2/base/chunk',
+            scope: 'store-lml2:base',
+            knownPlaintext: { ...knownPlaintext, sha256: '0'.repeat(64) },
+            readPlaintext: () => {
+              reads++;
+              return Promise.resolve(plaintext);
+            },
+          }],
+          index: new AuthenticatedObjectIndex(generateIndexKey()),
+        }),
+      Error,
+      'known plaintext digest or byte length mismatch',
+    );
+    assertEquals(reads, 2);
   });
 });
 

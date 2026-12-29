@@ -68,7 +68,11 @@ type InventoryEntry = {
 };
 
 export type PublishItem =
-  & { path: string; scope: string }
+  & {
+    path: string;
+    scope: string;
+    knownPlaintext?: { sha256: string; bytes: number };
+  }
   & (
     | { plaintext: Uint8Array; readPlaintext?: undefined }
     | {
@@ -346,18 +350,58 @@ export async function publishEncryptedPoint(input: PublishInput): Promise<{
     let reusedObjects = 0;
 
     for (const item of input.items) {
-      const plaintext = await readItemPlaintext(item);
-      const plaintextSha256 = await sha256Hex(plaintext);
-      const key: ObjectIndexKey = {
-        scope: item.scope,
-        encoding: 'age-x25519',
-        plaintextSha256,
-        recipientFingerprint: fingerprint,
-      };
-      const reusable = await input.index?.lookupReusable(
-        key,
-        async (objectId) => await input.adapter.hasObject(objectId),
-      );
+      const known = item.knownPlaintext;
+      if (
+        known && (!isSha256(known.sha256) || !isByteLength(known.bytes))
+      ) {
+        throw new Error('known plaintext metadata is invalid');
+      }
+      let plaintext: Uint8Array | undefined;
+      let plaintextSha256: string;
+      let plaintextBytes: number;
+      let key: ObjectIndexKey;
+      let reusable:
+        | Awaited<
+          ReturnType<AuthenticatedObjectIndex['lookupReusable']>
+        >
+        | undefined;
+      if (known) {
+        plaintextSha256 = known.sha256;
+        plaintextBytes = known.bytes;
+        key = {
+          scope: item.scope,
+          encoding: 'age-x25519',
+          plaintextSha256,
+          recipientFingerprint: fingerprint,
+        };
+        reusable = await input.index?.lookupReusable(
+          key,
+          async (objectId) => await input.adapter.hasObject(objectId),
+        );
+        if (!reusable) {
+          plaintext = await readItemPlaintext(item);
+          const actualSha256 = await sha256Hex(plaintext);
+          if (
+            actualSha256 !== known.sha256 || plaintext.length !== known.bytes
+          ) {
+            throw new Error('known plaintext digest or byte length mismatch');
+          }
+        }
+      } else {
+        plaintext = await readItemPlaintext(item);
+        plaintextSha256 = await sha256Hex(plaintext);
+        plaintextBytes = plaintext.length;
+        key = {
+          scope: item.scope,
+          encoding: 'age-x25519',
+          plaintextSha256,
+          recipientFingerprint: fingerprint,
+        };
+        reusable = await input.index?.lookupReusable(
+          key,
+          async (objectId) => await input.adapter.hasObject(objectId),
+        );
+      }
 
       let objectId: string;
       let ciphertext: InventoryEntry;
@@ -370,6 +414,9 @@ export async function publishEncryptedPoint(input: PublishInput): Promise<{
         };
         reusedObjects++;
       } else {
+        if (plaintext === undefined) {
+          throw new Error('plaintext was not read for an index miss');
+        }
         const encrypted = await encryptBackupBytes(
           plaintext,
           input.recipient,
@@ -392,7 +439,7 @@ export async function publishEncryptedPoint(input: PublishInput): Promise<{
         encoding: 'age-x25519',
         objectId,
         plaintextSha256,
-        plaintextBytes: plaintext.length,
+        plaintextBytes,
         ciphertextSha256: ciphertext.sha256,
         ciphertextBytes: ciphertext.size,
       });

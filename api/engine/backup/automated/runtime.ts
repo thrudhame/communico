@@ -77,6 +77,7 @@ export type CaptureCutResult = {
   items: CaptureItem[];
   counts: { rooms: number; accounts: number; media: number };
   configCategories: string[];
+  onPublished?: () => Promise<void>;
   cleanup?: () => Promise<void>;
 };
 
@@ -85,6 +86,7 @@ export type CaptureSource = (options: {
   destinationId: string;
   cutAt: string;
   includeManagedHttpsKeys: boolean;
+  recipient?: string;
 }) => Promise<CaptureCutResult>;
 
 export type BackupJobStatus = {
@@ -169,6 +171,7 @@ export type AutomatedBackupRuntimeOptions = {
   now?: () => number;
   notificationSinks?: NotificationSinks;
   backoff?: BackoffPolicy;
+  onDestinationRemoved?: (destinationId: string) => void;
 };
 
 type PendingChallenge = {
@@ -297,6 +300,7 @@ export class AutomatedBackupRuntime {
   private readonly now: () => number;
   private readonly notificationSinks: NotificationSinks;
   private readonly backoff: BackoffPolicy;
+  private readonly onDestinationRemoved?: (destinationId: string) => void;
   private readonly incidents = new BackupIncidentTracker();
   private readonly challenges = new Map<string, PendingChallenge>();
   private readonly queues = new Map<string, RunRequest[]>();
@@ -324,6 +328,7 @@ export class AutomatedBackupRuntime {
     this.now = options.now ?? Date.now;
     this.notificationSinks = options.notificationSinks ?? {};
     this.backoff = options.backoff ?? defaultBackoff;
+    this.onDestinationRemoved = options.onDestinationRemoved;
   }
 
   static async open(
@@ -679,6 +684,7 @@ export class AutomatedBackupRuntime {
         await this.canonicalizeDestination(replacement);
         await this.cancelAndWait(destinationId, false);
         await this.store.deleteIndex(destinationId);
+        this.onDestinationRemoved?.(destinationId);
       }
       const updated = await this.store.update((state) => {
         const destination = this.requireDestination(state, destinationId);
@@ -776,6 +782,7 @@ export class AutomatedBackupRuntime {
       // Keep the local recovery catalog and every repository object/commit.
     });
     await this.store.deleteIndex(destinationId);
+    this.onDestinationRemoved?.(destinationId);
     this.interruptQueued(destinationId, 'Backup destination was removed.');
   }
 
@@ -846,6 +853,7 @@ export class AutomatedBackupRuntime {
       }
     });
     await this.store.deleteIndex(destinationId);
+    this.onDestinationRemoved?.(destinationId);
     await this.store.update((state) => {
       const current = this.requireDestination(state, destinationId);
       state.catalog = state.catalog.filter((point) =>
@@ -1109,6 +1117,7 @@ export class AutomatedBackupRuntime {
         destinationId,
         cutAt: startedAt,
         includeManagedHttpsKeys: initialState.includeManagedHttpsKeys,
+        recipient: anchor.recipient,
       });
       let sequence!: number;
       let pointId!: string;
@@ -1157,11 +1166,23 @@ export class AutomatedBackupRuntime {
       } catch (error) {
         publicationFailure = { error };
       }
+      if (publicationFailure === null && capture.onPublished !== undefined) {
+        const postPublishFailure = await captureCleanupFailure(
+          capture.onPublished,
+        );
+        if (postPublishFailure !== null) {
+          cleanupRemedy =
+            `Backup post-publish state update failed after publication: ${
+              this.safeError(postPublishFailure.error, destination)
+            }`;
+        }
+      }
       const cleanupFailure = await captureCleanupFailure(capture.cleanup);
       if (cleanupFailure !== null) {
-        cleanupRemedy = `Backup capture cleanup failed after publication: ${
+        const message = `Backup capture cleanup failed after publication: ${
           this.safeError(cleanupFailure.error, destination)
         }`;
+        cleanupRemedy = cleanupRemedy ? `${cleanupRemedy} ${message}` : message;
       }
       if (publicationFailure !== null) throw publicationFailure.error;
       job.reusedObjects = published.reusedObjects;
