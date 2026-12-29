@@ -1,6 +1,7 @@
 {
   "version": "5",
   "specifiers": {
+    "jsr:@age/age-encryption@0.4.0": "0.4.0",
     "jsr:@pathfinder/pathfinder@0.2.2": "0.2.2",
     "jsr:@std/assert@1": "1.0.19",
     "jsr:@std/collections@^1.1.3": "1.1.3",
@@ -12,6 +13,11 @@
     "jsr:@std/yaml@1": "1.3.0",
     "jsr:@stdext/crypto@~0.1.1": "0.1.1",
     "npm:@matrix-org/olm@3.2.15": "3.2.15",
+    "npm:@noble/ciphers@^2.5.0": "2.5.0",
+    "npm:@noble/curves@^2.5.0": "2.5.2",
+    "npm:@noble/hashes@^2.5.0": "2.5.1",
+    "npm:@noble/post-quantum@0.8": "0.8.1",
+    "npm:@scure/base@^2.5.1": "2.5.1",
     "npm:@types/ws@8.18.2": "8.18.2",
     "npm:html-encoding-sniffer@4.0.0": "4.0.0",
     "npm:imagescript@3.20.2": "3.20.2",
@@ -24,6 +30,16 @@
     "npm:ws@8.23.0": "8.23.0"
   },
   "jsr": {
+    "@age/age-encryption@0.4.0": {
+      "integrity": "5c0da994ee2d2463173d50f67809f292dc24942d13af25e2ccf619a56a37a464",
+      "dependencies": [
+        "npm:@noble/ciphers",
+        "npm:@noble/curves",
+        "npm:@noble/hashes",
+        "npm:@noble/post-quantum",
+        "npm:@scure/base"
+      ]
+    },
     "@pathfinder/pathfinder@0.2.2": {
       "integrity": "5480fe871c08928b099b2e9317464472a37f54604cdc05c71e73d9a4e393d33b",
       "dependencies": [
@@ -67,6 +83,28 @@
   "npm": {
     "@matrix-org/olm@3.2.15": {
       "integrity": "sha512-S7lOrndAK9/8qOtaTq/WhttJC/o4GAzdfK0MUPpo8ApzsJEC0QjtwrkC3KBXdFP1cD1MXi/mlKR7aaoVMKgs6Q=="
+    },
+    "@noble/ciphers@2.5.0": {
+      "integrity": "sha512-8GB6VZwFrAex77/Mu3UBHhoTKxod8lc0yXxoGyhhyp9uXDLBVE4LoIQCJyOcQInmU7s7GcT0jqa3Vm7aTu7Xww=="
+    },
+    "@noble/curves@2.5.2": {
+      "integrity": "sha512-3bU/EFdhd0MOqZOtnbY3LleUMT4ZFoGJxSWo8vZkmDnsxcQ3iUPHJ0F9PV6nQHo3RAaAG9VGy/OJYQUCk93meQ==",
+      "dependencies": [
+        "@noble/hashes"
+      ]
+    },
+    "@noble/hashes@2.5.1": {
+      "integrity": "sha512-mhnBGOEFngMqupzVZ3fN0kiDrb5SMM9mXnG3FE4FlUSR+wRlaUr1P5GGvTc7aaiZfW5ZtDwPMILuy7IyNpIE4g=="
+    },
+    "@noble/post-quantum@0.8.1": {
+      "integrity": "sha512-Z0xcFaLfURnLVOv5cr2a++ISaHxYd8a61lJAYjwMYfEWZvhC6tdaacSK5mIuLTnDEjVNq63CHJv9Y4Xm4rDdvg==",
+      "dependencies": [
+        "@noble/curves",
+        "@noble/hashes"
+      ]
+    },
+    "@scure/base@2.5.1": {
+      "integrity": "sha512-pi38Cjk4fPUzffos11L3gf7w5WQMcY1PUG96T7FNb7OOdUxpvJaKg/SCSU/O8xaDqoJdcfDj1w3bz75wYW6fqQ=="
     },
     "@types/node@26.6.6": {
       "integrity": "sha512-MzQj+8Kx3XI40OmUAE6Qoh58ZMNstNNMwn2nfd3qWsfe7nDNSqJNzes4njhz6AHwrSHOffSLwXU6yb474Q4aog==",
@@ -139,6 +177,7 @@
   },
   "workspace": {
     "dependencies": [
+      "jsr:@age/age-encryption@0.4.0",
       "jsr:@pathfinder/pathfinder@0.2.2",
       "jsr:@std/assert@1",
       "jsr:@std/html@1",
