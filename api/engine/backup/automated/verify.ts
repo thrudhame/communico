@@ -316,121 +316,152 @@ function manifestMatchesCommit(
     manifest.recipient === payload.recipient;
 }
 
+const publishCoordinators = new WeakMap<
+  BackupDestinationAdapter,
+  Promise<void>
+>();
+
+async function runExclusivePublish<T>(
+  adapter: BackupDestinationAdapter,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = publishCoordinators.get(adapter) ?? Promise.resolve();
+  const result = previous.then(async () => {
+    const exclusive = (adapter as BackupDestinationAdapter & {
+      runExclusive?: <T>(fn: () => Promise<T>) => Promise<T>;
+    }).runExclusive;
+    return typeof exclusive === 'function'
+      ? await exclusive.call(adapter, fn) as T
+      : await fn();
+  });
+  const tail = result.then(() => undefined, () => undefined);
+  publishCoordinators.set(adapter, tail);
+  try {
+    return await result;
+  } finally {
+    if (publishCoordinators.get(adapter) === tail) {
+      publishCoordinators.delete(adapter);
+    }
+  }
+}
+
 export async function publishEncryptedPoint(input: PublishInput): Promise<{
   commit: SignedCommitRecord;
   manifest: EncryptedBackupManifest;
   uploadedObjects: number;
   reusedObjects: number;
 }> {
-  const fingerprint = await recipientFingerprint(input.recipient);
-  const ciphertexts = new Map<string, InventoryEntry>();
-  const objects: ManifestObjectRef[] = [];
-  let uploadedObjects = 0;
-  let reusedObjects = 0;
+  return await runExclusivePublish(input.adapter, async () => {
+    const fingerprint = await recipientFingerprint(input.recipient);
+    const ciphertexts = new Map<string, InventoryEntry>();
+    const objects: ManifestObjectRef[] = [];
+    let uploadedObjects = 0;
+    let reusedObjects = 0;
 
-  for (const item of input.items) {
-    const plaintextSha256 = await sha256Hex(item.plaintext);
-    const key: ObjectIndexKey = {
-      scope: item.scope,
-      encoding: 'age-x25519',
-      plaintextSha256,
-      recipientFingerprint: fingerprint,
-    };
-    const reusable = await input.index?.lookupReusable(
-      key,
-      async (objectId) => await input.adapter.hasObject(objectId),
-    );
-
-    let objectId: string;
-    let ciphertext: InventoryEntry;
-    if (reusable) {
-      objectId = reusable.objectId;
-      ciphertext = {
-        id: objectId,
-        sha256: reusable.ciphertextSha256,
-        size: reusable.ciphertextBytes,
+    for (const item of input.items) {
+      const plaintextSha256 = await sha256Hex(item.plaintext);
+      const key: ObjectIndexKey = {
+        scope: item.scope,
+        encoding: 'age-x25519',
+        plaintextSha256,
+        recipientFingerprint: fingerprint,
       };
-      reusedObjects++;
-    } else {
-      const encrypted = await encryptBackupBytes(
-        item.plaintext,
-        input.recipient,
+      const reusable = await input.index?.lookupReusable(
+        key,
+        async (objectId) => await input.adapter.hasObject(objectId),
       );
-      objectId = newObjectId('object-');
-      ciphertext = await uploadObject(input.adapter, objectId, encrypted);
-      await input.index?.record({
-        ...key,
+
+      let objectId: string;
+      let ciphertext: InventoryEntry;
+      if (reusable) {
+        objectId = reusable.objectId;
+        ciphertext = {
+          id: objectId,
+          sha256: reusable.ciphertextSha256,
+          size: reusable.ciphertextBytes,
+        };
+        reusedObjects++;
+      } else {
+        const encrypted = await encryptBackupBytes(
+          item.plaintext,
+          input.recipient,
+        );
+        objectId = newObjectId('object-');
+        ciphertext = await uploadObject(input.adapter, objectId, encrypted);
+        await input.index?.record({
+          ...key,
+          objectId,
+          ciphertextSha256: ciphertext.sha256,
+          ciphertextBytes: ciphertext.size,
+        });
+        uploadedObjects++;
+      }
+
+      addCiphertext(ciphertexts, ciphertext);
+      objects.push({
+        path: item.path,
+        scope: item.scope,
+        encoding: 'age-x25519',
         objectId,
+        plaintextSha256,
+        plaintextBytes: item.plaintext.length,
         ciphertextSha256: ciphertext.sha256,
         ciphertextBytes: ciphertext.size,
       });
-      uploadedObjects++;
     }
 
-    addCiphertext(ciphertexts, ciphertext);
-    objects.push({
-      path: item.path,
-      scope: item.scope,
-      encoding: 'age-x25519',
-      objectId,
-      plaintextSha256,
-      plaintextBytes: item.plaintext.length,
-      ciphertextSha256: ciphertext.sha256,
-      ciphertextBytes: ciphertext.size,
-    });
-  }
+    const manifest: EncryptedBackupManifest = {
+      format: 1,
+      repositoryId: input.repositoryId,
+      role: input.role,
+      pointId: input.pointId,
+      sequence: input.sequence,
+      cutAt: input.cutAt,
+      recipient: input.recipient,
+      objects,
+    };
+    const manifestObjectId = newObjectId('manifest-');
+    const encryptedManifest = await encryptBackupBytes(
+      encoder.encode(canonicalJson(manifest)),
+      input.recipient,
+    );
+    const manifestCiphertext = await uploadObject(
+      input.adapter,
+      manifestObjectId,
+      encryptedManifest,
+    );
+    addCiphertext(ciphertexts, manifestCiphertext);
 
-  const manifest: EncryptedBackupManifest = {
-    format: 1,
-    repositoryId: input.repositoryId,
-    role: input.role,
-    pointId: input.pointId,
-    sequence: input.sequence,
-    cutAt: input.cutAt,
-    recipient: input.recipient,
-    objects,
-  };
-  const manifestObjectId = newObjectId('manifest-');
-  const encryptedManifest = await encryptBackupBytes(
-    encoder.encode(canonicalJson(manifest)),
-    input.recipient,
-  );
-  const manifestCiphertext = await uploadObject(
-    input.adapter,
-    manifestObjectId,
-    encryptedManifest,
-  );
-  addCiphertext(ciphertexts, manifestCiphertext);
-
-  const inventory = [...ciphertexts.values()].sort((left, right) =>
-    left.id.localeCompare(right.id)
-  );
-  const inventoryRootId = newObjectId('inventory-');
-  const inventoryRoot = await uploadObject(
-    input.adapter,
-    inventoryRootId,
-    encoder.encode(canonicalJson(inventory)),
-  );
-  const payload: PublicCommitPayload = {
-    format: 1,
-    repositoryId: input.repositoryId,
-    role: input.role,
-    writerKeyId: input.writerKeyId,
-    sequence: input.sequence,
-    cutAt: input.cutAt,
-    recipient: input.recipient,
-    manifestObjectId,
-    manifestSha256: manifestCiphertext.sha256,
-    inventoryRootId,
-    inventoryRootSha256: inventoryRoot.sha256,
-    referencedObjectIds: sortedIds(objects.map((object) => object.objectId)),
-  };
-  const commit = await signCommitRecord(
-    payload,
-    input.writerPrivateKeyPkcs8B64,
-  );
-  await input.adapter.publishCommit(input.pointId, commit);
-  return { commit, manifest, uploadedObjects, reusedObjects };
+    const inventory = [...ciphertexts.values()].sort((left, right) =>
+      left.id.localeCompare(right.id)
+    );
+    const inventoryRootId = newObjectId('inventory-');
+    const inventoryRoot = await uploadObject(
+      input.adapter,
+      inventoryRootId,
+      encoder.encode(canonicalJson(inventory)),
+    );
+    const payload: PublicCommitPayload = {
+      format: 1,
+      repositoryId: input.repositoryId,
+      role: input.role,
+      writerKeyId: input.writerKeyId,
+      sequence: input.sequence,
+      cutAt: input.cutAt,
+      recipient: input.recipient,
+      manifestObjectId,
+      manifestSha256: manifestCiphertext.sha256,
+      inventoryRootId,
+      inventoryRootSha256: inventoryRoot.sha256,
+      referencedObjectIds: sortedIds(objects.map((object) => object.objectId)),
+    };
+    const commit = await signCommitRecord(
+      payload,
+      input.writerPrivateKeyPkcs8B64,
+    );
+    await input.adapter.publishCommit(input.pointId, commit);
+    return { commit, manifest, uploadedObjects, reusedObjects };
+  });
 }
 
 export async function scrubBackupPoint(

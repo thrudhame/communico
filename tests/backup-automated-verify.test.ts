@@ -10,7 +10,11 @@ import {
   generateWriterKeyPair,
   signCommitRecord,
 } from '#engine/backup/automated/kit.ts';
-import { LocalBackupAdapter } from '#engine/backup/automated/repository.ts';
+import {
+  type BackupDestinationAdapter,
+  LocalBackupAdapter,
+  sweepUnreachableObjects,
+} from '#engine/backup/automated/repository.ts';
 import {
   drillBackupPoint,
   publishEncryptedPoint,
@@ -356,5 +360,105 @@ Deno.test('backup verification: a wrong recovery kit cannot pass a drill', async
     assertEquals(drill.verifiedPlaintextBytes, 0);
     assertEquals(drill.manifest, undefined);
     assert(drill.failures[0].reason.includes('recovery kit'));
+  });
+});
+
+Deno.test('backup verification: publish is exclusive with concurrent sweeps', async () => {
+  await withTempRoot(async (workspace) => {
+    const local = new LocalBackupAdapter(join(workspace, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    const uploadStarted = Promise.withResolvers<void>();
+    const continueUpload = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const exclusiveWaiters: (() => void)[] = [];
+    let blockedUpload = false;
+    let exclusive = false;
+
+    const runExclusive = async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (exclusive) {
+        await new Promise<void>((resolve) => exclusiveWaiters.push(resolve));
+      }
+      exclusive = true;
+      try {
+        return await fn();
+      } finally {
+        const next = exclusiveWaiters.shift();
+        if (next) next();
+        else exclusive = false;
+      }
+    };
+    const putObject: BackupDestinationAdapter['putObject'] = async (
+      id,
+      bytes,
+    ) => {
+      const receipt = await local.putObject(id, bytes);
+      if (!blockedUpload) {
+        blockedUpload = true;
+        uploadStarted.resolve();
+        await continueUpload.promise;
+      }
+      return receipt;
+    };
+    const listObjects: BackupDestinationAdapter['listObjects'] = async () => {
+      events.push('sweep');
+      return await local.listObjects();
+    };
+    const publishCommit: BackupDestinationAdapter['publishCommit'] = async (
+      pointId,
+      record,
+    ) => {
+      await local.publishCommit(pointId, record);
+      events.push('commit');
+    };
+    const adapter = new Proxy(local, {
+      get(target, property) {
+        if (property === 'runExclusive') return runExclusive;
+        if (property === 'putObject') return putObject;
+        if (property === 'listObjects') return listObjects;
+        if (property === 'publishCommit') return publishCommit;
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as unknown as BackupDestinationAdapter & {
+      runExclusive: typeof runExclusive;
+    };
+
+    const publishing = publishEncryptedPoint({
+      adapter,
+      repositoryId: 'repository-test',
+      role: 'home',
+      pointId: 'point-exclusive',
+      sequence: 1,
+      cutAt: '2026-12-28T12:00:00.000Z',
+      recipient: kit.recipient,
+      writerKeyId: writer.keyId,
+      writerPrivateKeyPkcs8B64: writer.privateKeyPkcs8B64,
+      items: [
+        { path: 'one', scope: 'scope-one', plaintext: testBytes(1025) },
+      ],
+    });
+    await uploadStarted.promise;
+    const sweeping = adapter.runExclusive(() =>
+      sweepUnreachableObjects(adapter, writer.publicKeyB64)
+    );
+    const sweepStartedBeforeCommit = events.includes('sweep');
+    if (sweepStartedBeforeCommit) await sweeping;
+    continueUpload.resolve();
+    const [published, swept] = await Promise.all([publishing, sweeping]);
+
+    assertFalse(
+      sweepStartedBeforeCommit,
+      'sweep started while object publication was incomplete',
+    );
+    assertEquals(events, ['commit', 'sweep']);
+    assertEquals(swept.deletedObjectIds, []);
+    const newObjectIds = [
+      ...published.commit.payload.referencedObjectIds,
+      published.commit.payload.manifestObjectId,
+      published.commit.payload.inventoryRootId,
+    ];
+    for (const objectId of newObjectIds) {
+      assert(await adapter.hasObject(objectId), `sweep deleted ${objectId}`);
+    }
   });
 });
