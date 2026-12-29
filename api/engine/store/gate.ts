@@ -170,12 +170,13 @@ export class Gate extends EventTarget {
   private async checkpointAfterCommit(): Promise<void> {
     // Check every commit, including read-only ones: query SQL can return rows
     // while writing (RETURNING). No SQL-text guesses can bypass maintenance.
-    if (this.retained) return;
+    if (this.retained || this.paused) return;
     if (this.barrier) return await this.barrier;
     if (!this.checkpointEnabled()) return;
     if (!this.retryCheckpoint && await this.logBytes() < this.threshold) return;
-    // retain() can have acquired ownership while stat was in flight.
-    if (this.retained) return;
+    // retain() or freezeForCheckpoint() can have acquired ownership while stat
+    // was in flight.
+    if (this.retained || this.paused) return;
     if (this.barrier) return await this.barrier;
     if (!this.checkpointEnabled()) return;
     this.paused = true;

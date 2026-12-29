@@ -276,7 +276,7 @@ export class Turso {
   }
 
   hasArchive(): boolean {
-    return this.library.symbols.ffi_archive !== undefined;
+    return typeof this.library.symbols.ffi_archive === 'function';
   }
 
   archive<T>(request: Record<string, unknown>): Promise<T> {

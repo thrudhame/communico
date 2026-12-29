@@ -731,12 +731,17 @@ pub fn command(request: Value) -> Result<Value> {
         let spool: PathBuf = field(&request, "spool")?.into();
         let limit = request["limit"].as_u64().ok_or_else(|| failure("limit"))?;
         let mut sessions = registry().lock().unwrap();
+        let spool_parent = spool.parent().ok_or_else(|| failure("missing scratch parent"))?;
+        let spool_overlaps = sessions.values().any(|active| {
+            active.spool == spool || active.spool.parent() == Some(spool_parent)
+        });
         if !root.is_absolute() || !spool.is_absolute() || spool.starts_with(&root)
-            || sessions.contains_key(&root) || limit > 32 * 1024 * 1024 || limit == 0
+            || sessions.contains_key(&root) || spool_overlaps
+            || limit > 32 * 1024 * 1024 || limit == 0
         {
             return Err(failure("invalid or overlapping archive session"));
         }
-        let marker = spool.parent().ok_or_else(|| failure("missing scratch parent"))?.join("dirty");
+        let marker = spool_parent.join("dirty");
         let previous_dirty = marker.try_exists().map_err(failure)?;
         let mut record = OpenOptions::new().write(true).truncate(true).create(true)
             .mode(0o600).open(&marker).map_err(failure)?;
@@ -776,7 +781,11 @@ pub fn command(request: Value) -> Result<Value> {
     if op == "stop" {
         // Caller has closed all source handles and settled local publishers.
         let marker = session.spool.parent().unwrap().join("dirty");
-        fs::remove_file(&marker).map_err(failure)?;
+        match fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failure(error)),
+        }
         File::open(marker.parent().unwrap()).and_then(|dir| dir.sync_all()).map_err(failure)?;
         registry().lock().unwrap().remove(&root);
         return Ok(Value::Null);

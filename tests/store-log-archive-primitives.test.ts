@@ -1,4 +1,4 @@
-import { assert, assertEquals } from '@std/assert';
+import { assert, assertEquals, assertRejects } from '@std/assert';
 import { Turso } from '#engine/store/ffi.ts';
 import { Gate } from '#engine/store/gate.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
@@ -114,6 +114,98 @@ Deno.test('store archive gate: freeze drains, retains, resumes writers, and seri
     releaseSecond?.();
     await Promise.allSettled(pending);
     await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('store archive gate: a committing writer cannot cross a checkpoint freeze', async () => {
+  const dir = await Deno.makeTempDir({ prefix: 'archive-gate-freeze-' });
+  const files = databaseFiles(dir);
+  await Deno.writeTextFile(files.log, 'checkpoint');
+  let checkpoints = 0;
+  const gate = new Gate(files.database, 1, () => {
+    checkpoints++;
+    return Promise.resolve([{ busy: 0 }]);
+  });
+  const entered = latch();
+  const finish = latch();
+  const pending: Promise<unknown>[] = [];
+  let release: (() => void) | undefined;
+  try {
+    await gate.enter();
+    const freeze = gate.freezeForCheckpoint(async () => {
+      entered.release();
+      await finish.wait;
+    });
+    pending.push(freeze);
+    const commit = gate.leave(true);
+    pending.push(commit);
+    await watchdog(entered.wait, 'freeze callback did not run after commit');
+    await watchdog(commit, 'commit did not finish behind the freeze');
+    assertEquals(checkpoints, 0, 'commit crossed the freeze checkpoint pause');
+    assertEquals(gate.stats().closed, true, 'commit cleared the freeze pause');
+
+    finish.release();
+    release =
+      (await watchdog(freeze, 'freeze did not return its retain')).release;
+    release();
+    await gate.enter();
+    await gate.leave(true);
+    assertEquals(checkpoints, 1, 'checkpointing did not resume after release');
+  } finally {
+    finish.release();
+    release?.();
+    await Promise.allSettled(pending);
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('store archive primitives: sessions reject a shared spool parent', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'archive-spool-parent-' });
+  const firstRoot = `${root}/first`;
+  const secondRoot = `${root}/second`;
+  const firstSpool = `${root}/scratch/first-spool`;
+  const secondSpool = `${root}/scratch/second-spool`;
+  await Promise.all(
+    [firstRoot, secondRoot, firstSpool, secondSpool].map((path) =>
+      Deno.mkdir(path, { recursive: true, mode: 0o700 })
+    ),
+  );
+  const ffi = new Turso(LIBRARY);
+  let firstActive = false;
+  let secondActive = false;
+  try {
+    assert(ffi.hasArchive(), 'native library does not expose ffi_archive');
+    await ffi.archive({
+      op: 'start',
+      root: firstRoot,
+      spool: firstSpool,
+      limit: 32 * 1024 * 1024,
+    });
+    firstActive = true;
+    await assertRejects(
+      () =>
+        ffi.archive({
+          op: 'start',
+          root: secondRoot,
+          spool: secondSpool,
+          limit: 32 * 1024 * 1024,
+        }).then(() => {
+          secondActive = true;
+        }),
+      Error,
+      'invalid or overlapping archive session',
+    );
+  } finally {
+    try {
+      if (secondActive) await ffi.archive({ op: 'stop', root: secondRoot });
+    } finally {
+      try {
+        if (firstActive) await ffi.archive({ op: 'stop', root: firstRoot });
+      } finally {
+        ffi.close();
+        await Deno.remove(root, { recursive: true });
+      }
+    }
   }
 });
 
