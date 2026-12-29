@@ -96,6 +96,7 @@ async function acquireRepositoryQueue<T>(
   try {
     return await repositoryCoordination.run(nextActive, fn);
   } finally {
+    nextActive.delete(key);
     if (repositoryQueues.get(key) === tail) repositoryQueues.delete(key);
     turn.resolve();
   }
@@ -270,10 +271,23 @@ function markCommit(
   }
 }
 
+function trustedWriterKeys(
+  writerPublicKeys: string | readonly string[],
+): readonly string[] {
+  const keys = typeof writerPublicKeys === 'string'
+    ? [writerPublicKeys]
+    : writerPublicKeys;
+  if (keys.length === 0 || keys.some((key) => key.length === 0)) {
+    throw new Error('at least one trusted backup writer key is required');
+  }
+  return keys;
+}
+
 async function readReachability(
   adapter: BackupDestinationAdapter,
-  writerPublicKeyB64: string,
+  writerPublicKeys: string | readonly string[],
 ): Promise<Reachability> {
+  const trustedKeys = trustedWriterKeys(writerPublicKeys);
   const pointIds = await adapter.listCommits();
   const holds = await adapter.listHolds();
   const heldPointIds = new Set(holds.flatMap((hold) => hold.pointIds));
@@ -286,17 +300,27 @@ async function readReachability(
   const commits: { pointId: string; record: SignedCommitRecord }[] = [];
   for (const pointId of pointIds) {
     const record = await adapter.readCommit(pointId);
-    if (!await verifyCommitRecord(record, writerPublicKeyB64)) {
-      throw new Error('commit signature verification failed');
+    let verified = false;
+    for (const key of trustedKeys) {
+      if (await verifyCommitRecord(record, key)) {
+        verified = true;
+        break;
+      }
     }
+    if (!verified) throw new Error('commit signature verification failed');
     commits.push({ pointId, record });
   }
 
   const retiredPointIds = new Set<string>();
   for (const { record } of await adapter.listRetirements()) {
-    if (!await verifyRetentionRecord(record, writerPublicKeyB64)) {
-      throw new Error('retention signature verification failed');
+    let verified = false;
+    for (const key of trustedKeys) {
+      if (await verifyRetentionRecord(record, key)) {
+        verified = true;
+        break;
+      }
     }
+    if (!verified) throw new Error('retention signature verification failed');
     const action: unknown = record.payload.action;
     if (action !== 'pin' && action !== 'unpin' && action !== 'retire') {
       throw new Error('unknown retention action');
@@ -745,7 +769,7 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
 
 async function sweepUnreachableObjectsCoordinated(
   adapter: BackupDestinationAdapter,
-  writerPublicKeyB64: string,
+  writerPublicKeys: string | readonly string[],
 ): Promise<SweepResult> {
   let objectIds: string[];
   try {
@@ -758,10 +782,10 @@ async function sweepUnreachableObjectsCoordinated(
   let reachability: Reachability;
   let fresh: Reachability;
   try {
-    reachability = await readReachability(adapter, writerPublicKeyB64);
+    reachability = await readReachability(adapter, writerPublicKeys);
     // Reconcile immediately before deletion so a new commit or hold protects
     // its objects even when it raced the first mark pass.
-    fresh = await readReachability(adapter, writerPublicKeyB64);
+    fresh = await readReachability(adapter, writerPublicKeys);
   } catch (error) {
     if (error instanceof BackupMountDeviceError) throw error;
     return skippedSweep(objectIds, [], error);
@@ -810,10 +834,10 @@ async function sweepUnreachableObjectsCoordinated(
 
 export async function sweepUnreachableObjects(
   adapter: BackupDestinationAdapter,
-  writerPublicKeyB64: string,
+  writerPublicKeys: string | readonly string[],
 ): Promise<SweepResult> {
   return await runExclusiveRepository(
     adapter,
-    () => sweepUnreachableObjectsCoordinated(adapter, writerPublicKeyB64),
+    () => sweepUnreachableObjectsCoordinated(adapter, writerPublicKeys),
   );
 }
