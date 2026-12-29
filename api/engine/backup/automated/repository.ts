@@ -96,6 +96,7 @@ async function acquireRepositoryQueue<T>(
   try {
     return await repositoryCoordination.run(nextActive, fn);
   } finally {
+    nextActive.delete(key);
     if (repositoryQueues.get(key) === tail) repositoryQueues.delete(key);
     turn.resolve();
   }
@@ -270,10 +271,57 @@ function markCommit(
   }
 }
 
+type TrustedWriter = string | {
+  keyId: string;
+  publicKeyB64: string;
+};
+
+type TrustedWriters = string | readonly TrustedWriter[];
+
+function normalizeTrustedWriters(
+  trustedWriters: TrustedWriters,
+): readonly TrustedWriter[] {
+  const writers = typeof trustedWriters === 'string'
+    ? [trustedWriters]
+    : trustedWriters;
+  if (
+    writers.length === 0 ||
+    writers.some((writer) =>
+      typeof writer === 'string'
+        ? writer.length === 0
+        : writer.keyId.length === 0 || writer.publicKeyB64.length === 0
+    )
+  ) {
+    throw new Error('at least one trusted backup writer key is required');
+  }
+  return writers;
+}
+
+async function verifyWithTrustedWriters<
+  T extends { payload: { writerKeyId: string } },
+>(
+  record: T,
+  trustedWriters: readonly TrustedWriter[],
+  verify: (record: T, writerPublicKeyB64: string) => Promise<boolean>,
+): Promise<boolean> {
+  for (const writer of trustedWriters) {
+    if (typeof writer === 'string') {
+      if (await verify(record, writer)) return true;
+    } else if (
+      record.payload.writerKeyId === writer.keyId &&
+      await verify(record, writer.publicKeyB64)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function readReachability(
   adapter: BackupDestinationAdapter,
-  writerPublicKeyB64: string,
+  trustedWriters: TrustedWriters,
 ): Promise<Reachability> {
+  const writers = normalizeTrustedWriters(trustedWriters);
   const pointIds = await adapter.listCommits();
   const holds = await adapter.listHolds();
   const heldPointIds = new Set(holds.flatMap((hold) => hold.pointIds));
@@ -286,7 +334,7 @@ async function readReachability(
   const commits: { pointId: string; record: SignedCommitRecord }[] = [];
   for (const pointId of pointIds) {
     const record = await adapter.readCommit(pointId);
-    if (!await verifyCommitRecord(record, writerPublicKeyB64)) {
+    if (!await verifyWithTrustedWriters(record, writers, verifyCommitRecord)) {
       throw new Error('commit signature verification failed');
     }
     commits.push({ pointId, record });
@@ -294,7 +342,9 @@ async function readReachability(
 
   const retiredPointIds = new Set<string>();
   for (const { record } of await adapter.listRetirements()) {
-    if (!await verifyRetentionRecord(record, writerPublicKeyB64)) {
+    if (
+      !await verifyWithTrustedWriters(record, writers, verifyRetentionRecord)
+    ) {
       throw new Error('retention signature verification failed');
     }
     const action: unknown = record.payload.action;
@@ -745,7 +795,7 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
 
 async function sweepUnreachableObjectsCoordinated(
   adapter: BackupDestinationAdapter,
-  writerPublicKeyB64: string,
+  trustedWriters: TrustedWriters,
 ): Promise<SweepResult> {
   let objectIds: string[];
   try {
@@ -758,10 +808,10 @@ async function sweepUnreachableObjectsCoordinated(
   let reachability: Reachability;
   let fresh: Reachability;
   try {
-    reachability = await readReachability(adapter, writerPublicKeyB64);
+    reachability = await readReachability(adapter, trustedWriters);
     // Reconcile immediately before deletion so a new commit or hold protects
     // its objects even when it raced the first mark pass.
-    fresh = await readReachability(adapter, writerPublicKeyB64);
+    fresh = await readReachability(adapter, trustedWriters);
   } catch (error) {
     if (error instanceof BackupMountDeviceError) throw error;
     return skippedSweep(objectIds, [], error);
@@ -810,10 +860,10 @@ async function sweepUnreachableObjectsCoordinated(
 
 export async function sweepUnreachableObjects(
   adapter: BackupDestinationAdapter,
-  writerPublicKeyB64: string,
+  trustedWriters: TrustedWriters,
 ): Promise<SweepResult> {
   return await runExclusiveRepository(
     adapter,
-    () => sweepUnreachableObjectsCoordinated(adapter, writerPublicKeyB64),
+    () => sweepUnreachableObjectsCoordinated(adapter, trustedWriters),
   );
 }
