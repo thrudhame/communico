@@ -31,9 +31,16 @@ export type SftpAdapterConfig = {
   hostKeySha256: string;
   rootPath: string;
   connectTimeoutMs?: number;
+  operationTimeoutMs?: number;
 };
 
-type Directory = 'objects' | 'commits' | 'retirements' | 'holds' | 'probes';
+type Directory =
+  | 'objects'
+  | 'commits'
+  | 'retirements'
+  | 'holds'
+  | 'probes'
+  | 'staging';
 
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const encoder = new TextEncoder();
@@ -185,6 +192,7 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
   private readonly config: SftpAdapterConfig;
   private readonly ensuredCollections = new Set<Directory>();
   private readonly hostKeySha256: string;
+  private readonly operationTimeoutMs: number;
   private readonly port: number;
   private readonly rootPath: string;
 
@@ -210,6 +218,14 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
     ) {
       throw new Error('invalid SFTP connection timeout');
     }
+    if (
+      config.operationTimeoutMs !== undefined &&
+      (!Number.isFinite(config.operationTimeoutMs) ||
+        config.operationTimeoutMs <= 0)
+    ) {
+      throw new Error('invalid SFTP operation timeout');
+    }
+    this.operationTimeoutMs = config.operationTimeoutMs ?? 30_000;
     this.config = { ...config };
     this.id = config.id ?? 'sftp:' + config.host + ':' + this.port +
         this.rootPath;
@@ -259,25 +275,58 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
     operation: (sftp: SFTPWrapper) => Promise<T>,
   ): Promise<T> {
     const client = new Client();
+    let setupComplete = false;
     let reportError: (error: Error) => void = () => {};
     const errored = new Promise<never>((_resolve, reject) => {
       reportError = (error) => reject(error);
     });
+    const reportClose = () => {
+      reportError(
+        new Error(
+          setupComplete
+            ? 'SFTP connection closed during operation'
+            : 'SFTP connection closed before setup completed',
+        ),
+      );
+    };
     client.on('error', reportError);
+    client.on('end', reportClose);
+    client.on('close', reportClose);
+    let readyListener: () => void = () => {};
+    let operationTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       const connected = new Promise<SFTPWrapper>((resolve, reject) => {
-        client.once('ready', () => {
+        readyListener = () => {
           client.sftp((error, sftp) => {
             if (error) reject(error);
-            else resolve(sftp);
+            else {
+              setupComplete = true;
+              resolve(sftp);
+            }
           });
-        });
+        };
+        client.once('ready', readyListener);
         client.connect(this.connectConfig());
       });
       const sftp = await Promise.race([connected, errored]);
-      return await Promise.race([operation(sftp), errored]);
+      const expired = new Promise<never>((_resolve, reject) => {
+        operationTimer = setTimeout(() => {
+          reject(
+            new Error(
+              `SFTP operation timed out after ${this.operationTimeoutMs} ms`,
+            ),
+          );
+          client.end();
+        }, this.operationTimeoutMs);
+      });
+      return await Promise.race([operation(sftp), errored, expired]);
     } finally {
+      if (operationTimer !== undefined) clearTimeout(operationTimer);
       client.end();
+      client.removeListener('error', reportError);
+      client.removeListener('end', reportClose);
+      client.removeListener('close', reportClose);
+      client.removeListener('ready', readyListener);
     }
   }
 
@@ -379,6 +428,19 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
     });
   }
 
+  private rename(
+    sftp: SFTPWrapper,
+    oldPath: string,
+    newPath: string,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      sftp.rename(oldPath, newPath, (error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+  }
+
   private async ensureCollection(
     sftp: SFTPWrapper,
     directory: Directory,
@@ -402,10 +464,12 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
     sftp: SFTPWrapper,
     path: string,
     bytes: Uint8Array,
+    onOpen?: () => void,
   ): Promise<void> {
     let handle: Buffer;
     try {
       handle = await this.openFile(sftp, path);
+      onOpen?.();
     } catch (error) {
       if (isAlreadyExists(error)) {
         throw new Deno.errors.AlreadyExists(
@@ -439,6 +503,7 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
     sftp: SFTPWrapper,
     path: string,
     expected: Uint8Array,
+    verify?: (stored: Uint8Array) => void,
   ): Promise<string> {
     const stored = await this.readFile(sftp, path);
     if (stored.length !== expected.length) {
@@ -451,6 +516,7 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
     if (expectedDigest !== storedDigest) {
       throw new Error('backup object read-back digest mismatch');
     }
+    verify?.(stored);
     return storedDigest;
   }
 
@@ -458,9 +524,51 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
     sftp: SFTPWrapper,
     path: string,
     bytes: Uint8Array,
+    verify?: (stored: Uint8Array) => void,
   ): Promise<string> {
-    await this.writeOnce(sftp, path, bytes);
-    return await this.readVerified(sftp, path, bytes);
+    await this.ensureCollection(sftp, 'staging');
+    if (await this.hasPath(sftp, path)) {
+      throw new Deno.errors.AlreadyExists(
+        'backup repository file already exists',
+      );
+    }
+    const stagingPath = joinSftpPath(
+      this.rootPath,
+      'staging',
+      crypto.randomUUID(),
+    );
+    let ownsStaging = false;
+    try {
+      await this.writeOnce(sftp, stagingPath, bytes, () => {
+        ownsStaging = true;
+      });
+      const digest = await this.readVerified(
+        sftp,
+        stagingPath,
+        bytes,
+        verify,
+      );
+      if (await this.hasPath(sftp, path)) {
+        throw new Deno.errors.AlreadyExists(
+          'backup repository file already exists',
+        );
+      }
+      try {
+        // SFTP v3 rename rejects an existing destination; never replace it.
+        await this.rename(sftp, stagingPath, path);
+      } catch (error) {
+        if (isAlreadyExists(error) || await this.hasPath(sftp, path)) {
+          throw new Deno.errors.AlreadyExists(
+            'backup repository file already exists',
+          );
+        }
+        throw error;
+      }
+      ownsStaging = false;
+      return digest;
+    } finally {
+      if (ownsStaging) await this.unlink(sftp, stagingPath).catch(() => {});
+    }
   }
 
   private async readJson(sftp: SFTPWrapper, path: string): Promise<unknown> {
@@ -476,11 +584,12 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
     const path = this.filePath(directory, id, '.json');
     const bytes = encoder.encode(canonicalJson(value));
     await this.ensureCollection(sftp, directory);
-    await this.writeVerified(sftp, path, bytes);
-    const stored = await this.readJson(sftp, path);
-    if (canonicalJson(stored) !== canonicalJson(value)) {
-      throw new Error('backup repository JSON read-back mismatch');
-    }
+    await this.writeVerified(sftp, path, bytes, (stored) => {
+      const storedJson = parseJson(stored);
+      if (canonicalJson(storedJson) !== canonicalJson(value)) {
+        throw new Error('backup repository JSON read-back mismatch');
+      }
+    });
   }
 
   private async listIds(

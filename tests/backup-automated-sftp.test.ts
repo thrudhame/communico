@@ -7,7 +7,13 @@ import {
   assertThrows,
 } from '@std/assert';
 // @ts-types="../api/engine/backup/automated/ssh2.d.ts"
-import { type Attributes, Server, type SFTPWrapper, utils } from 'ssh2';
+import {
+  type Attributes,
+  Server,
+  type ServerConnection,
+  type SFTPWrapper,
+  utils,
+} from 'ssh2';
 import {
   generateWriterKeyPair,
   signCommitRecord,
@@ -25,6 +31,7 @@ import {
 } from '#engine/backup/automated/sftp-adapter.ts';
 import { Buffer } from 'node:buffer';
 import { createHash, generateKeyPairSync } from 'node:crypto';
+import { createServer, type Socket } from 'node:net';
 
 const { OPEN_MODE, STATUS_CODE } = utils.sftp;
 const rootPath = '/srv/backup';
@@ -55,6 +62,11 @@ type Operation = {
   name: string;
   path: string;
   flags: number;
+  destination?: string;
+};
+
+type FakeSftpOptions = {
+  ignoreOpenDir?: boolean;
 };
 
 type OpenHandle = {
@@ -76,7 +88,57 @@ function parentPath(path: string): string {
   return slash <= 0 ? '/' : path.slice(0, slash);
 }
 
-async function startFakeSftp() {
+async function withWaitDeadline<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error('test wait deadline exceeded')),
+      timeoutMs,
+    );
+  });
+  try {
+    return await Promise.race([operation, expired]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function startBannerClosingServer() {
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.end('SSH-2.0-CommunicoCloseFixture\r\n');
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  if (address === null || typeof address === 'string') {
+    throw new Error('banner-closing server has no TCP address');
+  }
+  return {
+    port: address.port,
+    async stop(): Promise<void> {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+    },
+  };
+}
+
+async function startFakeSftp(options: FakeSftpOptions = {}) {
   const acceptedAuthMethods: string[] = [];
   const authenticationAttempts: string[] = [];
   const directories = new Set([rootPath]);
@@ -85,11 +147,18 @@ async function startFakeSftp() {
   const modes = new Map<string, number>();
   const operations: Operation[] = [];
   const serverErrors: string[] = [];
+  const clients: ServerConnection[] = [];
   let corruptNextRead = false;
+  let failWrite = false;
   let nextHandle = 0;
 
-  function record(name: string, path: string, flags = 0): void {
-    operations.push({ name, path, flags });
+  function record(
+    name: string,
+    path: string,
+    flags = 0,
+    destination?: string,
+  ): void {
+    operations.push({ name, path, flags, destination });
   }
 
   function attributes(path: string): Attributes {
@@ -175,6 +244,11 @@ async function startFakeSftp() {
         sftp.status(reqId, STATUS_CODE.FAILURE, 'Invalid file handle');
         return;
       }
+      if (failWrite) {
+        failWrite = false;
+        sftp.status(reqId, STATUS_CODE.FAILURE, 'Injected write failure');
+        return;
+      }
       const updated = new Uint8Array(
         Math.max(stored.length, offset + data.length),
       );
@@ -240,6 +314,7 @@ async function startFakeSftp() {
 
     sftp.on('OPENDIR', (reqId, path) => {
       record('OPENDIR', path);
+      if (options.ignoreOpenDir) return;
       if (!directories.has(path)) {
         sftp.status(reqId, STATUS_CODE.NO_SUCH_FILE, 'No such directory');
         return;
@@ -271,6 +346,29 @@ async function startFakeSftp() {
       sftp.name(reqId, names);
     });
 
+    sftp.on('RENAME', (reqId, oldPath, newPath) => {
+      record('RENAME', oldPath, 0, newPath);
+      const bytes = files.get(oldPath);
+      if (bytes === undefined) {
+        sftp.status(reqId, STATUS_CODE.NO_SUCH_FILE, 'No such file');
+        return;
+      }
+      // SFTP v3 rename must not overwrite an existing destination.
+      if (files.has(newPath) || directories.has(newPath)) {
+        sftp.status(reqId, STATUS_CODE.FAILURE, 'File already exists');
+        return;
+      }
+      if (!directories.has(parentPath(newPath))) {
+        sftp.status(reqId, STATUS_CODE.NO_SUCH_FILE, 'No such directory');
+        return;
+      }
+      files.delete(oldPath);
+      files.set(newPath, bytes);
+      modes.set(newPath, modes.get(oldPath) ?? 0o600);
+      modes.delete(oldPath);
+      sftp.status(reqId, STATUS_CODE.OK);
+    });
+
     sftp.on('REMOVE', (reqId, path) => {
       record('REMOVE', path);
       if (!files.delete(path)) {
@@ -292,6 +390,7 @@ async function startFakeSftp() {
   }
 
   const server = new Server({ hostKeys: [hostPrivateKey] }, (client) => {
+    clients.push(client);
     client.on('error', (error) => serverErrors.push(error.message));
     client.on('authentication', (context) => {
       authenticationAttempts.push(context.method);
@@ -365,12 +464,19 @@ async function startFakeSftp() {
     modeFor(path: string): number | undefined {
       return modes.get(path);
     },
+    hasFile(path: string): boolean {
+      return files.has(path);
+    },
+    failNextWrite(): void {
+      failWrite = true;
+    },
     probeCount(): number {
       return [...files.keys()].filter((path) =>
         path.startsWith(rootPath + '/probes/')
       ).length;
     },
     async stop(): Promise<void> {
+      for (const client of clients) client.end();
       await new Promise<void>((resolve, reject) => {
         server.close((error) => {
           if (error) reject(error);
@@ -487,6 +593,108 @@ Deno.test('SFTP adapter pins the host key before authentication', async () => {
   }
 });
 
+Deno.test('SFTP adapter rejects a pre-authentication socket close', async () => {
+  const fake = await startBannerClosingServer();
+  try {
+    const adapter = new SftpBackupAdapter({
+      host: '127.0.0.1',
+      port: fake.port,
+      username,
+      password,
+      hostKeySha256: hostFingerprint,
+      rootPath,
+      connectTimeoutMs: 5_000,
+    });
+    await assertRejects(
+      () => withWaitDeadline(adapter.listCommits(), 1_000),
+      Error,
+      'SFTP connection closed before setup completed',
+    );
+  } finally {
+    await fake.stop();
+  }
+});
+
+Deno.test('SFTP adapter enforces the operation deadline', async () => {
+  const fake = await startFakeSftp({ ignoreOpenDir: true });
+  try {
+    const adapter = new SftpBackupAdapter({
+      host: '127.0.0.1',
+      port: fake.port,
+      username,
+      password,
+      hostKeySha256: hostFingerprint,
+      rootPath,
+      connectTimeoutMs: 5_000,
+      operationTimeoutMs: 150,
+    });
+    await assertRejects(
+      () => withWaitDeadline(adapter.listCommits(), 1_000),
+      Error,
+      'SFTP operation timed out after 150 ms',
+    );
+    assertEquals(
+      fake.operations.some((operation) => operation.name === 'OPENDIR'),
+      true,
+    );
+  } finally {
+    await fake.stop();
+  }
+});
+
+Deno.test('SFTP adapter removes failed staged commits before retry', async () => {
+  const fake = await startFakeSftp();
+  try {
+    const adapter = new SftpBackupAdapter({
+      host: '127.0.0.1',
+      port: fake.port,
+      username,
+      password,
+      hostKeySha256: hostFingerprint,
+      rootPath,
+      connectTimeoutMs: 5_000,
+    });
+    const writer = await generateWriterKeyPair();
+    const commit = await makeCommit(writer, 'point-retry');
+    const commitPath = rootPath + '/commits/point-retry.json';
+
+    fake.failNextWrite();
+    await assertRejects(
+      () => adapter.publishCommit('point-retry', commit),
+      Error,
+      'Injected write failure',
+    );
+
+    const failedStagedOpen = fake.operations.find((operation) =>
+      operation.name === 'OPEN' &&
+      operation.path.startsWith(rootPath + '/staging/') &&
+      (operation.flags & OPEN_MODE.WRITE) !== 0
+    );
+    assert(failedStagedOpen, 'commit was not written through staging');
+    assertFalse(fake.hasFile(failedStagedOpen.path));
+    assertFalse(fake.hasFile(commitPath));
+
+    await adapter.publishCommit('point-retry', commit);
+    assertEquals(await adapter.readCommit('point-retry'), commit);
+    assert(fake.hasFile(commitPath));
+    assertEquals(
+      fake.operations.some((operation) =>
+        operation.name === 'RENAME' && operation.destination === commitPath
+      ),
+      true,
+    );
+    const stagedPaths = fake.operations
+      .filter((operation) =>
+        operation.name === 'OPEN' &&
+        operation.path.startsWith(rootPath + '/staging/')
+      )
+      .map((operation) => operation.path);
+    for (const path of stagedPaths) assertFalse(fake.hasFile(path));
+  } finally {
+    await fake.stop();
+  }
+});
+
 Deno.test('SFTP adapter: immutable I/O and reachability sweep', async () => {
   const fake = await startFakeSftp();
   try {
@@ -595,7 +803,7 @@ Deno.test('SFTP adapter: immutable I/O and reachability sweep', async () => {
       Error,
       'read-back digest mismatch',
     );
-    await adapter.deleteObject('tampered');
+    assertFalse(await adapter.hasObject('tampered'));
     const redacted = await assertRejects(
       () => adapter.getObject('failure'),
       Error,

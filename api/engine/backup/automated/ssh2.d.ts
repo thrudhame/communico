@@ -71,6 +71,11 @@ export interface SFTPWrapper {
     cb: (err: Error | null | undefined, list: FileEntryWithStats[]) => void,
   ): void;
   unlink(path: string, cb: (err?: Error | null) => void): void;
+  rename(
+    oldPath: string,
+    newPath: string,
+    cb: (err?: Error | null) => void,
+  ): void;
   status(reqId: number, code: number, message?: string): void;
   handle(reqId: number, handle: Buffer): void;
   data(reqId: number, data: Buffer): void;
@@ -114,11 +119,18 @@ export interface SFTPWrapper {
     event: 'STAT' | 'LSTAT' | 'MKDIR' | 'OPENDIR' | 'REMOVE',
     listener: (reqId: number, path: string) => void,
   ): this;
+  on(
+    event: 'RENAME',
+    listener: (reqId: number, oldPath: string, newPath: string) => void,
+  ): this;
 }
 
 export class Client {
   on(event: 'error', listener: (err: Error) => void): this;
+  on(event: 'end' | 'close', listener: () => void): this;
   once(event: 'ready', listener: () => void): this;
+  removeListener(event: 'error', listener: (err: Error) => void): this;
+  removeListener(event: 'end' | 'close' | 'ready', listener: () => void): this;
   sftp(cb: (err: Error | null | undefined, sftp: SFTPWrapper) => void): void;
   connect(config: ConnectConfig): this;
   end(): this;
@@ -158,6 +170,7 @@ export interface ServerConnection {
   on(event: 'authentication', listener: (ctx: AuthContext) => void): this;
   on(event: 'ready', listener: () => void): this;
   on(event: 'session', listener: (accept: () => ServerSession) => void): this;
+  end(): this;
 }
 
 export class Server {
