@@ -406,7 +406,11 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
       headers,
       [200, 201, 204, 409, 412],
     );
-    if (response.status === 409 || response.status === 412) {
+    if (response.status === 409) {
+      await response.body?.cancel();
+      throw new Error('S3 conditional request conflict (HTTP 409)');
+    }
+    if (response.status === 412) {
       await response.body?.cancel();
       throw new Deno.errors.AlreadyExists('backup object already exists');
     }

@@ -261,11 +261,10 @@ function startFakeS3() {
   };
 }
 
-function startFakeWebDav() {
+function startFakeWebDav(basePath = '/dav/backup%20root/') {
   const files = new Map<string, Uint8Array>();
   const authErrors: string[] = [];
   const requests: RequestSeen[] = [];
-  const basePath = '/dav/backup%20root/';
   const collections = new Set([basePath]);
   let corruptRead = false;
   let origin = '';
@@ -540,6 +539,38 @@ Deno.test('S3 request signing uses canonical SigV4 headers and query', async () 
   );
 });
 
+Deno.test('S3 conditional writes distinguish conflicts from existing objects', async () => {
+  const adapter = new S3BackupAdapter({
+    endpoint: 'https://s3.example.test',
+    bucket: 'backup-bucket',
+    region,
+    accessKeyId,
+    secretAccessKey,
+    pathStyle: true,
+    fetch: (input) => {
+      const url = input instanceof Request
+        ? new URL(input.url)
+        : new URL(String(input));
+      const status = url.pathname.endsWith('/objects/conflict') ? 409 : 412;
+      return Promise.resolve(new Response(null, { status }));
+    },
+  });
+  const conflict = await assertRejects(
+    () => adapter.putObject('conflict', testBytes(1)),
+    Error,
+  );
+  assertFalse(conflict instanceof Deno.errors.AlreadyExists);
+  assertStringIncludes(
+    conflict.message,
+    'S3 conditional request conflict (HTTP 409)',
+  );
+  await assertRejects(
+    () => adapter.putObject('existing', testBytes(1)),
+    Deno.errors.AlreadyExists,
+    'backup object already exists',
+  );
+});
+
 Deno.test('remote backup XML parsers handle namespaces and escaped content', () => {
   const page = parseS3ListXml(
     '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
@@ -560,12 +591,122 @@ Deno.test('remote backup XML parsers handle namespaces and escaped content', () 
         '<D:response><d:href>/dav/c%2Bd</d:href></D:response>' +
         '</D:multistatus>',
     ),
-    ['/dav/a b', '/dav/c+d'],
+    ['/dav/a%20b', '/dav/c%2Bd'],
   );
   assertEquals(
     redactSecrets('first secret second token secret', ['secret', 'token']),
     'first [redacted] second [redacted] [redacted]',
   );
+});
+
+Deno.test('WebDAV PROPFIND parser ignores nested lock token hrefs', () => {
+  const hrefs = parseWebDavPropfindXml(
+    '<D:multistatus xmlns:D="DAV:"><D:response>' +
+      '<D:href>/dav/team%231/backup/</D:href>' +
+      '<D:propstat><D:prop><D:lockdiscovery><D:activelock>' +
+      '<D:locktoken><D:href>urn:uuid:lock-token</D:href></D:locktoken>' +
+      '</D:activelock></D:lockdiscovery></D:prop></D:propstat>' +
+      '</D:response></D:multistatus>',
+  );
+  assertEquals(hrefs, ['/dav/team%231/backup/']);
+});
+
+Deno.test('WebDAV listing preserves encoded base path delimiters', async () => {
+  const fake = startFakeWebDav('/dav/team%231/backup/');
+  try {
+    const adapter = new WebDavBackupAdapter({
+      baseUrl: fake.baseUrl,
+      username: 'webdav-user',
+      password: webDavPassword,
+    });
+    const bytes = testBytes(32);
+    await adapter.putObject('encoded-base', bytes);
+    assertEquals(await adapter.listObjects(), ['encoded-base']);
+    assertEquals(await adapter.getObject('encoded-base'), bytes);
+  } finally {
+    await fake.server.shutdown();
+  }
+});
+
+Deno.test('WebDAV missing optional collections list empty without writes', async () => {
+  const fake = startFakeWebDav();
+  try {
+    const adapter = new WebDavBackupAdapter({
+      baseUrl: fake.baseUrl,
+      username: 'webdav-user',
+      password: webDavPassword,
+    });
+    assertEquals(await adapter.listHolds(), []);
+    assertEquals(await adapter.listRetirements(), []);
+    assertEquals(fake.writeCount(), 0);
+  } finally {
+    await fake.server.shutdown();
+  }
+});
+
+Deno.test('WebDAV writer probe initializes every repository collection', async () => {
+  const fake = startFakeWebDav();
+  try {
+    const adapter = new WebDavBackupAdapter({
+      baseUrl: fake.baseUrl,
+      username: 'webdav-user',
+      password: webDavPassword,
+    });
+    const report = await adapter.testWriter();
+    assert(report.ok, report.detail);
+    assertEquals(
+      fake.requests.filter((request) => request.method === 'MKCOL')
+        .map((request) => request.path).sort(),
+      ['commits', 'holds', 'objects', 'probes', 'retirements'].map(
+        (directory) => '/dav/backup%20root/' + directory + '/',
+      ),
+    );
+  } finally {
+    await fake.server.shutdown();
+  }
+});
+
+Deno.test('WebDAV writer initialization supports empty retention sweeps', async () => {
+  const fake = startFakeWebDav();
+  try {
+    const adapter = new WebDavBackupAdapter({
+      baseUrl: fake.baseUrl,
+      username: 'webdav-user',
+      password: webDavPassword,
+    });
+    const writer = await generateWriterKeyPair();
+    const objectIds = [
+      'point-live-manifest',
+      'point-live-inventory',
+      'live-chunk',
+    ];
+    await adapter.putObject(objectIds[0], testBytes(32));
+    for (const id of objectIds.slice(1)) {
+      await adapter.putObject(id, testBytes(32));
+    }
+    await adapter.publishCommit(
+      'point-live',
+      await makeCommit(writer, 'point-live'),
+    );
+
+    const writesBeforeSweep = fake.writeCount();
+    const swept = await sweepUnreachableObjects(adapter, writer.publicKeyB64);
+    assertEquals(swept, {
+      keptObjectIds: objectIds.slice().sort(),
+      deletedObjectIds: [],
+      protectedPointIds: ['point-live'],
+    });
+    assertEquals(fake.writeCount(), writesBeforeSweep);
+    assertEquals(
+      fake.requests.filter((request) => request.method === 'MKCOL')
+        .map((request) => request.path).sort(),
+      ['commits', 'holds', 'objects', 'probes', 'retirements'].map(
+        (directory) => '/dav/backup%20root/' + directory + '/',
+      ),
+    );
+  } finally {
+    await fake.server.shutdown();
+  }
 });
 
 Deno.test('S3 adapter: signed immutable I/O, capabilities and reachability sweep', async () => {
