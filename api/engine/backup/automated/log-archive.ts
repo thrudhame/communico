@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { dirname, join } from '@std/path';
 import { canonicalJson } from '#engine/canonical.ts';
 import { config } from '#engine/config.ts';
+import { resolveNativeLibrary } from '#engine/runtime-paths.ts';
 import {
   type ArchiveBuildCompat,
   assertArchiveBuildCompatible,
@@ -126,6 +127,7 @@ type DestinationFileHead = {
 type DestinationState = {
   files: Map<string, DestinationFileHead>;
   reseedPaths: Set<string>;
+  recipient?: string;
 };
 
 type BaseHold = {
@@ -522,7 +524,11 @@ export class LiveLogArchiveSession {
     maxDescriptorBytes?: number;
     maxFileExtents?: number;
   }): Promise<LiveLogArchiveSession | null> {
-    const libraryPath = options.libraryPath ?? defaultLibraryPath();
+    await Deno.mkdir(options.storeDir, { recursive: true, mode: 0o700 });
+    const libraryPath = await resolveNativeLibrary(
+      options.libraryPath ?? defaultLibraryPath(),
+      options.storeDir,
+    );
     const ffi = new Turso(libraryPath);
     if (!ffi.hasArchive()) {
       ffi.close();
@@ -919,6 +925,10 @@ export class LiveLogArchiveSession {
     description: string,
   ): () => Promise<Uint8Array> {
     return () => {
+      // A single index miss (for example after kit rotation or local index
+      // loss) affects the whole destination namespace, so reseed all cached
+      // databases together instead of failing one database per retry.
+      for (const cached of state.files.keys()) state.reseedPaths.add(cached);
       state.reseedPaths.add(path);
       return Promise.reject(
         new ArchiveReseedRequiredError(
@@ -991,7 +1001,7 @@ export class LiveLogArchiveSession {
     options: { stateDir: string },
   ): CaptureSource {
     return async (
-      { signal, destinationId, cutAt, includeManagedHttpsKeys },
+      { signal, destinationId, cutAt, includeManagedHttpsKeys, recipient },
     ) => {
       if (this.closed) throw new Error('log archive session is closed');
       signal.throwIfAborted();
@@ -1000,6 +1010,13 @@ export class LiveLogArchiveSession {
         files: new Map<string, DestinationFileHead>(),
         reseedPaths: new Set<string>(),
       };
+      if (
+        recipient !== undefined && state.recipient !== undefined &&
+        state.recipient !== recipient
+      ) {
+        state.files.clear();
+        state.reseedPaths.clear();
+      }
       this.destinations.set(destinationId, state);
       const stage = await Deno.makeTempDir({
         dir: options.stateDir,
@@ -1211,6 +1228,7 @@ export class LiveLogArchiveSession {
             if (published) return;
             published = true;
             state.files = nextHeads;
+            if (recipient !== undefined) state.recipient = recipient;
             for (const path of expected) state.reseedPaths.delete(path);
             await this.releaseConsumed(expected);
           },
@@ -1378,7 +1396,10 @@ export async function replayLml2ArchivePoint(options: {
   const descriptor = validateLml2ArchiveDescriptor(
     JSON.parse(await Deno.readTextFile(descriptorPath)) as unknown,
   );
-  const libraryPath = options.libraryPath ?? defaultLibraryPath();
+  const libraryPath = await resolveNativeLibrary(
+    options.libraryPath ?? defaultLibraryPath(),
+    options.candidateDir,
+  );
   const ffi = new Turso(libraryPath);
   try {
     const info = await ffi.buildInfo();

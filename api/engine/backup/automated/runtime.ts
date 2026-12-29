@@ -86,6 +86,7 @@ export type CaptureSource = (options: {
   destinationId: string;
   cutAt: string;
   includeManagedHttpsKeys: boolean;
+  recipient?: string;
 }) => Promise<CaptureCutResult>;
 
 export type BackupJobStatus = {
@@ -683,6 +684,7 @@ export class AutomatedBackupRuntime {
         await this.canonicalizeDestination(replacement);
         await this.cancelAndWait(destinationId, false);
         await this.store.deleteIndex(destinationId);
+        this.onDestinationRemoved?.(destinationId);
       }
       const updated = await this.store.update((state) => {
         const destination = this.requireDestination(state, destinationId);
@@ -1115,6 +1117,7 @@ export class AutomatedBackupRuntime {
         destinationId,
         cutAt: startedAt,
         includeManagedHttpsKeys: initialState.includeManagedHttpsKeys,
+        recipient: anchor.recipient,
       });
       let sequence!: number;
       let pointId!: string;
