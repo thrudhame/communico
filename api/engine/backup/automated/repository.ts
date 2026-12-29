@@ -329,7 +329,7 @@ function skippedSweep(
   };
 }
 
-function canonicalPath(path: string): string {
+export function canonicalPath(path: string): string {
   const tail: string[] = [];
   let ancestor = resolve(path);
   while (true) {
