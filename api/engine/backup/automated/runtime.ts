@@ -77,6 +77,7 @@ export type CaptureCutResult = {
   items: CaptureItem[];
   counts: { rooms: number; accounts: number; media: number };
   configCategories: string[];
+  onPublished?: () => Promise<void>;
   cleanup?: () => Promise<void>;
 };
 
@@ -1157,11 +1158,23 @@ export class AutomatedBackupRuntime {
       } catch (error) {
         publicationFailure = { error };
       }
+      if (publicationFailure === null && capture.onPublished !== undefined) {
+        const postPublishFailure = await captureCleanupFailure(
+          capture.onPublished,
+        );
+        if (postPublishFailure !== null) {
+          cleanupRemedy =
+            `Backup post-publish state update failed after publication: ${
+              this.safeError(postPublishFailure.error, destination)
+            }`;
+        }
+      }
       const cleanupFailure = await captureCleanupFailure(capture.cleanup);
       if (cleanupFailure !== null) {
-        cleanupRemedy = `Backup capture cleanup failed after publication: ${
+        const message = `Backup capture cleanup failed after publication: ${
           this.safeError(cleanupFailure.error, destination)
         }`;
+        cleanupRemedy = cleanupRemedy ? `${cleanupRemedy} ${message}` : message;
       }
       if (publicationFailure !== null) throw publicationFailure.error;
       job.reusedObjects = published.reusedObjects;

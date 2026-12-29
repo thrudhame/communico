@@ -151,7 +151,10 @@ async function readVarint(
   let value = 0n;
   for (let index = 0; index < 9; index++) {
     const byte = (await read(1))[0];
-    if (index === 8) return (value << 8n) | BigInt(byte);
+    if (index === 8) {
+      requireProof((value >> 48n) !== 0n, 'malformed SQLite varint');
+      return (value << 8n) | BigInt(byte);
+    }
     value = (value << 7n) | BigInt(byte & 127);
     if (byte < 128) return value;
   }

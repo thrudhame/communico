@@ -25,6 +25,7 @@ type FixtureOperation = {
   flags?: number;
   table?: number;
   rowid?: bigint;
+  encodedRowid?: Uint8Array;
   payload?: Uint8Array;
 };
 
@@ -103,7 +104,7 @@ function encodeOperation(operation: FixtureOperation): Uint8Array {
   fields[1] = operation.flags ?? 0;
   view.setInt32(2, operation.table ?? (operation.tag === 4 ? 0 : -1), true);
   const rowid = operation.tag <= 1
-    ? encodeVarint(operation.rowid ?? 1n)
+    ? operation.encodedRowid ?? encodeVarint(operation.rowid ?? 1n)
     : new Uint8Array();
   return concat(
     fields,
@@ -338,6 +339,42 @@ Deno.test('LML2 parser: one-byte chunks cross headers, varints, frames and trail
   assertEquals(inspected.frame.lastCommit, '21');
   assertEquals(inspected.frame.offset, log.bytes.length);
   assertEquals(inspected.frame.crc, log.frames[1].crc);
+});
+
+Deno.test('LML2 parser: a canonical nine-byte rowid is accepted', async () => {
+  const rowid = 0xfedcba9876543210n;
+  const log = encodeLog([{
+    commit: 22n,
+    operations: [{ tag: 1, rowid, payload: pattern(31) }],
+  }]);
+  const inspected = await inspectBytes(log.bytes);
+  assertEquals(inspected.frame.count, 1);
+  assertEquals(inspected.frame.lastCommit, '22');
+});
+
+Deno.test('LML2 parser: a noncanonical nine-byte rowid is rejected', async () => {
+  const log = encodeLog([{
+    commit: 23n,
+    operations: [{
+      tag: 1,
+      encodedRowid: Uint8Array.from([
+        0x80,
+        0x80,
+        0x80,
+        0x80,
+        0x80,
+        0x80,
+        0x80,
+        0x80,
+        0x00,
+      ]),
+    }],
+  }]);
+  await assertRejects(
+    () => inspectBytes(log.bytes),
+    Error,
+    'malformed SQLite varint',
+  );
 });
 
 const headerControls = [
