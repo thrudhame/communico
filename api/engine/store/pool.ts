@@ -295,6 +295,102 @@ export class Pool {
     );
   }
 
+  async archiveBaseline<T>(
+    kind: FileKind,
+    fileKey: string,
+    arm: (read: () => Promise<string>, id: string | null) => Promise<T>,
+  ): Promise<{ value: T; release: () => Promise<void> }> {
+    const key = kind + ':' + fileKey;
+    const releaseHold = await this.hold(key);
+    let db: Db | undefined;
+    let releaseDb: (() => Promise<void>) | undefined;
+    let releasing: Promise<void> | undefined;
+    const release = () =>
+      releasing ??= (async () => {
+        try {
+          try {
+            await releaseDb?.();
+          } finally {
+            if (db) await this.closeFile(key, db);
+          }
+        } finally {
+          await releaseHold();
+        }
+      })();
+    try {
+      const path = databaseFiles(directory(this.root, kind, fileKey)).database;
+      if (!(await Deno.lstat(path)).isFile) {
+        throw new Error('archive source missing');
+      }
+      db = await Db.open(
+        this.ffi,
+        path,
+        this.options.checkpointlogbytes,
+        this.admission,
+        this.capacity,
+        false,
+        this.scratchOwner,
+      );
+      const rows = await db.query('SELECT value FROM id');
+      const id = rows[0]?.value;
+      if (
+        rows.length !== 1 || typeof id !== 'string' ||
+        await keyFor(id) !== fileKey
+      ) {
+        throw new Error('archive source id/path mismatch');
+      }
+      const frozen = await db.archiveBaseline((read) => arm(read, id));
+      releaseDb = frozen.release;
+      return { value: frozen.value, release };
+    } catch (error) {
+      await release();
+      throw error;
+    }
+  }
+
+  async retainArchiveBase(
+    kind: FileKind,
+    fileKey: string,
+  ): Promise<() => Promise<void>> {
+    const key = kind + ':' + fileKey;
+    const releaseHold = await this.hold(key);
+    let db: Db | undefined;
+    let releaseDb: (() => Promise<void>) | undefined;
+    let releasing: Promise<void> | undefined;
+    const release = () =>
+      releasing ??= (async () => {
+        try {
+          try {
+            await releaseDb?.();
+          } finally {
+            if (db) await this.closeFile(key, db);
+          }
+        } finally {
+          await releaseHold();
+        }
+      })();
+    try {
+      const path = databaseFiles(directory(this.root, kind, fileKey)).database;
+      if (!(await Deno.lstat(path)).isFile) {
+        throw new Error('archive source missing');
+      }
+      db = await Db.open(
+        this.ffi,
+        path,
+        this.options.checkpointlogbytes,
+        this.admission,
+        this.capacity,
+        false,
+        this.scratchOwner,
+      );
+      releaseDb = await db.retainArchiveBase();
+      return release;
+    } catch (error) {
+      await release();
+      throw error;
+    }
+  }
+
   // Retain a physical incarnation before opening it. Every native operation is
   // outside metadata admission, so inactive and over-cache sources cannot stall
   // unrelated active writers behind the pool queue. Retirement does not exclude

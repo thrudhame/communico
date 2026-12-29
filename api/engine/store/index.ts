@@ -425,6 +425,57 @@ export class Store implements StartupStore {
     }
   }
 
+  // Experimental archive fence: inventory and immutable positions only.
+  async archiveCut<T>(
+    prepare: (paths: readonly string[]) => Promise<T>,
+    expected?: readonly string[],
+  ): Promise<{ value: T; pauseMs: number }> {
+    return await this.admission.exclusive(async () => {
+      if (this.stopped) throw new Error('store is closed');
+      const paths = [
+        'server/data.db',
+        ...(await this.pool.snapshotInventory())
+          .map(({ kind, key }) => kind + '/' + key + '/data.db'),
+      ];
+      if (
+        expected && (paths.length !== expected.length ||
+          paths.some((path, index) => path !== expected[index]))
+      ) {
+        throw new Error('archive inventory changed during preparation');
+      }
+      return await prepare(paths);
+    });
+  }
+
+  async archiveInventory(): Promise<string[]> {
+    return [
+      'server/data.db',
+      ...(await this.pool.snapshotInventory())
+        .map(({ kind, key }) => kind + '/' + key + '/data.db'),
+    ];
+  }
+
+  archiveBaseline<T>(
+    path: string,
+    arm: (read: () => Promise<string>, id: string | null) => Promise<T>,
+  ): Promise<{ value: T; release: () => Promise<void> }> {
+    if (path === 'server/data.db') {
+      return this.serverDb.archiveBaseline((read) => arm(read, null));
+    }
+    const match = /^(rooms|tenants)\/([a-f0-9]{32})\/data\.db$/.exec(path);
+    if (!match) throw new Error('invalid archive inventory path');
+    return this.pool.archiveBaseline(match[1] as FileKind, match[2], arm);
+  }
+
+  retainArchiveBase(path: string): Promise<() => Promise<void>> {
+    if (path === 'server/data.db') {
+      return this.serverDb.retainArchiveBase();
+    }
+    const match = /^(rooms|tenants)\/([a-f0-9]{32})\/data\.db$/.exec(path);
+    if (!match) throw new Error('invalid archive inventory path');
+    return this.pool.retainArchiveBase(match[1] as FileKind, match[2]);
+  }
+
   stats(): StoreStats {
     return {
       openFiles: this.pool.size,

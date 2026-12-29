@@ -35,6 +35,7 @@ export class Gate extends EventTarget {
   private retained = 0;
   private retryCheckpoint = false;
   private waiters: (() => void)[] = [];
+  private retainedWaiters: (() => void)[] = [];
   private drained?: () => void;
   private barrier?: Promise<void>;
   private readonly counters = {
@@ -105,7 +106,48 @@ export class Gate extends EventTarget {
       if (released) return;
       released = true;
       this.retained--;
+      if (this.retained === 0) {
+        for (const wake of this.retainedWaiters.splice(0)) wake();
+      }
     };
+  }
+
+  // Briefly pause new transactions, drain active ones, run fn while the file is
+  // quiet (for checkpoint + watermark read), and retain the checkpoint freeze
+  // BEFORE unpausing so live writers resume immediately without mutating data.db.
+  async freezeForCheckpoint<T>(
+    fn: () => Promise<T>,
+  ): Promise<{ value: T; release: () => void }> {
+    while (this.paused || this.barrier || this.retained > 0) {
+      if (this.barrier) {
+        await this.barrier;
+      } else if (this.paused) {
+        await new Promise<void>((wake) => this.waiters.push(wake));
+      } else if (this.retained > 0) {
+        await new Promise<void>((wake) => this.retainedWaiters.push(wake));
+      }
+    }
+    this.paused = true;
+    try {
+      if (this.active) {
+        await new Promise<void>((wake) => this.drained = wake);
+      }
+      const value = await fn();
+      this.retained++;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        this.retained--;
+        if (this.retained === 0) {
+          for (const wake of this.retainedWaiters.splice(0)) wake();
+        }
+      };
+      return { value, release };
+    } finally {
+      this.paused = false;
+      for (const wake of this.waiters.splice(0)) wake();
+    }
   }
 
   async leave(committed: boolean): Promise<void> {
@@ -128,12 +170,13 @@ export class Gate extends EventTarget {
   private async checkpointAfterCommit(): Promise<void> {
     // Check every commit, including read-only ones: query SQL can return rows
     // while writing (RETURNING). No SQL-text guesses can bypass maintenance.
-    if (this.retained) return;
+    if (this.retained || this.paused) return;
     if (this.barrier) return await this.barrier;
     if (!this.checkpointEnabled()) return;
     if (!this.retryCheckpoint && await this.logBytes() < this.threshold) return;
-    // retain() can have acquired ownership while stat was in flight.
-    if (this.retained) return;
+    // retain() or freezeForCheckpoint() can have acquired ownership while stat
+    // was in flight.
+    if (this.retained || this.paused) return;
     if (this.barrier) return await this.barrier;
     if (!this.checkpointEnabled()) return;
     this.paused = true;
