@@ -555,6 +555,7 @@ export type SetupStatus =
     defaultRole: 'home' | 'facade';
     listenPort: number;
     adminPort: number;
+    adminBind?: string;
     disk: { freeBytes: number; suggestedGiB: number; tiersGiB: number[] };
   };
 

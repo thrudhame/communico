@@ -262,31 +262,41 @@ export async function groupMap(conn: Conn, group: number): Promise<StateMap> {
   return await new StateGroups(conn).map(group);
 }
 
-// Selected-key read: walk ≤ 32 deltas to the nearest snapshot, looking at
-// each level's entry for the key (NULL = removed).
+export const GROUP_KEY_SQL =
+  `WITH RECURSIVE chain(id, parent, hit, event, bad) AS (
+  SELECT g.id, g.parent, e.grp, e.event,
+    CASE WHEN g.parent > 9007199254740991 OR g.parent < -9007199254740991 THEN g.parent END
+    FROM state_groups g
+    LEFT JOIN state_entries e ON e.grp = g.id AND e.type = ? AND e.state_key = ?
+    WHERE g.id = ?
+  UNION ALL
+  SELECT p.id, p.parent, v.grp, v.event,
+    CASE WHEN c.bad IS NOT NULL THEN c.bad
+         WHEN p.parent > 9007199254740991 OR p.parent < -9007199254740991 THEN p.parent END
+    FROM chain c
+    JOIN state_groups p ON p.id = c.parent
+    LEFT JOIN state_entries v ON v.grp = p.id AND v.type = ? AND v.state_key = ?
+    WHERE c.hit IS NULL
+)
+SELECT event, bad FROM chain WHERE hit IS NOT NULL OR parent IS NULL`;
+
+// Selected-key read: walk to the nearest matching entry in one recursive
+// query, looking at each level's entry for the key (NULL = removed).
 export async function groupKey(
   conn: Conn,
   group: number,
   type: string,
   stateKey: string,
 ): Promise<string | null> {
-  let cursor: number | null = group;
-  while (cursor !== null) {
-    const rows = await conn.query(
-      'SELECT parent FROM state_groups WHERE id = ?',
-      [cursor],
-    );
-    if (rows.length === 0) throw new Error(`unknown state group ${group}`);
-    const hit = await conn.query(
-      'SELECT event FROM state_entries WHERE grp = ? AND type = ? AND state_key = ?',
-      [cursor, type, stateKey],
-    );
-    if (hit.length > 0) {
-      return hit[0].event === null ? null : String(hit[0].event);
-    }
-    cursor = rows[0].parent === null ? null : Number(rows[0].parent);
-  }
-  return null;
+  const rows = await conn.query(GROUP_KEY_SQL, [
+    type,
+    stateKey,
+    group,
+    type,
+    stateKey,
+  ]);
+  if (rows.length === 0) throw new Error(`unknown state group ${group}`);
+  return rows[0].event === null ? null : String(rows[0].event);
 }
 
 export type EventStateRef = {

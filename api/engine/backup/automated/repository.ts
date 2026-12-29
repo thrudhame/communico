@@ -1,4 +1,12 @@
-import { isAbsolute, join, relative, resolve } from '@std/path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from '@std/path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   type SignedCommitRecord,
   type SignedRetentionRecord,
@@ -35,6 +43,7 @@ export type SweepResult = {
 
 export interface BackupDestinationAdapter {
   readonly id: string;
+  runExclusive?<T>(fn: () => Promise<T>): Promise<T>;
   putObject(id: string, bytes: Uint8Array): Promise<ObjectReceipt>;
   getObject(id: string): Promise<Uint8Array>;
   hasObject(id: string): Promise<boolean>;
@@ -55,11 +64,21 @@ export interface BackupDestinationAdapter {
   testWriter(): Promise<CapabilityReport>;
 }
 
-type Directory = 'objects' | 'commits' | 'retirements' | 'holds' | 'probes';
+type Directory =
+  | 'objects'
+  | 'commits'
+  | 'retirements'
+  | 'holds'
+  | 'probes'
+  | 'staging';
 
 type Reachability = {
   markedObjectIds: Set<string>;
   protectedPointIds: string[];
+};
+
+type CoordinationScope = {
+  active: boolean;
 };
 
 const encoder = new TextEncoder();
@@ -70,6 +89,7 @@ const directories: Directory[] = [
   'retirements',
   'holds',
   'probes',
+  'staging',
 ];
 
 function assertValidId(id: string): void {
@@ -103,6 +123,45 @@ async function syncDirectory(path: string): Promise<void> {
   } finally {
     directory.close();
   }
+}
+
+async function assertDirectory(
+  path: string,
+  rejectSymlink: boolean,
+  description: string,
+): Promise<void> {
+  const stat = await Deno.lstat(path);
+  if (stat.isSymlink) {
+    if (rejectSymlink || !(await Deno.stat(path)).isDirectory) {
+      throw new Error(description + ' is not a real directory');
+    }
+  } else if (!stat.isDirectory) {
+    throw new Error(description + ' is not a real directory');
+  }
+}
+
+async function ensureDirectory(
+  path: string,
+  rejectSymlink: boolean,
+  description: string,
+): Promise<void> {
+  try {
+    await assertDirectory(path, rejectSymlink, description);
+    return;
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  const parent = dirname(path);
+  if (parent === path) throw new Error('backup repository root is unavailable');
+  await ensureDirectory(parent, false, 'backup repository parent directory');
+  try {
+    await Deno.mkdir(path, { mode: 0o700 });
+  } catch (error) {
+    if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+    await assertDirectory(path, rejectSymlink, description);
+    return;
+  }
+  await syncDirectory(parent);
 }
 
 async function directoryEntries(path: string): Promise<Deno.DirEntry[]> {
@@ -148,13 +207,9 @@ async function readVerifiedBytes(
   return storedDigest;
 }
 
-async function listIds(
-  root: string,
-  directory: Directory,
-  suffix = '',
-): Promise<string[]> {
+async function listIds(path: string, suffix = ''): Promise<string[]> {
   const ids: string[] = [];
-  for (const entry of await directoryEntries(join(root, directory))) {
+  for (const entry of await directoryEntries(path)) {
     if (!entry.isFile || entry.isSymlink || !entry.name.endsWith(suffix)) {
       throw new Error('unexpected entry in backup repository');
     }
@@ -244,13 +299,31 @@ function skippedSweep(
   };
 }
 
+function canonicalPath(path: string): string {
+  const tail: string[] = [];
+  let ancestor = resolve(path);
+  while (true) {
+    try {
+      return join(Deno.realPathSync(ancestor), ...tail);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    const parent = dirname(ancestor);
+    if (parent === ancestor) {
+      throw new Error('path has no existing ancestor: ' + ancestor);
+    }
+    tail.unshift(basename(ancestor));
+    ancestor = parent;
+  }
+}
+
 export function assertDisjointBackupRoot(
   destinationRoot: string,
   protectedRoots: readonly string[],
-): void {
-  const destination = resolve(destinationRoot);
+): string {
+  const destination = canonicalPath(destinationRoot);
   for (const protectedRoot of protectedRoots) {
-    const protectedPath = resolve(protectedRoot);
+    const protectedPath = canonicalPath(protectedRoot);
     if (
       isWithin(protectedPath, destination) ||
       isWithin(destination, protectedPath)
@@ -259,6 +332,23 @@ export function assertDisjointBackupRoot(
         'backup destination overlaps protected root: ' + protectedPath,
       );
     }
+  }
+  return destination;
+}
+
+export class BackupMountDeviceError extends Error {
+  constructor() {
+    super('backup destination is not on the expected mount device');
+    this.name = 'BackupMountDeviceError';
+  }
+}
+
+export class BackupDeleteSyncError extends Error {
+  constructor(cause: unknown) {
+    super(
+      'backup object deleted but directory sync failed: ' + errorDetail(cause),
+    );
+    this.name = 'BackupDeleteSyncError';
   }
 }
 
@@ -269,35 +359,103 @@ export async function verifyMountDevice(
   if (expectedDev === null) return;
   const stat = await Deno.stat(destinationRoot);
   if (!stat.isDirectory || stat.dev !== expectedDev) {
-    throw new Error('backup destination is not on the expected mount device');
+    throw new BackupMountDeviceError();
   }
 }
 
 export class LocalBackupAdapter implements BackupDestinationAdapter {
   readonly id: string;
   readonly root: string;
+  private readonly coordination = new AsyncLocalStorage<CoordinationScope>();
+  private exclusiveTail: Promise<void> = Promise.resolve();
 
   constructor(
     root: string,
     private readonly expectedDev: number | null = null,
   ) {
-    this.root = resolve(root);
+    this.root = canonicalPath(root);
     this.id = this.root;
   }
 
-  private path(directory: Directory, id: string, suffix = ''): string {
+  async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.coordination.getStore()?.active) return await fn();
+    const turn = Promise.withResolvers<void>();
+    const previous = this.exclusiveTail;
+    this.exclusiveTail = previous.then(() => turn.promise);
+    await previous;
+    const scope = { active: true };
+    try {
+      return await this.coordination.run(scope, fn);
+    } finally {
+      scope.active = false;
+      turn.resolve();
+    }
+  }
+
+  private async checkMount(): Promise<void> {
+    await verifyMountDevice(this.root, this.expectedDev);
+  }
+
+  private async layoutDirectory(directory: Directory): Promise<string> {
+    const rootStat = await Deno.stat(this.root);
+    if (!rootStat.isDirectory) {
+      throw new Error('backup root is not a directory');
+    }
+    const canonicalRoot = await Deno.realPath(this.root);
+    const path = join(this.root, directory);
+    const stat = await Deno.lstat(path);
+    if (stat.isSymlink) {
+      throw new Error('backup repository layout directory is a symlink');
+    }
+    if (!stat.isDirectory) {
+      throw new Error('backup repository layout is not a real directory');
+    }
+    const canonical = await Deno.realPath(path);
+    if (canonical === canonicalRoot || !isWithin(canonicalRoot, canonical)) {
+      throw new Error(
+        'backup repository layout directory escapes the canonical root',
+      );
+    }
+    return canonical;
+  }
+
+  private async targetPath(
+    directory: Directory,
+    id: string,
+    suffix = '',
+  ): Promise<string> {
     assertValidId(id);
-    return join(this.root, directory, id + suffix);
+    const directoryPath = await this.layoutDirectory(directory);
+    const path = join(directoryPath, id + suffix);
+    try {
+      const stat = await Deno.lstat(path);
+      if (stat.isSymlink) {
+        throw new Error('backup repository target is a symlink');
+      }
+      if (!stat.isFile) {
+        throw new Error('backup repository target is not a regular file');
+      }
+      const canonical = await Deno.realPath(path);
+      if (canonical === directoryPath || !isWithin(directoryPath, canonical)) {
+        throw new Error(
+          'backup repository target escapes its layout directory',
+        );
+      }
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    return path;
   }
 
   private async ensureLayout(): Promise<void> {
-    await verifyMountDevice(this.root, this.expectedDev);
-    await Deno.mkdir(this.root, { recursive: true, mode: 0o700 });
+    await ensureDirectory(this.root, false, 'backup repository root');
     for (const directory of directories) {
-      await Deno.mkdir(join(this.root, directory), {
-        recursive: true,
-        mode: 0o700,
-      });
+      await ensureDirectory(
+        join(this.root, directory),
+        true,
+        'backup repository layout directory',
+      );
+      await this.layoutDirectory(directory);
     }
   }
 
@@ -307,24 +465,40 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
     bytes: Uint8Array,
     suffix = '',
   ): Promise<string> {
-    const path = this.path(directory, id, suffix);
-    const file = await Deno.open(path, {
+    const path = await this.targetPath(directory, id, suffix);
+    const staging = await this.layoutDirectory('staging');
+    const stagedPath = join(staging, crypto.randomUUID() + '.tmp');
+    const file = await Deno.open(stagedPath, {
       createNew: true,
       write: true,
       mode: 0o600,
     });
+    let failure: unknown;
     try {
-      let offset = 0;
-      while (offset < bytes.length) {
-        const written = await file.write(bytes.subarray(offset));
-        if (written <= 0) throw new Error('short backup repository write');
-        offset += written;
+      try {
+        let offset = 0;
+        while (offset < bytes.length) {
+          const written = await file.write(bytes.subarray(offset));
+          if (written <= 0) throw new Error('short backup repository write');
+          offset += written;
+        }
+        await file.sync();
+      } finally {
+        file.close();
       }
-      await file.sync();
-    } finally {
-      file.close();
+      await Deno.link(stagedPath, path);
+      await syncDirectory(dirname(path));
+    } catch (error) {
+      failure = error;
     }
-    await syncDirectory(join(this.root, directory));
+    let cleanupFailure: unknown;
+    try {
+      await Deno.remove(stagedPath);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) cleanupFailure = error;
+    }
+    if (failure !== undefined) throw failure;
+    if (cleanupFailure !== undefined) throw cleanupFailure;
     return path;
   }
 
@@ -346,22 +520,28 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
   }
 
   async putObject(id: string, bytes: Uint8Array): Promise<ObjectReceipt> {
-    await this.ensureLayout();
-    const path = await this.writeOnce('objects', id, bytes);
-    return {
-      id,
-      size: bytes.length,
-      sha256: await readVerifiedBytes(path, bytes),
-    };
+    return await this.runExclusive(async () => {
+      await this.checkMount();
+      await this.ensureLayout();
+      const path = await this.writeOnce('objects', id, bytes);
+      return {
+        id,
+        size: bytes.length,
+        sha256: await readVerifiedBytes(path, bytes),
+      };
+    });
   }
 
   async getObject(id: string): Promise<Uint8Array> {
-    return await Deno.readFile(this.path('objects', id));
+    await this.checkMount();
+    return await Deno.readFile(await this.targetPath('objects', id));
   }
 
   async hasObject(id: string): Promise<boolean> {
+    await this.checkMount();
     try {
-      const stat = await Deno.stat(this.path('objects', id));
+      const path = await this.targetPath('objects', id);
+      const stat = await Deno.stat(path);
       if (!stat.isFile) throw new Error('backup object is not a regular file');
       return true;
     } catch (error) {
@@ -371,37 +551,50 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
   }
 
   async listObjects(): Promise<string[]> {
-    return await listIds(this.root, 'objects');
+    await this.checkMount();
+    return await listIds(await this.layoutDirectory('objects'));
   }
 
   async deleteObject(id: string): Promise<void> {
-    await Deno.remove(this.path('objects', id));
-    await syncDirectory(join(this.root, 'objects'));
+    await this.checkMount();
+    const path = await this.targetPath('objects', id);
+    await Deno.remove(path);
+    try {
+      await syncDirectory(dirname(path));
+    } catch (error) {
+      throw new BackupDeleteSyncError(error);
+    }
   }
 
   async publishCommit(
     pointId: string,
     record: SignedCommitRecord,
   ): Promise<void> {
-    await this.ensureLayout();
-    assertValidId(pointId);
-    await this.writeJsonOnce('commits', pointId, record);
+    await this.runExclusive(async () => {
+      await this.checkMount();
+      await this.ensureLayout();
+      assertValidId(pointId);
+      await this.writeJsonOnce('commits', pointId, record);
+    });
   }
 
   async readCommit(pointId: string): Promise<SignedCommitRecord> {
+    await this.checkMount();
     return await readJson(
-      this.path('commits', pointId, '.json'),
+      await this.targetPath('commits', pointId, '.json'),
     ) as SignedCommitRecord;
   }
 
   async listCommits(): Promise<string[]> {
-    return await listIds(this.root, 'commits', '.json');
+    await this.checkMount();
+    return await listIds(await this.layoutDirectory('commits'), '.json');
   }
 
   async publishRetirement(
     recordId: string,
     record: SignedRetentionRecord,
   ): Promise<void> {
+    await this.checkMount();
     await this.ensureLayout();
     assertValidId(recordId);
     await this.writeJsonOnce('retirements', recordId, record);
@@ -410,10 +603,12 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
   async listRetirements(): Promise<
     { id: string; record: SignedRetentionRecord }[]
   > {
+    await this.checkMount();
     const records: { id: string; record: SignedRetentionRecord }[] = [];
-    for (const id of await listIds(this.root, 'retirements', '.json')) {
+    const directory = await this.layoutDirectory('retirements');
+    for (const id of await listIds(directory, '.json')) {
       const record = await readJson(
-        this.path('retirements', id, '.json'),
+        await this.targetPath('retirements', id, '.json'),
       ) as SignedRetentionRecord;
       records.push({ id, record });
     }
@@ -421,21 +616,28 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
   }
 
   async acquireHold(hold: HoldRecord): Promise<void> {
-    await this.ensureLayout();
-    validateHold(hold);
-    await this.writeJsonOnce('holds', hold.holdId, hold);
+    await this.runExclusive(async () => {
+      await this.checkMount();
+      await this.ensureLayout();
+      validateHold(hold);
+      await this.writeJsonOnce('holds', hold.holdId, hold);
+    });
   }
 
   async releaseHold(holdId: string): Promise<void> {
-    await Deno.remove(this.path('holds', holdId, '.json'));
-    await syncDirectory(join(this.root, 'holds'));
+    await this.checkMount();
+    const path = await this.targetPath('holds', holdId, '.json');
+    await Deno.remove(path);
+    await syncDirectory(dirname(path));
   }
 
   async listHolds(): Promise<HoldRecord[]> {
+    await this.checkMount();
     const holds: HoldRecord[] = [];
-    for (const id of await listIds(this.root, 'holds', '.json')) {
+    const directory = await this.layoutDirectory('holds');
+    for (const id of await listIds(directory, '.json')) {
       const hold = await readJson(
-        this.path('holds', id, '.json'),
+        await this.targetPath('holds', id, '.json'),
       ) as HoldRecord;
       validateHold(hold, id);
       holds.push(hold);
@@ -450,7 +652,7 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
       commit_listing: false,
     };
     try {
-      await verifyMountDevice(this.root, this.expectedDev);
+      await this.checkMount();
       checks.mount_device = true;
       const stat = await Deno.stat(this.root);
       if (!stat.isDirectory) throw new Error('backup root is not a directory');
@@ -478,21 +680,24 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
       delete: false,
     };
     const probeId = 'probe-' + crypto.randomUUID();
-    const probePath = this.path('probes', probeId);
+    let probePath: string | undefined;
     try {
+      await this.checkMount();
       await this.ensureLayout();
       checks.mount_device = true;
       const bytes = crypto.getRandomValues(new Uint8Array(64));
+      probePath = await this.targetPath('probes', probeId);
       await this.writeOnce('probes', probeId, bytes);
       checks.write = true;
       await readVerifiedBytes(probePath, bytes);
       checks.read_back = true;
-      if (!(await listIds(this.root, 'probes')).includes(probeId)) {
+      const probes = await this.layoutDirectory('probes');
+      if (!(await listIds(probes)).includes(probeId)) {
         throw new Error('backup writer probe is missing from listing');
       }
       checks.listing = true;
       await Deno.remove(probePath);
-      await syncDirectory(join(this.root, 'probes'));
+      await syncDirectory(dirname(probePath));
       try {
         await Deno.stat(probePath);
         throw new Error('backup writer probe survived deletion');
@@ -502,7 +707,15 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
       checks.delete = true;
       return { mode: 'writer', ok: true, checks };
     } catch (error) {
-      await Deno.remove(probePath).catch(() => {});
+      if (probePath !== undefined) {
+        try {
+          await this.checkMount();
+          await Deno.remove(probePath);
+          await syncDirectory(dirname(probePath));
+        } catch {
+          // Preserve the capability failure that required probe cleanup.
+        }
+      }
       return {
         mode: 'writer',
         ok: false,
@@ -513,7 +726,7 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
   }
 }
 
-export async function sweepUnreachableObjects(
+async function sweepUnreachableObjectsCoordinated(
   adapter: BackupDestinationAdapter,
   writerPublicKeyB64: string,
 ): Promise<SweepResult> {
@@ -521,6 +734,7 @@ export async function sweepUnreachableObjects(
   try {
     objectIds = (await adapter.listObjects()).sort();
   } catch (error) {
+    if (error instanceof BackupMountDeviceError) throw error;
     return skippedSweep([], [], error);
   }
 
@@ -532,6 +746,7 @@ export async function sweepUnreachableObjects(
     // its objects even when it raced the first mark pass.
     fresh = await readReachability(adapter, writerPublicKeyB64);
   } catch (error) {
+    if (error instanceof BackupMountDeviceError) throw error;
     return skippedSweep(objectIds, [], error);
   }
 
@@ -556,6 +771,10 @@ export async function sweepUnreachableObjects(
       await adapter.deleteObject(objectId);
       deletedObjectIds.push(objectId);
     } catch (error) {
+      if (error instanceof BackupMountDeviceError) throw error;
+      if (error instanceof BackupDeleteSyncError) {
+        deletedObjectIds.push(objectId);
+      }
       return {
         keptObjectIds: objectIds.filter((id) => !deletedObjectIds.includes(id)),
         deletedObjectIds,
@@ -570,4 +789,16 @@ export async function sweepUnreachableObjects(
     deletedObjectIds,
     protectedPointIds,
   };
+}
+
+export async function sweepUnreachableObjects(
+  adapter: BackupDestinationAdapter,
+  writerPublicKeyB64: string,
+): Promise<SweepResult> {
+  if (adapter.runExclusive) {
+    return await adapter.runExclusive(() =>
+      sweepUnreachableObjectsCoordinated(adapter, writerPublicKeyB64)
+    );
+  }
+  return await sweepUnreachableObjectsCoordinated(adapter, writerPublicKeyB64);
 }

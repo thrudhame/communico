@@ -20,7 +20,11 @@ import { startAdminHttp } from '#root/api/admin-http/listener.ts';
 import metadata from '#root/deno.json' with { type: 'json' };
 import { ServerLifetime } from '#root/api/server-lifetime.ts';
 import { startFacade } from '#root/api/facade.ts';
-import { needsInitialSetup, runSetupMode } from '#root/api/setup/index.ts';
+import {
+  formatBrowserUrl,
+  needsInitialSetup,
+  runSetupMode,
+} from '#root/api/setup/index.ts';
 import { startHomeLinks } from '#engine/facade/home.ts';
 import { boundIngressReaders } from '#engine/backup/home-archive.ts';
 import {
@@ -258,6 +262,12 @@ if (config().server.role === 'facade') {
     );
   }
   adminHttp?.logs.record('serverReady');
+  if (adminHttp) {
+    const { bind, port } = adminHttp.address();
+    console.log(
+      `Admin UI: open ${formatBrowserUrl(bind, port)} in your browser`,
+    );
+  }
 }
 
 // Stop admission first; keep transports readable until admitted work drains.
