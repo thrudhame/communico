@@ -129,13 +129,27 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
       method = 'POST',
       body?: unknown,
       status = 200,
+      peerAddress?: string,
     ) {
+      const info = peerAddress === undefined ? undefined : {
+        remoteAddr: {
+          transport: 'tcp',
+          hostname: peerAddress,
+          port: 4321,
+        },
+      } as Deno.ServeHandlerInfo;
       const response = await handler(
         new Request(`${origin}/api/v1${path}`, {
           method,
-          headers: { Authorization: `Bearer ${token}` },
+          headers: {
+            Authorization: `Bearer ${token}`,
+            ...(peerAddress === undefined
+              ? {}
+              : { Host: new URL(origin).host }),
+          },
           body: body === undefined ? undefined : JSON.stringify(body),
         }),
+        info,
       );
       return await responseBody(
         response,
@@ -278,9 +292,27 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
         assertStringIncludes(lan.message, 'HTTPS');
         assertEquals(topics.length, beforeLan);
 
-        const challenge = await mutate('/backups/kit/challenge', 'POST', {
-          recipient: client.recipient,
-        });
+        const spoofedLoopback = await callAt(
+          'http://localhost:8009',
+          '/backups/kit/challenge',
+          'POST',
+          { recipient: client.recipient },
+          403,
+          '192.0.2.10',
+        );
+        assertEquals(spoofedLoopback.code, 'trusted_transport_required');
+        assertEquals(topics.length, beforeLan);
+
+        const beforeLoopback = topics.length;
+        const challenge = await callAt(
+          'http://localhost:8009',
+          '/backups/kit/challenge',
+          'POST',
+          { recipient: client.recipient },
+          200,
+          '127.0.0.1',
+        );
+        assertEquals(topics.length, beforeLoopback + 1);
         assert(!Object.hasOwn(challenge, 'kit'));
         assert(!JSON.stringify(challenge).includes(client.identity));
         assertEquals(challenge.checklist.recipient, client.recipient);
@@ -611,7 +643,7 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
     );
 
     await t.step(
-      'immediate runtime cancellation unblocks an in-flight HTTP run request',
+      'client abort unblocks an in-flight HTTP run request',
       async () => {
         const uploadStarted = Promise.withResolvers<void>();
         const releaseUpload = Promise.withResolvers<void>();
@@ -629,12 +661,23 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
           return await original.call(this, id, bytes);
         };
         try {
-          const pending = call('/backups/destinations/offsite/run', 'POST', {});
+          const controller = new AbortController();
+          const pending = handler(
+            new Request(`${base}/api/v1/backups/destinations/offsite/run`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}` },
+              body: '{}',
+              signal: controller.signal,
+            }),
+          );
           await uploadStarted.promise;
-          const cancelling = runtime!.cancelAll();
+          controller.abort(new Error('client disconnected'));
           releaseUpload.resolve();
-          const run = await pending;
-          await cancelling;
+          const run = await responseBody(
+            await pending,
+            200,
+            'aborted in-flight run',
+          );
           assertEquals(run.job.phase, 'interrupted');
         } finally {
           releaseUpload.resolve();
@@ -650,14 +693,14 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
         await mutate('/backups/destinations/offsite', 'DELETE', undefined, 204);
         assertEquals((await adapter.listCommits()).length, 2);
         assert((await readOnly('/backups/status')).catalog.length >= 2);
-        const retained = await rejected('/backups/destinations', 'POST', {
+        const reattached = await mutate('/backups/destinations', 'POST', {
           id: 'offsite',
-          name: 'Rejected reconnection',
+          name: 'Verified reconnection',
           target: localTarget(join(root, 'repository')),
           schedule,
           retention,
-        }, 409);
-        assertEquals(retained.code, 'destination_exists');
+        }, 201);
+        assertEquals(reattached.destination.runtime.sequence, 2);
 
         await mutate('/backups/destinations', 'POST', {
           id: 'disposable',
@@ -734,6 +777,52 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
         } finally {
           await matrixRuntime.stop();
         }
+      },
+    );
+
+    await t.step(
+      'run body completing after runtime shutdown is rejected without blocking shutdown',
+      async () => {
+        const bodyRead = Promise.withResolvers<void>();
+        const releaseBody = Promise.withResolvers<void>();
+        let bodyController!: ReadableStreamDefaultController<Uint8Array>;
+        let pulled = false;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (pulled) return;
+            pulled = true;
+            bodyController = controller;
+            bodyRead.resolve();
+            return releaseBody.promise;
+          },
+        });
+        const pending = handler(
+          new Request(
+            `${base}/api/v1/backups/destinations/disposable/run`,
+            {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}` },
+              body,
+            },
+          ),
+        );
+        await bodyRead.promise;
+        const before = topics.length;
+        const jobsBefore = runtime!.getStatus().jobs.length;
+        const cancelling = runtime!.cancelAll();
+        await cancelling;
+        bodyController.enqueue(encoder.encode('{}'));
+        bodyController.close();
+        releaseBody.resolve();
+        const late = await responseBody(
+          await pending,
+          503,
+          'late run after runtime shutdown',
+        );
+        assertEquals(late.code, 'unavailable');
+        assertEquals(late.message, 'Backup runtime is shutting down');
+        assertEquals(topics.length, before);
+        assertEquals(runtime!.getStatus().jobs.length, jobsBefore);
       },
     );
   } finally {

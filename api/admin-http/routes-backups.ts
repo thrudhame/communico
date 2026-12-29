@@ -7,11 +7,13 @@ import {
   type RetentionPolicy,
   validateRetentionPolicy,
 } from '#engine/backup/automated/retention-policy.ts';
-import type {
-  AddDestinationInput,
-  AutomatedBackupRuntime,
-  RunDestinationOptions,
-  UpdateDestinationInput,
+import {
+  type AddDestinationInput,
+  type AutomatedBackupRuntime,
+  BACKUP_RUN_REQUEST_CANCELLED,
+  BACKUP_RUNTIME_SHUTTING_DOWN,
+  type RunDestinationOptions,
+  type UpdateDestinationInput,
 } from '#engine/backup/automated/runtime.ts';
 import {
   type DestinationSchedule,
@@ -47,6 +49,7 @@ export async function backupRoutes(
   deps: BackupDependencies,
   request: Request,
   pathname: string,
+  address: string,
 ): Promise<Response | null> {
   const runtime = deps.backups;
   if (
@@ -72,7 +75,7 @@ export async function backupRoutes(
     route === `POST ${API}/kit/challenge` ||
     route === `POST ${API}/kit/rotate`
   ) {
-    requireTrustedTransport(request);
+    requireTrustedTransport(request, address);
     const body = await readBackupBody(request, ['recipient']);
     const recipient = requiredText(body.recipient, 'recipient');
     validatePublicRecipient(recipient);
@@ -218,7 +221,11 @@ export async function backupRoutes(
     ]);
     const job = await perform(
       true,
-      () => runtime.runDestinationNow(id, runOptions(body)),
+      () =>
+        runtime.runDestinationNow(id, {
+          ...runOptions(body),
+          signal: request.signal,
+        }),
     );
     return json({ job });
   }
@@ -248,7 +255,7 @@ export async function backupRoutes(
     return json({ scrub });
   }
   if (request.method === 'POST' && action === 'drill') {
-    requireTrustedTransport(request);
+    requireTrustedTransport(request, address);
     const body = await readBackupBody(request, ['pointId', 'kit'], true);
     const pointId = requiredText(body.pointId, 'pointId');
     const kitText = requiredText(body.kit, 'kit');
@@ -338,12 +345,9 @@ function validatePublicRecipient(recipient: string): void {
   }
 }
 
-function requireTrustedTransport(request: Request): void {
-  const url = new URL(request.url);
-  const loopback = ['127.0.0.1', '::1', '[::1]', 'localhost'].includes(
-    url.hostname,
-  );
-  if (url.protocol === 'https:' || loopback) return;
+function requireTrustedTransport(request: Request, address: string): void {
+  const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address);
+  if (new URL(request.url).protocol === 'https:' || loopback) return;
   throw new AdminHttpError(
     403,
     'trusted_transport_required',
@@ -385,6 +389,16 @@ async function backupCall<T>(operation: () => Promise<T>): Promise<T> {
   } catch (error) {
     if (error instanceof AdminHttpError) throw error;
     const message = error instanceof Error ? error.message : '';
+    if (message === BACKUP_RUNTIME_SHUTTING_DOWN) {
+      throw new AdminHttpError(
+        503,
+        'unavailable',
+        BACKUP_RUNTIME_SHUTTING_DOWN,
+      );
+    }
+    if (message === BACKUP_RUN_REQUEST_CANCELLED) {
+      throw new AdminHttpError(503, 'unavailable', message);
+    }
     if (/unknown backup (?:destination|catalog point)/.test(message)) {
       throw new AdminHttpError(
         404,

@@ -140,10 +140,14 @@ export type UpdateDestinationInput = Partial<
   >
 >;
 
+export const BACKUP_RUNTIME_SHUTTING_DOWN = 'Backup runtime is shutting down';
+export const BACKUP_RUN_REQUEST_CANCELLED = 'Backup run request was cancelled';
+
 export type RunDestinationOptions = {
   kind?: 'manual' | 'maintenance';
   label?: string;
   maintenanceLinkId?: string;
+  signal?: AbortSignal;
 };
 
 export type NotificationSinks = {
@@ -225,9 +229,24 @@ function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw abortError(signal);
 }
 
+function throwIfRunRequestAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error(BACKUP_RUN_REQUEST_CANCELLED);
+}
+
 function isAbort(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted || (error instanceof DOMException &&
     error.name === 'AbortError');
+}
+
+async function captureCleanupFailure(
+  cleanup: (() => Promise<void>) | undefined,
+): Promise<{ error: unknown } | null> {
+  try {
+    await cleanup?.();
+    return null;
+  } catch (error) {
+    return { error };
+  }
 }
 
 function pointChronological(left: CatalogPoint, right: CatalogPoint): number {
@@ -288,6 +307,7 @@ export class AutomatedBackupRuntime {
   private readonly notifications = new Set<Promise<void>>();
   private readonly notificationResults: NotificationDeliveryResult[] = [];
   private timer: ReturnType<typeof setInterval> | undefined;
+  private acceptingRuns = true;
   private roundRobinCursor = 0;
   private tickQueue: Promise<void> = Promise.resolve();
 
@@ -322,6 +342,18 @@ export class AutomatedBackupRuntime {
 
   private adapter(destination: DestinationRecord): BackupDestinationAdapter {
     return createDestinationAdapter(destination, this.protectedRoots);
+  }
+
+  beginShutdown(): void {
+    this.acceptingRuns = false;
+    if (this.timer !== undefined) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  private requireAcceptingRuns(): void {
+    if (!this.acceptingRuns) throw new Error(BACKUP_RUNTIME_SHUTTING_DOWN);
   }
 
   private requireDestination(
@@ -795,6 +827,7 @@ export class AutomatedBackupRuntime {
   }
 
   private async tickInner(nowMs: number): Promise<void> {
+    if (!this.acceptingRuns) return;
     await this.store.init();
     const state = this.store.state;
     const destinations = [...state.destinations];
@@ -877,7 +910,7 @@ export class AutomatedBackupRuntime {
     for (
       const destinationId of new Set([...automatic, ...this.queues.keys()])
     ) {
-      await this.dispatch(destinationId);
+      if (this.acceptingRuns) await this.dispatch(destinationId);
     }
   }
 
@@ -885,6 +918,8 @@ export class AutomatedBackupRuntime {
     destinationId: string,
     options: RunDestinationOptions = {},
   ): Promise<BackupJobStatus> {
+    this.requireAcceptingRuns();
+    throwIfRunRequestAborted(options.signal);
     this.requireDestination(this.store.state, destinationId);
     const deferred = Promise.withResolvers<BackupJobStatus>();
     const request: RunRequest = {
@@ -893,6 +928,7 @@ export class AutomatedBackupRuntime {
       ...(options.maintenanceLinkId === undefined
         ? {}
         : { maintenanceLinkId: options.maintenanceLinkId }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
       requestedAt: this.iso(),
       deferred,
     };
@@ -916,10 +952,15 @@ export class AutomatedBackupRuntime {
   }
 
   private async dispatch(destinationId: string): Promise<void> {
+    this.requireAcceptingRuns();
     if (this.targetUpdates.has(destinationId)) return;
     if (this.active.has(destinationId)) return;
     const queue = this.queues.get(destinationId);
-    const request = queue?.shift();
+    let request = queue?.shift();
+    while (request?.signal?.aborted) {
+      request.deferred?.reject(new Error(BACKUP_RUN_REQUEST_CANCELLED));
+      request = queue?.shift();
+    }
     if (!request) {
       this.queues.delete(destinationId);
       await this.store.update((state) => {
@@ -932,6 +973,10 @@ export class AutomatedBackupRuntime {
     }
     const runId = crypto.randomUUID();
     const controller = new AbortController();
+    const requestSignal = request.signal;
+    const onRequestAbort = () =>
+      controller.abort(new Error(BACKUP_RUN_REQUEST_CANCELLED));
+    requestSignal?.addEventListener('abort', onRequestAbort, { once: true });
     const active: ActiveRun = {
       runId,
       controller,
@@ -939,6 +984,7 @@ export class AutomatedBackupRuntime {
     };
     active.promise = this.execute(destinationId, request, active).finally(
       async () => {
+        requestSignal?.removeEventListener('abort', onRequestAbort);
         this.active.delete(destinationId);
         try {
           await this.store.update((state) => {
@@ -952,7 +998,7 @@ export class AutomatedBackupRuntime {
             }
           });
         } finally {
-          await this.dispatch(destinationId);
+          if (this.acceptingRuns) await this.dispatch(destinationId);
         }
       },
     ).then(() => {
@@ -1001,6 +1047,7 @@ export class AutomatedBackupRuntime {
     };
     this.updateJob(job);
     let destination = initialDestination;
+    let cleanupRemedy: string | null = null;
     try {
       if (!destination) throw new Error('unknown backup destination');
       const initialState = this.store.state;
@@ -1026,6 +1073,7 @@ export class AutomatedBackupRuntime {
       let published!: Awaited<ReturnType<typeof publishEncryptedPoint>>;
       let bytesSent = 0;
       let uploadedObjects = 0;
+      let publicationFailure: { error: unknown } | null = null;
       try {
         throwIfAborted(active.controller.signal);
         validCapture(capture);
@@ -1064,9 +1112,16 @@ export class AutomatedBackupRuntime {
           items: capture.items,
           index,
         });
-      } finally {
-        await capture.cleanup?.();
+      } catch (error) {
+        publicationFailure = { error };
       }
+      const cleanupFailure = await captureCleanupFailure(capture.cleanup);
+      if (cleanupFailure !== null) {
+        cleanupRemedy = `Backup capture cleanup failed after publication: ${
+          this.safeError(cleanupFailure.error, destination)
+        }`;
+      }
+      if (publicationFailure !== null) throw publicationFailure.error;
       job.reusedObjects = published.reusedObjects;
       this.updateJob(job);
       throwIfAborted(active.controller.signal);
@@ -1161,9 +1216,12 @@ export class AutomatedBackupRuntime {
         current.runtime.backoffUntil = null;
         current.runtime.lastError = null;
         current.runtime.lastErrorRetryable = null;
-        current.runtime.lastRemedy = retention.sweepSkipped
-          ? 'Unreachable-object sweep was skipped safely; inspect repository signatures.'
-          : null;
+        current.runtime.lastRemedy = [
+          cleanupRemedy,
+          retention.sweepSkipped
+            ? 'Unreachable-object sweep was skipped safely; inspect repository signatures.'
+            : null,
+        ].filter((remedy) => remedy !== null).join(' ') || null;
         current.runtime.lastReceipt = receipt;
       });
       this.resolveIncident(
@@ -1218,7 +1276,8 @@ export class AutomatedBackupRuntime {
           current.runtime.consecutiveFailures = failures;
           current.runtime.lastError = safe;
           current.runtime.lastErrorRetryable = assessment.retryable;
-          current.runtime.lastRemedy = assessment.remedy;
+          current.runtime.lastRemedy = [assessment.remedy, cleanupRemedy]
+            .filter((remedy) => remedy !== null).join(' ');
           current.runtime.backoffUntil = backoffUntilMs === null
             ? null
             : new Date(backoffUntilMs).toISOString();
@@ -1331,13 +1390,9 @@ export class AutomatedBackupRuntime {
   private async cancelAndWait(
     destinationId: string,
     interruptQueued = true,
+    message = 'Backup run cancelled by a destination configuration change.',
   ): Promise<void> {
-    if (interruptQueued) {
-      this.interruptQueued(
-        destinationId,
-        'Backup run cancelled by a destination configuration change.',
-      );
-    }
+    if (interruptQueued) this.interruptQueued(destinationId, message);
     while (this.active.has(destinationId)) {
       const active = this.active.get(destinationId)!;
       active.controller.abort(
@@ -1357,7 +1412,7 @@ export class AutomatedBackupRuntime {
         await targetUpdate;
         continue;
       }
-      await this.dispatch(destinationId);
+      if (this.acceptingRuns) await this.dispatch(destinationId);
       await this.active.get(destinationId)?.promise;
     }
   }
@@ -1389,17 +1444,16 @@ export class AutomatedBackupRuntime {
   }
 
   cancelAll(): Promise<void> {
-    if (this.timer !== undefined) {
-      clearInterval(this.timer);
-      this.timer = undefined;
-    }
+    this.beginShutdown();
     const activeIds = new Set([
       ...this.active.keys(),
       ...this.queues.keys(),
     ]);
-    return Promise.all([...activeIds].map((id) => this.cancelAndWait(id))).then(
-      () => undefined,
-    );
+    return Promise.all(
+      [...activeIds].map((id) =>
+        this.cancelAndWait(id, true, BACKUP_RUNTIME_SHUTTING_DOWN)
+      ),
+    ).then(() => undefined);
   }
 
   async stop(): Promise<void> {
