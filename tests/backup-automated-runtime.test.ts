@@ -479,6 +479,260 @@ Deno.test('backup runtime: cancellation preserves uploaded objects without publi
   });
 });
 
+Deno.test('backup runtime: lazy capture items are read serially and always cleaned up', async (t) => {
+  await t.step('successful publication', async () => {
+    await withTempRoot(async (root) => {
+      let activeReads = 0;
+      let maximumActiveReads = 0;
+      let reads = 0;
+      let cleanups = 0;
+      const item = (path: string, value: string) => ({
+        path,
+        scope: 'store',
+        readPlaintext: async () => {
+          reads++;
+          activeReads++;
+          maximumActiveReads = Math.max(maximumActiveReads, activeReads);
+          try {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            return encoder.encode(value);
+          } finally {
+            activeReads--;
+          }
+        },
+      });
+      const capture: CaptureSource = ({ cutAt }) =>
+        Promise.resolve({
+          cutAt,
+          items: [item('store/one', 'one'), item('store/two', 'two')],
+          counts: { rooms: 1, accounts: 1, media: 0 },
+          configCategories: ['store'],
+          cleanup: () => {
+            cleanups++;
+            return Promise.resolve();
+          },
+        });
+      const { runtime } = await makeHarness(root, capture);
+      await addLocal(runtime, root, 'lazy-success');
+      const status = await runtime.runDestinationNow('lazy-success');
+      assertEquals(status.phase, 'published');
+      assertEquals(reads, 2);
+      assertEquals(maximumActiveReads, 1);
+      assertEquals(cleanups, 1);
+    });
+  });
+
+  await t.step('lazy read failure', async () => {
+    await withTempRoot(async (root) => {
+      let reads = 0;
+      let cleanups = 0;
+      const capture: CaptureSource = ({ cutAt }) =>
+        Promise.resolve({
+          cutAt,
+          items: [
+            {
+              path: 'store/one',
+              scope: 'store',
+              readPlaintext: () => {
+                reads++;
+                return Promise.resolve(encoder.encode('one'));
+              },
+            },
+            {
+              path: 'store/two',
+              scope: 'store',
+              readPlaintext: () => {
+                reads++;
+                return Promise.reject(new Error('injected lazy read failure'));
+              },
+            },
+          ],
+          counts: { rooms: 1, accounts: 1, media: 0 },
+          configCategories: ['store'],
+          cleanup: () => {
+            cleanups++;
+            return Promise.resolve();
+          },
+        });
+      const { runtime } = await makeHarness(root, capture);
+      await addLocal(runtime, root, 'lazy-failure');
+      const status = await runtime.runDestinationNow('lazy-failure');
+      assertEquals(status.phase, 'failed');
+      assertEquals(reads, 2);
+      assertEquals(cleanups, 1);
+      assertStringIncludes(status.lastError!, 'injected lazy read failure');
+    });
+  });
+
+  await t.step('aborted lazy read', async () => {
+    await withTempRoot(async (root) => {
+      const readStarted = Promise.withResolvers<void>();
+      const releaseRead = Promise.withResolvers<void>();
+      let cleanups = 0;
+      const capture: CaptureSource = ({ cutAt, signal }) =>
+        Promise.resolve({
+          cutAt,
+          items: [{
+            path: 'store/one',
+            scope: 'store',
+            readPlaintext: async () => {
+              readStarted.resolve();
+              await releaseRead.promise;
+              signal.throwIfAborted();
+              return encoder.encode('one');
+            },
+          }],
+          counts: { rooms: 1, accounts: 1, media: 0 },
+          configCategories: ['store'],
+          cleanup: () => {
+            cleanups++;
+            return Promise.resolve();
+          },
+        });
+      const { runtime } = await makeHarness(root, capture);
+      await addLocal(runtime, root, 'lazy-abort');
+      const running = runtime.runDestinationNow('lazy-abort');
+      try {
+        const observed = await Promise.race([
+          readStarted.promise.then(() => 'read' as const),
+          running.then((status) => status.phase),
+        ]);
+        assertEquals(observed, 'read');
+        const cancelling = runtime.cancelRun('lazy-abort');
+        releaseRead.resolve();
+        const status = await running;
+        await cancelling;
+        assertEquals(status.phase, 'interrupted');
+        assertEquals(cleanups, 1);
+      } finally {
+        releaseRead.resolve();
+        await runtime.stop();
+      }
+    });
+  });
+});
+
+Deno.test('backup runtime: cleanup failure retains published point bookkeeping', async () => {
+  await withTempRoot(async (root) => {
+    let cleanups = 0;
+    const capture: CaptureSource = ({ destinationId, cutAt }) =>
+      Promise.resolve({
+        ...captureResult(destinationId, cutAt),
+        cleanup: () => {
+          cleanups++;
+          return Promise.reject(new Error('injected cleanup failure'));
+        },
+      });
+    const { runtime, store } = await makeHarness(root, capture);
+    await addLocal(runtime, root, 'cleanup-success');
+
+    const status = await runtime.runDestinationNow('cleanup-success');
+    assertEquals(status.phase, 'published');
+    assertEquals(cleanups, 1);
+    assertEquals(store.state.catalog.length, 1);
+    assert(store.state.catalog[0].storageCheckedAt !== null);
+    const destination = store.state.destinations[0];
+    assertEquals(destination.runtime.lastScrubOk, true);
+    assert(destination.runtime.lastReceipt !== null);
+    assertStringIncludes(destination.runtime.lastRemedy!, 'cleanup');
+    const indexEntries = JSON.parse(
+      await Deno.readTextFile(join(store.indexesDir, 'cleanup-success.json')),
+    ) as unknown[];
+    assertEquals(indexEntries.length, 1);
+    const scrub = await runtime.scrubDestination('cleanup-success');
+    assert(scrub.ok);
+  });
+});
+
+Deno.test('backup runtime: cleanup failure cannot mask publication failure', async () => {
+  await withTempRoot(async (root) => {
+    let cleanups = 0;
+    const capture: CaptureSource = ({ cutAt }) =>
+      Promise.resolve({
+        cutAt,
+        items: [{
+          path: 'store/publication-failure',
+          scope: 'store',
+          readPlaintext: () =>
+            Promise.reject(new Error('injected publication failure')),
+        }],
+        counts: { rooms: 1, accounts: 1, media: 0 },
+        configCategories: ['store'],
+        cleanup: () => {
+          cleanups++;
+          return Promise.reject(new Error('injected cleanup failure'));
+        },
+      });
+    const { runtime, store } = await makeHarness(root, capture);
+    await addLocal(runtime, root, 'cleanup-failure');
+
+    const status = await runtime.runDestinationNow('cleanup-failure');
+    assertEquals(status.phase, 'failed');
+    assertEquals(cleanups, 1);
+    assertStringIncludes(status.lastError!, 'injected publication failure');
+    assertFalse(status.lastError!.includes('injected cleanup failure'));
+    assertStringIncludes(
+      store.state.destinations[0].runtime.lastError!,
+      'injected publication failure',
+    );
+    assertStringIncludes(
+      store.state.destinations[0].runtime.lastRemedy!,
+      'injected cleanup failure',
+    );
+    assertEquals(store.state.catalog, []);
+  });
+});
+
+Deno.test('backup runtime: cancelAll closes run admission', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime } = await makeHarness(root);
+    await addLocal(runtime, root, 'shutdown');
+    await runtime.cancelAll();
+
+    await assertRejects(
+      () => runtime.runDestinationNow('shutdown'),
+      Error,
+      'Backup runtime is shutting down',
+    );
+    const internals = runtime as unknown as {
+      dispatch(destinationId: string): Promise<void>;
+    };
+    await assertRejects(
+      () => internals.dispatch('shutdown'),
+      Error,
+      'Backup runtime is shutting down',
+    );
+  });
+});
+
+Deno.test('backup runtime: caller abort interrupts an active manual run', async () => {
+  await withTempRoot(async (root) => {
+    const entered = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const capture: CaptureSource = async ({ destinationId, cutAt, signal }) => {
+      signal.addEventListener('abort', () => aborted.resolve(), { once: true });
+      entered.resolve();
+      await release.promise;
+      signal.throwIfAborted();
+      return captureResult(destinationId, cutAt);
+    };
+    const { runtime } = await makeHarness(root, capture);
+    await addLocal(runtime, root, 'caller-abort');
+    const controller = new AbortController();
+    const options = { kind: 'manual' as const, signal: controller.signal };
+    const running = runtime.runDestinationNow('caller-abort', options);
+    await entered.promise;
+    controller.abort(new Error('client disconnected'));
+    release.resolve();
+
+    const status = await running;
+    assertEquals(status.phase, 'interrupted');
+    await aborted.promise;
+    assertEquals(runtime.store.state.catalog, []);
+  });
+});
+
 Deno.test('backup runtime: remove cancels active work and interrupts queued requests', async () => {
   await withTempRoot(async (root) => {
     const entered = Promise.withResolvers<void>();

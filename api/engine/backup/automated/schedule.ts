@@ -31,6 +31,8 @@ export type BackoffPolicy = {
   maxAttempts: number;
 };
 
+export const MAX_INTERVAL_MINUTES = 525_600;
+
 const dayMs = 24 * 60 * 60 * 1000;
 const minuteMs = 60 * 1000;
 const weekdays: Record<string, number> = {
@@ -65,8 +67,13 @@ export function validateSchedule(schedule: DestinationSchedule): void {
   validateTimeZone(schedule.timeZone);
   const rule = schedule.rule;
   if (rule.kind === 'interval') {
-    if (!Number.isInteger(rule.intervalMinutes) || rule.intervalMinutes < 1) {
-      throw new RangeError('intervalMinutes must be a positive integer');
+    if (
+      !Number.isInteger(rule.intervalMinutes) || rule.intervalMinutes < 1 ||
+      rule.intervalMinutes > MAX_INTERVAL_MINUTES
+    ) {
+      throw new RangeError(
+        'intervalMinutes must be a positive integer no greater than 525600',
+      );
     }
     return;
   }
