@@ -34,6 +34,7 @@ import {
   type CaptureSource,
 } from '#engine/backup/automated/runtime.ts';
 import { BackupStateStore } from '#engine/backup/automated/state.ts';
+import { captureManagedHttps } from '#engine/backup/automated/managed-https.ts';
 import {
   observeHomeLanTls,
   startHomeLanHttps,
@@ -70,7 +71,7 @@ async function readCaptureChunk(
 }
 
 function storeCapture(app: App, stateDir: string): CaptureSource {
-  return async function capture({ signal, cutAt }) {
+  return async function capture({ signal, cutAt, includeManagedHttpsKeys }) {
     signal.throwIfAborted();
     const stage = await Deno.makeTempDir({
       dir: stateDir,
@@ -103,6 +104,13 @@ function storeCapture(app: App, stateDir: string): CaptureSource {
           });
         }
       }
+      const managedHttps = await captureManagedHttps({
+        storeDir: app.store.directory,
+        includeManagedHttpsKeys,
+        signal,
+        stageDir: join(stage, 'managed-https'),
+      });
+      items.push(...managedHttps.items);
       signal.throwIfAborted();
       retained = true;
       return {
@@ -114,7 +122,7 @@ function storeCapture(app: App, stateDir: string): CaptureSource {
             .length,
           media: 0,
         },
-        configCategories: ['store'],
+        configCategories: ['store', ...managedHttps.configCategories],
         cleanup: async () => {
           await Deno.remove(stage, { recursive: true });
         },

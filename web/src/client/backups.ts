@@ -108,6 +108,12 @@ export function createBackupsClient(api: AdminApi) {
   function status(signal?: AbortSignal) {
     return api.request('GET /backups/status', { signal });
   }
+  function setIncludeManagedHttpsKeys(enabled: boolean, signal?: AbortSignal) {
+    return api.request('PUT /backups/options', {
+      body: { includeManagedHttpsKeys: enabled },
+      signal,
+    });
+  }
   function challenge(recipient: string, signal?: AbortSignal) {
     assertNoRecoveryIdentity(recipient);
     return api.request('POST /backups/kit/challenge', {
@@ -278,6 +284,7 @@ export function createBackupsClient(api: AdminApi) {
 
   return {
     status,
+    setIncludeManagedHttpsKeys,
     challenge,
     rotate,
     confirmKit,
@@ -1333,6 +1340,19 @@ export function createBackupsView(
       });
   }
 
+  function setIncludeManagedHttpsKeys(enabled: boolean) {
+    return perform(
+      'backup-options',
+      async (signal) => {
+        return await client.setIncludeManagedHttpsKeys(enabled, signal);
+      },
+      () =>
+        enabled
+          ? 'Managed HTTPS certificates and ACME keys will be included in new backups.'
+          : 'Managed HTTPS certificates and ACME keys will be excluded from new backups.',
+    );
+  }
+
   function saveNotifications(fields: OperationValues) {
     return perform('notifications-save', async (signal) => {
       return await client.updateNotifications(
@@ -1545,6 +1565,7 @@ export function createBackupsView(
     removeDestination,
     eraseDestination,
     drillDestination,
+    setIncludeManagedHttpsKeys,
     saveNotifications,
     sendTestNotification,
     beginKit,

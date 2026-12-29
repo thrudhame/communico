@@ -224,6 +224,18 @@ function selectedPoint(body: Record<string, unknown>): string | undefined {
   return body.pointId;
 }
 
+function restoreManagedHttpsKeys(body: Record<string, unknown>): boolean {
+  const value = body.restoreManagedHttpsKeys;
+  if (value === undefined) return false;
+  if (typeof value !== 'boolean') {
+    throw new RecoveryHttpError(
+      400,
+      'restoreManagedHttpsKeys must be a boolean',
+    );
+  }
+  return value;
+}
+
 function safeError(error: unknown, secrets: readonly string[]): string {
   let message = error instanceof Error ? error.message : String(error);
   for (const secret of secrets.filter((value) => value.length > 0)) {
@@ -314,6 +326,7 @@ export function createRecoveryHttpHandler(
               options.practiceRoot,
               'candidate-' + crypto.randomUUID(),
             ),
+            restoreManagedHttpsKeys: restoreManagedHttpsKeys(body),
           }),
         );
       }
@@ -331,6 +344,7 @@ export function createRecoveryHttpHandler(
           stateDir: options.stateDir,
           replace: body.replace === true,
           oldServerFenced: body.oldServerFenced === true,
+          restoreManagedHttpsKeys: restoreManagedHttpsKeys(body),
         }),
       );
     } catch (error) {

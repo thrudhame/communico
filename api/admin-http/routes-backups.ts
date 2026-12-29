@@ -71,6 +71,18 @@ export async function backupRoutes(
       await perform(false, () => Promise.resolve(runtime.getStatus())),
     );
   }
+  if (route === `PUT ${API}/options`) {
+    const body = await readBackupBody(request, ['includeManagedHttpsKeys']);
+    const includeManagedHttpsKeys = boolean(
+      body.includeManagedHttpsKeys,
+      'includeManagedHttpsKeys',
+    );
+    await perform(
+      true,
+      () => runtime.updateBackupOptions({ includeManagedHttpsKeys }),
+    );
+    return json({ includeManagedHttpsKeys });
+  }
   if (
     route === `POST ${API}/kit/challenge` ||
     route === `POST ${API}/kit/rotate`

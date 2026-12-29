@@ -84,6 +84,7 @@ export type CaptureSource = (options: {
   signal: AbortSignal;
   destinationId: string;
   cutAt: string;
+  includeManagedHttpsKeys: boolean;
 }) => Promise<CaptureCutResult>;
 
 export type BackupJobStatus = {
@@ -1107,6 +1108,7 @@ export class AutomatedBackupRuntime {
         signal: active.controller.signal,
         destinationId,
         cutAt: startedAt,
+        includeManagedHttpsKeys: initialState.includeManagedHttpsKeys,
       });
       let sequence!: number;
       let pointId!: string;
@@ -1951,6 +1953,17 @@ export class AutomatedBackupRuntime {
       ],
     );
     return { plan, sweepSkipped: sweep.skippedReason !== undefined };
+  }
+
+  async updateBackupOptions(input: {
+    includeManagedHttpsKeys: boolean;
+  }): Promise<void> {
+    if (typeof input.includeManagedHttpsKeys !== 'boolean') {
+      throw new Error('includeManagedHttpsKeys must be a boolean');
+    }
+    await this.store.update((state) => {
+      state.includeManagedHttpsKeys = input.includeManagedHttpsKeys;
+    });
   }
 
   async updateNotifications(input: {

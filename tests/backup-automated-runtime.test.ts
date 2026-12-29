@@ -19,6 +19,10 @@ import {
   LocalBackupAdapter,
   runExclusiveRepository,
 } from '#engine/backup/automated/repository.ts';
+import {
+  captureManagedHttps,
+  isCanonicalManagedHttpsFileName,
+} from '#engine/backup/automated/managed-https.ts';
 import type { RetentionPolicy } from '#engine/backup/automated/retention-policy.ts';
 import type { DestinationSchedule } from '#engine/backup/automated/schedule.ts';
 import {
@@ -296,6 +300,178 @@ Deno.test('backup runtime state: private atomic persistence, redaction and disjo
     const reopened = await BackupStateStore.open(store.stateDir);
     assertEquals(reopened.state.indexKeyB64, store.state.indexKeyB64);
     assertEquals(reopened.state.destinations.length, 4);
+  });
+});
+
+Deno.test('backup runtime state: older state defaults managed HTTPS capture off and validates the option', async () => {
+  await withTempRoot(async (root) => {
+    const stateDir = join(root, 'state');
+    const initial = await BackupStateStore.open(stateDir);
+    const path = join(stateDir, 'state.json');
+    const older = JSON.parse(await Deno.readTextFile(path)) as Record<
+      string,
+      unknown
+    >;
+    delete older.includeManagedHttpsKeys;
+    await Deno.writeTextFile(path, JSON.stringify(older));
+    await Deno.chmod(path, 0o600);
+
+    const reopened = await BackupStateStore.open(stateDir);
+    assertFalse(reopened.state.includeManagedHttpsKeys);
+    assertEquals(initial.state.includeManagedHttpsKeys, false);
+
+    for (const invalid of [null, 'true', 1]) {
+      await Deno.writeTextFile(
+        path,
+        JSON.stringify({ ...older, includeManagedHttpsKeys: invalid }),
+      );
+      await assertRejects(
+        () => BackupStateStore.open(stateDir),
+        Error,
+        'includeManagedHttpsKeys must be a boolean',
+      );
+    }
+  });
+});
+
+Deno.test('backup runtime: managed HTTPS option persists and reaches each capture', async () => {
+  await withTempRoot(async (root) => {
+    const observed: boolean[] = [];
+    const capture: CaptureSource = (options) => {
+      observed.push(options.includeManagedHttpsKeys);
+      return Promise.resolve(captureResult(
+        options.destinationId,
+        options.cutAt,
+      ));
+    };
+    const { runtime, store } = await makeHarness(root, capture);
+    assertFalse(runtime.getStatus().includeManagedHttpsKeys);
+    await addLocal(runtime, root, 'options');
+    assertEquals(
+      (await runtime.runDestinationNow('options')).phase,
+      'published',
+    );
+
+    await runtime.updateBackupOptions({ includeManagedHttpsKeys: true });
+    assertEquals(store.state.includeManagedHttpsKeys, true);
+    assertEquals(runtime.getStatus().includeManagedHttpsKeys, true);
+    assertEquals(
+      (await runtime.runDestinationNow('options')).phase,
+      'published',
+    );
+    assertEquals(observed, [false, true]);
+
+    const reopened = await BackupStateStore.open(store.stateDir);
+    assertEquals(reopened.state.includeManagedHttpsKeys, true);
+    await runtime.updateBackupOptions({ includeManagedHttpsKeys: false });
+    const persisted = JSON.parse(
+      await Deno.readTextFile(join(store.stateDir, 'state.json')),
+    ) as { includeManagedHttpsKeys: boolean };
+    assertFalse(persisted.includeManagedHttpsKeys);
+    assertFalse(
+      (await BackupStateStore.open(store.stateDir)).state
+        .includeManagedHttpsKeys,
+    );
+  });
+});
+
+Deno.test('backup capture: managed HTTPS staging is opt-in, canonical and lazy', async () => {
+  await withTempRoot(async (root) => {
+    const storeDir = join(root, 'store');
+    const managedDir = join(storeDir, 'managed-tls');
+    const signal = new AbortController().signal;
+    assertEquals(
+      await captureManagedHttps({
+        storeDir,
+        includeManagedHttpsKeys: true,
+        signal,
+      }),
+      { items: [], configCategories: [] },
+    );
+
+    await Deno.mkdir(managedDir, { recursive: true, mode: 0o700 });
+    await Deno.chmod(managedDir, 0o700);
+    const keyName = 'key-' + 'a'.repeat(64);
+    const chainName = 'chain-' + 'b'.repeat(64);
+    const accountName = 'acme-production.pk8';
+    const keyBytes = encoder.encode('serving private key');
+    await Deno.writeFile(join(managedDir, keyName), keyBytes, { mode: 0o600 });
+    await Deno.writeTextFile(join(managedDir, chainName), 'certificate chain', {
+      mode: 0o600,
+    });
+    await Deno.writeTextFile(
+      join(managedDir, accountName),
+      'ACME account key',
+      {
+        mode: 0o600,
+      },
+    );
+    await Deno.writeTextFile(
+      join(managedDir, 'acme-staging.pk8'),
+      'staging account key',
+      { mode: 0o600 },
+    );
+    await Deno.writeTextFile(
+      join(managedDir, 'private-key.pem'),
+      'never capture this',
+    );
+    await Deno.writeTextFile(join(root, 'outside'), 'symlink target');
+    await Deno.symlink(
+      join(root, 'outside'),
+      join(managedDir, 'key-' + 'c'.repeat(64)),
+    );
+    await Deno.mkdir(join(managedDir, 'chain-' + 'f'.repeat(64)));
+
+    assertEquals(
+      await captureManagedHttps({
+        storeDir,
+        includeManagedHttpsKeys: false,
+        signal,
+      }),
+      { items: [], configCategories: [] },
+    );
+    const captured = await captureManagedHttps({
+      storeDir,
+      includeManagedHttpsKeys: true,
+      signal,
+    });
+    assertEquals(captured.configCategories, ['managed-https']);
+    assertEquals(
+      captured.items.map((item) => [item.path, item.scope]),
+      [
+        ['managed-https/' + accountName, 'managed-https:' + accountName],
+        ['managed-https/acme-staging.pk8', 'managed-https:acme-staging.pk8'],
+        ['managed-https/' + chainName, 'managed-https:' + chainName],
+        ['managed-https/' + keyName, 'managed-https:' + keyName],
+      ],
+    );
+    const key = captured.items.find((item) =>
+      item.path === 'managed-https/' + keyName
+    )!;
+    assertEquals(await key.readPlaintext!(), keyBytes);
+    assert(isCanonicalManagedHttpsFileName(keyName));
+    assertFalse(isCanonicalManagedHttpsFileName('private-key.pem'));
+    assertFalse(isCanonicalManagedHttpsFileName('key-' + 'A'.repeat(64)));
+
+    await Deno.chmod(managedDir, 0o755);
+    assertEquals(
+      await captureManagedHttps({
+        storeDir,
+        includeManagedHttpsKeys: false,
+        signal,
+      }),
+      { items: [], configCategories: [] },
+    );
+    await assertRejects(
+      () =>
+        captureManagedHttps({
+          storeDir,
+          includeManagedHttpsKeys: true,
+          signal,
+        }),
+      Error,
+      'mode 0700',
+    );
   });
 });
 

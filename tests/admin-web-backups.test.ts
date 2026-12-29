@@ -246,6 +246,7 @@ const destination: BackupDestination = {
 
 const status: BackupStatus = {
   format: 1,
+  includeManagedHttpsKeys: false,
   anchor: null,
   destinations: [destination],
   catalog: [point],
@@ -426,6 +427,7 @@ Deno.test('destination client uses the exact backup API routes and bodies', asyn
   const add = addDestinationFromFields(baseFields());
   const wireAdd = JSON.parse(JSON.stringify(add));
   await client.status();
+  await client.setIncludeManagedHttpsKeys(true);
   await client.checklist();
   await client.addDestination(add);
   await client.updateDestination('off/site', {
@@ -457,6 +459,7 @@ Deno.test('destination client uses the exact backup API routes and bodies', asyn
   await client.removeDestination('offsite');
   assertEquals(calls.map((call) => [call.method, call.path, call.body]), [
     ['GET', '/api/v1/backups/status', undefined],
+    ['PUT', '/api/v1/backups/options', { includeManagedHttpsKeys: true }],
     ['GET', '/api/v1/backups/kit/checklist', undefined],
     ['POST', '/api/v1/backups/destinations', wireAdd],
     ['PATCH', '/api/v1/backups/destinations/off%2Fsite', {
@@ -496,6 +499,49 @@ Deno.test('destination client uses the exact backup API routes and bodies', asyn
     }],
     ['DELETE', '/api/v1/backups/destinations/offsite', {}],
   ]);
+});
+
+Deno.test('managed HTTPS Web UI option toggles on and off and refreshes status', async () => {
+  const { api, calls, reply } = mockApi();
+  const retentionPreview = {
+    retiring: [],
+    keepingCount: 1,
+    budgetExceeded: false,
+    shortfallBytes: 0,
+  };
+  const points = { points: [point], retentionPreview };
+  reply(status);
+  reply(points);
+  reply({ includeManagedHttpsKeys: true });
+  reply({ ...status, includeManagedHttpsKeys: true });
+  reply(points);
+  reply({ includeManagedHttpsKeys: false });
+  reply(status);
+  reply(points);
+
+  const view = createBackupsView(api, () => {}, String, {
+    origin: 'https://admin.example',
+    download: () => {},
+  });
+  await view.start();
+  assertEquals(view.state.status?.includeManagedHttpsKeys, false);
+  await view.setIncludeManagedHttpsKeys(true);
+  assertEquals(view.state.status?.includeManagedHttpsKeys, true);
+  assertStringIncludes(view.state.notice!, 'included');
+  await view.setIncludeManagedHttpsKeys(false);
+  assertEquals(view.state.status?.includeManagedHttpsKeys, false);
+  assertStringIncludes(view.state.notice!, 'excluded');
+
+  assertEquals(
+    calls.filter((call) => call.path === '/api/v1/backups/options').map((
+      call,
+    ) => [call.method, call.body]),
+    [
+      ['PUT', { includeManagedHttpsKeys: true }],
+      ['PUT', { includeManagedHttpsKeys: false }],
+    ],
+  );
+  view.clear();
 });
 
 Deno.test('destination forms preserve schedule-only edits and build every target kind', () => {
@@ -1041,6 +1087,11 @@ Deno.test('Vite production bundle includes Backups without browser secret persis
   const scripts = (await productionScripts(dist)).join('\n');
   assertStringIncludes(scripts, 'communico-recovery-kit.txt');
   assertStringIncludes(scripts, 'Not protected');
+  assertStringIncludes(
+    scripts,
+    'Include managed HTTPS certificates and ACME keys',
+  );
+  assertStringIncludes(scripts, 'serving TLS');
   assert(!scripts.includes('AGE-SECRET-KEY-1PRIVATEFIXTURE'));
   assert(!/localStorage|sessionStorage|document\.cookie/.test(scripts));
 });

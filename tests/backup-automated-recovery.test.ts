@@ -142,6 +142,7 @@ async function runRecoveryCliRestore(
   kitPath: string,
   targetDir: string,
   pointId: string,
+  restoreManagedHttpsKeys = false,
 ): Promise<Deno.CommandOutput> {
   return await new Deno.Command(Deno.execPath(), {
     args: [
@@ -163,6 +164,7 @@ async function runRecoveryCliRestore(
       pointId,
       '--replace',
       '--fenced',
+      ...(restoreManagedHttpsKeys ? ['--restore-managed-https-keys'] : []),
     ],
     cwd: root,
     stdout: 'piped',
@@ -190,6 +192,26 @@ async function recoverySession(
   );
   assertEquals(response.status, 200);
   return (await response.json()).sessionToken as string;
+}
+
+function managedHttpsItems(): TestItem[] {
+  return [
+    {
+      path: 'managed-https/key-' + 'd'.repeat(64),
+      scope: 'managed-https:key-' + 'd'.repeat(64),
+      plaintext: encoder.encode('managed serving private key'),
+    },
+    {
+      path: 'managed-https/chain-' + 'e'.repeat(64),
+      scope: 'managed-https:chain-' + 'e'.repeat(64),
+      plaintext: encoder.encode('managed certificate chain'),
+    },
+    {
+      path: 'managed-https/acme-production.pk8',
+      scope: 'managed-https:acme-production.pk8',
+      plaintext: encoder.encode('managed ACME account key'),
+    },
+  ];
 }
 
 function recoveryItems(): TestItem[] {
@@ -318,6 +340,7 @@ Deno.test('guided recovery: blank local state recovers the newest retained point
     assertEquals(preview.counts, { rooms: 1, accounts: 1, media: 1 });
     assertEquals(preview.configCategories, ['server']);
     assertEquals(preview.externalDependencies, ['federation-dns']);
+    assertFalse(preview.includesManagedHttpsKeys);
   });
 });
 
@@ -472,6 +495,98 @@ Deno.test('guided recovery: practice restore is private, complete and isolated f
   });
 });
 
+Deno.test('guided recovery: managed HTTPS keys are inspectable but restored only by explicit opt-in', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    const items = [...recoveryItems(), ...managedHttpsItems()];
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'point-one',
+      sequence: 1,
+      items,
+    });
+
+    const preview = await inspectBackupDestination({ adapter, kit });
+    assertEquals(preview.includesManagedHttpsKeys, true);
+    assert(preview.configCategories.includes('managed-https'));
+    const defaultCandidate = join(root, 'candidate-default');
+    await assertRejects(
+      () =>
+        runPracticeRestore({
+          adapter,
+          kit,
+          candidateDir: defaultCandidate,
+        }),
+      Error,
+      'restoreManagedHttpsKeys: true',
+    );
+    assertFalse(await pathExists(defaultCandidate));
+
+    const practiced = await runPracticeRestore({
+      adapter,
+      kit,
+      candidateDir: join(root, 'candidate-opted-in'),
+      restoreManagedHttpsKeys: true,
+    });
+    assertEquals(practiced.includesManagedHttpsKeys, true);
+    assertEquals(practiced.restoredManagedHttpsKeys, true);
+    for (const item of managedHttpsItems()) {
+      const path = join(practiced.candidateDir, item.path);
+      assertEquals(await Deno.readFile(path), item.plaintext);
+      assertEquals((await Deno.stat(path)).mode! & 0o777, 0o600);
+    }
+    assertEquals(
+      (await Deno.stat(join(practiced.candidateDir, 'managed-https'))).mode! &
+        0o777,
+      0o700,
+    );
+
+    const targetDir = join(root, 'target');
+    await Deno.mkdir(targetDir);
+    await Deno.writeTextFile(join(targetDir, 'old.txt'), 'preserve on refusal');
+    const replacement = {
+      adapter,
+      kit,
+      targetDir,
+      retentionDir: join(root, 'retained'),
+      replace: true,
+      oldServerFenced: true,
+    };
+    await assertRejects(
+      () => runReplacementRestore(replacement),
+      Error,
+      '--restore-managed-https-keys',
+    );
+    assertEquals(
+      await Deno.readTextFile(join(targetDir, 'old.txt')),
+      'preserve on refusal',
+    );
+
+    const restored = await runReplacementRestore({
+      ...replacement,
+      restoreManagedHttpsKeys: true,
+    });
+    assertEquals(restored.restoredManagedHttpsKeys, true);
+    assertEquals(
+      JSON.parse(await Deno.readTextFile(restored.reportPath))
+        .restoredManagedHttpsKeys,
+      true,
+    );
+    for (const item of managedHttpsItems()) {
+      const path = join(targetDir, item.path);
+      assertEquals(await Deno.readFile(path), item.plaintext);
+      assertEquals((await Deno.stat(path)).mode! & 0o777, 0o600);
+    }
+    assertEquals(
+      (await Deno.stat(join(targetDir, 'managed-https'))).mode! & 0o777,
+      0o700,
+    );
+  });
+});
+
 Deno.test('guided recovery: traversal, absolute, NUL and managed HTTPS key items are refused', async () => {
   await withTempRoot(async (root) => {
     const badPaths = [
@@ -505,8 +620,24 @@ Deno.test('guided recovery: traversal, absolute, NUL and managed HTTPS key items
           adapter,
           kit,
           candidateDir: join(caseRoot, 'candidate'),
+          restoreManagedHttpsKeys: true,
         })
       );
+      if (badPath === 'config/managed-https/private-key.pem') {
+        await assertRejects(
+          () =>
+            runReplacementRestore({
+              adapter,
+              kit,
+              targetDir: join(caseRoot, 'target'),
+              replace: true,
+              oldServerFenced: true,
+              restoreManagedHttpsKeys: true,
+            }),
+          Error,
+          'never eligible',
+        );
+      }
       await assertRejects(
         () => Deno.lstat(join(caseRoot, 'escape')),
         Deno.errors.NotFound,
@@ -930,6 +1061,85 @@ Deno.test('guided recovery CLI: a value option accepts a kit filename beginning 
   });
 });
 
+Deno.test('guided recovery CLI: managed HTTPS practice and replacement restores require the explicit flag', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'point-one',
+      sequence: 1,
+      items: [...recoveryItems(), ...managedHttpsItems()],
+    });
+    const kitPath = join(root, 'recovery-kit.json');
+    await Deno.writeTextFile(kitPath, JSON.stringify(kit));
+    const practice = (candidateDir: string, optIn: boolean) =>
+      new Deno.Command(Deno.execPath(), {
+        args: [
+          'run',
+          '--config',
+          join(projectRoot, 'deno.json'),
+          '--allow-all',
+          join(projectRoot, 'tools/backup-recover.ts'),
+          'practice',
+          '--destination',
+          adapter.root,
+          '--kit',
+          kitPath,
+          '--candidate',
+          candidateDir,
+          ...(optIn ? ['--restore-managed-https-keys'] : []),
+        ],
+        cwd: root,
+        stdout: 'piped',
+        stderr: 'piped',
+      }).output();
+
+    const refusedPractice = await practice(join(root, 'refused'), false);
+    assert(refusedPractice.code !== 0);
+    assertStringIncludes(
+      decoder.decode(refusedPractice.stderr),
+      '--restore-managed-https-keys',
+    );
+    const practiced = await practice(join(root, 'practiced'), true);
+    assertEquals(practiced.code, 0, decoder.decode(practiced.stderr));
+    const practiceReport = JSON.parse(decoder.decode(practiced.stdout));
+    assertEquals(practiceReport.restoredManagedHttpsKeys, true);
+
+    const targetDir = join(root, 'target');
+    const refused = await runRecoveryCliRestore(
+      root,
+      adapter.root,
+      kitPath,
+      targetDir,
+      'point-one',
+    );
+    assert(refused.code !== 0);
+    assertStringIncludes(
+      decoder.decode(refused.stderr),
+      '--restore-managed-https-keys',
+    );
+    const restored = await runRecoveryCliRestore(
+      root,
+      adapter.root,
+      kitPath,
+      targetDir,
+      'point-one',
+      true,
+    );
+    assertEquals(restored.code, 0, decoder.decode(restored.stderr));
+    const report = JSON.parse(decoder.decode(restored.stdout));
+    assertEquals(report.restoredManagedHttpsKeys, true);
+    assertEquals(
+      (await Deno.stat(join(targetDir, managedHttpsItems()[0].path))).mode! &
+        0o777,
+      0o600,
+    );
+  });
+});
+
 Deno.test('guided recovery HTTP: one-use loopback bootstrap gates inspect, practice and restore without exposing kit secrets', async () => {
   await withTempRoot(async (root) => {
     const adapter = new LocalBackupAdapter(join(root, 'repository'));
@@ -940,6 +1150,7 @@ Deno.test('guided recovery HTTP: one-use loopback bootstrap gates inspect, pract
       kit,
       pointId: 'point-one',
       sequence: 1,
+      items: [...recoveryItems(), ...managedHttpsItems()],
     });
     let printedCode = '';
     const handler = createRecoveryHttpHandler({
@@ -997,16 +1208,33 @@ Deno.test('guided recovery HTTP: one-use loopback bootstrap gates inspect, pract
     assertEquals(inspected.status, 200);
     const preview = await inspected.json();
     assertEquals(preview.pointId, 'point-one');
+    assertEquals(preview.includesManagedHttpsKeys, true);
     assertFalse(JSON.stringify(preview).includes(kit.identity));
     assertEquals(
       (await post('/inspect', { kit }, { origin: 'https://evil.example' }))
         .status,
       403,
     );
-    const practiced = await post('/practice', { kit });
+    const refusedPractice = await post('/practice', { kit });
+    assertEquals(refusedPractice.status, 400);
+    assertStringIncludes(
+      await refusedPractice.text(),
+      'restoreManagedHttpsKeys: true',
+    );
+    const invalidOptIn = await post('/practice', {
+      kit,
+      restoreManagedHttpsKeys: 'true',
+    });
+    assertEquals(invalidOptIn.status, 400);
+    assertStringIncludes(await invalidOptIn.text(), 'must be a boolean');
+    const practiced = await post('/practice', {
+      kit,
+      restoreManagedHttpsKeys: true,
+    });
     assertEquals(practiced.status, 200);
     const practice = await practiced.json();
     assertFalse(practice.activated);
+    assertEquals(practice.restoredManagedHttpsKeys, true);
     assertEquals(
       decoder.decode(
         await Deno.readFile(
@@ -1022,13 +1250,25 @@ Deno.test('guided recovery HTTP: one-use loopback bootstrap gates inspect, pract
     });
     assertEquals(refused.status, 400);
     assertStringIncludes(await refused.text(), 'fencing confirmation');
-    const restored = await post('/restore', {
+    const refusedKeys = await post('/restore', {
       kit,
       replace: true,
       oldServerFenced: true,
     });
+    assertEquals(refusedKeys.status, 400);
+    assertStringIncludes(
+      await refusedKeys.text(),
+      'restoreManagedHttpsKeys: true',
+    );
+    const restored = await post('/restore', {
+      kit,
+      replace: true,
+      oldServerFenced: true,
+      restoreManagedHttpsKeys: true,
+    });
     assertEquals(restored.status, 200);
     const replacement = await restored.json();
+    assertEquals(replacement.restoredManagedHttpsKeys, true);
     assertFalse(JSON.stringify(replacement).includes(kit.identity));
     const persisted = JSON.parse(
       await Deno.readTextFile(join(store.stateDir, 'state.json')),

@@ -212,6 +212,45 @@ function RecoverySummary(props: {
   );
 }
 
+function BackupOptions(props: {
+  status: BackupStatus;
+  state: BackupsState;
+  actions: BackupActions;
+}) {
+  const busy = () => props.state.busy.includes('backup-options');
+  return (
+    <section class='backup-options'>
+      <div class='backup-section-heading'>
+        <div>
+          <h2>Backup contents</h2>
+          <p class='operation-note'>
+            Managed HTTPS material is excluded by default and changes apply to
+            new recovery points.
+          </p>
+        </div>
+      </div>
+      <label class='operation-check'>
+        <input
+          type='checkbox'
+          checked={props.status.includeManagedHttpsKeys}
+          disabled={busy()}
+          aria-describedby='backup-managed-https-note'
+          onChange={(event) =>
+            void props.actions.setIncludeManagedHttpsKeys(
+              event.currentTarget.checked,
+            )}
+        />
+        Include managed HTTPS certificates and ACME keys
+      </label>
+      <p class='operation-note' id='backup-managed-https-note'>
+        Avoids certificate re-issuance on restore, but anyone holding both the
+        recovery kit and backup repository can decrypt the server's serving TLS
+        private keys.
+      </p>
+    </section>
+  );
+}
+
 function TargetFields(props: {
   kind: BackupDestinationTarget['kind'];
   existing?: BackupDestination;
@@ -1624,6 +1663,11 @@ export function BackupsScreen(props: {
         {(current) => (
           <>
             <RecoverySummary status={current()} actions={props.actions} />
+            <BackupOptions
+              status={current()}
+              state={props.state}
+              actions={props.actions}
+            />
             <div class='backup-section-heading'>
               <div>
                 <h2>Destinations</h2>
