@@ -5,7 +5,7 @@ import {
   assertRejects,
   assertStringIncludes,
 } from '@std/assert';
-import { join } from '@std/path';
+import { fromFileUrl, join } from '@std/path';
 import {
   answerKitChallenge,
   generateRecoveryKit,
@@ -33,6 +33,7 @@ const firstCut = '2026-12-28T12:00:00.000Z';
 const secondCut = '2026-12-28T12:15:00.000Z';
 const thirdCut = '2026-12-28T12:30:00.000Z';
 const inspectionTime = Date.parse('2026-12-28T13:00:00.000Z');
+const projectRoot = fromFileUrl(new URL('../', import.meta.url));
 
 type TestItem = { path: string; scope: string; plaintext: Uint8Array };
 
@@ -63,6 +64,38 @@ async function directoryEntryCount(path: string): Promise<number> {
   let count = 0;
   for await (const _entry of Deno.readDir(path)) count++;
   return count;
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await Deno.lstat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
+function loopbackInfo(
+  hostname = '127.0.0.1',
+): Deno.ServeHandlerInfo<Deno.NetAddr> {
+  return {
+    remoteAddr: { transport: 'tcp', hostname, port: 12345 },
+  } as Deno.ServeHandlerInfo<Deno.NetAddr>;
+}
+
+async function recoverySession(
+  handler: ReturnType<typeof createRecoveryHttpHandler>,
+): Promise<string> {
+  const response = await handler(
+    new Request('http://127.0.0.1/bootstrap', {
+      method: 'POST',
+      headers: { 'x-recovery-bootstrap-code': handler.bootstrapCode },
+    }),
+    loopbackInfo(),
+  );
+  assertEquals(response.status, 200);
+  return (await response.json()).sessionToken as string;
 }
 
 function recoveryItems(): TestItem[] {
@@ -413,6 +446,57 @@ Deno.test('guided recovery: an existing candidate symlink is never followed', as
   });
 });
 
+Deno.test('guided recovery: a symlink alias into the repository is rejected before candidate creation', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'point-one',
+      sequence: 1,
+    });
+    const alias = join(root, 'alias');
+    await Deno.symlink(adapter.root, alias);
+    const candidateDir = join(alias, 'candidate');
+    await assertRejects(
+      () => runPracticeRestore({ adapter, kit, candidateDir }),
+      Error,
+      'must not overlap the backup repository',
+    );
+    assertFalse(await pathExists(join(adapter.root, 'candidate')));
+  });
+});
+
+Deno.test('guided recovery: rejecting a nonempty candidate preserves its permissions and contents', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'point-one',
+      sequence: 1,
+    });
+    const candidateDir = join(root, 'candidate');
+    await Deno.mkdir(candidateDir, { mode: 0o755 });
+    await Deno.chmod(candidateDir, 0o755);
+    await Deno.writeTextFile(join(candidateDir, 'keep.txt'), 'unchanged');
+    await assertRejects(
+      () => runPracticeRestore({ adapter, kit, candidateDir }),
+      Error,
+      'must be empty',
+    );
+    assertEquals((await Deno.stat(candidateDir)).mode! & 0o777, 0o755);
+    assertEquals(
+      await Deno.readTextFile(join(candidateDir, 'keep.txt')),
+      'unchanged',
+    );
+  });
+});
+
 async function activeState(stateDir: string) {
   const store = await BackupStateStore.open(stateDir);
   const runtime = await AutomatedBackupRuntime.open({
@@ -499,6 +583,110 @@ Deno.test('guided recovery: fenced replacement retains old data, writes a durabl
     ) as { anchor: { status: string; challengeVerifiedAt: string | null } };
     assertEquals(persisted.anchor.status, 'not_protected_after_restore');
     assertEquals(persisted.anchor.challengeVerifiedAt, null);
+  });
+});
+
+Deno.test('guided recovery: concurrent replacements of one canonical target serialize and preserve the first committed restore', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'point-one',
+      sequence: 1,
+      cutAt: firstCut,
+    });
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'point-two',
+      sequence: 2,
+      cutAt: secondCut,
+    });
+    const targetDir = join(root, 'target');
+    await Deno.mkdir(targetDir);
+    await Deno.writeTextFile(join(targetDir, 'old.txt'), 'old live data');
+    const alias = join(root, 'alias');
+    await Deno.symlink(root, alias);
+    const common = {
+      adapter,
+      kit,
+      retentionDir: join(root, 'retained'),
+      replace: true,
+      oldServerFenced: true,
+    };
+    const [first, second] = await Promise.all([
+      runReplacementRestore({ ...common, targetDir, pointId: 'point-one' }),
+      runReplacementRestore({
+        ...common,
+        targetDir: join(alias, 'target'),
+        pointId: 'point-two',
+      }),
+    ]);
+
+    const firstIsActive = await pathExists(first.reportPath);
+    const secondIsActive = await pathExists(second.reportPath);
+    assert(firstIsActive !== secondIsActive);
+    const active = firstIsActive ? first : second;
+    const previous = firstIsActive ? second : first;
+    assert(active.previousTargetDir !== null);
+    const retainedReport = JSON.parse(
+      await Deno.readTextFile(join(
+        active.previousTargetDir,
+        'recovery-reports',
+        previous.id + '.json',
+      )),
+    );
+    assertEquals(retainedReport.id, previous.id);
+    assertEquals(
+      JSON.parse(await Deno.readTextFile(active.reportPath)).id,
+      active.id,
+    );
+  });
+});
+
+Deno.test('guided recovery CLI: a value option accepts a kit filename beginning with dashes', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'point-one',
+      sequence: 1,
+    });
+    await Deno.writeTextFile(
+      join(root, '--recovery-kit.json'),
+      JSON.stringify(kit),
+    );
+    const output = await new Deno.Command(Deno.execPath(), {
+      args: [
+        'run',
+        '--config',
+        join(projectRoot, 'deno.json'),
+        '--allow-all',
+        join(projectRoot, 'tools/backup-recover.ts'),
+        'inspect',
+        '--destination',
+        adapter.root,
+        '--kit',
+        '--recovery-kit.json',
+      ],
+      cwd: root,
+      stdout: 'piped',
+      stderr: 'piped',
+    }).output();
+    assertEquals(
+      output.code,
+      0,
+      decoder.decode(output.stderr),
+    );
+    const preview = JSON.parse(decoder.decode(output.stdout));
+    assertEquals(preview.pointId, 'point-one');
   });
 });
 
@@ -606,5 +794,63 @@ Deno.test('guided recovery HTTP: one-use loopback bootstrap gates inspect, pract
       await Deno.readTextFile(join(store.stateDir, 'state.json')),
     ) as { anchor: { status: string } };
     assertEquals(persisted.anchor.status, 'not_protected_after_restore');
+  });
+});
+
+Deno.test('guided recovery HTTP: missing peer metadata and non-loopback peers are rejected with 403', async () => {
+  await withTempRoot(async (root) => {
+    const handler = createRecoveryHttpHandler({
+      adapter: new LocalBackupAdapter(join(root, 'repository')),
+      practiceRoot: join(root, 'practice'),
+    });
+    const request = () =>
+      new Request('http://127.0.0.1/bootstrap', {
+        method: 'POST',
+        headers: { 'x-recovery-bootstrap-code': handler.bootstrapCode },
+      });
+    assertEquals((await handler(request())).status, 403);
+    assertEquals(
+      (await handler(request(), loopbackInfo('192.0.2.10'))).status,
+      403,
+    );
+    const accepted = await handler(request(), loopbackInfo());
+    assertEquals(accepted.status, 200);
+    assert(typeof (await accepted.json()).sessionToken === 'string');
+  });
+});
+
+Deno.test('guided recovery HTTP: a chunked body over 64 KiB is cancelled and rejected with 413', async () => {
+  await withTempRoot(async (root) => {
+    const handler = createRecoveryHttpHandler({
+      adapter: new LocalBackupAdapter(join(root, 'repository')),
+      practiceRoot: join(root, 'practice'),
+    });
+    const session = await recoverySession(handler);
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(32 * 1024));
+        controller.enqueue(new Uint8Array(32 * 1024));
+        controller.enqueue(new Uint8Array(1));
+      },
+      pull(controller) {
+        controller.error(new Error('recovery body was read beyond its limit'));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    }, { highWaterMark: 0 });
+    const request = new Request('http://127.0.0.1/inspect', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + session,
+        'content-type': 'application/json',
+      },
+      body,
+    });
+    assertEquals(request.headers.get('content-length'), null);
+    const response = await handler(request, loopbackInfo());
+    assertEquals(response.status, 413);
+    assert(cancelled);
   });
 });

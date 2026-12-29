@@ -15,6 +15,7 @@ import {
 } from '#engine/backup/automated/kit.ts';
 import {
   type BackupDestinationAdapter,
+  canonicalPath,
   LocalBackupAdapter,
 } from '#engine/backup/automated/repository.ts';
 import { AutomatedBackupRuntime } from '#engine/backup/automated/runtime.ts';
@@ -97,11 +98,31 @@ type DirectoryIdentity = {
 
 const managedHttpsDependency =
   'Managed HTTPS private keys are not restored; an operator decision is required.';
+const replacementQueues = new Map<string, Promise<void>>();
 
 function pathsOverlap(left: string, right: string): boolean {
-  const a = resolve(left);
-  const b = resolve(right);
+  const a = canonicalPath(left);
+  const b = canonicalPath(right);
   return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
+}
+
+async function runExclusiveReplacement<T>(
+  targetDir: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = replacementQueues.get(targetDir) ?? Promise.resolve();
+  const turn = Promise.withResolvers<void>();
+  const tail = previous.then(() => turn.promise);
+  replacementQueues.set(targetDir, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    if (replacementQueues.get(targetDir) === tail) {
+      replacementQueues.delete(targetDir);
+    }
+    turn.resolve();
+  }
 }
 
 function isWithin(parent: string, candidate: string): boolean {
@@ -381,10 +402,10 @@ async function preparePrivateCandidate(candidateDir: string): Promise<string> {
   if (stat.isSymlink || !stat.isDirectory) {
     throw new Error('recovery candidate must be a real directory');
   }
-  await Deno.chmod(path, 0o700);
   for await (const _entry of Deno.readDir(path)) {
     throw new Error('recovery candidate directory must be empty');
   }
+  await Deno.chmod(path, 0o700);
   return await Deno.realPath(path);
 }
 
@@ -639,8 +660,13 @@ async function rollbackPromotion(
   targetDir: string,
   stagingDir: string,
   previousTargetDir: string | null,
+  promotedIdentity: DirectoryIdentity,
 ): Promise<void> {
-  if (await pathExists(targetDir)) {
+  const currentIdentity = await directoryIdentity(targetDir);
+  if (currentIdentity !== null) {
+    if (!sameIdentity(promotedIdentity, currentIdentity)) {
+      throw new Error('replacement target changed before recovery rollback');
+    }
     await Deno.rename(targetDir, stagingDir);
   }
   if (previousTargetDir !== null && await pathExists(previousTargetDir)) {
@@ -668,6 +694,16 @@ async function markStateAfterRestore(stateDir: string): Promise<void> {
 }
 
 export async function runReplacementRestore(
+  options: ReplacementRestoreOptions,
+): Promise<ReplacementRestoreReport> {
+  const targetDir = canonicalPath(options.targetDir);
+  return await runExclusiveReplacement(
+    targetDir,
+    () => runReplacementRestoreExclusive(options),
+  );
+}
+
+async function runReplacementRestoreExclusive(
   options: ReplacementRestoreOptions,
 ): Promise<ReplacementRestoreReport> {
   if (options.replace !== true || options.oldServerFenced !== true) {
@@ -750,6 +786,10 @@ export async function runReplacementRestore(
     if (!sameIdentity(originalIdentity, await directoryIdentity(targetDir))) {
       throw new Error('replacement target changed during recovery staging');
     }
+    const promotedIdentity = await directoryIdentity(stagingDir);
+    if (promotedIdentity === null) {
+      throw new Error('recovery staging directory is unavailable');
+    }
 
     try {
       if (originalIdentity !== null) {
@@ -766,6 +806,7 @@ export async function runReplacementRestore(
           targetDir,
           stagingDir,
           previousMoved ? previousTargetDir : null,
+          promotedIdentity,
         );
       } catch (rollbackError) {
         throw new AggregateError(
@@ -785,6 +826,7 @@ export async function runReplacementRestore(
             targetDir,
             stagingDir,
             previousMoved ? previousTargetDir : null,
+            promotedIdentity,
           );
         } catch (rollbackError) {
           throw new AggregateError(

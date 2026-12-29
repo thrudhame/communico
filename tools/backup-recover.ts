@@ -54,7 +54,7 @@ function parseArgs(args: string[]): ParsedArgs {
       throw new Error('unknown option: ' + argument);
     }
     const value = args[++index];
-    if (value === undefined || value.startsWith('--') || values.has(argument)) {
+    if (value === undefined || values.has(argument)) {
       throw new Error('option requires one unique value: ' + argument);
     }
     values.set(argument, value);

@@ -122,17 +122,15 @@ function assertLoopbackRequest(
       'cross-site recovery requests are refused',
     );
   }
-  if (info !== undefined) {
-    const address = info.remoteAddr;
-    if (
-      address.transport !== 'tcp' || !('hostname' in address) ||
-      !loopbackHostname(address.hostname)
-    ) {
-      throw new RecoveryHttpError(
-        403,
-        'recovery HTTP accepts loopback TCP peers only',
-      );
-    }
+  const address = info?.remoteAddr;
+  if (
+    address === undefined || address.transport !== 'tcp' ||
+    !('hostname' in address) || !loopbackHostname(address.hostname)
+  ) {
+    throw new RecoveryHttpError(
+      403,
+      'recovery HTTP accepts loopback TCP peers only',
+    );
   }
   return url;
 }
@@ -143,6 +141,30 @@ function bearerToken(request: Request): string | null {
     return null;
   }
   return authorization.slice('Bearer '.length);
+}
+
+async function requestTextWithinLimit(request: Request): Promise<string> {
+  if (request.body === null) return '';
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value === undefined) continue;
+      bytes += value.byteLength;
+      if (bytes > maximumBodyBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new RecoveryHttpError(413, 'recovery request is too large');
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return text + decoder.decode();
 }
 
 async function requestRecord(
@@ -159,10 +181,7 @@ async function requestRecord(
   ) {
     throw new RecoveryHttpError(413, 'recovery request is too large');
   }
-  const text = await request.text();
-  if (encoder.encode(text).length > maximumBodyBytes) {
-    throw new RecoveryHttpError(413, 'recovery request is too large');
-  }
+  const text = await requestTextWithinLimit(request);
   let value: unknown;
   try {
     value = JSON.parse(text);
