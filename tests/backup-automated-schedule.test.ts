@@ -71,6 +71,11 @@ Deno.test('backup schedule: validation rejects invalid zones and rules', () => {
     'positive integer',
   );
   assertThrows(
+    () => validateSchedule(intervalSchedule(Number.MAX_SAFE_INTEGER)),
+    RangeError,
+    '525600',
+  );
+  assertThrows(
     () => validateSchedule(dailySchedule(24, 0)),
     RangeError,
     'wall time',

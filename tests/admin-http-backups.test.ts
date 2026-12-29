@@ -371,6 +371,30 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
           },
           retention,
         });
+        await rejected('/backups/destinations', 'POST', {
+          name: 'Oversized interval',
+          target: localTarget(join(root, 'invalid-oversized')),
+          schedule: {
+            ...schedule,
+            rule: {
+              kind: 'interval',
+              intervalMinutes: Number.MAX_SAFE_INTEGER,
+            },
+          },
+          retention,
+        });
+        await rejected('/backups/destinations', 'POST', {
+          name: 'String enabled flag',
+          target: localTarget(join(root, 'invalid-enabled')),
+          schedule: { ...schedule, enabled: 'false' },
+          retention,
+        });
+        await rejected('/backups/destinations', 'POST', {
+          name: 'Missing time zone',
+          target: localTarget(join(root, 'invalid-time-zone')),
+          schedule: { rule: schedule.rule, enabled: true },
+          retention,
+        });
       },
     );
 
@@ -587,30 +611,129 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
     );
 
     await t.step(
-      'remove keeps repository data and confirmed erase clears it',
+      'immediate runtime cancellation unblocks an in-flight HTTP run request',
+      async () => {
+        const uploadStarted = Promise.withResolvers<void>();
+        const releaseUpload = Promise.withResolvers<void>();
+        const original = LocalBackupAdapter.prototype.putObject;
+        let blocked = false;
+        LocalBackupAdapter.prototype.putObject = async function (id, bytes) {
+          if (
+            this.root === join(root, 'repository') &&
+            id.startsWith('object-') && !blocked
+          ) {
+            blocked = true;
+            uploadStarted.resolve();
+            await releaseUpload.promise;
+          }
+          return await original.call(this, id, bytes);
+        };
+        try {
+          const pending = call('/backups/destinations/offsite/run', 'POST', {});
+          await uploadStarted.promise;
+          const cancelling = runtime!.cancelAll();
+          releaseUpload.resolve();
+          const run = await pending;
+          await cancelling;
+          assertEquals(run.job.phase, 'interrupted');
+        } finally {
+          releaseUpload.resolve();
+          LocalBackupAdapter.prototype.putObject = original;
+        }
+      },
+    );
+
+    await t.step(
+      'remove retains disconnected data and erase clears only a clean destination',
       async () => {
         const adapter = new LocalBackupAdapter(join(root, 'repository'));
         await mutate('/backups/destinations/offsite', 'DELETE', undefined, 204);
         assertEquals((await adapter.listCommits()).length, 2);
         assert((await readOnly('/backups/status')).catalog.length >= 2);
-        await mutate('/backups/destinations', 'POST', {
+        const retained = await rejected('/backups/destinations', 'POST', {
           id: 'offsite',
-          name: 'Restored connection',
+          name: 'Rejected reconnection',
           target: localTarget(join(root, 'repository')),
           schedule,
           retention,
+        }, 409);
+        assertEquals(retained.code, 'destination_exists');
+
+        await mutate('/backups/destinations', 'POST', {
+          id: 'disposable',
+          name: 'Disposable repository',
+          target: localTarget(join(root, 'disposable')),
+          schedule,
+          retention,
         }, 201);
-        await rejected('/backups/destinations/offsite/erase', 'POST', {
+        await mutate('/backups/destinations/disposable/run', 'POST', {});
+        const disposableAdapter = new LocalBackupAdapter(
+          join(root, 'disposable'),
+        );
+        assertEquals((await disposableAdapter.listCommits()).length, 1);
+        await rejected('/backups/destinations/disposable/erase', 'POST', {
           confirmId: 'wrong-id',
         });
-        assertEquals((await adapter.listCommits()).length, 2);
-        await mutate('/backups/destinations/offsite/erase', 'POST', {
-          confirmId: 'offsite',
+        assertEquals((await disposableAdapter.listCommits()).length, 1);
+        await mutate('/backups/destinations/disposable/erase', 'POST', {
+          confirmId: 'disposable',
         });
-        assertEquals(await adapter.listCommits(), []);
-        assertEquals(await adapter.listObjects(), []);
-        assertEquals((await readOnly('/backups/status')).catalog, []);
+        assertEquals((await adapter.listCommits()).length, 2);
+        assertEquals(await disposableAdapter.listCommits(), []);
+        assertEquals(await disposableAdapter.listObjects(), []);
+        const status = await readOnly('/backups/status');
+        assert(status.catalog.length >= 2);
+        assert(
+          status.catalog.every((point: { destinationId: string }) =>
+            point.destinationId === 'offsite'
+          ),
+        );
         assert(topics.every((topic) => topic === 'backups'));
+      },
+    );
+
+    await t.step(
+      'matrix notification channels require a configured server sink',
+      async () => {
+        const unconfigured = await rejected('/backups/notifications', 'PUT', {
+          channels: [{ id: 'matrix', kind: 'matrix', roomId: '!ops:example' }],
+        });
+        assertEquals(
+          unconfigured.message,
+          'Matrix notification sink is not configured on this server',
+        );
+
+        const matrixRuntime = new AutomatedBackupRuntime({
+          store,
+          capture,
+          notificationSinks: { matrix: () => {} },
+        });
+        try {
+          const matrixHandler = createAdminHttpHandler(http.app, {
+            events: listener!.events,
+            version: 'test-version',
+            backups: matrixRuntime,
+          });
+          const before = topics.length;
+          const response = await matrixHandler(
+            new Request(`${base}/api/v1/backups/notifications`, {
+              method: 'PUT',
+              headers: { Authorization: `Bearer ${token}` },
+              body: JSON.stringify({
+                channels: [{
+                  id: 'matrix',
+                  kind: 'matrix',
+                  roomId: '!ops:example',
+                }],
+              }),
+            }),
+          );
+          await responseBody(response, 200, 'configured matrix notification');
+          assertEquals(topics.length, before + 1);
+          assertEquals(topics.at(-1), 'backups');
+        } finally {
+          await matrixRuntime.stop();
+        }
       },
     );
   } finally {

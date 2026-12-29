@@ -30,6 +30,7 @@ import { startHomeLinks } from '#engine/facade/home.ts';
 import { boundIngressReaders } from '#engine/backup/home-archive.ts';
 import {
   AutomatedBackupRuntime,
+  type CaptureItem,
   type CaptureSource,
 } from '#engine/backup/automated/runtime.ts';
 import { BackupStateStore } from '#engine/backup/automated/state.ts';
@@ -38,6 +39,36 @@ import {
   startHomeLanHttps,
 } from '#root/api/home-lan-https.ts';
 
+const CAPTURE_CHUNK_BYTES = 4 * 1024 * 1024;
+
+async function readCaptureChunk(
+  path: string,
+  offset: number,
+  length: number,
+  signal: AbortSignal,
+): Promise<Uint8Array> {
+  signal.throwIfAborted();
+  if (length === 0) return new Uint8Array();
+  const file = await Deno.open(path, { read: true });
+  try {
+    await file.seek(offset, Deno.SeekMode.Start);
+    const bytes = new Uint8Array(length);
+    let read = 0;
+    while (read < length) {
+      signal.throwIfAborted();
+      const count = await file.read(bytes.subarray(read));
+      if (count === null) {
+        throw new Error('capture file ended before its snapshotted size');
+      }
+      read += count;
+    }
+    signal.throwIfAborted();
+    return bytes;
+  } finally {
+    file.close();
+  }
+}
+
 function storeCapture(app: App, stateDir: string): CaptureSource {
   return async function capture({ signal, cutAt }) {
     signal.throwIfAborted();
@@ -45,19 +76,35 @@ function storeCapture(app: App, stateDir: string): CaptureSource {
       dir: stateDir,
       prefix: '.capture-',
     });
+    let retained = false;
     try {
       const snapshotRoot = join(stage, 'store');
       const snapshot = await app.store.snapshot(snapshotRoot);
-      const items = [];
+      const items: CaptureItem[] = [];
       for (const file of snapshot.files) {
         signal.throwIfAborted();
-        items.push({
-          path: 'store/' + file.path,
-          scope: file.id === null ? file.kind : `${file.kind}/${file.id}`,
-          plaintext: await Deno.readFile(join(snapshotRoot, file.path)),
-        });
+        const sourcePath = join(snapshotRoot, file.path);
+        const size = (await Deno.stat(sourcePath)).size;
+        const chunkCount = Math.max(
+          1,
+          Math.ceil(size / CAPTURE_CHUNK_BYTES),
+        );
+        const scope = file.id === null ? file.kind : `${file.kind}/${file.id}`;
+        for (let chunk = 0; chunk < chunkCount; chunk++) {
+          const offset = chunk * CAPTURE_CHUNK_BYTES;
+          const length = Math.min(CAPTURE_CHUNK_BYTES, size - offset);
+          // Ordered fragments keep every manifest path unique for large files.
+          const suffix = chunkCount === 1 ? '' : `#chunk=${chunk}`;
+          items.push({
+            path: `store/${file.path}${suffix}`,
+            scope,
+            readPlaintext: () =>
+              readCaptureChunk(sourcePath, offset, length, signal),
+          });
+        }
       }
       signal.throwIfAborted();
+      retained = true;
       return {
         cutAt,
         items,
@@ -68,9 +115,12 @@ function storeCapture(app: App, stateDir: string): CaptureSource {
           media: 0,
         },
         configCategories: ['store'],
+        cleanup: async () => {
+          await Deno.remove(stage, { recursive: true });
+        },
       };
     } finally {
-      await Deno.remove(stage, { recursive: true });
+      if (!retained) await Deno.remove(stage, { recursive: true });
     }
   };
 }
@@ -80,6 +130,7 @@ let adminHttp: ReturnType<typeof startAdminHttp> = null;
 let fatal = false;
 let closing: Promise<void> | undefined;
 let stopRuntime: () => Promise<void> = closeApp;
+let cancelBackupRuns: () => Promise<void> = () => Promise.resolve();
 let stopConfigWatcher: (() => void) | undefined;
 function closeConfigWatcher(): void {
   stopConfigWatcher?.();
@@ -98,18 +149,22 @@ function fail(reason: unknown, context: string) {
   // to serve, recovering from the rejection or exiting successfully is forbidden.
   console.error('fatal: ' + context);
   console.error(reason instanceof Error ? reason : new Error(String(reason)));
+  const backupsCancelled = cancelBackupRuns();
   lifetime.abort();
   const timer = setTimeout(() => Deno.exit(1), 2000);
-  void lifetime.settled().then(closeStore).then(() => {
-    adminHttp?.logs.record('serverStopped');
-    console.error('fatal: store closed');
-    clearTimeout(timer);
-    Deno.exit(1);
-  }, (error) => {
-    console.error('fatal: store close failed', error);
-    clearTimeout(timer);
-    Deno.exit(1);
-  });
+  void backupsCancelled.then(() => lifetime.settled()).then(closeStore).then(
+    () => {
+      adminHttp?.logs.record('serverStopped');
+      console.error('fatal: store closed');
+      clearTimeout(timer);
+      Deno.exit(1);
+    },
+    (error) => {
+      console.error('fatal: store close failed', error);
+      clearTimeout(timer);
+      Deno.exit(1);
+    },
+  );
 }
 
 globalThis.addEventListener('unhandledrejection', (event) => {
@@ -212,6 +267,7 @@ if (config().server.role === 'facade') {
         admin: () => adminHttp?.events.emit('backups'),
       },
     });
+    cancelBackupRuns = () => backups.cancelAll();
     links = await startHomeLinks(
       app,
       undefined,
@@ -232,8 +288,8 @@ if (config().server.role === 'facade') {
     stopRuntime = async () => {
       unsubscribeConfigEvents?.();
       unsubscribeConfigEvents = undefined;
-      await adminHttp?.close();
       await backups.stop();
+      await adminHttp?.close();
       await lan?.close();
       await links.close();
       try {
@@ -338,8 +394,11 @@ async function shutdown(): Promise<void> {
   closeConfigWatcher();
   adminHttp?.logs.record('serverDraining');
   console.log('shutdown: draining');
+  const backupsCancelled = cancelBackupRuns();
   const managed = drainManaged?.();
-  const remaining = await lifetime.drain(config().server.shutdowngraceseconds);
+  const draining = lifetime.drain(config().server.shutdowngraceseconds);
+  await backupsCancelled;
+  const remaining = await draining;
   const forced = Object.keys(remaining).length !== 0;
   if (forced) {
     adminHttp?.logs.record('serverForced');

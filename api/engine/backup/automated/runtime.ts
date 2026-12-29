@@ -65,21 +65,19 @@ import {
   drillBackupPoint,
   type DrillResult,
   publishEncryptedPoint,
+  type PublishItem,
   scrubBackupPoint,
   type ScrubResult,
 } from '#engine/backup/automated/verify.ts';
 
-export type CaptureItem = {
-  path: string;
-  scope: string;
-  plaintext: Uint8Array;
-};
+export type CaptureItem = PublishItem;
 
 export type CaptureCutResult = {
   cutAt: string;
   items: CaptureItem[];
   counts: { rooms: number; accounts: number; media: number };
   configCategories: string[];
+  cleanup?: () => Promise<void>;
 };
 
 export type CaptureSource = (options: {
@@ -312,6 +310,10 @@ export class AutomatedBackupRuntime {
   ): Promise<AutomatedBackupRuntime> {
     await options.store.init();
     return new AutomatedBackupRuntime(options);
+  }
+
+  get hasMatrixNotificationSink(): boolean {
+    return this.notificationSinks.matrix !== undefined;
   }
 
   private iso(nowMs = this.now()): string {
@@ -968,45 +970,52 @@ export class AutomatedBackupRuntime {
         destinationId,
         cutAt: startedAt,
       });
-      throwIfAborted(active.controller.signal);
-      validCapture(capture);
-      job.cutAt = capture.cutAt;
-      this.updateJob(job);
-
-      const sequence = await this.store.update((state) => {
-        const current = this.requireDestination(state, destinationId);
-        current.runtime.sequence++;
-        return current.runtime.sequence;
-      });
-      const pointId = `point-${sequence}-${crypto.randomUUID()}`;
-      job.phase = 'sending';
-      this.updateJob(job);
+      let sequence!: number;
+      let pointId!: string;
+      let published!: Awaited<ReturnType<typeof publishEncryptedPoint>>;
       let bytesSent = 0;
       let uploadedObjects = 0;
-      const metered = this.meteredAdapter(
-        adapter,
-        active.controller.signal,
-        (bytes) => {
-          bytesSent += bytes;
-          uploadedObjects++;
-          job.bytesSent = bytesSent;
-          job.uploadedObjects = uploadedObjects;
-          this.updateJob(job);
-        },
-      );
-      const published = await publishEncryptedPoint({
-        adapter: metered,
-        repositoryId: destinationId,
-        role: anchor.role,
-        pointId,
-        sequence,
-        cutAt: capture.cutAt,
-        recipient: anchor.recipient,
-        writerKeyId: anchor.writerKeyId,
-        writerPrivateKeyPkcs8B64: anchor.writerPrivateKeyPkcs8B64,
-        items: capture.items,
-        index,
-      });
+      try {
+        throwIfAborted(active.controller.signal);
+        validCapture(capture);
+        job.cutAt = capture.cutAt;
+        this.updateJob(job);
+
+        sequence = await this.store.update((state) => {
+          const current = this.requireDestination(state, destinationId);
+          current.runtime.sequence++;
+          return current.runtime.sequence;
+        });
+        pointId = `point-${sequence}-${crypto.randomUUID()}`;
+        job.phase = 'sending';
+        this.updateJob(job);
+        const metered = this.meteredAdapter(
+          adapter,
+          active.controller.signal,
+          (bytes) => {
+            bytesSent += bytes;
+            uploadedObjects++;
+            job.bytesSent = bytesSent;
+            job.uploadedObjects = uploadedObjects;
+            this.updateJob(job);
+          },
+        );
+        published = await publishEncryptedPoint({
+          adapter: metered,
+          repositoryId: destinationId,
+          role: anchor.role,
+          pointId,
+          sequence,
+          cutAt: capture.cutAt,
+          recipient: anchor.recipient,
+          writerKeyId: anchor.writerKeyId,
+          writerPrivateKeyPkcs8B64: anchor.writerPrivateKeyPkcs8B64,
+          items: capture.items,
+          index,
+        });
+      } finally {
+        await capture.cleanup?.();
+      }
       job.reusedObjects = published.reusedObjects;
       this.updateJob(job);
       throwIfAborted(active.controller.signal);
@@ -1320,17 +1329,26 @@ export class AutomatedBackupRuntime {
     }, intervalMs);
   }
 
-  async stop(): Promise<void> {
+  cancelAll(): Promise<void> {
     if (this.timer !== undefined) {
       clearInterval(this.timer);
       this.timer = undefined;
     }
-    await this.tickQueue;
     const activeIds = new Set([
       ...this.active.keys(),
       ...this.queues.keys(),
     ]);
-    await Promise.all([...activeIds].map((id) => this.cancelAndWait(id)));
+    return Promise.all([...activeIds].map((id) => this.cancelAndWait(id))).then(
+      () => undefined,
+    );
+  }
+
+  async stop(): Promise<void> {
+    const cancelling = this.cancelAll();
+    await this.tickQueue;
+    await cancelling;
+    // A tick that was already admitted may have dispatched after the first pass.
+    await this.cancelAll();
     await this.flushNotifications();
   }
 

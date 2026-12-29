@@ -67,6 +67,16 @@ type InventoryEntry = {
   size: number;
 };
 
+export type PublishItem =
+  & { path: string; scope: string }
+  & (
+    | { plaintext: Uint8Array; readPlaintext?: undefined }
+    | {
+      plaintext?: undefined;
+      readPlaintext: () => Promise<Uint8Array>;
+    }
+  );
+
 type PublishInput = {
   adapter: BackupDestinationAdapter;
   repositoryId: string;
@@ -77,7 +87,7 @@ type PublishInput = {
   recipient: string;
   writerKeyId: string;
   writerPrivateKeyPkcs8B64: string;
-  items: { path: string; scope: string; plaintext: Uint8Array }[];
+  items: PublishItem[];
   index?: AuthenticatedObjectIndex;
 };
 
@@ -96,6 +106,11 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join(
     '',
   );
+}
+
+async function readItemPlaintext(item: PublishItem): Promise<Uint8Array> {
+  if (item.readPlaintext !== undefined) return await item.readPlaintext();
+  return item.plaintext;
 }
 
 function newObjectId(prefix: string): string {
@@ -331,7 +346,8 @@ export async function publishEncryptedPoint(input: PublishInput): Promise<{
     let reusedObjects = 0;
 
     for (const item of input.items) {
-      const plaintextSha256 = await sha256Hex(item.plaintext);
+      const plaintext = await readItemPlaintext(item);
+      const plaintextSha256 = await sha256Hex(plaintext);
       const key: ObjectIndexKey = {
         scope: item.scope,
         encoding: 'age-x25519',
@@ -355,7 +371,7 @@ export async function publishEncryptedPoint(input: PublishInput): Promise<{
         reusedObjects++;
       } else {
         const encrypted = await encryptBackupBytes(
-          item.plaintext,
+          plaintext,
           input.recipient,
         );
         objectId = newObjectId('object-');
@@ -376,7 +392,7 @@ export async function publishEncryptedPoint(input: PublishInput): Promise<{
         encoding: 'age-x25519',
         objectId,
         plaintextSha256,
-        plaintextBytes: item.plaintext.length,
+        plaintextBytes: plaintext.length,
         ciphertextSha256: ciphertext.sha256,
         ciphertextBytes: ciphertext.size,
       });

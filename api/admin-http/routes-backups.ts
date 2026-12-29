@@ -15,6 +15,7 @@ import type {
 } from '#engine/backup/automated/runtime.ts';
 import {
   type DestinationSchedule,
+  MAX_INTERVAL_MINUTES,
   validateSchedule,
 } from '#engine/backup/automated/schedule.ts';
 import {
@@ -143,10 +144,14 @@ export async function backupRoutes(
       'heartbeat',
       'staleAfterMs',
     ]);
-    await perform(
-      true,
-      () => runtime.updateNotifications(notificationInput(body)),
-    );
+    const input = notificationInput(body);
+    if (
+      !runtime.hasMatrixNotificationSink &&
+      input.channels?.some((channel) => channel.kind === 'matrix')
+    ) {
+      invalidBody('Matrix notification sink is not configured on this server');
+    }
+    await perform(true, () => runtime.updateNotifications(input));
     return json({ result: null });
   }
   if (route === `POST ${API}/notifications/test`) {
@@ -394,6 +399,13 @@ async function backupCall<T>(operation: () => Promise<T>): Promise<T> {
         'Backup destination already exists',
       );
     }
+    if (/retained catalog points/.test(message)) {
+      throw new AdminHttpError(
+        409,
+        'destination_exists',
+        'Backup destination ID has retained catalog points; use a clean destination ID',
+      );
+    }
     if (/recovery kit is not active/.test(message)) {
       throw new AdminHttpError(
         409,
@@ -616,7 +628,16 @@ function destinationSchedule(value: unknown): DestinationSchedule {
   const kind = requiredText(rule.kind, 'schedule.rule.kind');
   if (kind === 'interval') {
     fields(rule, ['kind', 'intervalMinutes']);
-    integer(rule.intervalMinutes, 'schedule.rule.intervalMinutes', 1);
+    const intervalMinutes = integer(
+      rule.intervalMinutes,
+      'schedule.rule.intervalMinutes',
+      1,
+    );
+    if (intervalMinutes > MAX_INTERVAL_MINUTES) {
+      invalidBody(
+        `schedule.rule.intervalMinutes must be no greater than ${MAX_INTERVAL_MINUTES}`,
+      );
+    }
   } else if (kind === 'daily' || kind === 'weekly') {
     fields(
       rule,
@@ -630,6 +651,8 @@ function destinationSchedule(value: unknown): DestinationSchedule {
   } else {
     invalidBody('Unsupported backup schedule rule');
   }
+  boolean(schedule.enabled, 'schedule.enabled');
+  requiredText(schedule.timeZone, 'schedule.timeZone');
   const result = schedule as unknown as DestinationSchedule;
   try {
     validateSchedule(result);
