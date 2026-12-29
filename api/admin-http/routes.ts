@@ -238,15 +238,16 @@ async function authenticatedRoute(
       },
     );
   }
-  const result = await backupRoutes(app, deps, request, pathname) ??
-    await dispatchConfigRoute(
-      request,
-      pathname,
-      userId,
-      ctx.warnings,
-      deps.events,
-      deps.now ?? Date.now,
-    ) ?? await ctx.operator(request, userId);
+  const result =
+    await backupRoutes(app, deps, request, pathname, ctx.address) ??
+      await dispatchConfigRoute(
+        request,
+        pathname,
+        userId,
+        ctx.warnings,
+        deps.events,
+        deps.now ?? Date.now,
+      ) ?? await ctx.operator(request, userId);
   if (result) return result;
   throw new AdminHttpError(404, 'not_found', 'Unknown admin route');
 }

@@ -13,8 +13,12 @@ import {
   generateRecoveryKit,
   generateWriterKeyPair,
   type RecoveryKit,
+  signCommitRecord,
 } from '#engine/backup/automated/kit.ts';
-import { LocalBackupAdapter } from '#engine/backup/automated/repository.ts';
+import {
+  LocalBackupAdapter,
+  runExclusiveRepository,
+} from '#engine/backup/automated/repository.ts';
 import type { RetentionPolicy } from '#engine/backup/automated/retention-policy.ts';
 import type { DestinationSchedule } from '#engine/backup/automated/schedule.ts';
 import {
@@ -25,6 +29,7 @@ import {
 } from '#engine/backup/automated/runtime.ts';
 import {
   assertPublicRecoveryRecipient,
+  type AutomatedBackupState,
   BackupStateStore,
   compareCatalogPoints,
   createDestinationAdapter,
@@ -128,6 +133,23 @@ async function addLocal(
     retention: policy,
   });
 }
+
+Deno.test('backup runtime: initial kit setup cannot replace an active anchor', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store } = await makeHarness(root);
+    const activeAnchor = store.state.anchor;
+    await assertRejects(
+      () =>
+        runtime.beginKitSetup({
+          installationId: 'replacement-installation',
+          role: 'home',
+        }),
+      Error,
+      'rotateRecoveryKit',
+    );
+    assertEquals(store.state.anchor, activeAnchor);
+  });
+});
 
 Deno.test('backup runtime state: private atomic persistence, redaction and disjoint roots', async () => {
   await withTempRoot(async (root) => {
@@ -457,6 +479,260 @@ Deno.test('backup runtime: cancellation preserves uploaded objects without publi
   });
 });
 
+Deno.test('backup runtime: lazy capture items are read serially and always cleaned up', async (t) => {
+  await t.step('successful publication', async () => {
+    await withTempRoot(async (root) => {
+      let activeReads = 0;
+      let maximumActiveReads = 0;
+      let reads = 0;
+      let cleanups = 0;
+      const item = (path: string, value: string) => ({
+        path,
+        scope: 'store',
+        readPlaintext: async () => {
+          reads++;
+          activeReads++;
+          maximumActiveReads = Math.max(maximumActiveReads, activeReads);
+          try {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            return encoder.encode(value);
+          } finally {
+            activeReads--;
+          }
+        },
+      });
+      const capture: CaptureSource = ({ cutAt }) =>
+        Promise.resolve({
+          cutAt,
+          items: [item('store/one', 'one'), item('store/two', 'two')],
+          counts: { rooms: 1, accounts: 1, media: 0 },
+          configCategories: ['store'],
+          cleanup: () => {
+            cleanups++;
+            return Promise.resolve();
+          },
+        });
+      const { runtime } = await makeHarness(root, capture);
+      await addLocal(runtime, root, 'lazy-success');
+      const status = await runtime.runDestinationNow('lazy-success');
+      assertEquals(status.phase, 'published');
+      assertEquals(reads, 2);
+      assertEquals(maximumActiveReads, 1);
+      assertEquals(cleanups, 1);
+    });
+  });
+
+  await t.step('lazy read failure', async () => {
+    await withTempRoot(async (root) => {
+      let reads = 0;
+      let cleanups = 0;
+      const capture: CaptureSource = ({ cutAt }) =>
+        Promise.resolve({
+          cutAt,
+          items: [
+            {
+              path: 'store/one',
+              scope: 'store',
+              readPlaintext: () => {
+                reads++;
+                return Promise.resolve(encoder.encode('one'));
+              },
+            },
+            {
+              path: 'store/two',
+              scope: 'store',
+              readPlaintext: () => {
+                reads++;
+                return Promise.reject(new Error('injected lazy read failure'));
+              },
+            },
+          ],
+          counts: { rooms: 1, accounts: 1, media: 0 },
+          configCategories: ['store'],
+          cleanup: () => {
+            cleanups++;
+            return Promise.resolve();
+          },
+        });
+      const { runtime } = await makeHarness(root, capture);
+      await addLocal(runtime, root, 'lazy-failure');
+      const status = await runtime.runDestinationNow('lazy-failure');
+      assertEquals(status.phase, 'failed');
+      assertEquals(reads, 2);
+      assertEquals(cleanups, 1);
+      assertStringIncludes(status.lastError!, 'injected lazy read failure');
+    });
+  });
+
+  await t.step('aborted lazy read', async () => {
+    await withTempRoot(async (root) => {
+      const readStarted = Promise.withResolvers<void>();
+      const releaseRead = Promise.withResolvers<void>();
+      let cleanups = 0;
+      const capture: CaptureSource = ({ cutAt, signal }) =>
+        Promise.resolve({
+          cutAt,
+          items: [{
+            path: 'store/one',
+            scope: 'store',
+            readPlaintext: async () => {
+              readStarted.resolve();
+              await releaseRead.promise;
+              signal.throwIfAborted();
+              return encoder.encode('one');
+            },
+          }],
+          counts: { rooms: 1, accounts: 1, media: 0 },
+          configCategories: ['store'],
+          cleanup: () => {
+            cleanups++;
+            return Promise.resolve();
+          },
+        });
+      const { runtime } = await makeHarness(root, capture);
+      await addLocal(runtime, root, 'lazy-abort');
+      const running = runtime.runDestinationNow('lazy-abort');
+      try {
+        const observed = await Promise.race([
+          readStarted.promise.then(() => 'read' as const),
+          running.then((status) => status.phase),
+        ]);
+        assertEquals(observed, 'read');
+        const cancelling = runtime.cancelRun('lazy-abort');
+        releaseRead.resolve();
+        const status = await running;
+        await cancelling;
+        assertEquals(status.phase, 'interrupted');
+        assertEquals(cleanups, 1);
+      } finally {
+        releaseRead.resolve();
+        await runtime.stop();
+      }
+    });
+  });
+});
+
+Deno.test('backup runtime: cleanup failure retains published point bookkeeping', async () => {
+  await withTempRoot(async (root) => {
+    let cleanups = 0;
+    const capture: CaptureSource = ({ destinationId, cutAt }) =>
+      Promise.resolve({
+        ...captureResult(destinationId, cutAt),
+        cleanup: () => {
+          cleanups++;
+          return Promise.reject(new Error('injected cleanup failure'));
+        },
+      });
+    const { runtime, store } = await makeHarness(root, capture);
+    await addLocal(runtime, root, 'cleanup-success');
+
+    const status = await runtime.runDestinationNow('cleanup-success');
+    assertEquals(status.phase, 'published');
+    assertEquals(cleanups, 1);
+    assertEquals(store.state.catalog.length, 1);
+    assert(store.state.catalog[0].storageCheckedAt !== null);
+    const destination = store.state.destinations[0];
+    assertEquals(destination.runtime.lastScrubOk, true);
+    assert(destination.runtime.lastReceipt !== null);
+    assertStringIncludes(destination.runtime.lastRemedy!, 'cleanup');
+    const indexEntries = JSON.parse(
+      await Deno.readTextFile(join(store.indexesDir, 'cleanup-success.json')),
+    ) as unknown[];
+    assertEquals(indexEntries.length, 1);
+    const scrub = await runtime.scrubDestination('cleanup-success');
+    assert(scrub.ok);
+  });
+});
+
+Deno.test('backup runtime: cleanup failure cannot mask publication failure', async () => {
+  await withTempRoot(async (root) => {
+    let cleanups = 0;
+    const capture: CaptureSource = ({ cutAt }) =>
+      Promise.resolve({
+        cutAt,
+        items: [{
+          path: 'store/publication-failure',
+          scope: 'store',
+          readPlaintext: () =>
+            Promise.reject(new Error('injected publication failure')),
+        }],
+        counts: { rooms: 1, accounts: 1, media: 0 },
+        configCategories: ['store'],
+        cleanup: () => {
+          cleanups++;
+          return Promise.reject(new Error('injected cleanup failure'));
+        },
+      });
+    const { runtime, store } = await makeHarness(root, capture);
+    await addLocal(runtime, root, 'cleanup-failure');
+
+    const status = await runtime.runDestinationNow('cleanup-failure');
+    assertEquals(status.phase, 'failed');
+    assertEquals(cleanups, 1);
+    assertStringIncludes(status.lastError!, 'injected publication failure');
+    assertFalse(status.lastError!.includes('injected cleanup failure'));
+    assertStringIncludes(
+      store.state.destinations[0].runtime.lastError!,
+      'injected publication failure',
+    );
+    assertStringIncludes(
+      store.state.destinations[0].runtime.lastRemedy!,
+      'injected cleanup failure',
+    );
+    assertEquals(store.state.catalog, []);
+  });
+});
+
+Deno.test('backup runtime: cancelAll closes run admission', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime } = await makeHarness(root);
+    await addLocal(runtime, root, 'shutdown');
+    await runtime.cancelAll();
+
+    await assertRejects(
+      () => runtime.runDestinationNow('shutdown'),
+      Error,
+      'Backup runtime is shutting down',
+    );
+    const internals = runtime as unknown as {
+      dispatch(destinationId: string): Promise<void>;
+    };
+    await assertRejects(
+      () => internals.dispatch('shutdown'),
+      Error,
+      'Backup runtime is shutting down',
+    );
+  });
+});
+
+Deno.test('backup runtime: caller abort interrupts an active manual run', async () => {
+  await withTempRoot(async (root) => {
+    const entered = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const capture: CaptureSource = async ({ destinationId, cutAt, signal }) => {
+      signal.addEventListener('abort', () => aborted.resolve(), { once: true });
+      entered.resolve();
+      await release.promise;
+      signal.throwIfAborted();
+      return captureResult(destinationId, cutAt);
+    };
+    const { runtime } = await makeHarness(root, capture);
+    await addLocal(runtime, root, 'caller-abort');
+    const controller = new AbortController();
+    const options = { kind: 'manual' as const, signal: controller.signal };
+    const running = runtime.runDestinationNow('caller-abort', options);
+    await entered.promise;
+    controller.abort(new Error('client disconnected'));
+    release.resolve();
+
+    const status = await running;
+    assertEquals(status.phase, 'interrupted');
+    await aborted.promise;
+    assertEquals(runtime.store.state.catalog, []);
+  });
+});
+
 Deno.test('backup runtime: remove cancels active work and interrupts queued requests', async () => {
   await withTempRoot(async (root) => {
     const entered = Promise.withResolvers<void>();
@@ -543,6 +819,35 @@ Deno.test('backup runtime: measured retention, signed pins and unreachable sweep
   });
 });
 
+Deno.test('backup runtime: sweep rejects a trusted signature with an unknown writer key ID', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store } = await makeHarness(root);
+    await addLocal(runtime, root, 'writer-binding');
+    await runtime.runDestinationNow('writer-binding');
+    const pointId = runtime.store.state.catalog[0].pointId;
+    const adapter = new LocalBackupAdapter(join(root, 'writer-binding'));
+    const commit = await adapter.readCommit(pointId);
+    const anchor = store.state.anchor!;
+    const mismatched = await signCommitRecord({
+      ...commit.payload,
+      writerKeyId: 'unknown-writer-key',
+    }, anchor.writerPrivateKeyPkcs8B64);
+    await Deno.writeTextFile(
+      join(root, 'writer-binding', 'commits', pointId + '.json'),
+      JSON.stringify(mismatched),
+    );
+    await adapter.putObject('orphan-writer-binding', encoder.encode('keep me'));
+
+    const continued = await runtime.runDestinationNow('writer-binding');
+    assertEquals(continued.phase, 'published');
+    assertStringIncludes(
+      runtime.store.state.destinations[0].runtime.lastRemedy ?? '',
+      'sweep was skipped',
+    );
+    assert(await adapter.hasObject('orphan-writer-binding'));
+  });
+});
+
 Deno.test('backup runtime: damage reporting and remove versus confirmed erase', async () => {
   await withTempRoot(async (root) => {
     const events: unknown[] = [];
@@ -578,17 +883,70 @@ Deno.test('backup runtime: damage reporting and remove versus confirmed erase', 
     assertEquals((await adapter.listCommits()).length, 1);
     assertEquals(runtime.store.state.catalog.length, 1);
     assertEquals(runtime.store.state.destinations.length, 0);
-    await addLocal(runtime, root, 'repository');
+
+    await addLocal(runtime, root, 'disposable');
+    await runtime.runDestinationNow('disposable');
+    const disposableAdapter = new LocalBackupAdapter(join(root, 'disposable'));
     await assertRejects(
-      () => runtime.eraseDestinationRepository('repository', 'wrong-id'),
+      () => runtime.eraseDestinationRepository('disposable', 'wrong-id'),
       Error,
       'confirmation',
     );
-    await runtime.eraseDestinationRepository('repository', 'repository');
-    assertEquals(await adapter.listCommits(), []);
-    assertEquals(await adapter.listObjects(), []);
-    assertEquals(await adapter.listRetirements(), []);
-    assertEquals(runtime.store.state.catalog.length, 0);
+    await runtime.eraseDestinationRepository('disposable', 'disposable');
+    assertEquals((await adapter.listCommits()).length, 1);
+    assertEquals(await disposableAdapter.listCommits(), []);
+    assertEquals(await disposableAdapter.listObjects(), []);
+    assertEquals(await disposableAdapter.listRetirements(), []);
+    assertEquals(
+      runtime.store.state.catalog.map((point) => point.destinationId),
+      ['repository'],
+    );
+  });
+});
+
+Deno.test('backup runtime: reattachment verifies every retained point and restores sequence', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime } = await makeHarness(root);
+    await addLocal(runtime, root, 'reattach');
+    await runtime.runDestinationNow('reattach');
+    await runtime.runDestinationNow('reattach');
+    const retained = runtime.store.state.catalog;
+    assertEquals(retained.map((point) => point.sequence), [1, 2]);
+    await runtime.removeDestination('reattach');
+
+    await assertRejects(
+      () =>
+        runtime.addDestination({
+          id: 'reattach',
+          name: 'different repository',
+          target: localTarget(join(root, 'different-repository')),
+          schedule,
+          retention: retention(),
+        }),
+      Error,
+      'retained catalog point',
+    );
+    assertEquals(runtime.store.state.destinations, []);
+    assertEquals(runtime.store.state.catalog, retained);
+
+    const reattached = await addLocal(runtime, root, 'reattach');
+    assertEquals(reattached.runtime.sequence, 2);
+    const continued = await runtime.runDestinationNow('reattach');
+    assertEquals(continued.phase, 'published');
+    assertEquals(runtime.store.state.catalog.map((point) => point.sequence), [
+      1,
+      2,
+      3,
+    ]);
+    assertEquals(
+      runtime.store.state.destinations[0].runtime.lastReceipt?.sequence,
+      3,
+    );
+    assertEquals(
+      (await new LocalBackupAdapter(join(root, 'reattach')).listCommits())
+        .length,
+      3,
+    );
   });
 });
 
@@ -599,6 +957,7 @@ Deno.test('backup runtime: kit rotation retains old verification and uses the ne
     await runtime.runDestinationNow('rotation');
     const oldPointId = runtime.store.state.destinations[0].runtime
       .lastProtectedPointId!;
+    const oldReceipt = runtime.store.state.destinations[0].runtime.lastReceipt!;
     const rotated = await runtime.rotateRecoveryKit({
       installationId: 'installation-test',
       role: 'home',
@@ -622,6 +981,19 @@ Deno.test('backup runtime: kit rotation retains old verification and uses the ne
     assert(
       (await runtime.drillDestination('rotation', newPointId, rotated.kit)).ok,
     );
+
+    await runtime.runDestinationNow('rotation');
+    const adapter = new LocalBackupAdapter(join(root, 'rotation'));
+    assert(
+      (await adapter.listRetirements()).some(({ record }) =>
+        record.payload.action === 'retire' &&
+        record.payload.pointId === oldPointId
+      ),
+      'the retired-epoch point was not retired',
+    );
+    assertEquals(runtime.store.state.destinations[0].runtime.lastRemedy, null);
+    assertFalse(await adapter.hasObject(oldReceipt.manifestObjectId));
+    assertFalse(await adapter.hasObject(oldReceipt.inventoryRootId));
     assertFalse(JSON.stringify(runtime.store.state).includes(oldKit.identity));
     assertFalse(
       JSON.stringify(runtime.store.state).includes(rotated.kit.identity),
@@ -714,5 +1086,370 @@ Deno.test('backup runtime: client-supplied recipient avoids server-side private 
     assertEquals(runtime.getStatus().anchor?.status, 'active');
     runtime.start(60_000);
     await runtime.stop();
+  });
+});
+
+Deno.test('backup runtime: target replacement excludes queued runs from the old adapter', async () => {
+  await withTempRoot(async (root) => {
+    const firstEntered = Promise.withResolvers<void>();
+    const firstAborted = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    let first = true;
+    const capture: CaptureSource = async ({ destinationId, cutAt, signal }) => {
+      if (first) {
+        first = false;
+        signal.addEventListener('abort', () => firstAborted.resolve(), {
+          once: true,
+        });
+        firstEntered.resolve();
+        await releaseFirst.promise;
+        signal.throwIfAborted();
+      }
+      return captureResult(destinationId, cutAt);
+    };
+    const { runtime } = await makeHarness(root, capture);
+    await addLocal(runtime, root, 'moving');
+    const replacementRoot = join(root, 'replacement');
+    const uploadRoots: string[] = [];
+    const originalPut = LocalBackupAdapter.prototype.putObject;
+    let recordUploads = false;
+    LocalBackupAdapter.prototype.putObject = async function (id, bytes) {
+      if (recordUploads) uploadRoots.push(this.root);
+      return await originalPut.call(this, id, bytes);
+    };
+    try {
+      const firstRun = runtime.runDestinationNow('moving');
+      await firstEntered.promise;
+      const updating = runtime.updateDestination('moving', {
+        target: localTarget(replacementRoot),
+      });
+      const secondRun = runtime.runDestinationNow('moving');
+      await firstAborted.promise;
+      recordUploads = true;
+      releaseFirst.resolve();
+      const [firstStatus, secondStatus] = await Promise.all([
+        firstRun,
+        secondRun,
+      ]);
+      await updating;
+      assertEquals(firstStatus.phase, 'interrupted');
+      assertEquals(secondStatus.phase, 'published');
+      assert(uploadRoots.length > 0);
+      assert(
+        uploadRoots.every((uploadRoot) => uploadRoot === replacementRoot),
+        `a queued run used the old adapter: ${uploadRoots.join(', ')}`,
+      );
+    } finally {
+      releaseFirst.resolve();
+      LocalBackupAdapter.prototype.putObject = originalPut;
+    }
+  });
+});
+
+Deno.test('backup runtime: failed index deletion leaves the old target and no resumable run', async () => {
+  await withTempRoot(async (root) => {
+    const entered = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let block = false;
+    const capture: CaptureSource = async ({ destinationId, cutAt, signal }) => {
+      if (block) {
+        block = false;
+        signal.addEventListener('abort', () => aborted.resolve(), {
+          once: true,
+        });
+        entered.resolve();
+        await release.promise;
+        signal.throwIfAborted();
+      }
+      return captureResult(destinationId, cutAt);
+    };
+    const { runtime, store } = await makeHarness(root, capture);
+    await addLocal(runtime, root, 'index-failure');
+    await runtime.runDestinationNow('index-failure');
+    const originalTarget = runtime.store.state.destinations[0].target;
+    const originalCatalog = runtime.store.state.catalog;
+    const indexPath = join(store.indexesDir, 'index-failure.json');
+    const originalIndex = await Deno.readTextFile(indexPath);
+    const originalDeleteIndex = store.deleteIndex.bind(store);
+    store.deleteIndex = () =>
+      Promise.reject(new Error('injected index deletion failure'));
+    try {
+      block = true;
+      const activeRun = runtime.runDestinationNow('index-failure');
+      await entered.promise;
+      const queuedRun = runtime.runDestinationNow('index-failure');
+      const updating = runtime.updateDestination('index-failure', {
+        target: localTarget(join(root, 'replacement-after-failure')),
+      });
+      await aborted.promise;
+      release.resolve();
+      await assertRejects(
+        () => updating,
+        Error,
+        'injected index deletion failure',
+      );
+      assertEquals((await activeRun).phase, 'interrupted');
+      assertEquals((await queuedRun).phase, 'interrupted');
+      assertEquals(runtime.store.state.destinations[0].target, originalTarget);
+      assertEquals(runtime.store.state.catalog, originalCatalog);
+      assertEquals(await Deno.readTextFile(indexPath), originalIndex);
+      await runtime.waitForIdle('index-failure');
+      assertEquals(runtime.store.state.catalog, originalCatalog);
+    } finally {
+      release.resolve();
+      store.deleteIndex = originalDeleteIndex;
+    }
+  });
+});
+
+Deno.test('backup runtime: waitForIdle waits for target replacement without dispatch spinning', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store } = await makeHarness(root);
+    await addLocal(runtime, root, 'idle-target');
+    const deleteEntered = Promise.withResolvers<void>();
+    const releaseDelete = Promise.withResolvers<void>();
+    const runDispatched = Promise.withResolvers<void>();
+    const originalDeleteIndex = store.deleteIndex.bind(store);
+    store.deleteIndex = async () => {
+      deleteEntered.resolve();
+      await releaseDelete.promise;
+    };
+    const internals = runtime as unknown as {
+      dispatch(destinationId: string): Promise<void>;
+    };
+    const originalDispatch = internals.dispatch;
+    let dispatchCalls = 0;
+    internals.dispatch = (destinationId) => {
+      dispatchCalls++;
+      runDispatched.resolve();
+      return originalDispatch.call(runtime, destinationId);
+    };
+    try {
+      const updating = runtime.updateDestination('idle-target', {
+        target: localTarget(join(root, 'idle-replacement')),
+      });
+      await deleteEntered.promise;
+      const running = runtime.runDestinationNow('idle-target');
+      await runDispatched.promise;
+      const callsBeforeIdle = dispatchCalls;
+      const idle = runtime.waitForIdle('idle-target');
+      for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+      const callsWhileUpdating = dispatchCalls - callsBeforeIdle;
+
+      releaseDelete.resolve();
+      await updating;
+      assertEquals((await running).phase, 'published');
+      await idle;
+      assertEquals(callsWhileUpdating, 0);
+      assertEquals(runtime.store.state.catalog.length, 1);
+      const target = runtime.store.state.destinations[0].target;
+      assert(target.kind === 'local');
+      assertEquals(target.root, join(root, 'idle-replacement'));
+    } finally {
+      releaseDelete.resolve();
+      store.deleteIndex = originalDeleteIndex;
+      internals.dispatch = originalDispatch;
+    }
+  });
+});
+
+Deno.test('backup runtime: failed tick persistence does not leak queued requests', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store, clock } = await makeHarness(root);
+    await addLocal(runtime, root, 'scheduled');
+    const originalUpdate = store.update.bind(store);
+    let rejectTick = true;
+    store.update = async <T>(
+      mutator: (state: AutomatedBackupState) => T | Promise<T>,
+    ): Promise<T> => {
+      if (rejectTick) {
+        rejectTick = false;
+        await mutator(store.state);
+        throw new Error('injected tick persistence failure');
+      }
+      return await originalUpdate(mutator);
+    };
+    try {
+      await assertRejects(
+        () => runtime.tick(clock.value),
+        Error,
+        'injected tick persistence failure',
+      );
+    } finally {
+      store.update = originalUpdate;
+    }
+
+    await runtime.waitForIdle('scheduled');
+    assertEquals(runtime.store.state.catalog, []);
+  });
+});
+
+Deno.test('backup runtime: persistence failures still settle manual run waiters', async () => {
+  await withTempRoot(async (root) => {
+    const persistenceFailed = Promise.withResolvers<void>();
+    let failPersistence = false;
+    const capture: CaptureSource = () => {
+      failPersistence = true;
+      return Promise.reject(new Error('destination timed out'));
+    };
+    const { runtime, store } = await makeHarness(root, capture);
+    await addLocal(runtime, root, 'settling');
+    const originalUpdate = store.update.bind(store);
+    store.update = async <T>(
+      mutator: (state: AutomatedBackupState) => T | Promise<T>,
+    ): Promise<T> => {
+      if (failPersistence) {
+        failPersistence = false;
+        await mutator(store.state);
+        persistenceFailed.resolve();
+        throw new Error('injected run persistence failure');
+      }
+      return await originalUpdate(mutator);
+    };
+    try {
+      let settled = false;
+      let rejection: unknown;
+      const running = runtime.runDestinationNow('settling');
+      const observed = running.then(() => {
+        settled = true;
+      }, (error) => {
+        settled = true;
+        rejection = error;
+      });
+      await persistenceFailed.promise;
+      await runtime.waitForIdle('settling').catch(() => {});
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert(settled, 'runDestinationNow left its deferred unsettled');
+      await observed;
+      assert(rejection instanceof Error);
+      assertStringIncludes(
+        rejection.message,
+        'injected run persistence failure',
+      );
+    } finally {
+      store.update = originalUpdate;
+    }
+  });
+});
+
+Deno.test('backup runtime: retryable automatic failure retries at backoff on a daily schedule', async () => {
+  await withTempRoot(async (root) => {
+    let fail = true;
+    const capture: CaptureSource = ({ destinationId, cutAt }) => {
+      if (fail) {
+        fail = false;
+        return Promise.reject(new Error('destination timed out'));
+      }
+      return Promise.resolve(captureResult(destinationId, cutAt));
+    };
+    const { runtime, clock } = await makeHarness(root, capture);
+    await runtime.addDestination({
+      id: 'daily',
+      name: 'daily',
+      target: localTarget(join(root, 'daily')),
+      schedule: {
+        rule: { kind: 'daily', hour: 0, minute: 0 },
+        timeZone: 'UTC',
+        enabled: true,
+      },
+      retention: retention(),
+    });
+
+    await runtime.tick(clock.value);
+    await runtime.waitForIdle('daily');
+    const failed = runtime.store.state.destinations[0].runtime;
+    assert(failed.backoffUntil !== null);
+    assertEquals(failed.nextDueAt, failed.backoffUntil);
+
+    clock.value = Date.parse(failed.backoffUntil);
+    await runtime.tick(clock.value);
+    await runtime.waitForIdle('daily');
+    assertEquals(runtime.store.state.catalog.length, 1);
+    assertEquals(runtime.store.state.catalog[0].kind, 'automatic');
+    assertEquals(runtime.getJobStatus('daily')?.phase, 'published');
+  });
+});
+
+Deno.test('backup runtime: concurrent pin protects a point from retention', async () => {
+  await withTempRoot(async (root) => {
+    let revision = 0;
+    const capture: CaptureSource = ({ destinationId, cutAt }) =>
+      Promise.resolve(
+        captureResult(destinationId, cutAt, `revision-${revision++}`),
+      );
+    const { runtime } = await makeHarness(root, capture);
+    await addLocal(runtime, root, 'retention-race', retention({ recent: 1 }));
+    await runtime.runDestinationNow('retention-race');
+    const firstId = runtime.store.state.destinations[0].runtime
+      .lastProtectedPointId!;
+    const adapter = new LocalBackupAdapter(join(root, 'retention-race'));
+    const retentionPlanned = Promise.withResolvers<void>();
+    const releaseRetention = Promise.withResolvers<void>();
+    const originalList = LocalBackupAdapter.prototype.listRetirements;
+    let pause = true;
+    LocalBackupAdapter.prototype.listRetirements = async function () {
+      const records = await originalList.call(this);
+      if (pause && this.root === adapter.root) {
+        pause = false;
+        retentionPlanned.resolve();
+        await releaseRetention.promise;
+      }
+      return records;
+    };
+    try {
+      const running = runtime.runDestinationNow('retention-race');
+      await retentionPlanned.promise;
+      const pinning = runtime.setPointPinned('retention-race', firstId, true);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      releaseRetention.resolve();
+      assertEquals((await running).phase, 'published');
+      await pinning;
+
+      const first = runtime.store.state.catalog.find((point) =>
+        point.pointId === firstId
+      );
+      assertEquals(first?.pinned, true);
+      assertFalse(
+        (await adapter.listRetirements()).some(({ record }) =>
+          record.payload.action === 'retire' &&
+          record.payload.pointId === firstId
+        ),
+      );
+    } finally {
+      releaseRetention.resolve();
+      LocalBackupAdapter.prototype.listRetirements = originalList;
+    }
+  });
+});
+
+Deno.test('backup runtime: detached repository work cannot re-enter a released lock', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const startDetached = Promise.withResolvers<void>();
+    let detached = Promise.resolve();
+    let inside = 0;
+    let maximumInside = 0;
+    await runExclusiveRepository(adapter, () => {
+      detached = (async () => {
+        await startDetached.promise;
+        await runExclusiveRepository(adapter, async () => {
+          inside++;
+          maximumInside = Math.max(maximumInside, inside);
+          await Promise.resolve();
+          inside--;
+        });
+      })();
+      return Promise.resolve();
+    });
+    await runExclusiveRepository(adapter, async () => {
+      inside++;
+      maximumInside = Math.max(maximumInside, inside);
+      startDetached.resolve();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      inside--;
+    });
+    await detached;
+    assertEquals(maximumInside, 1);
   });
 });

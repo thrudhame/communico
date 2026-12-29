@@ -65,21 +65,19 @@ import {
   drillBackupPoint,
   type DrillResult,
   publishEncryptedPoint,
+  type PublishItem,
   scrubBackupPoint,
   type ScrubResult,
 } from '#engine/backup/automated/verify.ts';
 
-export type CaptureItem = {
-  path: string;
-  scope: string;
-  plaintext: Uint8Array;
-};
+export type CaptureItem = PublishItem;
 
 export type CaptureCutResult = {
   cutAt: string;
   items: CaptureItem[];
   counts: { rooms: number; accounts: number; media: number };
   configCategories: string[];
+  cleanup?: () => Promise<void>;
 };
 
 export type CaptureSource = (options: {
@@ -142,10 +140,14 @@ export type UpdateDestinationInput = Partial<
   >
 >;
 
+export const BACKUP_RUNTIME_SHUTTING_DOWN = 'Backup runtime is shutting down';
+export const BACKUP_RUN_REQUEST_CANCELLED = 'Backup run request was cancelled';
+
 export type RunDestinationOptions = {
   kind?: 'manual' | 'maintenance';
   label?: string;
   maintenanceLinkId?: string;
+  signal?: AbortSignal;
 };
 
 export type NotificationSinks = {
@@ -179,6 +181,7 @@ type RunRequest = Omit<RunDestinationOptions, 'kind'> & {
   requestedAt: string;
   deferred?: {
     resolve: (status: BackupJobStatus) => void;
+    reject: (error: unknown) => void;
   };
 };
 
@@ -226,9 +229,24 @@ function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw abortError(signal);
 }
 
+function throwIfRunRequestAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error(BACKUP_RUN_REQUEST_CANCELLED);
+}
+
 function isAbort(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted || (error instanceof DOMException &&
     error.name === 'AbortError');
+}
+
+async function captureCleanupFailure(
+  cleanup: (() => Promise<void>) | undefined,
+): Promise<{ error: unknown } | null> {
+  try {
+    await cleanup?.();
+    return null;
+  } catch (error) {
+    return { error };
+  }
 }
 
 function pointChronological(left: CatalogPoint, right: CatalogPoint): number {
@@ -282,11 +300,14 @@ export class AutomatedBackupRuntime {
   private readonly challenges = new Map<string, PendingChallenge>();
   private readonly queues = new Map<string, RunRequest[]>();
   private readonly active = new Map<string, ActiveRun>();
+  private readonly targetUpdates = new Map<string, Promise<void>>();
+  private readonly pendingPins = new Map<string, Map<string, symbol>>();
   private readonly latestJobs = new Map<string, BackupJobStatus>();
   private readonly jobs = new Map<string, BackupJobStatus>();
   private readonly notifications = new Set<Promise<void>>();
   private readonly notificationResults: NotificationDeliveryResult[] = [];
   private timer: ReturnType<typeof setInterval> | undefined;
+  private acceptingRuns = true;
   private roundRobinCursor = 0;
   private tickQueue: Promise<void> = Promise.resolve();
 
@@ -311,12 +332,28 @@ export class AutomatedBackupRuntime {
     return new AutomatedBackupRuntime(options);
   }
 
+  get hasMatrixNotificationSink(): boolean {
+    return this.notificationSinks.matrix !== undefined;
+  }
+
   private iso(nowMs = this.now()): string {
     return new Date(nowMs).toISOString();
   }
 
   private adapter(destination: DestinationRecord): BackupDestinationAdapter {
     return createDestinationAdapter(destination, this.protectedRoots);
+  }
+
+  beginShutdown(): void {
+    this.acceptingRuns = false;
+    if (this.timer !== undefined) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  private requireAcceptingRuns(): void {
+    if (!this.acceptingRuns) throw new Error(BACKUP_RUNTIME_SHUTTING_DOWN);
   }
 
   private requireDestination(
@@ -358,6 +395,11 @@ export class AutomatedBackupRuntime {
     let transientKit: RecoveryKit | null = null;
     const prepared = await this.store.update(async (state) => {
       const existing = state.anchor;
+      if (!rotate && existing?.status === 'active') {
+        throw new Error(
+          'backup recovery kit is already active; use rotateRecoveryKit() to rotate it',
+        );
+      }
       if (!rotate && existing?.status === 'pending_challenge') {
         assertPublicRecoveryRecipient(existing.recipient);
         return existing;
@@ -491,6 +533,46 @@ export class AutomatedBackupRuntime {
     }
   }
 
+  private async maxVerifiedRetainedSequence(
+    state: AutomatedBackupState,
+    destinationId: string,
+    adapter: BackupDestinationAdapter,
+  ): Promise<number | null> {
+    const retained = state.catalog.filter((point) =>
+      point.destinationId === destinationId
+    );
+    if (retained.length === 0) return null;
+    let maximumSequence = 0;
+    for (const point of retained) {
+      try {
+        const commit = await adapter.readCommit(point.pointId);
+        if (
+          !await verifyCommitRecord(
+            commit,
+            this.writerPublicForPoint(state, point),
+          )
+        ) {
+          throw new Error('writer signature verification failed');
+        }
+        if (
+          commit.payload.repositoryId !== destinationId ||
+          commit.payload.sequence !== point.sequence ||
+          commit.payload.cutAt !== point.cutAt
+        ) {
+          throw new Error('commit metadata does not match the catalog point');
+        }
+        maximumSequence = Math.max(maximumSequence, point.sequence);
+      } catch (error) {
+        throw new Error(
+          `cannot reattach backup destination ${destinationId}: retained catalog point ${point.pointId} is missing, unreadable, or failed repository ownership verification: ${
+            errorMessage(error)
+          }`,
+        );
+      }
+    }
+    return maximumSequence;
+  }
+
   async addDestination(input: AddDestinationInput): Promise<DestinationRecord> {
     await this.store.init();
     const id = input.id ?? crypto.randomUUID();
@@ -508,13 +590,62 @@ export class AutomatedBackupRuntime {
     };
     record.runtime.space.budgetBytes = record.retention.budgetBytes ?? null;
     await this.canonicalizeDestination(record);
-    await this.store.update((state) => {
-      if (state.destinations.some((destination) => destination.id === id)) {
+    const adapter = this.adapter(record);
+    // Run remote/storage reattachment verification outside BackupStateStore.update()
+    // so a slow or stalled destination never blocks state updates for sibling destinations.
+    const anchorSignature = (state: AutomatedBackupState): string =>
+      state.anchor === null ? 'none' : JSON.stringify({
+        epoch: state.anchor.epoch,
+        status: state.anchor.status,
+        writerKeyId: state.anchor.writerKeyId,
+        writerPublicKeyB64: state.anchor.writerPublicKeyB64,
+        retired: state.anchor.retiredEpochs.map((epoch) => ({
+          epoch: epoch.epoch,
+          writerKeyId: epoch.writerKeyId,
+          writerPublicKeyB64: epoch.writerPublicKeyB64,
+        })),
+      });
+    const retainedSignature = (state: AutomatedBackupState): string[] =>
+      state.catalog
+        .filter((point) => point.destinationId === id)
+        .map((point) => `${point.pointId}:${point.sequence}:${point.cutAt}`)
+        .sort();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const snapshot = this.store.state;
+      if (snapshot.destinations.some((destination) => destination.id === id)) {
         throw new Error('backup destination already exists');
       }
-      state.destinations.push(record);
-    });
-    return structuredClone(record);
+      const anchorBefore = anchorSignature(snapshot);
+      const retainedBefore = retainedSignature(snapshot);
+      const retainedSequence = await this.maxVerifiedRetainedSequence(
+        snapshot,
+        id,
+        adapter,
+      );
+      const committed = await this.store.update((state) => {
+        if (state.destinations.some((destination) => destination.id === id)) {
+          throw new Error('backup destination already exists');
+        }
+        const anchorNow = anchorSignature(state);
+        const retainedNow = retainedSignature(state);
+        const changed = anchorNow !== anchorBefore ||
+          retainedNow.length !== retainedBefore.length ||
+          retainedNow.some((entry, index) => entry !== retainedBefore[index]);
+        if (changed) return false;
+        if (retainedSequence !== null) {
+          record.runtime.sequence = Math.max(
+            record.runtime.sequence,
+            retainedSequence,
+          );
+        }
+        state.destinations.push(record);
+        return true;
+      });
+      if (committed) return structuredClone(record);
+    }
+    throw new Error(
+      `cannot reattach backup destination ${id}: recovery anchor or retained catalog changed repeatedly during verification`,
+    );
   }
 
   async updateDestination(
@@ -522,40 +653,63 @@ export class AutomatedBackupRuntime {
     input: UpdateDestinationInput,
   ): Promise<DestinationRecord> {
     const targetChanged = input.target !== undefined;
-    let replacement: DestinationRecord | undefined;
-    if (input.target !== undefined) {
-      replacement = structuredClone(
-        this.requireDestination(this.store.state, destinationId),
-      );
-      replacement.target = structuredClone(input.target);
-      await this.canonicalizeDestination(replacement);
-      await this.cancelAndWait(destinationId);
-    }
-    const updated = await this.store.update((state) => {
-      const destination = this.requireDestination(state, destinationId);
-      if (input.name !== undefined) destination.name = input.name;
-      if (input.enabled !== undefined) destination.enabled = input.enabled;
-      if (input.schedule !== undefined) {
-        destination.schedule = structuredClone(input.schedule);
-      }
-      if (input.retention !== undefined) {
-        destination.retention = structuredClone(input.retention);
-        destination.runtime.space.budgetBytes = input.retention.budgetBytes ??
-          null;
-      }
-      if (replacement !== undefined) {
-        destination.target = replacement.target;
-        destination.runtime = emptyDestinationRuntime(this.now());
-        destination.runtime.space.budgetBytes =
-          destination.retention.budgetBytes ?? null;
-        state.catalog = state.catalog.filter((point) =>
-          point.destinationId !== destinationId
+    const targetUpdate = targetChanged
+      ? Promise.withResolvers<void>()
+      : undefined;
+    if (targetChanged) {
+      if (this.targetUpdates.has(destinationId)) {
+        throw new Error(
+          'backup destination target update is already in progress',
         );
       }
-      return structuredClone(destination);
-    });
-    if (targetChanged) await this.store.deleteIndex(destinationId);
-    return updated;
+      this.targetUpdates.set(destinationId, targetUpdate!.promise);
+      this.interruptQueued(
+        destinationId,
+        'Backup run cancelled by a destination configuration change.',
+      );
+    }
+    try {
+      let replacement: DestinationRecord | undefined;
+      if (input.target !== undefined) {
+        replacement = structuredClone(
+          this.requireDestination(this.store.state, destinationId),
+        );
+        replacement.target = structuredClone(input.target);
+        await this.canonicalizeDestination(replacement);
+        await this.cancelAndWait(destinationId, false);
+        await this.store.deleteIndex(destinationId);
+      }
+      const updated = await this.store.update((state) => {
+        const destination = this.requireDestination(state, destinationId);
+        if (input.name !== undefined) destination.name = input.name;
+        if (input.enabled !== undefined) destination.enabled = input.enabled;
+        if (input.schedule !== undefined) {
+          destination.schedule = structuredClone(input.schedule);
+        }
+        if (input.retention !== undefined) {
+          destination.retention = structuredClone(input.retention);
+          destination.runtime.space.budgetBytes = input.retention.budgetBytes ??
+            null;
+        }
+        if (replacement !== undefined) {
+          destination.target = replacement.target;
+          destination.runtime = emptyDestinationRuntime(this.now());
+          destination.runtime.space.budgetBytes =
+            destination.retention.budgetBytes ?? null;
+          state.catalog = state.catalog.filter((point) =>
+            point.destinationId !== destinationId
+          );
+        }
+        return structuredClone(destination);
+      });
+      return updated;
+    } finally {
+      if (targetChanged) {
+        this.targetUpdates.delete(destinationId);
+        targetUpdate!.resolve();
+        await this.dispatch(destinationId);
+      }
+    }
   }
 
   async pauseDestination(destinationId: string): Promise<void> {
@@ -710,6 +864,7 @@ export class AutomatedBackupRuntime {
   }
 
   private async tickInner(nowMs: number): Promise<void> {
+    if (!this.acceptingRuns) return;
     await this.store.init();
     const state = this.store.state;
     const destinations = [...state.destinations];
@@ -721,21 +876,22 @@ export class AutomatedBackupRuntime {
       ...destinations.slice(0, start),
     ];
     const automatic: string[] = [];
+    const enqueues = new Map<string, RunRequest[]>();
     const stale: DestinationRecord[] = [];
 
     await this.store.update((current) => {
       for (const candidate of ordered) {
         const destination = this.requireDestination(current, candidate.id);
         const queued = this.queues.get(destination.id) ?? [];
+        const pending: RunRequest[] = [];
         if (
           destination.runtime.manualRequested &&
           !queued.some((request) => request.kind !== 'automatic')
         ) {
-          queued.push({
+          pending.push({
             kind: 'manual',
             requestedAt: this.iso(nowMs),
           });
-          this.queues.set(destination.id, queued);
         }
         if (
           destination.enabled && !destination.paused &&
@@ -751,6 +907,7 @@ export class AutomatedBackupRuntime {
           (destination.runtime.backoffUntil !== null &&
             Date.parse(destination.runtime.backoffUntil) > nowMs)
         ) {
+          if (pending.length > 0) enqueues.set(destination.id, pending);
           continue;
         }
         const dueMs = destination.runtime.nextDueAt === null
@@ -767,11 +924,16 @@ export class AutomatedBackupRuntime {
           : new Date(slots.nextDueMs).toISOString();
         if (slots.runNow) {
           automatic.push(destination.id);
-          queued.push({ kind: 'automatic', requestedAt: this.iso(nowMs) });
-          this.queues.set(destination.id, queued);
+          pending.push({ kind: 'automatic', requestedAt: this.iso(nowMs) });
         }
+        if (pending.length > 0) enqueues.set(destination.id, pending);
       }
     });
+    for (const [destinationId, requests] of enqueues) {
+      const queued = this.queues.get(destinationId) ?? [];
+      queued.push(...requests);
+      this.queues.set(destinationId, queued);
+    }
 
     for (const destination of stale) {
       this.emitIncident(destination.id, 'stale_protection', 'critical', {
@@ -785,7 +947,7 @@ export class AutomatedBackupRuntime {
     for (
       const destinationId of new Set([...automatic, ...this.queues.keys()])
     ) {
-      await this.dispatch(destinationId);
+      if (this.acceptingRuns) await this.dispatch(destinationId);
     }
   }
 
@@ -793,6 +955,8 @@ export class AutomatedBackupRuntime {
     destinationId: string,
     options: RunDestinationOptions = {},
   ): Promise<BackupJobStatus> {
+    this.requireAcceptingRuns();
+    throwIfRunRequestAborted(options.signal);
     this.requireDestination(this.store.state, destinationId);
     const deferred = Promise.withResolvers<BackupJobStatus>();
     const request: RunRequest = {
@@ -801,6 +965,7 @@ export class AutomatedBackupRuntime {
       ...(options.maintenanceLinkId === undefined
         ? {}
         : { maintenanceLinkId: options.maintenanceLinkId }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
       requestedAt: this.iso(),
       deferred,
     };
@@ -809,14 +974,17 @@ export class AutomatedBackupRuntime {
     this.queues.set(destinationId, queue);
     try {
       await this.store.update((state) => {
+        this.requireAcceptingRuns();
+        throwIfRunRequestAborted(options.signal);
         this.requireDestination(state, destinationId).runtime.manualRequested =
           true;
       });
     } catch (error) {
-      this.queues.set(
-        destinationId,
-        queue.filter((candidate) => candidate !== request),
+      const remaining = (this.queues.get(destinationId) ?? []).filter(
+        (candidate) => candidate !== request,
       );
+      if (remaining.length === 0) this.queues.delete(destinationId);
+      else this.queues.set(destinationId, remaining);
       throw error;
     }
     await this.dispatch(destinationId);
@@ -824,9 +992,15 @@ export class AutomatedBackupRuntime {
   }
 
   private async dispatch(destinationId: string): Promise<void> {
+    this.requireAcceptingRuns();
+    if (this.targetUpdates.has(destinationId)) return;
     if (this.active.has(destinationId)) return;
     const queue = this.queues.get(destinationId);
-    const request = queue?.shift();
+    let request = queue?.shift();
+    while (request?.signal?.aborted) {
+      request.deferred?.reject(new Error(BACKUP_RUN_REQUEST_CANCELLED));
+      request = queue?.shift();
+    }
     if (!request) {
       this.queues.delete(destinationId);
       await this.store.update((state) => {
@@ -839,6 +1013,10 @@ export class AutomatedBackupRuntime {
     }
     const runId = crypto.randomUUID();
     const controller = new AbortController();
+    const requestSignal = request.signal;
+    const onRequestAbort = () =>
+      controller.abort(new Error(BACKUP_RUN_REQUEST_CANCELLED));
+    requestSignal?.addEventListener('abort', onRequestAbort, { once: true });
     const active: ActiveRun = {
       runId,
       controller,
@@ -846,22 +1024,33 @@ export class AutomatedBackupRuntime {
     };
     active.promise = this.execute(destinationId, request, active).finally(
       async () => {
+        requestSignal?.removeEventListener('abort', onRequestAbort);
         this.active.delete(destinationId);
-        await this.store.update((state) => {
-          const destination = state.destinations.find((candidate) =>
-            candidate.id === destinationId
-          );
-          if (destination) {
-            destination.runtime.manualRequested =
-              (this.queues.get(destinationId) ?? [])
-                .some((candidate) => candidate.kind !== 'automatic');
-          }
-        });
-        await this.dispatch(destinationId);
+        try {
+          await this.store.update((state) => {
+            const destination = state.destinations.find((candidate) =>
+              candidate.id === destinationId
+            );
+            if (destination) {
+              destination.runtime.manualRequested =
+                (this.queues.get(destinationId) ?? [])
+                  .some((candidate) => candidate.kind !== 'automatic');
+            }
+          });
+        } finally {
+          if (this.acceptingRuns) await this.dispatch(destinationId);
+        }
       },
     ).then(() => {
       const job = this.jobs.get(runId);
       if (job) request.deferred?.resolve(structuredClone(job));
+      else {
+        request.deferred?.reject(
+          new Error('backup run finished without a job'),
+        );
+      }
+    }, (error) => {
+      request.deferred?.reject(error);
     });
     this.active.set(destinationId, active);
   }
@@ -898,6 +1087,7 @@ export class AutomatedBackupRuntime {
     };
     this.updateJob(job);
     let destination = initialDestination;
+    let cleanupRemedy: string | null = null;
     try {
       if (!destination) throw new Error('unknown backup destination');
       const initialState = this.store.state;
@@ -918,48 +1108,64 @@ export class AutomatedBackupRuntime {
         destinationId,
         cutAt: startedAt,
       });
-      throwIfAborted(active.controller.signal);
-      validCapture(capture);
-      job.cutAt = capture.cutAt;
-      this.updateJob(job);
-
-      const sequence = await this.store.update((state) => {
-        const current = this.requireDestination(state, destinationId);
-        current.runtime.sequence++;
-        return current.runtime.sequence;
-      });
-      const pointId = `point-${sequence}-${crypto.randomUUID()}`;
-      job.phase = 'sending';
-      this.updateJob(job);
+      let sequence!: number;
+      let pointId!: string;
+      let published!: Awaited<ReturnType<typeof publishEncryptedPoint>>;
       let bytesSent = 0;
       let uploadedObjects = 0;
-      const metered = this.meteredAdapter(
-        adapter,
-        active.controller.signal,
-        (bytes) => {
-          bytesSent += bytes;
-          uploadedObjects++;
-          job.bytesSent = bytesSent;
-          job.uploadedObjects = uploadedObjects;
-          this.updateJob(job);
-        },
-      );
-      const published = await publishEncryptedPoint({
-        adapter: metered,
-        repositoryId: destinationId,
-        role: anchor.role,
-        pointId,
-        sequence,
-        cutAt: capture.cutAt,
-        recipient: anchor.recipient,
-        writerKeyId: anchor.writerKeyId,
-        writerPrivateKeyPkcs8B64: anchor.writerPrivateKeyPkcs8B64,
-        items: capture.items,
-        index,
-      });
+      let publicationFailure: { error: unknown } | null = null;
+      try {
+        throwIfAborted(active.controller.signal);
+        validCapture(capture);
+        job.cutAt = capture.cutAt;
+        this.updateJob(job);
+
+        sequence = await this.store.update((state) => {
+          const current = this.requireDestination(state, destinationId);
+          current.runtime.sequence++;
+          return current.runtime.sequence;
+        });
+        pointId = `point-${sequence}-${crypto.randomUUID()}`;
+        job.phase = 'sending';
+        this.updateJob(job);
+        const metered = this.meteredAdapter(
+          adapter,
+          active.controller.signal,
+          (bytes) => {
+            bytesSent += bytes;
+            uploadedObjects++;
+            job.bytesSent = bytesSent;
+            job.uploadedObjects = uploadedObjects;
+            this.updateJob(job);
+          },
+        );
+        published = await publishEncryptedPoint({
+          adapter: metered,
+          repositoryId: destinationId,
+          role: anchor.role,
+          pointId,
+          sequence,
+          cutAt: capture.cutAt,
+          recipient: anchor.recipient,
+          writerKeyId: anchor.writerKeyId,
+          writerPrivateKeyPkcs8B64: anchor.writerPrivateKeyPkcs8B64,
+          items: capture.items,
+          index,
+        });
+      } catch (error) {
+        publicationFailure = { error };
+      }
+      const cleanupFailure = await captureCleanupFailure(capture.cleanup);
+      if (cleanupFailure !== null) {
+        cleanupRemedy = `Backup capture cleanup failed after publication: ${
+          this.safeError(cleanupFailure.error, destination)
+        }`;
+      }
+      if (publicationFailure !== null) throw publicationFailure.error;
       job.reusedObjects = published.reusedObjects;
       this.updateJob(job);
-      throwIfAborted(active.controller.signal);
+      // Once publishCommit has succeeded on the destination, complete local
+      // index/catalog/verification bookkeeping even if the caller disconnected.
       await this.store.writeIndex(destinationId, index);
 
       job.phase = 'checking';
@@ -1051,9 +1257,12 @@ export class AutomatedBackupRuntime {
         current.runtime.backoffUntil = null;
         current.runtime.lastError = null;
         current.runtime.lastErrorRetryable = null;
-        current.runtime.lastRemedy = retention.sweepSkipped
-          ? 'Unreachable-object sweep was skipped safely; inspect repository signatures.'
-          : null;
+        current.runtime.lastRemedy = [
+          cleanupRemedy,
+          retention.sweepSkipped
+            ? 'Unreachable-object sweep was skipped safely; inspect repository signatures.'
+            : null,
+        ].filter((remedy) => remedy !== null).join(' ') || null;
         current.runtime.lastReceipt = receipt;
       });
       this.resolveIncident(
@@ -1099,6 +1308,7 @@ export class AutomatedBackupRuntime {
         const delay = assessment.retryable
           ? nextRetryDelayMs(failures, this.backoff)
           : null;
+        const backoffUntilMs = delay === null ? null : this.now() + delay;
         await this.store.update((state) => {
           const current = state.destinations.find((candidate) =>
             candidate.id === destinationId
@@ -1107,10 +1317,20 @@ export class AutomatedBackupRuntime {
           current.runtime.consecutiveFailures = failures;
           current.runtime.lastError = safe;
           current.runtime.lastErrorRetryable = assessment.retryable;
-          current.runtime.lastRemedy = assessment.remedy;
-          current.runtime.backoffUntil = delay === null
+          current.runtime.lastRemedy = [assessment.remedy, cleanupRemedy]
+            .filter((remedy) => remedy !== null).join(' ');
+          current.runtime.backoffUntil = backoffUntilMs === null
             ? null
-            : new Date(this.now() + delay).toISOString();
+            : new Date(backoffUntilMs).toISOString();
+          if (request.kind === 'automatic' && backoffUntilMs !== null) {
+            const nextDueMs = current.runtime.nextDueAt === null
+              ? null
+              : Date.parse(current.runtime.nextDueAt);
+            if (nextDueMs === null || nextDueMs > backoffUntilMs) {
+              current.runtime.nextDueAt = new Date(backoffUntilMs)
+                .toISOString();
+            }
+          }
           if (!assessment.retryable || delay === null) current.paused = true;
         });
         this.emitIncident(destinationId, 'backup_failed', 'critical', {
@@ -1208,11 +1428,12 @@ export class AutomatedBackupRuntime {
     return true;
   }
 
-  private async cancelAndWait(destinationId: string): Promise<void> {
-    this.interruptQueued(
-      destinationId,
-      'Backup run cancelled by a destination configuration change.',
-    );
+  private async cancelAndWait(
+    destinationId: string,
+    interruptQueued = true,
+    message = 'Backup run cancelled by a destination configuration change.',
+  ): Promise<void> {
+    if (interruptQueued) this.interruptQueued(destinationId, message);
     while (this.active.has(destinationId)) {
       const active = this.active.get(destinationId)!;
       active.controller.abort(
@@ -1223,8 +1444,16 @@ export class AutomatedBackupRuntime {
   }
 
   async waitForIdle(destinationId: string): Promise<void> {
-    while (this.active.has(destinationId) || this.queues.has(destinationId)) {
-      await this.dispatch(destinationId);
+    while (
+      this.active.has(destinationId) || this.queues.has(destinationId) ||
+      this.targetUpdates.has(destinationId)
+    ) {
+      const targetUpdate = this.targetUpdates.get(destinationId);
+      if (targetUpdate !== undefined) {
+        await targetUpdate;
+        continue;
+      }
+      if (this.acceptingRuns) await this.dispatch(destinationId);
       await this.active.get(destinationId)?.promise;
     }
   }
@@ -1255,17 +1484,25 @@ export class AutomatedBackupRuntime {
     }, intervalMs);
   }
 
-  async stop(): Promise<void> {
-    if (this.timer !== undefined) {
-      clearInterval(this.timer);
-      this.timer = undefined;
-    }
-    await this.tickQueue;
+  cancelAll(): Promise<void> {
+    this.beginShutdown();
     const activeIds = new Set([
       ...this.active.keys(),
       ...this.queues.keys(),
     ]);
-    await Promise.all([...activeIds].map((id) => this.cancelAndWait(id)));
+    return Promise.all(
+      [...activeIds].map((id) =>
+        this.cancelAndWait(id, true, BACKUP_RUNTIME_SHUTTING_DOWN)
+      ),
+    ).then(() => undefined);
+  }
+
+  async stop(): Promise<void> {
+    const cancelling = this.cancelAll();
+    await this.tickQueue;
+    await cancelling;
+    // A tick that was already admitted may have dispatched after the first pass.
+    await this.cancelAll();
     await this.flushNotifications();
   }
 
@@ -1356,6 +1593,30 @@ export class AutomatedBackupRuntime {
     return point;
   }
 
+  private markPendingPin(destinationId: string, pointId: string): symbol {
+    const token = Symbol(pointId);
+    const points = this.pendingPins.get(destinationId) ??
+      new Map<string, symbol>();
+    points.set(pointId, token);
+    this.pendingPins.set(destinationId, points);
+    return token;
+  }
+
+  private clearPendingPin(
+    destinationId: string,
+    pointId: string,
+    token: symbol,
+  ): void {
+    const points = this.pendingPins.get(destinationId);
+    if (points?.get(pointId) !== token) return;
+    points.delete(pointId);
+    if (points.size === 0) this.pendingPins.delete(destinationId);
+  }
+
+  private hasPendingPin(destinationId: string, pointId: string): boolean {
+    return this.pendingPins.get(destinationId)?.has(pointId) ?? false;
+  }
+
   async setPointPinned(
     destinationId: string,
     pointId: string,
@@ -1364,24 +1625,39 @@ export class AutomatedBackupRuntime {
     const state = this.store.state;
     const destination = this.requireDestination(state, destinationId);
     this.selectPoint(state, destinationId, pointId);
-    const anchor = this.requireActiveAnchor(state);
+    this.requireActiveAnchor(state);
     const adapter = this.adapter(destination);
-    const record = await signRetentionRecord({
-      format: 1,
-      repositoryId: destinationId,
-      writerKeyId: anchor.writerKeyId,
-      action: pinned ? 'pin' : 'unpin',
-      pointId,
-      issuedAt: this.iso(),
-    }, anchor.writerPrivateKeyPkcs8B64);
-    await adapter.publishRetirement(
-      `${pinned ? 'pin' : 'unpin'}-${pointId}-${crypto.randomUUID()}`,
-      record,
-    );
-    await this.store.update((current) => {
-      const point = this.selectPoint(current, destinationId, pointId);
-      point.pinned = pinned;
-    });
+    const pendingPin = pinned
+      ? this.markPendingPin(destinationId, pointId)
+      : null;
+    try {
+      await runExclusiveRepository(adapter, async () => {
+        const currentState = this.store.state;
+        this.requireDestination(currentState, destinationId);
+        this.selectPoint(currentState, destinationId, pointId);
+        const anchor = this.requireActiveAnchor(currentState);
+        const record = await signRetentionRecord({
+          format: 1,
+          repositoryId: destinationId,
+          writerKeyId: anchor.writerKeyId,
+          action: pinned ? 'pin' : 'unpin',
+          pointId,
+          issuedAt: this.iso(),
+        }, anchor.writerPrivateKeyPkcs8B64);
+        await adapter.publishRetirement(
+          `${pinned ? 'pin' : 'unpin'}-${pointId}-${crypto.randomUUID()}`,
+          record,
+        );
+        await this.store.update((current) => {
+          const point = this.selectPoint(current, destinationId, pointId);
+          point.pinned = pinned;
+        });
+      });
+    } finally {
+      if (pendingPin !== null) {
+        this.clearPendingPin(destinationId, pointId, pendingPin);
+      }
+    }
   }
 
   async previewRetention(destinationId: string) {
@@ -1612,15 +1888,26 @@ export class AutomatedBackupRuntime {
         reclaimableBytes,
       );
     });
+    const retired = new Set<string>();
     await runExclusiveRepository(adapter, async () => {
       const existing = await adapter.listRetirements();
       for (const pointId of plan.retireIds) {
+        const currentPoint = this.store.state.catalog.find((point) =>
+          point.destinationId === destination.id && point.pointId === pointId
+        );
+        if (!currentPoint) continue;
+        if (
+          currentPoint.pinned || this.hasPendingPin(destination.id, pointId)
+        ) {
+          continue;
+        }
         if (
           existing.some(({ record }) =>
             record.payload.action === 'retire' &&
             record.payload.pointId === pointId
           )
         ) {
+          retired.add(pointId);
           continue;
         }
         const record = await signRetentionRecord({
@@ -1632,13 +1919,13 @@ export class AutomatedBackupRuntime {
           issuedAt: this.iso(),
         }, anchor.writerPrivateKeyPkcs8B64);
         await adapter.publishRetirement(`retire-${pointId}`, record);
+        retired.add(pointId);
       }
-    });
-    const retired = new Set(plan.retireIds);
-    await this.store.update((current) => {
-      current.catalog = current.catalog.filter((point) =>
-        point.destinationId !== destination.id || !retired.has(point.pointId)
-      );
+      await this.store.update((current) => {
+        current.catalog = current.catalog.filter((point) =>
+          point.destinationId !== destination.id || !retired.has(point.pointId)
+        );
+      });
     });
     const remainingPoints = this.store.state.catalog.filter((point) =>
       point.destinationId === destination.id
@@ -1652,7 +1939,16 @@ export class AutomatedBackupRuntime {
     });
     const sweep = await sweepUnreachableObjects(
       adapter,
-      anchor.writerPublicKeyB64,
+      [
+        {
+          keyId: anchor.writerKeyId,
+          publicKeyB64: anchor.writerPublicKeyB64,
+        },
+        ...anchor.retiredEpochs.map((epoch) => ({
+          keyId: epoch.writerKeyId,
+          publicKeyB64: epoch.writerPublicKeyB64,
+        })),
+      ],
     );
     return { plan, sweepSkipped: sweep.skippedReason !== undefined };
   }

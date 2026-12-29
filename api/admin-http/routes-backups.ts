@@ -7,14 +7,17 @@ import {
   type RetentionPolicy,
   validateRetentionPolicy,
 } from '#engine/backup/automated/retention-policy.ts';
-import type {
-  AddDestinationInput,
-  AutomatedBackupRuntime,
-  RunDestinationOptions,
-  UpdateDestinationInput,
+import {
+  type AddDestinationInput,
+  type AutomatedBackupRuntime,
+  BACKUP_RUN_REQUEST_CANCELLED,
+  BACKUP_RUNTIME_SHUTTING_DOWN,
+  type RunDestinationOptions,
+  type UpdateDestinationInput,
 } from '#engine/backup/automated/runtime.ts';
 import {
   type DestinationSchedule,
+  MAX_INTERVAL_MINUTES,
   validateSchedule,
 } from '#engine/backup/automated/schedule.ts';
 import {
@@ -46,6 +49,7 @@ export async function backupRoutes(
   deps: BackupDependencies,
   request: Request,
   pathname: string,
+  address: string,
 ): Promise<Response | null> {
   const runtime = deps.backups;
   if (
@@ -71,7 +75,7 @@ export async function backupRoutes(
     route === `POST ${API}/kit/challenge` ||
     route === `POST ${API}/kit/rotate`
   ) {
-    requireTrustedTransport(request);
+    requireTrustedTransport(request, address);
     const body = await readBackupBody(request, ['recipient']);
     const recipient = requiredText(body.recipient, 'recipient');
     validatePublicRecipient(recipient);
@@ -143,10 +147,14 @@ export async function backupRoutes(
       'heartbeat',
       'staleAfterMs',
     ]);
-    await perform(
-      true,
-      () => runtime.updateNotifications(notificationInput(body)),
-    );
+    const input = notificationInput(body);
+    if (
+      !runtime.hasMatrixNotificationSink &&
+      input.channels?.some((channel) => channel.kind === 'matrix')
+    ) {
+      invalidBody('Matrix notification sink is not configured on this server');
+    }
+    await perform(true, () => runtime.updateNotifications(input));
     return json({ result: null });
   }
   if (route === `POST ${API}/notifications/test`) {
@@ -213,7 +221,11 @@ export async function backupRoutes(
     ]);
     const job = await perform(
       true,
-      () => runtime.runDestinationNow(id, runOptions(body)),
+      () =>
+        runtime.runDestinationNow(id, {
+          ...runOptions(body),
+          signal: request.signal,
+        }),
     );
     return json({ job });
   }
@@ -243,7 +255,7 @@ export async function backupRoutes(
     return json({ scrub });
   }
   if (request.method === 'POST' && action === 'drill') {
-    requireTrustedTransport(request);
+    requireTrustedTransport(request, address);
     const body = await readBackupBody(request, ['pointId', 'kit'], true);
     const pointId = requiredText(body.pointId, 'pointId');
     const kitText = requiredText(body.kit, 'kit');
@@ -333,12 +345,9 @@ function validatePublicRecipient(recipient: string): void {
   }
 }
 
-function requireTrustedTransport(request: Request): void {
-  const url = new URL(request.url);
-  const loopback = ['127.0.0.1', '::1', '[::1]', 'localhost'].includes(
-    url.hostname,
-  );
-  if (url.protocol === 'https:' || loopback) return;
+function requireTrustedTransport(request: Request, address: string): void {
+  const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address);
+  if (new URL(request.url).protocol === 'https:' || loopback) return;
   throw new AdminHttpError(
     403,
     'trusted_transport_required',
@@ -380,6 +389,16 @@ async function backupCall<T>(operation: () => Promise<T>): Promise<T> {
   } catch (error) {
     if (error instanceof AdminHttpError) throw error;
     const message = error instanceof Error ? error.message : '';
+    if (message === BACKUP_RUNTIME_SHUTTING_DOWN) {
+      throw new AdminHttpError(
+        503,
+        'unavailable',
+        BACKUP_RUNTIME_SHUTTING_DOWN,
+      );
+    }
+    if (message === BACKUP_RUN_REQUEST_CANCELLED) {
+      throw new AdminHttpError(503, 'unavailable', message);
+    }
     if (/unknown backup (?:destination|catalog point)/.test(message)) {
       throw new AdminHttpError(
         404,
@@ -394,11 +413,25 @@ async function backupCall<T>(operation: () => Promise<T>): Promise<T> {
         'Backup destination already exists',
       );
     }
+    if (/retained catalog points/.test(message)) {
+      throw new AdminHttpError(
+        409,
+        'destination_exists',
+        'Backup destination ID has retained catalog points; use a clean destination ID',
+      );
+    }
     if (/recovery kit is not active/.test(message)) {
       throw new AdminHttpError(
         409,
         'kit_not_active',
         'Complete recovery kit setup or rotation first',
+      );
+    }
+    if (/already active|rotateRecoveryKit/.test(message)) {
+      throw new AdminHttpError(
+        409,
+        'kit_already_active',
+        'Recovery kit is already active; use rotation to replace it',
       );
     }
     if (
@@ -616,7 +649,16 @@ function destinationSchedule(value: unknown): DestinationSchedule {
   const kind = requiredText(rule.kind, 'schedule.rule.kind');
   if (kind === 'interval') {
     fields(rule, ['kind', 'intervalMinutes']);
-    integer(rule.intervalMinutes, 'schedule.rule.intervalMinutes', 1);
+    const intervalMinutes = integer(
+      rule.intervalMinutes,
+      'schedule.rule.intervalMinutes',
+      1,
+    );
+    if (intervalMinutes > MAX_INTERVAL_MINUTES) {
+      invalidBody(
+        `schedule.rule.intervalMinutes must be no greater than ${MAX_INTERVAL_MINUTES}`,
+      );
+    }
   } else if (kind === 'daily' || kind === 'weekly') {
     fields(
       rule,
@@ -630,6 +672,8 @@ function destinationSchedule(value: unknown): DestinationSchedule {
   } else {
     invalidBody('Unsupported backup schedule rule');
   }
+  boolean(schedule.enabled, 'schedule.enabled');
+  requiredText(schedule.timeZone, 'schedule.timeZone');
   const result = schedule as unknown as DestinationSchedule;
   try {
     validateSchedule(result);
