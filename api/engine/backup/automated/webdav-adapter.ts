@@ -22,6 +22,13 @@ export type WebDavAdapterConfig = {
 
 type Directory = 'objects' | 'commits' | 'retirements' | 'holds' | 'probes';
 
+const repositoryDirectories: readonly Directory[] = [
+  'objects',
+  'commits',
+  'retirements',
+  'holds',
+  'probes',
+];
 const encoder = new TextEncoder();
 const emptyBytes = new Uint8Array();
 
@@ -87,34 +94,109 @@ function basicAuthorization(username: string, password: string): string {
   return 'Basic ' + btoa(binary);
 }
 
+function decodedPathSegments(url: URL): string[] {
+  return url.pathname.split('/').map((segment) => decodeURIComponent(segment));
+}
+
+function isHttp2xxStatus(status: string): boolean {
+  return /^HTTP\/\d+\.\d+\s+2\d\d(?:\s|$)/i.test(status.trim());
+}
+
+function isHttp404Status(status: string): boolean {
+  return /^HTTP\/\d+\.\d+\s+404(?:\s|$)/i.test(status.trim());
+}
+
 export function parseWebDavPropfindXml(xml: string): string[] {
   const hrefs: string[] = [];
-  const stack: string[] = [];
-  let href: string | null = null;
+  const stack: { uri: string; local: string }[] = [];
+  let root: { uri: string; local: string } | null = null;
+  let capture: {
+    kind: 'href' | 'response-status' | 'propstat-status';
+    depth: number;
+    text: string;
+  } | null = null;
+  let responseStatus: string | null = null;
+  let propstatStatuses: string[] = [];
+  let statusError: string | null = null;
   const parser = new SaxesParser({ xmlns: true });
   parser.on('error', () => {
     throw new Error('malformed WebDAV multistatus');
   });
   parser.on('opentag', (node) => {
-    stack.push(node.local);
-    if (node.local === 'href') href = '';
+    if (stack.length === 0) root = { uri: node.uri, local: node.local };
+    const inMultistatus = stack.length >= 1 && stack[0].uri === 'DAV:' &&
+      stack[0].local === 'multistatus';
+    const inResponse = inMultistatus && stack.length >= 2 &&
+      stack[1].uri === 'DAV:' && stack[1].local === 'response';
+    if (
+      inMultistatus && stack.length === 1 && node.uri === 'DAV:' &&
+      node.local === 'response'
+    ) {
+      responseStatus = null;
+      propstatStatuses = [];
+    }
+    stack.push({ uri: node.uri, local: node.local });
+    if (inResponse && stack.length === 3 && node.uri === 'DAV:') {
+      if (node.local === 'href') {
+        capture = { kind: 'href', depth: stack.length, text: '' };
+      } else if (node.local === 'status') {
+        capture = { kind: 'response-status', depth: stack.length, text: '' };
+      }
+    } else if (
+      inResponse && stack.length === 4 && stack[2].uri === 'DAV:' &&
+      stack[2].local === 'propstat' && node.uri === 'DAV:' &&
+      node.local === 'status'
+    ) {
+      capture = { kind: 'propstat-status', depth: stack.length, text: '' };
+    }
   });
   const text = (value: string) => {
-    if (href !== null) href += value;
+    if (capture !== null) capture.text += value;
   };
   parser.on('text', text);
   parser.on('cdata', text);
   parser.on('closetag', () => {
-    const local = stack.pop();
-    if (local !== 'href' || href === null) return;
-    hrefs.push(decodeURIComponent(href.trim()));
-    href = null;
+    const depth = stack.length;
+    const closed = stack.pop();
+    if (capture !== null && capture.depth === depth) {
+      const value = capture.text.trim();
+      if (capture.kind === 'href') hrefs.push(value);
+      else if (capture.kind === 'response-status') responseStatus = value;
+      else if (capture.kind === 'propstat-status') propstatStatuses.push(value);
+      capture = null;
+    }
+    if (
+      depth === 2 && closed !== undefined && closed.uri === 'DAV:' &&
+      closed.local === 'response' && root?.uri === 'DAV:' &&
+      root.local === 'multistatus' && statusError === null
+    ) {
+      if (responseStatus !== null && !isHttp2xxStatus(responseStatus)) {
+        statusError = 'WebDAV multistatus response failed: ' + responseStatus;
+      } else if (propstatStatuses.length > 0) {
+        const failed = propstatStatuses.find((status) =>
+          !isHttp2xxStatus(status) && !isHttp404Status(status)
+        );
+        if (failed !== undefined) {
+          statusError = 'WebDAV multistatus propstat failed: ' + failed;
+        } else if (!propstatStatuses.some(isHttp2xxStatus)) {
+          statusError = 'WebDAV multistatus response has no successful status';
+        }
+      }
+    }
   });
   try {
     parser.write(xml).close();
   } catch {
     throw new Error('invalid WebDAV multistatus XML');
   }
+  if (
+    root === null ||
+    (root as { uri: string; local: string }).uri !== 'DAV:' ||
+    (root as { uri: string; local: string }).local !== 'multistatus'
+  ) {
+    throw new Error('invalid WebDAV multistatus root element');
+  }
+  if (statusError !== null) throw new Error(statusError);
   return hrefs;
 }
 
@@ -235,12 +317,19 @@ export class WebDavBackupAdapter implements BackupDestinationAdapter {
     this.ensuredCollections.add(directory);
   }
 
+  private async ensureRepositoryCollections(): Promise<void> {
+    for (const directory of repositoryDirectories) {
+      await this.ensureCollection(directory);
+    }
+  }
+
   private async readUrl(url: URL): Promise<Uint8Array> {
     const response = await this.request('GET', url);
     return new Uint8Array(await response.arrayBuffer());
   }
 
   private async writeUrl(url: URL, bytes: Uint8Array): Promise<void> {
+    await this.ensureRepositoryCollections();
     const response = await this.request(
       'PUT',
       url,
@@ -307,26 +396,51 @@ export class WebDavBackupAdapter implements BackupDestinationAdapter {
 
   private async listIds(directory: Directory, suffix = ''): Promise<string[]> {
     const collection = this.collectionUrl(directory);
-    const hrefs = await this.propfind(collection, '1');
+    let hrefs: string[];
+    try {
+      hrefs = await this.propfind(collection, '1');
+    } catch (error) {
+      if (
+        (directory === 'holds' || directory === 'retirements') &&
+        error instanceof WebDavHttpError && error.status === 404
+      ) {
+        return [];
+      }
+      throw error;
+    }
+    const collectionPrefix = decodedPathSegments(collection).slice(0, -1);
     const ids = new Set<string>();
     for (const href of hrefs) {
       const candidate = new URL(href, collection);
       if (candidate.origin !== collection.origin) {
         throw new Error('unexpected origin in WebDAV backup listing');
       }
+      const candidateSegments = decodedPathSegments(candidate);
       if (
-        candidate.pathname === collection.pathname ||
-        candidate.pathname + '/' === collection.pathname
+        candidateSegments.length < collectionPrefix.length ||
+        !collectionPrefix.every((segment, index) =>
+          candidateSegments[index] === segment
+        )
       ) {
         continue;
       }
-      if (!candidate.pathname.startsWith(collection.pathname)) continue;
-      const name = candidate.pathname.slice(collection.pathname.length);
-      if (name === '') continue;
-      if (name.includes('/') || !name.endsWith(suffix)) {
+      const relativeSegments = candidateSegments.slice(
+        collectionPrefix.length,
+      );
+      if (
+        relativeSegments.length === 0 ||
+        (relativeSegments.length === 1 && relativeSegments[0] === '')
+      ) {
+        continue;
+      }
+      if (relativeSegments.length !== 1) {
         throw new Error('unexpected entry in WebDAV backup listing');
       }
-      const id = decodeURIComponent(name.slice(0, name.length - suffix.length));
+      const name = relativeSegments[0];
+      if (!name.endsWith(suffix)) {
+        throw new Error('unexpected entry in WebDAV backup listing');
+      }
+      const id = name.slice(0, name.length - suffix.length);
       assertValidId(id);
       ids.add(id);
     }
@@ -345,7 +459,6 @@ export class WebDavBackupAdapter implements BackupDestinationAdapter {
     value: unknown,
   ): Promise<void> {
     const url = this.fileUrl(directory, id, '.json');
-    await this.ensureCollection(directory);
     await this.writeVerified(url, encoder.encode(canonicalJson(value)));
     const stored = await this.readJsonUrl(url);
     if (canonicalJson(stored) !== canonicalJson(value)) {
@@ -356,7 +469,6 @@ export class WebDavBackupAdapter implements BackupDestinationAdapter {
   async putObject(id: string, bytes: Uint8Array): Promise<ObjectReceipt> {
     return await this.guard(async () => {
       const url = this.fileUrl('objects', id);
-      await this.ensureCollection('objects');
       return {
         id,
         size: bytes.length,
@@ -478,7 +590,6 @@ export class WebDavBackupAdapter implements BackupDestinationAdapter {
     const url = this.fileUrl('probes', probeId);
     const bytes = crypto.getRandomValues(new Uint8Array(64));
     try {
-      await this.ensureCollection('probes');
       await this.writeUrl(url, bytes);
       checks.write = true;
       const stored = await this.readUrl(url);

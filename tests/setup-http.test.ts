@@ -88,6 +88,21 @@ Deno.test('setup serves a build hint without a compiled UI bundle', async () => 
   );
 });
 
+Deno.test('setup status respects explicit Admin port and bind defaults', async () => {
+  const adminPort = freeSetupPort();
+  await using home = await setupNode('home', {
+    env: {
+      COMMUNICO_ADMIN_HTTP_PORT: String(adminPort),
+      COMMUNICO_SETUP_DEFAULT_ADMIN_BIND: '0.0.0.0',
+    },
+  });
+  const setup = await home.startSetup();
+  const status = await fetch(setup + setupApi + 'status').then((r) => r.json());
+  assertEquals(status.listenPort, Number(new URL(setup).port));
+  assertEquals(status.adminPort, adminPort);
+  assertEquals(status.adminBind, '0.0.0.0');
+});
+
 Deno.test('Home setup only excuses a taken port on the Setup listener address', async () => {
   await using home = await setupNode('home');
   const setup = await home.startSetup();
@@ -330,6 +345,8 @@ Deno.test('Home setup validates before writing, signs in with a one-character pa
   assert(status.setupRequired);
   assertEquals(status.defaultRole, 'home');
   assertEquals(status.listenPort, Number(new URL(setup).port));
+  assertEquals(status.adminPort, status.listenPort);
+  assertEquals(status.adminBind, undefined);
   assertEquals(status.disk.tiersGiB, [1, 2, 5, 10, 25, 50]);
   const adminPort = freeSetupPort();
   const fields = { ...setupHomeFields, adminPort };

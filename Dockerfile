@@ -35,7 +35,8 @@ COPY --chmod=755 deploy/docker/healthcheck.sh /usr/local/bin/communico-healthche
 RUN setcap cap_net_bind_service=+ep /usr/local/bin/communico
 
 ENV HOME=/data \
-    COMMUNICO_CONFIG=/data/communico.toml
+    COMMUNICO_CONFIG=/data/communico.toml \
+    COMMUNICO_SETUP_DEFAULT_ADMIN_BIND=0.0.0.0
 WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 80 443 8000 8008 8009 8443 8448

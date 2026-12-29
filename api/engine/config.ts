@@ -26,6 +26,7 @@ export type { Config } from './config-schema.ts';
 export { envNameOf, leaves, SCHEMA } from './config-schema.ts';
 
 export type Source = 'defaults' | 'config' | 'env';
+export type ConfigSources = Record<string, Source>;
 
 export class ConfigError extends Error {
   readonly problems: string[];
@@ -679,6 +680,7 @@ const processOptions = new Set([
   'COMMUNICO_CONFIG',
   'COMMUNICO_SETUP',
   'COMMUNICO_SETUP_BIND',
+  'COMMUNICO_SETUP_DEFAULT_ADMIN_BIND',
   'COMMUNICO_SETUP_PORT',
   'COMMUNICO_SETUP_ROLE',
 ]);

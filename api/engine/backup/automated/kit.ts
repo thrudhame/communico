@@ -272,6 +272,7 @@ export async function parseRecoveryKit(text: string): Promise<RecoveryKit> {
     identity: requiredString(value.identity, 'identity'),
     createdAt: requiredString(value.createdAt, 'createdAt'),
   };
+  await importWriterPublicKey(kit.writerPublicKeyB64);
   let derivedRecipient: string;
   try {
     derivedRecipient = await age.identityToRecipient(kit.identity);

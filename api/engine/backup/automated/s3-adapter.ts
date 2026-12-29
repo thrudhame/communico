@@ -171,23 +171,25 @@ export async function signS3Request(input: {
 export function parseS3ListXml(xml: string): S3ListPage {
   const keys: string[] = [];
   const stack: string[] = [];
-  let capture: { name: string; text: string } | null = null;
-  let truncatedText = '';
+  let rootLocal: string | null = null;
+  let capture: { name: string; depth: number; text: string } | null = null;
+  let truncatedText: string | null = null;
   let nextContinuationToken: string | undefined;
   const parser = new SaxesParser({ xmlns: true });
   parser.on('error', () => {
     throw new Error('malformed S3 listing');
   });
   parser.on('opentag', (node) => {
-    const parent = stack[stack.length - 1] ?? '';
+    if (stack.length === 0) rootLocal = node.local;
+    const isKey = stack.length === 2 && stack[0] === 'ListBucketResult' &&
+      stack[1] === 'Contents' && node.local === 'Key';
+    const isTruncated = stack.length === 1 &&
+      stack[0] === 'ListBucketResult' && node.local === 'IsTruncated';
+    const isToken = stack.length === 1 && stack[0] === 'ListBucketResult' &&
+      node.local === 'NextContinuationToken';
     stack.push(node.local);
-    const isKey = node.local === 'Key' && parent === 'Contents';
-    const isTruncated = node.local === 'IsTruncated' &&
-      parent === 'ListBucketResult';
-    const isToken = node.local === 'NextContinuationToken' &&
-      parent === 'ListBucketResult';
     if (isKey || isTruncated || isToken) {
-      capture = { name: node.local, text: '' };
+      capture = { name: node.local, depth: stack.length, text: '' };
     }
   });
   const text = (value: string) => {
@@ -196,8 +198,13 @@ export function parseS3ListXml(xml: string): S3ListPage {
   parser.on('text', text);
   parser.on('cdata', text);
   parser.on('closetag', () => {
+    const depth = stack.length;
     const local = stack.pop();
-    if (capture === null || capture.name !== local) return;
+    if (
+      capture === null || capture.name !== local || capture.depth !== depth
+    ) {
+      return;
+    }
     if (capture.name === 'Key') keys.push(capture.text);
     if (capture.name === 'IsTruncated') truncatedText = capture.text.trim();
     if (capture.name === 'NextContinuationToken') {
@@ -210,10 +217,10 @@ export function parseS3ListXml(xml: string): S3ListPage {
   } catch {
     throw new Error('invalid S3 listing XML');
   }
-  if (
-    truncatedText !== '' && truncatedText !== 'true' &&
-    truncatedText !== 'false'
-  ) {
+  if (rootLocal !== 'ListBucketResult') {
+    throw new Error('invalid S3 listing root element');
+  }
+  if (truncatedText !== 'true' && truncatedText !== 'false') {
     throw new Error('invalid S3 listing truncation flag');
   }
   return {
@@ -406,7 +413,11 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
       headers,
       [200, 201, 204, 409, 412],
     );
-    if (response.status === 409 || response.status === 412) {
+    if (response.status === 409) {
+      await response.body?.cancel();
+      throw new Error('S3 conditional request conflict (HTTP 409)');
+    }
+    if (response.status === 412) {
       await response.body?.cancel();
       throw new Deno.errors.AlreadyExists('backup object already exists');
     }
