@@ -40,8 +40,8 @@ just signs in with a Matrix app like Element X.
     </tr>
     <tr>
       <td>"What if I lose my server?"</td>
-      <td>Use the built-in <a href="docs/BACKUP.md">backup and restore commands</a> to recover accounts, rooms and uploads on another machine. You can also encrypt your backups.</td>
-      <td align="center"><a href="docs/screenshots/admin-backup.webp"><img src="docs/screenshots/admin-backup.webp" width="176" alt="Backup settings with optional encryption and a passphrase file"></a></td>
+      <td>Turn on automated encrypted backups in <strong>Admin &gt; Backups</strong> to local storage, a NAS (SMB/NFS), S3, SFTP, or WebDAV on schedules as often as every 15 minutes. Restore directly from the setup wizard or the <a href="docs/BACKUP.md">recovery CLI</a>.</td>
+      <td align="center"><a href="docs/screenshots/admin-backup.webp"><img src="docs/screenshots/admin-backup.webp" width="176" alt="Backup settings in the Admin UI"></a></td>
     </tr>
     <tr>
       <td>"I don't want another cloud subscription."</td>
@@ -68,9 +68,9 @@ to run Communico on your computer.
 **On Linux?** Follow the steps below, [set up a service](docs/INSTALL.md#linux-service)
 or use [Docker or Podman](docs/INSTALL.md#docker-and-podman).
 
-1. Download Communico v0.1.3 for Linux:
-   [Intel/AMD 64-bit](https://github.com/thrudhame/communico/releases/download/v0.1.3/communico-linux-x86_64)
-   or [ARM64](https://github.com/thrudhame/communico/releases/download/v0.1.3/communico-linux-arm64).
+1. Download Communico v0.2.0 for Linux:
+   [Intel/AMD 64-bit](https://github.com/thrudhame/communico/releases/download/v0.2.0/communico-linux-x86_64)
+   or [ARM64](https://github.com/thrudhame/communico/releases/download/v0.2.0/communico-linux-arm64).
    Save it as `communico` in a new private folder in your home directory.
 2. Open a terminal in that folder and run:
 
@@ -80,9 +80,10 @@ or use [Docker or Podman](docs/INSTALL.md#docker-and-podman).
    ```
 
 3. Leave the terminal open. Visit [http://127.0.0.1:8000/](http://127.0.0.1:8000/)
-   and choose **Home server**. Pick a domain you control (it's permanent)
-   and create your first account. In **Essential settings**, set the Admin UI
-   port to `8000` to keep using the same address for your dashboard.
+   and choose **Home server** (or **Restore from backup** to recover an existing
+   server). Pick a domain you control (it's permanent) and create your first
+   account. The Admin UI defaults to the same port (`8000`) so your dashboard
+   opens at the same address when setup finishes.
 
 ## Make yourself at home
 
@@ -135,9 +136,15 @@ server to chat together, leave federation off.
 
 ## Plan for the unexpected
 
-You can [back up a running server](docs/BACKUP.md) and restore it on
-another machine. Keep a copy off the server. Everyone should also save their
-Matrix recovery key: a server backup alone can't unlock encrypted messages.
+Open **Admin > Backups** to create a recovery kit and schedule automatic,
+incremental, encrypted backups to local folders, SMB/NFS mounts, S3-compatible
+storage, SFTP, or WebDAV as often as every 15 minutes, with per-destination
+retention, storage checks, restore drills, alerts, and an optional toggle to
+include managed HTTPS certificates and ACME keys. When replacing a machine,
+choose **Restore from backup** in the setup wizard or run the offline
+[recovery CLI](docs/BACKUP.md). Keep your server recovery kit separate from
+the server, and make sure each person saves their own Matrix chat recovery key:
+a server backup alone cannot unlock end-to-end encrypted chat history.
 
 ## Documentation
 

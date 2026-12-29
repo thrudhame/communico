@@ -1,5 +1,61 @@
 # Changelog
 
+## [0.2.0] - 2026-12-29
+
+### Feature
+
+Adds production automated encrypted incremental backups, guided recovery in
+both the Initial Setup wizard and offline CLI, native Turso LML2 log archiving,
+and smoother first-run port and state-lookup performance:
+
+- **Native Turso LML2 incremental log archiving:** Adds the native transaction
+  log archive observer (`ffi_archive`), live-write-safe `Gate.freezeForCheckpoint`
+  base retention, LML2 binary/CRC32C validator, semantic `ArchiveBuildCompat`
+  cross-build compatibility checks, zero-read object reuse, and live
+  zero-staging incremental capture and offline replay with automatic snapshot
+  fallback (`ff98aebd`, `a02fb86d`, `996e4b47`).
+- **Automated encrypted backups engine and multi-destination adapters:** Adds
+  age X25519 + Ed25519 recovery kits with challenge verification, write-once
+  local/SMB/NFS repositories with mount-device and symlink containment,
+  S3-compatible (SigV4 + conditional puts), WebDAV, and pure-JS SFTP (pinned
+  host keys) adapters, per-destination schedules (15-minute minimum, presets,
+  custom intervals, DST, backoff), measured-bytes retention and budget
+  thinning, authenticated object reuse indexes, storage scrubs, restore drills,
+  notifications (Admin, Matrix, webhook, ntfy, missed-heartbeat), and a fair
+  multi-destination runtime orchestrator (`9d219656`, `17858df6`, `98c3a8f5`,
+  `8bd373af`, `1928e882`, `ded16f62`, `2e083409`).
+- **Backup Admin API, Web UI, and opt-in managed HTTPS key toggle:** Adds
+  authenticated `/api/v1/backups/*` routes with live `'backups'` WebSocket
+  updates, the SolidJS **Admin > Backups** screen with browser-only X25519 kit
+  generation, destination cards, timeline comparison, separate remove vs erase
+  flows, and an opt-in (default off) toggle for capturing and restoring
+  canonical managed HTTPS certificates and ACME keys (`bb3b86f4`, `15491d46`,
+  `c4ded2a4`).
+- **Guided recovery CLI and Initial Setup Restore:** Adds offline read-only
+  inspection, isolated practice restore, cross-process locked fenced
+  replacement restore, contiguous multi-chunk reassembly, loopback recovery
+  HTTP with one-use bootstrap codes, `communico backup-recover`, and a trusted
+  **Restore from backup** flow in Initial Setup before creating a new identity
+  (`466fa6d3`, `abc3c52a`).
+- **Setup port usability:** Defaults the Setup Wizard Admin UI port to the live
+  setup listen port, preserves the browser origin across handoff, and sets
+  `0.0.0.0` as the Docker default Admin bind (`4ee5096b`).
+- **Faster room state point lookups:** Replaces multi-step `groupKey` lookups
+  with a single recursive CTE query (`877228a0`).
+
+### Fix
+
+- **Sync commit ordering and main test reliability:** Fixes sync commit-order
+  handling and pre-existing main test failures across the storage and HTTP
+  suites (`9c148c70`, `9bafa627`).
+
+### Docs
+
+- **Updated README and installation guides:** Refreshes `README.md` and
+  installation docs for browser setup, Proxmox install, Matrix client choices,
+  and automated backups (`154a8628`, `e03fa5a5`, `a351245b`, `9e41a630`,
+  `f7ef5dab`, `ae07dfe9`, `1b10da6d`).
+
 ## [0.1.3] - 2026-12-22
 
 ### Fix
