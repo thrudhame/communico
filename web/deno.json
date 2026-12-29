@@ -8,6 +8,7 @@
   "nodeModulesDir": "auto",
   "lock": { "path": "./deno.lock", "frozen": true },
   "imports": {
+    "@age/age-encryption": "npm:age-encryption@0.4.0",
     "vite": "npm:vite@8.2.0",
     "@solidjs/vite-plugin": "npm:@solidjs/vite-plugin@3.0.0-next.47",
     "@solidjs/compiler": "npm:@solidjs/compiler@2.0.0-rc.13",
