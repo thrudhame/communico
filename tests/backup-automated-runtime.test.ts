@@ -13,6 +13,7 @@ import {
   generateRecoveryKit,
   generateWriterKeyPair,
   type RecoveryKit,
+  signCommitRecord,
 } from '#engine/backup/automated/kit.ts';
 import {
   LocalBackupAdapter,
@@ -697,6 +698,35 @@ Deno.test('backup runtime: measured retention, signed pins and unreachable sweep
   });
 });
 
+Deno.test('backup runtime: sweep rejects a trusted signature with an unknown writer key ID', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store } = await makeHarness(root);
+    await addLocal(runtime, root, 'writer-binding');
+    await runtime.runDestinationNow('writer-binding');
+    const pointId = runtime.store.state.catalog[0].pointId;
+    const adapter = new LocalBackupAdapter(join(root, 'writer-binding'));
+    const commit = await adapter.readCommit(pointId);
+    const anchor = store.state.anchor!;
+    const mismatched = await signCommitRecord({
+      ...commit.payload,
+      writerKeyId: 'unknown-writer-key',
+    }, anchor.writerPrivateKeyPkcs8B64);
+    await Deno.writeTextFile(
+      join(root, 'writer-binding', 'commits', pointId + '.json'),
+      JSON.stringify(mismatched),
+    );
+    await adapter.putObject('orphan-writer-binding', encoder.encode('keep me'));
+
+    const continued = await runtime.runDestinationNow('writer-binding');
+    assertEquals(continued.phase, 'published');
+    assertStringIncludes(
+      runtime.store.state.destinations[0].runtime.lastRemedy ?? '',
+      'sweep was skipped',
+    );
+    assert(await adapter.hasObject('orphan-writer-binding'));
+  });
+});
+
 Deno.test('backup runtime: damage reporting and remove versus confirmed erase', async () => {
   await withTempRoot(async (root) => {
     const events: unknown[] = [];
@@ -732,12 +762,6 @@ Deno.test('backup runtime: damage reporting and remove versus confirmed erase', 
     assertEquals((await adapter.listCommits()).length, 1);
     assertEquals(runtime.store.state.catalog.length, 1);
     assertEquals(runtime.store.state.destinations.length, 0);
-    await assertRejects(
-      () => addLocal(runtime, root, 'repository'),
-      Error,
-      'retained catalog',
-    );
-    assertEquals(runtime.store.state.destinations.length, 0);
 
     await addLocal(runtime, root, 'disposable');
     await runtime.runDestinationNow('disposable');
@@ -755,6 +779,52 @@ Deno.test('backup runtime: damage reporting and remove versus confirmed erase', 
     assertEquals(
       runtime.store.state.catalog.map((point) => point.destinationId),
       ['repository'],
+    );
+  });
+});
+
+Deno.test('backup runtime: reattachment verifies every retained point and restores sequence', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime } = await makeHarness(root);
+    await addLocal(runtime, root, 'reattach');
+    await runtime.runDestinationNow('reattach');
+    await runtime.runDestinationNow('reattach');
+    const retained = runtime.store.state.catalog;
+    assertEquals(retained.map((point) => point.sequence), [1, 2]);
+    await runtime.removeDestination('reattach');
+
+    await assertRejects(
+      () =>
+        runtime.addDestination({
+          id: 'reattach',
+          name: 'different repository',
+          target: localTarget(join(root, 'different-repository')),
+          schedule,
+          retention: retention(),
+        }),
+      Error,
+      'retained catalog point',
+    );
+    assertEquals(runtime.store.state.destinations, []);
+    assertEquals(runtime.store.state.catalog, retained);
+
+    const reattached = await addLocal(runtime, root, 'reattach');
+    assertEquals(reattached.runtime.sequence, 2);
+    const continued = await runtime.runDestinationNow('reattach');
+    assertEquals(continued.phase, 'published');
+    assertEquals(runtime.store.state.catalog.map((point) => point.sequence), [
+      1,
+      2,
+      3,
+    ]);
+    assertEquals(
+      runtime.store.state.destinations[0].runtime.lastReceipt?.sequence,
+      3,
+    );
+    assertEquals(
+      (await new LocalBackupAdapter(join(root, 'reattach')).listCommits())
+        .length,
+      3,
     );
   });
 });
@@ -951,6 +1021,114 @@ Deno.test('backup runtime: target replacement excludes queued runs from the old 
     } finally {
       releaseFirst.resolve();
       LocalBackupAdapter.prototype.putObject = originalPut;
+    }
+  });
+});
+
+Deno.test('backup runtime: failed index deletion leaves the old target and no resumable run', async () => {
+  await withTempRoot(async (root) => {
+    const entered = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let block = false;
+    const capture: CaptureSource = async ({ destinationId, cutAt, signal }) => {
+      if (block) {
+        block = false;
+        signal.addEventListener('abort', () => aborted.resolve(), {
+          once: true,
+        });
+        entered.resolve();
+        await release.promise;
+        signal.throwIfAborted();
+      }
+      return captureResult(destinationId, cutAt);
+    };
+    const { runtime, store } = await makeHarness(root, capture);
+    await addLocal(runtime, root, 'index-failure');
+    await runtime.runDestinationNow('index-failure');
+    const originalTarget = runtime.store.state.destinations[0].target;
+    const originalCatalog = runtime.store.state.catalog;
+    const indexPath = join(store.indexesDir, 'index-failure.json');
+    const originalIndex = await Deno.readTextFile(indexPath);
+    const originalDeleteIndex = store.deleteIndex.bind(store);
+    store.deleteIndex = () =>
+      Promise.reject(new Error('injected index deletion failure'));
+    try {
+      block = true;
+      const activeRun = runtime.runDestinationNow('index-failure');
+      await entered.promise;
+      const queuedRun = runtime.runDestinationNow('index-failure');
+      const updating = runtime.updateDestination('index-failure', {
+        target: localTarget(join(root, 'replacement-after-failure')),
+      });
+      await aborted.promise;
+      release.resolve();
+      await assertRejects(
+        () => updating,
+        Error,
+        'injected index deletion failure',
+      );
+      assertEquals((await activeRun).phase, 'interrupted');
+      assertEquals((await queuedRun).phase, 'interrupted');
+      assertEquals(runtime.store.state.destinations[0].target, originalTarget);
+      assertEquals(runtime.store.state.catalog, originalCatalog);
+      assertEquals(await Deno.readTextFile(indexPath), originalIndex);
+      await runtime.waitForIdle('index-failure');
+      assertEquals(runtime.store.state.catalog, originalCatalog);
+    } finally {
+      release.resolve();
+      store.deleteIndex = originalDeleteIndex;
+    }
+  });
+});
+
+Deno.test('backup runtime: waitForIdle waits for target replacement without dispatch spinning', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store } = await makeHarness(root);
+    await addLocal(runtime, root, 'idle-target');
+    const deleteEntered = Promise.withResolvers<void>();
+    const releaseDelete = Promise.withResolvers<void>();
+    const runDispatched = Promise.withResolvers<void>();
+    const originalDeleteIndex = store.deleteIndex.bind(store);
+    store.deleteIndex = async () => {
+      deleteEntered.resolve();
+      await releaseDelete.promise;
+    };
+    const internals = runtime as unknown as {
+      dispatch(destinationId: string): Promise<void>;
+    };
+    const originalDispatch = internals.dispatch;
+    let dispatchCalls = 0;
+    internals.dispatch = (destinationId) => {
+      dispatchCalls++;
+      runDispatched.resolve();
+      return originalDispatch.call(runtime, destinationId);
+    };
+    try {
+      const updating = runtime.updateDestination('idle-target', {
+        target: localTarget(join(root, 'idle-replacement')),
+      });
+      await deleteEntered.promise;
+      const running = runtime.runDestinationNow('idle-target');
+      await runDispatched.promise;
+      const callsBeforeIdle = dispatchCalls;
+      const idle = runtime.waitForIdle('idle-target');
+      for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+      const callsWhileUpdating = dispatchCalls - callsBeforeIdle;
+
+      releaseDelete.resolve();
+      await updating;
+      assertEquals((await running).phase, 'published');
+      await idle;
+      assertEquals(callsWhileUpdating, 0);
+      assertEquals(runtime.store.state.catalog.length, 1);
+      const target = runtime.store.state.destinations[0].target;
+      assert(target.kind === 'local');
+      assertEquals(target.root, join(root, 'idle-replacement'));
+    } finally {
+      releaseDelete.resolve();
+      store.deleteIndex = originalDeleteIndex;
+      internals.dispatch = originalDispatch;
     }
   });
 });

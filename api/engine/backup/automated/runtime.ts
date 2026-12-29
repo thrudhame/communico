@@ -281,7 +281,7 @@ export class AutomatedBackupRuntime {
   private readonly challenges = new Map<string, PendingChallenge>();
   private readonly queues = new Map<string, RunRequest[]>();
   private readonly active = new Map<string, ActiveRun>();
-  private readonly reconfiguring = new Set<string>();
+  private readonly targetUpdates = new Map<string, Promise<void>>();
   private readonly pendingPins = new Map<string, Map<string, symbol>>();
   private readonly latestJobs = new Map<string, BackupJobStatus>();
   private readonly jobs = new Map<string, BackupJobStatus>();
@@ -501,6 +501,46 @@ export class AutomatedBackupRuntime {
     }
   }
 
+  private async maxVerifiedRetainedSequence(
+    state: AutomatedBackupState,
+    destinationId: string,
+    adapter: BackupDestinationAdapter,
+  ): Promise<number | null> {
+    const retained = state.catalog.filter((point) =>
+      point.destinationId === destinationId
+    );
+    if (retained.length === 0) return null;
+    let maximumSequence = 0;
+    for (const point of retained) {
+      try {
+        const commit = await adapter.readCommit(point.pointId);
+        if (
+          !await verifyCommitRecord(
+            commit,
+            this.writerPublicForPoint(state, point),
+          )
+        ) {
+          throw new Error('writer signature verification failed');
+        }
+        if (
+          commit.payload.repositoryId !== destinationId ||
+          commit.payload.sequence !== point.sequence ||
+          commit.payload.cutAt !== point.cutAt
+        ) {
+          throw new Error('commit metadata does not match the catalog point');
+        }
+        maximumSequence = Math.max(maximumSequence, point.sequence);
+      } catch (error) {
+        throw new Error(
+          `cannot reattach backup destination ${destinationId}: retained catalog point ${point.pointId} is missing, unreadable, or failed repository ownership verification: ${
+            errorMessage(error)
+          }`,
+        );
+      }
+    }
+    return maximumSequence;
+  }
+
   async addDestination(input: AddDestinationInput): Promise<DestinationRecord> {
     await this.store.init();
     const id = input.id ?? crypto.randomUUID();
@@ -518,13 +558,20 @@ export class AutomatedBackupRuntime {
     };
     record.runtime.space.budgetBytes = record.retention.budgetBytes ?? null;
     await this.canonicalizeDestination(record);
-    await this.store.update((state) => {
+    const adapter = this.adapter(record);
+    await this.store.update(async (state) => {
       if (state.destinations.some((destination) => destination.id === id)) {
         throw new Error('backup destination already exists');
       }
-      if (state.catalog.some((point) => point.destinationId === id)) {
-        throw new Error(
-          'backup destination ID has retained catalog points; use a clean destination ID',
+      const retainedSequence = await this.maxVerifiedRetainedSequence(
+        state,
+        id,
+        adapter,
+      );
+      if (retainedSequence !== null) {
+        record.runtime.sequence = Math.max(
+          record.runtime.sequence,
+          retainedSequence,
         );
       }
       state.destinations.push(record);
@@ -537,13 +584,16 @@ export class AutomatedBackupRuntime {
     input: UpdateDestinationInput,
   ): Promise<DestinationRecord> {
     const targetChanged = input.target !== undefined;
+    const targetUpdate = targetChanged
+      ? Promise.withResolvers<void>()
+      : undefined;
     if (targetChanged) {
-      if (this.reconfiguring.has(destinationId)) {
+      if (this.targetUpdates.has(destinationId)) {
         throw new Error(
           'backup destination target update is already in progress',
         );
       }
-      this.reconfiguring.add(destinationId);
+      this.targetUpdates.set(destinationId, targetUpdate!.promise);
       this.interruptQueued(
         destinationId,
         'Backup run cancelled by a destination configuration change.',
@@ -558,6 +608,7 @@ export class AutomatedBackupRuntime {
         replacement.target = structuredClone(input.target);
         await this.canonicalizeDestination(replacement);
         await this.cancelAndWait(destinationId, false);
+        await this.store.deleteIndex(destinationId);
       }
       const updated = await this.store.update((state) => {
         const destination = this.requireDestination(state, destinationId);
@@ -582,11 +633,11 @@ export class AutomatedBackupRuntime {
         }
         return structuredClone(destination);
       });
-      if (targetChanged) await this.store.deleteIndex(destinationId);
       return updated;
     } finally {
       if (targetChanged) {
-        this.reconfiguring.delete(destinationId);
+        this.targetUpdates.delete(destinationId);
+        targetUpdate!.resolve();
         await this.dispatch(destinationId);
       }
     }
@@ -865,7 +916,7 @@ export class AutomatedBackupRuntime {
   }
 
   private async dispatch(destinationId: string): Promise<void> {
-    if (this.reconfiguring.has(destinationId)) return;
+    if (this.targetUpdates.has(destinationId)) return;
     if (this.active.has(destinationId)) return;
     const queue = this.queues.get(destinationId);
     const request = queue?.shift();
@@ -1297,7 +1348,15 @@ export class AutomatedBackupRuntime {
   }
 
   async waitForIdle(destinationId: string): Promise<void> {
-    while (this.active.has(destinationId) || this.queues.has(destinationId)) {
+    while (
+      this.active.has(destinationId) || this.queues.has(destinationId) ||
+      this.targetUpdates.has(destinationId)
+    ) {
+      const targetUpdate = this.targetUpdates.get(destinationId);
+      if (targetUpdate !== undefined) {
+        await targetUpdate;
+        continue;
+      }
       await this.dispatch(destinationId);
       await this.active.get(destinationId)?.promise;
     }
@@ -1786,8 +1845,14 @@ export class AutomatedBackupRuntime {
     const sweep = await sweepUnreachableObjects(
       adapter,
       [
-        anchor.writerPublicKeyB64,
-        ...anchor.retiredEpochs.map((epoch) => epoch.writerPublicKeyB64),
+        {
+          keyId: anchor.writerKeyId,
+          publicKeyB64: anchor.writerPublicKeyB64,
+        },
+        ...anchor.retiredEpochs.map((epoch) => ({
+          keyId: epoch.writerKeyId,
+          publicKeyB64: epoch.writerPublicKeyB64,
+        })),
       ],
     );
     return { plan, sweepSkipped: sweep.skippedReason !== undefined };
