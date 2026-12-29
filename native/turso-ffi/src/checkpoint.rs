@@ -1,5 +1,6 @@
 //! Observe allocations before the pager truncates its files. JS polling
 //! alone cannot see spills that are written and released in one native call.
+use crate::archive::{Change, Source};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use turso_core::{Buffer, Completion, OpenFlags, Result, IO};
 
 pub struct Observer {
     paths: [PathBuf; 3],
+    pub archive: Option<Arc<Source>>,
     pub(crate) scratch_owner: Option<crate::ScratchOwner>,
     peak: Mutex<Option<u64>>,
     open_limit: Mutex<Option<Arc<Grant>>>,
@@ -106,11 +108,27 @@ impl Observer {
                 format!("{path}-log").into(),
                 format!("{path}-wal").into(),
             ],
+            archive: None,
             scratch_owner: None,
             peak: Mutex::new(None),
             open_limit: Mutex::new(None),
             opens: Mutex::new(()),
         }
+    }
+
+    fn track<T>(
+        &self,
+        path: &Path,
+        change: Change,
+        run: impl FnOnce() -> T,
+        complete: impl FnOnce(&T) -> bool,
+    ) -> T {
+        let Some((archive, role)) = self.archive.as_ref().zip(
+            self.paths.iter().position(|owned| owned == path),
+        ) else {
+            return run();
+        };
+        archive.track(role, change, run, complete)
     }
 
     fn bytes(path: &Path) -> u64 {
@@ -325,13 +343,16 @@ pub(crate) mod owned {
             let mut denied = false;
             // Refused sizing probes must not mark the attempt as refused.
             let fits = |growth, bound| within_ceiling(self.bytes, other_growth, growth, bound);
-            let result = owner.backing.reserve_with_probe(ranges, fits, |growth, bound| {
-                if fits(growth, bound) {
-                    return Ok(());
-                }
-                denied = true;
-                Err(io::Error::other("checkpoint lease exhausted"))
-            });
+            let path = &self.observer.paths[if main { 0 } else { 2 }];
+            let result = self.observer.track(path, Change::Backing, || {
+                owner.backing.reserve_with_probe(ranges, fits, |growth, bound| {
+                    if fits(growth, bound) {
+                        return Ok(());
+                    }
+                    denied = true;
+                    Err(io::Error::other("checkpoint lease exhausted"))
+                })
+            }, |_| true);
             // Descriptor allocations bypass ObservedFile, including a short
             // or failed reservation. Sample before the pager aborts them.
             self.observer.sample();
@@ -443,8 +464,12 @@ pub(crate) mod owned {
         fn abort_reservations(&self) -> Result<()> {
             self.observer.sample();
             let mut state = self.state.lock().unwrap();
-            let db = state.db.as_mut().map(|r| r.backing.rollback()).transpose();
-            let wal = state.wal.as_mut().map(|r| r.backing.rollback()).transpose();
+            let db = self.observer.track(&self.observer.paths[0], Change::Backing, || {
+                state.db.as_mut().map(|r| r.backing.rollback()).transpose()
+            }, io::Result::is_ok);
+            let wal = self.observer.track(&self.observer.paths[2], Change::Backing, || {
+                state.wal.as_mut().map(|r| r.backing.rollback()).transpose()
+            }, io::Result::is_ok);
             if db.is_err() || wal.is_err() {
                 return Err(LimboError::CheckpointFailed(format!(
                     "checkpoint reservation rollback: main={db:?}; WAL={wal:?}"
@@ -539,8 +564,10 @@ impl IO for ObservedIo {
         if creates {
             self.1.check_create(path)?;
         }
-        let file = self.0.open_file(path, flags, direct)?;
-        Ok(Arc::new(ObservedFile(file, self.1.clone())))
+        let file = self.1.track(
+            Path::new(path), Change::Open, || self.0.open_file(path, flags, direct), Result::is_ok,
+        )?;
+        Ok(Arc::new(ObservedFile(file, self.1.clone(), path.into())))
     }
 
     fn supports_deferred_sidecars(&self) -> bool {
@@ -556,15 +583,17 @@ impl IO for ObservedIo {
         if self.1.paths.iter().any(|owned| owned == Path::new(path)) {
             self.1.sample();
         }
-        self.0.remove_file(path)
+        self.1.track(Path::new(path), Change::Remove, || self.0.remove_file(path), Result::is_ok)
     }
 
     fn open_shared_wal_file(&self, path: &str) -> Result<Arc<dyn File>> {
         let _open = self.1.opens.lock().unwrap();
         self.1.check_checkpoint_create(path)?;
         self.1.check_create(path)?;
-        let file = self.0.open_shared_wal_file(path)?;
-        Ok(Arc::new(ObservedFile(file, self.1.clone())))
+        let file = self.1.track(
+            Path::new(path), Change::Open, || self.0.open_shared_wal_file(path), Result::is_ok,
+        )?;
+        Ok(Arc::new(ObservedFile(file, self.1.clone(), path.into())))
     }
 
     fn supports_shared_wal_coordination(&self) -> bool {
@@ -577,7 +606,15 @@ impl IO for ObservedIo {
     }
 }
 
-struct ObservedFile(Arc<dyn File>, Arc<Observer>);
+struct ObservedFile(Arc<dyn File>, Arc<Observer>, PathBuf);
+
+impl ObservedFile {
+    fn track(&self, change: Change, run: impl FnOnce() -> Result<Completion>) -> Result<Completion> {
+        self.1.track(&self.2, change, run, |result| {
+            result.as_ref().is_ok_and(|done| done.finished() && done.succeeded())
+        })
+    }
+}
 
 impl File for ObservedFile {
     #[cfg(target_os = "linux")]
@@ -599,7 +636,8 @@ impl File for ObservedFile {
 
     fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, completion: Completion) -> Result<Completion> {
         self.1.check_write(pos, buffer.len() as u64)?;
-        self.0.pwrite(pos, buffer, completion)
+        let size = buffer.len() as u64;
+        self.track(Change::Write { pos, size }, || self.0.pwrite(pos, buffer, completion))
     }
 
     fn pwritev(
@@ -608,13 +646,13 @@ impl File for ObservedFile {
         buffers: Vec<Arc<Buffer>>,
         completion: Completion,
     ) -> Result<Completion> {
-        self.1
-            .check_write(pos, buffers.iter().map(|b| b.len() as u64).sum())?;
-        self.0.pwritev(pos, buffers, completion)
+        let size = buffers.iter().map(|b| b.len() as u64).sum();
+        self.1.check_write(pos, size)?;
+        self.track(Change::Write { pos, size }, || self.0.pwritev(pos, buffers, completion))
     }
 
     fn sync(&self, completion: Completion, sync_type: FileSyncType) -> Result<Completion> {
-        self.0.sync(completion, sync_type)
+        self.track(Change::Sync, || self.0.sync(completion, sync_type))
     }
 
     fn size(&self) -> Result<u64> {
@@ -629,6 +667,6 @@ impl File for ObservedFile {
             self.1.check_write(old_size, len.saturating_sub(old_size))?;
         }
         self.1.sample();
-        self.0.truncate(len, completion)
+        self.track(Change::Truncate(len), || self.0.truncate(len, completion))
     }
 }

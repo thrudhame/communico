@@ -1074,6 +1074,112 @@ export class Db {
     return await prepared.pin();
   }
 
+  private async readDurableWatermarkDirect(): Promise<string> {
+    const conn = await this.acquire();
+    try {
+      const rows = await this.commitOrder.shared(() =>
+        this.ffi.query(
+          conn,
+          "SELECT CAST(v AS TEXT) AS durable FROM __turso_internal_mvcc_meta WHERE k='persistent_tx_ts_max'",
+        )
+      );
+      const durable = rows[0]?.durable;
+      if (
+        rows.length !== 1 || typeof durable !== 'string' ||
+        !/^[0-9]+$/.test(durable)
+      ) {
+        throw new Error('archive seed watermark unavailable');
+      }
+      return durable;
+    } finally {
+      this.handoffConnection(conn);
+    }
+  }
+
+  async archiveBaseline<T>(
+    arm: (read: () => Promise<string>) => Promise<T>,
+  ): Promise<{ value: T; release: () => Promise<void> }> {
+    if (this.closing || this.closed) {
+      throw new Error('database is closing or closed');
+    }
+    this.users++;
+    let releaseGate: (() => void) | undefined;
+    let released = false;
+    const release = () => {
+      if (released) return Promise.resolve();
+      released = true;
+      try {
+        releaseGate?.();
+      } finally {
+        this.releaseUser();
+      }
+      return Promise.resolve();
+    };
+    const RETRY = Symbol('archiveCheckpointRetry');
+    let lastDiag = '';
+    try {
+      for (let attempt = 0; attempt < 50; attempt++) {
+        try {
+          const frozen = await this.gate.freezeForCheckpoint(async () => {
+            let busy = false;
+            try {
+              const rows = await this.checkpoint(() => {});
+              busy = !rows || rows.some((row) => Number(row.busy ?? 0) !== 0);
+              if (busy) lastDiag = `rows=${JSON.stringify(rows)}`;
+            } catch (error) {
+              if (!(error instanceof StoreError) || !error.busy) throw error;
+              busy = true;
+              lastDiag = `error=${error.message}`;
+            }
+            if (busy) throw RETRY;
+            return await arm(() => this.readDurableWatermarkDirect());
+          });
+          releaseGate = frozen.release;
+          return { value: frozen.value, release };
+        } catch (error) {
+          if (error !== RETRY) throw error;
+          if (attempt < 49) {
+            // Gate is now unpaused so any writer holding a Capacity claim can
+            // finish and release it before our next checkpoint attempt.
+            await new Promise((wake) =>
+              setTimeout(wake, Math.min(200, 5 * 2 ** Math.min(attempt, 6)))
+            );
+          }
+        }
+      }
+      throw new Error(`archive seed checkpoint did not settle (${lastDiag})`);
+    } catch (error) {
+      await release();
+      throw error;
+    }
+  }
+
+  async retainArchiveBase(): Promise<() => Promise<void>> {
+    if (this.closing || this.closed) {
+      throw new Error('database is closing or closed');
+    }
+    this.users++;
+    let releaseGate: (() => void) | undefined;
+    let released = false;
+    const release = () => {
+      if (released) return Promise.resolve();
+      released = true;
+      try {
+        releaseGate?.();
+      } finally {
+        this.releaseUser();
+      }
+      return Promise.resolve();
+    };
+    try {
+      releaseGate = await this.gate.retain();
+      return release;
+    } catch (error) {
+      await release();
+      throw error;
+    }
+  }
+
   // Connect and drain existing checkpoints before the whole-store fence. Only
   // BEGIN and its first metadata read belong inside the common cut.
   async prepareReadSnapshot(): Promise<PreparedSnapshot> {

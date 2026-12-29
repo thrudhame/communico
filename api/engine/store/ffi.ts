@@ -107,6 +107,12 @@ function notifyScratch(notify: ScratchNotify) {
 }
 
 const definitions = {
+  ffi_archive: {
+    parameters: ['buffer'],
+    result: 'pointer',
+    nonblocking: true,
+    optional: true,
+  },
   ffi_open: { parameters: ['buffer'], result: 'pointer', nonblocking: true },
   ffi_open_store: {
     parameters: ['buffer', 'u64', 'u64', 'u32', 'u32', 'bool'],
@@ -267,6 +273,16 @@ export class Turso {
     private readonly startupPermit?: () => StartupPermit | undefined,
   ) {
     this.library = Deno.dlopen(path, definitions);
+  }
+
+  hasArchive(): boolean {
+    return this.library.symbols.ffi_archive !== undefined;
+  }
+
+  archive<T>(request: Record<string, unknown>): Promise<T> {
+    const sym = this.library.symbols.ffi_archive;
+    if (!sym) throw new Error('native library does not export ffi_archive');
+    return this.value<T>(() => sym(bytes(JSON.stringify(request))));
   }
 
   private async value<T>(

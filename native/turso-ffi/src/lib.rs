@@ -8,6 +8,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use turso::{Connection, Database, Value};
+mod archive;
 mod checkpoint;
 #[cfg(target_os = "linux")]
 mod checkpoint_fs;
@@ -650,6 +651,23 @@ pub extern "C" fn ffi_recovery_state(file: u32) -> *mut c_char {
     })
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn ffi_archive(request: *const c_char) -> *mut c_char {
+    reply(|| {
+        let value: Json = serde_json::from_str(&text(request)?)
+            .map_err(|error| Failure::binding(error.to_string()))?;
+        if matches!(value["op"].as_str(), Some("start" | "stop")) {
+            let root = Path::new(value["root"].as_str().ok_or_else(|| Failure::binding("archive root missing"))?);
+            let open = handles()?;
+            if open.paths.keys().chain(open.opening.keys()).any(|path| path.starts_with(root)) {
+                return Err(Failure::binding("archive lifecycle requires closed source handles"));
+            }
+            return archive::command(value);
+        }
+        archive::command(value)
+    })
+}
+
 fn initialize_database(
     name: String,
     observer: Arc<checkpoint::Observer>,
@@ -731,6 +749,7 @@ fn open_file(
         .to_owned();
     let mut observer = checkpoint::Observer::new(&name);
     observer.scratch_owner = scratch_owner.clone();
+    observer.archive = archive::observe(&path);
     let checkpoint = Arc::new(observer);
     let database = Arc::new(initialize(name, checkpoint.clone())?);
     let handle = {
@@ -1419,7 +1438,11 @@ pub extern "C" fn ffi_close(handle: u32, kind: u32, owned_checkpoint: bool) -> *
                     // second opportunity to grow files after a grant ended.
                     let limit =
                         (kind == 3).then(|| (Arc::new(checkpoint::Grant::new(1, 0, 0, 0)), true));
+                    let archive = file.checkpoint.archive.clone();
                     checkpoint::LIMIT.sync_scope(limit, || drop(handles.files.remove(&handle)));
+                    if let Some(archive) = archive {
+                        archive.closed();
+                    }
                     handles.paths.remove(&path);
                 } else if let Some(file) = handles.files.get_mut(&handle) {
                     file.references -= 1;
