@@ -67,6 +67,7 @@ type Operation = {
 
 type FakeSftpOptions = {
   ignoreOpenDir?: boolean;
+  ignoreSftpSetup?: boolean;
 };
 
 type OpenHandle = {
@@ -436,6 +437,7 @@ async function startFakeSftp(options: FakeSftpOptions = {}) {
       client.on('session', (accept) => {
         const session = accept();
         session.on('sftp', (accept) => {
+          if (options.ignoreSftpSetup) return;
           installSftpHandlers(accept());
         });
       });
@@ -626,16 +628,39 @@ Deno.test('SFTP adapter enforces the operation deadline', async () => {
       hostKeySha256: hostFingerprint,
       rootPath,
       connectTimeoutMs: 5_000,
-      operationTimeoutMs: 150,
+      operationTimeoutMs: 500,
     });
     await assertRejects(
-      () => withWaitDeadline(adapter.listCommits(), 1_000),
+      () => withWaitDeadline(adapter.listCommits(), 5_000),
       Error,
-      'SFTP operation timed out after 150 ms',
+      'SFTP operation timed out after 500 ms',
     );
     assertEquals(
       fake.operations.some((operation) => operation.name === 'OPENDIR'),
       true,
+    );
+  } finally {
+    await fake.stop();
+  }
+});
+
+Deno.test('SFTP adapter enforces the deadline during SFTP subsystem setup', async () => {
+  const fake = await startFakeSftp({ ignoreSftpSetup: true });
+  try {
+    const adapter = new SftpBackupAdapter({
+      host: '127.0.0.1',
+      port: fake.port,
+      username,
+      password,
+      hostKeySha256: hostFingerprint,
+      rootPath,
+      connectTimeoutMs: 5_000,
+      operationTimeoutMs: 150,
+    });
+    await assertRejects(
+      () => withWaitDeadline(adapter.listCommits(), 5_000),
+      Error,
+      'SFTP setup timed out after 150 ms',
     );
   } finally {
     await fake.stop();

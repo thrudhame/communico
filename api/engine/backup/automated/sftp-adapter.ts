@@ -293,11 +293,32 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
     client.on('end', reportClose);
     client.on('close', reportClose);
     let readyListener: () => void = () => {};
+    let setupTimer: ReturnType<typeof setTimeout> | undefined;
     let operationTimer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    const setupExpired = Promise.withResolvers<never>();
+    const operationExpired = Promise.withResolvers<never>();
+    // Prevent unhandled rejections if another race branch settles first.
+    errored.catch(() => {});
+    setupExpired.promise.catch(() => {});
+    operationExpired.promise.catch(() => {});
     try {
       const connected = new Promise<SFTPWrapper>((resolve, reject) => {
         readyListener = () => {
+          setupTimer = setTimeout(() => {
+            timedOut = true;
+            setupExpired.reject(
+              new Error(
+                `SFTP setup timed out after ${this.operationTimeoutMs} ms`,
+              ),
+            );
+            client.destroy();
+          }, this.operationTimeoutMs);
           client.sftp((error, sftp) => {
+            if (setupTimer !== undefined) {
+              clearTimeout(setupTimer);
+              setupTimer = undefined;
+            }
             if (error) reject(error);
             else {
               setupComplete = true;
@@ -308,21 +329,31 @@ export class SftpBackupAdapter implements BackupDestinationAdapter {
         client.once('ready', readyListener);
         client.connect(this.connectConfig());
       });
-      const sftp = await Promise.race([connected, errored]);
-      const expired = new Promise<never>((_resolve, reject) => {
-        operationTimer = setTimeout(() => {
-          reject(
-            new Error(
-              `SFTP operation timed out after ${this.operationTimeoutMs} ms`,
-            ),
-          );
-          client.end();
-        }, this.operationTimeoutMs);
-      });
-      return await Promise.race([operation(sftp), errored, expired]);
+      connected.catch(() => {});
+      const sftp = await Promise.race([
+        connected,
+        errored,
+        setupExpired.promise,
+      ]);
+      operationTimer = setTimeout(() => {
+        timedOut = true;
+        operationExpired.reject(
+          new Error(
+            `SFTP operation timed out after ${this.operationTimeoutMs} ms`,
+          ),
+        );
+        client.destroy();
+      }, this.operationTimeoutMs);
+      return await Promise.race([
+        operation(sftp),
+        errored,
+        operationExpired.promise,
+      ]);
     } finally {
+      if (setupTimer !== undefined) clearTimeout(setupTimer);
       if (operationTimer !== undefined) clearTimeout(operationTimer);
-      client.end();
+      if (timedOut) client.destroy();
+      else client.end();
       client.removeListener('error', reportError);
       client.removeListener('end', reportClose);
       client.removeListener('close', reportClose);

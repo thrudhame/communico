@@ -134,6 +134,7 @@ export class Client {
   sftp(cb: (err: Error | null | undefined, sftp: SFTPWrapper) => void): void;
   connect(config: ConnectConfig): this;
   end(): this;
+  destroy(): this;
 }
 
 export type AuthContext =
