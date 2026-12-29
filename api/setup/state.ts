@@ -1,5 +1,43 @@
-import { configLocation, loadConfig, overlayPath } from '#engine/config.ts';
+import {
+  type Config,
+  configLocation,
+  type ConfigSources,
+  loadConfig,
+  overlayPath,
+} from '#engine/config.ts';
 import { resolveDefaultsPath } from '#engine/runtime-paths.ts';
+
+export function formatBrowserUrl(bind: string, port: number): string {
+  const host = bind === '0.0.0.0' || bind === '::'
+    ? '<server-ip>'
+    : bind.includes(':') && !bind.startsWith('[')
+    ? `[${bind}]`
+    : bind;
+  return `http://${host}${port === 80 ? '' : `:${port}`}`;
+}
+
+export function initialAdminPortDefault(
+  config: Config,
+  sources: ConfigSources,
+  listenPort: number,
+): number {
+  return sources['admin.http.port'] === 'env'
+    ? config.admin.http.port
+    : listenPort;
+}
+
+export function initialAdminBindDefault(
+  config: Config,
+  sources: ConfigSources,
+  env: Record<string, string>,
+): string | undefined {
+  if (sources['admin.http.bind'] === 'env' && config.admin.http.bind) {
+    return config.admin.http.bind;
+  }
+  const hint = env.COMMUNICO_SETUP_DEFAULT_ADMIN_BIND?.trim();
+  if (hint) return hint;
+  return undefined;
+}
 
 export function needsInitialSetup(cwd: string, env: Record<string, string>) {
   const defaultsPath = resolveDefaultsPath(cwd);

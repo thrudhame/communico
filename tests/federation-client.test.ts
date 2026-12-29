@@ -20,7 +20,11 @@ import { config, setConfigForTests } from '#engine/config.ts';
 import { UpstreamError } from '#engine/net/upstream-error.ts';
 import { HomeAddresses } from '#engine/facade/home-addresses.ts';
 import { addPeer, removePeer } from '#engine/federation/peers.ts';
-import { resetWellKnownCache, resolve } from '#engine/federation/resolve.ts';
+import {
+  resetWellKnownCache,
+  resolve,
+  setWellKnownPortForTests,
+} from '#engine/federation/resolve.ts';
 import {
   FederationHttpError,
   federationRequest,
@@ -1139,7 +1143,9 @@ Deno.test('resolve: real well-known handshake cancellation closes its socket wit
   try {
     await withStore(async (store) => {
       const server = await store.server();
-      const listener = Deno.listen({ hostname: '127.0.0.1', port: 443 });
+      const listener = Deno.listen({ hostname: '127.0.0.1', port: 0 });
+      const port = (listener.addr as Deno.NetAddr).port;
+      setWellKnownPortForTests(port);
       const ac = new AbortController();
       const pending = resolve(server, 'localhost', ac.signal).then(
         () => 'unexpected success',
@@ -1178,10 +1184,11 @@ Deno.test('resolve: real well-known handshake cancellation closes its socket wit
       });
       const wk = Deno.serve({
         hostname: '127.0.0.1',
-        port: 443,
+        port: 0,
         cert: await Deno.readTextFile('tests/fixtures/tls/localhost.crt'),
         key: await Deno.readTextFile('tests/fixtures/tls/localhost.key'),
       }, () => Response.json({ 'm.server': fake.name }));
+      setWellKnownPortForTests(wk.addr.port);
       try {
         const endpoint = await resolve(server, 'localhost');
         assertEquals(endpoint.port, fake.port);
@@ -1198,6 +1205,7 @@ Deno.test('resolve: real well-known handshake cancellation closes its socket wit
       }
     });
   } finally {
+    setWellKnownPortForTests(null);
     resetWellKnownCache();
     setConfigForTests({ federation: { cacerts: [] } });
     resetCaCertsForTests();

@@ -66,6 +66,7 @@ export function startAdminHttp(
       logs.record('adminListening');
     },
   }, lifetime.wrap('admin-http', handler, unavailable));
+  actualPort = server.addr.port;
   let closing: Promise<void> | undefined;
   function close(): Promise<void> {
     return closing ??= Promise.all([events.close(), server.shutdown()]).then(
@@ -74,7 +75,15 @@ export function startAdminHttp(
       },
     );
   }
-  return { server, close, events, revocations, warnings, logs };
+  return {
+    server,
+    close,
+    events,
+    revocations,
+    warnings,
+    logs,
+    address: () => ({ bind, port: actualPort }),
+  };
 }
 
 function unavailable(): Response {

@@ -54,6 +54,7 @@ import {
   firstAdminBind,
   publicMatrixUrl,
   readSetupStatus,
+  setupAdminUrl,
   type SetupState,
   setupStepLabel,
 } from '#root/web/src/client/setup.ts';
@@ -139,6 +140,26 @@ Deno.test('setup chooses an Admin UI bind in the browser host address family', (
   assertEquals(firstAdminBind('http://[fd00::15]/'), '::');
   assertEquals(firstAdminBind('http://127.0.0.2/'), '127.0.0.1');
   assertEquals(firstAdminBind('http://127.example/'), '0.0.0.0');
+});
+
+Deno.test('setup handoff preserves a mapped origin only for the inherited port', () => {
+  const page = 'http://192.0.2.10:8080/?setup=1#welcome';
+  assertEquals(setupAdminUrl(page, 80, 80), 'http://192.0.2.10:8080/');
+  assertEquals(setupAdminUrl(page, 8009, 80), 'http://192.0.2.10:8009/');
+});
+
+Deno.test('setup flow prefers the advertised Admin bind default', () => {
+  const { api } = mockApi();
+  const setup = createSetupFlow(
+    api,
+    { ...setupDefaults, adminBind: '0.0.0.0' },
+    'http://127.0.0.1:1234/',
+    () => {},
+    () => Promise.resolve(),
+    () => {},
+  );
+  assertEquals(setup.state.adminBind, '0.0.0.0');
+  setup.dispose();
 });
 
 Deno.test('setup detection only selects live Admin for a confirmed false or legacy 404', async () => {
