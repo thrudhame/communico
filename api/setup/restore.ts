@@ -339,11 +339,32 @@ async function installRestoredStore(
   };
 }
 
+function assertLocalAdminUserIds(
+  users: readonly string[],
+  serverName: string,
+): void {
+  for (const userId of users) {
+    try {
+      const identity = splitId(userId);
+      if (
+        userId.startsWith('@') && identity.localpart &&
+        identity.server === serverName
+      ) continue;
+    } catch {
+      // The common validation error below deliberately omits the supplied ID.
+    }
+    throw setupInputError(
+      'adminUsers must contain local Matrix user IDs for the restored server',
+    );
+  }
+}
+
 async function validateRestoredAdmins(
   app: RestoreApp,
   users: readonly string[],
   serverName: string,
 ): Promise<void> {
+  assertLocalAdminUserIds(users, serverName);
   for (const userId of users) {
     const { localpart } = splitId(userId);
     const profile = await app.tenant.tx(
@@ -434,6 +455,7 @@ export async function applySetupRestore(
   const stateDir = join(dirname(storeDir), 'automated-backups');
   const report = await deps.replacement({
     ...options,
+    pointId: preview.pointId,
     targetDir: restoredRoot,
     retentionDir: join(dirname(storeDir), 'setup-restore-retained'),
     ...(await hasBackupAnchor(stateDir) ? { stateDir } : {}),
@@ -457,7 +479,7 @@ export async function applySetupRestore(
     await Deno.mkdir(validated.config.media.root, { recursive: true });
     app = await deps.openApp();
     await deps.clearAdminSessions(app);
-    await validateRestoredAdmins(app, adminUsers, serverName);
+    await validateRestoredAdmins(app, validated.config.admin.users, serverName);
     publishInitialConfig(context.setup.targetPath, validated.text);
     published = true;
     return {

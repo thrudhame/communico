@@ -315,6 +315,7 @@ export function createSetupFlow(
     text: () => Promise<string>;
   }): Promise<void> {
     if (!trustedTransport || state.busy || state.adminUrl) return;
+    update({ busy: true, error: undefined });
     try {
       const parsed: unknown = JSON.parse(await file.text());
       if (
@@ -333,6 +334,8 @@ export function createSetupFlow(
         recoveryKitName: '',
         error: 'The recovery kit must be a valid JSON file.',
       });
+    } finally {
+      update({ busy: false });
     }
   }
 

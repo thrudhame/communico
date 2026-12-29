@@ -587,6 +587,23 @@ function S3RestoreFields(props: { state: SetupState; flow: Flow }) {
         {field('region', 'Region')}
       </div>
       {field('prefix', 'Prefix (optional)')}
+      <label class='setup-toggle'>
+        <span>
+          Use path-style S3 URLs<small>
+            Enable for MinIO, Garage, or S3 endpoints that do not support
+            bucket-subdomain URLs.
+          </small>
+        </span>
+        <input
+          type='checkbox'
+          role='switch'
+          checked={config().pathStyle === true}
+          onChange={(event) =>
+            updateRestoreConfig(props, {
+              pathStyle: event.currentTarget.checked,
+            })}
+        />
+      </label>
       {field('accessKeyId', 'Access key ID')}
       {field('secretAccessKey', 'Secret access key', true)}
       {field('sessionToken', 'Session token (optional)', true)}
@@ -759,18 +776,20 @@ function SftpRestoreFields(props: { state: SetupState; flow: Flow }) {
 function RestoreSource(props: { state: SetupState; flow: Flow }) {
   if (!props.state.trustedTransport) {
     const page = new URL(location.href);
-    const port = page.port || (page.protocol === 'https:' ? '443' : '80');
+    const remotePort = page.port || (page.protocol === 'https:' ? '443' : '80');
+    const localPort = Number(remotePort) < 1024 ? '18080' : remotePort;
     return (
       <>
         <Intro title='A secure connection is required'>
           Recovery codes and kits are never accepted over plain LAN HTTP. Open
-          this page through HTTPS or an SSH loopback forward, or recover offline
-          on the server console.
+          this page through HTTPS or an SSH loopback forward (then visit{' '}
+          <code>{`http://127.0.0.1:${localPort}`}</code>), or recover offline on
+          the server console.
         </Intro>
         <div class='setup-guidance'>
           <CopyCode
             label='SSH loopback forward'
-            value={`ssh -L ${port}:127.0.0.1:${port} user@${page.hostname}`}
+            value={`ssh -L ${localPort}:127.0.0.1:${remotePort} user@${page.hostname}`}
             rows={2}
           />
           <CopyCode
