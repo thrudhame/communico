@@ -43,6 +43,7 @@ export function startAdminHttp(
   let actualPort = port;
   const handler = createAdminHttpHandler(app, {
     ...deps,
+    backups: deps.backups,
     events,
     revocations,
     warnings,

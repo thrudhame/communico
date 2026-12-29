@@ -4,6 +4,7 @@ import type { AdminEventBus } from '#engine/admin/events.ts';
 import type { LoginRateLimiter } from '#engine/admin/login-rate.ts';
 import type { AdminLogBuffer } from '#engine/admin/logs.ts';
 import type { AdminWarnings } from '#engine/admin/warnings.ts';
+import type { AutomatedBackupRuntime } from '#engine/backup/automated/runtime.ts';
 import {
   type AdminAuthentication,
   type AdminRemovalRevoker,
@@ -23,6 +24,7 @@ import { AdminHttpError } from './errors.ts';
 import { upgradeAdminEvents } from './events.ts';
 import { decodePathPart, readAdminBody } from './input.ts';
 import { isAllowedOrigin, isWebSocketUpgrade } from './origin.ts';
+import { backupRoutes } from './routes-backups.ts';
 import { dispatchConfigRoute } from './routes-config.ts';
 
 export type AdminHttpDependencies = {
@@ -33,6 +35,7 @@ export type AdminHttpDependencies = {
   address?: () => { bind: string; port: number };
   warnings?: AdminWarnings;
   logs?: AdminLogBuffer;
+  backups?: AutomatedBackupRuntime;
   assets?: Promise<AdminAssets | null>;
   revocations?: Pick<
     AdminRemovalRevoker,
@@ -76,6 +79,7 @@ export async function dispatchAdminRoute(ctx: RouteContext): Promise<Response> {
         'warnings',
         'users',
         'storage',
+        ...(deps.backups ? ['backups'] : []),
         'logs',
       ],
       role: 'home',
@@ -234,14 +238,15 @@ async function authenticatedRoute(
       },
     );
   }
-  const result = await dispatchConfigRoute(
-    request,
-    pathname,
-    userId,
-    ctx.warnings,
-    deps.events,
-    deps.now ?? Date.now,
-  ) ?? await ctx.operator(request, userId);
+  const result = await backupRoutes(app, deps, request, pathname) ??
+    await dispatchConfigRoute(
+      request,
+      pathname,
+      userId,
+      ctx.warnings,
+      deps.events,
+      deps.now ?? Date.now,
+    ) ?? await ctx.operator(request, userId);
   if (result) return result;
   throw new AdminHttpError(404, 'not_found', 'Unknown admin route');
 }

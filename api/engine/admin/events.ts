@@ -6,6 +6,7 @@ export type AdminEventTopic =
   | 'config'
   | 'users'
   | 'storage'
+  | 'backups'
   | 'warnings';
 
 export type AdminEvent =

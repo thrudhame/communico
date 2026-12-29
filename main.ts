@@ -1,3 +1,4 @@
+import { dirname, join } from '@std/path';
 import { appPort, config, ConfigError, loadedConfig } from '#engine/config.ts';
 import { startConfigWatcher } from '#engine/config-watch.ts';
 import { subscribeConfigReload } from '#engine/config-reload.ts';
@@ -28,9 +29,51 @@ import {
 import { startHomeLinks } from '#engine/facade/home.ts';
 import { boundIngressReaders } from '#engine/backup/home-archive.ts';
 import {
+  AutomatedBackupRuntime,
+  type CaptureSource,
+} from '#engine/backup/automated/runtime.ts';
+import { BackupStateStore } from '#engine/backup/automated/state.ts';
+import {
   observeHomeLanTls,
   startHomeLanHttps,
 } from '#root/api/home-lan-https.ts';
+
+function storeCapture(app: App, stateDir: string): CaptureSource {
+  return async function capture({ signal, cutAt }) {
+    signal.throwIfAborted();
+    const stage = await Deno.makeTempDir({
+      dir: stateDir,
+      prefix: '.capture-',
+    });
+    try {
+      const snapshotRoot = join(stage, 'store');
+      const snapshot = await app.store.snapshot(snapshotRoot);
+      const items = [];
+      for (const file of snapshot.files) {
+        signal.throwIfAborted();
+        items.push({
+          path: 'store/' + file.path,
+          scope: file.id === null ? file.kind : `${file.kind}/${file.id}`,
+          plaintext: await Deno.readFile(join(snapshotRoot, file.path)),
+        });
+      }
+      signal.throwIfAborted();
+      return {
+        cutAt,
+        items,
+        counts: {
+          rooms: snapshot.files.filter((file) => file.kind === 'rooms').length,
+          accounts: snapshot.files.filter((file) => file.kind === 'tenants')
+            .length,
+          media: 0,
+        },
+        configCategories: ['store'],
+      };
+    } finally {
+      await Deno.remove(stage, { recursive: true });
+    }
+  };
+}
 
 const lifetime = new ServerLifetime();
 let adminHttp: ReturnType<typeof startAdminHttp> = null;
@@ -156,6 +199,19 @@ if (config().server.role === 'facade') {
   let links: Awaited<ReturnType<typeof startHomeLinks>>;
   let unsubscribeConfigEvents: (() => void) | undefined;
   try {
+    const backupStateDir = join(
+      dirname(app.store.directory),
+      'automated-backups',
+    );
+    const backupStore = await BackupStateStore.open(backupStateDir);
+    const backups = await AutomatedBackupRuntime.open({
+      store: backupStore,
+      capture: storeCapture(app, backupStateDir),
+      protectedRoots: [app.store.directory, mediaRoot()],
+      notificationSinks: {
+        admin: () => adminHttp?.events.emit('backups'),
+      },
+    });
     links = await startHomeLinks(
       app,
       undefined,
@@ -177,6 +233,7 @@ if (config().server.role === 'facade') {
       unsubscribeConfigEvents?.();
       unsubscribeConfigEvents = undefined;
       await adminHttp?.close();
+      await backups.stop();
       await lan?.close();
       await links.close();
       try {
@@ -194,7 +251,9 @@ if (config().server.role === 'facade') {
     adminHttp = startAdminHttp(app, lifetime, {
       version: metadata.version,
       tls,
+      backups,
     });
+    backups.start();
     if (adminHttp) {
       const { events, revocations, warnings, logs } = adminHttp;
       unsubscribeConfigEvents = subscribeConfigReload(
