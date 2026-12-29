@@ -557,15 +557,37 @@ export class AutomatedBackupRuntime {
     record.runtime.space.budgetBytes = record.retention.budgetBytes ?? null;
     await this.canonicalizeDestination(record);
     const adapter = this.adapter(record);
-    await this.store.update(async (state) => {
+    // Run remote/storage reattachment verification outside BackupStateStore.update()
+    // so a slow or stalled destination never blocks state updates for sibling destinations.
+    const snapshot = this.store.state;
+    if (snapshot.destinations.some((destination) => destination.id === id)) {
+      throw new Error('backup destination already exists');
+    }
+    const retainedBefore = snapshot.catalog
+      .filter((point) => point.destinationId === id)
+      .map((point) => `${point.pointId}:${point.sequence}:${point.cutAt}`)
+      .sort();
+    const retainedSequence = await this.maxVerifiedRetainedSequence(
+      snapshot,
+      id,
+      adapter,
+    );
+    await this.store.update((state) => {
       if (state.destinations.some((destination) => destination.id === id)) {
         throw new Error('backup destination already exists');
       }
-      const retainedSequence = await this.maxVerifiedRetainedSequence(
-        state,
-        id,
-        adapter,
-      );
+      const retainedNow = state.catalog
+        .filter((point) => point.destinationId === id)
+        .map((point) => `${point.pointId}:${point.sequence}:${point.cutAt}`)
+        .sort();
+      if (
+        retainedNow.length !== retainedBefore.length ||
+        retainedNow.some((entry, index) => entry !== retainedBefore[index])
+      ) {
+        throw new Error(
+          `cannot reattach backup destination ${id}: retained catalog changed during verification`,
+        );
+      }
       if (retainedSequence !== null) {
         record.runtime.sequence = Math.max(
           record.runtime.sequence,
