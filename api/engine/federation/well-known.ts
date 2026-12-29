@@ -23,6 +23,23 @@ type DiscoveryCache = Map<
 >;
 const ordinaryCache: DiscoveryCache = new Map();
 let guardedCaches = new WeakMap<(ip: string) => void, DiscoveryCache>();
+let wellKnownHttpsPortForTests: number | null = null;
+
+export function defaultWellKnownPort(protocol: string): number {
+  if (protocol !== 'https:') return 80;
+  return wellKnownHttpsPortForTests === null ? 443 : wellKnownHttpsPortForTests;
+}
+
+export function setWellKnownPortForTests(port: number | null): void {
+  if (
+    port !== null &&
+    (!Number.isInteger(port) || port < 1 || port > 65535)
+  ) {
+    throw new RangeError('invalid well-known test port');
+  }
+  wellKnownHttpsPortForTests = port;
+}
+
 export function resetWellKnownCache(): void {
   ordinaryCache.clear();
   guardedCaches = new WeakMap();
@@ -135,7 +152,7 @@ export async function wellKnownGet(
       started = Date.now();
       const request = {
         port: name.port === null
-          ? (url.protocol === 'https:' ? 443 : 80)
+          ? defaultWellKnownPort(url.protocol)
           : name.port,
         hostHeader: url.host,
         method: 'GET',

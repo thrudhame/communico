@@ -30,7 +30,11 @@ import {
 import { isIpLiteral, splitServerName } from './server-name.ts';
 import { wellKnownGet } from './well-known.ts';
 export { splitServerName } from './server-name.ts';
-export { resetWellKnownCache } from './well-known.ts';
+export {
+  defaultWellKnownPort,
+  resetWellKnownCache,
+  setWellKnownPortForTests,
+} from './well-known.ts';
 
 export type Trust =
   | { kind: 'ca' }

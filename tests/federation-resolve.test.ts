@@ -5,10 +5,12 @@
 // tests/federation-resolve.test.ts, restored).
 import { assertEquals, assertRejects, assertThrows } from '@std/assert';
 import {
+  defaultWellKnownPort,
   resetWellKnownCache,
   resolve,
   type ResolveDeps,
   resolveWith,
+  setWellKnownPortForTests,
   splitServerName,
 } from '#engine/federation/resolve.ts';
 import { UpstreamError } from '#engine/net/upstream-error.ts';
@@ -45,6 +47,22 @@ Deno.test('discovery grammar: server-name syntax is not URL syntax or numeric co
     host: 'name.test',
     port: 443,
   });
+});
+
+Deno.test('discovery grammar: default well-known ports and HTTPS test override', () => {
+  assertEquals(defaultWellKnownPort('https:'), 443);
+  assertEquals(defaultWellKnownPort('http:'), 80);
+  setWellKnownPortForTests(8443);
+  try {
+    assertEquals(defaultWellKnownPort('https:'), 8443);
+    assertEquals(defaultWellKnownPort('http:'), 80);
+    for (const port of [0, 65536, 1.5, -1]) {
+      assertThrows(() => setWellKnownPortForTests(port), RangeError);
+    }
+  } finally {
+    setWellKnownPortForTests(null);
+  }
+  assertEquals(defaultWellKnownPort('https:'), 443);
 });
 
 Deno.test('discovery grammar: weighted SRV order, unavailable target and alternate eligible answers', async () => {
@@ -139,7 +157,7 @@ Deno.test('discovery grammar: production well-known follows only real redirects,
     cleanup.defer(() => plain.shutdown());
     const server = Deno.serve({
       hostname: '127.0.0.1',
-      port: 443,
+      port: 0,
       cert: await Deno.readTextFile('tests/fixtures/tls/localhost.crt'),
       key: await Deno.readTextFile('tests/fixtures/tls/localhost.key'),
       onListen() {},
@@ -202,6 +220,7 @@ Deno.test('discovery grammar: production well-known follows only real redirects,
         : { 'Cache-Control': 'public, MAX-AGE="60"' };
       return Response.json({ 'm.server': 'delegate.test:8451' }, { headers });
     });
+    setWellKnownPortForTests(server.addr.port);
     cleanup.defer(() => server.shutdown());
     await withStore(async (store) => {
       const db = await store.server();
@@ -247,6 +266,7 @@ Deno.test('discovery grammar: production well-known follows only real redirects,
     });
   } finally {
     Deno.resolveDns = oldDns;
+    setWellKnownPortForTests(null);
     resetWellKnownCache();
     setConfigForTests({});
     resetCaCertsForTests();

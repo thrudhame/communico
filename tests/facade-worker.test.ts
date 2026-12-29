@@ -20,19 +20,49 @@ import type { Journal } from '#engine/facade/journal.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
 
-Deno.test('link wake: idle export ticks add no hellos or stream passes', async function testIdleTimerCounts() {
-  const original = globalThis.setInterval;
-  const ticks: (() => void)[] = [];
-  const handles: ReturnType<typeof setInterval>[] = [];
-  globalThis.setInterval = function captureTick(callback, _delay, ...args) {
-    function tick() {
-      Reflect.apply(callback, undefined, args);
-    }
-    ticks.push(tick);
-    const id = original(tick, 3600000);
-    handles.push(id);
-    return id;
+function capturePeriodicTimeouts(expectedDelayMs: number) {
+  const set = globalThis.setTimeout;
+  const clear = globalThis.clearTimeout;
+  const pending = new Map<unknown, () => void>();
+
+  globalThis.setTimeout = Object.assign(
+    function captureTimeout(
+      callback: (...args: unknown[]) => void,
+      delay?: number,
+      ...args: unknown[]
+    ) {
+      if (delay !== expectedDelayMs) return set(callback, delay, ...args);
+      function tick() {
+        pending.delete(handle);
+        clear(handle);
+        Reflect.apply(callback, undefined, args);
+      }
+      const handle = set(tick, 3_600_000);
+      pending.set(handle, tick);
+      return handle;
+    },
+    { __promisify__: set.__promisify__ },
+  ) as typeof setTimeout;
+  globalThis.clearTimeout = function clearCapturedTimeout(handle) {
+    if (handle !== undefined) pending.delete(handle);
+    clear(handle);
   };
+
+  return {
+    pending,
+    restore() {
+      globalThis.setTimeout = set;
+      globalThis.clearTimeout = clear;
+      for (const handle of pending.keys()) {
+        clear(handle as ReturnType<typeof setTimeout>);
+      }
+      pending.clear();
+    },
+  };
+}
+
+Deno.test('link wake: idle export ticks add no hellos or stream passes', async function testIdleTimerCounts() {
+  const capture = capturePeriodicTimeouts(5000);
   const peer = {
     server: 'logical.test',
     node: 'edge',
@@ -106,22 +136,28 @@ Deno.test('link wake: idle export ticks add no hellos or stream passes', async f
       failed: (error) => failures.push(error),
     });
     await nextTurn();
-    assertEquals(ticks.length, 2);
+    assertEquals(capture.pending.size, 2);
     for (let period = 1; period <= 3; period++) {
-      ticks[0]();
-      await nextTurn();
-      ticks[1]();
-      await nextTurn();
+      const ticks = [...capture.pending.values()];
+      assertEquals(ticks.length, 2);
+      for (const tick of ticks) {
+        tick();
+        await nextTurn();
+      }
+      assertEquals(capture.pending.size, 2);
       assertEquals(emits, 1 + period);
       assertEquals(hellos, 2 * (1 + period));
       assertEquals(passes.length, 2 * (1 + period));
     }
     assertEquals(failures, []);
   } finally {
-    globalThis.setInterval = original;
-    await exporter?.close();
-    await link?.close();
-    for (const handle of handles) clearInterval(handle);
+    try {
+      await exporter?.close();
+      await link?.close();
+      assertEquals(capture.pending.size, 0);
+    } finally {
+      capture.restore();
+    }
   }
 });
 
