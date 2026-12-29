@@ -591,24 +591,61 @@ export class AutomatedBackupRuntime {
     record.runtime.space.budgetBytes = record.retention.budgetBytes ?? null;
     await this.canonicalizeDestination(record);
     const adapter = this.adapter(record);
-    await this.store.update(async (state) => {
-      if (state.destinations.some((destination) => destination.id === id)) {
+    // Run remote/storage reattachment verification outside BackupStateStore.update()
+    // so a slow or stalled destination never blocks state updates for sibling destinations.
+    const anchorSignature = (state: AutomatedBackupState): string =>
+      state.anchor === null ? 'none' : JSON.stringify({
+        epoch: state.anchor.epoch,
+        status: state.anchor.status,
+        writerKeyId: state.anchor.writerKeyId,
+        writerPublicKeyB64: state.anchor.writerPublicKeyB64,
+        retired: state.anchor.retiredEpochs.map((epoch) => ({
+          epoch: epoch.epoch,
+          writerKeyId: epoch.writerKeyId,
+          writerPublicKeyB64: epoch.writerPublicKeyB64,
+        })),
+      });
+    const retainedSignature = (state: AutomatedBackupState): string[] =>
+      state.catalog
+        .filter((point) => point.destinationId === id)
+        .map((point) => `${point.pointId}:${point.sequence}:${point.cutAt}`)
+        .sort();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const snapshot = this.store.state;
+      if (snapshot.destinations.some((destination) => destination.id === id)) {
         throw new Error('backup destination already exists');
       }
+      const anchorBefore = anchorSignature(snapshot);
+      const retainedBefore = retainedSignature(snapshot);
       const retainedSequence = await this.maxVerifiedRetainedSequence(
-        state,
+        snapshot,
         id,
         adapter,
       );
-      if (retainedSequence !== null) {
-        record.runtime.sequence = Math.max(
-          record.runtime.sequence,
-          retainedSequence,
-        );
-      }
-      state.destinations.push(record);
-    });
-    return structuredClone(record);
+      const committed = await this.store.update((state) => {
+        if (state.destinations.some((destination) => destination.id === id)) {
+          throw new Error('backup destination already exists');
+        }
+        const anchorNow = anchorSignature(state);
+        const retainedNow = retainedSignature(state);
+        const changed = anchorNow !== anchorBefore ||
+          retainedNow.length !== retainedBefore.length ||
+          retainedNow.some((entry, index) => entry !== retainedBefore[index]);
+        if (changed) return false;
+        if (retainedSequence !== null) {
+          record.runtime.sequence = Math.max(
+            record.runtime.sequence,
+            retainedSequence,
+          );
+        }
+        state.destinations.push(record);
+        return true;
+      });
+      if (committed) return structuredClone(record);
+    }
+    throw new Error(
+      `cannot reattach backup destination ${id}: recovery anchor or retained catalog changed repeatedly during verification`,
+    );
   }
 
   async updateDestination(
