@@ -106,8 +106,52 @@ function pathsOverlap(left: string, right: string): boolean {
   return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 }
 
+async function assertRecoveryLockFile(
+  lockPath: string,
+  file: Deno.FsFile,
+): Promise<void> {
+  const [pathStat, fileStat] = await Promise.all([
+    Deno.lstat(lockPath),
+    file.stat(),
+  ]);
+  if (
+    pathStat.isSymlink || !pathStat.isFile ||
+    pathStat.dev === null || pathStat.ino === null ||
+    pathStat.ino === undefined || fileStat.dev === null ||
+    fileStat.ino === null || fileStat.ino === undefined ||
+    pathStat.dev !== fileStat.dev || pathStat.ino !== fileStat.ino
+  ) {
+    throw new Error('recovery lock must be a regular non-symlink file');
+  }
+}
+
+async function openRecoveryLock(lockPath: string): Promise<Deno.FsFile> {
+  try {
+    const stat = await Deno.lstat(lockPath);
+    if (stat.isSymlink || !stat.isFile) {
+      throw new Error('recovery lock must be a regular non-symlink file');
+    }
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  const file = await Deno.open(lockPath, {
+    create: true,
+    read: true,
+    write: true,
+    mode: 0o600,
+  });
+  try {
+    await assertRecoveryLockFile(lockPath, file);
+    return file;
+  } catch (error) {
+    file.close();
+    throw error;
+  }
+}
+
 async function runExclusiveReplacement<T>(
   targetDir: string,
+  adapter: BackupDestinationAdapter,
   fn: () => Promise<T>,
 ): Promise<T> {
   const previous = replacementQueues.get(targetDir) ?? Promise.resolve();
@@ -115,13 +159,35 @@ async function runExclusiveReplacement<T>(
   const tail = previous.then(() => turn.promise);
   replacementQueues.set(targetDir, tail);
   await previous;
+  let lockFile: Deno.FsFile | null = null;
+  let locked = false;
   try {
+    const lockPath = join(
+      dirname(targetDir),
+      '.' + basename(targetDir) + '.recovery.lock',
+    );
+    assertOutsideRepository(adapter, [targetDir, lockPath]);
+    await Deno.mkdir(dirname(targetDir), { recursive: true, mode: 0o700 });
+    lockFile = await openRecoveryLock(lockPath);
+    await lockFile.lock(true);
+    locked = true;
+    await assertRecoveryLockFile(lockPath, lockFile);
     return await fn();
   } finally {
-    if (replacementQueues.get(targetDir) === tail) {
-      replacementQueues.delete(targetDir);
+    try {
+      if (lockFile !== null) {
+        try {
+          if (locked) await lockFile.unlock();
+        } finally {
+          lockFile.close();
+        }
+      }
+    } finally {
+      if (replacementQueues.get(targetDir) === tail) {
+        replacementQueues.delete(targetDir);
+      }
+      turn.resolve();
     }
-    turn.resolve();
   }
 }
 
@@ -697,8 +763,12 @@ export async function runReplacementRestore(
   options: ReplacementRestoreOptions,
 ): Promise<ReplacementRestoreReport> {
   const targetDir = canonicalPath(options.targetDir);
+  if (targetDir === dirname(targetDir)) {
+    throw new Error('replacement target must not be a filesystem root');
+  }
   return await runExclusiveReplacement(
     targetDir,
+    options.adapter,
     () => runReplacementRestoreExclusive(options),
   );
 }

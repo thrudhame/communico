@@ -5,7 +5,7 @@ import {
   assertRejects,
   assertStringIncludes,
 } from '@std/assert';
-import { fromFileUrl, join } from '@std/path';
+import { basename, dirname, fromFileUrl, join } from '@std/path';
 import {
   answerKitChallenge,
   generateRecoveryKit,
@@ -74,6 +74,100 @@ async function pathExists(path: string): Promise<boolean> {
     if (error instanceof Deno.errors.NotFound) return false;
     throw error;
   }
+}
+
+async function waitForPath(path: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!await pathExists(path)) {
+    if (Date.now() >= deadline) {
+      throw new Error('deadline waiting for test path: ' + path);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function holdRecoveryLock(root: string, targetDir: string) {
+  const lockPath = join(
+    dirname(targetDir),
+    '.' + basename(targetDir) + '.recovery.lock',
+  );
+  const readyPath = join(root, 'lock-ready');
+  const releasePath = join(root, 'lock-release');
+  const script = `
+    const [lockPath, readyPath, releasePath] = Deno.args;
+    const file = await Deno.open(lockPath, {
+      create: true,
+      read: true,
+      write: true,
+      mode: 0o600,
+    });
+    await file.lock(true);
+    await Deno.writeTextFile(readyPath, 'locked');
+    for (;;) {
+      try {
+        await Deno.lstat(releasePath);
+        break;
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await file.unlock();
+    file.close();
+  `;
+  const child = new Deno.Command(Deno.execPath(), {
+    args: [
+      'eval',
+      '--allow-read',
+      '--allow-write',
+      script,
+      lockPath,
+      readyPath,
+      releasePath,
+    ],
+    cwd: root,
+    stdout: 'piped',
+    stderr: 'piped',
+  }).spawn();
+  return {
+    readyPath,
+    output: child.output(),
+    release: () => Deno.writeTextFile(releasePath, 'release'),
+  };
+}
+
+async function runRecoveryCliRestore(
+  root: string,
+  repository: string,
+  kitPath: string,
+  targetDir: string,
+  pointId: string,
+): Promise<Deno.CommandOutput> {
+  return await new Deno.Command(Deno.execPath(), {
+    args: [
+      'run',
+      '--config',
+      join(projectRoot, 'deno.json'),
+      '--allow-all',
+      join(projectRoot, 'tools/backup-recover.ts'),
+      'restore',
+      '--destination',
+      repository,
+      '--kit',
+      kitPath,
+      '--target',
+      targetDir,
+      '--retention-dir',
+      join(root, 'retained'),
+      '--point',
+      pointId,
+      '--replace',
+      '--fenced',
+    ],
+    cwd: root,
+    stdout: 'piped',
+    stderr: 'piped',
+  }).output();
 }
 
 function loopbackInfo(
@@ -644,6 +738,152 @@ Deno.test('guided recovery: concurrent replacements of one canonical target seri
     assertEquals(
       JSON.parse(await Deno.readTextFile(active.reportPath)).id,
       active.id,
+    );
+  });
+});
+
+Deno.test('guided recovery: a child process holding the recovery lock blocks staging and promotion until release', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'point-one',
+      sequence: 1,
+    });
+    const targetDir = join(root, 'target');
+    await Deno.mkdir(targetDir);
+    await Deno.writeTextFile(join(targetDir, 'old.txt'), 'old live data');
+    const holder = holdRecoveryLock(root, targetDir);
+    try {
+      await waitForPath(holder.readyPath);
+      let settled = false;
+      const restoring = runReplacementRestore({
+        adapter,
+        kit,
+        targetDir,
+        retentionDir: join(root, 'retained'),
+        replace: true,
+        oldServerFenced: true,
+      }).then(
+        (report) => {
+          settled = true;
+          return report;
+        },
+        (error) => {
+          settled = true;
+          throw error;
+        },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const settledWhileLocked = settled;
+      const oldDataPath = join(targetDir, 'old.txt');
+      const oldDataWhileLocked = await pathExists(oldDataPath)
+        ? await Deno.readTextFile(oldDataPath)
+        : null;
+      const stagingWhileLocked: string[] = [];
+      for await (const entry of Deno.readDir(root)) {
+        if (
+          entry.name.startsWith('.target.recovery-') &&
+          entry.name.endsWith('.new')
+        ) {
+          stagingWhileLocked.push(entry.name);
+        }
+      }
+
+      await holder.release();
+      const report = await restoring;
+      assertFalse(
+        settledWhileLocked,
+        'replacement restore completed while another process held the lock',
+      );
+      assertEquals(oldDataWhileLocked, 'old live data');
+      assertEquals(stagingWhileLocked, []);
+      assertEquals(
+        JSON.parse(await Deno.readTextFile(report.reportPath)).id,
+        report.id,
+      );
+      await assertRejects(
+        () => Deno.lstat(join(targetDir, 'old.txt')),
+        Deno.errors.NotFound,
+      );
+    } finally {
+      await holder.release();
+      const output = await holder.output;
+      assertEquals(output.code, 0, decoder.decode(output.stderr));
+    }
+  });
+});
+
+Deno.test('guided recovery: concurrent CLI processes serialize replacement restores without clobbering either report', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'point-one',
+      sequence: 1,
+      cutAt: firstCut,
+    });
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'point-two',
+      sequence: 2,
+      cutAt: secondCut,
+    });
+    const targetDir = join(root, 'target');
+    await Deno.mkdir(targetDir);
+    await Deno.writeTextFile(join(targetDir, 'old.txt'), 'old live data');
+    const kitPath = join(root, 'recovery-kit.json');
+    await Deno.writeTextFile(kitPath, JSON.stringify(kit));
+
+    const [firstOutput, secondOutput] = await Promise.all([
+      runRecoveryCliRestore(
+        root,
+        adapter.root,
+        kitPath,
+        targetDir,
+        'point-one',
+      ),
+      runRecoveryCliRestore(
+        root,
+        adapter.root,
+        kitPath,
+        targetDir,
+        'point-two',
+      ),
+    ]);
+    assertEquals(firstOutput.code, 0, decoder.decode(firstOutput.stderr));
+    assertEquals(secondOutput.code, 0, decoder.decode(secondOutput.stderr));
+    const first = JSON.parse(decoder.decode(firstOutput.stdout));
+    const second = JSON.parse(decoder.decode(secondOutput.stdout));
+    const firstIsActive = await pathExists(first.reportPath);
+    const secondIsActive = await pathExists(second.reportPath);
+    assert(firstIsActive !== secondIsActive);
+    const active = firstIsActive ? first : second;
+    const previous = firstIsActive ? second : first;
+    assert(active.previousTargetDir !== null);
+    const retainedReport = JSON.parse(
+      await Deno.readTextFile(join(
+        active.previousTargetDir,
+        'recovery-reports',
+        previous.id + '.json',
+      )),
+    );
+    assertEquals(retainedReport.id, previous.id);
+    assertEquals(
+      JSON.parse(await Deno.readTextFile(active.reportPath)).id,
+      active.id,
+    );
+    assertEquals(
+      (await Deno.stat(join(root, '.target.recovery.lock'))).mode! & 0o777,
+      0o600,
     );
   });
 });
