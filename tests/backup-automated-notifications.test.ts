@@ -28,6 +28,24 @@ function alertEvent(
   };
 }
 
+async function withWatchdog<T>(promise: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        // Prevent a broken transport timeout from hanging the test run.
+        timer = setTimeout(
+          () => reject(new Error('Notification request did not time out.')),
+          1_000,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 Deno.test(
   'backup incidents deduplicate, re-alert and recover by fingerprint',
   () => {
@@ -292,11 +310,14 @@ Deno.test(
     const token = 'test-bearer-secret';
     let body = '';
     let authorization: string | null = null;
+    const requestSignals: (AbortSignal | null)[] = [];
     const fetcher: typeof fetch = (_input, init) => {
       body = String(init?.body);
       authorization = new Headers(init?.headers).get('authorization');
+      requestSignals.push(init?.signal ?? null);
       return Promise.resolve(new Response(null, { status: 204 }));
     };
+    const sinks = { fetch: fetcher, now, timeoutMs: 80 };
     const results = await sendTestBackupNotification('offsite', [
       {
         id: 'webhook-test',
@@ -304,7 +325,7 @@ Deno.test(
         url: 'https://webhook.example.test/test',
         bearerToken: token,
       },
-    ], { fetch: fetcher, now });
+    ], sinks);
 
     assertEquals(results, [{
       channelId: 'webhook-test',
@@ -314,6 +335,8 @@ Deno.test(
       status: 204,
     }]);
     assertEquals(authorization, 'Bearer ' + token);
+    assertEquals(requestSignals.length, 1);
+    assertEquals(requestSignals[0]?.aborted, false);
     const message = JSON.parse(body);
     assertStringIncludes(message.title, 'TEST');
     assertStringIncludes(message.body, 'TEST');
@@ -339,6 +362,132 @@ Deno.test('heartbeat transport errors redact bearer tokens', async () => {
     attemptedAt,
   });
   assertEquals(JSON.stringify(result).includes(token), false);
+});
+
+Deno.test(
+  'stalled webhook times out without blocking admin delivery',
+  async () => {
+    let releaseWebhook!: () => void;
+    const stalled = new Promise<void>((resolve) => {
+      releaseWebhook = resolve;
+    });
+    const server = Deno.serve(
+      { hostname: '127.0.0.1', port: 0, onListen() {} },
+      (request) => {
+        const response = () => new Response(null, { status: 204 });
+        return new URL(request.url).pathname === '/stall'
+          ? stalled.then(response)
+          : response();
+      },
+    );
+    try {
+      const event = alertEvent();
+      const adminEvents: BackupAlertEvent[] = [];
+      const base = 'http://127.0.0.1:' + server.addr.port;
+      const sinks = {
+        admin: (event: BackupAlertEvent) => {
+          adminEvents.push(event);
+        },
+        now,
+        timeoutMs: 80,
+      };
+      const results = await withWatchdog(dispatchBackupNotification(event, [
+        { id: 'stalled-webhook', kind: 'webhook', url: base + '/stall' },
+        { id: 'admin-after-webhook', kind: 'admin' },
+      ], sinks));
+
+      assertEquals(results[1], {
+        channelId: 'admin-after-webhook',
+        kind: 'admin',
+        attemptedAt,
+        ok: true,
+      });
+      assertEquals(adminEvents, [event]);
+      assertEquals(results[0].channelId, 'stalled-webhook');
+      assertEquals(results[0].ok, false);
+      assertEquals(results[0].status, undefined);
+      assertStringIncludes(results[0].error!.toLowerCase(), 'timeout');
+    } finally {
+      releaseWebhook();
+      await server.shutdown();
+    }
+  },
+);
+
+Deno.test('heartbeat uses its configured transport timeout', async () => {
+  let observedSignal: AbortSignal | undefined;
+  const fetcher: typeof fetch = (_input, init) => {
+    const signal = init?.signal;
+    if (!(signal instanceof AbortSignal)) {
+      return Promise.reject(new Error('Missing request abort signal.'));
+    }
+    observedSignal = signal;
+    return new Promise<Response>((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), {
+        once: true,
+      });
+    });
+  };
+  const options = { fetch: fetcher, now, timeoutMs: 80 };
+  const result = await withWatchdog(pingBackupHeartbeat(
+    { url: 'https://heartbeat.example.test/ping' },
+    'success',
+    options,
+  ));
+
+  assertEquals(result.ok, false);
+  assertStringIncludes(result.error!.toLowerCase(), 'timeout');
+  assertEquals(observedSignal?.aborted, true);
+});
+
+Deno.test('webhook transport errors redact URL credentials', async () => {
+  const pathSecret = 'webhook-path-secret';
+  const querySecret = 'webhook-query-secret';
+  const url = 'https://webhook-user:webhook-password@webhook.example.test/' +
+    pathSecret + '?token=' + querySecret;
+  const results = await dispatchBackupNotification(alertEvent(), [
+    { id: 'secret-webhook', kind: 'webhook', url },
+  ], {
+    fetch: () => Promise.reject(new Error('Request failed for ' + url)),
+    now,
+  });
+
+  const error = results[0].error!;
+  assertStringIncludes(error, 'https://webhook.example.test/[redacted]');
+  for (
+    const secret of [
+      pathSecret,
+      querySecret,
+      'webhook-user',
+      'webhook-password',
+    ]
+  ) {
+    assertEquals(error.includes(secret), false);
+  }
+});
+
+Deno.test('heartbeat transport errors redact URL credentials', async () => {
+  const uuid = '8fca2a14-9a6e-4f46-a49f-45de3c56b18f';
+  const querySecret = 'heartbeat-query-secret';
+  const url = 'https://heartbeat-user:heartbeat-password@example.test/' +
+    uuid + '?token=' + querySecret;
+  const result = await pingBackupHeartbeat({ url }, 'success', {
+    fetch: () => Promise.reject(new Error('Ping rejected for ' + url)),
+    now,
+  });
+
+  const error = result.error!;
+  assertStringIncludes(error, 'https://example.test/[redacted]');
+  for (
+    const secret of [
+      uuid,
+      querySecret,
+      'heartbeat-user',
+      'heartbeat-password',
+    ]
+  ) {
+    assertEquals(error.includes(secret), false);
+  }
 });
 
 Deno.test(

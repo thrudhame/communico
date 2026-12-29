@@ -60,12 +60,15 @@ type NotificationSinks = {
   ) => Promise<void> | void;
   fetch?: typeof fetch;
   now?: () => Date;
+  timeoutMs?: number;
 };
 
 type DeliveryOutcome = {
   status?: number;
   error?: string;
 };
+
+const defaultTimeoutMs = 15_000;
 
 const kindLabels: Record<BackupIncidentKind, string> = {
   backup_failed: 'Backup failure',
@@ -179,6 +182,16 @@ function bearerTokens(
   return tokens;
 }
 
+function redactCredentialUrls(message: string): string {
+  return message.replace(/https?:\/\/[^\s]+/gi, (match) => {
+    const url = URL.parse(match);
+    if (url && (url.protocol === 'http:' || url.protocol === 'https:')) {
+      return url.origin + '/[redacted]';
+    }
+    return '[redacted]';
+  });
+}
+
 function safeError(error: unknown, secrets: readonly string[]): string {
   let message: string;
   try {
@@ -186,6 +199,7 @@ function safeError(error: unknown, secrets: readonly string[]): string {
   } catch {
     message = 'Unknown notification delivery error.';
   }
+  message = redactCredentialUrls(message);
   for (const secret of secrets) {
     if (secret) message = message.split(secret).join('[redacted]');
   }
@@ -215,8 +229,12 @@ async function request(
   fetcher: typeof fetch,
   url: string,
   init: RequestInit,
+  timeoutMs: number,
 ): Promise<DeliveryOutcome> {
-  const response = await fetcher(url, init);
+  const response = await fetcher(url, {
+    ...init,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   try {
     await response.body?.cancel();
   } catch {
@@ -240,6 +258,7 @@ async function deliver(
   formatted: ReturnType<typeof formatBackupAlert>,
   fetcher: typeof fetch,
   sinks: NotificationSinks,
+  timeoutMs: number,
 ): Promise<DeliveryOutcome> {
   if (channel.kind === 'admin') {
     if (!sinks.admin) {
@@ -271,7 +290,7 @@ async function deliver(
         body: formatted.body,
         event: formatted.payload,
       }),
-    });
+    }, timeoutMs);
   }
   const url = channel.topic
     ? joinedHttpUrl(channel.url, channel.topic)
@@ -286,7 +305,7 @@ async function deliver(
       ...authorizationHeaders(channel.bearerToken),
     },
     body: formatted.body,
-  });
+  }, timeoutMs);
 }
 
 export async function dispatchBackupNotification(
@@ -298,8 +317,8 @@ export async function dispatchBackupNotification(
   const now = sinks.now ?? (() => new Date());
   const formatted = formatBackupAlert(event);
   const secrets = bearerTokens(channels);
-  const results: NotificationDeliveryResult[] = [];
-  for (const channel of channels) {
+  const timeoutMs = sinks.timeoutMs ?? defaultTimeoutMs;
+  return await Promise.all(channels.map(async (channel) => {
     const base = {
       channelId: channel.id,
       kind: channel.kind,
@@ -312,22 +331,22 @@ export async function dispatchBackupNotification(
         formatted,
         fetcher,
         sinks,
+        timeoutMs,
       );
-      results.push({
+      return {
         ...base,
         ok: outcome.error === undefined,
         ...(outcome.status === undefined ? {} : { status: outcome.status }),
         ...(outcome.error === undefined ? {} : { error: outcome.error }),
-      });
+      };
     } catch (error) {
-      results.push({
+      return {
         ...base,
         ok: false,
         error: safeError(error, secrets),
-      });
+      };
     }
-  }
-  return results;
+  }));
 }
 
 export async function sendTestBackupNotification(
@@ -352,7 +371,7 @@ export async function sendTestBackupNotification(
 export async function pingBackupHeartbeat(
   config: HeartbeatConfig,
   state: 'start' | 'success' | 'fail',
-  options: { fetch?: typeof fetch; now?: () => Date } = {},
+  options: { fetch?: typeof fetch; now?: () => Date; timeoutMs?: number } = {},
 ): Promise<{
   ok: boolean;
   status?: number;
@@ -368,7 +387,7 @@ export async function pingBackupHeartbeat(
     const outcome = await request(options.fetch ?? globalThis.fetch, url, {
       method: 'GET',
       headers: authorizationHeaders(config.bearerToken),
-    });
+    }, options.timeoutMs ?? defaultTimeoutMs);
     return {
       ok: outcome.error === undefined,
       attemptedAt,
