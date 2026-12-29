@@ -16,12 +16,14 @@ import {
   current,
   eventStateAfter,
   eventStateBefore,
+  GROUP_KEY_SQL,
   groupKey,
   groupMap,
   publishedAt,
 } from '#engine/room/state.ts';
 import { roomSchema } from '#engine/room/schema.ts';
 import { openStore } from '#engine/store/index.ts';
+import { isReadQuery } from '#engine/store/read-sql.ts';
 
 const config = (dir: string) => ({
   dir,
@@ -45,11 +47,12 @@ function pdu(fields: Record<string, unknown>): string {
 async function withRoom(
   dir: string,
   fn: (conn: Conn) => Promise<void>,
+  options?: { readOnly: true },
 ): Promise<void> {
   const store = await openStore(config(dir), { schemas: { room: roomSchema } });
   try {
     const db = await store.room('!r:test', { create: true });
-    await db.tx(fn);
+    await db.tx(fn, options);
   } finally {
     await store.close();
   }
@@ -302,6 +305,169 @@ Deno.test('room state: a chain past depth 32 flattens into a snapshot', async ()
       assertEquals(map.get('t\0k33'), '$e33');
       assertEquals(map.get('t\0k0'), '$e0');
     });
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('room state: groupKey resolves chains in one indexed query and preserves all edge cases', async () => {
+  const dir = await Deno.makeTempDir();
+  let readOnlyGroup = 0;
+  let unsafeGroup = 0;
+  try {
+    await withRoom(dir, async (conn) => {
+      assert(isReadQuery(GROUP_KEY_SQL));
+      const baseEntries = [
+        { type: 't', state_key: 'base', event: '$base' },
+        { type: 't', state_key: '', event: '$empty' },
+        { type: 't', state_key: '001', event: '$numeric' },
+        { type: 't', state_key: '"a\\b"', event: '$quoted' },
+        { type: 't', state_key: 'a\0b', event: '$nul-a' },
+        { type: 't', state_key: 'a', event: '$plain-a' },
+        { type: 't', state_key: 'b\0c', event: '$nul-b' },
+        {
+          type: 't',
+          state_key: 'snowman \u2603 \u{1F680}',
+          event: '$unicode',
+        },
+      ];
+      const base = await newGroup(conn, null, baseEntries);
+      let depth32 = base;
+      for (let depth = 1; depth <= 32; depth++) {
+        depth32 = await newGroup(conn, depth32, [{
+          type: 'chain',
+          state_key: `k${depth}`,
+          event: `$e${depth}`,
+        }]);
+      }
+      readOnlyGroup = depth32;
+      const flattened = await newGroup(conn, depth32, [{
+        type: 'chain',
+        state_key: 'k33',
+        event: '$e33',
+      }]);
+      const flattenedRow = await conn.query(
+        'SELECT parent, depth FROM state_groups WHERE id = ?',
+        [flattened],
+      );
+      assertEquals(flattenedRow, [{ parent: null, depth: 0 }]);
+      assertEquals(await groupKey(conn, flattened, 'chain', 'k33'), '$e33');
+      assertEquals(await groupKey(conn, flattened, 't', 'base'), '$base');
+
+      const values = ['t', 'base', depth32, 't', 'base'];
+      const plan = await conn.query(
+        'EXPLAIN QUERY PLAN ' + GROUP_KEY_SQL,
+        values,
+      );
+      const details = plan.map((row) => Object.values(row).join(' '));
+      const groupSeeks = details.filter((detail) =>
+        /SEARCH [gp] USING INTEGER PRIMARY KEY/.test(detail)
+      );
+      const entrySeeks = details.filter((detail) =>
+        /SEARCH [ev] USING (?:COVERING )?INDEX \S+ \(grp=\? AND type=\? AND state_key=\?\)/
+          .test(detail)
+      );
+      assertEquals(groupSeeks.length, 2, details.join('\n'));
+      assertEquals(entrySeeks.length, 2, details.join('\n'));
+
+      for (const entry of baseEntries) {
+        assertEquals(
+          await groupKey(conn, depth32, entry.type, entry.state_key),
+          entry.event,
+        );
+      }
+      assertEquals(await groupKey(conn, depth32, 't', 'missing'), null);
+
+      const tombstone = await newGroup(conn, base, [{
+        type: 't',
+        state_key: 'base',
+        event: null,
+      }]);
+      const tombstoneChild = await newGroup(conn, tombstone, [{
+        type: 'elsewhere',
+        state_key: 'key',
+        event: '$elsewhere',
+      }]);
+      assertEquals(await groupKey(conn, tombstoneChild, 't', 'base'), null);
+      assertEquals(
+        await groupKey(conn, tombstoneChild, 'elsewhere', 'key'),
+        '$elsewhere',
+      );
+      const sibling = await newGroup(conn, base, [{
+        type: 't',
+        state_key: 'base',
+        event: '$sibling',
+      }]);
+      assertEquals(await groupKey(conn, sibling, 't', 'base'), '$sibling');
+      assertEquals(await groupKey(conn, depth32, 't', 'base'), '$base');
+
+      let queries = 0;
+      const measured = new Proxy(conn, {
+        get(target, key) {
+          if (key === 'query') {
+            return (...args: Parameters<typeof conn.query>) => {
+              queries++;
+              return target.query(...args);
+            };
+          }
+          const value = Reflect.get(target, key);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      assertEquals(await groupKey(measured, depth32, 't', 'base'), '$base');
+      assertEquals(queries, 1, 'a depth-32 lookup makes one FFI query');
+
+      const missing = 900000000;
+      await assertRejects(
+        () => groupKey(conn, missing, 't', 'base'),
+        Error,
+        `unknown state group ${missing}`,
+      );
+      const danglingBeforeRows = await conn.query(
+        `INSERT INTO state_groups(parent, depth, fingerprint)
+         VALUES(900000000, 1, 'test:dangling-before') RETURNING id`,
+      );
+      const danglingBefore = Number(danglingBeforeRows[0].id);
+      await assertRejects(
+        () => groupKey(conn, danglingBefore, 't', 'base'),
+        Error,
+        `unknown state group ${danglingBefore}`,
+      );
+      const danglingBeyondRows = await conn.query(
+        `INSERT INTO state_groups(parent, depth, fingerprint)
+         VALUES(900000000, 1, 'test:dangling-beyond') RETURNING id`,
+      );
+      const danglingBeyond = Number(danglingBeyondRows[0].id);
+      await conn.execute(
+        'INSERT INTO state_entries(grp, type, state_key, event) VALUES(?,?,?,?)',
+        [danglingBeyond, 't', 'base', '$beyond'],
+      );
+      assertEquals(
+        await groupKey(conn, danglingBeyond, 't', 'base'),
+        '$beyond',
+      );
+
+      const unsafeRows = await conn.query(
+        `INSERT INTO state_groups(parent, depth, fingerprint)
+         VALUES(9007199254740992, 1, 'test:unsafe-parent') RETURNING id`,
+      );
+      unsafeGroup = Number(unsafeRows[0].id);
+      await conn.execute(
+        'INSERT INTO state_entries(grp, type, state_key, event) VALUES(?,?,?,?)',
+        [unsafeGroup, 't', 'base', '$unsafe'],
+      );
+    });
+    await assertRejects(
+      () =>
+        withRoom(dir, async (conn) => {
+          await groupKey(conn, unsafeGroup, 't', 'base');
+        }, { readOnly: true }),
+      TypeError,
+      'SQL results must be finite and integers must be safe',
+    );
+    await withRoom(dir, async (conn) => {
+      assertEquals(await groupKey(conn, readOnlyGroup, 't', 'base'), '$base');
+    }, { readOnly: true });
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
