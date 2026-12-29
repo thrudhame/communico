@@ -167,6 +167,9 @@ export function planRetention(
   currentTotalBytes?: number,
 ): RetentionPlan {
   validateRetentionPolicy(policy);
+  if (policy.budgetBytes != null && currentTotalBytes === undefined) {
+    throw new RangeError('budgetBytes requires measured currentTotalBytes');
+  }
   const ordered = [...points].sort((a, b) => compareChronological(b, a));
   const protectedReasons = protectedReasonsForPoints(points);
   const bucketReasons = new Map<string, BucketReason[]>();

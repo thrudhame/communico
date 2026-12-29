@@ -223,7 +223,7 @@ Deno.test('backup retention: expiry precedes budget thinning', () => {
     }),
   ];
   const withBudget = policy({ recent: 4, budgetBytes: 100 });
-  const plan = planRetention(points, withBudget);
+  const plan = planRetention(points, withBudget, 160);
   assertEquals(plan.keepIds, ['a', 'b']);
   assertEquals(plan.retireIds, ['c', 'd', 'e']);
   assertEquals(
@@ -239,7 +239,7 @@ Deno.test('backup retention: expiry precedes budget thinning', () => {
   assertEquals(plan.projectedBytes, 90);
   assertEquals(plan.budgetExceeded, false);
   assertEquals(plan.shortfallBytes, 0);
-  assertEquals(previewRetentionExpiry(points, withBudget), {
+  assertEquals(previewRetentionExpiry(points, withBudget, 160), {
     retiring: [
       { id: 'c', action: 'thin_budget', reclaimableUniqueBytes: 20 },
       { id: 'd', action: 'thin_budget', reclaimableUniqueBytes: 10 },
@@ -279,7 +279,7 @@ Deno.test('backup retention: budget shortfall keeps protected points', () => {
       uniqueBytes: 100,
     }),
   ];
-  const plan = planRetention(points, policy({ budgetBytes: 10 }));
+  const plan = planRetention(points, policy({ budgetBytes: 10 }), 310);
   assertEquals(plan.keepIds, [
     'latest',
     'checked',
@@ -296,6 +296,36 @@ Deno.test('backup retention: budget shortfall keeps protected points', () => {
       .every((decision) => decision.keep && decision.action === 'keep'),
     true,
   );
+});
+
+Deno.test('backup retention: budget requires measured shared bytes', () => {
+  const points = [
+    point('old', Date.parse('2026-01-01T00:00:00Z'), {
+      uniqueBytes: 10,
+      totalBytes: 100,
+    }),
+    point('new', Date.parse('2026-01-02T00:00:00Z'), {
+      uniqueBytes: 10,
+      totalBytes: 100,
+    }),
+  ];
+  const withBudget = policy({ budgetBytes: 100 });
+  const errorMessage = 'budgetBytes requires measured currentTotalBytes';
+  assertThrows(
+    () => planRetention(points, withBudget),
+    RangeError,
+    errorMessage,
+  );
+  assertThrows(
+    () => previewRetentionExpiry(points, withBudget),
+    RangeError,
+    errorMessage,
+  );
+
+  const plan = planRetention(points, withBudget, 180);
+  assertEquals(plan.projectedBytes, 170);
+  assertEquals(plan.budgetExceeded, true);
+  assertEquals(plan.shortfallBytes, 70);
 });
 
 Deno.test('backup retention: policy validation rejects invalid values', () => {
@@ -325,7 +355,7 @@ Deno.test('backup retention: policy validation rejects invalid values', () => {
   );
   validateRetentionPolicy(policy({ budgetBytes: null }));
   validateRetentionPolicy(policy({ budgetBytes: 1.5 }));
-  assertEquals(planRetention([], policy({ budgetBytes: 0 })), {
+  assertEquals(planRetention([], policy({ budgetBytes: 0 }), 0), {
     decisions: [],
     keepIds: [],
     retireIds: [],
