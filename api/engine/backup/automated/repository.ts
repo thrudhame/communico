@@ -320,7 +320,7 @@ function canonicalPath(path: string): string {
 export function assertDisjointBackupRoot(
   destinationRoot: string,
   protectedRoots: readonly string[],
-): void {
+): string {
   const destination = canonicalPath(destinationRoot);
   for (const protectedRoot of protectedRoots) {
     const protectedPath = canonicalPath(protectedRoot);
@@ -333,12 +333,22 @@ export function assertDisjointBackupRoot(
       );
     }
   }
+  return destination;
 }
 
 export class BackupMountDeviceError extends Error {
   constructor() {
     super('backup destination is not on the expected mount device');
     this.name = 'BackupMountDeviceError';
+  }
+}
+
+export class BackupDeleteSyncError extends Error {
+  constructor(cause: unknown) {
+    super(
+      'backup object deleted but directory sync failed: ' + errorDetail(cause),
+    );
+    this.name = 'BackupDeleteSyncError';
   }
 }
 
@@ -363,7 +373,7 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
     root: string,
     private readonly expectedDev: number | null = null,
   ) {
-    this.root = resolve(root);
+    this.root = canonicalPath(root);
     this.id = this.root;
   }
 
@@ -549,7 +559,11 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
     await this.checkMount();
     const path = await this.targetPath('objects', id);
     await Deno.remove(path);
-    await syncDirectory(dirname(path));
+    try {
+      await syncDirectory(dirname(path));
+    } catch (error) {
+      throw new BackupDeleteSyncError(error);
+    }
   }
 
   async publishCommit(
@@ -758,6 +772,9 @@ async function sweepUnreachableObjectsCoordinated(
       deletedObjectIds.push(objectId);
     } catch (error) {
       if (error instanceof BackupMountDeviceError) throw error;
+      if (error instanceof BackupDeleteSyncError) {
+        deletedObjectIds.push(objectId);
+      }
       return {
         keptObjectIds: objectIds.filter((id) => !deletedObjectIds.includes(id)),
         deletedObjectIds,

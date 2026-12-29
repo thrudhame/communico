@@ -14,6 +14,7 @@ import {
 } from '#engine/backup/automated/kit.ts';
 import {
   assertDisjointBackupRoot,
+  BackupDeleteSyncError,
   LocalBackupAdapter,
   sweepUnreachableObjects,
   verifyMountDevice,
@@ -508,5 +509,52 @@ Deno.test('backup repository: sweep excludes coordinated writes', async () => {
       assertEquals(await adapter.getObject(objectId), testBytes(128));
     }
     assertFalse(await adapter.hasObject('orphan'));
+  });
+});
+
+Deno.test('backup repository: checked canonical root resists symlink retargeting', async () => {
+  await withTempRoot(async (workspace) => {
+    const store = join(workspace, 'store');
+    const safeTarget = join(workspace, 'safe-backups');
+    const alias = join(workspace, 'backup-alias');
+    await Deno.mkdir(store);
+    await Deno.mkdir(safeTarget);
+    await Deno.symlink(safeTarget, alias);
+
+    const checkedRoot = assertDisjointBackupRoot(alias, [store]);
+    const adapter = new LocalBackupAdapter(checkedRoot);
+    assertEquals(adapter.root, await Deno.realPath(safeTarget));
+
+    // Retarget the original alias at the protected store after validation.
+    await Deno.remove(alias);
+    await Deno.symlink(store, alias);
+
+    await adapter.putObject('pinned-root', testBytes(64));
+    assert(await adapter.hasObject('pinned-root'));
+    await assertRejects(
+      () => Deno.stat(join(store, 'objects', 'pinned-root')),
+      Deno.errors.NotFound,
+    );
+    const stat = await Deno.stat(join(safeTarget, 'objects', 'pinned-root'));
+    assert(stat.isFile);
+  });
+});
+
+Deno.test('backup repository: sweep reports removed object when directory sync fails', async () => {
+  await withTempRoot(async (workspace) => {
+    const adapter = new LocalBackupAdapter(join(workspace, 'repository'));
+    const writer = await generateWriterKeyPair();
+    await adapter.putObject('orphan-sync', testBytes(64));
+    const originalDelete = adapter.deleteObject.bind(adapter);
+    adapter.deleteObject = async (id: string) => {
+      await originalDelete(id);
+      throw new BackupDeleteSyncError(new Error('fsync failed'));
+    };
+
+    const result = await sweepUnreachableObjects(adapter, writer.publicKeyB64);
+    assertEquals(result.deletedObjectIds, ['orphan-sync']);
+    assertEquals(result.keptObjectIds, []);
+    assert(result.skippedReason?.includes('fsync failed'));
+    assertFalse(await adapter.hasObject('orphan-sync'));
   });
 });
