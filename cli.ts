@@ -9,6 +9,7 @@ const tools = new Map<
 >([
   ['config', () => import('./tools/config.ts')],
   ['backup', () => import('./tools/backup.ts')],
+  ['backup-recover', () => import('./tools/backup-recover.ts')],
   ['restore', () => import('./tools/restore.ts')],
   ['facade-restore', () => import('./tools/facade-restore.ts')],
   ['rooms', () => import('./tools/rooms.ts')],
@@ -39,6 +40,7 @@ async function run(args: string[]): Promise<void> {
   serve            Start the server (default)
   config           Print effective configuration [--shell]
   backup           Back up a running server
+  backup-recover   Inspect, practice or replace from an automated backup
   restore          Restore a backup offline
   facade-restore   Restore a fenced Facade offline
   rooms            List, purge or drop rooms
