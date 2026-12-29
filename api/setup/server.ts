@@ -17,7 +17,13 @@ import {
 } from './disk.ts';
 import { setupFacade } from './facade.ts';
 import { setupHome } from './home.ts';
-import { type InitialSetup, setupListenTarget } from './state.ts';
+import {
+  formatBrowserUrl,
+  initialAdminBindDefault,
+  initialAdminPortDefault,
+  type InitialSetup,
+  setupListenTarget,
+} from './state.ts';
 
 type Serve = (
   options: Deno.ServeTcpOptions,
@@ -75,11 +81,12 @@ export async function runSetupMode(
   lifetime: ServerLifetime,
   env = Deno.env.toObject(),
 ): Promise<SetupResult> {
-  const { config } = loadConfig({
+  const { config, sources } = loadConfig({
     defaultsPath: setup.defaultsPath,
     configPath: null,
     env,
   });
+  const adminBind = initialAdminBindDefault(config, sources, env);
   const bundle = await loadAdminAssets().catch((error: unknown) => {
     console.warn('setup: unable to load Admin UI bundle:', error);
     return null;
@@ -131,7 +138,12 @@ export async function runSetupMode(
             setupRequired: true,
             defaultRole: setup.defaultRole,
             listenPort: listener.addr.port,
-            adminPort: config.admin.http.port,
+            adminPort: initialAdminPortDefault(
+              config,
+              sources,
+              listener.addr.port,
+            ),
+            ...(adminBind ? { adminBind } : {}),
             disk: { freeBytes, suggestedGiB, tiersGiB: MEDIA_CACHE_TIERS_GIB },
           });
         } else if (
@@ -189,15 +201,9 @@ export async function runSetupMode(
       return response;
     },
   );
-  const host = target.hostname === '0.0.0.0' || target.hostname === '::'
-    ? '<server-ip>'
-    : target.hostname.includes(':')
-    ? `[${target.hostname}]`
-    : target.hostname;
-  const port = listener.addr.port;
   console.log(
-    `setup: open http://${host}${
-      port === 80 ? '' : `:${port}`
+    `setup: open ${
+      formatBrowserUrl(target.hostname, listener.addr.port)
     } to configure Communico`,
   );
   let disposing: Promise<void> | undefined;

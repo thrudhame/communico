@@ -68,9 +68,15 @@ export function setupStepLabel(state: SetupState) {
     : `Step ${steps[state.step]} of ${state.role === 'home' ? 4 : 3}`;
 }
 
-export function setupAdminUrl(page: string, port: number): string {
+export function setupAdminUrl(
+  page: string,
+  port: number,
+  listenPort?: number,
+): string {
   const url = new URL(page);
-  url.port = String(port);
+  if (listenPort === undefined || port !== listenPort) {
+    url.port = String(port);
+  }
   url.search = '';
   url.hash = '';
   return url.href;
@@ -160,7 +166,7 @@ export function createSetupFlow(
     password: '',
     confirmation: '',
     mediaGiB: String(defaults.disk.suggestedGiB),
-    adminBind: firstAdminBind(page),
+    adminBind: defaults.adminBind || firstAdminBind(page),
     adminPort: String(defaults.adminPort),
     encrypt: true,
     federation: false,
@@ -213,7 +219,7 @@ export function createSetupFlow(
           body: homeSetupFields(state),
           signal,
         });
-        const adminUrl = setupAdminUrl(page, adminPort);
+        const adminUrl = setupAdminUrl(page, adminPort, defaults.listenPort);
         update({ adminUrl, password: '', confirmation: '' });
         await waitForHome(adminUrl, signal);
         if (!signal.aborted) navigate(adminUrl);
