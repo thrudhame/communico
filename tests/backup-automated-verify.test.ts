@@ -11,6 +11,7 @@ import {
   signCommitRecord,
 } from '#engine/backup/automated/kit.ts';
 import {
+  type BackupDestinationAdapter,
   LocalBackupAdapter,
   sweepUnreachableObjects,
 } from '#engine/backup/automated/repository.ts';
@@ -362,19 +363,23 @@ Deno.test('backup verification: a wrong recovery kit cannot pass a drill', async
   });
 });
 
-Deno.test('backup verification: publish is exclusive with concurrent sweeps', async () => {
+Deno.test('backup verification: publish is exclusive with concurrent sweeps across adapter instances', async () => {
   await withTempRoot(async (workspace) => {
-    const adapter = new LocalBackupAdapter(join(workspace, 'repository'));
+    const repoRoot = join(workspace, 'repository');
+    const publishAdapter = new LocalBackupAdapter(repoRoot);
+    const sweepAdapter = new LocalBackupAdapter(repoRoot);
     const { writer, kit } = await makeWriterAndKit();
     const uploadStarted = Promise.withResolvers<void>();
     const continueUpload = Promise.withResolvers<void>();
     const events: string[] = [];
     let blockedUpload = false;
 
-    const originalPutObject = adapter.putObject.bind(adapter);
-    const originalListObjects = adapter.listObjects.bind(adapter);
-    const originalPublishCommit = adapter.publishCommit.bind(adapter);
-    adapter.putObject = async (id, bytes) => {
+    const originalPutObject = publishAdapter.putObject.bind(publishAdapter);
+    const originalListObjects = sweepAdapter.listObjects.bind(sweepAdapter);
+    const originalPublishCommit = publishAdapter.publishCommit.bind(
+      publishAdapter,
+    );
+    publishAdapter.putObject = async (id, bytes) => {
       const receipt = await originalPutObject(id, bytes);
       if (!blockedUpload) {
         blockedUpload = true;
@@ -383,17 +388,17 @@ Deno.test('backup verification: publish is exclusive with concurrent sweeps', as
       }
       return receipt;
     };
-    adapter.listObjects = async () => {
+    sweepAdapter.listObjects = async () => {
       events.push('sweep');
       return await originalListObjects();
     };
-    adapter.publishCommit = async (pointId, record) => {
+    publishAdapter.publishCommit = async (pointId, record) => {
       await originalPublishCommit(pointId, record);
       events.push('commit');
     };
 
     const publishing = publishEncryptedPoint({
-      adapter,
+      adapter: publishAdapter,
       repositoryId: 'repository-test',
       role: 'home',
       pointId: 'point-exclusive',
@@ -407,7 +412,7 @@ Deno.test('backup verification: publish is exclusive with concurrent sweeps', as
       ],
     });
     await uploadStarted.promise;
-    const sweeping = sweepUnreachableObjects(adapter, writer.publicKeyB64);
+    const sweeping = sweepUnreachableObjects(sweepAdapter, writer.publicKeyB64);
     const sweepStartedBeforeCommit = events.includes('sweep');
     if (sweepStartedBeforeCommit) await sweeping;
     continueUpload.resolve();
@@ -425,7 +430,92 @@ Deno.test('backup verification: publish is exclusive with concurrent sweeps', as
       published.commit.payload.inventoryRootId,
     ];
     for (const objectId of newObjectIds) {
-      assert(await adapter.hasObject(objectId), `sweep deleted ${objectId}`);
+      assert(
+        await sweepAdapter.hasObject(objectId),
+        `sweep deleted ${objectId}`,
+      );
+    }
+
+    // Adapters that do not expose runExclusive still coordinate by repository id.
+    const rawUploadStarted = Promise.withResolvers<void>();
+    const rawContinueUpload = Promise.withResolvers<void>();
+    const rawEvents: string[] = [];
+    let rawBlocked = false;
+    const plain = new LocalBackupAdapter(join(workspace, 'plain-repo'));
+    const withoutRunExclusive = (
+      mode: 'publish' | 'sweep',
+    ): BackupDestinationAdapter => ({
+      id: plain.id,
+      testReadOnly: () => plain.testReadOnly(),
+      testWriter: () => plain.testWriter(),
+      putObject: async (id, bytes) => {
+        const receipt = await plain.putObject(id, bytes);
+        if (mode === 'publish' && !rawBlocked) {
+          rawBlocked = true;
+          rawUploadStarted.resolve();
+          await rawContinueUpload.promise;
+        }
+        return receipt;
+      },
+      getObject: (id) => plain.getObject(id),
+      hasObject: (id) => plain.hasObject(id),
+      listObjects: async () => {
+        if (mode === 'sweep') rawEvents.push('sweep');
+        return await plain.listObjects();
+      },
+      deleteObject: (id) => plain.deleteObject(id),
+      publishCommit: async (pointId, record) => {
+        await plain.publishCommit(pointId, record);
+        if (mode === 'publish') rawEvents.push('commit');
+      },
+      readCommit: (pointId) => plain.readCommit(pointId),
+      listCommits: () => plain.listCommits(),
+      publishRetirement: (recordId, record) =>
+        plain.publishRetirement(recordId, record),
+      listRetirements: () => plain.listRetirements(),
+      acquireHold: (hold) => plain.acquireHold(hold),
+      releaseHold: (holdId) => plain.releaseHold(holdId),
+      listHolds: () => plain.listHolds(),
+    });
+    const plainPublisher = withoutRunExclusive('publish');
+    const plainSweeper = withoutRunExclusive('sweep');
+    const rawPublishing = publishEncryptedPoint({
+      adapter: plainPublisher,
+      repositoryId: 'repository-plain',
+      role: 'home',
+      pointId: 'point-plain',
+      sequence: 1,
+      cutAt: '2026-12-28T12:05:00.000Z',
+      recipient: kit.recipient,
+      writerKeyId: writer.keyId,
+      writerPrivateKeyPkcs8B64: writer.privateKeyPkcs8B64,
+      items: [
+        { path: 'two', scope: 'scope-two', plaintext: testBytes(513) },
+      ],
+    });
+    await rawUploadStarted.promise;
+    const rawSweeping = sweepUnreachableObjects(
+      plainSweeper,
+      writer.publicKeyB64,
+    );
+    const rawSweepBeforeCommit = rawEvents.includes('sweep');
+    if (rawSweepBeforeCommit) await rawSweeping;
+    rawContinueUpload.resolve();
+    const [rawPublished, rawSwept] = await Promise.all([
+      rawPublishing,
+      rawSweeping,
+    ]);
+    assertFalse(rawSweepBeforeCommit);
+    assertEquals(rawEvents, ['commit', 'sweep']);
+    assertEquals(rawSwept.deletedObjectIds, []);
+    for (
+      const objectId of [
+        ...rawPublished.commit.payload.referencedObjectIds,
+        rawPublished.commit.payload.manifestObjectId,
+        rawPublished.commit.payload.inventoryRootId,
+      ]
+    ) {
+      assert(await plain.hasObject(objectId), `sweep deleted ${objectId}`);
     }
   });
 });

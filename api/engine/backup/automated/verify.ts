@@ -16,6 +16,7 @@ import {
 import {
   type BackupDestinationAdapter,
   type ObjectReceipt,
+  runExclusiveRepository,
 } from '#engine/backup/automated/repository.ts';
 import { canonicalJson } from '#engine/canonical.ts';
 
@@ -316,37 +317,13 @@ function manifestMatchesCommit(
     manifest.recipient === payload.recipient;
 }
 
-const publishCoordinators = new WeakMap<
-  BackupDestinationAdapter,
-  Promise<void>
->();
-
-async function runExclusivePublish<T>(
-  adapter: BackupDestinationAdapter,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const previous = publishCoordinators.get(adapter) ?? Promise.resolve();
-  const result = previous.then(async () => {
-    return adapter.runExclusive ? await adapter.runExclusive(fn) : await fn();
-  });
-  const tail = result.then(() => undefined, () => undefined);
-  publishCoordinators.set(adapter, tail);
-  try {
-    return await result;
-  } finally {
-    if (publishCoordinators.get(adapter) === tail) {
-      publishCoordinators.delete(adapter);
-    }
-  }
-}
-
 export async function publishEncryptedPoint(input: PublishInput): Promise<{
   commit: SignedCommitRecord;
   manifest: EncryptedBackupManifest;
   uploadedObjects: number;
   reusedObjects: number;
 }> {
-  return await runExclusivePublish(input.adapter, async () => {
+  return await runExclusiveRepository(input.adapter, async () => {
     const fingerprint = await recipientFingerprint(input.recipient);
     const ciphertexts = new Map<string, InventoryEntry>();
     const objects: ManifestObjectRef[] = [];
