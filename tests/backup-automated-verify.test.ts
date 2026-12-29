@@ -11,7 +11,6 @@ import {
   signCommitRecord,
 } from '#engine/backup/automated/kit.ts';
 import {
-  type BackupDestinationAdapter,
   LocalBackupAdapter,
   sweepUnreachableObjects,
 } from '#engine/backup/automated/repository.ts';
@@ -365,33 +364,18 @@ Deno.test('backup verification: a wrong recovery kit cannot pass a drill', async
 
 Deno.test('backup verification: publish is exclusive with concurrent sweeps', async () => {
   await withTempRoot(async (workspace) => {
-    const local = new LocalBackupAdapter(join(workspace, 'repository'));
+    const adapter = new LocalBackupAdapter(join(workspace, 'repository'));
     const { writer, kit } = await makeWriterAndKit();
     const uploadStarted = Promise.withResolvers<void>();
     const continueUpload = Promise.withResolvers<void>();
     const events: string[] = [];
-    const exclusiveWaiters: (() => void)[] = [];
     let blockedUpload = false;
-    let exclusive = false;
 
-    const runExclusive = async <T>(fn: () => Promise<T>): Promise<T> => {
-      if (exclusive) {
-        await new Promise<void>((resolve) => exclusiveWaiters.push(resolve));
-      }
-      exclusive = true;
-      try {
-        return await fn();
-      } finally {
-        const next = exclusiveWaiters.shift();
-        if (next) next();
-        else exclusive = false;
-      }
-    };
-    const putObject: BackupDestinationAdapter['putObject'] = async (
-      id,
-      bytes,
-    ) => {
-      const receipt = await local.putObject(id, bytes);
+    const originalPutObject = adapter.putObject.bind(adapter);
+    const originalListObjects = adapter.listObjects.bind(adapter);
+    const originalPublishCommit = adapter.publishCommit.bind(adapter);
+    adapter.putObject = async (id, bytes) => {
+      const receipt = await originalPutObject(id, bytes);
       if (!blockedUpload) {
         blockedUpload = true;
         uploadStarted.resolve();
@@ -399,28 +383,13 @@ Deno.test('backup verification: publish is exclusive with concurrent sweeps', as
       }
       return receipt;
     };
-    const listObjects: BackupDestinationAdapter['listObjects'] = async () => {
+    adapter.listObjects = async () => {
       events.push('sweep');
-      return await local.listObjects();
+      return await originalListObjects();
     };
-    const publishCommit: BackupDestinationAdapter['publishCommit'] = async (
-      pointId,
-      record,
-    ) => {
-      await local.publishCommit(pointId, record);
+    adapter.publishCommit = async (pointId, record) => {
+      await originalPublishCommit(pointId, record);
       events.push('commit');
-    };
-    const adapter = new Proxy(local, {
-      get(target, property) {
-        if (property === 'runExclusive') return runExclusive;
-        if (property === 'putObject') return putObject;
-        if (property === 'listObjects') return listObjects;
-        if (property === 'publishCommit') return publishCommit;
-        const value = Reflect.get(target, property, target);
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
-    }) as unknown as BackupDestinationAdapter & {
-      runExclusive: typeof runExclusive;
     };
 
     const publishing = publishEncryptedPoint({
@@ -438,9 +407,7 @@ Deno.test('backup verification: publish is exclusive with concurrent sweeps', as
       ],
     });
     await uploadStarted.promise;
-    const sweeping = adapter.runExclusive(() =>
-      sweepUnreachableObjects(adapter, writer.publicKeyB64)
-    );
+    const sweeping = sweepUnreachableObjects(adapter, writer.publicKeyB64);
     const sweepStartedBeforeCommit = events.includes('sweep');
     if (sweepStartedBeforeCommit) await sweeping;
     continueUpload.resolve();

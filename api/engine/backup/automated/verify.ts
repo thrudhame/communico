@@ -327,12 +327,7 @@ async function runExclusivePublish<T>(
 ): Promise<T> {
   const previous = publishCoordinators.get(adapter) ?? Promise.resolve();
   const result = previous.then(async () => {
-    const exclusive = (adapter as BackupDestinationAdapter & {
-      runExclusive?: <T>(fn: () => Promise<T>) => Promise<T>;
-    }).runExclusive;
-    return typeof exclusive === 'function'
-      ? await exclusive.call(adapter, fn) as T
-      : await fn();
+    return adapter.runExclusive ? await adapter.runExclusive(fn) : await fn();
   });
   const tail = result.then(() => undefined, () => undefined);
   publishCoordinators.set(adapter, tail);
