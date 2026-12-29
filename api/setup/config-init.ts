@@ -63,7 +63,17 @@ export function publishInitialConfig(
         'Setup configuration already exists',
       );
     }
-  } finally {
+  } catch (error) {
+    try {
+      Deno.removeSync(staged);
+    } catch {
+      // Preserve the original failure when best-effort staging cleanup fails.
+    }
+    throw error;
+  }
+  try {
     Deno.removeSync(staged);
+  } catch {
+    // targetPath is already published; never fail or trigger rollback on cleanup.
   }
 }

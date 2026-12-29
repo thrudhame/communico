@@ -554,7 +554,7 @@ function updateDestinationInput(body: Body): UpdateDestinationInput {
   };
 }
 
-function destinationTarget(value: unknown): DestinationTarget {
+export function destinationTarget(value: unknown): DestinationTarget {
   const target = object(value, 'target');
   const kind = requiredText(target.kind, 'target.kind');
   if (kind === 'local' || kind === 'smb' || kind === 'nfs') {

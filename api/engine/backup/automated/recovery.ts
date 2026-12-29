@@ -93,6 +93,7 @@ export type ReplacementRestoreOptions = RecoveryReadOptions & {
 type VerifiedRecoveryPoint = {
   commitWriterPublicKeyB64: string;
   manifest: EncryptedBackupManifest;
+  items: LogicalRecoveryItem[];
   preview: BackupRecoveryPreview;
 };
 
@@ -263,16 +264,92 @@ function assertManagedHttpsKeyExcluded(ref: ManifestObjectRef): void {
   }
 }
 
-function validateManifestItems(manifest: EncryptedBackupManifest): void {
+export type ChunkedRecoveryPath = {
+  basePath: string;
+  chunkIndex: number | null;
+};
+
+export function parseChunkedPath(path: string): ChunkedRecoveryPath {
+  if (!path.includes('#chunk=')) return { basePath: path, chunkIndex: null };
+  const match = /^(.*)#chunk=([^/]*)$/.exec(path);
+  if (
+    match === null || match[1].includes('#chunk=') ||
+    !/^(0|[1-9][0-9]*)$/.test(match[2])
+  ) {
+    throw new Error('backup item has a malformed chunk suffix');
+  }
+  const chunkIndex = Number(match[2]);
+  if (!Number.isSafeInteger(chunkIndex)) {
+    throw new Error('backup item chunk index is too large');
+  }
+  return { basePath: match[1], chunkIndex };
+}
+
+type LogicalRecoveryItem = {
+  baseRef: ManifestObjectRef;
+  chunks: ManifestObjectRef[];
+};
+
+function validateManifestItems(
+  manifest: EncryptedBackupManifest,
+): LogicalRecoveryItem[] {
   const paths = new Set<string>();
+  const groups = new Map<string, {
+    baseRef: ManifestObjectRef;
+    unchunked: boolean;
+    chunks: { ref: ManifestObjectRef; index: number }[];
+    indices: Set<number>;
+  }>();
   for (const ref of manifest.objects) {
-    validateRecoveryPath(ref.path);
-    assertManagedHttpsKeyExcluded(ref);
     if (paths.has(ref.path)) {
       throw new Error('backup manifest contains a duplicate item path');
     }
     paths.add(ref.path);
+    const parsed = parseChunkedPath(ref.path);
+    validateRecoveryPath(parsed.basePath);
+    const baseRef = { ...ref, path: parsed.basePath };
+    if (
+      parsed.chunkIndex !== null &&
+      /(^|\/)managed-(https|tls)(\/|$)/i.test(parsed.basePath)
+    ) {
+      throw new Error('managed HTTPS items must not be chunked');
+    }
+    assertManagedHttpsKeyExcluded(baseRef);
+    const group = groups.get(parsed.basePath) ?? {
+      baseRef,
+      unchunked: false,
+      chunks: [],
+      indices: new Set<number>(),
+    };
+    groups.set(parsed.basePath, group);
+    if (parsed.chunkIndex === null) {
+      group.unchunked = true;
+      continue;
+    }
+    if (group.indices.has(parsed.chunkIndex)) {
+      throw new Error('backup manifest contains a duplicate chunk index');
+    }
+    group.indices.add(parsed.chunkIndex);
+    group.chunks.push({ ref, index: parsed.chunkIndex });
   }
+  return [...groups.values()].map((group) => {
+    if (group.unchunked && group.chunks.length > 0) {
+      throw new Error('backup manifest mixes chunked and unchunked items');
+    }
+    if (group.unchunked) {
+      return { baseRef: group.baseRef, chunks: [group.baseRef] };
+    }
+    group.chunks.sort((left, right) => left.index - right.index);
+    for (const [index, chunk] of group.chunks.entries()) {
+      if (chunk.index !== index) {
+        throw new Error('backup manifest chunk indices are not contiguous');
+      }
+    }
+    return {
+      baseRef: group.baseRef,
+      chunks: group.chunks.map((chunk) => chunk.ref),
+    };
+  });
 }
 
 function identifierFromScope(scope: string, kind: string): string | null {
@@ -280,7 +357,9 @@ function identifierFromScope(scope: string, kind: string): string | null {
   return match?.[1] ?? null;
 }
 
-function summarizeManifest(manifest: EncryptedBackupManifest): Pick<
+function summarizeManifest(
+  items: readonly LogicalRecoveryItem[],
+): Pick<
   BackupRecoveryPreview,
   | 'itemCount'
   | 'totalBytes'
@@ -297,8 +376,9 @@ function summarizeManifest(manifest: EncryptedBackupManifest): Pick<
   let totalBytes = 0;
   let includesManagedHttpsKeys = false;
 
-  for (const ref of manifest.objects) {
-    totalBytes += ref.plaintextBytes;
+  for (const item of items) {
+    const ref = item.baseRef;
+    for (const chunk of item.chunks) totalBytes += chunk.plaintextBytes;
     const segments = ref.path.split('/');
     const [root, id] = segments;
     if (/^rooms?$/i.test(root) && id !== undefined) {
@@ -340,7 +420,7 @@ function summarizeManifest(manifest: EncryptedBackupManifest): Pick<
   }
 
   return {
-    itemCount: manifest.objects.length,
+    itemCount: items.length,
     totalBytes,
     counts: {
       rooms: rooms.size,
@@ -468,18 +548,19 @@ async function readVerifiedRecoveryPoint(
         drill.failures.map((failure) => failure.reason).join('; '),
     );
   }
-  validateManifestItems(drill.manifest);
+  const items = validateManifestItems(drill.manifest);
   const now = (options.now ?? Date.now)();
   if (!Number.isFinite(now)) throw new Error('recovery clock is invalid');
   return {
     commitWriterPublicKeyB64: selected.writerPublicKeyB64,
     manifest: drill.manifest,
+    items,
     preview: {
       pointId: selected.pointId,
       role: drill.manifest.role,
       cutAt: drill.manifest.cutAt,
       lossWindowMs: Math.max(0, now - Date.parse(drill.manifest.cutAt)),
-      ...summarizeManifest(drill.manifest),
+      ...summarizeManifest(items),
     },
   };
 }
@@ -572,50 +653,68 @@ async function writeAll(file: Deno.FsFile, bytes: Uint8Array): Promise<void> {
 async function restoreItem(
   adapter: BackupDestinationAdapter,
   kit: RecoveryKit,
-  ref: ManifestObjectRef,
+  item: LogicalRecoveryItem,
   candidateRoot: string,
+  storePrefixed: boolean,
 ): Promise<number> {
-  const ciphertext = await adapter.getObject(ref.objectId);
-  if (ciphertext.length !== ref.ciphertextBytes) {
-    throw new Error('ciphertext byte length mismatch');
-  }
-  const ciphertextSha256 = createHash('sha256').update(ciphertext).digest(
-    'hex',
+  const mappedManagedHttps = managedHttpsRestorePath(
+    item.baseRef.path,
+    item.baseRef.scope,
+    storePrefixed,
   );
-  if (ciphertextSha256 !== ref.ciphertextSha256) {
-    throw new Error('ciphertext SHA-256 mismatch');
-  }
-
-  const plaintext = await decryptBackupStream(
-    oneChunkStream(ciphertext),
-    kit.identity,
-  );
-  const reader = plaintext.getReader();
-  const mappedManagedHttps = managedHttpsRestorePath(ref.path, ref.scope);
   const managedHttps = mappedManagedHttps !== null;
   const { path, file } = await prepareItemFile(
     candidateRoot,
-    mappedManagedHttps ?? ref.path,
+    mappedManagedHttps ?? item.baseRef.path,
   );
   if (managedHttps) await Deno.chmod(dirname(path), 0o700);
-  const hash = createHash('sha256');
-  let plaintextBytes = 0;
+  let restoredBytes = 0;
   let failure: unknown;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value === undefined) continue;
-      hash.update(value);
-      plaintextBytes += value.length;
-      await writeAll(file, value);
+    for (const ref of item.chunks) {
+      const ciphertext = await adapter.getObject(ref.objectId);
+      if (ciphertext.length !== ref.ciphertextBytes) {
+        throw new Error('ciphertext byte length mismatch');
+      }
+      const ciphertextSha256 = createHash('sha256').update(ciphertext).digest(
+        'hex',
+      );
+      if (ciphertextSha256 !== ref.ciphertextSha256) {
+        throw new Error('ciphertext SHA-256 mismatch');
+      }
+
+      const plaintext = await decryptBackupStream(
+        oneChunkStream(ciphertext),
+        kit.identity,
+      );
+      const reader = plaintext.getReader();
+      const hash = createHash('sha256');
+      let plaintextBytes = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value === undefined) continue;
+          hash.update(value);
+          plaintextBytes += value.length;
+          await writeAll(file, value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      if (plaintextBytes !== ref.plaintextBytes) {
+        throw new Error('plaintext byte length mismatch');
+      }
+      if (hash.digest('hex') !== ref.plaintextSha256) {
+        throw new Error('plaintext SHA-256 mismatch');
+      }
+      restoredBytes += plaintextBytes;
     }
     await file.sync();
   } catch (error) {
     failure = error;
   } finally {
     file.close();
-    reader.releaseLock();
   }
   if (failure !== undefined) throw failure;
 
@@ -626,14 +725,8 @@ async function restoreItem(
   ) {
     throw new Error('restored backup item is not a confined regular file');
   }
-  if (plaintextBytes !== ref.plaintextBytes) {
-    throw new Error('plaintext byte length mismatch');
-  }
-  if (hash.digest('hex') !== ref.plaintextSha256) {
-    throw new Error('plaintext SHA-256 mismatch');
-  }
   if (managedHttps) await Deno.chmod(path, 0o600);
-  return plaintextBytes;
+  return restoredBytes;
 }
 
 async function removeOwned(path: string): Promise<void> {
@@ -678,12 +771,16 @@ async function stageRecoveryItems(
   const candidateDir = await preparePrivateCandidate(options.candidateDir);
   try {
     let totalBytes = 0;
-    for (const ref of verified.manifest.objects) {
+    const hasStorePrefix = verified.manifest.objects.some((ref) =>
+      ref.path.startsWith('store/')
+    );
+    for (const item of verified.items) {
       totalBytes += await restoreItem(
         options.adapter,
         options.kit,
-        ref,
+        item,
         candidateDir,
+        hasStorePrefix,
       );
     }
     if (totalBytes !== verified.preview.totalBytes) {
