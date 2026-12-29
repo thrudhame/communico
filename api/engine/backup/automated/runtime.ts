@@ -974,14 +974,17 @@ export class AutomatedBackupRuntime {
     this.queues.set(destinationId, queue);
     try {
       await this.store.update((state) => {
+        this.requireAcceptingRuns();
+        throwIfRunRequestAborted(options.signal);
         this.requireDestination(state, destinationId).runtime.manualRequested =
           true;
       });
     } catch (error) {
-      this.queues.set(
-        destinationId,
-        queue.filter((candidate) => candidate !== request),
+      const remaining = (this.queues.get(destinationId) ?? []).filter(
+        (candidate) => candidate !== request,
       );
+      if (remaining.length === 0) this.queues.delete(destinationId);
+      else this.queues.set(destinationId, remaining);
       throw error;
     }
     await this.dispatch(destinationId);
@@ -1161,7 +1164,8 @@ export class AutomatedBackupRuntime {
       if (publicationFailure !== null) throw publicationFailure.error;
       job.reusedObjects = published.reusedObjects;
       this.updateJob(job);
-      throwIfAborted(active.controller.signal);
+      // Once publishCommit has succeeded on the destination, complete local
+      // index/catalog/verification bookkeeping even if the caller disconnected.
       await this.store.writeIndex(destinationId, index);
 
       job.phase = 'checking';

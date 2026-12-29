@@ -427,6 +427,13 @@ async function backupCall<T>(operation: () => Promise<T>): Promise<T> {
         'Complete recovery kit setup or rotation first',
       );
     }
+    if (/already active|rotateRecoveryKit/.test(message)) {
+      throw new AdminHttpError(
+        409,
+        'kit_already_active',
+        'Recovery kit is already active; use rotation to replace it',
+      );
+    }
     if (
       /unknown or expired recovery kit challenge|challenge response/.test(
         message,
