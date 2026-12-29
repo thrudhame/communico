@@ -104,6 +104,32 @@ Deno.test('backup repository: destination roots cannot overlap protected data', 
   assertDisjointBackupRoot('/srv/backups', ['/srv/store', '/srv/media']);
   assertDisjointBackupRoot('/srv/store-other', ['/srv/store']);
 
+  await withTempRoot(async (workspace) => {
+    const store = join(workspace, 'store');
+    const alias = join(workspace, 'store-alias');
+    await Deno.mkdir(store);
+    await Deno.symlink(store, alias);
+    assertThrows(
+      () => assertDisjointBackupRoot(alias, [store]),
+      Error,
+      'overlaps',
+    );
+    assertThrows(
+      () => assertDisjointBackupRoot(join(alias, 'backups'), [store]),
+      Error,
+      'overlaps',
+    );
+    assertThrows(
+      () =>
+        assertDisjointBackupRoot(
+          join(workspace, 'store', 'media', 'backups'),
+          [join(alias, 'media')],
+        ),
+      Error,
+      'overlaps',
+    );
+  });
+
   await withTempRoot(async (root) => {
     const stat = await Deno.stat(root);
     await verifyMountDevice(root, null);
@@ -136,6 +162,10 @@ Deno.test('backup repository: objects and commits are write-once with exact read
       size: bytes.length,
       sha256: expectedDigest,
     });
+    assertEquals(
+      [...Deno.readDirSync(root)].map((entry) => entry.name).sort(),
+      ['commits', 'holds', 'objects', 'probes', 'retirements', 'staging'],
+    );
     assertEquals(await adapter.getObject('object-a'), bytes);
     assert(await adapter.hasObject('object-a'));
     assertFalse(await adapter.hasObject('missing'));
@@ -149,6 +179,7 @@ Deno.test('backup repository: objects and commits are write-once with exact read
       Deno.errors.AlreadyExists,
     );
     assertEquals(await adapter.getObject('object-a'), bytes);
+    assertEquals([...Deno.readDirSync(join(root, 'staging'))], []);
     await assertRejects(
       () => adapter.putObject('../escape', bytes),
       Error,
@@ -164,6 +195,58 @@ Deno.test('backup repository: objects and commits are write-once with exact read
       Deno.errors.AlreadyExists,
     );
     assertEquals(await adapter.readCommit('point-a'), commit);
+    assertEquals([...Deno.readDirSync(join(root, 'staging'))], []);
+  });
+});
+
+Deno.test('backup repository: symlinks cannot escape the canonical root', async () => {
+  await withTempRoot(async (workspace) => {
+    const root = join(workspace, 'repository');
+    const objects = join(root, 'objects');
+    const savedObjects = join(workspace, 'saved-objects');
+    const external = join(workspace, 'external');
+    const externalObject = join(external, 'victim');
+    const externalBytes = testBytes(96);
+    const adapter = new LocalBackupAdapter(root);
+    await adapter.putObject('original', testBytes(64));
+    await Deno.mkdir(external);
+    await Deno.writeFile(externalObject, externalBytes);
+    await Deno.rename(objects, savedObjects);
+    await Deno.symlink(external, objects);
+
+    for (
+      const operation of [
+        () => adapter.putObject('victim', testBytes(100)),
+        () => adapter.listObjects(),
+        () => adapter.getObject('victim'),
+        () => adapter.deleteObject('victim'),
+      ]
+    ) {
+      await assertRejects(operation, Error, 'layout');
+    }
+    assertEquals(await Deno.readFile(externalObject), externalBytes);
+    assertEquals(
+      [...Deno.readDirSync(external)].map((entry) => entry.name),
+      ['victim'],
+    );
+
+    await Deno.remove(objects);
+    await Deno.rename(savedObjects, objects);
+    await Deno.symlink(externalObject, join(objects, 'alias'));
+    for (
+      const operation of [
+        () => adapter.putObject('alias', testBytes(100)),
+        () => adapter.getObject('alias'),
+        () => adapter.hasObject('alias'),
+        () => adapter.deleteObject('alias'),
+      ]
+    ) {
+      await assertRejects(operation, Error, 'target');
+    }
+    assertEquals(await Deno.readFile(externalObject), externalBytes);
+    await Deno.remove(join(objects, 'alias'));
+    assertEquals(await adapter.listObjects(), ['original']);
+    assertEquals([...Deno.readDirSync(join(root, 'staging'))], []);
   });
 });
 
@@ -203,6 +286,7 @@ Deno.test('backup repository: read-only and writer capabilities are separate', a
     assert(writerReport.ok, writerReport.detail);
     assert(Object.values(writerReport.checks).every(Boolean));
     assertEquals([...Deno.readDirSync(join(root, 'probes'))], []);
+    assertEquals([...Deno.readDirSync(join(root, 'staging'))], []);
     assertEquals(await adapter.getObject('object-a'), objectBefore);
     assertEquals(await adapter.listCommits(), ['point-a']);
 
@@ -216,6 +300,32 @@ Deno.test('backup repository: read-only and writer capabilities are separate', a
     assertFalse(failedWrite.ok);
     assertFalse(failedWrite.checks.mount_device);
     assertEquals([...Deno.readDirSync(join(root, 'probes'))], []);
+  });
+});
+
+Deno.test('backup repository: mount mismatches reject before deletion', async () => {
+  await withTempRoot(async (workspace) => {
+    const root = join(workspace, 'repository');
+    const adapter = new LocalBackupAdapter(root);
+    const writer = await generateWriterKeyPair();
+    await putObjects(adapter, ['object-a', 'object-b']);
+    const stat = await Deno.stat(root);
+    const wrongDev = stat.dev === null ? 1 : stat.dev + 1;
+    const wrongMount = new LocalBackupAdapter(root, wrongDev);
+
+    await assertRejects(
+      () => wrongMount.deleteObject('object-a'),
+      Error,
+      'expected mount device',
+    );
+    await assertRejects(
+      () => sweepUnreachableObjects(wrongMount, writer.publicKeyB64),
+      Error,
+      'expected mount device',
+    );
+    assertEquals(await adapter.listObjects(), ['object-a', 'object-b']);
+    assertEquals(await adapter.getObject('object-a'), testBytes(128));
+    assertEquals(await adapter.getObject('object-b'), testBytes(128));
   });
 });
 
@@ -352,5 +462,51 @@ Deno.test('backup repository: holds protect retired points and orphans are swept
     for (const objectId of liveObjects) {
       assert(await adapter.hasObject(objectId), objectId);
     }
+  });
+});
+
+Deno.test('backup repository: sweep excludes coordinated writes', async () => {
+  await withTempRoot(async (workspace) => {
+    const adapter = new LocalBackupAdapter(join(workspace, 'repository'));
+    const writer = await generateWriterKeyPair();
+    const objectIds = [
+      'point-a-manifest',
+      'point-a-inventory',
+      'object-a',
+    ];
+    await adapter.putObject('orphan', testBytes(64));
+    const writesPaused = Promise.withResolvers<void>();
+    const resumeWrites = Promise.withResolvers<void>();
+    const listObjects = adapter.listObjects.bind(adapter);
+    let sweepListings = 0;
+    adapter.listObjects = async () => {
+      sweepListings++;
+      return await listObjects();
+    };
+
+    const writing = adapter.runExclusive(async () => {
+      await putObjects(adapter, objectIds);
+      writesPaused.resolve();
+      await resumeWrites.promise;
+      await adapter.publishCommit(
+        'point-a',
+        await makeCommit(writer, 'point-a', ['object-a']),
+      );
+    });
+    await writesPaused.promise;
+    const sweeping = sweepUnreachableObjects(adapter, writer.publicKeyB64);
+    const listingsWhileWritePaused = sweepListings;
+    resumeWrites.resolve();
+    const [, swept] = await Promise.all([writing, sweeping]);
+
+    assertEquals(listingsWhileWritePaused, 0);
+    assertEquals(swept.skippedReason, undefined);
+    assertEquals(swept.deletedObjectIds, ['orphan']);
+    assertEquals(swept.keptObjectIds, [...objectIds].sort());
+    assertEquals(swept.protectedPointIds, ['point-a']);
+    for (const objectId of objectIds) {
+      assertEquals(await adapter.getObject(objectId), testBytes(128));
+    }
+    assertFalse(await adapter.hasObject('orphan'));
   });
 });
