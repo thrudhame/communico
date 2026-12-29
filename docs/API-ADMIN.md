@@ -142,7 +142,9 @@ publishes it.
 
 Kit challenge/rotation and practice restore drills additionally require HTTPS
 or loopback HTTP. Other backup requests reject private recovery identities.
-`includeManagedHttpsKeys` defaults to false and applies to new recovery points.
+`includeManagedHttpsKeys` defaults to false and is read when each backup run
+starts, so changes apply only to runs that start after the change (not runs
+already in progress).
 For a run, `kind` is `manual` or `maintenance` and defaults to `manual`.
 Notification channels have kind `admin`, `matrix`, `webhook`, or `ntfy`.
 `staleAfterMs` defaults to `86400000` (24 hours). Matrix channels require a
@@ -157,7 +159,10 @@ WebDAV targets use `{ kind, config }`. S3 configuration uses `endpoint`,
 `hostKeySha256`, `rootPath`, and optional `id`, `port`, `password`,
 `privateKey`, `passphrase`, `connectTimeoutMs`, `operationTimeoutMs`. WebDAV
 uses `baseUrl` and optional `id`, `username`, `password`, `bearerToken`.
-Responses redact destination credentials and notification bearer tokens.
+Responses omit secret fields (such as S3 `secretAccessKey` / `sessionToken`,
+SFTP `password` / `privateKey` / `passphrase`, WebDAV `password` /
+`bearerToken`, and notification bearer tokens), while retaining non-secret
+identifiers such as S3 `accessKeyId` and SFTP/WebDAV `username`.
 
 `schedule` is `{ rule, timeZone, enabled }`. Its rule is
 `{ kind: "interval", intervalMinutes }`,

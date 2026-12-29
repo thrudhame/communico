@@ -50,8 +50,9 @@ require HTTPS or loopback HTTP. The browser generates the private identity
 locally, downloads `communico-recovery-kit.txt`, and asks you to reopen that
 file to decrypt a challenge. Only the public recipient and decrypted challenge
 response reach the server. Store the kit offline and separate from the server
-and its repositories. **Replace recovery kit** starts a new epoch; keep the old
-kit until a new-epoch backup passes a storage check. The summary shows the
+and its repositories. **Replace recovery kit** starts a new epoch; keep each
+previous kit for as long as you need to inspect or restore retained or pinned
+points from that epoch. The summary shows the
 active status, epoch, and recipient fingerprint, plus a printable non-secret
 checklist.
 

@@ -7,8 +7,10 @@ browser generates the private identity locally and uploads only its public
 recipient. Save `communico-recovery-kit.txt` offline, private, and separate
 from the server and every backup repository. This is the server recovery key;
 it does not replace each user's own encrypted chat history recovery key.
-Replacing a kit starts a new recovery epoch. Keep the previous kit until a
-backup from the new epoch passes a storage check.
+Replacing a kit starts a new recovery epoch. A storage check on a new-epoch
+point does not make old-epoch points decryptable with the new kit. Keep each
+previous recovery kit as long as you want to inspect or restore retained or
+pinned points from that epoch.
 
 Add local paths, mounted SMB or NFS shares, S3-compatible storage, SFTP, or
 WebDAV destinations. SMB and NFS shares must already be mounted. Each
@@ -41,9 +43,11 @@ console recovery bootstrap code printed as `setup: recovery bootstrap code:`,
 choose the backup destination, and load the recovery kit. Inspection is
 read-only. Then select a recovery point and the replacement settings.
 
-Initial Setup restores Home backups only; use the CLI for Facade recovery. It
-does not create a new administrator or password. You can grant Admin access to
-existing active local Matrix accounts from the restored server. If the point
+Initial Setup restores Home backups only and inspects using only the loaded
+recovery kit's writer key. If a repository spans multiple recovery epochs after
+a key rotation, use `communico backup-recover` with `--retired-keys` instead.
+Initial Setup does not create a new administrator or password. You can grant
+Admin access to existing active local Matrix accounts from the restored server. If the point
 contains managed HTTPS private keys, restoring them requires explicit opt-in.
 Before applying the restore, stop and fence the old server, its backup jobs,
 and its public routes so two writers never share one Matrix identity.
@@ -66,11 +70,21 @@ communico backup-recover practice --destination /srv/backups/communico \
   --kit /srv/secrets/communico-recovery-kit.txt \
   --candidate /srv/recovery/practice
 
-# Replacement restore; both confirmations are required.
+# Replacement restore into a separate recovery target; both confirmations are
+# required. Add --retired-keys when the repository spans multiple epochs.
 communico backup-recover restore --destination /srv/backups/communico \
   --kit /srv/secrets/communico-recovery-kit.txt \
-  --target /srv/communico/store --replace --fenced
+  --target /srv/recovery/restored --replace --fenced \
+  --retired-keys /srv/secrets/retired-writer-keys.json
 ```
+
+Do not point `--target` directly at a live `store.dir` such as
+`/srv/communico/store`: restored LML2 and store-prefixed points place the
+recovered databases under `<target>/store/` (and managed HTTPS files under
+`<target>/store/managed-tls/` when opted in). After verifying the restored tree
+and its JSON report under `<target>/recovery-reports/`, install
+`<target>/store` as the server's configured `store.dir` while the old server is
+stopped and fenced.
 
 All three actions accept `--retired-keys <json>` for retired public writer keys
 or recovery epoch objects. Replacement also accepts `--state-dir <dir>` and

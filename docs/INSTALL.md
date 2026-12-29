@@ -23,8 +23,10 @@ setup in your browser. For a Home server, keep that address for the Admin UI.
 For a local trial, follow the [quick start](../README.md#install-communico).
 It uses `127.0.0.1:8000` so you can run as a regular user. To choose another
 free port, change `COMMUNICO_SETUP_PORT`. The wizard defaults the **Port** next
-to **Admin UI bind** to the live setup port. Change it in **Essential settings**
-only if the Admin UI should use a different port.
+to **Admin UI bind** to the live setup port (unless `COMMUNICO_ADMIN_HTTP_PORT`
+is set in the environment, in which case that override takes precedence). Change
+the port in **Essential settings** (or update `COMMUNICO_ADMIN_HTTP_PORT`) only
+if the Admin UI should use a different port.
 
 Look for `setup: open` in the terminal on first launch. After setup or a
 restart, look for `admin-http: listening on` to find the Admin UI address.
