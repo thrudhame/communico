@@ -4,6 +4,7 @@ import {
   assertFalse,
   assertRejects,
   assertStringIncludes,
+  assertThrows,
 } from '@std/assert';
 import {
   generateWriterKeyPair,
@@ -609,10 +610,57 @@ Deno.test('WebDAV PROPFIND parser ignores nested lock token and extension hrefs'
       '</D:activelock></D:lockdiscovery>' +
       '<X:response xmlns:X="urn:example">' +
       '<X:href>urn:uuid:extension-token</X:href></X:response>' +
-      '</D:prop></D:propstat>' +
+      '</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>' +
+      '<D:propstat><D:prop><D:displayname/></D:prop>' +
+      '<D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>' +
       '</D:response></D:multistatus>',
   );
   assertEquals(hrefs, ['/dav/team%231/backup/']);
+});
+
+Deno.test('S3 and WebDAV XML parsers fail closed on non-listing roots and error statuses', () => {
+  assertThrows(
+    () => parseS3ListXml('<error/>'),
+    Error,
+    'invalid S3 listing root element',
+  );
+  assertThrows(
+    () => parseS3ListXml('<ListBucketResult/>'),
+    Error,
+    'invalid S3 listing truncation flag',
+  );
+  assertThrows(
+    () => parseWebDavPropfindXml('<error/>'),
+    Error,
+    'invalid WebDAV multistatus root element',
+  );
+  assertThrows(
+    () => parseWebDavPropfindXml('<X:multistatus xmlns:X="urn:example"/>'),
+    Error,
+    'invalid WebDAV multistatus root element',
+  );
+  assertThrows(
+    () =>
+      parseWebDavPropfindXml(
+        '<D:multistatus xmlns:D="DAV:"><D:response>' +
+          '<D:href>/dav/backup/commits/</D:href>' +
+          '<D:status>HTTP/1.1 403 Forbidden</D:status>' +
+          '</D:response></D:multistatus>',
+      ),
+    Error,
+    '403 Forbidden',
+  );
+  assertThrows(
+    () =>
+      parseWebDavPropfindXml(
+        '<D:multistatus xmlns:D="DAV:"><D:response>' +
+          '<D:href>/dav/backup/commits/</D:href>' +
+          '<D:propstat><D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat>' +
+          '</D:response></D:multistatus>',
+      ),
+    Error,
+    '403 Forbidden',
+  );
 });
 
 Deno.test('WebDAV listing preserves encoded base path delimiters', async () => {

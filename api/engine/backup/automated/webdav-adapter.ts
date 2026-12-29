@@ -98,43 +98,105 @@ function decodedPathSegments(url: URL): string[] {
   return url.pathname.split('/').map((segment) => decodeURIComponent(segment));
 }
 
+function isHttp2xxStatus(status: string): boolean {
+  return /^HTTP\/\d+\.\d+\s+2\d\d(?:\s|$)/i.test(status.trim());
+}
+
+function isHttp404Status(status: string): boolean {
+  return /^HTTP\/\d+\.\d+\s+404(?:\s|$)/i.test(status.trim());
+}
+
 export function parseWebDavPropfindXml(xml: string): string[] {
   const hrefs: string[] = [];
   const stack: { uri: string; local: string }[] = [];
-  let href: string | null = null;
+  let root: { uri: string; local: string } | null = null;
+  let capture: {
+    kind: 'href' | 'response-status' | 'propstat-status';
+    depth: number;
+    text: string;
+  } | null = null;
+  let responseStatus: string | null = null;
+  let propstatStatuses: string[] = [];
+  let statusError: string | null = null;
   const parser = new SaxesParser({ xmlns: true });
   parser.on('error', () => {
     throw new Error('malformed WebDAV multistatus');
   });
   parser.on('opentag', (node) => {
-    const isDavResponseHref = stack.length === 2 &&
-      stack[0].uri === 'DAV:' && stack[0].local === 'multistatus' &&
-      stack[1].uri === 'DAV:' && stack[1].local === 'response' &&
-      node.uri === 'DAV:' && node.local === 'href';
+    if (stack.length === 0) root = { uri: node.uri, local: node.local };
+    const inMultistatus = stack.length >= 1 && stack[0].uri === 'DAV:' &&
+      stack[0].local === 'multistatus';
+    const inResponse = inMultistatus && stack.length >= 2 &&
+      stack[1].uri === 'DAV:' && stack[1].local === 'response';
+    if (
+      inMultistatus && stack.length === 1 && node.uri === 'DAV:' &&
+      node.local === 'response'
+    ) {
+      responseStatus = null;
+      propstatStatuses = [];
+    }
     stack.push({ uri: node.uri, local: node.local });
-    if (isDavResponseHref) href = '';
+    if (inResponse && stack.length === 3 && node.uri === 'DAV:') {
+      if (node.local === 'href') {
+        capture = { kind: 'href', depth: stack.length, text: '' };
+      } else if (node.local === 'status') {
+        capture = { kind: 'response-status', depth: stack.length, text: '' };
+      }
+    } else if (
+      inResponse && stack.length === 4 && stack[2].uri === 'DAV:' &&
+      stack[2].local === 'propstat' && node.uri === 'DAV:' &&
+      node.local === 'status'
+    ) {
+      capture = { kind: 'propstat-status', depth: stack.length, text: '' };
+    }
   });
   const text = (value: string) => {
-    if (href !== null) href += value;
+    if (capture !== null) capture.text += value;
   };
   parser.on('text', text);
   parser.on('cdata', text);
   parser.on('closetag', () => {
+    const depth = stack.length;
     const closed = stack.pop();
-    if (
-      href === null || closed === undefined || closed.uri !== 'DAV:' ||
-      closed.local !== 'href'
-    ) {
-      return;
+    if (capture !== null && capture.depth === depth) {
+      const value = capture.text.trim();
+      if (capture.kind === 'href') hrefs.push(value);
+      else if (capture.kind === 'response-status') responseStatus = value;
+      else if (capture.kind === 'propstat-status') propstatStatuses.push(value);
+      capture = null;
     }
-    hrefs.push(href.trim());
-    href = null;
+    if (
+      depth === 2 && closed !== undefined && closed.uri === 'DAV:' &&
+      closed.local === 'response' && root?.uri === 'DAV:' &&
+      root.local === 'multistatus' && statusError === null
+    ) {
+      if (responseStatus !== null && !isHttp2xxStatus(responseStatus)) {
+        statusError = 'WebDAV multistatus response failed: ' + responseStatus;
+      } else if (propstatStatuses.length > 0) {
+        const failed = propstatStatuses.find((status) =>
+          !isHttp2xxStatus(status) && !isHttp404Status(status)
+        );
+        if (failed !== undefined) {
+          statusError = 'WebDAV multistatus propstat failed: ' + failed;
+        } else if (!propstatStatuses.some(isHttp2xxStatus)) {
+          statusError = 'WebDAV multistatus response has no successful status';
+        }
+      }
+    }
   });
   try {
     parser.write(xml).close();
   } catch {
     throw new Error('invalid WebDAV multistatus XML');
   }
+  if (
+    root === null ||
+    (root as { uri: string; local: string }).uri !== 'DAV:' ||
+    (root as { uri: string; local: string }).local !== 'multistatus'
+  ) {
+    throw new Error('invalid WebDAV multistatus root element');
+  }
+  if (statusError !== null) throw new Error(statusError);
   return hrefs;
 }
 
