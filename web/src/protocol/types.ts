@@ -8,6 +8,7 @@ export type AdminFeature =
   | 'reports'
   | 'federation'
   | 'facade'
+  | 'backups'
   | 'config'
   | 'warnings'
   | 'users'
@@ -57,6 +58,7 @@ export const eventTopics = [
   'rooms',
   'reports',
   'facade',
+  'backups',
   'config',
   'users',
   'storage',
@@ -425,6 +427,358 @@ export type LogPage = {
   droppedBefore: number | null;
 };
 
+export type BackupRole = 'home' | 'facade';
+export type BackupKitChecklist = {
+  format: 1;
+  installationId: string;
+  role: BackupRole;
+  recipient: string;
+  recipientFingerprint: string;
+  writerKeyId: string;
+  writerPublicKeyB64: string;
+  createdAt: string;
+};
+export type BackupEncryptedChallenge = {
+  nonce: string;
+  ciphertextB64: string;
+  recipient: string;
+};
+export type BackupKitChallenge = {
+  challengeId: string;
+  encryptedChallenge: BackupEncryptedChallenge;
+  checklist: BackupKitChecklist;
+};
+export type BackupRecoveryKit = BackupKitChecklist & { identity: string };
+export type BackupRetiredRecoveryEpoch = {
+  epoch: number;
+  recipient: string;
+  recipientFingerprint: string;
+  writerKeyId: string;
+  writerPublicKeyB64: string;
+  retiredAt: string;
+};
+export type BackupKitAnchor = {
+  installationId: string;
+  role: BackupRole;
+  recipient: string;
+  recipientFingerprint: string;
+  writerKeyId: string;
+  writerPublicKeyB64: string;
+  epoch: number;
+  createdAt: string;
+  challengeVerifiedAt: string | null;
+  status:
+    | 'unconfigured'
+    | 'pending_challenge'
+    | 'active'
+    | 'not_protected_after_restore';
+  retiredEpochs: BackupRetiredRecoveryEpoch[];
+};
+
+export type BackupScheduleRule =
+  | { kind: 'interval'; intervalMinutes: number }
+  | { kind: 'daily'; hour: number; minute: number }
+  | {
+    kind: 'weekly';
+    weekday: 0 | 1 | 2 | 3 | 4 | 5 | 6;
+    hour: number;
+    minute: number;
+  };
+export type BackupDestinationSchedule = {
+  rule: BackupScheduleRule;
+  timeZone: string;
+  enabled: boolean;
+};
+export type BackupRetentionPolicy = {
+  recent: number;
+  hourly: number;
+  daily: number;
+  weekly: number;
+  monthly: number;
+  timeZone: string;
+  budgetBytes?: number | null;
+};
+export type BackupLocalTarget = {
+  kind: 'local' | 'smb' | 'nfs';
+  root: string;
+  expectedDev: number | null;
+  mountLabel?: string;
+  sameMachineWarning: boolean;
+};
+export type BackupS3Config = {
+  id?: string;
+  endpoint: string;
+  bucket: string;
+  region: string;
+  prefix?: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+  pathStyle?: boolean;
+};
+export type BackupWebDavConfig = {
+  id?: string;
+  baseUrl: string;
+  username?: string;
+  password?: string;
+  bearerToken?: string;
+};
+export type BackupSftpConfig = {
+  id?: string;
+  host: string;
+  port?: number;
+  username: string;
+  password?: string;
+  privateKey?: string;
+  passphrase?: string;
+  hostKeySha256: string;
+  rootPath: string;
+  connectTimeoutMs?: number;
+  operationTimeoutMs?: number;
+};
+export type BackupDestinationTarget =
+  | BackupLocalTarget
+  | { kind: 's3'; config: BackupS3Config }
+  | { kind: 'webdav'; config: BackupWebDavConfig }
+  | { kind: 'sftp'; config: BackupSftpConfig };
+export type RedactedBackupDestinationTarget =
+  | BackupLocalTarget
+  | {
+    kind: 's3';
+    config: Omit<BackupS3Config, 'secretAccessKey' | 'sessionToken'>;
+  }
+  | {
+    kind: 'webdav';
+    config: Omit<BackupWebDavConfig, 'password' | 'bearerToken'>;
+  }
+  | {
+    kind: 'sftp';
+    config: Omit<
+      BackupSftpConfig,
+      'password' | 'privateKey' | 'passphrase'
+    >;
+  };
+export type BackupPublicationReceipt = {
+  pointId: string;
+  sequence: number;
+  cutAt: string;
+  publishedAt: string;
+  manifestObjectId: string;
+  inventoryRootId: string;
+  bytesSent: number;
+  uploadedObjects: number;
+  reusedObjects: number;
+};
+export type BackupDestinationRuntime = {
+  nextDueAt: string | null;
+  consecutiveFailures: number;
+  backoffUntil: string | null;
+  lastAttemptAt: string | null;
+  lastProtectedCutAt: string | null;
+  lastProtectedPointId: string | null;
+  lastScrubAt: string | null;
+  lastScrubOk: boolean | null;
+  lastDrillAt: string | null;
+  lastDrillOk: boolean | null;
+  lastError: string | null;
+  lastErrorRetryable: boolean | null;
+  lastRemedy: string | null;
+  lastReceipt: BackupPublicationReceipt | null;
+  sequence: number;
+  manualRequested: boolean;
+  space: {
+    uniqueBytes: number;
+    sharedBytes: number;
+    totalBytes: number;
+    reclaimableBytes: number;
+    budgetBytes: number | null;
+  };
+};
+export type BackupDestination = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  paused: boolean;
+  createdAt: string;
+  target: RedactedBackupDestinationTarget;
+  schedule: BackupDestinationSchedule;
+  retention: BackupRetentionPolicy;
+  runtime: BackupDestinationRuntime;
+  lastProtectedCutAge: string | null;
+  warning: 'Only on this machine' | null;
+};
+export type BackupCatalogPoint = {
+  pointId: string;
+  destinationId: string;
+  sequence: number;
+  cutAt: string;
+  publishedAt: string;
+  epoch: number;
+  kind: 'automatic' | 'manual' | 'maintenance';
+  label?: string;
+  maintenanceLinkId?: string;
+  counts: { rooms: number; accounts: number; media: number };
+  configCategories: string[];
+  uniqueBytes: number;
+  sharedBytes: number;
+  totalBytes: number;
+  pinned: boolean;
+  storageCheckedAt: string | null;
+  restoreTestedAt: string | null;
+};
+export type BackupJobPhase =
+  | 'preparing'
+  | 'reading_changes'
+  | 'sending'
+  | 'checking'
+  | 'published'
+  | 'interrupted'
+  | 'failed';
+export type BackupJobStatus = {
+  destinationId: string;
+  runId: string;
+  trigger: 'automatic' | 'manual' | 'maintenance';
+  phase: BackupJobPhase;
+  cutAt: string | null;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+  bytesSent: number;
+  uploadedObjects: number;
+  reusedObjects: number;
+  retries: number;
+  lastError: string | null;
+};
+export type BackupNotificationChannel =
+  | { id: string; kind: 'admin' }
+  | { id: string; kind: 'matrix'; roomId: string }
+  | { id: string; kind: 'webhook'; url: string; bearerToken?: string }
+  | {
+    id: string;
+    kind: 'ntfy';
+    url: string;
+    topic?: string;
+    bearerToken?: string;
+  };
+export type RedactedBackupNotificationChannel =
+  | Extract<BackupNotificationChannel, { kind: 'admin' | 'matrix' }>
+  | Omit<Extract<BackupNotificationChannel, { kind: 'webhook' }>, 'bearerToken'>
+  | Omit<Extract<BackupNotificationChannel, { kind: 'ntfy' }>, 'bearerToken'>;
+export type BackupHeartbeat = { url: string; bearerToken?: string };
+export type BackupNotificationDelivery = {
+  channelId: string;
+  kind: BackupNotificationChannel['kind'];
+  ok: boolean;
+  status?: number;
+  error?: string;
+  attemptedAt: string;
+};
+export type BackupNotificationsInput = {
+  channels?: BackupNotificationChannel[];
+  heartbeat?: BackupHeartbeat | null;
+  staleAfterMs?: number;
+};
+export type BackupStatus = {
+  format: 1;
+  anchor: BackupKitAnchor | null;
+  destinations: BackupDestination[];
+  catalog: BackupCatalogPoint[];
+  notifications: {
+    channels: RedactedBackupNotificationChannel[];
+    heartbeat: Omit<BackupHeartbeat, 'bearerToken'> | null;
+    staleAfterMs: number;
+  };
+  jobs: BackupJobStatus[];
+  recentNotificationDeliveries: BackupNotificationDelivery[];
+};
+export type BackupAddDestination = {
+  id?: string;
+  name: string;
+  target: BackupDestinationTarget;
+  schedule: BackupDestinationSchedule;
+  retention: BackupRetentionPolicy;
+  enabled?: boolean;
+};
+export type BackupUpdateDestination = Partial<
+  Pick<
+    BackupAddDestination,
+    'name' | 'enabled' | 'target' | 'schedule' | 'retention'
+  >
+>;
+export type BackupRunOptions = {
+  kind?: 'manual' | 'maintenance';
+  label?: string;
+  maintenanceLinkId?: string;
+};
+export type BackupCapabilityReport = {
+  mode: 'read_only' | 'writer';
+  ok: boolean;
+  checks: Record<string, boolean>;
+  detail?: string;
+};
+export type BackupScrubResult = {
+  pointId: string;
+  ok: boolean;
+  level: 'uploaded' | 'storage_checked';
+  checkedObjects: number;
+  checkedBytes: number;
+  failures: { objectId?: string; reason: string }[];
+};
+export type BackupManifestObject = {
+  path: string;
+  scope: string;
+  encoding: 'age-x25519';
+  objectId: string;
+  plaintextSha256: string;
+  plaintextBytes: number;
+  ciphertextSha256: string;
+  ciphertextBytes: number;
+};
+export type BackupEncryptedManifest = {
+  format: 1;
+  repositoryId: string;
+  role: BackupRole;
+  pointId: string;
+  sequence: number;
+  cutAt: string;
+  recipient: string;
+  objects: BackupManifestObject[];
+};
+export type BackupDrillResult = {
+  pointId: string;
+  ok: boolean;
+  level: 'uploaded' | 'restore_tested';
+  verifiedObjects: number;
+  verifiedPlaintextBytes: number;
+  manifest?: BackupEncryptedManifest;
+  failures: { objectId?: string; path?: string; reason: string }[];
+};
+export type BackupRetentionPreview = {
+  retiring: {
+    id: string;
+    action: 'expire' | 'thin_budget';
+    reclaimableUniqueBytes: number;
+  }[];
+  keepingCount: number;
+  budgetExceeded: boolean;
+  shortfallBytes: number;
+};
+export type BackupPointsResponse = {
+  points: BackupCatalogPoint[];
+  retentionPreview: BackupRetentionPreview;
+};
+export type BackupPointComparison = {
+  cutAtDeltaMs: number;
+  roomsDelta: number;
+  accountsDelta: number;
+  mediaDelta: number;
+  addedConfigCategories: string[];
+  removedConfigCategories: string[];
+  uniqueBytesDelta: number;
+  sharedBytesDelta: number;
+  totalBytesDelta: number;
+};
+
 type Route<Response, Input = Record<never, never>> = {
   response: Response;
   input: Input;
@@ -432,6 +786,11 @@ type Route<Response, Input = Record<never, never>> = {
 type Named = { params: { name: string } };
 type User = { params: { userId: string } };
 type Destination = { params: { destination: string } };
+type BackupDestinationById = { params: { id: string } };
+type BackupPointById = BackupDestinationById & {
+  params: { id: string; pointId: string };
+};
+type EmptyBody = { body: Record<never, never> };
 type Result<T> = { result: T };
 
 /** Paths are relative to /api/v1. /events has its own WebSocket transport. */
@@ -543,6 +902,94 @@ export type AdminRoutes = {
   'DELETE /users/:userId/devices/:deviceId': Route<
     void,
     { params: { userId: string; deviceId: string } }
+  >;
+  'GET /backups/status': Route<BackupStatus>;
+  'POST /backups/kit/challenge': Route<
+    BackupKitChallenge,
+    { body: { recipient: string } }
+  >;
+  'POST /backups/kit/rotate': Route<
+    BackupKitChallenge,
+    { body: { recipient: string } }
+  >;
+  'POST /backups/kit/confirm': Route<
+    Result<null>,
+    { body: { challengeId: string; response: string } }
+  >;
+  'GET /backups/kit/checklist': Route<{
+    checklist: BackupKitChecklist | null;
+  }>;
+  'POST /backups/destinations': Route<
+    { destination: BackupDestination },
+    { body: BackupAddDestination }
+  >;
+  'PATCH /backups/destinations/:id': Route<
+    { destination: BackupDestination },
+    BackupDestinationById & { body: BackupUpdateDestination }
+  >;
+  'DELETE /backups/destinations/:id': Route<
+    void,
+    BackupDestinationById & Partial<EmptyBody>
+  >;
+  'POST /backups/destinations/:id/test-readonly': Route<
+    { report: BackupCapabilityReport },
+    BackupDestinationById & EmptyBody
+  >;
+  'POST /backups/destinations/:id/test-writer': Route<
+    { report: BackupCapabilityReport },
+    BackupDestinationById & EmptyBody
+  >;
+  'POST /backups/destinations/:id/run': Route<
+    { job: BackupJobStatus },
+    BackupDestinationById & { body: BackupRunOptions }
+  >;
+  'POST /backups/destinations/:id/pause': Route<
+    Result<null>,
+    BackupDestinationById & EmptyBody
+  >;
+  'POST /backups/destinations/:id/resume': Route<
+    Result<null>,
+    BackupDestinationById & EmptyBody
+  >;
+  'POST /backups/destinations/:id/cancel': Route<
+    { cancelled: boolean },
+    BackupDestinationById & EmptyBody
+  >;
+  'POST /backups/destinations/:id/scrub': Route<
+    { scrub: BackupScrubResult },
+    BackupDestinationById & { body: { pointId?: string } }
+  >;
+  'POST /backups/destinations/:id/drill': Route<
+    { drill: BackupDrillResult },
+    BackupDestinationById & { body: { pointId: string; kit: string } }
+  >;
+  'POST /backups/destinations/:id/erase': Route<
+    Result<null>,
+    BackupDestinationById & { body: { confirmId: string } }
+  >;
+  'GET /backups/destinations/:id/points': Route<
+    BackupPointsResponse,
+    BackupDestinationById
+  >;
+  'POST /backups/destinations/:id/compare': Route<
+    { comparison: BackupPointComparison },
+    BackupDestinationById & { body: { olderId: string; newerId: string } }
+  >;
+  'POST /backups/destinations/:id/points/:pointId/pin': Route<
+    Result<null>,
+    BackupPointById & EmptyBody
+  >;
+  'POST /backups/destinations/:id/points/:pointId/unpin': Route<
+    Result<null>,
+    BackupPointById & EmptyBody
+  >;
+  'PUT /backups/notifications': Route<
+    Result<null>,
+    { body: BackupNotificationsInput }
+  >;
+  'POST /backups/notifications/test': Route<
+    { deliveries: BackupNotificationDelivery[] },
+    { body: { destinationId: string } }
   >;
   'GET /storage': Route<{ storage: Storage }>;
   'GET /logs': Route<LogPage, { query?: { after?: number; limit?: number } }>;

@@ -9,6 +9,7 @@ import { navigateAdmin, routeHref } from '../../platform/router.ts';
 import { OperationDialog } from '../components/OperationsControls.tsx';
 import { Button } from '../primitives/Button.tsx';
 import { Icon, type IconName } from '../primitives/Icon.tsx';
+import { BackupsScreen } from '../screens/BackupsScreen.tsx';
 import { FacadeScreen } from '../screens/FacadeScreen.tsx';
 import { FederationScreen } from '../screens/FederationScreen.tsx';
 import { LogsScreen } from '../screens/LogsScreen.tsx';
@@ -27,11 +28,17 @@ const pages: Record<AdminPage, { title: string; icon: IconName }> = {
   reports: { title: 'Reports', icon: 'document' },
   federation: { title: 'Federation', icon: 'globe' },
   facade: { title: 'Facade & TLS', icon: 'shield' },
+  backups: { title: 'Backups', icon: 'backup' },
   logs: { title: 'Logs', icon: 'document' },
   settings: { title: 'Settings', icon: 'settings' },
 };
 const work: readonly AdminPage[] = ['overview', 'users', 'rooms', 'reports'];
-const server: readonly AdminPage[] = ['federation', 'facade', 'logs'];
+const server: readonly AdminPage[] = [
+  'federation',
+  'facade',
+  'backups',
+  'logs',
+];
 
 function NavLink(props: { page: AdminPage; active: AdminPage }) {
   const item = () => pages[props.page];
@@ -90,6 +97,7 @@ type ShellActions = Pick<
   | 'confirmRevoke'
   | 'signOut'
   | 'settings'
+  | 'backups'
   | 'operations'
 >;
 
@@ -188,6 +196,12 @@ export function AppShell(props: {
               state={props.state.operations}
               actions={props.actions.operations.federation}
               onRetry={props.actions.operations.refresh}
+            />
+          </Match>
+          <Match when={props.state.route.page === 'backups'}>
+            <BackupsScreen
+              state={props.state.backups}
+              actions={props.actions.backups}
             />
           </Match>
           <Match when={props.state.route.page === 'facade'}>

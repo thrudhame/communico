@@ -5,6 +5,7 @@ export const adminPages = [
   'reports',
   'federation',
   'facade',
+  'backups',
   'logs',
   'settings',
 ] as const;

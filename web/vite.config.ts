@@ -3,6 +3,7 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
   base: './',
+  resolve: { alias: { '@age/age-encryption': 'age-encryption' } },
   plugins: [
     solid({ compiler: 'native', hot: false, solid: { delegateEvents: false } }),
   ],

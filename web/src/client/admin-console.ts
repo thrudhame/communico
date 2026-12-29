@@ -1,5 +1,10 @@
 import type { AdminApi } from './api.ts';
 import { type AuthState, createAuthStore } from './auth.ts';
+import {
+  type BackupsState,
+  createBackupsView,
+  initialBackupsState,
+} from './backups.ts';
 import { createEventStream, type OpenEventSocket } from './events.ts';
 import { createLogView, type LogsState } from './log-view.ts';
 import type { AdminRoute } from './navigation.ts';
@@ -79,6 +84,7 @@ export type ConsoleState = {
   overview: OverviewState;
   logs: LogsState;
   settings: SettingsState;
+  backups: BackupsState;
   operations: OperationsState;
   sessions: SessionsState | null;
   signInBusy: boolean;
@@ -111,6 +117,7 @@ export function createAdminConsole(
       following: false,
     },
     settings: { view: null, diff: [], textEdits: new Map() },
+    backups: initialBackupsState,
     operations: initialOperations,
     sessions: null,
     signInBusy: false,
@@ -137,6 +144,12 @@ export function createAdminConsole(
     (view) => update({ settings: view }),
     explain,
   );
+  const backups = createBackupsView(
+    api,
+    (view) => update({ backups: view }),
+    explain,
+    { origin },
+  );
   const operations = createOperations(
     api,
     (view) => update({ operations: view }),
@@ -150,12 +163,14 @@ export function createAdminConsole(
     onChanged(topics) {
       overview.refresh(topics);
       if (topics.includes('config')) settings.refresh();
+      if (topics.includes('backups')) void backups.refresh();
       operations.refresh(topics);
       void logs.refresh();
     },
     onBoot: logs.onBoot,
     onReconnect() {
       overview.refresh();
+      void backups.refresh();
       if (state.sessions && !sessionMutation) void loadSessions();
     },
     onSessionEnded: auth.sessionEnded,
@@ -181,6 +196,7 @@ export function createAdminConsole(
           refreshOnLive = false;
           overview.refresh();
           settings.refresh();
+          void backups.refresh();
           operations.refresh();
         }
         void logs.refresh();
@@ -192,6 +208,7 @@ export function createAdminConsole(
     if (state.route.page === 'overview') overview.start();
     if (state.route.page === 'logs') logs.start();
     if (state.route.page === 'settings') settings.start();
+    if (state.route.page === 'backups') void backups.start();
     operations.start(state.route.page);
   }
 
@@ -202,6 +219,7 @@ export function createAdminConsole(
     overview.stop();
     logs.stop();
     settings.stop();
+    backups.stop();
     operations.stop();
     startPage();
   }
@@ -214,6 +232,7 @@ export function createAdminConsole(
       events.start();
       overview.refresh();
       settings.refresh();
+      void backups.refresh();
       operations.refresh();
       if (state.sessions) void loadSessions();
     } else {
@@ -233,6 +252,7 @@ export function createAdminConsole(
       overview.clear();
       logs.clear();
       settings.clear();
+      backups.clear();
       operations.stop();
       closeSessions();
     }
@@ -371,6 +391,7 @@ export function createAdminConsole(
     overview.clear();
     logs.clear();
     settings.clear();
+    backups.clear();
     operations.stop();
     closeSessions();
   }
@@ -393,6 +414,7 @@ export function createAdminConsole(
     dismissWarning: overview.dismissWarning,
     setLogFilter: logs.setFilter,
     settings,
+    backups,
     operations,
   };
 }

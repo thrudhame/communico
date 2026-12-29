@@ -5,6 +5,7 @@
     "npm:@solidjs/signals@2.0.0-rc.13": "2.0.0-rc.13",
     "npm:@solidjs/vite-plugin@3.0.0-next.47": "3.0.0-next.47_@solidjs+web@2.0.0-rc.13_solid-js@2.0.0-rc.13_vite@8.2.0",
     "npm:@solidjs/web@2.0.0-rc.13": "2.0.0-rc.13_solid-js@2.0.0-rc.13",
+    "npm:age-encryption@0.4.0": "0.4.0",
     "npm:solid-js@2.0.0-rc.13": "2.0.0-rc.13",
     "npm:vite@8.2.0": "8.2.0"
   },
@@ -233,6 +234,25 @@
         "@tybys/wasm-util"
       ]
     },
+    "@noble/ciphers@2.5.0": {
+      "integrity": "sha512-8GB6VZwFrAex77/Mu3UBHhoTKxod8lc0yXxoGyhhyp9uXDLBVE4LoIQCJyOcQInmU7s7GcT0jqa3Vm7aTu7Xww=="
+    },
+    "@noble/curves@2.5.2": {
+      "integrity": "sha512-3bU/EFdhd0MOqZOtnbY3LleUMT4ZFoGJxSWo8vZkmDnsxcQ3iUPHJ0F9PV6nQHo3RAaAG9VGy/OJYQUCk93meQ==",
+      "dependencies": [
+        "@noble/hashes"
+      ]
+    },
+    "@noble/hashes@2.5.1": {
+      "integrity": "sha512-mhnBGOEFngMqupzVZ3fN0kiDrb5SMM9mXnG3FE4FlUSR+wRlaUr1P5GGvTc7aaiZfW5ZtDwPMILuy7IyNpIE4g=="
+    },
+    "@noble/post-quantum@0.8.1": {
+      "integrity": "sha512-Z0xcFaLfURnLVOv5cr2a++ISaHxYd8a61lJAYjwMYfEWZvhC6tdaacSK5mIuLTnDEjVNq63CHJv9Y4Xm4rDdvg==",
+      "dependencies": [
+        "@noble/curves",
+        "@noble/hashes"
+      ]
+    },
     "@oxc-project/types@0.156.0": {
       "integrity": "sha512-1Duyg48TdJNdyhEB8Xn1L36bT9Pv6GUtlKjHxOys8xkaF/rQq3XJE+bAurSK/AgIz5mGFsb77cn9Pb20+WCScw=="
     },
@@ -322,6 +342,9 @@
     },
     "@rolldown/pluginutils@1.1.2": {
       "integrity": "sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA=="
+    },
+    "@scure/base@2.5.1": {
+      "integrity": "sha512-pi38Cjk4fPUzffos11L3gf7w5WQMcY1PUG96T7FNb7OOdUxpvJaKg/SCSU/O8xaDqoJdcfDj1w3bz75wYW6fqQ=="
     },
     "@solidjs/babel-plugin@2.0.4_@babel+core@7.29.21": {
       "integrity": "sha512-n8r6xcQJ0Y19cRGp70bYygY+a84b+kvp16E3E0ySvIyHEEwMgWhCyQL6UCPqgN3OqiQoQr2WL/3s5SSDYKMCCg==",
@@ -437,6 +460,16 @@
       "integrity": "sha512-8PvcXf70gTDZBgt9ptxJ8elBeBjcLOAcOtoO/mPJjtji1+CdGbHgm77om1GrsPxsiE+uXIpNSK64UYaIwQXd4Q==",
       "dependencies": [
         "@babel/types"
+      ]
+    },
+    "age-encryption@0.4.0": {
+      "integrity": "sha512-lFC6t/wbMgCUxViNJH20ew7Arzobw/iSNHQUE3mlcQMqo5spdLY0/rWgeeERIAnfOZ/TAc4+nAGjGlClEEFTrg==",
+      "dependencies": [
+        "@noble/ciphers",
+        "@noble/curves",
+        "@noble/hashes",
+        "@noble/post-quantum",
+        "@scure/base"
       ]
     },
     "baseline-browser-mapping@2.11.45": {
@@ -734,6 +767,7 @@
       "npm:@solidjs/signals@2.0.0-rc.13",
       "npm:@solidjs/vite-plugin@3.0.0-next.47",
       "npm:@solidjs/web@2.0.0-rc.13",
+      "npm:age-encryption@0.4.0",
       "npm:solid-js@2.0.0-rc.13",
       "npm:vite@8.2.0"
     ]
