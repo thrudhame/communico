@@ -16,7 +16,13 @@ import {
   encodeFacadePairingCode,
   encodeHomeEnrollmentCode,
 } from '#root/api/setup/pairing-code.ts';
-import { needsInitialSetup, setupListenTarget } from '#root/api/setup/state.ts';
+import {
+  formatBrowserUrl,
+  initialAdminBindDefault,
+  initialAdminPortDefault,
+  needsInitialSetup,
+  setupListenTarget,
+} from '#root/api/setup/state.ts';
 
 Deno.test('first run validates defaults before honoring setup bypasses', async () => {
   const cwd = await Deno.makeTempDir({ prefix: 'setup-core-' });
@@ -71,6 +77,65 @@ Deno.test('setup listener defaults and explicit overrides', () => {
       preferredPort: 8080,
       fallbackPort: null,
     },
+  );
+});
+
+Deno.test('browser URLs format wildcard, loopback and IPv6 binds', () => {
+  for (
+    const [bind, port, expected] of [
+      ['0.0.0.0', 80, 'http://<server-ip>'],
+      ['::', 8000, 'http://<server-ip>:8000'],
+      ['127.0.0.1', 8000, 'http://127.0.0.1:8000'],
+      ['2001:db8::1', 80, 'http://[2001:db8::1]'],
+      ['[::1]', 8009, 'http://[::1]:8009'],
+    ] as const
+  ) {
+    assertEquals(formatBrowserUrl(bind, port), expected);
+  }
+});
+
+Deno.test('setup Admin defaults inherit unless the environment pins them', () => {
+  const base = loadConfig({
+    defaultsPath: 'defaults/communico.toml',
+    configPath: null,
+    env: {},
+  });
+  assertEquals(initialAdminPortDefault(base.config, base.sources, 8000), 8000);
+  assertEquals(
+    initialAdminBindDefault(base.config, base.sources, {}),
+    undefined,
+  );
+  assertEquals(
+    initialAdminBindDefault(base.config, base.sources, {
+      COMMUNICO_SETUP_DEFAULT_ADMIN_BIND: ' 0.0.0.0 ',
+    }),
+    '0.0.0.0',
+  );
+  assertEquals(
+    initialAdminBindDefault(base.config, base.sources, {
+      COMMUNICO_SETUP_DEFAULT_ADMIN_BIND: ' ',
+    }),
+    undefined,
+  );
+
+  const pinned = loadConfig({
+    defaultsPath: 'defaults/communico.toml',
+    configPath: null,
+    env: {
+      COMMUNICO_ADMIN_HTTP_BIND: '::1',
+      COMMUNICO_ADMIN_HTTP_PORT: '8015',
+      COMMUNICO_SETUP_DEFAULT_ADMIN_BIND: '0.0.0.0',
+    },
+  });
+  assertEquals(
+    initialAdminPortDefault(pinned.config, pinned.sources, 8000),
+    8015,
+  );
+  assertEquals(
+    initialAdminBindDefault(pinned.config, pinned.sources, {
+      COMMUNICO_SETUP_DEFAULT_ADMIN_BIND: '0.0.0.0',
+    }),
+    '::1',
   );
 });
 

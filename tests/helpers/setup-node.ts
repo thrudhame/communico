@@ -14,9 +14,10 @@ export function freeSetupPort() {
 
 export async function setupNode(
   role: 'home' | 'facade',
-  { withoutAssets = false, configFailure }: {
+  { withoutAssets = false, configFailure, env: overrides = {} }: {
     withoutAssets?: boolean;
     configFailure?: 'publication' | 'reload';
+    env?: Record<string, string>;
   } = {},
 ) {
   const dir = await Deno.makeTempDir({ prefix: `${role}-` });
@@ -50,6 +51,7 @@ export async function setupNode(
     COMMUNICO_SERVER_PORT: '0',
     COMMUNICO_FACADE_POLLSECONDS: '1',
     COMMUNICO_FACADE_RECONNECTMAXSECONDS: '2',
+    ...overrides,
   };
   let active: ReturnType<typeof launch> | undefined;
 
