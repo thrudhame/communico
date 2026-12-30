@@ -36,6 +36,8 @@ const TABLES = [
   'membership_receipts',
   'local_join_observations',
   'membership_receipt_wires',
+  'sticky_events',
+  'sticky_cursor',
 ];
 
 const INDEXES = [
@@ -55,6 +57,7 @@ const INDEXES = [
   'publications_change',
   'segments_opener',
   'completion_receipts_through',
+  'sticky_events_expires',
 ];
 
 Deno.test('room schema: v11 membership receipt upgrade preserves events and matches fresh creation', async () => {
@@ -200,6 +203,43 @@ Deno.test('room schema: v10 upgrade retains base bytes and internal evidence wit
     const schema =
       "SELECT name,sql FROM sqlite_master WHERE type IN ('table','index') AND name NOT LIKE '__turso%' ORDER BY name";
     assertEquals(await upgraded.query(schema), await fresh.query(schema));
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('room schema: v17 sticky event upgrade preserves events and matches fresh creation', async () => {
+  const dir = await Deno.makeTempDir();
+  let store = await openStore(config(dir), {
+    schemas: { room: historicalRoomSchema(17) },
+  });
+  try {
+    const old = await store.room('!sticky-upgrade:test', { create: true });
+    assertEquals(
+      await old.query(
+        "SELECT name FROM sqlite_master WHERE name='sticky_events'",
+      ),
+      [],
+    );
+    await old.execute(
+      "INSERT INTO events(id,pdu,type,sender,depth,origin_ts) VALUES('$old','{}','test','@a:test',1,1)",
+    );
+    await store.close();
+    store = await openStore(config(dir), { schemas: { room: roomSchema } });
+    const upgraded = await store.room('!sticky-upgrade:test');
+    const fresh = await store.room('!sticky-fresh:test', { create: true });
+    const schema =
+      "SELECT name,sql FROM sqlite_master WHERE type IN ('table','index') AND name NOT LIKE '__turso%' ORDER BY name";
+    assertEquals(await upgraded.query(schema), await fresh.query(schema));
+    assertEquals(await upgraded.query('SELECT id,pdu FROM events'), [{
+      id: '$old',
+      pdu: '{}',
+    }]);
+    assertEquals(await upgraded.query('SELECT * FROM sticky_events'), []);
+    assertEquals(await upgraded.query('SELECT v FROM meta'), [{
+      v: String(roomSchema.version),
+    }]);
   } finally {
     await store.close();
     await Deno.remove(dir, { recursive: true });

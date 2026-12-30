@@ -67,6 +67,7 @@ function event(id: string = crypto.randomUUID()) {
     stateKey: null,
     content: { algorithm: 'test', ciphertext: 'retained' },
     delay: 60000,
+    stickyDurationMs: null,
     since: 1000,
     due: 61000,
     roomPos: 7,
@@ -787,7 +788,7 @@ Deno.test('facade delayed runnable quota excludes quarantined and foreign owners
     await f.home.tx((tx) => tx.delayedEvents.add(event('old-backup'), 1));
     await raw.tx(sanitizeRestoredTenant);
     await raw.execute(
-      'INSERT INTO delayed_events SELECT ?,localpart,room_id,type,state_key,content,delay_ms,since_ms,due_ms,room_pos,state_event,?,event_id,pending_pdu,completed,retry_ms FROM delayed_events WHERE id=?',
+      'INSERT INTO delayed_events SELECT ?,localpart,room_id,type,state_key,content,delay_ms,since_ms,due_ms,room_pos,state_event,?,event_id,pending_pdu,completed,retry_ms,sticky_duration_ms FROM delayed_events WHERE id=?',
       [
         await f.edge.tx((tx) => tx.delayedEvents.newId()),
         'pending',

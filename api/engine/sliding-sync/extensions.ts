@@ -1,5 +1,5 @@
 // Extension selection composes captured owner data, not room timeline deltas.
-import type { RoomExtension } from './types.ts';
+import type { RoomExtension, StickyEventsExtension } from './types.ts';
 import type { AccountDataRow } from '#engine/tenant/accountdata.ts';
 import { receiptContent, type ReceiptRow } from '#engine/server/ephemeral.ts';
 import type { TypingSnapshot } from '#engine/typing.ts';
@@ -7,6 +7,11 @@ import type { Database } from '#engine/store/db.ts';
 import type { TenantRead } from '#engine/tenant/index.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import { deviceListsBetween } from '#engine/server/e2ee.ts';
+import type { RoomRead } from '#engine/room/index.ts';
+import type { PublicationRead } from '#engine/server/read.ts';
+import type { Viewer } from '#engine/client/render.ts';
+import { hasParticipationReset } from '#engine/client/state-delivery.ts';
+import { stickyEventsForRoom } from '#engine/client/sticky.ts';
 
 export type E2eeExtensionState = { deviceCut: number; poolSeq: number };
 
@@ -198,4 +203,89 @@ export function typingExtension(
     cuts.rooms[room] = snapshot.seq;
   }
   return { response: { rooms }, cuts, relevant: Object.keys(rooms).length > 0 };
+}
+
+export type StickyEventsState = {
+  batch: number;
+  rooms: Record<string, number>;
+  roomCuts?: Record<string, number>;
+  startAfter?: string;
+};
+
+export async function stickyEventsExtension(input: {
+  request: StickyEventsExtension;
+  previous?: StickyEventsState;
+  selected: ReadonlySet<string>;
+  timelines: Readonly<Record<string, Timeline>>;
+  viewer: Viewer;
+  now: number;
+  eventCut?: number;
+  feed?: PublicationRead;
+  room(id: string): Promise<RoomRead | null>;
+}) {
+  const rooms: Record<string, { events: Record<string, unknown>[] }> = {};
+  const matchesPrevious = input.previous !== undefined &&
+    input.request.since !== null &&
+    input.request.since === input.previous.batch;
+  const cuts: Record<string, number> = matchesPrevious
+    ? { ...input.previous!.rooms }
+    : {};
+  const roomCuts: Record<string, number> = matchesPrevious
+    ? { ...input.previous!.roomCuts }
+    : {};
+  const sorted = [...input.selected].sort();
+  const pivot = matchesPrevious ? input.previous!.startAfter : undefined;
+  const ordered = pivot === undefined ? sorted : [
+    ...sorted.filter((id) => id > pivot),
+    ...sorted.filter((id) => id <= pivot),
+  ];
+  let remaining = input.request.limit;
+  let relevant = false;
+  let exhaustedAt: string | undefined;
+  for (const id of ordered) {
+    if (remaining <= 0) break;
+    const room = await input.room(id);
+    if (room === null) continue;
+    const prevCut = roomCuts[id];
+    const participationReset = matchesPrevious && cuts[id] !== undefined &&
+      prevCut !== undefined && input.feed !== undefined &&
+      input.eventCut !== undefined &&
+      await hasParticipationReset(
+        room,
+        input.viewer.userId,
+        prevCut,
+        input.eventCut,
+        input.feed,
+      );
+    const afterSeq = matchesPrevious && !participationReset
+      ? (cuts[id] ?? 0)
+      : 0;
+    const result = await stickyEventsForRoom(room, input.viewer, {
+      now: input.now,
+      afterSeq,
+      limit: remaining,
+      timeline: input.timelines[id]?.timeline,
+    });
+    cuts[id] = result.nextSeq;
+    if (input.eventCut !== undefined) roomCuts[id] = input.eventCut;
+    remaining -= result.consumed;
+    relevant ||= result.consumed > 0;
+    if (result.events.length > 0) rooms[id] = { events: result.events };
+    if (remaining <= 0) exhaustedAt = id;
+  }
+  const baseBatch = matchesPrevious
+    ? input.previous!.batch
+    : (input.request.since ?? 0);
+  const nextBatch = relevant ? baseBatch + 1 : baseBatch;
+  const state: StickyEventsState = {
+    batch: nextBatch,
+    rooms: cuts,
+    ...(Object.keys(roomCuts).length === 0 ? {} : { roomCuts }),
+    ...(exhaustedAt === undefined ? {} : { startAfter: exhaustedAt }),
+  };
+  return {
+    response: { rooms, next_batch: 'sticky_' + nextBatch },
+    state,
+    relevant,
+  };
 }

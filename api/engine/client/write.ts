@@ -98,6 +98,7 @@ export async function sendEvent(
   txnId: string,
   deviceGeneration?: number,
   session?: string,
+  stickyDurationMs?: number | null,
 ) {
   const app = theApp();
   const device = deviceId === null ? null : await deviceIdentity(
@@ -125,7 +126,15 @@ export async function sendEvent(
     payload,
     session,
   );
-  const event = { type, sender: userId, content, origin_server_ts: Date.now() };
+  const event = {
+    type,
+    sender: userId,
+    content,
+    origin_server_ts: Date.now(),
+    ...(stickyDurationMs == null
+      ? {}
+      : { msc4354_sticky: { duration_ms: stickyDurationMs } }),
+  };
   const res = submission === undefined
     ? await sendLocal(room, event, app.tenant.signer())
     : await acceptLocal(room, event, app.tenant.signer(), submission);
@@ -148,6 +157,7 @@ export async function writeStateKey(
   stateKey: string,
   content: Record<string, unknown>,
   author?: RoomAuthor,
+  stickyDurationMs?: number | null,
 ) {
   const room = await stateWriteRoom(roomId, userId, type);
   assertCanonicalNumbers(content);
@@ -158,7 +168,7 @@ export async function writeStateKey(
     const row = await room.tx((tx) => tx.events.get(cur.eventId));
     const pdu = row === null ? null : JSON.parse(row.pdu) as Pdu;
     if (
-      pdu?.sender === userId &&
+      stickyDurationMs == null && pdu?.sender === userId &&
       canonicalJson(pdu.content ?? {}) === canonicalJson(content)
     ) return { event_id: cur.eventId };
   }
@@ -168,6 +178,9 @@ export async function writeStateKey(
     sender: userId,
     content,
     origin_server_ts: Date.now(),
+    ...(stickyDurationMs == null
+      ? {}
+      : { msc4354_sticky: { duration_ms: stickyDurationMs } }),
   }, theApp().tenant.signer(author));
   return await stateWriteResult(room, res);
 }
@@ -179,6 +192,7 @@ export async function updateStateKey(
   stateKey: string,
   update: StateUpdate,
   author?: RoomAuthor,
+  stickyDurationMs?: number | null,
 ) {
   const room = await stateWriteRoom(roomId, userId, type);
   const res = await updateLocalState(
@@ -188,6 +202,7 @@ export async function updateStateKey(
     stateKey,
     update,
     theApp().tenant.signer(author),
+    stickyDurationMs ?? null,
   );
   return res === null ? null : await stateWriteResult(room, res);
 }

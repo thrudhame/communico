@@ -329,6 +329,9 @@ ALTER TABLE delayed_events ADD COLUMN retry_ms INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX delayed_events_retry_due ON delayed_events(MAX(due_ms,retry_ms),id) WHERE phase IN ('pending','sending');
 `;
 
+const DELAYED_STICKY_SQL =
+  'ALTER TABLE delayed_events ADD COLUMN sticky_duration_ms INTEGER;';
+
 const PUBLIC_REPLICAS_SQL = `
 CREATE TABLE public_user_replicas(localpart TEXT PRIMARY KEY NOT NULL REFERENCES users(localpart),source_cut INTEGER NOT NULL,snapshot_json TEXT NOT NULL);
 `;
@@ -367,7 +370,7 @@ async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const tenantSchema: SchemaProvider = {
-  version: 67,
+  version: 68,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -395,6 +398,7 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(DELAYED_EVENTS_SQL);
     await db.exec(DELAYED_RUNNABLE_INDEXES_SQL);
     await db.exec(DELAYED_RETRY_SQL);
+    await db.exec(DELAYED_STICKY_SQL);
     await db.exec(PUBLIC_REPLICAS_SQL);
     await db.exec(OWNER_CONTROL_SQL);
     await db.exec(ACCOUNT_AUTH_SQL);
@@ -434,6 +438,7 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(LOGIN_TOKENS_SQL);
   },
   migrations: {
+    67: (conn) => conn.exec(DELAYED_STICKY_SQL),
     66: (conn) => conn.exec(LOGIN_TOKENS_SQL),
     65: (conn) => conn.exec(ROAMING_KEY_STARTERS_SQL),
     64: (conn) => conn.exec(ROAMING_RECEIPT_DELTA_SQL),

@@ -34,7 +34,9 @@ Deno.test('version suite parsing ignores prose and other table columns', () => {
 });
 
 Deno.test('versions advertisement is cumulative and retains its endpoint/contract checklist', async () => {
-  assertEquals((await versions()).versions, expected);
+  const advertised = await versions();
+  assertEquals(advertised.versions, expected);
+  assertEquals(advertised.unstable_features['org.matrix.msc4354'], true);
   const checklist = await Deno.readTextFile(
     new URL('MATRIX-VERSIONS.md', root),
   );

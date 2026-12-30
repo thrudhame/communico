@@ -3,6 +3,11 @@ import type { Pdu } from '#engine/pdu.ts';
 import type { EventRow, RoomRead, RoomTx, Status } from './index.ts';
 import { evaluateLocalEvent } from './ingest.ts';
 import type { EventStateRef, StateMap } from './state.ts';
+import {
+  type ActiveStickyEvent,
+  STICKY_MAX_SYNC_EVENTS,
+  stickyExpiresAt,
+} from './sticky.ts';
 
 type LocalEvent = {
   id: string;
@@ -36,6 +41,7 @@ export async function foldLocalRoom(
   const changes = new Map<string, number>();
   const groups = new Map<number, StateMap>();
   const frontiers = new Map<number, string[]>();
+  const localSticky: ActiveStickyEvent[] = [];
 
   function bind(base: RoomTx): RoomTx {
     async function groupMap(group: number) {
@@ -221,11 +227,41 @@ export async function foldLocalRoom(
           return base.segments.page(cursor, dir, size, tail);
         },
       },
+      sticky: {
+        ...base.sticky,
+        head: async function head() {
+          return localSticky.at(-1)?.seq ?? await base.sticky.head();
+        },
+        async list(input) {
+          const limit = Math.max(
+            0,
+            Math.min(
+              Math.trunc(input.limit ?? STICKY_MAX_SYNC_EVENTS),
+              STICKY_MAX_SYNC_EVENTS,
+            ),
+          );
+          if (limit === 0) return [];
+          const afterSeq = input.afterSeq ?? 0;
+          const archived = await base.sticky.list({
+            now: input.now,
+            afterSeq,
+            limit,
+          });
+          if (archived.length >= limit || localSticky.length === 0) {
+            return archived;
+          }
+          const added = localSticky.filter((row) =>
+            row.expiresAt > input.now && row.seq > afterSeq
+          );
+          return [...archived, ...added].slice(0, limit);
+        },
+      },
     };
   }
 
   await room.tx(async function fold(base) {
     const basePos = await base.changes.head();
+    let nextStickySeq = await base.sticky.head();
     const offsets = new Map<number, number>();
     const tx = bind(base);
     for (const { id, pdu, stay, createId, ordinal } of entries) {
@@ -272,6 +308,10 @@ export async function foldLocalRoom(
       positions.set(id, { segment: stay, offset });
       if (!tail.has(stay)) tail.set(stay, []);
       tail.get(stay)!.push({ offset, event: id });
+      const expiresAt = stickyExpiresAt(pdu, pdu.origin_server_ts);
+      if (expiresAt !== null) {
+        localSticky.push({ seq: ++nextStickySeq, eventId: id, expiresAt });
+      }
     }
   });
   return {

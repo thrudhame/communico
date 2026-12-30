@@ -164,6 +164,7 @@ export async function updateLocalState(
   stateKey: string,
   update: StateUpdate,
   signer: Signer,
+  stickyDurationMs: number | null = null,
 ): Promise<IngestLocalResult | null> {
   return await submitLocal(room, signer, async (tx, permit) => {
     const stay = await tx.segments.latestStay();
@@ -181,7 +182,7 @@ export async function updateLocalState(
     if (content === null) return null;
     assertCanonicalNumbers(content);
     if (
-      current?.sender === sender &&
+      stickyDurationMs === null && current?.sender === sender &&
       canonicalJson(current.content ?? {}) === canonicalJson(content)
     ) return current;
     return await buildInTx(tx, room.id, {
@@ -190,6 +191,9 @@ export async function updateLocalState(
       sender,
       content,
       origin_server_ts: Date.now(),
+      ...(stickyDurationMs === null
+        ? {}
+        : { msc4354_sticky: { duration_ms: stickyDurationMs } }),
     }, permit);
   }, undefined);
 }
@@ -773,7 +777,11 @@ async function evaluateIngest(
   // no re-verification. Pending redelivery and explicit live recovery of
   // snapshot evidence re-evaluate first-writer bytes, never the new copy.
   const existing = await tx.events.get(eventId);
-  let redelivery: { standing: Standing; grounding: Grounding } | null = null;
+  let redelivery: {
+    standing: Standing;
+    grounding: Grounding;
+    receivedTs: number;
+  } | null = null;
   if (existing !== null) {
     if (opts.checkOnly) throw new Error('E_LOCAL_EVENT_ALREADY_HELD');
     const status = await tx.events.getStatus(eventId);
@@ -785,7 +793,11 @@ async function evaluateIngest(
       (status.grounding === 'pending' ||
         (status.grounding === 'evidence' && remote.promoteEvidence === true))
     ) {
-      redelivery = { standing: status.standing, grounding: status.grounding };
+      redelivery = {
+        standing: status.standing,
+        grounding: status.grounding,
+        receivedTs: status.received_ts,
+      };
       pdu = JSON.parse(existing.pdu) as Pdu;
     } else {
       const completion = remote === null
@@ -1115,12 +1127,20 @@ async function storeGroundedIngest(
       pdu,
     );
   }
+  const now = Date.now();
+  const firstReceivedTs = redelivery?.receivedTs ?? now;
   await tx.events.setStatus(eventId, {
     standing,
     grounding: 'grounded',
     origin: remote?.origin ?? null,
-    received_ts: Date.now(),
+    received_ts: firstReceivedTs,
   });
+  if (
+    standing === 'accepted' &&
+    await tx.changes.redactionOf(eventId) === null
+  ) {
+    await tx.sticky.record(pdu, eventId, firstReceivedTs, now);
+  }
   await tx.materialize.setEventState(
     eventId,
     beforeGroup,
@@ -1262,6 +1282,7 @@ async function storeGroundedIngest(
           beforeGroup,
         )
       ) {
+        await tx.sticky.remove(target);
         await tx.changes.append('redaction', eventId, { target });
       }
     }
@@ -1344,7 +1365,11 @@ async function storePending(
   eventId: string,
   missing: string[],
   remote: RemoteIngest,
-  redelivery: { standing: Standing; grounding: Grounding } | null,
+  redelivery: {
+    standing: Standing;
+    grounding: Grounding;
+    receivedTs: number;
+  } | null,
 ): Promise<IngestLocalResult> {
   // Recovery without a usable before-state leaves retained evidence intact.
   // It cannot discard those bytes or manufacture a live pending transition.
@@ -1402,19 +1427,20 @@ async function storePending(
       origin: remote.origin,
     });
   }
+  const now = Date.now();
   await tx.events.setStatus(eventId, {
     standing: 'rejected',
     grounding: 'pending',
     origin: remote.origin,
-    received_ts: Date.now(),
+    received_ts: redelivery?.receivedTs ?? now,
   });
   for (const m of missing) {
     await tx.waits.add({
       missing: m,
       waiting: eventId,
       kind: 'prev',
-      since: Date.now(),
-      expires: Date.now() + remote.ungroundedMs,
+      since: now,
+      expires: now + remote.ungroundedMs,
       state: 'pending',
     });
   }
@@ -1569,6 +1595,7 @@ export async function resumeWaits(
                 before.group,
               )
             ) {
+              await tx.sticky.remove(job.target);
               await tx.changes.append('redaction', job.eventId, {
                 target: job.target,
               });

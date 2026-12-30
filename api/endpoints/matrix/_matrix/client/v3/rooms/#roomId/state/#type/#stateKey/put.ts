@@ -2,12 +2,14 @@ import { writeStateKey } from '#engine/client/state.ts';
 import { authenticatedRoomAuthor } from '#engine/auth-context.ts';
 import { parseJson } from '#engine/operation-body.ts';
 import { scheduleDelayed } from '#engine/client/delayed.ts';
+import { requestedStickyDuration } from '#engine/room/sticky.ts';
 
 export default async function (
   request: import('@pathfinder/pathfinder').PathfinderRequest,
   context: import('@pathfinder/pathfinder').Context,
 ) {
   const content = await parseJson(request) as Record<string, unknown>;
+  const stickyDurationMs = requestedStickyDuration(request.query);
   const delayed = await scheduleDelayed(
     request,
     context,
@@ -22,5 +24,6 @@ export default async function (
     request.params.stateKey as string,
     content,
     await authenticatedRoomAuthor(context),
+    stickyDurationMs,
   );
 }

@@ -2,9 +2,10 @@
 // inbox or notification model. Reads/rendering never hold a write transaction.
 import { theApp } from '#engine/app.ts';
 import { clientCompletion } from '#engine/client/completion.ts';
+import { heldRoom } from '#engine/client/read.ts';
 import { localpartOf } from '#engine/ids.ts';
 import { acknowledgeOnRoomReset } from '#engine/client/sync-publication.ts';
-import { slidingListSnapshot } from '#engine/server/read.ts';
+import { publicationRead, slidingListSnapshot } from '#engine/server/read.ts';
 import {
   type ReceiptRow,
   receiptRows,
@@ -43,6 +44,8 @@ import {
   receiptCaptureSince,
   receiptsExtension,
   type RoomExtensionCuts,
+  stickyEventsExtension,
+  type StickyEventsState,
   type TypingCuts,
   typingExtension,
 } from './extensions.ts';
@@ -57,6 +60,7 @@ type ConnectionState = {
   account?: { global: number; rooms: RoomExtensionCuts };
   receipts?: RoomExtensionCuts;
   typing?: TypingCuts;
+  sticky?: StickyEventsState;
   e2ee?: E2eeExtensionState;
 };
 
@@ -98,6 +102,7 @@ export async function slidingSync(
   const view = local ?? app!;
   const request = input.request, signal = input.signal;
   const toDevice = request.extensions.to_device;
+  const stickyEvents = request.extensions['org.matrix.msc4354.sticky_events'];
   if (input.deviceId === null) {
     throw new MatrixError(
       400,
@@ -365,6 +370,11 @@ export async function slidingSync(
                       enabled: toDevice.enabled,
                       limit: toDevice.limit,
                     },
+                  'org.matrix.msc4354.sticky_events': stickyEvents &&
+                    {
+                      enabled: stickyEvents.enabled,
+                      limit: stickyEvents.limit,
+                    },
                 },
               ]),
               rooms: payloads.sent,
@@ -408,6 +418,26 @@ export async function slidingSync(
               extensions.typing = result.response;
               state.typing = result.cuts;
               relevant ||= result.relevant;
+            }
+            if (stickyEvents?.enabled) {
+              const sticky = await stickyEventsExtension({
+                request: stickyEvents,
+                previous: previous?.sticky,
+                selected: selection.joinedRooms,
+                timelines: payloads.rooms,
+                viewer: {
+                  userId: input.userId,
+                  deviceId: input.deviceId,
+                  tenant: view.tenant,
+                },
+                now: Date.now(),
+                eventCut: server.eventCut,
+                feed: read?.feed ?? publicationRead(view.server),
+                room: (id) => read ? read.room(id) : heldRoom(id, app!.store),
+              });
+              extensions['org.matrix.msc4354.sticky_events'] = sticky.response;
+              state.sticky = sticky.state;
+              relevant ||= sticky.relevant;
             }
             const e2ee = await e2eeExtension({
               enabled: request.extensions.e2ee?.enabled ?? false,

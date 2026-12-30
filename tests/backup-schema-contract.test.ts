@@ -144,6 +144,23 @@ for (const migrated of [false, true]) {
             )).map((row) => row.name),
             ['delayed_events_runnable_due', 'delayed_events_runnable_user'],
           );
+          const sticky = (await db.query(
+            'PRAGMA table_info(delayed_events)',
+          )).find((row) => row.name === 'sticky_duration_ms');
+          assertEquals(sticky?.type, 'INTEGER');
+          assertEquals(sticky?.notnull, 0);
+        }
+        if (kind === 'rooms') {
+          assertEquals(await db.query('SELECT * FROM sticky_events'), []);
+          assertEquals(await db.query('SELECT v FROM meta'), [{
+            v: String(roomSchema.version),
+          }]);
+          assertEquals(
+            (await db.query(
+              "SELECT name FROM sqlite_master WHERE type='index' AND name='sticky_events_expires'",
+            )).map((row) => row.name),
+            ['sticky_events_expires'],
+          );
         }
         await auditTables(db, kind);
         await db.exec('CREATE TABLE unregistered_durable_state(value TEXT)');

@@ -6,6 +6,7 @@ import {
   restoreTransactionId,
 } from '#engine/facade/local-view.ts';
 import { config } from '#engine/config.ts';
+import { stickyEventsForRoom } from '#engine/client/sticky.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import {
   allowLocalRestoreEntries,
@@ -25,6 +26,10 @@ import { createRoom } from '#engine/room/create.ts';
 import { formatCursor, openRoom, roomSchema } from '#engine/room/index.ts';
 import { foldLocalRoom } from '#engine/room/local-cut.ts';
 import { invite, join } from '#engine/room/membership.ts';
+import {
+  STICKY_EVENT_FIELD,
+  STICKY_TTL_UNSIGNED_FIELD,
+} from '#engine/room/sticky.ts';
 import { project } from '#engine/server/project.ts';
 import { publicationRead } from '#engine/server/read.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -231,6 +236,64 @@ Deno.test('local restore state readers share the captured cut and ordinary visib
         () => readers.readRoomState(roomId, carol),
       ]
     ) await assertRejects(read, Error, 'not a member of');
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test('local fold selects a sticky event outside a zero-length timeline', async function localStickyOutsideTimeline() {
+  const dir = await Deno.makeTempDir({ prefix: 'facade-local-sticky-' });
+  const store = await openStore({
+    dir,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  }, {
+    schemas: { room: roomSchema, server: serverSchema, tenant: tenantSchema },
+  });
+  try {
+    const self = 'local-sticky.test';
+    const alice = '@alice:' + self;
+    const tenant = await openTenant(store, self, { create: true });
+    const { roomId } = await createRoom(store, {
+      creator: alice,
+      preset: 'private_chat',
+    }, tenant.signer());
+    const room = await openRoom(store, roomId);
+    const durationMs = 300_000;
+    const event = await room.tx(async function buildOverlaySticky(tx) {
+      const stay = (await tx.segments.openStay())!.id;
+      const createId = (await roomCreateId(tx, stay))!;
+      const pdu = await buildInTx(tx, roomId, {
+        type: 'm.room.message',
+        sender: alice,
+        content: { msgtype: 'm.text', body: 'local sticky' },
+        msc4354_sticky: { duration_ms: durationMs },
+      }, tenant.signer());
+      return { id: pdu.event_id!, pdu, createId, stay, ordinal: 1 };
+    });
+    const overlay = await foldLocalRoom(room, [event]);
+    const result = await stickyEventsForRoom(overlay.room, {
+      userId: alice,
+      deviceId: null,
+      tenant,
+    }, {
+      now: Date.now(),
+      timeline: [],
+    });
+
+    assertEquals(result.consumed, 1);
+    assertEquals(result.events.length, 1);
+    assertEquals(result.events[0].event_id, event.id);
+    assertEquals(result.events[0][STICKY_EVENT_FIELD], {
+      duration_ms: durationMs,
+    });
+    const unsigned = result.events[0].unsigned as Record<string, unknown>;
+    const ttl = unsigned[STICKY_TTL_UNSIGNED_FIELD];
+    assert(typeof ttl === 'number' && ttl > 0 && ttl <= durationMs);
+    assert(result.nextSeq > 0);
   } finally {
     await store.close();
     await Deno.remove(dir, { recursive: true });

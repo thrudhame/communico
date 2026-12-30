@@ -4,6 +4,7 @@ import { requestedDelay } from '#engine/delayed-events.ts';
 import { authorize, authorizeFull } from '#engine/auth-context.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { parseJson } from '@pathfinder/pathfinder/body';
+import { requestedStickyDuration } from '#engine/room/sticky.ts';
 
 export async function scheduleDelayed(
   request: PathfinderRequest,
@@ -14,6 +15,7 @@ export async function scheduleDelayed(
 ) {
   const delay = requestedDelay(request.query);
   if (delay === null) return null;
+  const stickyDurationMs = requestedStickyDuration(request.query);
   return await theApp().delayedEvents.schedule({
     userId: context.state.user as string,
     roomId: request.params.roomId as string,
@@ -21,6 +23,7 @@ export async function scheduleDelayed(
     stateKey,
     content,
     delay,
+    stickyDurationMs,
     txnId,
     deviceId: (context.state.device as string | undefined) ?? null,
     generation: context.state.deviceGeneration,

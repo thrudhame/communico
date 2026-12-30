@@ -2,9 +2,25 @@ import { assert, assertEquals, assertNotEquals } from '@std/assert';
 import { setConfigForTests } from '#engine/config.ts';
 import { theApp } from '#engine/app.ts';
 import { httpSuite } from '#tests/http-app.ts';
+import {
+  STICKY_EVENT_FIELD,
+  STICKY_KEY_CONTENT_FIELD,
+  STICKY_QUERY_PARAM,
+  STICKY_TTL_UNSIGNED_FIELD,
+} from '#engine/room/sticky.ts';
 
 const suite = httpSuite('HTTP delayed events and state-after dialect');
 const management = '/_matrix/client/unstable/org.matrix.msc4140/delayed_events';
+const slidingRoute =
+  '/_matrix/client/unstable/org.matrix.simplified_msc3575/sync';
+const stickyExtension = 'org.matrix.msc4354.sticky_events';
+type Json = Record<string, unknown>;
+type WireEvent = {
+  event_id: string;
+  content: Json;
+  unsigned?: Json;
+  [STICKY_EVENT_FIELD]?: { duration_ms: number };
+};
 async function call(
   path: string,
   token?: string,
@@ -29,6 +45,61 @@ async function fixture(name: string) {
   const r = await call('/_matrix/client/v3/createRoom', token, 'POST', {});
   assertEquals(r.status, 200);
   return { user: a.user_id, token, room: r.body.room_id as string };
+}
+function syncStickyEvents(body: Json, roomId: string): WireEvent[] {
+  const rooms = body.rooms as Json;
+  const joined = (rooms.join as Json)[roomId] as Json;
+  const sticky = joined[STICKY_EVENT_FIELD] as Json | undefined;
+  return sticky === undefined ? [] : sticky.events as WireEvent[];
+}
+function slidingStickyEvents(body: Json, roomId: string): WireEvent[] {
+  const extensions = body.extensions as Json;
+  const extension = extensions[stickyExtension] as Json;
+  const room = (extension.rooms as Json)[roomId] as Json | undefined;
+  return room === undefined ? [] : room.events as WireEvent[];
+}
+function slidingStickyBatch(body: Json): string {
+  const extensions = body.extensions as Json;
+  const extension = extensions[stickyExtension] as Json;
+  return String(extension.next_batch);
+}
+function assertStickyShape(event: WireEvent, durationMs: number): void {
+  assertEquals(event[STICKY_EVENT_FIELD], { duration_ms: durationMs });
+  const ttl = event.unsigned?.[STICKY_TTL_UNSIGNED_FIELD];
+  assert(typeof ttl === 'number' && Number.isSafeInteger(ttl));
+  assert(ttl > 0 && ttl <= durationMs);
+}
+async function syncV3Sticky(token: string, roomId: string) {
+  const query = new URLSearchParams({
+    timeout: '0',
+    filter: JSON.stringify({ room: { timeline: { limit: 0 } } }),
+  });
+  const reply = await call('/_matrix/client/v3/sync?' + query, token);
+  assertEquals(reply.status, 200, JSON.stringify(reply.body));
+  return syncStickyEvents(reply.body, roomId);
+}
+async function slidingStickySync(
+  token: string,
+  options: { pos?: unknown; since?: string } = {},
+) {
+  const query = new URLSearchParams({ timeout: '0' });
+  if (options.pos !== undefined) query.set('pos', String(options.pos));
+  return await call(slidingRoute + '?' + query, token, 'POST', {
+    conn_id: 'delayed-sticky',
+    lists: {
+      main: {
+        ranges: [[0, 19]],
+        required_state: [],
+        timeline_limit: 0,
+      },
+    },
+    extensions: {
+      [stickyExtension]: {
+        enabled: true,
+        ...(options.since === undefined ? {} : { since: options.since }),
+      },
+    },
+  });
 }
 suite.test('off defaults, truthful capabilities and no immediate-success fallthrough', async () => {
   const a = await fixture('delay-off');
@@ -155,6 +226,135 @@ suite.test('state routes, owned reads, bearer management, restart, cancel, send 
     setConfigForTests({});
   }
 });
+suite.test('invalid delayed sticky durations are rejected before scheduling', async () => {
+  setConfigForTests({ delayedevents: { maxdelayms: 60000 } });
+  try {
+    const a = await fixture('delay-sticky-invalid');
+    const path = '/_matrix/client/v3/rooms/' + encodeURIComponent(a.room) +
+      '/state/org.example.call.member/call';
+    for (const duration of ['0', '3600001']) {
+      const query = new URLSearchParams({
+        'org.matrix.msc4140.delay': '60000',
+        [STICKY_QUERY_PARAM]: duration,
+      });
+      const reply = await call(path + '?' + query, a.token, 'PUT', {
+        membership: 'leave',
+        [STICKY_KEY_CONTENT_FIELD]: 'shared-call',
+      });
+      assertEquals(reply.status, 400, JSON.stringify(reply.body));
+      assertEquals(reply.body.errcode, 'M_INVALID_PARAM');
+      assertEquals((await call(management, a.token)).body, {
+        delayed_events: [],
+      });
+    }
+  } finally {
+    setConfigForTests({});
+  }
+});
+
+for (const fire of ['send', 'timeout'] as const) {
+  suite.test(`delayed sticky leave is retained beside earlier same-key events on ${fire}`, async () => {
+    setConfigForTests({ delayedevents: { maxdelayms: 60000 } });
+    const clock = Date.now;
+    let now = clock();
+    if (fire === 'timeout') Date.now = () => now;
+    try {
+      const name = 'delay-sticky-' + fire;
+      const a = await fixture(name);
+      const path = '/_matrix/client/v3/rooms/' + encodeURIComponent(a.room) +
+        '/state/org.example.call.member/call';
+      const activeDuration = 300000;
+      const leaveDuration = 120000;
+      const activeContent = {
+        membership: 'join',
+        [STICKY_KEY_CONTENT_FIELD]: 'shared-call',
+      };
+      const activeQuery = new URLSearchParams({
+        [STICKY_QUERY_PARAM]: String(activeDuration),
+      });
+      const active = await call(
+        path + '?' + activeQuery,
+        a.token,
+        'PUT',
+        activeContent,
+      );
+      assertEquals(active.status, 200, JSON.stringify(active.body));
+      const activeId = String(active.body.event_id);
+      const initial = await slidingStickySync(a.token);
+      assertEquals(initial.status, 200, JSON.stringify(initial.body));
+      assertEquals(
+        slidingStickyEvents(initial.body, a.room).map((event) =>
+          event.event_id
+        ),
+        [activeId],
+      );
+      const since = slidingStickyBatch(initial.body);
+
+      const leaveContent = {
+        membership: 'leave',
+        [STICKY_KEY_CONTENT_FIELD]: 'shared-call',
+      };
+      const delayedQuery = new URLSearchParams({
+        'org.matrix.msc4140.delay': '60000',
+        [STICKY_QUERY_PARAM]: String(leaveDuration),
+      });
+      const scheduled = await call(
+        path + '?' + delayedQuery,
+        a.token,
+        'PUT',
+        leaveContent,
+      );
+      assertEquals(scheduled.status, 200, JSON.stringify(scheduled.body));
+      const delayId = String(scheduled.body.delay_id);
+      const stored = await theApp().tenant.tx((tx) =>
+        tx.delayedEvents.get(delayId)
+      );
+      assertEquals(stored?.stickyDurationMs, leaveDuration);
+      const listed = await call(management + '/' + delayId, a.token);
+      assertEquals(listed.status, 200, JSON.stringify(listed.body));
+      assertEquals(listed.body.delay_ms, 60000);
+      assertEquals(listed.body.content, leaveContent);
+
+      if (fire === 'send') {
+        const sent = await call(
+          management + '/' + delayId + '/send',
+          a.token,
+          'POST',
+          {},
+        );
+        assertEquals(sent.status, 200, JSON.stringify(sent.body));
+      } else {
+        now += 60001;
+        await theApp().delayedEvents.drain();
+      }
+
+      const synced = await syncV3Sticky(a.token, a.room);
+      assertEquals(synced.length, 2);
+      const activeEvent = synced[0];
+      const leave = synced[1];
+      assertEquals(activeEvent.event_id, activeId);
+      assertEquals(activeEvent.content, activeContent);
+      assertStickyShape(activeEvent, activeDuration);
+      assertNotEquals(leave.event_id, activeId);
+      assertEquals(leave.content, leaveContent);
+      assertStickyShape(leave, leaveDuration);
+
+      const incremental = await slidingStickySync(a.token, {
+        pos: initial.body.pos,
+        since,
+      });
+      assertEquals(incremental.status, 200, JSON.stringify(incremental.body));
+      const replacement = slidingStickyEvents(incremental.body, a.room);
+      assertEquals(replacement.map((event) => event.event_id), [
+        leave.event_id,
+      ]);
+      assertStickyShape(replacement[0], leaveDuration);
+    } finally {
+      Date.now = clock;
+      setConfigForTests({});
+    }
+  });
+}
 suite.test('message transaction retries schedule once and expiry reaches timeline', async () => {
   setConfigForTests({ delayedevents: { maxdelayms: 60000 } });
   try {

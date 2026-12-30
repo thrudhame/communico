@@ -16,6 +16,7 @@ import {
   notFound,
   requireUnfenced,
 } from '#engine/tenant/delayed-events.ts';
+import { STICKY_MAX_DURATION_MS } from '#engine/room/sticky.ts';
 
 export function delayedEventsEnabled(): boolean {
   const limits = config().delayedevents;
@@ -94,6 +95,7 @@ export class DelayedEvents {
     stateKey: string | null;
     content: Record<string, unknown>;
     delay: number;
+    stickyDurationMs?: number | null;
     deviceId: string | null;
     generation?: number;
     txnId?: string;
@@ -104,6 +106,18 @@ export class DelayedEvents {
     }
     if (!Number.isSafeInteger(input.delay) || input.delay < 0) {
       throw new MatrixError(400, 'M_INVALID_PARAM', 'invalid delay');
+    }
+    if (
+      input.stickyDurationMs != null &&
+      (!Number.isSafeInteger(input.stickyDurationMs) ||
+        input.stickyDurationMs <= 0 ||
+        input.stickyDurationMs > STICKY_MAX_DURATION_MS)
+    ) {
+      throw new MatrixError(
+        400,
+        'M_INVALID_PARAM',
+        'invalid sticky duration',
+      );
     }
     if (
       input.delay > config().delayedevents.maxdelayms ||
@@ -170,6 +184,7 @@ export class DelayedEvents {
             stateKey: input.stateKey,
             content: input.content,
             delay: input.delay,
+            stickyDurationMs: input.stickyDurationMs ?? null,
             since: now,
             due: now + input.delay,
             ...cut,
@@ -306,6 +321,9 @@ export class DelayedEvents {
           content: e.content,
           ...(e.stateKey === null ? {} : { state_key: e.stateKey }),
           origin_server_ts: Date.now(),
+          ...(e.stickyDurationMs == null
+            ? {}
+            : { msc4354_sticky: { duration_ms: e.stickyDurationMs } }),
         },
         tenant.signer(),
         submission,

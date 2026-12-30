@@ -5,12 +5,14 @@ import {
 } from '#engine/client/state.ts';
 import { parseJson } from '#engine/operation-body.ts';
 import { scheduleDelayed } from '#engine/client/delayed.ts';
+import { requestedStickyDuration } from '#engine/room/sticky.ts';
 
 export default async function (
   request: import('@pathfinder/pathfinder').PathfinderRequest,
   context: import('@pathfinder/pathfinder').Context,
 ) {
   const content = await parseJson(request) as Record<string, unknown>;
+  const stickyDurationMs = requestedStickyDuration(request.query);
   const roomId = request.params.roomId as string;
   if (request.params.type === 'm.room.canonical_alias') {
     await validateCanonicalAliasContent(roomId, content);
@@ -24,5 +26,6 @@ export default async function (
     '',
     content,
     await authenticatedRoomAuthor(context),
+    stickyDurationMs,
   );
 }

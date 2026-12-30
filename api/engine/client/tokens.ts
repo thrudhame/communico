@@ -15,11 +15,12 @@ export type StreamToken = {
   epoch?: string;
   domain?: string;
   inboxReceipt?: string;
+  stickySeq?: Record<string, number>;
 };
 
 export type DurableStreamHeads = Omit<
   Required<StreamToken>,
-  'epoch' | 'domain' | 'tSeq' | 'inboxReceipt'
+  'epoch' | 'domain' | 'tSeq' | 'inboxReceipt' | 'stickySeq'
 >;
 
 /** Synapse's future-token recovery: clamp durable streams to allocated maxima.
@@ -46,9 +47,9 @@ export function parseStreamToken(raw: string | null): StreamToken | null {
   if (raw.startsWith('v1.')) {
     const envelope = parsePosition(raw);
     if (envelope === null) return null;
-    // Only the existing numeric grammar can inhabit an envelope. Requiring the
-    // issued spelling prevents padding, JSON and shorthand aliases from hashing
-    // into another token's inbox receipt. Domain validation is the consumer's job.
+    // Only the issued legacy payload grammar can inhabit an envelope. Requiring
+    // its canonical spelling prevents padding, JSON and shorthand aliases from
+    // hashing into another token's inbox receipt. Domain validation is the consumer's job.
     const match = /_q([a-f0-9]{32})$/.exec(envelope.payload);
     const cuts = parseLegacyToken(
       match ? envelope.payload.slice(0, match.index) : envelope.payload,
@@ -97,9 +98,50 @@ export function parsePosition(
   return { domain: envelope[0], payload: envelope[1] };
 }
 
+function encodeStickySeq(
+  stickySeq: Record<string, number> | undefined,
+): string | undefined {
+  const entries = Object.entries(stickySeq ?? {}).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0
+  );
+  if (entries.length === 0) return undefined;
+  for (const [roomId, seq] of entries) {
+    if (roomId.length === 0 || !Number.isSafeInteger(seq) || seq < 0) {
+      throw new TypeError('invalid sticky sync cursor');
+    }
+  }
+  return Buffer.from(JSON.stringify(entries)).toString('base64url');
+}
+
+function decodeStickySeq(raw: string): Record<string, number> | null {
+  try {
+    const value: unknown = JSON.parse(
+      Buffer.from(raw, 'base64url').toString(),
+    );
+    if (!Array.isArray(value)) return null;
+    const entries: [string, number][] = [];
+    for (const entry of value) {
+      if (
+        !Array.isArray(entry) || entry.length !== 2 ||
+        typeof entry[0] !== 'string' || entry[0].length === 0 ||
+        typeof entry[1] !== 'number' || !Number.isSafeInteger(entry[1]) ||
+        entry[1] < 0
+      ) return null;
+      entries.push([entry[0], entry[1]]);
+    }
+    for (let index = 1; index < entries.length; index++) {
+      if (entries[index - 1][0] >= entries[index][0]) return null;
+    }
+    const stickySeq = Object.fromEntries(entries);
+    return encodeStickySeq(stickySeq) === raw ? stickySeq : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseLegacyToken(raw: string): StreamToken | null {
   const m =
-    /^s(\d+)(?:_p(\d+))?(?:_t(\d+))?(?:_r(\d+))?(?:_a(\d+))?(?:_d(\d+))?(?:_m(\d+))?(?:_k(\d+))?(?:_n(\d+))?(?:_z([a-f0-9]{32}))?$/
+    /^s(\d+)(?:_p(\d+))?(?:_t(\d+))?(?:_r(\d+))?(?:_a(\d+))?(?:_d(\d+))?(?:_m(\d+))?(?:_k(\d+))?(?:_n(\d+))?(?:_z([a-f0-9]{32}))?(?:_y([A-Za-z0-9_-]+))?$/
       .exec(
         raw,
       );
@@ -109,6 +151,8 @@ function parseLegacyToken(raw: string): StreamToken | null {
       n !== undefined && !Number.isSafeInteger(Number(n))
     )
   ) return null;
+  const stickySeq = m[11] === undefined ? undefined : decodeStickySeq(m[11]);
+  if (m[11] !== undefined && stickySeq === null) return null;
   return {
     eSeq: Number(m[1]),
     pSeq: m[2] ? Number(m[2]) : 0,
@@ -119,6 +163,7 @@ function parseLegacyToken(raw: string): StreamToken | null {
     mSeq: m[7] ? Number(m[7]) : 0,
     kSeq: m[8] ? Number(m[8]) : 0,
     ...(m[9] === undefined ? {} : { nSeq: Number(m[9]) }),
+    ...(stickySeq == null ? {} : { stickySeq }),
     ...(m[10] === undefined ? {} : { epoch: m[10] }),
   };
 }
@@ -136,11 +181,14 @@ export function formatStreamToken(
   epoch?: string,
   domain?: string,
   inboxReceipt?: string,
+  stickySeq?: Record<string, number>,
 ): string {
+  const sticky = encodeStickySeq(stickySeq);
   const cuts =
     `s${eSeq}_p${pSeq}_t${tSeq}_r${rSeq}_a${aSeq}_d${dSeq}_m${mSeq}_k${kSeq}` +
     (nSeq === undefined ? '' : `_n${nSeq}`) +
-    (epoch === undefined ? '' : `_z${epoch}`);
+    (epoch === undefined ? '' : `_z${epoch}`) +
+    (sticky === undefined ? '' : `_y${sticky}`);
   if (domain === undefined) return cuts;
   return formatPosition(
     domain,
@@ -162,5 +210,6 @@ export function encodeStreamToken(t: StreamToken): string {
     t.epoch,
     t.domain,
     t.inboxReceipt,
+    t.stickySeq,
   );
 }

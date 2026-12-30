@@ -3,7 +3,7 @@
 // their per-room selection and member coverage. Neither inherits stripped hints.
 import { theApp } from '#engine/app.ts';
 import type { RoomRead } from '#engine/room/index.ts';
-import { publicationRead } from '#engine/server/read.ts';
+import { type PublicationRead, publicationRead } from '#engine/server/read.ts';
 import { filterEvents, type RoomFilter } from '#engine/tenant/filters.ts';
 import { admitState, type StateAdmission } from './state-admission.ts';
 import type { StateRow } from './read.ts';
@@ -64,6 +64,71 @@ function preparedState(
   };
 }
 
+async function participationContinuity(
+  room: RoomRead,
+  userId: string,
+  sinceCut: number,
+  endCut: number,
+  feed: PublicationRead,
+  sameCutContinuous = false,
+): Promise<'nonjoined' | 'interrupted' | 'continuous'> {
+  // Translate the baseline and payload cuts together. In particular, never
+  // substitute a new stay's imported opening for the old global since cut.
+  const cuts = await feed.ends(room.id, sinceCut, endCut);
+  const a = cuts.find((row) => row.seq <= sinceCut);
+  const b = cuts.at(-1);
+  return await room.tx(async (tx) => {
+    if (!a || !b) return 'nonjoined';
+    if (sameCutContinuous && sinceCut === endCut) {
+      return 'continuous';
+    }
+    const group = await tx.state.publishedAt(a.stay, a.pos);
+    const member = group === null
+      ? null
+      : await tx.state.groupKey(group, 'm.room.member', userId);
+    const event = member === null ? null : await tx.events.get(member);
+    if (
+      event === null || JSON.parse(event.pdu).content?.membership !== 'join'
+    ) return 'nonjoined';
+    if (a.stay !== b.stay) return 'interrupted';
+    // The final departure closes an interval; it does not itself prove a
+    // *new* participation interval. Earlier departures/missing membership do.
+    const target = await tx.state.publishedAt(b.stay, b.pos);
+    const targetId = target === null
+      ? null
+      : await tx.state.groupKey(target, 'm.room.member', userId);
+    const targetEvent = targetId === null
+      ? null
+      : await tx.events.get(targetId);
+    const joined = targetEvent !== null &&
+      JSON.parse(targetEvent.pdu).content?.membership === 'join';
+    return await tx.state.membershipInterrupted(
+        userId,
+        a.pos,
+        b.pos - (joined ? 0 : 1),
+      )
+      ? 'interrupted'
+      : 'continuous';
+  });
+}
+
+export async function hasParticipationReset(
+  room: RoomRead,
+  userId: string,
+  sinceCut: number,
+  endCut: number,
+  feed: PublicationRead,
+): Promise<boolean> {
+  return (await participationContinuity(
+    room,
+    userId,
+    sinceCut,
+    endCut,
+    feed,
+    true,
+  )) !== 'continuous';
+}
+
 export class StateDelivery {
   private constructor(
     readonly roomId: string,
@@ -122,44 +187,14 @@ export class StateDelivery {
     let before: StateRow[] = [];
     let coverage = emptyCoverage();
     if (baseline.form === 'full') {
-      // Translate the baseline and payload cuts together. In particular, never
-      // substitute a new stay's imported opening for the old global since cut.
-      const cuts = await feed.ends(room.id, baseline.cut, end);
-      const a = cuts.find((row) => row.seq <= baseline.cut);
-      const b = cuts.at(-1);
-      reason = await room.tx(async (tx): Promise<StateDelivery['reason']> => {
-        if (!a || !b) return 'nonjoined';
-        if (source.protocol === 'sliding' && baseline.cut === end) {
-          return 'continuous';
-        }
-        const group = await tx.state.publishedAt(a.stay, a.pos);
-        const member = group === null
-          ? null
-          : await tx.state.groupKey(group, 'm.room.member', userId);
-        const event = member === null ? null : await tx.events.get(member);
-        if (
-          event === null || JSON.parse(event.pdu).content?.membership !== 'join'
-        ) return 'nonjoined';
-        if (a.stay !== b.stay) return 'interrupted';
-        // The final departure closes an interval; it does not itself prove a
-        // *new* participation interval. Earlier departures/missing membership do.
-        const target = await tx.state.publishedAt(b.stay, b.pos);
-        const targetId = target === null
-          ? null
-          : await tx.state.groupKey(target, 'm.room.member', userId);
-        const targetEvent = targetId === null
-          ? null
-          : await tx.events.get(targetId);
-        const joined = targetEvent !== null &&
-          JSON.parse(targetEvent.pdu).content?.membership === 'join';
-        return await tx.state.membershipInterrupted(
-            userId,
-            a.pos,
-            b.pos - (joined ? 0 : 1),
-          )
-          ? 'interrupted'
-          : 'continuous';
-      });
+      reason = await participationContinuity(
+        room,
+        userId,
+        baseline.cut,
+        end,
+        feed,
+        source.protocol === 'sliding',
+      );
       if (
         reason === 'continuous' &&
         !(source.protocol === 'ordinary' && source.fullState)
@@ -195,6 +230,7 @@ export class StateDelivery {
 
   ordinary(admission: StateAdmission, input: {
     timeline: Json[];
+    sticky: Json[];
     limited: boolean;
     filter: RoomFilter;
     stateAfter: boolean;
@@ -214,7 +250,9 @@ export class StateDelivery {
       input.filter.timeline.lazy_load_members
     ) {
       const senders = new Set(
-        input.timeline.map((event) => String(event.sender)),
+        [...input.timeline, ...input.sticky].map((event) =>
+          String(event.sender)
+        ),
       );
       const mandatoryOwn = this.reset ||
         rows.some((row) =>

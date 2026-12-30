@@ -18,6 +18,10 @@ import {
   prejoinDisplays,
   savedPrejoinDisplay,
 } from '#engine/federation/prejoin.ts';
+import {
+  STICKY_TTL_UNSIGNED_FIELD,
+  stickyExpiresAt,
+} from '#engine/room/sticky.ts';
 
 export type Viewer = {
   userId: string;
@@ -39,6 +43,9 @@ function clientShape(
   };
   if (pdu.state_key != null) event.state_key = pdu.state_key;
   if (pdu.redacts != null) event.redacts = pdu.redacts;
+  if (pdu.msc4354_sticky != null) {
+    event.msc4354_sticky = pdu.msc4354_sticky;
+  }
   return event;
 }
 
@@ -99,6 +106,8 @@ export type RenderOptions = {
   omitRoomId?: boolean;
   bundleThreads?: boolean;
   eventFormat?: 'client' | 'federation';
+  // MSC4354 grants every joined viewer sticky events regardless of history.
+  bypassHistory?: boolean;
 };
 export type PublicationPoint = { stay: number; pos: number };
 
@@ -173,6 +182,7 @@ type LoadedEvent = {
   prejoinIds: string[] | null;
   membership: unknown;
   viewerMembership: string | undefined;
+  receivedTs: number;
 };
 
 async function captureAndRender(
@@ -200,7 +210,7 @@ async function captureAndRender(
     const rows = await tx.events.list(ids);
     const statuses = await tx.events.statuses(ids);
     const refs = await tx.state.eventStateRefs(ids);
-    const visible = admission === undefined
+    const visible = admission === undefined && opts?.bypassHistory !== true
       ? await visibleEventsAt(viewer!.userId, tx, rows, statuses, refs)
       : null;
     const selected = [];
@@ -208,12 +218,9 @@ async function captureAndRender(
       if (take !== undefined && selected.length >= take) break;
       const row = rows.get(id);
       if (row === undefined) continue;
-      if (visible !== null) {
-        if (
-          !visible.has(id) ||
-          (row.state_key === null && ignored.has(row.sender))
-        ) continue;
-      } else if (statuses.get(id)?.standing !== 'accepted') continue;
+      if (visible !== null && !visible.has(id)) continue;
+      if (statuses.get(id)?.standing !== 'accepted') continue;
+      if (row.state_key === null && ignored.has(row.sender)) continue;
       selected.push(row);
     }
     const cuts = selected.flatMap((row, index) => {
@@ -276,6 +283,7 @@ async function captureAndRender(
         membership,
         prejoinIds,
         viewerMembership,
+        receivedTs: statuses.get(id)?.received_ts ?? pdu.origin_server_ts,
       });
     }
     return { version, events };
@@ -435,6 +443,15 @@ async function captureAndRender(
       };
     }
     if (Object.keys(relations).length) unsigned['m.relations'] = relations;
+    const stickyExpiry = reason === undefined
+      ? stickyExpiresAt(pdu, loaded.receivedTs)
+      : null;
+    if (stickyExpiry !== null) {
+      const stickyTtl = stickyExpiry - Date.now();
+      if (stickyTtl > 0) {
+        unsigned[STICKY_TTL_UNSIGNED_FIELD] = Math.max(0, stickyTtl);
+      }
+    }
     event.unsigned = unsigned;
     result.set(id, event);
   }

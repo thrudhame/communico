@@ -4,12 +4,14 @@ import { parseJson } from '#engine/operation-body.ts';
 import { scheduleDelayed } from '#engine/client/delayed.ts';
 import { requestedDelay } from '#engine/delayed-events.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
+import { requestedStickyDuration } from '#engine/room/sticky.ts';
 
 export default async function (
   request: import('@pathfinder/pathfinder').PathfinderRequest,
   context: import('@pathfinder/pathfinder').Context,
 ) {
   const content = await parseJson(request) as Record<string, unknown>;
+  const stickyDurationMs = requestedStickyDuration(request.query);
   const local = (context.app as { sendEvent?: typeof sendEvent }).sendEvent;
   if (local === undefined) {
     const delayed = await scheduleDelayed(
@@ -32,5 +34,6 @@ export default async function (
     request.params.txnId as string,
     context.state.deviceGeneration as number | undefined,
     (await authenticatedRoomAuthor(context))?.session,
+    stickyDurationMs,
   );
 }
