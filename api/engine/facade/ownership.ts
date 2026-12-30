@@ -387,14 +387,17 @@ async function readExportedOwnerControl(conn: Conn, control: OwnerControl) {
   );
   if (!row) return undefined;
   const signed = JSON.parse(String(row.signed_json)) as Signed<OwnerControl>;
+  const [home, selected] = control.nodes;
+  const [priorHome, priorSelected] = signed.body.nodes;
   if (
     signed.body.pairing !== control.pairing ||
     signed.body.grantRevision !== control.grantRevision ||
     signed.body.server !== control.server ||
-    signed.body.nodes.some(function differsFromGrant(author) {
-      const current = control.nodes.find((node) => node.node === author.node);
-      return !current || author.incarnation !== current.incarnation;
-    })
+    !priorHome || !priorSelected ||
+    priorHome.node !== home.node ||
+    priorHome.incarnation !== home.incarnation ||
+    priorSelected.node !== selected.node ||
+    priorSelected.incarnation !== selected.incarnation
   ) mismatch('published ownership control differs from current grant');
   return signed;
 }
@@ -559,7 +562,12 @@ async function publishHomeOwnerControl(
     .sort();
   if (!existing && history.length) body.retiredEdgeIncarnations = history;
   if (!existing && active.length === 1) {
-    if (retired.size && !retired.has(edge.incarnation)) {
+    const publishedLane = published.get(
+      canonicalJson([edge.node, edge.incarnation]),
+    );
+    if (publishedLane) {
+      edge.lane = publishedLane;
+    } else if (retired.size && !retired.has(edge.incarnation)) {
       edge.lane = await db.tx(async function reserveFreshEdgeLane(conn) {
         // Preserve the legacy single-facade pre-activation contract exactly.
         if (!await tenantAuthority(conn)) return edge.lane;
@@ -578,6 +586,7 @@ async function publishHomeOwnerControl(
   } else if (!existing) {
     await db.tx(async function reserveMultiFacadeLanes(conn) {
       let legacyAssigned = false;
+      let legacyNode: string | undefined;
       for (const candidate of active) {
         const lane = published.get(
           canonicalJson([candidate.node, candidate.incarnation]),
@@ -585,11 +594,11 @@ async function publishHomeOwnerControl(
         if (lane && lane.last === undefined) {
           if (legacyAssigned) mismatch('multiple legacy device-stream lanes');
           legacyAssigned = true;
+          legacyNode = candidate.node;
         }
       }
-      const legacyNode = active.find((candidate) =>
-        published.get(canonicalJson([candidate.node, candidate.incarnation]))
-          ?.last === undefined
+      legacyNode ??= active.find((candidate) =>
+        !published.has(canonicalJson([candidate.node, candidate.incarnation]))
       )?.node ?? active[0].node;
       for (const candidate of active) {
         const selected = body.nodes.find((node) =>

@@ -27,6 +27,7 @@ import {
   installDeviceStreamFloor,
 } from '#engine/tenant/device-stream.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
+import { freezeBatch, frozenBatch } from '#engine/server/delivery.ts';
 import {
   activateTenantAuthority,
   type AuthorityFact,
@@ -71,8 +72,10 @@ type FixtureContext = {
 async function multiFixture(
   count: number,
   afterEdge?: (context: FixtureContext) => Promise<void>,
+  deferFirstConfirmation = false,
 ) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-multi-owner-' });
+  let deferredConfirmation: (() => Promise<void>) | undefined;
   const open = (name: string) =>
     openStore(settings(dir + '/' + name), {
       schemas: { server: serverSchema, tenant: tenantSchema },
@@ -111,10 +114,12 @@ async function multiFixture(
       bundle.id,
       await fp.challenge(bundle.id, bundle.secret, 'a'.repeat(64)),
     );
-    await hp.confirm(
-      bundle.id,
-      await fp.complete(bundle.id, grant, 'a'.repeat(64)),
-    );
+    const receipt = await fp.complete(bundle.id, grant, 'a'.repeat(64));
+    if (deferFirstConfirmation && index === 0) {
+      deferredConfirmation = () => hp.confirm(bundle.id, receipt);
+    } else {
+      await hp.confirm(bundle.id, receipt);
+    }
     await enrolledTenant(store, fp, SERVER, name);
     const tenant = await store.tenant(SERVER);
     const journal = new Journal(await store.server(), LINK_SUPPORTED);
@@ -142,12 +147,20 @@ async function multiFixture(
     hp,
     hj,
     edges,
+    async confirmDeferred() {
+      await deferredConfirmation?.();
+      deferredConfirmation = undefined;
+    },
     async close() {
       await Promise.all(edges.map((edge) => edge.store.close()));
       await home.close();
       await Deno.remove(dir, { recursive: true });
     },
   };
+}
+
+function ownerBody(record: Awaited<ReturnType<typeof exportOwnerControl>>) {
+  return (record.payload as { body: OwnerControl }).body;
 }
 
 Deno.test('OwnerControl v3 assigns collision-free wire lanes to Home and three facades', async () => {
@@ -232,6 +245,102 @@ Deno.test('OwnerControl v3 assigns collision-free wire lanes to Home and three f
     assertEquals(new Set(all).size, all.length);
     assert(streams.get('home')!.every((id) => id % 2 === 1));
     assert(streams.get('edge_a')!.every((id) => id % 2 === 0));
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('owner control export advances after a sibling facade is revoked', async () => {
+  const f = await multiFixture(2, async ({ home, tenant, hp, edges }) => {
+    if (edges.length === 1) {
+      await exportOwnerControl(home, tenant, hp, edges[0].bundle.id);
+    }
+  });
+  try {
+    const [a, b] = f.edges;
+    const multi = await exportOwnerControl(f.home, f.tenant, f.hp, a.bundle.id);
+    assertEquals(ownerBody(multi).nodes.map((node) => node.node), [
+      'home',
+      'edge_a',
+      'edge_b',
+    ]);
+
+    await f.hp.revoke(b.bundle.id);
+    const next = await exportOwnerControl(f.home, f.tenant, f.hp, a.bundle.id);
+    const body = ownerBody(next);
+    assertEquals(body.revision, ownerBody(multi).revision + 1);
+    assertEquals(body.nodes.map((node) => node.node), ['home', 'edge_a']);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('single-facade export reuses its published bounded lane after sibling revocation', async () => {
+  const f = await multiFixture(2, async ({ home, tenant, hp, edges }) => {
+    if (edges.length === 1) {
+      await exportOwnerControl(home, tenant, hp, edges[0].bundle.id);
+    }
+  });
+  try {
+    const [a, b] = f.edges;
+    const multi = await exportOwnerControl(f.home, f.tenant, f.hp, b.bundle.id);
+    const bounded = ownerBody(multi).nodes.find((node) =>
+      node.node === b.name
+    )!.lane;
+    assert(bounded.last !== undefined);
+
+    await f.hp.revoke(a.bundle.id);
+    const single = await exportOwnerControl(
+      f.home,
+      f.tenant,
+      f.hp,
+      b.bundle.id,
+    );
+    const body = ownerBody(single);
+    assertEquals(body.nodes.map((node) => node.node), ['home', 'edge_b']);
+    assertEquals(body.nodes[1].lane, bounded);
+    assertEquals(
+      await exportOwnerControl(f.home, f.tenant, f.hp, b.bundle.id),
+      single,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('multi-facade export preserves the published legacy lane after out-of-order enrollment', async () => {
+  const f = await multiFixture(
+    2,
+    async ({ home, tenant, hp, edges }) => {
+      if (edges.length === 2) {
+        const initial = await exportOwnerControl(
+          home,
+          tenant,
+          hp,
+          edges[1].bundle.id,
+        );
+        assertEquals(ownerBody(initial).nodes[1].lane, {
+          offset: 2,
+          stride: 2,
+        });
+      }
+    },
+    true,
+  );
+  try {
+    await f.confirmDeferred();
+    const multi = await exportOwnerControl(
+      f.home,
+      f.tenant,
+      f.hp,
+      f.edges[1].bundle.id,
+    );
+    const body = ownerBody(multi);
+    const a = body.nodes.find((node) => node.node === 'edge_a')!.lane;
+    const b = body.nodes.find((node) => node.node === 'edge_b')!.lane;
+    assertEquals(b, { offset: 2, stride: 2 });
+    assert(a.last !== undefined);
+    assert(a.offset % 2 === 1, 'the new facade must use the disjoint odd lane');
   } finally {
     await f.close();
   }
@@ -506,6 +615,96 @@ Deno.test('facade egress fails over a dead or revoked route with the identical f
         }
       },
     );
+  }
+});
+
+Deno.test('retired frozen facade egress fails over through its original custody', async () => {
+  const f = await multiFixture(2);
+  try {
+    const db = await f.home.server();
+    const [a, b] = f.edges;
+    const destination = 'remote.test';
+    const candidate = {
+      destination,
+      txnId: 'retired-frozen-txn',
+      body: JSON.stringify({
+        origin: SERVER,
+        origin_server_ts: 1,
+        pdus: [],
+        edus: [],
+      }),
+    };
+    const batch = {
+      txnId: candidate.txnId,
+      body: candidate.body,
+      rows: [],
+      sources: [],
+    };
+    await db.execute('INSERT INTO facade_egress_routes VALUES(?,?,?)', [
+      destination,
+      a.name,
+      a.bundle.id,
+    ]);
+    assert(await freezeBatch(db, destination, batch));
+
+    let primaryReachable = true;
+    const sent: unknown[] = [];
+    const home = new HomeEgress(
+      db,
+      f.hp,
+      f.hj,
+      f.edges.map((edge) => edge.name),
+      'facade',
+      () => {
+        throw new Error('facade mode must not use direct dispatch');
+      },
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      (node) => node === b.name || (node === a.name && primaryReachable),
+    );
+    await assertRejects(
+      () => home.dispatch(candidate),
+      Error,
+      'awaits its destination owner',
+    );
+    assertEquals(await frozenBatch(db, destination, true), batch);
+
+    await f.hp.revoke(a.bundle.id);
+    primaryReachable = false;
+    await assertRejects(
+      () => home.dispatch(candidate),
+      Error,
+      'awaits its destination owner',
+    );
+    assertEquals(
+      await db.query(
+        'SELECT pairing,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
+        [destination, candidate.txnId],
+      ),
+      [{ pairing: a.bundle.id, result_json: null }],
+    );
+
+    await pumpFacade(f, 1, destination, sent);
+    assertEquals(await home.dispatch(candidate), { pdus: {} });
+    assertEquals(sent, [{ ...candidate, mode: 'facade' }]);
+    assertEquals(
+      await db.query(
+        'SELECT pairing,result_json FROM facade_egress WHERE destination=? AND txn_id=?',
+        [destination, candidate.txnId],
+      ),
+      [{ pairing: a.bundle.id, result_json: '{"pdus":{}}' }],
+    );
+    assertEquals(
+      await db.query(
+        'SELECT peer,pairing FROM facade_egress_routes WHERE destination=?',
+        [destination],
+      ),
+      [{ peer: b.name, pairing: b.bundle.id }],
+    );
+  } finally {
+    await f.close();
   }
 });
 

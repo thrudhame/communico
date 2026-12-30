@@ -1015,12 +1015,57 @@ export class HomeEgress {
     ) {
       const sibling = await this.reachableSibling(route);
       if (sibling) {
+        const { peer, stream, proposalId } = proposalPlacement(
+          route,
+          candidate,
+        );
+        const priorOnRoute = await this.journal.outgoing(
+          peer,
+          stream,
+          proposalId,
+        );
+        const frozen = state === 'retired' && priorOnRoute
+          ? await frozenBatch(this.db, candidate.destination, true)
+          : null;
+        if (
+          frozen && frozen.txnId === candidate.txnId &&
+          frozen.body === candidate.body
+        ) {
+          const response = await this.reconcileRetired(
+            route,
+            sibling,
+            candidate,
+          );
+          await this.migrateRoute(candidate.destination, route, sibling);
+          return response;
+        }
         const replacement = await this.migrateRoute(
           candidate.destination,
           route,
           sibling,
         );
-        return await this.dispatchOnRoute(replacement, candidate, selectedMode);
+        const response = await this.dispatchOnRoute(
+          replacement,
+          candidate,
+          selectedMode,
+        );
+        if (
+          receipt && receipt.result_json === null &&
+          receipt.pairing === route.pairing
+        ) {
+          await this.db.tx(async (conn) => {
+            await conn.execute(
+              'UPDATE facade_egress SET result_json=? WHERE destination=? AND txn_id=? AND pairing=? AND result_json IS NULL',
+              [
+                canonicalJson(responseOf(response)),
+                candidate.destination,
+                candidate.txnId,
+                route.pairing,
+              ],
+            );
+          });
+        }
+        return response;
       }
       if (
         selectedMode === 'direct' && await this.allFacadesUnreachable() &&
