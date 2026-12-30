@@ -100,13 +100,17 @@ for (const migrated of [false, true]) {
         if (kind === 'server') {
           assertEquals(
             await db.query("SELECT v FROM meta WHERE k='schema_version'"),
-            [{ v: '89' }],
+            [{ v: '90' }],
           );
           assertEquals(
             (await db.query(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('facade_peer_roster','facade_ingress_peers') ORDER BY name",
+              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('facade_authority_generation','facade_peer_roster','facade_ingress_peers') ORDER BY name",
             )).map((row) => row.name),
-            ['facade_ingress_peers', 'facade_peer_roster'],
+            [
+              'facade_authority_generation',
+              'facade_ingress_peers',
+              'facade_peer_roster',
+            ],
           );
           await db.tx(async (conn) => {
             await conn.execute(
@@ -150,13 +154,29 @@ for (const migrated of [false, true]) {
         if (kind === 'tenants') {
           assertEquals(
             await db.query("SELECT v FROM meta WHERE k='schema_version'"),
-            [{ v: '69' }],
+            [{ v: '70' }],
           );
           assertEquals(
             (await db.query('PRAGMA table_info(tenant_authority_peers)')).map(
               (row) => row.name,
             ),
             ['node', 'incarnation'],
+          );
+          assertEquals(
+            (await db.query('PRAGMA table_info(roaming_key_peer_scopes)')).map(
+              (row) => row.name,
+            ),
+            [
+              'localpart',
+              'pairing',
+              'revision',
+              'home',
+              'edge_node',
+              'edge_incarnation',
+              'ready',
+              'burned',
+              'probe',
+            ],
           );
           assertEquals(
             (await db.query(

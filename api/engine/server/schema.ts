@@ -61,6 +61,7 @@ import {
   RECEIPT_GRAPH_SQL,
 } from '#engine/server/receipt-frontier.ts';
 import {
+  AUTHORITY_GENERATION_SQL,
   FACADE_ACME_SQL,
   FACADE_INGRESS_PHASE_SQL,
   FACADE_INGRESS_POLICY_SQL,
@@ -660,7 +661,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 89,
+  version: 90,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -757,9 +758,11 @@ export const serverSchema: SchemaProvider = {
     await db.exec(REPLICA_STAGE_SQL);
     await db.exec(ADMIN_SESSIONS_SQL);
     await db.exec(ADMIN_WARNING_DISMISSALS_SQL);
+    await db.exec(AUTHORITY_GENERATION_SQL);
     await initDirectoryRankState(db, true);
   },
   migrations: {
+    89: (conn) => conn.exec(AUTHORITY_GENERATION_SQL),
     3: (conn) => conn.exec(DEVICE_CHANGES_SQL),
     4: (conn) => conn.exec(DEVICE_TRACKING_SQL),
     5: (conn) => conn.exec(RELIABLE_DELIVERY_SQL),

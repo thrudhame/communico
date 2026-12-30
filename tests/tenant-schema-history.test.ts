@@ -3,7 +3,7 @@ import { openStore } from '#engine/store/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { historicalTenantSchema } from '#tests/fixtures/tenant-schema-history.ts';
 
-Deno.test('tenant schema v68 -> v69 adds authority peers and preserves delayed events and login tokens', async () => {
+Deno.test('tenant schema v68 -> v70 adds authority peers and roaming peer scopes while preserving delayed events and login tokens', async () => {
   const dir = await Deno.makeTempDir({ prefix: 'tenant-schema-history-' });
   const settings = {
     dir,
@@ -44,7 +44,7 @@ Deno.test('tenant schema v68 -> v69 adds authority peers and preserves delayed e
     for (const db of [upgraded, fresh]) {
       assertEquals(
         (await db.query("SELECT v FROM meta WHERE k='schema_version'"))[0].v,
-        '69',
+        '70',
       );
       assertEquals(
         (await db.query('PRAGMA table_info(login_tokens)')).map((row) =>
@@ -77,6 +77,30 @@ Deno.test('tenant schema v68 -> v69 adds authority peers and preserves delayed e
           "INSERT INTO tenant_authority_peers VALUES('edge-a','incarnation')",
         )
       );
+      assertEquals(
+        (await db.query('PRAGMA table_info(roaming_key_peer_scopes)')).map(
+          (row) => row.name,
+        ),
+        [
+          'localpart',
+          'pairing',
+          'revision',
+          'home',
+          'edge_node',
+          'edge_incarnation',
+          'ready',
+          'burned',
+          'probe',
+        ],
+      );
+      await db.execute(
+        "INSERT INTO roaming_key_peer_scopes(localpart,pairing,revision,home,edge_node,edge_incarnation,ready) VALUES('alice','pairing-a',1,'home-inc','edge-a','edge-inc',1)",
+      );
+      await assertRejects(() =>
+        db.execute(
+          "INSERT INTO roaming_key_peer_scopes(localpart,pairing,revision,home,edge_node,edge_incarnation,ready) VALUES('alice','pairing-a',1,'home-inc','edge-a','edge-inc',1)",
+        )
+      );
     }
     await fresh.execute(
       `INSERT INTO delayed_events
@@ -101,6 +125,20 @@ Deno.test('tenant schema v68 -> v69 adds authority peers and preserves delayed e
     assertEquals(
       await reopened.query('SELECT * FROM tenant_authority_peers'),
       [{ node: 'edge-a', incarnation: 'incarnation' }],
+    );
+    assertEquals(
+      await reopened.query('SELECT * FROM roaming_key_peer_scopes'),
+      [{
+        localpart: 'alice',
+        pairing: 'pairing-a',
+        revision: 1,
+        home: 'home-inc',
+        edge_node: 'edge-a',
+        edge_incarnation: 'edge-inc',
+        ready: 1,
+        burned: 0,
+        probe: null,
+      }],
     );
   } finally {
     await store.close();

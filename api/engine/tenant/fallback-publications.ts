@@ -14,7 +14,11 @@ import { nextCounter } from './accountdata.ts';
 import { poolChanged } from './changes.ts';
 import { deviceById, deviceExists, type DeviceIdentity } from './devices.ts';
 import { bounded, type Json, keyId, object } from './e2ee.ts';
-import { registryDevice, tenantAuthority } from './session-authority.ts';
+import {
+  registryDevice,
+  tenantAuthority,
+  tenantAuthorityPeers,
+} from './session-authority.ts';
 
 export const FALLBACK_PUBLICATIONS_SQL = `
 CREATE TABLE fallback_publications(localpart TEXT NOT NULL,device_id TEXT NOT NULL,device_incarnation TEXT NOT NULL,home_incarnation TEXT NOT NULL,revision INTEGER NOT NULL,spare_json TEXT,PRIMARY KEY(localpart,device_id,device_incarnation));
@@ -616,7 +620,13 @@ export async function importFallbackFact(
       use,
     ) > 0;
   }
-  if (owner.node !== 'home' || source !== owner.edgeNode) invalid();
+  if (owner.node !== 'home') invalid();
+  const peers = await tenantAuthorityPeers(conn);
+  if (
+    source !== owner.edgeNode && !peers.some((peer) => peer.node === source)
+  ) {
+    invalid();
+  }
   return await retainFallbackUse(conn, localpart, fact, roaming) === 'applied';
 }
 
