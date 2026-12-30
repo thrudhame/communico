@@ -12,12 +12,12 @@ Its job is to make your Matrix homeserver reachable on the public internet -- fo
 
 A Facade keeps public Matrix traffic strictly separate from its private link to Home:
 
-| Listener                                 | Default                         | Purpose                                                                                                                                                                                        |
-| ---------------------------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Public Matrix HTTPS                      | `443` (and `8448` if federated) | Public Client-Server and Federation Matrix traffic, served either by built-in managed ACME HTTPS (`facade.acme = "production"`) or behind a manual TLS reverse proxy.                          |
-| ACME HTTP-01 challenge                   | `80` (managed TLS only)         | Serves Let's Encrypt HTTP-01 validation challenges only -- never Matrix routes or admin endpoints.                                                                                             |
-| Dedicated Home link (`facade.linkport`)  | `8449`                          | Certificate-pinned mutual-TLS (mTLS) listener strictly for Home (`/_communico/link/v1/`). Uses its own DNS name and certificate identity, independent of public HTTPS and Matrix signing keys. |
-| Local Admin Unix socket (`admin.socket`) | `<store>/admin.sock`            | Local operator inspection (pairing status, replication lag, storage budget, managed TLS status, conflict recovery).                                                                            |
+| Listener                                 | Default                            | Purpose                                                                                                                                                                                        |
+| ---------------------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Public Matrix HTTPS                      | `443` (and `8448` if federated)    | Public Client-Server and Federation Matrix traffic, served either by built-in managed ACME HTTPS (`facade.acme = "production"`) or behind a manual TLS reverse proxy.                          |
+| ACME HTTP-01 challenge                   | `80` (managed TLS only)            | Serves Let's Encrypt HTTP-01 validation challenges only -- never Matrix routes or admin endpoints.                                                                                             |
+| Dedicated Home link (`facade.linkport`)  | `8449`                             | Certificate-pinned mutual-TLS (mTLS) listener strictly for Home (`/_communico/link/v1/`). Uses its own DNS name and certificate identity, independent of public HTTPS and Matrix signing keys. |
+| Local Admin Unix socket (`admin.socket`) | `admin.sock` beside the store root | Local operator inspection (pairing status, replication lag, storage budget, managed TLS status, conflict recovery).                                                                            |
 
 ## How the Home-to-Facade connection works
 
@@ -47,15 +47,15 @@ A Facade enables public Matrix routes incrementally by configured phase (`facade
   - Client login and interactive room writes remain on Home.
 - **F2 (Full public client edge)**:
   - Adds client login, token refresh, logout, Sync v3, Simplified Sliding Sync, E2EE device/key/to-device coordination, room reads/writes, push notifications, and delayed/sticky events.
-  - Supports **LAN/public roaming** when paired with Home's managed LAN HTTPS listener: a device signed in under your public hostname switches seamlessly between Home on Wi-Fi and the Facade on mobile data.
+  - Supports **LAN/public roaming** when paired with Home's managed LAN HTTPS listener and once the account is selected and completes roaming bootstrap: a device signed in under your public hostname switches seamlessly between Home on Wi-Fi and the Facade on mobile data (token refresh stays tied to the issuing ingress). Check roaming readiness before enabling LAN DNS overrides; see [LAN HTTPS and roaming](FACADE.md#lan-https-and-roaming).
 
 ## Offline and degraded behavior
 
 Because both sides keep durable local state, a Home or internet outage does not take the Facade offline:
 
 - **Inbound federation**: Remote server transactions continue landing in the Facade's durable **mailbox** (subject to configured size/age limits) and drain to Home in order once the link returns.
-- **Existing F2 clients (local view)**: Clients already signed in can keep reading replicated rooms and sending ordinary room messages, read receipts, and typing indicators. Local writes are recorded in the Facade's restore/local log and overlaid onto reads (`local-cut`) so Sync v3 and Sliding Sync immediately reflect them.
-- **Bounded auth staleness**: While Home is unreachable, the Facade honors its last applied auth cut according to `facade.allowstaleauth` and `facade.authmaxstalehours`. Revocations made on Home during a partition take effect once the link reconciles.
+- **Existing F2 clients (local view)**: Clients already signed in can keep reading replicated rooms and sending ordinary room messages and read receipts. Those durable local writes are recorded in the Facade's restore/local log and overlaid onto reads (`local-cut`) so Sync v3 and Sliding Sync immediately reflect them. Typing indicators continue to work in memory (process-local, ephemeral, and not persisted to the local log).
+- **Auth staleness policy**: While Home is unreachable, the Facade honors its last applied auth cut according to `facade.allowstaleauth` (default `true`) and `facade.authmaxstalehours` (default `0`, meaning no age limit for the duration of a partition). Set a positive `facade.authmaxstalehours` to bound how long offline auth stays valid. Revocations made on Home during a partition take effect once the link reconciles.
 - **Operations requiring Home**: Actions that require authoritative coordination (room creation, membership changes, redactions, or cross-partition account changes) fail explicitly with a retryable error rather than splitting truth.
 - **Automatic catch-up**: When Home reconnects, journal reconciliation pulls queued writes and mailbox entries back to Home, resolves any conflicts explicitly (recoverable via admin tools), and resumes normal replication.
 
@@ -64,10 +64,10 @@ Because both sides keep durable local state, a Home or internet outage does not 
 Facades often run on small cloud VPS instances, so disk usage is managed explicitly:
 
 - **Home stays the archive**: Client uploads accepted on the Facade are copied back to Home (`media-copy`). When a client requests an older original the Facade does not hold, the Facade registers a want (`media-wants`) and Home delivers it over the link.
-- **Bounded storage**: `facade.storagebudgetbytes` caps total disk usage (defaulting to a filesystem safety ceiling) so remote media caching or mailbox growth cannot silently fill the VPS disk.
+- **Configurable storage cap**: `facade.storagebudgetbytes` sets a software cap on aggregate store usage (`-1` defaults to 99% per filesystem; `0` disables the software cap). Cold startup may temporarily exceed an explicit cap when opening and recovering the store if the filesystem has room.
 
 ## Trust and security boundaries
 
 - **Explicit pairing**: Enrollment uses a protected one-time out-of-band pairing bundle and certificate-pinned mTLS. Role, server name, and node ID are permanently bound to the Facade's store.
-- **Signing key custody**: Home keeps the master Matrix signing key and co-signs key documents for the Facade (with an optional offline validity horizon via `facade.maxofflinedays`). The Facade cannot mint new signing authority on its own.
-- **Managed HTTPS isolation**: When `facade.acme` is enabled, the Facade runs ACME HTTP-01 and shares the resulting HTTPS certificate and key over the mTLS link for Home's optional LAN HTTPS listener. A compromised Facade exposes its cached data and HTTPS key copy, never Home's master Matrix signing key, and can be revoked and replaced cleanly (including replaying its recovery log onto a replacement Facade).
+- **Signing key custody and compromise limits**: Home keeps the master Matrix signing key and co-signs key documents for the Facade (with an optional offline validity horizon via `facade.maxofflinedays`). The Facade cannot mint new signing keys on its own, but it does hold its own active Matrix signing key with authority for the server name. If a Facade is compromised, an attacker can abuse that key and retirement cannot force remote servers to reject cached keys or forged backdated events; see [Facade signing-key retirement](FACADE.md#facade-signing-key-retirement) for the retirement and replacement procedure.
+- **Managed HTTPS isolation**: When `facade.acme` is enabled, the Facade runs ACME HTTP-01 and shares the resulting HTTPS certificate and key over the mTLS link for Home's optional LAN HTTPS listener. A compromised Facade exposes its cached data, its own Matrix signing key, and its copy of the HTTPS key (not Home's master Matrix signing key), so you must revoke its pairing, retire its signing key, rotate the HTTPS key, and arrange CA revocation as appropriate.

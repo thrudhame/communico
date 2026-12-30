@@ -25,7 +25,7 @@ Home separates Matrix traffic, local administration, and optional LAN HTTPS:
 | Matrix HTTP (`server.port`)                | `8008`                                 | Matrix Client-Server API (Sync v3, Sliding Sync, media, discovery, and optional direct federation behind a reverse proxy).                                      |
 | Federation TLS (`federation.port`)         | `8448`                                 | Optional standalone Matrix federation listener when federation is enabled without a Facade or reverse proxy.                                                    |
 | LAN HTTPS (`lanhttps.bind` / `port`)       | off / `443`                            | Optional LAN-only HTTPS listener using the managed certificate pulled from a paired Facade, enabling seamless roaming under your public hostname on home Wi-Fi. |
-| Admin Unix socket (`admin.socket`)         | `<store>/admin.sock`                   | Private local operator API for CLI tools (backups, federation peers, facade pairing, TLS status).                                                               |
+| Admin Unix socket (`admin.socket`)         | `admin.sock` beside the store root     | Private local operator API for CLI tools (backups, federation peers, facade pairing, TLS status).                                                               |
 | Admin HTTP UI (`admin.http.bind` / `port`) | off / `8009` (`8000` via setup wizard) | Browser-based Admin UI and first-run Setup Wizard (plaintext HTTP meant for `127.0.0.1`, a trusted LAN, or behind a TLS reverse proxy).                         |
 
 ## Storage layout
@@ -35,7 +35,7 @@ Communico requires no external database server. One store directory holds embedd
 - **`rooms/<hash>/data.db`** (one database per room): Validated PDUs, DAG edges (`prev_events` / `auth_events`), state-resolution snapshots and deltas, participation stays, timeline segments, and active sticky events.
 - **`tenants/<hash>/data.db`** (one per configured server name): Server signing identity, accounts, access/refresh/login tokens, devices, E2EE one-time keys and cross-signing keys, account data, filters, pushers, and delayed events.
 - **`server/data.db`** (cross-room server state): Global publication feed, sync projections and notification counts, federation peers/blocks/outbox, facade pairing registry, and replication journals.
-- **Media root (`media.root`)**: Permanent local uploads plus a size-bounded cache for remote media, tracked by metadata in the store.
+- **Media root (`media.root`)**: Permanent local uploads plus an optional size-bounded cache for remote media (`media.cache.maxbytes` and `media.cache.remote.maxbytes` both default to `0`, meaning unlimited until configured), tracked by metadata in the store.
 
 A store's role (`home` or `facade`) and server name are bound durably at startup so a config change can never accidentally repurpose an existing database.
 
@@ -47,7 +47,7 @@ A store's role (`home` or `facade`) and server name are bound durably at startup
 
 ## Federation and privacy boundaries
 
-- **Federation is opt-in**: Disabled by default so a private family or team server never exchanges traffic with external homeservers unless you enable it.
+- **Federation defaults**: The shipped configuration (`defaults/communico.toml`) sets `federation.enabled = true` and `federation.mode = "open"`. The Home setup wizard turns federation off by default (`federation.enabled = false`) for private family or team servers; if configuring manually, set `federation.enabled = false` to disable external server traffic.
 - **When enabled**: Home signs and delivers outbound federation transactions via a durable outbox (directly or coordinated through a paired Facade) and verifies inbound PDUs, signatures, auth chains, and missing-event backfill before accepting them into room state.
 - **Encryption by default**: Newly created rooms default to end-to-end encryption. Devices hold message decryption keys; Home still observes room metadata (membership, room names, timestamps, event counts) as required by Matrix.
 
@@ -63,9 +63,11 @@ See [Facade Architecture](FACADE_ARCHITECTURE.md) for the full link protocol, F1
 
 ## Backups and recovery
 
-Home includes built-in automated encrypted backups managed through **Admin > Backups** or the CLI:
+Home provides two backup paths (see [docs/BACKUP.md](BACKUP.md)):
 
-- **Zero-staging incremental capture**: Captures consistent store cuts and incremental log-archive updates without duplicating the whole database to temporary disk.
-- **Encryption and custody**: Archives are encrypted with `age` (X25519/Ed25519 recovery kit) before upload. Managed HTTPS certificates and ACME keys are excluded by default and only included when explicitly opted in (`includeManagedHttpsKeys`).
-- **Destinations and verification**: Supports local folders, SMB/NFS mounts, S3-compatible object storage, SFTP, and WebDAV on schedules as frequent as every 15 minutes, with retention pruning, integrity checks, restore drills, and notifications.
-- **Guided restore**: A new machine can restore directly from the first-run Setup Wizard (**Restore from backup**) or the offline recovery CLI.
+- **Automated encrypted backups (Admin > Backups / Admin API)**:
+  - **Zero-staging incremental capture**: Captures consistent store cuts and incremental log-archive updates without duplicating the whole database to temporary disk.
+  - **Encryption and custody**: Archives are encrypted with `age` (X25519/Ed25519 recovery kit) before upload. Managed HTTPS certificates and ACME keys are excluded by default and only included when explicitly opted in (`includeManagedHttpsKeys`).
+  - **Destinations and verification**: Supports local folders, SMB/NFS mounts, S3-compatible object storage, SFTP, and WebDAV on schedules as frequent as every 15 minutes, with retention pruning, integrity checks, restore drills, and notifications.
+  - **Guided restore**: A new machine can restore directly from the first-run Setup Wizard (**Restore from backup**) or the offline recovery CLI (`tools/backup-recover.ts`).
+- **Legacy one-shot CLI backups (`communico backup`)**: Writes a format-1 bundle containing signing private keys and password hashes with `backup.encrypt = false` by default. Enable `backup.encrypt = true` (OpenPGP) or protect storage carefully if using the legacy path; see [docs/BACKUP.md](BACKUP.md) for the legacy procedure.
