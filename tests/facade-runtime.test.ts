@@ -3531,6 +3531,9 @@ Deno.test('cold F2 public auth uses held authority offline and refuses strict or
     assertEquals(discovery.body.capabilities['m.change_password'], {
       enabled: false,
     });
+    assertEquals(discovery.body.capabilities['m.get_login_token'], {
+      enabled: false,
+    });
     assertEquals(discovery.body.capabilities['m.profile_fields'], {
       enabled: true,
     });

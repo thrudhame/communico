@@ -1013,9 +1013,11 @@
     "path": "/_matrix/client/v1/login/get_token",
     "operation": "generateLoginToken",
     "deprecated": false,
-    "routes": [],
-    "status": "Excluded",
-    "reason": "Optional login tokens; [existing TODO](../../todos/login-token.md)"
+    "routes": [
+      "api/endpoints/matrix/_matrix/client/v1/login/get_token/post.ts"
+    ],
+    "status": "Routed",
+    "reason": ""
   },
   {
     "family": "client-server",

@@ -70,6 +70,7 @@ import * as uia from '#engine/tenant/uia.ts';
 import * as slidingSync from '#engine/tenant/sliding-sync.ts';
 import * as users from '#engine/tenant/users.ts';
 import * as openid from '#engine/tenant/openid.ts';
+import * as loginTokens from '#engine/tenant/login-tokens.ts';
 import * as profiles from '#engine/tenant/profiles.ts';
 import * as profileFanout from '#engine/tenant/profile-fanout.ts';
 import * as conflicts from '#engine/tenant/conflicts.ts';
@@ -1007,6 +1008,20 @@ function bind(
         accountdata.globalAccountDataSince(conn, localpart, aSeq),
       maxSeq: (localpart: string) =>
         accountdata.accountDataMaxSeq(conn, localpart),
+    },
+    loginTokens: {
+      insert: (
+        hash: string,
+        localpart: string,
+        expires: number,
+        created: number,
+      ) =>
+        loginTokens.insertLoginToken(conn, hash, localpart, expires, created),
+      consume: (token: string, now: number) =>
+        loginTokens.consumeLoginToken(conn, token, now),
+      clearUser: (localpart: string) =>
+        loginTokens.clearUserLoginTokens(conn, localpart),
+      expire: (now: number) => loginTokens.expireLoginTokens(conn, now),
     },
     openid: {
       issue: (localpart: string, now: number, expires: number) =>

@@ -181,6 +181,7 @@ export const tableContracts = {
       'roaming_inbox_receipts',
       'sliding_sync_connections',
       'sliding_sync_positions',
+      'login_tokens',
     ],
     // Supported v3 upgrades retain unattributable receipts read-only.
     historical: ['transactions_v3'],

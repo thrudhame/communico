@@ -255,6 +255,21 @@
       "note": "",
       "reviewed": true
     },
+    "token-login-contract": {
+      "decoder": "api/engine/tenant/session-request.ts",
+      "owner": "api/engine/tenant/users.ts",
+      "disposition": "honored",
+      "proofs": [
+        {
+          "suite": "http-login-token",
+          "case": "discovery, UIAA password completion and single-use token login",
+          "test": "HTTP Matrix v1.7 login tokens > discovery, UIAA password completion and single-use token login",
+          "testClass": "tests/http-app.ts"
+        }
+      ],
+      "note": "",
+      "reviewed": true
+    },
     "disabled-login-branches": {
       "decoder": "api/engine/tenant/session-request.ts",
       "owner": "api/engine/tenant/users.ts",
@@ -267,7 +282,7 @@
           "testClass": "tests/http-app.ts"
         }
       ],
-      "note": "Only password login with m.id.user/legacy user is advertised. Token, associated-3PID and phone credential branches are disabled and reject before device/session publication; extra fields do not override a supported identifier.",
+      "note": "Password login with m.id.user/legacy user and single-use token login are advertised. Associated-3PID and phone credential branches are disabled and reject before device/session publication; extra fields do not override a supported identifier.",
       "reviewed": true
     },
     "login-refresh-support": {
@@ -1152,20 +1167,20 @@
       "note": "",
       "reviewed": false
     },
-    "data/api/client-server/login_token.yaml#excluded": {
-      "decoder": "api/endpoints/matrix/_matrix/404.ts",
-      "owner": "api/endpoints/matrix/_matrix/404.ts",
-      "disposition": "module disabled/rejected",
+    "data/api/client-server/login_token.yaml": {
+      "decoder": "api/engine/tenant/uia.ts",
+      "owner": "api/engine/tenant/login-tokens.ts",
+      "disposition": "honored",
       "proofs": [
         {
-          "suite": "http-operation-disabled",
-          "case": "excluded operations never manufacture successful actions",
-          "test": "HTTP explicitly disabled operation contracts > excluded operations never manufacture successful actions",
+          "suite": "http-login-token",
+          "case": "discovery, UIAA password completion and single-use token login",
+          "test": "HTTP Matrix v1.7 login tokens > discovery, UIAA password completion and single-use token login",
           "testClass": "tests/http-app.ts"
         }
       ],
-      "note": "Optional login tokens; [existing TODO](../../todos/login-token.md)",
-      "reviewed": true
+      "note": "",
+      "reviewed": false
     },
     "data/api/client-server/logout.yaml": {
       "decoder": "api/engine/tenant/auth.ts",
@@ -11330,7 +11345,7 @@
           "field": "body/application/json/medium",
           "source": "data/api/client-server/login.yaml#/paths/~1login/post/requestBody/content/application~1json/schema/properties/medium",
           "binding": "disabled-login-branches",
-          "review": "When used as credentials for the token/associated-3PID branches, these fields cause rejection rather than a password session or a device. A supported identifier still has its documented precedence.",
+          "review": "When used as credentials for associated-3PID branches, these fields cause rejection rather than a password session or a device. A supported identifier still has its documented precedence.",
           "decoders": [
             "api/endpoints/matrix/_matrix/client/v3/login/post.ts"
           ]
@@ -11339,7 +11354,7 @@
           "field": "body/application/json/address",
           "source": "data/api/client-server/login.yaml#/paths/~1login/post/requestBody/content/application~1json/schema/properties/address",
           "binding": "disabled-login-branches",
-          "review": "When used as credentials for the token/associated-3PID branches, these fields cause rejection rather than a password session or a device. A supported identifier still has its documented precedence.",
+          "review": "When used as credentials for associated-3PID branches, these fields cause rejection rather than a password session or a device. A supported identifier still has its documented precedence.",
           "decoders": [
             "api/endpoints/matrix/_matrix/client/v3/login/post.ts"
           ]
@@ -11356,8 +11371,8 @@
         {
           "field": "body/application/json/token",
           "source": "data/api/client-server/login.yaml#/paths/~1login/post/requestBody/content/application~1json/schema/properties/token",
-          "binding": "disabled-login-branches",
-          "review": "When used as credentials for the token/associated-3PID branches, these fields cause rejection rather than a password session or a device. A supported identifier still has its documented precedence.",
+          "binding": "token-login-contract",
+          "review": "A live single-use login token selects its owning active account and issues a device-bound session; replay and expired or unknown tokens are refused.",
           "decoders": [
             "api/endpoints/matrix/_matrix/client/v3/login/post.ts"
           ]
@@ -11493,65 +11508,67 @@
     },
     {
       "id": "data/api/client-server/login_token.yaml#POST /_matrix/client/v1/login/get_token",
-      "routes": [],
-      "status": "Excluded",
+      "routes": [
+        "api/endpoints/matrix/_matrix/client/v1/login/get_token/post.ts"
+      ],
+      "status": "Routed",
       "request": [
         {
           "field": "body/application/json",
           "source": "data/api/client-server/login_token.yaml#/paths/~1login~1get_token/post/requestBody/content/application~1json/schema",
-          "binding": "data/api/client-server/login_token.yaml#excluded",
-          "review": "The unavailable operation refuses the whole request before publication; no nested field is reinterpreted as an implemented action.",
+          "binding": "data/api/client-server/login_token.yaml",
+          "review": "",
           "decoders": [
-            "api/endpoints/matrix/_matrix/404.ts"
+            "api/endpoints/matrix/_matrix/client/v1/login/get_token/post.ts"
           ]
         },
         {
           "field": "body/application/json/auth",
           "source": "data/api/client-server/login_token.yaml#/paths/~1login~1get_token/post/requestBody/content/application~1json/schema/properties/auth",
-          "binding": "data/api/client-server/login_token.yaml#excluded",
-          "review": "The unavailable operation refuses the whole request before publication; no nested field is reinterpreted as an implemented action.",
+          "binding": "data/api/client-server/login_token.yaml",
+          "review": "",
           "decoders": [
-            "api/endpoints/matrix/_matrix/404.ts"
+            "api/endpoints/matrix/_matrix/client/v1/login/get_token/post.ts"
           ]
         },
         {
           "field": "body/application/json/auth/allOf0",
           "source": "data/api/client-server/definitions/auth_data.yaml#/",
-          "binding": "data/api/client-server/login_token.yaml#excluded",
-          "review": "The unavailable operation refuses the whole request before publication; no nested field is reinterpreted as an implemented action.",
+          "binding": "data/api/client-server/login_token.yaml",
+          "review": "",
           "decoders": [
-            "api/endpoints/matrix/_matrix/404.ts"
+            "api/endpoints/matrix/_matrix/client/v1/login/get_token/post.ts"
           ]
         },
         {
           "field": "body/application/json/auth/allOf0/type",
           "source": "data/api/client-server/definitions/auth_data.yaml#/properties/type",
-          "binding": "data/api/client-server/login_token.yaml#excluded",
-          "review": "The unavailable operation refuses the whole request before publication; no nested field is reinterpreted as an implemented action.",
+          "binding": "data/api/client-server/login_token.yaml",
+          "review": "",
           "decoders": [
-            "api/endpoints/matrix/_matrix/404.ts"
+            "api/endpoints/matrix/_matrix/client/v1/login/get_token/post.ts"
           ]
         },
         {
           "field": "body/application/json/auth/allOf0/session",
           "source": "data/api/client-server/definitions/auth_data.yaml#/properties/session",
-          "binding": "data/api/client-server/login_token.yaml#excluded",
-          "review": "The unavailable operation refuses the whole request before publication; no nested field is reinterpreted as an implemented action.",
+          "binding": "data/api/client-server/login_token.yaml",
+          "review": "",
           "decoders": [
-            "api/endpoints/matrix/_matrix/404.ts"
+            "api/endpoints/matrix/_matrix/client/v1/login/get_token/post.ts"
           ]
         },
         {
           "field": "body/application/json/auth/allOf0/*",
           "source": "data/api/client-server/definitions/auth_data.yaml#/additionalProperties",
-          "binding": "data/api/client-server/login_token.yaml#excluded",
-          "review": "The unavailable operation refuses the whole request before publication; no nested field is reinterpreted as an implemented action.",
+          "binding": "data/api/client-server/login_token.yaml",
+          "review": "",
           "decoders": [
-            "api/endpoints/matrix/_matrix/404.ts"
+            "api/endpoints/matrix/_matrix/client/v1/login/get_token/post.ts"
           ]
         }
       ],
-      "binding": "data/api/client-server/login_token.yaml#excluded",
+      "binding": "data/api/client-server/login_token.yaml",
       "response": [
         {
           "field": "response/200/application/json",

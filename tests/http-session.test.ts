@@ -49,7 +49,12 @@ test('registration availability, validation before UIA, inhibit_login; login/log
   for (const version of ['v3', 'r0']) {
     const flows = await call(version + '/login');
     assertEquals(flows.status, 200);
-    assertEquals(flows.body, { flows: [{ type: 'm.login.password' }] });
+    assertEquals(flows.body, {
+      flows: [
+        { type: 'm.login.password' },
+        { type: 'm.login.token', get_login_token: true },
+      ],
+    });
   }
   assertEquals((await call('v3/register')).body, {
     flows: [{ stages: ['m.login.dummy'] }],
