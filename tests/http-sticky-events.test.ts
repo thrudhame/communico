@@ -550,6 +550,61 @@ suite.test('Sliding Sync sticky extension paginates and deduplicates room timeli
   );
 });
 
+suite.test('Sliding Sync resets sticky delivery only for a rejoined room', async () => {
+  const f = await fixture('sticky-sliding-participation-reset');
+  const created = await call(
+    '/_matrix/client/v3/createRoom',
+    f.alice.access_token!,
+    'POST',
+    { preset: 'public_chat' },
+  );
+  const roomA = f.roomId;
+  const roomB = String(expectStatus(created, 200).room_id);
+  const stickyAId = await sendSticky(
+    roomA,
+    f.alice,
+    'sliding-participation-reset-a',
+    { msgtype: 'm.text', body: 'sticky A' },
+  );
+  const stickyBId = await sendSticky(
+    roomB,
+    f.alice,
+    'sliding-participation-reset-b',
+    { msgtype: 'm.text', body: 'sticky B' },
+  );
+
+  const initial = await slidingSync(f.alice.access_token!, slidingRequest(0));
+  expectStatus(initial, 200);
+  assert(initial.body.pos !== undefined);
+  assertEquals(slidingStickyIds(initial, roomA), [stickyAId]);
+  assertEquals(slidingStickyIds(initial, roomB), [stickyBId]);
+  const nextBatch = String(slidingSticky(initial).next_batch);
+  assert(/^sticky_[1-9]\d*$/.test(nextBatch));
+
+  expectStatus(
+    await call(
+      roomPath(roomA) + '/leave',
+      f.alice.access_token!,
+      'POST',
+      {},
+    ),
+    200,
+  );
+  expectStatus(
+    await call(roomPath(roomA) + '/join', f.alice.access_token!, 'POST', {}),
+    200,
+  );
+
+  const rejoined = await slidingSync(
+    f.alice.access_token!,
+    slidingRequest(0, nextBatch),
+    initial.body.pos,
+  );
+  expectStatus(rejoined, 200);
+  assertEquals(slidingStickyIds(rejoined, roomA), [stickyAId]);
+  assertEquals(slidingStickyIds(rejoined, roomB), []);
+});
+
 suite.test('Sliding Sync ignores a stale connection batch when selecting room sticky sequences', async () => {
   const f = await fixture('sticky-stale-batch');
   const stickyId = await sendSticky(

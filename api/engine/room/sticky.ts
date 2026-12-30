@@ -79,17 +79,21 @@ export type ActiveStickyEvent = {
   expiresAt: number;
 };
 
-async function nextStickySeq(conn: Conn): Promise<number> {
+export async function stickyHead(conn: Conn): Promise<number> {
   const [cursor] = await conn.query(
     'SELECT last_seq FROM sticky_cursor WHERE id=1',
   );
   const [maxRow] = await conn.query(
     'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM sticky_events',
   );
-  const next = Math.max(
+  return Math.max(
     Number(cursor?.last_seq ?? 0),
     Number(maxRow?.max_seq ?? 0),
-  ) + 1;
+  );
+}
+
+async function nextStickySeq(conn: Conn): Promise<number> {
+  const next = await stickyHead(conn) + 1;
   await conn.execute(
     'INSERT INTO sticky_cursor(id, last_seq) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET last_seq=excluded.last_seq',
     [next],

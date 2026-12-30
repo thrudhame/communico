@@ -152,6 +152,7 @@ function bind(
         remoteBatches.saveRemoteBatch(conn, operationId, inputHash, outcomes),
     },
     sticky: {
+      head: () => sticky.stickyHead(conn),
       record: (pdu: Pdu, eventId: string, receivedTs: number, now: number) =>
         sticky.recordStickyEvent(conn, pdu, eventId, receivedTs, now),
       remove: (eventId: string) => sticky.deleteStickyEvent(conn, eventId),

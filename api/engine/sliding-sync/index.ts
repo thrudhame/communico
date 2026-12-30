@@ -5,7 +5,7 @@ import { clientCompletion } from '#engine/client/completion.ts';
 import { heldRoom } from '#engine/client/read.ts';
 import { localpartOf } from '#engine/ids.ts';
 import { acknowledgeOnRoomReset } from '#engine/client/sync-publication.ts';
-import { slidingListSnapshot } from '#engine/server/read.ts';
+import { publicationRead, slidingListSnapshot } from '#engine/server/read.ts';
 import {
   type ReceiptRow,
   receiptRows,
@@ -431,6 +431,8 @@ export async function slidingSync(
                   tenant: view.tenant,
                 },
                 now: Date.now(),
+                eventCut: server.eventCut,
+                feed: read?.feed ?? publicationRead(view.server),
                 room: (id) => read ? read.room(id) : heldRoom(id, app!.store),
               });
               extensions['org.matrix.msc4354.sticky_events'] = sticky.response;
