@@ -47,6 +47,7 @@ import type { MediaCopyRoute } from './media-copy.ts';
 import { tlsBinding } from '#engine/tls/custody.ts';
 import {
   assertTlsEnvelope,
+  chainReceiptOf,
   type ExchangeRequest,
   type ExchangeResponse,
   issuedChainOf,
@@ -414,12 +415,16 @@ export class JournalClient {
       const body = assertTlsEnvelope(this.response(raw), binding, profile, [], [
         'keyReceipt',
         'chain',
+        'chainReceipt',
       ]);
       return {
         keyReceipt: body.keyReceipt === undefined
           ? undefined
           : keyReceiptOf(body.keyReceipt),
         chain: body.chain === undefined ? undefined : issuedChainOf(body.chain),
+        ...(body.chainReceipt !== undefined && {
+          chainReceipt: chainReceiptOf(body.chainReceipt),
+        }),
       };
     } catch (error) {
       if (error instanceof LinkError) throw error;

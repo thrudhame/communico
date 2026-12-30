@@ -465,9 +465,13 @@ export function configValueProblems(
       }
     } else if (
       selected.server?.role === 'home' &&
-      Array.isArray(selected.facade.nodes) && selected.facade.nodes.length !== 1
+      Array.isArray(selected.facade.nodes) &&
+      (selected.facade.nodes.length < 1 ||
+        selected.facade.nodes.length > MAX_FACADE_NODES)
     ) {
-      problems.push('config: facade.nodes: managed TLS requires one facade');
+      problems.push(
+        `config: facade.nodes: managed TLS requires 1-${MAX_FACADE_NODES} facades`,
+      );
     }
   }
   const clientExtra = (built.wellknown as Record<string, unknown> | undefined)

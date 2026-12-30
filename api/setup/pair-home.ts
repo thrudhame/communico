@@ -16,7 +16,10 @@ import {
   writeProtectedFile,
 } from '#engine/facade/identity.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
-import { LINK_CAPABILITIES } from '#engine/facade/protocol.ts';
+import {
+  LINK_CAPABILITIES,
+  MAX_FACADE_NODES,
+} from '#engine/facade/protocol.ts';
 import { loadLinkTls } from '#engine/facade/transport.ts';
 import { distinctLanLink } from '#engine/tls/lan-policy.ts';
 import { join, resolve } from '@std/path';
@@ -79,11 +82,14 @@ async function createHomePairing(
   const { savedConfig, savedSources, revision } = configState();
   const settings = savedConfig.facade;
   const nodes = [...new Set([...settings.nodes, node])];
-  if ((acme !== 'off' || settings.acme !== 'off') && nodes.length > 1) {
+  if (
+    (acme !== 'off' || settings.acme !== 'off') &&
+    nodes.length > MAX_FACADE_NODES
+  ) {
     throw new AdminHttpError(
       400,
-      'managed_tls_single_facade',
-      'Managed ACME TLS currently requires a single facade',
+      'managed_tls_facade_limit',
+      `Managed ACME TLS supports at most ${MAX_FACADE_NODES} facades`,
     );
   }
   if (settings.acme !== 'off' && settings.acme !== acme) {

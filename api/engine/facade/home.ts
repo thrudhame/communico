@@ -76,6 +76,7 @@ import { ROAMING_READY_CAPABILITY } from './protocol.ts';
 import { ManagedTls, type ManagedTlsPolicy } from '#engine/tls/custody.ts';
 import { managedTlsPolicy as policyFor } from '#engine/tls/certificates.ts';
 import { distinctLanLink } from '#engine/tls/lan-policy.ts';
+import { HomeAcme, type HomeAcmeTesting } from '#engine/tls/acme.ts';
 
 export async function startHomeLinks(
   app: App,
@@ -90,6 +91,7 @@ export async function startHomeLinks(
     | 'readRetainedDeviceView'
     | 'readRetainedDeviceRouting'
   >,
+  managedAcmeTesting?: HomeAcmeTesting,
 ) {
   const settings = config().facade;
   const media = new HomeMediaCopies(app.tenant, config().media.root);
@@ -227,6 +229,47 @@ export async function startHomeLinks(
     ReturnType<typeof startDirectoryExports>
   >();
   const clients = new Map<string, JournalClient>();
+  const multiTls = managedTls && settings.nodes.length >= 2
+    ? managedTls
+    : undefined;
+  const onlineTls = () =>
+    new Set(
+      [...workers].filter(([, worker]) => worker.linkReady()).map(([id]) => id),
+    );
+  const selectHomeAcmeGrant = async () => {
+    if (!multiTls || !sharedThumbprint) return;
+    const rows = await pairings.status();
+    for (const node of settings.nodes) {
+      const row = rows.find((item) =>
+        item.node === node && item.state === 'paired'
+      );
+      if (
+        !row || !await multiTls.homeNodeReady(row.id, sharedThumbprint)
+      ) continue;
+      const { grant } = await pairings.connection(row.id);
+      if (grant) return { node, pairingId: row.id, grant };
+    }
+  };
+  const homeAcme = multiTls && profile
+    ? await HomeAcme.open({
+      db: app.server,
+      storeDir: config().store.dir,
+      profile,
+      testing: managedAcmeTesting,
+      authority: async () => {
+        if (
+          !sharedThumbprint ||
+          !await multiTls.homeMultiReady(sharedThumbprint, onlineTls())
+        ) return;
+        const selected = await selectHomeAcmeGrant();
+        if (selected) {
+          return { custody: multiTls, grant: selected.grant, pairings };
+        }
+      },
+    })
+    : undefined;
+  const sharedThumbprint: string | undefined = homeAcme &&
+    await homeAcme.homeThumbprint();
   async function prepareDeviceReset(
     pairing: string,
     user: string,
@@ -385,7 +428,12 @@ export async function startHomeLinks(
         exchangeTls: managedTls &&
           (async (profile, signal) => {
             try {
-              await managedTls.reconcile(client, profile, signal);
+              await managedTls.reconcile(
+                client,
+                profile,
+                signal,
+                sharedThumbprint,
+              );
               exchanges.set(id, { at: Date.now() });
             } catch (error) {
               if (!signal.aborted) {
@@ -746,23 +794,58 @@ export async function startHomeLinks(
     }
   });
   await scan();
+  homeAcme?.start((status) => {
+    if (status.state === 'published') {
+      for (const worker of workers.values()) worker.wake();
+    } else if (status.state === 'paused') {
+      console.warn(`home ACME: issuance paused (${status.problem})`);
+    }
+  });
   let closed: Promise<void> | undefined;
-  const selectedTlsPairing = async () => {
-    const node = settings.nodes[0];
+  const selectedTlsPairing = async (node = settings.nodes[0]) => {
     const rows = (await pairings.status()).filter((row) => row.node === node);
     return rows.find(({ state }) => state === 'paired') ??
       rows.find(({ state }) => state !== 'revoked') ?? rows[0];
   };
   async function currentTls() {
     if (!managedTls || profile?.environment !== 'production') return;
-    const chosen = await selectedTlsPairing();
-    if (chosen?.state !== 'paired') return;
-    const { grant } = await pairings.connection(chosen.id);
-    if (
-      !grant ||
-      !distinctLanLink(grant.body.transcript.body.context.url, profile.name)
-    ) return;
-    return { custody: managedTls, grant, pairings };
+    for (const node of settings.nodes) {
+      const chosen = await selectedTlsPairing(node);
+      if (chosen?.state !== 'paired') continue;
+      const { grant } = await pairings.connection(chosen.id);
+      if (
+        !grant ||
+        !distinctLanLink(grant.body.transcript.body.context.url, profile.name)
+      ) continue;
+      if (multiTls && !(await managedTls.inventory(grant)).leaf) continue;
+      return { custody: managedTls, grant, pairings };
+    }
+  }
+  async function observeTlsNode(node: string) {
+    if (!managedTls) return { node };
+    const chosen = await selectedTlsPairing(node);
+    if (!chosen) return { node };
+    const { id, state } = chosen;
+    const pairing = { id, state };
+    if (state !== 'paired') return { node, pairing };
+    const exchange = exchanges.get(id);
+    try {
+      const { grant } = await pairings.connection(id);
+      if (!grant) return { node };
+      return {
+        node,
+        pairing,
+        linkReady: workers.get(id)?.linkReady(),
+        lastExchange: exchange?.at,
+        error: exchange?.failed ? 'link' as const : undefined,
+        inventory: await managedTls.inventory(grant),
+      };
+    } catch (error) {
+      if (
+        error instanceof LinkError && error.code === 'TLS_AUTHORITY_CHANGED'
+      ) return { node };
+      return { node, pairing, error: 'bindingOrStorage' as const };
+    }
   }
   return {
     dispatch: egress.dispatch.bind(egress),
@@ -773,7 +856,16 @@ export async function startHomeLinks(
       : undefined,
     currentTls,
     rotateTls: managedTls && (async () => {
-      const chosen = await selectedTlsPairing();
+      let chosen = await selectedTlsPairing();
+      if (multiTls && chosen?.state !== 'paired') {
+        for (const node of settings.nodes.slice(1)) {
+          const candidate = await selectedTlsPairing(node);
+          if (candidate?.state === 'paired') {
+            chosen = candidate;
+            break;
+          }
+        }
+      }
       if (chosen?.state !== 'paired') {
         throw new LinkError(
           'TLS_AUTHORITY_CHANGED',
@@ -782,34 +874,29 @@ export async function startHomeLinks(
         );
       }
       const intent = await managedTls.rotate(chosen.id, controller.signal);
-      workers.get(chosen.id)?.wake();
+      if (multiTls) { for (const worker of workers.values()) worker.wake(); }
+      else workers.get(chosen.id)?.wake();
       return intent;
     }),
     tlsStatus: managedTls && (async () => {
-      const node = settings.nodes[0];
-      const chosen = await selectedTlsPairing();
-      if (!chosen) return { node };
-      const { id, state } = chosen;
-      const pairing = { id, state };
-      if (state !== 'paired') return { node, pairing };
-      const exchange = exchanges.get(id);
-      try {
-        const { grant } = await pairings.connection(id);
-        if (!grant) return { node };
-        return {
-          node,
-          pairing,
-          linkReady: workers.get(id)?.linkReady(),
-          lastExchange: exchange?.at,
-          error: exchange?.failed ? 'link' as const : undefined,
-          inventory: await managedTls.inventory(grant),
-        };
-      } catch (error) {
-        if (
-          error instanceof LinkError && error.code === 'TLS_AUTHORITY_CHANGED'
-        ) return { node };
-        return { node, pairing, error: 'bindingOrStorage' as const };
+      if (!multiTls) return await observeTlsNode(settings.nodes[0]);
+      const nodes: Awaited<ReturnType<typeof observeTlsNode>>[] = [];
+      for (const node of settings.nodes) nodes.push(await observeTlsNode(node));
+      let schedule;
+      if (homeAcme) {
+        const selected = await selectHomeAcmeGrant();
+        if (selected) {
+          const observed = nodes.find((item) => item.node === selected.node);
+          schedule = await homeAcme.operatorStatus(
+            selected.grant,
+            pairings,
+            (observed && 'inventory' in observed
+              ? observed.inventory?.leaf
+              : undefined) ?? null,
+          );
+        }
       }
+      return { ...nodes[0], nodes, schedule };
     }),
     close() {
       return closed ??= (async () => {
@@ -818,6 +905,7 @@ export async function startHomeLinks(
         controller.abort();
         liveRoaming?.close();
         roamingReadiness.close();
+        await homeAcme?.close();
         await scanning;
         await Promise.all(jobs.values());
         await Promise.all(
