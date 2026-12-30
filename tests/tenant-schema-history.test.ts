@@ -1,9 +1,9 @@
-import { assertEquals } from '@std/assert';
+import { assertEquals, assertRejects } from '@std/assert';
 import { openStore } from '#engine/store/index.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
 import { historicalTenantSchema } from '#tests/fixtures/tenant-schema-history.ts';
 
-Deno.test('tenant schema v67 -> v68 adds delayed sticky durations and preserves login tokens', async () => {
+Deno.test('tenant schema v68 -> v69 adds authority peers and preserves delayed events and login tokens', async () => {
   const dir = await Deno.makeTempDir({ prefix: 'tenant-schema-history-' });
   const settings = {
     dir,
@@ -13,7 +13,7 @@ Deno.test('tenant schema v67 -> v68 adds delayed sticky durations and preserves 
     idleseconds: 300,
   };
   let store = await openStore(settings, {
-    schemas: { tenant: historicalTenantSchema(67) },
+    schemas: { tenant: historicalTenantSchema(68) },
   });
   try {
     const legacy = await store.tenant('upgrade.test', { create: true });
@@ -26,7 +26,7 @@ Deno.test('tenant schema v67 -> v68 adds delayed sticky durations and preserves 
     const before = await legacy.query('SELECT * FROM users');
     assertEquals(
       (await legacy.query("SELECT v FROM meta WHERE k='schema_version'"))[0].v,
-      '67',
+      '68',
     );
     await store.close();
 
@@ -44,7 +44,7 @@ Deno.test('tenant schema v67 -> v68 adds delayed sticky durations and preserves 
     for (const db of [upgraded, fresh]) {
       assertEquals(
         (await db.query("SELECT v FROM meta WHERE k='schema_version'"))[0].v,
-        '68',
+        '69',
       );
       assertEquals(
         (await db.query('PRAGMA table_info(login_tokens)')).map((row) =>
@@ -63,6 +63,20 @@ Deno.test('tenant schema v67 -> v68 adds delayed sticky durations and preserves 
       );
       assertEquals(sticky?.type, 'INTEGER');
       assertEquals(sticky?.notnull, 0);
+      assertEquals(
+        (await db.query('PRAGMA table_info(tenant_authority_peers)')).map(
+          (row) => row.name,
+        ),
+        ['node', 'incarnation'],
+      );
+      await db.execute(
+        "INSERT INTO tenant_authority_peers VALUES('edge-a','incarnation')",
+      );
+      await assertRejects(() =>
+        db.execute(
+          "INSERT INTO tenant_authority_peers VALUES('edge-a','incarnation')",
+        )
+      );
     }
     await fresh.execute(
       `INSERT INTO delayed_events
@@ -83,6 +97,10 @@ Deno.test('tenant schema v67 -> v68 adds delayed sticky durations and preserves 
     assertEquals(
       await reopened.query('SELECT id,sticky_duration_ms FROM delayed_events'),
       roundTrip,
+    );
+    assertEquals(
+      await reopened.query('SELECT * FROM tenant_authority_peers'),
+      [{ node: 'edge-a', incarnation: 'incarnation' }],
     );
   } finally {
     await store.close();

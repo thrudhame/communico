@@ -301,6 +301,7 @@ export async function startHomeLinks(
     (pairing) => clients.get(pairing)?.egressNeverGranted === true,
     prepareDeviceReset,
     (destination) => app.sender?.wake(destination),
+    (_node, pairing) => workers.get(pairing)?.linkReady() ?? false,
   );
   const failed = (node: string, error: unknown) => {
     if (!controller.signal.aborted) {

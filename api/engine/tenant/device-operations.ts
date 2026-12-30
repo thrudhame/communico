@@ -21,6 +21,7 @@ import {
   type AuthorityIdentity,
   registryDevice,
   tenantAuthority,
+  tenantAuthoritySources,
 } from '#engine/tenant/session-authority.ts';
 
 export const DEVICE_OPERATIONS_SQL = `
@@ -118,12 +119,11 @@ export async function importDeviceOperation(
   if (
     operation.source !== expected.source ||
     operation.incarnation !== expected.incarnation ||
-    operation.localpart !== expected.localpart || (!history && !(
-      (operation.source === 'home' &&
-        operation.incarnation === identity.homeIncarnation) ||
-      (operation.source === identity.edgeNode &&
-        operation.incarnation === identity.edgeIncarnation)
-    ))
+    operation.localpart !== expected.localpart || (!history &&
+      !(await tenantAuthoritySources(conn)).some((peer) =>
+        peer.node === operation.source &&
+        peer.incarnation === operation.incarnation
+      ))
   ) collision();
   const [activeCreation] = await conn.query(
     "SELECT node,incarnation,payload FROM authority_facts WHERE id=? AND localpart=? AND kind='device'",

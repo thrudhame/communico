@@ -149,6 +149,16 @@ for (const migrated of [false, true]) {
         }
         if (kind === 'tenants') {
           assertEquals(
+            await db.query("SELECT v FROM meta WHERE k='schema_version'"),
+            [{ v: '69' }],
+          );
+          assertEquals(
+            (await db.query('PRAGMA table_info(tenant_authority_peers)')).map(
+              (row) => row.name,
+            ),
+            ['node', 'incarnation'],
+          );
+          assertEquals(
             (await db.query(
               "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'delayed_events_runnable_%' ORDER BY name",
             )).map((row) => row.name),

@@ -315,6 +315,8 @@ async function prepareOptionalDeviceReset(
 }
 
 export class HomeEgress {
+  private readonly directInFlight = new Set<string>();
+
   constructor(
     private readonly db: Database,
     private readonly pairings: Pairings,
@@ -330,6 +332,10 @@ export class HomeEgress {
       false,
     private readonly prepareDeviceReset?: PrepareDeviceReset,
     private readonly wakeDestination?: (destination: string) => void,
+    private readonly isNodeReachable?: (
+      node: string,
+      pairing: string,
+    ) => boolean,
   ) {}
 
   async applyLocalCustody(
@@ -827,16 +833,23 @@ export class HomeEgress {
       [destination],
     ))[0];
     if (!held) {
-      const node = this.nodes[0];
       const peers = await this.pairings.status();
-      const selected = peers.find((peer) =>
-        peer.node === node && peer.state === 'paired'
-      );
+      const paired = this.nodes.flatMap((node) => {
+        const peer = peers.find((peer) =>
+          peer.node === node && peer.state === 'paired'
+        );
+        return peer ? [{ node, pairing: peer.id }] : [];
+      });
+      const selected = this.isNodeReachable
+        ? paired.find((peer) =>
+          this.isNodeReachable!(peer.node, peer.pairing)
+        ) ?? paired[0]
+        : paired.find((peer) => peer.node === this.nodes[0]);
       if (!selected) pending();
       held = await this.db.tx(async (conn) => {
         await conn.execute(
           'INSERT INTO facade_egress_routes(destination,peer,pairing) VALUES(?,?,?) ON CONFLICT DO NOTHING',
-          [destination, node, selected.id],
+          [destination, selected.node, selected.pairing],
         );
         return (await conn.query(
           'SELECT peer,pairing FROM facade_egress_routes WHERE destination=?',
@@ -874,6 +887,73 @@ export class HomeEgress {
     return this.nodes.includes(peer) && binding.state === 'paired'
       ? 'live'
       : 'unavailable';
+  }
+
+  private async reachableSibling(route: Route): Promise<Route | null> {
+    if (!this.isNodeReachable) return null;
+    const peers = await this.pairings.status();
+    for (const node of this.nodes) {
+      if (node === route.peer) continue;
+      const paired = peers.find((peer) =>
+        peer.node === node && peer.state === 'paired'
+      );
+      if (paired && this.isNodeReachable(node, paired.id)) {
+        return { peer: node, pairing: paired.id };
+      }
+    }
+    return null;
+  }
+
+  private async migrateRoute(destination: string, from: Route, to: Route) {
+    return await this.db.tx(async function moveEgressRoute(conn) {
+      await conn.execute(
+        'UPDATE facade_egress_routes SET peer=?,pairing=? WHERE destination=? AND peer=? AND pairing=?',
+        [to.peer, to.pairing, destination, from.peer, from.pairing],
+      );
+      const [held] = await conn.query(
+        'SELECT peer,pairing FROM facade_egress_routes WHERE destination=?',
+        [destination],
+      );
+      if (!held) pending();
+      return { peer: text(held.peer), pairing: text(held.pairing) };
+    });
+  }
+
+  private async allFacadesUnreachable() {
+    if (!this.isNodeReachable) return false;
+    const peers = await this.pairings.status();
+    return this.nodes.every((node) => {
+      const paired = peers.find((peer) =>
+        peer.node === node && peer.state === 'paired'
+      );
+      return !paired || !this.isNodeReachable!(node, paired.id);
+    });
+  }
+
+  private async directFallbackAllowed(route: Route, candidate: Candidate) {
+    if (this.directInFlight.has(candidate.destination)) return false;
+    const { peer, stream, proposalId } = proposalPlacement(route, candidate);
+    const prior = await this.journal.outgoing(peer, stream, proposalId);
+    if (
+      prior &&
+      retainedEnvelope(candidate, prior.record.payload).mode === 'facade'
+    ) return false;
+    const [receipt] = await this.db.query(
+      'SELECT mode FROM facade_egress WHERE destination=? AND result_json IS NULL',
+      [candidate.destination],
+    );
+    return receipt?.mode !== 'facade';
+  }
+
+  private async dispatchDirect(candidate: Candidate) {
+    this.directInFlight.add(candidate.destination);
+    try {
+      return responseOf(
+        await this.direct({ ...candidate, mode: 'direct' } as EgressEnvelope),
+      );
+    } finally {
+      this.directInFlight.delete(candidate.destination);
+    }
   }
 
   async dispatch(candidate: Candidate): Promise<unknown> {
@@ -916,17 +996,99 @@ export class HomeEgress {
         return responseOf(JSON.parse(text(receipt.result_json)));
       }
     }
-    if (await this.routeState(route.peer, route.pairing) === 'retired') {
+    const state = await this.routeState(route.peer, route.pairing);
+    if (state === 'retired') {
       const replacement = await this.replacement(route);
-      if (replacement) {
+      if (
+        replacement &&
+        (!this.isNodeReachable ||
+          this.isNodeReachable(replacement.peer, replacement.pairing))
+      ) {
         return await this.reconcileRetired(route, replacement, candidate);
       }
     }
-    return await this.dispatchOnRoute(
-      route,
-      candidate,
-      resolveOption(this.mode),
-    );
+    const selectedMode = resolveOption(this.mode);
+    if (
+      this.isNodeReachable &&
+      (state === 'retired' ||
+        !this.isNodeReachable(route.peer, route.pairing))
+    ) {
+      const sibling = await this.reachableSibling(route);
+      if (sibling) {
+        const { peer, stream, proposalId } = proposalPlacement(
+          route,
+          candidate,
+        );
+        const priorOnRoute = await this.journal.outgoing(
+          peer,
+          stream,
+          proposalId,
+        );
+        const frozen = state === 'retired' && priorOnRoute
+          ? await frozenBatch(this.db, candidate.destination, true)
+          : null;
+        if (
+          frozen && frozen.txnId === candidate.txnId &&
+          frozen.body === candidate.body
+        ) {
+          const response = await this.reconcileRetired(
+            route,
+            sibling,
+            candidate,
+          );
+          await this.migrateRoute(candidate.destination, route, sibling);
+          return response;
+        }
+        const failoverMode = priorOnRoute
+          ? retainedEnvelope(candidate, priorOnRoute.record.payload).mode
+          : selectedMode;
+        let response: unknown;
+        try {
+          response = await this.dispatchOnRoute(
+            sibling,
+            candidate,
+            failoverMode,
+          );
+          await this.migrateRoute(candidate.destination, route, sibling);
+        } catch (error) {
+          const placed = proposalPlacement(sibling, candidate);
+          if (
+            await this.journal.outgoing(
+              placed.peer,
+              placed.stream,
+              placed.proposalId,
+            )
+          ) {
+            await this.migrateRoute(candidate.destination, route, sibling);
+          }
+          throw error;
+        }
+        if (
+          receipt && receipt.result_json === null &&
+          receipt.pairing === route.pairing
+        ) {
+          await this.db.tx(async (conn) => {
+            await conn.execute(
+              'UPDATE facade_egress SET result_json=? WHERE destination=? AND txn_id=? AND pairing=? AND result_json IS NULL',
+              [
+                canonicalJson(responseOf(response)),
+                candidate.destination,
+                candidate.txnId,
+                route.pairing,
+              ],
+            );
+          });
+        }
+        return response;
+      }
+      if (
+        selectedMode === 'direct' && await this.allFacadesUnreachable() &&
+        await this.directFallbackAllowed(route, candidate)
+      ) {
+        return await this.dispatchDirect(candidate);
+      }
+    }
+    return await this.dispatchOnRoute(route, candidate, selectedMode);
   }
 
   private async replacement(retired: Route): Promise<Route | null> {
@@ -1164,7 +1326,7 @@ export class HomeEgress {
     let completed = await this.journal.outgoing(peer, stream, completionId);
     if (!completed) {
       if (await this.routeState(peer, pairing) !== 'live') pending();
-      const response = responseOf(await this.direct(envelope));
+      const response = await this.dispatchDirect(envelope);
       // Persist the HTTP verdict against the original grant's exact fence,
       // even if that grant retired while HTTP was in flight. This is the
       // original immutable completion, never an ACK in a successor stream.

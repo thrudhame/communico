@@ -121,6 +121,7 @@ export const tableContracts = {
       'account_auth_snapshots',
       'account_auth_publications',
       'tenant_authority',
+      'tenant_authority_peers',
       'authority_facts',
       'authority_creation_evidence',
       'authority_devices',

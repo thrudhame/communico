@@ -567,10 +567,12 @@ export class FacadeAuth {
       );
       if (!control) authUnavailable();
       const body = JSON.parse(String(control.signed_json)).body;
+      const selected = body.nodes.find((node: { node: string }) =>
+        node.node === this.node.node
+      );
       if (
         body.grantRevision !== grant.body.revision ||
-        body.nodes[1].node !== this.node.node ||
-        body.nodes[1].incarnation !== this.node.incarnation
+        selected?.incarnation !== this.node.incarnation
       ) authUnavailable();
       const scopes = await authScopes(conn, pairing);
       return {
