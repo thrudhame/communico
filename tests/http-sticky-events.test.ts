@@ -286,6 +286,26 @@ suite.test('discovery, validation, and sticky message/state serialization', asyn
   }
 });
 
+suite.test('sticky state events from ignored senders are omitted from sync delivery', async () => {
+  const f = await fixture('sticky-ignored-state', true);
+  await sendStateSticky(
+    f.roomId,
+    f.alice,
+    'org.example.sticky_state',
+    'ignored',
+    { value: true, [STICKY_KEY_CONTENT_FIELD]: 'ignored-key' },
+  );
+  await put(
+    '/_matrix/client/v3/user/' + encodeURIComponent(f.bob!.user_id) +
+      '/account_data/m.ignored_user_list',
+    f.bob!,
+    { ignored_users: { [f.alice.user_id]: {} } },
+  );
+
+  const joined = joinedRoom(await syncV3(f.bob!.access_token!, 0), f.roomId);
+  assertEquals(joined[STICKY_EVENT_FIELD], undefined);
+});
+
 suite.test('unexpired same-key sticky events are all preserved for client resolution', async () => {
   const f = await fixture('sticky-replacement', true);
   const oldId = await sendSticky(
@@ -383,6 +403,38 @@ suite.test('Sync v3 does not repeat an already-delivered sticky event', async ()
     String(first.next_batch),
   );
   assertEquals(stickyIds(joinedRoom(second, f.roomId)), []);
+});
+
+suite.test('Sync v3 re-delivers active sticky events after leave and rejoin', async () => {
+  const f = await fixture('sticky-participation-reset');
+  const stickyId = await sendSticky(
+    f.roomId,
+    f.alice,
+    'participation-reset-sticky',
+    { msgtype: 'm.text', body: 'still active after rejoin' },
+  );
+  const first = await syncV3(f.alice.access_token!, 0);
+  assertEquals(stickyIds(joinedRoom(first, f.roomId)), [stickyId]);
+
+  expectStatus(
+    await call(
+      roomPath(f.roomId) + '/leave',
+      f.alice.access_token!,
+      'POST',
+      {},
+    ),
+    200,
+  );
+  expectStatus(
+    await call(roomPath(f.roomId) + '/join', f.alice.access_token!, 'POST', {}),
+    200,
+  );
+  const rejoined = await syncV3(
+    f.alice.access_token!,
+    0,
+    String(first.next_batch),
+  );
+  assertEquals(stickyIds(joinedRoom(rejoined, f.roomId)), [stickyId]);
 });
 
 suite.test('Sync v3 sticky overflow resumes at the first undelivered event', async () => {
@@ -542,7 +594,7 @@ suite.test('Sliding Sync delivers a same-key replacement for the sole sticky eve
   assertEquals(slidingStickyIds(incremental, f.roomId), [replacementId]);
 });
 
-suite.test('Sliding Sync keeps independent sticky cursors for two rooms', async () => {
+suite.test('Sliding Sync rotates limited sticky batches across rooms without losing cursors', async () => {
   const f = await fixture('sticky-room-cuts');
   const created = await call(
     '/_matrix/client/v3/createRoom',
@@ -581,12 +633,25 @@ suite.test('Sliding Sync keeps independent sticky cursors for two rooms', async 
   assertEquals(slidingStickyIds(initial, roomA), [firstAId, secondAId]);
   assertEquals(slidingStickyIds(initial, roomB), []);
 
+  const thirdAId = await sendSticky(
+    roomA,
+    f.alice,
+    'room-cuts-a-third',
+    { msgtype: 'm.text', body: 'A third' },
+  );
+  await sendSticky(
+    roomA,
+    f.alice,
+    'room-cuts-a-fourth',
+    { msgtype: 'm.text', body: 'A fourth' },
+  );
   const incremental = await slidingSync(
     f.alice.access_token!,
     slidingRequest(0, String(slidingSticky(initial).next_batch), 2),
     initial.body.pos,
   );
   expectStatus(incremental, 200);
+  assertEquals(slidingStickyIds(incremental, roomA), [thirdAId]);
   assertEquals(slidingStickyIds(incremental, roomB), [nextBId]);
 });
 

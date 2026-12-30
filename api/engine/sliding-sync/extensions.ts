@@ -206,6 +206,7 @@ export function typingExtension(
 export type StickyEventsState = {
   batch: number;
   rooms: Record<string, number>;
+  startAfter?: string;
 };
 
 export async function stickyEventsExtension(input: {
@@ -224,9 +225,16 @@ export async function stickyEventsExtension(input: {
   const cuts: Record<string, number> = matchesPrevious
     ? { ...input.previous!.rooms }
     : {};
+  const sorted = [...input.selected].sort();
+  const pivot = matchesPrevious ? input.previous!.startAfter : undefined;
+  const ordered = pivot === undefined ? sorted : [
+    ...sorted.filter((id) => id > pivot),
+    ...sorted.filter((id) => id <= pivot),
+  ];
   let remaining = input.request.limit;
   let relevant = false;
-  for (const id of [...input.selected].sort()) {
+  let exhaustedAt: string | undefined;
+  for (const id of ordered) {
     if (remaining <= 0) break;
     const room = await input.room(id);
     if (room === null) continue;
@@ -241,14 +249,20 @@ export async function stickyEventsExtension(input: {
     remaining -= result.consumed;
     relevant ||= result.consumed > 0;
     if (result.events.length > 0) rooms[id] = { events: result.events };
+    if (remaining <= 0) exhaustedAt = id;
   }
   const baseBatch = matchesPrevious
     ? input.previous!.batch
     : (input.request.since ?? 0);
   const nextBatch = relevant ? baseBatch + 1 : baseBatch;
+  const state: StickyEventsState = {
+    batch: nextBatch,
+    rooms: cuts,
+    ...(exhaustedAt === undefined ? {} : { startAfter: exhaustedAt }),
+  };
   return {
     response: { rooms, next_batch: 'sticky_' + nextBatch },
-    state: { batch: nextBatch, rooms: cuts } satisfies StickyEventsState,
+    state,
     relevant,
   };
 }

@@ -184,7 +184,7 @@ async function roomTimeline(
       tenant,
     }, {
       now: Date.now(),
-      afterSeq: i.since === null || i.fullState
+      afterSeq: i.since === null || i.fullState || delivery.participationReset
         ? 0
         : i.since.stickySeq?.[room.id] ?? 0,
       timeline: events,

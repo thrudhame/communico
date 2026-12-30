@@ -786,6 +786,8 @@ async function inspectLocalView(
           deviceId,
           txnId,
           generation,
+          _session,
+          stickyDurationMs = null,
         ) {
           // Refuse operations that need home before reading archived room
           // existence or receipts. Those facts cannot authorize the operation.
@@ -861,7 +863,14 @@ async function inspectLocalView(
               }
               const { room: current } = await materializedRoom(room, entries);
               const built = await current.tx(async function authorLocal(tx) {
-                const partial = { type, sender: userId, content };
+                const partial = {
+                  type,
+                  sender: userId,
+                  content,
+                  ...(stickyDurationMs === null
+                    ? {}
+                    : { msc4354_sticky: { duration_ms: stickyDurationMs } }),
+                };
                 await assertLocalAnnotation(tx, partial);
                 // buildInTx registers its permit at the caller's actual writer,
                 // not at the immutable archive's read boundary.
