@@ -120,8 +120,8 @@ async function custodyFixture() {
       idleseconds: 300,
     }, { schemas: { server: serverSchema, tenant: tenantSchema } });
   const homeStore = await open('home-regression');
-  const facadeStore = await open('facade-regression');
-  let listener: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
+  const facadeStores: Awaited<ReturnType<typeof openStore>>[] = [];
+  const listeners: Awaited<ReturnType<typeof startLinkTransport>>[] = [];
   try {
     const tenant = await openTenant(homeStore, name, { create: true });
     const hp = new Pairings(
@@ -130,23 +130,7 @@ async function custodyFixture() {
       tenant.publicB64,
       tls.homePin,
     );
-    const db = await facadeStore.server();
-    const identity = await initializeNode(db, name, nodes[0]);
-    const fp = new Pairings(
-      db,
-      identity.signer(),
-      identity.publicKey,
-      tls.facadePin,
-      identity,
-    );
     const policy = managedTlsPolicy(profile, { issuedRoots: tls.home.ca });
-    const facade = await ManagedTls.open({
-      ...policy,
-      role: 'facade',
-      db,
-      storeDir: `${tls.dir}/facade-regression`,
-      pairings: fp,
-    });
     const homeFor = async (configuredNodes: readonly string[]) =>
       await ManagedTls.open({
         ...policy,
@@ -157,45 +141,71 @@ async function custodyFixture() {
         configuredNodes,
       });
     const home = await homeFor(nodes.slice(0, 2));
-    listener = await startLinkTransport({
-      hostname: '127.0.0.1',
-      port: 0,
-      tls: tls.facade,
-      authorize: (pin) => fp.allowsHome(pin),
-      handle: linkHandler({
-        server: name,
-        node: nodes[0],
-        incarnation: identity.incarnation,
-        pairings: () => Promise.resolve(fp),
-        journal: new Journal(db, LINK_SUPPORTED),
-        limits: { maxItems: 100, maxBytes: 10000 },
-        managedTlsProfile: profile,
-        managedTls: () => Promise.resolve(facade),
-      }),
-    });
-    const bundle = await hp.create({
-      node: nodes[0],
-      url: listener.url,
-      facadePin: tls.facadePin,
-      expires: Date.now() + 60000,
-      required: [...LINK_CAPABILITIES],
-    });
-    await fp.accept(bundle);
-    await enrollLink(hp, bundle.id, tls.home, bundle.secret);
-    const client = await openJournalClient(hp, bundle.id, tls.home);
-    assert(client);
-    assertEquals((await client.hello()).managedTls, profile);
-    const { grant: homeGrant } = await hp.connection(bundle.id);
-    assert(homeGrant);
-    const grant = await fp.active();
+    const pairFacade = async (node: string) => {
+      const side = `facade-regression${node === nodes[0] ? '' : `-${node}`}`;
+      const facadeStore = await open(side);
+      facadeStores.push(facadeStore);
+      const db = await facadeStore.server();
+      const identity = await initializeNode(db, name, node);
+      const fp = new Pairings(
+        db,
+        identity.signer(),
+        identity.publicKey,
+        tls.facadePin,
+        identity,
+      );
+      const facade = await ManagedTls.open({
+        ...policy,
+        role: 'facade',
+        db,
+        storeDir: `${tls.dir}/${side}`,
+        pairings: fp,
+      });
+      const listener = await startLinkTransport({
+        hostname: '127.0.0.1',
+        port: 0,
+        tls: tls.facade,
+        authorize: (pin) => fp.allowsHome(pin),
+        handle: linkHandler({
+          server: name,
+          node,
+          incarnation: identity.incarnation,
+          pairings: () => Promise.resolve(fp),
+          journal: new Journal(db, LINK_SUPPORTED),
+          limits: { maxItems: 100, maxBytes: 10000 },
+          managedTlsProfile: profile,
+          managedTls: () => Promise.resolve(facade),
+        }),
+      });
+      listeners.push(listener);
+      const bundle = await hp.create({
+        node,
+        url: listener.url,
+        facadePin: tls.facadePin,
+        expires: Date.now() + 60000,
+        required: [...LINK_CAPABILITIES],
+      });
+      await fp.accept(bundle);
+      await enrollLink(hp, bundle.id, tls.home, bundle.secret);
+      const client = await openJournalClient(hp, bundle.id, tls.home);
+      assert(client);
+      assertEquals((await client.hello()).managedTls, profile);
+      const { grant: homeGrant } = await hp.connection(bundle.id);
+      assert(homeGrant);
+      const grant = await fp.active();
+      return { node, facade, client, grant, homeGrant, pairingId: bundle.id };
+    };
+    const first = await pairFacade(nodes[0]);
     return {
       home,
       homeFor,
-      facade,
-      client,
-      grant,
-      homeGrant,
-      pairingId: bundle.id,
+      first,
+      pairFacade,
+      facade: first.facade,
+      client: first.client,
+      grant: first.grant,
+      homeGrant: first.homeGrant,
+      pairingId: first.pairingId,
       async issue(pkcs8: string): Promise<Chain> {
         const csr = await csrFor(pkcs8, name, AbortSignal.timeout(5000));
         await Deno.writeFile(
@@ -235,15 +245,15 @@ async function custodyFixture() {
         };
       },
       close: async () => {
-        await listener!.close();
-        await facadeStore.close();
+        for (const listener of listeners.reverse()) await listener.close();
+        for (const store of facadeStores.reverse()) await store.close();
         await homeStore.close();
         await tls.close();
       },
     };
   } catch (error) {
-    await listener?.close();
-    await facadeStore.close();
+    for (const listener of listeners.reverse()) await listener.close();
+    for (const store of facadeStores.reverse()) await store.close();
     await homeStore.close();
     await tls.close();
     throw error;
@@ -291,6 +301,138 @@ Deno.test('fallback to one node clears delegated ACME custody for local issuance
     assertEquals(receipt.issue, 1);
   } finally {
     await f.close();
+  }
+});
+
+Deno.test('CR 5097799923: dropped shared response still clears delegation on single-node fallback', async () => {
+  const f = await custodyFixture();
+  try {
+    const thumbprint = 'D'.repeat(43);
+    const dropped = {
+      peer: f.client.peer,
+      exchangeTls: async (
+        ...args: Parameters<typeof f.client.exchangeTls>
+      ) => {
+        await f.client.exchangeTls(...args);
+        throw new Error('discarded shared exchange response');
+      },
+    };
+    await assertRejects(
+      () => f.home.reconcile(dropped, profile, undefined, thumbprint),
+      Error,
+      'discarded shared exchange response',
+    );
+    assertEquals(await f.facade.acmeThumbprint(f.grant), thumbprint);
+    assertEquals((await f.home.status(f.pairingId))?.thumbprint, undefined);
+
+    const single = await f.homeFor([nodes[0]]);
+    await single.reconcile(f.client, profile);
+    assertEquals(await f.facade.acmeThumbprint(f.grant), undefined);
+    const cut = await f.facade.issuance(f.grant);
+    assert(cut);
+    const receipt = await f.facade.publish(
+      f.grant,
+      cut,
+      await f.issue(cut.pkcs8),
+    );
+    assertEquals(receipt.issue, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('CR 5097799931: single-node fallback recovers undelivered shared renewals', async (t) => {
+  for (const issuing of [false, true]) {
+    for (const expired of [false, true]) {
+      await t.step(
+        `${issuing ? 'issuing grant' : 'non-issuing sibling'}, ${
+          expired ? 'expired' : 'valid'
+        } issue 2`,
+        async () => {
+          const f = await custodyFixture();
+          try {
+            const issuer = f.first;
+            const sibling = await f.pairFacade(nodes[1]);
+            const target = issuing ? issuer : sibling;
+            const facades = [issuer, sibling];
+            const thumbprint = 'E'.repeat(43);
+            for (const facade of facades) {
+              await f.home.reconcile(
+                facade.client,
+                profile,
+                undefined,
+                thumbprint,
+              );
+            }
+            const cut1 = await f.home.issuance(issuer.homeGrant);
+            assert(cut1);
+            const receipt1 = await f.home.installHomeIssuedChain(
+              issuer.homeGrant,
+              cut1,
+              await f.issue(cut1.pkcs8),
+            );
+            assertEquals(receipt1.issue, 1);
+            for (const facade of facades) {
+              await f.home.reconcile(
+                facade.client,
+                profile,
+                undefined,
+                thumbprint,
+              );
+              assertEquals(
+                (await facade.facade.installed(facade.grant))?.receipt.issue,
+                1,
+              );
+            }
+
+            // The target stays offline while Home publishes issue 2.
+            const cut2 = await f.home.issuance(issuer.homeGrant);
+            assert(cut2);
+            const chain2 = await f.issue(cut2.pkcs8);
+            const receipt2 = await f.home.installHomeIssuedChain(
+              issuer.homeGrant,
+              cut2,
+              chain2,
+            );
+            assertEquals(receipt2.issue, 2);
+
+            const single = await f.homeFor([target.node]);
+            const clock = Date.now;
+            try {
+              if (expired) Date.now = () => lifetime(chain2).expires + 1;
+              await single.reconcile(target.client, profile);
+            } finally {
+              Date.now = clock;
+            }
+            const delivered = issuing && !expired;
+            const installed = delivered ? 2 : 1;
+            assertEquals(
+              (await target.facade.installed(target.grant))?.receipt.issue,
+              installed,
+            );
+            const homeState = await single.status(target.pairingId);
+            assertEquals(homeState?.installed, installed);
+            assertEquals(homeState?.acknowledged, installed);
+            assertEquals(homeState?.thumbprint, undefined);
+            assertEquals(
+              await target.facade.acmeThumbprint(target.grant),
+              undefined,
+            );
+
+            const localCut = await target.facade.issuance(target.grant);
+            assert(localCut);
+            const localReceipt = await target.facade.publish(
+              target.grant,
+              localCut,
+              await f.issue(localCut.pkcs8),
+            );
+            assertEquals(localReceipt.issue, installed + 1);
+          } finally {
+            await f.close();
+          }
+        },
+      );
+    }
   }
 });
 

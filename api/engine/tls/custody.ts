@@ -454,10 +454,10 @@ export class ManagedTls {
               await install(conn, scope, chainReceipt(pushed));
             }
           }
-          if (thumbprint !== undefined && commit) {
+          if (commit && (thumbprint !== undefined || pushed === undefined)) {
             await conn.execute(
               `UPDATE facade_tls_state SET acme_thumbprint=? WHERE ${where}`,
-              [thumbprint, ...scope],
+              [thumbprint ?? null, ...scope],
             );
           }
           return { held, latest };
@@ -686,55 +686,9 @@ export class ManagedTls {
     if (this.options.role !== 'home' || !this.#shared) {
       throw tlsError('authority');
     }
-    const configuredNodes = this.options.role === 'home'
-      ? this.options.configuredNodes
-      : [];
-    const receipt = await this.#publishCut(grant, cut, material, signal);
-    const chain = chainOf(material);
-    const usable = validateChainIdentity(
-      chain,
-      this.profile.name,
-      receipt.keyId,
-      Date.now(),
-    );
-    await this.#serial(async () => {
-      try {
-        for (const row of await this.options.pairings.status()) {
-          if (
-            row.state !== 'paired' ||
-            !configuredNodes.includes(row.node)
-          ) continue;
-          const peer = await this.#homeGrant(row.id);
-          const scope = this.#scope(peer);
-          await this.options.pairings.withTlsGrant(peer, async (conn) => {
-            const current = await holdState(conn, scope, tlsBinding(peer));
-            const key = await keyFor(conn, scope, receipt.generation);
-            if (!key) {
-              await insertKey(conn, scope, keyReceipt(receipt));
-            } else if (!sameTls(key, keyReceipt(receipt))) {
-              throw tlsError('conflict');
-            }
-            if (current.installed === receipt.issue) {
-              if (
-                !sameTls(await issueFor(conn, scope, receipt.issue), receipt)
-              ) {
-                throw tlsError('conflict');
-              }
-              return;
-            }
-            if (
-              (current.installed ?? 0) > receipt.issue ||
-              await issueFor(conn, scope, receipt.issue)
-            ) throw tlsError('conflict');
-            conn.admit(() => usable());
-            await install(conn, scope, receipt);
-          }, signal);
-        }
-      } finally {
-        await this.#checkFiles();
-      }
-    });
-    return receipt;
+    // Install on the issuing grant only; each sibling scope records the issue
+    // after #reconcileShared confirms delivery to that facade.
+    return await this.#publishCut(grant, cut, material, signal);
   }
 
   async #publishCut(
@@ -1161,18 +1115,46 @@ export class ManagedTls {
       );
     }
     const owner = this.options.pairings;
+    let rollbackUndeliveredTo: number | null | undefined;
     const request: ExchangeRequest = await this.#serial(async () => {
       try {
         const { held, key } = await this.#homeKey(grant, scope, false, signal);
+        const offer = held.keyAcked === key.generation
+          ? undefined
+          : await this.#files.key(key);
+        const undeliveredShared = held.thumbprint !== undefined &&
+          held.installed !== undefined &&
+          held.installed > (held.acknowledged ?? 0);
+        if (undeliveredShared) {
+          const pending = await issueFor(
+            this.options.db,
+            scope,
+            held.installed!,
+          );
+          if (!pending) throw tlsError('storage');
+          const pendingChain = await this.#files.chain(pending.chainDigest);
+          if (lifetime(pendingChain).expires > Date.now()) {
+            return {
+              offer,
+              chain: { ...pending, ...pendingChain },
+              thumbprint: null,
+            };
+          }
+          rollbackUndeliveredTo = held.acknowledged ?? null;
+          const ack = held.acknowledged === undefined
+            ? undefined
+            : await issueFor(this.options.db, scope, held.acknowledged);
+          if (held.acknowledged !== undefined && !ack) {
+            throw tlsError('storage');
+          }
+          return { offer, ack, thumbprint: null };
+        }
         const ack = held.installed === undefined
           ? undefined
           : await issueFor(this.options.db, scope, held.installed);
         if (held.installed !== undefined && !ack) {
           throw tlsError('storage');
         }
-        const offer = held.keyAcked === key.generation
-          ? undefined
-          : await this.#files.key(key);
         const clearThumbprint = held.thumbprint !== undefined
           ? { thumbprint: null as null }
           : {};
@@ -1190,7 +1172,10 @@ export class ManagedTls {
     if (
       !!response.keyReceipt !== !!request.offer ||
       (request.offer &&
-        !sameTls(response.keyReceipt, keyReceipt(request.offer)))
+        !sameTls(response.keyReceipt, keyReceipt(request.offer))) ||
+      !!response.chainReceipt !== !!request.chain ||
+      (request.chain &&
+        !sameTls(response.chainReceipt, chainReceipt(request.chain)))
     ) throw tlsError('conflict');
     const cert = response.chain;
     let bytes: Uint8Array | undefined;
@@ -1252,6 +1237,34 @@ export class ManagedTls {
             );
           }
           if (request.thumbprint === null) {
+            if (
+              request.chain &&
+              request.chain.issue > (current.acknowledged ?? 0)
+            ) {
+              await conn.execute(
+                `UPDATE facade_tls_state SET chain_acked=? WHERE ${where}`,
+                [request.chain.issue, ...scope],
+              );
+            }
+            if (rollbackUndeliveredTo !== undefined) {
+              const keep = rollbackUndeliveredTo ?? 0;
+              const prevIssue = rollbackUndeliveredTo === null
+                ? undefined
+                : await issueFor(conn, scope, rollbackUndeliveredTo);
+              await conn.execute(
+                `DELETE FROM facade_tls_issues WHERE ${where} AND issue>?`,
+                [...scope, keep],
+              );
+              await conn.execute(
+                `UPDATE facade_tls_state SET installed_issue=?,latest_key=?,pending_key=COALESCE(pending_key,?) WHERE ${where}`,
+                [
+                  rollbackUndeliveredTo,
+                  prevIssue ? prevIssue.generation : null,
+                  prevIssue ? null : (current.active ?? null),
+                  ...scope,
+                ],
+              );
+            }
             await conn.execute(
               `UPDATE facade_tls_state SET acme_thumbprint=NULL WHERE ${where}`,
               scope,
