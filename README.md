@@ -152,6 +152,8 @@ a server backup alone cannot unlock end-to-end encrypted chat history.
   [Facade and roaming](docs/FACADE.md), [backup and restore](docs/BACKUP.md).
 - **Understand Matrix:** [Clients and rooms](docs/MATRIX.md),
   [encryption and privacy](docs/PRIVACY.md), [notifications](docs/NOTIFICATIONS.md).
-- **Develop and integrate:** [How Communico works](HOW-IT-WORKS.md),
-  [Admin API](docs/API-ADMIN.md), [development and testing](docs/DEVELOPMENT.md),
+- **Develop and integrate:** [Home architecture](docs/HOME_ARCHITECTURE.md),
+  [Facade architecture](docs/FACADE_ARCHITECTURE.md),
+  [How Communico works](HOW-IT-WORKS.md), [Admin API](docs/API-ADMIN.md),
+  [development and testing](docs/DEVELOPMENT.md),
   [backup performance](docs/BACKUP-PERFORMANCE.md).

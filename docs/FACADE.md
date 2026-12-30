@@ -1,5 +1,10 @@
 # Facade and roaming
 
+For a high-level overview of how the Facade connects to Home, replicates data,
+and behaves when Home is offline, see
+[Facade Architecture](FACADE_ARCHITECTURE.md) and
+[Home Server Architecture](HOME_ARCHITECTURE.md).
+
 Start by [pairing a Facade](../deploy/digitalocean/README.md#pair-the-buoy-with-your-home-lighthouse)
 and setting up [Matrix discovery](INSTALL.md#matrix-discovery).
 For recovery, see [replacing a lost Facade](BACKUP.md#replace-a-lost-f2-facade-with-its-recovery-log).
