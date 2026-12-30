@@ -36,6 +36,70 @@ Headless and swarm nodes can leave `[admin.http].bind` empty (the default) and
 omit the web build. The private `admin.sock` remains available. A configured
 listener without `web/dist/` serves the Admin HTTP API without the browser UI.
 
+## Backups
+
+Open **Admin > Backups** to manage automated encrypted server backups. The
+screen protects the server installation; it does not replace each user's own
+encrypted chat history recovery key. See [Backup and restore](BACKUP.md) for
+recovery procedures and the offline CLI.
+
+### Recovery kit and backup contents
+
+Choose **Create recovery kit** before adding a destination. Setup and rotation
+require HTTPS or loopback HTTP. The browser generates the private identity
+locally, downloads `communico-recovery-kit.txt`, and asks you to reopen that
+file to decrypt a challenge. Only the public recipient and decrypted challenge
+response reach the server. Store the kit offline and separate from the server
+and its repositories. **Replace recovery kit** starts a new epoch; keep each
+previous kit for as long as you need to inspect or restore retained or pinned
+points from that epoch. The summary shows the
+active status, epoch, and recipient fingerprint, plus a printable non-secret
+checklist.
+
+Managed HTTPS certificates and ACME keys are excluded by default. Enable
+**Include managed HTTPS certificates and ACME keys** only when you want new
+recovery points to contain them. Existing points are unchanged. Anyone holding
+both the kit and such a repository can decrypt the server's serving TLS private
+keys.
+
+### Destinations, schedules, and verification
+
+**Add destination** supports local paths, mounted SMB or NFS shares,
+S3-compatible storage, SFTP, and WebDAV. SMB and NFS shares must be mounted
+before saving; the form does not mount them. Each destination has its own
+enable/pause state, interval/daily/weekly schedule and time zone, retention
+buckets, and optional storage budget. Schedule presets include every 15
+minutes. Editing a connection resets that destination's local timeline but does
+not erase the old repository.
+
+Destination cards show the last protected cut, next run, repository space,
+budget, and health. **Back up now** runs independently of the schedule.
+**Test read-only** and **Test writer** check access without changing the backup
+configuration. **Verify storage** checks encrypted objects. **Practice
+restore** additionally reconstructs and verifies a selected point with the
+saved recovery kit; this sensitive operation also requires trusted transport.
+
+The **Recovery timeline** lists protected cuts rather than upload completion
+times. Badges distinguish uploaded, storage-checked, restore-tested, and pinned
+points. Pinning protects a point from routine retention. Select two points and
+choose **Compare selected points** to see room, account, media, configuration,
+and byte deltas. The retention preview shows what the current policy would keep
+or retire and whether the protected points exceed the budget.
+
+### Notifications and destructive actions
+
+Alerts can use Admin notifications, a Matrix room, a webhook, or ntfy. An
+external heartbeat supports missed-backup monitoring, and protection is stale
+after 24 hours by default. Saving replaces the channel list. Saved bearer
+tokens are never displayed; enter a token to set one or leave it blank for
+none. Use **Send Test Notification** to check delivery through a destination.
+
+The danger zone separates two operations. **Remove connection (keeps backups)**
+stops using the destination but retains every repository object and recovery
+point, so it can be reconnected later. **Erase repository** permanently deletes
+the destination's backup objects and recovery points but leaves the connection
+configured. Erasure requires typing the exact destination ID.
+
 ## Configuration and request limits
 
 Configuration uses [`defaults/communico.toml`](../defaults/communico.toml), an optional
