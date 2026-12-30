@@ -360,7 +360,44 @@ Deno.test('inbound membership receipt migration appends to v49 without invented 
   }
 });
 
-Deno.test('peer roster and ingress observations append at v88 with fresh-schema equivalence', async () => {
+Deno.test('managed TLS thumbprint is absent at v88 and additive at v89', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'managed-tls-schema-' });
+  const settings = {
+    dir: root,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  };
+  let old = await openStore(settings, {
+    schemas: { server: historicalServerSchema(88) },
+  });
+  try {
+    assertEquals(
+      (await (await old.server()).query('PRAGMA table_info(facade_tls_state)'))
+        .some((row) => row.name === 'acme_thumbprint'),
+      false,
+    );
+    await old.close();
+    old = await openStore(settings, { schemas: { server: serverSchema } });
+    assertEquals(
+      (await (await old.server()).query('PRAGMA table_info(facade_tls_state)'))
+        .some((row) => row.name === 'acme_thumbprint'),
+      true,
+    );
+    assertEquals(
+      await (await old.server()).query(
+        "SELECT v FROM meta WHERE k='schema_version'",
+      ),
+      [{ v: '89' }],
+    );
+  } finally {
+    await old.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test('peer roster, ingress observations and managed TLS thumbprint append at v88-v89 with fresh-schema equivalence', async () => {
   const root = await Deno.makeTempDir({ prefix: 'multi-facade-schema-' });
   const settings = (name: string) => ({
     dir: root + '/' + name,
@@ -400,7 +437,12 @@ Deno.test('peer roster and ingress observations append at v88 with fresh-schema 
       await (await old.server()).query(
         "SELECT v FROM meta WHERE k='schema_version'",
       ),
-      [{ v: '88' }],
+      [{ v: '89' }],
+    );
+    assertEquals(
+      (await (await old.server()).query('PRAGMA table_info(facade_tls_state)'))
+        .some((row) => row.name === 'acme_thumbprint'),
+      true,
     );
     for (const table of added) {
       assertEquals(

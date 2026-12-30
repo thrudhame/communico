@@ -74,6 +74,7 @@ import {
   FACADE_SCOPES_SQL,
   FACADE_TLS_SQL,
   INGRESS_PEERS_SQL,
+  MANAGED_TLS_MULTI_SQL,
   PEER_ROSTER_SQL,
   RUNTIME_IDENTITY_SQL,
 } from './facade-schema.ts';
@@ -659,7 +660,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 88,
+  version: 89,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -749,6 +750,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(DIRECTORY_RANK_SQL);
     await db.exec(FACADE_HOME_ADDRESSES_SQL);
     await db.exec(FACADE_TLS_SQL);
+    await db.exec(MANAGED_TLS_MULTI_SQL);
     await db.exec(FACADE_ACME_SQL);
     await db.exec('ALTER TABLE remote_device_users DROP COLUMN pending');
     await db.exec(REMOTE_DEVICE_STREAM_HISTORY_SQL);
@@ -889,5 +891,6 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
       await conn.exec(PEER_ROSTER_SQL);
       await conn.exec(INGRESS_PEERS_SQL);
     },
+    88: (conn) => conn.exec(MANAGED_TLS_MULTI_SQL),
   },
 };

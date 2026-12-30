@@ -111,6 +111,24 @@ Deno.test('facade configuration preserves standalone home and exposes typed laye
   assertEquals(strict.facade.authmaxstalehours, 2);
 });
 
+Deno.test('managed TLS accepts one through five facades and rejects an empty or oversized fleet', () => {
+  const configure = (count: number) =>
+    load({
+      COMMUNICO_SERVER_NAME: 'logical.test',
+      COMMUNICO_FACADE_ACME: 'production',
+      COMMUNICO_FACADE_NODES: Array.from(
+        { length: count },
+        (_, i) => `edge_${i}`,
+      ).join(','),
+    });
+  for (const count of [1, 2, 5]) {
+    assertEquals(configure(count).facade.nodes.length, count);
+  }
+  for (const count of [0, 6]) {
+    assertThrows(() => configure(count), ConfigError, 'facade.nodes');
+  }
+});
+
 Deno.test('facade configuration refuses unsupported role, protocol modes and unsafe durations', () => {
   for (
     const [key, value] of [

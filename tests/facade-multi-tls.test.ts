@@ -1,0 +1,589 @@
+import {
+  assert,
+  assertEquals,
+  assertNotEquals,
+  assertRejects,
+  assertThrows,
+} from '@std/assert';
+import { request } from 'node:https';
+import { Buffer } from 'node:buffer';
+import { X509Certificate } from 'node:crypto';
+import { tlsOperations } from '#root/api/admin/facade-tls.ts';
+import { ManagedHttps } from '#root/api/managed-https.ts';
+import { followManagedMaterial } from '#root/api/managed-serving.ts';
+import { openJournalClient } from '#engine/facade/client.ts';
+import { initializeNode } from '#engine/facade/identity.ts';
+import { Journal } from '#engine/facade/journal.ts';
+import { enrollLink, linkHandler } from '#engine/facade/link.ts';
+import { type Grant, Pairings } from '#engine/facade/pairing.ts';
+import { LINK_CAPABILITIES, LINK_SUPPORTED } from '#engine/facade/protocol.ts';
+import { startLinkTransport } from '#engine/facade/transport.ts';
+import { serverSchema } from '#engine/server/schema.ts';
+import { openStore } from '#engine/store/index.ts';
+import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
+import { FacadeAcme, HomeAcme } from '#engine/tls/acme.ts';
+import { managedTlsPolicy } from '#engine/tls/certificates.ts';
+import { ManagedTls } from '#engine/tls/custody.ts';
+import type { Chain, TlsProfile } from '#engine/tls/wire.ts';
+import { pause } from './helpers/server-process.ts';
+import { challengePath, scriptedAcme, token } from './support/acme-ca.ts';
+import { facadeTls } from './support/facade-tls.ts';
+
+const name = 'logical.test';
+const profile: TlsProfile = { name, environment: 'production' };
+const nodes = ['edge_a', 'edge_b', 'edge_c'];
+
+function unusedPort() {
+  const listener = Deno.listen({ hostname: '127.0.0.1', port: 0 });
+  const port = (listener.addr as Deno.NetAddr).port;
+  listener.close();
+  return port;
+}
+
+function verifiedResponse(port: number, ca: string[]) {
+  return new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const req = request({
+      hostname: '127.0.0.1',
+      servername: name,
+      port,
+      ca,
+      agent: false,
+      signal: AbortSignal.timeout(3000),
+    }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (part) => body += part);
+      res.once('error', reject);
+      res.once('end', () => resolve({ status: res.statusCode!, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function challenge(port: number) {
+  const conn = await Deno.connect({ hostname: '127.0.0.1', port });
+  try {
+    const request = new TextEncoder().encode(
+      `GET ${challengePath} HTTP/1.1\r\nHost: ${name}\r\nConnection: close\r\n\r\n`,
+    );
+    for (let sent = 0; sent < request.length;) {
+      sent += await conn.write(request.subarray(sent));
+    }
+    const chunks: Uint8Array[] = [];
+    for (;;) {
+      const bytes = new Uint8Array(1024);
+      const size = await conn.read(bytes);
+      if (size === null) break;
+      chunks.push(bytes.subarray(0, size));
+    }
+    const [head, body] = Buffer.concat(chunks).toString().split('\r\n\r\n', 2);
+    const [statusLine, ...lines] = head.split('\r\n');
+    const headers = Object.fromEntries(lines.map((line) => {
+      const at = line.indexOf(':');
+      return [line.slice(0, at).toLowerCase(), line.slice(at + 1).trim()];
+    }));
+    return {
+      status: Number(statusLine.split(' ')[1]),
+      body,
+      type: headers['content-type'] ?? null,
+      cache: headers['cache-control'] ?? null,
+    };
+  } finally {
+    conn.close();
+  }
+}
+
+async function until<T>(read: () => Promise<T>, accept: (value: T) => boolean) {
+  const deadline = Date.now() + 10000;
+  for (;;) {
+    const value = await read();
+    if (accept(value)) return value;
+    if (Date.now() >= deadline) throw new Error('multi-facade fixture timeout');
+    await pause(25);
+  }
+}
+
+Deno.test('Home issues once for a multi-facade fleet, retries validation, adds a facade and rotates the shared key', async () => {
+  const tls = await facadeTls();
+  const home = await openStore({
+    dir: `${tls.dir}/home-store`,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  }, { schemas: { server: serverSchema, tenant: tenantSchema } });
+  let ca: Awaited<ReturnType<typeof scriptedAcme>> | undefined;
+  let homeAcme: HomeAcme | undefined;
+  let now = Math.floor(Date.now() / 1000) * 1000;
+  const cleanup: (() => Promise<unknown>)[] = [];
+  try {
+    const tenant = await openTenant(home, name, { create: true });
+    const hp = new Pairings(
+      await home.server(),
+      tenant.signer(),
+      tenant.publicB64,
+      tls.homePin,
+    );
+    const validate = async (
+      chain: Chain,
+      selected: TlsProfile,
+      signal?: AbortSignal,
+    ) => {
+      assert(ca, 'CA exists before chain validation');
+      await managedTlsPolicy(selected, { issuedRoots: [ca.issuedRoot] })
+        .validate(chain, selected, signal);
+    };
+
+    const pairFacade = async (nodeId: string) => {
+      const store = await openStore({
+        dir: `${tls.dir}/${nodeId}`,
+        library: './.native/libturso_ffi.so',
+        checkpointlogbytes: 65536,
+        maxopenfiles: 8,
+        idleseconds: 300,
+      }, { schemas: { server: serverSchema, tenant: tenantSchema } });
+      cleanup.push(() => store.close());
+      const db = await store.server();
+      const identity = await initializeNode(db, name, nodeId);
+      const pairings = new Pairings(
+        db,
+        identity.signer(),
+        identity.publicKey,
+        tls.facadePin,
+        identity,
+      );
+      const custody = await ManagedTls.open({
+        role: 'facade',
+        db,
+        storeDir: `${tls.dir}/${nodeId}`,
+        pairings,
+        profile,
+        validate,
+      });
+      const listener = await startLinkTransport({
+        hostname: '127.0.0.1',
+        port: 0,
+        tls: tls.facade,
+        authorize: (pin) => pairings.allowsHome(pin),
+        handle: linkHandler({
+          server: name,
+          node: nodeId,
+          incarnation: identity.incarnation,
+          pairings: () => Promise.resolve(pairings),
+          journal: new Journal(db, LINK_SUPPORTED),
+          limits: { maxItems: 100, maxBytes: 10000 },
+          managedTlsProfile: profile,
+          managedTls: () => Promise.resolve(custody),
+        }),
+      });
+      cleanup.push(() => listener.close());
+      const bundle = await hp.create({
+        node: nodeId,
+        url: listener.url,
+        facadePin: tls.facadePin,
+        expires: Date.now() + 60000,
+        required: [...LINK_CAPABILITIES],
+      });
+      await pairings.accept(bundle);
+      await enrollLink(hp, bundle.id, tls.home, bundle.secret);
+      const client = await openJournalClient(hp, bundle.id, tls.home);
+      assert(client);
+      assertEquals((await client.hello()).managedTls, profile);
+      const { grant: homeGrant } = await hp.connection(bundle.id);
+      assert(homeGrant);
+      const grant = await pairings.active();
+      return {
+        nodeId,
+        store,
+        db,
+        pairings,
+        custody,
+        listener,
+        client,
+        bundleId: bundle.id,
+        homeGrant,
+        grant,
+        acme: undefined as FacadeAcme | undefined,
+        servingReady: true,
+      };
+    };
+
+    const facades = [await pairFacade(nodes[0]), await pairFacade(nodes[1])];
+    const homeOwner = await ManagedTls.open({
+      role: 'home',
+      db: await home.server(),
+      storeDir: `${tls.dir}/home-store`,
+      pairings: hp,
+      configuredNodes: nodes,
+      profile,
+      validate,
+    });
+    const initialIntent = await homeOwner.rotate(facades[0].bundleId);
+    const initial = await homeOwner.issuance(facades[0].homeGrant);
+    assert(initial, 'shared Home key is durable before issuance');
+    assertEquals(initial.key.generation, initialIntent.generation);
+
+    const probe = async (authorization: string) => {
+      for (const facade of facades) {
+        assert(facade.acme, 'facade challenge listener exists');
+        assertEquals(await challenge(facade.acme.challengePort), {
+          status: 200,
+          body: authorization,
+          type: 'application/octet-stream',
+          cache: 'no-store',
+        });
+      }
+    };
+    const caOptions = {
+      name,
+      initialKey: initial.key.keyId,
+      candidateKey: initial.key.keyId,
+      probe,
+    };
+    ca = await scriptedAcme(caOptions);
+    homeAcme = await HomeAcme.open({
+      db: await home.server(),
+      storeDir: `${tls.dir}/home-store`,
+      profile,
+      authority: () =>
+        Promise.resolve({
+          custody: homeOwner,
+          grant: facades[0].homeGrant,
+          pairings: hp,
+        }),
+      testing: {
+        directory: ca.directory,
+        apiRoots: ca.apiRoots,
+        now: () => now,
+        random: () => 0.5,
+      },
+    });
+    const thumbprint = await homeAcme.homeThumbprint();
+    assertEquals(thumbprint.length, 43);
+    assertThrows(() => homeAcme!.challengePort);
+
+    const addFacadeAcme = async (facade: (typeof facades)[number]) => {
+      facade.acme = await FacadeAcme.open({
+        db: facade.db,
+        storeDir: `${tls.dir}/${facade.nodeId}`,
+        profile,
+        authority: () =>
+          Promise.resolve({
+            custody: facade.custody,
+            grant: facade.grant,
+            pairings: facade.pairings,
+          }),
+        testing: {
+          directory: ca!.directory,
+          apiRoots: ca!.apiRoots,
+          bind: { transport: 'tcp', hostname: '127.0.0.1', port: 0 },
+          now: () => now,
+          random: () => 0.5,
+        },
+      });
+      cleanup.push(() => facade.acme!.close());
+    };
+    for (const facade of facades) await addFacadeAcme(facade);
+
+    const sync = async (facade: (typeof facades)[number]) => {
+      await homeOwner.reconcile(
+        facade.client,
+        profile,
+        undefined,
+        thumbprint,
+      );
+    };
+    assertEquals(await homeOwner.homeMultiReady(thumbprint, new Set()), false);
+    await sync(facades[0]);
+    assertEquals(await homeOwner.homeMultiReady(thumbprint, new Set()), true);
+    assertEquals(
+      await homeOwner.homeMultiReady(
+        thumbprint,
+        new Set([facades[0].bundleId]),
+      ),
+      true,
+    );
+    assertEquals(
+      await homeOwner.homeMultiReady(
+        thumbprint,
+        new Set([facades[1].bundleId]),
+      ),
+      false,
+      'an online unsynced facade holds the order',
+    );
+    await sync(facades[1]);
+    assertEquals(
+      await homeOwner.homeMultiReady(
+        thumbprint,
+        new Set(facades.map((facade) => facade.bundleId)),
+      ),
+      true,
+    );
+    for (const facade of facades) {
+      assertEquals(
+        await facade.custody.acmeThumbprint(facade.grant),
+        thumbprint,
+      );
+      assertEquals(
+        await facade.acme!.step(facade.grant, {
+          custody: facade.custody,
+          pairings: facade.pairings,
+        }),
+        { state: 'idle' },
+      );
+      const issued = await facade.custody.issuance(facade.grant);
+      assertEquals(issued?.key, initial.key);
+      assert(issued?.pkcs8 === initial.pkcs8, 'shared private key bytes match');
+    }
+    assertEquals(ca.stats().attempts, 0, 'facades never run competing orders');
+
+    type ServingNode = {
+      custody: ManagedTls;
+      grant: Grant;
+      pairings: Pairings;
+      servingReady?: boolean;
+    };
+    const serve = (node: ServingNode) => {
+      const port = unusedPort();
+      const https = new ManagedHttps(
+        [{ hostname: '127.0.0.1', port }],
+        () => new Response('ok'),
+        0,
+        () => {},
+      );
+      const close = followManagedMaterial(
+        https,
+        () =>
+          Promise.resolve({
+            custody: node.custody,
+            grant: node.grant,
+            pairings: node.pairings,
+          }),
+        () => node.servingReady !== false,
+        () => {},
+      );
+      cleanup.push(close);
+      return { port, https };
+    };
+    const serving = facades.map((facade) => ({
+      facade,
+      server: serve(facade),
+    }));
+    facades[1].servingReady = false;
+    const homeServer = serve({
+      custody: homeOwner,
+      grant: facades[0].homeGrant,
+      pairings: hp,
+    });
+    for (const { server } of serving) {
+      assertEquals(server.https.status(), { ready: false, issue: null });
+      await assertRejects(() =>
+        verifiedResponse(server.port, [ca!.issuedRoot])
+      );
+    }
+
+    ca.faults.invalidAuthorization = 'unauthorized';
+    let sawRetry = false;
+    let published = false;
+    for (let i = 0; i < 24 && !published; i++) {
+      const status = await homeAcme.step(facades[0].homeGrant, {
+        custody: homeOwner,
+        pairings: hp,
+      });
+      assertNotEquals(
+        status.state,
+        'paused',
+        'validation failure must not pause',
+      );
+      if (status.state === 'retry' && status.problem === 'unauthorized') {
+        sawRetry = true;
+        ca.faults.invalidAuthorization = undefined;
+      }
+      published = status.state === 'published';
+      if (!published) {
+        now = Math.max(now + 1000, status.retryAt ?? now + 1000);
+      }
+    }
+    assert(sawRetry, 'unauthorized validation retries with backoff');
+    assert(published, 'Home publishes the shared certificate');
+    assertEquals(ca.stats().attempts, 2, 'one failed and one successful order');
+    assert(
+      await homeOwner.installed(facades[0].homeGrant),
+      'Home installs locally',
+    );
+
+    for (const facade of facades) await sync(facade);
+    await until(
+      () => Promise.resolve(homeServer.https.status()),
+      (status) => status.ready,
+    );
+    await until(
+      () => Promise.resolve(serving[0].server.https.status()),
+      (status) => status.ready,
+    );
+    assertEquals(serving[1].server.https.status(), {
+      ready: false,
+      issue: null,
+    });
+    await assertRejects(() =>
+      verifiedResponse(serving[1].server.port, [ca!.issuedRoot])
+    );
+    facades[1].servingReady = true;
+    await until(
+      () => Promise.resolve(serving[1].server.https.status()),
+      (status) => status.ready,
+    );
+    for (
+      const server of [...serving.map((entry) => entry.server), homeServer]
+    ) {
+      assertEquals(await verifiedResponse(server.port, [ca.issuedRoot]), {
+        status: 200,
+        body: 'ok',
+      });
+    }
+
+    const beforeThird = ca.stats().attempts;
+    const third = await pairFacade(nodes[2]);
+    facades.push(third);
+    await addFacadeAcme(third);
+    const thirdServer = serve(third);
+    assertEquals(
+      await homeOwner.homeMultiReady(thumbprint, new Set([third.bundleId])),
+      false,
+      'a newly paired online facade syncs before any new order',
+    );
+    await sync(third);
+    await sync(third); // Re-delivery is idempotent and returns the same receipt.
+    assertEquals(
+      await homeOwner.homeMultiReady(thumbprint, new Set([third.bundleId])),
+      true,
+    );
+    assertEquals(
+      ca.stats().attempts,
+      beforeThird,
+      'third facade needs no new order',
+    );
+    assertEquals(await third.custody.acmeThumbprint(third.grant), thumbprint);
+    assertEquals(await challenge(third.acme!.challengePort), {
+      status: 200,
+      body: `${token}.${thumbprint}`,
+      type: 'application/octet-stream',
+      cache: 'no-store',
+    });
+    await until(
+      () => Promise.resolve(thirdServer.https.status()),
+      (status) => status.ready,
+    );
+    assertEquals(await verifiedResponse(thirdServer.port, [ca.issuedRoot]), {
+      status: 200,
+      body: 'ok',
+    });
+    const chainDigests = new Set<string>();
+    for (const facade of facades) {
+      const inventory = await facade.custody.inventory(facade.grant);
+      assertEquals(inventory.active, {
+        generation: initial.key.generation,
+        spkiSha256: initial.key.keyId,
+      });
+      const installed = await facade.custody.installed(facade.grant);
+      assert(installed);
+      chainDigests.add(installed.receipt.chainDigest);
+      const leaf = new X509Certificate(installed.leaf);
+      assertEquals(leaf.subjectAltName, `DNS:${name}`);
+    }
+    assertEquals(chainDigests.size, 1, 'all facades receive the same chain');
+
+    const rotated = await homeOwner.rotate(facades[0].bundleId);
+    assertNotEquals(rotated.spkiSha256, initial.key.keyId);
+    assertEquals(rotated.generation, initial.key.generation + 1);
+    caOptions.candidateKey = rotated.spkiSha256;
+    for (const facade of facades) await sync(facade);
+    published = false;
+    for (let i = 0; i < 16 && !published; i++) {
+      const status = await homeAcme.step(facades[0].homeGrant, {
+        custody: homeOwner,
+        pairings: hp,
+      });
+      assertNotEquals(status.state, 'paused');
+      published = status.state === 'published';
+      if (!published) now = Math.max(now + 1000, status.retryAt ?? now + 1000);
+    }
+    assert(published, 'Home issues the rotated shared chain');
+    assertEquals(
+      ca.stats().attempts,
+      beforeThird + 1,
+      'rotation uses one order',
+    );
+    for (const facade of facades) await sync(facade);
+    for (const facade of facades) {
+      await until(
+        () => facade.custody.inventory(facade.grant),
+        (inventory) => inventory.active?.generation === rotated.generation,
+      );
+      assertEquals(
+        (await facade.custody.inventory(facade.grant)).active,
+        { generation: rotated.generation, spkiSha256: rotated.spkiSha256 },
+      );
+    }
+    await until(
+      () => Promise.resolve(thirdServer.https.status()),
+      (status) => status.ready && status.issue === 2,
+    );
+    assertEquals(await verifiedResponse(thirdServer.port, [ca.issuedRoot]), {
+      status: 200,
+      body: 'ok',
+    });
+    assertEquals(await verifiedResponse(homeServer.port, [ca.issuedRoot]), {
+      status: 200,
+      body: 'ok',
+    });
+  } finally {
+    await homeAcme?.close();
+    for (const close of cleanup.reverse()) await close();
+    await ca?.close();
+    await home.close();
+    await tls.close();
+  }
+});
+
+Deno.test('multi-node Admin TLS status preserves top-level fields and exposes every observation', async () => {
+  const inventory = {
+    active: { generation: 1, spkiSha256: 'a'.repeat(64) },
+    pending: null,
+    leaf: null,
+    delivery: 'none' as const,
+    rotation: 'none' as const,
+  };
+  const nodes = [
+    {
+      node: 'edge_a',
+      pairing: { id: 'a', state: 'paired' },
+      linkReady: true,
+      inventory,
+    },
+    {
+      node: 'edge_b',
+      pairing: { id: 'b', state: 'paired' },
+      linkReady: false,
+      inventory,
+    },
+  ];
+  const operations = tlsOperations(
+    'home',
+    profile,
+    () => Promise.resolve({ ...nodes[0], nodes }),
+    () => Promise.resolve({ generation: 2, spkiSha256: 'b'.repeat(64) }),
+  );
+  const status = await operations['/v1/facade/tls/status']({}) as {
+    node: string;
+    pairing: { id: string; state: string };
+    active: { generation: number };
+    nodes: { node?: string; linkReady?: boolean }[];
+  };
+  assertEquals(status.node, 'edge_a');
+  assertEquals(status.pairing, { id: 'a', state: 'paired' });
+  assertEquals(status.active, inventory.active);
+  assertEquals(status.nodes.map((node) => node.node), ['edge_a', 'edge_b']);
+  assertEquals(status.nodes.map((node) => node.linkReady), [true, false]);
+});

@@ -43,10 +43,11 @@ const pollDefault = 1000;
 type Testing = {
   directory: string;
   apiRoots: string[];
-  bind: Deno.NetAddr;
+  bind?: Deno.NetAddr;
   now?(): number;
   random?(): number;
 };
+export type HomeAcmeTesting = Omit<Testing, 'bind'>;
 type Authority = { custody: ManagedTls; pairings: Pairings };
 type Options = {
   db: Database;
@@ -165,7 +166,7 @@ export class FacadeAcme {
   readonly #wire: AcmeWire;
   readonly #files: TlsFiles;
   readonly #lifetime = new AbortController();
-  readonly #http: Deno.HttpServer<Deno.NetAddr>;
+  readonly #http?: Deno.HttpServer<Deno.NetAddr>;
   #active?: Promise<Status>;
   #running?: Promise<void>;
   #closing?: Promise<void>;
@@ -247,7 +248,10 @@ export class FacadeAcme {
     });
   }
 
-  private constructor(private readonly options: Options) {
+  protected constructor(
+    private readonly options: Options,
+    private readonly home = false,
+  ) {
     const { name, environment } = options.profile;
     const test = options.testing;
     if (test) {
@@ -267,6 +271,7 @@ export class FacadeAcme {
       test?.directory ?? endpoints[environment],
       test?.apiRoots,
     );
+    if (home) return;
     try {
       const { hostname, port } = test?.bind ?? { hostname: '::', port: 80 };
       this.#http = Deno.serve({
@@ -274,19 +279,19 @@ export class FacadeAcme {
         port,
         onListen() {},
         signal: this.#lifetime.signal,
-      }, (request) => {
+      }, async (request) => {
         const proof = this.#proof;
         // Match the origin-form suffix verbatim. URL.pathname normalizes dot
         // segments, and does not distinguish a bare '?' from no query.
         const origin = request.url.indexOf('/', 'http://'.length);
         const host = request.headers.get('host');
+        const authorityHost = host === name || host === `${name}:80`;
         if (
           proof && !proof.signal.aborted &&
           (proof.expires === undefined || this.#now() < proof.expires) &&
           // The public HTTP-01 authority is the configured name on port 80,
           // whether the validator sends the default port explicitly or not.
-          request.method === 'GET' &&
-          (host === name || host === `${name}:80`) &&
+          request.method === 'GET' && authorityHost &&
           origin !== -1 && request.url.slice(origin) === proof.path
         ) {
           return new Response(proof.authorization, {
@@ -295,6 +300,29 @@ export class FacadeAcme {
               'cache-control': 'no-store',
             },
           });
+        }
+        const path = origin === -1 ? '' : request.url.slice(origin);
+        if (
+          request.method === 'GET' && authorityHost && path.startsWith(route)
+        ) {
+          const token = path.slice(route.length);
+          if (isToken(token)) {
+            try {
+              const authority = await this.options.authority();
+              const thumbprint = authority &&
+                await authority.custody.acmeThumbprint(authority.grant);
+              if (thumbprint) {
+                return new Response(`${token}.${thumbprint}`, {
+                  headers: {
+                    'content-type': 'application/octet-stream',
+                    'cache-control': 'no-store',
+                  },
+                });
+              }
+            } catch {
+              // A retired or unusable grant has no stateless authorization.
+            }
+          }
         }
         return new Response(null, {
           status: 404,
@@ -315,7 +343,21 @@ export class FacadeAcme {
   }
 
   get challengePort() {
+    if (!this.#http) throw tlsError('capability');
     return this.#http.addr.port;
+  }
+
+  async homeThumbprint(): Promise<string> {
+    if (!this.home) throw tlsError('authority');
+    const [registered] = await this.options.db.query(
+      'SELECT key_digest FROM facade_acme_accounts WHERE environment=?',
+      [this.#environment],
+    );
+    const material = await this.#files.account(
+      this.#environment,
+      registered ? String(registered.key_digest) : undefined,
+    );
+    return (await accountSigner(material.bytes)).thumbprint;
   }
 
   async resume(): Promise<{ resumed: boolean }> {
@@ -340,7 +382,8 @@ export class FacadeAcme {
   step(grant: Grant, authority: Authority): Promise<Status> {
     this.#lifetime.signal.throwIfAborted();
     if (this.#active) return this.#active;
-    authority.custody.assertFacade();
+    if (this.home) authority.custody.assertHome();
+    else authority.custody.assertFacade();
     if (!sameTls(authority.custody.profile, this.options.profile)) {
       throw tlsError('authority');
     }
@@ -401,7 +444,7 @@ export class FacadeAcme {
       await Promise.allSettled([this.#active, this.#running]);
       await Promise.all(this.#proofJobs);
       try {
-        await this.#http.finished;
+        await this.#http?.finished;
       } finally {
         this.#wire.close();
         owners.delete(this.options.db);
@@ -420,6 +463,8 @@ export class FacadeAcme {
     proof: Proof,
     thumbprint: string,
   ) {
+    if (!isToken(proof.token)) throw new AcmeProblem('invalidResponse');
+    if (this.home) return;
     const parent = tlsBinding(grant).grant;
     const path = route + proof.token;
     if (
@@ -427,7 +472,6 @@ export class FacadeAcme {
       this.#proof.expires === proof.expires && !this.#proof.signal.aborted
     ) return;
     this.#hide();
-    if (!isToken(proof.token)) throw new AcmeProblem('invalidResponse');
     const stop = new AbortController();
     const ready = Promise.withResolvers<void>();
     const hold = (signal: AbortSignal) => {
@@ -461,6 +505,10 @@ export class FacadeAcme {
     const { custody, pairings } = authority;
     const admitted = <T>(fn: (conn: Conn) => Promise<T>) =>
       pairings.withTlsGrant(grant, fn, signal);
+    if (!this.home && await custody.acmeThumbprint(grant, signal)) {
+      this.#hide();
+      return { state: 'idle' };
+    }
     const cut = await custody.issuance(grant);
     if (!cut) {
       this.#hide();
@@ -745,8 +793,13 @@ export class FacadeAcme {
       const problem = error instanceof AcmeProblem
         ? error
         : new AcmeProblem('transport');
+      const retryableValidation = this.home &&
+        (problem.code === 'unauthorized' ||
+          problem.code === 'incorrectResponse' ||
+          reachabilityProblem.has(problem.code));
       if (
-        problem.code === 'invalidChain' || terminalProblem.has(problem.code)
+        !retryableValidation &&
+        (problem.code === 'invalidChain' || terminalProblem.has(problem.code))
       ) {
         this.#hide();
         if (replacing && working === cut.key.generation) {
@@ -1207,17 +1260,24 @@ export class FacadeAcme {
   }
 
   async #publish(session: Session, attempt: Attempt, chain: Chain) {
-    const receipt = await session.custody.publish(
-      session.grant,
-      attempt,
-      chain,
-      session.signal,
-    ).catch((error) => {
-      if (error?.code === 'TLS_BAD_MATERIAL') {
-        throw new AcmeProblem('invalidChain');
-      }
-      throw error;
-    });
+    const receipt = await (this.home
+      ? session.custody.installHomeIssuedChain(
+        session.grant,
+        attempt,
+        chain,
+        session.signal,
+      )
+      : session.custody.publish(
+        session.grant,
+        attempt,
+        chain,
+        session.signal,
+      )).catch((error) => {
+        if (error?.code === 'TLS_BAD_MATERIAL') {
+          throw new AcmeProblem('invalidChain');
+        }
+        throw error;
+      });
     return await this.#recordPublication(session, receipt.issue, chain.leaf);
   }
 
@@ -1328,5 +1388,20 @@ export class FacadeAcme {
     const window = timing.end - timing.due;
     return now +
       Math.max(1, Math.floor((remaining > 0 ? remaining : window) / 2));
+  }
+}
+
+/** Home-centralized issuance for a shared multi-facade serving key. Home never
+ * opens a challenge listener; paired facades answer from the account thumbprint. */
+export class HomeAcme extends FacadeAcme {
+  private constructor(options: Options) {
+    super(options, true);
+  }
+
+  static override open(options: Options): Promise<HomeAcme> {
+    if (owners.has(options.db)) return Promise.reject(tlsError('conflict'));
+    const owner = new HomeAcme(options);
+    owners.add(options.db);
+    return Promise.resolve(owner);
   }
 }

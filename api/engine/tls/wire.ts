@@ -34,8 +34,17 @@ export type KeyOffer = KeyReceipt & { pkcs8: string };
 export type ChainReceipt = KeyReceipt & { issue: number; chainDigest: string };
 export type Chain = { leaf: string; intermediates: string[] };
 export type IssuedChain = ChainReceipt & Chain;
-export type ExchangeRequest = { offer?: KeyOffer; ack?: ChainReceipt };
-export type ExchangeResponse = { keyReceipt?: KeyReceipt; chain?: IssuedChain };
+export type ExchangeRequest = {
+  offer?: KeyOffer;
+  ack?: ChainReceipt;
+  thumbprint?: string;
+  chain?: IssuedChain;
+};
+export type ExchangeResponse = {
+  keyReceipt?: KeyReceipt;
+  chain?: IssuedChain;
+  chainReceipt?: ChainReceipt;
+};
 
 export function tlsError(
   code: 'bad' | 'authority' | 'capability' | 'conflict' | 'storage' | 'size',
@@ -116,6 +125,13 @@ export function profileOf(raw: unknown): TlsProfile {
 
 export function digestOf(raw: unknown): string {
   if (typeof raw !== 'string' || !/^[0-9a-f]{64}$/.test(raw)) {
+    throw tlsError('bad');
+  }
+  return raw;
+}
+
+export function thumbprintOf(raw: unknown): string {
+  if (typeof raw !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(raw)) {
     throw tlsError('bad');
   }
   return raw;

@@ -4,7 +4,7 @@ import { Buffer } from 'node:buffer';
 import { X509Certificate } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import type { Grant, Pairings } from '#engine/facade/pairing.ts';
-import { LinkError } from '#engine/facade/protocol.ts';
+import { LinkError, MAX_FACADE_NODES } from '#engine/facade/protocol.ts';
 import { Admission } from '#engine/store/admission.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import { lifetime, TlsVerifierUnavailable } from './certificates.ts';
@@ -25,12 +25,15 @@ import {
   chainReceiptOf,
   type ExchangeRequest,
   type ExchangeResponse,
+  type IssuedChain,
+  issuedChainOf,
   keyOfferOf,
   type KeyReceipt,
   keyReceipt,
   profileOf,
   sameTls,
   sha256,
+  thumbprintOf,
   type TlsBinding,
   tlsError,
   type TlsProfile,
@@ -86,6 +89,9 @@ async function state(db: Query, scope: Scope) {
       installed: optional(row.installed_issue),
       keyAcked: optional(row.key_acked),
       acknowledged: optional(row.chain_acked),
+      ...(row.acme_thumbprint !== null && {
+        thumbprint: thumbprintOf(row.acme_thumbprint),
+      }),
     };
   }
 }
@@ -215,7 +221,11 @@ export class ManagedTls {
   readonly #local = new Admission();
   private constructor(private readonly options: Options) {
     this.profile = profileOf(options.profile);
-    if (options.role === 'home' && options.configuredNodes.length !== 1) {
+    if (
+      options.role === 'home' &&
+      (options.configuredNodes.length < 1 ||
+        options.configuredNodes.length > MAX_FACADE_NODES)
+    ) {
       throw tlsError('capability');
     }
     this.#files = new TlsFiles(options.storeDir);
@@ -225,6 +235,11 @@ export class ManagedTls {
     const owner = new ManagedTls(options);
     await owner.#checkFiles(true);
     return owner;
+  }
+
+  get #shared() {
+    return this.options.role === 'home' &&
+      this.options.configuredNodes.length >= 2;
   }
 
   #scope(grant: Grant): Scope {
@@ -282,6 +297,9 @@ export class ManagedTls {
           grant.body.transcript.body.context.id !== pairing
         ) throw tlsError('storage');
         const profile = profileOf({ name: server.toLowerCase(), environment });
+        if (row.acme_thumbprint !== null) {
+          thumbprintOf(row.acme_thumbprint);
+        }
         const installed = optional(row.installed_issue);
         const active = optional(row.latest_key);
         const pending = optional(row.pending_key);
@@ -339,9 +357,25 @@ export class ManagedTls {
     const body = assertTlsEnvelope(raw, binding, this.profile, [], [
       'offer',
       'ack',
+      'thumbprint',
+      'chain',
     ]);
     const offer = body.offer === undefined ? undefined : keyOfferOf(body.offer);
     const ack = body.ack === undefined ? undefined : chainReceiptOf(body.ack);
+    const thumbprint = body.thumbprint === undefined
+      ? undefined
+      : thumbprintOf(body.thumbprint);
+    const pushed = body.chain === undefined
+      ? undefined
+      : issuedChainOf(body.chain);
+    const pushedChain = pushed && chainOf({
+      leaf: pushed.leaf,
+      intermediates: pushed.intermediates,
+    });
+    const pushedBytes = pushedChain && chainBytes(pushedChain);
+    if (pushed && pushedBytes && sha256(pushedBytes) !== pushed.chainDigest) {
+      throw tlsError('bad');
+    }
     const der = offer ? Buffer.from(offer.pkcs8, 'base64') : undefined;
     const receipt = offer ? keyReceipt(offer) : undefined;
     if (
@@ -351,6 +385,7 @@ export class ManagedTls {
     return await this.#serial(async () => {
       const owner = this.options.pairings;
       let result: ExchangeResponse;
+      let usable: (() => void) | undefined;
       try {
         // Reject stale/conflicting receipts before writing even a staged file.
         const admit = async (conn: Conn, commit: boolean) => {
@@ -388,6 +423,41 @@ export class ManagedTls {
               );
             }
           }
+          if (pushed) {
+            const offeredKey = receipt &&
+                receipt.generation === pushed.generation &&
+                sameTls(receipt, keyReceipt(pushed))
+              ? receipt
+              : undefined;
+            const key = offeredKey ??
+              await keyFor(conn, scope, pushed.generation);
+            const eligible = pushed.generation === held?.active ||
+              pushed.generation === held?.pending ||
+              (offeredKey !== undefined && pushed.generation > latest);
+            if (!eligible || !sameTls(key ?? null, keyReceipt(pushed))) {
+              throw tlsError('conflict');
+            }
+            const existing = await issueFor(conn, scope, pushed.issue);
+            if (existing && !sameTls(existing, chainReceipt(pushed))) {
+              throw tlsError('conflict');
+            }
+            if (
+              held?.installed !== undefined &&
+              (pushed.issue < held.installed ||
+                (pushed.issue === held.installed && !existing))
+            ) throw tlsError('conflict');
+            if (commit && held?.installed !== pushed.issue) {
+              if (existing) throw tlsError('conflict');
+              conn.admit(() => usable?.());
+              await install(conn, scope, chainReceipt(pushed));
+            }
+          }
+          if (thumbprint && commit) {
+            await conn.execute(
+              `UPDATE facade_tls_state SET acme_thumbprint=? WHERE ${where}`,
+              [thumbprint, ...scope],
+            );
+          }
           return { held, latest };
         };
         const { latest } = await owner.withTlsGrant(
@@ -400,17 +470,22 @@ export class ManagedTls {
             await this.#files.stage('key', receipt.digest, der);
           } else await this.#files.key(receipt);
         }
+        if (pushed && pushedChain && pushedBytes) {
+          usable = await this.#validate(pushedChain, pushed, signal);
+          await this.#files.stage('chain', pushed.chainDigest, pushedBytes);
+        }
         const { held } = await owner.withTlsGrant(
           grant,
           (conn) => admit(conn, true),
           signal,
         );
-        const chainRef = held?.installed &&
+        const multi = thumbprint !== undefined || pushed !== undefined;
+        const chainRef = !multi && held?.installed &&
             held.installed > Math.max(held.acknowledged ?? 0, ack?.issue ?? 0)
           ? await issueFor(this.options.db, scope, held.installed)
           : undefined;
         if (
-          held?.installed && !chainRef &&
+          !multi && held?.installed && !chainRef &&
           held.installed > Math.max(held.acknowledged ?? 0, ack?.issue ?? 0)
         ) throw tlsError('storage');
         const chain = chainRef
@@ -419,6 +494,7 @@ export class ManagedTls {
         result = {
           ...(receipt && { keyReceipt: receipt }),
           ...(chain && { chain }),
+          ...(pushed && { chainReceipt: chainReceipt(pushed) }),
         };
       } finally {
         await this.#checkFiles();
@@ -495,8 +571,27 @@ export class ManagedTls {
     if (this.options.role !== 'facade') throw tlsError('authority');
   }
 
-  async issuance(grant: Grant, generation?: number) {
+  assertHome(): void {
+    if (this.options.role !== 'home') throw tlsError('authority');
+  }
+
+  async acmeThumbprint(grant: Grant, signal?: AbortSignal) {
     if (this.options.role !== 'facade') throw tlsError('authority');
+    const scope = this.#scope(grant);
+    return await this.#serial(async () => {
+      const held = await this.options.pairings.withTlsGrant(
+        grant,
+        (conn) => state(conn, scope),
+        signal,
+      );
+      return held?.thumbprint;
+    });
+  }
+
+  async issuance(grant: Grant, generation?: number) {
+    if (this.options.role !== 'facade' && this.options.role !== 'home') {
+      throw tlsError('authority');
+    }
     const scope = this.#scope(grant);
     return await this.#serial(async () => {
       const cut = await this.options.pairings.withTlsGrant(
@@ -526,7 +621,6 @@ export class ManagedTls {
     grant: Grant,
     cut: IssuanceCut,
   ): Promise<number | undefined> {
-    if (this.options.role !== 'facade') throw tlsError('authority');
     const scope = this.#scope(grant);
     return await this.#serial(() =>
       this.options.pairings.withTlsGrant(grant, async (conn) => {
@@ -577,6 +671,75 @@ export class ManagedTls {
     signal?: AbortSignal,
   ): Promise<ChainReceipt> {
     if (this.options.role !== 'facade') throw tlsError('authority');
+    return await this.#publishCut(grant, cut, material, signal);
+  }
+
+  async installHomeIssuedChain(
+    grant: Grant,
+    cut: IssuanceCut,
+    material: Chain,
+    signal?: AbortSignal,
+  ): Promise<ChainReceipt> {
+    if (this.options.role !== 'home' || !this.#shared) {
+      throw tlsError('authority');
+    }
+    const configuredNodes = this.options.role === 'home'
+      ? this.options.configuredNodes
+      : [];
+    const receipt = await this.#publishCut(grant, cut, material, signal);
+    const chain = chainOf(material);
+    const usable = validateChainIdentity(
+      chain,
+      this.profile.name,
+      receipt.keyId,
+      Date.now(),
+    );
+    await this.#serial(async () => {
+      try {
+        for (const row of await this.options.pairings.status()) {
+          if (
+            row.state !== 'paired' ||
+            !configuredNodes.includes(row.node)
+          ) continue;
+          const peer = await this.#homeGrant(row.id);
+          const scope = this.#scope(peer);
+          await this.options.pairings.withTlsGrant(peer, async (conn) => {
+            const current = await holdState(conn, scope, tlsBinding(peer));
+            const key = await keyFor(conn, scope, receipt.generation);
+            if (!key) {
+              await insertKey(conn, scope, keyReceipt(receipt));
+            } else if (!sameTls(key, keyReceipt(receipt))) {
+              throw tlsError('conflict');
+            }
+            if (current.installed === receipt.issue) {
+              if (
+                !sameTls(await issueFor(conn, scope, receipt.issue), receipt)
+              ) {
+                throw tlsError('conflict');
+              }
+              return;
+            }
+            if (
+              (current.installed ?? 0) > receipt.issue ||
+              await issueFor(conn, scope, receipt.issue)
+            ) throw tlsError('conflict');
+            conn.admit(() => usable());
+            await install(conn, scope, receipt);
+          }, signal);
+        }
+      } finally {
+        await this.#checkFiles();
+      }
+    });
+    return receipt;
+  }
+
+  async #publishCut(
+    grant: Grant,
+    cut: IssuanceCut,
+    material: Chain,
+    signal?: AbortSignal,
+  ): Promise<ChainReceipt> {
     const { key } = cut;
     const scope = this.#scope(grant);
     const chain = chainOf(material);
@@ -631,6 +794,32 @@ export class ManagedTls {
     });
   }
 
+  async #sharedKey(scope: Scope): Promise<KeyReceipt | undefined> {
+    if (this.options.role !== 'home') throw tlsError('authority');
+    const nodes = this.options.configuredNodes;
+    const rows = await this.options.db.query(
+      `SELECT k.* FROM facade_tls_keys k
+       JOIN facade_tls_state s ON s.server=k.server AND s.node=k.node
+         AND s.pairing=k.pairing AND s.incarnation=k.incarnation
+         AND s.environment=k.environment
+       JOIN facade_pairings p ON p.id=s.pairing AND p.state='paired'
+       WHERE k.server=? AND k.environment=?
+         AND s.node IN (${nodes.map(() => '?').join(',')})
+         AND (s.pending_key=k.generation OR s.latest_key=k.generation)
+       ORDER BY k.generation DESC`,
+      [scope[0], scope[4], ...nodes],
+    );
+    const row = rows[0];
+    if (!row) return;
+    const key = keyReceipt({
+      generation: Number(row.generation),
+      keyId: row.key_id,
+      digest: row.digest,
+    });
+    await this.#files.key(key);
+    return key;
+  }
+
   // Called under the local serial owner. The intent and the initial exchange
   // share this path so neither can stage a competing home key or skip fencing.
   async #homeKey(
@@ -651,6 +840,22 @@ export class ManagedTls {
       if (!key) throw tlsError('storage');
       await this.#files.key(key);
       return { held: held!, key };
+    }
+    if (this.#shared) {
+      const key = await this.#sharedKey(scope);
+      if (key) {
+        return await owner.withTlsGrant(grant, async (conn) => {
+          const current = await holdState(conn, scope, tlsBinding(grant));
+          if (current.pending || current.active !== held?.active) {
+            throw tlsError('storage');
+          }
+          await insertKey(conn, scope, key);
+          return {
+            held: { ...current, pending: key.generation },
+            key,
+          };
+        }, signal);
+      }
     }
     const bytes = await generateServingKey();
     const identity = servingKey(bytes);
@@ -676,6 +881,7 @@ export class ManagedTls {
 
   async rotate(id: string, signal?: AbortSignal): Promise<PublicKey> {
     if (this.options.role !== 'home') throw tlsError('authority');
+    if (this.#shared) return await this.rotateShared(id, signal);
     const grant = await this.#homeGrant(id);
     const scope = this.#scope(grant);
     return await this.#serial(async () => {
@@ -693,7 +899,240 @@ export class ManagedTls {
     });
   }
 
-  async reconcile(client: Client, profile: TlsProfile, signal?: AbortSignal) {
+  async #sharedChain(
+    scope: Scope,
+    key: KeyReceipt,
+  ): Promise<IssuedChain | undefined> {
+    if (this.options.role !== 'home') throw tlsError('authority');
+    const nodes = this.options.configuredNodes;
+    const rows = await this.options.db.query(
+      `SELECT s.* FROM facade_tls_state s
+       JOIN facade_pairings p ON p.id=s.pairing AND p.state='paired'
+       WHERE s.server=? AND s.environment=?
+         AND s.node IN (${nodes.map(() => '?').join(',')})
+         AND s.installed_issue IS NOT NULL
+       ORDER BY s.installed_issue DESC`,
+      [scope[0], scope[4], ...nodes],
+    );
+    for (const row of rows) {
+      const other = [
+        String(row.server),
+        String(row.node),
+        String(row.pairing),
+        String(row.incarnation),
+        String(row.environment),
+      ] as Scope;
+      const receipt = await issueFor(
+        this.options.db,
+        other,
+        Number(row.installed_issue),
+      );
+      if (!receipt) throw tlsError('storage');
+      if (receipt.generation !== key.generation) continue;
+      if (!sameTls(keyReceipt(receipt), key)) throw tlsError('storage');
+      return {
+        ...receipt,
+        ...await this.#files.chain(receipt.chainDigest),
+      };
+    }
+  }
+
+  async rotateShared(id: string, signal?: AbortSignal): Promise<PublicKey> {
+    if (this.options.role !== 'home' || !this.#shared) {
+      throw tlsError('authority');
+    }
+    const configuredNodes = this.options.role === 'home'
+      ? this.options.configuredNodes
+      : [];
+    await this.#homeGrant(id);
+    return await this.#serial(async () => {
+      try {
+        const contexts: { grant: Grant; scope: Scope }[] = [];
+        for (const row of await this.options.pairings.status()) {
+          if (
+            row.state !== 'paired' ||
+            !configuredNodes.includes(row.node)
+          ) continue;
+          const grant = await this.#homeGrant(row.id);
+          contexts.push({ grant, scope: this.#scope(grant) });
+        }
+        if (!contexts.length) throw tlsError('authority');
+        let key: KeyReceipt | undefined;
+        for (const { grant, scope } of contexts) {
+          const held = await this.options.pairings.withTlsGrant(
+            grant,
+            (conn) => state(conn, scope),
+            signal,
+          );
+          if (held?.pending === undefined) continue;
+          const found = await keyFor(this.options.db, scope, held.pending);
+          if (!found) throw tlsError('storage');
+          if (key && !sameTls(key, found)) throw tlsError('conflict');
+          key = found;
+        }
+        if (!key) {
+          const bytes = await generateServingKey();
+          const identity = servingKey(bytes);
+          const [max] = await this.options.db.query(
+            'SELECT MAX(generation) AS maximum FROM facade_tls_keys WHERE server=?',
+            [contexts[0].scope[0]],
+          );
+          const generation = Number(max.maximum ?? 0) + 1;
+          if (!Number.isSafeInteger(generation)) throw tlsError('storage');
+          key = { ...identity, generation };
+          await this.#files.stage('key', identity.digest, bytes);
+        } else {
+          await this.#files.key(key);
+        }
+        for (const { grant, scope } of contexts) {
+          await this.options.pairings.withTlsGrant(grant, async (conn) => {
+            const current = await holdState(conn, scope, tlsBinding(grant));
+            if (current.pending !== undefined) {
+              if (current.pending !== key!.generation) {
+                throw tlsError('conflict');
+              }
+              return;
+            }
+            const existing = await keyFor(conn, scope, key!.generation);
+            if (existing) {
+              if (!sameTls(existing, key)) throw tlsError('conflict');
+              await conn.execute(
+                `UPDATE facade_tls_state SET pending_key=? WHERE ${where}`,
+                [key!.generation, ...scope],
+              );
+            } else {
+              await insertKey(conn, scope, key!);
+            }
+          }, signal);
+        }
+        return { generation: key.generation, spkiSha256: key.keyId };
+      } finally {
+        await this.#checkFiles();
+      }
+    });
+  }
+
+  async #reconcileShared(
+    client: Client,
+    grant: Grant,
+    scope: Scope,
+    binding: TlsBinding,
+    rawThumbprint: unknown,
+    signal?: AbortSignal,
+  ) {
+    const thumbprint = thumbprintOf(rawThumbprint);
+    const owner = this.options.pairings;
+    const request: ExchangeRequest = await this.#serial(async () => {
+      try {
+        const { held, key } = await this.#homeKey(grant, scope, false, signal);
+        const chain = await this.#sharedChain(scope, key);
+        const offer = held.keyAcked === key.generation
+          ? undefined
+          : await this.#files.key(key);
+        return { offer, thumbprint, chain };
+      } finally {
+        await this.#checkFiles();
+      }
+    });
+    const response = await owner.tlsTransfer(
+      grant,
+      (admitted) =>
+        client.exchangeTls(binding, this.profile, request, admitted),
+      signal,
+    );
+    if (
+      !!response.keyReceipt !== !!request.offer ||
+      (request.offer &&
+        !sameTls(response.keyReceipt, keyReceipt(request.offer))) ||
+      !!response.chainReceipt !== !!request.chain ||
+      (request.chain &&
+        !sameTls(response.chainReceipt, chainReceipt(request.chain))) ||
+      response.chain !== undefined
+    ) throw tlsError('conflict');
+    const cert = request.chain;
+    const usable = cert
+      ? await this.#validate(
+        chainOf({ leaf: cert.leaf, intermediates: cert.intermediates }),
+        cert,
+        signal,
+      )
+      : undefined;
+    await this.#serial(async () => {
+      const allowed = async (conn: Conn) => {
+        const held = await state(conn, scope);
+        if (!held) throw tlsError('storage');
+        const receipt = response.keyReceipt;
+        if (
+          receipt &&
+          ((receipt.generation !== held.pending &&
+            receipt.generation !== held.active) ||
+            !sameTls(
+              receipt,
+              await keyFor(conn, scope, receipt.generation) ?? null,
+            ))
+        ) throw tlsError('conflict');
+        if (cert) {
+          const key = await keyFor(conn, scope, cert.generation);
+          if (
+            (cert.generation !== held.pending &&
+              cert.generation !== held.active) ||
+            !sameTls(key ?? null, keyReceipt(cert))
+          ) throw tlsError('conflict');
+          const existing = await issueFor(conn, scope, cert.issue);
+          if (existing && !sameTls(existing, chainReceipt(cert))) {
+            throw tlsError('conflict');
+          }
+          if (
+            held.installed !== undefined && cert.issue < held.installed
+          ) throw tlsError('conflict');
+        }
+        return held;
+      };
+      try {
+        await owner.withTlsGrant(grant, allowed, signal);
+        await owner.withTlsGrant(grant, async (conn) => {
+          const current = await allowed(conn);
+          if (
+            response.keyReceipt &&
+            response.keyReceipt.generation > (current.keyAcked ?? 0)
+          ) {
+            await conn.execute(
+              `UPDATE facade_tls_state SET key_acked=? WHERE ${where}`,
+              [response.keyReceipt.generation, ...scope],
+            );
+          }
+          await conn.execute(
+            `UPDATE facade_tls_state SET acme_thumbprint=? WHERE ${where}`,
+            [thumbprint, ...scope],
+          );
+          if (cert) {
+            if (current.installed !== cert.issue) {
+              if (await issueFor(conn, scope, cert.issue)) {
+                throw tlsError('conflict');
+              }
+              conn.admit(() => usable?.());
+              await install(conn, scope, chainReceipt(cert));
+            }
+            if (cert.issue > (current.acknowledged ?? 0)) {
+              await conn.execute(
+                `UPDATE facade_tls_state SET chain_acked=? WHERE ${where}`,
+                [cert.issue, ...scope],
+              );
+            }
+          }
+        }, signal);
+      } finally {
+        await this.#checkFiles();
+      }
+    });
+  }
+
+  async reconcile(
+    client: Client,
+    profile: TlsProfile,
+    signal?: AbortSignal,
+    thumbprint?: string,
+  ) {
     if (this.options.role !== 'home') throw tlsError('authority');
     if (!sameTls(profile, this.profile)) throw tlsError('capability');
     const grant = await this.#homeGrant(client.peer.pairing);
@@ -704,6 +1143,16 @@ export class ManagedTls {
       binding.incarnation !== client.peer.incarnation ||
       binding.revision !== client.peer.revision
     ) throw tlsError('authority');
+    if (this.#shared) {
+      return await this.#reconcileShared(
+        client,
+        grant,
+        scope,
+        binding,
+        thumbprint,
+        signal,
+      );
+    }
     const owner = this.options.pairings;
     const request: ExchangeRequest = await this.#serial(async () => {
       try {
@@ -809,6 +1258,45 @@ export class ManagedTls {
         await this.#checkFiles();
       }
     });
+  }
+
+  async homeNodeReady(id: string, thumbprint: string): Promise<boolean> {
+    if (this.options.role !== 'home' || !this.#shared) return false;
+    const expected = thumbprintOf(thumbprint);
+    const grant = await this.#homeGrant(id);
+    const scope = this.#scope(grant);
+    const held = await this.options.pairings.withTlsGrant(
+      grant,
+      (conn) => state(conn, scope),
+    );
+    const generation = held?.pending ?? held?.active;
+    return generation !== undefined && held?.keyAcked === generation &&
+      held.thumbprint === expected;
+  }
+
+  async homeMultiReady(
+    thumbprint: string,
+    online: ReadonlySet<string>,
+  ): Promise<boolean> {
+    if (this.options.role !== 'home' || !this.#shared) return false;
+    let acknowledged = false;
+    const paired = new Map<string, string>();
+    for (const row of await this.options.pairings.status()) {
+      if (
+        row.state === 'paired' &&
+        this.options.configuredNodes.includes(row.node)
+      ) paired.set(row.id, row.node);
+    }
+    for (const id of paired.keys()) {
+      if (await this.homeNodeReady(id, thumbprint)) acknowledged = true;
+    }
+    if (!acknowledged) return false;
+    for (const id of online) {
+      if (paired.has(id) && !await this.homeNodeReady(id, thumbprint)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   async status(id: string) {

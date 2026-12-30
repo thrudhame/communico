@@ -20,6 +20,7 @@ export type TlsObservation = {
   inventory?: TlsInventory;
   schedule?: AcmeStatus;
   error?: ErrorCause;
+  nodes?: TlsObservation[];
 };
 
 export type HomeTlsAdmin = {
@@ -88,6 +89,7 @@ export function tlsOperations(
           ready: info?.linkReady ?? false,
           lastExchange: info?.lastExchange ?? null,
         },
+        ...(info?.nodes && { nodes: info.nodes }),
         listener: info?.listener ?? { ready: false, issue: null },
         active: inventory?.active ?? null,
         pending: inventory?.pending ?? null,
