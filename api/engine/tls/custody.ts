@@ -160,9 +160,17 @@ async function insertKey(conn: Conn, scope: Scope, key: KeyReceipt) {
   );
 }
 
-async function install(conn: Conn, scope: Scope, cert: ChainReceipt) {
+async function install(
+  conn: Conn,
+  scope: Scope,
+  cert: ChainReceipt,
+  replaceRolledBack = false,
+) {
   await conn.execute(
-    'INSERT INTO facade_tls_issues(server,node,pairing,incarnation,environment,issue,generation,chain_digest) VALUES(?,?,?,?,?,?,?,?)',
+    replaceRolledBack
+      ? `INSERT INTO facade_tls_issues(server,node,pairing,incarnation,environment,issue,generation,chain_digest) VALUES(?,?,?,?,?,?,?,?)
+         ON CONFLICT(server,node,pairing,incarnation,issue) DO UPDATE SET generation=excluded.generation,chain_digest=excluded.chain_digest,acknowledged=0`
+      : 'INSERT INTO facade_tls_issues(server,node,pairing,incarnation,environment,issue,generation,chain_digest) VALUES(?,?,?,?,?,?,?,?)',
     [...scope, cert.issue, cert.generation, cert.chainDigest],
   );
   await conn.execute(
@@ -320,7 +328,10 @@ export class ManagedTls {
           if (!installed || ackedChain > installed || !ackedReceipt) {
             throw tlsError('storage');
           }
-          if (ackedChain !== installed && row.acme_thumbprint !== null) {
+          if (
+            this.options.role === 'home' && ackedChain !== installed &&
+            row.acme_thumbprint !== null
+          ) {
             const ackedKeyRow = await keyFor(
               db,
               scope,
@@ -1042,18 +1053,68 @@ export class ManagedTls {
         const shared = await this.#sharedChain(scope, key);
         let chain = shared;
         if (shared) {
-          const existing = await issueFor(this.options.db, scope, shared.issue);
-          if (
-            (existing && !sameTls(existing, chainReceipt(shared))) ||
-            (held.installed !== undefined && shared.issue < held.installed)
-          ) {
-            const sharedMax = await this.#sharedMaxIssue(
+          const [reserved] = await this.options.db.query(
+            `SELECT issue FROM facade_tls_issues WHERE ${where} AND generation=? AND chain_digest=? AND issue>? ORDER BY issue DESC LIMIT 1`,
+            [
+              ...scope,
+              shared.generation,
+              shared.chainDigest,
+              held.installed ?? 0,
+            ],
+          );
+          if (reserved) {
+            chain = { ...shared, issue: Number(reserved.issue) };
+          } else {
+            const existing = await issueFor(
               this.options.db,
               scope,
+              shared.issue,
             );
-            const nextIssue = Math.max(held.installed ?? 0, sharedMax) + 1;
-            if (!Number.isSafeInteger(nextIssue)) throw tlsError('storage');
-            chain = { ...shared, issue: nextIssue };
+            if (
+              (existing && !sameTls(existing, chainReceipt(shared))) ||
+              (held.installed !== undefined && shared.issue < held.installed)
+            ) {
+              const nextIssue = await owner.withTlsGrant(
+                grant,
+                async (conn) => {
+                  const sharedMax = await this.#sharedMaxIssue(conn, scope);
+                  const current = await state(conn, scope);
+                  const allocated =
+                    Math.max(current?.installed ?? 0, sharedMax) + 1;
+                  if (!Number.isSafeInteger(allocated)) {
+                    throw tlsError('storage');
+                  }
+                  await conn.execute(
+                    'INSERT INTO facade_tls_issues(server,node,pairing,incarnation,environment,issue,generation,chain_digest) VALUES(?,?,?,?,?,?,?,?)',
+                    [
+                      ...scope,
+                      allocated,
+                      shared.generation,
+                      shared.chainDigest,
+                    ],
+                  );
+                  return allocated;
+                },
+                signal,
+              );
+              chain = { ...shared, issue: nextIssue };
+            } else if (!existing) {
+              await owner.withTlsGrant(
+                grant,
+                async (conn) => {
+                  await conn.execute(
+                    'INSERT OR IGNORE INTO facade_tls_issues(server,node,pairing,incarnation,environment,issue,generation,chain_digest) VALUES(?,?,?,?,?,?,?,?)',
+                    [
+                      ...scope,
+                      shared.issue,
+                      shared.generation,
+                      shared.chainDigest,
+                    ],
+                  );
+                },
+                signal,
+              );
+            }
           }
         }
         const offer = held.keyAcked === key.generation
@@ -1137,11 +1198,19 @@ export class ManagedTls {
           );
           if (cert) {
             if (current.installed !== cert.issue) {
-              if (await issueFor(conn, scope, cert.issue)) {
+              const prior = await issueFor(conn, scope, cert.issue);
+              if (prior && !sameTls(prior, chainReceipt(cert))) {
                 throw tlsError('conflict');
               }
               conn.admit(() => usable?.());
-              await install(conn, scope, chainReceipt(cert));
+              if (prior) {
+                await conn.execute(
+                  `UPDATE facade_tls_state SET installed_issue=?,latest_key=?,pending_key=CASE WHEN pending_key=? THEN NULL ELSE pending_key END WHERE ${where}`,
+                  [cert.issue, cert.generation, cert.generation, ...scope],
+                );
+              } else {
+                await install(conn, scope, chainReceipt(cert));
+              }
             }
             if (cert.issue > (current.acknowledged ?? 0)) {
               await conn.execute(
@@ -1316,14 +1385,9 @@ export class ManagedTls {
               );
             }
             if (rollbackUndeliveredTo !== undefined) {
-              const keep = rollbackUndeliveredTo ?? 0;
               const prevIssue = rollbackUndeliveredTo === null
                 ? undefined
                 : await issueFor(conn, scope, rollbackUndeliveredTo);
-              await conn.execute(
-                `DELETE FROM facade_tls_issues WHERE ${where} AND issue>?`,
-                [...scope, keep],
-              );
               const restoredPending = prevIssue
                 ? (current.active !== prevIssue.generation
                   ? (current.active ?? null)
@@ -1346,7 +1410,7 @@ export class ManagedTls {
           }
           if (cert && cert.issue !== current.installed) {
             conn.admit(() => usable?.());
-            await install(conn, scope, cert);
+            await install(conn, scope, cert, true);
           }
           // The authenticated response confirms acceptance of the ACK sent
           // with this request, not of a new chain in that response.

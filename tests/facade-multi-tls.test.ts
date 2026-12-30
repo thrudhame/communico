@@ -193,7 +193,22 @@ async function custodyFixture() {
       const { grant: homeGrant } = await hp.connection(bundle.id);
       assert(homeGrant);
       const grant = await fp.active();
-      return { node, facade, client, grant, homeGrant, pairingId: bundle.id };
+      return {
+        node,
+        facade,
+        client,
+        grant,
+        homeGrant,
+        pairingId: bundle.id,
+        reopen: () =>
+          ManagedTls.open({
+            ...policy,
+            role: 'facade',
+            db,
+            storeDir: `${tls.dir}/${side}`,
+            pairings: fp,
+          }),
+      };
     };
     const first = await pairFacade(nodes[0]);
     return {
@@ -742,6 +757,219 @@ Deno.test('CR 5098564008: returning facade receives a conflicting shared chain u
       ),
       true,
     );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('CR 5099032399: delegated legacy facade reopens without its acknowledged chain file', async () => {
+  const f = await custodyFixture();
+  try {
+    const issuer = f.first;
+    const single = await f.homeFor([issuer.node]);
+    await single.reconcile(issuer.client, profile);
+    const cut1 = await issuer.facade.issuance(issuer.grant);
+    assert(cut1);
+    const receipt1 = await issuer.facade.publish(
+      issuer.grant,
+      cut1,
+      await f.issue(cut1.pkcs8),
+    );
+    await single.reconcile(issuer.client, profile);
+    await single.reconcile(issuer.client, profile); // ACK issue 1 on the facade.
+
+    const shared = await f.homeFor(nodes.slice(0, 2));
+    const cut2 = await shared.issuance(issuer.homeGrant);
+    assert(cut2);
+    const chain2 = await f.issue(cut2.pkcs8);
+    const receipt2 = await shared.installHomeIssuedChain(
+      issuer.homeGrant,
+      cut2,
+      chain2,
+    );
+    assertEquals([receipt1.issue, receipt2.issue], [1, 2]);
+    await Deno.remove(
+      `${f.dir}/facade-regression/managed-tls/chain-${receipt1.chainDigest}`,
+    );
+
+    const thumbprint = 'K'.repeat(43);
+    await shared.reconcile(issuer.client, profile, undefined, thumbprint);
+    assertEquals(await issuer.facade.acmeThumbprint(issuer.grant), thumbprint);
+    const state = await issuer.facade.status(issuer.pairingId);
+    assertEquals([state?.installed, state?.acknowledged], [2, 1]);
+
+    const reopened = await issuer.reopen();
+    assertEquals(await reopened.installed(issuer.grant), {
+      ...chain2,
+      receipt: receipt2,
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('CR 5099032411: dropped renumbered response reserves its issue for later allocation', async () => {
+  const f = await custodyFixture();
+  try {
+    const issuer = await f.pairFacade(nodes[1]);
+    const sibling = f.first;
+    const thumbprint = 'L'.repeat(43);
+    for (const facade of [issuer, sibling]) {
+      await f.home.reconcile(
+        facade.client,
+        profile,
+        undefined,
+        thumbprint,
+      );
+    }
+    const cut1 = await f.home.issuance(issuer.homeGrant);
+    assert(cut1);
+    await f.home.installHomeIssuedChain(
+      issuer.homeGrant,
+      cut1,
+      await f.issue(cut1.pkcs8),
+    );
+    for (const facade of [issuer, sibling]) {
+      await f.home.reconcile(
+        facade.client,
+        profile,
+        undefined,
+        thumbprint,
+      );
+    }
+
+    const sharedCut2 = await f.home.issuance(sibling.homeGrant);
+    assert(sharedCut2);
+    const sharedReceipt2 = await f.home.installHomeIssuedChain(
+      sibling.homeGrant,
+      sharedCut2,
+      await f.issue(sharedCut2.pkcs8),
+    );
+    await f.home.reconcile(sibling.client, profile, undefined, thumbprint);
+
+    // The renumbered facade has local issue 2; its sibling holds shared issue 2.
+    const single = await f.homeFor([issuer.node]);
+    await single.reconcile(issuer.client, profile);
+    const localCut2 = await issuer.facade.issuance(issuer.grant);
+    assert(localCut2);
+    const localReceipt2 = await issuer.facade.publish(
+      issuer.grant,
+      localCut2,
+      await f.issue(localCut2.pkcs8),
+    );
+    assertNotEquals(localReceipt2.chainDigest, sharedReceipt2.chainDigest);
+    await single.reconcile(issuer.client, profile);
+
+    const shared = await f.homeFor(nodes.slice(0, 2));
+    await shared.reconcile(sibling.client, profile, undefined, thumbprint);
+    const dropped = {
+      peer: issuer.client.peer,
+      exchangeTls: async (
+        ...args: Parameters<typeof issuer.client.exchangeTls>
+      ) => {
+        await issuer.client.exchangeTls(...args);
+        throw new Error('dropped renumbered issue 3 response');
+      },
+    };
+    await assertRejects(
+      () => shared.reconcile(dropped, profile, undefined, thumbprint),
+      Error,
+      'dropped renumbered issue 3 response',
+    );
+    const installed3 = await issuer.facade.installed(issuer.grant);
+    assertEquals(installed3?.receipt.issue, 3);
+    assertEquals(installed3?.receipt.chainDigest, sharedReceipt2.chainDigest);
+    const db = await f.homeStore.server();
+    const [reserved] = await db.query(
+      'SELECT chain_digest FROM facade_tls_issues WHERE pairing=? AND issue=3',
+      [issuer.pairingId],
+    );
+    assertEquals(reserved?.chain_digest, sharedReceipt2.chainDigest);
+
+    const cut4 = await shared.issuance(sibling.homeGrant);
+    assert(cut4);
+    assertEquals(cut4.predecessor, 3);
+    const receipt4 = await shared.installHomeIssuedChain(
+      sibling.homeGrant,
+      cut4,
+      await f.issue(cut4.pkcs8),
+    );
+    assertEquals(receipt4.issue, 4);
+    await shared.reconcile(issuer.client, profile, undefined, thumbprint);
+    const installed4 = await issuer.facade.installed(issuer.grant);
+    assertEquals(installed4?.receipt.issue, 4);
+    assertEquals(installed4?.receipt.chainDigest, receipt4.chainDigest);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('CR 5098940198: expired rollback retains its issue across shared scopes', async () => {
+  const f = await custodyFixture();
+  try {
+    const issuer = f.first;
+    const sibling = await f.pairFacade(nodes[1]);
+    const thumbprint = 'M'.repeat(43);
+    for (const facade of [issuer, sibling]) {
+      await f.home.reconcile(
+        facade.client,
+        profile,
+        undefined,
+        thumbprint,
+      );
+    }
+    const cut1 = await f.home.issuance(issuer.homeGrant);
+    assert(cut1);
+    await f.home.installHomeIssuedChain(
+      issuer.homeGrant,
+      cut1,
+      await f.issue(cut1.pkcs8),
+    );
+    for (const facade of [issuer, sibling]) {
+      await f.home.reconcile(
+        facade.client,
+        profile,
+        undefined,
+        thumbprint,
+      );
+    }
+
+    const cut2 = await f.home.issuance(issuer.homeGrant);
+    assert(cut2);
+    const chain2 = await f.issue(cut2.pkcs8);
+    const receipt2 = await f.home.installHomeIssuedChain(
+      issuer.homeGrant,
+      cut2,
+      chain2,
+    );
+    assertEquals(receipt2.issue, 2);
+    const single = await f.homeFor([issuer.node]);
+    const clock = Date.now;
+    try {
+      Date.now = () => lifetime(chain2).expires + 1;
+      await single.reconcile(issuer.client, profile);
+    } finally {
+      Date.now = clock;
+    }
+    assertEquals((await single.status(issuer.pairingId))?.installed, 1);
+    const db = await f.homeStore.server();
+    const [retained] = await db.query(
+      'SELECT chain_digest FROM facade_tls_issues WHERE pairing=? AND issue=2',
+      [issuer.pairingId],
+    );
+    assertEquals(retained?.chain_digest, receipt2.chainDigest);
+
+    // Allocate from the sibling scope: the retained issuing-scope row still fences it.
+    const shared = await f.homeFor(nodes.slice(0, 2));
+    const cut3 = await shared.issuance(sibling.homeGrant);
+    assert(cut3);
+    assertEquals(cut3.predecessor, 2);
+    const receipt3 = await shared.installHomeIssuedChain(
+      sibling.homeGrant,
+      cut3,
+      await f.issue(cut3.pkcs8),
+    );
+    assertEquals(receipt3.issue, 3);
   } finally {
     await f.close();
   }
