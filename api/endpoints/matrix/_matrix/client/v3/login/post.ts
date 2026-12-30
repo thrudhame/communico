@@ -1,6 +1,6 @@
 import { parseJson } from '#engine/operation-body.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { loginUser } from '#engine/tenant/users.ts';
+import { loginUser, loginWithToken } from '#engine/tenant/users.ts';
 import { sessionIngress } from '#engine/client/session-ingress.ts';
 import type { Context, PathfinderRequest } from '@pathfinder/pathfinder';
 import { splitId } from '#engine/ids.ts';
@@ -18,34 +18,56 @@ export default async function (
   const decoded = decodeLoginRequest(await parseJson(request));
   const { tenant, server } = sessionIngress(context);
   const { serverName } = tenant;
-  const rawUser = decoded.user;
-  // Full MXID must name this server; bare localparts are accepted and
-  // downcased (registration downcases too).
-  let localpart: string;
-  if (rawUser.startsWith('@')) {
-    const parts = splitId(rawUser);
-    if (parts.server === null) {
-      throw new MatrixError(403, 'M_FORBIDDEN', 'invalid username or password');
-    }
-    localpart = parts.localpart.toLowerCase();
-    if (parts.server !== serverName) {
-      throw new MatrixError(403, 'M_FORBIDDEN', 'invalid username or password');
-    }
-  } else {
-    localpart = rawUser.toLowerCase();
-  }
   const deviceId: string =
     decoded.deviceId !== undefined && decoded.deviceId.length > 0
       ? decoded.deviceId
       : crypto.randomUUID().replaceAll('-', '').slice(0, 10);
-  const session = await loginUser(tenant, {
-    localpart,
-    deviceId,
-    password: decoded.password,
-    displayName: decoded.displayName,
-    refresh: decoded.refresh,
-    signal: request._raw.signal,
-  });
+  let localpart: string;
+  let session: Awaited<ReturnType<typeof loginUser>>;
+  if (decoded.type === 'm.login.token') {
+    const tokenSession = await loginWithToken(tenant, {
+      token: decoded.token,
+      deviceId,
+      displayName: decoded.displayName,
+      refresh: decoded.refresh,
+      signal: request._raw.signal,
+      now: Date.now(),
+    });
+    localpart = tokenSession.localpart;
+    session = tokenSession;
+  } else {
+    const rawUser = decoded.user;
+    // Full MXID must name this server; bare localparts are accepted and
+    // downcased (registration downcases too).
+    if (rawUser.startsWith('@')) {
+      const parts = splitId(rawUser);
+      if (parts.server === null) {
+        throw new MatrixError(
+          403,
+          'M_FORBIDDEN',
+          'invalid username or password',
+        );
+      }
+      localpart = parts.localpart.toLowerCase();
+      if (parts.server !== serverName) {
+        throw new MatrixError(
+          403,
+          'M_FORBIDDEN',
+          'invalid username or password',
+        );
+      }
+    } else {
+      localpart = rawUser.toLowerCase();
+    }
+    session = await loginUser(tenant, {
+      localpart,
+      deviceId,
+      password: decoded.password,
+      displayName: decoded.displayName,
+      refresh: decoded.refresh,
+      signal: request._raw.signal,
+    });
+  }
   // Band C (D8): refresh_token: true asks for the refresh flow
   // (login.yaml:158-161) — a refresh token is issued with an expiry hint.
   await ensurePresenceRow(server, `@${localpart}:${serverName}`);
