@@ -1039,19 +1039,30 @@ export class HomeEgress {
           await this.migrateRoute(candidate.destination, route, sibling);
           return response;
         }
-        const replacement = await this.migrateRoute(
-          candidate.destination,
-          route,
-          sibling,
-        );
         const failoverMode = priorOnRoute
           ? retainedEnvelope(candidate, priorOnRoute.record.payload).mode
           : selectedMode;
-        const response = await this.dispatchOnRoute(
-          replacement,
-          candidate,
-          failoverMode,
-        );
+        let response: unknown;
+        try {
+          response = await this.dispatchOnRoute(
+            sibling,
+            candidate,
+            failoverMode,
+          );
+          await this.migrateRoute(candidate.destination, route, sibling);
+        } catch (error) {
+          const placed = proposalPlacement(sibling, candidate);
+          if (
+            await this.journal.outgoing(
+              placed.peer,
+              placed.stream,
+              placed.proposalId,
+            )
+          ) {
+            await this.migrateRoute(candidate.destination, route, sibling);
+          }
+          throw error;
+        }
         if (
           receipt && receipt.result_json === null &&
           receipt.pairing === route.pairing

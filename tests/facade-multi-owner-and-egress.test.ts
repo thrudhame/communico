@@ -683,6 +683,116 @@ Deno.test('unreachable facade failover preserves retained mode after direct reco
   }
 });
 
+Deno.test('interrupted sibling failover keeps its route until the retained proposal is durable', async () => {
+  const f = await multiFixture(2);
+  try {
+    const db = await f.home.server();
+    const [r1, r2] = f.edges;
+    const destination = 'remote.test';
+    const candidate = {
+      destination,
+      txnId: 'interrupted-retained-failover-txn',
+      body: JSON.stringify({
+        origin: SERVER,
+        origin_server_ts: 1,
+        pdus: [],
+        edus: [],
+      }),
+    };
+    await db.execute('INSERT INTO facade_egress_routes VALUES(?,?,?)', [
+      destination,
+      r1.name,
+      r1.bundle.id,
+    ]);
+
+    let mode: 'facade' | 'direct' = 'facade';
+    let r1Reachable = true;
+    const direct: unknown[] = [];
+    const sent: unknown[] = [];
+    const home = new HomeEgress(
+      db,
+      f.hp,
+      f.hj,
+      f.edges.map((edge) => edge.name),
+      () => mode,
+      (envelope) => {
+        direct.push(envelope);
+        return Promise.resolve({ pdus: {} });
+      },
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      (node) => node === r2.name || (node === r1.name && r1Reachable),
+    );
+
+    await assertRejects(
+      () => home.dispatch(candidate),
+      Error,
+      'awaits its destination owner',
+    );
+    mode = 'direct';
+    r1Reachable = false;
+
+    const stream = {
+      source: 'home',
+      incarnation: r2.bundle.id,
+      stream: 'egress:' + destination,
+    };
+    const proposalId = 'egress:propose:' + canonicalJson([
+      destination,
+      candidate.txnId,
+    ]);
+    const append = f.hj.append.bind(f.hj);
+    f.hj.append = (peer, record) =>
+      peer === r2.name && record.operationId === proposalId
+        ? Promise.reject(new Error('interrupted sibling proposal append'))
+        : append(peer, record);
+    try {
+      await assertRejects(
+        () => home.dispatch(candidate),
+        Error,
+        'interrupted sibling proposal append',
+      );
+    } finally {
+      f.hj.append = append;
+    }
+    assertEquals(
+      await db.query(
+        'SELECT peer,pairing FROM facade_egress_routes WHERE destination=?',
+        [destination],
+      ),
+      [{ peer: r1.name, pairing: r1.bundle.id }],
+    );
+    assertEquals(await f.hj.outgoing(r2.name, stream, proposalId), null);
+    assertEquals(direct, []);
+
+    await assertRejects(
+      () => home.dispatch(candidate),
+      Error,
+      'awaits its destination owner',
+    );
+    assertEquals(
+      (await f.hj.outgoing(r2.name, stream, proposalId))?.record.payload,
+      { kind: 'propose', ...candidate, mode: 'facade' },
+    );
+    assertEquals(
+      await db.query(
+        'SELECT peer,pairing FROM facade_egress_routes WHERE destination=?',
+        [destination],
+      ),
+      [{ peer: r2.name, pairing: r2.bundle.id }],
+    );
+
+    await pumpFacade(f, 1, destination, sent);
+    assertEquals(await home.dispatch(candidate), { pdus: {} });
+    assertEquals(sent, [{ ...candidate, mode: 'facade' }]);
+    assertEquals(direct, []);
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('retired frozen facade egress fails over through its original custody', async () => {
   const f = await multiFixture(2);
   try {
