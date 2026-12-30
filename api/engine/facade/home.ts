@@ -236,6 +236,20 @@ export async function startHomeLinks(
     new Set(
       [...workers].filter(([, worker]) => worker.linkReady()).map(([id]) => id),
     );
+  const selectHomeAcmeGrant = async () => {
+    if (!multiTls || !sharedThumbprint) return;
+    const rows = await pairings.status();
+    for (const node of settings.nodes) {
+      const row = rows.find((item) =>
+        item.node === node && item.state === 'paired'
+      );
+      if (
+        !row || !await multiTls.homeNodeReady(row.id, sharedThumbprint)
+      ) continue;
+      const { grant } = await pairings.connection(row.id);
+      if (grant) return { node, pairingId: row.id, grant };
+    }
+  };
   const homeAcme = multiTls && profile
     ? await HomeAcme.open({
       db: app.server,
@@ -247,13 +261,9 @@ export async function startHomeLinks(
           !sharedThumbprint ||
           !await multiTls.homeMultiReady(sharedThumbprint, onlineTls())
         ) return;
-        for (const row of await pairings.status()) {
-          if (
-            row.state !== 'paired' || !settings.nodes.includes(row.node) ||
-            !await multiTls.homeNodeReady(row.id, sharedThumbprint)
-          ) continue;
-          const { grant } = await pairings.connection(row.id);
-          if (grant) return { custody: multiTls, grant, pairings };
+        const selected = await selectHomeAcmeGrant();
+        if (selected) {
+          return { custody: multiTls, grant: selected.grant, pairings };
         }
       },
     })
@@ -874,17 +884,16 @@ export async function startHomeLinks(
       for (const node of settings.nodes) nodes.push(await observeTlsNode(node));
       let schedule;
       if (homeAcme) {
-        for (const observed of nodes) {
-          if (observed.pairing?.state !== 'paired') continue;
-          const { grant } = await pairings.connection(observed.pairing.id);
-          if (!grant) continue;
+        const selected = await selectHomeAcmeGrant();
+        if (selected) {
+          const observed = nodes.find((item) => item.node === selected.node);
           schedule = await homeAcme.operatorStatus(
-            grant,
+            selected.grant,
             pairings,
-            ('inventory' in observed ? observed.inventory?.leaf : undefined) ??
-              null,
+            (observed && 'inventory' in observed
+              ? observed.inventory?.leaf
+              : undefined) ?? null,
           );
-          break;
         }
       }
       return { ...nodes[0], nodes, schedule };

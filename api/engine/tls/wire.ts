@@ -37,7 +37,7 @@ export type IssuedChain = ChainReceipt & Chain;
 export type ExchangeRequest = {
   offer?: KeyOffer;
   ack?: ChainReceipt;
-  thumbprint?: string;
+  thumbprint?: string | null;
   chain?: IssuedChain;
 };
 export type ExchangeResponse = {

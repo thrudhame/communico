@@ -22,9 +22,14 @@ import { serverSchema } from '#engine/server/schema.ts';
 import { openStore } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import { FacadeAcme, HomeAcme } from '#engine/tls/acme.ts';
-import { managedTlsPolicy } from '#engine/tls/certificates.ts';
+import {
+  csrFor,
+  lifetime,
+  managedTlsPolicy,
+} from '#engine/tls/certificates.ts';
 import { ManagedTls } from '#engine/tls/custody.ts';
 import type { Chain, TlsProfile } from '#engine/tls/wire.ts';
+import { DiagnosticCommand } from './helpers/child-diagnostics.ts';
 import { pause } from './helpers/server-process.ts';
 import { challengePath, scriptedAcme, token } from './support/acme-ca.ts';
 import { facadeTls } from './support/facade-tls.ts';
@@ -103,6 +108,219 @@ async function until<T>(read: () => Promise<T>, accept: (value: T) => boolean) {
     await pause(25);
   }
 }
+
+async function custodyFixture() {
+  const tls = await facadeTls();
+  const open = (side: string) =>
+    openStore({
+      dir: `${tls.dir}/${side}`,
+      library: './.native/libturso_ffi.so',
+      checkpointlogbytes: 65536,
+      maxopenfiles: 8,
+      idleseconds: 300,
+    }, { schemas: { server: serverSchema, tenant: tenantSchema } });
+  const homeStore = await open('home-regression');
+  const facadeStore = await open('facade-regression');
+  let listener: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
+  try {
+    const tenant = await openTenant(homeStore, name, { create: true });
+    const hp = new Pairings(
+      await homeStore.server(),
+      tenant.signer(),
+      tenant.publicB64,
+      tls.homePin,
+    );
+    const db = await facadeStore.server();
+    const identity = await initializeNode(db, name, nodes[0]);
+    const fp = new Pairings(
+      db,
+      identity.signer(),
+      identity.publicKey,
+      tls.facadePin,
+      identity,
+    );
+    const policy = managedTlsPolicy(profile, { issuedRoots: tls.home.ca });
+    const facade = await ManagedTls.open({
+      ...policy,
+      role: 'facade',
+      db,
+      storeDir: `${tls.dir}/facade-regression`,
+      pairings: fp,
+    });
+    const homeFor = async (configuredNodes: readonly string[]) =>
+      await ManagedTls.open({
+        ...policy,
+        role: 'home',
+        db: await homeStore.server(),
+        storeDir: `${tls.dir}/home-regression`,
+        pairings: hp,
+        configuredNodes,
+      });
+    const home = await homeFor(nodes.slice(0, 2));
+    listener = await startLinkTransport({
+      hostname: '127.0.0.1',
+      port: 0,
+      tls: tls.facade,
+      authorize: (pin) => fp.allowsHome(pin),
+      handle: linkHandler({
+        server: name,
+        node: nodes[0],
+        incarnation: identity.incarnation,
+        pairings: () => Promise.resolve(fp),
+        journal: new Journal(db, LINK_SUPPORTED),
+        limits: { maxItems: 100, maxBytes: 10000 },
+        managedTlsProfile: profile,
+        managedTls: () => Promise.resolve(facade),
+      }),
+    });
+    const bundle = await hp.create({
+      node: nodes[0],
+      url: listener.url,
+      facadePin: tls.facadePin,
+      expires: Date.now() + 60000,
+      required: [...LINK_CAPABILITIES],
+    });
+    await fp.accept(bundle);
+    await enrollLink(hp, bundle.id, tls.home, bundle.secret);
+    const client = await openJournalClient(hp, bundle.id, tls.home);
+    assert(client);
+    assertEquals((await client.hello()).managedTls, profile);
+    const { grant: homeGrant } = await hp.connection(bundle.id);
+    assert(homeGrant);
+    const grant = await fp.active();
+    return {
+      home,
+      homeFor,
+      facade,
+      client,
+      grant,
+      homeGrant,
+      pairingId: bundle.id,
+      async issue(pkcs8: string): Promise<Chain> {
+        const csr = await csrFor(pkcs8, name, AbortSignal.timeout(5000));
+        await Deno.writeFile(
+          `${tls.dir}/regression.csr`,
+          Buffer.from(csr, 'base64url'),
+        );
+        await Deno.writeTextFile(
+          `${tls.dir}/regression.ext`,
+          `subjectAltName=DNS:${name}\nextendedKeyUsage=serverAuth\n`,
+        );
+        const result = await new DiagnosticCommand('openssl', {
+          args: [
+            'x509',
+            '-req',
+            '-in',
+            'regression.csr',
+            '-inform',
+            'DER',
+            '-CA',
+            'ca.crt',
+            '-CAkey',
+            'ca.key',
+            '-CAcreateserial',
+            '-days',
+            '1',
+            '-extfile',
+            'regression.ext',
+          ],
+          cwd: tls.dir,
+          stdout: 'piped',
+          stderr: 'piped',
+        }).output();
+        assert(result.success, new TextDecoder().decode(result.stderr));
+        return {
+          leaf: new TextDecoder().decode(result.stdout),
+          intermediates: [],
+        };
+      },
+      close: async () => {
+        await listener!.close();
+        await facadeStore.close();
+        await homeStore.close();
+        await tls.close();
+      },
+    };
+  } catch (error) {
+    await listener?.close();
+    await facadeStore.close();
+    await homeStore.close();
+    await tls.close();
+    throw error;
+  }
+}
+
+Deno.test('facade publish rejects after Home delegates the ACME thumbprint', async () => {
+  const f = await custodyFixture();
+  try {
+    const thumbprint = 'A'.repeat(43);
+    await f.home.reconcile(f.client, profile, undefined, thumbprint);
+    assertEquals(await f.facade.acmeThumbprint(f.grant), thumbprint);
+    const cut = await f.facade.issuance(f.grant);
+    assert(cut);
+    const chain = await f.issue(cut.pkcs8);
+    const error = await assertRejects(() =>
+      f.facade.publish(f.grant, cut, chain)
+    );
+    assertEquals((error as { code?: string }).code, 'TLS_DIVERGED');
+    assertEquals(await f.facade.installed(f.grant), undefined);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('fallback to one node clears delegated ACME custody for local issuance', async () => {
+  const f = await custodyFixture();
+  try {
+    const thumbprint = 'B'.repeat(43);
+    await f.home.reconcile(f.client, profile, undefined, thumbprint);
+    assertEquals(await f.facade.acmeThumbprint(f.grant), thumbprint);
+
+    const single = await f.homeFor([nodes[0]]);
+    await single.reconcile(f.client, profile);
+    assertEquals(await f.facade.acmeThumbprint(f.grant), undefined);
+    assertEquals((await single.status(f.pairingId))?.thumbprint, undefined);
+
+    const cut = await f.facade.issuance(f.grant);
+    assert(cut);
+    const receipt = await f.facade.publish(
+      f.grant,
+      cut,
+      await f.issue(cut.pkcs8),
+    );
+    assertEquals(receipt.issue, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('expired Home chain does not block shared key and thumbprint exchange', async () => {
+  const f = await custodyFixture();
+  try {
+    await f.home.rotateShared(f.pairingId);
+    const cut = await f.home.issuance(f.homeGrant);
+    assert(cut);
+    const chain = await f.issue(cut.pkcs8);
+    await f.home.installHomeIssuedChain(f.homeGrant, cut, chain);
+
+    const thumbprint = 'C'.repeat(43);
+    const clock = Date.now;
+    try {
+      Date.now = () => lifetime(chain).expires + 1;
+      await f.home.reconcile(f.client, profile, undefined, thumbprint);
+    } finally {
+      Date.now = clock;
+    }
+    const imported = await f.facade.issuance(f.grant);
+    assert(imported);
+    assertEquals(imported.key, cut.key);
+    assertEquals(await f.facade.acmeThumbprint(f.grant), thumbprint);
+    assertEquals(await f.facade.installed(f.grant), undefined);
+    assertEquals(await f.home.homeNodeReady(f.pairingId, thumbprint), true);
+  } finally {
+    await f.close();
+  }
+});
 
 Deno.test('Home issues once for a multi-facade fleet, retries validation, adds a facade and rotates the shared key', async () => {
   const tls = await facadeTls();

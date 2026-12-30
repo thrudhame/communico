@@ -364,6 +364,8 @@ export class ManagedTls {
     const ack = body.ack === undefined ? undefined : chainReceiptOf(body.ack);
     const thumbprint = body.thumbprint === undefined
       ? undefined
+      : body.thumbprint === null
+      ? null
       : thumbprintOf(body.thumbprint);
     const pushed = body.chain === undefined
       ? undefined
@@ -452,7 +454,7 @@ export class ManagedTls {
               await install(conn, scope, chainReceipt(pushed));
             }
           }
-          if (thumbprint && commit) {
+          if (thumbprint !== undefined && commit) {
             await conn.execute(
               `UPDATE facade_tls_state SET acme_thumbprint=? WHERE ${where}`,
               [thumbprint, ...scope],
@@ -479,7 +481,8 @@ export class ManagedTls {
           (conn) => admit(conn, true),
           signal,
         );
-        const multi = thumbprint !== undefined || pushed !== undefined;
+        const multi = (thumbprint !== undefined && thumbprint !== null) ||
+          pushed !== undefined;
         const chainRef = !multi && held?.installed &&
             held.installed > Math.max(held.acknowledged ?? 0, ack?.issue ?? 0)
           ? await issueFor(this.options.db, scope, held.installed)
@@ -752,6 +755,7 @@ export class ManagedTls {
         const held = await state(conn, scope);
         if (
           !held ||
+          (this.options.role === 'facade' && held.thumbprint !== undefined) ||
           (key.generation !== held.active && key.generation !== held.pending) ||
           !sameTls(await keyFor(conn, scope, key.generation) ?? null, key)
         ) throw tlsError('conflict');
@@ -930,9 +934,12 @@ export class ManagedTls {
       if (!receipt) throw tlsError('storage');
       if (receipt.generation !== key.generation) continue;
       if (!sameTls(keyReceipt(receipt), key)) throw tlsError('storage');
+      const chain = await this.#files.chain(receipt.chainDigest);
+      // Never block shared thumbprint/key readiness or renewal on an expired chain.
+      if (lifetime(chain).expires <= Date.now()) continue;
       return {
         ...receipt,
-        ...await this.#files.chain(receipt.chainDigest),
+        ...chain,
       };
     }
   }
@@ -1166,7 +1173,10 @@ export class ManagedTls {
         const offer = held.keyAcked === key.generation
           ? undefined
           : await this.#files.key(key);
-        return { offer, ack };
+        const clearThumbprint = held.thumbprint !== undefined
+          ? { thumbprint: null as null }
+          : {};
+        return { offer, ack, ...clearThumbprint };
       } finally {
         await this.#checkFiles();
       }
@@ -1239,6 +1249,12 @@ export class ManagedTls {
             await conn.execute(
               `UPDATE facade_tls_state SET key_acked=? WHERE ${where}`,
               [response.keyReceipt.generation, ...scope],
+            );
+          }
+          if (request.thumbprint === null) {
+            await conn.execute(
+              `UPDATE facade_tls_state SET acme_thumbprint=NULL WHERE ${where}`,
+              scope,
             );
           }
           if (cert && cert.issue !== current.installed) {
