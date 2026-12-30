@@ -40,6 +40,11 @@ export const AUTHORITY_CREATION_EVIDENCE_SQL = `
 CREATE TABLE authority_creation_evidence(id TEXT PRIMARY KEY NOT NULL,payload TEXT NOT NULL);
 `;
 
+export const TENANT_AUTHORITY_PEERS_SQL = `
+CREATE TABLE tenant_authority_peers(node TEXT NOT NULL,incarnation TEXT NOT NULL,PRIMARY KEY(node, incarnation));
+`;
+
+export type AuthorityPeer = { node: string; incarnation: string };
 export type AuthorityIdentity = {
   node: string;
   incarnation: string;
@@ -103,16 +108,88 @@ export async function tenantAuthority(
     : null;
 }
 
+export async function tenantAuthorityPeers(
+  conn: Pick<Conn, 'query'>,
+): Promise<AuthorityPeer[]> {
+  return (await conn.query(
+    'SELECT node,incarnation FROM tenant_authority_peers ORDER BY node,incarnation',
+  )).map((row) => ({
+    node: String(row.node),
+    incarnation: String(row.incarnation),
+  }));
+}
+
+/** Home plus every currently enrolled edge, with the legacy columns as the
+ * upgrade-compatible fallback before the first v69 activation. */
+export async function tenantAuthoritySources(
+  conn: Pick<Conn, 'query'>,
+): Promise<AuthorityPeer[]> {
+  const identity = await tenantAuthority(conn);
+  if (!identity) return [];
+  const sources: AuthorityPeer[] = [{
+    node: 'home',
+    incarnation: identity.homeIncarnation,
+  }];
+  const seen = new Set<string>();
+  for (
+    const peer of [
+      ...await tenantAuthorityPeers(conn),
+      { node: identity.edgeNode, incarnation: identity.edgeIncarnation },
+    ]
+  ) {
+    const key = canonicalJson(peer);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    sources.push(peer);
+  }
+  return sources;
+}
+
+function samePeer(a: AuthorityPeer, b: AuthorityPeer) {
+  return a.node === b.node && a.incarnation === b.incarnation;
+}
+
 export function acceptsTenantAuthority(
   held: AuthorityIdentity | null,
   identity: AuthorityIdentity,
   retiredEdgeIncarnations?: ReadonlySet<string>,
+  edgePeers: readonly AuthorityPeer[] = [],
 ): boolean {
-  return !held || canonicalJson(held) === canonicalJson(identity) ||
-    (identity.node === 'home' && held.node === identity.node &&
-      held.incarnation === identity.incarnation &&
-      held.homeIncarnation === identity.homeIncarnation &&
-      held.edgeNode === identity.edgeNode &&
+  if (!edgePeers.length) {
+    return !held || canonicalJson(held) === canonicalJson(identity) ||
+      (identity.node === 'home' && held.node === identity.node &&
+        held.incarnation === identity.incarnation &&
+        held.homeIncarnation === identity.homeIncarnation &&
+        held.edgeNode === identity.edgeNode &&
+        retiredEdgeIncarnations?.has(held.edgeIncarnation) === true);
+  }
+  const selected = {
+    node: identity.edgeNode,
+    incarnation: identity.edgeIncarnation,
+  };
+  const nodes = new Set<string>();
+  if (
+    edgePeers.some((peer) => {
+      if (!peer.node || peer.node === 'home' || nodes.has(peer.node)) {
+        return true;
+      }
+      nodes.add(peer.node);
+      return false;
+    }) || !edgePeers.some((peer) => samePeer(peer, selected))
+  ) return false;
+  if (!held) return true;
+  if (
+    held.node !== identity.node ||
+    held.incarnation !== identity.incarnation ||
+    held.homeIncarnation !== identity.homeIncarnation
+  ) return false;
+  const previous = {
+    node: held.edgeNode,
+    incarnation: held.edgeIncarnation,
+  };
+  const current = edgePeers.find((peer) => peer.node === previous.node);
+  return !current || samePeer(current, previous) ||
+    (identity.node === 'home' &&
       retiredEdgeIncarnations?.has(held.edgeIncarnation) === true);
 }
 
@@ -121,18 +198,43 @@ export async function activateTenantAuthority(
   identity: AuthorityIdentity,
   remoteSignatureCuts?: RemoteSignatureCuts,
   retiredEdgeIncarnations?: ReadonlySet<string>,
+  edgePeers: readonly AuthorityPeer[] = [],
 ): Promise<void> {
   const held = await tenantAuthority(conn);
-  if (!acceptsTenantAuthority(held, identity, retiredEdgeIncarnations)) {
-    ownerUnavailable();
+  const heldPeers = held && edgePeers.length
+    ? await tenantAuthorityPeers(conn)
+    : [];
+  if (
+    !acceptsTenantAuthority(
+      held,
+      identity,
+      retiredEdgeIncarnations,
+      edgePeers,
+    )
+  ) ownerUnavailable();
+  for (const previous of heldPeers) {
+    const current = edgePeers.find((peer) => peer.node === previous.node);
+    if (
+      current && current.incarnation !== previous.incarnation &&
+      retiredEdgeIncarnations?.has(previous.incarnation) !== true
+    ) ownerUnavailable();
   }
   if (held && canonicalJson(held) !== canonicalJson(identity)) {
     // This selects the active remote writer, not a new device creation or
     // session issuer. All previously committed authority facts stay intact.
-    await conn.execute(
-      'UPDATE tenant_authority SET edge_incarnation=? WHERE singleton=1',
-      [identity.edgeIncarnation],
-    );
+    // In a multi-control the first legacy edge stays put while it remains active.
+    const previous = {
+      node: held.edgeNode,
+      incarnation: held.edgeIncarnation,
+    };
+    const keepLegacy = edgePeers.length > 0 &&
+      edgePeers.some((peer) => samePeer(peer, previous));
+    if (!keepLegacy) {
+      await conn.execute(
+        'UPDATE tenant_authority SET edge_node=?,edge_incarnation=? WHERE singleton=1',
+        [identity.edgeNode, identity.edgeIncarnation],
+      );
+    }
   }
   if (!held) {
     const signatures = identity.node === 'home'
@@ -195,6 +297,15 @@ export async function activateTenantAuthority(
       }
     }
     await retainLegacySignatures(conn, signatures);
+  }
+  if (edgePeers.length) {
+    await conn.execute('DELETE FROM tenant_authority_peers');
+    for (const peer of edgePeers) {
+      await conn.execute('INSERT INTO tenant_authority_peers VALUES(?,?)', [
+        peer.node,
+        peer.incarnation,
+      ]);
+    }
   }
   if (identity.node === 'home') await captureLegacyPusherOperations(conn);
 }
@@ -268,7 +379,14 @@ function registryDeviceFromFacts(
     fact.kind === 'device' && fact.deviceId === deviceId
   );
   candidates.sort((a, b) =>
-    a.node === b.node ? b.seq - a.seq : a.node === 'home' ? -1 : 1
+    (a.node === 'home' ? 0 : 1) - (b.node === 'home' ? 0 : 1) ||
+    (a.node < b.node ? -1 : a.node > b.node ? 1 : 0) ||
+    (a.incarnation < b.incarnation
+      ? -1
+      : a.incarnation > b.incarnation
+      ? 1
+      : 0) ||
+    b.seq - a.seq
   );
   return candidates[0] ?? null;
 }
@@ -937,8 +1055,7 @@ export async function installSessionAuthority(
   const identity = await tenantAuthority(conn);
   if (!identity) ownerUnavailable();
   const sources = [
-    { node: 'home', incarnation: identity.homeIncarnation },
-    { node: identity.edgeNode, incarnation: identity.edgeIncarnation },
+    ...await tenantAuthoritySources(conn),
     // Only authenticated complete home account snapshots can supply these.
     // Reverse admission and token/device ownership use the active identity.
     ...(options.retiredEdgeIncarnations ?? []).map((incarnation) => ({

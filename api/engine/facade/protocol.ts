@@ -92,6 +92,10 @@ export const OWNER_REPLACEMENT_CAPABILITY: Capability = {
   type: 'owner-control',
   version: 2,
 };
+export const OWNER_MULTI_CAPABILITY: Capability = {
+  type: 'owner-control',
+  version: 3,
+};
 export const ACCOUNT_AUTH_CAPABILITY: Capability = {
   type: 'account-auth',
   version: 1,
@@ -340,6 +344,7 @@ export const LINK_SUPPORTED: readonly Capability[] = [
   EGRESS_NEVER_GRANTED_CAPABILITY,
   OWNER_CONTROL_CAPABILITY,
   OWNER_REPLACEMENT_CAPABILITY,
+  OWNER_MULTI_CAPABILITY,
   ACCOUNT_AUTH_CAPABILITY,
   DOMAIN_OPERATION_CAPABILITY,
   DOMAIN_OPERATION_V2_CAPABILITY,
@@ -472,6 +477,71 @@ function digest(value: unknown): string {
     bad('record is not canonical JSON');
   }
 }
+
+export type CanonicalOperationId = {
+  originNode: string;
+  incarnation: string;
+  opId: string;
+  payloadHash: string;
+};
+
+/** Build an origin-preserving logical ID, or authenticate one against its
+ * original payload when fan-out delivers the same operation over another link. */
+export function canonicalOperationId(
+  originNode: string,
+  incarnation: string,
+  opId: string,
+  payload: unknown,
+): CanonicalOperationId;
+export function canonicalOperationId(
+  raw: unknown,
+  payload: unknown,
+): CanonicalOperationId;
+export function canonicalOperationId(
+  rawOrOrigin: unknown,
+  payloadOrIncarnation: unknown,
+  opId?: string,
+  payload?: unknown,
+): CanonicalOperationId {
+  if (
+    typeof rawOrOrigin === 'string' &&
+    typeof payloadOrIncarnation === 'string' && typeof opId === 'string' &&
+    arguments.length === 4
+  ) {
+    return {
+      originNode: text(rawOrOrigin),
+      incarnation: text(payloadOrIncarnation),
+      opId: text(opId),
+      payloadHash: digest(payload),
+    };
+  }
+  const value = object(rawOrOrigin);
+  const id = {
+    originNode: text(value.originNode),
+    incarnation: text(value.incarnation),
+    opId: text(value.opId),
+    payloadHash: text(value.payloadHash),
+  };
+  if (
+    canonicalJson(Object.keys(value).sort()) !== canonicalJson([
+      'originNode',
+      'incarnation',
+      'opId',
+      'payloadHash',
+    ].sort())
+  ) bad('unexpected canonical operation identity');
+  if (
+    !/^[a-f0-9]{64}$/.test(id.payloadHash) ||
+    id.payloadHash !== digest(payloadOrIncarnation)
+  ) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'canonical operation payload digest mismatch',
+    );
+  }
+  return id;
+}
+
 export function recordHash(record: Omit<LinkRecord, 'hash'>): string {
   return digest(record);
 }

@@ -36,6 +36,7 @@ import {
   captureSessionAuthority,
   installSessionAuthority,
   tenantAuthority,
+  tenantAuthoritySources,
   validateSessionAuthority,
 } from '#engine/tenant/session-authority.ts';
 import { captureErasureCuts } from '#engine/tenant/erasure.ts';
@@ -216,11 +217,29 @@ async function requireControl(
   const body = JSON.parse(String(control.signed_json)).body;
   if (
     body.grantRevision !== view.grantRevision ||
-    body.nodes[1].node !== view.source ||
-    body.nodes[1].incarnation !== view.incarnation
+    !body.nodes.some((node: { node: string; incarnation: string }) =>
+      node.node === view.source && node.incarnation === view.incarnation
+    )
   ) {
     mismatch('session authority differs from ownership control');
   }
+}
+
+async function requireSessionOwner(
+  conn: Conn,
+  source: string,
+  incarnation: string,
+  localpart: string,
+) {
+  const identity = await tenantAuthority(conn);
+  const sources = identity?.node === 'home'
+    ? await tenantAuthoritySources(conn)
+    : [];
+  if (
+    !sources.some((peer) =>
+      peer.node === source && peer.incarnation === incarnation
+    ) || !await userByLocalpart(conn, localpart)
+  ) mismatch('session authority tenant is not the selected home');
 }
 
 type ReadRetainedCredential = (
@@ -725,12 +744,12 @@ export class AccountSnapshots {
         admit: async (conn) => {
           conn.admit(nativeCheck);
           await requireControl(conn, view);
-          const identity = await tenantAuthority(conn);
-          if (
-            identity?.node !== 'home' || identity.edgeNode !== view.source ||
-            identity.edgeIncarnation !== view.incarnation ||
-            !await userByLocalpart(conn, view.localpart)
-          ) mismatch('session authority tenant is not the selected home');
+          await requireSessionOwner(
+            conn,
+            view.source,
+            view.incarnation,
+            view.localpart,
+          );
         },
         legacyCapture: true,
       },
@@ -836,14 +855,7 @@ export class AccountSnapshots {
         async admit(conn) {
           conn.admit(nativeCheck);
           await requireControl(conn, control);
-          const identity = await tenantAuthority(conn);
-          if (
-            identity?.node !== 'home' || identity.edgeNode !== peer ||
-            identity.edgeIncarnation !== incarnation ||
-            !await userByLocalpart(conn, input.localpart)
-          ) {
-            mismatch('retained credential tenant is not the selected home');
-          }
+          await requireSessionOwner(conn, peer, incarnation, input.localpart);
         },
         legacyCapture: true,
       },

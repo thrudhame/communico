@@ -33,6 +33,7 @@ import {
 import {
   AUTHORITY_CREATION_EVIDENCE_SQL,
   SESSION_AUTHORITY_SQL,
+  TENANT_AUTHORITY_PEERS_SQL,
 } from '#engine/tenant/session-authority.ts';
 import {
   TO_DEVICE_ADMISSION_POLICY_SQL,
@@ -370,7 +371,7 @@ async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const tenantSchema: SchemaProvider = {
-  version: 68,
+  version: 69,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -436,8 +437,10 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(ROAMING_RECEIPT_DELTA_SQL);
     await db.exec(ROAMING_KEY_STARTERS_SQL);
     await db.exec(LOGIN_TOKENS_SQL);
+    await db.exec(TENANT_AUTHORITY_PEERS_SQL);
   },
   migrations: {
+    68: (conn) => conn.exec(TENANT_AUTHORITY_PEERS_SQL),
     67: (conn) => conn.exec(DELAYED_STICKY_SQL),
     66: (conn) => conn.exec(LOGIN_TOKENS_SQL),
     65: (conn) => conn.exec(ROAMING_KEY_STARTERS_SQL),

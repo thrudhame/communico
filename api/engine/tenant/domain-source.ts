@@ -4,7 +4,10 @@ import {
   requireDomainSources,
 } from '#engine/facade/domain-control.ts';
 import type { RegisterOperation } from '#engine/facade/registers.ts';
-import { tenantAuthority } from './session-authority.ts';
+import {
+  tenantAuthority,
+  tenantAuthoritySources,
+} from './session-authority.ts';
 
 export async function requireTenantDomainSource(
   conn: Conn,
@@ -17,10 +20,10 @@ export async function requireTenantDomainSource(
   await requireDomainSources(
     conn,
     operation,
-    [
-      { source: 'home', incarnation: authority.homeIncarnation },
-      { source: authority.edgeNode, incarnation: authority.edgeIncarnation },
-    ],
+    (await tenantAuthoritySources(conn)).map((peer) => ({
+      source: peer.node,
+      incarnation: peer.incarnation,
+    })),
     localpart,
     history,
   );
