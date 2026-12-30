@@ -436,6 +436,178 @@ Deno.test('CR 5097799931: single-node fallback recovers undelivered shared renew
   }
 });
 
+Deno.test('CR 5098185997: stale sibling grants share the fleet issue fence', async () => {
+  const f = await custodyFixture();
+  try {
+    const issuer = f.first;
+    const sibling = await f.pairFacade(nodes[1]);
+    const thumbprint = 'F'.repeat(43);
+    for (const facade of [issuer, sibling]) {
+      await f.home.reconcile(
+        facade.client,
+        profile,
+        undefined,
+        thumbprint,
+      );
+    }
+    const cut1 = await f.home.issuance(issuer.homeGrant);
+    assert(cut1);
+    await f.home.installHomeIssuedChain(
+      issuer.homeGrant,
+      cut1,
+      await f.issue(cut1.pkcs8),
+    );
+    for (const facade of [issuer, sibling]) {
+      await f.home.reconcile(
+        facade.client,
+        profile,
+        undefined,
+        thumbprint,
+      );
+    }
+
+    const cut2 = await f.home.issuance(issuer.homeGrant);
+    assert(cut2);
+    const receipt2 = await f.home.installHomeIssuedChain(
+      issuer.homeGrant,
+      cut2,
+      await f.issue(cut2.pkcs8),
+    );
+    assertEquals(receipt2.issue, 2);
+
+    // The sibling still has issue 1 installed in its own scope.
+    const cut3 = await f.home.issuance(sibling.homeGrant);
+    assert(cut3);
+    const receipt3 = await f.home.installHomeIssuedChain(
+      sibling.homeGrant,
+      cut3,
+      await f.issue(cut3.pkcs8),
+    );
+    await f.home.reconcile(issuer.client, profile, undefined, thumbprint);
+    assertEquals(receipt3.issue, 3);
+    const installed = await issuer.facade.installed(issuer.grant);
+    assertEquals(installed?.receipt.issue, 3);
+    assertEquals(installed?.receipt.chainDigest, receipt3.chainDigest);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('CR 5098186003: expired rollback retains acknowledged files across reopen', async () => {
+  const f = await custodyFixture();
+  try {
+    const issuer = f.first;
+    const thumbprint = 'G'.repeat(43);
+    await f.home.reconcile(issuer.client, profile, undefined, thumbprint);
+    const cut1 = await f.home.issuance(issuer.homeGrant);
+    assert(cut1);
+    const chain1 = await f.issue(cut1.pkcs8);
+    const receipt1 = await f.home.installHomeIssuedChain(
+      issuer.homeGrant,
+      cut1,
+      chain1,
+    );
+    await f.home.reconcile(issuer.client, profile, undefined, thumbprint);
+
+    const cut2 = await f.home.issuance(issuer.homeGrant);
+    assert(cut2);
+    const chain2 = await f.issue(cut2.pkcs8);
+    const receipt2 = await f.home.installHomeIssuedChain(
+      issuer.homeGrant,
+      cut2,
+      chain2,
+    );
+    assertEquals(receipt2.issue, 2);
+
+    const single = await f.homeFor([issuer.node]);
+    const clock = Date.now;
+    try {
+      Date.now = () => lifetime(chain2).expires + 1;
+      await single.reconcile(issuer.client, profile);
+    } finally {
+      Date.now = clock;
+    }
+    assertEquals((await single.status(issuer.pairingId))?.installed, 1);
+
+    const reopened = await f.homeFor([issuer.node]);
+    assertEquals(await reopened.installed(issuer.homeGrant), {
+      ...chain1,
+      receipt: receipt1,
+    });
+    const restoredCut = await reopened.issuance(issuer.homeGrant);
+    assert(restoredCut);
+    assertEquals(restoredCut.predecessor, 1);
+    assertEquals(restoredCut.key, cut1.key);
+    assertEquals(restoredCut.pkcs8, cut1.pkcs8);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('CR 5098186013: expired rollback restores a rotated pending key', async () => {
+  const f = await custodyFixture();
+  try {
+    const issuer = f.first;
+    const thumbprint = 'H'.repeat(43);
+    await f.home.reconcile(issuer.client, profile, undefined, thumbprint);
+    const cut1 = await f.home.issuance(issuer.homeGrant);
+    assert(cut1);
+    await f.home.installHomeIssuedChain(
+      issuer.homeGrant,
+      cut1,
+      await f.issue(cut1.pkcs8),
+    );
+    await f.home.reconcile(issuer.client, profile, undefined, thumbprint);
+
+    const rotated = await f.home.rotateShared(issuer.pairingId);
+    assertEquals(rotated.generation, 2);
+    await f.home.reconcile(issuer.client, profile, undefined, thumbprint);
+    const cut2 = await f.home.issuance(issuer.homeGrant);
+    assert(cut2);
+    assertEquals(cut2.key.generation, rotated.generation);
+    const chain2 = await f.issue(cut2.pkcs8);
+    const receipt2 = await f.home.installHomeIssuedChain(
+      issuer.homeGrant,
+      cut2,
+      chain2,
+    );
+    assertEquals(receipt2.issue, 2);
+
+    const single = await f.homeFor([issuer.node]);
+    const clock = Date.now;
+    try {
+      Date.now = () => lifetime(chain2).expires + 1;
+      await single.reconcile(issuer.client, profile);
+    } finally {
+      Date.now = clock;
+    }
+    const reopened = await f.homeFor([issuer.node]);
+    const rolledBack = await reopened.status(issuer.pairingId);
+    assertEquals(
+      [rolledBack?.installed, rolledBack?.active, rolledBack?.pending],
+      [1, 1, rotated.generation],
+    );
+
+    const localCut = await issuer.facade.issuance(issuer.grant);
+    assert(localCut);
+    assertEquals(localCut.key.generation, rotated.generation);
+    const localReceipt = await issuer.facade.publish(
+      issuer.grant,
+      localCut,
+      await f.issue(localCut.pkcs8),
+    );
+    assertEquals(localReceipt.issue, 2);
+    await reopened.reconcile(issuer.client, profile);
+    const advanced = await reopened.status(issuer.pairingId);
+    assertEquals(
+      [advanced?.installed, advanced?.active, advanced?.pending],
+      [2, rotated.generation, undefined],
+    );
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('expired Home chain does not block shared key and thumbprint exchange', async () => {
   const f = await custodyFixture();
   try {

@@ -315,11 +315,26 @@ export class ManagedTls {
         if (ackedKey !== undefined && !await keyFor(db, scope, ackedKey)) {
           throw tlsError('storage');
         }
-        if (
-          ackedChain !== undefined &&
-          (!installed || ackedChain > installed ||
-            !await issueFor(db, scope, ackedChain))
-        ) throw tlsError('storage');
+        if (ackedChain !== undefined) {
+          const ackedReceipt = await issueFor(db, scope, ackedChain);
+          if (!installed || ackedChain > installed || !ackedReceipt) {
+            throw tlsError('storage');
+          }
+          if (ackedChain !== installed) {
+            const ackedKeyRow = await keyFor(
+              db,
+              scope,
+              ackedReceipt.generation,
+            );
+            if (!ackedKeyRow) throw tlsError('storage');
+            if (reopen) {
+              await this.#files.key(ackedKeyRow);
+              await this.#files.chain(ackedReceipt.chainDigest);
+            }
+            refs.add(materialFile('key', ackedKeyRow.digest));
+            refs.add(materialFile('chain', ackedReceipt.chainDigest));
+          }
+        }
         if (installed !== undefined) {
           const receipt = await issueFor(db, scope, installed);
           if (!receipt || receipt.generation !== active) {
@@ -591,6 +606,14 @@ export class ManagedTls {
     });
   }
 
+  async #sharedMaxIssue(conn: Conn, scope: Scope): Promise<number> {
+    const [row] = await conn.query(
+      'SELECT MAX(issue) AS maximum FROM facade_tls_issues WHERE server=? AND environment=?',
+      [scope[0], scope[4]],
+    );
+    return Number(row?.maximum ?? 0);
+  }
+
   async issuance(grant: Grant, generation?: number) {
     if (this.options.role !== 'facade' && this.options.role !== 'home') {
       throw tlsError('authority');
@@ -608,7 +631,13 @@ export class ManagedTls {
           }
           const key = await keyFor(conn, scope, next);
           if (!key) throw tlsError('storage');
-          return { key, predecessor: held?.installed ?? 0 };
+          const sharedMax = this.options.role === 'home' && this.#shared
+            ? await this.#sharedMaxIssue(conn, scope)
+            : 0;
+          return {
+            key,
+            predecessor: Math.max(held?.installed ?? 0, sharedMax),
+          };
         },
       );
       if (!cut) return;
@@ -632,7 +661,13 @@ export class ManagedTls {
         if (!sameTls(await keyFor(conn, scope, held.pending), cut.key)) {
           throw tlsError('storage');
         }
-        const next = held.installed ?? 0;
+        const sharedMode = this.options.role === 'home' && this.#shared;
+        const next = sharedMode
+          ? Math.max(
+            held.installed ?? 0,
+            await this.#sharedMaxIssue(conn, scope),
+          )
+          : (held.installed ?? 0);
         if (next !== cut.predecessor) {
           const old = await issueFor(conn, scope, cut.predecessor);
           const current = await issueFor(conn, scope, next);
@@ -716,7 +751,22 @@ export class ManagedTls {
         return held;
       };
       try {
-        const held = await owner.withTlsGrant(grant, eligible, signal);
+        const sharedMode = this.options.role === 'home' && this.#shared;
+        const currentCut = async (conn: Conn, current: State) =>
+          sharedMode
+            ? Math.max(
+              current.installed ?? 0,
+              await this.#sharedMaxIssue(conn, scope),
+            )
+            : (current.installed ?? 0);
+        const { held, predecessor } = await owner.withTlsGrant(
+          grant,
+          async (conn) => {
+            const held = await eligible(conn);
+            return { held, predecessor: await currentCut(conn, held) };
+          },
+          signal,
+        );
         if (held.installed !== undefined) {
           const prior = await issueFor(this.options.db, scope, held.installed);
           if (!prior) throw tlsError('storage');
@@ -726,18 +776,21 @@ export class ManagedTls {
             return prior;
           }
         }
-        if ((held.installed ?? 0) !== cut.predecessor) {
+        if (predecessor !== cut.predecessor) {
           throw tlsError('conflict');
         }
         await this.#files.key(key);
         await this.#files.stage('chain', chainDigest, bytes);
         return await owner.withTlsGrant(grant, async (conn) => {
-          if (((await eligible(conn)).installed ?? 0) !== cut.predecessor) {
+          const current = await eligible(conn);
+          if (await currentCut(conn, current) !== cut.predecessor) {
             throw tlsError('conflict');
           }
           const [max] = await conn.query(
-            'SELECT MAX(issue) AS maximum FROM facade_tls_issues WHERE server=? AND node=? AND pairing=? AND incarnation=?',
-            scope.slice(0, 4),
+            sharedMode
+              ? 'SELECT MAX(issue) AS maximum FROM facade_tls_issues WHERE server=? AND environment=?'
+              : 'SELECT MAX(issue) AS maximum FROM facade_tls_issues WHERE server=? AND node=? AND pairing=? AND incarnation=?',
+            sharedMode ? [scope[0], scope[4]] : scope.slice(0, 4),
           );
           const issue = Number(max.maximum ?? 0) + 1;
           if (!Number.isSafeInteger(issue)) throw tlsError('storage');
@@ -1255,12 +1308,17 @@ export class ManagedTls {
                 `DELETE FROM facade_tls_issues WHERE ${where} AND issue>?`,
                 [...scope, keep],
               );
+              const restoredPending = prevIssue
+                ? (current.active !== prevIssue.generation
+                  ? (current.active ?? null)
+                  : null)
+                : (current.active ?? null);
               await conn.execute(
                 `UPDATE facade_tls_state SET installed_issue=?,latest_key=?,pending_key=COALESCE(pending_key,?) WHERE ${where}`,
                 [
                   rollbackUndeliveredTo,
                   prevIssue ? prevIssue.generation : null,
-                  prevIssue ? null : (current.active ?? null),
+                  restoredPending,
                   ...scope,
                 ],
               );
