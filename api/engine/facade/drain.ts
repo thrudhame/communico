@@ -69,7 +69,6 @@ export class HomeIngress {
     string,
     Map<string, Promise<unknown>>
   >();
-  private readonly inFlight: Map<string, Promise<unknown>>;
 
   constructor(
     private readonly db: Database,
@@ -104,32 +103,30 @@ export class HomeIngress {
         routing?: ArchivedIngressRouting,
       ): Promise<ToDeviceIngressReceipt>;
     },
-  ) {
-    let flights = HomeIngress.flightOwners.get(db.path);
-    if (!flights) {
-      flights = new Map<string, Promise<unknown>>();
-      HomeIngress.flightOwners.set(db.path, flights);
-    }
-    this.inFlight = flights;
-  }
+  ) {}
 
   private async serialize<T>(
     origin: string,
     txnId: string,
     work: () => Promise<T>,
   ): Promise<T> {
+    let flights = HomeIngress.flightOwners.get(this.db.path);
+    if (!flights) {
+      flights = new Map<string, Promise<unknown>>();
+      HomeIngress.flightOwners.set(this.db.path, flights);
+    }
     const key = origin + '\0' + txnId;
-    const previous = this.inFlight.get(key) ?? Promise.resolve();
+    const previous = flights.get(key) ?? Promise.resolve();
     const run = previous.then(work, work);
     const settled = run.then(() => undefined, () => undefined);
-    this.inFlight.set(key, settled);
+    flights.set(key, settled);
     try {
       return await run;
     } finally {
-      if (this.inFlight.get(key) === settled) this.inFlight.delete(key);
+      if (flights.get(key) === settled) flights.delete(key);
       if (
-        this.inFlight.size === 0 &&
-        HomeIngress.flightOwners.get(this.db.path) === this.inFlight
+        flights.size === 0 &&
+        HomeIngress.flightOwners.get(this.db.path) === flights
       ) HomeIngress.flightOwners.delete(this.db.path);
     }
   }

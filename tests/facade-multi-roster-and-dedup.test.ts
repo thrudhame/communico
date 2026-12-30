@@ -37,6 +37,7 @@ import {
 import { keyStore, signWithSigner } from '#engine/federation/keys.ts';
 import { captureRequestEvidence } from '#engine/federation/request-evidence.ts';
 import { requestCanonical } from '#engine/federation/request-signature.ts';
+import type { TransactionDeps } from '#engine/federation/transactions.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { UpstreamError } from '#engine/net/upstream-error.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -656,6 +657,128 @@ Deno.test('concurrent cross-facade ingress dedups across phases and retains both
     );
   } finally {
     gate.resolve();
+    await c.close();
+  }
+});
+
+Deno.test('HomeIngress rejoins the shared flight map after an idle drain', async () => {
+  const c = await cluster(['edge_a', 'edge_b']);
+  const remote = await makeRemoteServer('remote.test');
+  const doc = await makeDoc(remote);
+  const txnId = 'registry-race-transaction';
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  let calls = 0;
+  let active = 0;
+  let maxActive = 0;
+  let secondStarted = false;
+  let first: Promise<boolean> | undefined;
+  let second: Promise<boolean> | undefined;
+  try {
+    for (const peer of c.peers) await c.enroll(peer);
+    const transaction: TransactionDeps = {
+      self: server,
+      store: c.home,
+      keys: fakeKeyResolver(remote),
+      fetcher: fakeFetcher({}).fetcher,
+      edus: {
+        dispatch: async (_origin, raw) => {
+          const edu = raw as { content?: { value?: string } };
+          if (edu.content?.value !== 'shared') return;
+          calls++;
+          active++;
+          maxActive = Math.max(maxActive, active);
+          entered.resolve();
+          try {
+            await gate.promise;
+          } finally {
+            active--;
+          }
+        },
+      },
+    };
+    const firstIngress = new HomeIngress(c.db, {
+      peer: c.peers[0].node.node,
+      pairing: c.peers[0].bundle!.id,
+      pairings: c.hp,
+      transaction,
+    });
+    const journal = new Journal(c.db, LINK_SUPPORTED);
+    const warmupTxnId = 'registry-warmup-transaction';
+    const warmup = await ingressRecord(
+      c.peers[0],
+      remote.name,
+      warmupTxnId,
+      await evidence(c, remote, doc, warmupTxnId, 'warmup'),
+      1,
+    );
+    await journal.receive(c.peers[0].node.node, [warmup]);
+    assertEquals(
+      await firstIngress.apply(
+        journal,
+        ingressStream(c.peers[0], remote.name),
+      ),
+      true,
+    );
+
+    // The first ingress finished and removed the registry entry. Constructing
+    // its sibling now must not detach either ingress from later shared drains.
+    const secondDb: Database = {
+      ...c.db,
+      tx: (fn, options) => {
+        secondStarted = true;
+        return c.db.tx(fn, options);
+      },
+    };
+    const secondIngress = new HomeIngress(secondDb, {
+      peer: c.peers[1].node.node,
+      pairing: c.peers[1].bundle!.id,
+      pairings: c.hp,
+      transaction,
+    });
+    const proof = await evidence(c, remote, doc, txnId, 'shared');
+    const records = await Promise.all(
+      c.peers.map((peer, index) =>
+        ingressRecord(peer, remote.name, txnId, proof, index === 0 ? 1 : 2)
+      ),
+    );
+    for (const [index, record] of records.entries()) {
+      await journal.receive(c.peers[index].node.node, [record]);
+    }
+
+    first = firstIngress.apply(
+      journal,
+      ingressStream(c.peers[0], remote.name),
+    );
+    await entered.promise;
+    second = secondIngress.apply(
+      journal,
+      ingressStream(c.peers[1], remote.name),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assertEquals(secondStarted, false);
+    gate.resolve();
+    assertEquals(await Promise.all([first, second]), [true, true]);
+    assertEquals(secondStarted, true);
+    assertEquals(calls, 1);
+    assertEquals(maxActive, 1);
+    assertEquals(
+      await c.db.query(
+        'SELECT peer FROM facade_ingress_peers WHERE txn_id=? ORDER BY peer',
+        [txnId],
+      ),
+      [{ peer: 'edge_a' }, { peer: 'edge_b' }],
+    );
+    assertEquals(
+      (await c.db.query(
+        'SELECT 1 FROM facade_ingress_children WHERE txn_id=?',
+        [txnId],
+      )).length,
+      1,
+    );
+  } finally {
+    gate.resolve();
+    await Promise.allSettled([first, second]);
     await c.close();
   }
 });
