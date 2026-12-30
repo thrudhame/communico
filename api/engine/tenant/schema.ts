@@ -81,6 +81,7 @@ import {
 } from '#engine/tenant/fallback-publications.ts';
 import { BACKUP_DIGEST_SQL } from '#engine/tenant/backup-digest.ts';
 import { SLIDING_SYNC_SQL } from './sliding-sync.ts';
+import { LOGIN_TOKENS_SQL } from '#engine/tenant/login-tokens.ts';
 
 const E2EE_SQL = `
 CREATE TABLE device_keys(localpart TEXT NOT NULL, device_id TEXT NOT NULL, generation INTEGER NOT NULL, key_json TEXT NOT NULL, PRIMARY KEY(localpart,device_id,generation));
@@ -366,7 +367,7 @@ async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const tenantSchema: SchemaProvider = {
-  version: 66,
+  version: 67,
   apply: async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
@@ -430,8 +431,10 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(ROAMING_INBOX_SQL);
     await db.exec(ROAMING_RECEIPT_DELTA_SQL);
     await db.exec(ROAMING_KEY_STARTERS_SQL);
+    await db.exec(LOGIN_TOKENS_SQL);
   },
   migrations: {
+    66: (conn) => conn.exec(LOGIN_TOKENS_SQL),
     65: (conn) => conn.exec(ROAMING_KEY_STARTERS_SQL),
     64: (conn) => conn.exec(ROAMING_RECEIPT_DELTA_SQL),
     63: (conn) => conn.exec(ROAMING_INBOX_SQL),

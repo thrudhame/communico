@@ -43,8 +43,19 @@ export function decodeRegistrationRequest(
 
 export function decodeLoginRequest(raw: unknown) {
   const body = objectParameter(raw, 'body');
+  if (body.type === 'm.login.token') {
+    return {
+      type: 'm.login.token' as const,
+      token: requiredParameter(stringParameter(body.token, 'token'), 'token'),
+      ...deviceOptions(body),
+    };
+  }
   if (body.type !== 'm.login.password') {
-    throw new MatrixError(400, 'M_BAD_REQUEST', 'expected m.login.password');
+    throw new MatrixError(
+      400,
+      'M_BAD_REQUEST',
+      'expected m.login.password or m.login.token',
+    );
   }
   let user = body.user;
   if (body.identifier !== undefined) {
@@ -61,7 +72,12 @@ export function decodeLoginRequest(raw: unknown) {
   if (typeof user !== 'string' || typeof body.password !== 'string') {
     throw new MatrixError(400, 'M_BAD_REQUEST', 'user + password required');
   }
-  return { user, password: body.password, ...deviceOptions(body) };
+  return {
+    type: 'm.login.password' as const,
+    user,
+    password: body.password,
+    ...deviceOptions(body),
+  };
 }
 
 export function decodePasswordRequest(raw: unknown) {

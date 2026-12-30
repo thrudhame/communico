@@ -15,11 +15,11 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# Reviewed unavailable modules: 23 exact operations / 153 exact request nodes.
+# Reviewed unavailable modules: 22 exact operations / 147 exact request nodes.
 # Their entire request is refused before any action, so nested field semantics
 # are not independently decoded. Pin the complete reviewed schema/prose set;
 # a new exclusion or field must not acquire this disposition by inheritance.
-EXCLUDED_REQUESTS_SHA256 = "ca7a652e8a6306a3e9514053449084c9629f7f58eeb6785583e8ee3183c92deb"
+EXCLUDED_REQUESTS_SHA256 = "4d449fe26b274f7a78e5307b074c8230326be80e7041109229c0646e824f1df5"
 # Exact selected schema/prose nodes reviewed below, independent of the generated
 # ledger. Regeneration alone cannot approve a changed type/default/enum/prose.
 REVIEWED_REQUESTS_SHA256 = "1d86c27a7e05993e1d196d4323d21c80cbde8abc07b43128ef49d081da6d82d5"
@@ -92,6 +92,8 @@ def reviewed_bindings():
     cs("login registration", "api/engine/tenant/session-request.ts", "api/engine/tenant/users.ts", "http-session",
        "r0 and v3 login adapters issue usable device-bound tokens through the same session owner",
        "registration availability, validation before UIA, inhibit_login; login/logout and logout/all")
+    cs("login_token", "api/engine/tenant/uia.ts", "api/engine/tenant/login-tokens.ts", "http-login-token",
+       "discovery, UIAA password completion and single-use token login")
     cs("logout refresh whoami", "api/engine/tenant/auth.ts", "api/engine/tenant/users.ts", "http-refresh-token",
        "refresh tokens: issue, rotate, revoke-old, same-device whoami")
     cs("notifications", "api/engine/client/notifications.ts", "api/engine/client/notifications.ts", "http-notifications",
@@ -323,10 +325,13 @@ def request_reviews():
     initial_name = proof("initial-device-name", "api/engine/tenant/session-request.ts",
                          "api/engine/tenant/users.ts", "http-operation-account", [
                              "initial login device name cannot rename an existing device"])
+    token_login = proof("token-login-contract", "api/engine/tenant/session-request.ts",
+                        "api/engine/tenant/users.ts", "http-login-token", [
+                            "discovery, UIAA password completion and single-use token login"])
     disabled_login = proof("disabled-login-branches", "api/engine/tenant/session-request.ts",
                            "api/engine/tenant/users.ts", "http-operation-preferences", [
                                "disabled login credentials never fall through to a password session"],
-                           "module disabled/rejected", "Only password login with m.id.user/legacy user is advertised. Token, associated-3PID and phone credential branches are disabled and reject before device/session publication; extra fields do not override a supported identifier.")
+                           "module disabled/rejected", "Password login with m.id.user/legacy user and single-use token login are advertised. Associated-3PID and phone credential branches are disabled and reject before device/session publication; extra fields do not override a supported identifier.")
     refresh = proof("login-refresh-support", "api/engine/tenant/session-request.ts",
                     "api/engine/tenant/users.ts", "http-refresh-token", [
                         "refresh tokens: issue, rotate, revoke-old, same-device whoami"])
@@ -335,8 +340,10 @@ def request_reviews():
         "body/application/json/identifier/type body/application/json/identifier/* body/application/json/user "
         "body/application/json/password body/application/json/device_id", login,
         "Password type and local user identifier select a real authenticated device session. Unsupported types/identifiers are rejected, not interpreted as password credentials."),
-       ("body/application/json/medium body/application/json/address body/application/json/token", disabled_login,
-        "When used as credentials for the token/associated-3PID branches, these fields cause rejection rather than a password session or a device. A supported identifier still has its documented precedence."),
+       ("body/application/json/token", token_login,
+        "A live single-use login token selects its owning active account and issues a device-bound session; replay and expired or unknown tokens are refused."),
+       ("body/application/json/medium body/application/json/address", disabled_login,
+        "When used as credentials for associated-3PID branches, these fields cause rejection rather than a password session or a device. A supported identifier still has its documented precedence."),
        ("body/application/json/initial_device_display_name", initial_name,
         "An initial name applies to a new device only; a subsequent login with the same device ID cannot rename it."),
        ("body/application/json/refresh_token", refresh,

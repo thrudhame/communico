@@ -16,7 +16,7 @@ import {
   REFRESH_LIFETIME_MS,
   revokeDeviceTokens,
 } from '#engine/tenant/auth.ts';
-import type { Tenant } from '#engine/tenant/index.ts';
+import type { Tenant, TenantTx } from '#engine/tenant/index.ts';
 import { setProfileRow } from '#engine/tenant/profiles.ts';
 import type { ErasureCut } from '#engine/room/state.ts';
 import { deleteDevicesOfUser } from '#engine/tenant/devices.ts';
@@ -37,6 +37,7 @@ import { markErased } from '#engine/tenant/erasure.ts';
 import { recordDeactivation } from '#engine/tenant/session-authority.ts';
 import { config } from '#engine/config.ts';
 import { uiaAction, type UiaAuthorization } from '#engine/tenant/uia.ts';
+import { clearUserLoginTokens } from '#engine/tenant/login-tokens.ts';
 
 // Spec appendices: user_id_localpart = 1*user_id_char;
 // user_id_char = DIGIT / a-z / "-" / "." / "=" / "_" / "/" / "+".
@@ -213,7 +214,9 @@ export async function markDeactivated(
   localpart: string,
 ): Promise<void> {
   const old = await userByLocalpart(conn, localpart);
-  if (old === null || old.deactivated) return;
+  if (old === null) return;
+  await clearUserLoginTokens(conn, localpart);
+  if (old.deactivated) return;
   await removeDelayedEvents(conn, localpart);
   await conn.execute('DELETE FROM delayed_event_receipts WHERE localpart=?', [
     localpart,
@@ -390,72 +393,70 @@ export async function verifyUserPassword(
   return verifyPassword(hash, password);
 }
 
+type DeviceSession = {
+  localpart: string;
+  accessToken: string;
+  refreshToken?: string;
+  expiresInMs?: number;
+};
+
+type DeviceSessionParams = {
+  deviceId: string;
+  displayName?: string;
+  refresh: boolean;
+  signal?: AbortSignal;
+  now?: number;
+};
+
 /** Authentication, device ownership and session replacement are one tenant
  * operation. A failure cannot expose a partial device or revoke an old pair. */
-export async function loginUser(
+async function issueDeviceSession(
   tenant: Tenant,
-  params: {
-    localpart: string;
-    password: string;
-    deviceId: string;
-    displayName?: string;
-    refresh: boolean;
-    signal?: AbortSignal;
-  },
-): Promise<
-  { accessToken: string; refreshToken?: string; expiresInMs?: number }
-> {
+  params: DeviceSessionParams,
+  authenticate: (tx: TenantTx) => Promise<string>,
+): Promise<DeviceSession> {
   const accessToken = crypto.randomUUID();
   const accessHash = await hashToken(accessToken);
   const refreshToken = params.refresh ? crypto.randomUUID() : undefined;
   const refreshHash = refreshToken === undefined
     ? null
     : await hashToken(refreshToken);
+  const now = params.now ?? Date.now();
   const { response, publication } = await tenant.tx(async (tx) => {
-    // A durable remove-wins tombstone is already a complete refusal. A newer
-    // authentication snapshot cannot restore it, so a stale captured cut must
-    // not mask that terminal result as temporary unavailability. Deactivation
-    // destroys the verifier, so no password can disclose the account's status.
-    if ((await tx.users.byLocalpart(params.localpart))?.deactivated) {
-      throw new MatrixError(403, 'M_FORBIDDEN', 'invalid username or password');
-    }
-    await tx.ingress.check({ kind: 'password', localpart: params.localpart });
-    const phc = await tx.credentials.hash(params.localpart);
-    if (phc === null || !verifyPassword(phc, params.password)) {
-      throw new MatrixError(403, 'M_FORBIDDEN', 'invalid username or password');
-    }
+    const localpart = await authenticate(tx);
     const reusedIncarnation = await tx.roaming.reuseDevice(
-      params.localpart,
+      localpart,
       params.deviceId,
     );
     if (!reusedIncarnation) {
       await tx.devices.upsert(
         params.deviceId,
-        params.localpart,
-        await tx.devices.byId(params.deviceId, params.localpart) === null
+        localpart,
+        await tx.devices.byId(params.deviceId, localpart) === null
           ? params.displayName ?? null
           : null,
       );
     }
-    await revokeDeviceTokens(tx, params.deviceId, params.localpart);
+    await revokeDeviceTokens(tx, params.deviceId, localpart);
     await tx.tokens.insert(
       accessHash,
-      params.localpart,
+      localpart,
       params.deviceId,
-      params.refresh ? Date.now() + REFRESH_LIFETIME_MS : null,
+      params.refresh ? now + REFRESH_LIFETIME_MS : null,
       reusedIncarnation ?? undefined,
     );
     if (refreshHash !== null) {
       await tx.refresh.insert(
         refreshHash,
-        params.localpart,
+        localpart,
         params.deviceId,
         accessHash,
       );
     }
     return {
-      publication: await tx.roaming.stage(params.localpart),
+      publication: await tx.roaming.stage(localpart),
       response: {
+        localpart,
         accessToken,
         refreshToken,
         expiresInMs: params.refresh ? REFRESH_LIFETIME_MS : undefined,
@@ -471,6 +472,66 @@ export async function loginUser(
     );
   }
   return response;
+}
+
+export async function loginUser(
+  tenant: Tenant,
+  params: {
+    localpart: string;
+    password: string;
+    deviceId: string;
+    displayName?: string;
+    refresh: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<
+  { accessToken: string; refreshToken?: string; expiresInMs?: number }
+> {
+  const session = await issueDeviceSession(tenant, params, async (tx) => {
+    // A durable remove-wins tombstone is already a complete refusal. A newer
+    // authentication snapshot cannot restore it, so a stale captured cut must
+    // not mask that terminal result as temporary unavailability. Deactivation
+    // destroys the verifier, so no password can disclose the account's status.
+    if ((await tx.users.byLocalpart(params.localpart))?.deactivated) {
+      throw new MatrixError(403, 'M_FORBIDDEN', 'invalid username or password');
+    }
+    await tx.ingress.check({ kind: 'password', localpart: params.localpart });
+    const phc = await tx.credentials.hash(params.localpart);
+    if (phc === null || !verifyPassword(phc, params.password)) {
+      throw new MatrixError(403, 'M_FORBIDDEN', 'invalid username or password');
+    }
+    return params.localpart;
+  });
+  return {
+    accessToken: session.accessToken,
+    refreshToken: session.refreshToken,
+    expiresInMs: session.expiresInMs,
+  };
+}
+
+function rejectLoginToken(): never {
+  throw new MatrixError(403, 'M_FORBIDDEN', 'invalid login token');
+}
+
+export async function loginWithToken(
+  tenant: Tenant,
+  params: {
+    token: string;
+    deviceId: string;
+    displayName?: string;
+    refresh: boolean;
+    signal?: AbortSignal;
+    now: number;
+  },
+): Promise<DeviceSession> {
+  return await issueDeviceSession(tenant, params, async (tx) => {
+    const localpart = await tx.loginTokens.consume(params.token, params.now);
+    if (localpart === null) rejectLoginToken();
+    await tx.ingress.check({ kind: 'password', localpart });
+    const account = await tx.users.byLocalpart(localpart);
+    if (account === null || account.deactivated) rejectLoginToken();
+    return localpart;
+  });
 }
 
 /** The user's profile fields; null = no such user. Keys omitted when unset. */
@@ -555,6 +616,7 @@ export async function changePassword(
     }
     await tx.credentials.set(localpart, hashPassword(newPassword));
     if (!opts.logoutDevices) return;
+    await tx.loginTokens.clearUser(localpart);
     const keepDevice = await tx.tokens.deleteOthers(localpart, keepHash);
     for (const device of await tx.devices.ofUser(localpart)) {
       if (keepDevice !== null && device.device_id === keepDevice) continue;

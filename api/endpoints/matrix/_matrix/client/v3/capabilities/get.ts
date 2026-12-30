@@ -15,6 +15,7 @@ export default async function (
     capabilities: {
       'm.room_versions': { default: '11', available },
       'm.change_password': { enabled: false },
+      'm.get_login_token': { enabled: config().server.role !== 'facade' },
       'm.profile_fields': { enabled: true },
       'm.set_displayname': { enabled: true },
       'm.set_avatar_url': { enabled: true },

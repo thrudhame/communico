@@ -58,9 +58,11 @@ not itself serve cross-origin CORS responses for authenticated routes.
 
 ## Discovery, sessions and WebSocket events
 
-Paths in the tables below are relative to `/api/v1`. All routes require an
-admin session except `GET /discovery`, `GET /session`, `POST /session` and
-`GET /setup/status`.
+Paths in the tables below are relative to `/api/v1` unless shown in full. All
+live Admin HTTP routes require an admin session except `GET /discovery`,
+`GET /session`, `POST /session` and `GET /setup/status`. The Initial Setup
+recovery routes below use a separate temporary listener and their own recovery
+authentication.
 
 | # | Method and path        | Request                                              | Success                                                                                                                      |
 | - | ---------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
@@ -75,7 +77,8 @@ admin session except `GET /discovery`, `GET /session`, `POST /session` and
 
 Discovery returns `product: "communico"`, `apiVersion: 1`, `role: "home"`, and
 the available feature names: `sessions`, `events`, `status`, `rooms`, `reports`,
-`federation`, `facade`, `config`, `warnings`, `users`, `storage`, and `logs`.
+`federation`, `facade`, `config`, `warnings`, `users`, `storage`, `backups`
+when automated backups are available, and `logs`.
 `signIn` is `"login"` or `"disabled"`; `originAllowed` is false when the
 supplied Origin is absent or does not match. The session `user` has `userId`,
 `localpart`, `displayName` and `avatarUrl`. A `session` has `id`, `deviceName`,
@@ -85,8 +88,8 @@ The first WebSocket message is
 `{"type":"hello","bootId":"<uuid>","heartbeatMs":25000}`. Changes are sent
 as `{"type":"changed","topics":["users","config"]}` (example topics),
 coalesced over 150 ms. Topics are `federation`, `rooms`, `reports`, `facade`,
-`config`, `users`, `storage` and `warnings`. Frames are invalidation hints;
-fetch the corresponding REST data after a change or reconnect. The server
+`config`, `users`, `storage`, `warnings` and `backups`. Frames are invalidation
+hints; fetch the corresponding REST data after a change or reconnect. The server
 sends `{"type":"ping"}` on heartbeats; the client need not reply
 with an application message. A revoked, deactivated, expired or demoted
 session closes with `4401`; server shutdown closes with `1001`. A new `bootId`
@@ -102,6 +105,98 @@ means the in-memory log sequence has restarted.
 | 4 | `POST /rooms/purge`         | `{ olderThanMs? }`, a timestamp in milliseconds or `null` for no age filter                                                        | `200 { result }`                                                                      |
 | 5 | `GET /reports`              | Optional `status` (`open` or `resolved`), `kind` (`event`, `room` or `user`), `after` (report ID), `limit` (default 100, max 1000) | `200 { reports, nextAfter }`; `nextAfter` is `null` at the end                        |
 | 6 | `POST /reports/:id/resolve` | `{ resolution }` (string)                                                                                                          | `200 { report }`                                                                      |
+
+## Automated backups
+
+These routes are available when the Home server has the automated backup
+runtime. They require the normal admin session and Origin checks. Backup
+mutations publish the `backups` WebSocket topic; a cancelled active run also
+publishes it.
+
+| #  | Method and path                                               | Request                                                               | Success                                                                                                                     |
+| -- | ------------------------------------------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 1  | `GET /api/v1/backups/status`                                  | None                                                                  | `200 { format, includeManagedHttpsKeys, anchor, destinations, catalog, notifications, jobs, recentNotificationDeliveries }` |
+| 2  | `PUT /api/v1/backups/options`                                 | `{ includeManagedHttpsKeys }` (boolean)                               | `200 { includeManagedHttpsKeys }`                                                                                           |
+| 3  | `POST /api/v1/backups/kit/challenge`                          | `{ recipient }`, a valid public `age1...` recipient                   | `200 { challengeId, encryptedChallenge, checklist }`                                                                        |
+| 4  | `POST /api/v1/backups/kit/rotate`                             | Same as challenge                                                     | `200 { challengeId, encryptedChallenge, checklist }`                                                                        |
+| 5  | `POST /api/v1/backups/kit/confirm`                            | `{ challengeId, response }`                                           | `200 { result: null }`                                                                                                      |
+| 6  | `GET /api/v1/backups/kit/checklist`                           | None                                                                  | `200 { checklist }`; `checklist` is `null` without an anchor                                                                |
+| 7  | `POST /api/v1/backups/destinations`                           | `{ id?, name, target, schedule, retention, enabled? }`                | `201 { destination }`                                                                                                       |
+| 8  | `PATCH /api/v1/backups/destinations/:id`                      | At least one of `name`, `enabled`, `target`, `schedule`, `retention`  | `200 { destination }`                                                                                                       |
+| 9  | `DELETE /api/v1/backups/destinations/:id`                     | Empty                                                                 | `204`; removes the connection, not repository data                                                                          |
+| 10 | `POST /api/v1/backups/destinations/:id/test-readonly`         | Empty                                                                 | `200 { report }`                                                                                                            |
+| 11 | `POST /api/v1/backups/destinations/:id/test-writer`           | Empty                                                                 | `200 { report }`                                                                                                            |
+| 12 | `POST /api/v1/backups/destinations/:id/run`                   | `{ kind?, label?, maintenanceLinkId? }`                               | `200 { job }`                                                                                                               |
+| 13 | `POST /api/v1/backups/destinations/:id/pause`                 | Empty                                                                 | `200 { result: null }`                                                                                                      |
+| 14 | `POST /api/v1/backups/destinations/:id/resume`                | Empty                                                                 | `200 { result: null }`                                                                                                      |
+| 15 | `POST /api/v1/backups/destinations/:id/cancel`                | Empty                                                                 | `200 { cancelled }`                                                                                                         |
+| 16 | `POST /api/v1/backups/destinations/:id/scrub`                 | `{ pointId? }`                                                        | `200 { scrub }`                                                                                                             |
+| 17 | `POST /api/v1/backups/destinations/:id/drill`                 | `{ pointId, kit }`; `kit` is the saved recovery kit text              | `200 { drill }`                                                                                                             |
+| 18 | `POST /api/v1/backups/destinations/:id/erase`                 | `{ confirmId }`, exactly matching `:id`                               | `200 { result: null }`                                                                                                      |
+| 19 | `GET /api/v1/backups/destinations/:id/points`                 | None                                                                  | `200 { points, retentionPreview }`                                                                                          |
+| 20 | `POST /api/v1/backups/destinations/:id/compare`               | `{ olderId, newerId }`                                                | `200 { comparison }`                                                                                                        |
+| 21 | `POST /api/v1/backups/destinations/:id/points/:pointId/pin`   | Empty                                                                 | `200 { result: null }`                                                                                                      |
+| 22 | `POST /api/v1/backups/destinations/:id/points/:pointId/unpin` | Empty                                                                 | `200 { result: null }`                                                                                                      |
+| 23 | `PUT /api/v1/backups/notifications`                           | `{ channels?, heartbeat?, staleAfterMs? }`; `heartbeat` may be `null` | `200 { result: null }`                                                                                                      |
+| 24 | `POST /api/v1/backups/notifications/test`                     | `{ destinationId }`                                                   | `200 { deliveries }`                                                                                                        |
+
+Kit challenge/rotation and practice restore drills additionally require HTTPS
+or loopback HTTP. Other backup requests reject private recovery identities.
+`includeManagedHttpsKeys` defaults to false and is read when each backup run
+starts, so changes apply only to runs that start after the change (not runs
+already in progress).
+For a run, `kind` is `manual` or `maintenance` and defaults to `manual`.
+Notification channels have kind `admin`, `matrix`, `webhook`, or `ntfy`.
+`staleAfterMs` defaults to `86400000` (24 hours). Matrix channels require a
+configured Matrix notification sink.
+
+A local, SMB, or NFS `target` is
+`{ kind, root, expectedDev?, mountLabel?, sameMachineWarning? }`; `expectedDev`
+may be `null`, and `sameMachineWarning` defaults to false. S3, SFTP, and
+WebDAV targets use `{ kind, config }`. S3 configuration uses `endpoint`,
+`bucket`, `region`, `accessKeyId`, `secretAccessKey`, and optional `id`,
+`prefix`, `sessionToken`, `pathStyle`. SFTP uses `host`, `username`,
+`hostKeySha256`, `rootPath`, and optional `id`, `port`, `password`,
+`privateKey`, `passphrase`, `connectTimeoutMs`, `operationTimeoutMs`. WebDAV
+uses `baseUrl` and optional `id`, `username`, `password`, `bearerToken`.
+Responses omit secret fields (such as S3 `secretAccessKey` / `sessionToken`,
+SFTP `password` / `privateKey` / `passphrase`, WebDAV `password` /
+`bearerToken`, and notification bearer tokens), while retaining non-secret
+identifiers such as S3 `accessKeyId` and SFTP/WebDAV `username`, as well as
+notification webhook, ntfy, and heartbeat URLs without redaction (avoid placing
+secrets directly in notification URL paths or query strings).
+
+`schedule` is `{ rule, timeZone, enabled }`. Its rule is
+`{ kind: "interval", intervalMinutes }`,
+`{ kind: "daily", hour, minute }`, or
+`{ kind: "weekly", weekday, hour, minute }`. `retention` is
+`{ recent, hourly, daily, weekly, monthly, timeZone, budgetBytes? }`, with
+`budgetBytes` set to a non-negative integer or `null`.
+
+## Initial Setup recovery
+
+`POST /api/v1/setup/restore/inspect` and
+`POST /api/v1/setup/restore/apply` exist only on the temporary Initial Setup
+listener. They do not use an admin session. Every request must have an `Origin`
+exactly matching the setup URL, use HTTPS or loopback HTTP, and supply the
+console bootstrap code in `X-Communico-Recovery-Code`. Plain LAN HTTP returns
+`403 trusted_transport_required`; a missing or invalid code returns
+`401 recovery_code_invalid`. Setup accepts one operation at a time and returns
+`409 setup_busy` when an operation is already running or setup has finished.
+Restore bodies are limited to 64 KiB.
+
+| # | Method and path                      | Request                                                                                                                                                                                                                                        | Success                                                                              |
+| - | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| 1 | `POST /api/v1/setup/restore/inspect` | `{ target, kit, pointId? }`; `kit` is the recovery kit JSON object                                                                                                                                                                             | `200 { preview, availablePoints, storeDir }`                                         |
+| 2 | `POST /api/v1/setup/restore/apply`   | Inspection fields plus `replace: true`, `oldServerFenced: true`, `serverName`, `publicUrl`, `adminBind`, `adminPort`, `mediaCacheBytes`, `federationEnabled`, `allowUnencryptedCreation`, and optional `restoreManagedHttpsKeys`, `adminUsers` | `200 { role, serverName, adminPort, pointId, restoredManagedHttpsKeys, reportPath }` |
+
+Inspection verifies the selected point without changing the destination or
+installation. Apply accepts only a Home backup, requires explicit replacement
+and old-server fencing confirmations, and starts the restored Home. Optional
+`adminUsers` contains existing active local Matrix user IDs and defaults to
+`[]`. `restoreManagedHttpsKeys` defaults to false. If the point includes managed
+HTTPS private keys, apply refuses without explicit opt-in using
+`400 managed_https_opt_in_required`.
 
 ## Federation
 

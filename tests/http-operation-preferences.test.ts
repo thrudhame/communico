@@ -243,7 +243,6 @@ suite.test('disabled login credentials never fall through to a password session'
   const user = await suite.registerTestUser('preference-login-branches', 'pw');
   const before = await call('/_matrix/client/v3/devices', user.access_token!);
   const attempts = [
-    { type: 'm.login.token', token: 'unused-token' },
     {
       type: 'm.login.password',
       identifier: {

@@ -40,7 +40,12 @@ test('miss inside protected ground without a token → 401 (account/20-auth.ts r
 test('public ground untouched: GET /_matrix/client/v3/login without a token → 200 flows', async () => {
   const res = await matrix(new Request('http://x/_matrix/client/v3/login'));
   assertEquals(res.status, 200);
-  assertEquals(await res.json(), { flows: [{ type: 'm.login.password' }] });
+  assertEquals(await res.json(), {
+    flows: [
+      { type: 'm.login.password' },
+      { type: 'm.login.token', get_login_token: true },
+    ],
+  });
 });
 
 test('no auth opt-outs remain: `auth = false` is gone from the tree', async () => {

@@ -9,11 +9,14 @@ export default async function (
 ) {
   const settings = config();
   const discovery = context.app as MatrixDiscovery;
+  const password = settings.server.role === 'facade' &&
+      (!settings.facade.replicatecredentials ||
+        !await discovery.facadePasswordLogin?.())
+    ? []
+    : [{ type: 'm.login.password' }];
   return {
-    flows: settings.server.role === 'facade' &&
-        (!settings.facade.replicatecredentials ||
-          !await discovery.facadePasswordLogin?.())
-      ? []
-      : [{ type: 'm.login.password' }],
+    flows: settings.server.role === 'facade'
+      ? password
+      : [...password, { type: 'm.login.token', get_login_token: true }],
   };
 }

@@ -135,6 +135,12 @@ async function fixture() {
       '{}',
       'retained signature',
     ]);
+    await conn.execute('INSERT INTO login_tokens VALUES(?,?,?,?)', [
+      'restored-token-hash',
+      'alice',
+      Date.now() + 60000,
+      Date.now(),
+    ]);
   });
   const oldToken = (await raw.tx((conn) =>
     deliverMessages(conn, device, {
@@ -195,6 +201,7 @@ Deno.test('restore sanitation: purge consuming pools and old delivery authority,
           slidingConnections: 1,
           slidingPositions: 1,
           quarantinedDelayedEvents: 0,
+          loginTokens: 1,
         });
         await candidate.tx(file, async (conn) => {
           const status = await keyStatus(conn, f.device);
@@ -237,6 +244,7 @@ Deno.test('restore sanitation: purge consuming pools and old delivery authority,
             await conn.query('SELECT * FROM sliding_sync_positions'),
             [],
           );
+          assertEquals(await conn.query('SELECT * FROM login_tokens'), []);
           const unknown = await assertRejects(() =>
             beginPosition(
               conn,
@@ -318,6 +326,7 @@ Deno.test('restore sanitation: consuming pools are fully purged across keyset ba
             slidingConnections: 0,
             slidingPositions: 0,
             quarantinedDelayedEvents: 0,
+            loginTokens: 0,
           });
         });
       },

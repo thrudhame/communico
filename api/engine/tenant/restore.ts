@@ -7,6 +7,7 @@ import { withholdRestoredFallbacks } from './fallback-publications.ts';
 import { withholdRestoredRoamingAccess } from './roaming-access.ts';
 import { burnRestoredShares } from './roaming-key-shares.ts';
 import { withholdRestoredInboxReceipts } from './roaming-inbox.ts';
+import { clearRestoredLoginTokens } from './login-tokens.ts';
 
 // Called only inside a private candidate's owning tenant transaction.
 export async function sanitizeRestoredTenant(conn: Conn) {
@@ -18,8 +19,10 @@ export async function sanitizeRestoredTenant(conn: Conn) {
   await withholdRestoredInboxReceipts(conn);
   const sliding = await resetRestoredPositions(conn);
   const quarantinedDelayedEvents = await quarantineRestoredSchedules(conn);
+  const loginTokens = await clearRestoredLoginTokens(conn);
   return {
     ...pools,
+    loginTokens,
     inboxReceipts,
     ...sliding,
     quarantinedDelayedEvents,

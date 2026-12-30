@@ -6,6 +6,11 @@ a [Linux service](#linux-service) or
 [Docker and Podman](#docker-and-podman). Then set up
 [Matrix discovery](#matrix-discovery) for your domain.
 
+The Setup Welcome screen offers **Home server**, **Facade node**, and
+**Restore from backup**. Choose **Restore from backup** to recover an existing
+Home server with its backup destination and recovery kit; see
+[Backup and restore](BACKUP.md#guided-recovery).
+
 ## Proxmox VE
 
 Copy the [one-line install script from Scripts Underground](https://scripts-underground.org/lxc/communico/)
@@ -17,9 +22,11 @@ setup in your browser. For a Home server, keep that address for the Admin UI.
 
 For a local trial, follow the [quick start](../README.md#install-communico).
 It uses `127.0.0.1:8000` so you can run as a regular user. To choose another
-free port, change `COMMUNICO_SETUP_PORT` and enter that same number in
-**Essential settings** next to **Admin UI bind**. In v0.1.3 the wizard
-suggests `8009` unless you override it.
+free port, change `COMMUNICO_SETUP_PORT`. The wizard defaults the **Port** next
+to **Admin UI bind** to the live setup port (unless `COMMUNICO_ADMIN_HTTP_PORT`
+is set in the environment, in which case that override takes precedence). Change
+the port in **Essential settings** (or update `COMMUNICO_ADMIN_HTTP_PORT`) only
+if the Admin UI should use a different port.
 
 Look for `setup: open` in the terminal on first launch. After setup or a
 restart, look for `admin-http: listening on` to find the Admin UI address.
@@ -43,7 +50,7 @@ To use a different version, choose a tag with Linux binaries on the
 [Releases page](https://github.com/thrudhame/communico/releases).
 
 ```sh
-tag=v0.1.3
+tag=v0.2.0
 case "$(uname -m)" in
   x86_64) arch=x86_64 ;;
   aarch64) arch=arm64 ;;
@@ -93,8 +100,8 @@ Run them as the service user from that directory with the same overrides.
 
 ### Pin the Admin port for a packaged Home installation
 
-To supply port 80 in v0.1.3 without a manual wizard edit, add this systemd
-drop-in **before the first start** using `systemctl edit communico`:
+To supply port 80 without a manual wizard edit, add this systemd drop-in
+**before the first start** using `systemctl edit communico`:
 
 ```ini
 [Service]
@@ -127,10 +134,10 @@ docker compose -p communico-home -f docker-compose.home.yml up -d
 
 Use `podman compose` for Podman. The supplied mapping is `8080:80` on host
 loopback. Open `http://127.0.0.1:8080/`. In **Essential settings**, choose
-`0.0.0.0` and port `80` inside the container. After setup, reopen the same
-host URL if v0.1.3 offers a link without `:8080`. To use `http://127.0.0.1/`
-instead, put `SETUP_HOST_PORT=80` in a file named `.env` next to
-`docker-compose.home.yml` before starting Compose.
+`0.0.0.0` and port `80` inside the container. In v0.2.0, the Admin UI preserves
+the browser origin and opens at the same host URL, including `:8080`. To use
+`http://127.0.0.1/` instead, put `SETUP_HOST_PORT=80` in a file named `.env`
+next to `docker-compose.home.yml` before starting Compose.
 
 See the [Docker and Podman guide](../deploy/docker/README.md#home) for
 custom mappings, remote access, Facade enrollment and volume ownership.
