@@ -25,12 +25,18 @@ export type RoomExtension = {
   lists: string[];
   rooms: string[];
 };
+export type StickyEventsExtension = {
+  enabled: boolean;
+  since: number | null;
+  limit: number;
+};
 export type Extensions = {
   e2ee?: { enabled: boolean };
   to_device?: { enabled: boolean; limit: number; since: string | null };
   account_data?: RoomExtension;
   receipts?: RoomExtension;
   typing?: RoomExtension;
+  'org.matrix.msc4354.sticky_events'?: StickyEventsExtension;
 };
 export type SlidingRequest = {
   connId: string;

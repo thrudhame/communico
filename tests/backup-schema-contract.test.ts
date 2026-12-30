@@ -145,6 +145,18 @@ for (const migrated of [false, true]) {
             ['delayed_events_runnable_due', 'delayed_events_runnable_user'],
           );
         }
+        if (kind === 'rooms') {
+          assertEquals(await db.query('SELECT * FROM sticky_events'), []);
+          assertEquals(await db.query('SELECT v FROM meta'), [{
+            v: String(roomSchema.version),
+          }]);
+          assertEquals(
+            (await db.query(
+              "SELECT name FROM sqlite_master WHERE type='index' AND name='sticky_events_expires'",
+            )).map((row) => row.name),
+            ['sticky_events_expires'],
+          );
+        }
         await auditTables(db, kind);
         await db.exec('CREATE TABLE unregistered_durable_state(value TEXT)');
         await assertRejects(

@@ -109,6 +109,26 @@ function extensions(raw: unknown): Extensions {
       since: ext.since == null ? null : string(ext.since, 'to-device since'),
     };
   }
+  const stickyName = 'org.matrix.msc4354.sticky_events';
+  if (body[stickyName] != null) {
+    const ext = object(body[stickyName], stickyName);
+    const rawSince = ext.since == null
+      ? null
+      : string(ext.since, 'sticky since');
+    const match = rawSince === null ? null : /^sticky_(\d+)$/.exec(rawSince);
+    const since = match === null ? null : Number(match[1]);
+    if (
+      rawSince !== null &&
+      (match === null || !Number.isSafeInteger(since))
+    ) invalid('sticky since');
+    out[stickyName] = {
+      enabled: ext.enabled == null ? false : boolean(ext.enabled, 'enabled'),
+      limit: ext.limit == null
+        ? 100
+        : Math.min(integer(ext.limit, 'sticky limit'), 100),
+      since,
+    };
+  }
   for (const name of ['account_data', 'receipts', 'typing'] as const) {
     if (body[name] == null) continue;
     const ext = object(body[name], name);

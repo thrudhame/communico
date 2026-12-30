@@ -164,6 +164,7 @@ export async function updateLocalState(
   stateKey: string,
   update: StateUpdate,
   signer: Signer,
+  stickyDurationMs: number | null = null,
 ): Promise<IngestLocalResult | null> {
   return await submitLocal(room, signer, async (tx, permit) => {
     const stay = await tx.segments.latestStay();
@@ -181,7 +182,7 @@ export async function updateLocalState(
     if (content === null) return null;
     assertCanonicalNumbers(content);
     if (
-      current?.sender === sender &&
+      stickyDurationMs === null && current?.sender === sender &&
       canonicalJson(current.content ?? {}) === canonicalJson(content)
     ) return current;
     return await buildInTx(tx, room.id, {
@@ -190,6 +191,9 @@ export async function updateLocalState(
       sender,
       content,
       origin_server_ts: Date.now(),
+      ...(stickyDurationMs === null
+        ? {}
+        : { msc4354_sticky: { duration_ms: stickyDurationMs } }),
     }, permit);
   }, undefined);
 }
@@ -1115,12 +1119,16 @@ async function storeGroundedIngest(
       pdu,
     );
   }
+  const receivedTs = Date.now();
   await tx.events.setStatus(eventId, {
     standing,
     grounding: 'grounded',
     origin: remote?.origin ?? null,
-    received_ts: Date.now(),
+    received_ts: receivedTs,
   });
+  if (standing === 'accepted') {
+    await tx.sticky.record(pdu, eventId, receivedTs, receivedTs);
+  }
   await tx.materialize.setEventState(
     eventId,
     beforeGroup,
@@ -1262,6 +1270,7 @@ async function storeGroundedIngest(
           beforeGroup,
         )
       ) {
+        await tx.sticky.remove(target);
         await tx.changes.append('redaction', eventId, { target });
       }
     }
@@ -1569,6 +1578,7 @@ export async function resumeWaits(
                 before.group,
               )
             ) {
+              await tx.sticky.remove(job.target);
               await tx.changes.append('redaction', job.eventId, {
                 target: job.target,
               });

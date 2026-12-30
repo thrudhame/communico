@@ -15,6 +15,7 @@ import { heldRoom, stateAtSeq } from '#engine/client/read.ts';
 import { admitState } from '#engine/client/state-admission.ts';
 import { StateDelivery } from '#engine/client/state-delivery.ts';
 import { syncWindow } from '#engine/client/sync-window.ts';
+import { stickyEventsForRoom } from '#engine/client/sticky.ts';
 import {
   renderPrejoinDeparture,
   renderStateEvents,
@@ -210,6 +211,20 @@ async function roomTimeline(
     account_data: { events: [] },
     ...snapshot.notifications,
   };
+  if (summary) {
+    const sticky = await stickyEventsForRoom(room, {
+      userId: i.userId,
+      deviceId: i.deviceId,
+      tenant,
+    }, {
+      now: Date.now(),
+      timeline: events,
+      eventFormat: i.filter.eventFormat,
+    });
+    if (sticky.events.length > 0) {
+      entry.msc4354_sticky = { events: sticky.events };
+    }
+  }
   if (summary) {
     const ephemeral: Record<string, unknown>[] = [];
     const typing = snapshot.typing;

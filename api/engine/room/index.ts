@@ -30,6 +30,7 @@ import { replicaApplications } from './replica-applications.ts';
 import type { RemoteOutcome } from '#engine/room/remote.ts';
 import { orderKeys } from '#engine/room/topology.ts';
 import { provesStay, recordStayStart } from './stay-proof.ts';
+import * as sticky from './sticky.ts';
 
 export { roomSchema };
 export { formatCursor, parseCursor } from '#engine/room/segments.ts';
@@ -149,6 +150,13 @@ function bind(
         outcomes: RemoteOutcome[],
       ) =>
         remoteBatches.saveRemoteBatch(conn, operationId, inputHash, outcomes),
+    },
+    sticky: {
+      record: (pdu: Pdu, eventId: string, receivedTs: number, now: number) =>
+        sticky.recordStickyEvent(conn, pdu, eventId, receivedTs, now),
+      remove: (eventId: string) => sticky.deleteStickyEvent(conn, eventId),
+      list: (input: { now: number; afterSeq?: number; limit?: number }) =>
+        sticky.listActiveStickyEvents(conn, input),
     },
     events: {
       insert: async (

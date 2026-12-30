@@ -41,6 +41,8 @@ export type ListSelection = {
   >;
   rooms: Map<string, { candidate: ListCandidate; config: RoomConfig }>;
   listRooms: Map<string, Set<string>>;
+  // All joined rooms matched by a list/subscription, including outside top-N.
+  joinedRooms: Set<string>;
 };
 
 export async function captureLists(
@@ -108,6 +110,7 @@ export async function selectLists(
     ),
     rooms: new Map(),
     listRooms: new Map(),
+    joinedRooms: new Set(),
   };
   if (
     !Object.keys(request.lists).length &&
@@ -359,7 +362,10 @@ export async function selectLists(
   for (const [name, list] of Object.entries(request.lists)) {
     const matched: ListCandidate[] = [];
     for (const c of ordered) {
-      if (await matches(c, list.filters)) matched.push(c);
+      if (await matches(c, list.filters)) {
+        matched.push(c);
+        if (c.membership === 'join') result.joinedRooms.add(c.roomId);
+      }
     }
     const ops: ListSelection['lists'][string]['ops'] = [];
     const selected = new Set<string>();
@@ -381,7 +387,10 @@ export async function selectLists(
   }
   for (const [id, config] of Object.entries(request.subscriptions)) {
     const candidate = candidates.get(id);
-    if (candidate) select(candidate, config);
+    if (candidate) {
+      select(candidate, config);
+      if (candidate.membership === 'join') result.joinedRooms.add(id);
+    }
   }
   return result;
 }

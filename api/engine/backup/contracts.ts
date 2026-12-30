@@ -48,6 +48,8 @@ export const tableContracts = {
       'replica_applications',
       'replica_application_phases',
       'stay_starts',
+      'sticky_cursor',
+      'sticky_events',
     ],
     // Room identity/exact acceptance cuts: auditRoom; completed progress is also
     // checked against server publication by auditServer.

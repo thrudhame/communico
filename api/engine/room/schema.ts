@@ -16,6 +16,7 @@ import {
   REPLICA_RESULT_SQL,
 } from './replica-applications.ts';
 import { STAY_START_SQL } from './stay-proof.ts';
+import { STICKY_EVENTS_SQL } from './sticky.ts';
 
 export const ROOM_SCHEMA_SQL = `
 CREATE TABLE events(
@@ -178,7 +179,7 @@ CREATE TABLE roaming_room_applied(
 `;
 
 export const roomSchema: SchemaProvider = {
-  version: 17,
+  version: 18,
   apply: async (db) => {
     await db.exec(
       ROOM_SCHEMA_SQL + TOPOLOGY_SQL + CHANGE_INDEX_SQL + PUBLICATION_KEYS_SQL +
@@ -186,11 +187,12 @@ export const roomSchema: SchemaProvider = {
         EVENT_SIGNATURES_SQL + HASH_REDACTION_SQL + HOME_PDU_SQL + ';' +
         MEMBERSHIP_RECEIPTS_SQL + JOIN_OBSERVATIONS_SQL +
         REPLICA_APPLICATIONS_SQL + REPLICA_RESULT_SQL + STAY_START_SQL +
-        ROAMING_APPLIED_SQL,
+        ROAMING_APPLIED_SQL + STICKY_EVENTS_SQL,
     );
     await db.tx(initializeCompletion, { mode: 'deferred' });
   },
   migrations: {
+    17: (conn) => conn.exec(STICKY_EVENTS_SQL),
     16: (conn) => conn.exec(ROAMING_APPLIED_SQL),
     15: (conn) => conn.exec(STAY_START_SQL),
     14: (conn) => conn.exec(REPLICA_RESULT_SQL),

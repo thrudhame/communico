@@ -45,6 +45,7 @@ export type BuildPartial = {
   // ≤10 redaction events carry the target id top-level (pdu_v6.yaml:27-30);
   // v11+ keeps it under content.
   redacts?: string;
+  msc4354_sticky?: { duration_ms: number };
 };
 
 // The room's version is read from the accepted m.room.create in the
@@ -426,6 +427,9 @@ export async function buildInTx(
   }
   if (partial.state_key !== undefined) pdu.state_key = partial.state_key;
   if (partial.redacts !== undefined) pdu.redacts = partial.redacts;
+  if (partial.msc4354_sticky !== undefined) {
+    pdu.msc4354_sticky = partial.msc4354_sticky;
+  }
   return await finalizeBuilt(pdu, rulebook, signer);
 }
 

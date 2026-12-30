@@ -41,6 +41,7 @@ export default async function (
       'org.matrix.simplified_msc3575': true,
       'org.matrix.msc4143': rtcTransports().length !== 0,
       'org.matrix.msc4140': delayedEventsEnabled(),
+      'org.matrix.msc4354': true,
       'uk.tcpip.msc4133.stable': true,
       'io.element.e2ee_forced.public': !config().encryption
         .allowunencryptedcreation,

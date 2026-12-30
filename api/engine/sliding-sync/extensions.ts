@@ -1,5 +1,5 @@
 // Extension selection composes captured owner data, not room timeline deltas.
-import type { RoomExtension } from './types.ts';
+import type { RoomExtension, StickyEventsExtension } from './types.ts';
 import type { AccountDataRow } from '#engine/tenant/accountdata.ts';
 import { receiptContent, type ReceiptRow } from '#engine/server/ephemeral.ts';
 import type { TypingSnapshot } from '#engine/typing.ts';
@@ -7,6 +7,9 @@ import type { Database } from '#engine/store/db.ts';
 import type { TenantRead } from '#engine/tenant/index.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import { deviceListsBetween } from '#engine/server/e2ee.ts';
+import type { RoomRead } from '#engine/room/index.ts';
+import type { Viewer } from '#engine/client/render.ts';
+import { stickyEventsForRoom } from '#engine/client/sticky.ts';
 
 export type E2eeExtensionState = { deviceCut: number; poolSeq: number };
 
@@ -198,4 +201,56 @@ export function typingExtension(
     cuts.rooms[room] = snapshot.seq;
   }
   return { response: { rooms }, cuts, relevant: Object.keys(rooms).length > 0 };
+}
+
+export type StickyEventsState = {
+  batch: number;
+  rooms: Record<string, number>;
+};
+
+export async function stickyEventsExtension(input: {
+  request: StickyEventsExtension;
+  previous?: StickyEventsState;
+  selected: ReadonlySet<string>;
+  timelines: Readonly<Record<string, Timeline>>;
+  viewer: Viewer;
+  now: number;
+  room(id: string): Promise<RoomRead | null>;
+}) {
+  const rooms: Record<string, { events: Record<string, unknown>[] }> = {};
+  const matchesPrevious = input.previous !== undefined &&
+    input.request.since !== null &&
+    input.request.since === input.previous.batch;
+  const cuts: Record<string, number> = matchesPrevious
+    ? { ...input.previous!.rooms }
+    : {};
+  let remaining = input.request.limit;
+  let relevant = false;
+  for (const id of [...input.selected].sort()) {
+    if (remaining <= 0) break;
+    const room = await input.room(id);
+    if (room === null) continue;
+    const afterSeq = matchesPrevious
+      ? (cuts[id] ?? 0)
+      : (input.request.since ?? 0);
+    const result = await stickyEventsForRoom(room, input.viewer, {
+      now: input.now,
+      afterSeq,
+      limit: remaining,
+      timeline: input.timelines[id]?.timeline,
+    });
+    cuts[id] = result.nextSeq;
+    remaining -= result.consumed;
+    relevant ||= result.consumed > 0;
+    if (result.events.length > 0) rooms[id] = { events: result.events };
+  }
+  const baseBatch = matchesPrevious
+    ? input.previous!.batch
+    : (input.request.since ?? 0);
+  const nextBatch = relevant ? baseBatch + 1 : baseBatch;
+  return {
+    response: { rooms, next_batch: 'sticky_' + nextBatch },
+    state: { batch: nextBatch, rooms: cuts } satisfies StickyEventsState,
+    relevant,
+  };
 }
