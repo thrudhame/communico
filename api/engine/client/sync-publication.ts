@@ -8,11 +8,13 @@ import { withAccountAuthClock } from '#engine/tenant/auth-clock.ts';
 import type { Json, KeyLimits } from '#engine/tenant/e2ee.ts';
 import { encodeStreamToken, type StreamToken } from './tokens.ts';
 import type { InboxReceipt } from '#engine/tenant/roaming-inbox.ts';
+import type { PortableTokenPayload } from '#engine/tenant/portable-tokens.ts';
 
 type SyncIdentity = {
   localpart: string;
   device: DeviceIdentity | null;
   session?: string;
+  portableToken?: PortableTokenPayload;
 };
 export async function acknowledgeOnRoomReset(
   owner: Pick<SessionIngress, 'tenant'>,
@@ -20,6 +22,7 @@ export async function acknowledgeOnRoomReset(
   session: string | undefined,
   signal: AbortSignal | undefined,
   receipt: InboxReceipt | null,
+  portableToken?: PortableTokenPayload,
 ) {
   if (!receipt || !device || !owner.tenant.roamingInbox) return;
   try {
@@ -27,7 +30,7 @@ export async function acknowledgeOnRoomReset(
     if (window) {
       await publishClientSync(
         owner,
-        { localpart: device.localpart, device, session },
+        { localpart: device.localpart, device, session, portableToken },
         signal,
         function acknowledge(tx) {
           return tx.toDevice.acknowledgeRoaming(device, window, receipt);
@@ -76,6 +79,7 @@ export function publishClientSync<T>(
           owner.tenant.serverName,
           session,
           clock,
+          identity.portableToken,
         );
         if (
           row === null || row.localpart !== localpart ||

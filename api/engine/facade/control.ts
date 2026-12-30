@@ -24,6 +24,7 @@ import {
   verifyJson,
 } from '#engine/signing-primitives.js';
 import type { Database } from '#engine/store/db.ts';
+import { StoreError } from '#engine/store/ffi.ts';
 import type { CapturedQuery } from '#engine/store/inspect.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { Tenant } from '#engine/tenant/index.ts';
@@ -165,7 +166,15 @@ export async function savedPeerRoster(
 ): Promise<SignedPeerRoster | null> {
   const [held] = await db.query(
     'SELECT revision,roster_json,signature FROM facade_peer_roster WHERE singleton=1',
-  );
+  ).catch((error: unknown) => {
+    // Server stores opened with only the legacy tenant schema have no facade
+    // tables. Absence of this optional feature is not a roster, not an error.
+    if (
+      error instanceof StoreError &&
+      error.message === 'Parse error: no such table: facade_peer_roster'
+    ) return [];
+    throw error;
+  });
   if (!held) return null;
   const roster = peerRosterOf(JSON.parse(String(held.roster_json)));
   if (Number(held.revision) !== roster.revision) {

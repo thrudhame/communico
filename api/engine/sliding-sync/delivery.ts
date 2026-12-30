@@ -4,6 +4,7 @@ import { publishClientSync } from '#engine/client/sync-publication.ts';
 import { formatPosition } from '#engine/client/tokens.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import type { PositionLease } from '#engine/tenant/sliding-sync.ts';
+import type { PortableTokenPayload } from '#engine/tenant/portable-tokens.ts';
 import type { Extensions } from './types.ts';
 import { config } from '#engine/config.ts';
 
@@ -14,6 +15,7 @@ export async function publishSlidingResponse(input: {
   domain: string;
   device: DeviceIdentity;
   session?: string;
+  portableToken?: PortableTokenPayload;
   lease: PositionLease;
   connection?: string;
   state: Json;
@@ -37,6 +39,7 @@ export async function publishSlidingResponse(input: {
       localpart: device.localpart,
       device,
       session: input.session,
+      portableToken: input.portableToken,
     },
     signal,
     async (tx, privateStreams) => {

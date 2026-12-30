@@ -5,6 +5,7 @@
 // data operation exposed inside it under its module's short name. The
 // store must have been opened with the tenant schema provider (R14).
 import { publishAuthorityAtCommit } from '#engine/facade/authority-publication.ts';
+import { savedPeerRoster } from '#engine/facade/control.ts';
 import type { Store } from '#engine/store/index.ts';
 import type { CapturedOwner } from '#engine/store/inspect.ts';
 import type { Conn } from '#engine/store/db.ts';
@@ -32,7 +33,14 @@ import {
   ownsDeviceRow,
   recordLogoutBarrier,
   requireSessionAuthority,
+  tenantAuthority,
+  tenantAuthorityPeers,
 } from '#engine/tenant/session-authority.ts';
+import {
+  type PortableTokenService,
+  signPortableToken,
+  verifyPortableToken,
+} from '#engine/tenant/portable-tokens.ts';
 import * as devices from '#engine/tenant/devices.ts';
 import * as e2ee from '#engine/tenant/e2ee.ts';
 import * as crossSigning from '#engine/tenant/cross-signing.ts';
@@ -143,6 +151,9 @@ export type Tenant = {
   readonly keyId: string;
   // The public key, standard base64 unpadded.
   readonly publicB64: string;
+  // Multi-facade issuers are prepared outside the atomic session mutation;
+  // verification happens before its per-attempt authority checks.
+  readonly portableTokens?: PortableTokenService;
   // The real event signer (stage 3b) from the tenant key.
   signer(author?: import('./roaming-room-admission.ts').RoomAuthor): Signer;
   requireTransactionCut?(device: devices.DeviceIdentity): Promise<void>;
@@ -188,6 +199,7 @@ function bind(
         intent.hash,
         intent.refresh,
         ingress?.sessionRetirement,
+        intent.portableToken,
       );
     }
   };
@@ -803,6 +815,10 @@ function bind(
           );
         })(),
       byHash: (hash: string) => auth.accessTokenByHash(conn, hash),
+      portableByHash: (
+        hash: string,
+        claims: import('./portable-tokens.ts').PortableTokenPayload,
+      ) => auth.portableAccessTokenByHash(conn, hash, claims),
       roamingByHash: async (hash: string) => {
         if (!roaming) return null;
         const held = await roamingAccessByHash(conn, hash);
@@ -811,7 +827,8 @@ function bind(
       ofUser: (localpart: string) => auth.accessTokensOfUser(conn, localpart),
       ofDevice: (deviceId: string, localpart: string) =>
         auth.accessTokensOfDevice(conn, deviceId, localpart),
-      delete: (hash: string) => auth.deleteAccessToken(conn, hash),
+      delete: (hash: string, portableLocalpart?: string) =>
+        auth.deleteAccessToken(conn, hash, portableLocalpart),
       deleteForUser: (localpart: string) =>
         auth.deleteAccessTokensOfUser(conn, localpart),
     },
@@ -836,7 +853,12 @@ function bind(
             accessHash,
           );
         })(),
-      byHash: (hash: string) => auth.refreshTokenByHash(conn, hash),
+      byHash: async (
+        hash: string,
+        claims?: import('./portable-tokens.ts').PortableTokenPayload | null,
+      ) =>
+        await auth.refreshTokenByHash(conn, hash) ??
+          await auth.portableRefreshTokenByHash(conn, hash, claims ?? null),
       delete: (hash: string) => auth.deleteRefreshToken(conn, hash),
       deleteForAccessToken: (accessHash: string) =>
         auth.deleteRefreshForAccessToken(conn, accessHash),
@@ -1630,7 +1652,86 @@ export async function openTenant(
     );
   }
 
+  async function portableAuthority() {
+    return await db.tx(async (conn) => ({
+      identity: await tenantAuthority(conn),
+      peers: await tenantAuthorityPeers(conn),
+    }), { readOnly: true });
+  }
+  async function portableHomeKey(node: string | undefined) {
+    if (node === 'home') {
+      return { keyId: tenant.keyId, publicKey: tenant.publicB64 };
+    }
+    const server = await store.server();
+    const [pairing] = await server.query(
+      `SELECT context_json FROM facade_pairings
+       WHERE side='facade' AND state='paired'
+         AND json_extract(context_json,'$.server')=?
+       ORDER BY revision DESC LIMIT 1`,
+      [serverName],
+    );
+    if (!pairing) return null;
+    try {
+      const context = JSON.parse(String(pairing.context_json)) as {
+        home?: { keyId?: unknown; publicKey?: unknown };
+      };
+      return typeof context.home?.keyId === 'string' &&
+          typeof context.home.publicKey === 'string'
+        ? { keyId: context.home.keyId, publicKey: context.home.publicKey }
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  const portableTokens: PortableTokenService = {
+    async issuer() {
+      const server = await store.server();
+      const [roster, authority] = await Promise.all([
+        savedPeerRoster(server),
+        portableAuthority(),
+      ]);
+      const identity = authority.identity;
+      if (!identity || !roster || roster.server !== serverName) return null;
+      if (roster.peers.length < 2) return null;
+      if (identity.node === 'home') {
+        if (roster.homeKeyId !== tenant.keyId) return null;
+      } else {
+        const peer = roster.peers.find((peer) => peer.node === identity.node);
+        if (
+          peer?.incarnation !== identity.incarnation ||
+          peer.signingKeyId !== tenant.keyId
+        ) return null;
+      }
+      return {
+        node: identity.node,
+        sign: (claims) =>
+          signPortableToken(tenant.signer(), {
+            node: identity.node,
+            ...claims,
+          }),
+      };
+    },
+    async verify(token, kind) {
+      const server = await store.server();
+      const [roster, authority] = await Promise.all([
+        savedPeerRoster(server),
+        portableAuthority(),
+      ]);
+      if ((roster?.peers.length ?? 0) < 2 && authority.peers.length < 2) {
+        return null;
+      }
+      const home = await portableHomeKey(authority.identity?.node);
+      if (roster && home?.keyId !== roster.homeKeyId) return null;
+      return await verifyPortableToken(token, {
+        server: serverName,
+        kind,
+        roster,
+        home,
+      });
+    },
+  };
   const tenant: Tenant = {
+    portableTokens,
     get roamingInbox() {
       return (roamingAuthorities.get(tenant) ?? options.roaming)?.inbox;
     },

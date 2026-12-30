@@ -13,16 +13,35 @@ import {
 import type { Tenant, TenantTx } from '#engine/tenant/index.ts';
 import { deviceById } from '#engine/tenant/devices.ts';
 import {
+  portableSessionAuthority,
   recordOtherSessionRevocations,
   recordRefreshReplacement,
   recordRevocation,
   recordSession,
 } from '#engine/tenant/session-authority.ts';
+import type {
+  PortableTokenIssuer,
+  PortableTokenKind,
+  PortableTokenPayload,
+} from '#engine/tenant/portable-tokens.ts';
 import { deletePushersForToken } from '#engine/tenant/pushers.ts';
 
 // The informational access-token lifetime advertised at refresh (band C
 // D8: expires_in_ms is advertised, never enforced — spec: optional).
 export const REFRESH_LIFETIME_MS = 3_600_000;
+
+export function mintSessionToken(
+  issuer: PortableTokenIssuer | null | undefined,
+  kind: PortableTokenKind,
+  localpart: string,
+  deviceId: string | null,
+  expiresAt: number | null,
+  issuedAt = Date.now(),
+): Promise<string> {
+  return issuer
+    ? issuer.sign({ kind, localpart, deviceId, issuedAt, expiresAt })
+    : Promise.resolve(crypto.randomUUID());
+}
 
 export { localpartOf } from '#engine/ids.ts';
 
@@ -44,6 +63,9 @@ export type TokenInfo = {
   generation: number | null;
   // band C (D8): informational expiry (nullable; never enforced)
   expires_ms: number | null;
+  // Present only when the bearer was admitted by signature rather than a local
+  // token row. Later sync transactions repeat the authority checks by hash.
+  portableToken?: PortableTokenPayload;
 };
 
 // --- conn-level rows (bound on TenantTx) -----------------------------------
@@ -98,6 +120,24 @@ export async function accessTokenByHash(
   return rows.length === 0 ? null : accessRow(rows[0]);
 }
 
+export async function portableAccessTokenByHash(
+  conn: Conn,
+  hash: string,
+  claims: PortableTokenPayload,
+): Promise<(AccessTokenRow & { portableToken: PortableTokenPayload }) | null> {
+  if (claims.kind !== 'access') return null;
+  const binding = await portableSessionAuthority(conn, hash, claims);
+  if (!binding) return null;
+  return {
+    token: hash,
+    localpart: claims.localpart,
+    device_id: claims.deviceId,
+    generation: binding.generation,
+    expires_ms: claims.expiresAt,
+    portableToken: claims,
+  };
+}
+
 export async function accessTokensOfUser(
   conn: Conn,
   localpart: string,
@@ -124,8 +164,9 @@ export async function accessTokensOfDevice(
 export async function deleteAccessToken(
   conn: Conn,
   hash: string,
+  portableLocalpart?: string,
 ): Promise<void> {
-  await recordRevocation(conn, hash);
+  await recordRevocation(conn, hash, portableLocalpart);
   await conn.execute('DELETE FROM access_tokens WHERE token = ?', [hash]);
 }
 
@@ -202,6 +243,9 @@ export type RefreshTokenRow = {
   generation: number | null;
   access_token: string;
   next_token: string | null;
+  // A peer-verified foreign row carries the device incarnation needed to issue
+  // its successor without pretending that this ingress owns the device.
+  device_incarnation?: string | null;
 };
 
 export async function refreshTokenByHash(
@@ -219,6 +263,24 @@ export async function refreshTokenByHash(
     generation: rows[0].generation == null ? null : Number(rows[0].generation),
     access_token: String(rows[0].access_token),
     next_token: rows[0].next_token == null ? null : String(rows[0].next_token),
+  };
+}
+
+export async function portableRefreshTokenByHash(
+  conn: Conn,
+  hash: string,
+  claims: PortableTokenPayload | null,
+): Promise<RefreshTokenRow | null> {
+  if (claims?.kind !== 'refresh') return null;
+  const binding = await portableSessionAuthority(conn, hash, claims);
+  if (!binding?.accessHash) return null;
+  return {
+    localpart: claims.localpart,
+    device_id: claims.deviceId,
+    generation: binding.generation,
+    access_token: binding.accessHash,
+    next_token: null,
+    device_incarnation: binding.deviceIncarnation,
   };
 }
 
@@ -325,7 +387,14 @@ export async function issueToken(
   deviceId: string,
   expiresMs?: number,
 ): Promise<string> {
-  const token = crypto.randomUUID();
+  const issuer = await tenant.portableTokens?.issuer();
+  const token = await mintSessionToken(
+    issuer,
+    'access',
+    localpart,
+    deviceId,
+    expiresMs ?? null,
+  );
   const hash = await hashToken(token);
   const publication = await tenant.tx(async (tx) => {
     await tx.devices.upsert(deviceId, localpart, null);
@@ -370,12 +439,23 @@ export async function lookupToken(
   tenant: Tenant,
   token: string,
 ): Promise<TokenInfo | null> {
-  const hash = await hashToken(token);
+  const [hash, portableToken] = await Promise.all([
+    hashToken(token),
+    token.startsWith('cm1.')
+      ? tenant.portableTokens?.verify(token, 'access') ?? Promise.resolve(null)
+      : Promise.resolve(null),
+  ]);
   return await withAccountAuthClock((clock) =>
     tenant.tx(async (tx) => {
       clock.settled = undefined;
       clock.required = false;
-      const info = await liveAccess(tx, tenant.serverName, hash, clock);
+      const info = await liveAccess(
+        tx,
+        tenant.serverName,
+        hash,
+        clock,
+        portableToken,
+      );
       if (info === null) return null;
       await tx.refresh.confirmAccess(hash, function requireAuthorityWrite() {
         clock.required = true;
@@ -391,13 +471,23 @@ export async function liveAccess(
   serverName: string,
   hash: string,
   clock?: AuthClockAttempt,
+  portableToken?: PortableTokenPayload | null,
 ) {
-  await tx.ingress.check({ kind: 'session', hash, refresh: false, clock });
-  return await tokenIdentity(
-    tx,
-    serverName,
-    await tx.tokens.byHash(hash) ?? await tx.tokens.roamingByHash(hash),
-  );
+  await tx.ingress.check({
+    kind: 'session',
+    hash,
+    refresh: false,
+    clock,
+    portableToken,
+  });
+  const stored = await tx.tokens.byHash(hash) ??
+    await tx.tokens.roamingByHash(hash);
+  // A present but stale local row must never be bypassed by signature fallback.
+  if (stored !== null) return await tokenIdentity(tx, serverName, stored);
+  if (!portableToken) return null;
+  const portable = await tx.tokens.portableByHash(hash, portableToken);
+  const info = await tokenIdentity(tx, serverName, portable);
+  return info && portable ? { ...info, portableToken } : null;
 }
 
 async function tokenIdentity(
@@ -456,7 +546,14 @@ export async function issueRefreshToken(
   deviceId: string,
   accessToken: string,
 ): Promise<string> {
-  const token = crypto.randomUUID();
+  const issuer = await tenant.portableTokens?.issuer();
+  const token = await mintSessionToken(
+    issuer,
+    'refresh',
+    localpart,
+    deviceId,
+    null,
+  );
   const hash = await hashToken(token);
   const accessHash = await hashToken(accessToken);
   await tenant.tx((tx) =>
@@ -476,9 +573,16 @@ export async function consumeRefreshToken(
   { accessToken: string; refreshToken: string; expiresInMs: number }
 > {
   const hash = await hashToken(refreshToken);
+  const [portableToken, issuer] = await Promise.all([
+    refreshToken.startsWith('cm1.')
+      ? tenant.portableTokens?.verify(refreshToken, 'refresh') ??
+        Promise.resolve(null)
+      : Promise.resolve(null),
+    tenant.portableTokens?.issuer() ?? Promise.resolve(null),
+  ]);
   const pending = await tenant.tx(async (tx) => {
     await tx.ingress.check({ kind: 'session', hash, refresh: true });
-    const row = await tx.refresh.byHash(hash);
+    const row = await tx.refresh.byHash(hash, portableToken);
     if (!row?.next_token) return null;
     const publication = await tx.roaming.seal(row.localpart, row.access_token);
     return publication ? { candidate: row.access_token, publication } : null;
@@ -486,7 +590,7 @@ export async function consumeRefreshToken(
   const receipt = await pending?.publication.wait(signal);
   const rotated = await tenant.tx(async (tx) => {
     await tx.ingress.check({ kind: 'session', hash, refresh: true });
-    const row = await tx.refresh.byHash(hash);
+    const row = await tx.refresh.byHash(hash, portableToken);
     if (row === null) {
       throw new MatrixError(401, 'M_UNKNOWN_TOKEN', 'unknown refresh token');
     }
@@ -533,19 +637,37 @@ export async function consumeRefreshToken(
     }
     await tx.refresh.confirm(hash);
     if (row.next_token !== null) await tx.refresh.delete(row.next_token);
-    const accessToken = crypto.randomUUID();
+    const issuedAt = Date.now();
+    const expiresAt = issuedAt + REFRESH_LIFETIME_MS;
+    const accessToken = await mintSessionToken(
+      issuer,
+      'access',
+      row.localpart,
+      row.device_id,
+      expiresAt,
+      issuedAt,
+    );
     const accessHash = await hashToken(accessToken);
+    const reusedIncarnation = row.device_id === null
+      ? undefined
+      : row.device_incarnation !== undefined
+      ? row.device_incarnation ?? undefined
+      : await tx.roaming.reuseDevice(row.localpart, row.device_id) ?? undefined;
     await tx.tokens.insert(
       accessHash,
       row.localpart,
       row.device_id,
-      Date.now() + REFRESH_LIFETIME_MS,
-      row.device_id === null
-        ? undefined
-        : await tx.roaming.reuseDevice(row.localpart, row.device_id) ??
-          undefined,
+      expiresAt,
+      reusedIncarnation,
     );
-    const newRefresh = crypto.randomUUID();
+    const newRefresh = await mintSessionToken(
+      issuer,
+      'refresh',
+      row.localpart,
+      row.device_id,
+      null,
+      issuedAt,
+    );
     const refreshHash = await hashToken(newRefresh);
     await tx.refresh.insert(
       refreshHash,
@@ -581,17 +703,26 @@ export async function consumeRefreshToken(
  * list shrinks). Refresh tokens riding the revoked access tokens go as
  * well (child rows first; the old code left them behind). */
 export async function revokeToken(tenant: Tenant, token: string) {
-  const hash = await hashToken(token);
+  const [hash, portableToken] = await Promise.all([
+    hashToken(token),
+    token.startsWith('cm1.')
+      ? tenant.portableTokens?.verify(token, 'access')
+      : Promise.resolve(null),
+  ]);
   await tenant.tx(async (tx) => {
     await tx.ingress.check({ kind: 'session', hash, refresh: false });
     const row = await tx.tokens.byHash(hash) ??
-      await tx.tokens.roamingByHash(hash);
-    const deviceId = row === null ? null : row.device_id;
+      await tx.tokens.roamingByHash(hash) ??
+      (portableToken
+        ? await tx.tokens.portableByHash(hash, portableToken)
+        : null);
+    const deviceId = row?.device_id ?? null;
+    const localpart = row?.localpart ?? portableToken?.localpart;
     await tx.pushers.deleteForToken(hash);
     await tx.refresh.deleteForAccessToken(hash);
-    await tx.tokens.delete(hash);
-    if (deviceId !== null && row !== null) {
-      await tx.devices.delete(deviceId, row.localpart);
+    await tx.tokens.delete(hash, localpart);
+    if (deviceId !== null && localpart !== undefined) {
+      await tx.devices.delete(deviceId, localpart);
     }
   }, { session: { hash, refresh: false } });
 }

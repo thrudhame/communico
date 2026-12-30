@@ -99,5 +99,6 @@ export default async function authorizeClient(
   context.state.user = info.user_id;
   context.state.device = info.device_id ?? undefined;
   context.state.deviceGeneration = info.generation ?? undefined;
+  context.state.portableToken = info.portableToken;
   context.state.token = full?.token;
 }

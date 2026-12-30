@@ -35,6 +35,7 @@ import {
   captureSessionAuthority,
   registryDevice,
   tenantAuthority,
+  tenantAuthorityPeers,
   validateSessionAuthority,
 } from '#engine/tenant/session-authority.ts';
 import { checkLocalpart } from '#engine/tenant/users.ts';
@@ -928,20 +929,25 @@ export class RoamingCuts {
               ? (await links.journal.heads(peer, 'in', stream)).received
                 .sequence
               : 0;
-            const device = await db.tx(async (conn) => {
+            const admission = await db.tx(async (conn) => {
               conn.admit(check);
               if (
                 !await this.completeBootstrap(conn, grant, d.localpart)
               ) return null;
               const device = await readyInboxDevice(conn, scope, peer, d);
               if (!device) return null;
-              if (status === 'connected') {
+              const multiFacade =
+                (await tenantAuthorityPeers(conn)).length >= 2;
+              if (status === 'connected' && !multiFacade) {
                 await requestInbox(conn, scope, device, id);
               }
-              return device;
+              return { device, multiFacade };
             }, { signal, mode: 'immediate' });
-            if (!device) return null;
-            if (status === 'disconnected') {
+            if (!admission) return null;
+            const { device, multiFacade } = admission;
+            if (status === 'disconnected' || multiFacade) {
+              // Multi-writer delivery is at least once. Exact page receipts,
+              // not a dead owner's lease release, retire the delivered rows.
               return {
                 scope,
                 device,

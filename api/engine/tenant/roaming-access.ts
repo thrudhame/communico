@@ -176,7 +176,9 @@ export async function roamingAccessByHash(
     `SELECT t.*,d.generation FROM roaming_access_tokens t
     JOIN tenant_authority a ON a.singleton=1 AND
       ((a.node='home' AND t.source=a.edge_node AND t.incarnation=a.edge_incarnation) OR
-       (a.node=a.edge_node AND t.source='home' AND t.incarnation=a.home_incarnation))
+       (a.node=a.edge_node AND t.source='home' AND t.incarnation=a.home_incarnation) OR
+       EXISTS (SELECT 1 FROM tenant_authority_peers p
+         WHERE p.node=t.source AND p.incarnation=t.incarnation))
     JOIN facade_owner_activation o ON o.pairing=t.pairing
     JOIN facade_owner_controls c ON c.pairing=o.pairing AND c.revision=o.revision
       AND json_extract(c.signed_json,'$.body.grantRevision')=t.grant_revision
