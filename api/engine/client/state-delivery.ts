@@ -195,6 +195,7 @@ export class StateDelivery {
 
   ordinary(admission: StateAdmission, input: {
     timeline: Json[];
+    sticky: Json[];
     limited: boolean;
     filter: RoomFilter;
     stateAfter: boolean;
@@ -214,7 +215,9 @@ export class StateDelivery {
       input.filter.timeline.lazy_load_members
     ) {
       const senders = new Set(
-        input.timeline.map((event) => String(event.sender)),
+        [...input.timeline, ...input.sticky].map((event) =>
+          String(event.sender)
+        ),
       );
       const mandatoryOwn = this.reset ||
         rows.some((row) =>

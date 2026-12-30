@@ -230,9 +230,7 @@ export async function stickyEventsExtension(input: {
     if (remaining <= 0) break;
     const room = await input.room(id);
     if (room === null) continue;
-    const afterSeq = matchesPrevious
-      ? (cuts[id] ?? 0)
-      : (input.request.since ?? 0);
+    const afterSeq = matchesPrevious ? (cuts[id] ?? 0) : 0;
     const result = await stickyEventsForRoom(room, input.viewer, {
       now: input.now,
       afterSeq,

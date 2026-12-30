@@ -15,7 +15,10 @@ import { heldRoom, stateAtSeq } from '#engine/client/read.ts';
 import { admitState } from '#engine/client/state-admission.ts';
 import { StateDelivery } from '#engine/client/state-delivery.ts';
 import { syncWindow } from '#engine/client/sync-window.ts';
-import { stickyEventsForRoom } from '#engine/client/sticky.ts';
+import {
+  hasStickyEventsForRoom,
+  stickyEventsForRoom,
+} from '#engine/client/sticky.ts';
 import {
   renderPrejoinDeparture,
   renderStateEvents,
@@ -174,8 +177,23 @@ async function roomTimeline(
     server,
     feed,
   );
+  const sticky = summary
+    ? await stickyEventsForRoom(room, {
+      userId: i.userId,
+      deviceId: i.deviceId,
+      tenant,
+    }, {
+      now: Date.now(),
+      afterSeq: i.since === null || i.fullState
+        ? 0
+        : i.since.stickySeq?.[room.id] ?? 0,
+      timeline: events,
+      eventFormat: i.filter.eventFormat,
+    })
+    : { events: [], nextSeq: 0, consumed: 0 };
   const prepared = delivery.ordinary(admission, {
     timeline: events,
+    sticky: sticky.events,
     limited,
     filter: i.filter,
     stateAfter: i.useStateAfter === true,
@@ -211,19 +229,8 @@ async function roomTimeline(
     account_data: { events: [] },
     ...snapshot.notifications,
   };
-  if (summary) {
-    const sticky = await stickyEventsForRoom(room, {
-      userId: i.userId,
-      deviceId: i.deviceId,
-      tenant,
-    }, {
-      now: Date.now(),
-      timeline: events,
-      eventFormat: i.filter.eventFormat,
-    });
-    if (sticky.events.length > 0) {
-      entry.msc4354_sticky = { events: sticky.events };
-    }
+  if (summary && sticky.events.length > 0) {
+    entry.msc4354_sticky = { events: sticky.events };
   }
   if (summary) {
     const ephemeral: Record<string, unknown>[] = [];
@@ -278,7 +285,7 @@ async function roomTimeline(
       row.membership === 'join' && Number(row.seq) > i.since!.eSeq &&
       Number(row.seq) <= end
     ).map((row) => String(row.user));
-  return { entry, joiners };
+  return { entry, joiners, stickySeq: sticky.nextSeq };
 }
 
 async function relevantChanged(
@@ -322,6 +329,16 @@ async function relevantChanged(
     await accountDataMax(app.tenant, localpartOf(i.userId)) > i.since.aSeq
   ) return true;
   const joined = await roomsFor(app.server, i.userId);
+  for (const membership of joined) {
+    if (membership.membership !== 'join') continue;
+    const room = await heldRoom(membership.roomId, app.store);
+    if (
+      room !== null && await hasStickyEventsForRoom(room, {
+        now: Date.now(),
+        afterSeq: i.since.stickySeq?.[membership.roomId] ?? 0,
+      })
+    ) return true;
+  }
   if (
     joined.some((m) =>
       m.membership === 'join' && lastTypingChange(m.roomId) > i.since!.tSeq
@@ -600,6 +617,7 @@ export async function assembleSyncView(
   const typingSnapshot = view.typing(
     snapshot.memberships.map((m) => m.roomId),
   );
+  const stickySeq = { ...i.since?.stickySeq };
   const now: StreamToken = {
     domain,
     eSeq: view.local?.head ?? snapshot.counters.get('events') ?? 0,
@@ -612,6 +630,7 @@ export async function assembleSyncView(
     kSeq: 0,
     nSeq: snapshot.counters.get('notifications') ?? 0,
     ...(epoch === undefined ? {} : { epoch }),
+    ...(Object.keys(stickySeq).length === 0 ? {} : { stickySeq }),
   };
   const roomAccountData = accountSnapshot.rooms;
   const memberships = snapshot.memberships;
@@ -693,6 +712,11 @@ export async function assembleSyncView(
     }
   }
   const allJoiners = new Set<string>();
+  const roomCache = new Map<string, RoomRead | null>();
+  const roomFor = async (id: string) => {
+    if (!roomCache.has(id)) roomCache.set(id, await view.room(id));
+    return roomCache.get(id)!;
+  };
   for (const m of memberships) {
     if (oobRooms.has(m.roomId) || !roomIncluded(m.roomId)) continue;
     const prejoin = m.membership === 'invite' || m.membership === 'knock';
@@ -710,16 +734,25 @@ export async function assembleSyncView(
           : m.seq > i.since.eSeq)
       ) continue;
     } else if (incremental) {
-      if (
-        !snapshot.changed.has(m.roomId) &&
-        !view.local?.changed(m.roomId, i.since!.eSeq) &&
-        !snapshot.receipts.get(m.roomId)?.length &&
-        !roomAccountData.has(m.roomId) &&
-        !snapshot.notifications.changed.has(m.roomId) &&
-        (typingSnapshot.rooms.get(m.roomId)?.changed ?? 0) <= i.since!.tSeq
-      ) continue;
+      let relevant = snapshot.changed.has(m.roomId) ||
+        view.local?.changed(m.roomId, i.since!.eSeq) === true ||
+        (snapshot.receipts.get(m.roomId)?.length ?? 0) > 0 ||
+        roomAccountData.has(m.roomId) ||
+        snapshot.notifications.changed.has(m.roomId) ||
+        (typingSnapshot.rooms.get(m.roomId)?.changed ?? 0) > i.since!.tSeq;
+      if (!relevant) {
+        const candidate = await roomFor(m.roomId);
+        relevant = candidate !== null && await hasStickyEventsForRoom(
+          candidate,
+          {
+            now: Date.now(),
+            afterSeq: i.since!.stickySeq?.[m.roomId] ?? 0,
+          },
+        );
+      }
+      if (!relevant) continue;
     }
-    const room = await view.room(m.roomId);
+    const room = await roomFor(m.roomId);
     if (room === null) continue;
     if (prejoin) {
       const at = await stateAtSeq(room, m.seq, undefined, undefined, view.feed);
@@ -763,6 +796,11 @@ export async function assembleSyncView(
       },
       view,
     );
+    if (!left) {
+      if (result.stickySeq > 0) stickySeq[m.roomId] = result.stickySeq;
+      else delete stickySeq[m.roomId];
+      now.stickySeq = { ...stickySeq };
+    }
     (left ? leave : join)[m.roomId] = result.entry;
     for (const u of result.joiners) allJoiners.add(u);
   }

@@ -54,6 +54,23 @@ Deno.test('stream domain: equal numeric cuts from different stores remain distin
   assertEquals(local.eSeq, 1);
 });
 
+Deno.test('stream domain: optional per-room sticky cursors round-trip without changing legacy tokens', () => {
+  const stickyCuts = {
+    ...cuts,
+    stickySeq: { '!alpha:localhost': 7, '!beta:localhost': 42 },
+  };
+  const legacyWire = encodeStreamToken(stickyCuts);
+  assert(legacyWire.includes('_y'));
+  assertEquals(parseStreamToken(legacyWire), stickyCuts);
+  assertEquals(encodeStreamToken(parseStreamToken(legacyWire)!), legacyWire);
+
+  const local = { ...stickyCuts, domain };
+  const wire = encodeStreamToken(local);
+  assertEquals(parseStreamToken(wire), local);
+  assertEquals(encodeStreamToken(parseStreamToken(wire)!), wire);
+  assertEquals(encodeStreamToken(cuts), legacy);
+});
+
 Deno.test('stream domain: malformed, unknown-version and noncanonical envelopes cannot alias an issued receipt', () => {
   const canonical = envelope([domain, legacy]);
   const invalid = [

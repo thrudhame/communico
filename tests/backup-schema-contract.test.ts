@@ -144,6 +144,11 @@ for (const migrated of [false, true]) {
             )).map((row) => row.name),
             ['delayed_events_runnable_due', 'delayed_events_runnable_user'],
           );
+          const sticky = (await db.query(
+            'PRAGMA table_info(delayed_events)',
+          )).find((row) => row.name === 'sticky_duration_ms');
+          assertEquals(sticky?.type, 'INTEGER');
+          assertEquals(sticky?.notnull, 0);
         }
         if (kind === 'rooms') {
           assertEquals(await db.query('SELECT * FROM sticky_events'), []);

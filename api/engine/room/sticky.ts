@@ -104,15 +104,10 @@ export async function recordStickyEvent(
   receivedTs: number,
   now: number,
 ): Promise<void> {
+  await conn.execute('DELETE FROM sticky_events WHERE expires_at <= ?', [now]);
   const expiresAt = stickyExpiresAt(pdu, receivedTs);
   if (expiresAt === null || expiresAt <= now) return;
   const stickyKey = stickyKeyOf(pdu);
-  if (stickyKey !== null) {
-    await conn.execute(
-      'DELETE FROM sticky_events WHERE sender=? AND type=? AND sticky_key=?',
-      [pdu.sender, pdu.type, stickyKey],
-    );
-  }
   const seq = await nextStickySeq(conn);
   await conn.execute(
     'INSERT INTO sticky_events(seq,event_id,sender,type,sticky_key,expires_at) VALUES(?,?,?,?,?,?)',

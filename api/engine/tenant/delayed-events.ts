@@ -20,6 +20,7 @@ import {
 import { ownerUnavailable, tenantAuthority } from './session-authority.ts';
 import type { DomainHistoryProof } from '#engine/facade/domain-control.ts';
 import { requireTenantDomainSource } from './domain-source.ts';
+import { STICKY_MAX_DURATION_MS } from '#engine/room/sticky.ts';
 
 function ownerPrefix(node: string, incarnation: string): string {
   return 'd.' +
@@ -204,6 +205,9 @@ function factOf(
     ![e.delay, e.since, e.due, e.roomPos].every((n) =>
       Number.isSafeInteger(n) && n >= 0
     ) ||
+    !(e.stickyDurationMs == null ||
+      (Number.isSafeInteger(e.stickyDurationMs) && e.stickyDurationMs > 0 &&
+        e.stickyDurationMs <= STICKY_MAX_DURATION_MS)) ||
     !(e.stateEvent === null || typeof e.stateEvent === 'string') ||
     !['pending', 'sending', 'cancelled', 'completed'].includes(e.phase) ||
     !(body.eventId === null ||
@@ -241,7 +245,10 @@ function factOf(
         operation.context[0].incarnation !== operation.incarnation ||
         operation.context[0].sequence !== operation.sequence - 1)
   ) return bad();
-  return body;
+  return {
+    ...body,
+    event: { ...e, stickyDurationMs: e.stickyDurationMs ?? null },
+  };
 }
 
 export async function importOperation(
@@ -272,6 +279,7 @@ export async function importOperation(
       e.stateKey,
       e.content,
       e.delay,
+      e.stickyDurationMs,
       e.roomPos,
       e.stateEvent,
       current.receipts,
@@ -390,6 +398,7 @@ export type DelayedEvent = {
   stateKey: string | null;
   content: Record<string, unknown>;
   delay: number;
+  stickyDurationMs?: number | null;
   since: number;
   due: number;
   roomPos: number;
@@ -411,6 +420,9 @@ function eventOf(r: Row): DelayedEvent {
     stateKey: r.state_key === null ? null : String(r.state_key),
     content: JSON.parse(String(r.content)),
     delay: Number(r.delay_ms),
+    stickyDurationMs: r.sticky_duration_ms == null
+      ? null
+      : Number(r.sticky_duration_ms),
     since: Number(r.since_ms),
     due: Number(r.due_ms),
     roomPos: Number(r.room_pos),
@@ -485,7 +497,7 @@ export async function add(
     throw new MatrixError(429, 'M_LIMIT_EXCEEDED', 'too many delayed events');
   }
   await conn.execute(
-    'INSERT INTO delayed_events(id,localpart,room_id,type,state_key,content,delay_ms,since_ms,due_ms,room_pos,state_event) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+    'INSERT INTO delayed_events(id,localpart,room_id,type,state_key,content,delay_ms,sticky_duration_ms,since_ms,due_ms,room_pos,state_event) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
     [
       event.id,
       event.localpart,
@@ -494,6 +506,7 @@ export async function add(
       event.stateKey,
       canonicalJson(event.content),
       event.delay,
+      event.stickyDurationMs ?? null,
       event.since,
       event.due,
       event.roomPos,

@@ -2,7 +2,10 @@
 // consumes the room-local sticky stream before timeline deduplication, matching
 // the extension's pagination contract without applying timeline filters.
 import type { RoomRead } from '#engine/room/index.ts';
-import { STICKY_MAX_SYNC_EVENTS } from '#engine/room/sticky.ts';
+import {
+  STICKY_MAX_SYNC_EVENTS,
+  STICKY_TTL_UNSIGNED_FIELD,
+} from '#engine/room/sticky.ts';
 import { renderEvents, type Viewer } from './render.ts';
 
 export async function stickyEventsForRoom(
@@ -44,9 +47,20 @@ export async function stickyEventsForRoom(
   return {
     events: selected.flatMap((row) => {
       const event = rendered.get(row.eventId);
-      return event === undefined ? [] : [event];
+      if (event === undefined) return [];
+      const unsigned = event.unsigned as Record<string, unknown> | undefined;
+      const ttl = unsigned?.[STICKY_TTL_UNSIGNED_FIELD];
+      return typeof ttl === 'number' && ttl > 0 ? [event] : [];
     }),
     nextSeq,
     consumed: rows.length,
   };
+}
+
+export async function hasStickyEventsForRoom(
+  room: RoomRead,
+  input: { now: number; afterSeq?: number },
+): Promise<boolean> {
+  const rows = await room.tx((tx) => tx.sticky.list({ ...input, limit: 1 }));
+  return rows.length > 0;
 }

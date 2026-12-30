@@ -443,7 +443,9 @@ async function captureAndRender(
       };
     }
     if (Object.keys(relations).length) unsigned['m.relations'] = relations;
-    const stickyExpiry = stickyExpiresAt(pdu, loaded.receivedTs);
+    const stickyExpiry = reason === undefined
+      ? stickyExpiresAt(pdu, loaded.receivedTs)
+      : null;
     if (stickyExpiry !== null) {
       const stickyTtl = stickyExpiry - Date.now();
       if (stickyTtl > 0) {

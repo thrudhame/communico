@@ -7,6 +7,9 @@ import {
   STICKY_TTL_UNSIGNED_FIELD,
 } from '#engine/room/sticky.ts';
 import { httpSuite } from '#tests/http-app.ts';
+import { theApp } from '#engine/app.ts';
+import { stickyEventsForRoom } from '#engine/client/sticky.ts';
+import { openRoom } from '#engine/room/index.ts';
 
 type Json = Record<string, unknown>;
 type Reply = { status: number; body: Json };
@@ -119,12 +122,25 @@ async function sendStateSticky(
   return String(body.event_id);
 }
 
-async function syncV3(token: string, timelineLimit?: number): Promise<Json> {
+async function syncV3(
+  token: string,
+  timelineLimit?: number,
+  since?: string,
+  lazyLoadMembers = false,
+): Promise<Json> {
   const query = new URLSearchParams({ timeout: '0' });
-  if (timelineLimit !== undefined) {
+  if (since !== undefined) query.set('since', since);
+  if (timelineLimit !== undefined || lazyLoadMembers) {
     query.set(
       'filter',
-      JSON.stringify({ room: { timeline: { limit: timelineLimit } } }),
+      JSON.stringify({
+        room: {
+          ...(timelineLimit === undefined
+            ? {}
+            : { timeline: { limit: timelineLimit } }),
+          ...(lazyLoadMembers ? { state: { lazy_load_members: true } } : {}),
+        },
+      }),
     );
   }
   const reply = await call('/_matrix/client/v3/sync?' + query, token);
@@ -270,7 +286,7 @@ suite.test('discovery, validation, and sticky message/state serialization', asyn
   }
 });
 
-suite.test('sticky key replacement supersedes only the same sender, type, and key', async () => {
+suite.test('unexpired same-key sticky events are all preserved for client resolution', async () => {
   const f = await fixture('sticky-replacement', true);
   const oldId = await sendSticky(
     f.roomId,
@@ -285,7 +301,7 @@ suite.test('sticky key replacement supersedes only the same sender, type, and ke
     f.bob!,
     'replace-bob',
     { body: 'bob', [STICKY_KEY_CONTENT_FIELD]: 'shared' },
-    300_000,
+    240_000,
     'org.example.call',
   );
   const otherId = await sendSticky(
@@ -293,7 +309,7 @@ suite.test('sticky key replacement supersedes only the same sender, type, and ke
     f.alice,
     'replace-other',
     { body: 'other', [STICKY_KEY_CONTENT_FIELD]: 'other' },
-    300_000,
+    180_000,
     'org.example.call',
   );
   const newId = await sendSticky(
@@ -301,13 +317,19 @@ suite.test('sticky key replacement supersedes only the same sender, type, and ke
     f.alice,
     'replace-new',
     { body: 'new', [STICKY_KEY_CONTENT_FIELD]: 'shared' },
-    300_000,
+    120_000,
     'org.example.call',
   );
 
   const joined = joinedRoom(await syncV3(f.alice.access_token!, 0), f.roomId);
-  assertEquals(stickyIds(joined), [bobId, otherId, newId]);
-  assert(!stickyIds(joined).includes(oldId));
+  assertEquals(stickyIds(joined), [oldId, bobId, otherId, newId]);
+  const events = (joined[STICKY_EVENT_FIELD] as Json).events as Json[];
+  for (
+    const [index, duration] of [300_000, 240_000, 180_000, 120_000]
+      .entries()
+  ) {
+    assertStickyShape(events[index], duration);
+  }
 });
 
 suite.test('Sync v3 deduplicates sticky events after applying the timeline limit', async () => {
@@ -337,6 +359,82 @@ suite.test('Sync v3 deduplicates sticky events after applying the timeline limit
   );
   assert(timelineIds(complete).includes(stickyId));
   assertEquals(complete[STICKY_EVENT_FIELD], undefined);
+});
+
+suite.test('Sync v3 does not repeat an already-delivered sticky event', async () => {
+  const f = await fixture('sticky-sync-incremental');
+  const stickyId = await sendSticky(
+    f.roomId,
+    f.alice,
+    'incremental-sticky',
+    { msgtype: 'm.text', body: 'sticky' },
+  );
+  const first = await syncV3(f.alice.access_token!, 0);
+  assertEquals(stickyIds(joinedRoom(first, f.roomId)), [stickyId]);
+
+  await put(
+    roomPath(f.roomId) + '/send/m.room.message/incremental-regular',
+    f.alice,
+    { msgtype: 'm.text', body: 'force an incremental room update' },
+  );
+  const second = await syncV3(
+    f.alice.access_token!,
+    0,
+    String(first.next_batch),
+  );
+  assertEquals(stickyIds(joinedRoom(second, f.roomId)), []);
+});
+
+suite.test('Sync v3 sticky overflow resumes at the first undelivered event', async () => {
+  const f = await fixture('sticky-sync-overflow');
+  const ids: string[] = [];
+  for (let index = 0; index < 101; index++) {
+    ids.push(
+      await sendSticky(
+        f.roomId,
+        f.alice,
+        'overflow-sticky-' + index,
+        { msgtype: 'm.text', body: 'sticky ' + index },
+      ),
+    );
+  }
+
+  const first = await syncV3(f.alice.access_token!, 0);
+  assertEquals(stickyIds(joinedRoom(first, f.roomId)), ids.slice(0, 100));
+  const second = await syncV3(
+    f.alice.access_token!,
+    0,
+    String(first.next_batch),
+  );
+  assertEquals(stickyIds(joinedRoom(second, f.roomId)), [ids[100]]);
+});
+
+suite.test('Sync v3 lazy member state includes senders of sticky events outside the timeline', async () => {
+  const f = await fixture('sticky-lazy-members', true);
+  const stickyId = await sendSticky(
+    f.roomId,
+    f.bob!,
+    'lazy-sticky',
+    { msgtype: 'm.text', body: 'sticky from Bob' },
+  );
+  const regularId = await put(
+    roomPath(f.roomId) + '/send/m.room.message/lazy-regular',
+    f.alice,
+    { msgtype: 'm.text', body: 'latest timeline event' },
+  );
+
+  const joined = joinedRoom(
+    await syncV3(f.alice.access_token!, 1, undefined, true),
+    f.roomId,
+  );
+  assertEquals(timelineIds(joined), [String(regularId.event_id)]);
+  assertEquals(stickyIds(joined), [stickyId]);
+  const state = (joined.state as Json).events as Json[];
+  assert(
+    state.some((event) =>
+      event.type === 'm.room.member' && event.state_key === f.bob!.user_id
+    ),
+  );
 });
 
 suite.test('Sliding Sync sticky extension paginates and deduplicates room timelines', async () => {
@@ -398,6 +496,22 @@ suite.test('Sliding Sync sticky extension paginates and deduplicates room timeli
     Number(advanced.slice('sticky_'.length)) >
       Number(nextBatch.slice('sticky_'.length)),
   );
+});
+
+suite.test('Sliding Sync ignores a stale connection batch when selecting room sticky sequences', async () => {
+  const f = await fixture('sticky-stale-batch');
+  const stickyId = await sendSticky(
+    f.roomId,
+    f.alice,
+    'stale-batch-sticky',
+    { msgtype: 'm.text', body: 'still active' },
+  );
+  const stale = await slidingSync(
+    f.alice.access_token!,
+    slidingRequest(0, 'sticky_99'),
+  );
+  expectStatus(stale, 200);
+  assertEquals(slidingStickyIds(stale, f.roomId), [stickyId]);
 });
 
 suite.test('Sliding Sync delivers a same-key replacement for the sole sticky event', async () => {
@@ -504,6 +618,19 @@ suite.test('redacting a sticky event removes it from sticky sync delivery', asyn
     f.alice,
     { reason: 'done' },
   );
+  const redacted = expectStatus(
+    await call(
+      roomPath(f.roomId) + '/event/' + encodeURIComponent(stickyId),
+      f.alice.access_token!,
+    ),
+    200,
+  );
+  assertEquals(redacted[STICKY_EVENT_FIELD], undefined);
+  assertEquals(
+    (redacted.unsigned as Json)[STICKY_TTL_UNSIGNED_FIELD],
+    undefined,
+  );
+  assert((redacted.unsigned as Json).redacted_because !== undefined);
   const after = joinedRoom(await syncV3(f.alice.access_token!, 1), f.roomId);
   assertEquals(after[STICKY_EVENT_FIELD], undefined);
 
@@ -520,6 +647,37 @@ suite.test('redacting a sticky event removes it from sticky sync delivery', asyn
   );
   expectStatus(next, 200);
   assertEquals(slidingStickyIds(next, f.roomId), [nextId]);
+});
+
+suite.test('sticky delivery excludes events that expire between selection and rendering', async () => {
+  const f = await fixture('sticky-render-expiry');
+  const clock = Date.now;
+  let now = clock();
+  Date.now = () => now;
+  try {
+    await sendSticky(
+      f.roomId,
+      f.alice,
+      'render-expiring-sticky',
+      { msgtype: 'm.text', body: 'expires during delivery' },
+      1_000,
+    );
+    now += 1_001;
+    const room = await openRoom(theApp().store, f.roomId);
+    const result = await stickyEventsForRoom(room, {
+      userId: f.alice.user_id,
+      deviceId: null,
+      tenant: theApp().tenant,
+    }, {
+      now: now - 501,
+      timeline: [],
+    });
+    assertEquals(result.events, []);
+    assertEquals(result.consumed, 1);
+    assert(result.nextSeq > 0);
+  } finally {
+    Date.now = clock;
+  }
 });
 
 suite.test('expired sticky events are excluded and no longer carry a TTL', async () => {
