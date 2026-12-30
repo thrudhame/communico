@@ -320,7 +320,7 @@ export class ManagedTls {
           if (!installed || ackedChain > installed || !ackedReceipt) {
             throw tlsError('storage');
           }
-          if (ackedChain !== installed) {
+          if (ackedChain !== installed && row.acme_thumbprint !== null) {
             const ackedKeyRow = await keyFor(
               db,
               scope,
@@ -606,7 +606,7 @@ export class ManagedTls {
     });
   }
 
-  async #sharedMaxIssue(conn: Conn, scope: Scope): Promise<number> {
+  async #sharedMaxIssue(conn: Query, scope: Scope): Promise<number> {
     const [row] = await conn.query(
       'SELECT MAX(issue) AS maximum FROM facade_tls_issues WHERE server=? AND environment=?',
       [scope[0], scope[4]],
@@ -1039,7 +1039,23 @@ export class ManagedTls {
     const request: ExchangeRequest = await this.#serial(async () => {
       try {
         const { held, key } = await this.#homeKey(grant, scope, false, signal);
-        const chain = await this.#sharedChain(scope, key);
+        const shared = await this.#sharedChain(scope, key);
+        let chain = shared;
+        if (shared) {
+          const existing = await issueFor(this.options.db, scope, shared.issue);
+          if (
+            (existing && !sameTls(existing, chainReceipt(shared))) ||
+            (held.installed !== undefined && shared.issue < held.installed)
+          ) {
+            const sharedMax = await this.#sharedMaxIssue(
+              this.options.db,
+              scope,
+            );
+            const nextIssue = Math.max(held.installed ?? 0, sharedMax) + 1;
+            if (!Number.isSafeInteger(nextIssue)) throw tlsError('storage');
+            chain = { ...shared, issue: nextIssue };
+          }
+        }
         const offer = held.keyAcked === key.generation
           ? undefined
           : await this.#files.key(key);
