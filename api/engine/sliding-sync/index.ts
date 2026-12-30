@@ -31,6 +31,7 @@ import type { Store } from '#engine/store/index.ts';
 import type { TenantRead } from '#engine/tenant/index.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import type { PositionLease } from '#engine/tenant/sliding-sync.ts';
+import type { PortableTokenPayload } from '#engine/tenant/portable-tokens.ts';
 import type { SlidingRoomRead } from './read.ts';
 import { selectLists } from './lists.ts';
 import { roomPayloads, type SentRoom } from './rooms.ts';
@@ -69,6 +70,7 @@ export type SlidingInput = {
   deviceId: string | null;
   generation?: number;
   session?: string;
+  portableToken?: PortableTokenPayload;
   request: SlidingRequest;
   signal?: AbortSignal;
 };
@@ -135,6 +137,7 @@ export async function slidingSync(
         input.session,
         signal,
         portable,
+        input.portableToken,
       );
     }
     throw error;
@@ -490,6 +493,7 @@ export async function slidingSync(
           domain,
           device,
           session: input.session,
+          portableToken: input.portableToken,
           lease,
           ...captured,
           toDevice: liveInbox,

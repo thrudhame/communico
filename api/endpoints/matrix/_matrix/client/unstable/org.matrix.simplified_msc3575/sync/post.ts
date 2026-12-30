@@ -4,6 +4,7 @@ import { slidingSyncRequest } from '#engine/sliding-sync/request.ts';
 import { parseJson } from '#engine/operation-body.ts';
 import { sessionIngress } from '#engine/client/session-ingress.ts';
 import { hashToken } from '#engine/tenant/auth.ts';
+import type { PortableTokenPayload } from '#engine/tenant/portable-tokens.ts';
 
 export default async function (
   request: import('@pathfinder/pathfinder').PathfinderRequest,
@@ -18,6 +19,9 @@ export default async function (
     userId: context.state.user as string,
     deviceId: (context.state.device as string | undefined) ?? null,
     generation: context.state.deviceGeneration,
+    portableToken: context.state.portableToken as
+      | PortableTokenPayload
+      | undefined,
     request: slidingSyncRequest(
       await parseJson(request),
       request.query,

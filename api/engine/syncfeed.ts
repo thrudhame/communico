@@ -31,6 +31,7 @@ import {
 } from '#engine/client/tokens.ts';
 import { classicStreamDomain } from '#engine/client/positions.ts';
 import { localRestoreSealed } from '#engine/facade/restore-log.ts';
+import { savedPeerRoster } from '#engine/facade/control.ts';
 import { config } from '#engine/config.ts';
 import {
   prejoinDisplay,
@@ -66,6 +67,7 @@ import {
 } from '#engine/server/notifications.ts';
 import type { Row } from '#engine/store/ffi.ts';
 import { localpartOf } from '#engine/tenant/auth.ts';
+import type { PortableTokenPayload } from '#engine/tenant/portable-tokens.ts';
 import {
   accountDataMax,
   captureAccountData,
@@ -90,6 +92,7 @@ export interface SyncInputs {
   deviceId: string | null;
   deviceGeneration?: number;
   session?: string;
+  portableToken?: PortableTokenPayload;
   signal?: AbortSignal;
   since: StreamToken | null;
   timeoutMs: number;
@@ -391,8 +394,11 @@ export async function syncFor(
   const { domain, foreign } = await classicStreamDomain(
     app.server,
     i.since,
-    app.replica && function sealedReplica() {
-      return localRestoreSealed(app.server);
+    async function restoreOrMultiFacadeGap() {
+      if (app.replica && await localRestoreSealed(app.server)) return true;
+      const roster = await savedPeerRoster(app.server);
+      return (roster?.peers.length ?? 0) >= 2 ||
+        config().facade.nodes.length >= 2;
     },
   ).catch(
     async function acknowledgeBeforeRoomReset(error) {
@@ -403,11 +409,22 @@ export async function syncFor(
           i.session,
           i.signal,
           classicInboxReceipt(i.since),
+          i.portableToken,
         );
       }
       throw error;
     },
   );
+  if (foreign) {
+    await acknowledgeOnRoomReset(
+      app,
+      device,
+      i.session,
+      i.signal,
+      classicInboxReceipt(i.since),
+      i.portableToken,
+    );
+  }
   const completion = await clientCompletion(
     app,
     device,
@@ -417,6 +434,7 @@ export async function syncFor(
     localpart,
     device,
     session: i.session,
+    portableToken: i.portableToken,
   }, completion.retireIn);
 }
 

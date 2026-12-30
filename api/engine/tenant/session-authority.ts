@@ -5,6 +5,7 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import type { Conn } from '#engine/store/db.ts';
 import type { Row } from '#engine/store/ffi.ts';
 import type { SessionAttempt } from './ingress.ts';
+import type { PortableTokenPayload } from './portable-tokens.ts';
 import { nextCounter } from '#engine/tenant/accountdata.ts';
 import { deleteDevice } from '#engine/tenant/devices.ts';
 import { appendImportedKeyNotice } from '#engine/tenant/changes.ts';
@@ -463,19 +464,23 @@ export async function recordDeviceDeletion(
 export async function recordRevocation(
   conn: Conn,
   hash: string,
+  portableLocalpart?: string,
 ): Promise<void> {
   const [session] = await conn.query(
     'SELECT localpart FROM session_authority WHERE hash=?',
     [hash],
   );
-  if (!session) return;
+  const localpart = session?.localpart === undefined
+    ? portableLocalpart
+    : String(session.localpart);
+  if (localpart === undefined) return;
   if (
     !(await conn.query(
       "SELECT id FROM authority_facts WHERE kind='revoke' AND localpart=? AND json_extract(payload,'$.target')=?",
-      [session.localpart, hash],
+      [localpart, hash],
     )).length
   ) {
-    await append(conn, String(session.localpart), {
+    await append(conn, localpart, {
       kind: 'revoke',
       target: hash,
     });
@@ -654,6 +659,105 @@ function validateRetainedSession(
   return session;
 }
 
+export type PortableSessionBinding = {
+  generation: number | null;
+  deviceIncarnation: string | null;
+  accessHash: string | null;
+};
+
+/** Validate a cryptographically verified token against the authority present in
+ * this exact attempt. A missing session row is sufficient for access recovery,
+ * never for refresh: rotation needs the replicated access-hash binding. */
+export async function portableSessionAuthority(
+  conn: Conn,
+  hash: string,
+  claims: PortableTokenPayload,
+): Promise<PortableSessionBinding | null> {
+  const refresh = claims.kind === 'refresh';
+  const [session] = await conn.query(
+    'SELECT * FROM session_authority WHERE hash=?',
+    [hash],
+  );
+  if (refresh && !session) return null;
+  if (
+    session &&
+    (session.refresh !== (refresh ? 1 : 0) ||
+      session.node !== claims.node ||
+      session.localpart !== claims.localpart ||
+      session.device_id !== claims.deviceId)
+  ) invalid();
+  // A foreign refresh candidate with a successor is spent. The issuer's local
+  // refresh_tokens retry window keeps its existing, deliberately wider rules.
+  if (refresh && session.next_hash !== null) invalid();
+  const facts = (await conn.query(
+    'SELECT payload FROM authority_facts WHERE localpart=?',
+    [claims.localpart],
+  )).map((row) => JSON.parse(String(row.payload)) as AuthorityFact);
+  const [account] = await conn.query(
+    'SELECT deactivated FROM users WHERE localpart=?',
+    [claims.localpart],
+  );
+  if (!account) return null;
+  if (!session && facts.some((fact) => fact.kind === 'barrier')) {
+    // Without the session's observed barrier set there is no safe ordering
+    // proof. Fail closed until that session authority replicates.
+    invalid();
+  }
+  const current = claims.deviceId === null ? null : registryDeviceFromFacts(
+    facts,
+    claims.deviceId,
+  );
+  // A same-ID creation by another issuer is a different device incarnation.
+  // The portable payload has no incarnation field, so only the issuer's own
+  // replicated creation can stand in for a not-yet-replicated session row.
+  if (!session && claims.deviceId !== null && current?.node !== claims.node) {
+    invalid();
+  }
+  const retained = session ?? {
+    hash,
+    node: claims.node,
+    incarnation: '',
+    localpart: claims.localpart,
+    device_id: claims.deviceId,
+    device_incarnation: current?.id ?? null,
+    barriers: '[]',
+    refresh: refresh ? 1 : 0,
+    access_hash: null,
+    next_hash: null,
+    revision: 1,
+  };
+  validateRetainedSession(retained, facts, account.deactivated === 1);
+  const deviceIncarnation = claims.deviceId === null
+    ? null
+    : String(retained.device_incarnation ?? current?.id ?? '');
+  if (claims.deviceId !== null && !deviceIncarnation) return null;
+  if (refresh && retained.access_hash === null) return null;
+  if (claims.deviceId === null) {
+    return {
+      generation: null,
+      deviceIncarnation: null,
+      accessHash: retained.access_hash === null
+        ? null
+        : String(retained.access_hash),
+    };
+  }
+  const [mapping] = await conn.query(
+    `SELECT a.generation FROM authority_devices a
+     JOIN devices d ON d.localpart=a.localpart AND d.device_id=a.device_id
+       AND d.generation=a.generation
+     WHERE a.localpart=? AND a.device_id=? AND a.incarnation=?`,
+    [claims.localpart, claims.deviceId, deviceIncarnation],
+  );
+  if (!mapping) return null;
+  return {
+    generation: Number(mapping.generation),
+    deviceIncarnation,
+    accessHash: retained.access_hash === null
+      ? null
+      : String(retained.access_hash),
+  };
+}
+
 /** Attempt-local batch input, not a second admission policy or a persistent cache. */
 export async function captureRetainedSessionAuthorities(
   conn: Conn,
@@ -789,6 +893,21 @@ export async function requireSessionAuthority(
   await requireRestoredRoamingAccess(conn, hash, refresh);
   const session = await retainedSessionAuthority(conn, hash, refresh);
   if (session && !refresh && await roamingAccessByHash(conn, hash)) return;
+  if (
+    session && refresh &&
+    (session.node !== identity.node ||
+      session.incarnation !== identity.incarnation) &&
+    (await tenantAuthorityPeers(conn)).length >= 2
+  ) {
+    if (session.next_hash !== null) invalid();
+    const sources = await tenantAuthoritySources(conn);
+    if (
+      sources.some((source) =>
+        source.node === session.node &&
+        source.incarnation === session.incarnation
+      )
+    ) return;
+  }
   // Unknown digests retain the normal lookup's null/401.
   assertSessionAuthorityOwner(identity, session);
   if (session && !refresh) await requireIssuedRoamingExpiry(conn, hash);

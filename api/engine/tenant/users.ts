@@ -13,6 +13,7 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import {
   finishAccessPublication,
   hashToken,
+  mintSessionToken,
   REFRESH_LIFETIME_MS,
   revokeDeviceTokens,
 } from '#engine/tenant/auth.ts';
@@ -337,23 +338,31 @@ export async function registerUser(
   const deviceId = params.deviceId && params.deviceId.length > 0
     ? params.deviceId
     : crypto.randomUUID().replaceAll('-', '').slice(0, 10);
-  // null = inhibit_login (no token); a non-empty string is taken verbatim
-  // (dev seeds); otherwise mint a random one.
-  let accessToken: string | undefined;
-  if (params.accessToken !== null) {
-    accessToken =
-      typeof params.accessToken === 'string' && params.accessToken.length > 0
-        ? params.accessToken
-        : crypto.randomUUID();
-  }
-  const accessHash = accessToken === undefined
-    ? null
-    : await hashToken(accessToken);
+  // Explicit test/registration credentials stay verbatim. Newly minted tokens
+  // use the active multi-facade issuer when one exists.
+  const suppliedAccessToken =
+    typeof params.accessToken === 'string' && params.accessToken.length > 0
+      ? params.accessToken
+      : undefined;
+  const issuer = params.accessToken === null
+    ? undefined
+    : await tenant.portableTokens?.issuer();
   return await tenant.tx(async (tx) => {
     let localpart = requestedLocalpart;
     if (generated) {
       while (await tx.users.exists(localpart)) localpart = allocate();
     }
+    const accessToken = suppliedAccessToken ??
+      (params.accessToken === null ? undefined : await mintSessionToken(
+        issuer,
+        'access',
+        localpart,
+        deviceId,
+        null,
+      ));
+    const accessHash = accessToken === undefined
+      ? null
+      : await hashToken(accessToken);
     const displayName =
       typeof params.displayName === 'string' && params.displayName.length > 0
         ? params.displayName
@@ -415,15 +424,32 @@ async function issueDeviceSession(
   params: DeviceSessionParams,
   authenticate: (tx: TenantTx) => Promise<string>,
 ): Promise<DeviceSession> {
-  const accessToken = crypto.randomUUID();
-  const accessHash = await hashToken(accessToken);
-  const refreshToken = params.refresh ? crypto.randomUUID() : undefined;
-  const refreshHash = refreshToken === undefined
-    ? null
-    : await hashToken(refreshToken);
   const now = params.now ?? Date.now();
-  const { response, publication } = await tenant.tx(async (tx) => {
+  const issuer = await tenant.portableTokens?.issuer();
+  const { response, publication, accessHash } = await tenant.tx(async (tx) => {
     const localpart = await authenticate(tx);
+    const accessToken = await mintSessionToken(
+      issuer,
+      'access',
+      localpart,
+      params.deviceId,
+      params.refresh ? now + REFRESH_LIFETIME_MS : null,
+      now,
+    );
+    const accessHash = await hashToken(accessToken);
+    const refreshToken = params.refresh
+      ? await mintSessionToken(
+        issuer,
+        'refresh',
+        localpart,
+        params.deviceId,
+        null,
+        now,
+      )
+      : undefined;
+    const refreshHash = refreshToken === undefined
+      ? null
+      : await hashToken(refreshToken);
     const reusedIncarnation = await tx.roaming.reuseDevice(
       localpart,
       params.deviceId,
@@ -455,6 +481,7 @@ async function issueDeviceSession(
     }
     return {
       publication: await tx.roaming.stage(localpart),
+      accessHash,
       response: {
         localpart,
         accessToken,

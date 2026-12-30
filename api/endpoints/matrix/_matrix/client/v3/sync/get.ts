@@ -5,6 +5,7 @@ import { localpartOf } from '#engine/ids.ts';
 import { resolveFilterDocument } from '#engine/tenant/filters.ts';
 import { syncFor } from '#engine/syncfeed.ts';
 import { hashToken } from '#engine/tenant/auth.ts';
+import type { PortableTokenPayload } from '#engine/tenant/portable-tokens.ts';
 
 export default async function (
   request: import('@pathfinder/pathfinder').PathfinderRequest,
@@ -28,6 +29,9 @@ export default async function (
     userId,
     deviceId,
     deviceGeneration: context.state.deviceGeneration,
+    portableToken: context.state.portableToken as
+      | PortableTokenPayload
+      | undefined,
     signal: request._raw.signal,
     ...decoded,
     filter,
