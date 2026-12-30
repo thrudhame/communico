@@ -98,6 +98,16 @@ for (const migrated of [false, true]) {
         ] as const
       ) {
         if (kind === 'server') {
+          assertEquals(
+            await db.query("SELECT v FROM meta WHERE k='schema_version'"),
+            [{ v: '88' }],
+          );
+          assertEquals(
+            (await db.query(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('facade_peer_roster','facade_ingress_peers') ORDER BY name",
+            )).map((row) => row.name),
+            ['facade_ingress_peers', 'facade_peer_roster'],
+          );
           await db.tx(async (conn) => {
             await conn.execute(
               `INSERT INTO admin_sessions

@@ -359,3 +359,58 @@ Deno.test('inbound membership receipt migration appends to v49 without invented 
     await Deno.remove(root, { recursive: true });
   }
 });
+
+Deno.test('peer roster and ingress observations append at v88 with fresh-schema equivalence', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'multi-facade-schema-' });
+  const settings = (name: string) => ({
+    dir: root + '/' + name,
+    library: './.native/libturso_ffi.so',
+    checkpointlogbytes: 65536,
+    maxopenfiles: 8,
+    idleseconds: 300,
+  });
+  let old = await openStore(settings('old'), {
+    schemas: { server: historicalServerSchema(87) },
+  });
+  const fresh = await openStore(settings('fresh'), {
+    schemas: { server: serverSchema },
+  });
+  try {
+    const added = ['facade_peer_roster', 'facade_ingress_peers'];
+    for (const table of added) {
+      assertEquals(
+        await (await old.server()).query(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+          [table],
+        ),
+        [],
+      );
+    }
+    await old.close();
+    old = await openStore(settings('old'), {
+      schemas: { server: serverSchema },
+    });
+    const sql =
+      "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE '__turso%' ORDER BY type,name";
+    assertEquals(
+      await (await old.server()).query(sql),
+      await (await fresh.server()).query(sql),
+    );
+    assertEquals(
+      await (await old.server()).query(
+        "SELECT v FROM meta WHERE k='schema_version'",
+      ),
+      [{ v: '88' }],
+    );
+    for (const table of added) {
+      assertEquals(
+        await (await old.server()).query(`SELECT * FROM ${table}`),
+        [],
+      );
+    }
+  } finally {
+    await old.close();
+    await fresh.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});

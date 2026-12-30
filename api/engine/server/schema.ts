@@ -73,6 +73,8 @@ import {
   FACADE_RECORD_PAYLOADS_SQL,
   FACADE_SCOPES_SQL,
   FACADE_TLS_SQL,
+  INGRESS_PEERS_SQL,
+  PEER_ROSTER_SQL,
   RUNTIME_IDENTITY_SQL,
 } from './facade-schema.ts';
 
@@ -657,7 +659,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 87,
+  version: 88,
   apply: async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -725,6 +727,8 @@ export const serverSchema: SchemaProvider = {
     await db.exec(PUBLICATION_CAPTURE_SQL);
     await db.exec(FACADE_INGRESS_PHASE_SQL);
     await db.exec(FACADE_INGRESS_POLICY_SQL);
+    await db.exec(PEER_ROSTER_SQL);
+    await db.exec(INGRESS_PEERS_SQL);
     await db.exec(LOCAL_PARTICIPATION_SQL);
     await db.exec(
       'ALTER TABLE federation_join_attempts ADD COLUMN join_json TEXT',
@@ -881,5 +885,9 @@ INSERT INTO device_publication_predecessors SELECT DISTINCT p.subject,p.destinat
     84: (conn) => conn.exec(RETIRED_SESSION_DIGESTS_SQL),
     85: (conn) => conn.exec(ADMIN_SESSIONS_SQL),
     86: (conn) => conn.exec(ADMIN_WARNING_DISMISSALS_SQL),
+    87: async (conn) => {
+      await conn.exec(PEER_ROSTER_SQL);
+      await conn.exec(INGRESS_PEERS_SQL);
+    },
   },
 };

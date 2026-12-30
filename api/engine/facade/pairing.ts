@@ -34,8 +34,10 @@ import {
   LINK_SUPPORTED,
   LINK_VERSION,
   LinkError,
+  MAX_FACADE_NODES,
   negotiate,
   object,
+  type PeerRoster,
   RESTORE_SEAL_CAPABILITY,
   text,
   type Version,
@@ -497,6 +499,16 @@ export class Pairings {
         refused('node awaits signed retirement', 409);
       }
       if (existing) refused('node already has a pairing', 409);
+      const [count] = await conn.query(
+        "SELECT COUNT(DISTINCT node) AS nodes FROM facade_pairings WHERE side='home' AND state<>'revoked'",
+      );
+      if (Number(count?.nodes ?? 0) >= MAX_FACADE_NODES) {
+        throw new LinkError(
+          'LINK_LIMIT_EXCEEDED',
+          `at most ${MAX_FACADE_NODES} active facades are supported`,
+          400,
+        );
+      }
       await conn.execute(
         "INSERT INTO facade_pairings(id,side,node,state,context_json) VALUES(?,'home',?,'pending',?)",
         [context.id, context.node, canonicalJson(context)],
@@ -914,6 +926,60 @@ export class Pairings {
     return this.revokeGrant(id, integer(now));
   }
 
+  async revokeMany(
+    ids: readonly string[],
+    now = Date.now(),
+  ): Promise<Revocation[]> {
+    if (this.node) refused('facade cannot revoke home authority');
+    const selected = [...new Set(ids.map((id) => text(id)))];
+    const cutoff = integer(now);
+    if (!selected.length) return [];
+    const reserved = await changeSigningAuthority(
+      this.db,
+      async (conn) => {
+        const currents: Entry[] = [];
+        for (const id of selected) {
+          const current = await entry(conn, id);
+          if (current.side !== 'home') refused('wrong enrollment role');
+          currents.push(current);
+        }
+        const pendingRestore = new Set<string>();
+        for (const current of currents) {
+          if (current.state !== 'revoked') {
+            fenceTlsTransfers(this.db, current.id);
+          } else if (
+            current.restoreRetirementPending &&
+            !await hasActiveRestoreReplacement(conn, current.id)
+          ) pendingRestore.add(current.id);
+        }
+        const changed = currents.some((current) =>
+          current.state !== 'revoked' || pendingRestore.has(current.id)
+        );
+        const revision = changed ? await nextRevision(conn) : null;
+        const result: Entry[] = [];
+        for (const current of currents) {
+          if (current.state === 'revoked') {
+            if (pendingRestore.has(current.id)) {
+              await retirePendingRestoreKey(conn, current, cutoff, false);
+            }
+            result.push(current);
+            continue;
+          }
+          await conn.execute(
+            "UPDATE facade_pairings SET state='revoked',revision=?,retired_ms=?,retirement_kind='ordinary',restore_retirement_pending=0 WHERE id=?",
+            [revision, cutoff, current.id],
+          );
+          await closeAbandonedReplacement(conn, current, cutoff, false);
+          result.push({ ...current, revision: revision! });
+        }
+        return result;
+      },
+    );
+    return await Promise.all(
+      reserved.map((current) => this.publishRevocation(current)),
+    );
+  }
+
   revokeForRestore(id: string): Promise<Revocation> {
     return this.revokeGrant(id, null);
   }
@@ -1191,9 +1257,10 @@ async function retirePendingRestoreKey(
   conn: Conn,
   prior: Entry,
   cutoff: number,
+  allocateRevision = true,
 ) {
   if (!prior.restoreRetirementPending) return;
-  await nextRevision(conn);
+  if (allocateRevision) await nextRevision(conn);
   await conn.execute(
     "UPDATE facade_pairings SET retired_ms=?,retirement_kind='ordinary',restore_retirement_pending=0 WHERE id=?",
     [cutoff, prior.id],
@@ -1204,6 +1271,7 @@ async function closeAbandonedReplacement(
   conn: Conn,
   replacement: Entry,
   cutoff: number,
+  allocateRevision = true,
 ) {
   // A confirmed seal is still proof for inherited replay after revocation.
   if (!requiresRestoreSeal(replacement.context) || replacement.receipt) return;
@@ -1216,6 +1284,7 @@ async function closeAbandonedReplacement(
     conn,
     await entry(conn, String(binding.retired)),
     cutoff,
+    allocateRevision,
   );
   await conn.execute(
     'DELETE FROM facade_restore_inherited_bindings WHERE replacement=?',
@@ -1343,6 +1412,81 @@ export async function homePublicKeys(
       keys: [...keys.values()],
     };
   });
+}
+
+/** Active facade reachability and signing identity at one authority cut. */
+export async function homePeerRoster(
+  db: Database,
+  home: string | { server: string; keyId: string },
+  transaction?: Conn,
+): Promise<PeerRoster> {
+  const server = typeof home === 'string' ? home : home.server;
+  let homeKeyId = typeof home === 'string' ? '' : home.keyId;
+  const read = async (conn: Conn): Promise<PeerRoster> => {
+    const [control] = await conn.query(
+      'SELECT revision FROM facade_control WHERE singleton=1',
+    );
+    const rows = await conn.query(
+      "SELECT * FROM facade_pairings WHERE side='home' AND state='paired' ORDER BY node ASC,id ASC",
+    );
+    const peers: PeerRoster['peers'] = [];
+    for (const row of rows) {
+      const current = entryFromRow(row);
+      const context = contextOf(current.context, LINK_SUPPORTED);
+      if (context.server !== server) continue;
+      if (!current.transcript || !current.grant || !current.receipt) {
+        throw new LinkError(
+          'LINK_IDENTITY_MISMATCH',
+          'paired facade authority is incomplete',
+          403,
+        );
+      }
+      const transcript = transcriptOf(current.transcript, LINK_SUPPORTED);
+      if (
+        context.id !== current.id || context.node !== current.node ||
+        transcript.body.context.id !== current.id ||
+        transcript.body.context.node !== current.node
+      ) {
+        throw new LinkError(
+          'LINK_IDENTITY_MISMATCH',
+          'paired facade identity differs',
+          403,
+        );
+      }
+      if (homeKeyId && context.home.keyId !== homeKeyId) {
+        throw new LinkError(
+          'LINK_IDENTITY_MISMATCH',
+          'paired home signing keys differ',
+          403,
+        );
+      }
+      homeKeyId = context.home.keyId;
+      peers.push({
+        node: current.node,
+        pairing: current.id,
+        incarnation: transcript.body.incarnation,
+        url: context.url,
+        pin: context.facadePin,
+        signingKeyId: transcript.body.key.keyId,
+        signingPublicKey: transcript.body.key.publicKey,
+      });
+    }
+    if (!homeKeyId) {
+      throw new LinkError(
+        'LINK_UNPAIRED',
+        'peer roster requires a home signing key',
+        503,
+      );
+    }
+    return {
+      version: 1,
+      server,
+      revision: integer(Number(control.revision)),
+      homeKeyId,
+      peers,
+    };
+  };
+  return transaction ? await read(transaction) : await db.tx(read);
 }
 
 export const RESTORE_KEY_RETIREMENT_SQL = `

@@ -84,6 +84,29 @@ ALTER TABLE facade_ingress ADD COLUMN policies_indexed INTEGER NOT NULL DEFAULT 
 CREATE TABLE facade_ingress_edu_policy(origin TEXT NOT NULL,message_id TEXT NOT NULL,payload_hash TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('f1','f2')),PRIMARY KEY(origin,message_id));
 `;
 
+export const PEER_ROSTER_SQL = `
+CREATE TABLE facade_peer_roster(
+  singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton=1),
+  revision INTEGER NOT NULL,
+  roster_json TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+`;
+
+export const INGRESS_PEERS_SQL = `
+CREATE TABLE facade_ingress_peers(
+  origin TEXT NOT NULL,
+  txn_id TEXT NOT NULL,
+  peer TEXT NOT NULL,
+  pairing TEXT NOT NULL,
+  incarnation TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  ingress_phase TEXT NOT NULL CHECK(ingress_phase IN ('f1','f2')),
+  PRIMARY KEY(origin, txn_id, peer, pairing)
+);
+`;
+
 // No private bytes or certificate payload in the database. The live pointers
 // resolve to digest-addressed files in the separately protected local store.
 export const FACADE_TLS_SQL = `

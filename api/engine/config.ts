@@ -21,6 +21,7 @@ import { profileOf } from './tls/wire.ts';
 import { lanHttpsProblems } from './tls/lan-policy.ts';
 import { CONFIG_ENUMS, isSecretConfigLeaf } from './config-meta.ts';
 import { resolveDefaultsPath } from './runtime-paths.ts';
+import { MAX_FACADE_NODES } from './facade/protocol.ts';
 
 export type { Config } from './config-schema.ts';
 export { envNameOf, leaves, SCHEMA } from './config-schema.ts';
@@ -434,6 +435,14 @@ export function configValueProblems(
   }
   const selected = built as Config;
   problems.push(...lanHttpsProblems(selected), ...adminHttpProblems(selected));
+  if (
+    Array.isArray(selected.facade?.nodes) &&
+    selected.facade.nodes.length > MAX_FACADE_NODES
+  ) {
+    problems.push(
+      `config: facade.nodes: at most ${MAX_FACADE_NODES} facades are supported`,
+    );
+  }
   const mode = selected.facade?.acme;
   if (mode === 'production' || mode === 'staging') {
     try {
