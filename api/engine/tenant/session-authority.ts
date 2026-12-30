@@ -875,6 +875,7 @@ export async function requireSessionAuthority(
   hash: string,
   refresh: boolean,
   retirement?: SessionRetirement,
+  portableToken?: PortableTokenPayload | null,
 ): Promise<void> {
   const identity = await tenantAuthority(conn);
   if (
@@ -893,6 +894,13 @@ export async function requireSessionAuthority(
   await requireRestoredRoamingAccess(conn, hash, refresh);
   const session = await retainedSessionAuthority(conn, hash, refresh);
   if (session && !refresh && await roamingAccessByHash(conn, hash)) return;
+  if (
+    session && !refresh && portableToken &&
+    session.node === portableToken.node &&
+    session.localpart === portableToken.localpart &&
+    session.device_id === portableToken.deviceId &&
+    (portableToken.expiresAt === null || Date.now() < portableToken.expiresAt)
+  ) return;
   if (
     session && refresh &&
     (session.node !== identity.node ||
@@ -1292,7 +1300,44 @@ export async function installSessionAuthority(
         if (
           old.access_hash !== session.accessHash ||
           old.next_hash !== session.nextHash
-        ) collision();
+        ) {
+          if (
+            session.refresh && old.next_hash !== null &&
+            session.nextHash !== null &&
+            (await tenantAuthorityPeers(conn)).length >= 2
+          ) {
+            // Concurrent foreign refresh rotations on two healthy facades both
+            // spend the same refresh token. Converge deterministically on the
+            // lexically smaller successor so replication never stalls with 409.
+            const keepOld = canonicalJson([old.next_hash, old.access_hash]) <=
+              canonicalJson([session.nextHash, session.accessHash]);
+            if (keepOld) continue;
+            await conn.execute(
+              'UPDATE session_authority SET access_hash=?,next_hash=?,revision=? WHERE hash=?',
+              [
+                session.accessHash,
+                session.nextHash,
+                session.revision,
+                session.hash,
+              ],
+            );
+            sessions.set(session.hash, {
+              hash: session.hash,
+              node: session.node,
+              incarnation: session.incarnation,
+              localpart,
+              device_id: session.deviceId,
+              device_incarnation: session.deviceIncarnation,
+              barriers: canonicalJson(session.barriers),
+              refresh: session.refresh ? 1 : 0,
+              access_hash: session.accessHash,
+              next_hash: session.nextHash,
+              revision: session.revision,
+            });
+            continue;
+          }
+          collision();
+        }
         continue;
       }
       if (

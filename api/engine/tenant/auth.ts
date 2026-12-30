@@ -473,7 +473,13 @@ export async function liveAccess(
   clock?: AuthClockAttempt,
   portableToken?: PortableTokenPayload | null,
 ) {
-  await tx.ingress.check({ kind: 'session', hash, refresh: false, clock });
+  await tx.ingress.check({
+    kind: 'session',
+    hash,
+    refresh: false,
+    clock,
+    portableToken,
+  });
   const stored = await tx.tokens.byHash(hash) ??
     await tx.tokens.roamingByHash(hash);
   // A present but stale local row must never be bypassed by signature fallback.

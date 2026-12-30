@@ -199,6 +199,7 @@ function bind(
         intent.hash,
         intent.refresh,
         ingress?.sessionRetirement,
+        intent.portableToken,
       );
     }
   };

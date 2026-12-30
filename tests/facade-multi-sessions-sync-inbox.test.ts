@@ -187,7 +187,7 @@ async function unknownToken(operation: Promise<unknown>) {
   }
 }
 
-Deno.test('portable tokens verify only their canonical claims and issuing peer key', async () => {
+Deno.test('portable tokens verify canonical claims, issuing peer key and unique issuance IDs', async () => {
   const home = await generateSigningKeypair() as CryptoKeyPair;
   const a = await generateSigningKeypair() as CryptoKeyPair;
   const b = await generateSigningKeypair() as CryptoKeyPair;
@@ -240,15 +240,25 @@ Deno.test('portable tokens verify only their canonical claims and issuing peer k
     home: { keyId: 'ed25519:home', publicKey: await publicKey(home) },
     now: 500,
   };
-  const token = await signPortableToken(signer(a, 'ed25519:a'), {
-    kind: 'access',
+  const claims = {
+    kind: 'access' as const,
     node: 'edge_a',
     localpart: 'alice',
     deviceId: 'PHONE',
     issuedAt: 100,
     expiresAt: 1000,
-  });
+  };
+  const token = await signPortableToken(signer(a, 'ed25519:a'), claims);
+  const sameMillisecond = await signPortableToken(
+    signer(a, 'ed25519:a'),
+    claims,
+  );
   assert(token.startsWith('cm1.'));
+  assert(token !== sameMillisecond);
+  assert(
+    parsePortableToken(token)?.jti !== parsePortableToken(sameMillisecond)?.jti,
+  );
+  assert(await hashToken(token) !== await hashToken(sameMillisecond));
   assertEquals((await verifyPortableToken(token, options))?.node, 'edge_a');
   assertEquals(parsePortableToken(token)?.localpart, 'alice');
   assertEquals(
@@ -411,8 +421,14 @@ async function cluster() {
 
 type Cluster = Awaited<ReturnType<typeof cluster>>;
 
-async function replicateA(c: Cluster, sessions: boolean) {
+async function replicateA(
+  c: Cluster,
+  sessions: boolean,
+  localpart = 'alice',
+  receiver?: Database,
+) {
   const [a, b] = c.edges;
+  const target = receiver ?? b.tenantDb;
   const identity = await a.tenantDb.tx((conn) => tenantAuthority(conn));
   assert(identity);
   const [control] = await b.tenantDb.tx((conn) =>
@@ -433,12 +449,12 @@ async function replicateA(c: Cluster, sessions: boolean) {
       }).body.grantRevision,
     ),
     ownerRevision: Number(control.revision),
-    localpart: 'alice',
+    localpart,
     source: a.name,
     incarnation: a.node.incarnation,
   };
   const authority = await a.tenantDb.tx((conn) =>
-    captureSessionAuthority(conn, 'alice')
+    captureSessionAuthority(conn, localpart)
   );
   const devices = await a.tenantDb.tx((conn) =>
     captureDeviceCreationOffers(conn, binding)
@@ -446,7 +462,7 @@ async function replicateA(c: Cluster, sessions: boolean) {
   const bindings = sessions
     ? await a.tenantDb.tx((conn) => captureSessionBindings(conn, binding))
     : [];
-  const applied = await b.tenantDb.tx((conn) =>
+  const applied = await target.tx((conn) =>
     applyRoamingAccess(conn, binding, {
       authority: {
         facts: sessions
@@ -460,14 +476,14 @@ async function replicateA(c: Cluster, sessions: boolean) {
     })
   );
   if (sessions) {
-    await b.tenantDb.tx((conn) =>
-      installSessionAuthority(conn, 'alice', authority)
+    await target.tx((conn) =>
+      installSessionAuthority(conn, localpart, authority)
     );
   }
   return applied;
 }
 
-Deno.test('Facade B peer-verifies Facade A access tokens and honors every local terminal fact', async () => {
+Deno.test('Facade B admits replicated portable session authority without a roaming access row', async () => {
   const c = await cluster();
   try {
     const [a, b] = c.edges;
@@ -477,21 +493,57 @@ Deno.test('Facade B peer-verifies Facade A access tokens and honors every local 
         installDeviceStreamFloor(conn, 'alice', 0)
       );
     }
+    const token = await issueToken(a.tenant, 'alice', 'PHONE');
+    await replicateA(c, false);
+    const authority = await a.tenantDb.tx((conn) =>
+      captureSessionAuthority(conn, 'alice')
+    );
+    await b.tenantDb.tx((conn) =>
+      installSessionAuthority(conn, 'alice', authority)
+    );
+    assertEquals(
+      await b.tenantDb.query(
+        'SELECT * FROM roaming_access_tokens WHERE digest=?',
+        [await hashToken(token)],
+      ),
+      [],
+    );
+    const info = await lookupToken(b.tenant, token);
+    assertEquals(info?.user_id, '@alice:logical.test');
+    assertEquals(info?.device_id, 'PHONE');
+    assertEquals(info?.portableToken?.node, 'edge_a');
+  } finally {
+    await c.close();
+  }
+});
+
+Deno.test('Facade B peer-verifies Facade A access tokens and honors every local terminal fact', async () => {
+  const c = await cluster();
+  try {
+    const [a, b] = c.edges;
+    for (const edge of [a, b]) {
+      for (const localpart of ['alice', 'bob']) {
+        await edge.tenant.tx((tx) => tx.users.insert(localpart, localpart));
+        await edge.tenantDb.tx((conn) =>
+          installDeviceStreamFloor(conn, localpart, 0)
+        );
+      }
+    }
     const revoked = await issueToken(a.tenant, 'alice', 'REVOKED');
     const deleted = await issueToken(a.tenant, 'alice', 'DELETED');
     const barriered = await issueToken(a.tenant, 'alice', 'BARRIERED');
-    const deactivated = await issueToken(a.tenant, 'alice', 'DEACTIVATED');
+    const deactivated = await issueToken(a.tenant, 'bob', 'DEACTIVATED');
     for (const token of [revoked, deleted, barriered, deactivated]) {
       assert(token.startsWith('cm1.'));
       assertEquals(parsePortableToken(token)?.node, 'edge_a');
     }
     await replicateA(c, false);
+    await replicateA(c, false, 'bob');
     for (
       const [token, deviceId] of [
         [revoked, 'REVOKED'],
         [deleted, 'DELETED'],
         [barriered, 'BARRIERED'],
-        [deactivated, 'DEACTIVATED'],
       ] as const
     ) {
       const info = await lookupToken(b.tenant, token);
@@ -507,7 +559,10 @@ Deno.test('Facade B peer-verifies Facade A access tokens and honors every local 
     await unknownToken(lookupToken(b.tenant, deleted));
     await b.tenantDb.tx((conn) => recordLogoutBarrier(conn, 'alice'));
     await unknownToken(lookupToken(b.tenant, barriered));
-    await b.tenant.tx((tx) => tx.users.deactivate('alice', SERVER));
+    const beforeDeactivation = await lookupToken(b.tenant, deactivated);
+    assertEquals(beforeDeactivation?.user_id, '@bob:logical.test');
+    assertEquals(beforeDeactivation?.device_id, 'DEACTIVATED');
+    await b.tenant.tx((tx) => tx.users.deactivate('bob', SERVER));
     await unknownToken(lookupToken(b.tenant, deactivated));
   } finally {
     await c.close();
@@ -552,6 +607,78 @@ Deno.test('Facade B rotates a replicated Facade A refresh token after Facade A d
       MatrixError,
       'session authority revoked',
     );
+  } finally {
+    await c.close();
+  }
+});
+
+Deno.test('Home and Facade B converge concurrent foreign refresh rotations in either import order', async () => {
+  const c = await cluster();
+  try {
+    const [a, b] = c.edges;
+    const homeDb = await c.home.tenant(SERVER);
+    for (
+      const [tenant, db] of [
+        [c.homeTenant, homeDb],
+        [a.tenant, a.tenantDb],
+        [b.tenant, b.tenantDb],
+      ] as const
+    ) {
+      await tenant.tx((tx) => tx.users.insert('alice', 'Alice'));
+      await db.tx(async (conn) => {
+        await installDeviceStreamFloor(conn, 'alice', 0);
+        for (const edge of [a, b]) {
+          await conn.execute(
+            'INSERT INTO tenant_authority_peers VALUES(?,?) ON CONFLICT DO NOTHING',
+            [edge.name, edge.node.incarnation],
+          );
+        }
+      });
+    }
+    const access = await issueToken(a.tenant, 'alice', 'PHONE');
+    const refresh = await issueRefreshToken(a.tenant, 'alice', 'PHONE', access);
+    const { facts } = await a.tenantDb.tx((conn) =>
+      captureSessionAuthority(conn, 'alice')
+    );
+    await replicateA(c, true, 'alice', homeDb);
+    await replicateA(c, true);
+
+    const [homeRotation, bRotation] = await Promise.all([
+      consumeRefreshToken(c.homeTenant, refresh),
+      consumeRefreshToken(b.tenant, refresh),
+    ]);
+    assert(homeRotation.refreshToken !== bRotation.refreshToken);
+    const refreshHash = await hashToken(refresh);
+    const rotationView = async (db: Database) => {
+      const view = await db.tx((conn) =>
+        captureSessionAuthority(conn, 'alice')
+      );
+      const session = view.sessions.find((row) => row.hash === refreshHash);
+      assert(session);
+      return { facts, sessions: [session] };
+    };
+    const homeView = await rotationView(homeDb);
+    const bView = await rotationView(b.tenantDb);
+    const homeSuccessor = homeView.sessions[0];
+    const bSuccessor = bView.sessions[0];
+    assert(homeSuccessor.nextHash && bSuccessor.nextHash);
+    assert(homeSuccessor.nextHash !== bSuccessor.nextHash);
+    assertEquals(homeSuccessor.revision, bSuccessor.revision);
+
+    await homeDb.tx((conn) => installSessionAuthority(conn, 'alice', bView));
+    await b.tenantDb.tx((conn) =>
+      installSessionAuthority(conn, 'alice', homeView)
+    );
+    const expected =
+      canonicalJson([homeSuccessor.nextHash, homeSuccessor.accessHash]) <=
+          canonicalJson([bSuccessor.nextHash, bSuccessor.accessHash])
+        ? homeSuccessor
+        : bSuccessor;
+    const converged = async (db: Database) =>
+      (await db.tx((conn) => captureSessionAuthority(conn, 'alice')))
+        .sessions.find((row) => row.hash === refreshHash);
+    assertEquals(await converged(homeDb), expected);
+    assertEquals(await converged(b.tenantDb), expected);
   } finally {
     await c.close();
   }

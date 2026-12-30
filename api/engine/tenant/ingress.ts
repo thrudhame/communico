@@ -2,6 +2,7 @@
 // their current connection, before any consuming read or session mutation.
 import type { Conn } from '#engine/store/db.ts';
 import type { AuthClockAttempt } from '#engine/tenant/auth-clock.ts';
+import type { PortableTokenPayload } from './portable-tokens.ts';
 import type { SessionRetirement } from './session-authority.ts';
 
 export type AuthIntent =
@@ -10,6 +11,7 @@ export type AuthIntent =
     hash: string;
     refresh: boolean;
     clock?: AuthClockAttempt;
+    portableToken?: PortableTokenPayload | null;
   }
   | { kind: 'password'; localpart: string }
   | { kind: 'account'; localpart: string }

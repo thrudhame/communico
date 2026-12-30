@@ -22,11 +22,14 @@ export type PortableTokenPayload = {
   deviceId: string | null;
   issuedAt: number;
   expiresAt: number | null;
+  jti: string;
 };
-export type PortableTokenClaims = Omit<
-  PortableTokenPayload,
-  'v' | 'server' | 'keyId'
->;
+export type PortableTokenClaims =
+  & Omit<
+    PortableTokenPayload,
+    'v' | 'server' | 'keyId' | 'jti'
+  >
+  & { jti?: string };
 export type PortableTokenIssuer = {
   readonly node: string;
   sign(claims: Omit<PortableTokenClaims, 'node'>): Promise<string>;
@@ -63,6 +66,7 @@ function payloadOf(value: unknown): PortableTokenPayload | null {
     'deviceId',
     'expiresAt',
     'issuedAt',
+    'jti',
     'keyId',
     'kind',
     'localpart',
@@ -73,7 +77,7 @@ function payloadOf(value: unknown): PortableTokenPayload | null {
   if (
     canonicalJson(Object.keys(value).sort()) !== canonicalJson(keys) ||
     value.v !== 1 || (value.kind !== 'access' && value.kind !== 'refresh') ||
-    !text(value.server) || !text(value.node) ||
+    !text(value.server) || !text(value.node) || !text(value.jti) ||
     !/^ed25519:[A-Za-z0-9_]+$/.test(String(value.keyId)) ||
     !text(value.localpart) ||
     !(value.deviceId === null || text(value.deviceId)) ||
@@ -119,11 +123,14 @@ export async function signPortableToken(
   signer: Pick<Signer, 'serverName' | 'keyId' | 'sign'>,
   claims: PortableTokenClaims,
 ): Promise<string> {
+  const jti = claims.jti ??
+    b64encode(crypto.getRandomValues(new Uint8Array(16)));
   const payload: PortableTokenPayload = {
     v: 1,
     server: signer.serverName,
     keyId: signer.keyId,
     ...claims,
+    jti,
   };
   if (!payloadOf(payload)) throw new TypeError('invalid portable token claims');
   const encoded = b64encode(new TextEncoder().encode(canonicalJson(payload)));
