@@ -30,6 +30,26 @@ export function isRoomReplicatedForNodes(
   );
 }
 
+/** With several facades, only peers with a ready outbound stream participate
+ * in this readiness cut. If none is ready yet, retain the original all-peer
+ * fallback so initial enrollment cannot make a disconnected fleet look ready. */
+export function isRoomReplicatedForAnyReadyNode(
+  { streams }: { streams: readonly ReplicaStream[] },
+  nodes: readonly string[],
+  roomId: string,
+): boolean {
+  const active = nodes.filter((peer) =>
+    streams.some((stream) =>
+      stream.peer === peer && stream.direction === 'out' && stream.ready
+    )
+  );
+  return isRoomReplicatedForNodes(
+    { streams },
+    active.length ? active : nodes,
+    roomId,
+  );
+}
+
 /** Give a newly created room time to reach the Facade before the peer can
  * ask it to make_join. A disconnected Facade doesn't block invite delivery. */
 export async function waitForRoomReplicaReady(
@@ -70,7 +90,10 @@ export async function waitForRoomReplicaReady(
         stream.source === 'home' &&
         paired.get(stream.peer) === stream.incarnation
       );
-      if (isRoomReplicatedForNodes({ streams }, nodes, roomId)) return true;
+      const replicated = nodes.length === 1
+        ? isRoomReplicatedForNodes({ streams }, nodes, roomId)
+        : isRoomReplicatedForAnyReadyNode({ streams }, nodes, roomId);
+      if (replicated) return true;
       await delay(pollMs, undefined, { signal: deadline });
     }
   } catch (error) {

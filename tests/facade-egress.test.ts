@@ -1785,7 +1785,7 @@ Deno.test('egress migration upgrades v34 without losing frozen bytes', async () 
   try {
     await (await f.db()).tx(async (tx) => {
       await tx.exec(
-        'DROP TABLE facade_egress; DROP TABLE facade_egress_routes',
+        'DROP TABLE IF EXISTS facade_ingress_peers; DROP TABLE IF EXISTS facade_peer_roster; DROP TABLE facade_egress; DROP TABLE facade_egress_routes',
       );
       await tx.execute("UPDATE meta SET v='34' WHERE k='schema_version'");
     }, { mode: 'deferred' });

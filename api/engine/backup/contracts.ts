@@ -301,6 +301,7 @@ export const tableContracts = {
       'facade_export_acks',
       'facade_control',
       'facade_pairings',
+      'facade_peer_roster',
       // Protected TLS files are operator-custodied separately from DB metadata.
       'facade_tls_state',
       'facade_tls_keys',
@@ -317,6 +318,7 @@ export const tableContracts = {
       'facade_ingress_children',
       'facade_ingress_collisions',
       'facade_ingress_edu_policy',
+      'facade_ingress_peers',
       'facade_egress',
       'facade_egress_routes',
       'facade_egress_custody_cuts',

@@ -1146,7 +1146,9 @@ Deno.test('to-device ingress: original signed mailbox completion waits for seman
                   return (...args: Parameters<Conn['execute']>) => {
                     if (
                       homeCut &&
-                      args[0].startsWith('INSERT INTO facade_ingress_children')
+                      args[0].startsWith(
+                        'INSERT OR IGNORE INTO facade_ingress_children',
+                      )
                     ) {
                       homeCut = false;
                       throw new Error('home child completion loss');

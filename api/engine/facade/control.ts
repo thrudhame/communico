@@ -30,6 +30,7 @@ import type { Tenant } from '#engine/tenant/index.ts';
 import { appendRecord, type Journal } from './journal.ts';
 import {
   archivedFacadeBinding,
+  homePeerRoster,
   homePublicKeys,
   type Pairings,
 } from './pairing.ts';
@@ -45,15 +46,44 @@ import {
   LinkError,
   type LinkRecord,
   object,
+  type PeerRoster,
+  peerRosterOf,
+  type SignedPeerRoster,
+  signedPeerRosterOf,
   type Stream,
   text,
 } from './protocol.ts';
 
-type Roster = {
+export type Roster = {
   server: string;
   revision: number;
   keys: { keyId: string; publicKey: string; retiredAt: number | null }[];
 };
+
+/** A staged roster may only append active keys. Any changed retirement makes
+ * the last complete document stale and ineligible for serving or verification. */
+export function isPureAdditiveStaging(
+  published: Roster,
+  target: Roster,
+): boolean {
+  if (
+    published.server !== target.server ||
+    published.revision >= target.revision
+  ) return false;
+  const targetKeys = new Map(target.keys.map((key) => [key.keyId, key]));
+  const publishedIds = new Set(published.keys.map((key) => key.keyId));
+  for (const key of published.keys) {
+    const current = targetKeys.get(key.keyId);
+    if (
+      !current || current.publicKey !== key.publicKey ||
+      current.retiredAt !== key.retiredAt
+    ) return false;
+  }
+  return target.keys.every((key) =>
+    publishedIds.has(key.keyId) || key.retiredAt === null
+  );
+}
+
 type Control = {
   kind: 'key-roster';
   body: Roster;
@@ -128,6 +158,97 @@ async function homeRoster(
     keys: [{ keyId: signer.keyId, publicKey, retiredAt: null }, ...roster.keys]
       .sort((a, b) => a.keyId < b.keyId ? -1 : a.keyId > b.keyId ? 1 : 0),
   };
+}
+
+export async function savedPeerRoster(
+  db: Database,
+): Promise<SignedPeerRoster | null> {
+  const [held] = await db.query(
+    'SELECT revision,roster_json,signature FROM facade_peer_roster WHERE singleton=1',
+  );
+  if (!held) return null;
+  const roster = peerRosterOf(JSON.parse(String(held.roster_json)));
+  if (Number(held.revision) !== roster.revision) {
+    throw new LinkError(
+      'LINK_IDENTITY_MISMATCH',
+      'saved peer roster revision differs',
+      403,
+    );
+  }
+  return signedPeerRosterOf({
+    ...roster,
+    signatures: {
+      [roster.server]: { [roster.homeKeyId]: text(held.signature) },
+    },
+  });
+}
+
+/** Sign exactly the paired roster captured by the eventual write transaction. */
+export async function publishPeerRoster(
+  db: Database,
+  signer: Signer,
+  now = Date.now(),
+): Promise<SignedPeerRoster> {
+  const updated = integer(now);
+  const home = { server: signer.serverName, keyId: signer.keyId };
+  for (;;) {
+    const roster = await homePeerRoster(db, home);
+    const signed: SignedPeerRoster = { ...roster, signatures: {} };
+    await signWithSigner(signed as unknown as Record<string, unknown>, signer);
+    const outcome = await db.tx(async (conn) => {
+      const current = await homePeerRoster(db, home, conn);
+      if (canonicalJson(current) !== canonicalJson(roster)) return 'retry';
+      const [held] = await conn.query(
+        'SELECT revision FROM facade_peer_roster WHERE singleton=1',
+      );
+      if (held && Number(held.revision) > roster.revision) return 'held';
+      await conn.execute(
+        `INSERT INTO facade_peer_roster(singleton,revision,roster_json,signature,updated_ms)
+         VALUES(1,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET
+           revision=excluded.revision,roster_json=excluded.roster_json,
+           signature=excluded.signature,updated_ms=excluded.updated_ms`,
+        [
+          roster.revision,
+          canonicalJson(roster),
+          signed.signatures[roster.server][roster.homeKeyId],
+          updated,
+        ],
+      );
+      return 'saved';
+    });
+    if (outcome === 'saved') return signedPeerRosterOf(signed);
+    if (outcome === 'held') {
+      const held = await savedPeerRoster(db);
+      if (held) return held;
+    }
+  }
+}
+
+export async function verifyPeerRoster(
+  raw: unknown,
+  server: string,
+  homeKeyId: string,
+  homePublicKey: string,
+): Promise<PeerRoster> {
+  const signed = signedPeerRosterOf(raw);
+  if (signed.server !== server || signed.homeKeyId !== homeKeyId) {
+    throw new LinkError(
+      'LINK_IDENTITY_MISMATCH',
+      'peer roster identity differs',
+      403,
+    );
+  }
+  const publicKey = await importPublicKeyFromRaw(
+    matrixBase64(homePublicKey, 32),
+  );
+  if (!await verifyJson(signed, server, homeKeyId, publicKey)) {
+    throw new LinkError(
+      'LINK_IDENTITY_MISMATCH',
+      'invalid peer roster signature',
+      403,
+    );
+  }
+  return peerRosterOf(signed);
 }
 
 /** Both replicas authenticate their logical server against complete retained
@@ -217,6 +338,22 @@ export function homeVerificationKeys(
       'SELECT revision,roster_json,document_json FROM facade_key_roster WHERE singleton=1',
     );
     const retained = rosterAt(held, roster.revision);
+    if (
+      retained === null && held.roster_json !== null &&
+      held.document_json !== null && Number(held.revision) < roster.revision
+    ) {
+      try {
+        const staged = rosterOf(JSON.parse(String(held.roster_json)));
+        if (
+          Number(held.revision) === staged.revision &&
+          isPureAdditiveStaging(staged, roster)
+        ) {
+          return { roster: staged, document: String(held.document_json) };
+        }
+      } catch {
+        // An older incomplete publication remains pending, as before staging.
+      }
+    }
     if (
       retained !== null &&
       (Number(held.revision) !== roster.revision ||
@@ -374,14 +511,34 @@ export async function publishedKeyDocument(
   const [held] = await db.query(
     'SELECT roster_json,document_json FROM facade_key_roster WHERE singleton=1',
   );
-  if (
-    held.roster_json !== canonicalJson(roster) || held.document_json === null
-  ) {
+  if (held.document_json === null) {
     throw new MatrixError(
       503,
       'M_UNAVAILABLE',
       'co-signed key document not ready',
     );
+  }
+  if (held.roster_json !== canonicalJson(roster)) {
+    let staged: Roster;
+    let doc: KeyDoc;
+    try {
+      staged = rosterOf(JSON.parse(String(held.roster_json)));
+      if (!isPureAdditiveStaging(staged, roster)) throw new Error('not staged');
+      doc = await completeDocument(
+        JSON.parse(String(held.document_json)),
+        staged,
+      );
+    } catch {
+      throw new MatrixError(
+        503,
+        'M_UNAVAILABLE',
+        'co-signed key document not ready',
+      );
+    }
+    if (now >= doc.valid_until_ts) {
+      throw new MatrixError(503, 'M_UNAVAILABLE', 'key document expired');
+    }
+    return doc;
   }
   const doc = await completeDocument(
     JSON.parse(String(held.document_json)),

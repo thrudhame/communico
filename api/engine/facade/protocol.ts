@@ -1,6 +1,7 @@
 // The link exchanges domain records, never SQL or forwarded HTTP requests.
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
+import { matrixBase64 } from '#engine/signing-primitives.js';
 
 export class LinkError extends Error {
   constructor(readonly code: string, message: string, readonly status = 409) {
@@ -37,6 +38,26 @@ export type Negotiation = {
   required: Capability[];
 };
 export const LINK_VERSION: Version = { major: 1, minor: 0 };
+export const MAX_FACADE_NODES = 5;
+export type PeerRosterEntry = {
+  node: string;
+  pairing: string;
+  incarnation: string;
+  url: string;
+  pin: string;
+  signingKeyId: string;
+  signingPublicKey: string;
+};
+export type PeerRoster = {
+  version: 1;
+  server: string;
+  revision: number;
+  homeKeyId: string;
+  peers: PeerRosterEntry[];
+};
+export type SignedPeerRoster = PeerRoster & {
+  signatures: Record<string, Record<string, string>>;
+};
 export const LINK_CAPABILITIES: readonly Capability[] = [{
   type: 'control',
   version: 1,
@@ -366,6 +387,82 @@ export function integer(value: unknown, min = 0): number {
     bad('expected safe integer');
   }
   return value;
+}
+function signingKeyId(value: unknown): string {
+  const id = text(value);
+  if (!/^ed25519:[A-Za-z0-9_]+$/.test(id)) bad('invalid signing key ID');
+  return id;
+}
+function signingPublicKey(value: unknown): string {
+  const key = text(value);
+  try {
+    matrixBase64(key, 32);
+  } catch {
+    bad('invalid signing public key');
+  }
+  return key;
+}
+export function peerRosterEntryOf(raw: unknown): PeerRosterEntry {
+  const value = object(raw);
+  const pin = text(value.pin);
+  if (!/^[a-f0-9]{64}$/.test(pin)) bad('invalid peer certificate pin');
+  let url: URL;
+  try {
+    url = new URL(text(value.url));
+  } catch {
+    bad('invalid peer URL');
+  }
+  if (
+    url.protocol !== 'https:' || url.username || url.password || url.search ||
+    url.hash || url.pathname !== '/'
+  ) bad('invalid peer URL');
+  return {
+    node: text(value.node),
+    pairing: text(value.pairing),
+    incarnation: text(value.incarnation),
+    url: url.origin,
+    pin,
+    signingKeyId: signingKeyId(value.signingKeyId),
+    signingPublicKey: signingPublicKey(value.signingPublicKey),
+  };
+}
+export function peerRosterOf(raw: unknown): PeerRoster {
+  const value = object(raw);
+  if (value.version !== 1) bad('unsupported peer roster version');
+  if (!Array.isArray(value.peers)) bad('peer roster peers must be an array');
+  if (value.peers.length > MAX_FACADE_NODES) bad('too many facade peers');
+  const nodes = new Set<string>();
+  const peers = value.peers.map((raw) => {
+    const peer = peerRosterEntryOf(raw);
+    if (nodes.has(peer.node)) bad('duplicate facade peer node');
+    nodes.add(peer.node);
+    return peer;
+  });
+  return {
+    version: 1,
+    server: text(value.server),
+    revision: integer(value.revision),
+    homeKeyId: signingKeyId(value.homeKeyId),
+    peers,
+  };
+}
+export function signedPeerRosterOf(raw: unknown): SignedPeerRoster {
+  const roster = peerRosterOf(raw);
+  const signatures: Record<string, Record<string, string>> = {};
+  for (
+    const [server, entries] of Object.entries(object(object(raw).signatures))
+  ) {
+    const target: Record<string, string> = signatures[server] = {};
+    for (const [keyId, signature] of Object.entries(object(entries))) {
+      target[signingKeyId(keyId)] = text(signature);
+      try {
+        matrixBase64(signature, 64);
+      } catch {
+        bad('invalid peer roster signature');
+      }
+    }
+  }
+  return { ...roster, signatures };
 }
 function digest(value: unknown): string {
   try {
