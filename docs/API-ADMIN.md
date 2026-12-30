@@ -162,7 +162,9 @@ uses `baseUrl` and optional `id`, `username`, `password`, `bearerToken`.
 Responses omit secret fields (such as S3 `secretAccessKey` / `sessionToken`,
 SFTP `password` / `privateKey` / `passphrase`, WebDAV `password` /
 `bearerToken`, and notification bearer tokens), while retaining non-secret
-identifiers such as S3 `accessKeyId` and SFTP/WebDAV `username`.
+identifiers such as S3 `accessKeyId` and SFTP/WebDAV `username`, as well as
+notification webhook, ntfy, and heartbeat URLs without redaction (avoid placing
+secrets directly in notification URL paths or query strings).
 
 `schedule` is `{ rule, timeZone, enabled }`. Its rule is
 `{ kind: "interval", intervalMinutes }`,

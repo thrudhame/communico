@@ -71,12 +71,19 @@ communico backup-recover practice --destination /srv/backups/communico \
   --candidate /srv/recovery/practice
 
 # Replacement restore into a separate recovery target; both confirmations are
-# required. Add --retired-keys when the repository spans multiple epochs.
+# required. Add --state-dir if an existing automated-backups state directory is
+# being kept on this machine so its anchor is marked not_protected_after_restore.
 communico backup-recover restore --destination /srv/backups/communico \
   --kit /srv/secrets/communico-recovery-kit.txt \
   --target /srv/recovery/restored --replace --fenced \
-  --retired-keys /srv/secrets/retired-writer-keys.json
+  --state-dir /srv/communico/automated-backups
 ```
+
+For repositories spanning multiple recovery epochs after a key rotation, pass
+`--retired-keys /srv/secrets/retired-writer-keys.json` containing a JSON array
+of either retired public writer key strings or recovery epoch objects
+(`[{ "writerKeyId": "...", "writerPublicKeyB64": "..." }]` from each retired
+kit's checklist).
 
 Do not point `--target` directly at a live `store.dir` such as
 `/srv/communico/store`: restored LML2 and store-prefixed points place the
@@ -84,7 +91,9 @@ recovered databases under `<target>/store/` (and managed HTTPS files under
 `<target>/store/managed-tls/` when opted in). After verifying the restored tree
 and its JSON report under `<target>/recovery-reports/`, install
 `<target>/store` as the server's configured `store.dir` while the old server is
-stopped and fenced.
+stopped and fenced. After starting the restored server, open **Admin > Backups**
+to create a fresh recovery kit and complete a checked backup to resume
+protection.
 
 All three actions accept `--retired-keys <json>` for retired public writer keys
 or recovery epoch objects. Replacement also accepts `--state-dir <dir>` and
