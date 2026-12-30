@@ -618,6 +618,71 @@ Deno.test('facade egress fails over a dead or revoked route with the identical f
   }
 });
 
+Deno.test('unreachable facade failover preserves retained mode after direct reconfiguration', async () => {
+  const f = await multiFixture(2);
+  try {
+    const db = await f.home.server();
+    const [r1, r2] = f.edges;
+    const destination = 'remote.test';
+    const candidate = {
+      destination,
+      txnId: 'retained-mode-failover-txn',
+      body: JSON.stringify({
+        origin: SERVER,
+        origin_server_ts: 1,
+        pdus: [],
+        edus: [],
+      }),
+    };
+    await db.execute('INSERT INTO facade_egress_routes VALUES(?,?,?)', [
+      destination,
+      r1.name,
+      r1.bundle.id,
+    ]);
+
+    let mode: 'facade' | 'direct' = 'facade';
+    let r1Reachable = true;
+    const direct: unknown[] = [];
+    const sent: unknown[] = [];
+    const home = new HomeEgress(
+      db,
+      f.hp,
+      f.hj,
+      f.edges.map((edge) => edge.name),
+      () => mode,
+      (envelope) => {
+        direct.push(envelope);
+        return Promise.resolve({ pdus: {} });
+      },
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      (node) => node === r2.name || (node === r1.name && r1Reachable),
+    );
+
+    await assertRejects(
+      () => home.dispatch(candidate),
+      Error,
+      'awaits its destination owner',
+    );
+    mode = 'direct';
+    r1Reachable = false;
+    await assertRejects(
+      () => home.dispatch(candidate),
+      Error,
+      'awaits its destination owner',
+    );
+
+    await pumpFacade(f, 1, destination, sent);
+    assertEquals(await home.dispatch(candidate), { pdus: {} });
+    assertEquals(sent, [{ ...candidate, mode: 'facade' }]);
+    assertEquals(direct, []);
+  } finally {
+    await f.close();
+  }
+});
+
 Deno.test('retired frozen facade egress fails over through its original custody', async () => {
   const f = await multiFixture(2);
   try {

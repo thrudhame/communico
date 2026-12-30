@@ -1044,10 +1044,13 @@ export class HomeEgress {
           route,
           sibling,
         );
+        const failoverMode = priorOnRoute
+          ? retainedEnvelope(candidate, priorOnRoute.record.payload).mode
+          : selectedMode;
         const response = await this.dispatchOnRoute(
           replacement,
           candidate,
-          selectedMode,
+          failoverMode,
         );
         if (
           receipt && receipt.result_json === null &&
