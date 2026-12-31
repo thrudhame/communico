@@ -1444,7 +1444,7 @@ Deno.test('mailbox schema upgrades v33 without recreating identity or pairing', 
     const server = await f.edge().server();
     await server.tx(async (conn) => {
       await conn.exec(
-        'DROP TABLE IF EXISTS facade_ingress_peers; DROP TABLE IF EXISTS facade_peer_roster; DROP TABLE facade_egress_routes; DROP TABLE facade_egress; DROP TABLE facade_ingress_collisions; DROP TABLE facade_ingress_children; DROP TABLE facade_ingress',
+        'DROP TABLE IF EXISTS facade_peer_generations; DROP TABLE IF EXISTS facade_authority_generation; DROP TABLE IF EXISTS facade_ingress_peers; DROP TABLE IF EXISTS facade_peer_roster; DROP TABLE facade_egress_routes; DROP TABLE facade_egress; DROP TABLE facade_ingress_collisions; DROP TABLE facade_ingress_children; DROP TABLE facade_ingress',
       );
       await conn.execute("UPDATE meta SET v='33' WHERE k='schema_version'");
     }, { mode: 'deferred' });

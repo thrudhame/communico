@@ -358,7 +358,7 @@ async function fixture(
       await sealHistoricalJournalSeed(edge);
       await (await edge.server()).tx(async (conn) => {
         await conn.exec(
-          'DROP TABLE IF EXISTS facade_ingress_peers; DROP TABLE IF EXISTS facade_peer_roster; DROP TABLE facade_egress_routes; DROP TABLE facade_egress; DROP TABLE facade_ingress_collisions; DROP TABLE facade_ingress_children; DROP TABLE facade_ingress; DROP TABLE server_key_decisions; DROP TABLE federation_policy; DROP TABLE facade_scopes; DROP TABLE facade_exports',
+          'DROP TABLE IF EXISTS facade_peer_generations; DROP TABLE IF EXISTS facade_authority_generation; DROP TABLE IF EXISTS facade_ingress_peers; DROP TABLE IF EXISTS facade_peer_roster; DROP TABLE facade_egress_routes; DROP TABLE facade_egress; DROP TABLE facade_ingress_collisions; DROP TABLE facade_ingress_children; DROP TABLE facade_ingress; DROP TABLE server_key_decisions; DROP TABLE federation_policy; DROP TABLE facade_scopes; DROP TABLE facade_exports',
         );
         await conn.execute("UPDATE meta SET v='30' WHERE k='schema_version'");
       }, { mode: 'deferred' });

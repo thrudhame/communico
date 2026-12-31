@@ -35,6 +35,7 @@ import {
   checkpointDeviceSnapshot,
 } from '#engine/tenant/device-stream.ts';
 import {
+  activePeerOneTimeKeyCounts,
   keyPoolScope,
   publishHomeSpareUse,
   retainSpareUse,
@@ -344,6 +345,13 @@ export async function keyStatus(
       args,
     )
   ) counts[String(row.algorithm)] = Number(row.n);
+  for (
+    const [algorithm, count] of Object.entries(
+      await activePeerOneTimeKeyCounts(conn, device),
+    )
+  ) {
+    counts[algorithm] = (counts[algorithm] ?? 0) + count;
+  }
   const unused = scope?.ready && !scope.isHome
     ? await unusedPublishedFallbacks(conn, device, {
       deviceId: device.deviceId,

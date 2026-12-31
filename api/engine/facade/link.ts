@@ -254,6 +254,17 @@ export function linkHandler(options: {
   mediaWants?(): FacadeMediaWants | undefined;
   managedTls?(): ManagedTls | Promise<ManagedTls> | undefined;
   managedTlsProfile?: TlsProfile;
+  authorityGeneration?(): Promise<number>;
+  checkAuthorityGeneration?(observedGeneration: number): Promise<number>;
+  wireRanges?(): Promise<
+    | readonly {
+      source: string;
+      incarnation: string;
+      firstId: number;
+      lastId: number;
+    }[]
+    | undefined
+  >;
 }): (request: Request, peerPin: string) => Promise<Response> {
   const challenges = new Map<string, { token: string; started: number }>();
   const reportedHolds = new Map<string, Set<string>>();
@@ -591,6 +602,17 @@ export function linkHandler(options: {
       return Response.json(await read());
     }
     if (route === 'hello') {
+      let authorityGeneration: number | undefined;
+      if (body.authorityGeneration !== undefined) {
+        const observed = integer(body.authorityGeneration, 0);
+        if (options.checkAuthorityGeneration) {
+          authorityGeneration = await options.checkAuthorityGeneration(
+            observed,
+          );
+        }
+      } else if (options.authorityGeneration) {
+        authorityGeneration = await options.authorityGeneration();
+      }
       options.roamingReconciled?.(id, [3, 4, 5, 6].every(roaming));
       const replay = options.restoreReplay;
       await (replay?.select
@@ -603,8 +625,11 @@ export function linkHandler(options: {
         true,
       );
       const tls = options.managedTlsProfile;
+      const wireRanges = await options.wireRanges?.();
       return response({
         revision: grant.body.revision,
+        ...(authorityGeneration !== undefined && { authorityGeneration }),
+        ...(wireRanges !== undefined ? { wireRanges } : {}),
         supported: journal.supported.filter((entry) =>
           (entry.type !== MEDIA_COPY_CAPABILITY.type ||
             options.mediaExports?.() !== undefined) &&

@@ -77,6 +77,12 @@ import { ManagedTls, type ManagedTlsPolicy } from '#engine/tls/custody.ts';
 import { managedTlsPolicy as policyFor } from '#engine/tls/certificates.ts';
 import { distinctLanLink } from '#engine/tls/lan-policy.ts';
 import { HomeAcme, type HomeAcmeTesting } from '#engine/tls/acme.ts';
+import {
+  homeRestoreReconcilePending,
+  observeRestoredPeerHello,
+  readConfirmedPeerGeneration,
+  recordConfirmedPeerGeneration,
+} from './restore-fence.ts';
 
 export async function startHomeLinks(
   app: App,
@@ -373,7 +379,13 @@ export async function startHomeLinks(
       undefined,
       (error) => failed(node, error),
     );
-    const client = await openJournalClient(pairings, id, tls, readers);
+    const client = await openJournalClient(pairings, id, tls, readers, {
+      read: () => readConfirmedPeerGeneration(app.server, id),
+      record: (generation) =>
+        app.server.tx(async (conn) => {
+          await recordConfirmedPeerGeneration(conn, id, generation);
+        }),
+    });
     if (controller.signal.aborted) return;
     if (settings.phase === 'f2') {
       await exportOwnerControl(app.store, app.tenant, pairings, id);
@@ -409,9 +421,26 @@ export async function startHomeLinks(
       })
       : undefined;
     liveRoaming = pairRoaming;
-    await pairRoaming?.refresh();
-    function observeHello(hello: Hello) {
-      pairRoaming?.hello(canActivateRoaming(hello));
+    if (!await homeRestoreReconcilePending(app.server)) {
+      await pairRoaming?.refresh();
+    }
+    async function observeHello(hello: Hello) {
+      const wasPending = await homeRestoreReconcilePending(app.server);
+      if (wasPending) {
+        await observeRestoredPeerHello(
+          app.server,
+          id,
+          hello.revision,
+          hello.authorityGeneration ?? 0,
+          await app.store.tenant(app.tenant.serverName),
+          hello.wireRanges,
+        );
+      }
+      const stillPending = await homeRestoreReconcilePending(app.server);
+      if (wasPending && !stillPending) {
+        await pairRoaming?.refresh();
+      }
+      pairRoaming?.hello(!stillPending && canActivateRoaming(hello));
     }
     workers.set(
       id,

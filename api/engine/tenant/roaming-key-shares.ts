@@ -12,6 +12,7 @@ import {
   ownsDeviceRow,
   registryDevice,
   tenantAuthority,
+  tenantAuthorityPeers,
 } from './session-authority.ts';
 import {
   commitFallbackProposal,
@@ -40,6 +41,33 @@ export const ROAMING_KEY_STARTERS_SQL = `
 CREATE TABLE roaming_key_starters(localpart TEXT NOT NULL,pairing TEXT NOT NULL,revision INTEGER NOT NULL,incarnation TEXT NOT NULL,device_id TEXT NOT NULL,probe INTEGER NOT NULL,slots INTEGER NOT NULL,reported INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(localpart,pairing,revision,incarnation));
 `;
 
+export const ROAMING_KEY_PEER_SCOPES_SQL = `
+CREATE TABLE roaming_key_peer_scopes(
+  localpart TEXT NOT NULL,
+  pairing TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  home TEXT NOT NULL,
+  edge_node TEXT NOT NULL,
+  edge_incarnation TEXT NOT NULL,
+  ready INTEGER NOT NULL DEFAULT 0,
+  burned INTEGER NOT NULL DEFAULT 0,
+  probe INTEGER,
+  PRIMARY KEY(localpart, pairing)
+);
+`;
+
+export type PeerKeyScope = {
+  localpart: string;
+  pairing: string;
+  revision: number;
+  home: string;
+  edgeNode: string;
+  edgeIncarnation: string;
+  ready?: boolean;
+  probe?: number | null;
+};
+export type PeerKeyScopeState = Required<PeerKeyScope> & { burned: boolean };
+
 export type KeyScope = {
   localpart: string;
   pairing: string;
@@ -67,7 +95,7 @@ export type KeyFact =
   });
 
 const rowArgs = (
-  scope: KeyScope,
+  scope: Pick<KeyScope, 'localpart'>,
   ref: KeyRef,
 ) => [scope.localpart, ref.incarnation, ref.algorithm, ref.id];
 const where = 'localpart=? AND incarnation=? AND algorithm=? AND key_id=?';
@@ -495,6 +523,15 @@ export async function beginKeyScope(conn: Conn, scope: KeyScope) {
       ],
     )
   ) {
+    await registerPeerKeyScope(conn, {
+      localpart: scope.localpart,
+      pairing: scope.pairing,
+      revision: scope.revision,
+      home: scope.home,
+      edgeNode: owner.edgeNode,
+      edgeIncarnation: scope.edge,
+      ready: false,
+    });
     await seedLegacy(conn, scope, owner.node === 'home');
     if (owner.node !== 'home') {
       await enqueue(conn, scope, { kind: 'bootstrap' });
@@ -592,11 +629,28 @@ async function occupiedKeySlots(
     `SELECT
       (SELECT COUNT(*) FROM roaming_key_pending WHERE localpart=? AND incarnation=?) +
       (SELECT COUNT(*) FROM one_time_keys WHERE ${atDevice}) +
+      (SELECT COUNT(*) FROM roaming_key_ids k
+       WHERE k.localpart=? AND k.incarnation=? AND k.state='live'
+         AND k.owner NOT IN ('home','edge')
+         AND EXISTS(
+           SELECT 1 FROM roaming_key_peer_scopes s
+           WHERE s.localpart=k.localpart AND s.edge_node=k.owner
+             AND s.ready=1 AND s.burned=0
+             AND (
+               NOT EXISTS(SELECT 1 FROM tenant_authority_peers)
+               OR EXISTS(
+                 SELECT 1 FROM tenant_authority_peers p
+                 WHERE p.node=s.edge_node AND p.incarnation=s.edge_incarnation
+               )
+             )
+         )) +
       COALESCE((SELECT slots FROM roaming_key_starters WHERE ${atStarter} AND reported=1),0) AS n`,
     [
       scope.localpart,
       incarnation,
       ...deviceArgs(device),
+      scope.localpart,
+      incarnation,
       ...starterArgs(scope, incarnation),
     ],
   );
@@ -799,6 +853,22 @@ async function grantStarter(
   probe: number,
   material: { cohort: number; json: string },
 ) {
+  if ((await tenantAuthorityPeers(conn)).length >= 2) {
+    const owner = await tenantAuthority(conn);
+    if (!owner) unavailable();
+    const grant = await allocatePeerOneTimeKey(
+      conn,
+      d,
+      owner.edgeNode,
+      ref.algorithm,
+      scope.edge,
+      ref.id,
+    );
+    if (!grant) unavailable();
+    const { owner: _owner, ...grantFact } = grant;
+    await enqueue(conn, scope, { ...grantFact, kind: 'grant', probe });
+    return;
+  }
   const allocation = await nextCounter(conn, 'roaming_key_allocation');
   // Source availability is fenced before this immutable intent can leave
   // the transaction. No ACK or timeout can return this ID to the source.
@@ -866,6 +936,18 @@ export async function applyKeyFact(
         'UPDATE roaming_key_scopes SET ready=1 WHERE localpart=?',
         [scope.localpart],
       );
+      const owner = await tenantAuthority(conn);
+      if (owner) {
+        await registerPeerKeyScope(conn, {
+          localpart: scope.localpart,
+          pairing: scope.pairing,
+          revision: scope.revision,
+          home: scope.home,
+          edgeNode: owner.edgeNode,
+          edgeIncarnation: scope.edge,
+          ready: true,
+        });
+      }
       if (!fromHome) {
         await seedSpares(conn, scope);
         await enqueue(conn, scope, fact);
@@ -1005,8 +1087,268 @@ export async function applyKeyFact(
   }
 }
 
+/** Register one independent Home-to-facade key share without unburning or
+ * changing the identity of an existing pairing. Replacing an edge incarnation
+ * burns any earlier unburned scopes and live keys held by that node. */
+export async function registerPeerKeyScope(
+  conn: Conn,
+  scope: PeerKeyScope,
+): Promise<boolean> {
+  const superseded = await conn.execute(
+    `UPDATE roaming_key_peer_scopes SET burned=1
+     WHERE localpart=? AND edge_node=? AND edge_incarnation<>? AND burned=0`,
+    [scope.localpart, scope.edgeNode, scope.edgeIncarnation],
+  );
+  if (superseded > 0) {
+    await conn.execute(
+      `UPDATE roaming_key_ids SET state='burned'
+       WHERE localpart=? AND owner=? AND state='live'`,
+      [scope.localpart, scope.edgeNode],
+    );
+  }
+  return await conn.execute(
+    `INSERT INTO roaming_key_peer_scopes(
+      localpart,pairing,revision,home,edge_node,edge_incarnation,ready,burned,probe
+    ) VALUES(?,?,?,?,?,?,?,0,?)
+    ON CONFLICT(localpart,pairing) DO UPDATE SET
+      ready=max(roaming_key_peer_scopes.ready,excluded.ready),
+      probe=coalesce(excluded.probe,roaming_key_peer_scopes.probe)
+    WHERE roaming_key_peer_scopes.revision=excluded.revision
+      AND roaming_key_peer_scopes.home=excluded.home
+      AND roaming_key_peer_scopes.edge_node=excluded.edge_node
+      AND roaming_key_peer_scopes.edge_incarnation=excluded.edge_incarnation
+      AND roaming_key_peer_scopes.burned=0`,
+    [
+      scope.localpart,
+      scope.pairing,
+      scope.revision,
+      scope.home,
+      scope.edgeNode,
+      scope.edgeIncarnation,
+      Number(scope.ready ?? false),
+      scope.probe ?? null,
+    ],
+  ) > 0;
+}
+
+export async function listPeerKeyScopes(
+  conn: Conn,
+  localpart: string,
+): Promise<PeerKeyScopeState[]> {
+  return (await conn.query(
+    'SELECT * FROM roaming_key_peer_scopes WHERE localpart=? ORDER BY pairing',
+    [localpart],
+  )).map((row) => ({
+    localpart: String(row.localpart),
+    pairing: String(row.pairing),
+    revision: Number(row.revision),
+    home: String(row.home),
+    edgeNode: String(row.edge_node),
+    edgeIncarnation: String(row.edge_incarnation),
+    ready: row.ready === 1,
+    burned: row.burned === 1,
+    probe: row.probe === null ? null : Number(row.probe),
+  }));
+}
+
+export type PeerOneTimeKeyGrant = KeyRef & {
+  owner: string;
+  allocation: number;
+  cohort: number;
+  json: string;
+};
+
+const activePeerScopePredicate = `EXISTS(
+  SELECT 1 FROM roaming_key_peer_scopes s
+  WHERE s.localpart=k.localpart AND s.edge_node=k.owner
+    AND s.ready=1 AND s.burned=0
+    AND (
+      NOT EXISTS(SELECT 1 FROM tenant_authority_peers)
+      OR EXISTS(
+        SELECT 1 FROM tenant_authority_peers p
+        WHERE p.node=s.edge_node AND p.incarnation=s.edge_incarnation
+      )
+    )
+)`;
+
+/** Move one Home-owned key to exactly one ready, incarnation-current peer. The
+ * conditional owner update is the exclusive grant fence; material leaves Home
+ * in the same tx. */
+export async function allocatePeerOneTimeKey(
+  conn: Conn,
+  device: DeviceIdentity,
+  targetNode: string,
+  algorithm: string,
+  edgeIncarnation?: string,
+  preferredKeyId?: string,
+): Promise<PeerOneTimeKeyGrant | null> {
+  const [scope] = await conn.query(
+    `SELECT 1 FROM roaming_key_peer_scopes s
+     WHERE s.localpart=? AND s.edge_node=? AND s.ready=1 AND s.burned=0
+       ${edgeIncarnation === undefined ? '' : 'AND s.edge_incarnation=?'}
+       AND (
+         NOT EXISTS(SELECT 1 FROM tenant_authority_peers)
+         OR EXISTS(
+           SELECT 1 FROM tenant_authority_peers p
+           WHERE p.node=s.edge_node AND p.incarnation=s.edge_incarnation
+         )
+       )
+     LIMIT 1`,
+    edgeIncarnation === undefined
+      ? [device.localpart, targetNode]
+      : [device.localpart, targetNode, edgeIncarnation],
+  );
+  if (!scope) unavailable();
+  const [mapping] = await conn.query(
+    `SELECT incarnation FROM authority_devices WHERE ${atDevice}`,
+    deviceArgs(device),
+  );
+  if (!mapping) return null;
+  const incarnation = String(mapping.incarnation);
+  const [candidate] = await conn.query(
+    `SELECT p.key_id,p.upload_pos,p.key_json,k.hash
+     FROM one_time_keys p
+     JOIN authority_devices a USING(localpart,device_id,generation)
+     JOIN roaming_key_ids k ON k.localpart=p.localpart
+       AND k.incarnation=a.incarnation AND k.algorithm=p.algorithm
+       AND k.key_id=p.key_id
+     WHERE p.localpart=? AND p.device_id=? AND p.generation=? AND p.algorithm=?
+        AND a.incarnation=? AND k.owner='home' AND k.state='live'
+        ${preferredKeyId === undefined ? '' : 'AND p.key_id=?'}
+     ORDER BY p.upload_pos,p.key_id LIMIT 1`,
+    [
+      device.localpart,
+      device.deviceId,
+      device.generation,
+      algorithm,
+      incarnation,
+      ...(preferredKeyId === undefined ? [] : [preferredKeyId]),
+    ],
+  );
+  if (!candidate) return null;
+  const ref: KeyRef = {
+    deviceId: device.deviceId,
+    incarnation,
+    algorithm,
+    id: String(candidate.key_id),
+    hash: String(candidate.hash),
+  };
+  const allocation = await nextCounter(conn, 'roaming_key_allocation');
+  if (
+    !await conn.execute(
+      `UPDATE roaming_key_ids SET owner=?,allocation=?
+       WHERE ${where} AND owner='home' AND state='live'`,
+      [targetNode, allocation, ...rowArgs(device, ref)],
+    )
+  ) return null;
+  if (
+    !await conn.execute(
+      `DELETE FROM one_time_keys
+       WHERE localpart=? AND device_id=? AND generation=? AND algorithm=? AND key_id=?`,
+      [
+        device.localpart,
+        device.deviceId,
+        device.generation,
+        algorithm,
+        ref.id,
+      ],
+    )
+  ) unavailable();
+  await conn.execute(
+    'INSERT INTO key_consumptions VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING',
+    [...deviceArgs(device), algorithm, ref.id, ref.hash],
+  );
+  await poolChanged(conn, device);
+  return {
+    ...ref,
+    owner: targetNode,
+    allocation,
+    cohort: Number(candidate.upload_pos),
+    json: String(candidate.key_json),
+  };
+}
+
+/** Count live peer-owned keys held by active, incarnation-current peer scopes. */
+export async function activePeerOneTimeKeyCounts(
+  conn: Conn,
+  device: DeviceIdentity,
+): Promise<Record<string, number>> {
+  const counts: Record<string, number> = Object.create(null);
+  const [mapping] = await conn.query(
+    `SELECT incarnation FROM authority_devices WHERE ${atDevice}`,
+    deviceArgs(device),
+  );
+  if (!mapping) return counts;
+  for (
+    const row of await conn.query(
+      `SELECT k.algorithm,COUNT(*) AS n FROM roaming_key_ids k
+       WHERE k.localpart=? AND k.incarnation=? AND k.state='live'
+         AND k.owner NOT IN ('home','edge')
+         AND ${activePeerScopePredicate}
+       GROUP BY k.algorithm`,
+      [device.localpart, mapping.incarnation],
+    )
+  ) counts[String(row.algorithm)] = Number(row.n);
+  return counts;
+}
+
+/** Report the whole claimable pool across Home, ready legacy edge, and active
+ * incarnation-current peer scopes -- never just one node's local slice. */
+export async function globalOneTimeKeyCounts(
+  conn: Conn,
+  device: DeviceIdentity,
+): Promise<Record<string, number>> {
+  const counts: Record<string, number> = { signed_curve25519: 0 };
+  const [mapping] = await conn.query(
+    `SELECT incarnation FROM authority_devices WHERE ${atDevice}`,
+    deviceArgs(device),
+  );
+  if (!mapping) return counts;
+  for (
+    const row of await conn.query(
+      `SELECT k.algorithm,COUNT(*) AS n FROM roaming_key_ids k
+       WHERE k.localpart=? AND k.incarnation=? AND k.state='live'
+         AND (
+           k.owner='home'
+           OR (
+             k.owner='edge' AND EXISTS(
+               SELECT 1 FROM roaming_key_scopes ls
+               WHERE ls.localpart=k.localpart AND ls.ready=1 AND ls.burned=0
+             )
+           )
+           OR ${activePeerScopePredicate}
+         )
+       GROUP BY k.algorithm`,
+      [device.localpart, mapping.incarnation],
+    )
+  ) counts[String(row.algorithm)] = Number(row.n);
+  return counts;
+}
+
+/** A restored Home must never re-grant material held by any earlier peer. */
+export async function burnAllPeerKeyShares(
+  conn: Conn,
+  localpart?: string,
+): Promise<{ scopes: number; keys: number }> {
+  const atLocalpart = localpart === undefined ? '' : ' AND localpart=?';
+  const args = localpart === undefined ? [] : [localpart];
+  const scopes = await conn.execute(
+    `UPDATE roaming_key_peer_scopes SET burned=1 WHERE burned=0${atLocalpart}`,
+    args,
+  );
+  const keys = await conn.execute(
+    `UPDATE roaming_key_ids SET state='burned'
+     WHERE state='live' AND owner!='home'${atLocalpart}`,
+    args,
+  );
+  return { scopes, keys };
+}
+
 export async function burnRestoredShares(conn: Conn) {
   await conn.execute('UPDATE roaming_key_scopes SET burned=1 WHERE burned=0');
+  await conn.execute(
+    'UPDATE roaming_key_peer_scopes SET burned=1 WHERE burned=0',
+  );
   await conn.execute(
     "UPDATE roaming_key_ids SET state='spent' WHERE state='live'",
   );

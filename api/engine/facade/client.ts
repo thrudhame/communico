@@ -64,6 +64,13 @@ import {
 
 export type Hello = {
   revision: number;
+  authorityGeneration?: number;
+  wireRanges?: {
+    source: string;
+    incarnation: string;
+    firstId: number;
+    lastId: number;
+  }[];
   scopes: string[];
   incoming: Heads[];
   outgoing: Heads[];
@@ -137,11 +144,17 @@ function acknowledgement(raw: unknown): Acknowledgement {
   return { ...cuts(value), results };
 }
 
+export type PeerGenerationStore = {
+  read(): Promise<number | undefined>;
+  record(generation: number): Promise<void>;
+};
+
 export async function openJournalClient(
   pairings: Pairings,
   id: string,
   tls: LinkTls,
   readers: readonly Capability[] = LINK_SUPPORTED,
+  generationStore?: PeerGenerationStore,
 ): Promise<JournalClient> {
   const peer = await pairings.connection(id);
   if (peer.state !== 'paired' || !peer.grant) {
@@ -176,6 +189,7 @@ export async function openJournalClient(
     },
     tlsBinding(peer.grant),
     readers,
+    generationStore,
   );
 }
 
@@ -186,6 +200,7 @@ export class JournalClient {
   #egressNeverGranted = false;
   #retainedReplay = false;
   #managedTls?: TlsProfile;
+  #authorityGeneration?: number;
 
   get egressNeverGranted(): boolean {
     return this.#egressNeverGranted;
@@ -215,6 +230,7 @@ export class JournalClient {
     private readonly authorized: () => Promise<void>,
     private readonly managedBinding?: TlsBinding,
     private readonly readers: readonly Capability[] = LINK_SUPPORTED,
+    private readonly generationStore?: PeerGenerationStore,
   ) {}
 
   private envelope() {
@@ -279,13 +295,14 @@ export class JournalClient {
     signal?: AbortSignal,
     stream?: Stream,
     retained = false,
+    headerFields?: Record<string, unknown>,
   ) {
     await this.authorized();
     const roaming = stream && roamingCapability(stream);
-    const envelope =
+    const envelope: Record<string, unknown> =
       retained || roaming || route === 'hello' || route === 'notices'
-        ? this.journalEnvelope()
-        : this.envelope();
+        ? { ...this.journalEnvelope(), ...headerFields }
+        : { ...this.envelope(), ...headerFields };
     if (roaming) {
       if (!supportsRoaming(this.readers, roaming.version)) {
         throw new LinkError(
@@ -437,8 +454,51 @@ export class JournalClient {
     }
   }
 
-  async hello(signal?: AbortSignal): Promise<Hello> {
-    const value = await this.call('hello', undefined, signal);
+  async hello(
+    signal?: AbortSignal,
+    observedGeneration?: number,
+  ): Promise<Hello> {
+    if (
+      observedGeneration === undefined &&
+      this.#authorityGeneration === undefined &&
+      this.generationStore
+    ) {
+      this.#authorityGeneration = await this.generationStore.read();
+    }
+    const requestedGeneration = observedGeneration ?? this.#authorityGeneration;
+    const value = await this.call(
+      'hello',
+      undefined,
+      signal,
+      undefined,
+      false,
+      requestedGeneration !== undefined
+        ? { authorityGeneration: requestedGeneration }
+        : undefined,
+    );
+    const authorityGeneration = value.authorityGeneration === undefined
+      ? undefined
+      : integer(value.authorityGeneration, 0);
+    const wireRanges = value.wireRanges === undefined
+      ? undefined
+      : list(value.wireRanges).map((raw) => {
+        const entry = object(raw);
+        const firstId = integer(entry.firstId, 0);
+        const lastId = integer(entry.lastId, 0);
+        if (lastId < firstId) {
+          throw new LinkError(
+            'LINK_BAD_RECORD',
+            'invalid hello wire range',
+            400,
+          );
+        }
+        return {
+          source: text(entry.source),
+          incarnation: text(entry.incarnation),
+          firstId,
+          lastId,
+        };
+      });
     const heads = (raw: unknown, home: boolean): Heads[] => {
       const entries = list(raw).map((entry) => ({
         ...this.stream(entry, home),
@@ -480,11 +540,26 @@ export class JournalClient {
       );
     const hello = {
       revision,
+      ...(authorityGeneration !== undefined && { authorityGeneration }),
+      ...(wireRanges !== undefined && { wireRanges }),
       scopes: list(value.scopes).map(text),
       incoming: negotiatedHeads(value.incoming, true),
       outgoing: negotiatedHeads(value.outgoing, false),
       exportAcks: negotiatedHeads(value.exportAcks, false),
     };
+    if (authorityGeneration !== undefined) {
+      if (
+        this.#authorityGeneration !== undefined &&
+        authorityGeneration < this.#authorityGeneration
+      ) {
+        throw new LinkError(
+          'LINK_DIVERGED',
+          'facade snapshot rollback detected',
+        );
+      }
+      this.#authorityGeneration = authorityGeneration;
+      await this.generationStore?.record(authorityGeneration);
+    }
     // A concurrent hello started before the reader upgraded may arrive late.
     const supports = (cap: Capability) =>
       readers.some((entry) =>

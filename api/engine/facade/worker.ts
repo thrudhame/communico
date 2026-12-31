@@ -436,7 +436,7 @@ export function startHomeLinkWorker(
     publishRoaming?(
       changed: (streams: readonly Stream[]) => void,
     ): Promise<boolean>;
-    observeHello?(hello: Hello): void;
+    observeHello?(hello: Hello): void | Promise<void>;
     observeHealth?(healthy: boolean): void;
     exchangeTls?(profile: TlsProfile, signal: AbortSignal): Promise<void>;
   },
@@ -571,7 +571,7 @@ export function startHomeLinkWorker(
       if (!reconcile) continue;
       try {
         const hello = await reconciler.reconcile(signal, streams);
-        options.observeHello?.(hello);
+        await options.observeHello?.(hello);
         if (hello.roaming || hello.roamingAccess || hello.roamingDevices) {
           // Reconciliation may consume a wake after the current publication
           // scanned its sources. Latch that intent in the publication owner,

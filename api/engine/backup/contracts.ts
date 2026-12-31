@@ -146,6 +146,7 @@ export const tableContracts = {
       'roaming_device_edits',
       'roaming_device_views',
       'roaming_key_scopes',
+      'roaming_key_peer_scopes',
       'roaming_key_ids',
       'roaming_key_pending',
       'roaming_key_starters',
@@ -301,6 +302,8 @@ export const tableContracts = {
       'facade_record_payloads',
       'facade_export_acks',
       'facade_control',
+      'facade_authority_generation',
+      'facade_peer_generations',
       'facade_pairings',
       'facade_peer_roster',
       // Protected TLS files are operator-custodied separately from DB metadata.

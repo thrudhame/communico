@@ -17,6 +17,11 @@ import { rebaseRestoredDeviceStreams } from '#engine/tenant/changes.ts';
 import { invalidateRestoredDeviceCaches } from '#engine/server/remote-devices.ts';
 import { beginRecovery } from '#engine/server/recovery.ts';
 import { fenceRestoredFallbackReceipts } from '#engine/facade/journal.ts';
+import {
+  type ObservedPeerAuthority,
+  reconcileRestoredHomeServer,
+  reconcileRestoredHomeTenant,
+} from '#engine/facade/restore-fence.ts';
 import { auditSnapshot, verifyBackupMediaInventory } from './audit.ts';
 import {
   assertCompatible,
@@ -44,7 +49,10 @@ export type RestoreResult = {
 
 export async function restoreBackup(
   bundle: string,
-  options: { replace?: boolean } = {},
+  options: {
+    replace?: boolean;
+    observedPeers?: readonly ObservedPeerAuthority[];
+  } = {},
   settings: LoadedConfig = loadedConfig(),
 ): Promise<RestoreResult> {
   const source = await verifyRestoreBundle(bundle, settings);
@@ -132,10 +140,17 @@ export async function restoreBackup(
               tenant: file.id,
               ...await candidate.tx(
                 file,
-                async (conn) => ({
-                  ...await sanitizeRestoredTenant(conn),
-                  deviceStreams: await rebaseRestoredDeviceStreams(conn),
-                }),
+                async (conn) => {
+                  const tenant = await sanitizeRestoredTenant(conn);
+                  await reconcileRestoredHomeTenant(
+                    conn,
+                    options.observedPeers ?? [],
+                  );
+                  return {
+                    ...tenant,
+                    deviceStreams: await rebaseRestoredDeviceStreams(conn),
+                  };
+                },
               ),
             });
           }
@@ -145,6 +160,10 @@ export async function restoreBackup(
             async (conn) => {
               await clearRestoredAdminSessions(conn);
               await fenceRestoredFallbackReceipts(conn);
+              await reconcileRestoredHomeServer(
+                conn,
+                options.observedPeers ?? [],
+              );
               return {
                 state: await beginRecovery(conn),
                 remoteDeviceCaches: await invalidateRestoredDeviceCaches(conn),
