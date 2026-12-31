@@ -888,7 +888,7 @@ Deno.test('mesh regressions: retained-to-device skipped, 3-owner to-device recei
       {
         source: selfPeer.node,
         incarnation: selfPeer.incarnation,
-        stream: 'to-device:alice:' + server,
+        stream: 'to-device:@alice:' + server,
         sequence: 1,
         type: 'to-device',
         version: 2,
