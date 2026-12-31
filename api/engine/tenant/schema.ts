@@ -7,7 +7,7 @@
 // sequence becomes a row in `counters`, advanced inside the same
 // transaction as the write it stamps (no sequences). The store owns the
 // id row and the meta table; this provider owns everything else.
-import type { SchemaProvider } from '#engine/store/create.ts';
+import { schemaBatch, type SchemaProvider } from '#engine/store/create.ts';
 import { repairCounterCeilings } from '#engine/store/counter-repair.ts';
 import type { Conn } from '#engine/store/db.ts';
 import {
@@ -373,7 +373,7 @@ async function repairTenantCounterCeilings(conn: Conn): Promise<void> {
 
 export const tenantSchema: SchemaProvider = {
   version: 70,
-  apply: async (db) => {
+  apply: schemaBatch(async (db) => {
     await db.exec(TENANT_SCHEMA_SQL);
     await db.exec(MEDIA_EXPORTS_SQL);
     await db.exec(MEDIA_COPIES_SQL);
@@ -440,7 +440,7 @@ export const tenantSchema: SchemaProvider = {
     await db.exec(LOGIN_TOKENS_SQL);
     await db.exec(TENANT_AUTHORITY_PEERS_SQL);
     await db.exec(ROAMING_KEY_PEER_SCOPES_SQL);
-  },
+  }),
   migrations: {
     69: (conn) => conn.exec(ROAMING_KEY_PEER_SCOPES_SQL),
     68: (conn) => conn.exec(TENANT_AUTHORITY_PEERS_SQL),
