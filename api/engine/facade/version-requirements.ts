@@ -126,6 +126,7 @@ GET v1/rooms/{roomId}/timestamp_to_event
 `,
   // v1.7
   `
+POST v1/login/get_token
 POST /_matrix/media/v1/create
 PUT /_matrix/media/v3/upload/{serverName}/{mediaId}
 `,

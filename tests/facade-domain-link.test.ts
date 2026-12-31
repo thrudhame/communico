@@ -116,7 +116,11 @@ import { JournalClient } from '#engine/facade/client.ts';
 import { JournalReconciler } from '#engine/facade/worker.ts';
 import { linkHandler } from '#engine/facade/link.ts';
 import { LinkClient } from '#engine/facade/transport.ts';
-import { exportOwnerControl, OwnerControls } from '#engine/facade/ownership.ts';
+import {
+  exportOwnerControl,
+  type OwnerControl,
+  OwnerControls,
+} from '#engine/facade/ownership.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import { MembershipOperations } from '#engine/facade/membership.ts';
 import { bindRole } from '#engine/facade/role.ts';
@@ -187,6 +191,7 @@ async function fixture(
   option: boolean | string = true,
   reader: () => import('#engine/facade/protocol.ts').DomainReaderVersion = () =>
     2,
+  pairingIds: Record<string, ReturnType<typeof crypto.randomUUID>> = {},
 ) {
   const applyAuth = option !== false;
   const token = typeof option === 'string' ? option : undefined;
@@ -203,79 +208,116 @@ async function fixture(
     });
   const home = await open('home'), edge = await open('edge');
   await bindRole(home, { role: 'home', server: 'logical.test', node: '' });
-  await bindRole(edge, {
-    role: 'facade',
-    server: 'logical.test',
-    node: 'edge_a',
-  });
   const ht = await openTenant(home, 'logical.test', { create: true });
   await ht.tx(async (tx) => {
     await tx.users.insert('alice', 'Alice');
     await tx.users.insert('bob', 'Bob');
   });
-  const node = await initializeNode(
-    await edge.server(),
-    'logical.test',
-    'edge_a',
-  );
   const hp = new Pairings(
     await home.server(),
     ht.signer(),
     ht.publicB64,
     'a'.repeat(64),
   );
-  const fp = new Pairings(
-    await edge.server(),
-    node.signer(),
-    node.publicKey,
-    'b'.repeat(64),
-    node,
-  );
-  const bundle = await hp.create({
-    node: 'edge_a',
-    url: 'https://facade.test',
-    facadePin: 'b'.repeat(64),
-    expires: Date.now() + 60000,
-    required: [...LINK_CAPABILITIES],
-  });
-  await fp.accept(bundle);
-  await hp.confirm(
-    bundle.id,
-    await fp.complete(
+  async function enroll(
+    store: Store,
+    name: string,
+    url: string,
+    facadePin: string,
+  ) {
+    await bindRole(store, {
+      role: 'facade',
+      server: 'logical.test',
+      node: name,
+    });
+    const server = await store.server();
+    const node = await initializeNode(server, 'logical.test', name);
+    const fp = new Pairings(
+      server,
+      node.signer(),
+      node.publicKey,
+      facadePin,
+      node,
+    );
+    const id = pairingIds[name];
+    const randomUUID = crypto.randomUUID;
+    let bundle;
+    try {
+      if (id) crypto.randomUUID = () => id;
+      bundle = await hp.create({
+        node: name,
+        url,
+        facadePin,
+        expires: Date.now() + 60_000,
+        required: [...LINK_CAPABILITIES],
+      });
+    } finally {
+      if (id) crypto.randomUUID = randomUUID;
+    }
+    await fp.accept(bundle);
+    const grant = await hp.grant(
       bundle.id,
-      await hp.grant(
-        bundle.id,
-        await fp.challenge(bundle.id, bundle.secret, 'a'.repeat(64)),
-      ),
-      'a'.repeat(64),
-    ),
-  );
-  const et = await enrolledTenant(edge, fp, 'logical.test', 'edge_a');
-  const hj = new Journal(await home.server(), LINK_SUPPORTED),
-    ej = new Journal(await edge.server(), LINK_SUPPORTED);
-  const owners = new OwnerControls(
-    await edge.server(),
-    await edge.tenant('logical.test'),
-    fp,
-    node,
-  );
-  const control = await exportOwnerControl(home, ht, hp, bundle.id);
-  await ej.receive('home', [control]);
-  await owners.apply(ej, control);
-  const auth = await exportAccountAuth(home, ht, hp, bundle.id, 'alice', false);
-  await ej.receive('home', [auth]);
-  if (applyAuth) {
-    await new AccountSnapshots(edge, et, fp, owners).apply(ej, auth);
+      await fp.challenge(bundle.id, bundle.secret, 'a'.repeat(64)),
+    );
+    const receipt = await fp.complete(bundle.id, grant, 'a'.repeat(64));
+    await hp.confirm(bundle.id, receipt);
+    const et = await enrolledTenant(store, fp, 'logical.test', name);
+    const ej = new Journal(server, LINK_SUPPORTED);
+    const owners = new OwnerControls(
+      server,
+      await store.tenant('logical.test'),
+      fp,
+      node,
+    );
+    const control = await exportOwnerControl(home, ht, hp, bundle.id);
+    await ej.receive('home', [control]);
+    await owners.apply(ej, control);
+    const auth = await exportAccountAuth(
+      home,
+      ht,
+      hp,
+      bundle.id,
+      'alice',
+      false,
+    );
+    await ej.receive('home', [auth]);
+    if (applyAuth) {
+      await new AccountSnapshots(store, et, fp, owners).apply(ej, auth);
+    }
+    const es = new DomainOperations(store, et, fp, node);
+    return {
+      et,
+      fp,
+      ej,
+      owners,
+      control,
+      auth,
+      node,
+      bundle,
+      es,
+      async toEdge(records: LinkRecord[]) {
+        for (const record of records) {
+          await ej.receive('home', [record]);
+          await es.apply(ej, record);
+        }
+      },
+    };
   }
+  const first = await enroll(
+    edge,
+    'edge_a',
+    'https://facade.test',
+    'b'.repeat(64),
+  );
+  const hj = new Journal(await home.server(), LINK_SUPPORTED);
   const domains = new DomainOperations(home, ht, hp);
   const hs = {
-      apply: domains.apply.bind(domains),
-      export: (localpart: string, pairing?: string) =>
-        domains.export(localpart, pairing, reader()),
-      bootstrap: (localpart: string, pairing: string) =>
-        domains.bootstrap(localpart, pairing, reader()),
-    },
-    es = new DomainOperations(edge, et, fp, node);
+    apply: domains.apply.bind(domains),
+    export: (localpart: string, pairing?: string) =>
+      domains.export(localpart, pairing, reader()),
+    bootstrap: (localpart: string, pairing: string) =>
+      domains.bootstrap(localpart, pairing, reader()),
+  };
   if (token) {
     const hash = await hashToken(token);
     await (await edge.tenant('logical.test')).tx((conn) =>
@@ -288,17 +330,11 @@ async function fixture(
     home,
     edge,
     ht,
-    et,
     hp,
-    fp,
     hj,
-    ej,
-    owners,
-    auth,
-    node,
-    bundle,
     hs,
-    es,
+    enroll,
+    ...first,
     capture: () =>
       (home.tenant('logical.test')).then((db) =>
         db.tx(async (conn) => {
@@ -307,12 +343,6 @@ async function fixture(
           await capturePushRuleOperations(conn, 'alice', 'logical.test');
         })
       ),
-    async toEdge(records: LinkRecord[]) {
-      for (const record of records) {
-        await ej.receive('home', [record]);
-        await es.apply(ej, record);
-      }
-    },
     async close() {
       await home.close();
       await edge.close();
@@ -1062,96 +1092,45 @@ Deno.test('domain presence status: bootstrap and causal suffix preserve status w
 });
 
 Deno.test('domain presence status: an unrelated control cannot reject the delivering pairing', async () => {
-  const f = await fixture();
+  // Keep A first in both installation order and pairing-key order.
+  const f = await fixture(true, undefined, {
+    edge_a: '00000000-0000-4000-8000-000000000001',
+    edge_b: '00000000-0000-4000-8000-000000000002',
+  });
   const second = await f.open('second-edge');
   try {
     const user = '@alice:logical.test';
-    const server = await second.server();
-    await bindRole(second, {
-      role: 'facade',
-      server: 'logical.test',
-      node: 'edge_b',
-    });
-    const node = await initializeNode(server, 'logical.test', 'edge_b');
-    const fp = new Pairings(
-      server,
-      node.signer(),
-      node.publicKey,
+    const b = await f.enroll(
+      second,
+      'edge_b',
+      'https://second.test',
       'c'.repeat(64),
-      node,
     );
-    const randomUUID = crypto.randomUUID;
-    let bundle;
-    try {
-      crypto.randomUUID = () => '00000000-0000-4000-8000-000000000000';
-      bundle = await f.hp.create({
-        node: 'edge_b',
-        url: 'https://second.test',
-        facadePin: 'c'.repeat(64),
-        expires: Date.now() + 60_000,
-        required: [...LINK_CAPABILITIES],
-      });
-    } finally {
-      crypto.randomUUID = randomUUID;
-    }
-    await fp.accept(bundle);
-    await f.hp.confirm(
-      bundle.id,
-      await fp.complete(
-        bundle.id,
-        await f.hp.grant(
-          bundle.id,
-          await fp.challenge(bundle.id, bundle.secret, 'a'.repeat(64)),
-        ),
-        'a'.repeat(64),
-      ),
-    );
-    // Tenant authority supports one selected edge. The second enrollment can
-    // still leave a signed server control installed before tenant refusal.
-    await assertRejects(
-      () => exportOwnerControl(f.home, f.ht, f.hp, bundle.id),
-      MatrixError,
-      'operation owner unavailable',
-    );
-    const home = await f.home.server();
-    await home.tx(async (tx) => {
-      const [held] = await tx.query(
-        'SELECT * FROM facade_owner_activation WHERE pairing=?',
-        [f.bundle.id],
-      );
-      const [signed] = await tx.query(
-        'SELECT * FROM facade_owner_controls WHERE pairing=? AND revision=?',
-        [held.pairing, held.revision],
-      );
-      // Exercise the order in which the unrelated row is encountered first.
-      // Keep the exact activation and all signed controls unchanged.
-      await tx.execute('DELETE FROM facade_owner_activation WHERE pairing=?', [
-        f.bundle.id,
-      ]);
-      await tx.execute(
-        'DELETE FROM facade_owner_controls WHERE pairing=? AND revision=?',
-        [held.pairing, held.revision],
-      );
-      await tx.execute('INSERT INTO facade_owner_controls VALUES(?,?,?,?)', [
-        signed.pairing,
-        signed.revision,
-        signed.body_hash,
-        signed.signed_json,
-      ]);
-      await tx.execute('INSERT INTO facade_owner_activation VALUES(?,?,?)', [
-        held.pairing,
-        held.revision,
-        held.body_hash,
-      ]);
-    });
-    await f.toEdge(await f.hs.bootstrap('alice', f.bundle.id));
-    await setPresence(await f.edge.server(), user, 'online', 'admitted edge');
-    const records = await f.es.export('alice');
+    await b.toEdge(await f.hs.bootstrap('alice', b.bundle.id));
+    await setPresence(await second.server(), user, 'online', 'admitted edge');
+    const records = await b.es.export('alice');
     assertEquals(records.length, 1);
-    await f.hj.receive(f.node.node, records);
-    assertEquals(await f.hs.apply(f.hj, records[0], f.bundle.id), true);
+    assertEquals(records[0].source, b.node.node);
+    const operation = (records[0].payload as { body: DomainOperation }).body;
+    assertEquals(operation.pairing, b.bundle.id);
+    await f.hj.receive(b.node.node, records);
+
+    const home = await f.home.server();
+    const a = (f.control.payload as { body: OwnerControl }).body;
+    assertEquals(a.nodes.map((node) => node.node), ['home', 'edge_a']);
+    const controls = await home.query(
+      `SELECT a.pairing,c.signed_json FROM facade_owner_activation a
+       JOIN facade_owner_controls c ON c.pairing=a.pairing
+         AND c.revision=a.revision AND c.body_hash=a.body_hash
+       ORDER BY a.pairing`,
+    );
+    assertEquals(controls.map((row) => [row.pairing, row.signed_json]), [
+      [f.bundle.id, canonicalJson(f.control.payload)],
+      [b.bundle.id, canonicalJson(b.control.payload)],
+    ]);
+    assertEquals(await f.hs.apply(f.hj, records[0], b.bundle.id), true);
     assertEquals(
-      (await f.hj.heads(f.node.node, 'in', records[0])).applied.hash,
+      (await f.hj.heads(b.node.node, 'in', records[0])).applied.hash,
       records[0].hash,
     );
     assertEquals((await getPresence(home, user)).statusMsg, 'admitted edge');

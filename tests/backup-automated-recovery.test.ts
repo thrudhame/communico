@@ -28,6 +28,7 @@ import {
 import { AutomatedBackupRuntime } from '#engine/backup/automated/runtime.ts';
 import { BackupStateStore } from '#engine/backup/automated/state.ts';
 import { publishEncryptedPoint } from '#engine/backup/automated/verify.ts';
+import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -117,7 +118,7 @@ function holdRecoveryLock(root: string, targetDir: string) {
     await file.unlock();
     file.close();
   `;
-  const child = new Deno.Command(Deno.execPath(), {
+  const child = new DiagnosticCommand(Deno.execPath(), {
     args: [
       'eval',
       '--allow-read',
@@ -146,7 +147,7 @@ async function runRecoveryCliRestore(
   pointId: string,
   restoreManagedHttpsKeys = false,
 ): Promise<Deno.CommandOutput> {
-  return await new Deno.Command(Deno.execPath(), {
+  return await new DiagnosticCommand(Deno.execPath(), {
     args: [
       'run',
       '--config',
@@ -1240,7 +1241,7 @@ Deno.test('guided recovery CLI: a value option accepts a kit filename beginning 
       join(root, '--recovery-kit.json'),
       JSON.stringify(kit),
     );
-    const output = await new Deno.Command(Deno.execPath(), {
+    const output = await new DiagnosticCommand(Deno.execPath(), {
       args: [
         'run',
         '--config',
@@ -1282,7 +1283,7 @@ Deno.test('guided recovery CLI: managed HTTPS practice and replacement restores 
     const kitPath = join(root, 'recovery-kit.json');
     await Deno.writeTextFile(kitPath, JSON.stringify(kit));
     const practice = (candidateDir: string, optIn: boolean) =>
-      new Deno.Command(Deno.execPath(), {
+      new DiagnosticCommand(Deno.execPath(), {
         args: [
           'run',
           '--config',

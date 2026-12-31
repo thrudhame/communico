@@ -22,6 +22,7 @@ const homeOperations = new Set([
   'DELETE /_matrix/client/v3/directory/room/x',
   'PUT /_matrix/client/v3/directory/room/x',
   'POST /_matrix/client/v3/keys/device_signing/upload',
+  'POST /_matrix/client/v1/login/get_token',
   'POST /_matrix/client/v3/register',
   'GET /_matrix/client/v3/register/available',
   'DELETE /_matrix/client/v3/room_keys/keys',

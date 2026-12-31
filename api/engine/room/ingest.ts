@@ -1191,7 +1191,10 @@ async function storeGroundedIngest(
   };
   const changePos = redelivery !== null
     ? await tx.changes.append('transition', eventId, {
-      from: redelivery,
+      from: {
+        standing: redelivery.standing,
+        grounding: redelivery.grounding,
+      },
       ...payload,
     })
     : await tx.changes.append('event', eventId, payload);

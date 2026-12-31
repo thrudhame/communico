@@ -6,6 +6,7 @@ import { recordRefusal } from '#engine/federation/sender.ts';
 import { listRejectIntents } from '#engine/federation/invites.ts';
 import type { ReviewIntent } from '#engine/federation/sender.ts';
 import { roomEdges } from '#engine/room/edges.ts';
+import { roomStickyHeads } from '#engine/room/sticky.ts';
 import { advance } from '#engine/store/watermark.ts';
 import { reconcileDeviceRoom } from '#engine/server/e2ee.ts';
 import { removeNotificationFacts } from '#engine/server/notifications.ts';
@@ -163,6 +164,7 @@ export async function finishRoomRemoval(
   });
   await store.removeRoom(roomId);
   roomEdges.forgetOwner(store);
+  roomStickyHeads.forgetOwner(store);
   await db.execute('DELETE FROM watermarks WHERE source = ?', [
     roomSource('room', roomId),
   ]);

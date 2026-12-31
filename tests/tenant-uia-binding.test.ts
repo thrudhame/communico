@@ -335,7 +335,11 @@ Deno.test('tenant24 UIA sessions upgrade without granting unbound password autho
   });
   try {
     const tenant = await openTenant(store, 'uia.test', { create: true });
-    await registerUser(tenant, { localpart: 'alice', password: 'pw' });
+    await registerUser(tenant, {
+      localpart: 'alice',
+      password: 'pw',
+      accessToken: null,
+    });
     await (await store.tenant('uia.test')).execute(
       'INSERT INTO uia_sessions(session,flows,completed,created_ms) VALUES(?,?,?,?)',
       ['old', JSON.stringify(PASSWORD_FLOWS), '[]', Date.now()],

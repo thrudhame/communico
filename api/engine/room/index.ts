@@ -50,6 +50,7 @@ function bind(
   edges: EdgeOverlay,
   groups: state.StateGroups,
   rows: events.EventReads,
+  observeSticky?: sticky.StickyObserver,
   appliedAdmissions?: RoomAdmissionOptions['appliedAdmissions'],
   authority?: ReturnType<typeof eventAuthority>,
 ) {
@@ -154,10 +155,17 @@ function bind(
     sticky: {
       head: () => sticky.stickyHead(conn),
       record: (pdu: Pdu, eventId: string, receivedTs: number, now: number) =>
-        sticky.recordStickyEvent(conn, pdu, eventId, receivedTs, now),
+        sticky.recordStickyEvent(
+          conn,
+          pdu,
+          eventId,
+          receivedTs,
+          now,
+          observeSticky,
+        ),
       remove: (eventId: string) => sticky.deleteStickyEvent(conn, eventId),
       list: (input: { now: number; afterSeq?: number; limit?: number }) =>
-        sticky.listActiveStickyEvents(conn, input),
+        sticky.listActiveStickyEvents(conn, input, observeSticky),
     },
     events: {
       insert: async (
@@ -432,7 +440,7 @@ export function capturedRoom(
   return {
     id: roomId,
     store,
-    tx: (fn) => roomTransaction(store, roomId, fn, owner.readOnly),
+    tx: (fn) => roomTransaction(store, roomId, fn, owner.readOnly, null),
   };
 }
 
@@ -463,12 +471,17 @@ async function roomTransaction<T>(
   roomId: string,
   fn: (tx: RoomTx) => Promise<T>,
   run: <R>(body: (conn: Conn) => Promise<R>) => Promise<R>,
-  options: RoomAdmissionOptions = {},
+  options: RoomAdmissionOptions | null,
   authority?: ReturnType<typeof eventAuthority>,
 ): Promise<T> {
   const cutoff = roomEdges.cutoff();
-  const { result, resolutions, edges } = await run(async (conn) => {
+  // Captured files (including bases for local cuts) are not live room truth.
+  const stickyAttempt = options === null
+    ? undefined
+    : sticky.roomStickyHeads.transaction(store, roomId);
+  const { result, resolutions, edges, heads } = await run(async (conn) => {
     const edges = roomEdges.attempt(store, roomId, cutoff);
+    const heads = stickyAttempt?.();
     const groups = new state.StateGroups(conn);
     const rows = new events.EventReads(conn, edges);
     const tx = bind(
@@ -477,13 +490,14 @@ async function roomTransaction<T>(
       edges,
       groups,
       rows,
-      options.appliedAdmissions,
+      heads?.observe,
+      options?.appliedAdmissions,
       authority,
     );
     try {
-      if (options.admit) conn.admit(options.admit);
+      if (options?.admit) conn.admit(options.admit);
       const result = await fn(tx);
-      return { result, resolutions: tx.diagnostics.resolutions, edges };
+      return { result, resolutions: tx.diagnostics.resolutions, edges, heads };
     } finally {
       // Cache hits must not let an escaped RoomTx outlive its Conn.
       edges.release();
@@ -492,6 +506,7 @@ async function roomTransaction<T>(
     }
   });
   edges.commit();
+  heads?.commit();
   resolutionProbe.resolutions += resolutions;
   return result;
 }

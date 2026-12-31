@@ -154,10 +154,14 @@ Deno.test('cold roles expose only granted phase-honest Matrix replica routes wit
       await Deno.stat(tls.dir + '/facade-media').catch(() => null),
       null,
     );
+    const listenHome = async () => {
+      assert(home);
+      homePort = await home.port('client');
+      await home.port('federation');
+      await home.listening(homePort);
+    };
     home = await process(homeConfig, 'federation: enabled');
-    homePort = await home.port('client');
-    await home.port('federation');
-    await home.listening(homePort);
+    await listenHome();
     const api = async (
       path: string,
       body: unknown,
@@ -242,6 +246,7 @@ Deno.test('cold roles expose only granted phase-honest Matrix replica routes wit
     };
     const observedOutbound = (marker: string) =>
       outbound.filter((entry) => entry.body.includes(`"marker":"${marker}"`));
+    await home.observations.homeLink(pairing, true);
     await sendOutbound('direct');
     await waitOutbound('direct');
     assertEquals(observedOutbound('direct').length, 1);
@@ -307,6 +312,10 @@ Deno.test('cold roles expose only granted phase-honest Matrix replica routes wit
     assertEquals(document.server_name, 'logical.test');
     assertEquals(Object.keys(document.verify_keys).length, 2);
     assert(Object.hasOwn(document.verify_keys, initialized.keyId));
+    const homeKeyId = Object.keys(document.verify_keys).find((id) =>
+      id !== initialized.keyId
+    );
+    assert(homeKeyId);
     assert(
       Object.hasOwn(document.signatures['logical.test'], initialized.keyId),
     );
@@ -444,20 +453,47 @@ Deno.test('cold roles expose only granted phase-honest Matrix replica routes wit
       common('facade', facadePort, 'facade') + facadeFederation() +
         link('facade') + `pairfile="${bundlefile}"\n`,
     );
+    await home.observations.homeLink(pairing, true);
+    const beforeStop = home.observations.mark();
     await facade.stop();
     facade = undefined;
+    await home.observations.homeLink(pairing, false, beforeStop);
+    await sendOutbound('fallback');
+    await waitOutbound('fallback');
+    assertEquals(observedOutbound('fallback').length, 1);
+    await home.stop();
+    home = undefined;
+
+    // Only facade mode must retain a new proposal while the link is down.
+    await Deno.writeTextFile(
+      homeConfig,
+      await Deno.readTextFile(homeConfig) + '\noutbound="facade"\n',
+    );
+    home = await process(homeConfig, 'federation: enabled');
+    await listenHome();
     const beforeOfflineSend = outbound.length;
     await sendOutbound('offline');
+    const proposal = await home.observations.wait((event) =>
+      event.kind === 'egress-proposal' && event.peer === 'edge_a' &&
+      event.record.incarnation === pairing &&
+      event.record.stream === 'egress:' + destination &&
+      String(object(event.record.payload).body).includes('"marker":"offline"')
+    );
+    assert(proposal.kind === 'egress-proposal');
+    const offline = object(proposal.record.payload);
+    assertEquals(offline.mode, 'facade');
+    assertEquals(offline.destination, destination);
     // Drain the actual home process before asserting that no ungranted
     // standalone send escaped while the owner link was unavailable.
     await home.stop();
     home = undefined;
     assertEquals(outbound.length, beforeOfflineSend);
+    assertEquals(observedOutbound('offline').length, 0);
     facade = await process(facadeConfig, 'facade: link/local admin ready');
     home = await process(homeConfig, 'federation: enabled');
+    await listenHome();
     await waitOutbound('offline');
     assertEquals(observedOutbound('offline').length, 1);
-    await home.listening(homePort);
     assertEquals(await call('PUT', sendPath, sendBody), saved);
     assertEquals((await inbox()).length, 1);
     assertEquals((await status()).body.result.keyId, initialized.keyId);
@@ -469,13 +505,7 @@ Deno.test('cold roles expose only granted phase-honest Matrix replica routes wit
       roster.revision,
     );
     assert((await status()).body.result.keyRoster.lastHome >= roster.lastHome);
-    await home.stop();
-    await Deno.writeTextFile(
-      homeConfig,
-      await Deno.readTextFile(homeConfig) + '\noutbound="facade"\n',
-    );
-    home = await process(homeConfig, 'federation: enabled');
-    await home.listening(homePort);
+    await home.observations.homeLink(pairing, true);
     await sendOutbound('facade');
     await waitOutbound('facade');
     assertEquals(observedOutbound('facade').length, 1);
@@ -539,34 +569,37 @@ Deno.test('cold roles expose only granted phase-honest Matrix replica routes wit
       );
       const server = await store.server();
       const egress = await server.query(
-        'SELECT mode,body,result_json FROM facade_egress ORDER BY txn_id',
+        'SELECT txn_id,mode,body,result_json FROM facade_egress ORDER BY txn_id',
       );
-      for (const marker of ['direct', 'offline', 'facade']) {
+      const deliveries = [
+        ['direct', 'direct', homeKeyId],
+        ['fallback', null, homeKeyId],
+        ['offline', 'facade', initialized.keyId],
+        ['facade', 'facade', initialized.keyId],
+        ['barrier', 'facade', initialized.keyId],
+      ] as const;
+      for (const [marker, mode, keyId] of deliveries) {
+        const wire = observedOutbound(marker);
+        assertEquals(wire.length, 1, `wire delivery for ${marker}`);
+        assert(
+          wire[0].authorization.includes(`key="${keyId}"`),
+          `wire signer for ${marker}`,
+        );
         const matching = egress.filter((row) =>
           String(row.body).includes(`"marker":"${marker}"`)
         );
         assertEquals(
           matching.length,
-          1,
+          mode === null ? 0 : 1,
           `durable destination owner for ${marker}`,
         );
-        assertEquals(
-          matching[0].mode,
-          marker === 'facade' ? 'facade' : 'direct',
-        );
+        if (mode === null) continue;
+        assertEquals(matching[0].mode, mode);
+        if (marker === 'offline') {
+          assertEquals(matching[0].txn_id, offline.txnId);
+          assertEquals(matching[0].body, offline.body);
+        }
         assertEquals(JSON.parse(String(matching[0].result_json)), { pdus: {} });
-        assertEquals(observedOutbound(marker).length, 1);
-        assert(
-          observedOutbound(marker)[0].authorization.includes(
-            `key="${
-              marker === 'facade'
-                ? initialized.keyId
-                : Object.keys(document.verify_keys).find((id) =>
-                  id !== initialized.keyId
-                )
-            }"`,
-          ),
-        );
       }
       const [admission] = await server.query(
         'SELECT txn_id,evidence_json,response_json FROM facade_ingress',

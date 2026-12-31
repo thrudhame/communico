@@ -95,6 +95,7 @@ const F2_AUTH: readonly Rule[] = [
   ...['PUT', 'DELETE'].map((method) =>
     route(method, /^\/_matrix\/client\/v3\/devices\/[^/]+$/, 'auth')
   ),
+  route('POST', literal('/_matrix/client/v1/login/get_token'), 'auth', 'home'),
   ...['register', 'account/password', 'keys/device_signing/upload'].map((
     name,
   ) => route('POST', literal('/_matrix/client/v3/' + name), 'auth', 'home')),
