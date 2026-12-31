@@ -724,6 +724,13 @@ Deno.test('live link hello advances authority and rejects rolled-back facade sna
         enforceRollbackFence
           ? facadeDb.tx((conn) => assertNoSnapshotRollback(conn, observed))
           : readAuthorityGeneration(facadeDb),
+      wireRanges: () =>
+        Promise.resolve([{
+          source: 'edge_a',
+          incarnation: node.incarnation,
+          firstId: 7001,
+          lastId: 7999,
+        }]),
     });
     transport = await startLinkTransport({
       hostname: '127.0.0.1',
@@ -757,7 +764,14 @@ Deno.test('live link hello advances authority and rejects rolled-back facade sna
       generationStore,
     );
 
-    assertEquals((await client.hello(undefined, 0)).authorityGeneration, 1);
+    const firstHello = await client.hello(undefined, 0);
+    assertEquals(firstHello.authorityGeneration, 1);
+    assertEquals(firstHello.wireRanges, [{
+      source: 'edge_a',
+      incarnation: node.incarnation,
+      firstId: 7001,
+      lastId: 7999,
+    }]);
     assertEquals(await readAuthorityGeneration(facadeDb), 1);
     assertEquals(await readConfirmedPeerGeneration(homeDb, bundle.id), 1);
     assertEquals((await client.hello()).authorityGeneration, 2);
@@ -1053,10 +1067,30 @@ Deno.test('restored Home: active peers fence restore until every surviving peer 
       'facade snapshot rollback detected',
     );
 
-    // Once pair-b checks in with >= 4, reconcile_pending clears.
-    await observeRestoredPeerHello(f.serverDb, 'pair-b', 12, 8);
+    // Once pair-b checks in with >= 4 and its post-backup wire range, the range
+    // is reserved in tenantDb before reconcile_pending clears.
+    await observeRestoredPeerHello(f.serverDb, 'pair-b', 12, 8, f.tenantDb, [{
+      source: 'pair-b',
+      incarnation: 'pair-b-inc',
+      firstId: 5001,
+      lastId: 5999,
+    }]);
     assertEquals(await homeRestoreReconcilePending(f.serverDb), false);
     await assertHomeRestoreReconciled(f.serverDb);
+    assertEquals(
+      await f.tenantDb.query(
+        'SELECT first_id,last_id FROM device_wire_ranges WHERE source=? AND incarnation=?',
+        ['pair-b', 'pair-b-inc'],
+      ),
+      [{ first_id: 5001, last_id: 5999 }],
+    );
+    const nextLane = await f.tenantDb.tx((conn) =>
+      reserveDeviceWireLane(conn, 'edge_post_restore', 'post-inc')
+    );
+    assert(
+      nextLane.offset > 5999 || (nextLane.last ?? 0) < 5001,
+      'post-restore lane must not overlap surviving hello wire range',
+    );
     assertEquals(
       await f.serverDb.query('SELECT revision FROM facade_control'),
       [{ revision: 13 }],

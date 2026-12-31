@@ -65,6 +65,12 @@ import {
 export type Hello = {
   revision: number;
   authorityGeneration?: number;
+  wireRanges?: {
+    source: string;
+    incarnation: string;
+    firstId: number;
+    lastId: number;
+  }[];
   scopes: string[];
   incoming: Heads[];
   outgoing: Heads[];
@@ -473,6 +479,26 @@ export class JournalClient {
     const authorityGeneration = value.authorityGeneration === undefined
       ? undefined
       : integer(value.authorityGeneration, 0);
+    const wireRanges = value.wireRanges === undefined
+      ? undefined
+      : list(value.wireRanges).map((raw) => {
+        const entry = object(raw);
+        const firstId = integer(entry.firstId, 0);
+        const lastId = integer(entry.lastId, 0);
+        if (lastId < firstId) {
+          throw new LinkError(
+            'LINK_BAD_RECORD',
+            'invalid hello wire range',
+            400,
+          );
+        }
+        return {
+          source: text(entry.source),
+          incarnation: text(entry.incarnation),
+          firstId,
+          lastId,
+        };
+      });
     const heads = (raw: unknown, home: boolean): Heads[] => {
       const entries = list(raw).map((entry) => ({
         ...this.stream(entry, home),
@@ -515,6 +541,7 @@ export class JournalClient {
     const hello = {
       revision,
       ...(authorityGeneration !== undefined && { authorityGeneration }),
+      ...(wireRanges !== undefined && { wireRanges }),
       scopes: list(value.scopes).map(text),
       incoming: negotiatedHeads(value.incoming, true),
       outgoing: negotiatedHeads(value.outgoing, false),

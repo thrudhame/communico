@@ -256,6 +256,14 @@ export function linkHandler(options: {
   managedTlsProfile?: TlsProfile;
   authorityGeneration?(): Promise<number>;
   checkAuthorityGeneration?(observedGeneration: number): Promise<number>;
+  wireRanges?(): Promise<
+    readonly {
+      source: string;
+      incarnation: string;
+      firstId: number;
+      lastId: number;
+    }[]
+  >;
 }): (request: Request, peerPin: string) => Promise<Response> {
   const challenges = new Map<string, { token: string; started: number }>();
   const reportedHolds = new Map<string, Set<string>>();
@@ -616,9 +624,11 @@ export function linkHandler(options: {
         true,
       );
       const tls = options.managedTlsProfile;
+      const wireRanges = await options.wireRanges?.();
       return response({
         revision: grant.body.revision,
         ...(authorityGeneration !== undefined && { authorityGeneration }),
+        ...(wireRanges?.length ? { wireRanges } : {}),
         supported: journal.supported.filter((entry) =>
           (entry.type !== MEDIA_COPY_CAPABILITY.type ||
             options.mediaExports?.() !== undefined) &&

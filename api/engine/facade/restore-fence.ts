@@ -100,14 +100,50 @@ export async function assertHomeRestoreReconciled(
   }
 }
 
+export async function readObservedWireRanges(
+  tenantDb: Pick<Database, 'query'>,
+): Promise<ObservedWireRange[]> {
+  return (await tenantDb.query(
+    'SELECT source,incarnation,first_id,last_id FROM device_wire_ranges ORDER BY source,incarnation',
+  )).map((row) => ({
+    source: String(row.source),
+    incarnation: String(row.incarnation),
+    firstId: nonnegative(Number(row.first_id), 'wire range first ID'),
+    lastId: nonnegative(Number(row.last_id), 'wire range last ID'),
+  }));
+}
+
 export async function observeRestoredPeerHello(
   serverDb: Database,
   pairing: string,
   revision: number,
   authorityGeneration: number,
+  tenantDb?: Database,
+  wireRanges: readonly ObservedWireRange[] = [],
 ): Promise<void> {
   nonnegative(revision, 'observed peer revision');
   nonnegative(authorityGeneration, 'observed authority generation');
+  for (const range of wireRanges) {
+    if (!range.source || !range.incarnation) {
+      throw new LinkError('LINK_DIVERGED', 'invalid observed wire range');
+    }
+    nonnegative(range.firstId, 'wire range first ID');
+    nonnegative(range.lastId, 'wire range last ID');
+    if (range.lastId < range.firstId) {
+      throw new LinkError('LINK_DIVERGED', 'invalid observed wire range');
+    }
+  }
+  if (tenantDb && wireRanges.length) {
+    await tenantDb.tx(async (conn) => {
+      for (const range of wireRanges) {
+        await installDeviceWireLane(conn, range.source, range.incarnation, {
+          offset: range.firstId,
+          stride: 2,
+          last: range.lastId,
+        });
+      }
+    });
+  }
   await serverDb.tx(async (conn) => {
     await conn.execute(
       'UPDATE facade_control SET revision=? WHERE singleton=1 AND revision<=?',

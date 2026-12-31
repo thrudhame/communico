@@ -44,6 +44,7 @@ import { linkHandler } from './link.ts';
 import {
   assertNoSnapshotRollback,
   readAuthorityGeneration,
+  readObservedWireRanges,
 } from './restore-fence.ts';
 import { restoreLogIdentity } from './restore-log.ts';
 import { startRestoreReplay } from './restore-replay.ts';
@@ -1375,6 +1376,12 @@ export async function openFacadeRuntime(
         authorityGeneration: () => readAuthorityGeneration(server),
         checkAuthorityGeneration: (observed) =>
           server.tx((conn) => assertNoSnapshotRollback(conn, observed)),
+        wireRanges: async () =>
+          tenant
+            ? await readObservedWireRanges(
+              await store.tenant(tenant.serverName),
+            )
+            : [],
         limits: livePageLimits(),
         mediaExports: settings.phase === 'f2'
           ? () =>
