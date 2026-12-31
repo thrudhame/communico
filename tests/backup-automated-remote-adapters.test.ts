@@ -27,6 +27,7 @@ import {
   WebDavBackupAdapter,
 } from '#engine/backup/automated/webdav-adapter.ts';
 import { createHash, createHmac } from 'node:crypto';
+import { controlledDeadline } from '#tests/support/timers.ts';
 
 const accessKeyId = 'AKIAIOSFODNN7EXAMPLE';
 const secretAccessKey = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
@@ -620,6 +621,91 @@ Deno.test('S3 probe rejects overwrite, conflict and corruption and cleans up onl
         report.detail!.includes('conditional writes'),
         outcome !== 'denied',
       );
+    }
+  }
+});
+
+Deno.test('S3 probe deadline covers bodies, pagination, cleanup and late HEAD without affecting normal writes', async () => {
+  for (const stop of ['read', 'list', 'cleanup', 'head']) {
+    const deadline = controlledDeadline(15000);
+    const methods: string[] = [];
+    const signals: (AbortSignal | null | undefined)[] = [];
+    let key = '';
+    let stored: BodyInit | null = null;
+    const stalledBody = function stalledBody() {
+      const stream = new ReadableStream<Uint8Array>({
+        pull() {
+          deadline.fire();
+        },
+      }, { highWaterMark: 0 });
+      return new Response(stream);
+    };
+    const adapter = new S3BackupAdapter({
+      endpoint: 'https://s3.example.test',
+      bucket: 'backup-bucket',
+      region,
+      accessKeyId,
+      secretAccessKey,
+      fetch: (input, init) => {
+        const url = new URL(String(input));
+        methods.push(init!.method!);
+        signals.push(init?.signal);
+        if (init?.method === 'PUT') {
+          if (key === url.pathname) {
+            const status = stop === 'cleanup' ? 409 : 412;
+            return Promise.resolve(new Response(null, { status }));
+          }
+          key = url.pathname;
+          stored = init.body!;
+          return Promise.resolve(new Response(null));
+        }
+        if (url.searchParams.has('list-type')) {
+          const next = url.searchParams.has('continuation-token');
+          if (next && stop === 'list') return Promise.resolve(stalledBody());
+          const content = next
+            ? `<Contents><Key>${key.slice(1)}</Key></Contents>`
+            : '<NextContinuationToken>next</NextContinuationToken>';
+          return Promise.resolve(
+            new Response(
+              `<ListBucketResult>${content}<IsTruncated>${!next}</IsTruncated></ListBucketResult>`,
+            ),
+          );
+        }
+        if (init?.method === 'GET') {
+          return Promise.resolve(
+            stop === 'read' && key.startsWith('/probes/')
+              ? stalledBody()
+              : new Response(stored),
+          );
+        }
+        if (init?.method === 'DELETE') {
+          if (stop === 'cleanup') {
+            deadline.fire();
+            return new Promise<Response>(() => {});
+          }
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        deadline.fire();
+        return Promise.resolve(new Response(null, { status: 404 }));
+      },
+    });
+    try {
+      const report = await adapter.testWriter();
+      assertFalse(report.ok);
+      assertStringIncludes(report.detail!, 'timed out');
+      const sequence = ['PUT', 'PUT', 'GET', 'GET', 'GET', 'DELETE', 'HEAD'];
+      const expected = stop === 'cleanup'
+        ? ['PUT', 'PUT', 'DELETE']
+        : sequence.slice(0, stop === 'read' ? 3 : stop === 'list' ? 5 : 7);
+      assertEquals(methods, expected);
+      assert(signals[0]?.aborted);
+      assert(signals.every((signal) => signal === signals[0]));
+      const receipt = await adapter.putObject('normal', testBytes(4));
+      assertEquals(receipt.size, 4);
+      assertEquals(methods, [...expected, 'PUT', 'GET']);
+      assert(signals.slice(-2).every((signal) => !signal?.aborted));
+    } finally {
+      deadline.restore();
     }
   }
 });

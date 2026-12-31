@@ -5,6 +5,15 @@ export const b2Keys = {
 
 export const b2Token = 'sample-authorization-token';
 export const b2Endpoint = 'https://s3.us-west-001.backblazeb2.com';
+export const invalidB2BucketNames = [
+  '.archive',
+  'archive.',
+  'home..archive',
+  'a.bcd',
+  'a.'.repeat(31) + 'bc',
+  'home/archive',
+  'home_archive',
+];
 export const readPermissions = ['listFiles', 'readFiles'];
 export const backupPermissions = [
   ...readPermissions,

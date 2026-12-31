@@ -325,7 +325,7 @@ function HomeSettings(
             </dl>
             <details class='setup-advanced' ref={advanced}>
               <summary>Advanced settings</summary>
-              <div class='setup-form'>
+              <fieldset class='setup-form' disabled={props.state.busy}>
                 <div class='setup-field'>
                   <div class='setup-row'>
                     <label for='setup-cache'>
@@ -436,7 +436,7 @@ function HomeSettings(
                       })}
                   />
                 </label>
-              </div>
+              </fieldset>
             </details>
             <Footer flow={props.flow} busy={props.state.busy}>
               {props.state.busy ? 'Starting Home...' : 'Finish & start server'}
@@ -469,7 +469,7 @@ const acmeChoices = {
 
 function FacadeDetails(props: { state: SetupState; flow: Flow }) {
   return (
-    <>
+    <fieldset class='setup-form' disabled={props.state.busy}>
       <Intro title='Facade details'>
         Use the same Matrix domain as your Home server.
       </Intro>
@@ -549,7 +549,7 @@ function FacadeDetails(props: { state: SetupState; flow: Flow }) {
       <Footer flow={props.flow} busy={props.state.busy}>
         {props.state.busy ? 'Preparing facade...' : 'Continue to pairing'}
       </Footer>
-    </>
+    </fieldset>
   );
 }
 
@@ -575,6 +575,7 @@ function FacadePairing(props: { state: SetupState; flow: Flow }) {
         Home Enrollment Code
         <textarea
           name='homeCode'
+          disabled={props.state.busy}
           rows={3}
           placeholder='communico-home-v1:...'
           required
@@ -862,7 +863,7 @@ function RestoreSource(props: {
     return 'root' in current ? current.root : '';
   };
   return (
-    <>
+    <fieldset class='setup-form' disabled={props.state.busy}>
       <Intro title='Restore from backup'>
         Enter the one-use code printed by the setup console, choose the backup
         location, and load its recovery kit. Inspection does not change the
@@ -875,7 +876,6 @@ function RestoreSource(props: {
           name='recoveryCode'
           autocomplete='off'
           required
-          disabled={props.state.busy}
           value={props.state.recoveryCode}
           onInput={(event) =>
             props.flow.edit({ recoveryCode: event.currentTarget.value })}
@@ -888,7 +888,6 @@ function RestoreSource(props: {
           name='recoveryKit'
           accept={recoveryKitAccept}
           required={!props.state.recoveryKit}
-          disabled={props.state.busy}
           onChange={(event) => {
             const file = takeSelectedFile(event.currentTarget);
             if (file) void props.flow.loadRecoveryKit(file);
@@ -903,7 +902,6 @@ function RestoreSource(props: {
         Backup destination
         <select
           name='restoreKind'
-          disabled={props.state.busy}
           value={target().kind}
           onChange={(event) =>
             props.flow.edit({
@@ -970,7 +968,7 @@ function RestoreSource(props: {
       >
         {props.state.busy ? 'Inspecting backup...' : 'Inspect backup'}
       </Footer>
-    </>
+    </fieldset>
   );
 }
 

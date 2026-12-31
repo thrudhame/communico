@@ -9,6 +9,7 @@ import {
   b2Keys,
   b2Token,
   backupPermissions,
+  invalidB2BucketNames,
   readPermissions,
 } from './b2-fixtures.ts';
 
@@ -17,6 +18,7 @@ Deno.test('B2 v4 uses named restricted buckets without listing, preserving the k
   auth.apiInfo.storageApi.allowed.buckets!.push(
     { id: 'id2', name: 'another-home' },
     { id: 'id3', name: null },
+    { id: 'id4', name: 'home.weekly.archive' },
   );
   const requests: Request[] = [];
   const fetcher: typeof fetch = (url, init) => {
@@ -26,7 +28,7 @@ Deno.test('B2 v4 uses named restricted buckets without listing, preserving the k
   assertEquals(await discoverB2Buckets(b2Keys, 'recovery', fetcher), {
     endpoint: b2Endpoint,
     region: 'us-west-001',
-    buckets: ['another-home', 'home-backups'],
+    buckets: ['another-home', 'home-backups', 'home.weekly.archive'],
     namePrefix: 'home/',
   });
   assertEquals(requests.length, 1);
@@ -72,7 +74,12 @@ Deno.test('B2 unrestricted keys list S3 buckets only on the authorized native or
             options: ['s3'],
             bucketInfo: { token: b2Token },
           },
-          { bucketName: 'legacy-home', bucketType: 'allPublic', options: [] },
+          {
+            bucketName: 'home.archive',
+            bucketType: 'allPublic',
+            options: ['s3'],
+          },
+          { bucketName: 'legacy.home', bucketType: 'allPublic', options: [] },
           { bucketName: 'archive', bucketType: 'snapshot' },
         ],
       },
@@ -81,7 +88,7 @@ Deno.test('B2 unrestricted keys list S3 buckets only on the authorized native or
   assertEquals(await discoverB2Buckets(b2Keys, 'backup', fetcher), {
     endpoint: b2Endpoint,
     region: 'us-west-001',
-    buckets: ['home-backups'],
+    buckets: ['home-backups', 'home.archive'],
     namePrefix: '',
   });
   assertEquals(requests.length, 2);
@@ -121,6 +128,9 @@ Deno.test('B2 discovery rejects invalid grants, service URLs and provider errors
       { s3ApiUrl: b2Endpoint.replace('https:', 'http:') },
       { s3ApiUrl: b2Endpoint + '?query' },
       { s3ApiUrl: b2Endpoint.replace('s3.', 'guest@s3.') },
+      ...invalidB2BucketNames.map((name) => ({
+        allowed: { ...storage.allowed, buckets: [{ id: 'bad', name }] },
+      })),
       {
         allowed: {
           ...storage.allowed,

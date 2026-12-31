@@ -34,6 +34,51 @@ await using browser = await openBrowser(`(() => {
   };
 })()`);
 
+async function submitWhileLocked(
+  page: Awaited<ReturnType<typeof openBrowser>>,
+  label: string,
+  action: string,
+) {
+  // Hold the actual request so the check cannot race a fast local server.
+  const path = JSON.stringify(`/api/v1/setup/${action}`);
+  await page.evaluate(`(() => {
+    const live = window.fetch;
+    window.fetch = (request, options) => {
+      const url = new URL(request, location.href);
+      if (url.pathname !== ${path}) return live(request, options);
+      window.fetch = live;
+      return new Promise(resolve => {
+        window.releaseSetup = () => {
+          delete window.releaseSetup;
+          resolve(live(request, options));
+        };
+      });
+    };
+  })()`);
+  await page.click(button(label));
+  await page.expect(
+    `!!window.releaseSetup && !!${query('form[aria-busy=true]')}`,
+    `${action}: submission in progress`,
+  );
+  try {
+    assertEquals(
+      await page.evaluate(`(() => {
+        const fields = document.querySelector('form').querySelectorAll(
+          'input, select, textarea:not([readonly]), .setup-tiers button'
+        );
+        return fields.length > 0 && [...fields].every(el => el.matches(':disabled'));
+      })()`),
+      true,
+      `${action}: editable setup controls are disabled during submission`,
+    );
+    if (action === 'facade/complete') {
+      assert(await page.evaluate(`!!${query('.setup-copy:enabled')}`));
+    }
+  } finally {
+    await page.evaluate('window.releaseSetup()');
+  }
+}
+
 await browser.goto(setup);
 await browser.expect(contains('[role="status"]', 'Could not check Communico'));
 assertEquals(await browser.evaluate(`window.setupRequests`), [
@@ -76,7 +121,7 @@ await browser.expect(
 await browser.fill('input[name="adminPort"]', String(adminPort));
 await browser.click(query('details summary'));
 await browser.expect(contains('body', `:${adminPort}`));
-await browser.click(button('Finish & start server'));
+await submitWhileLocked(browser, 'Finish & start server', 'home');
 await waitFor(
   () =>
     browser.evaluate<boolean>(`location.origin === ${JSON.stringify(admin)}`),
@@ -289,7 +334,7 @@ async function checkBackupAndRecovery() {
   await restore.fill('input[name=recoveryCode]', code);
   await checkBucketPicker(restore, 'restore');
   await restore.fill('input[placeholder="/mnt/backups/communico"]', repository);
-  await restore.click(button('Inspect backup'));
+  await submitWhileLocked(restore, 'Inspect backup', 'restore/inspect');
   const pointSelect = query('select[name=pointId]');
   await restore.expect(`${pointSelect}?.value === ${JSON.stringify(pointId)}`);
   assertEquals(await restore.evaluate(`${pointSelect}.title`), pointId);
@@ -360,7 +405,7 @@ await edge.fill('input[name="linkPort"]', String(linkPort));
 await edge.click(
   `[...document.querySelectorAll('.setup-segments label')].find(label => label.textContent.trim() === 'Off')`,
 );
-await edge.click(button('Continue to pairing'));
+await submitWhileLocked(edge, 'Continue to pairing', 'facade/prepare');
 await edge.expect(contains('h1', 'Pair with Home'));
 const facadeCode = await edge.expect<string>(
   `${query('textarea[readonly]')}?.value`,
@@ -410,7 +455,7 @@ await browser.expect(
   })`,
 );
 await edge.fill('textarea[name="homeCode"]', homeCode);
-await edge.click(button('Complete & start facade'));
+await submitWhileLocked(edge, 'Complete & start facade', 'facade/complete');
 await edge.expect(contains('h1', 'Facade is live'));
 await facade.process.waitLog(/facade: link\/local admin ready/);
 await assertSetupPortClosed(edgeSetup);

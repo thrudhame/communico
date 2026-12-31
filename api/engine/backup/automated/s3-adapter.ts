@@ -10,6 +10,7 @@ import {
   type ObjectReceipt,
 } from '#engine/backup/automated/repository.ts';
 import { canonicalJson } from '#engine/canonical.ts';
+import { abortable } from '#engine/net/abort.ts';
 
 export type S3AdapterConfig = {
   id?: string;
@@ -287,12 +288,18 @@ function parseJson(text: string): unknown {
 }
 
 class S3HttpError extends Error {
-  constructor(readonly status: number, method: string) {
+  constructor(readonly status: number, readonly method: string) {
     super('S3 ' + method + ' request failed with HTTP ' + status);
   }
 }
 
 export function s3WriterFailure(checks: CapabilityReport['checks']): string {
+  if (checks.within_deadline === false) {
+    return 'S3 writer check timed out. Check the endpoint and network connection, then retry.';
+  }
+  if (checks.conditional_put_supported === false) {
+    return 'The S3 endpoint rejected conditional PUT (HTTP 501). Use storage that supports If-None-Match: * to prevent overwrites.';
+  }
   if (
     checks.write &&
     (!checks.conditional_write || (checks.read && !checks.read_back))
@@ -382,10 +389,12 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
   private async request(
     method: string,
     url: URL,
+    signal?: AbortSignal,
     bytes: Uint8Array = emptyBytes,
     headers = new Headers(),
     acceptedStatuses: number[] = [200],
   ): Promise<Response> {
+    signal?.throwIfAborted();
     const requestUrl = canonicalUrl(url);
     const payloadSha256 = await sha256Hex(bytes);
     const signed = await signS3Request({
@@ -399,12 +408,15 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
       sessionToken: this.sessionToken,
     });
     const hasBody = method !== 'GET' && method !== 'HEAD';
+    signal?.throwIfAborted();
     const response = await this.fetchImpl(requestUrl, {
       method,
+      signal,
       headers: signed,
       body: hasBody ? bytes as BodyInit : undefined,
       redirect: 'error',
     });
+    signal?.throwIfAborted();
     if (!acceptedStatuses.includes(response.status)) {
       await response.body?.cancel();
       throw new S3HttpError(response.status, method);
@@ -412,16 +424,25 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     return response;
   }
 
-  private async readKey(key: string): Promise<Uint8Array> {
-    const response = await this.request('GET', this.objectUrl(key));
-    return new Uint8Array(await response.arrayBuffer());
+  private async readKey(
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<Uint8Array> {
+    const response = await this.request('GET', this.objectUrl(key), signal);
+    const bytes = await abortable(signal, () => response.arrayBuffer());
+    return new Uint8Array(bytes);
   }
 
-  private async writeKey(key: string, bytes: Uint8Array): Promise<void> {
+  private async writeKey(
+    key: string,
+    bytes: Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const headers = new Headers({ 'If-None-Match': '*' });
     const response = await this.request(
       'PUT',
       this.objectUrl(key),
+      signal,
       bytes,
       headers,
       [200, 201, 204, 409, 412],
@@ -453,10 +474,11 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     return storedDigest;
   }
 
-  private async deleteKey(key: string): Promise<void> {
+  private async deleteKey(key: string, signal?: AbortSignal): Promise<void> {
     const response = await this.request(
       'DELETE',
       this.objectUrl(key),
+      signal,
       emptyBytes,
       new Headers(),
       [200, 202, 204],
@@ -464,10 +486,11 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     await response.body?.cancel();
   }
 
-  private async hasKey(key: string): Promise<boolean> {
+  private async hasKey(key: string, signal?: AbortSignal): Promise<boolean> {
     const response = await this.request(
       'HEAD',
       this.objectUrl(key),
+      signal,
       emptyBytes,
       new Headers(),
       [200, 404],
@@ -477,7 +500,11 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     return true;
   }
 
-  private async listIds(directory: Directory, suffix = ''): Promise<string[]> {
+  private async listIds(
+    directory: Directory,
+    suffix = '',
+    signal?: AbortSignal,
+  ): Promise<string[]> {
     const prefix = this.prefix + directory + '/';
     const ids = new Set<string>();
     const seenTokens = new Set<string>();
@@ -493,8 +520,9 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
         seenTokens.add(continuationToken);
         url.searchParams.set('continuation-token', continuationToken);
       }
-      const response = await this.request('GET', url);
-      const page = parseS3ListXml(await response.text());
+      const response = await this.request('GET', url, signal);
+      const xml = await abortable(signal, () => response.text());
+      const page = parseS3ListXml(xml);
       for (const key of page.keys) {
         if (!key.startsWith(prefix)) {
           throw new Error('unexpected key in S3 backup listing');
@@ -643,7 +671,8 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
   }
 
   async testWriter(): Promise<CapabilityReport> {
-    const checks = {
+    const signal = AbortSignal.timeout(15000);
+    const checks: CapabilityReport['checks'] = {
       write: false,
       conditional_write: false,
       read: false,
@@ -651,24 +680,52 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
       listing: false,
       delete: false,
     };
+    try {
+      // Bound the full operation, including signing and best-effort cleanup,
+      // even when an injected transport ignores cancellation.
+      await abortable(signal, () => this.probeWriter(checks, signal));
+      signal.throwIfAborted();
+      return { mode: 'writer', ok: true, checks };
+    } catch (error) {
+      if (signal.aborted) {
+        checks.within_deadline = false;
+      } else if (
+        error instanceof S3HttpError && error.method === 'PUT' &&
+        error.status === 501
+      ) {
+        checks.conditional_put_supported = false;
+      }
+      return {
+        mode: 'writer',
+        ok: false,
+        checks: { ...checks },
+        detail: s3WriterFailure(checks),
+      };
+    }
+  }
+
+  private async probeWriter(
+    checks: CapabilityReport['checks'],
+    signal: AbortSignal,
+  ): Promise<void> {
     const probeId = 'probe-' + crypto.randomUUID();
     const key = this.key('probes', probeId);
     const bytes = crypto.getRandomValues(new Uint8Array(64));
     let cleanup = false;
     try {
-      await this.writeKey(key, bytes);
+      await this.writeKey(key, bytes, signal);
       cleanup = true;
       checks.write = true;
       const different = bytes.slice();
       different[0] ^= 1;
       try {
-        await this.writeKey(key, different);
+        await this.writeKey(key, different, signal);
         throw new Error('S3 accepted a duplicate conditional write');
       } catch (error) {
         if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
       }
       checks.conditional_write = true;
-      const stored = await this.readKey(key);
+      const stored = await this.readKey(key, signal);
       checks.read = true;
       if (stored.length !== bytes.length) {
         throw new Error('backup writer probe read-back length mismatch');
@@ -677,25 +734,20 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
         throw new Error('backup writer probe read-back digest mismatch');
       }
       checks.read_back = true;
-      if (!(await this.listIds('probes')).includes(probeId)) {
+      if (!(await this.listIds('probes', '', signal)).includes(probeId)) {
         throw new Error('backup writer probe is missing from listing');
       }
       checks.listing = true;
-      await this.deleteKey(key);
+      await this.deleteKey(key, signal);
       cleanup = false;
-      if (await this.hasKey(key)) {
+      if (await this.hasKey(key, signal)) {
         throw new Error('backup writer probe survived deletion');
       }
       checks.delete = true;
-      return { mode: 'writer', ok: true, checks };
-    } catch {
-      if (cleanup) await this.deleteKey(key).catch(() => {});
-      return {
-        mode: 'writer',
-        ok: false,
-        checks,
-        detail: s3WriterFailure(checks),
-      };
+    } finally {
+      if (cleanup && !signal.aborted) {
+        await this.deleteKey(key, signal).catch(() => {});
+      }
     }
   }
 }

@@ -8,6 +8,7 @@ import {
   assertThrows,
 } from '@std/assert';
 import { join } from '@std/path';
+import { controlledDeadline } from '#tests/support/timers.ts';
 import {
   answerKitChallenge,
   generateRecoveryKit,
@@ -662,6 +663,90 @@ Deno.test('backup runtime: mounted share warnings follow the operator setting in
   });
 });
 
+function s3ProbeInput() {
+  return {
+    id: 'probe',
+    name: 'Probe',
+    schedule,
+    retention: retention(),
+    verifyWriter: true as const,
+    target: {
+      kind: 's3' as const,
+      config: {
+        endpoint: 'https://s3.example.test',
+        bucket: 'probe',
+        region: 'us-east-1',
+        accessKeyId: 'test-id',
+        secretAccessKey: 'private-key',
+      },
+    },
+  };
+}
+
+Deno.test('backup runtime: S3 writer timeout never saves a late successful PUT', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store } = await makeHarness(root);
+    const original = globalThis.fetch;
+    const deadline = controlledDeadline(15000);
+    const methods: string[] = [];
+    try {
+      globalThis.fetch = (_input, init) => {
+        methods.push(init!.method!);
+        deadline.fire();
+        return Promise.resolve(new Response('private provider data'));
+      };
+      const error = await assertRejects(
+        () => runtime.addDestination(s3ProbeInput()),
+        Error,
+        'timed out',
+      );
+      assertFalse(error.message.includes('private'));
+      assertEquals(methods, ['PUT']);
+      assertEquals(store.state.destinations, []);
+    } finally {
+      deadline.restore();
+      globalThis.fetch = original;
+    }
+  });
+});
+
+Deno.test('backup runtime: S3 writer rejects unsupported conditional PUT without retry or activation', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store } = await makeHarness(root);
+    const original = globalThis.fetch;
+    try {
+      for (const unsupportedAt of [1, 2]) {
+        const methods: string[] = [];
+        const conditions: (string | null)[] = [];
+        globalThis.fetch = (_input, init) => {
+          methods.push(init!.method!);
+          if (init?.method === 'PUT') {
+            conditions.push(new Headers(init.headers).get('if-none-match'));
+          }
+          const status = methods.length === unsupportedAt ? 501 : 200;
+          return Promise.resolve(
+            new Response('private provider data', { status }),
+          );
+        };
+        const error = await assertRejects(
+          () => runtime.addDestination(s3ProbeInput()),
+          Error,
+          'conditional PUT',
+        );
+        assertFalse(error.message.includes('private'));
+        assertEquals(conditions, unsupportedAt === 1 ? ['*'] : ['*', '*']);
+        assertEquals(
+          methods,
+          unsupportedAt === 1 ? ['PUT'] : ['PUT', 'PUT', 'DELETE'],
+        );
+        assertEquals(store.state.destinations, []);
+      }
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});
+
 Deno.test('backup runtime: S3 writer rejection distinguishes denied reads from wrong bytes', async () => {
   await withTempRoot(async (root) => {
     const { runtime } = await makeHarness(root);
@@ -682,24 +767,7 @@ Deno.test('backup runtime: S3 writer rejection distinguishes denied reads from w
           );
         };
         const error = await assertRejects(
-          () =>
-            runtime.addDestination({
-              id: 'probe',
-              name: 'Probe',
-              schedule,
-              retention: retention(),
-              verifyWriter: true,
-              target: {
-                kind: 's3',
-                config: {
-                  endpoint: 'https://s3.example.test',
-                  bucket: 'probe',
-                  region: 'us-east-1',
-                  accessKeyId: 'test-id',
-                  secretAccessKey: 'private-key',
-                },
-              },
-            }),
+          () => runtime.addDestination(s3ProbeInput()),
           Error,
           denied ? 'read permission' : 'conditional write',
         );

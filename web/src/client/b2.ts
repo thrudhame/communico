@@ -7,6 +7,8 @@ import type { AdminApi } from './api.ts';
 import type { OperationValues } from './operation-view.ts';
 import { AdminRequestError } from '../protocol/errors.ts';
 
+const bucketName = /^(?=.{6,63}$)[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$/;
+
 export const destinationKinds = [
   { value: 'local', label: 'Local path' },
   { value: 'smb', label: 'SMB mount' },
@@ -87,9 +89,7 @@ export async function discoverB2(
       endpoint !== `https://s3.${region}.backblazeb2.com` ||
       typeof namePrefix !== 'string' || !Array.isArray(buckets) ||
       !buckets.length ||
-      buckets.some((name) =>
-        typeof name !== 'string' || !/^[a-zA-Z0-9-]{6,63}$/.test(name)
-      )
+      buckets.some((name) => typeof name !== 'string' || !bucketName.test(name))
     ) throw new Error();
     return { endpoint, region, buckets, namePrefix };
   } catch (error) {

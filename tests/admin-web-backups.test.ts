@@ -69,6 +69,7 @@ import type {
   BackupKitChecklist,
   BackupStatus,
 } from '#root/web/src/protocol/types.ts';
+import { invalidB2BucketNames } from './b2-fixtures.ts';
 
 type Recorded = {
   method: string;
@@ -927,6 +928,29 @@ Deno.test('Admin B2 binds the selected bucket, region, folder and credentials to
   assertEquals(picker.state, {});
   assertThrows(() => selection(b2Fields), RangeError);
   assertEquals(calls.length, 1);
+});
+
+Deno.test('Admin B2 selects dotted buckets using path style and rejects invalid names', async () => {
+  const { api, reply } = mockApi();
+  const view = createBackupsView(api, () => {}, String, {
+    origin: 'https://admin.example',
+  });
+  const picker = bucketForm(view.findB2Buckets);
+  const bucket = 'home.weekly.archive';
+  reply({ ...b2Buckets, buckets: [...b2Buckets.buckets, bucket] });
+  await picker.find(b2Keys);
+  assert(picker.selection);
+  const fields = { ...b2Fields, bucket };
+  assertEquals(addDestinationFromFields(fields, picker.selection).target, {
+    kind: 's3',
+    config: { ...b2Repository.config, bucket },
+  });
+  for (const name of invalidB2BucketNames) {
+    reply({ ...b2Buckets, buckets: [name] });
+    await picker.find(b2Keys);
+    assertEquals(picker.selection, undefined);
+    assert(picker.state.error);
+  }
 });
 
 Deno.test('B2 invalidates pending lookups, discards stale results and hides provider errors', async () => {

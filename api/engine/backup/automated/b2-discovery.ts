@@ -2,6 +2,7 @@ const authorizeUrl =
   'https://api.backblazeb2.com/b2api/v4/b2_authorize_account';
 const nativeOrigin = /^https:\/\/api[0-9]+\.backblazeb2\.com$/;
 const s3Origin = /^https:\/\/s3\.([a-z]{2}-[a-z]+-[0-9]+)\.backblazeb2\.com$/;
+const bucketName = /^(?=.{6,63}$)[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$/;
 
 export class B2DiscoveryError extends Error {}
 
@@ -58,7 +59,7 @@ function bucketNames(buckets: unknown, restricted: boolean): string[] {
     const name = restricted ? bucket.name : bucket.bucketName;
     // A deleted bucket can still have an ID in a restricted key's grant.
     if (restricted && name === null) continue;
-    if (typeof name !== 'string' || !/^[a-zA-Z0-9-]{6,63}$/.test(name)) {
+    if (typeof name !== 'string' || !bucketName.test(name)) {
       throw invalidResponse();
     }
     if (!restricted) {

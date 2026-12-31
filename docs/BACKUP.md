@@ -52,9 +52,11 @@ key prefix restriction. Record the bucket and folder for recovery.
 
 Communico uses the discovered regional S3 endpoint. Before enabling automatic
 backups, it checks that the endpoint refuses to overwrite an existing object
-on a conditional write. If that check fails, the destination cannot be enabled
-through this flow. Check B2 lifecycle rules separately: deleting a file can
-leave older versions that still count toward storage charges.
+on a conditional write. If the endpoint lacks conditional PUT support
+(`If-None-Match: *`, HTTP 501) or fails the check, this flow cannot enable
+the destination. Choose storage that supports create-only writes.
+Check B2 lifecycle rules separately: deleting a file can leave older versions
+that still count toward storage charges.
 
 ## Guided recovery
 
