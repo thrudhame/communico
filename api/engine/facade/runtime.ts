@@ -41,6 +41,10 @@ import {
 } from './identity.ts';
 import { Journal } from './journal.ts';
 import { linkHandler } from './link.ts';
+import {
+  assertNoSnapshotRollback,
+  readAuthorityGeneration,
+} from './restore-fence.ts';
 import { restoreLogIdentity } from './restore-log.ts';
 import { startRestoreReplay } from './restore-replay.ts';
 import { admitHomeBackedOriginal, FacadeMediaExports } from './media-copy.ts';
@@ -1368,6 +1372,9 @@ export async function openFacadeRuntime(
           await openManagedTls();
           return managedTls!;
         },
+        authorityGeneration: () => readAuthorityGeneration(server),
+        checkAuthorityGeneration: (observed) =>
+          server.tx((conn) => assertNoSnapshotRollback(conn, observed)),
         limits: livePageLimits(),
         mediaExports: settings.phase === 'f2'
           ? () =>

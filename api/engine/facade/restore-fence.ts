@@ -74,6 +74,54 @@ function observationCeilings(observedPeers: readonly ObservedPeerAuthority[]) {
   return { revision, generation };
 }
 
+/** Advance Home's control revision and authority generation past any surviving
+ * peer observations inside an active server-DB restore transaction. */
+export async function reconcileRestoredHomeServer(
+  conn: Conn,
+  observedPeers: readonly ObservedPeerAuthority[] = [],
+): Promise<{ revision: number; generation: number }> {
+  const observed = observationCeilings(observedPeers);
+  const [control] = await conn.query(
+    'SELECT revision FROM facade_control WHERE singleton=1',
+  );
+  const current = control
+    ? nonnegative(Number(control.revision), 'control revision')
+    : 0;
+  const revision = nonnegative(
+    Math.max(current + 1, observed.revision + 1),
+    'next control revision',
+  );
+  await conn.execute(
+    `INSERT INTO facade_control(singleton,revision) VALUES(1,?)
+     ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision`,
+    [revision],
+  );
+  const generation = await advanceAuthorityGeneration(
+    conn,
+    observed.generation + 1,
+  );
+  return { revision, generation };
+}
+
+/** Reserve surviving peers' device wire ranges and burn previously granted peer
+ * OTK shares inside an active tenant-DB restore transaction. */
+export async function reconcileRestoredHomeTenant(
+  conn: Conn,
+  observedPeers: readonly ObservedPeerAuthority[] = [],
+): Promise<{ scopes: number; keys: number }> {
+  observationCeilings(observedPeers);
+  for (const peer of observedPeers) {
+    for (const range of peer.wireRanges) {
+      await installDeviceWireLane(conn, range.source, range.incarnation, {
+        offset: range.firstId,
+        stride: 2,
+        last: range.lastId,
+      });
+    }
+  }
+  return await burnAllPeerKeyShares(conn);
+}
+
 /** Reconcile an older Home backup before any new lane or OTK allocation. The
  * server generation advances first; a failed tenant step can safely be retried. */
 export async function reconcileRestoredHome({
@@ -90,41 +138,13 @@ export async function reconcileRestoredHome({
   burnedScopes: number;
   burnedKeys: number;
 }> {
-  const observed = observationCeilings(observedPeers);
-  const authority = await serverDb.tx(async (conn) => {
-    const [control] = await conn.query(
-      'SELECT revision FROM facade_control WHERE singleton=1',
-    );
-    const current = control
-      ? nonnegative(Number(control.revision), 'control revision')
-      : 0;
-    const revision = nonnegative(
-      Math.max(current + 1, observed.revision + 1),
-      'next control revision',
-    );
-    await conn.execute(
-      `INSERT INTO facade_control(singleton,revision) VALUES(1,?)
-       ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision`,
-      [revision],
-    );
-    const generation = await advanceAuthorityGeneration(
-      conn,
-      observed.generation + 1,
-    );
-    return { revision, generation };
-  });
-  const burned = await tenantDb.tx(async (conn) => {
-    for (const peer of observedPeers) {
-      for (const range of peer.wireRanges) {
-        await installDeviceWireLane(conn, range.source, range.incarnation, {
-          offset: range.firstId,
-          stride: 2,
-          last: range.lastId,
-        });
-      }
-    }
-    return await burnAllPeerKeyShares(conn);
-  });
+  observationCeilings(observedPeers);
+  const authority = await serverDb.tx((conn) =>
+    reconcileRestoredHomeServer(conn, observedPeers)
+  );
+  const burned = await tenantDb.tx((conn) =>
+    reconcileRestoredHomeTenant(conn, observedPeers)
+  );
   return {
     ...authority,
     burnedScopes: burned.scopes,

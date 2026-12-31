@@ -619,11 +619,28 @@ async function occupiedKeySlots(
     `SELECT
       (SELECT COUNT(*) FROM roaming_key_pending WHERE localpart=? AND incarnation=?) +
       (SELECT COUNT(*) FROM one_time_keys WHERE ${atDevice}) +
+      (SELECT COUNT(*) FROM roaming_key_ids k
+       WHERE k.localpart=? AND k.incarnation=? AND k.state='live'
+         AND k.owner NOT IN ('home','edge')
+         AND EXISTS(
+           SELECT 1 FROM roaming_key_peer_scopes s
+           WHERE s.localpart=k.localpart AND s.edge_node=k.owner
+             AND s.ready=1 AND s.burned=0
+             AND (
+               NOT EXISTS(SELECT 1 FROM tenant_authority_peers)
+               OR EXISTS(
+                 SELECT 1 FROM tenant_authority_peers p
+                 WHERE p.node=s.edge_node AND p.incarnation=s.edge_incarnation
+               )
+             )
+         )) +
       COALESCE((SELECT slots FROM roaming_key_starters WHERE ${atStarter} AND reported=1),0) AS n`,
     [
       scope.localpart,
       incarnation,
       ...deviceArgs(device),
+      scope.localpart,
+      incarnation,
       ...starterArgs(scope, incarnation),
     ],
   );
@@ -1033,11 +1050,24 @@ export async function applyKeyFact(
 }
 
 /** Register one independent Home-to-facade key share without unburning or
- * changing the identity of an existing pairing. */
+ * changing the identity of an existing pairing. Replacing an edge incarnation
+ * burns any earlier unburned scopes and live keys held by that node. */
 export async function registerPeerKeyScope(
   conn: Conn,
   scope: PeerKeyScope,
 ): Promise<boolean> {
+  const superseded = await conn.execute(
+    `UPDATE roaming_key_peer_scopes SET burned=1
+     WHERE localpart=? AND edge_node=? AND edge_incarnation<>? AND burned=0`,
+    [scope.localpart, scope.edgeNode, scope.edgeIncarnation],
+  );
+  if (superseded > 0) {
+    await conn.execute(
+      `UPDATE roaming_key_ids SET state='burned'
+       WHERE localpart=? AND owner=? AND state='live'`,
+      [scope.localpart, scope.edgeNode],
+    );
+  }
   return await conn.execute(
     `INSERT INTO roaming_key_peer_scopes(
       localpart,pairing,revision,home,edge_node,edge_incarnation,ready,burned,probe
@@ -1090,18 +1120,44 @@ export type PeerOneTimeKeyGrant = KeyRef & {
   json: string;
 };
 
-/** Move one Home-owned key to exactly one ready peer. The conditional owner
- * update is the exclusive grant fence; material leaves Home in the same tx. */
+const activePeerScopePredicate = `EXISTS(
+  SELECT 1 FROM roaming_key_peer_scopes s
+  WHERE s.localpart=k.localpart AND s.edge_node=k.owner
+    AND s.ready=1 AND s.burned=0
+    AND (
+      NOT EXISTS(SELECT 1 FROM tenant_authority_peers)
+      OR EXISTS(
+        SELECT 1 FROM tenant_authority_peers p
+        WHERE p.node=s.edge_node AND p.incarnation=s.edge_incarnation
+      )
+    )
+)`;
+
+/** Move one Home-owned key to exactly one ready, incarnation-current peer. The
+ * conditional owner update is the exclusive grant fence; material leaves Home
+ * in the same tx. */
 export async function allocatePeerOneTimeKey(
   conn: Conn,
   device: DeviceIdentity,
   targetNode: string,
   algorithm: string,
+  edgeIncarnation?: string,
 ): Promise<PeerOneTimeKeyGrant | null> {
   const [scope] = await conn.query(
-    `SELECT 1 FROM roaming_key_peer_scopes
-     WHERE localpart=? AND edge_node=? AND ready=1 AND burned=0 LIMIT 1`,
-    [device.localpart, targetNode],
+    `SELECT 1 FROM roaming_key_peer_scopes s
+     WHERE s.localpart=? AND s.edge_node=? AND s.ready=1 AND s.burned=0
+       ${edgeIncarnation === undefined ? '' : 'AND s.edge_incarnation=?'}
+       AND (
+         NOT EXISTS(SELECT 1 FROM tenant_authority_peers)
+         OR EXISTS(
+           SELECT 1 FROM tenant_authority_peers p
+           WHERE p.node=s.edge_node AND p.incarnation=s.edge_incarnation
+         )
+       )
+     LIMIT 1`,
+    edgeIncarnation === undefined
+      ? [device.localpart, targetNode]
+      : [device.localpart, targetNode, edgeIncarnation],
   );
   if (!scope) unavailable();
   const [mapping] = await conn.query(
@@ -1171,7 +1227,32 @@ export async function allocatePeerOneTimeKey(
   };
 }
 
-/** Report the whole claimable pool, not just the calling node's local slice. */
+/** Count live peer-owned keys held by active, incarnation-current peer scopes. */
+export async function activePeerOneTimeKeyCounts(
+  conn: Conn,
+  device: DeviceIdentity,
+): Promise<Record<string, number>> {
+  const counts: Record<string, number> = Object.create(null);
+  const [mapping] = await conn.query(
+    `SELECT incarnation FROM authority_devices WHERE ${atDevice}`,
+    deviceArgs(device),
+  );
+  if (!mapping) return counts;
+  for (
+    const row of await conn.query(
+      `SELECT k.algorithm,COUNT(*) AS n FROM roaming_key_ids k
+       WHERE k.localpart=? AND k.incarnation=? AND k.state='live'
+         AND k.owner NOT IN ('home','edge')
+         AND ${activePeerScopePredicate}
+       GROUP BY k.algorithm`,
+      [device.localpart, mapping.incarnation],
+    )
+  ) counts[String(row.algorithm)] = Number(row.n);
+  return counts;
+}
+
+/** Report the whole claimable pool across Home, ready legacy edge, and active
+ * incarnation-current peer scopes -- never just one node's local slice. */
 export async function globalOneTimeKeyCounts(
   conn: Conn,
   device: DeviceIdentity,
@@ -1186,11 +1267,16 @@ export async function globalOneTimeKeyCounts(
     const row of await conn.query(
       `SELECT k.algorithm,COUNT(*) AS n FROM roaming_key_ids k
        WHERE k.localpart=? AND k.incarnation=? AND k.state='live'
-         AND (k.owner='home' OR EXISTS(
-           SELECT 1 FROM roaming_key_peer_scopes s
-           WHERE s.localpart=k.localpart AND s.edge_node=k.owner
-             AND s.ready=1 AND s.burned=0
-         ))
+         AND (
+           k.owner='home'
+           OR (
+             k.owner='edge' AND EXISTS(
+               SELECT 1 FROM roaming_key_scopes ls
+               WHERE ls.localpart=k.localpart AND ls.ready=1 AND ls.burned=0
+             )
+           )
+           OR ${activePeerScopePredicate}
+         )
        GROUP BY k.algorithm`,
       [device.localpart, mapping.incarnation],
     )

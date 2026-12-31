@@ -64,6 +64,7 @@ import {
 
 export type Hello = {
   revision: number;
+  authorityGeneration?: number;
   scopes: string[];
   incoming: Heads[];
   outgoing: Heads[];
@@ -186,6 +187,7 @@ export class JournalClient {
   #egressNeverGranted = false;
   #retainedReplay = false;
   #managedTls?: TlsProfile;
+  #authorityGeneration?: number;
 
   get egressNeverGranted(): boolean {
     return this.#egressNeverGranted;
@@ -279,13 +281,14 @@ export class JournalClient {
     signal?: AbortSignal,
     stream?: Stream,
     retained = false,
+    headerFields?: Record<string, unknown>,
   ) {
     await this.authorized();
     const roaming = stream && roamingCapability(stream);
-    const envelope =
+    const envelope: Record<string, unknown> =
       retained || roaming || route === 'hello' || route === 'notices'
-        ? this.journalEnvelope()
-        : this.envelope();
+        ? { ...this.journalEnvelope(), ...headerFields }
+        : { ...this.envelope(), ...headerFields };
     if (roaming) {
       if (!supportsRoaming(this.readers, roaming.version)) {
         throw new LinkError(
@@ -437,8 +440,34 @@ export class JournalClient {
     }
   }
 
-  async hello(signal?: AbortSignal): Promise<Hello> {
-    const value = await this.call('hello', undefined, signal);
+  async hello(
+    signal?: AbortSignal,
+    observedGeneration?: number,
+  ): Promise<Hello> {
+    const requestedGeneration = observedGeneration ?? this.#authorityGeneration;
+    const value = await this.call(
+      'hello',
+      undefined,
+      signal,
+      undefined,
+      false,
+      requestedGeneration !== undefined
+        ? { authorityGeneration: requestedGeneration }
+        : undefined,
+    );
+    const authorityGeneration = value.authorityGeneration === undefined
+      ? undefined
+      : integer(value.authorityGeneration, 0);
+    if (
+      authorityGeneration !== undefined &&
+      this.#authorityGeneration !== undefined &&
+      authorityGeneration < this.#authorityGeneration
+    ) {
+      throw new LinkError('LINK_DIVERGED', 'facade snapshot rollback detected');
+    }
+    if (authorityGeneration !== undefined) {
+      this.#authorityGeneration = authorityGeneration;
+    }
     const heads = (raw: unknown, home: boolean): Heads[] => {
       const entries = list(raw).map((entry) => ({
         ...this.stream(entry, home),
@@ -480,6 +509,7 @@ export class JournalClient {
       );
     const hello = {
       revision,
+      ...(authorityGeneration !== undefined && { authorityGeneration }),
       scopes: list(value.scopes).map(text),
       incoming: negotiatedHeads(value.incoming, true),
       outgoing: negotiatedHeads(value.outgoing, false),

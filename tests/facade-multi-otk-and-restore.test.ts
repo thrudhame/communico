@@ -1,19 +1,39 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
+import { join } from '@std/path';
 import { createHash } from 'node:crypto';
+import { createBackup } from '#engine/backup/bundle.ts';
+import { restoreBackup } from '#engine/backup/restore.ts';
 import { canonicalJson } from '#engine/canonical.ts';
+import { config, loadedConfig, setConfigForTests } from '#engine/config.ts';
+import { openJournalClient } from '#engine/facade/client.ts';
+import { initializeNode } from '#engine/facade/identity.ts';
+import { Journal } from '#engine/facade/journal.ts';
+import { enrollLink, linkHandler } from '#engine/facade/link.ts';
+import { Pairings } from '#engine/facade/pairing.ts';
+import {
+  LINK_CAPABILITIES,
+  LINK_SUPPORTED,
+  LinkError,
+} from '#engine/facade/protocol.ts';
 import {
   advanceAuthorityGeneration,
   assertNoSnapshotRollback,
   readAuthorityGeneration,
   reconcileRestoredHome,
 } from '#engine/facade/restore-fence.ts';
-import { LinkError } from '#engine/facade/protocol.ts';
+import { startLinkTransport } from '#engine/facade/transport.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { b64encodeStd } from '#engine/signing-primitives.js';
 import type { Database } from '#engine/store/db.ts';
 import { openStore } from '#engine/store/index.ts';
 import { reserveDeviceWireLane } from '#engine/tenant/device-stream.ts';
+import {
+  keyStatus,
+  syncKeyStatus,
+  uploadKeys,
+  validateUpload,
+} from '#engine/tenant/e2ee.ts';
 import {
   type FallbackFact,
   importFallbackFact,
@@ -27,7 +47,9 @@ import {
 } from '#engine/tenant/roaming-key-shares.ts';
 import { activateTenantAuthority } from '#engine/tenant/session-authority.ts';
 import { tenantSchema } from '#engine/tenant/schema.ts';
+import { openTenant } from '#engine/tenant/index.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
+import { facadeTls } from './support/facade-tls.ts';
 
 const SERVER = 'multi-otk.test';
 const LOCALPART = 'alice';
@@ -151,6 +173,33 @@ function globalCounts(db: Database, device: DeviceIdentity) {
   return db.tx((conn) => globalOneTimeKeyCounts(conn, device));
 }
 
+async function addReadyLegacyScope(f: Fixture) {
+  await f.tenantDb.execute(
+    'INSERT INTO roaming_key_scopes(localpart,pairing,revision,home,edge,ready,burned) VALUES(?,?,?,?,?,1,0)',
+    [LOCALPART, 'legacy-pairing', 1, 'home-inc', INCARNATIONS[0]],
+  );
+}
+
+function uploadInput(ids: readonly string[], maxOneTimeKeys: number) {
+  return validateUpload(
+    {
+      one_time_keys: Object.fromEntries(ids.map((id) => [
+        `${ALGORITHM}:${id}`,
+        { key: `material-${id}`, signatures: {} },
+      ])),
+    },
+    `@${LOCALPART}:${SERVER}`,
+    DEVICE_ID,
+    { ...config().e2ee, maxonetimekeys: maxOneTimeKeys },
+  );
+}
+
+function upload(f: Fixture, ids: readonly string[], maxOneTimeKeys: number) {
+  return f.tenantDb.tx((conn) =>
+    uploadKeys(conn, f.device, uploadInput(ids, maxOneTimeKeys))
+  );
+}
+
 async function allocateRounds(f: Fixture, rounds: number) {
   const grants: PeerOneTimeKeyGrant[] = [];
   for (let round = 0; round < rounds; round++) {
@@ -237,6 +286,182 @@ Deno.test('multi-facade OTKs: global counts stay truthful around the libolm rete
     );
     assertEquals(await globalCounts(f.tenantDb, f.device), {
       [ALGORITHM]: 100,
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('multi-facade OTKs: replacing an edge incarnation burns its old scope and live grants', async () => {
+  const f = await fixture(3);
+  const replacement = 'a-inc-next';
+  try {
+    const granted = await allocate(f.tenantDb, f.device, 'edge_a');
+    assert(granted);
+    assertEquals(await globalCounts(f.tenantDb, f.device), {
+      [ALGORITHM]: 3,
+    });
+
+    await f.tenantDb.execute(
+      'UPDATE tenant_authority_peers SET incarnation=? WHERE node=?',
+      [replacement, 'edge_a'],
+    );
+    assertEquals(
+      await globalCounts(f.tenantDb, f.device),
+      { [ALGORITHM]: 2 },
+      'a superseded peer incarnation no longer contributes claimable keys',
+    );
+    for (
+      const incarnation of [undefined, INCARNATIONS[0], replacement] as const
+    ) {
+      await assertRejects(
+        () =>
+          f.tenantDb.tx((conn) =>
+            allocatePeerOneTimeKey(
+              conn,
+              f.device,
+              'edge_a',
+              ALGORITHM,
+              incarnation,
+            )
+          ),
+        MatrixError,
+        'roaming key owner unavailable',
+      );
+    }
+
+    assert(
+      await f.tenantDb.tx((conn) =>
+        registerPeerKeyScope(conn, {
+          localpart: LOCALPART,
+          pairing: 'pairing-edge_a-next',
+          revision: 1,
+          home: 'home-inc',
+          edgeNode: 'edge_a',
+          edgeIncarnation: replacement,
+          ready: true,
+        })
+      ),
+    );
+    const scopes = (await f.tenantDb.tx((conn) =>
+      listPeerKeyScopes(conn, LOCALPART)
+    )).filter((scope) => scope.edgeNode === 'edge_a');
+    assertEquals(
+      scopes.map((scope) => ({
+        edgeIncarnation: scope.edgeIncarnation,
+        ready: scope.ready,
+        burned: scope.burned,
+      })),
+      [
+        { edgeIncarnation: INCARNATIONS[0], ready: true, burned: true },
+        { edgeIncarnation: replacement, ready: true, burned: false },
+      ],
+    );
+    assertEquals(
+      await f.tenantDb.query(
+        'SELECT state FROM roaming_key_ids WHERE key_id=?',
+        [granted.id],
+      ),
+      [{ state: 'burned' }],
+    );
+    const fresh = await f.tenantDb.tx((conn) =>
+      allocatePeerOneTimeKey(
+        conn,
+        f.device,
+        'edge_a',
+        ALGORITHM,
+        replacement,
+      )
+    );
+    assert(fresh);
+    assert(fresh.id !== granted.id);
+    assertEquals(await globalCounts(f.tenantDb, f.device), {
+      [ALGORITHM]: 2,
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('multi-facade OTKs: upload, key status and sync enforce the global Home plus peer pool', async () => {
+  const f = await fixture();
+  try {
+    await addReadyLegacyScope(f);
+    assertEquals(await upload(f, ['one', 'two', 'three', 'four'], 4), {
+      [ALGORITHM]: 4,
+    });
+    assert(await allocate(f.tenantDb, f.device, 'edge_a'));
+    assert(await allocate(f.tenantDb, f.device, 'edge_b'));
+    const [{ n: localHome }] = await f.tenantDb.query(
+      'SELECT COUNT(*) AS n FROM one_time_keys',
+    );
+    assertEquals(Number(localHome), 2, 'two keys now live only at peers');
+    assertEquals(await globalCounts(f.tenantDb, f.device), {
+      [ALGORITHM]: 4,
+    });
+    assertEquals(
+      (await f.tenantDb.tx((conn) => keyStatus(conn, f.device))).counts,
+      { [ALGORITHM]: 4 },
+    );
+    for (const owned of [true, false]) {
+      assertEquals(
+        (await f.tenantDb.tx((conn) => syncKeyStatus(conn, f.device, owned)))
+          .counts,
+        { [ALGORITHM]: 4 },
+      );
+    }
+    assertEquals(
+      await upload(f, [], 4),
+      { [ALGORITHM]: 4 },
+      'an empty upload reports peer-held keys too',
+    );
+    const overflow = await assertRejects(
+      () => upload(f, ['overflow'], 4),
+      MatrixError,
+      'too many E2EE entries',
+    );
+    assertEquals(overflow.status, 413);
+    assertEquals(
+      await f.tenantDb.query(
+        'SELECT key_id FROM one_time_keys WHERE key_id=?',
+        ['overflow'],
+      ),
+      [],
+      'the over-limit upload rolls back',
+    );
+    assertEquals(await upload(f, [], 4), { [ALGORITHM]: 4 });
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('multi-facade OTKs: global counts include only a ready unburned legacy edge pool', async () => {
+  const f = await fixture();
+  try {
+    await addReadyLegacyScope(f);
+    await f.tenantDb.execute(
+      'INSERT INTO roaming_key_ids VALUES(?,?,?,?,?,?,?,?,?)',
+      [
+        LOCALPART,
+        DEVICE_ID,
+        f.deviceIncarnation,
+        ALGORITHM,
+        'legacy-edge-key',
+        'legacy-edge-hash',
+        'edge',
+        'live',
+        null,
+      ],
+    );
+    assertEquals(await globalCounts(f.tenantDb, f.device), {
+      [ALGORITHM]: 1,
+    });
+    await f.tenantDb.execute(
+      'UPDATE roaming_key_scopes SET burned=1 WHERE localpart=?',
+      [LOCALPART],
+    );
+    assertEquals(await globalCounts(f.tenantDb, f.device), {
+      [ALGORITHM]: 0,
     });
   } finally {
     await f.close();
@@ -391,6 +616,10 @@ Deno.test('restored Home: reconciliation fences revisions, lanes and every previ
       MatrixError,
       'roaming key owner unavailable',
     );
+    await f.tenantDb.execute(
+      'INSERT INTO tenant_authority_peers(node,incarnation) VALUES(?,?)',
+      ['edge_new', 'new-inc'],
+    );
     await f.tenantDb.tx((conn) =>
       registerPeerKeyScope(conn, {
         localpart: LOCALPART,
@@ -436,5 +665,196 @@ Deno.test('facade restore fence: a lagging snapshot is rejected and valid progre
     );
   } finally {
     await f.close();
+  }
+});
+
+Deno.test('live link hello advances authority and rejects rolled-back facade snapshots', async () => {
+  const tls = await facadeTls();
+  const open = (side: string) =>
+    openStore({
+      dir: join(tls.dir, side),
+      library: './.native/libturso_ffi.so',
+      checkpointlogbytes: 65536,
+      maxopenfiles: 8,
+      idleseconds: 300,
+    }, { schemas: { server: serverSchema, tenant: tenantSchema } });
+  const home = await open('home');
+  const facade = await open('facade');
+  let transport: Awaited<ReturnType<typeof startLinkTransport>> | undefined;
+  try {
+    const tenant = await openTenant(home, SERVER, { create: true });
+    const facadeDb = await facade.server();
+    const node = await initializeNode(facadeDb, SERVER, 'edge_a');
+    const hp = new Pairings(
+      await home.server(),
+      tenant.signer(),
+      tenant.publicB64,
+      tls.homePin,
+    );
+    const fp = new Pairings(
+      facadeDb,
+      node.signer(),
+      node.publicKey,
+      tls.facadePin,
+      node,
+    );
+    let enforceRollbackFence = true;
+    const handle = linkHandler({
+      server: SERVER,
+      node: node.node,
+      incarnation: node.incarnation,
+      pairings: () => Promise.resolve(fp),
+      journal: new Journal(facadeDb, LINK_SUPPORTED),
+      limits: { maxItems: 100, maxBytes: 10000 },
+      authorityGeneration: () => readAuthorityGeneration(facadeDb),
+      checkAuthorityGeneration: (observed) =>
+        enforceRollbackFence
+          ? facadeDb.tx((conn) => assertNoSnapshotRollback(conn, observed))
+          : readAuthorityGeneration(facadeDb),
+    });
+    transport = await startLinkTransport({
+      hostname: '127.0.0.1',
+      port: 0,
+      tls: tls.facade,
+      authorize: (pin) => fp.allowsHome(pin),
+      handle,
+    });
+    const bundle = await hp.create({
+      node: 'edge_a',
+      url: transport.url,
+      facadePin: tls.facadePin,
+      expires: Date.now() + 60000,
+      required: [...LINK_CAPABILITIES],
+    });
+    await fp.accept(bundle);
+    await enrollLink(hp, bundle.id, tls.home, bundle.secret);
+    const client = await openJournalClient(hp, bundle.id, tls.home);
+
+    assertEquals((await client.hello(undefined, 0)).authorityGeneration, 1);
+    assertEquals(await readAuthorityGeneration(facadeDb), 1);
+    assertEquals((await client.hello()).authorityGeneration, 2);
+    assertEquals(await readAuthorityGeneration(facadeDb), 2);
+
+    await facadeDb.execute(
+      'UPDATE facade_authority_generation SET generation=1 WHERE singleton=1',
+    );
+    const rollback = await assertRejects(
+      () => client.hello(),
+      LinkError,
+      'journal exchange refused',
+    );
+    assertEquals(rollback.code, 'LINK_DIVERGED');
+    assertEquals(rollback.status, 409);
+    assertEquals(await readAuthorityGeneration(facadeDb), 1);
+
+    // A facade that answers successfully with an older generation is rejected
+    // by the Home client too, even when its own fence is not enforced.
+    enforceRollbackFence = false;
+    await facadeDb.execute(
+      'UPDATE facade_authority_generation SET generation=0 WHERE singleton=1',
+    );
+    const regression = await assertRejects(
+      () => client.hello(),
+      LinkError,
+      'facade snapshot rollback detected',
+    );
+    assertEquals(regression.code, 'LINK_DIVERGED');
+    assertEquals(regression.status, 409);
+  } finally {
+    await transport?.close();
+    await home.close();
+    await facade.close();
+    await tls.close();
+  }
+});
+
+Deno.test('restoreBackup reconciles observed peers and advances restored authority watermarks', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'facade-restore-watermarks-' });
+  const settings = loadedConfig();
+  const sourceConfig = {
+    ...structuredClone(settings.config),
+    server: { ...settings.config.server, name: SERVER },
+    store: {
+      ...settings.config.store,
+      dir: join(root, 'source'),
+      library: './.native/libturso_ffi.so',
+    },
+    media: { ...settings.config.media, root: join(root, 'source-media') },
+    backup: { encrypt: false, passphrasefile: '' },
+    federation: {
+      ...settings.config.federation,
+      enabled: false,
+      cert: 'tests/fixtures/tls/localhost.crt',
+      key: 'tests/fixtures/tls/localhost.key',
+      cacerts: ['tests/fixtures/tls/ca.crt'],
+    },
+  };
+  const sourceSettings = {
+    ...settings,
+    config: sourceConfig,
+    configPath: null,
+  };
+  const targetSettings = {
+    ...sourceSettings,
+    config: {
+      ...sourceConfig,
+      store: { ...sourceConfig.store, dir: join(root, 'target') },
+      media: { ...sourceConfig.media, root: join(root, 'target-media') },
+    },
+  };
+  const source = await openStore(sourceConfig.store, {
+    schemas: { server: serverSchema, tenant: tenantSchema },
+  });
+  let restored: Awaited<ReturnType<typeof openStore>> | undefined;
+  try {
+    await openTenant(source, SERVER, { create: true });
+    const sourceServer = await source.server();
+    await sourceServer.execute('UPDATE facade_control SET revision=4');
+    await sourceServer.execute(
+      'UPDATE facade_authority_generation SET generation=3',
+    );
+    setConfigForTests(sourceConfig);
+    const bundle = join(root, 'bundle');
+    await createBackup(source, bundle, sourceSettings);
+    const result = await restoreBackup(
+      bundle,
+      {
+        observedPeers: [{
+          revision: 8,
+          authorityGeneration: 7,
+          wireRanges: [{
+            source: 'edge_survivor',
+            incarnation: 'survivor-inc',
+            firstId: 101,
+            lastId: 199,
+          }],
+        }],
+      },
+      targetSettings,
+    );
+    assertEquals(result.path, targetSettings.config.store.dir);
+
+    restored = await openStore(targetSettings.config.store, {
+      schemas: { server: serverSchema, tenant: tenantSchema },
+    });
+    const restoredServer = await restored.server();
+    assertEquals(
+      await restoredServer.query('SELECT revision FROM facade_control'),
+      [{ revision: 9 }],
+    );
+    assertEquals(await readAuthorityGeneration(restoredServer), 8);
+    const restoredTenant = await restored.tenant(SERVER);
+    assertEquals(
+      await restoredTenant.query(
+        'SELECT first_id,last_id FROM device_wire_ranges WHERE source=? AND incarnation=?',
+        ['edge_survivor', 'survivor-inc'],
+      ),
+      [{ first_id: 101, last_id: 199 }],
+    );
+  } finally {
+    await restored?.close();
+    await source.close();
+    setConfigForTests({});
+    await Deno.remove(root, { recursive: true });
   }
 });
