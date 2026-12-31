@@ -421,9 +421,12 @@ export async function startHomeLinks(
       })
       : undefined;
     liveRoaming = pairRoaming;
-    await pairRoaming?.refresh();
+    if (!await homeRestoreReconcilePending(app.server)) {
+      await pairRoaming?.refresh();
+    }
     async function observeHello(hello: Hello) {
-      if (await homeRestoreReconcilePending(app.server)) {
+      const wasPending = await homeRestoreReconcilePending(app.server);
+      if (wasPending) {
         await observeRestoredPeerHello(
           app.server,
           id,
@@ -431,7 +434,11 @@ export async function startHomeLinks(
           hello.authorityGeneration ?? 0,
         );
       }
-      pairRoaming?.hello(canActivateRoaming(hello));
+      const stillPending = await homeRestoreReconcilePending(app.server);
+      if (wasPending && !stillPending) {
+        await pairRoaming?.refresh();
+      }
+      pairRoaming?.hello(!stillPending && canActivateRoaming(hello));
     }
     workers.set(
       id,

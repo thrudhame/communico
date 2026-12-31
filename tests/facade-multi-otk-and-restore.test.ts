@@ -1021,9 +1021,15 @@ Deno.test('restored Home: active peers fence restore until every surviving peer 
           [id, id],
         );
       }
-      // Pre-backup confirmed generation for pair-b must not satisfy post-restore reconciliation.
+      // Pre-backup confirmed generation for pair-b must not satisfy post-restore reconciliation,
+      // and supplying observations for only pair-a must keep reconcile_pending=1 until pair-b checks in.
       await recordConfirmedPeerGeneration(conn, 'pair-b', 4);
-      await reconcileRestoredHomeServer(conn, []);
+      await reconcileRestoredHomeServer(conn, [{
+        pairing: 'pair-a',
+        revision: 10,
+        authorityGeneration: 6,
+        wireRanges: [],
+      }]);
     });
 
     assertEquals(await homeRestoreReconcilePending(f.serverDb), true);
@@ -1033,15 +1039,12 @@ Deno.test('restored Home: active peers fence restore until every surviving peer 
       'restored home awaiting surviving peer reconciliation',
     );
     assertEquals(fenced.status, 503);
-
-    // First survivor checks in: pair-b still hasn't checked in AFTER restore!
-    await observeRestoredPeerHello(f.serverDb, 'pair-a', 10, 6);
-    assertEquals(await homeRestoreReconcilePending(f.serverDb), true);
     assertEquals(
       await f.serverDb.query('SELECT revision FROM facade_control'),
       [{ revision: 11 }],
     );
     assertEquals(await readAuthorityGeneration(f.serverDb), 7);
+    assertEquals(await readConfirmedPeerGeneration(f.serverDb, 'pair-a'), 6);
 
     // Pre-backup rollback lower bound for pair-b is still enforced!
     await assertRejects(
@@ -1071,6 +1074,7 @@ Deno.test('restore CLI parses optional --observed-peers and rejects malformed us
     await Deno.writeTextFile(
       file,
       JSON.stringify([{
+        pairing: 'pair-a',
         revision: 7,
         authorityGeneration: 5,
         wireRanges: [{
@@ -1089,6 +1093,7 @@ Deno.test('restore CLI parses optional --observed-peers and rejects malformed us
     ]);
     assertEquals(parsed.replace, true);
     assertEquals(parsed.observedPeers.length, 1);
+    assertEquals(parsed.observedPeers[0].pairing, 'pair-a');
     assertEquals(parsed.observedPeers[0].revision, 7);
 
     let captured: unknown;

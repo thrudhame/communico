@@ -8,7 +8,10 @@ function observedPeersOf(raw: unknown): ObservedPeerAuthority[] {
   if (!Array.isArray(raw)) throw new Error('observed peers must be an array');
   return raw.map((peer) => {
     if (
-      !peer || !validInteger(peer.revision) ||
+      !peer ||
+      (peer.pairing !== undefined &&
+        (typeof peer.pairing !== 'string' || !peer.pairing)) ||
+      !validInteger(peer.revision) ||
       !validInteger(peer.authorityGeneration) || !Array.isArray(peer.wireRanges)
     ) throw new Error('invalid observed peer authority');
     const wireRanges = peer.wireRanges.map((range: unknown) => {
@@ -30,6 +33,7 @@ function observedPeersOf(raw: unknown): ObservedPeerAuthority[] {
       };
     });
     return {
+      ...(peer.pairing !== undefined && { pairing: peer.pairing }),
       revision: peer.revision,
       authorityGeneration: peer.authorityGeneration,
       wireRanges,

@@ -11,6 +11,7 @@ export type ObservedWireRange = {
   lastId: number;
 };
 export type ObservedPeerAuthority = {
+  pairing?: string;
   revision: number;
   authorityGeneration: number;
   wireRanges: readonly ObservedWireRange[];
@@ -162,6 +163,12 @@ function observationCeilings(observedPeers: readonly ObservedPeerAuthority[]) {
   let revision = 0;
   let generation = 0;
   for (const peer of observedPeers) {
+    if (
+      peer.pairing !== undefined &&
+      (typeof peer.pairing !== 'string' || !peer.pairing)
+    ) {
+      throw new LinkError('LINK_DIVERGED', 'invalid observed peer pairing');
+    }
     revision = Math.max(
       revision,
       nonnegative(peer.revision, 'observed peer revision'),
@@ -207,17 +214,29 @@ export async function reconcileRestoredHomeServer(
     conn,
     observed.generation + 1,
   );
-  const active = await conn.query(
-    "SELECT 1 FROM facade_pairings WHERE state='paired' LIMIT 1",
+  await conn.execute(
+    'UPDATE facade_peer_generations SET reconciled_after_restore=0',
   );
-  const pending = Number(active.length > 0 && observedPeers.length === 0);
+  for (const peer of observedPeers) {
+    if (peer.pairing) {
+      await recordConfirmedPeerGeneration(
+        conn,
+        peer.pairing,
+        peer.authorityGeneration,
+        true,
+      );
+    }
+  }
+  const missing = await conn.query(
+    `SELECT 1 FROM facade_pairings p WHERE p.state='paired'
+     AND NOT EXISTS(
+       SELECT 1 FROM facade_peer_generations g
+       WHERE g.pairing=p.id AND g.reconciled_after_restore=1
+     ) LIMIT 1`,
+  );
   await conn.execute(
     'UPDATE facade_authority_generation SET reconcile_pending=? WHERE singleton=1',
-    [pending],
-  );
-  await conn.execute(
-    'UPDATE facade_peer_generations SET reconciled_after_restore=?',
-    [Number(!pending)],
+    [Number(missing.length > 0)],
   );
   return { revision, generation };
 }
