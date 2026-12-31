@@ -392,6 +392,37 @@ function registryDeviceFromFacts(
   return candidates[0] ?? null;
 }
 
+/** A sibling can serve a replicated generation, never the owner's private pool. */
+export async function siblingDevice(
+  conn: Conn,
+  localpart: string,
+  deviceId: string,
+  generation: number,
+) {
+  const identity = await tenantAuthority(conn);
+  if (!identity || identity.node === 'home') return false;
+  const creation = await registryDevice(conn, localpart, deviceId);
+  if (
+    !creation || creation.node === identity.node || creation.node === 'home'
+  ) {
+    return false;
+  }
+  const [row] = await conn.query(
+    `SELECT 1 FROM authority_devices d JOIN tenant_authority_peers p
+     ON p.node=? AND p.incarnation=? WHERE d.localpart=? AND d.device_id=?
+     AND d.generation=? AND d.incarnation=?`,
+    [
+      creation.node,
+      creation.incarnation,
+      localpart,
+      deviceId,
+      generation,
+      creation.id,
+    ],
+  );
+  return !!row;
+}
+
 export async function assertDeviceOwner(
   conn: Conn,
   localpart: string,

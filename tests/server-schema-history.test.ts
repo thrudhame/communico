@@ -389,7 +389,7 @@ Deno.test('managed TLS thumbprint is absent at v88 and additive at v89', async (
       await (await old.server()).query(
         "SELECT v FROM meta WHERE k='schema_version'",
       ),
-      [{ v: '90' }],
+      [{ v: '91' }],
     );
   } finally {
     await old.close();
@@ -397,7 +397,7 @@ Deno.test('managed TLS thumbprint is absent at v88 and additive at v89', async (
   }
 });
 
-Deno.test('peer roster, ingress observations, managed TLS and authority generation append at v88-v90 with fresh-schema equivalence', async () => {
+Deno.test('peer roster, ingress observations, managed TLS, authority generation and peer operations append at v88-v91 with fresh-schema equivalence', async () => {
   const root = await Deno.makeTempDir({ prefix: 'multi-facade-schema-' });
   const settings = (name: string) => ({
     dir: root + '/' + name,
@@ -417,6 +417,7 @@ Deno.test('peer roster, ingress observations, managed TLS and authority generati
       'facade_peer_roster',
       'facade_ingress_peers',
       'facade_peer_generations',
+      'facade_peer_operations',
     ];
     for (const table of [...added, 'facade_authority_generation']) {
       assertEquals(
@@ -441,7 +442,7 @@ Deno.test('peer roster, ingress observations, managed TLS and authority generati
       await (await old.server()).query(
         "SELECT v FROM meta WHERE k='schema_version'",
       ),
-      [{ v: '90' }],
+      [{ v: '91' }],
     );
     assertEquals(
       (await (await old.server()).query('PRAGMA table_info(facade_tls_state)'))

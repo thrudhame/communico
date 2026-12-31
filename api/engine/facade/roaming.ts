@@ -282,6 +282,7 @@ export function offersAllowBinding(
   return offered === undefined ? !legacyInventory : offered === incarnation;
 }
 
+export { viewOf as peerAccessView };
 function viewOf(raw: unknown, version = 1): RoamingView {
   const body = object(raw), state = object(body.state);
   const sequence = integer(body.sequence, 1);

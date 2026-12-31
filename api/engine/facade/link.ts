@@ -255,6 +255,7 @@ export function linkHandler(options: {
   managedTls?(): ManagedTls | Promise<ManagedTls> | undefined;
   managedTlsProfile?: TlsProfile;
   authorityGeneration?(): Promise<number>;
+  peerStatus?(raw: unknown): Promise<import('./peer-protocol.ts').PeerStatus[]>;
   checkAuthorityGeneration?(observedGeneration: number): Promise<number>;
   wireRanges?(): Promise<
     | readonly {
@@ -626,7 +627,9 @@ export function linkHandler(options: {
       );
       const tls = options.managedTlsProfile;
       const wireRanges = await options.wireRanges?.();
+      const peers = await options.peerStatus?.(body.peerRoster);
       return response({
+        ...(peers && { peers }),
         revision: grant.body.revision,
         ...(authorityGeneration !== undefined && { authorityGeneration }),
         ...(wireRanges !== undefined ? { wireRanges } : {}),

@@ -12,6 +12,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { config } from '#engine/config.ts';
 import { certificatePin, readProtectedFile } from './identity.ts';
 import { LinkError } from './protocol.ts';
+import { PEER_PREFIX } from './peer-protocol.ts';
 import { lines } from './notices.ts';
 import { requestFailure } from '#engine/request-diagnostics.ts';
 import { isStoragePressure } from '#engine/store/pressure.ts';
@@ -88,6 +89,12 @@ export async function startLinkTransport(options: {
   port: number;
   tls: LinkTls;
   authorize(pin: string, address: string | undefined): Promise<boolean>;
+  peers?: {
+    readonly maxBytes: number;
+    signal(pin: string): AbortSignal | undefined;
+    authorize(pin: string): Promise<boolean>;
+    handle(request: Request, pin: string): Promise<Response>;
+  };
   handle(request: Request, peerPin: string): Promise<Response>;
 }): Promise<{ url: string; close(): Promise<void> }> {
   const sockets = new Set<Duplex>();
@@ -218,24 +225,40 @@ export async function startLinkTransport(options: {
     controller.signal.addEventListener('abort', interrupt, { once: true });
     outgoing.once('close', abort);
     let managedTls = false;
+    let peerSignal: AbortSignal | undefined;
+    const retired = () => {
+      controller.abort();
+      outgoing.destroy();
+    };
     const work = (async () => {
       try {
         const socket = incoming.socket as TLSSocket;
         const raw = socket.getPeerCertificate()?.raw;
         const pin = raw && socket.authorized ? certificatePin(raw) : '';
+        const target = new URL(incoming.url ?? '/', 'https://link.invalid');
+        const peer = target.pathname.startsWith(PEER_PREFIX);
         // Fresh admission per request, before reading the body. Do not cache a
         // pending/enrolled/revoked authority decision on a keep-alive socket.
         if (
-          closing || !pin || !await options.authorize(pin, socket.remoteAddress)
+          closing || !pin ||
+          !(peer
+            ? await options.peers?.authorize(pin)
+            : await options.authorize(pin, socket.remoteAddress))
         ) {
           outgoing.writeHead(403, { connection: 'close' });
           outgoing.end('{"code":"LINK_IDENTITY_MISMATCH"}');
           return;
         }
-        const target = new URL(incoming.url ?? '/', 'https://link.invalid');
-        if (!target.pathname.startsWith(LINK_PREFIX)) {
+        if (!peer && !target.pathname.startsWith(LINK_PREFIX)) {
           outgoing.writeHead(404, { connection: 'close' }).end();
           return;
+        }
+        if (peer) {
+          peerSignal = options.peers!.signal(pin);
+          if (!peerSignal || peerSignal.aborted) {
+            throw new LinkError('LINK_IDENTITY_MISMATCH', 'retired peer', 403);
+          }
+          peerSignal.addEventListener('abort', retired, { once: true });
         }
         managedTls = target.pathname === LINK_PREFIX + TLS_EXCHANGE;
         if (managedTls && (incoming.method !== 'POST' || target.search)) {
@@ -255,6 +278,13 @@ export async function startLinkTransport(options: {
             : incoming
         ) {
           size += chunk.length;
+          if (peer && size > options.peers!.maxBytes) {
+            throw new LinkError(
+              'LINK_BAD_RECORD',
+              'peer page exceeds budget',
+              413,
+            );
+          }
           if (managedTls && size > TLS_BODY_BYTES) throw tlsError('size');
           chunks.push(chunk);
         }
@@ -271,7 +301,7 @@ export async function startLinkTransport(options: {
         });
         await writeResponse(
           outgoing,
-          await options.handle(request, pin),
+          await (peer ? options.peers! : options).handle(request, pin),
           controller.signal,
         );
       } catch (error) {
@@ -299,6 +329,7 @@ export async function startLinkTransport(options: {
           );
         }
       } finally {
+        peerSignal?.removeEventListener('abort', retired);
         outgoing.removeListener('close', abort);
         controller.signal.removeEventListener('abort', interrupt);
         aborts.delete(controller);
@@ -361,9 +392,10 @@ export class LinkClient {
 
   private target(path: string): URL {
     const url = new URL(path, this.origin);
+    const prefix = path.startsWith(PEER_PREFIX) ? PEER_PREFIX : LINK_PREFIX;
     if (
-      !path.startsWith(LINK_PREFIX) || url.origin !== this.origin.origin ||
-      !url.pathname.startsWith(LINK_PREFIX) || url.hash
+      !path.startsWith(prefix) || url.origin !== this.origin.origin ||
+      !url.pathname.startsWith(prefix) || url.hash
     ) {
       throw new LinkError('LINK_BAD_RECORD', 'invalid link path', 400);
     }

@@ -44,6 +44,7 @@ function uuid(v: unknown) {
   ) bad();
   return v;
 }
+export { factOf as peerInboxFact };
 function factOf(raw: unknown): InboxFact {
   const row = object(raw), device = text(row.device);
   if (row.kind === 'request') {

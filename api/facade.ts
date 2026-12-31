@@ -365,6 +365,7 @@ export async function startFacade(
       port: config().facade.linkport,
       tls: runtime.tls,
       authorize: runtime.authorize,
+      peers: runtime.mesh,
       handle: async (request, pin) => {
         const response = await runtime.handle(request, pin);
         await compose();

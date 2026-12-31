@@ -318,6 +318,7 @@ function recordVersion(
     : 1;
 }
 
+export { viewOf as peerDomainView };
 function viewOf(raw: unknown): DomainOperation | DomainHistory {
   const row = object(raw), operation = object(row.operation);
   const localpart = text(row.localpart);

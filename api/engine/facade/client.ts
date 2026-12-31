@@ -43,6 +43,7 @@ import {
   text,
 } from './protocol.ts';
 import { LINK_PREFIX, LinkClient, type LinkTls } from './transport.ts';
+import { peerStatusOf } from './peer-protocol.ts';
 import type { MediaCopyRoute } from './media-copy.ts';
 import { tlsBinding } from '#engine/tls/custody.ts';
 import {
@@ -145,6 +146,8 @@ function acknowledgement(raw: unknown): Acknowledgement {
 }
 
 export type PeerGenerationStore = {
+  roster?(): Promise<import('./protocol.ts').SignedPeerRoster>;
+  peers?(peers: import('./peer-protocol.ts').PeerStatus[]): void;
   read(): Promise<number | undefined>;
   record(generation: number): Promise<void>;
 };
@@ -466,15 +469,18 @@ export class JournalClient {
       this.#authorityGeneration = await this.generationStore.read();
     }
     const requestedGeneration = observedGeneration ?? this.#authorityGeneration;
+    const peerRoster = await this.generationStore?.roster?.();
     const value = await this.call(
       'hello',
       undefined,
       signal,
       undefined,
       false,
-      requestedGeneration !== undefined
-        ? { authorityGeneration: requestedGeneration }
-        : undefined,
+      {
+        ...(requestedGeneration !== undefined &&
+          { authorityGeneration: requestedGeneration }),
+        ...(peerRoster && { peerRoster }),
+      },
     );
     const authorityGeneration = value.authorityGeneration === undefined
       ? undefined
@@ -538,6 +544,9 @@ export class JournalClient {
         }),
         home,
       );
+    if (value.peers !== undefined && this.generationStore?.peers) {
+      this.generationStore.peers(list(value.peers).map(peerStatusOf));
+    }
     const hello = {
       revision,
       ...(authorityGeneration !== undefined && { authorityGeneration }),

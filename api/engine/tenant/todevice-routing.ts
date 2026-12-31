@@ -20,6 +20,7 @@ import {
   type AuthorityIdentity,
   registryDevice,
   tenantAuthority,
+  tenantAuthoritySources,
 } from './session-authority.ts';
 import {
   insertRetainedMessage,
@@ -773,12 +774,7 @@ export async function routeToDeviceMessages(
     const localpart = sourceLocalpart ?? localpartOf(recipient);
     const eligible = archived &&
       await intersectDeviceCreations(conn, recipient, archived);
-    for (
-      const owner of [
-        { node: 'home', incarnation: identity.homeIncarnation },
-        { node: identity.edgeNode, incarnation: identity.edgeIncarnation },
-      ]
-    ) {
+    for (const owner of await tenantAuthoritySources(conn)) {
       const route: ToDeviceRoute = {
         routeId: digest([origin, recipient, owner]),
         origin,
@@ -1300,10 +1296,7 @@ export async function importToDeviceOperation(
   const fact = operationOf(raw, server, retained !== undefined),
     identity = await tenantAuthority(conn);
   if (!identity) pending('authority');
-  const owners = [{ node: 'home', incarnation: identity.homeIncarnation }, {
-    node: identity.edgeNode,
-    incarnation: identity.edgeIncarnation,
-  }];
+  const owners = await tenantAuthoritySources(conn);
   const isArchive = retained?.kind === 'archive';
   if (
     fact.source !== expected.source ||

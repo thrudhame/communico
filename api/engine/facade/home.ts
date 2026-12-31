@@ -18,6 +18,8 @@ import {
 import { workerFailure } from '#engine/request-diagnostics.ts';
 import { capabilities } from './capabilities.ts';
 import { exportKeyRoster, refreshRetiredKeyDocument } from './control.ts';
+import { buildSignedPeerRoster, savedPeerRoster } from './peer-roster.ts';
+import { reportPeers } from './peer-protocol.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import { type JournalClient, openJournalClient } from './client.ts';
 import {
@@ -321,6 +323,9 @@ export async function startHomeLinks(
   async function reconcile(id: string, node: string) {
     const peer = await pairings.connection(id);
     if (peer.state === 'paired' && workers.has(id)) {
+      if (settings.phase === 'f2') {
+        await exportOwnerControl(app.store, app.tenant, pairings, id);
+      }
       await exportKeyRoster(
         app.store,
         app.tenant,
@@ -380,6 +385,16 @@ export async function startHomeLinks(
       (error) => failed(node, error),
     );
     const client = await openJournalClient(pairings, id, tls, readers, {
+      roster: async () => {
+        const [control] = await app.server.query(
+          'SELECT revision FROM facade_control WHERE singleton=1',
+        );
+        const held = await savedPeerRoster(app.server);
+        return held && held.revision === Number(control?.revision)
+          ? held
+          : await buildSignedPeerRoster(app.server, app.tenant.signer());
+      },
+      peers: (peers) => reportPeers(app.server, id, peers),
       read: () => readConfirmedPeerGeneration(app.server, id),
       record: (generation) =>
         app.server.tx(async (conn) => {

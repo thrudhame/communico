@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { certificatePin } from '#engine/facade/identity.ts';
 
 /** Real, independent link identities; every file stays under disk-backed TMPDIR. */
-export async function facadeTls() {
+export async function facadeTls(extra: string[] = []) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-tls-' });
   async function openssl(...args: string[]) {
     const result = await new DiagnosticCommand('openssl', {
@@ -33,7 +33,7 @@ export async function facadeTls() {
       '-subj',
       '/CN=facade-test-ca',
     );
-    for (const name of ['home', 'facade', 'wrong']) {
+    for (const name of ['home', 'facade', 'wrong', ...extra]) {
       await openssl(
         'req',
         '-newkey',
@@ -82,6 +82,7 @@ export async function facadeTls() {
     const facade = await identity('facade');
     const wrong = await identity('wrong');
     return {
+      identity,
       dir,
       home,
       facade,
