@@ -1381,7 +1381,7 @@ export async function openFacadeRuntime(
             ? await readObservedWireRanges(
               await store.tenant(tenant.serverName),
             )
-            : [],
+            : undefined,
         limits: livePageLimits(),
         mediaExports: settings.phase === 'f2'
           ? () =>

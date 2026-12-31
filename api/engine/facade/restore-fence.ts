@@ -119,31 +119,34 @@ export async function observeRestoredPeerHello(
   revision: number,
   authorityGeneration: number,
   tenantDb?: Database,
-  wireRanges: readonly ObservedWireRange[] = [],
+  wireRanges?: readonly ObservedWireRange[],
 ): Promise<void> {
   nonnegative(revision, 'observed peer revision');
   nonnegative(authorityGeneration, 'observed authority generation');
-  for (const range of wireRanges) {
-    if (!range.source || !range.incarnation) {
-      throw new LinkError('LINK_DIVERGED', 'invalid observed wire range');
-    }
-    nonnegative(range.firstId, 'wire range first ID');
-    nonnegative(range.lastId, 'wire range last ID');
-    if (range.lastId < range.firstId) {
-      throw new LinkError('LINK_DIVERGED', 'invalid observed wire range');
-    }
-  }
-  if (tenantDb && wireRanges.length) {
-    await tenantDb.tx(async (conn) => {
-      for (const range of wireRanges) {
-        await installDeviceWireLane(conn, range.source, range.incarnation, {
-          offset: range.firstId,
-          stride: 2,
-          last: range.lastId,
-        });
+  if (wireRanges !== undefined) {
+    for (const range of wireRanges) {
+      if (!range.source || !range.incarnation) {
+        throw new LinkError('LINK_DIVERGED', 'invalid observed wire range');
       }
-    });
+      nonnegative(range.firstId, 'wire range first ID');
+      nonnegative(range.lastId, 'wire range last ID');
+      if (range.lastId < range.firstId) {
+        throw new LinkError('LINK_DIVERGED', 'invalid observed wire range');
+      }
+    }
+    if (tenantDb && wireRanges.length) {
+      await tenantDb.tx(async (conn) => {
+        for (const range of wireRanges) {
+          await installDeviceWireLane(conn, range.source, range.incarnation, {
+            offset: range.firstId,
+            stride: 2,
+            last: range.lastId,
+          });
+        }
+      });
+    }
   }
+  const hasWireReport = wireRanges !== undefined;
   await serverDb.tx(async (conn) => {
     await conn.execute(
       'UPDATE facade_control SET revision=? WHERE singleton=1 AND revision<=?',
@@ -159,8 +162,9 @@ export async function observeRestoredPeerHello(
       conn,
       pairing,
       authorityGeneration,
-      true,
+      hasWireReport,
     );
+    if (!hasWireReport) return;
     const missing = await conn.query(
       `SELECT 1 FROM facade_pairings p WHERE p.state='paired'
        AND NOT EXISTS(

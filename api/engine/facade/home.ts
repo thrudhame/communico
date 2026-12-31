@@ -433,7 +433,7 @@ export async function startHomeLinks(
           hello.revision,
           hello.authorityGeneration ?? 0,
           await app.store.tenant(app.tenant.serverName),
-          hello.wireRanges ?? [],
+          hello.wireRanges,
         );
       }
       const stillPending = await homeRestoreReconcilePending(app.server);

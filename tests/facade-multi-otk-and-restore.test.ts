@@ -712,6 +712,14 @@ Deno.test('live link hello advances authority and rejects rolled-back facade sna
       node,
     );
     let enforceRollbackFence = true;
+    let reportedWireRanges:
+      | {
+        source: string;
+        incarnation: string;
+        firstId: number;
+        lastId: number;
+      }[]
+      | undefined = [];
     const handle = linkHandler({
       server: SERVER,
       node: node.node,
@@ -724,13 +732,7 @@ Deno.test('live link hello advances authority and rejects rolled-back facade sna
         enforceRollbackFence
           ? facadeDb.tx((conn) => assertNoSnapshotRollback(conn, observed))
           : readAuthorityGeneration(facadeDb),
-      wireRanges: () =>
-        Promise.resolve([{
-          source: 'edge_a',
-          incarnation: node.incarnation,
-          firstId: 7001,
-          lastId: 7999,
-        }]),
+      wireRanges: () => Promise.resolve(reportedWireRanges),
     });
     transport = await startLinkTransport({
       hostname: '127.0.0.1',
@@ -766,15 +768,18 @@ Deno.test('live link hello advances authority and rejects rolled-back facade sna
 
     const firstHello = await client.hello(undefined, 0);
     assertEquals(firstHello.authorityGeneration, 1);
-    assertEquals(firstHello.wireRanges, [{
+    assertEquals(firstHello.wireRanges, []);
+    assertEquals(await readAuthorityGeneration(facadeDb), 1);
+    assertEquals(await readConfirmedPeerGeneration(homeDb, bundle.id), 1);
+    reportedWireRanges = [{
       source: 'edge_a',
       incarnation: node.incarnation,
       firstId: 7001,
       lastId: 7999,
-    }]);
-    assertEquals(await readAuthorityGeneration(facadeDb), 1);
-    assertEquals(await readConfirmedPeerGeneration(homeDb, bundle.id), 1);
-    assertEquals((await client.hello()).authorityGeneration, 2);
+    }];
+    const secondHello = await client.hello();
+    assertEquals(secondHello.authorityGeneration, 2);
+    assertEquals(secondHello.wireRanges, reportedWireRanges);
     assertEquals(await readAuthorityGeneration(facadeDb), 2);
     assertEquals(await readConfirmedPeerGeneration(homeDb, bundle.id), 2);
 
@@ -1066,6 +1071,10 @@ Deno.test('restored Home: active peers fence restore until every surviving peer 
       LinkError,
       'facade snapshot rollback detected',
     );
+
+    // A hello without wireRanges (e.g. older facade) must keep reconcile_pending=1!
+    await observeRestoredPeerHello(f.serverDb, 'pair-b', 11, 7, f.tenantDb);
+    assertEquals(await homeRestoreReconcilePending(f.serverDb), true);
 
     // Once pair-b checks in with >= 4 and its post-backup wire range, the range
     // is reserved in tenantDb before reconcile_pending clears.

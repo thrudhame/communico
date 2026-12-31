@@ -257,12 +257,13 @@ export function linkHandler(options: {
   authorityGeneration?(): Promise<number>;
   checkAuthorityGeneration?(observedGeneration: number): Promise<number>;
   wireRanges?(): Promise<
-    readonly {
+    | readonly {
       source: string;
       incarnation: string;
       firstId: number;
       lastId: number;
     }[]
+    | undefined
   >;
 }): (request: Request, peerPin: string) => Promise<Response> {
   const challenges = new Map<string, { token: string; started: number }>();
@@ -628,7 +629,7 @@ export function linkHandler(options: {
       return response({
         revision: grant.body.revision,
         ...(authorityGeneration !== undefined && { authorityGeneration }),
-        ...(wireRanges?.length ? { wireRanges } : {}),
+        ...(wireRanges !== undefined ? { wireRanges } : {}),
         supported: journal.supported.filter((entry) =>
           (entry.type !== MEDIA_COPY_CAPABILITY.type ||
             options.mediaExports?.() !== undefined) &&
