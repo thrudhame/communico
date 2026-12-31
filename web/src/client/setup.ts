@@ -1,4 +1,13 @@
 import type { AdminApi } from './api.ts';
+import { readRecoveryKitFile } from './backups.ts';
+import {
+  type B2Selection,
+  b2Target,
+  type DestinationKind,
+  type DiscoverB2,
+  discoverB2,
+} from './b2.ts';
+import type { OperationValues } from './operation-view.ts';
 import { AdminRequestError } from '../protocol/errors.ts';
 import type {
   BackupDestinationTarget,
@@ -10,7 +19,7 @@ import type {
 } from '../protocol/types.ts';
 
 export type SetupDefaults = Extract<SetupStatus, { setupRequired: true }>;
-export type RestoreDestinationKind = BackupDestinationTarget['kind'];
+export type RestoreDestinationKind = DestinationKind;
 type SetupStep =
   | 'welcome'
   | 'domain'
@@ -44,8 +53,8 @@ export type SetupDraft = {
   recoveryCode: string;
   recoveryKit?: BackupRecoveryKit;
   recoveryKitName: string;
-  restoreTarget: BackupDestinationTarget;
-  pointId: string;
+  restoreTarget: BackupDestinationTarget | { kind: 'b2' };
+  restoreDraftReviewed: boolean;
   restoreManagedHttpsKeys: boolean;
   oldServerFenced: boolean;
   adminUsers: string;
@@ -59,6 +68,9 @@ export type SetupState = SetupDraft & {
   facadeCode?: string;
   adminUrl?: string;
   restorePreview?: BackupRecoveryPreview;
+  pointId: string;
+  inspectionError?: string;
+  restoreDraftCarried: boolean;
   availablePoints: string[];
   restoreStoreDir: string;
 };
@@ -99,7 +111,8 @@ export function isTrustedSetupTransport(page: string): boolean {
 
 export function emptyRestoreTarget(
   kind: RestoreDestinationKind,
-): BackupDestinationTarget {
+): SetupDraft['restoreTarget'] {
+  if (kind === 'b2') return { kind };
   if (kind === 'local' || kind === 'smb' || kind === 'nfs') {
     return {
       kind,
@@ -196,6 +209,60 @@ export function passwordConfirmation(draft: SetupDraft) {
     : '';
 }
 
+export function homeReview(draft: SetupDraft) {
+  const bind = draft.adminBind.trim();
+  const host = bind.includes(':') && !bind.startsWith('[') ? `[${bind}]` : bind;
+  return {
+    matrixId: `@${draft.username.trim()}:${draft.serverName.trim()}`,
+    rooms: draft.encrypt ? 'Encrypted' : 'Encryption optional',
+    federation: draft.federation ? 'On' : 'Off',
+    cache: !draft.mediaGiB
+      ? 'Not set'
+      : Number(draft.mediaGiB) === 0
+      ? 'Unlimited'
+      : `${draft.mediaGiB} GiB`,
+    address: host && draft.adminPort ? `${host}:${draft.adminPort}` : 'Not set',
+  };
+}
+
+export function needsManagedKeys(state: SetupState) {
+  return !!state.restorePreview?.includesManagedHttpsKeys &&
+    !state.restoreManagedHttpsKeys;
+}
+
+export function restoreBlockReason(state: SetupState) {
+  if (!state.pointId || state.restorePreview?.pointId !== state.pointId) {
+    return 'Choose a recovery point and inspect it before restoring.';
+  }
+  if (state.restoreDraftCarried && !state.restoreDraftReviewed) {
+    return 'Review the replacement Matrix identity and Admin access for this backup.';
+  }
+  if (!state.oldServerFenced) {
+    return 'Confirm that the old server and its backup jobs are stopped.';
+  }
+  if (needsManagedKeys(state)) {
+    return 'Confirm restoration of the managed HTTPS keys.';
+  }
+}
+
+function resetConfirmations() {
+  return {
+    restoreManagedHttpsKeys: false,
+    oldServerFenced: false,
+    restoreDraftReviewed: false,
+  };
+}
+
+function resetInspection() {
+  return {
+    ...resetConfirmations(),
+    pointId: '',
+    restorePreview: undefined,
+    inspectionError: undefined,
+    restoreStoreDir: '',
+  };
+}
+
 export function homeSetupFields(draft: SetupDraft): HomeSetupFields {
   return {
     serverName: draft.serverName.trim(),
@@ -232,6 +299,9 @@ export function createSetupFlow(
   const controller = new AbortController();
   const { signal } = controller;
   const trustedTransport = isTrustedSetupTransport(page);
+  // Keep B2 credentials private to this restore. The preview can re-inspect a
+  // different point, but going back must never expose the key in generic S3.
+  let inspectedB2: BackupDestinationTarget | undefined;
   let state: SetupState = {
     step: 'welcome',
     busy: false,
@@ -258,12 +328,8 @@ export function createSetupFlow(
     recoveryCode: '',
     recoveryKitName: '',
     restoreTarget: emptyRestoreTarget('local'),
-    pointId: '',
-    restoreManagedHttpsKeys: false,
-    oldServerFenced: false,
     adminUsers: '',
-    availablePoints: [],
-    restoreStoreDir: '',
+    ...resetSource(),
   };
 
   function update(patch: Partial<SetupState>) {
@@ -273,18 +339,51 @@ export function createSetupFlow(
   }
 
   function edit(patch: Partial<SetupDraft>) {
-    if (!state.busy && !state.adminUrl) update({ ...patch, error: undefined });
+    if (state.busy || state.adminUrl) return;
+    const sourceChanged = 'restoreTarget' in patch || 'recoveryKit' in patch ||
+      'recoveryCode' in patch;
+    const identityChanged = 'serverName' in patch || 'customUrl' in patch ||
+      'urlOverride' in patch || 'adminUsers' in patch;
+    update({
+      ...patch,
+      ...(!state.restorePreview && resetConfirmations()),
+      ...(identityChanged && { restoreDraftReviewed: false }),
+      ...(sourceChanged && changeSource()),
+      error: undefined,
+    });
+  }
+
+  function resetSource() {
+    inspectedB2 = undefined;
+    return {
+      ...resetInspection(),
+      availablePoints: [],
+      restoreDraftCarried: false,
+    };
+  }
+
+  function changeSource(): Partial<SetupState> {
+    return {
+      ...resetSource(),
+      ...(state.step === 'restore-preview' && { step: 'restore-source' }),
+    };
   }
 
   function back() {
     const step = previous[state.step];
     if (step && !state.busy && !state.adminUrl) {
-      update({ step, error: undefined });
+      update({
+        ...(state.step === 'restore-preview' && resetSource()),
+        ...(state.step === 'restore-source' && clearRestoreSecrets()),
+        step,
+        error: undefined,
+      });
     }
   }
 
   function clearRestoreSecrets(): Partial<SetupState> {
     return {
+      ...resetSource(),
       recoveryCode: '',
       recoveryKit: undefined,
       recoveryKitName: '',
@@ -292,7 +391,22 @@ export function createSetupFlow(
     };
   }
 
-  function restoreCredentials() {
+  const findB2Buckets: DiscoverB2 = (credentials, request) =>
+    discoverB2(
+      api,
+      {
+        mode: 'restore',
+        trusted: trustedTransport,
+        code: state.recoveryCode,
+      },
+      credentials,
+      AbortSignal.any([signal, request]),
+    );
+
+  function restoreCredentials(
+    fields?: OperationValues,
+    selection?: B2Selection,
+  ) {
     if (!trustedTransport) {
       update({ error: 'Restore requires HTTPS or loopback HTTP.' });
       return null;
@@ -301,9 +415,24 @@ export function createSetupFlow(
       update({ error: 'Enter the console code and choose a recovery kit.' });
       return null;
     }
+    let target = state.restoreTarget;
+    if (target.kind === 'b2') {
+      try {
+        target = state.step === 'restore-preview' && inspectedB2
+          ? inspectedB2
+          : b2Target(fields ?? {}, selection);
+      } catch (error) {
+        update({
+          error: error instanceof RangeError
+            ? error.message
+            : 'Choose an allowed B2 bucket.',
+        });
+        return null;
+      }
+    }
     return {
       body: {
-        target: state.restoreTarget,
+        target,
         kit: state.recoveryKit,
       },
       headers: { 'X-Communico-Recovery-Code': state.recoveryCode },
@@ -312,19 +441,15 @@ export function createSetupFlow(
 
   async function loadRecoveryKit(file: {
     name: string;
+    size?: number;
     text: () => Promise<string>;
   }): Promise<void> {
     if (!trustedTransport || state.busy || state.adminUrl) return;
-    update({ busy: true, error: undefined });
+    update({ ...changeSource(), busy: true, error: undefined });
     try {
-      const parsed: unknown = JSON.parse(await file.text());
-      if (
-        parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)
-      ) {
-        throw new Error('not an object');
-      }
+      const { kit } = await readRecoveryKitFile(file);
       update({
-        recoveryKit: parsed as BackupRecoveryKit,
+        recoveryKit: kit,
         recoveryKitName: file.name,
         error: undefined,
       });
@@ -332,18 +457,27 @@ export function createSetupFlow(
       update({
         recoveryKit: undefined,
         recoveryKitName: '',
-        error: 'The recovery kit must be a valid JSON file.',
+        error: 'Choose a valid Communico recovery kit (.txt or .json).',
       });
     } finally {
       update({ busy: false });
     }
   }
 
-  async function inspectRestore(pointId?: string): Promise<void> {
+  async function inspectRestore(
+    pointId?: string,
+    fields?: OperationValues,
+    selection?: B2Selection,
+  ): Promise<void> {
     if (signal.aborted || state.busy || state.adminUrl) return;
-    const credentials = restoreCredentials();
+    const fresh = state.step === 'restore-source';
+    update({
+      ...(fresh ? resetSource() : resetInspection()),
+      error: undefined,
+    });
+    const credentials = restoreCredentials(fields, selection);
     if (!credentials) return;
-    update({ busy: true, error: undefined });
+    update({ busy: true });
     try {
       const inspected = await api.request('POST /setup/restore/inspect', {
         body: {
@@ -353,27 +487,49 @@ export function createSetupFlow(
         headers: credentials.headers,
         signal,
       });
+      if (signal.aborted) return;
+      const selected = inspected.preview?.pointId;
+      if (
+        typeof selected !== 'string' || !selected ||
+        (pointId && selected !== pointId) ||
+        !Array.isArray(inspected.availablePoints) ||
+        !inspected.availablePoints.includes(selected)
+      ) {
+        return update({
+          inspectionError:
+            'The inspection did not match an available recovery point. Inspect again.',
+        });
+      }
+      if (state.restoreTarget.kind === 'b2') {
+        inspectedB2 = credentials.body.target;
+      }
       update({
         step: 'restore-preview',
         restorePreview: inspected.preview,
         availablePoints: inspected.availablePoints,
         restoreStoreDir: inspected.storeDir,
-        pointId: inspected.preview.pointId,
-        restoreManagedHttpsKeys: false,
+        pointId: selected,
+        ...(fresh && {
+          restoreDraftCarried:
+            !!(state.serverName || state.customUrl || state.adminUsers),
+        }),
       });
     } catch (error) {
-      update({ error: setupError(error) });
+      update({ inspectionError: setupError(error) });
     } finally {
       update({ busy: false });
     }
   }
 
   async function selectRestorePoint(pointId: string): Promise<void> {
-    if (!pointId || pointId === state.pointId) return;
+    if (
+      state.step !== 'restore-preview' || !pointId ||
+      pointId === state.pointId || !state.availablePoints.includes(pointId)
+    ) return;
     await inspectRestore(pointId);
   }
 
-  async function submit() {
+  async function submit(fields?: OperationValues, selection?: B2Selection) {
     if (signal.aborted || state.busy || state.adminUrl) return;
     switch (state.step) {
       case 'welcome':
@@ -394,7 +550,14 @@ export function createSetupFlow(
         return update({ step: 'settings' });
       }
       case 'restore-source':
-        return await inspectRestore();
+        return await inspectRestore(undefined, fields, selection);
+      case 'restore-preview': {
+        const reason = restoreBlockReason(state);
+        if (reason) {
+          return update({ error: state.inspectionError ? undefined : reason });
+        }
+        break;
+      }
       case 'live':
         return;
     }
@@ -412,12 +575,6 @@ export function createSetupFlow(
       } else if (state.step === 'restore-preview') {
         const credentials = restoreCredentials();
         if (!credentials) return;
-        if (!state.oldServerFenced) {
-          return update({
-            error:
-              'Confirm that the old server and its backup jobs are stopped.',
-          });
-        }
         const restored = await api.request('POST /setup/restore/apply', {
           body: {
             ...credentials.body,
@@ -482,8 +639,12 @@ export function createSetupFlow(
     edit,
     back,
     submit,
+    findB2Buckets,
     loadRecoveryKit,
     selectRestorePoint,
-    dispose: () => controller.abort(),
+    dispose() {
+      controller.abort();
+      state = { ...state, ...clearRestoreSecrets() };
+    },
   };
 }

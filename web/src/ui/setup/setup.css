@@ -194,6 +194,12 @@
   font-size: 0.94em;
 }
 
+.setup-surface select[name='pointId'] {
+  font-family: inherit;
+  font-size: max(0.85em, 0.9rem);
+  text-overflow: ellipsis;
+}
+
 .setup-surface textarea {
   resize: vertical;
   padding-block: 0.65em;
@@ -326,6 +332,35 @@
 .setup-restore-summary dd {
   margin: 0;
   font-weight: 650;
+}
+
+.setup-review {
+  margin: 0;
+}
+
+.setup-review > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 1em;
+  padding-block: 0.5em;
+  border-block-end: 1px solid var(--line);
+}
+
+.setup-review dd {
+  margin: 0;
+  font-weight: 650;
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+
+.setup-advanced summary {
+  color: var(--fg-selected);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.setup-advanced .setup-form {
+  margin-block-start: 1em;
 }
 
 .setup-warning,

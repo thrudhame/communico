@@ -1,10 +1,12 @@
 import type { JSX } from '@solidjs/web';
 import { Show } from 'solid-js';
 import coast from '../../assets/coast-banner.webp';
+import type { BackupsState } from '../../client/backups.ts';
 import type { OverviewState } from '../../client/overview.ts';
 import { routeHref } from '../../platform/router.ts';
 import { formatBytes, formatUptimeLabel } from '../../protocol/format.ts';
 import type { AdminWarning } from '../../protocol/types.ts';
+import { BackupProtection } from '../components/BackupProtection.tsx';
 import { Icon, type IconName } from '../primitives/Icon.tsx';
 import { StatusBanner } from '../primitives/StatusBanner.tsx';
 import { ScreenTitle } from './ScreenTitle.tsx';
@@ -59,6 +61,7 @@ function countLabel(
 
 export function OverviewScreen(props: {
   state: OverviewState;
+  backups?: Pick<BackupsState, 'health'>;
   serverName: string;
   onDismissWarning(id: AdminWarning['id']): void;
 }) {
@@ -89,6 +92,14 @@ export function OverviewScreen(props: {
         </div>
       </section>
       <div class='overview__notices'>
+        <Show when={props.backups}>
+          {(backups) => (
+            <BackupProtection
+              health={backups().health}
+              href={routeHref('backups')}
+            />
+          )}
+        </Show>
         <Show when={warning()}>
           {(active) => (
             <StatusBanner

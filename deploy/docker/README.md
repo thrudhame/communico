@@ -16,7 +16,8 @@ and `8009`, so choose a different port for setup and Admin. It uses `8080`
 on loopback by default, which also works with rootless Podman.
 
 1. Open `http://127.0.0.1:8080/` and choose **Home server**.
-2. In **Essential settings**, set **Admin UI bind** to `0.0.0.0` and **Port**
+2. Open **Advanced settings** (**Essential settings** in v0.2.0).
+   Set **Admin UI bind** to `0.0.0.0` and **Port**
    to `80` (the container port). The host mapping keeps access local.
 3. Click **Finish & start server**. In v0.2.0, the Admin UI preserves the
    browser origin and opens at the same host URL, including `:8080`.

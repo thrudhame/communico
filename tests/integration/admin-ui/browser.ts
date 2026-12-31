@@ -5,8 +5,9 @@ import { bounded, pause } from '#tests/helpers/server-process.ts';
 export async function waitFor<T>(
   read: () => T | Promise<T>,
   label: string,
+  timeoutMs = 12_000,
 ): Promise<NonNullable<T>> {
-  const deadline = Date.now() + 12_000;
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const value = await read();
     if (value) return value;
@@ -169,11 +170,34 @@ export async function openBrowser(initialScript?: string) {
     await key('a', 65, 2);
     if (value) await send('Input.insertText', { text: value });
     else await key('Backspace', 8);
-    await expect(`${query(selector)}?.value === ${JSON.stringify(value)}`);
+    await expect(
+      `${query(selector)}?.value === ${JSON.stringify(value)}`,
+      `filled ${selector}`,
+    );
   }
 
   async function goto(url: string) {
     await send('Page.navigate', { url });
+  }
+
+  async function allowDownloads(downloadPath: string) {
+    await send('Browser.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath,
+    });
+  }
+
+  async function chooseFile(selector: string, file: string) {
+    await expect(`!!${query(selector)}`);
+    const { root } = await send<{ root: { nodeId: number } }>(
+      'DOM.getDocument',
+    );
+    const { nodeId } = await send<{ nodeId: number }>('DOM.querySelector', {
+      nodeId: root.nodeId,
+      selector,
+    });
+    assert(nodeId, `Missing file input: ${selector}`);
+    await send('DOM.setFileInputFiles', { nodeId, files: [file] });
   }
 
   async function capture(path: string) {
@@ -265,6 +289,8 @@ export async function openBrowser(initialScript?: string) {
       key,
       fill,
       goto,
+      allowDownloads,
+      chooseFile,
       capture,
       renders,
       [Symbol.asyncDispose]: close,

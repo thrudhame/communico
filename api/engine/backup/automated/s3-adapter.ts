@@ -292,6 +292,19 @@ class S3HttpError extends Error {
   }
 }
 
+export function s3WriterFailure(checks: CapabilityReport['checks']): string {
+  if (
+    checks.write &&
+    (!checks.conditional_write || (checks.read && !checks.read_back))
+  ) {
+    return 'Could not verify S3 conditional writes. Use storage that rejects overwrites and preserves the original object.';
+  }
+  if (checks.conditional_write && !checks.read) {
+    return 'Could not read the S3 probe. Check read permission for the bucket and prefix.';
+  }
+  return 'Check the S3 endpoint, bucket, prefix and list, read, write and delete permissions.';
+}
+
 export class S3BackupAdapter implements BackupDestinationAdapter {
   readonly id: string;
   private readonly endpoint: URL;
@@ -632,6 +645,8 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
   async testWriter(): Promise<CapabilityReport> {
     const checks = {
       write: false,
+      conditional_write: false,
+      read: false,
       read_back: false,
       listing: false,
       delete: false,
@@ -639,10 +654,22 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     const probeId = 'probe-' + crypto.randomUUID();
     const key = this.key('probes', probeId);
     const bytes = crypto.getRandomValues(new Uint8Array(64));
+    let cleanup = false;
     try {
       await this.writeKey(key, bytes);
+      cleanup = true;
       checks.write = true;
+      const different = bytes.slice();
+      different[0] ^= 1;
+      try {
+        await this.writeKey(key, different);
+        throw new Error('S3 accepted a duplicate conditional write');
+      } catch (error) {
+        if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+      }
+      checks.conditional_write = true;
       const stored = await this.readKey(key);
+      checks.read = true;
       if (stored.length !== bytes.length) {
         throw new Error('backup writer probe read-back length mismatch');
       }
@@ -655,18 +682,19 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
       }
       checks.listing = true;
       await this.deleteKey(key);
+      cleanup = false;
       if (await this.hasKey(key)) {
         throw new Error('backup writer probe survived deletion');
       }
       checks.delete = true;
       return { mode: 'writer', ok: true, checks };
-    } catch (error) {
-      await this.deleteKey(key).catch(() => {});
+    } catch {
+      if (cleanup) await this.deleteKey(key).catch(() => {});
       return {
         mode: 'writer',
         ok: false,
         checks,
-        detail: redactSecrets(errorDetail(error), this.secrets),
+        detail: s3WriterFailure(checks),
       };
     }
   }

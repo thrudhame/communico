@@ -41,6 +41,11 @@ export function retrySeconds(deadline: number, now: number): number {
   return Math.max(0, Math.ceil((deadline - now) / 1000));
 }
 
+export function hasBackups(auth: AuthState) {
+  return auth.status === 'signed-in' &&
+    !!auth.discovery?.features.includes('backups');
+}
+
 export function sessionPresentation(session: AdminSession) {
   const agent = session.userAgent;
   const mobile = /Android|iPhone|iPad|Mobile/i.test(agent);
@@ -210,11 +215,20 @@ export function createAdminConsole(
     },
   });
 
+  function startBackupReads() {
+    const { page } = state.route;
+    if (
+      !hasBackups(state.auth) || (page !== 'overview' && page !== 'backups')
+    ) return;
+    if (online) void backups.start(page);
+    else backups.offline();
+  }
+
   function startPage() {
     if (state.route.page === 'overview') overview.start();
     if (state.route.page === 'logs') logs.start();
     if (state.route.page === 'settings') settings.start();
-    if (state.route.page === 'backups') void backups.start();
+    startBackupReads();
     operations.start(state.route.page);
   }
 
@@ -238,12 +252,13 @@ export function createAdminConsole(
       events.start();
       overview.refresh();
       settings.refresh();
-      void backups.refresh();
+      startBackupReads();
       operations.refresh();
       if (state.sessions) void loadSessions();
     } else {
       events.stop();
       overview.invalidateStatus();
+      backups.offline();
     }
   }
 

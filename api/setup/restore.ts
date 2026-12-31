@@ -1,6 +1,9 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { basename, dirname, join, resolve } from '@std/path';
-import { destinationTarget } from '#root/api/admin-http/routes-backups.ts';
+import {
+  b2BucketResponse,
+  destinationTarget,
+} from '#root/api/admin-http/routes-backups.ts';
 import { AdminHttpError, adminHttpError } from '#root/api/admin-http/errors.ts';
 import { readAdminBody } from '#root/api/admin-http/input.ts';
 import type { App } from '#engine/app.ts';
@@ -36,6 +39,7 @@ type Body = Record<string, unknown>;
 type RestoreApp = App;
 
 export type SetupRestoreDependencies = {
+  b2Fetch?: typeof fetch;
   inspect: (
     options: RecoveryReadOptions,
   ) => Promise<BackupRecoveryPreview>;
@@ -591,6 +595,13 @@ export async function handleSetupRestoreRequest(
       );
     }
     const pathname = new URL(request.url).pathname;
+    if (pathname.endsWith('/restore/b2/buckets')) {
+      return await b2BucketResponse(
+        request,
+        'recovery',
+        context.dependencies?.b2Fetch,
+      );
+    }
     const inspect = pathname.endsWith('/restore/inspect');
     body = await readAdminBody(
       request,

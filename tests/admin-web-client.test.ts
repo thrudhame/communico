@@ -52,6 +52,7 @@ import {
 import {
   createSetupFlow,
   firstAdminBind,
+  homeReview,
   publicMatrixUrl,
   readSetupStatus,
   setupAdminUrl,
@@ -159,6 +160,20 @@ Deno.test('setup flow prefers the advertised Admin bind default', () => {
     () => {},
   );
   assertEquals(setup.state.adminBind, '0.0.0.0');
+  setup.edit({
+    adminBind: '::1',
+    adminPort: '8010',
+    mediaGiB: '0',
+    encrypt: false,
+    federation: true,
+  });
+  assertEquals(homeReview(setup.state).address, '[::1]:8010');
+  assertEquals(homeReview(setup.state).cache, 'Unlimited');
+  assertEquals(homeReview(setup.state).rooms, 'Encryption optional');
+  assertEquals(homeReview(setup.state).federation, 'On');
+  setup.edit({ adminPort: '', mediaGiB: '' });
+  assertEquals(homeReview(setup.state).address, 'Not set');
+  assertEquals(homeReview(setup.state).cache, 'Not set');
   setup.dispose();
 });
 
@@ -229,6 +244,13 @@ Deno.test('Home setup keeps edits and only navigates once the live Admin UI answ
   await setup.submit();
   assertEquals(setupStepLabel(setup.state), 'Step 4 of 4');
   setup.edit({ mediaGiB: '2.5', adminPort: '8015' });
+  assertEquals(homeReview(setup.state), {
+    matrixId: '@mira:haven.example',
+    address: '127.0.0.1:8015',
+    cache: '2.5 GiB',
+    rooms: 'Encrypted',
+    federation: 'Off',
+  });
   reply({ ok: true, role: 'home', adminPort: 8015, adminBind: '127.0.0.1' });
   const handingOff = setup.submit();
   assertEquals(await probing.promise, 'http://127.0.0.1:8015/');
@@ -607,6 +629,80 @@ Deno.test('the Console ignores absent Origin on discovery and handles real mutat
     assertEquals(current.state.sessions, null);
   } finally {
     current.dispose();
+  }
+});
+
+Deno.test('Admin gates backup reads by discovery and active page and puts this browser first', async () => {
+  for (const enabled of [false, true]) {
+    const paths: string[] = [];
+    const eventRead = Promise.withResolvers<void>();
+    const inactiveRead = Promise.withResolvers<void>();
+    let socket!: Parameters<OpenEventSocket>[0];
+    const api = createAdminApi((path) => {
+      paths.push(path);
+      if (path.endsWith('/backups/status') && reads() === 2) {
+        eventRead.resolve();
+      }
+      if (
+        path.endsWith('/config') && paths.filter((p) => p === path).length === 3
+      ) inactiveRead.resolve();
+      if (path.endsWith('/discovery')) {
+        return Promise.resolve(Response.json({
+          ...discovery,
+          features: enabled ? ['backups', 'sessions'] : ['sessions'],
+        }));
+      }
+      if (path.endsWith('/session')) {
+        return Promise.resolve(Response.json({
+          authenticated: true,
+          ...identity,
+        }));
+      }
+      if (path.endsWith('/sessions')) {
+        return Promise.resolve(Response.json({
+          sessions: [{ ...identity.session, id: 'another' }, identity.session],
+        }));
+      }
+      return Promise.resolve(apiError('unavailable', 503));
+    });
+    const admin = createAdminConsole(
+      api,
+      (handlers) => {
+        socket = handlers;
+        return () => {};
+      },
+      'https://admin.example',
+      () => {},
+    );
+    const reads = () =>
+      paths.filter((path) => path.endsWith('/backups/status')).length;
+    try {
+      await admin.start();
+      assertEquals(reads(), enabled ? 1 : 0);
+      admin.openSessions();
+      await admin.loadSessions();
+      assertEquals(admin.state.sessions?.rows?.map((row) => row.id), [
+        'our-session',
+        'another',
+      ]);
+      socket.message('{"type":"hello","bootId":"start","heartbeatMs":25000}');
+      socket.message('{"type":"changed","topics":["backups"]}');
+      if (enabled) await eventRead.promise;
+      assertEquals(reads(), enabled ? 2 : 0);
+      admin.setRoute({ page: 'settings' });
+      socket.message('{"type":"changed","topics":["config","backups"]}');
+      await inactiveRead.promise;
+      assertEquals(reads(), enabled ? 2 : 0);
+      admin.setRoute({ page: 'backups' });
+      assertEquals(reads(), enabled ? 3 : 0);
+      admin.setOnline(false);
+      admin.setRoute({ page: 'overview' });
+      assertEquals(reads(), enabled ? 3 : 0);
+      admin.setOnline(true);
+      assertEquals(reads(), enabled ? 4 : 0);
+    } finally {
+      admin.dispose();
+    }
   }
 });
 

@@ -21,6 +21,7 @@ import {
 import { managedHttpsRestorePath } from '#engine/backup/automated/managed-https.ts';
 import { createRecoveryHttpHandler } from '#engine/backup/automated/recovery-http.ts';
 import { TlsFiles } from '#engine/tls/files.ts';
+import { keyFor } from '#engine/store/layout.ts';
 import {
   type BackupDestinationAdapter,
   LocalBackupAdapter,
@@ -495,6 +496,52 @@ Deno.test('guided recovery: practice restore is private, complete and isolated f
       'unchanged',
     );
     assertEquals(await directoryEntryCount(liveRoot), 1);
+  });
+});
+
+Deno.test('guided recovery: snapshot inventory counts a chunked tenant database once', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    const tenant = 'example.test';
+    const room = '!room:example.test';
+    const tenantPath = `store/tenants/${await keyFor(tenant)}/data.db`;
+    await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'snapshot',
+      sequence: 1,
+      items: [
+        {
+          path: 'store/server/data.db',
+          scope: 'server',
+          plaintext: encoder.encode('server'),
+        },
+        {
+          path: `store/rooms/${await keyFor(room)}/data.db`,
+          scope: `rooms/${room}`,
+          plaintext: encoder.encode('room'),
+        },
+        ...[1, 0].map((chunk) => ({
+          path: `${tenantPath}#chunk=${chunk}`,
+          scope: `tenants/${tenant}`,
+          plaintext: encoder.encode(`tenant part ${chunk}`),
+        })),
+        {
+          path: `store/tenants/${await keyFor('other.test')}/data.db`,
+          scope: 'tenants/other.test',
+          plaintext: encoder.encode('other'),
+        },
+      ],
+    });
+    const preview = await inspectBackupDestination({
+      adapter: readOnlyAdapter(adapter),
+      kit,
+    });
+    assertEquals(preview.itemCount, 4);
+    assertEquals(preview.counts, { rooms: 1, accounts: 2, media: 0 });
+    assertEquals(preview.configCategories, ['store']);
   });
 });
 

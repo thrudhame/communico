@@ -540,6 +540,90 @@ Deno.test('S3 request signing uses canonical SigV4 headers and query', async () 
   );
 });
 
+Deno.test('S3 probe rejects overwrite, conflict and corruption and cleans up only its own object', async () => {
+  for (
+    const outcome of [
+      'collision',
+      'overwrite',
+      'conflict',
+      'corruption',
+      'denied',
+      'exception',
+    ]
+  ) {
+    const writes: Uint8Array[] = [];
+    const deletes: string[] = [];
+    const keys: string[] = [];
+    const conditions: (string | null)[] = [];
+    const adapter = new S3BackupAdapter({
+      endpoint: 'https://s3.example.test',
+      bucket: 'backup-bucket',
+      region,
+      accessKeyId,
+      secretAccessKey,
+      fetch: (input, init) => {
+        const key = String(input);
+        if (init?.method === 'DELETE') {
+          deletes.push(key);
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        if (init?.method === 'GET') {
+          if (outcome === 'denied') {
+            return Promise.resolve(
+              new Response('raw provider response', { status: 403 }),
+            );
+          }
+          return Promise.resolve(new Response(writes[1] as BodyInit));
+        }
+        keys.push(key);
+        conditions.push(new Headers(init?.headers).get('If-None-Match'));
+        writes.push(new Uint8Array(init?.body as Uint8Array));
+        if (writes.length === 2 && outcome === 'exception') {
+          return Promise.reject(
+            new Error('raw provider exception ' + secretAccessKey),
+          );
+        }
+        const status = outcome === 'collision'
+          ? 412
+          : writes.length === 1 || outcome === 'overwrite'
+          ? 200
+          : outcome === 'conflict'
+          ? 409
+          : 412;
+        return Promise.resolve(
+          new Response('raw provider response', { status }),
+        );
+      },
+    });
+    const report = await adapter.testWriter();
+    assertFalse(report.ok);
+    assertFalse(report.detail!.includes('raw provider'));
+    assertFalse(report.detail!.includes(secretAccessKey));
+    if (outcome === 'collision') {
+      assertEquals(writes.length, 1);
+      assertEquals(deletes, []);
+    } else {
+      assertEquals(conditions, ['*', '*']);
+      assertEquals(keys[0], keys[1]);
+      assert(writes[0].some((byte, i) => byte !== writes[1][i]));
+      assertEquals(deletes, [keys[0]]);
+      assertEquals(
+        report.checks.conditional_write,
+        outcome === 'corruption' || outcome === 'denied',
+      );
+      assertFalse(report.checks.read_back);
+      assertStringIncludes(
+        report.detail!,
+        outcome === 'denied' ? 'read permission' : 'conditional writes',
+      );
+      assertEquals(
+        report.detail!.includes('conditional writes'),
+        outcome !== 'denied',
+      );
+    }
+  }
+});
+
 Deno.test('S3 conditional writes distinguish conflicts from existing objects', async () => {
   const adapter = new S3BackupAdapter({
     endpoint: 'https://s3.example.test',

@@ -36,6 +36,7 @@ export type AdminHttpDependencies = {
   warnings?: AdminWarnings;
   logs?: AdminLogBuffer;
   backups?: AutomatedBackupRuntime;
+  b2Fetch?: typeof fetch;
   assets?: Promise<AdminAssets | null>;
   revocations?: Pick<
     AdminRemovalRevoker,

@@ -11,6 +11,9 @@ import {
 import coast from '../../assets/coast-signin.webp';
 import buoyBackdrop from '../../assets/buoy-backdrop.webp';
 import type { AdminApi } from '../../client/api.ts';
+import { type B2Selection, destinationKinds } from '../../client/b2.ts';
+import { recoveryKitAccept, takeSelectedFile } from '../../client/backups.ts';
+import { formatUptimeLabel } from '../../protocol/format.ts';
 import type {
   BackupDestinationTarget,
   BackupS3Config,
@@ -20,14 +23,18 @@ import type {
 import {
   createSetupFlow,
   emptyRestoreTarget,
+  homeReview,
   passwordConfirmation,
   publicMatrixUrl,
+  restoreBlockReason,
   type RestoreDestinationKind,
   type SetupDefaults,
   type SetupState,
   setupStepLabel,
 } from '../../client/setup.ts';
 import { waitForLiveAdmin } from '../../platform/http.ts';
+import { B2Fields } from '../components/B2Fields.tsx';
+import { submitFields } from '../components/OperationsControls.tsx';
 import { Button } from '../primitives/Button.tsx';
 import { CopyCode } from './CopyCode.tsx';
 import { SetupMark } from './SetupMarks.tsx';
@@ -278,116 +285,159 @@ function HomeSettings(
   props: { state: SetupState; flow: Flow; defaults: SetupDefaults },
 ) {
   const disk = props.defaults.disk;
+  const review = () => homeReview(props.state);
+  let advanced!: HTMLDetailsElement;
+  function revealAdvanced() {
+    advanced.open = true;
+  }
+  createEffect(() => props.state.error, (error) => {
+    if (error && !props.state.adminUrl) revealAdvanced();
+  });
   const free = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
     .format(disk.freeBytes / 1024 ** 3);
   return (
     <>
-      <Intro title='Essential settings'>
-        Ready to start <code>{props.state.serverName}</code> as{' '}
-        <code>@{props.state.username}:{props.state.serverName}</code>.
+      <Intro title='Ready to start Home'>
+        You'll sign in as{' '}
+        <code>{review().matrixId}</code>. This Matrix ID is permanent.
       </Intro>
       <Show
         when={props.state.adminUrl}
         fallback={
           <>
-            <div class='setup-field'>
-              <div class='setup-row'>
-                <label for='setup-cache'>
-                  Media cache cap<small>
-                    {free} GiB free on disk - {disk.suggestedGiB} GiB suggested
-                  </small>
-                </label>
-                <div class='setup-unit'>
-                  <input
-                    id='setup-cache'
-                    type='number'
-                    step='any'
-                    min={0}
-                    value={props.state.mediaGiB}
-                    required
-                    onInput={(event) =>
-                      props.flow.edit({ mediaGiB: event.currentTarget.value })}
-                  />
-                  GiB
+            <dl class='setup-review'>
+              <div>
+                <dt>New rooms</dt>
+                <dd>{review().rooms}</dd>
+              </div>
+              <div>
+                <dt>Federation</dt>
+                <dd>{review().federation}</dd>
+              </div>
+              <div>
+                <dt>Media cache</dt>
+                <dd>{review().cache}</dd>
+              </div>
+              <div>
+                <dt>Admin address</dt>
+                <dd>{review().address}</dd>
+              </div>
+            </dl>
+            <details class='setup-advanced' ref={advanced}>
+              <summary>Advanced settings</summary>
+              <div class='setup-form'>
+                <div class='setup-field'>
+                  <div class='setup-row'>
+                    <label for='setup-cache'>
+                      Media cache cap<small>
+                        {free} GiB free on disk - {disk.suggestedGiB}{' '}
+                        GiB suggested
+                      </small>
+                    </label>
+                    <div class='setup-unit'>
+                      <input
+                        id='setup-cache'
+                        onInvalid={revealAdvanced}
+                        type='number'
+                        step='any'
+                        min={0}
+                        value={props.state.mediaGiB}
+                        required
+                        onInput={(event) =>
+                          props.flow.edit({
+                            mediaGiB: event.currentTarget.value,
+                          })}
+                      />
+                      GiB
+                    </div>
+                  </div>
+                  <div
+                    class='setup-tiers'
+                    role='group'
+                    aria-label='Media cache presets'
+                  >
+                    <For each={disk.tiersGiB}>
+                      {(tier) => (
+                        <Button
+                          variant='outline'
+                          aria-pressed={tier === Number(props.state.mediaGiB)
+                            ? 'true'
+                            : 'false'}
+                          onClick={() =>
+                            props.flow.edit({ mediaGiB: String(tier) })}
+                        >
+                          {tier} GiB
+                        </Button>
+                      )}
+                    </For>
+                  </div>
                 </div>
+                <div class='setup-columns'>
+                  <label class='setup-field'>
+                    Admin UI bind
+                    <input
+                      class='setup-mono'
+                      name='adminBind'
+                      onInvalid={revealAdvanced}
+                      value={props.state.adminBind}
+                      required
+                      spellcheck={false}
+                      onInput={(event) =>
+                        props.flow.edit({
+                          adminBind: event.currentTarget.value,
+                        })}
+                    />
+                  </label>
+                  <label class='setup-field'>
+                    Port
+                    <input
+                      type='number'
+                      name='adminPort'
+                      onInvalid={revealAdvanced}
+                      min={1}
+                      max={65535}
+                      required
+                      value={props.state.adminPort}
+                      onInput={(event) =>
+                        props.flow.edit({
+                          adminPort: event.currentTarget.value,
+                        })}
+                    />
+                  </label>
+                </div>
+                <label class='setup-toggle'>
+                  <span>
+                    Encrypt rooms by default<small>
+                      Protect new rooms with end-to-end encryption.
+                    </small>
+                  </span>
+                  <input
+                    type='checkbox'
+                    role='switch'
+                    checked={props.state.encrypt}
+                    onChange={(event) =>
+                      props.flow.edit({ encrypt: event.currentTarget.checked })}
+                  />
+                </label>
+                <label class='setup-toggle'>
+                  <span>
+                    Federation<small>
+                      Turn on to talk to other servers once your federation TLS
+                      certificate and key are configured.
+                    </small>
+                  </span>
+                  <input
+                    type='checkbox'
+                    role='switch'
+                    checked={props.state.federation}
+                    onChange={(event) =>
+                      props.flow.edit({
+                        federation: event.currentTarget.checked,
+                      })}
+                  />
+                </label>
               </div>
-              <div
-                class='setup-tiers'
-                role='group'
-                aria-label='Media cache presets'
-              >
-                <For each={disk.tiersGiB}>
-                  {(tier) => (
-                    <Button
-                      variant='outline'
-                      aria-pressed={tier === Number(props.state.mediaGiB)
-                        ? 'true'
-                        : 'false'}
-                      onClick={() =>
-                        props.flow.edit({ mediaGiB: String(tier) })}
-                    >
-                      {tier} GiB
-                    </Button>
-                  )}
-                </For>
-              </div>
-            </div>
-            <div class='setup-columns'>
-              <label class='setup-field'>
-                Admin UI bind
-                <input
-                  class='setup-mono'
-                  name='adminBind'
-                  value={props.state.adminBind}
-                  required
-                  spellcheck={false}
-                  onInput={(event) =>
-                    props.flow.edit({ adminBind: event.currentTarget.value })}
-                />
-              </label>
-              <label class='setup-field'>
-                Port
-                <input
-                  type='number'
-                  name='adminPort'
-                  min={1}
-                  max={65535}
-                  required
-                  value={props.state.adminPort}
-                  onInput={(event) =>
-                    props.flow.edit({ adminPort: event.currentTarget.value })}
-                />
-              </label>
-            </div>
-            <label class='setup-toggle'>
-              <span>
-                Encrypt rooms by default<small>
-                  Protect new rooms with end-to-end encryption.
-                </small>
-              </span>
-              <input
-                type='checkbox'
-                role='switch'
-                checked={props.state.encrypt}
-                onChange={(event) =>
-                  props.flow.edit({ encrypt: event.currentTarget.checked })}
-              />
-            </label>
-            <label class='setup-toggle'>
-              <span>
-                Federation<small>
-                  Turn on to talk to other servers once your federation TLS
-                  certificate and key are configured.
-                </small>
-              </span>
-              <input
-                type='checkbox'
-                role='switch'
-                checked={props.state.federation}
-                onChange={(event) =>
-                  props.flow.edit({ federation: event.currentTarget.checked })}
-              />
-            </label>
+            </details>
             <Footer flow={props.flow} busy={props.state.busy}>
               {props.state.busy ? 'Starting Home...' : 'Finish & start server'}
             </Footer>
@@ -773,7 +823,11 @@ function SftpRestoreFields(props: { state: SetupState; flow: Flow }) {
   );
 }
 
-function RestoreSource(props: { state: SetupState; flow: Flow }) {
+function RestoreSource(props: {
+  state: SetupState;
+  flow: Flow;
+  onSelection(selection?: B2Selection): void;
+}) {
   if (!props.state.trustedTransport) {
     const page = new URL(location.href);
     const remotePort = page.port || (page.protocol === 'https:' ? '443' : '80');
@@ -821,15 +875,35 @@ function RestoreSource(props: { state: SetupState; flow: Flow }) {
           name='recoveryCode'
           autocomplete='off'
           required
+          disabled={props.state.busy}
           value={props.state.recoveryCode}
           onInput={(event) =>
             props.flow.edit({ recoveryCode: event.currentTarget.value })}
         />
       </label>
       <label class='setup-field'>
+        Server recovery kit
+        <input
+          type='file'
+          name='recoveryKit'
+          accept={recoveryKitAccept}
+          required={!props.state.recoveryKit}
+          disabled={props.state.busy}
+          onChange={(event) => {
+            const file = takeSelectedFile(event.currentTarget);
+            if (file) void props.flow.loadRecoveryKit(file);
+          }}
+        />
+        <small>
+          {props.state.recoveryKitName ||
+            'Choose the saved .txt or .json file. It is never saved to browser storage.'}
+        </small>
+      </label>
+      <label class='setup-field'>
         Backup destination
         <select
           name='restoreKind'
+          disabled={props.state.busy}
           value={target().kind}
           onChange={(event) =>
             props.flow.edit({
@@ -838,8 +912,8 @@ function RestoreSource(props: { state: SetupState; flow: Flow }) {
               ),
             })}
         >
-          <For each={['local', 'smb', 'nfs', 's3', 'webdav', 'sftp'] as const}>
-            {(kind) => <option value={kind}>{kind.toUpperCase()}</option>}
+          <For each={destinationKinds}>
+            {(kind) => <option value={kind.value}>{kind.label}</option>}
           </For>
         </select>
       </label>
@@ -847,6 +921,15 @@ function RestoreSource(props: { state: SetupState; flow: Flow }) {
         when={'root' in target()}
         fallback={
           <Switch>
+            <Match when={target().kind === 'b2'}>
+              <B2Fields
+                fieldClass='setup-field'
+                busy={props.state.busy}
+                scope={props.state.recoveryCode}
+                discover={props.flow.findB2Buckets}
+                onSelection={props.onSelection}
+              />
+            </Match>
             <Match when={target().kind === 's3'}>
               <S3RestoreFields state={props.state} flow={props.flow} />
             </Match>
@@ -880,23 +963,6 @@ function RestoreSource(props: { state: SetupState; flow: Flow }) {
           />
         </label>
       </Show>
-      <label class='setup-field'>
-        Recovery kit JSON
-        <input
-          type='file'
-          name='recoveryKit'
-          accept='.json,application/json'
-          required={!props.state.recoveryKit}
-          onChange={(event) => {
-            const file = event.currentTarget.files?.[0];
-            if (file) void props.flow.loadRecoveryKit(file);
-          }}
-        />
-        <small>
-          {props.state.recoveryKitName ||
-            'Read into memory only. The kit is never saved to browser storage.'}
-        </small>
-      </label>
       <Footer
         flow={props.flow}
         busy={props.state.busy}
@@ -911,44 +977,70 @@ function RestoreSource(props: { state: SetupState; flow: Flow }) {
 function RestorePreview(props: { state: SetupState; flow: Flow }) {
   return (
     <>
-      <Intro title='Verified backup'>
+      <Intro title='Review Home backup'>
         Choose a recovery point and the settings for this replacement server.
         The old server must stay fenced so two writers never share an identity.
       </Intro>
+      <Show when={!props.state.adminUrl}>
+        <label class='setup-field'>
+          Recovery point
+          <select
+            name='pointId'
+            title={props.state.pointId}
+            disabled={props.state.busy}
+            onChange={(event) =>
+              void props.flow.selectRestorePoint(event.currentTarget.value)}
+          >
+            <option value='' disabled selected={!props.state.pointId}>
+              {props.state.busy
+                ? 'Inspecting backup...'
+                : 'Choose a recovery point'}
+            </option>
+            <For each={props.state.availablePoints}>
+              {(pointId) => (
+                <option
+                  value={pointId}
+                  selected={pointId === props.state.pointId}
+                >
+                  {pointId}
+                </option>
+              )}
+            </For>
+          </select>
+        </label>
+        <Show when={props.state.inspectionError}>
+          <p class='setup-feedback' role='alert'>
+            {props.state.inspectionError}{' '}
+            Select the point again to retry or choose another.
+          </p>
+        </Show>
+      </Show>
       <Show when={props.state.restorePreview}>
         {(preview) => (
           <>
             <div class='setup-restore-meta'>
               <strong>
-                Verified cut: {new Date(preview().cutAt).toLocaleString()}
+                Verified recovery point:{' '}
+                {new Date(preview().cutAt).toLocaleString()}
               </strong>
+              <p class='setup-warning'>
+                Changes since then (about{' '}
+                {formatUptimeLabel(preview().lossWindowMs / 1000)}{' '}
+                at inspection) may be lost. Restored users must sign in again.
+              </p>
               <small>Restored store: {props.state.restoreStoreDir}</small>
             </div>
-            <label class='setup-field'>
-              Recovery point
-              <select
-                name='pointId'
-                value={props.state.pointId}
-                disabled={props.state.busy}
-                onChange={(event) =>
-                  void props.flow.selectRestorePoint(event.currentTarget.value)}
-              >
-                <For each={props.state.availablePoints}>
-                  {(pointId) => <option value={pointId}>{pointId}</option>}
-                </For>
-              </select>
-            </label>
             <dl class='setup-restore-summary'>
               <div>
                 <dt>Rooms</dt>
                 <dd>{preview().counts.rooms}</dd>
               </div>
               <div>
-                <dt>Accounts</dt>
+                <dt>Account databases</dt>
                 <dd>{preview().counts.accounts}</dd>
               </div>
               <div>
-                <dt>Media</dt>
+                <dt>Media items</dt>
                 <dd>{preview().counts.media}</dd>
               </div>
               <div>
@@ -971,13 +1063,14 @@ function RestorePreview(props: { state: SetupState; flow: Flow }) {
             <Show when={preview().includesManagedHttpsKeys}>
               <label class='setup-toggle'>
                 <span>
-                  Restore managed HTTPS keys<small>
+                  Restore managed HTTPS keys (required)<small>
                     Include private serving and ACME keys from this backup.
                   </small>
                 </span>
                 <input
                   type='checkbox'
-                  role='switch'
+                  required
+                  disabled={props.state.busy}
                   checked={props.state.restoreManagedHttpsKeys}
                   onChange={(event) =>
                     props.flow.edit({
@@ -998,11 +1091,18 @@ function RestorePreview(props: { state: SetupState; flow: Flow }) {
           </p>
         }
       >
+        <Show when={props.state.restoreDraftCarried}>
+          <p class='setup-warning'>
+            These settings were carried over from an earlier draft. Check the
+            domain, public URL and Admin IDs against this backup.
+          </p>
+        </Show>
         <label class='setup-field'>
           Matrix domain
           <input
             class='setup-mono'
             required
+            disabled={props.state.busy}
             value={props.state.serverName}
             onInput={(event) =>
               props.flow.edit({ serverName: event.currentTarget.value })}
@@ -1013,6 +1113,7 @@ function RestorePreview(props: { state: SetupState; flow: Flow }) {
           <input
             type='url'
             required
+            disabled={props.state.busy}
             value={publicMatrixUrl(props.state)}
             readonly={!props.state.urlOverride}
             onInput={(event) =>
@@ -1024,6 +1125,7 @@ function RestorePreview(props: { state: SetupState; flow: Flow }) {
           <input
             type='checkbox'
             role='switch'
+            disabled={props.state.busy}
             checked={props.state.urlOverride}
             onChange={(event) =>
               props.flow.edit({
@@ -1034,23 +1136,43 @@ function RestorePreview(props: { state: SetupState; flow: Flow }) {
           />
         </label>
         <label class='setup-field'>
-          Restored Admin user IDs (optional)
+          Admin Matrix IDs (optional)
           <textarea
             rows={2}
+            disabled={props.state.busy}
             placeholder='@mira:haven.example'
             value={props.state.adminUsers}
             onInput={(event) =>
               props.flow.edit({ adminUsers: event.currentTarget.value })}
           />
           <small>
-            Existing accounts only. No administrator or password is created.
+            Leave blank to disable Admin sign-in. Existing accounts only. No
+            administrator or password is created.
           </small>
         </label>
+        <Show when={props.state.restoreDraftCarried}>
+          <label class='setup-toggle setup-warning'>
+            <span>
+              I reviewed the Matrix identity and Admin access for this backup
+            </span>
+            <input
+              type='checkbox'
+              required
+              disabled={props.state.busy || !props.state.restorePreview}
+              checked={props.state.restoreDraftReviewed}
+              onChange={(event) =>
+                props.flow.edit({
+                  restoreDraftReviewed: event.currentTarget.checked,
+                })}
+            />
+          </label>
+        </Show>
         <div class='setup-columns'>
           <label class='setup-field'>
             Media cache (GiB)
             <input
               type='number'
+              disabled={props.state.busy}
               min={0}
               step='any'
               required
@@ -1063,6 +1185,7 @@ function RestorePreview(props: { state: SetupState; flow: Flow }) {
             Admin UI port
             <input
               type='number'
+              disabled={props.state.busy}
               min={1}
               max={65535}
               required
@@ -1076,6 +1199,7 @@ function RestorePreview(props: { state: SetupState; flow: Flow }) {
           Admin UI bind
           <input
             class='setup-mono'
+            disabled={props.state.busy}
             required
             value={props.state.adminBind}
             onInput={(event) =>
@@ -1086,6 +1210,7 @@ function RestorePreview(props: { state: SetupState; flow: Flow }) {
           <span>Encrypt rooms by default</span>
           <input
             type='checkbox'
+            disabled={props.state.busy}
             role='switch'
             checked={props.state.encrypt}
             onChange={(event) =>
@@ -1096,6 +1221,7 @@ function RestorePreview(props: { state: SetupState; flow: Flow }) {
           <span>Federation</span>
           <input
             type='checkbox'
+            disabled={props.state.busy}
             role='switch'
             checked={props.state.federation}
             onChange={(event) =>
@@ -1109,6 +1235,7 @@ function RestorePreview(props: { state: SetupState; flow: Flow }) {
           <input
             type='checkbox'
             required
+            disabled={props.state.busy || !props.state.restorePreview}
             checked={props.state.oldServerFenced}
             onChange={(event) =>
               props.flow.edit({ oldServerFenced: event.currentTarget.checked })}
@@ -1117,9 +1244,11 @@ function RestorePreview(props: { state: SetupState; flow: Flow }) {
         <Footer
           flow={props.flow}
           busy={props.state.busy}
-          disabled={!props.state.oldServerFenced}
+          disabled={!!restoreBlockReason(props.state)}
         >
-          {props.state.busy ? 'Restoring server...' : 'Restore & start server'}
+          {props.state.busy && props.state.restorePreview
+            ? 'Restoring server...'
+            : 'Restore Home'}
         </Footer>
       </Show>
     </>
@@ -1138,9 +1267,12 @@ export function SetupFlow(props: { api: AdminApi; defaults: SetupDefaults }) {
   );
   const state = () => snapshot() ?? flow.state;
   onCleanup(flow.dispose);
-  function submit(event: SubmitEvent) {
+  let selection: B2Selection | undefined;
+  function submit(event: SubmitEvent & { currentTarget: HTMLFormElement }) {
     event.preventDefault();
-    void flow.submit();
+    const source = state().step === 'restore-source' &&
+      state().restoreTarget.kind === 'b2';
+    void flow.submit(source ? submitFields(event) : undefined, selection);
   }
   return (
     <main
@@ -1184,7 +1316,11 @@ export function SetupFlow(props: { api: AdminApi; defaults: SetupDefaults }) {
                   />
                 </Match>
                 <Match when={state().step === 'restore-source'}>
-                  <RestoreSource state={state()} flow={flow} />
+                  <RestoreSource
+                    state={state()}
+                    flow={flow}
+                    onSelection={(next) => selection = next}
+                  />
                 </Match>
                 <Match when={state().step === 'restore-preview'}>
                   <RestorePreview state={state()} flow={flow} />
@@ -1196,6 +1332,14 @@ export function SetupFlow(props: { api: AdminApi; defaults: SetupDefaults }) {
                   <FacadePairing state={state()} flow={flow} />
                 </Match>
               </Switch>
+              <Show
+                when={state().step === 'restore-source' &&
+                  state().inspectionError}
+              >
+                <p class='setup-feedback' role='alert'>
+                  {state().inspectionError}
+                </p>
+              </Show>
               <Show when={state().error}>
                 <p class='setup-feedback' role='alert'>{state().error}</p>
               </Show>

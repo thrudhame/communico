@@ -22,6 +22,13 @@ import { createAdminHttpHandler } from '#root/api/admin-http/index.ts';
 import { startAdminHttp } from '#root/api/admin-http/listener.ts';
 import { ServerLifetime } from '#root/api/server-lifetime.ts';
 import { startHttp } from '#tests/http-app.ts';
+import {
+  b2Authorization,
+  b2Endpoint,
+  b2Keys,
+  b2Token,
+  readPermissions,
+} from './b2-fixtures.ts';
 
 const SERVER = 'admin.example';
 const OPERATOR = `@operator:${SERVER}`;
@@ -93,10 +100,25 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
     });
     const base = `http://127.0.0.1:${listener.server.addr.port}`;
     const { token } = await login(base);
+    let b2Calls = 0;
     const handler = createAdminHttpHandler(http.app, {
       events: listener.events,
       version: 'test-version',
       backups: runtime,
+      b2Fetch: () => {
+        b2Calls++;
+        if (b2Calls === 2) {
+          return Promise.resolve(
+            Response.json(b2Authorization(readPermissions)),
+          );
+        }
+        if (b2Calls === 3) {
+          return Promise.reject(
+            new Error(`${b2Token} ${b2Keys.applicationKey}`),
+          );
+        }
+        return Promise.resolve(Response.json(b2Authorization()));
+      },
     });
 
     const responseBody = async function responseBody(
@@ -223,6 +245,7 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
         );
         const routes: [string, string][] = [
           ['GET', '/backups/status'],
+          ['POST', '/backups/b2/buckets'],
           ['PUT', '/backups/options'],
           ['POST', '/backups/kit/challenge'],
           ['POST', '/backups/kit/confirm'],
@@ -264,6 +287,46 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
         const status = await readOnly('/backups/status');
         assertEquals(status.anchor, null);
         assertEquals(status.includeManagedHttpsKeys, false);
+      },
+    );
+
+    await t.step(
+      'B2 discovery is trusted, read-only and checks writer permissions',
+      async () => {
+        const path = '/backups/b2/buckets';
+        const before = store.state;
+        const events = topics.length;
+        await callAt(base, path, 'POST', b2Keys, 403, '192.0.2.10');
+        const https = 'https://admin.example';
+        await callAt(
+          https,
+          path,
+          'POST',
+          { ...b2Keys, endpoint: b2Endpoint },
+          400,
+        );
+        await callAt(
+          https,
+          path,
+          'POST',
+          { ...b2Keys, applicationKey: 123 },
+          400,
+        );
+        assertEquals(b2Calls, 0);
+        assertEquals(await callAt(https, path, 'POST', b2Keys), {
+          endpoint: b2Endpoint,
+          region: 'us-west-001',
+          buckets: ['home-backups'],
+          namePrefix: 'home/',
+        });
+        const denied = await callAt(https, path, 'POST', b2Keys, 400);
+        assertStringIncludes(denied.message, 'writeFiles');
+        const failed = await callAt(https, path, 'POST', b2Keys, 400);
+        assertEquals(failed.code, 'b2_discovery_failed');
+        assert(!JSON.stringify(failed).includes(b2Token));
+        assert(!JSON.stringify(failed).includes(b2Keys.applicationKey));
+        assertEquals(store.state, before);
+        assertEquals(topics.length, events);
       },
     );
 
@@ -386,6 +449,48 @@ Deno.test('admin HTTP backups expose authenticated, trusted, redacted runtime op
         assertEquals(status.anchor.status, 'active');
         assert(!Object.hasOwn(status.anchor, 'writerPrivateKeyPkcs8B64'));
         assert(!Object.hasOwn(status, 'indexKeyB64'));
+      },
+    );
+
+    await t.step(
+      'verified activation saves only a working destination',
+      async () => {
+        const path = '/backups/destinations';
+        const input = {
+          name: 'Local storage',
+          id: 'verified',
+          target: localTarget(join(root, 'verified')),
+          schedule,
+          retention,
+          verifyWriter: true,
+        };
+        const invalid = { ...input.target, expectedDev: 987654321 };
+        await rejected(path, 'POST', { ...input, verifyWriter: 'yes' });
+        const error = await rejected(path, 'POST', {
+          ...input,
+          target: invalid,
+        });
+        assertEquals(error.code, 'writer_verification_failed');
+        assert(!JSON.stringify(error).includes(root));
+        assertEquals(store.state.destinations, []);
+        const created = await mutate(path, 'POST', input, 201);
+        assertEquals(created.destination.enabled, true);
+        assert(!Object.hasOwn(created.destination, 'verifyWriter'));
+        const before = store.state;
+        const update = path + '/verified';
+        await rejected(update, 'PATCH', { verifyWriter: true });
+        await rejected(update, 'PATCH', {
+          target: invalid,
+          verifyWriter: true,
+        });
+        assertEquals(store.state, before);
+        await mutate(update, 'PATCH', { enabled: false });
+        const activation = await mutate(update, 'PATCH', {
+          enabled: true,
+          verifyWriter: true,
+        });
+        assertEquals(activation.destination.enabled, true);
+        await mutate(update, 'DELETE', undefined, 204);
       },
     );
 

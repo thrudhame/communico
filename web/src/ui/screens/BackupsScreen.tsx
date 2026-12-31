@@ -1,3 +1,4 @@
+import type { JSX } from '@solidjs/web';
 import { createSignal, For, Match, Show, Switch } from 'solid-js';
 import {
   activeBackupJob,
@@ -5,6 +6,7 @@ import {
   type BackupsState,
   checklistFromAnchor,
   type createBackupsView,
+  defaultDestinationName,
   destinationSpace,
   formatBackupBytes,
   formatBudgetGiB,
@@ -17,19 +19,27 @@ import {
   formatStaleAfterHours,
   localTimeZone,
   notificationChannel,
+  recoveryKitAccept,
+  recoveryKitFilename,
   schedulePreset,
   scheduleWallTime,
   sortedTimelinePoints,
   takeSelectedFile,
 } from '../../client/backups.ts';
+import {
+  type B2Selection,
+  type DestinationKind,
+  destinationKinds,
+} from '../../client/b2.ts';
 import type {
   BackupCatalogPoint,
   BackupDestination,
-  BackupDestinationTarget,
   BackupKitChecklist,
   BackupPointComparison,
   BackupStatus,
 } from '../../protocol/types.ts';
+import { B2Fields } from '../components/B2Fields.tsx';
+import { BackupProtection } from '../components/BackupProtection.tsx';
 import { submitFields } from '../components/OperationsControls.tsx';
 import { Button } from '../primitives/Button.tsx';
 import { ConfirmDialog } from '../primitives/ConfirmDialog.tsx';
@@ -45,14 +55,6 @@ type FormSubmit = SubmitEvent & { currentTarget: HTMLFormElement };
 type EditorState = NonNullable<BackupsState['editor']>;
 type DialogState = NonNullable<BackupsState['dialog']>;
 
-const destinationKinds = [
-  { value: 'local', label: 'Local path' },
-  { value: 'smb', label: 'SMB mount' },
-  { value: 'nfs', label: 'NFS mount' },
-  { value: 's3', label: 'S3' },
-  { value: 'sftp', label: 'SFTP' },
-  { value: 'webdav', label: 'WebDAV' },
-] as const;
 const schedulePresets = [
   { value: '15m', label: 'Every 15 minutes' },
   { value: '30m', label: 'Every 30 minutes' },
@@ -103,7 +105,7 @@ function RecoveryKitSheet(props: {
         </Show>
         <Show when={props.kit.step === 'download'}>
           <p>
-            Save <code>communico-recovery-kit.txt</code> before continuing.
+            Save <code>{recoveryKitFilename}</code> before continuing.
           </p>
           <Show when={props.kit.error}>
             <p class='operation-error' role='alert'>{props.kit.error}</p>
@@ -116,18 +118,19 @@ function RecoveryKitSheet(props: {
           when={props.kit.step === 'reopen' || props.kit.step === 'confirming'}
         >
           <div class='backup-kit-step'>
-            <h3>Re-open the saved file</h3>
+            <h3>Check your recovery kit</h3>
             <p>
-              The kit was downloaded. Select that saved file to prove this
-              browser can decrypt the server challenge. Only the decrypted
-              random response is sent back for confirmation.
+              Reopen <code>{recoveryKitFilename}</code>{' '}
+              to confirm you saved it. Keep it private and offline, separate
+              from your backups. Only the decrypted random response is sent back
+              for confirmation.
             </p>
             <label class='operation-field'>
               Recovery kit file
               <input
                 class='operation-input'
                 type='file'
-                accept='.txt,text/plain'
+                accept={recoveryKitAccept}
                 disabled={busy()}
                 onChange={(event) => {
                   const file = takeSelectedFile(event.currentTarget);
@@ -252,7 +255,10 @@ function BackupOptions(props: {
 }
 
 function TargetFields(props: {
-  kind: BackupDestinationTarget['kind'];
+  kind: DestinationKind;
+  mountFields: JSX.Element;
+  discover: BackupActions['findB2Buckets'];
+  onSelection(selection?: B2Selection): void;
   existing?: BackupDestination;
   busy: boolean;
 }) {
@@ -286,45 +292,35 @@ function TargetFields(props: {
             disabled={props.busy}
           />
         </label>
-        <label class='operation-field'>
-          Expected mount device (optional)
-          <input
-            class='operation-input'
-            name='expectedDev'
-            type='number'
-            min='0'
-            value={local()?.expectedDev ?? ''}
-            disabled={props.busy}
-          />
-        </label>
-        <label class='operation-field'>
-          Mount label (optional)
-          <input
-            class='operation-input'
-            name='mountLabel'
-            value={local()?.mountLabel ?? ''}
-            disabled={props.busy}
-          />
-        </label>
-        <label class='operation-check backup-form-grid__wide'>
-          <input
-            name='sameMachineWarning'
-            type='checkbox'
-            checked={local()?.sameMachineWarning ?? false}
-            disabled={props.busy}
-          />
-          Show an "Only on this machine" warning for this path
-        </label>
+        <Show when={props.kind !== 'local'}>
+          {props.mountFields}
+          <label class='operation-check backup-form-grid__wide'>
+            <input
+              name='sameMachineWarning'
+              type='checkbox'
+              checked={local()?.sameMachineWarning ?? false}
+              disabled={props.busy}
+            />
+            Show an "Only on this machine" warning for this path
+          </label>
+        </Show>
         <p class='operation-note backup-form-grid__wide'>
           <Show
             when={props.kind === 'local'}
             fallback='Mount the SMB or NFS share on the server before saving. This form does not mount it. Set the expected device from stat -c %d /mount/path so a missing mount stops backup writes.'
           >
-            Use a dedicated backup disk when possible. A same-machine copy does
-            not protect against machine loss; the server detects and displays
-            that warning.
+            Use a separate disk. Communico warns you if the backup is on the
+            same device as the server data.
           </Show>
         </p>
+      </Match>
+      <Match when={props.kind === 'b2'}>
+        <B2Fields
+          fieldClass='operation-field'
+          busy={props.busy}
+          discover={props.discover}
+          onSelection={props.onSelection}
+        />
       </Match>
       <Match when={props.kind === 's3'}>
         <label class='operation-field backup-form-grid__wide'>
@@ -574,15 +570,55 @@ function DestinationSheet(props: {
     props.state.status?.destinations.find((destination) =>
       destination.id === props.editor.destinationId
     );
-  const [kind, setKind] = createSignal<BackupDestinationTarget['kind']>(
+  const [kind, setKind] = createSignal<DestinationKind>(
     existing()?.target.kind ?? 'local',
   );
+  let selection: B2Selection | undefined;
+  const [name, setName] = createSignal(existing()?.name);
+  const [enabled, setEnabled] = createSignal(existing()?.enabled ?? true);
+  const [scheduled, setScheduled] = createSignal(
+    existing()?.schedule.enabled ?? true,
+  );
+  const automatic = () => enabled() && scheduled();
   const [preset, setPreset] = createSignal(
     existing() ? schedulePreset(existing()!.schedule) : '15m',
   );
   const [includeTarget, setIncludeTarget] = createSignal(false);
+  const editingTarget = () => !existing() || includeTarget();
   const zone = localTimeZone();
   const busy = () => props.state.busy.includes('destination-save');
+  const target = existing()?.target;
+  const mount = target && 'root' in target ? target : undefined;
+  const [device, setDevice] = createSignal(String(mount?.expectedDev ?? ''));
+  const [label, setLabel] = createSignal(mount?.mountLabel ?? '');
+  function MountFields() {
+    return (
+      <>
+        <label class='operation-field'>
+          Expected mount device (optional)
+          <input
+            class='operation-input'
+            name='expectedDev'
+            type='number'
+            min='0'
+            value={device()}
+            onInput={(event) => setDevice(event.currentTarget.value)}
+            disabled={busy()}
+          />
+        </label>
+        <label class='operation-field'>
+          Mount label (optional)
+          <input
+            class='operation-input'
+            name='mountLabel'
+            value={label()}
+            onInput={(event) => setLabel(event.currentTarget.value)}
+            disabled={busy()}
+          />
+        </label>
+      </>
+    );
+  }
   const intervalMinutes = () => {
     const rule = existing()?.schedule.rule;
     return rule?.kind === 'interval' ? rule.intervalMinutes : 60;
@@ -592,50 +628,17 @@ function DestinationSheet(props: {
     String(initialRule?.kind === 'weekly' ? initialRule.weekday : 0),
   );
   function submit(event: FormSubmit) {
-    void props.actions.saveDestination(submitFields(event));
+    void props.actions.saveDestination(submitFields(event), selection);
   }
   return (
     <Sheet
       title={existing() ? `Edit ${existing()!.name}` : 'Add backup destination'}
-      subtitle='Schedules and retention apply independently to each encrypted repository.'
-      class='backup-sheet'
+      subtitle='Test storage before starting automatic backups.'
+      class='backup-sheet backup-destination-sheet'
       busy={busy()}
       onDismiss={props.actions.closeEditor}
     >
       <form class='backup-sheet__body' onSubmit={submit}>
-        <div class='backup-form-grid'>
-          <Show when={!existing()}>
-            <label class='operation-field'>
-              Destination ID
-              <input
-                class='operation-input'
-                name='id'
-                pattern='[A-Za-z0-9][A-Za-z0-9._-]{0,127}'
-                required
-                disabled={busy()}
-              />
-            </label>
-          </Show>
-          <label class='operation-field'>
-            Display name
-            <input
-              class='operation-input'
-              name='name'
-              value={existing()?.name ?? ''}
-              required
-              disabled={busy()}
-            />
-          </label>
-          <label class='operation-check backup-form-grid__wide'>
-            <input
-              name='destinationEnabled'
-              type='checkbox'
-              checked={existing()?.enabled ?? true}
-              disabled={busy()}
-            />
-            Destination enabled
-          </label>
-        </div>
         <Show when={existing()}>
           <label class='operation-check'>
             <input
@@ -655,7 +658,7 @@ function DestinationSheet(props: {
             </StatusBanner>
           </Show>
         </Show>
-        <Show when={!existing() || includeTarget()}>
+        <Show when={editingTarget()}>
           <div class='backup-form-grid'>
             <div class='operation-field backup-form-grid__wide'>
               <span>Destination type</span>
@@ -664,159 +667,217 @@ function DestinationSheet(props: {
                 label='Destination type'
                 options={destinationKinds}
                 value={kind()}
-                onChange={(value) =>
-                  setKind(value as BackupDestinationTarget['kind'])}
+                onChange={(value) => setKind(value as DestinationKind)}
                 disabled={busy()}
               />
             </div>
-            <TargetFields kind={kind()} existing={existing()} busy={busy()} />
+            <TargetFields
+              kind={kind()}
+              mountFields={<MountFields />}
+              existing={existing()}
+              busy={busy()}
+              discover={props.actions.findB2Buckets}
+              onSelection={(next) => selection = next}
+            />
           </div>
         </Show>
-        <fieldset class='backup-fieldset' disabled={busy()}>
-          <legend>Schedule</legend>
-          <div class='backup-form-grid'>
-            <div class='operation-field'>
-              <span>Cadence</span>
-              <Select
-                name='schedulePreset'
-                label='Backup cadence'
-                options={schedulePresets}
-                value={preset()}
-                onChange={setPreset}
-              />
+        <div class='backup-schedule'>
+          <Show when={!existing()}>
+            <p>
+              Recommended: <strong>Every 15 minutes</strong>
+              <br />
+              Keep 10 recent, 7 daily, 4 weekly and 6 monthly backups.
+            </p>
+          </Show>
+          <details class='backup-customize' open={!!existing()}>
+            <summary>Customize</summary>
+            <div class='backup-form-grid'>
+              <Show when={editingTarget() && kind() === 'local'}>
+                <MountFields />
+              </Show>
+              <Show when={!existing()}>
+                <label class='operation-field'>
+                  Destination ID (optional)
+                  <input
+                    class='operation-input'
+                    name='id'
+                    pattern='[A-Za-z0-9][A-Za-z0-9._\-]{0,127}'
+                    placeholder='Generated automatically'
+                    disabled={busy()}
+                  />
+                </label>
+              </Show>
+              <label class='operation-field'>
+                Display name
+                <input
+                  class='operation-input'
+                  name='name'
+                  value={name() ?? defaultDestinationName(kind())}
+                  onInput={(event) => setName(event.currentTarget.value)}
+                  required
+                  disabled={busy()}
+                />
+              </label>
+              <label class='operation-check backup-form-grid__wide'>
+                <input
+                  name='destinationEnabled'
+                  type='checkbox'
+                  checked={enabled()}
+                  onChange={(event) => setEnabled(event.currentTarget.checked)}
+                  disabled={busy()}
+                />
+                Destination enabled
+              </label>
             </div>
-            <Show when={preset() === 'custom'}>
-              <label class='operation-field'>
-                Interval minutes
-                <input
-                  class='operation-input'
-                  name='intervalMinutes'
-                  type='number'
-                  min='1'
-                  value={intervalMinutes()}
-                  required
-                />
-              </label>
-            </Show>
-            <Show when={preset() === 'daily' || preset() === 'weekly'}>
-              <label class='operation-field'>
-                Local wall time
-                <input
-                  class='operation-input'
-                  name='wallTime'
-                  type='time'
-                  value={existing()
-                    ? scheduleWallTime(existing()!.schedule)
-                    : '03:00'}
-                  required
-                />
-              </label>
-            </Show>
-            <Show when={preset() === 'weekly'}>
-              <div class='operation-field'>
-                <span>Weekday</span>
-                <Select
-                  name='weekday'
-                  label='Weekly backup weekday'
-                  options={weekdays}
-                  value={weekday()}
-                  onChange={setWeekday}
-                />
+            <fieldset class='backup-fieldset' disabled={busy()}>
+              <legend>Schedule</legend>
+              <div class='backup-form-grid'>
+                <div class='operation-field'>
+                  <span>Cadence</span>
+                  <Select
+                    name='schedulePreset'
+                    label='Backup cadence'
+                    options={schedulePresets}
+                    value={preset()}
+                    onChange={setPreset}
+                  />
+                </div>
+                <Show when={preset() === 'custom'}>
+                  <label class='operation-field'>
+                    Interval minutes
+                    <input
+                      class='operation-input'
+                      name='intervalMinutes'
+                      type='number'
+                      min='1'
+                      value={intervalMinutes()}
+                      required
+                    />
+                  </label>
+                </Show>
+                <Show when={preset() === 'daily' || preset() === 'weekly'}>
+                  <label class='operation-field'>
+                    Local wall time
+                    <input
+                      class='operation-input'
+                      name='wallTime'
+                      type='time'
+                      value={existing()
+                        ? scheduleWallTime(existing()!.schedule)
+                        : '03:00'}
+                      required
+                    />
+                  </label>
+                </Show>
+                <Show when={preset() === 'weekly'}>
+                  <div class='operation-field'>
+                    <span>Weekday</span>
+                    <Select
+                      name='weekday'
+                      label='Weekly backup weekday'
+                      options={weekdays}
+                      value={weekday()}
+                      onChange={setWeekday}
+                    />
+                  </div>
+                </Show>
+                <label class='operation-field'>
+                  Schedule time zone
+                  <input
+                    class='operation-input'
+                    name='scheduleTimeZone'
+                    value={existing()?.schedule.timeZone ?? zone}
+                    required
+                  />
+                </label>
+                <label class='operation-check backup-form-grid__wide'>
+                  <input
+                    name='scheduleEnabled'
+                    type='checkbox'
+                    checked={scheduled()}
+                    onChange={(event) =>
+                      setScheduled(event.currentTarget.checked)}
+                  />
+                  Automatic schedule enabled
+                </label>
               </div>
-            </Show>
-            <label class='operation-field'>
-              Schedule time zone
-              <input
-                class='operation-input'
-                name='scheduleTimeZone'
-                value={existing()?.schedule.timeZone ?? zone}
-                required
-              />
-            </label>
-            <label class='operation-check backup-form-grid__wide'>
-              <input
-                name='scheduleEnabled'
-                type='checkbox'
-                checked={existing()?.schedule.enabled ?? true}
-              />
-              Automatic schedule enabled
-            </label>
-          </div>
-        </fieldset>
-        <fieldset class='backup-fieldset' disabled={busy()}>
-          <legend>Retention and storage budget</legend>
-          <div class='backup-form-grid backup-form-grid--counts'>
-            <label class='operation-field'>
-              Recent points<input
-                class='operation-input'
-                name='recent'
-                type='number'
-                min='0'
-                value={existing()?.retention.recent ?? 10}
-                required
-              />
-            </label>
-            <label class='operation-field'>
-              Hourly buckets<input
-                class='operation-input'
-                name='hourly'
-                type='number'
-                min='0'
-                value={existing()?.retention.hourly ?? 0}
-                required
-              />
-            </label>
-            <label class='operation-field'>
-              Daily buckets<input
-                class='operation-input'
-                name='daily'
-                type='number'
-                min='0'
-                value={existing()?.retention.daily ?? 7}
-                required
-              />
-            </label>
-            <label class='operation-field'>
-              Weekly buckets<input
-                class='operation-input'
-                name='weekly'
-                type='number'
-                min='0'
-                value={existing()?.retention.weekly ?? 4}
-                required
-              />
-            </label>
-            <label class='operation-field'>
-              Monthly buckets<input
-                class='operation-input'
-                name='monthly'
-                type='number'
-                min='0'
-                value={existing()?.retention.monthly ?? 6}
-                required
-              />
-            </label>
-            <label class='operation-field'>
-              Retention time zone<input
-                class='operation-input'
-                name='retentionTimeZone'
-                value={existing()?.retention.timeZone ?? zone}
-                required
-              />
-            </label>
-            <label class='operation-field'>
-              Budget in GiB (optional)<input
-                class='operation-input'
-                name='budgetGiB'
-                type='number'
-                min='0'
-                step='any'
-                value={formatBudgetGiB(existing()?.retention)}
-                placeholder='No budget'
-              />
-            </label>
-          </div>
-        </fieldset>
+            </fieldset>
+            <fieldset class='backup-fieldset' disabled={busy()}>
+              <legend>Retention and storage budget</legend>
+              <div class='backup-form-grid backup-form-grid--counts'>
+                <label class='operation-field'>
+                  Recent points<input
+                    class='operation-input'
+                    name='recent'
+                    type='number'
+                    min='0'
+                    value={existing()?.retention.recent ?? 10}
+                    required
+                  />
+                </label>
+                <label class='operation-field'>
+                  Hourly buckets<input
+                    class='operation-input'
+                    name='hourly'
+                    type='number'
+                    min='0'
+                    value={existing()?.retention.hourly ?? 0}
+                    required
+                  />
+                </label>
+                <label class='operation-field'>
+                  Daily buckets<input
+                    class='operation-input'
+                    name='daily'
+                    type='number'
+                    min='0'
+                    value={existing()?.retention.daily ?? 7}
+                    required
+                  />
+                </label>
+                <label class='operation-field'>
+                  Weekly buckets<input
+                    class='operation-input'
+                    name='weekly'
+                    type='number'
+                    min='0'
+                    value={existing()?.retention.weekly ?? 4}
+                    required
+                  />
+                </label>
+                <label class='operation-field'>
+                  Monthly buckets<input
+                    class='operation-input'
+                    name='monthly'
+                    type='number'
+                    min='0'
+                    value={existing()?.retention.monthly ?? 6}
+                    required
+                  />
+                </label>
+                <label class='operation-field'>
+                  Retention time zone<input
+                    class='operation-input'
+                    name='retentionTimeZone'
+                    value={existing()?.retention.timeZone ?? zone}
+                    required
+                  />
+                </label>
+                <label class='operation-field'>
+                  Budget in GiB (optional)<input
+                    class='operation-input'
+                    name='budgetGiB'
+                    type='number'
+                    min='0'
+                    step='any'
+                    value={formatBudgetGiB(existing()?.retention)}
+                    placeholder='No budget'
+                  />
+                </label>
+              </div>
+            </fieldset>
+          </details>
+        </div>
         <Show when={props.state.error}>
           <p class='operation-error' role='alert'>{props.state.error}</p>
         </Show>
@@ -829,6 +890,8 @@ function DestinationSheet(props: {
               ? 'Saving...'
               : existing()
               ? 'Save destination'
+              : automatic()
+              ? 'Enable automatic backups'
               : 'Add destination'}
           </Button>
         </footer>
@@ -844,6 +907,8 @@ function DestinationCard(props: {
   actions: BackupActions;
 }) {
   const destination = () => props.destination;
+  const health = () =>
+    props.state.health?.destinations.find((row) => row.id === destination().id);
   const job = () => activeBackupJob(props.state.status, destination().id);
   const space = () => destinationSpace(destination());
   const busy = (key: string) => {
@@ -873,12 +938,19 @@ function DestinationCard(props: {
       </header>
       <dl class='backup-facts'>
         <div>
-          <dt>Last protected cut</dt>
+          <dt>Verified recovery point</dt>
           <dd>
-            {formatLocalBackupTime(destination().runtime.lastProtectedCutAt)}
-            <small>
-              {formatCutAge(destination().runtime.lastProtectedCutAt)}
-            </small>
+            <Show
+              when={health()?.cutAt}
+              fallback={health() ? 'Not verified' : 'Unavailable'}
+            >
+              {(cutAt) => (
+                <>
+                  {formatLocalBackupTime(cutAt())}
+                  <small>{formatCutAge(cutAt())}</small>
+                </>
+              )}
+            </Show>
           </dd>
         </div>
         <div>
@@ -904,10 +976,12 @@ function DestinationCard(props: {
         <div>
           <dt>Health</dt>
           <dd>
-            {destination().runtime.lastError ??
-              (destination().runtime.lastScrubOk === false
-                ? 'Storage check failed'
-                : 'Ready')}
+            <Show when={health()} fallback='Unavailable'>
+              {(row) => row().problems.join('. ') || 'Backup verified'}
+            </Show>
+            <Show when={destination().runtime.lastError}>
+              <small>{destination().runtime.lastError}</small>
+            </Show>
           </dd>
         </div>
       </dl>
@@ -1069,11 +1143,11 @@ function Comparison(props: { comparison: BackupPointComparison }) {
           <dd>{formatSignedNumber(comparison().roomsDelta)}</dd>
         </div>
         <div>
-          <dt>Accounts</dt>
+          <dt>Account databases</dt>
           <dd>{formatSignedNumber(comparison().accountsDelta)}</dd>
         </div>
         <div>
-          <dt>Media</dt>
+          <dt>Media items</dt>
           <dd>{formatSignedNumber(comparison().mediaDelta)}</dd>
         </div>
         <div>
@@ -1153,13 +1227,24 @@ function Timeline(props: { state: BackupsState; actions: BackupActions }) {
       <Show when={props.state.timelineLoading}>
         <p role='status'>Loading timeline...</p>
       </Show>
+      <Show when={props.state.timelineError}>
+        <StatusBanner>
+          {props.state.timelineError}{' '}
+          <Button variant='link' onClick={props.actions.refresh}>Retry</Button>
+        </StatusBanner>
+      </Show>
       <div class='backup-points'>
         <For
           each={points()}
           fallback={
-            <p class='operation-note'>
-              No recovery points for this destination.
-            </p>
+            <Show
+              when={props.state.timelineId && !props.state.timelineLoading &&
+                !props.state.timelineError}
+            >
+              <p class='operation-note'>
+                No recovery points for this destination.
+              </p>
+            </Show>
           }
         >
           {(point) => {
@@ -1198,7 +1283,7 @@ function Timeline(props: { state: BackupsState; actions: BackupActions }) {
                   </Show>
                   <p class='operation-note'>
                     {point.counts.rooms} rooms | {point.counts.accounts}{' '}
-                    accounts | {point.counts.media} media |{' '}
+                    account databases | {point.counts.media} media items |{' '}
                     {formatBackupBytes(point.totalBytes)} total
                   </p>
                   <VerificationBadges point={point} />
@@ -1592,13 +1677,15 @@ function DestinationDialog(
                 class='operation-input'
                 name='kit'
                 type='file'
-                accept='.txt,text/plain'
+                accept={recoveryKitAccept}
                 required
                 disabled={busy()}
               />
             </label>
-            <Show when={props.state.error}>
-              <p class='operation-error' role='alert'>{props.state.error}</p>
+            <Show when={props.state.drillError ?? props.state.error}>
+              {(message) => (
+                <p class='operation-error' role='alert'>{message()}</p>
+              )}
             </Show>
             <footer class='confirm-dialog__actions'>
               <Button disabled={busy()} onClick={props.actions.closeDialog}>
@@ -1620,8 +1707,7 @@ export function BackupsScreen(props: {
   actions: BackupActions;
 }) {
   const status = () => props.state.status;
-  const kitActive = () => status()?.anchor?.status === 'active';
-  const needsProtection = () => status() && !kitActive();
+  const kitActive = () => props.state.health?.kit === 'active';
   return (
     <section class='screen operations backups'>
       <ScreenTitle
@@ -1637,15 +1723,11 @@ export function BackupsScreen(props: {
           </Button>
         }
       />
-      <Show when={props.state.loading && !status()}>
-        <p role='status'>Loading backups...</p>
-      </Show>
-      <Show when={needsProtection()}>
+      <BackupProtection health={props.state.health} />
+      <Show when={props.state.statusError}>
         <StatusBanner>
-          <strong>Not protected.</strong>{' '}
-          {status()?.anchor?.status === 'not_protected_after_restore'
-            ? 'A restore requires a newly confirmed server recovery kit before backups can run.'
-            : 'Create and confirm a server recovery kit, then add an off-machine destination.'}
+          {props.state.statusError}{' '}
+          <Button variant='link' onClick={props.actions.refresh}>Retry</Button>
         </StatusBanner>
       </Show>
       <Show

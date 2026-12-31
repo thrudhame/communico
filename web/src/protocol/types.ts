@@ -517,6 +517,16 @@ export type BackupLocalTarget = {
   mountLabel?: string;
   sameMachineWarning: boolean;
 };
+export type B2Credentials = {
+  applicationKeyId: string;
+  applicationKey: string;
+};
+export type B2Buckets = {
+  endpoint: string;
+  region: string;
+  buckets: string[];
+  namePrefix: string;
+};
 export type BackupS3Config = {
   id?: string;
   endpoint: string;
@@ -706,6 +716,7 @@ export type BackupStatus = {
 };
 export type BackupAddDestination = {
   id?: string;
+  verifyWriter?: true;
   name: string;
   target: BackupDestinationTarget;
   schedule: BackupDestinationSchedule;
@@ -715,7 +726,7 @@ export type BackupAddDestination = {
 export type BackupUpdateDestination = Partial<
   Pick<
     BackupAddDestination,
-    'name' | 'enabled' | 'target' | 'schedule' | 'retention'
+    'name' | 'enabled' | 'target' | 'schedule' | 'retention' | 'verifyWriter'
   >
 >;
 export type BackupRunOptions = {
@@ -871,6 +882,13 @@ export type AdminRoutes = {
     { ok: true; role: 'home'; adminPort: number; adminBind: string },
     { body: HomeSetupFields }
   >;
+  'POST /setup/restore/b2/buckets': Route<
+    B2Buckets,
+    {
+      body: B2Credentials;
+      headers: { 'X-Communico-Recovery-Code': string };
+    }
+  >;
   'POST /setup/restore/inspect': Route<
     SetupRestoreInspection,
     {
@@ -931,6 +949,7 @@ export type AdminRoutes = {
     { params: { userId: string; deviceId: string } }
   >;
   'GET /backups/status': Route<BackupStatus>;
+  'POST /backups/b2/buckets': Route<B2Buckets, { body: B2Credentials }>;
   'PUT /backups/options': Route<
     { includeManagedHttpsKeys: boolean },
     { body: { includeManagedHttpsKeys: boolean } }

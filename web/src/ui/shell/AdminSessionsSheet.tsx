@@ -4,6 +4,7 @@ import {
   type SessionsState,
 } from '../../client/admin-console.ts';
 import type { AdminSession } from '../../protocol/types.ts';
+import { formatTimestamp } from '../../protocol/format.ts';
 import { Button } from '../primitives/Button.tsx';
 import { ConfirmDialog } from '../primitives/ConfirmDialog.tsx';
 import { Icon } from '../primitives/Icon.tsx';
@@ -15,6 +16,7 @@ function SessionRow(props: {
   current: boolean;
   busy?: boolean;
   onRevoke(session: AdminSession): void;
+  onSignOut(): void;
 }) {
   const device = () => sessionPresentation(props.session);
   return (
@@ -26,18 +28,31 @@ function SessionRow(props: {
         <span title={device().label}>{device().label}</span>
         <Show when={props.current}>
           <p>
-            <span class='status-dot' />This session
+            <span class='status-dot' />This browser
           </p>
         </Show>
+        <small>Last used {formatTimestamp(props.session.lastUsedAtMs)}</small>
+        <small>Expires {formatTimestamp(props.session.expiresAtMs)}</small>
       </div>
-      <Show when={!props.current}>
+      <Show
+        when={!props.current}
+        fallback={
+          <Button
+            variant='link'
+            disabled={props.busy}
+            onClick={props.onSignOut}
+          >
+            Sign out
+          </Button>
+        }
+      >
         <Button
           variant='danger-link'
           disabled={props.busy}
-          aria-label={`Revoke ${device().label}`}
+          aria-label={`End session for ${device().label}`}
           onClick={() => props.onRevoke(props.session)}
         >
-          Revoke
+          End session
         </Button>
       </Show>
     </li>
@@ -63,6 +78,9 @@ export function AdminSessionsSheet(props: {
         busy={props.state.busy}
         onDismiss={props.onClose}
       >
+        <p class='sessions__empty'>
+          Signing out here does not sign you out of Matrix apps.
+        </p>
         <Show when={props.state.error}>
           <div class='sessions__error'>
             <StatusBanner>{props.state.error}</StatusBanner>
@@ -93,21 +111,28 @@ export function AdminSessionsSheet(props: {
                     current={session.id === props.currentId}
                     busy={props.state.busy}
                     onRevoke={props.onChoose}
+                    onSignOut={props.onSignOut}
                   />
                 )}
               </For>
             </ul>
           )}
         </Show>
-        <footer class='sessions__footer'>
-          <Button
-            variant='link'
-            disabled={props.state.busy}
-            onClick={props.onSignOut}
-          >
-            Sign out
-          </Button>
-        </footer>
+        <Show
+          when={!props.state.rows?.some((session) =>
+            session.id === props.currentId
+          )}
+        >
+          <footer class='sessions__footer'>
+            <Button
+              variant='link'
+              disabled={props.state.busy}
+              onClick={props.onSignOut}
+            >
+              Sign out
+            </Button>
+          </footer>
+        </Show>
       </Sheet>
       <Show when={props.state.target}>
         {(target) => (
@@ -121,8 +146,8 @@ export function AdminSessionsSheet(props: {
             <p>
               Revoke <strong>{sessionPresentation(target()).label}</strong> for
               {' '}
-              <strong>{props.userId}</strong>? This browser will be signed out
-              of Communico Admin. Its Matrix devices stay signed in.
+              <strong>{props.userId}</strong>? The other browser will be signed
+              out of Communico Admin. Its Matrix devices stay signed in.
             </p>
             <p>
               Session ID: <code>{target().id}</code>
