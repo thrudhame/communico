@@ -94,7 +94,11 @@ export function peerOperation(
     );
     payload = { manifest: { ...m, events, steps }, refs };
   } else {
-    const body = object(object(r.payload).body);
+    const raw = object(r.payload);
+    if (r.type === 'to-device' && raw.kind === 'retained-to-device') {
+      return null;
+    }
+    const body = object(raw.body);
     if (
       body.source !== self.node || body.incarnation !== self.incarnation ||
       body.pairing !== self.pairing || body.server !== server

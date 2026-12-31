@@ -43,7 +43,7 @@ export type PeerSession = {
   grant: Grant;
   roster: SignedPeerRoster;
   signal: AbortSignal;
-  rotation: { last?: string };
+  rotation: { last?: string; mediaAfter?: string };
 };
 type Send = (route: string, body: unknown) => Promise<unknown>;
 function hello({ self, roster }: PeerSession) {
@@ -77,25 +77,40 @@ async function receive(ctx: MeshContext, s: PeerSession, items: Page[]) {
 async function wanted(ctx: MeshContext, s: PeerSession) {
   const tenant = ctx.tenant();
   if (!tenant || !ctx.media()) return null;
-  return await tenant.tx(async (tx) => {
-    let after = '';
-    for (;;) {
-      const rows = await tx.media.listWanted(after, ctx.limits.maxItems);
-      const item = rows.find((row) => mediaIssuedBy(row.id, s.peer.node));
-      if (item) {
-        return { ...item, offset: (await tx.media.wanted(item.id))!.bytes };
+  const start = s.rotation.mediaAfter ?? '';
+  const pick = await tenant.tx(async (tx) => {
+    const scan = async (from: string, limit?: string) => {
+      let after = from;
+      for (;;) {
+        const rows = await tx.media.listWanted(after, ctx.limits.maxItems);
+        const item = rows.find((row) =>
+          (limit === undefined || row.id <= limit) &&
+          mediaIssuedBy(row.id, s.peer.node)
+        );
+        if (item) {
+          return { ...item, offset: (await tx.media.wanted(item.id))!.bytes };
+        }
+        if (
+          rows.length < ctx.limits.maxItems ||
+          (limit !== undefined && rows.at(-1)!.id >= limit)
+        ) return null;
+        after = rows.at(-1)!.id;
       }
-      if (rows.length < ctx.limits.maxItems) return null;
-      after = rows.at(-1)!.id;
-    }
+    };
+    return await scan(start) ?? (start ? await scan('', start) : null);
   });
+  s.rotation.mediaAfter = pick?.id;
+  return pick;
 }
 async function media(ctx: MeshContext, s: PeerSession, raw: unknown) {
   const { id, demand, offset } = peerMediaOf(raw, s.self.node);
   const owner = ctx.media(), tenant = ctx.tenant();
   if (!owner || !tenant) return null;
   const row = await tenant.tx((tx) => tx.media.exportById(s.self.node, id));
-  if (!row) return null;
+  if (!row) {
+    const local = await tenant.tx((tx) => tx.media.byId(id));
+    return { id, demand, state: local ? 'unavailable' : 'absent' };
+  }
   const manifest = exported(row, tenant.serverName, text);
   if (offset > manifest.size) mismatch();
   const result = offset < manifest.size
@@ -106,13 +121,22 @@ async function media(ctx: MeshContext, s: PeerSession, raw: unknown) {
       maxBytes: ctx.limits.maxBytes,
     })
     : {};
-  return { id, demand, manifest, ...result };
+  return { id, demand, state: 'uploaded', manifest, ...result };
 }
 async function acceptMedia(ctx: MeshContext, s: PeerSession, raw: unknown) {
   const owner = ctx.media(), tenant = ctx.tenant();
   if (!owner || !tenant || raw === null) return;
   const row = object(raw), id = text(row.id), demand = text(row.demand);
   if (!mediaIssuedBy(id, s.peer.node)) mismatch();
+  if (row.state === 'absent' || row.state === 'unavailable') {
+    s.signal.throwIfAborted();
+    await owner.wants.exchange('media-reply', s.self.pairing, {
+      id,
+      demand,
+      state: row.state,
+    });
+    return;
+  }
   const manifest = manifestOf(row.manifest, tenant.serverName, text);
   if (manifest.id !== id) mismatch();
   s.signal.throwIfAborted();

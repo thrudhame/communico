@@ -216,6 +216,20 @@ export async function checkToDeviceReplay(
   );
 }
 
+function routeOwnerSet(routes: readonly ToDeviceRoute[]): string {
+  return canonicalJson(
+    routes
+      .map((r) => [r.owner, r.ownerIncarnation] as const)
+      .sort((a, b) =>
+        a[0] !== b[0]
+          ? (a[0] < b[0] ? -1 : 1)
+          : a[1] !== b[1]
+          ? (a[1] < b[1] ? -1 : 1)
+          : 0
+      ),
+  );
+}
+
 /** A mailbox child references the exact semantic routes committed by the
  * receiving registry. A partial import is not a new expansion authority. */
 export async function captureIngressToDevice(
@@ -247,14 +261,34 @@ export async function captureIngressToDevice(
     [origin, id],
   );
   receipt.routes = rows.map((row) => JSON.parse(String(row.payload_json)));
-  if (
-    receipt.routes.length !== new Set(
-          messages.filter((m) => domainOf(m.user) === server).map((m) =>
-            m.user
-          ),
-        ).size * 2
-  ) {
-    pending('complete signed semantic routes');
+  const recipients = new Set(
+    messages.filter((m) => domainOf(m.user) === server).map((m) => m.user),
+  );
+  if (recipients.size === 0) {
+    if (receipt.routes.length) collision();
+  } else {
+    let expectedOwners: string | undefined;
+    for (const user of recipients) {
+      const userRoutes = receipt.routes.filter((r) => r.recipient === user);
+      const owners = routeOwnerSet(userRoutes);
+      if (
+        userRoutes.length < 2 ||
+        userRoutes.filter((r) => r.owner === 'home').length !== 1 ||
+        new Set(userRoutes.map((r) => r.owner)).size !== userRoutes.length ||
+        (expectedOwners !== undefined && expectedOwners !== owners)
+      ) {
+        pending('complete signed semantic routes');
+      }
+      expectedOwners ??= owners;
+    }
+    if (
+      receipt.routes.some((r) => !recipients.has(r.recipient)) ||
+      !receipt.routes.some((r) =>
+        r.owner === identity.node && r.ownerIncarnation === identity.incarnation
+      )
+    ) {
+      pending('complete signed semantic routes');
+    }
   }
   validateIngressToDevice(origin, id, sender, type, server, messages, receipt);
   for (const row of rows) {
@@ -455,7 +489,10 @@ function validateIngressToDevice(
     selected.push(message);
     users.set(message.user, selected);
   }
-  if (receipt.routes.length !== users.size * 2) collision();
+  if (users.size === 0) {
+    if (receipt.routes.length) collision();
+    return;
+  }
   const seen = new Set<string>();
   for (const route of receipt.routes) {
     const selected = users.get(route.recipient);
@@ -479,14 +516,18 @@ function validateIngressToDevice(
     ) collision();
     seen.add(route.routeId);
   }
+  let expectedOwners: string | undefined;
   for (const user of users.keys()) {
     const routes = receipt.routes.filter((route) => route.recipient === user);
+    const owners = routeOwnerSet(routes);
     if (
-      routes.length !== 2 || routes.filter((route) =>
+      routes.length < 2 || routes.filter((route) =>
           route.owner === 'home'
         ).length !== 1 ||
-      new Set(routes.map((route) => route.owner)).size !== 2
+      new Set(routes.map((route) => route.owner)).size !== routes.length ||
+      (expectedOwners !== undefined && expectedOwners !== owners)
     ) collision();
+    expectedOwners ??= owners;
   }
 }
 

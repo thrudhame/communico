@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import Olm from '@matrix-org/olm';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { config } from '#engine/config.ts';
 import {
@@ -21,7 +22,15 @@ import { linkHandler } from '#engine/facade/link.ts';
 import { exportOwnerControl, OwnerControls } from '#engine/facade/ownership.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
 import { peerOperation } from '#engine/facade/peer-data.ts';
+import { exchangePeer, peerHandler } from '#engine/facade/peer-link.ts';
 import { startPeerMesh } from '#engine/facade/peer-mesh.ts';
+import {
+  captureIngressToDevice,
+  completeIngressToDevice,
+  resumePendingToDeviceRoutes,
+  routeToDeviceMessages,
+} from '#engine/tenant/todevice-routing.ts';
+import { activateTenantAuthority } from '#engine/tenant/session-authority.ts';
 import {
   PEER_PREFIX,
   peerInitiator,
@@ -161,8 +170,8 @@ async function cluster() {
     async function kill() {
       if (dead) return;
       dead = true;
-      await mesh.close();
       await transport.close();
+      await mesh.close();
       await store.close();
     }
     cleanup.push(kill);
@@ -385,8 +394,38 @@ Deno.test('mesh: one initiator per pair, strict peer-only mTLS, offline revocati
     const rejected = await hello(c);
     assertEquals(rejected.status, 403);
     await rejected.body?.cancel();
-    const payload = { x: 1 };
-    const id = canonicalOperationId(
+    const payload = {
+      manifest: {
+        version: 1,
+        roomId: '!origin:test',
+        roomVersion: '10',
+        after: 0,
+        cut: 1,
+        events: [{ event_id: '$ev1' }],
+        steps: [{ seq: 1, eventId: '$ev1' }],
+        stays: [],
+        boundaries: [],
+      },
+      refs: [],
+    };
+    const matchingId = canonicalOperationId(
+      roster.peers[0].node,
+      roster.peers[0].incarnation,
+      'test',
+      payload,
+    );
+    const parsed = peerPullOf({
+      ack: [],
+      pages: [{
+        stream: 'room:!origin:test',
+        after: 0,
+        through: 1,
+        operations: [{ type: 'room-replica', id: matchingId, payload }],
+      }],
+    }, roster.peers[0]);
+    assertEquals(parsed.pages.length, 1);
+
+    const wrongOriginId = canonicalOperationId(
       c.node.node,
       c.node.incarnation,
       'test',
@@ -397,10 +436,10 @@ Deno.test('mesh: one initiator per pair, strict peer-only mTLS, offline revocati
         peerPullOf({
           ack: [],
           pages: [{
-            stream: 'room:x',
+            stream: 'room:!origin:test',
             after: 0,
             through: 1,
-            operations: [{ type: 'room-replica', id, payload }],
+            operations: [{ type: 'room-replica', id: wrongOriginId, payload }],
           }],
         }, roster.peers[0]),
       LinkError,
@@ -831,4 +870,265 @@ Deno.test('mesh: offline fresh Olm delivery, Megolm PDU, lost reply and Home rep
     }
     await f.close();
   }
+});
+
+Deno.test('mesh regressions: retained-to-device skipped, 3-owner to-device receipts valid, and missing media rotates', async () => {
+  // 1. CR 5106933603: retained-to-device archive replay records are skipped cleanly without throwing.
+  const selfPeer = {
+    node: 'edge_a',
+    incarnation: 'inc-a',
+    pairing: 'pair-a',
+    url: 'https://127.0.0.1:8449',
+    pin: 'a'.repeat(64),
+    signingKeyId: 'ed25519:a',
+    signingPublicKey: 'A'.repeat(43),
+  };
+  assertEquals(
+    peerOperation(
+      {
+        source: selfPeer.node,
+        incarnation: selfPeer.incarnation,
+        stream: 'to-device:alice:' + server,
+        sequence: 1,
+        type: 'to-device',
+        version: 2,
+        operationId: 'retained-op',
+        payload: { kind: 'retained-to-device', routes: [] },
+        previous: '0'.repeat(64),
+        hash: '1'.repeat(64),
+      },
+      selfPeer,
+      server,
+    ),
+    null,
+  );
+
+  // 2. CR 5106933613: 3-owner federation to-device receipts capture & complete cleanly,
+  // and remain valid on replay even if active authority peers later change.
+  const dir = await Deno.makeTempDir({ prefix: 'mesh-todevice-3owner-' });
+  const store = await openStore(
+    {
+      dir,
+      library: './.native/libturso_ffi.so',
+      checkpointlogbytes: 65536,
+      maxopenfiles: 8,
+      idleseconds: 300,
+    },
+    { schemas: { server: serverSchema, tenant: tenantSchema } },
+  );
+  try {
+    await openTenant(store, server, { create: true });
+    const tenantDb = await store.tenant(server);
+    const messages = [{
+      user: '@alice:' + server,
+      id: 'DEV1',
+      content: { msg: 'hi' },
+    }];
+    await tenantDb.tx(async (conn) => {
+      await activateTenantAuthority(
+        conn,
+        {
+          node: 'home',
+          incarnation: 'home-inc',
+          homeIncarnation: 'home-inc',
+          edgeNode: 'edge_a',
+          edgeIncarnation: 'inc-a',
+        },
+        undefined,
+        undefined,
+        [
+          { node: 'edge_a', incarnation: 'inc-a' },
+          { node: 'edge_b', incarnation: 'inc-b' },
+        ],
+      );
+      await routeToDeviceMessages(
+        conn,
+        { kind: 'federation', origin: 'remote.test', id: 'edu-3owner' },
+        '@bob:remote.test',
+        'm.room_key',
+        server,
+        messages,
+        config().e2ee,
+      );
+      await resumePendingToDeviceRoutes(conn, '@alice:' + server);
+    });
+    const receipt = await tenantDb.tx((conn) =>
+      captureIngressToDevice(
+        conn,
+        'remote.test',
+        'edu-3owner',
+        '@bob:remote.test',
+        'm.room_key',
+        server,
+        messages,
+      )
+    );
+    assertEquals(receipt.routes.length, 3);
+    assertEquals(
+      receipt.routes.map((r) => r.owner).sort(),
+      ['edge_a', 'edge_b', 'home'],
+    );
+    // Replay remains valid even after active peers shrink to 1 edge.
+    await tenantDb.tx(async (conn) => {
+      await activateTenantAuthority(
+        conn,
+        {
+          node: 'home',
+          incarnation: 'home-inc',
+          homeIncarnation: 'home-inc',
+          edgeNode: 'edge_a',
+          edgeIncarnation: 'inc-a',
+        },
+        undefined,
+        undefined,
+        [{ node: 'edge_a', incarnation: 'inc-a' }],
+      );
+      await completeIngressToDevice(
+        conn,
+        'remote.test',
+        'edu-3owner',
+        '@bob:remote.test',
+        'm.room_key',
+        server,
+        messages,
+        receipt,
+      );
+    });
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+
+  // 3. CR 5106933608: missing media returns terminal 'absent' and wanted() rotates past unresolved demands.
+  const mediaPrefix = 'n1_' +
+    createHash('sha256').update('edge_a').digest('hex') + '_';
+  const media1 = mediaPrefix + 'A'.repeat(23) + '1';
+  const media2 = mediaPrefix + 'A'.repeat(23) + '2';
+  const replies: Array<{ id: string; demand: string; state: string }> = [];
+  const wants = [
+    { id: media1, demand: 'd1', bytes: 0 },
+    { id: media2, demand: 'd2', bytes: 0 },
+  ];
+  const reqTenant = {
+    serverName: server,
+    tx: (fn: (tx: unknown) => Promise<unknown>) =>
+      fn({
+        media: {
+          listWanted: (after: string) =>
+            Promise.resolve(
+              wants.filter((w) => w.id > after).map(({ id, demand }) => ({
+                id,
+                demand,
+              })),
+            ),
+          wanted: (id: string) =>
+            Promise.resolve(wants.find((w) => w.id === id) ?? null),
+        },
+      }),
+  };
+  const issuerTenant = {
+    serverName: server,
+    tx: (fn: (tx: unknown) => Promise<unknown>) =>
+      fn({
+        media: {
+          listWanted: () => Promise.resolve([]),
+          exportById: () => Promise.resolve(null),
+          byId: (id: string) =>
+            Promise.resolve(
+              id === media1 ? { state: 'pending', createdMs: 1 } : null,
+            ),
+        },
+      }),
+  };
+  const mockDb = {
+    query: () => Promise.resolve([]),
+    execute: () => Promise.resolve(0),
+    tx: (fn: (conn: unknown) => Promise<unknown>) =>
+      fn({
+        query: () => Promise.resolve([]),
+        execute: () => Promise.resolve(0),
+      }),
+  };
+  const peerB = {
+    ...selfPeer,
+    node: 'edge_b',
+    incarnation: 'inc-b',
+    pairing: 'pair-b',
+    pin: 'b'.repeat(64),
+  };
+  const dummyRoster = {
+    version: 1 as const,
+    server,
+    revision: 1,
+    homeKeyId: 'ed25519:home',
+    peers: [selfPeer, peerB],
+    signatures: { [server]: { 'ed25519:home': 'A'.repeat(86) } },
+  };
+  const controller = new AbortController();
+  const baseSession = {
+    self: peerB,
+    peer: selfPeer,
+    grant: {} as never,
+    roster: dummyRoster,
+    signal: controller.signal,
+    rotation: {},
+  };
+  const issuerSession = {
+    ...baseSession,
+    self: selfPeer,
+    peer: peerB,
+    rotation: {},
+  };
+  const reqCtx = {
+    store: {} as never,
+    db: mockDb as never,
+    tenant: () => reqTenant as never,
+    keys: () => Promise.resolve({} as never),
+    limits: { maxItems: 10, maxBytes: 10000 },
+    media: () => ({
+      exports: {} as never,
+      wants: {
+        exchange: (_route: string, _pairing: string, body: unknown) => {
+          replies.push(body as { id: string; demand: string; state: string });
+          return Promise.resolve({});
+        },
+      } as never,
+    }),
+    failed: () => {},
+  };
+  const issuerCtx = {
+    ...reqCtx,
+    tenant: () => issuerTenant as never,
+    media: () => ({ exports: {} as never, wants: {} as never }),
+  };
+  const send = async (route: string, body: unknown) => {
+    const res = await peerHandler(
+      issuerCtx,
+      issuerSession,
+      new Request('https://peer.test' + PEER_PREFIX + route, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+      () => Promise.resolve(issuerSession),
+    );
+    return await res.json();
+  };
+  // First exchange picks f_edge_a_001 (pending -> unavailable); second rotates to f_edge_a_002 (absent).
+  await exchangePeer(
+    reqCtx,
+    baseSession,
+    send,
+    () => Promise.resolve(baseSession),
+  );
+  await exchangePeer(
+    reqCtx,
+    baseSession,
+    send,
+    () => Promise.resolve(baseSession),
+  );
+  assertEquals(replies, [
+    { id: media1, demand: 'd1', state: 'unavailable' },
+    { id: media2, demand: 'd2', state: 'absent' },
+  ]);
 });
