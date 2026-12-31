@@ -1,6 +1,10 @@
 import { Encrypter } from '@age/age-encryption';
 import type { AdminEventBus } from '#engine/admin/events.ts';
 import type { App } from '#engine/app.ts';
+import {
+  B2DiscoveryError,
+  discoverB2Buckets,
+} from '#engine/backup/automated/b2-discovery.ts';
 import { parseRecoveryKit } from '#engine/backup/automated/kit.ts';
 import type { NotificationChannel } from '#engine/backup/automated/notifications.ts';
 import {
@@ -14,6 +18,7 @@ import {
   BACKUP_RUNTIME_SHUTTING_DOWN,
   type RunDestinationOptions,
   type UpdateDestinationInput,
+  WriterVerificationError,
 } from '#engine/backup/automated/runtime.ts';
 import {
   type DestinationSchedule,
@@ -32,6 +37,7 @@ type Body = Record<string, unknown>;
 type BackupDependencies = {
   events: AdminEventBus;
   backups?: AutomatedBackupRuntime;
+  b2Fetch?: typeof fetch;
   now?: () => number;
 };
 
@@ -66,6 +72,10 @@ export async function backupRoutes(
   }
 
   const route = `${request.method} ${pathname}`;
+  if (route === `POST ${API}/b2/buckets`) {
+    requireTrustedTransport(request, address);
+    return await b2BucketResponse(request, 'backup', deps.b2Fetch);
+  }
   if (route === `GET ${API}/status`) {
     return json(
       await perform(false, () => Promise.resolve(runtime.getStatus())),
@@ -144,6 +154,7 @@ export async function backupRoutes(
       'schedule',
       'retention',
       'enabled',
+      'verifyWriter',
     ]);
     const destination = await perform(
       true,
@@ -195,6 +206,7 @@ export async function backupRoutes(
       'target',
       'schedule',
       'retention',
+      'verifyWriter',
     ]);
     const destination = await perform(
       true,
@@ -346,6 +358,35 @@ function json(value: unknown, status = 200): Response {
   return Response.json(value, { status });
 }
 
+export async function b2BucketResponse(
+  request: Request,
+  mode: 'backup' | 'recovery',
+  fetcher?: typeof fetch,
+): Promise<Response> {
+  const body = await readAdminBody(request, [
+    'applicationKeyId',
+    'applicationKey',
+  ], 64 * 1024);
+  if (containsRecoveryIdentity(body)) {
+    invalidBody('Expected B2 application credentials');
+  }
+  const credentials = {
+    applicationKeyId: requiredText(body.applicationKeyId, 'applicationKeyId'),
+    applicationKey: requiredText(body.applicationKey, 'applicationKey'),
+  };
+  try {
+    return json(await discoverB2Buckets(credentials, mode, fetcher));
+  } catch (error) {
+    throw new AdminHttpError(
+      400,
+      'b2_discovery_failed',
+      error instanceof B2DiscoveryError
+        ? error.message
+        : 'Could not query B2. Retry bucket discovery.',
+    );
+  }
+}
+
 function validatePublicRecipient(recipient: string): void {
   try {
     if (!recipient.startsWith('age1')) {
@@ -400,6 +441,13 @@ async function backupCall<T>(operation: () => Promise<T>): Promise<T> {
     return await operation();
   } catch (error) {
     if (error instanceof AdminHttpError) throw error;
+    if (error instanceof WriterVerificationError) {
+      throw new AdminHttpError(
+        400,
+        'writer_verification_failed',
+        error.message,
+      );
+    }
     const message = error instanceof Error ? error.message : '';
     if (message === BACKUP_RUNTIME_SHUTTING_DOWN) {
       throw new AdminHttpError(
@@ -520,8 +568,17 @@ function integer(value: unknown, field: string, min = 0): number {
   return value;
 }
 
+function verifyWriterFlag(body: Body): true | undefined {
+  if (body.verifyWriter === undefined) return undefined;
+  if (body.verifyWriter !== true) {
+    invalidBody('verifyWriter must be true when supplied');
+  }
+  return true;
+}
+
 function addDestinationInput(body: Body): AddDestinationInput {
   return {
+    verifyWriter: verifyWriterFlag(body),
     id: optionalText(body.id, 'id'),
     name: requiredText(body.name, 'name'),
     target: destinationTarget(body.target),
@@ -534,10 +591,11 @@ function addDestinationInput(body: Body): AddDestinationInput {
 }
 
 function updateDestinationInput(body: Body): UpdateDestinationInput {
-  if (Object.keys(body).length === 0) {
+  if (!Object.keys(body).some((key) => key !== 'verifyWriter')) {
     invalidBody('At least one destination field is required');
   }
   return {
+    verifyWriter: verifyWriterFlag(body),
     name: optionalText(body.name, 'name'),
     enabled: body.enabled === undefined
       ? undefined

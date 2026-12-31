@@ -12,6 +12,15 @@ point does not make old-epoch points decryptable with the new kit. Keep each
 previous recovery kit as long as you want to inspect or restore retained or
 pinned points from that epoch.
 
+Reopen the downloaded file when prompted to confirm that you have the key.
+From **Overview**, follow the checklist to **Backups** and add a destination.
+Choose **Enable automatic backups** to test the destination and schedule the
+first backup. The recommended schedule runs every 15 minutes and keeps 10
+recent, 7 daily, 4 weekly and 6 monthly recovery points. Customize the schedule
+and retention if needed. Wait for a checked recovery point on Overview.
+Testing a destination proves access, not that a backup exists. A storage
+check and a practice restore are separate checks.
+
 Add local paths, mounted SMB or NFS shares, S3-compatible storage, SFTP, or
 WebDAV destinations. SMB and NFS shares must already be mounted. Each
 destination has its own schedule, including presets as frequent as every 15
@@ -32,6 +41,23 @@ recovery points and avoids certificate re-issuance on restore. Enable it only
 after considering that anyone holding both the recovery kit and repository can
 decrypt the server's serving TLS private keys.
 
+### Backblaze B2
+
+Use HTTPS or loopback HTTP. Choose **Backblaze B2**, enter an application
+key ID and application key, then choose **Find buckets**. Use a key scoped
+to your backup bucket where possible. The backup writer needs to list,
+read, write and delete files. An unrestricted key also needs permission to
+list buckets. Select the bucket and use a dedicated folder that matches any
+key prefix restriction. Record the bucket and folder for recovery.
+
+Communico uses the discovered regional S3 endpoint. Before enabling automatic
+backups, it checks that the endpoint refuses to overwrite an existing object
+on a conditional write. If the endpoint lacks conditional PUT support
+(`If-None-Match: *`, HTTP 501) or fails the check, this flow cannot enable
+the destination. Choose storage that supports create-only writes.
+Check B2 lifecycle rules separately: deleting a file can leave older versions
+that still count toward storage charges.
+
 ## Guided recovery
 
 ### Initial Setup
@@ -40,15 +66,22 @@ On the Setup Welcome screen, choose **Restore from backup** to recover an
 existing Home server before creating a new identity. Use HTTPS or loopback
 HTTP, such as an SSH loopback forward; plain LAN HTTP is refused. Enter the
 console recovery bootstrap code printed as `setup: recovery bootstrap code:`,
-choose the backup destination, and load the recovery kit. Inspection is
-read-only. Then select a recovery point and the replacement settings.
+choose the backup destination, and load `communico-recovery-kit.txt` directly.
+Compatible `.json` kits also work. For B2, use the same bucket and folder;
+recovery only needs list and read access to the files. Inspection is read-only.
+Select a recovery point and review its time: later changes may be lost.
+The inventory counts account databases, not individual Matrix users. If
+you change the recovery point or repository, review the new inspection and
+the replacement settings before confirming that the old server is stopped.
 
 Initial Setup restores Home backups only and inspects using only the loaded
 recovery kit's writer key. If a repository spans multiple recovery epochs after
 a key rotation, use `communico backup-recover` with `--retired-keys` instead.
 Initial Setup does not create a new administrator or password. You can grant
-Admin access to existing active local Matrix accounts from the restored server. If the point
-contains managed HTTPS private keys, restoring them requires explicit opt-in.
+Admin access to existing active local Matrix accounts from the restored server.
+Leaving the list blank disables Admin sign-in. Restored sessions are cleared;
+sign in again with an existing account. If the point contains managed HTTPS
+private keys, you must explicitly agree to restore them before proceeding.
 Before applying the restore, stop and fence the old server, its backup jobs,
 and its public routes so two writers never share one Matrix identity.
 

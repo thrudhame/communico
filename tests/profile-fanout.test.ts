@@ -88,7 +88,11 @@ Deno.test('profile fanout: actual tenant26 upgrade adds work storage without inv
   });
   try {
     const tenant = await openTenant(store, 'test', { create: true });
-    await registerUser(tenant, { localpart: 'alice', password: 'pw' });
+    await registerUser(tenant, {
+      localpart: 'alice',
+      password: 'pw',
+      accessToken: null,
+    });
     await store.close();
     store = await openStore(options, { schemas: { tenant: tenantSchema } });
     const db = await store.tenant('test');

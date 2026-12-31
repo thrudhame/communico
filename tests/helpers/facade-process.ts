@@ -32,6 +32,8 @@ export type FacadeObservation =
   | { kind: 'listener'; port: number }
   | { kind: 'fence'; id: string }
   | { kind: 'egress'; destination: string; txnId: string; body: string }
+  | { kind: 'home-link'; pairing: string; ready: boolean }
+  | { kind: 'egress-proposal'; peer: string; record: LinkRecord }
   | {
     kind: 'health';
     pairing: string;
@@ -308,6 +310,19 @@ export class FacadeObservations {
 
   mark() {
     return this.history.length;
+  }
+
+  homeLink(pairing: string, ready: boolean, after = 0) {
+    // An earlier hello is no longer evidence of readiness after a disconnect.
+    const latest = this.history.findLastIndex((event) =>
+      event.kind === 'home-link' && event.pairing === pairing
+    );
+    return this.wait(
+      (event) =>
+        event.kind === 'home-link' && event.pairing === pairing &&
+        event.ready === ready,
+      Math.max(after, latest),
+    );
   }
 
   wait(

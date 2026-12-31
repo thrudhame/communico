@@ -11,6 +11,10 @@ The Setup Welcome screen offers **Home server**, **Facade node**, and
 Home server with its backup destination and recovery kit; see
 [Backup and restore](BACKUP.md#guided-recovery).
 
+On the final Home setup screen, review your Matrix domain and first admin
+account. To change the suggested storage, network or room settings, expand
+**Advanced settings**. In v0.2.0 these controls are under **Essential settings**.
+
 ## Proxmox VE
 
 Copy the [one-line install script from Scripts Underground](https://scripts-underground.org/lxc/communico/)
@@ -25,7 +29,7 @@ It uses `127.0.0.1:8000` so you can run as a regular user. To choose another
 free port, change `COMMUNICO_SETUP_PORT`. The wizard defaults the **Port** next
 to **Admin UI bind** to the live setup port (unless `COMMUNICO_ADMIN_HTTP_PORT`
 is set in the environment, in which case that override takes precedence). Change
-the port in **Essential settings** (or update `COMMUNICO_ADMIN_HTTP_PORT`) only
+the port on the final screen (or update `COMMUNICO_ADMIN_HTTP_PORT`) only
 if the Admin UI should use a different port.
 
 Look for `setup: open` in the terminal on first launch. After setup or a
@@ -87,7 +91,7 @@ systemctl enable --now communico &&
 
 On a trusted LAN, open `http://<server-ip>/` and choose **Home server**.
 For a dedicated server or LXC, set **Port** next to **Admin UI bind** to
-`80` in **Essential settings**. Use the server's LAN address for the bind,
+`80` on the final screen. Use the server's LAN address for the bind,
 or `0.0.0.0` if all interfaces are restricted to your trusted network.
 The service can bind port 80 as the `communico` user. When you finish, the
 wizard closes and the Admin UI takes over at **the same URL**. Matrix clients
@@ -133,7 +137,7 @@ docker compose -p communico-home -f docker-compose.home.yml up -d
 ```
 
 Use `podman compose` for Podman. The supplied mapping is `8080:80` on host
-loopback. Open `http://127.0.0.1:8080/`. In **Essential settings**, choose
+loopback. Open `http://127.0.0.1:8080/`. On the final setup screen, choose
 `0.0.0.0` and port `80` inside the container. In v0.2.0, the Admin UI preserves
 the browser origin and opens at the same host URL, including `:8080`. To use
 `http://127.0.0.1/` instead, put `SETUP_HOST_PORT=80` in a file named `.env`

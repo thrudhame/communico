@@ -104,8 +104,7 @@
 }
 
 .topbar__server span,
-.operator-button__name,
-.session-row__details > span {
+.operator-button__name {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -249,6 +248,53 @@
 
 .overview__notices:empty {
   display: none;
+}
+
+.backup-protection {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75em 1.5em;
+  padding: 1em;
+  border: 1px solid var(--line);
+  border-radius: 0.75em;
+  overflow-wrap: anywhere;
+}
+
+.backup-protection > div {
+  flex: 1 1 22em;
+  min-inline-size: 0;
+}
+
+.backup-protection h2 {
+  font-size: 1.2em;
+  letter-spacing: -0.025em;
+}
+
+.backup-protection dl,
+.backup-protection dd {
+  margin: 0;
+}
+
+.backup-protection dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 1em;
+  padding-block-start: 0.45em;
+}
+
+.backup-protection dd {
+  text-align: end;
+  color: var(--fg-secondary);
+}
+
+.backup-protection__warning {
+  color: var(--fg-warning);
+}
+
+.backup-protection a {
+  color: var(--fg-selected);
+  font-weight: 600;
 }
 
 .overview__columns {
@@ -438,6 +484,11 @@
   block-size: 1.55em;
 }
 
+.session-row__details > span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
 .session-row__details p {
   display: flex;
   align-items: center;
@@ -445,6 +496,14 @@
   color: var(--fg-secondary);
   font-size: 0.87em;
   white-space: nowrap;
+}
+
+.session-row__details small,
+.sign-in__form small {
+  display: block;
+  color: var(--fg-secondary);
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
 }
 
 .sessions__empty,
@@ -557,6 +616,16 @@
 .sign-in__form label {
   display: grid;
   gap: 0.26em;
+}
+
+.sign-in__password {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.26em;
+}
+
+.sign-in__password label {
+  grid-column: 1 / -1;
 }
 
 .sign-in__form input {

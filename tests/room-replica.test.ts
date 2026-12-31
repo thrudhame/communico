@@ -870,8 +870,10 @@ Deno.test('whole-room suffix promotes retained pending evidence exactly once aft
     const bootstrap = await exportReplicaRoom(room, f.input.self);
     await importReplicaRoom(destination, bootstrap, f.input);
     let replica = await openRoom(destination, room.id);
-    const bytes = await replica.tx(async (tx) => {
-      assertEquals((await tx.events.getStatus(childId))?.grounding, 'evidence');
+    const { bytes, receivedTs } = await replica.tx(async (tx) => {
+      const status = await tx.events.getStatus(childId);
+      assert(status);
+      assertEquals(status.grounding, 'evidence');
       assertEquals(await tx.segments.positionOf(childId), null);
       const head = await tx.changes.head();
       for (const promoteEvidence of [false, true]) {
@@ -888,7 +890,10 @@ Deno.test('whole-room suffix promotes retained pending evidence exactly once aft
         assertEquals(result.stored, true);
       }
       assertEquals(await tx.changes.head(), head);
-      return (await tx.events.get(childId))!.pdu;
+      return {
+        bytes: (await tx.events.get(childId))!.pdu,
+        receivedTs: status.received_ts,
+      };
     });
     await destination.close();
     destination = await openStore(config, { schemas: { room: roomSchema } });
@@ -902,14 +907,11 @@ Deno.test('whole-room suffix promotes retained pending evidence exactly once aft
     replica = await openRoom(destination, room.id);
     const read = () =>
       replica.tx(async (tx) => {
-        assertEquals(
-          (await tx.events.getStatus(childId))?.standing,
-          'accepted',
-        );
-        assertEquals(
-          (await tx.events.getStatus(childId))?.grounding,
-          'grounded',
-        );
+        const status = await tx.events.getStatus(childId);
+        assert(status);
+        assertEquals(status.standing, 'accepted');
+        assertEquals(status.grounding, 'grounded');
+        assertEquals(status.received_ts, receivedTs);
         assertEquals((await tx.events.get(childId))!.pdu, bytes);
         assert(await tx.state.eventStateAfter(childId));
         assert(await tx.segments.positionOf(childId));

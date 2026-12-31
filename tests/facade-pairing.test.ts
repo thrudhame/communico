@@ -432,9 +432,21 @@ Deno.test('v28 upgrade retains enrolled authority while adding prospective key r
     await f.fp.accept(bundle);
     const transcript = await f.fp.challenge(bundle.id, bundle.secret, homePin);
     const grant = await f.hp.grant(bundle.id, transcript);
-    await f.hp.confirm(
-      bundle.id,
-      await f.fp.complete(bundle.id, grant, homePin),
+    const receipt = await f.fp.complete(bundle.id, grant, homePin);
+    // Seed pre-roster Home confirmation with the edge's signed receipt.
+    assertEquals(
+      await (await f.home().server()).execute(
+        `UPDATE facade_pairings SET state='paired',receipt_json=?
+         WHERE id=? AND side='home' AND state='granting'
+           AND receipt_json IS NULL AND revision=? AND grant_json=?`,
+        [
+          canonicalJson(receipt),
+          bundle.id,
+          grant.body.revision,
+          canonicalJson(grant),
+        ],
+      ),
+      1,
     );
     const server = await f.home().server();
     await server.tx(async (conn) => {

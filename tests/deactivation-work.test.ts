@@ -158,7 +158,11 @@ Deno.test('deactivation work upgrade recovers outstanding cleanup from actual te
   try {
     const tenant = await openTenant(store, 'logical.test', { create: true });
     for (const localpart of ['active', 'deactivated', 'erased']) {
-      await registerUser(tenant, { localpart, password: 'pw' });
+      await registerUser(tenant, {
+        localpart,
+        password: 'pw',
+        accessToken: null,
+      });
     }
     await (await store.tenant('logical.test')).tx(async (conn) => {
       await conn.execute(

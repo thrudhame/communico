@@ -47,6 +47,7 @@ import { recoveryState } from '#engine/server/recovery.ts';
 import { syncStreamHeads } from '#engine/server/stream.ts';
 import type { DeviceIdentity } from '#engine/tenant/devices.ts';
 import type { RoomRead } from '#engine/room/index.ts';
+import { roomStickyHeads } from '#engine/room/sticky.ts';
 import type { TenantRead } from '#engine/tenant/index.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
 import type { StoredInvite } from '#engine/federation/invites.ts';
@@ -291,6 +292,32 @@ async function roomTimeline(
   return { entry, joiners, stickySeq: sticky.nextSeq };
 }
 
+type SyncRooms = {
+  room(room: string): Promise<RoomRead | null>;
+  mayHaveStickyAfter?(room: string, cursor: number): boolean;
+};
+
+function liveSyncRooms(store: SessionIngress['store']): SyncRooms {
+  return {
+    room: (id) => heldRoom(id, store),
+    mayHaveStickyAfter: (id, cursor) =>
+      roomStickyHeads.mayHaveAfter(store, id, cursor),
+  };
+}
+
+async function hasStickyBacklog(
+  rooms: SyncRooms,
+  id: string,
+  since: StreamToken,
+): Promise<boolean> {
+  const afterSeq = since.stickySeq?.[id] ?? 0;
+  // Local overlays have their own sticky tail and supply no live-store hint.
+  if (rooms.mayHaveStickyAfter?.(id, afterSeq) === false) return false;
+  const room = await rooms.room(id);
+  return room !== null &&
+    await hasStickyEventsForRoom(room, { now: Date.now(), afterSeq });
+}
+
 async function relevantChanged(
   app: SessionIngress,
   i: SyncInputs,
@@ -332,15 +359,10 @@ async function relevantChanged(
     await accountDataMax(app.tenant, localpartOf(i.userId)) > i.since.aSeq
   ) return true;
   const joined = await roomsFor(app.server, i.userId);
+  const rooms = liveSyncRooms(app.store);
   for (const membership of joined) {
     if (membership.membership !== 'join') continue;
-    const room = await heldRoom(membership.roomId, app.store);
-    if (
-      room !== null && await hasStickyEventsForRoom(room, {
-        now: Date.now(),
-        afterSeq: i.since.stickySeq?.[membership.roomId] ?? 0,
-      })
-    ) return true;
+    if (await hasStickyBacklog(rooms, membership.roomId, i.since)) return true;
   }
   if (
     joined.some((m) =>
@@ -508,7 +530,7 @@ async function assembleSync(
         server: app.server,
         tenant: app.tenant,
         feed: publicationRead(app.server),
-        room: (id) => heldRoom(id, app.store),
+        ...liveSyncRooms(app.store),
         capture: (fn) =>
           captureClassicSyncPresence(app.server, i.userId, fn, i.signal),
         typing: captureTyping,
@@ -534,11 +556,10 @@ async function assembleSync(
   );
 }
 
-export type SyncView = {
+export type SyncView = SyncRooms & {
   server: Pick<Database, 'query' | 'tx'>;
   tenant: TenantRead;
   feed: PublicationRead;
-  room(room: string): Promise<RoomRead | null>;
   capture<T>(
     select: (
       tx: Conn,
@@ -731,9 +752,12 @@ export async function assembleSyncView(
   }
   const allJoiners = new Set<string>();
   const roomCache = new Map<string, RoomRead | null>();
-  const roomFor = async (id: string) => {
-    if (!roomCache.has(id)) roomCache.set(id, await view.room(id));
-    return roomCache.get(id)!;
+  const rooms: SyncRooms = {
+    mayHaveStickyAfter: view.mayHaveStickyAfter,
+    async room(id) {
+      if (!roomCache.has(id)) roomCache.set(id, await view.room(id));
+      return roomCache.get(id)!;
+    },
   };
   for (const m of memberships) {
     if (oobRooms.has(m.roomId) || !roomIncluded(m.roomId)) continue;
@@ -752,25 +776,17 @@ export async function assembleSyncView(
           : m.seq > i.since.eSeq)
       ) continue;
     } else if (incremental) {
-      let relevant = snapshot.changed.has(m.roomId) ||
+      const relevant = snapshot.changed.has(m.roomId) ||
         view.local?.changed(m.roomId, i.since!.eSeq) === true ||
         (snapshot.receipts.get(m.roomId)?.length ?? 0) > 0 ||
         roomAccountData.has(m.roomId) ||
         snapshot.notifications.changed.has(m.roomId) ||
         (typingSnapshot.rooms.get(m.roomId)?.changed ?? 0) > i.since!.tSeq;
-      if (!relevant) {
-        const candidate = await roomFor(m.roomId);
-        relevant = candidate !== null && await hasStickyEventsForRoom(
-          candidate,
-          {
-            now: Date.now(),
-            afterSeq: i.since!.stickySeq?.[m.roomId] ?? 0,
-          },
-        );
+      if (!relevant && !await hasStickyBacklog(rooms, m.roomId, i.since!)) {
+        continue;
       }
-      if (!relevant) continue;
     }
-    const room = await roomFor(m.roomId);
+    const room = await rooms.room(m.roomId);
     if (room === null) continue;
     if (prejoin) {
       const at = await stateAtSeq(room, m.seq, undefined, undefined, view.feed);

@@ -263,6 +263,15 @@ async function rowMenuGeometry(table: string) {
 await browser.goto(`${origin}/`);
 await fill('.sign-in input[name=username]', 'alice');
 await fill('.sign-in input[name=password]', password);
+await expect(contains('.sign-in', configTestName));
+await expect(contains('.sign-in__form', `:${configTestName}`));
+const passwordField = query('.sign-in input[name=password]');
+await expect(`${passwordField}.type === 'password'`);
+await browser.capture(`${output}/admin-sign-in.png`);
+await click(button('Show', '.sign-in'));
+await expect(`${passwordField}.type === 'text'`);
+await click(button('Hide', '.sign-in'));
+await expect(`${passwordField}.type === 'password'`);
 await click(button('Sign in', '.sign-in'));
 await expect(contains('.live-beacon', 'Live'));
 const session = await evaluate<{ user: { userId: string } }>(
@@ -296,6 +305,61 @@ console.log(
   'PASS cookie sign-in, rejected foreign Origin, overview artwork, storage, connections and persisted warning dismissal',
 );
 
+async function checkAdminSessions() {
+  await using other = await openBrowser();
+  async function signInWithMatrixId() {
+    await other.fill('.sign-in input[name=username]', id('alice'));
+    await other.fill('.sign-in input[name=password]', password);
+    await other.click(button('Sign in', '.sign-in'));
+    await other.expect(contains('.overview-hero', 'Server online'));
+  }
+  await other.goto(origin);
+  await signInWithMatrixId();
+  await other.click(query('.operator-button'));
+  await other.expect(contains('.session-row:first-child', 'This browser'));
+  await other.click(button('Sign out', '.session-row:first-child'));
+  await other.expect(contains('h1', 'Admin sign-in'));
+  await other.expect(`fetch('/api/v1/status').then(r => r.status === 401)`);
+  await expect(`fetch('/api/v1/status').then(r => r.ok)`);
+  await signInWithMatrixId();
+  await click(query('.operator-button'));
+  await dialog('Admin sessions');
+  await expect(`document.querySelectorAll('.session-row').length === 2`);
+  await expect(contains('.session-row:first-child', 'This browser'));
+  await expect(`Array.from(document.querySelectorAll('.session-row')).every(
+    row => row.innerText.includes('Last used') && row.innerText.includes('Expires')
+  )`);
+  const labels = await evaluate<number[][]>(
+    `[...document.querySelectorAll('.session-row__details > span')].map(label =>
+      [label.clientWidth, label.clientHeight, label.scrollWidth])`,
+  );
+  assertEquals(labels.length, 2);
+  for (const [width, height, scrollWidth] of labels) {
+    assert(
+      width > 0 && height > 0 && scrollWidth <= width,
+      `Session label: ${width} x ${height}, scroll width ${scrollWidth}`,
+    );
+  }
+  await browser.capture(`${output}/admin-sessions.png`);
+  await click(query('.session-row:last-child button'));
+  await click(button('Cancel', '.confirm-dialog__actions'));
+  await expect(`!${query('.confirm-dialog__actions')}`);
+  await other.expect(`fetch('/api/v1/status').then(r => r.ok)`);
+  await click(query('.session-row:last-child button'));
+  await click(query('.confirm-dialog__actions button:last-child'));
+  await expect(`document.querySelectorAll('.session-row').length === 1`);
+  await other.expect(`fetch('/api/v1/status').then(r => r.status === 401)`);
+  await other.expect(contains('h1', 'Admin sign-in'));
+  assertEquals(other.renders, []);
+  await expect(`fetch('/api/v1/status').then(r => r.ok)`);
+  await click(query('button[aria-label="Close Admin sessions"]'));
+  await expect(`!${query('dialog[open]')}`);
+  console.log(
+    'PASS full Matrix ID sign-in, current sign-out and other-session revocation',
+  );
+}
+
+await checkAdminSessions();
 await nav('settings', 'Settings');
 await chooseOption('Section', 'media');
 const cache = `${settingsRow('media.cache.maxbytes')} input`;

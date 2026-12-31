@@ -620,6 +620,16 @@
   inline-size: min(62rem, 96vw);
 }
 
+.sheet.backup-destination-sheet {
+  max-inline-size: 94vw;
+  font-size: clamp(1rem, var(--ui-text), 1.25rem);
+  overflow: auto;
+}
+
+.backup-destination-sheet .confirm-dialog__actions {
+  padding: 0.85em 0 0;
+}
+
 .backup-sheet__body {
   display: grid;
   gap: 1em;
@@ -639,6 +649,25 @@
 
 .backup-form-grid__wide {
   grid-column: 1 / -1;
+}
+
+.backup-destination-sheet .backup-schedule {
+  display: grid;
+  gap: 0.35em;
+  min-inline-size: 0;
+  padding: 0.7em 0.9em;
+  border-radius: 0.6em;
+  background: var(--bg-rail);
+}
+
+.backup-customize summary {
+  cursor: pointer;
+  color: var(--fg-selected);
+  font-weight: 650;
+}
+
+.backup-customize > * + * {
+  margin-block-start: 1em;
 }
 
 .backup-fieldset {

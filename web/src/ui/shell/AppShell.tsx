@@ -1,7 +1,8 @@
 import { For, Match, Show, Switch } from 'solid-js';
-import type {
-  ConsoleState,
-  createAdminConsole,
+import {
+  type ConsoleState,
+  type createAdminConsole,
+  hasBackups,
 } from '../../client/admin-console.ts';
 import type { AuthState } from '../../client/auth.ts';
 import type { AdminPage } from '../../client/navigation.ts';
@@ -55,7 +56,7 @@ function NavLink(props: { page: AdminPage; active: AdminPage }) {
   );
 }
 
-function Rail(props: { active: AdminPage }) {
+function Rail(props: { active: AdminPage; backups: boolean }) {
   return (
     <nav class='rail' aria-label='Admin navigation'>
       <Brand />
@@ -69,7 +70,9 @@ function Rail(props: { active: AdminPage }) {
         </For>
       </ul>
       <ul>
-        <For each={server}>
+        <For
+          each={server.filter((page) => page !== 'backups' || props.backups)}
+        >
           {(page) => (
             <li>
               <NavLink page={page} active={props.active} />
@@ -112,7 +115,10 @@ export function AppShell(props: {
 
   return (
     <div class='admin-shell'>
-      <Rail active={props.state.route.page} />
+      <Rail
+        active={props.state.route.page}
+        backups={hasBackups(props.identity)}
+      />
       <header class='topbar'>
         <div class='topbar__server'>
           <Icon name='server' />
@@ -151,6 +157,9 @@ export function AppShell(props: {
           <Match when={props.state.route.page === 'overview'}>
             <OverviewScreen
               state={props.state.overview}
+              backups={hasBackups(props.identity)
+                ? props.state.backups
+                : undefined}
               serverName={serverName()}
               onDismissWarning={props.actions.dismissWarning}
             />
@@ -199,10 +208,17 @@ export function AppShell(props: {
             />
           </Match>
           <Match when={props.state.route.page === 'backups'}>
-            <BackupsScreen
-              state={props.state.backups}
-              actions={props.actions.backups}
-            />
+            <Show
+              when={hasBackups(props.identity)}
+              fallback={
+                <p class='screen'>Backups are unavailable on this server.</p>
+              }
+            >
+              <BackupsScreen
+                state={props.state.backups}
+                actions={props.actions.backups}
+              />
+            </Show>
           </Match>
           <Match when={props.state.route.page === 'facade'}>
             <FacadeScreen

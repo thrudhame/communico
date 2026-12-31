@@ -10,6 +10,7 @@ import auditedOperations from './fixtures/versions-endpoints.json' with {
 const all = Array.from({ length: 16 }, (_, i) => `v1.${i + 1}`);
 const f2 = capabilities('facade', 'f2');
 const backup = '/_matrix/client/v3/room_keys/version';
+const loginToken = '/_matrix/client/v1/login/get_token';
 const sync = '/_matrix/client/unstable/org.matrix.simplified_msc3575/sync';
 
 Deno.test('08-versions: advertise a cumulative prefix of mounted and admitted routes', async () => {
@@ -26,6 +27,14 @@ Deno.test('08-versions: advertise a cumulative prefix of mounted and admitted ro
     !seen.has(`${row.method} ${row.path.replace(/\{[^}]+\}/g, 'x')}`)
   );
   assertEquals(missingAudit, [], 'every audited client route must be checked');
+  const request = new Request('https://matrix.invalid' + loginToken, {
+    method: 'POST',
+  });
+  const absent = capabilities('facade', 'f1').gate(request, () => true)!;
+  assertEquals(absent.status, 404);
+  assertEquals((await absent.json()).errcode, 'M_UNRECOGNIZED');
+  assertEquals(capabilities('home').gate(request, () => true), null);
+  assertEquals(router.lookup(request.method, loginToken).kind, 'match');
   assertEquals(await facadeVersions(capabilities('facade', 'f1'), mounted), {
     versions: [],
     unstable_features: {},
@@ -38,6 +47,7 @@ Deno.test('08-versions: advertise a cumulative prefix of mounted and admitted ro
       ['GET', '/_matrix/client/v1/rooms/x/relations/x', 2],
       ['GET', '/_matrix/client/v1/rooms/x/threads', 3],
       ['GET', '/_matrix/client/v1/rooms/x/timestamp_to_event', 5],
+      ['POST', loginToken, 6],
       ['PUT', '/_matrix/media/v3/upload/x/x', 6],
       ['GET', '/.well-known/matrix/support', 9],
       ['GET', '/_matrix/federation/v1/media/thumbnail/x', 10],
@@ -79,12 +89,14 @@ Deno.test('08-versions: only the agreed H response for a home-owned operation co
     errcode: 'M_UNAVAILABLE',
     error: 'operation requires home ingress',
   };
-  const request = new Request('https://matrix.invalid' + backup, {
-    method: 'POST',
-  });
-  const refusal = f2.gate(request, () => true)!;
-  assertEquals(refusal.status, 503);
-  assertEquals(await refusal.json(), exact);
+  for (const path of [backup, loginToken]) {
+    const request = new Request('https://matrix.invalid' + path, {
+      method: 'POST',
+    });
+    const refusal = f2.gate(request, () => true)!;
+    assertEquals(refusal.status, 503);
+    assertEquals(await refusal.json(), exact);
+  }
   for (
     const [path, status, body] of [
       [backup, 403, exact],

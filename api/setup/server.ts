@@ -157,6 +157,7 @@ export async function runSetupMode(
           route === `POST ${SETUP}home` ||
           route === `POST ${SETUP}facade/prepare` ||
           route === `POST ${SETUP}facade/complete` ||
+          route === `POST ${SETUP}restore/b2/buckets` ||
           route === `POST ${SETUP}restore/inspect` ||
           route === `POST ${SETUP}restore/apply`
         ) {

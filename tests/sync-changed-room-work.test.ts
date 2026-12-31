@@ -31,8 +31,8 @@ for (const size of [2, 8]) {
       await call('/createRoom', { name: `Quiet ${n}` });
     }
     const changed = (await call('/createRoom', { name: 'Changed' })).room_id;
-    const sync = (since?: string) => {
-      const query = new URLSearchParams({ timeout: '0' });
+    const sync = (since?: string, timeout = '0') => {
+      const query = new URLSearchParams({ timeout });
       if (since !== undefined) query.set('since', since);
       return call(`/sync?${query}`);
     };
@@ -63,6 +63,9 @@ for (const size of [2, 8]) {
       );
       assertEquals(replay.rooms.join, {});
       assertEquals(updateOpens, [changed]);
+      assertEquals(opens, []);
+      const waited = await sync(replay.next_batch, '1');
+      assertEquals(waited.rooms.join, {});
       assertEquals(opens, []);
     } finally {
       store.room = original;

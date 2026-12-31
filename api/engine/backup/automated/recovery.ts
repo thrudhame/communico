@@ -394,7 +394,12 @@ function summarizeManifest(
       const scopeId = identifierFromScope(ref.scope, 'room');
       if (scopeId !== null) rooms.add(scopeId);
     }
-    if (/^accounts?$/i.test(root) && id !== undefined) {
+    if (
+      root === 'store' && id === 'tenants' && segments.length === 4 &&
+      segments[3] === 'data.db'
+    ) {
+      accounts.add(identifierFromScope(ref.scope, 'tenant') ?? segments[2]);
+    } else if (/^accounts?$/i.test(root) && id !== undefined) {
       accounts.add(id);
     } else {
       const scopeId = identifierFromScope(ref.scope, 'account');
@@ -409,7 +414,9 @@ function summarizeManifest(
     if (/^(config|configuration|deployment)$/i.test(root)) {
       if (id !== undefined) configCategories.add(id);
     }
-    if (root === 'store-lml2') configCategories.add('store');
+    if (root === 'store' || root === 'store-lml2') {
+      configCategories.add('store');
+    }
     if (isCanonicalManagedHttpsItem(ref.path, ref.scope)) {
       if (isCanonicalManagedHttpsPrivateKeyItem(ref.path, ref.scope)) {
         includesManagedHttpsKeys = true;

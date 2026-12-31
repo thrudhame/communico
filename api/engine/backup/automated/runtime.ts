@@ -39,6 +39,7 @@ import {
   previewRetentionExpiry,
   type RetentionPlan,
 } from '#engine/backup/automated/retention-policy.ts';
+import { s3WriterFailure } from '#engine/backup/automated/s3-adapter.ts';
 import {
   type BackoffPolicy,
   coalesceMissedSlots,
@@ -134,14 +135,34 @@ export type AddDestinationInput = {
   schedule: DestinationSchedule;
   retention: RetentionPolicy;
   enabled?: boolean;
+  verifyWriter?: true;
 };
 
-export type UpdateDestinationInput = Partial<
-  Pick<
-    DestinationRecord,
-    'name' | 'enabled' | 'target' | 'schedule' | 'retention'
+export type UpdateDestinationInput =
+  & Partial<
+    Pick<
+      DestinationRecord,
+      'name' | 'enabled' | 'target' | 'schedule' | 'retention'
+    >
   >
->;
+  & { verifyWriter?: true };
+
+export class WriterVerificationError extends Error {}
+
+function destinationConfiguration(destination: DestinationRecord): string {
+  const { id, createdAt, name, target, enabled, paused, schedule, retention } =
+    destination;
+  return JSON.stringify({
+    id,
+    createdAt,
+    name,
+    target,
+    enabled,
+    paused,
+    schedule,
+    retention,
+  });
+}
 
 export const BACKUP_RUNTIME_SHUTTING_DOWN = 'Backup runtime is shutting down';
 export const BACKUP_RUN_REQUEST_CANCELLED = 'Backup run request was cancelled';
@@ -539,6 +560,48 @@ export class AutomatedBackupRuntime {
     }
   }
 
+  // A probe must not hold the state queue, publish an untested destination,
+  // or interrupt work on the previous target. Recheck its inputs on commit.
+  private async verifyWriter(
+    snapshot: AutomatedBackupState,
+    candidate: DestinationRecord,
+    previous?: DestinationRecord,
+  ): Promise<(state: AutomatedBackupState) => void> {
+    const anchor = this.requireActiveAnchor(snapshot);
+    const configuration = previous && destinationConfiguration(previous);
+    const failed =
+      'Backup writer check failed. Check the storage location and list, read, write and delete permissions.';
+    let report: CapabilityReport;
+    try {
+      await this.canonicalizeDestination(candidate);
+      report = await this.adapter(candidate).testWriter();
+    } catch {
+      throw new WriterVerificationError(failed);
+    }
+    if (!report.ok) {
+      throw new WriterVerificationError(
+        candidate.target.kind === 's3'
+          ? s3WriterFailure(report.checks)
+          : failed,
+      );
+    }
+    return (state) => {
+      const current = this.requireActiveAnchor(state);
+      if (
+        anchor.epoch !== current.epoch ||
+        anchor.writerKeyId !== current.writerKeyId ||
+        anchor.recipientFingerprint !== current.recipientFingerprint ||
+        (previous && configuration !== destinationConfiguration(
+              this.requireDestination(state, candidate.id),
+            ))
+      ) {
+        throw new WriterVerificationError(
+          'Recovery kit or destination changed during verification. Refresh and try again.',
+        );
+      }
+    };
+  }
+
   private async maxVerifiedRetainedSequence(
     state: AutomatedBackupState,
     destinationId: string,
@@ -595,7 +658,14 @@ export class AutomatedBackupRuntime {
       runtime: emptyDestinationRuntime(this.now()),
     };
     record.runtime.space.budgetBytes = record.retention.budgetBytes ?? null;
-    await this.canonicalizeDestination(record);
+    const initial = this.store.state;
+    if (initial.destinations.some((destination) => destination.id === id)) {
+      throw new Error('backup destination already exists');
+    }
+    const recheck = input.verifyWriter
+      ? await this.verifyWriter(initial, record)
+      : undefined;
+    if (!recheck) await this.canonicalizeDestination(record);
     const adapter = this.adapter(record);
     // Run remote/storage reattachment verification outside BackupStateStore.update()
     // so a slow or stalled destination never blocks state updates for sibling destinations.
@@ -629,6 +699,7 @@ export class AutomatedBackupRuntime {
         adapter,
       );
       const committed = await this.store.update((state) => {
+        recheck?.(state);
         if (state.destinations.some((destination) => destination.id === id)) {
           throw new Error('backup destination already exists');
         }
@@ -659,6 +730,19 @@ export class AutomatedBackupRuntime {
     input: UpdateDestinationInput,
   ): Promise<DestinationRecord> {
     const targetChanged = input.target !== undefined;
+    let replacement: DestinationRecord | undefined;
+    let recheck: ((state: AutomatedBackupState) => void) | undefined;
+    if (input.verifyWriter) {
+      const snapshot = this.store.state;
+      const previous = this.requireDestination(snapshot, destinationId);
+      const candidate = structuredClone(previous);
+      if (input.target !== undefined) {
+        candidate.target = structuredClone(input.target);
+        replacement = candidate;
+      }
+      recheck = await this.verifyWriter(snapshot, candidate, previous);
+      recheck(this.store.state);
+    }
     const targetUpdate = targetChanged
       ? Promise.withResolvers<void>()
       : undefined;
@@ -675,18 +759,18 @@ export class AutomatedBackupRuntime {
       );
     }
     try {
-      let replacement: DestinationRecord | undefined;
-      if (input.target !== undefined) {
+      if (!replacement && input.target !== undefined) {
         replacement = structuredClone(
           this.requireDestination(this.store.state, destinationId),
         );
         replacement.target = structuredClone(input.target);
         await this.canonicalizeDestination(replacement);
+      }
+      if (replacement) {
         await this.cancelAndWait(destinationId, false);
-        await this.store.deleteIndex(destinationId);
-        this.onDestinationRemoved?.(destinationId);
       }
       const updated = await this.store.update((state) => {
+        recheck?.(state);
         const destination = this.requireDestination(state, destinationId);
         if (input.name !== undefined) destination.name = input.name;
         if (input.enabled !== undefined) destination.enabled = input.enabled;
@@ -708,7 +792,8 @@ export class AutomatedBackupRuntime {
           );
         }
         return structuredClone(destination);
-      });
+      }, { invalidateIndexFor: replacement?.id });
+      if (replacement) this.onDestinationRemoved?.(destinationId);
       return updated;
     } finally {
       if (targetChanged) {
@@ -1224,20 +1309,7 @@ export class AutomatedBackupRuntime {
         pointId,
         anchor.writerPublicKeyB64,
       );
-      const checkedAt = this.iso();
-      await this.store.update((state) => {
-        const current = this.requireDestination(state, destinationId);
-        current.runtime.lastScrubAt = checkedAt;
-        current.runtime.lastScrubOk = scrub.ok;
-        const catalogPoint = state.catalog.find((candidate) =>
-          candidate.pointId === pointId
-        );
-        if (catalogPoint && scrub.ok) catalogPoint.storageCheckedAt = checkedAt;
-        if (scrub.ok) {
-          current.runtime.lastProtectedCutAt = capture.cutAt;
-          current.runtime.lastProtectedPointId = pointId;
-        }
-      });
+      await this.recordScrub(destination, point, scrub, 'publication');
       if (!scrub.ok) {
         this.emitDamageIncident(destinationId, pointId, scrub.failures.length);
         throw new Error('published backup point failed storage verification');
@@ -1529,6 +1601,38 @@ export class AutomatedBackupRuntime {
     await this.flushNotifications();
   }
 
+  private async recordScrub(
+    destination: DestinationRecord,
+    point: CatalogPoint,
+    result: ScrubResult,
+    source: 'publication' | 'recheck',
+  ): Promise<boolean> {
+    const checkedAt = this.iso();
+    return await this.store.update((state) => {
+      const current = state.destinations.find((d) => d.id === destination.id);
+      const catalogPoint = state.catalog.find((candidate) =>
+        candidate.destinationId === destination.id &&
+        candidate.pointId === point.pointId
+      );
+      // An explicit scrub can outlive the repository it read. Replacement
+      // clears that target's catalog; never apply its result to the new one.
+      if (
+        !current || !catalogPoint ||
+        JSON.stringify(current.target) !== JSON.stringify(destination.target)
+      ) {
+        return false;
+      }
+      current.runtime.lastScrubAt = checkedAt;
+      current.runtime.lastScrubOk = result.ok;
+      catalogPoint.storageCheckedAt = result.ok ? checkedAt : null;
+      if (source === 'publication' && result.ok) {
+        current.runtime.lastProtectedCutAt = point.cutAt;
+        current.runtime.lastProtectedPointId = point.pointId;
+      }
+      return true;
+    });
+  }
+
   async scrubDestination(
     destinationId: string,
     pointId?: string,
@@ -1543,16 +1647,9 @@ export class AutomatedBackupRuntime {
       point.pointId,
       writerPublicKeyB64,
     );
-    const checkedAt = this.iso();
-    await this.store.update((current) => {
-      const runtime = this.requireDestination(current, destinationId).runtime;
-      runtime.lastScrubAt = checkedAt;
-      runtime.lastScrubOk = result.ok;
-      const catalogPoint = current.catalog.find((candidate) =>
-        candidate.pointId === point.pointId
-      );
-      if (catalogPoint && result.ok) catalogPoint.storageCheckedAt = checkedAt;
-    });
+    if (!await this.recordScrub(destination, point, result, 'recheck')) {
+      return result;
+    }
     if (result.ok) {
       this.resolveIncident(
         destinationId,

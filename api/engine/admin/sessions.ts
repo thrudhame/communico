@@ -112,6 +112,33 @@ export async function createAdminSession(
   return { session, token };
 }
 
+// Serialize activity writes across handles, but never queue revocations.
+const sessionTouches = new Map<string, Promise<void>>();
+
+async function touchAdminSession(
+  db: Database,
+  sessionId: string,
+  nowMs: number,
+): Promise<Row[]> {
+  const key = JSON.stringify([db.path, sessionId]);
+  const previous = sessionTouches.get(key);
+  const turn = Promise.withResolvers<void>();
+  sessionTouches.set(key, turn.promise);
+  try {
+    if (previous) await previous;
+    return await db.tx((conn) =>
+      conn.query(
+        `UPDATE admin_sessions
+         SET last_used_at_ms=MAX(last_used_at_ms,?) WHERE id=? RETURNING last_used_at_ms`,
+        [nowMs, sessionId],
+      )
+    );
+  } finally {
+    turn.resolve();
+    if (sessionTouches.get(key) === turn.promise) sessionTouches.delete(key);
+  }
+}
+
 export async function authenticateAdminSession(
   db: Database,
   tenant: Tenant,
@@ -148,13 +175,7 @@ export async function authenticateAdminSession(
   }
   if (touch) {
     // A concurrent logout must not recreate the row or authorize this request.
-    const [updated] = await db.tx((conn) =>
-      conn.query(
-        `UPDATE admin_sessions
-         SET last_used_at_ms=MAX(last_used_at_ms,?) WHERE id=? RETURNING last_used_at_ms`,
-        [nowMs, session.id],
-      )
-    );
+    const [updated] = await touchAdminSession(db, session.id, nowMs);
     if (!updated) return null;
     session.lastUsedAtMs = Number(updated.last_used_at_ms);
   }

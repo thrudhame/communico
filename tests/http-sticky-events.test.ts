@@ -437,6 +437,28 @@ suite.test('Sync v3 re-delivers active sticky events after leave and rejoin', as
   assertEquals(stickyIds(joinedRoom(rejoined, f.roomId)), [stickyId]);
 });
 
+suite.test('Sync v3 catches up sticky events after a room filter skipped the feed', async () => {
+  const f = await fixture('sticky-sync-filter');
+  const token = f.alice.access_token!;
+  const first = await syncV3(token, 0);
+  const id = await sendSticky(f.roomId, f.alice, 'filtered-sticky', {
+    msgtype: 'm.text',
+    body: 'catch up',
+  });
+  const query = new URLSearchParams({
+    timeout: '0',
+    since: String(first.next_batch),
+    filter: JSON.stringify({ room: { not_rooms: [f.roomId] } }),
+  });
+  const filtered = expectStatus(
+    await call('/_matrix/client/v3/sync?' + query, token),
+    200,
+  );
+  assertEquals(joinedRoom(filtered, f.roomId), undefined);
+  const next = await syncV3(token, 0, String(filtered.next_batch));
+  assertEquals(stickyIds(joinedRoom(next, f.roomId)), [id]);
+});
+
 suite.test('Sync v3 sticky overflow resumes at the first undelivered event', async () => {
   const f = await fixture('sticky-sync-overflow');
   const ids: string[] = [];

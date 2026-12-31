@@ -8,6 +8,7 @@ import { FacadeKeys } from '#engine/facade/control.ts';
 import { DirectoryReplicas } from '#engine/facade/directory.ts';
 import { AccountSnapshots } from '#engine/facade/accounts.ts';
 import { HomeEgress } from '#engine/facade/home-egress.ts';
+import { HomeLinkHealth } from '#engine/facade/roaming-runtime.ts';
 import { RoomReplicas } from '#engine/facade/replication.ts';
 import {
   ReplicaCutPending,
@@ -265,6 +266,24 @@ FacadeKeys.prototype.cosign = async function (...args) {
   const signature = await cosign.apply(this, args);
   await beforeFacadePublication('key-roster');
   return signature;
+};
+const setHealthy = HomeLinkHealth.prototype.setHealthy;
+HomeLinkHealth.prototype.setHealthy = function (pairing, healthy) {
+  const before = this.canDeliver(pairing);
+  setHealthy.call(this, pairing, healthy);
+  const ready = this.canDeliver(pairing);
+  if (ready !== before) emit({ kind: 'home-link', pairing, ready });
+};
+const append = Journal.prototype.append;
+Journal.prototype.append = async function (peer, input) {
+  const record = await append.call(this, peer, input);
+  if (
+    record.source === 'home' && record.type === 'egress' &&
+    object(record.payload).kind === 'propose'
+  ) {
+    emit({ kind: 'egress-proposal', peer, record });
+  }
+  return record;
 };
 const dispatch = HomeEgress.prototype.dispatch;
 HomeEgress.prototype.dispatch = async function (...args) {

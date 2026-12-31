@@ -140,8 +140,22 @@ publishes it.
 | 23 | `PUT /api/v1/backups/notifications`                           | `{ channels?, heartbeat?, staleAfterMs? }`; `heartbeat` may be `null` | `200 { result: null }`                                                                                                      |
 | 24 | `POST /api/v1/backups/notifications/test`                     | `{ destinationId }`                                                   | `200 { deliveries }`                                                                                                        |
 
-Kit challenge/rotation and practice restore drills additionally require HTTPS
-or loopback HTTP. Other backup requests reject private recovery identities.
+Kit challenge/rotation, B2 discovery and practice restore drills additionally
+require HTTPS or loopback HTTP. Other backup requests reject private recovery
+identities.
+
+`POST /api/v1/backups/b2/buckets` accepts `{ applicationKeyId, applicationKey }`
+and returns `200 { endpoint, region, buckets, namePrefix }`. `buckets` contains
+authorized bucket names. Discovery checks the key's file permissions for
+backup, without writing to the bucket. Use the selected bucket and endpoint
+in an S3 target. Discovery does not save credentials or return a B2 token.
+
+Destination creation and updates also accept `verifyWriter: true` alongside
+the fields above. This requires an active kit and probes the proposed writer
+before saving. For S3, a second conditional write must be rejected and the
+original bytes must remain intact. A failed probe returns
+`400 writer_verification_failed` without saving the change.
+
 `includeManagedHttpsKeys` defaults to false and is read when each backup run
 starts, so changes apply only to runs that start after the change (not runs
 already in progress).
@@ -175,7 +189,7 @@ secrets directly in notification URL paths or query strings).
 
 ## Initial Setup recovery
 
-`POST /api/v1/setup/restore/inspect` and
+`POST /api/v1/setup/restore/b2/buckets`, `POST /api/v1/setup/restore/inspect` and
 `POST /api/v1/setup/restore/apply` exist only on the temporary Initial Setup
 listener. They do not use an admin session. Every request must have an `Origin`
 exactly matching the setup URL, use HTTPS or loopback HTTP, and supply the
@@ -183,7 +197,8 @@ console bootstrap code in `X-Communico-Recovery-Code`. Plain LAN HTTP returns
 `403 trusted_transport_required`; a missing or invalid code returns
 `401 recovery_code_invalid`. Setup accepts one operation at a time and returns
 `409 setup_busy` when an operation is already running or setup has finished.
-Restore bodies are limited to 64 KiB.
+Restore bodies are limited to 64 KiB. The B2 route has the same request and
+response as Admin discovery but requires only read and list access.
 
 | # | Method and path                      | Request                                                                                                                                                                                                                                        | Success                                                                              |
 | - | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |

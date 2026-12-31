@@ -23,6 +23,13 @@ import {
 import { LocalBackupAdapter } from '#engine/backup/automated/repository.ts';
 import { publishEncryptedPoint } from '#engine/backup/automated/verify.ts';
 import { loadConfig } from '#engine/config.ts';
+import {
+  b2Authorization,
+  b2Endpoint,
+  b2Keys,
+  b2Token,
+  readPermissions,
+} from './b2-fixtures.ts';
 import { createAdminApi } from '#root/web/src/client/api.ts';
 import {
   createSetupFlow,
@@ -198,6 +205,49 @@ Deno.test('setup restore refuses untrusted peers and missing or wrong console co
     );
     assertEquals(https.status, 400);
     assertEquals((await https.json()).code, 'invalid_recovery_kit');
+  });
+});
+
+Deno.test('setup B2 discovery requires trusted transport and console code but only read permissions', async () => {
+  await withTempRoot(async (root) => {
+    let calls = 0;
+    const ctx = context(root, {
+      b2Fetch: () => {
+        calls++;
+        if (calls > 1) {
+          return Promise.resolve(
+            new Response(`${b2Token} ${b2Keys.applicationKey}`, {
+              status: 403,
+            }),
+          );
+        }
+        return Promise.resolve(Response.json(b2Authorization(readPermissions)));
+      },
+    });
+    const url = 'http://127.0.0.1:8000/api/v1/setup/restore/b2/buckets';
+    const discover = (code?: string, address = '127.0.0.1') =>
+      handleSetupRestoreRequest(request(b2Keys, code, url), peer(address), ctx);
+    assertEquals((await discover()).status, 401);
+    assertEquals((await discover('wrong-code')).status, 401);
+    assertEquals((await discover(bootstrapCode, '192.0.2.20')).status, 403);
+    assertEquals(calls, 0);
+    const result = await discover(bootstrapCode);
+    assertEquals(result.status, 200);
+    assertEquals(await result.json(), {
+      endpoint: b2Endpoint,
+      region: 'us-west-001',
+      buckets: ['home-backups'],
+      namePrefix: 'home/',
+    });
+    const failure = await discover(bootstrapCode);
+    assertEquals(failure.status, 400);
+    const error = await failure.text();
+    assertStringIncludes(error, 'b2_discovery_failed');
+    for (const secret of [b2Token, b2Keys.applicationKey, bootstrapCode]) {
+      assertFalse(error.includes(secret));
+    }
+    assertEquals(calls, 2);
+    assertEquals(await Array.fromAsync(Deno.readDir(root)), []);
   });
 });
 

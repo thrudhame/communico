@@ -79,6 +79,57 @@ export type ActiveStickyEvent = {
   expiresAt: number;
 };
 
+export type StickyObserver = (seq: number, source: 'list' | 'insert') => void;
+type StickyScope = { heads: Map<string, number> };
+
+// A committed head can rule out backlog, never certify visibility or TTL.
+// Expiry and redaction leave the durable sequence high-water mark intact.
+class StickyHeads {
+  private readonly owners = new WeakMap<object, StickyScope>();
+
+  mayHaveAfter(owner: object, room: string, cursor: number): boolean {
+    const head = this.owners.get(owner)?.heads.get(room);
+    return head === undefined || head > cursor;
+  }
+
+  forgetOwner(owner: object): void {
+    const scope = this.owners.get(owner);
+    if (scope) scope.heads = new Map();
+  }
+
+  transaction(owner: object, room: string) {
+    // Capture before BEGIN. Retirement detaches this map even from retries
+    // that have not yet started, and no attempt retains a database handle.
+    const existing = this.owners.get(owner);
+    const scope = existing ?? { heads: new Map<string, number>() };
+    if (existing === undefined) this.owners.set(owner, scope);
+    const heads = scope.heads;
+    return function attempt() {
+      let head: number | undefined;
+      let inserted = false;
+      return {
+        observe(seq: number, source: 'list' | 'insert') {
+          if (source === 'insert') inserted = true;
+          head = Math.max(head ?? 0, seq);
+        },
+        commit() {
+          if (head === undefined) return;
+          if (scope.heads !== heads) {
+            // Retirement drains only the dropped file. A concurrent insert
+            // elsewhere can postdate readers in the new generation. Fence
+            // those readers too, without publishing any old-generation head.
+            if (inserted) scope.heads = new Map();
+            return;
+          }
+          heads.set(room, Math.max(heads.get(room) ?? 0, head));
+        },
+      };
+    };
+  }
+}
+
+export const roomStickyHeads = new StickyHeads();
+
 export async function stickyHead(conn: Conn): Promise<number> {
   const [cursor] = await conn.query(
     'SELECT last_seq FROM sticky_cursor WHERE id=1',
@@ -92,12 +143,16 @@ export async function stickyHead(conn: Conn): Promise<number> {
   );
 }
 
-async function nextStickySeq(conn: Conn): Promise<number> {
+async function nextStickySeq(
+  conn: Conn,
+  observe?: StickyObserver,
+): Promise<number> {
   const next = await stickyHead(conn) + 1;
   await conn.execute(
     'INSERT INTO sticky_cursor(id, last_seq) VALUES(1, ?) ON CONFLICT(id) DO UPDATE SET last_seq=excluded.last_seq',
     [next],
   );
+  observe?.(next, 'insert');
   return next;
 }
 
@@ -107,12 +162,13 @@ export async function recordStickyEvent(
   eventId: string,
   receivedTs: number,
   now: number,
+  observe?: StickyObserver,
 ): Promise<void> {
   await conn.execute('DELETE FROM sticky_events WHERE expires_at <= ?', [now]);
   const expiresAt = stickyExpiresAt(pdu, receivedTs);
   if (expiresAt === null || expiresAt <= now) return;
   const stickyKey = stickyKeyOf(pdu);
-  const seq = await nextStickySeq(conn);
+  const seq = await nextStickySeq(conn, observe);
   await conn.execute(
     'INSERT INTO sticky_events(seq,event_id,sender,type,sticky_key,expires_at) VALUES(?,?,?,?,?,?)',
     [seq, eventId, pdu.sender, pdu.type, stickyKey, expiresAt],
@@ -129,7 +185,10 @@ export async function deleteStickyEvent(
 export async function listActiveStickyEvents(
   conn: Conn,
   input: { now: number; afterSeq?: number; limit?: number },
+  observe?: StickyObserver,
 ): Promise<ActiveStickyEvent[]> {
+  // A filtered, expired or limited page need not include the durable head.
+  if (observe) observe(await stickyHead(conn), 'list');
   const limit = Math.max(
     0,
     Math.min(

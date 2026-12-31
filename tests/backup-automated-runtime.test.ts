@@ -8,6 +8,7 @@ import {
   assertThrows,
 } from '@std/assert';
 import { join } from '@std/path';
+import { controlledDeadline } from '#tests/support/timers.ts';
 import {
   answerKitChallenge,
   generateRecoveryKit,
@@ -641,6 +642,307 @@ Deno.test('backup runtime: fair queues isolate stalls and failures without dropp
   });
 });
 
+Deno.test('backup runtime: mounted share warnings follow the operator setting in status', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime } = await makeHarness(root);
+    for (const kind of ['smb', 'nfs'] as const) {
+      const target = { ...localTarget(join(root, kind)), kind };
+      await runtime.addDestination({
+        id: kind,
+        name: kind,
+        target: { ...target, sameMachineWarning: true },
+        schedule,
+        retention: retention(),
+      });
+      const warning = () =>
+        runtime.getStatus().destinations.find((d) => d.id === kind)!.warning;
+      assertEquals(warning(), 'Only on this machine');
+      await runtime.updateDestination(kind, { target });
+      assertEquals(warning(), null);
+    }
+  });
+});
+
+function s3ProbeInput() {
+  return {
+    id: 'probe',
+    name: 'Probe',
+    schedule,
+    retention: retention(),
+    verifyWriter: true as const,
+    target: {
+      kind: 's3' as const,
+      config: {
+        endpoint: 'https://s3.example.test',
+        bucket: 'probe',
+        region: 'us-east-1',
+        accessKeyId: 'test-id',
+        secretAccessKey: 'private-key',
+      },
+    },
+  };
+}
+
+Deno.test('backup runtime: S3 writer timeout never saves a late successful PUT', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store } = await makeHarness(root);
+    const original = globalThis.fetch;
+    const deadline = controlledDeadline(15000);
+    const methods: string[] = [];
+    try {
+      globalThis.fetch = (_input, init) => {
+        methods.push(init!.method!);
+        deadline.fire();
+        return Promise.resolve(new Response('private provider data'));
+      };
+      const error = await assertRejects(
+        () => runtime.addDestination(s3ProbeInput()),
+        Error,
+        'timed out',
+      );
+      assertFalse(error.message.includes('private'));
+      assertEquals(methods, ['PUT']);
+      assertEquals(store.state.destinations, []);
+    } finally {
+      deadline.restore();
+      globalThis.fetch = original;
+    }
+  });
+});
+
+Deno.test('backup runtime: S3 writer rejects unsupported conditional PUT without retry or activation', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store } = await makeHarness(root);
+    const original = globalThis.fetch;
+    try {
+      for (const unsupportedAt of [1, 2]) {
+        const methods: string[] = [];
+        const conditions: (string | null)[] = [];
+        globalThis.fetch = (_input, init) => {
+          methods.push(init!.method!);
+          if (init?.method === 'PUT') {
+            conditions.push(new Headers(init.headers).get('if-none-match'));
+          }
+          const status = methods.length === unsupportedAt ? 501 : 200;
+          return Promise.resolve(
+            new Response('private provider data', { status }),
+          );
+        };
+        const error = await assertRejects(
+          () => runtime.addDestination(s3ProbeInput()),
+          Error,
+          'conditional PUT',
+        );
+        assertFalse(error.message.includes('private'));
+        assertEquals(conditions, unsupportedAt === 1 ? ['*'] : ['*', '*']);
+        assertEquals(
+          methods,
+          unsupportedAt === 1 ? ['PUT'] : ['PUT', 'PUT', 'DELETE'],
+        );
+        assertEquals(store.state.destinations, []);
+      }
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});
+
+Deno.test('backup runtime: S3 writer rejection distinguishes denied reads from wrong bytes', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime } = await makeHarness(root);
+    const original = globalThis.fetch;
+    try {
+      for (const denied of [true, false]) {
+        const methods: string[] = [];
+        globalThis.fetch = (_input, init) => {
+          const method = init!.method!;
+          methods.push(method);
+          const status = method === 'PUT' && methods.length === 2
+            ? 412
+            : method === 'GET' && denied
+            ? 403
+            : 200;
+          return Promise.resolve(
+            new Response('private provider data', { status }),
+          );
+        };
+        const error = await assertRejects(
+          () => runtime.addDestination(s3ProbeInput()),
+          Error,
+          denied ? 'read permission' : 'conditional write',
+        );
+        assertFalse(error.message.includes('private'));
+        assertEquals(error.message.includes('conditional write'), !denied);
+        assertEquals(methods, ['PUT', 'PUT', 'GET', 'DELETE']);
+        assertEquals(runtime.getStatus().destinations, []);
+      }
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});
+
+Deno.test('backup runtime: verified creation and activation stay invisible to scheduling during the writer check', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store, clock } = await makeHarness(root);
+    const target = localTarget(join(root, 'verified'));
+    const input = {
+      id: 'verified',
+      name: 'Verified',
+      target,
+      schedule,
+      retention: retention(),
+      verifyWriter: true as const,
+    };
+    const original = LocalBackupAdapter.prototype.testWriter;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let attempts = 0;
+    LocalBackupAdapter.prototype.testWriter = async function () {
+      assertEquals(this.root, target.root);
+      attempts++;
+      entered.resolve();
+      await release.promise;
+      return await original.call(this);
+    };
+    try {
+      const pending = runtime.addDestination(input);
+      await entered.promise;
+      await runtime.tick(clock.value);
+      assertEquals(store.state.destinations, []);
+      assertEquals(store.state.catalog, []);
+      release.resolve();
+      await pending;
+      await runtime.tick(clock.value);
+      await runtime.waitForIdle(input.id);
+      assertEquals(store.state.catalog.map((point) => point.kind), [
+        'automatic',
+      ]);
+      const index = await store.readIndex(input.id);
+      assert(index.length > 0);
+      await runtime.updateDestination(input.id, { enabled: false });
+      const before = store.state;
+      LocalBackupAdapter.prototype.testWriter = () =>
+        Promise.resolve({
+          mode: 'writer',
+          ok: false,
+          checks: {},
+          detail: 'private provider detail',
+        });
+      for (
+        const patch of [{ enabled: true }, {
+          target: localTarget(join(root, 'other')),
+        }]
+      ) {
+        const error = await assertRejects(
+          () =>
+            runtime.updateDestination(input.id, {
+              ...patch,
+              verifyWriter: true,
+            }),
+          Error,
+          'writer check failed',
+        );
+        assertFalse(error.message.includes('private provider detail'));
+        assertEquals(store.state, before);
+        assertEquals(await store.readIndex(input.id), index);
+      }
+      LocalBackupAdapter.prototype.testWriter = original;
+      const enabled = await runtime.updateDestination(input.id, {
+        enabled: true,
+        verifyWriter: true,
+      });
+      assert(enabled.enabled);
+      const replacement = localTarget(join(root, 'other'));
+      await runtime.updateDestination(input.id, {
+        target: replacement,
+        verifyWriter: true,
+      });
+      await runtime.tick(clock.value);
+      await runtime.waitForIdle(input.id);
+      assertEquals(store.state.catalog.map((point) => point.kind), [
+        'automatic',
+      ]);
+      assertEquals(
+        (await new LocalBackupAdapter(replacement.root).listCommits()).length,
+        1,
+      );
+      assertEquals(attempts, 1);
+    } finally {
+      release.resolve();
+      LocalBackupAdapter.prototype.testWriter = original;
+    }
+  });
+});
+
+Deno.test('backup runtime: writer checks require a stable active kit and destination configuration', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store } = await makeHarness(root);
+    const input = {
+      id: 'first',
+      name: 'First',
+      target: localTarget(join(root, 'first')),
+      schedule,
+      retention: retention(),
+      verifyWriter: true as const,
+    };
+    const original = LocalBackupAdapter.prototype.testWriter;
+    let calls = 0;
+    LocalBackupAdapter.prototype.testWriter = async function () {
+      calls++;
+      await store.update((state) => {
+        if (calls === 1) state.anchor!.epoch++;
+        else state.destinations[0].name = 'Concurrent update';
+      });
+      return await original.call(this);
+    };
+    try {
+      await assertRejects(
+        () => runtime.addDestination(input),
+        Error,
+        'changed during verification',
+      );
+      assertEquals(store.state.destinations, []);
+      await runtime.addDestination({
+        ...input,
+        enabled: false,
+        verifyWriter: undefined,
+      });
+      await assertRejects(
+        () =>
+          runtime.updateDestination(input.id, {
+            enabled: true,
+            verifyWriter: true,
+          }),
+        Error,
+        'changed during verification',
+      );
+      assertEquals(store.state.destinations[0].name, 'Concurrent update');
+      assertFalse(store.state.destinations[0].enabled);
+      await store.update((state) => {
+        state.anchor = null;
+      });
+      await assertRejects(
+        () => runtime.addDestination({ ...input, id: 'second' }),
+        Error,
+        'kit is not active',
+      );
+      await assertRejects(
+        () =>
+          runtime.updateDestination(input.id, {
+            enabled: true,
+            verifyWriter: true,
+          }),
+        Error,
+        'kit is not active',
+      );
+      assertEquals(calls, 2);
+    } finally {
+      LocalBackupAdapter.prototype.testWriter = original;
+    }
+  });
+});
+
 Deno.test('backup runtime: tick coalesces missed automatic slots', async () => {
   await withTempRoot(async (root) => {
     const { runtime, clock } = await makeHarness(root);
@@ -1061,6 +1363,80 @@ Deno.test('backup runtime: sweep rejects a trusted signature with an unknown wri
   });
 });
 
+Deno.test('backup runtime: a passing scrub cannot revalidate another damaged point', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, clock } = await makeHarness(root);
+    await addLocal(runtime, root, 'checked');
+    for (let i = 0; i < 2; i++) {
+      await runtime.tick(clock.value);
+      await runtime.waitForIdle('checked');
+      clock.value += 15 * 60 * 1000;
+    }
+    const { catalog, destinations } = runtime.getStatus();
+    assertEquals(catalog.length, 2);
+    assert(
+      catalog.every((point) =>
+        point.kind === 'automatic' && point.storageCheckedAt
+      ),
+    );
+    const latest = destinations[0].runtime.lastReceipt!;
+    const older = catalog.find((point) => point.pointId !== latest.pointId)!;
+    const manifest = join(root, 'checked', 'objects', latest.manifestObjectId);
+    const original = await Deno.readFile(manifest);
+    await Deno.writeFile(manifest, encoder.encode('damaged'));
+    assertFalse((await runtime.scrubDestination('checked', latest.pointId)).ok);
+    const checkedAt = (id: string) =>
+      runtime.getStatus().catalog.find((point) => point.pointId === id)!
+        .storageCheckedAt;
+    assertEquals(checkedAt(older.pointId), older.storageCheckedAt);
+    assert((await runtime.scrubDestination('checked', older.pointId)).ok);
+    assertEquals(checkedAt(older.pointId), new Date(clock.value).toISOString());
+    assertEquals(checkedAt(latest.pointId), null);
+    assertEquals(
+      runtime.getStatus().destinations[0].runtime.lastProtectedPointId,
+      latest.pointId,
+    );
+    await Deno.writeFile(manifest, original);
+    assert((await runtime.scrubDestination('checked', latest.pointId)).ok);
+    assertEquals(
+      checkedAt(latest.pointId),
+      new Date(clock.value).toISOString(),
+    );
+  });
+});
+
+Deno.test('backup runtime: an old scrub cannot publish status on a replacement target', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime } = await makeHarness(root);
+    await addLocal(runtime, root, 'checked');
+    await runtime.runDestinationNow('checked');
+    const original = LocalBackupAdapter.prototype.readCommit;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    LocalBackupAdapter.prototype.readCommit = async function (id) {
+      entered.resolve();
+      await release.promise;
+      return await original.call(this, id);
+    };
+    try {
+      const scrub = runtime.scrubDestination('checked');
+      await entered.promise;
+      await runtime.updateDestination('checked', {
+        target: localTarget(join(root, 'new')),
+      });
+      release.resolve();
+      await scrub;
+      const status = runtime.getStatus();
+      assertEquals(status.catalog, []);
+      assertEquals(status.destinations[0].runtime.lastScrubAt, null);
+      assertEquals(status.destinations[0].runtime.lastScrubOk, null);
+    } finally {
+      release.resolve();
+      LocalBackupAdapter.prototype.readCommit = original;
+    }
+  });
+});
+
 Deno.test('backup runtime: damage reporting and remove versus confirmed erase', async () => {
   await withTempRoot(async (root) => {
     const events: unknown[] = [];
@@ -1359,6 +1735,84 @@ Deno.test('backup runtime: target replacement excludes queued runs from the old 
   });
 });
 
+function interceptIndexRemoval(
+  store: BackupStateStore,
+  id: string,
+  before: () => Promise<void>,
+) {
+  const path = join(store.indexesDir, `${id}.json`);
+  const original = Deno.remove;
+  Deno.remove = async (file, options) => {
+    if (file === path) await before();
+    await original(file, options);
+  };
+  return () => {
+    Deno.remove = original;
+  };
+}
+
+Deno.test('backup runtime: invalid replacement keeps the previous index and catalog', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store } = await makeHarness(root);
+    await addLocal(runtime, root, 'invalid');
+    await runtime.runDestinationNow('invalid');
+    const before = store.state;
+    const index = await store.readIndex('invalid');
+    assert(index.length > 0);
+    await assertRejects(
+      () =>
+        runtime.updateDestination('invalid', {
+          target: localTarget(join(root, 'replacement')),
+          schedule: {
+            ...schedule,
+            rule: { kind: 'interval', intervalMinutes: 0 },
+          },
+          verifyWriter: true,
+        }),
+      RangeError,
+      'intervalMinutes',
+    );
+    assertEquals(store.state, before);
+    assertEquals(await store.readIndex('invalid'), index);
+  });
+});
+
+Deno.test('backup runtime: replacement serializes a pause during index removal', async () => {
+  await withTempRoot(async (root) => {
+    const { runtime, store } = await makeHarness(root);
+    await addLocal(runtime, root, 'race');
+    await runtime.runDestinationNow('race');
+    assert((await store.readIndex('race')).length > 0);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const restore = interceptIndexRemoval(store, 'race', () => {
+      entered.resolve();
+      return release.promise;
+    });
+    try {
+      const target = localTarget(join(root, 'replacement'));
+      const updating = runtime.updateDestination('race', {
+        target,
+        verifyWriter: true,
+      });
+      await entered.promise;
+      const pausing = runtime.pauseDestination('race');
+      release.resolve();
+      await Promise.all([updating, pausing]);
+      const persisted = (await BackupStateStore.open(store.stateDir)).state;
+      assertEquals(persisted.destinations[0].paused, true);
+      const saved = persisted.destinations[0].target;
+      assert(saved.kind === 'local');
+      assertEquals(saved.root, target.root);
+      assertEquals(persisted.catalog, []);
+      assertEquals(await store.readIndex('race'), []);
+    } finally {
+      release.resolve();
+      restore();
+    }
+  });
+});
+
 Deno.test('backup runtime: failed index deletion leaves the old target and no resumable run', async () => {
   await withTempRoot(async (root) => {
     const entered = Promise.withResolvers<void>();
@@ -1384,9 +1838,11 @@ Deno.test('backup runtime: failed index deletion leaves the old target and no re
     const originalCatalog = runtime.store.state.catalog;
     const indexPath = join(store.indexesDir, 'index-failure.json');
     const originalIndex = await Deno.readTextFile(indexPath);
-    const originalDeleteIndex = store.deleteIndex.bind(store);
-    store.deleteIndex = () =>
-      Promise.reject(new Error('injected index deletion failure'));
+    const restore = interceptIndexRemoval(
+      store,
+      'index-failure',
+      () => Promise.reject(new Error('injected index deletion failure')),
+    );
     try {
       block = true;
       const activeRun = runtime.runDestinationNow('index-failure');
@@ -1411,7 +1867,7 @@ Deno.test('backup runtime: failed index deletion leaves the old target and no re
       assertEquals(runtime.store.state.catalog, originalCatalog);
     } finally {
       release.resolve();
-      store.deleteIndex = originalDeleteIndex;
+      restore();
     }
   });
 });
@@ -1422,12 +1878,10 @@ Deno.test('backup runtime: waitForIdle waits for target replacement without disp
     await addLocal(runtime, root, 'idle-target');
     const deleteEntered = Promise.withResolvers<void>();
     const releaseDelete = Promise.withResolvers<void>();
-    const runDispatched = Promise.withResolvers<void>();
-    const originalDeleteIndex = store.deleteIndex.bind(store);
-    store.deleteIndex = async () => {
+    const restore = interceptIndexRemoval(store, 'idle-target', () => {
       deleteEntered.resolve();
-      await releaseDelete.promise;
-    };
+      return releaseDelete.promise;
+    });
     const internals = runtime as unknown as {
       dispatch(destinationId: string): Promise<void>;
     };
@@ -1435,7 +1889,6 @@ Deno.test('backup runtime: waitForIdle waits for target replacement without disp
     let dispatchCalls = 0;
     internals.dispatch = (destinationId) => {
       dispatchCalls++;
-      runDispatched.resolve();
       return originalDispatch.call(runtime, destinationId);
     };
     try {
@@ -1444,24 +1897,28 @@ Deno.test('backup runtime: waitForIdle waits for target replacement without disp
       });
       await deleteEntered.promise;
       const running = runtime.runDestinationNow('idle-target');
-      await runDispatched.promise;
-      const callsBeforeIdle = dispatchCalls;
-      const idle = runtime.waitForIdle('idle-target');
+      // The run is queued, but even its manualRequested state update must
+      // wait behind the replacement. Idle must not resolve or spin dispatch.
+      let idleResolved = false;
+      const idle = runtime.waitForIdle('idle-target').then(() => {
+        idleResolved = true;
+      });
       for (let turn = 0; turn < 20; turn++) await Promise.resolve();
-      const callsWhileUpdating = dispatchCalls - callsBeforeIdle;
+      assertFalse(idleResolved);
+      assertEquals(dispatchCalls, 0);
 
       releaseDelete.resolve();
       await updating;
       assertEquals((await running).phase, 'published');
       await idle;
-      assertEquals(callsWhileUpdating, 0);
+      assert(dispatchCalls > 0);
       assertEquals(runtime.store.state.catalog.length, 1);
       const target = runtime.store.state.destinations[0].target;
       assert(target.kind === 'local');
       assertEquals(target.root, join(root, 'idle-replacement'));
     } finally {
       releaseDelete.resolve();
-      store.deleteIndex = originalDeleteIndex;
+      restore();
       internals.dispatch = originalDispatch;
     }
   });

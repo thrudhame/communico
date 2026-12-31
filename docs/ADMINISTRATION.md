@@ -22,9 +22,14 @@ bind = "127.0.0.1"
 port = 8009
 ```
 
-In this example, open `http://127.0.0.1:8009/` and sign in as an existing local
-Matrix account listed in `[admin] users`. Admin sessions are separate from
-Matrix client sessions. For remote access, put the loopback listener behind a
+In this example, open `http://127.0.0.1:8009/` and sign in as `alice` or
+`@alice:example.com` with the existing local Matrix account's password.
+Only accounts listed in `[admin] users` can sign in. Select your name to see
+when each Admin session was last used and when it expires. You can end another
+session after confirmation or sign out of this browser. Neither action signs
+you out of your Matrix devices.
+
+For remote access, put the loopback listener behind a
 TLS reverse proxy; see [Admin HTTP API](API-ADMIN.md) for origin settings.
 
 Communico watches `communico.toml`.
@@ -65,7 +70,8 @@ keys.
 ### Destinations, schedules, and verification
 
 **Add destination** supports local paths, mounted SMB or NFS shares,
-S3-compatible storage, SFTP, and WebDAV. SMB and NFS shares must be mounted
+[Backblaze B2](BACKUP.md#backblaze-b2), other S3-compatible storage, SFTP,
+and WebDAV. SMB and NFS shares must be mounted
 before saving; the form does not mount them. Each destination has its own
 enable/pause state, interval/daily/weekly schedule and time zone, retention
 buckets, and optional storage budget. Schedule presets include every 15

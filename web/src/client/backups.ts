@@ -30,9 +30,28 @@ import type {
   RedactedBackupNotificationChannel,
 } from '../protocol/types.ts';
 import type { AdminApi } from './api.ts';
+import {
+  type BackupHealth,
+  backupHealth,
+  backupRefreshDelay,
+} from './backup-health.ts';
+import {
+  type B2Selection,
+  b2Target,
+  type DestinationKind,
+  destinationKinds,
+  type DiscoverB2,
+  discoverB2,
+} from './b2.ts';
 import type { OperationValues } from './operation-view.ts';
 
 const recoveryIdentityPattern = /AGE-SECRET-KEY-/;
+export const recoveryKitFilename = 'communico-recovery-kit.txt';
+const recoveryKitExtension = recoveryKitFilename.slice(
+  recoveryKitFilename.lastIndexOf('.'),
+);
+export const recoveryKitAccept =
+  `${recoveryKitExtension},.json,text/plain,application/json`;
 const kitKeys = [
   'createdAt',
   'format',
@@ -447,7 +466,7 @@ export function formatRecoveryChecklist(
     `Writer key ID: ${checklist.writerKeyId}`,
     `Writer public key: ${checklist.writerPublicKeyB64}`,
     '',
-    '[ ] Keep the downloaded communico-recovery-kit.txt offline and private.',
+    `[ ] Keep the downloaded ${recoveryKitFilename} offline and private.`,
     '[ ] Keep a copy separate from every backup repository and this machine.',
     '[ ] Keep the previous kit until a new-epoch backup passes a storage check.',
     '[ ] Practice a restore before relying on this recovery kit.',
@@ -513,6 +532,17 @@ export function parseRecoveryKit(
     }
     return kit;
   });
+}
+
+export async function readRecoveryKitFile(
+  file: { size?: number; text(): Promise<string> } | undefined,
+) {
+  if (!file) throw new RangeError('Choose the saved recovery kit file.');
+  if (file.size !== undefined && file.size > 64 * 1024) {
+    throw new RangeError('The recovery kit file is unexpectedly large.');
+  }
+  const text = await file.text();
+  return { kit: await parseRecoveryKit(text), text };
 }
 
 export function kitMatchesChecklist(
@@ -691,8 +721,12 @@ function retentionFromFields(fields: OperationValues): BackupRetentionPolicy {
   };
 }
 
-function targetFromFields(fields: OperationValues): BackupDestinationTarget {
+function targetFromFields(
+  fields: OperationValues,
+  selection?: B2Selection,
+): BackupDestinationTarget {
   const kind = required(fields, 'kind');
+  if (kind === 'b2') return b2Target(fields, selection);
   if (kind === 'local' || kind === 'smb' || kind === 'nfs') {
     return {
       kind,
@@ -748,6 +782,12 @@ function targetFromFields(fields: OperationValues): BackupDestinationTarget {
   throw new RangeError('Choose a supported destination kind.');
 }
 
+export function defaultDestinationName(kind: DestinationKind) {
+  return `${
+    destinationKinds.find((option) => option.value === kind)!.label
+  } backups`;
+}
+
 function destinationDefaults(fields: OperationValues) {
   return {
     name: required(fields, 'name'),
@@ -759,20 +799,32 @@ function destinationDefaults(fields: OperationValues) {
 
 export function addDestinationFromFields(
   fields: OperationValues,
+  selection?: B2Selection,
 ): BackupAddDestination {
+  const defaults = destinationDefaults(fields);
+  const id = optional(fields, 'id');
   return {
-    id: required(fields, 'id'),
-    ...destinationDefaults(fields),
-    target: targetFromFields(fields),
+    ...(id && { id }),
+    ...defaults,
+    ...(defaults.enabled && defaults.schedule.enabled &&
+      { verifyWriter: true }),
+    target: targetFromFields(fields, selection),
   };
 }
 
 export function updateDestinationFromFields(
   fields: OperationValues,
+  existing?: BackupDestination,
+  selection?: B2Selection,
 ): BackupUpdateDestination {
+  const defaults = destinationDefaults(fields);
+  const replace = fields.includeTarget === 'on';
+  const activate = defaults.enabled && defaults.schedule.enabled &&
+    !(existing?.enabled && existing.schedule.enabled);
   return {
-    ...destinationDefaults(fields),
-    ...(fields.includeTarget === 'on' && { target: targetFromFields(fields) }),
+    ...defaults,
+    ...((replace || activate) && { verifyWriter: true }),
+    ...(replace && { target: targetFromFields(fields, selection) }),
   };
 }
 
@@ -899,6 +951,8 @@ export type BackupDialog =
   | { kind: 'drill'; destinationId: string; pointId: string };
 export type BackupsState = {
   status?: BackupStatus;
+  health?: BackupHealth | null;
+  statusError?: string;
   loading?: boolean;
   error?: string;
   busy: readonly string[];
@@ -906,10 +960,12 @@ export type BackupsState = {
   kit?: BackupKitView;
   editor?: { destinationId: string | null };
   dialog?: BackupDialog;
+  drillError?: string;
   timelineId?: string;
   points: BackupCatalogPoint[];
   retentionPreview?: BackupRetentionPreview;
   timelineLoading?: boolean;
+  timelineError?: string;
   compareIds: readonly string[];
   comparison?: BackupPointComparison;
 };
@@ -923,6 +979,7 @@ export const initialBackupsState: BackupsState = {
 type PendingKit = { challenge: BackupKitChallenge; kitText?: string };
 type BackupsViewOptions = {
   origin: string;
+  schedule?: (refresh: () => Promise<void>, delay: number) => () => void;
   download?: (name: string, text: string) => void | Promise<void>;
   print?: (text: string) => void;
 };
@@ -934,15 +991,24 @@ export function createBackupsView(
   options: BackupsViewOptions,
 ) {
   const client = createBackupsClient(api);
+  const findB2Buckets: DiscoverB2 = (credentials, signal) =>
+    discoverB2(
+      api,
+      { mode: 'backup', trusted: trustedBackupOrigin(options.origin) },
+      credentials,
+      AbortSignal.any([signal, lifetime.signal]),
+    );
   const download = options.download ?? browserDownload;
   let state: BackupsState = initialBackupsState;
-  let active = false;
+  let page: 'backups' | 'overview' | undefined;
+  let reads: AbortController | undefined;
+  let cancelRefresh: (() => void) | undefined;
   let refreshing = false;
   let invalidated = false;
   let lifetime = new AbortController();
   let pointsScope: AbortController | undefined;
   let pendingKit: PendingKit | undefined;
-  let comparisonSequence = 0;
+  let comparisonScope: AbortController | undefined;
 
   function update(patch: Partial<BackupsState>) {
     state = { ...state, ...patch };
@@ -957,11 +1023,32 @@ export function createBackupsView(
     });
   }
 
-  async function loadPoints(destinationId: string) {
+  function switchTimeline(
+    timelineId: string | undefined,
+    patch: Partial<BackupsState> = {},
+  ) {
+    comparisonScope?.abort();
+    pointsScope?.abort();
+    update({
+      ...patch,
+      timelineId,
+      points: [],
+      retentionPreview: undefined,
+      timelineLoading: !!timelineId,
+      timelineError: undefined,
+      compareIds: [],
+      comparison: undefined,
+    });
+    return timelineId ? loadPoints(timelineId) : Promise.resolve();
+  }
+
+  async function loadPoints(destinationId: string, background = false) {
     pointsScope?.abort();
     const scope = new AbortController();
     pointsScope = scope;
-    update({ timelineLoading: true, error: undefined });
+    if (!background && !state.timelineLoading) {
+      update({ timelineLoading: true });
+    }
     try {
       const response = await client.points(destinationId, scope.signal);
       if (scope.signal.aborted || state.timelineId !== destinationId) return;
@@ -969,54 +1056,79 @@ export function createBackupsView(
         points: response.points,
         retentionPreview: response.retentionPreview,
         timelineLoading: false,
+        timelineError: undefined,
       });
     } catch (error) {
       if (!scope.signal.aborted) {
-        update({ timelineLoading: false, error: explain(error) });
+        update({ timelineLoading: false, timelineError: explain(error) });
       }
     }
   }
 
-  async function refresh(): Promise<void> {
-    const signal = lifetime.signal;
-    if (!active) return;
+  function scheduleRefresh() {
+    const delay = backupRefreshDelay(state.health ? state.status : undefined);
+    if (delay === undefined) return;
+    const poll = () => readStatus(true);
+    if (options.schedule) cancelRefresh = options.schedule(poll, delay);
+    else {
+      const timer = setTimeout(poll, delay);
+      cancelRefresh = () => clearTimeout(timer);
+    }
+  }
+
+  function refresh() {
+    return readStatus(false);
+  }
+
+  async function readStatus(background: boolean): Promise<void> {
+    if (!reads) return;
+    const signal = reads.signal;
     if (refreshing) {
       invalidated = true;
       return;
     }
     refreshing = true;
-    update({ loading: state.status === undefined, error: undefined });
+    cancelRefresh?.();
+    cancelRefresh = undefined;
+    if (!background) {
+      update({ loading: state.status === undefined, error: undefined });
+    }
     try {
       const status = await client.status(signal);
       if (signal.aborted) return;
+      const health = backupHealth(status);
+      if (page === 'overview') {
+        update({ status, health, loading: false, statusError: undefined });
+        return;
+      }
       const timelineId = status.destinations.some((destination) =>
           destination.id === state.timelineId
         )
         ? state.timelineId
         : status.destinations[0]?.id;
-      update({ status, timelineId, loading: false });
-      if (timelineId) {
-        await loadPoints(timelineId);
-      } else {
-        pointsScope?.abort();
-        update({
-          points: [],
-          retentionPreview: undefined,
-          compareIds: [],
-          comparison: undefined,
-        });
+      const patch = { status, health, loading: false, statusError: undefined };
+      if (timelineId !== state.timelineId) {
+        await switchTimeline(timelineId, patch);
+        return;
+      }
+      const reload = !background || state.timelineError !== undefined ||
+        JSON.stringify(state.status?.catalog) !==
+          JSON.stringify(status.catalog);
+      update(patch);
+      if (timelineId && reload) {
+        await loadPoints(timelineId, background);
       }
     } catch (error) {
       if (!signal.aborted) {
-        update({ loading: false, error: explain(error) });
+        update({ loading: false, health: null, statusError: explain(error) });
       }
     } finally {
       if (!signal.aborted) {
         refreshing = false;
-        if (invalidated && active) {
+        if (invalidated) {
           invalidated = false;
           void refresh();
-        }
+        } else scheduleRefresh();
       }
     }
   }
@@ -1024,9 +1136,10 @@ export function createBackupsView(
   async function perform<T>(
     key: string,
     operation: (signal: AbortSignal) => Promise<T>,
-    notice?: (result: T) => string,
+    notice?: (result: T) => string | undefined,
+    signal = lifetime.signal,
   ): Promise<T | undefined> {
-    const signal = lifetime.signal;
+    const viewSignal = lifetime.signal;
     if (state.busy.includes(key) || signal.aborted) return undefined;
     setBusy(key, true);
     update({ error: undefined, notice: undefined });
@@ -1041,27 +1154,39 @@ export function createBackupsView(
       if (!signal.aborted) update({ error: explain(error) });
       return undefined;
     } finally {
-      if (!signal.aborted) setBusy(key, false);
+      if (!viewSignal.aborted) setBusy(key, false);
     }
   }
 
-  function start() {
-    active = true;
+  function start(next: 'overview' | 'backups' = 'backups') {
+    stop();
+    page = next;
+    reads = new AbortController();
+    update({ health: undefined, statusError: undefined });
     return refresh();
   }
 
   function stop() {
-    active = false;
+    page = undefined;
+    cancelRefresh?.();
+    cancelRefresh = undefined;
+    reads?.abort();
+    reads = undefined;
+    pointsScope?.abort();
+    comparisonScope?.abort();
+    refreshing = false;
+    invalidated = false;
+  }
+
+  function offline() {
+    stop();
+    update({ health: null, loading: false, statusError: 'Offline' });
   }
 
   function clear() {
-    active = false;
-    comparisonSequence++;
-    refreshing = false;
-    invalidated = false;
+    stop();
     lifetime.abort();
     lifetime = new AbortController();
-    pointsScope?.abort();
     pendingKit = undefined;
     state = initialBackupsState;
     publish(state);
@@ -1075,7 +1200,7 @@ export function createBackupsView(
     if (!state.busy.includes('destination-save')) update({ editor: undefined });
   }
 
-  function saveDestination(fields: OperationValues) {
+  function saveDestination(fields: OperationValues, selection?: B2Selection) {
     const viewSignal = lifetime.signal;
     const destinationId = state.editor?.destinationId;
     if (destinationId === undefined) return Promise.resolve(undefined);
@@ -1085,9 +1210,14 @@ export function createBackupsView(
     return perform(
       'destination-save',
       async (signal) => {
+        if (fields.kind === 'b2' && !trustedBackupOrigin(options.origin)) {
+          throw new RangeError(
+            'B2 credentials require HTTPS or loopback HTTP.',
+          );
+        }
         if (destinationId === null) {
           return await client.addDestination(
-            addDestinationFromFields(fields),
+            addDestinationFromFields(fields, selection),
             signal,
           );
         }
@@ -1096,7 +1226,7 @@ export function createBackupsView(
         }
         return await client.updateDestination(
           destinationId,
-          updateDestinationFromFields(fields),
+          updateDestinationFromFields(fields, existing, selection),
           signal,
         );
       },
@@ -1187,20 +1317,11 @@ export function createBackupsView(
 
   function selectTimeline(destinationId: string) {
     if (destinationId === state.timelineId) return Promise.resolve();
-    comparisonSequence++;
-    pointsScope?.abort();
-    update({
-      timelineId: destinationId,
-      points: [],
-      retentionPreview: undefined,
-      compareIds: [],
-      comparison: undefined,
-    });
-    return loadPoints(destinationId);
+    return switchTimeline(destinationId);
   }
 
   function toggleCompare(pointId: string) {
-    comparisonSequence++;
+    comparisonScope?.abort();
     const compareIds = state.compareIds.includes(pointId)
       ? state.compareIds.filter((candidate) => candidate !== pointId)
       : [...state.compareIds.slice(-1), pointId];
@@ -1219,25 +1340,25 @@ export function createBackupsView(
     if (selected.length !== 2) return Promise.resolve(undefined);
     const olderPointId = selected[0].pointId;
     const newerPointId = selected[1].pointId;
-    const sequence = ++comparisonSequence;
-    return perform(`compare:${destinationId}`, async (signal) => {
-      const response = await client.compare(
-        destinationId,
-        olderPointId,
-        newerPointId,
-        signal,
-      );
-      if (
-        signal.aborted || sequence !== comparisonSequence ||
-        state.timelineId !== destinationId || state.compareIds.length !== 2 ||
-        !state.compareIds.includes(olderPointId) ||
-        !state.compareIds.includes(newerPointId)
-      ) {
-        return undefined;
-      }
-      update({ comparison: response.comparison });
-      return response.comparison;
-    });
+    const key = `compare:${destinationId}`;
+    if (state.busy.includes(key)) return Promise.resolve(undefined);
+    comparisonScope = new AbortController();
+    return perform(
+      key,
+      async (signal) => {
+        const response = await client.compare(
+          destinationId,
+          olderPointId,
+          newerPointId,
+          signal,
+        );
+        if (signal.aborted) return undefined;
+        update({ comparison: response.comparison });
+        return response.comparison;
+      },
+      undefined,
+      comparisonScope.signal,
+    );
   }
 
   function setPointPinned(point: BackupCatalogPoint) {
@@ -1252,12 +1373,17 @@ export function createBackupsView(
   }
 
   function openDialog(dialog: BackupDialog) {
-    update({ dialog, error: undefined, notice: undefined });
+    update({
+      dialog,
+      drillError: undefined,
+      error: undefined,
+      notice: undefined,
+    });
   }
 
   function closeDialog() {
     if (![...state.busy].some((key) => key.startsWith('dialog:'))) {
-      update({ dialog: undefined });
+      update({ dialog: undefined, drillError: undefined });
     }
   }
 
@@ -1308,30 +1434,32 @@ export function createBackupsView(
     return perform(
       'dialog:drill',
       async (signal) => {
+        update({ drillError: undefined });
         if (!trustedBackupOrigin(options.origin)) {
           throw new RangeError(insecureBackupOriginMessage);
         }
-        if (!file) throw new RangeError('Choose the saved recovery kit file.');
-        if (file.size > 64 * 1024) {
-          throw new RangeError('The recovery kit file is unexpectedly large.');
-        }
-        const kitText = await file.text();
-        await parseRecoveryKit(kitText);
-        return await client.drill(
+        const { text: kitText } = await readRecoveryKitFile(file);
+        const result = await client.drill(
           destinationId,
           pointId,
           kitText,
           signal,
         );
+        if (!signal.aborted && !result.drill.ok) {
+          update({
+            drillError: `Practice restore failed: ${
+              result.drill.failures[0]?.reason ?? 'unknown failure'
+            }`,
+          });
+        }
+        return result;
       },
       ({ drill }) =>
         drill.ok
           ? `Practice restore verified ${drill.verifiedObjects} objects (${
             formatBytes(drill.verifiedPlaintextBytes)
           }).`
-          : `Practice restore failed: ${
-            drill.failures[0]?.reason ?? 'unknown failure'
-          }`,
+          : undefined,
     )
       .then((result) => {
         if (viewSignal.aborted) return undefined;
@@ -1376,7 +1504,7 @@ export function createBackupsView(
     const pending = pendingKit;
     if (!pending?.kitText) return;
     try {
-      await download('communico-recovery-kit.txt', pending.kitText);
+      await download(recoveryKitFilename, pending.kitText);
       if (signal.aborted) return;
       pendingKit = { challenge: pending.challenge };
       update({
@@ -1472,11 +1600,7 @@ export function createBackupsView(
     return perform(
       'kit-confirm',
       async (signal) => {
-        if (!file) throw new RangeError('Re-open the saved recovery kit file.');
-        if (file.size > 64 * 1024) {
-          throw new RangeError('The recovery kit file is unexpectedly large.');
-        }
-        const kit = await parseRecoveryKit(await file.text());
+        const { kit } = await readRecoveryKitFile(file);
         if (!kitMatchesChecklist(kit, pending.challenge.checklist)) {
           throw new BackupClientValidationError(
             'This file is not the recovery kit for the pending challenge.',
@@ -1545,10 +1669,12 @@ export function createBackupsView(
     },
     start,
     stop,
+    offline,
     clear,
     refresh,
     openEditor,
     closeEditor,
+    findB2Buckets,
     saveDestination,
     runDestination,
     retryDestination,

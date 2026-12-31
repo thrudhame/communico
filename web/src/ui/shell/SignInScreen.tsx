@@ -1,4 +1,4 @@
-import { Show } from 'solid-js';
+import { createSignal, Show } from 'solid-js';
 import coast from '../../assets/coast-signin.webp';
 import type { AuthState } from '../../client/auth.ts';
 import type { SignInFields } from '../../protocol/types.ts';
@@ -18,9 +18,11 @@ export function SignInScreen(props: {
     props.auth.status === 'signed-out' ? props.auth : null;
   const disabled = () => signedOut()?.signIn === 'disabled';
   const waiting = () => props.busy || props.retryAfter > 0;
+  const [visible, setVisible] = createSignal(false);
 
   function submit(event: SubmitEvent & { currentTarget: HTMLFormElement }) {
     event.preventDefault();
+    setVisible(false);
     const fields = new FormData(event.currentTarget);
     props.onSignIn({
       username: String(fields.get('username') ?? '').trim(),
@@ -43,7 +45,7 @@ export function SignInScreen(props: {
         <header class='sign-in__title'>
           <h1 id='sign-in-title'>Admin sign-in</h1>
           <Show when={props.auth.discovery?.serverName}>
-            {(server) => <p>{server()}</p>}
+            {(server) => <p>Use your Matrix account on {server()}.</p>}
           </Show>
         </header>
         <Show when={signedOut()?.reason === 'session-ended'}>
@@ -76,24 +78,39 @@ export function SignInScreen(props: {
         <Show when={signedOut() && !disabled()}>
           <form class='sign-in__form' onSubmit={submit}>
             <label>
-              Matrix username
+              Username or Matrix ID
               <input
                 name='username'
                 autocomplete='username'
+                autocapitalize='none'
+                spellcheck={false}
                 required
                 disabled={waiting()}
               />
+              <Show when={props.auth.discovery?.serverName}>
+                {(server) => (
+                  <small>For example, mira or @mira:{server()}</small>
+                )}
+              </Show>
             </label>
-            <label>
-              Password
+            <div class='sign-in__password'>
+              <label for='sign-in-password'>Password</label>
               <input
+                id='sign-in-password'
                 name='password'
-                type='password'
+                type={visible() ? 'text' : 'password'}
                 autocomplete='current-password'
                 required
                 disabled={waiting()}
               />
-            </label>
+              <Button
+                variant='link'
+                disabled={waiting()}
+                onClick={() => setVisible(!visible())}
+              >
+                {visible() ? 'Hide' : 'Show'}
+              </Button>
+            </div>
             <Show when={props.retryAfter > 0}>
               <StatusBanner>
                 Too many sign-in attempts. Try again in {props.retryAfter}s.

@@ -498,8 +498,7 @@ export function redactDestination(
     ...clone(record),
     target: redactTarget(record.target),
     lastProtectedCutAge: humanCutAge(record.runtime.lastProtectedCutAt, nowMs),
-    warning: record.target.kind === 'local' &&
-        record.target.sameMachineWarning
+    warning: 'root' in record.target && record.target.sameMachineWarning
       ? 'Only on this machine'
       : null,
   };
@@ -670,12 +669,18 @@ export class BackupStateStore {
 
   async update<T>(
     mutator: (state: AutomatedBackupState) => T | Promise<T>,
+    options?: { invalidateIndexFor?: string },
   ): Promise<T> {
     return await this.enqueue(async () => {
       await this.init();
       const next = clone(this.current!);
       const result = await mutator(next);
       validateAutomatedBackupState(next);
+      // Only invalidate a reuse index after accepting the new configuration.
+      // Keep both writes in this queue slot so another edit cannot intervene.
+      if (options?.invalidateIndexFor !== undefined) {
+        await this.removeIndexFile(options.invalidateIndexFor);
+      }
       await atomicWritePrivate(
         join(this.stateDir, 'state.json'),
         new TextEncoder().encode(JSON.stringify(next, null, 2) + '\n'),
@@ -731,16 +736,18 @@ export class BackupStateStore {
     });
   }
 
+  private async removeIndexFile(destinationId: string): Promise<void> {
+    try {
+      await Deno.remove(this.indexPath(destinationId));
+      await syncDirectory(this.indexesDir);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+  }
+
   async deleteIndex(destinationId: string): Promise<void> {
     await this.init();
-    await this.enqueue(async () => {
-      try {
-        await Deno.remove(this.indexPath(destinationId));
-        await syncDirectory(this.indexesDir);
-      } catch (error) {
-        if (!(error instanceof Deno.errors.NotFound)) throw error;
-      }
-    });
+    await this.enqueue(() => this.removeIndexFile(destinationId));
   }
 
   nextDueMs(destination: DestinationRecord, afterMs: number): number | null {
