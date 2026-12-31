@@ -303,6 +303,7 @@ export const tableContracts = {
       'facade_export_acks',
       'facade_control',
       'facade_authority_generation',
+      'facade_peer_generations',
       'facade_pairings',
       'facade_peer_roster',
       // Protected TLS files are operator-custodied separately from DB metadata.

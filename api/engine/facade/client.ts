@@ -138,11 +138,17 @@ function acknowledgement(raw: unknown): Acknowledgement {
   return { ...cuts(value), results };
 }
 
+export type PeerGenerationStore = {
+  read(): Promise<number | undefined>;
+  record(generation: number): Promise<void>;
+};
+
 export async function openJournalClient(
   pairings: Pairings,
   id: string,
   tls: LinkTls,
   readers: readonly Capability[] = LINK_SUPPORTED,
+  generationStore?: PeerGenerationStore,
 ): Promise<JournalClient> {
   const peer = await pairings.connection(id);
   if (peer.state !== 'paired' || !peer.grant) {
@@ -177,6 +183,7 @@ export async function openJournalClient(
     },
     tlsBinding(peer.grant),
     readers,
+    generationStore,
   );
 }
 
@@ -217,6 +224,7 @@ export class JournalClient {
     private readonly authorized: () => Promise<void>,
     private readonly managedBinding?: TlsBinding,
     private readonly readers: readonly Capability[] = LINK_SUPPORTED,
+    private readonly generationStore?: PeerGenerationStore,
   ) {}
 
   private envelope() {
@@ -444,6 +452,13 @@ export class JournalClient {
     signal?: AbortSignal,
     observedGeneration?: number,
   ): Promise<Hello> {
+    if (
+      observedGeneration === undefined &&
+      this.#authorityGeneration === undefined &&
+      this.generationStore
+    ) {
+      this.#authorityGeneration = await this.generationStore.read();
+    }
     const requestedGeneration = observedGeneration ?? this.#authorityGeneration;
     const value = await this.call(
       'hello',
@@ -458,16 +473,6 @@ export class JournalClient {
     const authorityGeneration = value.authorityGeneration === undefined
       ? undefined
       : integer(value.authorityGeneration, 0);
-    if (
-      authorityGeneration !== undefined &&
-      this.#authorityGeneration !== undefined &&
-      authorityGeneration < this.#authorityGeneration
-    ) {
-      throw new LinkError('LINK_DIVERGED', 'facade snapshot rollback detected');
-    }
-    if (authorityGeneration !== undefined) {
-      this.#authorityGeneration = authorityGeneration;
-    }
     const heads = (raw: unknown, home: boolean): Heads[] => {
       const entries = list(raw).map((entry) => ({
         ...this.stream(entry, home),
@@ -515,6 +520,19 @@ export class JournalClient {
       outgoing: negotiatedHeads(value.outgoing, false),
       exportAcks: negotiatedHeads(value.exportAcks, false),
     };
+    if (authorityGeneration !== undefined) {
+      if (
+        this.#authorityGeneration !== undefined &&
+        authorityGeneration < this.#authorityGeneration
+      ) {
+        throw new LinkError(
+          'LINK_DIVERGED',
+          'facade snapshot rollback detected',
+        );
+      }
+      this.#authorityGeneration = authorityGeneration;
+      await this.generationStore?.record(authorityGeneration);
+    }
     // A concurrent hello started before the reader upgraded may arrive late.
     const supports = (cap: Capability) =>
       readers.some((entry) =>

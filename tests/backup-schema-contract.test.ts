@@ -104,11 +104,12 @@ for (const migrated of [false, true]) {
           );
           assertEquals(
             (await db.query(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('facade_authority_generation','facade_peer_roster','facade_ingress_peers') ORDER BY name",
+              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('facade_authority_generation','facade_peer_generations','facade_peer_roster','facade_ingress_peers') ORDER BY name",
             )).map((row) => row.name),
             [
               'facade_authority_generation',
               'facade_ingress_peers',
+              'facade_peer_generations',
               'facade_peer_roster',
             ],
           );

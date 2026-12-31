@@ -32,6 +32,113 @@ export async function readAuthorityGeneration(
   return row ? nonnegative(Number(row.generation), 'authority generation') : 0;
 }
 
+export async function readConfirmedPeerGeneration(
+  db: Pick<Database, 'query'>,
+  pairing: string,
+): Promise<number | undefined> {
+  const [row] = await db.query(
+    'SELECT generation FROM facade_peer_generations WHERE pairing=?',
+    [pairing],
+  );
+  return row
+    ? nonnegative(Number(row.generation), 'confirmed peer generation')
+    : undefined;
+}
+
+export async function recordConfirmedPeerGeneration(
+  conn: Conn,
+  pairing: string,
+  generation: number,
+  reconciledAfterRestore?: boolean,
+): Promise<number> {
+  nonnegative(generation, 'confirmed peer generation');
+  const stored = await readConfirmedPeerGeneration(conn, pairing);
+  if (stored !== undefined && stored > generation) {
+    throw new LinkError('LINK_DIVERGED', 'facade snapshot rollback detected');
+  }
+  const pending = await homeRestoreReconcilePending(conn);
+  const reconciled = reconciledAfterRestore !== undefined
+    ? Number(reconciledAfterRestore)
+    : Number(!pending);
+  await conn.execute(
+    `INSERT INTO facade_peer_generations(pairing,generation,reconciled_after_restore) VALUES(?,?,?)
+     ON CONFLICT(pairing) DO UPDATE SET
+       generation=excluded.generation,
+       reconciled_after_restore=CASE
+         WHEN ? THEN excluded.reconciled_after_restore
+         ELSE facade_peer_generations.reconciled_after_restore
+       END`,
+    [
+      pairing,
+      generation,
+      reconciled,
+      Number(reconciledAfterRestore !== undefined),
+    ],
+  );
+  return generation;
+}
+
+export async function homeRestoreReconcilePending(
+  db: Pick<Database, 'query'>,
+): Promise<boolean> {
+  const [row] = await db.query(
+    'SELECT reconcile_pending FROM facade_authority_generation WHERE singleton=1',
+  );
+  return row?.reconcile_pending === 1;
+}
+
+export async function assertHomeRestoreReconciled(
+  db: Pick<Database, 'query'>,
+): Promise<void> {
+  if (await homeRestoreReconcilePending(db)) {
+    throw new LinkError(
+      'LINK_DIVERGED',
+      'restored home awaiting surviving peer reconciliation',
+      503,
+    );
+  }
+}
+
+export async function observeRestoredPeerHello(
+  serverDb: Database,
+  pairing: string,
+  revision: number,
+  authorityGeneration: number,
+): Promise<void> {
+  nonnegative(revision, 'observed peer revision');
+  nonnegative(authorityGeneration, 'observed authority generation');
+  await serverDb.tx(async (conn) => {
+    await conn.execute(
+      'UPDATE facade_control SET revision=? WHERE singleton=1 AND revision<=?',
+      [nonnegative(revision + 1, 'next control revision'), revision],
+    );
+    if (await readAuthorityGeneration(conn) <= authorityGeneration) {
+      await advanceAuthorityGeneration(
+        conn,
+        nonnegative(authorityGeneration + 1, 'next authority generation'),
+      );
+    }
+    await recordConfirmedPeerGeneration(
+      conn,
+      pairing,
+      authorityGeneration,
+      true,
+    );
+    const missing = await conn.query(
+      `SELECT 1 FROM facade_pairings p WHERE p.state='paired'
+       AND NOT EXISTS(
+         SELECT 1 FROM facade_peer_generations g
+         WHERE g.pairing=p.id AND g.reconciled_after_restore=1
+       ) LIMIT 1`,
+    );
+    if (!missing.length) {
+      await conn.execute(
+        'UPDATE facade_authority_generation SET reconcile_pending=0 WHERE singleton=1',
+      );
+    }
+  });
+}
+
 /** Advance at least once and optionally past a confirmed external floor. */
 export async function advanceAuthorityGeneration(
   conn: Conn,
@@ -99,6 +206,18 @@ export async function reconcileRestoredHomeServer(
   const generation = await advanceAuthorityGeneration(
     conn,
     observed.generation + 1,
+  );
+  const active = await conn.query(
+    "SELECT 1 FROM facade_pairings WHERE state='paired' LIMIT 1",
+  );
+  const pending = Number(active.length > 0 && observedPeers.length === 0);
+  await conn.execute(
+    'UPDATE facade_authority_generation SET reconcile_pending=? WHERE singleton=1',
+    [pending],
+  );
+  await conn.execute(
+    'UPDATE facade_peer_generations SET reconciled_after_restore=?',
+    [Number(!pending)],
   );
   return { revision, generation };
 }

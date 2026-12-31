@@ -413,7 +413,11 @@ Deno.test('peer roster, ingress observations, managed TLS and authority generati
     schemas: { server: serverSchema },
   });
   try {
-    const added = ['facade_peer_roster', 'facade_ingress_peers'];
+    const added = [
+      'facade_peer_roster',
+      'facade_ingress_peers',
+      'facade_peer_generations',
+    ];
     for (const table of [...added, 'facade_authority_generation']) {
       assertEquals(
         await (await old.server()).query(
@@ -454,7 +458,7 @@ Deno.test('peer roster, ingress observations, managed TLS and authority generati
       await (await old.server()).query(
         'SELECT * FROM facade_authority_generation',
       ),
-      [{ singleton: 1, generation: 0 }],
+      [{ singleton: 1, generation: 0, reconcile_pending: 0 }],
     );
   } finally {
     await old.close();

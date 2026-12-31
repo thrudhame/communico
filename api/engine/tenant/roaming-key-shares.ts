@@ -12,6 +12,7 @@ import {
   ownsDeviceRow,
   registryDevice,
   tenantAuthority,
+  tenantAuthorityPeers,
 } from './session-authority.ts';
 import {
   commitFallbackProposal,
@@ -522,6 +523,15 @@ export async function beginKeyScope(conn: Conn, scope: KeyScope) {
       ],
     )
   ) {
+    await registerPeerKeyScope(conn, {
+      localpart: scope.localpart,
+      pairing: scope.pairing,
+      revision: scope.revision,
+      home: scope.home,
+      edgeNode: owner.edgeNode,
+      edgeIncarnation: scope.edge,
+      ready: false,
+    });
     await seedLegacy(conn, scope, owner.node === 'home');
     if (owner.node !== 'home') {
       await enqueue(conn, scope, { kind: 'bootstrap' });
@@ -843,6 +853,22 @@ async function grantStarter(
   probe: number,
   material: { cohort: number; json: string },
 ) {
+  if ((await tenantAuthorityPeers(conn)).length >= 2) {
+    const owner = await tenantAuthority(conn);
+    if (!owner) unavailable();
+    const grant = await allocatePeerOneTimeKey(
+      conn,
+      d,
+      owner.edgeNode,
+      ref.algorithm,
+      scope.edge,
+      ref.id,
+    );
+    if (!grant) unavailable();
+    const { owner: _owner, ...grantFact } = grant;
+    await enqueue(conn, scope, { ...grantFact, kind: 'grant', probe });
+    return;
+  }
   const allocation = await nextCounter(conn, 'roaming_key_allocation');
   // Source availability is fenced before this immutable intent can leave
   // the transaction. No ACK or timeout can return this ID to the source.
@@ -910,6 +936,18 @@ export async function applyKeyFact(
         'UPDATE roaming_key_scopes SET ready=1 WHERE localpart=?',
         [scope.localpart],
       );
+      const owner = await tenantAuthority(conn);
+      if (owner) {
+        await registerPeerKeyScope(conn, {
+          localpart: scope.localpart,
+          pairing: scope.pairing,
+          revision: scope.revision,
+          home: scope.home,
+          edgeNode: owner.edgeNode,
+          edgeIncarnation: scope.edge,
+          ready: true,
+        });
+      }
       if (!fromHome) {
         await seedSpares(conn, scope);
         await enqueue(conn, scope, fact);
@@ -1142,6 +1180,7 @@ export async function allocatePeerOneTimeKey(
   targetNode: string,
   algorithm: string,
   edgeIncarnation?: string,
+  preferredKeyId?: string,
 ): Promise<PeerOneTimeKeyGrant | null> {
   const [scope] = await conn.query(
     `SELECT 1 FROM roaming_key_peer_scopes s
@@ -1174,7 +1213,8 @@ export async function allocatePeerOneTimeKey(
        AND k.incarnation=a.incarnation AND k.algorithm=p.algorithm
        AND k.key_id=p.key_id
      WHERE p.localpart=? AND p.device_id=? AND p.generation=? AND p.algorithm=?
-       AND a.incarnation=? AND k.owner='home' AND k.state='live'
+        AND a.incarnation=? AND k.owner='home' AND k.state='live'
+        ${preferredKeyId === undefined ? '' : 'AND p.key_id=?'}
      ORDER BY p.upload_pos,p.key_id LIMIT 1`,
     [
       device.localpart,
@@ -1182,6 +1222,7 @@ export async function allocatePeerOneTimeKey(
       device.generation,
       algorithm,
       incarnation,
+      ...(preferredKeyId === undefined ? [] : [preferredKeyId]),
     ],
   );
   if (!candidate) return null;

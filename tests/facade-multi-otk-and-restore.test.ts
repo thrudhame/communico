@@ -17,10 +17,20 @@ import {
 } from '#engine/facade/protocol.ts';
 import {
   advanceAuthorityGeneration,
+  assertHomeRestoreReconciled,
   assertNoSnapshotRollback,
+  homeRestoreReconcilePending,
+  observeRestoredPeerHello,
   readAuthorityGeneration,
+  readConfirmedPeerGeneration,
   reconcileRestoredHome,
+  reconcileRestoredHomeServer,
+  recordConfirmedPeerGeneration,
 } from '#engine/facade/restore-fence.ts';
+import {
+  command as restoreCommand,
+  parseRestoreArgs,
+} from '#root/tools/restore.ts';
 import { startLinkTransport } from '#engine/facade/transport.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import { serverSchema } from '#engine/server/schema.ts';
@@ -40,9 +50,12 @@ import {
 } from '#engine/tenant/fallback-publications.ts';
 import {
   allocatePeerOneTimeKey,
+  applyKeyFact,
+  beginKeyScope,
   globalOneTimeKeyCounts,
   listPeerKeyScopes,
   type PeerOneTimeKeyGrant,
+  prepareRebalance,
   registerPeerKeyScope,
 } from '#engine/tenant/roaming-key-shares.ts';
 import { activateTenantAuthority } from '#engine/tenant/session-authority.ts';
@@ -728,18 +741,43 @@ Deno.test('live link hello advances authority and rejects rolled-back facade sna
     });
     await fp.accept(bundle);
     await enrollLink(hp, bundle.id, tls.home, bundle.secret);
-    const client = await openJournalClient(hp, bundle.id, tls.home);
+    const homeDb = await home.server();
+    const generationStore = {
+      read: () => readConfirmedPeerGeneration(homeDb, bundle.id),
+      record: (generation: number) =>
+        homeDb.tx(async (conn) => {
+          await recordConfirmedPeerGeneration(conn, bundle.id, generation);
+        }),
+    };
+    const client = await openJournalClient(
+      hp,
+      bundle.id,
+      tls.home,
+      LINK_SUPPORTED,
+      generationStore,
+    );
 
     assertEquals((await client.hello(undefined, 0)).authorityGeneration, 1);
     assertEquals(await readAuthorityGeneration(facadeDb), 1);
+    assertEquals(await readConfirmedPeerGeneration(homeDb, bundle.id), 1);
     assertEquals((await client.hello()).authorityGeneration, 2);
     assertEquals(await readAuthorityGeneration(facadeDb), 2);
+    assertEquals(await readConfirmedPeerGeneration(homeDb, bundle.id), 2);
 
     await facadeDb.execute(
       'UPDATE facade_authority_generation SET generation=1 WHERE singleton=1',
     );
+    // Simulate a Home restart: a fresh client with empty in-memory state loads
+    // generation 2 from facade_peer_generations and rejects the rollback.
+    const restartedClient = await openJournalClient(
+      hp,
+      bundle.id,
+      tls.home,
+      LINK_SUPPORTED,
+      generationStore,
+    );
     const rollback = await assertRejects(
-      () => client.hello(),
+      () => restartedClient.hello(),
       LinkError,
       'journal exchange refused',
     );
@@ -754,7 +792,7 @@ Deno.test('live link hello advances authority and rejects rolled-back facade sna
       'UPDATE facade_authority_generation SET generation=0 WHERE singleton=1',
     );
     const regression = await assertRejects(
-      () => client.hello(),
+      () => restartedClient.hello(),
       LinkError,
       'facade snapshot rollback detected',
     );
@@ -856,5 +894,226 @@ Deno.test('restoreBackup reconciles observed peers and advances restored authori
     await source.close();
     setConfigForTests({});
     await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test('multi-facade OTKs: production bootstrap registers ready peer scopes and rebalance grants to its node', async () => {
+  const f = await fixture(3);
+  try {
+    await f.tenantDb.tx(async (conn) => {
+      await conn.execute('DELETE FROM roaming_key_peer_scopes');
+      await conn.execute('DELETE FROM roaming_key_scopes');
+      await conn.execute('DELETE FROM roaming_key_intents');
+      await conn.execute('DELETE FROM roaming_key_ids');
+    });
+    const scope = {
+      localpart: LOCALPART,
+      pairing: 'pair-edge-a',
+      revision: 1,
+      home: 'home-inc',
+      edge: INCARNATIONS[0],
+    };
+    assertEquals(
+      await f.tenantDb.tx((conn) => beginKeyScope(conn, scope)),
+      true,
+    );
+    const initialScopes = await f.tenantDb.tx((conn) =>
+      listPeerKeyScopes(conn, LOCALPART)
+    );
+    assertEquals(initialScopes.length, 1);
+    assertEquals(initialScopes[0].edgeNode, NODES[0]);
+    assertEquals(initialScopes[0].edgeIncarnation, INCARNATIONS[0]);
+    assertEquals(initialScopes[0].ready, false);
+
+    await f.tenantDb.tx((conn) =>
+      applyKeyFact(conn, scope, false, { kind: 'bootstrap' })
+    );
+    const readyScopes = await f.tenantDb.tx((conn) =>
+      listPeerKeyScopes(conn, LOCALPART)
+    );
+    assertEquals(readyScopes[0].ready, true);
+
+    await f.tenantDb.tx((conn) => prepareRebalance(conn, scope));
+    const intents = (await f.tenantDb.query(
+      'SELECT payload FROM roaming_key_intents ORDER BY pos',
+    )).map((row) => JSON.parse(String(row.payload)));
+    const probe = intents.find((fact) => fact.kind === 'probe');
+    assert(probe, 'expected rebalance probe');
+
+    const [dev] = await f.tenantDb.query(
+      'SELECT incarnation FROM authority_devices WHERE localpart=? AND device_id=?',
+      [LOCALPART, DEVICE_ID],
+    );
+    await f.tenantDb.tx((conn) =>
+      applyKeyFact(conn, scope, false, {
+        kind: 'report',
+        deviceId: DEVICE_ID,
+        incarnation: String(dev.incarnation),
+        probe: probe.probe,
+        slots: 1,
+      })
+    );
+    assertEquals(
+      await f.tenantDb.query(
+        'SELECT key_id,owner FROM roaming_key_ids ORDER BY key_id',
+      ),
+      [
+        { key_id: 'key-000', owner: NODES[0] },
+        { key_id: 'key-001', owner: 'home' },
+        { key_id: 'key-002', owner: 'home' },
+      ],
+    );
+    const allFacts = (await f.tenantDb.query(
+      'SELECT payload FROM roaming_key_intents ORDER BY pos',
+    )).map((row) => JSON.parse(String(row.payload)));
+    const grant = allFacts.find((fact) => fact.kind === 'grant');
+    assertEquals(grant.id, 'key-000');
+    assertEquals('owner' in grant, false);
+    assertEquals(grant.probe, probe.probe);
+    assertEquals(
+      (await f.tenantDb.tx((conn) => keyStatus(conn, f.device))).counts,
+      { [ALGORITHM]: 3 },
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('multi-facade OTK allocator honors the exact preferred key without substituting another', async () => {
+  const f = await fixture(3);
+  try {
+    const grant = await f.tenantDb.tx((conn) =>
+      allocatePeerOneTimeKey(
+        conn,
+        f.device,
+        NODES[0],
+        ALGORITHM,
+        INCARNATIONS[0],
+        'key-002',
+      )
+    );
+    assertEquals(grant?.id, 'key-002');
+    assertEquals(grant?.owner, NODES[0]);
+    const missing = await f.tenantDb.tx((conn) =>
+      allocatePeerOneTimeKey(
+        conn,
+        f.device,
+        NODES[0],
+        ALGORITHM,
+        INCARNATIONS[0],
+        'key-002',
+      )
+    );
+    assertEquals(missing, null);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restored Home: active peers fence restore until every surviving peer checks in after restore', async () => {
+  const f = await fixture(1);
+  try {
+    await f.serverDb.tx(async (conn) => {
+      for (const id of ['pair-a', 'pair-b']) {
+        await conn.execute(
+          `INSERT INTO facade_pairings(id,side,node,state,context_json,revision)
+           VALUES(?,'home',?,'paired','{}',1)`,
+          [id, id],
+        );
+      }
+      // Pre-backup confirmed generation for pair-b must not satisfy post-restore reconciliation.
+      await recordConfirmedPeerGeneration(conn, 'pair-b', 4);
+      await reconcileRestoredHomeServer(conn, []);
+    });
+
+    assertEquals(await homeRestoreReconcilePending(f.serverDb), true);
+    const fenced = await assertRejects(
+      () => assertHomeRestoreReconciled(f.serverDb),
+      LinkError,
+      'restored home awaiting surviving peer reconciliation',
+    );
+    assertEquals(fenced.status, 503);
+
+    // First survivor checks in: pair-b still hasn't checked in AFTER restore!
+    await observeRestoredPeerHello(f.serverDb, 'pair-a', 10, 6);
+    assertEquals(await homeRestoreReconcilePending(f.serverDb), true);
+    assertEquals(
+      await f.serverDb.query('SELECT revision FROM facade_control'),
+      [{ revision: 11 }],
+    );
+    assertEquals(await readAuthorityGeneration(f.serverDb), 7);
+
+    // Pre-backup rollback lower bound for pair-b is still enforced!
+    await assertRejects(
+      () => observeRestoredPeerHello(f.serverDb, 'pair-b', 10, 3),
+      LinkError,
+      'facade snapshot rollback detected',
+    );
+
+    // Once pair-b checks in with >= 4, reconcile_pending clears.
+    await observeRestoredPeerHello(f.serverDb, 'pair-b', 12, 8);
+    assertEquals(await homeRestoreReconcilePending(f.serverDb), false);
+    await assertHomeRestoreReconciled(f.serverDb);
+    assertEquals(
+      await f.serverDb.query('SELECT revision FROM facade_control'),
+      [{ revision: 13 }],
+    );
+    assertEquals(await readAuthorityGeneration(f.serverDb), 9);
+  } finally {
+    await f.close();
+  }
+});
+
+Deno.test('restore CLI parses optional --observed-peers and rejects malformed usage', async () => {
+  const dir = await Deno.makeTempDir({ prefix: 'restore-cli-peers-' });
+  try {
+    const file = join(dir, 'peers.json');
+    await Deno.writeTextFile(
+      file,
+      JSON.stringify([{
+        revision: 7,
+        authorityGeneration: 5,
+        wireRanges: [{
+          source: 'edge_a',
+          incarnation: 'a-inc',
+          firstId: 10,
+          lastId: 20,
+        }],
+      }]),
+    );
+    const parsed = await parseRestoreArgs([
+      '/tmp/bundle.tar',
+      '--replace',
+      '--observed-peers',
+      file,
+    ]);
+    assertEquals(parsed.replace, true);
+    assertEquals(parsed.observedPeers.length, 1);
+    assertEquals(parsed.observedPeers[0].revision, 7);
+
+    let captured: unknown;
+    await restoreCommand(
+      ['/tmp/bundle.tar', '--observed-peers', file],
+      ((_bundle, opts) => {
+        captured = opts;
+        return Promise.resolve({
+          path: '/tmp/out',
+          media: '/tmp/media',
+          configPath: '/tmp/c.toml',
+          reportPath: '/tmp/r.json',
+          report: {} as never,
+          replaced: { store: null, media: null, archive: null },
+        });
+      }) as typeof restoreBackup,
+    );
+    assertEquals(
+      (captured as { observedPeers: unknown[] }).observedPeers.length,
+      1,
+    );
+
+    await assertRejects(() => parseRestoreArgs(['--observed-peers']));
+    await assertRejects(() => parseRestoreArgs(['bundle.tar', '--bogus']));
+  } finally {
+    await Deno.remove(dir, { recursive: true });
   }
 });

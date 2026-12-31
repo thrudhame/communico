@@ -127,7 +127,9 @@ CREATE TABLE facade_acme_bindings(pairing TEXT NOT NULL, environment TEXT NOT NU
 export const AUTHORITY_GENERATION_SQL = `
 CREATE TABLE facade_authority_generation(
   singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton=1),
-  generation INTEGER NOT NULL
+  generation INTEGER NOT NULL,
+  reconcile_pending INTEGER NOT NULL DEFAULT 0
 );
-INSERT INTO facade_authority_generation(singleton, generation) VALUES(1, 0);
+INSERT INTO facade_authority_generation(singleton, generation, reconcile_pending) VALUES(1, 0, 0);
+CREATE TABLE facade_peer_generations(pairing TEXT PRIMARY KEY NOT NULL,generation INTEGER NOT NULL,reconciled_after_restore INTEGER NOT NULL DEFAULT 1);
 `;
