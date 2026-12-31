@@ -8,16 +8,37 @@ The Facade is an internet-facing companion node (the "buoy" to Home's "lighthous
 
 Its job is to make your Matrix homeserver reachable on the public internet -- for mobile clients away from home and for federated Matrix servers -- without opening inbound ports on your home router or exposing your home IP address. Home remains the master authority; the Facade is a replaceable public edge node that holds replicated state and queues inbound work.
 
+## Active-active mesh
+
+With 2-5 facades the lexically smaller node ID initiates each pair's
+bidirectional exchange, at most 10 links. These run even while Home is
+reachable. The same mTLS listener checks the current Home-signed roster
+for `/_communico/peer/v1/` and the enrolled Home pin for `/_communico/link/v1/`.
+Peer authorization never grants enrollment, key signing or TLS custody.
+Each hello exchanges signed rosters. A higher verified revision retires
+obsolete links even if only one survivor heard from Home.
+
+Peers export their own room steps, session and device facts, public keys,
+to-device operations, exact receipts and domain registers. Media is fetched
+on demand from the issuing node. Link cursors are local to a pair; logical
+identity follows the origin and incarnation. Home and direct arrivals use
+the same semantic owners. A mid-send crash can still cause duplicate sends
+when a client retries before the original transaction reaches another node.
+
+Managed HTTPS supports multiple A records with stateless HTTP-01 at each
+facade. This offers alternative IP paths, not protection against domain or
+SNI blocking. Each additional replica increases the compromise blast radius.
+
 ## Network listeners
 
 A Facade keeps public Matrix traffic strictly separate from its private link to Home:
 
-| Listener                                 | Default                            | Purpose                                                                                                                                                                                        |
-| ---------------------------------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Public Matrix HTTPS                      | `443` (and `8448` if federated)    | Public Client-Server and Federation Matrix traffic, served either by built-in managed ACME HTTPS (`facade.acme = "production"`) or behind a manual TLS reverse proxy.                          |
-| ACME HTTP-01 challenge                   | `80` (managed TLS only)            | Serves Let's Encrypt HTTP-01 validation challenges only -- never Matrix routes or admin endpoints.                                                                                             |
-| Dedicated Home link (`facade.linkport`)  | `8449`                             | Certificate-pinned mutual-TLS (mTLS) listener strictly for Home (`/_communico/link/v1/`). Uses its own DNS name and certificate identity, independent of public HTTPS and Matrix signing keys. |
-| Local Admin Unix socket (`admin.socket`) | `admin.sock` beside the store root | Local operator inspection (pairing status, replication lag, storage budget, managed TLS status, conflict recovery).                                                                            |
+| Listener                                 | Default                            | Purpose                                                                                                                                                               |
+| ---------------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Public Matrix HTTPS                      | `443` (and `8448` if federated)    | Public Client-Server and Federation Matrix traffic, served either by built-in managed ACME HTTPS (`facade.acme = "production"`) or behind a manual TLS reverse proxy. |
+| ACME HTTP-01 challenge                   | `80` (managed TLS only)            | Serves Let's Encrypt HTTP-01 validation challenges only -- never Matrix routes or admin endpoints.                                                                    |
+| Private links (`facade.linkport`)        | `8449`                             | Certificate-pinned mTLS with separate Home and peer routes. Uses its own DNS name and certificate identity, independent of public HTTPS and Matrix signing keys.      |
+| Local Admin Unix socket (`admin.socket`) | `admin.sock` beside the store root | Local operator inspection (pairing status, replication lag, storage budget, managed TLS status, conflict recovery).                                                   |
 
 ## How the Home-to-Facade connection works
 

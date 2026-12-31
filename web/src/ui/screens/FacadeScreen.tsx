@@ -123,6 +123,18 @@ function PairFacadeSheet(props: {
   );
 }
 
+function nodeTls(tls: TlsStatus, node: string) {
+  const item = tls.nodes?.find((entry) => entry.node === node);
+  if (!item) return 'Not reported';
+  if (item.error) return `Error: ${item.error}`;
+  const leaf = item.inventory?.leaf;
+  if (!leaf) return 'Waiting for certificate';
+  if (leaf.expires <= Date.now()) return 'Expired';
+  return `${
+    item.inventory?.delivery === 'pending' ? 'Delivery pending' : 'Valid'
+  } until ${formatTimestamp(leaf.expires)}`;
+}
+
 function FacadeStatus(props: {
   pairings: FacadePairing[];
   tls: TlsStatus;
@@ -153,6 +165,32 @@ function FacadeStatus(props: {
                   {pairing().state === 'paired' ? 'Active' : pairing().state}
                 </dd>
               </div>
+              <Show
+                when={props.pairings.length > 1 && pairing().state === 'paired'}
+              >
+                <Show when={props.tls.nodes}>
+                  <div>
+                    <dt>Managed TLS</dt>
+                    <dd>{nodeTls(props.tls, pairing().node)}</dd>
+                  </div>
+                </Show>
+                <div>
+                  <dt>Peer mesh</dt>
+                  <dd>
+                    {pairing().peers?.map((peer) =>
+                      `${peer.node}: ${
+                        peer.connected ? 'connected' : 'disconnected'
+                      } (r${peer.rosterRevision})`
+                    ).join(', ') || 'Not reported'}
+                  </dd>
+                </div>
+                <Show when={pairing().observed}>
+                  <div>
+                    <dt>Last report</dt>
+                    <dd>{formatTimestamp(pairing().observed!)}</dd>
+                  </div>
+                </Show>
+              </Show>
               <div>
                 <dt>Duplicate transactions</dt>
                 <dd>

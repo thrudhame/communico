@@ -208,6 +208,8 @@ export type FacadePairing = {
   state: string;
   revision: number;
   roamingDuplicateTransactions?: number;
+  peers?: { node: string; connected: boolean; rosterRevision: number }[];
+  observed?: number;
 };
 type ProgressCut = { sequence: number; hash: string; sourceCut: number | null };
 export type ReplicationProgress = {
@@ -270,6 +272,12 @@ type TlsError =
   | 'material'
   | 'link';
 export type TlsStatus = {
+  nodes?: {
+    node: string;
+    linkReady?: boolean;
+    error?: string;
+    inventory?: { leaf: TlsStatus['leaf']; delivery: TlsStatus['delivery'] };
+  }[];
   role: 'home';
   mode: TlsMode;
   state:
