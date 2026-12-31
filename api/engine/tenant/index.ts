@@ -33,6 +33,7 @@ import {
   ownsDeviceRow,
   recordLogoutBarrier,
   requireSessionAuthority,
+  siblingDevice,
   tenantAuthority,
   tenantAuthorityPeers,
 } from '#engine/tenant/session-authority.ts';
@@ -210,7 +211,9 @@ function bind(
     }
     // Only the negotiated exact peer incarnation can sync or send to-device
     // at this ingress. The inbox and allocated pools have separate owners.
-    const replica = await roaming?.reuseDevice?.(conn, d.localpart, d.deviceId);
+    const replica =
+      await roaming?.reuseDevice?.(conn, d.localpart, d.deviceId) ||
+      await siblingDevice(conn, d.localpart, d.deviceId, d.generation);
     if (!replica) await assertDeviceOwner(conn, d.localpart, d.deviceId);
     return { privateStreams: !replica };
   };

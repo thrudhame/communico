@@ -11,6 +11,7 @@ import { MatrixError } from '#engine/matrix-error.ts';
 import { splitId } from '#engine/ids.ts';
 import { drainResources } from '#engine/lifetime.ts';
 import { MediaCache } from '#engine/media/cache.ts';
+import { mediaIssuedBy } from '#engine/media.ts';
 import { HomeAddresses } from './home-addresses.ts';
 import { ContactObservations } from '#engine/federation/pending-contacts.ts';
 import { inboxFailure, workerFailure } from '#engine/request-diagnostics.ts';
@@ -105,6 +106,8 @@ import {
   type DeviceListService,
   deviceListService,
 } from '#engine/federation/device-lists.ts';
+
+import { startPeerMesh } from './peer-mesh.ts';
 
 async function restoreMediaOriginals(
   store: Store,
@@ -929,6 +932,43 @@ export async function openFacadeRuntime(
       },
     ]);
   };
+  const mesh = startPeerMesh({
+    store,
+    db: server,
+    tls,
+    limits: livePageLimits(),
+    interval: 1000,
+    active: async () => {
+      if (!node || !tenant || closed) return;
+      try {
+        return await (await pairings()).active();
+      } catch (e) {
+        if (!(e instanceof LinkError && e.code === 'LINK_UNPAIRED')) throw e;
+      }
+    },
+    tenant: () => tenant,
+    media: () =>
+      mediaWants && tenant
+        ? {
+          wants: mediaWants,
+          exports: new FacadeMediaExports(
+            tenant,
+            identity.node,
+            livePageLimits(),
+            mediaCache,
+          ),
+        }
+        : undefined,
+    keys: async () =>
+      productionKeyResolver((await keyOwner()).verificationKeys()),
+    failed: (peer, error) =>
+      workerFailure({
+        owner: 'facade peer',
+        server: identity.server,
+        node: identity.node,
+        peer,
+      }, error),
+  });
   const stopStoreReload = subscribeStoreConfigReload(store);
   const stopBudgetReload = subscribeConfigReload(
     function onFacadeBudgetReload(result) {
@@ -943,6 +983,7 @@ export async function openFacadeRuntime(
     server,
     journal,
     tls,
+    mesh,
     notices,
     capabilities: caps,
     localMediaCache: caps.service('media') ? mediaCache : undefined,
@@ -952,7 +993,15 @@ export async function openFacadeRuntime(
         throw new MatrixError(503, 'M_UNAVAILABLE', 'Media unavailable');
       }
       const grant = await (await pairings()).active();
-      await mediaWants.read(id, grant.body.transcript.body.context.id, signal);
+      const peer = mesh.status().some((p) =>
+        p.connected && mediaIssuedBy(id, p.node)
+      );
+      await mediaWants.read(
+        id,
+        grant.body.transcript.body.context.id,
+        signal,
+        peer,
+      );
     },
     pairings,
     verificationKeys: async () => (await keyOwner()).verificationKeys(),
@@ -1337,6 +1386,7 @@ export async function openFacadeRuntime(
           ? await (await keyOwner()).status()
           : { ready: false, revision: 0, lastHome: null },
         pairings: bindings,
+        peers: mesh.status(),
       };
     },
     async authorize(peerPin: string, address: string | undefined) {
@@ -1374,6 +1424,10 @@ export async function openFacadeRuntime(
           return managedTls!;
         },
         authorityGeneration: () => readAuthorityGeneration(server),
+        peerStatus: async (raw) => {
+          await mesh.refresh(raw);
+          return mesh.status();
+        },
         checkAuthorityGeneration: (observed) =>
           server.tx((conn) => assertNoSnapshotRollback(conn, observed)),
         wireRanges: async () =>
@@ -1465,6 +1519,7 @@ export async function openFacadeRuntime(
       closed ??= drainResources([
         stopStoreReload,
         stopBudgetReload,
+        () => mesh.close(),
         () => readiness.close(),
         () => mediaCache.bindOriginals(undefined),
         () => refreshing,

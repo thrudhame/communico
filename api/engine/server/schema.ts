@@ -76,6 +76,7 @@ import {
   FACADE_TLS_SQL,
   INGRESS_PEERS_SQL,
   MANAGED_TLS_MULTI_SQL,
+  PEER_OPERATIONS_SQL,
   PEER_ROSTER_SQL,
   RUNTIME_IDENTITY_SQL,
 } from './facade-schema.ts';
@@ -661,7 +662,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 90,
+  version: 91,
   apply: schemaBatch(async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -730,6 +731,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(FACADE_INGRESS_PHASE_SQL);
     await db.exec(FACADE_INGRESS_POLICY_SQL);
     await db.exec(PEER_ROSTER_SQL);
+    await db.exec(PEER_OPERATIONS_SQL);
     await db.exec(INGRESS_PEERS_SQL);
     await db.exec(LOCAL_PARTICIPATION_SQL);
     await db.exec(
@@ -763,6 +765,7 @@ export const serverSchema: SchemaProvider = {
   }),
   migrations: {
     89: (conn) => conn.exec(AUTHORITY_GENERATION_SQL),
+    90: (conn) => conn.exec(PEER_OPERATIONS_SQL),
     3: (conn) => conn.exec(DEVICE_CHANGES_SQL),
     4: (conn) => conn.exec(DEVICE_TRACKING_SQL),
     5: (conn) => conn.exec(RELIABLE_DELIVERY_SQL),

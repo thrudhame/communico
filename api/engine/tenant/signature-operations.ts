@@ -17,7 +17,10 @@ import {
   limitEntries,
   object,
 } from '#engine/tenant/e2ee.ts';
-import { tenantAuthority } from '#engine/tenant/session-authority.ts';
+import {
+  tenantAuthority,
+  tenantAuthoritySources,
+} from '#engine/tenant/session-authority.ts';
 import { KeyHistoryProof } from '#engine/tenant/key-bootstrap.ts';
 import { appendImportedKeyNotice } from '#engine/tenant/changes.ts';
 import {
@@ -199,10 +202,9 @@ export async function importSignatureOperation(
     !Number.isSafeInteger(row.sequence) ||
     Number(row.sequence) < 1 ||
     (!history &&
-      !((row.source === 'home' &&
-        row.incarnation === identity.homeIncarnation) ||
-        (row.source === identity.edgeNode &&
-          row.incarnation === identity.edgeIncarnation))) ||
+      !(await tenantAuthoritySources(conn)).some((peer) =>
+        peer.node === row.source && peer.incarnation === row.incarnation
+      )) ||
     !Array.isArray(row.signers) || !row.signers.length
   ) collision();
   const target = object(row.target, 'signature target');

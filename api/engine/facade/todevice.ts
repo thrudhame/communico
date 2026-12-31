@@ -82,6 +82,7 @@ function mismatch(message: string): never {
   throw new LinkError('LINK_IDENTITY_MISMATCH', message, 403);
 }
 
+export { viewOf as peerToDeviceView };
 function viewOf(raw: unknown): ToDeviceView {
   const row = object(raw), localpart = text(row.localpart);
   const view: ToDeviceView = {

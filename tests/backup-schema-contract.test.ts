@@ -100,16 +100,17 @@ for (const migrated of [false, true]) {
         if (kind === 'server') {
           assertEquals(
             await db.query("SELECT v FROM meta WHERE k='schema_version'"),
-            [{ v: '90' }],
+            [{ v: '91' }],
           );
           assertEquals(
             (await db.query(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('facade_authority_generation','facade_peer_generations','facade_peer_roster','facade_ingress_peers') ORDER BY name",
+              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('facade_authority_generation','facade_peer_generations','facade_peer_operations','facade_peer_roster','facade_ingress_peers') ORDER BY name",
             )).map((row) => row.name),
             [
               'facade_authority_generation',
               'facade_ingress_peers',
               'facade_peer_generations',
+              'facade_peer_operations',
               'facade_peer_roster',
             ],
           );

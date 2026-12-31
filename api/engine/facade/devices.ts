@@ -245,6 +245,7 @@ function mismatch(message: string): never {
   throw new LinkError('LINK_IDENTITY_MISMATCH', message, 403);
 }
 
+export { viewOf as peerKeyView };
 function viewOf(raw: unknown, version = 2): KeyEnvelope {
   const row = object(raw);
   const localpart = text(row.localpart);

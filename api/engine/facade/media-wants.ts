@@ -114,7 +114,12 @@ export class FacadeMediaWants {
     };
   }
 
-  async read(id: string, pairing: string, signal: AbortSignal): Promise<void> {
+  async read(
+    id: string,
+    pairing: string,
+    signal: AbortSignal,
+    peer = false,
+  ): Promise<void> {
     const remote = AbortSignal.timeout(this.remoteWaitMs());
     let reader: Reader | undefined;
     let readers: Set<Reader> | undefined;
@@ -178,14 +183,17 @@ export class FacadeMediaWants {
               readers.add(reader);
               this.readers.set(id, readers);
             }
-            throw new ReplicaCutPending(pairing, stream(id), true);
+            throw new ReplicaCutPending(pairing, stream(id), !peer);
           });
         },
-        signal,
+        peer ? AbortSignal.any([signal, remote]) : signal,
         remote,
       );
     } catch (error) {
-      if (error instanceof ReplicaCutPending) throw unavailable();
+      if (
+        error instanceof ReplicaCutPending ||
+        error === remote.reason && remote.aborted
+      ) throw unavailable();
       throw error;
     } finally {
       if (reader) readers?.delete(reader);

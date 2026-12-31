@@ -749,6 +749,10 @@ export class Pairings {
       if (receipt.body.seal !== undefined) {
         await retireAtRestoreSeal(conn, current, receipt.body.seal, now);
       }
+      // A sibling hello may have published this revision between grant and
+      // confirmation. Never sign two different active sets at one revision.
+      await conn.execute(`UPDATE facade_control SET revision=revision+1
+        WHERE singleton=1 AND revision=(SELECT revision FROM facade_peer_roster WHERE singleton=1)`);
       await conn.execute(
         "UPDATE facade_pairings SET state='paired',receipt_json=? WHERE id=?",
         [canonicalJson(receipt), id],

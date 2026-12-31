@@ -118,7 +118,7 @@ function authorityCutOf(
   }
 }
 
-function sessionAuthorityOf(raw: unknown): SessionAuthority {
+export function sessionAuthorityOf(raw: unknown): SessionAuthority {
   const row = object(raw);
   if (row.kind !== 'session-authority') {
     throw new LinkError(

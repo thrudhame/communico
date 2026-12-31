@@ -9,11 +9,34 @@ Start by [pairing a Facade](../deploy/digitalocean/README.md#pair-the-buoy-with-
 and setting up [Matrix discovery](INSTALL.md#matrix-discovery).
 For recovery, see [replacing a lost Facade](BACKUP.md#replace-a-lost-f2-facade-with-its-recovery-log).
 
+## Active-active fleets
+
+Pair 2-5 F2 facades to one Home. Give each node its own ID, store, link
+hostname and certificate pin. Allow Home and the other facades to reach
+TCP 8449. Check each node's pairing, peer mesh and certificate in Facade &
+TLS. A report is a snapshot at the last Home exchange. Check the local
+facade status during a Home outage.
+
+The always-on `/_communico/peer/v1/` mesh carries locally authored changes
+in both directions, including encrypted room events and to-device keys.
+Peers learn revocations from newer Home-signed rosters. A partitioned node
+cannot learn a revocation until it reconnects. Remove a dead node's DNS
+record and revoke its pairing before replacing it.
+
+Multiple addresses can help with IP blocking. They cannot bypass domain or
+SNI blocking, force a client to retry, or expire cached DNS answers. More
+copies of data and TLS material increase the blast radius of a compromise.
+A mid-send crash before replication or a lost reply can leave a gap or a
+duplicate on retry. Do not assume exactly-once sends or unlimited offline
+one-time key supplies.
+
 ## Managed facade HTTPS
 
-After normal pairing, set `[facade] acme = "production"` on home and its single
+After pairing, set `[facade] acme = "production"` on Home and every
 facade. Use the same public DNS hostname in `server.name` on both roles and for
-public Matrix discovery. Publish only A/AAAA records that reach the facade;
+public Matrix discovery. For multiple A records, Home coordinates issuance
+and every address must serve stateless HTTP-01 on port 80. Check staging
+before enabling production. Publish only A/AAAA records that reach a live facade;
 if you use CAA, allow `letsencrypt.org`. Selecting production authorizes initial
 account registration under [Let's Encrypt's subscriber terms](https://letsencrypt.org/repository/).
 A CA request for further user action pauses issuance; it is not accepted on
@@ -32,7 +55,7 @@ each other and these public binds. Do not run as root to bind low ports. On
 Linux with systemd, grant only `CAP_NET_BIND_SERVICE` to the non-root facade
 service via `AmbientCapabilities=` and limit its `CapabilityBoundingSet=` to
 that capability. Keep the existing link URL, pin and trust configuration
-unchanged. Home does not run ACME or add a listener in this mode.
+unchanged. A single facade runs ACME itself. Home needs no public listener.
 
 The facade opens public Matrix HTTPS only after enrollment and valid issuance in
 the selected mode. Staging can open the same listener with a test chain that
@@ -131,8 +154,10 @@ HTTPS address before enabling the LAN override. Keep refresh at the issuing
 ingress. A sync may restart once when the ingress changes. During a link
 outage, new logins stay local until the link catches up; a logout or block at
 one ingress may not take effect at the other until then. Without opt-in or a
-compatible completed pair, logins remain local. This does not provide
-automatic network failover for clients or roaming across several facades.
+compatible completed pair, logins remain local. In a multi-facade fleet,
+portable sessions can also move between peers once device and session facts
+arrive. A foreign sync position triggers gap recovery. Clients still have
+to reconnect to a reachable address.
 
 Set up encryption for a new account on Home over LAN first. Initial
 cross-signing identity upload and creation of a key-backup version require
