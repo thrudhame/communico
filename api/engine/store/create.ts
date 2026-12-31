@@ -38,6 +38,13 @@ export type SchemaProvider = {
   readonly migrations?: Readonly<Record<number, (conn: Conn) => Promise<void>>>;
 };
 
+/** Fresh schema DDL and seeds run atomically. Retries replay the entire body. */
+export function schemaBatch(
+  body: (conn: Conn) => Promise<void>,
+): SchemaProvider['apply'] {
+  return (db) => db.tx(body, { mode: 'deferred' });
+}
+
 export const EMPTY_SCHEMA: SchemaProvider = {
   version: 0,
   apply: () => Promise.resolve(),

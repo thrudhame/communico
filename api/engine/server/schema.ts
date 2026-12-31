@@ -8,7 +8,7 @@
 // (presence_seq, receipt_seq) become rows in `counters`, advanced inside
 // the transaction they stamp (no sequences). The store owns the id row,
 // the meta table and the watermarks; this provider owns everything else.
-import type { SchemaProvider } from '#engine/store/create.ts';
+import { schemaBatch, type SchemaProvider } from '#engine/store/create.ts';
 import type { Conn } from '#engine/store/db.ts';
 import { repairCounterCeilings } from '#engine/store/counter-repair.ts';
 import type { DeviceDelta } from '#engine/e2ee-remote.ts';
@@ -663,7 +663,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 
 export const serverSchema: SchemaProvider = {
   version: 91,
-  apply: async (db) => {
+  apply: schemaBatch(async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
     await db.exec(DEVICE_TRACKING_SQL);
@@ -762,7 +762,7 @@ export const serverSchema: SchemaProvider = {
     await db.exec(ADMIN_WARNING_DISMISSALS_SQL);
     await db.exec(AUTHORITY_GENERATION_SQL);
     await initDirectoryRankState(db, true);
-  },
+  }),
   migrations: {
     89: (conn) => conn.exec(AUTHORITY_GENERATION_SQL),
     90: (conn) => conn.exec(PEER_OPERATIONS_SQL),
