@@ -10,7 +10,10 @@
 // a retried transaction the same answer — a cache, not an obligation.
 // EDUs ride after PDUs to their registered handlers.
 import { config } from '#engine/config.ts';
-import { transactionRequest } from './transaction-request.ts';
+import {
+  TransactionOriginMismatch,
+  transactionRequest,
+} from './transaction-request.ts';
 import { eventIdFor } from '#engine/eventid.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Pdu } from '#engine/pdu.ts';
@@ -104,6 +107,9 @@ export function decodeTransaction(rawBody: unknown, origin: string) {
   try {
     return transactionRequest(rawBody, origin);
   } catch (error) {
+    if (error instanceof TransactionOriginMismatch) {
+      throw new MatrixError(403, 'M_FORBIDDEN', error.message);
+    }
     if (!(error instanceof UpstreamError)) throw error;
     const failure = new MatrixError(
       400,

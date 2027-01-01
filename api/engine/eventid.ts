@@ -1,4 +1,4 @@
-import { canonicalJson } from './canonical.ts';
+import { canonicalJson } from './canonical-json.ts';
 import { getRulebook } from './policy.ts';
 import { b64encode, b64encodeStd } from '#engine/signing-primitives.js';
 

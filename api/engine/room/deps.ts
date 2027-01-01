@@ -48,13 +48,7 @@ export type EventSignatureArgs = Parameters<
 >[0];
 export type EventSignatureStatus = 'verified' | 'invalid' | 'key-unavailable';
 
-export async function eventSignatureStatus(
-  keys: KeyResolver,
-  args: EventSignatureArgs,
-): Promise<EventSignatureStatus> {
-  if (keys.eventSignatureStatus) return await keys.eventSignatureStatus(args);
-  return await keys.verifyEventSignature(args) ? 'verified' : 'invalid';
-}
+export { eventSignatureStatus } from './event-signature.ts';
 
 // Fetcher: the federation reads the missing-event recovery needs (plan
 // §2 row 1). `via` is the server to ask. Every answer is untrusted input:

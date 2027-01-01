@@ -26,6 +26,7 @@ import {
 } from '#engine/server/delivery.ts';
 import { FederationHttpError, federationRequest } from './client.ts';
 import { sendVerdicts } from './responses.ts';
+import { transactionTarget } from './transaction-request.ts';
 import { protocol, upstreamCategory } from '#engine/net/upstream-error.ts';
 import { isBlocked, recordPending } from './peers.ts';
 
@@ -325,7 +326,7 @@ export async function dispatchBatch(
   const res = await federationRequest(server, signer, {
     destination: envelope.destination,
     method: 'PUT',
-    path: `/_matrix/federation/v1/send/${encodeURIComponent(envelope.txnId)}`,
+    path: transactionTarget(envelope.txnId),
     body: new TextEncoder().encode(envelope.body),
     maxBytes: config().federation.bulkmaxbytes,
   });
