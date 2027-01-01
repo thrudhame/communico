@@ -327,15 +327,22 @@ Deno.test('Facade setup keeps the pairing step on rejection and clears the codes
 Deno.test('Home pairing sheet submits a trimmed code and retains the returned restart notice', async () => {
   const { api, reply, last } = mockApi();
   const snapshot = { operations: initialOperations };
+  const loaded = Promise.withResolvers<void>();
   const operations = createOperations(
     api,
-    (operations) => snapshot.operations = operations,
+    (operations) => {
+      snapshot.operations = operations;
+      if (operations.fleet.current && operations.fleet.tlsCurrent) {
+        loaded.resolve();
+      }
+    },
     String,
     () => undefined,
   );
   reply({ facade: [] });
   reply({ tls: { mode: 'off', state: 'off' } });
   operations.start('facade');
+  await loaded.promise;
   operations.facade.openPairing();
   await operations.facade.generateHomeCode('wrong');
   assert(snapshot.operations.pairingSheet?.error);
@@ -629,6 +636,106 @@ Deno.test('the Console ignores absent Origin on discovery and handles real mutat
     assertEquals(current.state.sessions, null);
   } finally {
     current.dispose();
+  }
+});
+
+Deno.test('Admin refreshes the same fleet on Overview and Status only, via events, heartbeat and reconnect', async () => {
+  let socket!: Parameters<OpenEventSocket>[0];
+  let reads = 0;
+  let accepted = 0;
+  let loaded = Promise.withResolvers<void>();
+  const api = createAdminApi((path) => {
+    if (path.endsWith('/discovery')) {
+      return Promise.resolve(Response.json(discovery));
+    }
+    if (path.endsWith('/session')) {
+      return Promise.resolve(
+        Response.json({ authenticated: true, ...identity }),
+      );
+    }
+    if (path.endsWith('/facade/status')) {
+      reads++;
+      return Promise.resolve(Response.json({
+        facade: [{
+          id: `grant-${reads}`,
+          node: 'edge_1',
+          state: 'paired',
+          asOf: Date.now(),
+          revision: reads,
+        }],
+      }));
+    }
+    if (path.endsWith('/facade/tls/status')) {
+      return Promise.resolve(
+        Response.json({ tls: { mode: 'off', state: 'off' } }),
+      );
+    }
+    return Promise.resolve(apiError('unavailable', 503));
+  });
+  const admin = createAdminConsole(
+    api,
+    (handlers) => {
+      socket = handlers;
+      return () => {};
+    },
+    'https://admin.example',
+    (state) => {
+      const fleet = state.operations.fleet;
+      if (
+        reads > accepted && fleet.current && fleet.tlsCurrent &&
+        fleet.nodes[0]?.row.id === `grant-${reads}`
+      ) loaded.resolve();
+    },
+  );
+  async function expectReading(number: number) {
+    await loaded.promise;
+    assertEquals(reads, number);
+    assertEquals(admin.state.operations.fleet.nodes[0].row.revision, number);
+    accepted = number;
+    loaded = Promise.withResolvers<void>();
+  }
+  const hello = '{"type":"hello","bootId":"home","heartbeatMs":25000}';
+  const ping = '{"type":"ping"}';
+  try {
+    await admin.start();
+    await expectReading(1);
+    socket.message(ping);
+    assertEquals(reads, 1);
+    socket.message(hello);
+    socket.message(ping);
+    await expectReading(2);
+    socket.message('{"type":"changed","topics":["config"]}');
+    await expectReading(3);
+    admin.setRoute({ page: 'facade' });
+    await expectReading(4);
+    socket.message('{"type":"changed","topics":["facade"]}');
+    await expectReading(5);
+    admin.operations.facade.selectFacade('replication');
+    socket.message(ping);
+    admin.operations.facade.selectFacade('conflicts');
+    socket.message(ping);
+    assertEquals(reads, 5);
+    admin.operations.facade.selectFacade('status');
+    await expectReading(6);
+    admin.setOnline(false);
+    assertEquals(admin.state.operations.fleet.offline, 'Offline');
+    admin.setRoute({ page: 'overview' });
+    assertEquals(reads, 6);
+    assert(admin.state.operations.fleet.summary.includes('connected at'));
+    admin.setOnline(true);
+    socket.message(hello);
+    await expectReading(7);
+    admin.setRoute({ page: 'users' });
+    socket.message(ping);
+    assertEquals(reads, 7);
+    admin.setRoute({ page: 'facade' });
+    await expectReading(8);
+    socket.close(4401);
+    assertEquals(admin.state.operations.fleet.nodes, []);
+    socket.message(ping);
+    assertEquals(reads, 8);
+  } finally {
+    admin.dispose();
   }
 });
 

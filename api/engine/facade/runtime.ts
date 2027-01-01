@@ -42,6 +42,7 @@ import {
 } from './identity.ts';
 import { Journal } from './journal.ts';
 import { linkHandler } from './link.ts';
+import { facadeTelemetry } from './telemetry.ts';
 import {
   assertNoSnapshotRollback,
   readAuthorityGeneration,
@@ -1424,6 +1425,10 @@ export async function openFacadeRuntime(
           return managedTls!;
         },
         authorityGeneration: () => readAuthorityGeneration(server),
+        telemetry: facadeTelemetry(
+          store.directory,
+          () => config().facade.pollseconds * 1000,
+        ),
         peerStatus: async (raw) => {
           await mesh.refresh(raw);
           return mesh.status();

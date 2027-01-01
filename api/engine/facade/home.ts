@@ -19,7 +19,7 @@ import { workerFailure } from '#engine/request-diagnostics.ts';
 import { capabilities } from './capabilities.ts';
 import { exportKeyRoster, refreshRetiredKeyDocument } from './control.ts';
 import { buildSignedPeerRoster, savedPeerRoster } from './peer-roster.ts';
-import { reportPeers } from './peer-protocol.ts';
+import { registerFacadeWorker } from './fleet.ts';
 import { productionKeyResolver } from '#engine/federation/keyresolver.ts';
 import { type JournalClient, openJournalClient } from './client.ts';
 import {
@@ -86,6 +86,29 @@ import {
   recordConfirmedPeerGeneration,
 } from './restore-fence.ts';
 
+/** Use the issuer's actual grant. Before a grant is ready for ACME, expose
+ * an active pairing for key staging, never a retired slot as fleet owner. */
+export function sharedTlsObservation<
+  T extends { node: string; pairing?: { id: string; state: string } },
+>(
+  nodes: readonly T[],
+  selected?: { node: string; pairingId: string },
+): T | undefined {
+  const active = nodes.find((item) =>
+    item.pairing?.state === 'paired' &&
+    (!selected ||
+      (item.node === selected.node && item.pairing.id === selected.pairingId))
+  );
+  if (selected && !active) {
+    throw new LinkError(
+      'TLS_AUTHORITY_CHANGED',
+      'managed TLS pairing changed during inspection',
+      409,
+    );
+  }
+  return active;
+}
+
 export async function startHomeLinks(
   app: App,
   apply: (peer: string, stream: Stream) => Promise<boolean> = () =>
@@ -100,6 +123,7 @@ export async function startHomeLinks(
     | 'readRetainedDeviceRouting'
   >,
   managedAcmeTesting?: HomeAcmeTesting,
+  fleetChanged?: () => void,
 ) {
   const settings = config().facade;
   const media = new HomeMediaCopies(app.tenant, config().media.root);
@@ -394,7 +418,6 @@ export async function startHomeLinks(
           ? held
           : await buildSignedPeerRoster(app.server, app.tenant.signer());
       },
-      peers: (peers) => reportPeers(app.server, id, peers),
       read: () => readConfirmedPeerGeneration(app.server, id),
       record: (generation) =>
         app.server.tx(async (conn) => {
@@ -536,6 +559,7 @@ export async function startHomeLinks(
         pollseconds: () => config().facade.pollseconds,
         reconnectmaxseconds: () => config().facade.reconnectmaxseconds,
         observeHello,
+        fleet: registerFacadeWorker(app.server, client.peer, fleetChanged),
         observeHealth: (healthy) => roamingHealth.setHealthy(id, healthy),
         verifyRoaming: settings.phase === 'f2'
           ? (records) => roaming.verify(id, records)
@@ -927,21 +951,18 @@ export async function startHomeLinks(
       if (!multiTls) return await observeTlsNode(settings.nodes[0]);
       const nodes: Awaited<ReturnType<typeof observeTlsNode>>[] = [];
       for (const node of settings.nodes) nodes.push(await observeTlsNode(node));
-      let schedule;
-      if (homeAcme) {
-        const selected = await selectHomeAcmeGrant();
-        if (selected) {
-          const observed = nodes.find((item) => item.node === selected.node);
-          schedule = await homeAcme.operatorStatus(
-            selected.grant,
-            pairings,
-            (observed && 'inventory' in observed
-              ? observed.inventory?.leaf
-              : undefined) ?? null,
-          );
-        }
-      }
-      return { ...nodes[0], nodes, schedule };
+      const selected = await selectHomeAcmeGrant();
+      const observed = sharedTlsObservation(nodes, selected);
+      const schedule = homeAcme && selected
+        ? await homeAcme.operatorStatus(
+          selected.grant,
+          pairings,
+          (observed && 'inventory' in observed
+            ? observed.inventory?.leaf
+            : undefined) ?? null,
+        )
+        : undefined;
+      return { ...observed, nodes, schedule };
     }),
     close() {
       return closed ??= (async () => {

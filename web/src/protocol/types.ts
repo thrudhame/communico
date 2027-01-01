@@ -205,9 +205,26 @@ export type FederationOutbox = {
 export type FacadePairing = {
   id: string;
   node: string;
-  state: string;
+  state: 'pending' | 'granting' | 'paired' | 'revoked';
   revision: number;
+  asOf: number;
+  restartRequired?: boolean;
+  retiredAt?: number;
   roamingDuplicateTransactions?: number;
+  incarnation?: string;
+  freshForMs?: number;
+  link?: {
+    state: 'connected' | 'lost' | 'unknown';
+    lastContact: number | null;
+    stale: boolean;
+  };
+  pending?: { outbound: number | null; inbound: number | null };
+  version?: string | null;
+  disk?: {
+    availableBytes: number;
+    totalBytes: number;
+    observed: number;
+  } | null;
   peers?: { node: string; connected: boolean; rosterRevision: number }[];
   observed?: number;
 };
@@ -274,10 +291,24 @@ type TlsError =
 export type TlsStatus = {
   nodes?: {
     node: string;
+    pairing?: { id: string; state: string };
+    lastExchange?: number;
     linkReady?: boolean;
     error?: string;
-    inventory?: { leaf: TlsStatus['leaf']; delivery: TlsStatus['delivery'] };
+    inventory?: Pick<
+      TlsStatus,
+      'active' | 'pending' | 'rotation' | 'leaf' | 'delivery'
+    >;
   }[];
+  schedule?: {
+    state: 'idle' | 'scheduled' | 'retry' | 'paused';
+    nextRenewal: number | null;
+    nextAttempt: number | null;
+    caRetryAt: number | null;
+    lastSuccess: number | null;
+    lastError: TlsError | null;
+    uncertainOrderRetries: number;
+  } | null;
   role: 'home';
   mode: TlsMode;
   state:

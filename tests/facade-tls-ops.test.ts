@@ -1,4 +1,5 @@
-import { assertEquals } from '@std/assert';
+import { assert, assertEquals } from '@std/assert';
+import metadata from '#root/deno.json' with { type: 'json' };
 import { startAdmin } from '#root/api/admin/index.ts';
 import { tlsOperations } from '#root/api/admin/facade-tls.ts';
 import { DiagnosticCommand } from '#tests/helpers/child-diagnostics.ts';
@@ -122,6 +123,8 @@ Deno.test('paired home schedules one durable TLS key over its Unix socket withou
     home = await startHome();
     const status = async () =>
       (await adminCall(socket, 'facade/tls/status')).body.result;
+    const fleet = async () =>
+      (await adminCall(socket, 'facade/status')).body.result[0];
     const rotate = () => adminCall(socket, 'facade/tls/rotate');
     const paired = await adminCall(socket, 'facade/pair', {
       node: 'edge_a',
@@ -145,6 +148,15 @@ Deno.test('paired home schedules one durable TLS key over its Unix socket withou
       }
       await pause(30);
     }
+    const online = await fleet();
+    assertEquals(online.id, paired.body.result.id);
+    assertEquals(online.link.state, 'connected');
+    assertEquals(online.version, metadata.version);
+    assert(online.disk.availableBytes >= 0);
+    assert(online.disk.availableBytes <= online.disk.totalBytes);
+    assert(online.disk.observed <= online.link.lastContact);
+    assert(online.link.lastContact <= online.asOf);
+    assert(!JSON.stringify(online).includes(tls.dir));
     await edge.dispose();
     edge = undefined;
 
@@ -152,6 +164,10 @@ Deno.test('paired home schedules one durable TLS key over its Unix socket withou
       const until = Date.now() + 6000;
       while ((await status()).link.ready && Date.now() < until) await pause(40);
       assertEquals((await status()).link.ready, false);
+      const offline = await fleet();
+      assertEquals(offline.link.state, 'lost');
+      assert(offline.link.lastContact >= online.link.lastContact);
+      assertEquals(offline.version, metadata.version);
     });
 
     const replies = await Promise.all([rotate(), rotate()]);
@@ -178,6 +194,10 @@ Deno.test('paired home schedules one durable TLS key over its Unix socket withou
       'cold home starts with an unconfirmed link while facade is offline',
       async () => {
         assertEquals((await status()).link.ready, false);
+        const cold = await fleet();
+        assertEquals(cold.link.state, 'unknown');
+        assertEquals(cold.link.lastContact, null);
+        assertEquals(cold.disk, null);
       },
     );
     await t.step(

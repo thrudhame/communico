@@ -161,7 +161,12 @@ export async function openBrowser(initialScript?: string) {
     modifiers = 0,
   ) {
     const fields = { key, windowsVirtualKeyCode, modifiers };
-    await send('Input.dispatchKeyEvent', { type: 'keyDown', ...fields });
+    // Chromium needs the carriage return to activate a focused native button.
+    await send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      ...fields,
+      text: key === 'Enter' ? '\r' : undefined,
+    });
     await send('Input.dispatchKeyEvent', { type: 'keyUp', ...fields });
   }
 
@@ -198,6 +203,15 @@ export async function openBrowser(initialScript?: string) {
     });
     assert(nodeId, `Missing file input: ${selector}`);
     await send('DOM.setFileInputFiles', { nodeId, files: [file] });
+  }
+
+  function viewport(width: number, height: number) {
+    return send<void>('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
   }
 
   async function capture(path: string) {
@@ -258,12 +272,7 @@ export async function openBrowser(initialScript?: string) {
     client.onmessage = receive;
     await send('Runtime.enable');
     await send('Page.enable');
-    await send('Emulation.setDeviceMetricsOverride', {
-      width: 1920,
-      height: 1200,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
+    await viewport(1920, 1200);
     // Observe real frames and CloseEvents before the application adds its listeners.
     await send('Page.addScriptToEvaluateOnNewDocument', {
       source: `window.adminFrames = []; window.adminCloses = [];
@@ -291,6 +300,7 @@ export async function openBrowser(initialScript?: string) {
       goto,
       allowDownloads,
       chooseFile,
+      viewport,
       capture,
       renders,
       [Symbol.asyncDispose]: close,

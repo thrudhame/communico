@@ -13,9 +13,12 @@ For recovery, see [replacing a lost Facade](BACKUP.md#replace-a-lost-f2-facade-w
 
 Pair 2-5 F2 facades to one Home. Give each node its own ID, store, link
 hostname and certificate pin. Allow Home and the other facades to reach
-TCP 8449. Check each node's pairing, peer mesh and certificate in Facade &
-TLS. A report is a snapshot at the last Home exchange. Check the local
-facade status during a Home outage.
+TCP 8449. In [Facade & TLS > Status](ADMINISTRATION.md#facade-connections),
+open each paired node to check its Home link, directional peer reports,
+replication backlog and certificate delivery. Check the dates: cached disk
+samples and TLS exchanges can predate the last successful link contact.
+Older Facades may omit disk and version; older Home versions can ignore
+these optional readings. Check local Facade status during a Home outage.
 
 The always-on `/_communico/peer/v1/` mesh carries locally authored changes
 in both directions, including encrypted room events and to-device keys.

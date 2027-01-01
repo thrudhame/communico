@@ -4,6 +4,7 @@ import type { Conn } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import { openRoom } from '#engine/room/index.ts';
 import { publicInventory } from '#engine/tenant/public-replica.ts';
+import type { PeerRosterEntry } from './protocol.ts';
 
 type ProgressCut = { sequence: number; hash: string; sourceCut: number | null };
 type SourceCut = {
@@ -24,6 +25,62 @@ type ProgressStream = {
   ready: boolean;
   declaredCut: number | null;
 };
+
+// Only an export acknowledgement describes remote application. A published
+// stream with no acknowledgement starts at the empty cut, just as in Journal.
+const journalHeads =
+  `SELECT s.peer,s.direction,s.source,s.incarnation,s.stream,a.stream AS ack_stream,
+  s.received AS head,s.received_hash AS head_hash,
+  CASE WHEN s.direction='out' THEN COALESCE(a.received,0) ELSE s.received END AS received,
+  CASE WHEN s.direction='out' THEN COALESCE(a.received_hash,'') ELSE s.received_hash END AS received_hash,
+  CASE WHEN s.direction='out' THEN COALESCE(a.applied,0) ELSE s.applied END AS applied,
+  CASE WHEN s.direction='out' THEN COALESCE(a.applied_hash,'') ELSE s.applied_hash END AS applied_hash
+  FROM facade_streams s LEFT JOIN facade_export_acks a
+  ON s.direction='out' AND a.peer=s.peer AND a.source=s.source
+  AND a.incarnation=s.incarnation AND a.stream=s.stream`;
+
+/** Primary-key ranges for current heads and ACKs. No payloads, history, domain
+ * source cuts or per-stream round trips. Absence and inconsistent cuts are
+ * unknown, not a zero debt. Never cancel a negative debt against another row. */
+export async function pendingJournalRecords(
+  conn: Conn,
+  { node, pairing, incarnation }: Pick<
+    PeerRosterEntry,
+    'node' | 'pairing' | 'incarnation'
+  >,
+) {
+  async function pending(direction: 'out' | 'in', source: string, id: string) {
+    const [row] = await conn.query(
+      `SELECT SUM(CAST(head-applied AS REAL)) AS pending,COUNT(ack_stream) AS matched,
+         MAX(CASE WHEN typeof(head)='integer' AND typeof(received)='integer'
+           AND typeof(applied)='integer' AND head<=${Number.MAX_SAFE_INTEGER}
+           AND head>=received AND received>=applied AND applied>=0
+           AND (head<>received OR head_hash=received_hash)
+           AND (received<>applied OR received_hash=applied_hash)
+           THEN 0 ELSE 1 END) AS invalid
+       FROM (${journalHeads}
+         WHERE s.peer=? AND s.direction=? AND s.source=? AND s.incarnation=?)`,
+      [node, direction, source, id],
+    );
+    if (
+      row?.invalid !== 0 || typeof row.pending !== 'number' ||
+      !Number.isSafeInteger(row.pending)
+    ) return null;
+    if (direction === 'out') {
+      // An orphaned acknowledgement is not evidence of an empty stream.
+      const [acks] = await conn.query(
+        'SELECT COUNT(*) AS n FROM facade_export_acks WHERE peer=? AND source=? AND incarnation=?',
+        [node, source, id],
+      );
+      if (acks.n !== row.matched) return null;
+    }
+    return row.pending;
+  }
+  return {
+    outbound: await pending('out', 'home', pairing),
+    inbound: await pending('in', node, incarnation),
+  };
+}
 
 export async function replicationProgress(
   store: Store,
@@ -78,7 +135,7 @@ export async function replicationProgress(
     const result: ProgressStream[] = [];
     for (
       const row of await conn.query(
-        'SELECT * FROM facade_streams ORDER BY peer,direction,source,incarnation,stream',
+        `${journalHeads} ORDER BY s.peer,s.direction,s.source,s.incarnation,s.stream`,
       )
     ) {
       const scope = String(row.stream);
@@ -114,24 +171,11 @@ export async function replicationProgress(
         Number(row.received),
         String(row.received_hash),
       );
-      let applied = await cut(Number(row.applied), String(row.applied_hash));
-      let observed = received;
+      const applied = await cut(Number(row.applied), String(row.applied_hash));
       let published: ProgressCut | null = null;
       let ready = false;
       if (row.direction === 'out') {
-        published = received;
-        const [ack] = await conn.query(
-          'SELECT received,received_hash,applied,applied_hash FROM facade_export_acks WHERE peer=? AND source=? AND incarnation=? AND stream=?',
-          [row.peer, row.source, row.incarnation, row.stream],
-        );
-        observed = await cut(
-          Number(ack?.received ?? 0),
-          String(ack?.received_hash ?? ''),
-        );
-        applied = await cut(
-          Number(ack?.applied ?? 0),
-          String(ack?.applied_hash ?? ''),
-        );
+        published = await cut(Number(row.head), String(row.head_hash));
         ready = applied.sequence > 0 &&
           (!membership || membershipSource !== null);
       } else {
@@ -174,7 +218,7 @@ export async function replicationProgress(
         source: String(row.source),
         incarnation: String(row.incarnation),
         scope,
-        received: observed,
+        received,
         published,
         applied,
         ready,

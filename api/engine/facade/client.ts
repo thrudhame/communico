@@ -32,6 +32,7 @@ import {
   MEDIA_WANTS_CAPABILITY,
   negotiate,
   object,
+  type PeerRoster,
   recordOf,
   RETAINED_REPLAY_READERS,
   ROAMING_CAPABILITY,
@@ -43,7 +44,8 @@ import {
   text,
 } from './protocol.ts';
 import { LINK_PREFIX, LinkClient, type LinkTls } from './transport.ts';
-import { peerStatusOf } from './peer-protocol.ts';
+import { type PeerStatus, peerStatusOf } from './peer-protocol.ts';
+import { type FacadeTelemetry, telemetryOf } from './telemetry.ts';
 import type { MediaCopyRoute } from './media-copy.ts';
 import { tlsBinding } from '#engine/tls/custody.ts';
 import {
@@ -63,8 +65,16 @@ import {
   type TlsProfile,
 } from '#engine/tls/wire.ts';
 
+type HelloObservation = FacadeTelemetry & {
+  peers?: (PeerStatus & { pairing: string; incarnation: string })[];
+  rosterRevision?: number;
+};
+
 export type Hello = {
   revision: number;
+  // Null means superseded. An older Facade still produces an observation
+  // with no optional telemetry; its successful contact must be dated.
+  observation?: HelloObservation | null;
   authorityGeneration?: number;
   wireRanges?: {
     source: string;
@@ -118,6 +128,30 @@ export function acceptsStream(hello: Hello, stream: Stream): boolean {
 }
 export type Cuts = { received: Cut; applied: Cut };
 
+/** Bind directional claims to the signed roster actually sent. Never retain
+ * unbounded lists, unknown names or conflicting claims from a responder. */
+function reportedTargets(
+  roster: PeerRoster,
+  reporter: JournalClient['peer'],
+  reports: PeerStatus[],
+) {
+  if (
+    !roster.peers.some((peer) =>
+      peer.node === reporter.node && peer.pairing === reporter.pairing &&
+      peer.incarnation === reporter.incarnation
+    )
+  ) return;
+  return roster.peers.flatMap(({ node, pairing, incarnation }) => {
+    if (node === reporter.node) return [];
+    const matches = reports.filter((item) =>
+      item.node === node && item.rosterRevision === roster.revision
+    );
+    return matches.length === 1
+      ? [{ ...matches[0], pairing, incarnation }]
+      : [];
+  });
+}
+
 function list(raw: unknown): unknown[] {
   if (!Array.isArray(raw)) {
     throw new LinkError('LINK_BAD_RECORD', 'expected link array', 400);
@@ -147,7 +181,7 @@ function acknowledgement(raw: unknown): Acknowledgement {
 
 export type PeerGenerationStore = {
   roster?(): Promise<import('./protocol.ts').SignedPeerRoster>;
-  peers?(peers: import('./peer-protocol.ts').PeerStatus[]): void;
+  peers?(peers: PeerStatus[]): void;
   read(): Promise<number | undefined>;
   record(generation: number): Promise<void>;
 };
@@ -204,6 +238,7 @@ export class JournalClient {
   #retainedReplay = false;
   #managedTls?: TlsProfile;
   #authorityGeneration?: number;
+  #latestHello?: symbol;
 
   get egressNeverGranted(): boolean {
     return this.#egressNeverGranted;
@@ -461,6 +496,7 @@ export class JournalClient {
     signal?: AbortSignal,
     observedGeneration?: number,
   ): Promise<Hello> {
+    const request = this.#latestHello = Symbol();
     if (
       observedGeneration === undefined &&
       this.#authorityGeneration === undefined &&
@@ -544,9 +580,10 @@ export class JournalClient {
         }),
         home,
       );
-    if (value.peers !== undefined && this.generationStore?.peers) {
-      this.generationStore.peers(list(value.peers).map(peerStatusOf));
-    }
+    const peers = value.peers !== undefined &&
+        (peerRoster || this.generationStore?.peers)
+      ? list(value.peers).map(peerStatusOf)
+      : undefined;
     const hello = {
       revision,
       ...(authorityGeneration !== undefined && { authorityGeneration }),
@@ -601,8 +638,20 @@ export class JournalClient {
       entry.type === MEDIA_WANTS_CAPABILITY.type &&
       entry.version === MEDIA_WANTS_CAPABILITY.version
     );
+    // A delayed reply (including one waiting on the generation commit) may
+    // finish its own call, but cannot replace the newer worker observation.
+    const current = this.#latestHello === request && !signal?.aborted;
+    if (current && peers) this.generationStore?.peers?.(peers);
     return {
       ...hello,
+      observation: current
+        ? {
+          ...telemetryOf(value.telemetry),
+          peers: peers && peerRoster &&
+            reportedTargets(peerRoster, this.peer, peers),
+          rosterRevision: peerRoster?.revision,
+        }
+        : null,
       ...(this.retainedReplay ? { retainedReplay: true } as const : {}),
       ...roamingHelloCapabilities(negotiated),
       ...(managedTls && { managedTls }),

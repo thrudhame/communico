@@ -339,6 +339,8 @@ if (config().server.role === 'facade') {
           );
         }
         : undefined,
+      undefined,
+      () => adminHttp?.events.emit('facade'),
     );
     const lan = startHomeLanHttps(links, matrix);
     drainManaged = lan?.close;

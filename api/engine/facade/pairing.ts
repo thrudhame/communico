@@ -1356,22 +1356,41 @@ function matchesSealedLocal(
     });
 }
 
-/** Registry inspection does not require any signing or TLS credential. */
-export async function pairingStatus(db: Database): Promise<{
-  id: string;
-  node: string;
-  state: string;
-  revision: number;
-}[]> {
-  const rows = await db.query(
-    'SELECT id,node,state,revision FROM facade_pairings ORDER BY id',
-  );
-  return rows.map((row) => ({
+function pairingSummary(row: Record<string, unknown>) {
+  return {
     id: String(row.id),
     node: String(row.node),
     state: String(row.state),
     revision: Number(row.revision),
+  };
+}
+
+/** Registry inspection does not require any signing or TLS credential. */
+export async function pairingStatus(db: Database) {
+  const rows = await db.query(
+    'SELECT id,node,state,revision FROM facade_pairings ORDER BY id',
+  );
+  return rows.map(pairingSummary);
+}
+
+/** Use the same transcript and identity checks as roster publication. Keep
+ * authority material out of the history projection, including old grants. */
+export async function homeFleetRegistry(
+  db: Database,
+  conn: Conn,
+  server: string,
+) {
+  const rows = await conn.query(
+    "SELECT id,node,state,revision,retired_ms FROM facade_pairings WHERE side='home' ORDER BY id",
+  );
+  const pairings = rows.map((row) => ({
+    ...pairingSummary(row),
+    ...(row.retired_ms != null && { retiredAt: integer(row.retired_ms) }),
   }));
+  const roster = pairings.some((pair) => pair.state === 'paired')
+    ? await homePeerRoster(db, server, conn)
+    : undefined;
+  return { pairings, roster };
 }
 
 /** Public authority is read at one control cut, never from an endpoint's

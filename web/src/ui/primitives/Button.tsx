@@ -10,6 +10,7 @@ type ButtonProps =
     | 'role'
     | 'title'
     | 'disabled'
+    | 'autofocus'
     | 'onClick'
     | 'aria-label'
     | 'aria-haspopup'
@@ -34,6 +35,7 @@ export function Button(props: ButtonProps) {
       role={props.role}
       title={props.title}
       disabled={props.disabled}
+      autofocus={props.autofocus}
       onClick={props.onClick}
       aria-label={props['aria-label']}
       aria-haspopup={props['aria-haspopup']}
