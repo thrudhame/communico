@@ -11,6 +11,9 @@ import {
   generateRecoveryKit,
   generateWriterKeyPair,
   type RecoveryKit,
+  type RetentionDecisionPayload,
+  signCommitRecord,
+  signRetentionRecord,
   type WriterKeyPair,
 } from '#engine/backup/automated/kit.ts';
 import {
@@ -25,6 +28,7 @@ import { keyFor } from '#engine/store/layout.ts';
 import {
   type BackupDestinationAdapter,
   LocalBackupAdapter,
+  sweepUnreachableObjects,
 } from '#engine/backup/automated/repository.ts';
 import { AutomatedBackupRuntime } from '#engine/backup/automated/runtime.ts';
 import { BackupStateStore } from '#engine/backup/automated/state.ts';
@@ -271,6 +275,22 @@ async function publishPoint(input: {
   });
 }
 
+function retentionRecord(
+  writer: WriterKeyPair,
+  pointId: string,
+  overrides: Partial<RetentionDecisionPayload> = {},
+) {
+  return signRetentionRecord({
+    format: 1,
+    repositoryId: 'repository-recovery-test',
+    writerKeyId: writer.keyId,
+    action: 'retire',
+    pointId,
+    issuedAt: thirdCut,
+    ...overrides,
+  }, writer.privateKeyPkcs8B64);
+}
+
 function readOnlyAdapter(
   adapter: LocalBackupAdapter,
 ): BackupDestinationAdapter {
@@ -288,7 +308,7 @@ function readOnlyAdapter(
     deleteObject: forbidden('deleteObject'),
     publishCommit: forbidden('publishCommit'),
     publishRetirement: forbidden('publishRetirement'),
-    listRetirements: forbidden('listRetirements'),
+    listRetirements: () => adapter.listRetirements(),
     acquireHold: forbidden('acquireHold'),
     releaseHold: forbidden('releaseHold'),
     listHolds: forbidden('listHolds'),
@@ -324,8 +344,15 @@ Deno.test('guided recovery: blank local state recovers the newest retained point
       sequence: 3,
       cutAt: thirdCut,
     });
-    await Deno.remove(join(adapter.root, 'commits', 'point-one.json'));
-    await Deno.remove(join(adapter.root, 'commits', 'point-two.json'));
+    for (const id of ['point-one', 'point-two']) {
+      await adapter.publishRetirement(
+        `retire-${id}`,
+        await retentionRecord(writer, id),
+      );
+    }
+    const sweep = await sweepUnreachableObjects(adapter, writer.publicKeyB64);
+    assertEquals(sweep.protectedPointIds, ['point-three']);
+    assert(sweep.deletedObjectIds.length > 0);
 
     const preview = await inspectBackupDestination({
       adapter: readOnlyAdapter(adapter),
@@ -345,6 +372,233 @@ Deno.test('guided recovery: blank local state recovers the newest retained point
     assertEquals(preview.configCategories, ['server']);
     assertEquals(preview.externalDependencies, ['federation-dns']);
     assertFalse(preview.includesManagedHttpsKeys);
+    assertFalse('availablePoints' in preview);
+  });
+});
+
+Deno.test('guided recovery: a hold protects retired bytes but only retained points are selectable', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    const input = { adapter, writer, kit };
+    await publishPoint({ ...input, pointId: 'older', sequence: 1 });
+    const newest = await publishPoint({
+      ...input,
+      pointId: 'newer',
+      sequence: 2,
+      cutAt: secondCut,
+    });
+    const options = { adapter: readOnlyAdapter(adapter), kit };
+    for (const action of ['pin', 'unpin'] as const) {
+      await adapter.publishRetirement(
+        action,
+        await retentionRecord(writer, 'newer', { action }),
+      );
+      assertEquals((await inspectBackupDestination(options)).pointId, 'newer');
+    }
+    await adapter.acquireHold({
+      holdId: 'in-flight',
+      pointIds: ['newer'],
+      createdAt: secondCut,
+    });
+    await adapter.publishRetirement(
+      'retire-newer',
+      await retentionRecord(writer, 'newer'),
+    );
+    const sweep = await sweepUnreachableObjects(adapter, [writer]);
+    assertEquals(sweep.protectedPointIds, ['newer', 'older']);
+    assert(await adapter.hasObject(newest.commit.payload.manifestObjectId));
+    assertEquals((await inspectBackupDestination(options)).pointId, 'older');
+
+    let reads = 0;
+    options.adapter.getObject = (id) => {
+      reads++;
+      return adapter.getObject(id);
+    };
+    const stale = { ...options, pointId: 'newer' };
+    await assertRejects(
+      () => inspectBackupDestination(stale),
+      Error,
+      'unknown backup recovery point',
+    );
+    const candidateDir = join(root, 'candidate');
+    await assertRejects(
+      () => runPracticeRestore({ ...stale, candidateDir }),
+      Error,
+      'unknown backup recovery point',
+    );
+    assertFalse(await pathExists(candidateDir));
+    const targetDir = join(root, 'live');
+    const retentionDir = join(root, 'previous');
+    await Deno.mkdir(targetDir);
+    await Deno.writeTextFile(join(targetDir, 'original'), 'keep');
+    await assertRejects(
+      () =>
+        runReplacementRestore({
+          ...stale,
+          targetDir,
+          retentionDir,
+          replace: true,
+          oldServerFenced: true,
+        }),
+      Error,
+      'unknown backup recovery point',
+    );
+    assertFalse(await pathExists(retentionDir));
+    assertEquals(await Deno.readTextFile(join(targetDir, 'original')), 'keep');
+    assertEquals(await directoryEntryCount(targetDir), 1);
+    await adapter.publishRetirement(
+      'retire-older',
+      await retentionRecord(writer, 'older'),
+    );
+    await assertRejects(
+      () => inspectBackupDestination(options),
+      Error,
+      'no retained recovery points',
+    );
+    assertEquals(reads, 0);
+  });
+});
+
+Deno.test('guided recovery: retention signatures respect pinned and historical writer identities', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    const old = await generateWriterKeyPair();
+    const input = { adapter, writer, kit };
+    await publishPoint({ ...input, pointId: 'older', sequence: 1 });
+    await publishPoint({ ...input, pointId: 'newer', sequence: 2 });
+    await adapter.publishRetirement(
+      'retire-newer',
+      await retentionRecord(old, 'newer'),
+    );
+    const options = { adapter: readOnlyAdapter(adapter), kit };
+    const epoch = {
+      writerKeyId: old.keyId,
+      writerPublicKeyB64: old.publicKeyB64,
+    };
+    await assertRejects(
+      () => inspectBackupDestination(options),
+      Error,
+      'retention signature verification failed',
+    );
+    await assertRejects(
+      () =>
+        inspectBackupDestination({
+          ...options,
+          retiredEpochs: [{ ...epoch, writerKeyId: writer.keyId }],
+        }),
+      Error,
+      'retention signature verification failed',
+    );
+    for (
+      const trust of [
+        { retiredEpochs: [epoch] },
+        { retiredWriterPublicKeys: [old.publicKeyB64] },
+      ]
+    ) {
+      const result = await inspectBackupDestination({ ...options, ...trust });
+      assertEquals(result.pointId, 'older');
+    }
+  });
+});
+
+Deno.test('guided recovery: invalid retention history blocks reads and sweep', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    await publishPoint({ adapter, writer, kit, pointId: 'live', sequence: 1 });
+    await adapter.putObject('orphan', encoder.encode('orphan'));
+    const tampered = await retentionRecord(writer, 'live');
+    tampered.payload.action = 'pin';
+    const records = [
+      tampered,
+      await retentionRecord(writer, 'live', { repositoryId: 'other' }),
+      await retentionRecord(writer, '../invalid'),
+      await retentionRecord(writer, 'live', { action: 'invalid' as 'pin' }),
+      await retentionRecord(writer, 'live', { issuedAt: 'invalid' }),
+    ];
+    const reader = readOnlyAdapter(adapter);
+    let reads = 0;
+    reader.getObject = (id) => {
+      reads++;
+      return adapter.getObject(id);
+    };
+    for (const record of records) {
+      await adapter.publishRetirement('decision', record);
+      await assertRejects(() =>
+        inspectBackupDestination({ adapter: reader, kit })
+      );
+      const sweep = await sweepUnreachableObjects(adapter, [writer]);
+      assert(sweep.skippedReason);
+      assertEquals(sweep.deletedObjectIds, []);
+      await Deno.remove(join(adapter.root, 'retirements', 'decision.json'));
+    }
+    reader.listRetirements = () =>
+      Promise.reject(new Deno.errors.NotFound('listed record disappeared'));
+    await assertRejects(
+      () => inspectBackupDestination({ adapter: reader, kit }),
+      Deno.errors.NotFound,
+      'listed record disappeared',
+    );
+    assertEquals(reads, 0);
+  });
+});
+
+Deno.test('guided recovery: only a missing local history directory is empty for read-only copies', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    await publishPoint({ adapter, writer, kit, pointId: 'live', sequence: 1 });
+    await adapter.putObject('orphan', encoder.encode('keep'));
+    const history = join(adapter.root, 'retirements');
+    await Deno.remove(history);
+    const result = await inspectBackupDestination({ adapter, kit });
+    assertEquals(result.pointId, 'live');
+    assertFalse(await pathExists(history));
+    const sweep = await sweepUnreachableObjects(adapter, [writer]);
+    assert(sweep.skippedReason);
+    assertEquals(sweep.deletedObjectIds, []);
+    await Deno.mkdir(history);
+    await Deno.writeTextFile(join(history, 'torn.json'), '{');
+    await assertRejects(() => inspectBackupDestination({ adapter, kit }));
+  });
+});
+
+Deno.test('guided recovery: ambiguous commits and invalid cuts fail even when retired', async () => {
+  await withTempRoot(async (root) => {
+    const adapter = new LocalBackupAdapter(join(root, 'repository'));
+    const { writer, kit } = await makeWriterAndKit();
+    const { commit } = await publishPoint({
+      adapter,
+      writer,
+      kit,
+      pointId: 'live',
+      sequence: 1,
+    });
+    const duplicate = readOnlyAdapter(adapter);
+    duplicate.listCommits = () => Promise.resolve(['live', 'live']);
+    await assertRejects(
+      () => inspectBackupDestination({ adapter: duplicate, kit }),
+      Error,
+      'unambiguous',
+    );
+    await adapter.publishCommit(
+      'bad-cut',
+      await signCommitRecord({
+        ...commit.payload,
+        cutAt: 'invalid',
+      }, writer.privateKeyPkcs8B64),
+    );
+    await adapter.publishRetirement(
+      'retire-bad-cut',
+      await retentionRecord(writer, 'bad-cut'),
+    );
+    await assertRejects(
+      () => inspectBackupDestination({ adapter, kit }),
+      Error,
+      'invalid recovery cut',
+    );
   });
 });
 
@@ -434,6 +688,7 @@ Deno.test('guided recovery: tampered ciphertext is rejected before candidate cre
   await withTempRoot(async (root) => {
     const adapter = new LocalBackupAdapter(join(root, 'repository'));
     const { writer, kit } = await makeWriterAndKit();
+    await publishPoint({ adapter, writer, kit, pointId: 'older', sequence: 0 });
     const published = await publishPoint({
       adapter,
       writer,
