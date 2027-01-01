@@ -68,9 +68,9 @@ to run Communico on your computer.
 **On Linux?** Follow the steps below, [set up a service](docs/INSTALL.md#linux-service)
 or use [Docker or Podman](docs/INSTALL.md#docker-and-podman).
 
-1. Download Communico v0.2.0 for Linux:
-   [Intel/AMD 64-bit](https://github.com/thrudhame/communico/releases/download/v0.2.0/communico-linux-x86_64)
-   or [ARM64](https://github.com/thrudhame/communico/releases/download/v0.2.0/communico-linux-arm64).
+1. Download Communico v0.2.1 for Linux:
+   [Intel/AMD 64-bit](https://github.com/thrudhame/communico/releases/download/v0.2.1/communico-linux-x86_64)
+   or [ARM64](https://github.com/thrudhame/communico/releases/download/v0.2.1/communico-linux-arm64).
    Save it as `communico` in a new private folder in your home directory.
 2. Open a terminal in that folder and run:
 
