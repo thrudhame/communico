@@ -1,4 +1,9 @@
 import { SaxesParser } from 'saxes';
+import { b2S3Region } from '#engine/backup/automated/b2-discovery.ts';
+import {
+  parseB2Versions,
+  requireB2VersionId,
+} from '#engine/backup/automated/b2-versions.ts';
 import {
   type SignedCommitRecord,
   type SignedRetentionRecord,
@@ -297,6 +302,9 @@ export function s3WriterFailure(checks: CapabilityReport['checks']): string {
   if (checks.within_deadline === false) {
     return 'S3 writer check timed out. Check the endpoint and network connection, then retry.';
   }
+  if (checks.b2_versioned_write !== undefined) {
+    return 'Could not verify B2 versioned writes. Check the bucket, prefix and permission to list, read, write and delete file versions.';
+  }
   if (checks.conditional_put_supported === false) {
     return 'The S3 endpoint rejected conditional PUT (HTTP 501). Use storage that supports If-None-Match: * to prevent overwrites.';
   }
@@ -322,6 +330,7 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
   private readonly secretAccessKey: string;
   private readonly sessionToken?: string;
   private readonly pathStyle: boolean;
+  private readonly b2: boolean;
   private readonly fetchImpl: typeof fetch;
 
   constructor(config: S3AdapterConfig) {
@@ -346,6 +355,8 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     }
     this.bucket = config.bucket;
     this.region = config.region;
+    const b2Region = b2S3Region(config.endpoint.replace(/\/$/, ''));
+    this.b2 = b2Region !== undefined && b2Region === this.region;
     this.prefix = normalizePrefix(config.prefix);
     this.accessKeyId = config.accessKeyId;
     this.secretAccessKey = config.secretAccessKey;
@@ -358,6 +369,10 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
 
   private get secrets(): string[] {
     return [this.accessKeyId, this.secretAccessKey, this.sessionToken ?? ''];
+  }
+
+  private get writeCheck(): string {
+    return this.b2 ? 'b2_versioned_write' : 'conditional_write';
   }
 
   private async guard<T>(operation: () => Promise<T>): Promise<T> {
@@ -428,20 +443,56 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     key: string,
     signal?: AbortSignal,
   ): Promise<Uint8Array> {
-    const response = await this.request('GET', this.objectUrl(key), signal);
+    return await this.readUrl(this.objectUrl(key), signal);
+  }
+
+  private async readUrl(url: URL, signal?: AbortSignal): Promise<Uint8Array> {
+    const response = await this.request('GET', url, signal);
+    const version = url.searchParams.get('versionId');
+    if (version && response.headers.get('x-amz-version-id') !== version) {
+      await response.body?.cancel();
+      throw new Error('B2 read-back version mismatch');
+    }
     const bytes = await abortable(signal, () => response.arrayBuffer());
     return new Uint8Array(bytes);
   }
 
-  private async writeKey(
+  private async b2Versions(key: string, signal?: AbortSignal) {
+    const url = this.objectUrl('');
+    url.searchParams.set('versions', '');
+    url.searchParams.set('prefix', key);
+    url.searchParams.set('max-keys', '2');
+    const bytes = await this.readUrl(url, signal);
+    const xml = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return parseB2Versions(xml, key);
+  }
+
+  private async putB2(
     key: string,
     bytes: Uint8Array,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<URL> {
+    if ((await this.b2Versions(key, signal)).length) {
+      throw new Deno.errors.AlreadyExists('backup object already exists');
+    }
+    const url = this.objectUrl(key);
+    const response = await this.request('PUT', url, signal, bytes);
+    await response.body?.cancel();
+    const id = requireB2VersionId(response.headers.get('x-amz-version-id'));
+    url.searchParams.set('versionId', id);
+    return url;
+  }
+
+  private async putConditional(
+    key: string,
+    bytes: Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<URL> {
+    const url = this.objectUrl(key);
     const headers = new Headers({ 'If-None-Match': '*' });
     const response = await this.request(
       'PUT',
-      this.objectUrl(key),
+      url,
       signal,
       bytes,
       headers,
@@ -456,11 +507,50 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
       throw new Deno.errors.AlreadyExists('backup object already exists');
     }
     await response.body?.cancel();
+    return url;
   }
 
-  private async writeVerified(key: string, bytes: Uint8Array): Promise<string> {
-    await this.writeKey(key, bytes);
-    const stored = await this.readKey(key);
+  private async writeVerified(
+    key: string,
+    bytes: Uint8Array,
+    { json, signal }: { json?: string; signal?: AbortSignal } = {},
+  ): Promise<{ url: URL; digest: string }> {
+    const url = this.b2
+      ? await this.putB2(key, bytes, signal)
+      : await this.putConditional(key, bytes, signal);
+    try {
+      const digest = await this.verifyReadBack(url, bytes, signal);
+      if (json !== undefined) {
+        const stored = await this.readJsonKey(key, signal);
+        if (canonicalJson(stored) !== json) {
+          throw new Error('backup repository JSON read-back mismatch');
+        }
+      }
+      if (this.b2) {
+        // Observe conflicts after all reads. This is not an atomic create:
+        // never choose a winner or a cleanup ID from the listing.
+        const id = url.searchParams.get('versionId');
+        const versions = await this.b2Versions(key, signal);
+        if (
+          versions.length !== 1 || versions[0].id !== id ||
+          versions[0].marker || !versions[0].latest
+        ) {
+          throw new Error('B2 backup version conflict');
+        }
+      }
+      return { url, digest };
+    } catch (error) {
+      if (this.b2 && !signal?.aborted) await this.deleteUrl(url, signal);
+      throw error;
+    }
+  }
+
+  private async verifyReadBack(
+    url: URL,
+    bytes: Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const stored = await this.readUrl(url, signal);
     if (stored.length !== bytes.length) {
       throw new Error('backup object read-back length mismatch');
     }
@@ -474,10 +564,10 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     return storedDigest;
   }
 
-  private async deleteKey(key: string, signal?: AbortSignal): Promise<void> {
+  private async deleteUrl(url: URL, signal?: AbortSignal): Promise<void> {
     const response = await this.request(
       'DELETE',
-      this.objectUrl(key),
+      url,
       signal,
       emptyBytes,
       new Headers(),
@@ -545,9 +635,12 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     return [...ids].sort();
   }
 
-  private async readJsonKey(key: string): Promise<unknown> {
+  private async readJsonKey(
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
     return parseJson(new TextDecoder('utf-8', { fatal: true }).decode(
-      await this.readKey(key),
+      await this.readKey(key, signal),
     ));
   }
 
@@ -557,19 +650,16 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     value: unknown,
   ): Promise<void> {
     const key = this.key(directory, id, '.json');
-    await this.writeVerified(key, encoder.encode(canonicalJson(value)));
-    const stored = await this.readJsonKey(key);
-    if (canonicalJson(stored) !== canonicalJson(value)) {
-      throw new Error('backup repository JSON read-back mismatch');
-    }
+    const json = canonicalJson(value);
+    await this.writeVerified(key, encoder.encode(json), { json });
   }
 
   async putObject(id: string, bytes: Uint8Array): Promise<ObjectReceipt> {
-    return await this.guard(async () => ({
-      id,
-      size: bytes.length,
-      sha256: await this.writeVerified(this.key('objects', id), bytes),
-    }));
+    return await this.guard(async () => {
+      const key = this.key('objects', id);
+      const { digest } = await this.writeVerified(key, bytes);
+      return { id, size: bytes.length, sha256: digest };
+    });
   }
 
   async getObject(id: string): Promise<Uint8Array> {
@@ -585,7 +675,9 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
   }
 
   async deleteObject(id: string): Promise<void> {
-    await this.guard(() => this.deleteKey(this.key('objects', id)));
+    await this.guard(() =>
+      this.deleteUrl(this.objectUrl(this.key('objects', id)))
+    );
   }
 
   async publishCommit(
@@ -637,7 +729,9 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
   }
 
   async releaseHold(holdId: string): Promise<void> {
-    await this.guard(() => this.deleteKey(this.key('holds', holdId, '.json')));
+    await this.guard(() =>
+      this.deleteUrl(this.objectUrl(this.key('holds', holdId, '.json')))
+    );
   }
 
   async listHolds(): Promise<HoldRecord[]> {
@@ -674,7 +768,7 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     const signal = AbortSignal.timeout(15000);
     const checks: CapabilityReport['checks'] = {
       write: false,
-      conditional_write: false,
+      [this.writeCheck]: false,
       read: false,
       read_back: false,
       listing: false,
@@ -690,7 +784,7 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
       if (signal.aborted) {
         checks.within_deadline = false;
       } else if (
-        error instanceof S3HttpError && error.method === 'PUT' &&
+        !this.b2 && error instanceof S3HttpError && error.method === 'PUT' &&
         error.status === 501
       ) {
         checks.conditional_put_supported = false;
@@ -704,6 +798,16 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     }
   }
 
+  private async writeProbe(
+    key: string,
+    bytes: Uint8Array,
+    signal: AbortSignal,
+  ): Promise<URL> {
+    // Generic S3 probes check the conditional response before any read.
+    if (!this.b2) return await this.putConditional(key, bytes, signal);
+    return (await this.writeVerified(key, bytes, { signal })).url;
+  }
+
   private async probeWriter(
     checks: CapabilityReport['checks'],
     signal: AbortSignal,
@@ -711,20 +815,20 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
     const probeId = 'probe-' + crypto.randomUUID();
     const key = this.key('probes', probeId);
     const bytes = crypto.getRandomValues(new Uint8Array(64));
-    let cleanup = false;
+    let cleanup: URL | undefined;
     try {
-      await this.writeKey(key, bytes, signal);
-      cleanup = true;
+      cleanup = await this.writeProbe(key, bytes, signal);
       checks.write = true;
       const different = bytes.slice();
       different[0] ^= 1;
       try {
-        await this.writeKey(key, different, signal);
-        throw new Error('S3 accepted a duplicate conditional write');
+        const duplicate = await this.writeProbe(key, different, signal);
+        if (this.b2) await this.deleteUrl(duplicate, signal);
+        throw new Error('S3 accepted a duplicate write');
       } catch (error) {
         if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
       }
-      checks.conditional_write = true;
+      checks[this.writeCheck] = true;
       const stored = await this.readKey(key, signal);
       checks.read = true;
       if (stored.length !== bytes.length) {
@@ -738,15 +842,18 @@ export class S3BackupAdapter implements BackupDestinationAdapter {
         throw new Error('backup writer probe is missing from listing');
       }
       checks.listing = true;
-      await this.deleteKey(key, signal);
-      cleanup = false;
-      if (await this.hasKey(key, signal)) {
+      await this.deleteUrl(cleanup, signal);
+      cleanup = undefined;
+      if (
+        await this.hasKey(key, signal) ||
+        (this.b2 && (await this.b2Versions(key, signal)).length)
+      ) {
         throw new Error('backup writer probe survived deletion');
       }
       checks.delete = true;
     } finally {
       if (cleanup && !signal.aborted) {
-        await this.deleteKey(key, signal).catch(() => {});
+        await this.deleteUrl(cleanup, signal).catch(() => {});
       }
     }
   }
