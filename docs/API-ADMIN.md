@@ -152,9 +152,18 @@ in an S3 target. Discovery does not save credentials or return a B2 token.
 
 Destination creation and updates also accept `verifyWriter: true` alongside
 the fields above. This requires an active kit and probes the proposed writer
-before saving. For S3, a second conditional write must be rejected and the
-original bytes must remain intact. A failed probe returns
+before saving. For S3, a duplicate write must be rejected and the original
+bytes must remain intact. A failed probe returns
 `400 writer_verification_failed` without saving the change.
+
+For `https://s3.<region>.backblazeb2.com` with a matching region and root
+path, the writer uses B2 version checks (`b2_versioned_write`) instead of
+provider conditional PUT (`conditional_write`). It lists versions before
+and after each upload and verifies the bytes by version ID. Existing versions
+and delete markers block reuse. Conflict detection is not atomic; use one
+writer per folder. Probe cleanup deletes the specific uploaded version.
+Other S3 endpoints require `If-None-Match: *`. HTTP 501 does not trigger
+a retry without that condition.
 
 `includeManagedHttpsKeys` defaults to false and is read when each backup run
 starts, so changes apply only to runs that start after the change (not runs

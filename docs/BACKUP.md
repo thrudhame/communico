@@ -50,13 +50,23 @@ read, write and delete files. An unrestricted key also needs permission to
 list buckets. Select the bucket and use a dedicated folder that matches any
 key prefix restriction. Record the bucket and folder for recovery.
 
-Communico uses the discovered regional S3 endpoint. Before enabling automatic
-backups, it checks that the endpoint refuses to overwrite an existing object
-on a conditional write. If the endpoint lacks conditional PUT support
-(`If-None-Match: *`, HTTP 501) or fails the check, this flow cannot enable
-the destination. Choose storage that supports create-only writes.
-Check B2 lifecycle rules separately: deleting a file can leave older versions
-that still count toward storage charges.
+Communico uses the discovered regional S3 endpoint and B2 file versions.
+It checks for existing versions and delete markers before uploading.
+After reading back the bytes by version ID and checking any JSON record
+by name, it checks that the uploaded version is still the only one.
+Before enabling automatic backups it also tries a duplicate
+write, checks that the original bytes are still visible and deletes the
+probe by version ID.
+
+Use a dedicated folder for each writer. These checks detect conflicts but
+cannot make creation atomic. Concurrent uploads to the same name can be
+briefly visible and both attempts can fail. Communico only removes its own
+version on conflict. An interrupted upload or failed cleanup can leave a
+version behind.
+
+Normal retention deletes hide files with delete markers. Older versions can
+still incur storage charges. Review B2 lifecycle rules for the folder and
+avoid rules that hide or expire files still needed for recovery.
 
 ## Guided recovery
 

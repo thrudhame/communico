@@ -6,6 +6,10 @@ const bucketName = /^(?=.{6,63}$)[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$/;
 
 export class B2DiscoveryError extends Error {}
 
+export function b2S3Region(origin: string): string | undefined {
+  return s3Origin.exec(origin)?.[1];
+}
+
 type Fields = Record<string, unknown>;
 
 function fields(value: unknown): Fields {
@@ -108,7 +112,7 @@ export async function discoverB2Buckets(
     const { apiUrl, s3ApiUrl, allowed } = fields(
       fields(auth.apiInfo).storageApi,
     );
-    const region = typeof s3ApiUrl === 'string' && s3Origin.exec(s3ApiUrl)?.[1];
+    const region = typeof s3ApiUrl === 'string' && b2S3Region(s3ApiUrl);
     if (
       typeof apiUrl !== 'string' || !nativeOrigin.test(apiUrl) ||
       typeof s3ApiUrl !== 'string' || !region ||
