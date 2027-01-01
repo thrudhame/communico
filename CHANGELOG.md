@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.2.1] - 2027-01-01
+
+### Fix
+
+- **Backblaze B2 setup and automatic encrypted backups:** Find buckets with
+  your application key in **Admin > Backups** or **Restore from backup**.
+  Communico now checks B2 file versions and reads back each upload by version
+  ID, so B2's lack of conditional PUT support no longer blocks backups. Use
+  a dedicated folder per writer. Other S3 endpoints still require conditional
+  writes (`ce848f35`, `23ccb63e`, `e833b62f`).
+- **Room sync:** Fixes sticky event delivery after leaving and rejoining a
+  room, includes local Facade events and respects ignored senders
+  (`a3b363bf`, `3ea3c908`, `c234cf8b`).
+
+### Feature
+
+- **Guided Home setup and Admin:** Review your domain and first account
+  before starting Home. The Overview checklist guides you through saving a
+  recovery kit, testing storage and checking your first backup.
+  View and end other Admin sessions without signing out Matrix devices
+  (`ce848f35`, `23ccb63e`).
+- **Multiple Facades:** Pair 2-5 active F2 Facades with one Home. Peers
+  exchange updates directly, Home coordinates managed HTTPS across multiple
+  DNS addresses, and outbound federation can switch to a reachable peer.
+  Check each node's peer connections and certificate in **Facade & TLS**
+  (`f84e84cd`, `d90223af`, `50ee2a40`, `5b2fcdc9`, `7ea3e827`).
+- **Session roaming and encryption:** Once session and device data arrive,
+  clients can reconnect to another Facade and recover gaps in classic sync.
+  Home tracks one-time keys across nodes and reconciles device IDs with
+  surviving peers after a restore (`4d1b33dd`, `dbdaa64b`, `29fa81cf`,
+  `c48497e2`, `b66677f4`, `a6ad71b3`).
+- **Matrix login and calls:** Home issues single-use, two-minute login
+  tokens after password verification. Adds MSC4354 sticky events for calls
+  and delayed leave events (`8ece13ff`, `250d2357`, `f53979e8`).
+
+### Performance
+
+- **Database setup and incremental sync:** Batches table creation in new
+  server and tenant databases. Incremental sync can skip reading unchanged
+  rooms with no new sticky events (`42ad3fab`, `c234cf8b`).
+
+### Docs
+
+- **Operator guides:** Adds Home and Facade architecture guides, refreshes
+  setup and Admin screenshots, and explains how to restore backups after
+  rotating recovery kits (`23b57c8e`, `a13ecf20`, `31c518c9`, `b085b17c`,
+  `90783a2b`, `86f98dfe`).
+
 ## [0.2.0] - 2026-12-29
 
 ### Feature
