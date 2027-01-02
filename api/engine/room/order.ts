@@ -4,11 +4,13 @@ import type { Pdu } from '#engine/pdu.ts';
 
 // One dependency order for held/fetched event packs. Depth is only a stable
 // preference among ready events; remote depth can never precede dependencies.
-export function orderEvents<T extends { eventId: string; pdu: Pdu }>(
+// Reports any cyclic remainder explicitly so callers never treat cycles as
+// successfully ordered or allow a candidate to authorize itself.
+export function orderEventsDetailed<T extends { eventId: string; pdu: Pdu }>(
   events: readonly T[],
   edges: readonly ('prev_events' | 'auth_events')[],
   dependencies: (event: T) => readonly string[] = () => [],
-): T[] {
+): { ordered: T[]; cyclic: Set<string> } {
   const byId = new Map(events.map((event) => [event.eventId, event]));
   const pending = new Map<string, number>();
   const children = new Map<string, string[]>();
@@ -48,12 +50,22 @@ export function orderEvents<T extends { eventId: string; pdu: Pdu }>(
   }
   // Cycles cannot establish authorization. Callers keep not-yet-checked auth
   // candidates rejected, so a cyclic remainder cannot vouch for itself.
+  const cyclic = new Set<string>();
   for (
     const id of [...byId.keys()].filter((id) => !done.has(id)).sort(compare)
   ) {
+    cyclic.add(id);
     ordered.push(byId.get(id)!);
   }
-  return ordered;
+  return { ordered, cyclic };
+}
+
+export function orderEvents<T extends { eventId: string; pdu: Pdu }>(
+  events: readonly T[],
+  edges: readonly ('prev_events' | 'auth_events')[],
+  dependencies: (event: T) => readonly string[] = () => [],
+): T[] {
+  return orderEventsDetailed(events, edges, dependencies).ordered;
 }
 
 function exhausted(): never {

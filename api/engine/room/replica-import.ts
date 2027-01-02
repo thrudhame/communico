@@ -7,9 +7,17 @@ import type { Pdu } from '#engine/pdu.ts';
 import type { Store } from '#engine/store/index.ts';
 import { getRulebook } from '#engine/rulebook/index.ts';
 import { assertAcl } from './acl.ts';
-import { roomCreateId, roomVersionOf, ungroundedPrevs } from './build.ts';
+import {
+  authInputState,
+  isGroundedParent,
+  roomCreateId,
+  roomVersionOf,
+  ungroundedPrevs,
+  unresolvedAuthDeps,
+} from './build.ts';
+import { decideHeldEvidencePlacementInTx } from './evidence.ts';
 import type { CompletionCut } from './completion.ts';
-import type { Fetcher, KeyResolver } from './deps.ts';
+import type { EventRead, Fetcher, KeyResolver } from './deps.ts';
 import { backfill, recoverSuppliedHistory } from './history.ts';
 import { completeCapturedRoomCut } from './hooks.ts';
 import {
@@ -35,7 +43,10 @@ import {
   withRoomReplicaCommit,
 } from './replica-applications.ts';
 import type { ReplicaRoom } from './replica-export.ts';
-import { stageSnapshotEvidence } from './snapshot-install.ts';
+import {
+  assertAuthorizedSnapshotBoundary,
+  stageSnapshotEvidence,
+} from './snapshot-install.ts';
 import { verifySnapshot } from './snapshot.ts';
 import { prepareReceiptPack, type Verified, verify } from './verify.ts';
 import {
@@ -45,6 +56,43 @@ import {
 
 function unavailable(message: string): never {
   throw new MatrixError(503, 'M_UNAVAILABLE', message);
+}
+
+// The closed pack is not an authoritative peer: a miss cannot prove absence.
+// The import owner has already recomputed and verified each map key.
+function replicaEventResult(
+  pack: ReadonlyMap<string, Pdu>,
+  roomId: string,
+  id: string,
+  room: string,
+  signal?: AbortSignal,
+): EventRead {
+  signal?.throwIfAborted();
+  if (room !== roomId) return { kind: 'unavailable' };
+  const pdu = pack.get(id);
+  if (!pdu) return { kind: 'unavailable' };
+  if (
+    pdu.event_id !== id ||
+    (pdu.room_id !== undefined && pdu.room_id !== roomId)
+  ) return { kind: 'invalid' };
+  return { kind: 'found', pdu };
+}
+
+export function replicaEventReads(
+  pack: ReadonlyMap<string, Pdu>,
+  roomId: string,
+): Pick<Fetcher, 'eventResult' | 'event'> {
+  const eventResult: Fetcher['eventResult'] = (id, _via, room, signal) =>
+    Promise.resolve().then(() =>
+      replicaEventResult(pack, roomId, id, room, signal)
+    );
+  return {
+    eventResult,
+    event: async (id, via, room, signal) => {
+      const result = await eventResult(id, via, room, signal);
+      return result.kind === 'found' ? result.pdu : null;
+    },
+  };
 }
 
 export type QuarantinedRoomOpening = {
@@ -327,7 +375,7 @@ async function importRetainedEvent(
       await tx.events.mergeSignatures(evidence);
       const status = await tx.events.getStatus(eventId);
       const receipt = { roomId, createId, events: [eventId] };
-      if (status?.grounding === 'grounded') {
+      if (status !== null && await isGroundedParent(tx, eventId)) {
         if (status.standing === 'accepted') {
           await appendAcceptedDelivery(tx);
         }
@@ -344,33 +392,72 @@ async function importRetainedEvent(
         unavailable('retained room has no live stay');
       }
       await assertAcl(tx, input.self);
-      if (await missingRetainedHistory(tx, pdu)) {
+      const rulebook = getRulebook(roomVersion);
+      const decision = await decideHeldEvidencePlacementInTx(
+        tx,
+        eventId,
+        rulebook,
+        createId,
+      );
+      if (decision.kind === 'decided_negative') {
+        await tx.replicaApplications.finish(attempt, {
+          disposition: 'terminal',
+          receipt: { ...receipt, reason: 'rejected' },
+        });
+        return;
+      }
+      if (decision.kind === 'undecided') {
         return { room, stay: latest.id };
       }
-      const result = await ingestInTx(tx, roomId, pdu, {
+      const existingRow = await tx.events.get(eventId);
+      const effectivePdu = existingRow === null
+        ? pdu
+        : JSON.parse(existingRow.pdu) as Pdu;
+      if (
+        await missingRetainedHistory(
+          tx,
+          effectivePdu,
+          eventId,
+          rulebook,
+          createId,
+        )
+      ) {
+        return { room, stay: latest.id };
+      }
+      const promoteEvidence = decision.kind === 'allow_promotion';
+      const result = await ingestInTx(tx, roomId, effectivePdu, {
         remote: {
           origin: input.self,
           self: input.self,
           oversized,
           ungroundedMs: 0,
-          promoteEvidence: true,
+          promoteEvidence,
         },
       });
-      if (
-        result.grounding !== 'grounded' &&
-        !(result.stored && result.standing === 'rejected')
-      ) {
-        unavailable('retained room event awaits native grounding');
+      if (result.grounding !== 'grounded') {
+        // Pending placeholders, unresolved evidence or ungrounded attempts must
+        // stay retryable without an application receipt, delivery or projection.
+        if (
+          result.grounding === 'pending' || result.unresolved !== undefined
+        ) {
+          unavailable('retained room event awaits native grounding');
+        }
+        const finalState = await authInputState(tx, eventId);
+        if (!finalState.ready || finalState.standing !== 'rejected') {
+          unavailable('retained room event awaits native grounding');
+        }
       }
-      if (result.standing === 'accepted') {
+      if (result.grounding === 'grounded' && result.standing === 'accepted') {
         await appendAcceptedDelivery(tx);
       }
       await tx.replicaApplications.finish(
         attempt,
-        result.standing === 'accepted' ? { disposition: 'applied', receipt } : {
-          disposition: 'terminal',
-          receipt: { ...receipt, reason: result.reason ?? result.standing },
-        },
+        result.grounding === 'grounded' && result.standing === 'accepted'
+          ? { disposition: result.receipt ? 'known' : 'applied', receipt }
+          : {
+            disposition: 'terminal',
+            receipt: { ...receipt, reason: result.reason ?? result.standing },
+          },
       );
     });
   }
@@ -405,10 +492,18 @@ async function importRetainedEvent(
   unavailable('retained room event awaits verified missing history');
 }
 
-async function missingRetainedHistory(tx: RoomTx, pdu: Pdu): Promise<boolean> {
-  if ((await ungroundedPrevs(tx, pdu.prev_events)).length > 0) return true;
-  const auth = await tx.events.list(pdu.auth_events);
-  return pdu.auth_events.some((id) => !auth.has(id));
+async function missingRetainedHistory(
+  tx: RoomTx,
+  pdu: Pdu,
+  eventId: string,
+  rulebook: ReturnType<typeof getRulebook>,
+  createId: string | null,
+): Promise<boolean> {
+  if ((await ungroundedPrevs(tx, pdu.prev_events ?? [])).length > 0) {
+    return true;
+  }
+  return (await unresolvedAuthDeps(tx, pdu, eventId, rulebook, createId))
+    .length > 0;
 }
 
 async function importRoomManifest(
@@ -600,10 +695,18 @@ async function importRoomManifest(
     Promise.reject(new Error('replica is not a network fetcher'));
   let page: Pdu[] = [];
   const fetcher: Fetcher = {
-    event: (id) => Promise.resolve(pack.get(id) ?? null),
-    timestampToEvent: () => Promise.resolve(null),
-    missingEvents: () => Promise.resolve([]),
-    stateIds: (_room, id) => {
+    ...replicaEventReads(pack, manifest.roomId),
+    timestampToEvent: (_room, _ts, _dir, _via, signal) => {
+      signal?.throwIfAborted();
+      return Promise.resolve(null);
+    },
+    missingEvents: (_room, _earliest, _latest, _limit, _via, signal) => {
+      signal?.throwIfAborted();
+      return Promise.resolve([]);
+    },
+    stateIds: (room, id, _via, signal) => {
+      signal?.throwIfAborted();
+      if (room !== manifest.roomId) return Promise.resolve(null);
       const boundary = expandedBoundary(id);
       return Promise.resolve(
         boundary
@@ -611,9 +714,17 @@ async function importRoomManifest(
           : null,
       );
     },
-    state: (_room, id) =>
-      Promise.resolve(boundaries.has(id) ? snapshot(id) : null),
-    eventAuth: (_room, id) => {
+    state: (room, id, _via, signal) => {
+      signal?.throwIfAborted();
+      return Promise.resolve(
+        room === manifest.roomId && boundaries.has(id) ? snapshot(id) : null,
+      );
+    },
+    eventAuth: (room, id, _via, signal) => {
+      signal?.throwIfAborted();
+      if (room !== manifest.roomId || !pack.has(id)) {
+        return Promise.resolve(null);
+      }
       const ids = [...(event(id).auth_events ?? [])];
       const closure = new Set<string>();
       for (let i = 0; i < ids.length; i++) {
@@ -623,7 +734,10 @@ async function importRoomManifest(
       }
       return Promise.resolve([...closure].map(event));
     },
-    backfill: () => Promise.resolve(page),
+    backfill: (room, _from, _limit, _via, signal) => {
+      signal?.throwIfAborted();
+      return Promise.resolve(room === manifest.roomId ? page : []);
+    },
     makeJoin: unsupported,
     sendJoin: unsupported,
   };
@@ -846,6 +960,7 @@ async function importRoomManifest(
             );
           }
           await stageSnapshotEvidence(tx, boundary, step.eventId);
+          await assertAuthorizedSnapshotBoundary(tx, boundary);
         }
         const result = await ingestInTx(tx, room.id, verified.pdu, {
           remote: {

@@ -10,15 +10,22 @@ import {
   getRulebook,
   type StateMap,
 } from '#engine/rulebook/index.ts';
-import { checkDeclaredAuth } from './build.ts';
+import {
+  type AuthInputState,
+  checkDeclaredAuth,
+  classifyDeclaredAuthSync,
+  declaredAuthIds,
+} from './build.ts';
 import type { KeyResolver } from './deps.ts';
-import { orderEvents } from './order.ts';
+import { orderEventsDetailed } from './order.ts';
 import { prepareReceiptPack, verify } from './verify.ts';
 
 export type VerifiedSnapshot = {
+  roomVersion: string;
   pack: Map<string, Pdu>;
   residents: Map<string, string>;
   rejected: Map<string, string>;
+  unresolved: Map<string, string[]>;
   ordered: (readonly [string, Pdu])[];
   snapshot: StateMap;
   createId: string;
@@ -89,11 +96,57 @@ export async function verifySnapshot(
   if (snapshotCreates.length !== 1) {
     badResponse('snapshot has no single create');
   }
-  const ordered = orderEvents(
+  const { ordered: orderedItems, cyclic } = orderEventsDetailed(
     [...pack].map(([eventId, pdu]) => ({ eventId, pdu })),
-    ['auth_events'],
-  ).map(({ eventId, pdu }) => [eventId, pdu] as const);
+    [],
+    (item) => declaredAuthIds(item.pdu, rulebook),
+  );
+  const ordered = orderedItems.map(({ eventId, pdu }) =>
+    [eventId, pdu] as const
+  );
+  const unresolved = new Map<string, string[]>();
+  const decided = new Set<string>();
+  const packLookup = (
+    id: string,
+  ): { pdu: Pdu | null; state: AuthInputState } => {
+    const pdu = pack.get(id) ?? null;
+    if (pdu === null) {
+      return { pdu: null, state: { ready: false, reason: 'missing' } };
+    }
+    if (unresolved.has(id) || !decided.has(id)) {
+      return {
+        pdu,
+        state: { ready: false, reason: 'unresolved_evidence' },
+      };
+    }
+    return {
+      pdu,
+      state: {
+        ready: true,
+        role: 'evidence',
+        standing: rejected.has(id) ? 'rejected' : 'accepted',
+      },
+    };
+  };
   for (const [id, pdu] of ordered) {
+    if (cyclic.has(id)) {
+      rejected.set(id, 'auth_cycle');
+      decided.add(id);
+      continue;
+    }
+    const classification = classifyDeclaredAuthSync(
+      pdu,
+      id,
+      rulebook,
+      snapshotCreates[0],
+      packLookup,
+    );
+    if (classification.kind === 'unresolved') {
+      unresolved.set(id, classification.missing);
+      rejected.set(id, 'unresolved');
+      decided.add(id);
+      continue;
+    }
     rejected.delete(id);
     const chain = checkDeclaredAuth(
       pdu,
@@ -102,6 +155,7 @@ export async function verifySnapshot(
       snapshotCreates[0],
     );
     if (!chain.ok) rejected.set(id, chain.rule);
+    decided.add(id);
   }
   const creates = stateEventIds
     .filter((id) => !rejected.has(id))
@@ -124,9 +178,11 @@ export async function verifySnapshot(
     }
   }
   return {
+    roomVersion: input.roomVersion,
     pack,
     residents,
     rejected,
+    unresolved,
     ordered,
     snapshot,
     createId: String(creates[0].event_id),

@@ -12,6 +12,7 @@
 // into its ladder/failover).
 import { config } from '#engine/config.ts';
 import {
+  type EventRead,
   type Fetcher,
   SendJoinNotDispatched,
   SendJoinRefused,
@@ -19,8 +20,11 @@ import {
 import type { Signer } from '#engine/room/signer.ts';
 import type { Database as Db } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
-import { recoverableUpstream } from '#engine/net/upstream-error.ts';
-import { objectOf } from '#engine/net/json.ts';
+import {
+  recoverableUpstream,
+  upstreamCategory,
+} from '#engine/net/upstream-error.ts';
+import { decodeJson, objectOf } from '#engine/net/json.ts';
 import {
   eventResponse,
   membershipTemplate,
@@ -32,7 +36,9 @@ import {
   transactionPdus,
 } from './responses.ts';
 import {
+  FederationHttpError,
   federationRequest,
+  federationRequestRaw,
   isDefiniteFederationRefusal,
   isEndpointUnknown,
 } from './client.ts';
@@ -55,24 +61,60 @@ export function productionFetcher(
   store: Store,
 ): Fetcher {
   const bulk = () => config().federation.bulkmaxbytes;
+  async function eventResult(
+    id: string,
+    via: string,
+    roomId: string,
+    signal?: AbortSignal,
+  ): Promise<EventRead> {
+    signal?.throwIfAborted();
+    let res: Awaited<ReturnType<typeof federationRequestRaw>>;
+    try {
+      // Transfer limits and HTTP framing can fail before any completed response,
+      // even for a 503. They are not evidence about the advertised event.
+      res = await federationRequestRaw(server, signer, {
+        room: { store, id: roomId },
+        destination: via,
+        method: 'GET',
+        path: `/_matrix/federation/v1/event/${encodeURIComponent(id)}`,
+        body: null,
+        signal,
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      const category = upstreamCategory(error, signal);
+      if (category === 'cancellation' || category === 'local') throw error;
+      if (
+        error instanceof FederationHttpError && error.matrixBody &&
+        error.remoteStatus === 404 && error.errcode === 'M_NOT_FOUND'
+      ) return { kind: 'absent' };
+      return { kind: 'unavailable' };
+    }
+    signal?.throwIfAborted();
+    let document: unknown;
+    try {
+      // A completed proxy document or unreadable JSON is still not an event.
+      document = decodeJson(res.body, res.headers.get('content-type'));
+    } catch (error) {
+      signal?.throwIfAborted();
+      const category = upstreamCategory(error, signal);
+      if (category === 'cancellation' || category === 'local') throw error;
+      return { kind: 'unavailable' };
+    }
+    try {
+      return { kind: 'found', pdu: eventResponse(document) };
+    } catch (error) {
+      signal?.throwIfAborted();
+      const category = upstreamCategory(error, signal);
+      if (category === 'cancellation' || category === 'local') throw error;
+      return { kind: 'invalid' };
+    }
+  }
   return {
-    // GET /_matrix/federation/v1/event/{eventId} — the PDU, or null on
-    // 404/unreachable.
+    eventResult,
     event: async (id, via, roomId, signal) => {
-      try {
-        const res = await federationRequest(server, signer, {
-          room: { store, id: roomId },
-          destination: via,
-          method: 'GET',
-          path: `/_matrix/federation/v1/event/${encodeURIComponent(id)}`,
-          body: null,
-          signal,
-        });
-        return eventResponse(res.json);
-      } catch (error) {
-        if (recoverableUpstream(error, signal)) return null;
-        throw error;
-      }
+      const result = await eventResult(id, via, roomId, signal);
+      return result.kind === 'found' ? result.pdu : null;
     },
 
     timestampToEvent: async (roomId, ts, dir, via, signal) => {

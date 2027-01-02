@@ -6,7 +6,7 @@
 import { canonicalJson } from '#engine/canonical.ts';
 import { eventIdFor, redact } from '#engine/eventid.ts';
 import type { Pdu } from '#engine/pdu.ts';
-import type { Fetcher, KeyResolver } from '#engine/room/deps.ts';
+import type { EventRead, Fetcher, KeyResolver } from '#engine/room/deps.ts';
 import {
   b64encodeStd,
   contentHashOf,
@@ -174,6 +174,7 @@ export function fakeFetcher(script: {
   stateIds?: Map<string, { pduIds: string[]; authChainIds: string[] }>;
   state?: Map<string, { state: Pdu[]; authChain: Pdu[] }>;
   event?: Map<string, Pdu | null>;
+  eventResult?: Map<string, EventRead>;
   eventAuth?: Map<string, Pdu[]>;
   backfill?: Pdu[] | ((from: string[], limit: number) => Pdu[]);
   makeJoin?:
@@ -213,6 +214,21 @@ export function fakeFetcher(script: {
     calls,
     fetcher: {
       timestampToEvent: () => Promise.resolve(null),
+      async eventResult(id, via, room, signal) {
+        signal?.throwIfAborted();
+        const scripted = script.eventResult?.get(id);
+        if (scripted) {
+          calls.event.push(id);
+          return scripted;
+        }
+        const pdu = await this.event(id, via, room, signal);
+        signal?.throwIfAborted();
+        return pdu !== null ? { kind: 'found', pdu } : {
+          // An explicitly scripted null represents a definitive peer absence;
+          // an unscripted miss says nothing about remote existence.
+          kind: script.event?.has(id) ? 'absent' : 'unavailable',
+        };
+      },
       event: async (id) => {
         calls.event.push(id);
         if (script.onEvent !== undefined) await script.onEvent(id);

@@ -2,7 +2,7 @@
 // or verdicts. The remote ingest verifies every returned PDU/snapshot as usual.
 import { MatrixError } from '#engine/matrix-error.ts';
 import type { Pdu } from '#engine/pdu.ts';
-import type { Fetcher } from './deps.ts';
+import type { EventRead, Fetcher } from './deps.ts';
 import type { ReplicaRoom } from './replica-export.ts';
 
 export function recoveryPack(
@@ -47,13 +47,26 @@ export function recoveryPack(
   }));
   if (boundaries.size !== manifest.boundaries.length) bad();
   const event = (id: string) => pack.get(id) ?? bad();
+  async function eventResult(
+    id: string,
+    via: string,
+    room: string,
+    signal?: AbortSignal,
+  ): Promise<EventRead> {
+    signal?.throwIfAborted();
+    return room === roomId && pack.has(id)
+      ? { kind: 'found', pdu: event(id) }
+      : await fallback.eventResult(id, via, room, signal);
+  }
   return {
     ...fallback,
-    event: (id, via, room, signal) =>
-      room === roomId && pack.has(id)
-        ? Promise.resolve(event(id))
-        : fallback.event(id, via, room, signal),
+    eventResult,
+    event: async (id, via, room, signal) => {
+      const result = await eventResult(id, via, room, signal);
+      return result.kind === 'found' ? result.pdu : null;
+    },
     stateIds: (room, id, via, signal) => {
+      signal?.throwIfAborted();
       const boundary = room === roomId ? boundaries.get(id) : undefined;
       return boundary
         ? Promise.resolve({
@@ -63,6 +76,7 @@ export function recoveryPack(
         : fallback.stateIds(room, id, via, signal);
     },
     state: (room, id, via, signal) => {
+      signal?.throwIfAborted();
       const boundary = room === roomId ? boundaries.get(id) : undefined;
       return boundary
         ? Promise.resolve({
@@ -71,24 +85,33 @@ export function recoveryPack(
         })
         : fallback.state(room, id, via, signal);
     },
-    eventAuth: (room, id, via) => {
+    eventAuth: (room, id, via, signal) => {
+      signal?.throwIfAborted();
       if (room !== roomId || !pack.has(id)) {
-        return fallback.eventAuth(room, id, via);
+        return fallback.eventAuth(room, id, via, signal);
       }
       const queue = [...(event(id).auth_events ?? [])],
         seen = new Set<string>();
       for (let index = 0; index < queue.length; index++) {
         const key = queue[index];
         if (seen.has(key)) continue;
-        if (!pack.has(key)) return fallback.eventAuth(room, id, via);
+        if (!pack.has(key)) return fallback.eventAuth(room, id, via, signal);
         seen.add(key);
         queue.push(...(event(key).auth_events ?? []));
       }
       return Promise.resolve([...seen].map(event));
     },
-    missingEvents: (room, earliest, latest, limit, via) => {
+    missingEvents: (room, earliest, latest, limit, via, signal) => {
+      signal?.throwIfAborted();
       if (room !== roomId || latest.some((id) => !pack.has(id))) {
-        return fallback.missingEvents(room, earliest, latest, limit, via);
+        return fallback.missingEvents(
+          room,
+          earliest,
+          latest,
+          limit,
+          via,
+          signal,
+        );
       }
       const seen = new Set(earliest),
         queue = latest.flatMap((id) => event(id).prev_events ?? []);
@@ -98,7 +121,14 @@ export function recoveryPack(
         if (seen.has(id)) continue;
         seen.add(id);
         if (!pack.has(id)) {
-          return fallback.missingEvents(room, earliest, latest, limit, via);
+          return fallback.missingEvents(
+            room,
+            earliest,
+            latest,
+            limit,
+            via,
+            signal,
+          );
         }
         result.push(event(id));
         queue.push(...(event(id).prev_events ?? []));

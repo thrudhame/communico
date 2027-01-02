@@ -145,7 +145,7 @@ export function validAdditionalCreators(value: unknown): boolean {
 // The (type, state_key) pairs the auth-events selection algorithm permits
 // (server-server-api.md:528-554 — auth events selection; the create clause
 // is version-gated via spec.createInAuthEvents).
-function selectionPairs(pdu: Pdu, spec: RoomVersionSpec): Set<string> {
+export function selectionPairs(pdu: Pdu, spec: RoomVersionSpec): Set<string> {
   const pairs = new Set<string>();
   if (spec.createInAuthEvents) pairs.add(stateKeyOf('m.room.create', ''));
   pairs.add(stateKeyOf('m.room.power_levels', ''));

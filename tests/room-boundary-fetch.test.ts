@@ -195,7 +195,7 @@ Deno.test('boundary fetch: sparse recovery excludes bulk and unrelated snapshot 
     active: () => true,
     read: (op) => op(),
   });
-  assertEquals([...pack!.keys()], [pdu.event_id!]);
+  assertEquals([...pack!.events.keys()], [pdu.event_id!]);
   assertEquals(scripted.calls.state, []);
   assertEquals(scripted.calls.event, [pdu.event_id!]);
 
@@ -227,7 +227,7 @@ Deno.test('boundary fetch: sparse recovery excludes bulk and unrelated snapshot 
     active: () => true,
     read: (op) => op(),
   });
-  assertEquals([...dense!.keys()], [pdu.event_id!]);
+  assertEquals([...dense!.events.keys()], [pdu.event_id!]);
   assertEquals(
     verifications,
     1,
@@ -284,7 +284,7 @@ Deno.test('boundary fetch: only missing unique candidates spend admission work',
       read: (op) => op(),
     },
   );
-  assertEquals([...pack!.keys()], [first.event_id!, second.event_id!]);
+  assertEquals([...pack!.events.keys()], [first.event_id!, second.event_id!]);
   assertEquals(work, 0);
   assertEquals(exhausted, false);
   assertEquals(scripted.calls.event, []);

@@ -24,6 +24,7 @@ import {
   verifySnapshot,
 } from './snapshot.ts';
 import {
+  assertAuthorizedSnapshotBoundary,
   installSnapshotBoundary,
   stageSnapshotEvidence,
 } from './snapshot-install.ts';
@@ -198,6 +199,7 @@ export async function importReplicaBoundary(
           // A source's new stay is not a new receiver stay. Verify its evidence,
           // then let ordinary ingest retain and resolve this branch locally.
           await stageSnapshotEvidence(tx, verified, admitted.eventId);
+          await assertAuthorizedSnapshotBoundary(tx, verified);
           const result = await ingestInTx(tx, input.roomId, join, {
             remote: {
               origin: input.resident,
