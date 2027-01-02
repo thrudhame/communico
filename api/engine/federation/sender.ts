@@ -22,6 +22,7 @@ import {
   commonsDeliveryOwner,
   commonsDestination,
   completeBatch,
+  deliveryRowKey,
   deliveryTurn,
   type Dispatch,
   type DispatchEnvelope,
@@ -31,8 +32,8 @@ import {
   pendingEdus,
   protectedDeliveryRows,
   recordCommonsDivergence,
+  recordDeliveryCapacity,
   recordSuccess,
-  sameDeliveryRow,
   type Settlement,
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
@@ -247,6 +248,7 @@ export async function retryDestination(
   const now = Date.now();
   await server.tx(async (tx) => {
     const protectedRows = await protectedDeliveryRows(tx, destination);
+    const protectedKeys = new Set(protectedRows.map(deliveryRowKey));
     if (protectedRows.length === 0) {
       await tx.execute(
         "UPDATE outbox SET added_ms=?,next_attempt_ms=0,attempts=0 WHERE destination=? AND state='pending'",
@@ -258,7 +260,7 @@ export async function retryDestination(
         ? await listOutboxRows(tx, destination)
         : []
     ) {
-      if (protectedRows.some((held) => sameDeliveryRow(row, held))) continue;
+      if (protectedKeys.has(deliveryRowKey(row))) continue;
       await tx.execute(
         "UPDATE outbox SET added_ms=?,next_attempt_ms=0,attempts=0 WHERE destination=? AND room=? AND pos=? AND state='pending'",
         [now, destination, row.room, row.pos],
@@ -279,6 +281,7 @@ export async function pruneDestination(
 ): Promise<number> {
   return await server.tx(async (tx) => {
     const protectedRows = await protectedDeliveryRows(tx, destination);
+    const protectedKeys = new Set(protectedRows.map(deliveryRowKey));
     if (protectedRows.length === 0) {
       return await tx.execute('DELETE FROM outbox WHERE destination=?', [
         destination,
@@ -286,7 +289,7 @@ export async function pruneDestination(
     }
     let count = 0;
     for (const row of await listOutboxRows(tx, destination)) {
-      if (protectedRows.some((held) => sameDeliveryRow(row, held))) continue;
+      if (protectedKeys.has(deliveryRowKey(row))) continue;
       count += await tx.execute(
         'DELETE FROM outbox WHERE destination=? AND room=? AND pos=?',
         [destination, row.room, row.pos],
@@ -306,23 +309,22 @@ async function listOutboxRows(
     .map(outboxRowOf);
 }
 
-/** Transport budget failures park locally, never changing the peer ladder. */
-export async function recordDeliveryCapacity(
-  tx: Pick<Conn, 'execute'>,
+export { recordDeliveryCapacity } from '#engine/server/delivery.ts';
+
+/** Existing custody and confirmed results precede new grants and their policy.
+ * The same validated owner is re-read at the later frozen budget boundary. */
+export async function recoverableCommonsBatch(
+  tx: Pick<Conn, 'query'>,
   destination: string,
-  mismatch: boolean,
-): Promise<void> {
-  if (mismatch) {
-    await tx.execute(
-      "INSERT INTO commons_delivery_status VALUES(?,'transaction-capacity-mismatch') ON CONFLICT(destination) DO UPDATE SET status=excluded.status",
-      [destination],
-    );
-  } else {
-    await tx.execute(
-      'DELETE FROM commons_delivery_status WHERE destination=?',
-      [destination],
-    );
-  }
+  blocked: boolean,
+  capacity: boolean,
+) {
+  const owner = await commonsDeliveryOwner(tx, destination);
+  return owner?.preparedDigest &&
+      (blocked || capacity || owner.jobState === 'answered' ||
+        owner.jobState === 'handed-off')
+    ? owner
+    : null;
 }
 
 // --- intents (the reject-invite dance's provider; invites.ts registers) ------
@@ -508,11 +510,12 @@ export function startSender(
       while (!stopped) {
         const page = await outboxDue(server, destination, now, 50, 'feed', cut);
         const protectedRows = await server.tx((tx) =>
-          protectedDeliveryRows(tx, destination)
+          protectedDeliveryRows(tx, destination, page)
         );
+        const protectedKeys = new Set(protectedRows.map(deliveryRowKey));
         for (const row of page) {
           if (stopped) return;
-          if (protectedRows.some((held) => sameDeliveryRow(held, row))) {
+          if (protectedKeys.has(deliveryRowKey(row))) {
             continue;
           }
           const pdu = await pduOf(row.room, row.event);
@@ -551,6 +554,7 @@ export function startSender(
       // Selection and publication share the transaction, including a concurrent
       // operator retry's refreshed lifespan. A changed body retires its txn id.
       const protectedRows = await protectedDeliveryRows(tx, destination);
+      const protectedKeys = new Set(protectedRows.map(deliveryRowKey));
       let expired = protectedRows.length === 0
         ? await tx.execute(
           "UPDATE outbox SET state='failed' WHERE destination=? AND state='pending' AND added_ms<=?",
@@ -564,7 +568,7 @@ export function startSender(
       ) {
         if (
           row.state !== 'pending' || row.addedMs > cutoff ||
-          protectedRows.some((held) => sameDeliveryRow(row, held))
+          protectedKeys.has(deliveryRowKey(row))
         ) continue;
         expired += await tx.execute(
           "UPDATE outbox SET state='failed' WHERE destination=? AND room=? AND pos=?",
@@ -693,11 +697,10 @@ export function startSender(
       // sweep, backoff, intent, room lookup, signer or fresh selection.
       const blocked = await isBlocked(server, destination);
       let retained = null;
-      if (blocked && deps.dispatch && deps.settlement) {
-        retained = await server.tx(async function blockedCommonsSelection(tx) {
-          const owner = await commonsDeliveryOwner(tx, destination);
-          return owner?.preparedDigest ? owner.batch : null;
-        });
+      if (deps.dispatch && deps.settlement) {
+        retained = await server.tx((tx) =>
+          recoverableCommonsBatch(tx, destination, blocked, false)
+        );
       }
       if (retained === null) {
         // 0. expiry FIRST (r4, muse): lapsed rows surface even deep in
@@ -733,7 +736,7 @@ export function startSender(
       }
       // Resume exact persisted bytes first. New work cannot change an in-flight
       // transaction, even when it arrives between a failure and a restart.
-      let frozen = retained !== null ? retained : await frozenBatch(
+      let frozen = retained !== null ? retained.batch : await frozenBatch(
         server,
         destination,
         deps.dispatch !== undefined,
@@ -844,11 +847,31 @@ export function startSender(
         if (!await freezeBatch(server, destination, frozen)) continue;
       }
       if (stopped) return;
-      if (retained === null && deps.transactionBytes !== undefined) {
+      if (deps.transactionBytes !== undefined) {
         const mismatch = new TextEncoder().encode(frozen.body).length >
           Math.min(config().federation.bulkmaxbytes, deps.transactionBytes);
-        await recordDeliveryCapacity(server, destination, mismatch);
-        if (mismatch) return;
+        const selected = frozen;
+        const parked = await server.tx(async function frozenCapacityGate(tx) {
+          const recovery = deps.dispatch && deps.settlement
+            ? await recoverableCommonsBatch(tx, destination, false, mismatch)
+            : null;
+          // Ownership and the capacity disposition share one commit. A
+          // confirmed result must not publish even a transient capacity hold.
+          if (
+            recovery &&
+            (recovery.batch.txnId !== selected.txnId ||
+              recovery.batch.body !== selected.body)
+          ) throw new CommonsDeliveryDivergence(destination, 'frozen envelope');
+          const confirmed = recovery?.jobState === 'answered' ||
+            recovery?.jobState === 'handed-off';
+          await recordDeliveryCapacity(
+            tx,
+            destination,
+            mismatch && !confirmed,
+          );
+          return mismatch && !recovery;
+        });
+        if (parked) return;
       }
       const delivered = frozen;
       const { txnId, rows: batch } = delivered;
@@ -961,6 +984,7 @@ export function startSender(
         }, response);
         await completeBatch(tx, destination, delivered);
         await recordSuccess(tx, destination);
+        await recordDeliveryCapacity(tx, destination, false);
       });
       await deps.onDelivered?.();
       for (const [id, verdict] of Object.entries(verdicts)) {

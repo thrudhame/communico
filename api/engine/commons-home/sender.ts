@@ -15,6 +15,7 @@ import {
   type Dispatch,
   type DispatchEnvelope,
   recordCommonsDivergence,
+  recordDeliveryCapacity,
   type Settlement,
   UnattemptedBatch,
   validateCommonsCompletion,
@@ -41,6 +42,7 @@ type Job = {
   txnId: string;
   generation: string;
   job: SignedJob;
+  bytes: string;
   digest: string;
   state: string;
   result: MatrixResult | null;
@@ -183,6 +185,7 @@ async function readJob(
       txnId,
       generation: String(row.generation),
       job: JSON.parse(String(row.job)),
+      bytes: String(row.job),
       digest: String(row.digest),
       state: String(row.state),
       result: commonsJobResult(destination, row.state, row.result),
@@ -190,6 +193,57 @@ async function readJob(
   } catch {
     throw new CommonsDeliveryDivergence(destination, 'stored job');
   }
+}
+
+/** Re-read the operation's current owner. Completed IDs no longer depend on
+ * this destination's next selection. */
+async function readOwnedJob(
+  tx: Pick<Conn, 'query'>,
+  binding: HomeBinding,
+  destination: string,
+  txnId: string,
+): Promise<Job> {
+  await checkHomeBinding(tx, binding);
+  const job = await readJob(tx, destination, txnId);
+  if (!job || job.generation !== binding.generation) {
+    throw new CommonsDeliveryDivergence(destination, 'prepared ownership');
+  }
+  if (job.state === 'settled-awaiting-ack' || job.state === 'acknowledged') {
+    await validateCommonsCompletion(tx, destination, txnId);
+  } else {
+    const owner = await commonsDeliveryOwner(tx, destination);
+    if (
+      !owner || owner.batch.txnId !== txnId ||
+      owner.preparedDigest !== job.digest
+    ) throw new CommonsDeliveryDivergence(destination, 'prepared ownership');
+  }
+  return job;
+}
+
+/** The digest await may overlap local completion, but not a change of evidence.
+ * Shared with the later explicit operator CAS. False ends this advance pass. */
+export async function validateJobSnapshot(
+  tx: Pick<Conn, 'query'>,
+  binding: HomeBinding,
+  expected: Job,
+): Promise<boolean> {
+  const current = await readOwnedJob(
+    tx,
+    binding,
+    expected.destination,
+    expected.txnId,
+  );
+  if (
+    canonicalJson({ ...current, state: expected.state }) !==
+      canonicalJson(expected)
+  ) throw new CommonsDeliveryDivergence(expected.destination, 'stored job');
+  if (current.state === expected.state) return true;
+  if (
+    expected.state === 'answered' && current.state === 'settled-awaiting-ack'
+  ) {
+    return false;
+  }
+  throw new CommonsDeliveryDivergence(expected.destination, 'stored job');
 }
 
 function jobIdentity(job: Job): Record<string, unknown> {
@@ -376,11 +430,8 @@ export function commonsHomeSender(deps: {
     diagnostic: string | null,
   ): Promise<void> {
     await db.tx(async function saveJobProgress(tx) {
-      await checkHomeBinding(tx, binding);
-      if (job.state !== 'settled-awaiting-ack') {
-        await commonsDeliveryOwner(tx, job.destination);
-      } else {
-        await validateCommonsCompletion(tx, job.destination, job.txnId);
+      if (!await validateJobSnapshot(tx, binding, job)) {
+        throw new CommonsDeliveryDivergence(job.destination, 'stored job');
       }
       await tx.execute(
         'UPDATE commons_jobs SET state=?,result=?,diagnostic=? WHERE destination=? AND txn_id=? AND generation=? AND digest=? AND state=?',
@@ -395,24 +446,19 @@ export function commonsHomeSender(deps: {
           job.state,
         ],
       );
+      // Confirmed custody belongs to this validated current owner. An ACK for
+      // an older completed job must not clear a later selection's capacity.
+      if (state === 'handed-off' || state === 'answered') {
+        await recordDeliveryCapacity(tx, job.destination, false);
+      }
     });
     notify();
   }
   async function advance(initial: Job, signal: AbortSignal): Promise<void> {
     await serialized(initial, signal, async function advanceJob() {
-      const job = await db.tx(async function readOwnedJob(tx) {
-        await checkHomeBinding(tx, binding);
-        if (
-          initial.state !== 'settled-awaiting-ack' &&
-          initial.state !== 'acknowledged'
-        ) await commonsDeliveryOwner(tx, initial.destination);
-        else {await validateCommonsCompletion(
-            tx,
-            initial.destination,
-            initial.txnId,
-          );}
-        return await readJob(tx, initial.destination, initial.txnId);
-      });
+      const job = await db.tx((tx) =>
+        readOwnedJob(tx, binding, initial.destination, initial.txnId)
+      );
       if (
         !job || job.digest !== initial.digest ||
         job.generation !== binding.generation
@@ -434,21 +480,14 @@ export function commonsHomeSender(deps: {
         canonicalJson(signed) !== canonicalJson(job.job) ||
         signed.destination !== job.destination || signed.txnId !== job.txnId
       ) throw new CommonsDeliveryDivergence(job.destination, 'signed job');
-      await db.tx(async function recheckJobAfterDigest(tx) {
-        await checkHomeBinding(tx, binding);
-        if (
-          job.state !== 'settled-awaiting-ack' && job.state !== 'acknowledged'
-        ) await commonsDeliveryOwner(tx, job.destination);
-        else await validateCommonsCompletion(tx, job.destination, job.txnId);
-        const current = await readJob(tx, job.destination, job.txnId);
-        if (canonicalJson(current) !== canonicalJson(job)) {
-          throw new CommonsDeliveryDivergence(job.destination, 'stored job');
-        }
-      });
+      if (
+        !await db.tx((tx) => validateJobSnapshot(tx, binding, job))
+      ) return;
       if (
         job.state === 'acknowledged' || job.state === 'refused' ||
         job.state === 'answered'
       ) return;
+      let capacity = false;
       try {
         if (job.state === 'settled-awaiting-ack') {
           const value = validatedResult(
@@ -506,7 +545,7 @@ export function commonsHomeSender(deps: {
             }
             return await isBlocked(tx, job.destination) ? 'blocked' : 'submit';
           });
-          if (disposition === 'capacity') return;
+          capacity = disposition === 'capacity';
           if (disposition === 'submit') {
             // No intervening async work after the final grant transaction.
             validatedHandoff(
@@ -523,6 +562,11 @@ export function commonsHomeSender(deps: {
             job.state = 'handed-off';
           }
         }
+        // Capacity denies a new grant, not a bounded lookup of an ambiguous ID.
+        if (
+          new TextEncoder().encode(JSON.stringify(jobIdentity(job))).length >
+            deps.privateBytes
+        ) return;
         const value = validatedResult(
           await privateCall(
             deps.operations,
@@ -540,16 +584,27 @@ export function commonsHomeSender(deps: {
           job,
           value.state === 'answered' || value.state === 'refused'
             ? value.state
+            : capacity
+            ? job.state
             : 'handed-off',
           value.result,
-          value.diagnostic,
+          capacity && value.state !== 'answered' && value.state !== 'refused'
+            ? 'transaction-capacity-mismatch'
+            : value.diagnostic,
         );
       } catch (error) {
         if (signal.aborted) throw error;
         if (error instanceof CommonsDeliveryDivergence) throw error;
         // Link faults are local custody uncertainty, never peer backoff or a
         // remote verdict. No private error body/Authorization is operational.
-        await update(job, job.state, job.result, 'private-link-unavailable');
+        await update(
+          job,
+          job.state,
+          job.result,
+          capacity
+            ? 'transaction-capacity-mismatch'
+            : 'private-link-unavailable',
+        );
       }
     });
   }
@@ -602,6 +657,7 @@ export function commonsHomeSender(deps: {
         txnId: envelope.txnId,
         generation: binding.generation,
         job,
+        bytes: canonicalJson(job),
         digest,
         state: 'prepared',
         result: null,

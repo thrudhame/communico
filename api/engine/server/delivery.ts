@@ -77,6 +77,25 @@ export async function recordCommonsDivergence(
   );
 }
 
+/** Transport budget failures park locally, never changing the peer ladder. */
+export async function recordDeliveryCapacity(
+  tx: Pick<Conn, 'execute'>,
+  destination: string,
+  mismatch: boolean,
+): Promise<void> {
+  if (mismatch) {
+    await tx.execute(
+      "INSERT INTO commons_delivery_status VALUES(?,'transaction-capacity-mismatch') ON CONFLICT(destination) DO UPDATE SET status=excluded.status WHERE commons_delivery_status.status!='local-delivery-divergence'",
+      [destination],
+    );
+  } else {
+    await tx.execute(
+      "DELETE FROM commons_delivery_status WHERE destination=? AND status='transaction-capacity-mismatch'",
+      [destination],
+    );
+  }
+}
+
 function deliveryHash(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
@@ -97,6 +116,7 @@ type CommonsSelection = {
   batch: FrozenBatch;
   digest: string;
   preparedDigest: string | null;
+  jobState: typeof COMMONS_JOB_STATES[number] | null;
 };
 
 export const COMMONS_JOB_STATES = [
@@ -293,7 +313,12 @@ export async function commonsDeliveryOwner(
       )).length
     ) fail('frozen EDU association');
   }
-  return { batch, digest: String(receipt.digest), preparedDigest };
+  return {
+    batch,
+    digest: String(receipt.digest),
+    preparedDigest,
+    jobState: job ? commonsState(job.state, COMMONS_JOB_STATES) : null,
+  };
 }
 
 /** Shared mutation-side protection, read inside the writer's transaction.
@@ -301,27 +326,35 @@ export async function commonsDeliveryOwner(
 export async function protectedDeliveryRows(
   tx: Pick<Conn, 'query'>,
   destination: string,
+  page?: readonly OutboxDueRow[],
 ): Promise<OutboxDueRow[]> {
   if (!await commonsDestination(tx, destination)) return [];
   const owner = await commonsDeliveryOwner(tx, destination);
   const protectedRows: OutboxDueRow[] = [];
+  const keys = page && new Set(page.map(deliveryRowKey));
+  const seen = new Set<string>();
   if (owner) {
     for (const row of owner.batch.rows) {
       // Retirement is an exception for the old association only, never a
       // protection grant to a replacement at the same position.
       if (
+        (!keys || keys.has(deliveryRowKey(row))) &&
+        !seen.has(deliveryRowKey(row)) &&
         !await retiredDeliveryRow(tx, destination, owner.batch.txnId, row)
       ) {
         protectedRows.push(row);
+        seen.add(deliveryRowKey(row));
       }
     }
   }
-  const held = await tx.query(
-    "SELECT * FROM outbox WHERE destination=? AND state='pending' AND capacity_bytes IS NOT NULL",
-    [destination],
-  );
-  for (const row of held) {
-    const identity: OutboxDueRow = {
+  // Expiry already read capacity with each exact page identity. Re-querying
+  // even a bounded result can scan the entire destination for every page.
+  const held: readonly OutboxDueRow[] = page
+    ? page.filter((row) => row.capacityHeld === true)
+    : (await tx.query(
+      "SELECT * FROM outbox WHERE destination=? AND state='pending' AND capacity_bytes IS NOT NULL",
+      [destination],
+    )).map((row) => ({
       room: String(row.room),
       pos: Number(row.pos),
       destination,
@@ -332,12 +365,29 @@ export async function protectedDeliveryRows(
       incarnation: row.commons_incarnation === null
         ? undefined
         : String(row.commons_incarnation),
-    };
-    if (!protectedRows.some((old) => sameDeliveryRow(old, identity))) {
+    }));
+  for (const identity of held) {
+    const key = deliveryRowKey(identity);
+    if ((!keys || keys.has(key)) && !seen.has(key)) {
       protectedRows.push(identity);
+      seen.add(key);
     }
   }
   return protectedRows;
+}
+
+/** Exact association identity within one destination. Tuple encoding avoids
+ * delimiter collisions and supports linear full-set readers. */
+export function deliveryRowKey(
+  row: Pick<OutboxDueRow, 'room' | 'pos' | 'event' | 'addedMs' | 'incarnation'>,
+): string {
+  return canonicalJson([
+    row.room,
+    row.pos,
+    row.event,
+    row.addedMs,
+    row.incarnation ?? null,
+  ]);
 }
 
 export function sameDeliveryRow(
@@ -347,9 +397,7 @@ export function sameDeliveryRow(
     'room' | 'pos' | 'event' | 'addedMs' | 'incarnation'
   >,
 ): boolean {
-  return row.room === other.room && row.pos === other.pos &&
-    row.event === other.event && row.addedMs === other.addedMs &&
-    row.incarnation === other.incarnation;
+  return deliveryRowKey(row) === deliveryRowKey(other);
 }
 
 /** Classification belongs to the exact queue cut read before any room await.
@@ -364,9 +412,9 @@ export async function classifyDeliveryRow(
   if (!row.incarnation || !await commonsDestination(tx, row.destination)) {
     return 'stale';
   }
-  await commonsDeliveryOwner(tx, row.destination);
+  const owner = await commonsDeliveryOwner(tx, row.destination);
   const [actual] = await tx.query(
-    "SELECT 1 FROM outbox WHERE destination=? AND room=? AND pos=? AND event=? AND added_ms=? AND commons_incarnation=? AND state='pending'",
+    "SELECT capacity_bytes FROM outbox WHERE destination=? AND room=? AND pos=? AND event=? AND added_ms=? AND commons_incarnation=? AND state='pending'",
     [
       row.destination,
       row.room,
@@ -392,9 +440,9 @@ export async function classifyDeliveryRow(
   if (bytes === null) return 'missing';
   if (
     cutoff !== undefined &&
-    (await protectedDeliveryRows(tx, row.destination)).some((held) =>
-      sameDeliveryRow(held, row)
-    )
+    (actual.capacity_bytes !== null ||
+      (owner && owner.batch.rows.some((held) => sameDeliveryRow(held, row)) &&
+        !await retiredDeliveryRow(tx, row.destination, owner.batch.txnId, row)))
   ) return 'held';
   if (bytes > limit) {
     await tx.execute(
@@ -434,7 +482,7 @@ export async function retiredDeliveryRow(
   row: OutboxDueRow,
 ): Promise<boolean> {
   return (await tx.query(
-    'SELECT 1 FROM commons_retired_rows WHERE destination=? AND txn_id=? AND room=? AND pos=? AND event=? AND added_ms=? AND incarnation=?',
+    "SELECT 1 FROM commons_retired_rows r JOIN commons_retired_rooms g ON g.room=r.room AND g.generation=r.room_generation WHERE r.destination=? AND r.txn_id=? AND r.room=? AND r.pos=? AND r.event=? AND r.added_ms=? AND r.incarnation=? AND r.incarnation!='' AND r.room_generation!=''",
     [
       destination,
       txnId,
@@ -484,24 +532,35 @@ export async function retireCommonsRoom(
         [destination, room],
       );
       if (
-        pending.length || owner?.batch.rows.some((row) => row.room === room)
+        pending.length
       ) {
         throw new CommonsDeliveryDivergence(
           String(destination),
           'room retirement generation',
         );
       }
+      for (const row of owner?.batch.rows ?? []) {
+        if (
+          row.room === room &&
+          !await retiredDeliveryRow(
+            tx,
+            String(destination),
+            owner!.batch.txnId,
+            row,
+          )
+        ) {
+          throw new CommonsDeliveryDivergence(
+            String(destination),
+            'room retirement generation',
+          );
+        }
+      }
+      continue;
     }
     if (!owner) continue;
     const batch = owner.batch;
     const retired = batch.rows.filter((row) => row.room === room);
     if (!retired.length) continue;
-    if (generation === null) {
-      throw new CommonsDeliveryDivergence(
-        String(destination),
-        'room retirement generation',
-      );
-    }
     if (owner.preparedDigest === null) {
       await retireUngrantableBatch(tx, {
         destination: String(destination),
@@ -511,6 +570,9 @@ export async function retireCommonsRoom(
       continue;
     }
     for (const row of retired) {
+      if (await retiredDeliveryRow(tx, String(destination), batch.txnId, row)) {
+        continue;
+      }
       await tx.execute(
         'INSERT OR IGNORE INTO commons_retired_rows VALUES(?,?,?,?,?,?,?,?)',
         [

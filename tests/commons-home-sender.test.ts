@@ -16,6 +16,7 @@ import {
   commonsJobResult,
   commonsState,
   completeBatch,
+  deliveryRowKey,
   type DispatchEnvelope,
   enqueueEdu,
   freezeBatch,
@@ -24,11 +25,14 @@ import {
   recordSuccess,
   retireCommonsRoom,
   retireUngrantableBatch,
+  sameDeliveryRow,
   validateFrozenEnvelope,
 } from '#engine/server/delivery.ts';
 import {
   peerStatus,
   pruneDestination,
+  recordDeliveryCapacity,
+  recoverableCommonsBatch,
   retryDestination,
   startSender,
 } from '#engine/federation/sender.ts';
@@ -40,6 +44,40 @@ import { encodeEnvelope, transactionPdu } from '#engine/federation-envelope.ts';
 import { commonsOutboxCut, outboxDue } from '#engine/server/read.ts';
 import { signedJobDigest } from '#engine/commons/job.ts';
 import { openRoom, roomSchema } from '#engine/room/index.ts';
+import { genesis } from '#tests/fixtures/genesis.ts';
+import { finishRoomRemoval } from '#engine/server/removal.ts';
+import { Conn, type Database } from '#engine/store/db.ts';
+
+/** Capture the final view inside each successful transaction, not an eventual
+ * read which a following settlement could already have repaired. */
+function committedCapacityHistory(db: Database) {
+  const transaction = db.tx.bind(db);
+  const history: { txnId: string; state: string; capacity: string | null }[] =
+    [];
+  db.tx = (run, options) => {
+    let snapshot: typeof history = [];
+    return transaction(async function observeCapacityCommit(tx) {
+      const value = await run(tx);
+      snapshot = (await tx.query(
+        'SELECT j.txn_id,j.state,s.status FROM commons_jobs j LEFT JOIN commons_delivery_status s ON s.destination=j.destination',
+      )).map((row) => ({
+        txnId: String(row.txn_id),
+        state: String(row.state),
+        capacity: row.status === null ? null : String(row.status),
+      }));
+      return value;
+    }, options).then((value) => {
+      history.push(...snapshot);
+      return value;
+    });
+  };
+  return {
+    history,
+    restore() {
+      db.tx = transaction;
+    },
+  };
+}
 
 const binding = {
   home: 'local.test',
@@ -2996,4 +3034,980 @@ Deno.test('Commons replay correction: divergent destination does not block healt
       await home.stop();
     }
   });
+});
+
+Deno.test('Commons lifecycle: digest interleaving accepts only exact concurrent local completion', async () => {
+  for (
+    const change of ['completion', 'newer', 'verdict', 'bytes', 'residual']
+  ) {
+    await withStore(async (store) => {
+      const db = await store.server(), remote = edge();
+      let acks = 0;
+      const operations = remote.operations;
+      remote.operations = (op, fields, signal) => {
+        if (op === 'settle') acks++;
+        return operations(op, fields, signal);
+      };
+      remote.answer();
+      const envelope = await queue(store);
+      const home = await coordinator(store, remote);
+      await home.ready;
+      const response = await home.dispatch(envelope);
+      const digest = crypto.subtle.digest;
+      const entered = deferred(), release = deferred();
+      let first = true;
+      Reflect.set(crypto.subtle, 'digest', async function interleavedDigest(
+        ...args: Parameters<SubtleCrypto['digest']>
+      ) {
+        if (first) {
+          first = false;
+          entered.resolve();
+          await release.promise;
+        }
+        return Reflect.apply(digest, crypto.subtle, args);
+      });
+      const reconciliation = home.reconcile();
+      try {
+        await entered.promise;
+        await db.tx(async (tx) => {
+          await home.settlement(tx, envelope, response);
+          await completeBatch(
+            tx,
+            envelope.destination,
+            await validateFrozenEnvelope(tx, envelope),
+          );
+          await recordSuccess(tx, envelope.destination);
+        });
+        if (change === 'verdict') {
+          await db.execute('UPDATE commons_jobs SET result=?', [
+            JSON.stringify({ status: 200, body: { pdus: {} } }),
+          ]);
+        } else if (change === 'bytes') {
+          await db.execute("UPDATE commons_jobs SET job=' '||job");
+        } else if (change === 'newer') {
+          await queue(store, 'remote.test', 'newer', '!newer');
+          await db.execute("UPDATE commons_selections SET digest='corrupt'");
+        } else if (change === 'residual') {
+          await db.execute(
+            'INSERT INTO federation_batches(destination,txn_id,body,pdu_rows,edu_sources) VALUES(?,?,?,?,?)',
+            [envelope.destination, envelope.txnId, envelope.body, '[]', '[]'],
+          );
+        }
+        release.resolve();
+        await reconciliation;
+        assertEquals(
+          await db.query('SELECT status FROM commons_delivery_status'),
+          change === 'completion' || change === 'newer'
+            ? []
+            : [{ status: 'local-delivery-divergence' }],
+        );
+        assertEquals(
+          (await commonsDeliveryStatus(db, envelope.destination))![0]
+            .divergence,
+          change === 'completion' ? null : 'local-delivery-divergence',
+        );
+        assertEquals(
+          (await db.query('SELECT state FROM commons_jobs'))[0].state,
+          'settled-awaiting-ack',
+        );
+        assertEquals(acks, 0);
+        if (change === 'completion' || change === 'newer') {
+          await home.reconcile();
+          assertEquals(
+            (await db.query('SELECT state FROM commons_jobs'))[0].state,
+            'acknowledged',
+          );
+          assertEquals(acks, 1);
+          assertEquals(
+            (await peerStatus(db, envelope.destination)).attemptsTotal,
+            1,
+          );
+          assertEquals(remote.submissions.length, 1);
+        }
+      } finally {
+        release.resolve();
+        Reflect.set(crypto.subtle, 'digest', digest);
+        await home.stop();
+        await reconciliation;
+      }
+    });
+  }
+});
+
+Deno.test('Commons lifecycle: pending ACK uses its own proof despite corrupt siblings in either order', async () => {
+  for (const sibling of ['aaa', 'zzz']) {
+    await withStore(async (store) => {
+      const db = await store.server(), remote = edge();
+      remote.answer();
+      const envelope = await queue(store, 'remote.test', 'middle');
+      const home = await coordinator(store, remote);
+      try {
+        await home.ready;
+        const response = await home.dispatch(envelope);
+        await db.tx(async (tx) => {
+          await home.settlement(tx, envelope, response);
+          await completeBatch(
+            tx,
+            envelope.destination,
+            await validateFrozenEnvelope(tx, envelope),
+          );
+        });
+        await db.execute(
+          'INSERT INTO commons_jobs SELECT destination,?,generation,job,digest,state,?,diagnostic FROM commons_jobs WHERE txn_id=?',
+          [sibling, '{}', 'middle'],
+        );
+        await queue(store, 'remote.test', 'later', '!later');
+        await db.execute("UPDATE commons_selections SET digest='broken'");
+        const status = (await commonsDeliveryStatus(db, 'remote.test'))![0];
+        assertEquals(status.divergence, 'local-delivery-divergence');
+        assertEquals(
+          status.jobs.find((job) => job.txnId === 'middle')!.pendingAck,
+          true,
+        );
+        assertEquals(
+          status.jobs.find((job) => job.txnId === sibling)!.pendingAck,
+          false,
+        );
+        await home.reconcile();
+        assertEquals(
+          (await db.query(
+            "SELECT state FROM commons_jobs WHERE txn_id='middle'",
+          ))[0].state,
+          'acknowledged',
+        );
+        assertEquals(
+          (await db.query('SELECT state FROM commons_jobs WHERE txn_id=?', [
+            sibling,
+          ]))[0].state,
+          'settled-awaiting-ack',
+        );
+      } finally {
+        await home.stop();
+      }
+    });
+  }
+});
+
+Deno.test('Commons lifecycle: lower budget resumes existing verdicts and ambiguous lookup without a grant', async () => {
+  for (
+    const state of [
+      'answered',
+      'handed-off',
+      'prepared',
+      'unavailable',
+      'pending',
+      'refused',
+    ]
+  ) {
+    await withStore(async (store, reopen) => {
+      const remote = edge();
+      await prepareAmbiguous(store, remote);
+      store = await reopen();
+      const db = await store.server();
+      if (state === 'handed-off') {
+        await db.execute("UPDATE commons_jobs SET state='handed-off'");
+      }
+      if (state === 'answered') {
+        await db.execute("UPDATE commons_jobs SET state='answered',result=?", [
+          JSON.stringify({ status: 200, body: { pdus: {} } }),
+        ]);
+      }
+      const observed = committedCapacityHistory(db);
+      const operations = remote.operations;
+      const calls: string[] = [];
+      let recovered = false;
+      remote.operations = (op, fields, signal) => {
+        calls.push(op);
+        if (state === 'unavailable' && !recovered && op === 'result') {
+          throw new Error('unavailable');
+        }
+        return operations(op, fields, signal);
+      };
+      if (state !== 'pending') remote.answer();
+      if (state === 'refused') remote.refuse();
+      const signer = await testSigner(binding.home);
+      const home = commonsHomeSender({
+        db,
+        binding,
+        signer,
+        operations: remote.operations,
+        transactionBytes: 16,
+        privateBytes: 8 * 1024 * 1024,
+      });
+      await home.ready;
+      let intents = 0;
+      const sender = startSender({
+        store,
+        signer,
+        transactionBytes: 16,
+        dispatch: home.dispatch,
+        settlement: home.settlement,
+      });
+      sender.setIntentProvider(async () => {
+        const [job] = await db.query(
+          "SELECT state FROM commons_jobs WHERE txn_id='replay'",
+        );
+        if (
+          job.state !== 'settled-awaiting-ack' && job.state !== 'acknowledged'
+        ) intents++;
+        return null;
+      });
+      try {
+        if (
+          state === 'unavailable' || state === 'pending' || state === 'refused'
+        ) {
+          await until(async () =>
+            (await commonsDeliveryStatus(db, 'remote.test'))![0].capacity !==
+              null
+          );
+          assertEquals(
+            (await db.query('SELECT state FROM commons_jobs'))[0].state,
+            state === 'refused' ? 'refused' : 'prepared',
+          );
+          assertEquals(
+            (await db.query(
+              "SELECT COUNT(*) AS n FROM outbox WHERE state='pending'",
+            ))[0].n,
+            2,
+          );
+          assertEquals(calls.filter((op) => op === 'submit'), []);
+          assertEquals((await peerStatus(db, 'remote.test')).attemptsTotal, 0);
+          if (state !== 'refused') {
+            recovered = true;
+            remote.answer();
+            // Reconciliation wakes the already parked dispatch. No new sender
+            // wake, grant, capacity repair or restart is needed for settlement.
+            await home.reconcile();
+            await until(async () =>
+              (await db.query('SELECT state FROM commons_jobs'))[0].state ===
+                'settled-awaiting-ack'
+            );
+            await home.reconcile();
+            assertEquals(
+              (await db.query('SELECT state FROM commons_jobs'))[0].state,
+              'acknowledged',
+            );
+            assertEquals(
+              (await commonsDeliveryStatus(db, 'remote.test'))![0].capacity,
+              null,
+            );
+            assertEquals(remote.submissions.length, 1);
+            assertEquals(
+              (await peerStatus(db, 'remote.test')).attemptsTotal,
+              1,
+            );
+          }
+        } else {
+          await until(async () =>
+            (await db.query('SELECT state FROM commons_jobs'))[0].state ===
+              'settled-awaiting-ack'
+          );
+          await home.reconcile();
+          assertEquals(
+            (await db.query('SELECT state FROM commons_jobs'))[0].state,
+            'acknowledged',
+          );
+          assertEquals(remote.submissions.length, 1);
+          assertEquals(
+            (await commonsDeliveryStatus(db, 'remote.test'))![0].capacity,
+            null,
+          );
+          assertEquals((await peerStatus(db, 'remote.test')).attemptsTotal, 1);
+          if (state === 'answered') assertEquals(intents, 0);
+          // Repair capacity and prove the following transaction is not stranded.
+          await sender.stop();
+          await home.stop();
+          await db.tx((tx) =>
+            enqueueEdu(tx, 'following', 'remote.test', 'm.test', {})
+          );
+          const next = await coordinator(store, remote);
+          await next.ready;
+          const following = startSender({
+            store,
+            signer,
+            dispatch: next.dispatch,
+            settlement: next.settlement,
+          });
+          try {
+            await until(async () =>
+              (await db.query(
+                "SELECT state FROM edu_outbox WHERE source='following'",
+              ))[0].state === 'sent'
+            );
+            assertEquals(
+              (await peerStatus(db, 'remote.test')).attemptsTotal,
+              2,
+            );
+            assertEquals(remote.submissions.length, 2);
+          } finally {
+            await following.stop();
+            await next.stop();
+          }
+        }
+      } finally {
+        await sender.stop();
+        await home.stop();
+        observed.restore();
+      }
+      assert(
+        observed.history.some((point) => point.txnId === 'replay'),
+      );
+      assertEquals(
+        observed.history.filter((point) =>
+          point.txnId === 'replay' &&
+          ['handed-off', 'answered', 'settled-awaiting-ack', 'acknowledged']
+            .includes(point.state) &&
+          point.capacity === 'transaction-capacity-mismatch'
+        ),
+        [],
+      );
+    });
+  }
+});
+
+Deno.test('Commons lifecycle: confirmed custody clears prior capacity in its own commit', async () => {
+  await withStore(async (store) => {
+    const db = await store.server(), remote = edge();
+    await prepareAmbiguous(store, remote);
+    await recordDeliveryCapacity(db, 'remote.test', true);
+    const observed = committedCapacityHistory(db);
+    const home = await coordinator(store, remote);
+    try {
+      await home.ready;
+      assertEquals(
+        (await db.query('SELECT state FROM commons_jobs'))[0].state,
+        'handed-off',
+      );
+      assertEquals(
+        (await commonsDeliveryStatus(db, 'remote.test'))![0].capacity,
+        null,
+      );
+      assert(observed.history.some((point) => point.state === 'handed-off'));
+      assertEquals(
+        observed.history.filter((point) =>
+          point.state === 'handed-off' && point.capacity !== null
+        ),
+        [],
+      );
+    } finally {
+      await home.stop();
+      observed.restore();
+    }
+  });
+});
+
+Deno.test('Commons lifecycle: older ACK preserves a later capacity hold', async () => {
+  await withStore(async (store) => {
+    const db = await store.server(), remote = edge();
+    const envelope = await queue(store, 'remote.test', 'earlier');
+    remote.answer();
+    const first = await coordinator(store, remote);
+    try {
+      await first.ready;
+      const response = await first.dispatch(envelope);
+      await db.tx(async (tx) => {
+        await first.settlement(tx, envelope, response);
+        await completeBatch(
+          tx,
+          envelope.destination,
+          await validateFrozenEnvelope(tx, envelope),
+        );
+      });
+    } finally {
+      await first.stop();
+    }
+    const later = await queue(store, 'remote.test', 'later', '!later');
+    const pending = edge();
+    pending.loseAck();
+    const home = commonsHomeSender({
+      db,
+      binding,
+      signer: await testSigner(binding.home),
+      operations: pending.operations,
+      transactionBytes: 16,
+      privateBytes: 8388608,
+    });
+    await home.ready;
+    const abort = new AbortController();
+    const dispatching = home.dispatch(later, abort.signal).catch((error) =>
+      error
+    );
+    await until(async () =>
+      (await db.query(
+        "SELECT diagnostic FROM commons_jobs WHERE txn_id='later'",
+      ))[0]?.diagnostic === 'transaction-capacity-mismatch'
+    );
+    abort.abort();
+    await dispatching;
+    await recordDeliveryCapacity(db, 'remote.test', true);
+    const observed = committedCapacityHistory(db);
+    try {
+      await home.reconcile();
+      assertEquals(
+        (await db.query(
+          "SELECT state FROM commons_jobs WHERE txn_id='earlier'",
+        ))[0].state,
+        'acknowledged',
+      );
+      assertEquals(
+        (await db.query(
+          "SELECT state FROM commons_jobs WHERE txn_id='later'",
+        ))[0].state,
+        'prepared',
+      );
+      const acknowledged = observed.history.filter((point) =>
+        point.txnId === 'earlier' && point.state === 'acknowledged'
+      );
+      assert(acknowledged.length > 0);
+      assert(
+        acknowledged.every((point) =>
+          point.capacity === 'transaction-capacity-mismatch'
+        ),
+      );
+      assertEquals(pending.submissions.length, 0);
+    } finally {
+      await home.stop();
+      observed.restore();
+    }
+  });
+});
+
+Deno.test('Commons lifecycle: retirement retries preserve original generation across rollback and unlink', async () => {
+  for (const failure of ['rollback', 'unlink', 'repeat']) {
+    await withStore(async (store, reopen) => {
+      const db = await store.server(), roomId = '!drop:local.test';
+      const { room } = await genesis(store, {
+        roomId,
+        signer: await testSigner(binding.home),
+      });
+      const generation = (await room.tx((tx) =>
+        tx.completion.state()
+      )).generation;
+      const envelope = await queue(store, 'remote.test', 'drop', roomId);
+      const remote = edge();
+      remote.answer();
+      const home = await coordinator(store, remote);
+      const removal = { why: 'test removal', intents: [] };
+      const position = await room.tx((tx) =>
+        tx.changes.append('drop', null, removal)
+      );
+      const remove = store.removeRoom.bind(store);
+      try {
+        await home.ready;
+        const response = await home.dispatch(envelope);
+        if (failure === 'rollback') {
+          await db.exec(
+            "CREATE TRIGGER fail_drop BEFORE DELETE ON outbox BEGIN SELECT RAISE(ABORT,'stop removal'); END",
+          );
+          await assertRejects(
+            () => finishRoomRemoval(store, roomId, removal, position),
+            Error,
+            'stop removal',
+          );
+          await db.exec('DROP TRIGGER fail_drop');
+          assertEquals(
+            await db.query('SELECT * FROM commons_retired_rows'),
+            [],
+          );
+        } else if (failure === 'unlink') {
+          store.removeRoom = () => Promise.reject(new Error('unlink failure'));
+          await assertRejects(
+            () => finishRoomRemoval(store, roomId, removal, position),
+            Error,
+            'unlink failure',
+          );
+          store.removeRoom = remove;
+        } else {
+          await finishRoomRemoval(store, roomId, removal, position);
+        }
+        if (failure !== 'repeat') {
+          assertEquals(await store.roomRetired(roomId), true);
+          await assertRejects(
+            () => openRoom(store, roomId),
+            Deno.errors.NotFound,
+          );
+        }
+        await finishRoomRemoval(store, roomId, removal, null);
+        assertEquals(
+          await db.query('SELECT room_generation FROM commons_retired_rows'),
+          [{ room_generation: generation }],
+        );
+        assertEquals(await store.roomRetired(roomId), false);
+        await assertRejects(
+          () => openRoom(store, roomId),
+          Deno.errors.NotFound,
+        );
+        // A completed unlink remains idempotent after reopen. A replacement
+        // owns a fresh generation and is not included in the old completion.
+        await home.stop();
+        store = await reopen();
+        await finishRoomRemoval(store, roomId, removal, null);
+        const replacement = await genesis(store, {
+          roomId,
+          signer: await testSigner(binding.home),
+        });
+        const newGeneration = (await replacement.room.tx((tx) =>
+          tx.completion.state()
+        )).generation;
+        assert(newGeneration !== generation);
+        const current = await store.server();
+        await current.execute(
+          "INSERT INTO outbox(room,pos,destination,event,state,added_ms) VALUES(?,1,'remote.test','$drop','pending',1)",
+          [roomId],
+        );
+        await current.tx((tx) => retireCommonsRoom(tx, roomId, newGeneration));
+        const next = await coordinator(store, remote);
+        try {
+          await next.ready;
+          await current.tx(async (tx) => {
+            await next.settlement(tx, envelope, response);
+            await completeBatch(
+              tx,
+              envelope.destination,
+              await validateFrozenEnvelope(tx, envelope),
+            );
+          });
+          await next.reconcile();
+          assertEquals(
+            (await current.query('SELECT state FROM outbox'))[0].state,
+            'pending',
+          );
+          assertEquals(
+            (await current.query(
+              'SELECT room_generation FROM commons_retired_rows',
+            ))[0].room_generation,
+            generation,
+          );
+        } finally {
+          await next.stop();
+        }
+      } finally {
+        store.removeRoom = remove;
+        await home.stop();
+      }
+    });
+  }
+});
+
+Deno.test('Commons lifecycle: retained owner requires preparation and unconfirmed work keeps intent ordering', async () => {
+  await withStore(async (store) => {
+    const db = await store.server(), remote = edge();
+    const envelope = await queue(
+      store,
+      'remote.test',
+      'unprepared',
+      '!r',
+      false,
+      true,
+    );
+    for (const blocked of [false, true]) {
+      for (const capacity of [false, true]) {
+        assertEquals(
+          await db.tx((tx) =>
+            recoverableCommonsBatch(tx, 'remote.test', blocked, capacity)
+          ),
+          null,
+        );
+      }
+    }
+    const home = commonsHomeSender({
+      db,
+      binding,
+      signer: await testSigner(binding.home),
+      operations: remote.operations,
+      transactionBytes: 16,
+      privateBytes: 8388608,
+    });
+    await home.ready;
+    const abort = new AbortController();
+    const preparing = home.dispatch(envelope, abort.signal).catch((error) =>
+      error
+    );
+    await until(async () =>
+      (await db.query('SELECT diagnostic FROM commons_jobs'))[0]?.diagnostic ===
+        'transaction-capacity-mismatch'
+    );
+    abort.abort();
+    await preparing;
+    await home.stop();
+    assertEquals(remote.submissions.length, 0);
+    assertEquals(
+      await db.tx((tx) =>
+        recoverableCommonsBatch(tx, 'remote.test', false, false)
+      ),
+      null,
+    );
+    assert(
+      (await db.tx((tx) =>
+        recoverableCommonsBatch(tx, 'remote.test', false, true)
+      ))?.batch.txnId === envelope.txnId,
+    );
+    // A partial-hook sender cannot use the Commons custody bypass.
+    let partialCalls = 0;
+    const partial = startSender({
+      store,
+      signer: { serverName: binding.home },
+      transactionBytes: 16,
+      dispatch: () => {
+        partialCalls++;
+        return Promise.reject(new Error('partial hook cannot dispatch'));
+      },
+    });
+    try {
+      await until(async () =>
+        (await commonsDeliveryStatus(db, 'remote.test'))![0].capacity !== null
+      );
+    } finally {
+      await partial.stop();
+    }
+    assertEquals(partialCalls, 0);
+    const order: string[] = [];
+    const restarted = commonsHomeSender({
+      db,
+      binding,
+      signer: await testSigner(binding.home),
+      operations: remote.operations,
+      transactionBytes: 16,
+      privateBytes: 8388608,
+    });
+    await restarted.ready;
+    const sender = startSender({
+      store,
+      signer: { serverName: binding.home },
+      transactionBytes: 16,
+      dispatch(envelope, signal) {
+        order.push('dispatch');
+        return restarted.dispatch(envelope, signal);
+      },
+      settlement: restarted.settlement,
+    });
+    sender.setIntentProvider(() =>
+      Promise.resolve(
+        order.length ? null : {
+          id: 'ordinary-intent',
+          run() {
+            order.push('intent');
+            return Promise.resolve();
+          },
+          failed() {
+            throw new Error('intent must not fail');
+          },
+        },
+      )
+    );
+    try {
+      await until(() => order.includes('dispatch'));
+      assertEquals(order, ['intent', 'dispatch']);
+      remote.answer();
+      await restarted.reconcile();
+      await until(async () =>
+        (await db.query('SELECT state FROM commons_jobs'))[0].state ===
+          'settled-awaiting-ack'
+      );
+      assertEquals(remote.submissions.length, 0);
+    } finally {
+      await sender.stop();
+      await restarted.stop();
+    }
+    await db.execute(
+      "INSERT INTO commons_delivery_status VALUES('remote.test','local-delivery-divergence') ON CONFLICT(destination) DO UPDATE SET status=excluded.status",
+    );
+    await recordDeliveryCapacity(db, 'remote.test', true);
+    await recordDeliveryCapacity(db, 'remote.test', false);
+    assertEquals(
+      (await db.query('SELECT status FROM commons_delivery_status'))[0].status,
+      'local-delivery-divergence',
+    );
+  });
+});
+
+Deno.test('Commons lifecycle: result advancing after loop policy read is recovered at frozen budget gate', async () => {
+  await withStore(async (store) => {
+    const db = await store.server(), remote = edge();
+    await prepareAmbiguous(store, remote);
+    const home = commonsHomeSender({
+      db,
+      binding,
+      signer: await testSigner(binding.home),
+      operations: remote.operations,
+      transactionBytes: 16,
+      privateBytes: 8388608,
+    });
+    await home.ready;
+    const observed = committedCapacityHistory(db);
+    const query = db.query;
+    let advanced = false;
+    db.query = async function advanceAfterTopRead(sql, values) {
+      if (!advanced && sql.includes('FROM peer_status WHERE destination')) {
+        advanced = true;
+        remote.answer();
+        await home.reconcile();
+      }
+      return await query.call(this, sql, values);
+    };
+    const sender = startSender({
+      store,
+      signer: { serverName: binding.home },
+      transactionBytes: 16,
+      dispatch: home.dispatch,
+      settlement: home.settlement,
+    });
+    try {
+      await until(async () =>
+        (await db.query('SELECT state FROM commons_jobs'))[0].state ===
+          'settled-awaiting-ack'
+      );
+      assert(advanced);
+      assertEquals(remote.submissions.length, 1);
+      assertEquals(
+        (await commonsDeliveryStatus(db, 'remote.test'))![0].capacity,
+        null,
+      );
+      assertEquals((await peerStatus(db, 'remote.test')).attemptsTotal, 1);
+      await home.reconcile();
+      assertEquals(
+        (await db.query('SELECT state FROM commons_jobs'))[0].state,
+        'acknowledged',
+      );
+    } finally {
+      await sender.stop();
+      await home.stop();
+      db.query = query;
+      observed.restore();
+    }
+    assertEquals(
+      observed.history.filter((point) =>
+        point.capacity === 'transaction-capacity-mismatch'
+      ),
+      [],
+    );
+  });
+});
+
+Deno.test('Commons lifecycle: expiry reads only page holds and one owner per classification', async () => {
+  await withStore(async (store) => {
+    const db = await store.server(), fixture = await commonsFixture();
+    await queue(store, 'remote.test', 'frozen', '!frozen', true, true);
+    const prior = 110, fresh = 55;
+    await db.tx(async (tx) => {
+      for (let i = 0; i < prior + fresh; i++) {
+        await tx.execute(
+          "INSERT INTO outbox(room,pos,destination,event,state,added_ms,capacity_bytes) VALUES('!paged',?,'remote.test',?,'pending',1,?)",
+          [i, '$page' + i, i < prior ? 10000 : null],
+        );
+      }
+      await tx.execute(
+        "INSERT INTO peer_status(destination,next_attempt_ms) VALUES('remote.test',?)",
+        [Date.now() + 3600000],
+      );
+    });
+    const original = Conn.prototype.query;
+    let fullHeldScans = 0, capacityReads = 0, ownerLoads = 0, pages = 0;
+    Conn.prototype.query = async function measuredQuery(sql, values) {
+      const rows = await original.call(this, sql, values);
+      if (sql === 'SELECT * FROM commons_selections WHERE destination=?') {
+        ownerLoads++;
+      }
+      if (sql.startsWith('SELECT o.*,') && sql.includes('ORDER BY seq ASC')) {
+        pages++;
+      }
+      if (
+        sql.startsWith('SELECT * FROM outbox') &&
+        sql.includes('capacity_bytes IS NOT NULL')
+      ) {
+        if (!sql.includes('(room,pos) IN')) fullHeldScans++;
+        capacityReads++;
+      }
+      return rows;
+    };
+    const reads: string[] = [];
+    const sender = startSender({
+      store,
+      signer: { serverName: binding.home },
+      transactionBytes: 2000,
+      publication: {
+        order: 'restore',
+        transactionId: () => crypto.randomUUID(),
+        pdu: (_room, event) => {
+          reads.push(event);
+          return Promise.resolve({
+            ...fixture.pdu,
+            content: { body: 'x'.repeat(10000) },
+          });
+        },
+      },
+      dispatch: () => Promise.reject(new Error('backoff forbids a grant')),
+    });
+    try {
+      await until(async () =>
+        (await db.query(
+          'SELECT COUNT(*) AS n FROM outbox WHERE capacity_bytes IS NOT NULL',
+        ))[0].n === prior + fresh
+      );
+    } finally {
+      await sender.stop();
+      Conn.prototype.query = original;
+    }
+    assertEquals(reads.length, fresh);
+    assertEquals(fullHeldScans, 0);
+    assertEquals(capacityReads, 0);
+    assert(pages >= 4);
+    assertEquals(ownerLoads, fresh + pages);
+    const protectedRows = await db.tx((tx) =>
+      protectedDeliveryRows(tx, 'remote.test')
+    );
+    assertEquals(protectedRows.length, prior + fresh + 2);
+    assertEquals(
+      (await db.query("SELECT COUNT(*) AS n FROM outbox WHERE state='failed'"))[
+        0
+      ].n,
+      0,
+    );
+  });
+});
+
+Deno.test('Commons lifecycle: only expiry pages carry exact capacity markers', async () => {
+  await withStore(async (store) => {
+    const db = await store.server();
+    await db.execute(
+      "INSERT INTO outbox(room,pos,destination,event,state,added_ms,capacity_bytes) VALUES('!page',-1,'remote.test','$held','pending',1,10000),('!page',-2,'remote.test','$plain','pending',1,NULL)",
+    );
+    const now = Date.now();
+    const expiry = await commonsOutboxCut(
+      db,
+      'remote.test',
+      now,
+      'expiry',
+      now,
+    );
+    const page = await outboxDue(db, 'remote.test', now, 50, 'feed', expiry!);
+    assertEquals(page.find((row) => row.event === '$held')!.capacityHeld, true);
+    assert(!('capacityHeld' in page.find((row) => row.event === '$plain')!));
+    const selection = await commonsOutboxCut(
+      db,
+      'remote.test',
+      now,
+      'restore',
+    );
+    const normal = await outboxDue(
+      db,
+      'remote.test',
+      now,
+      50,
+      'restore',
+      selection!,
+    );
+    assert(normal.every((row) => !('capacityHeld' in row)));
+    assertEquals(
+      page.map(deliveryRowKey).sort(),
+      normal.map(deliveryRowKey).sort(),
+    );
+    const query = Conn.prototype.query;
+    let capacityReads = 0;
+    Conn.prototype.query = function countCapacityReads(sql, values) {
+      if (sql.includes('capacity_bytes')) capacityReads++;
+      return query.call(this, sql, values);
+    };
+    try {
+      assertEquals(
+        (await db.tx((tx) => protectedDeliveryRows(tx, 'remote.test', page)))
+          .map(deliveryRowKey),
+        [deliveryRowKey(page.find((row) => row.event === '$held')!)],
+      );
+      assertEquals(
+        await db.tx((tx) => protectedDeliveryRows(tx, 'remote.test', [])),
+        [],
+      );
+      assertEquals(capacityReads, 0);
+    } finally {
+      Conn.prototype.query = query;
+    }
+    assert(
+      await freezeBatch(db, 'remote.test', {
+        txnId: 'ordinary-selection',
+        body: JSON.stringify({ pdus: [], edus: [] }),
+        rows: normal,
+        sources: [],
+      }),
+    );
+    for (const table of ['federation_batches', 'commons_selections']) {
+      assertEquals(
+        JSON.parse(String(
+          (await db.query(`SELECT pdu_rows FROM ${table}`))[
+            0
+          ].pdu_rows,
+        )),
+        normal,
+      );
+    }
+  });
+});
+
+Deno.test('Commons lifecycle: keyed identity matches exact association and cannot collide on delimiters', () => {
+  const row = {
+    room: '!r|1',
+    pos: 1,
+    event: '$e',
+    addedMs: 2,
+    incarnation: 'old',
+  };
+  assert(sameDeliveryRow(row, { ...row }));
+  for (
+    const changed of [
+      { ...row, room: '!r' },
+      { ...row, pos: 2 },
+      { ...row, event: '$other' },
+      { ...row, addedMs: 3 },
+      { ...row, incarnation: 'replacement' },
+      { ...row, incarnation: undefined },
+    ]
+  ) {
+    assert(!sameDeliveryRow(row, changed));
+    assert(deliveryRowKey(row) !== deliveryRowKey(changed));
+  }
+  assert(
+    deliveryRowKey({ ...row, room: '!r|1', event: '$e' }) !==
+      deliveryRowKey({ ...row, room: '!r', event: '1|$e' }),
+  );
+});
+
+Deno.test('Commons lifecycle: missing generation rejects pending or incomplete retirement proof', async () => {
+  for (const damage of ['pending', 'room-proof', 'generation', 'incarnation']) {
+    await withStore(async (store) => {
+      const db = await store.server(), remote = edge();
+      const envelope = await prepareAmbiguous(store, remote);
+      await db.tx(async (tx) => {
+        await retireCommonsRoom(tx, '!r:local.test', 'original');
+        await tx.execute("DELETE FROM outbox WHERE room='!r:local.test'");
+      });
+      if (damage === 'pending') {
+        await db.execute(
+          "INSERT INTO outbox(room,pos,destination,event,state,added_ms) VALUES('!r:local.test',1,'remote.test','$replacement','pending',1)",
+        );
+      } else if (damage === 'room-proof') {
+        await db.execute('DELETE FROM commons_retired_rooms');
+      } else if (damage === 'generation') {
+        await db.execute("UPDATE commons_retired_rows SET room_generation=''");
+      } else {
+        await db.execute("UPDATE commons_retired_rows SET incarnation=''");
+      }
+      await assertRejects(
+        () => db.tx((tx) => retireCommonsRoom(tx, '!r:local.test', null)),
+        CommonsDeliveryDivergence,
+      );
+      if (damage === 'pending') {
+        // A proven old retirement must not adopt a pending replacement.
+        await db.tx((tx) => validateFrozenEnvelope(tx, envelope));
+      } else {
+        await assertRejects(
+          () => db.tx((tx) => validateFrozenEnvelope(tx, envelope)),
+          CommonsDeliveryDivergence,
+        );
+      }
+      assertEquals(
+        (await db.query('SELECT state FROM commons_jobs'))[0].state,
+        'prepared',
+      );
+    });
+  }
 });

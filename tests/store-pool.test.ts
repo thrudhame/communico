@@ -6,6 +6,77 @@ import { Pool } from '#engine/store/pool.ts';
 import { enrollment, watchdog } from '#tests/support/ordering.ts';
 import { idleTurns } from '#tests/support/pool-turn.ts';
 
+Deno.test('store pool: retirement witness belongs to the first fence until physical unlink', async () => {
+  const root = await Deno.makeTempDir();
+  const ffi = new Turso('./.native/libturso_ffi.so');
+  const pool = new Pool(ffi, root, {
+    checkpointlogbytes: 65536,
+    maxopenfiles: 2,
+    idleseconds: 300,
+  });
+  const remove = Deno.remove;
+  let fail = true;
+  try {
+    const lease = await pool.acquire('rooms', '!witness:test', {
+      create: true,
+    });
+    const token = lease.incarnation;
+    await lease.release();
+    assertEquals(
+      await pool.retire('rooms', '!witness:test', 'opaque-original'),
+      'opaque-original',
+    );
+    assertEquals(
+      await pool.retire('rooms', '!witness:test'),
+      'opaque-original',
+    );
+    assertEquals(
+      await pool.retire('rooms', '!witness:test', 'replacement'),
+      'opaque-original',
+    );
+    await assertRejects(
+      () => pool.acquire('rooms', '!witness:test', { incarnation: token }),
+      Deno.errors.NotFound,
+    );
+    Deno.remove = (path, options) => {
+      if (fail && String(path).startsWith(root + '/rooms/')) {
+        fail = false;
+        return Promise.reject(new Error('unlink failure'));
+      }
+      return remove(path, options);
+    };
+    await assertRejects(
+      () => pool.remove('rooms', '!witness:test'),
+      Error,
+      'unlink failure',
+    );
+    assertEquals(
+      await pool.retire('rooms', '!witness:test'),
+      'opaque-original',
+    );
+    await assertRejects(
+      () => pool.acquire('rooms', '!witness:test'),
+      Deno.errors.NotFound,
+    );
+    await pool.remove('rooms', '!witness:test');
+    assertEquals(await pool.isRetired('rooms', '!witness:test'), false);
+    const replacement = await pool.acquire('rooms', '!witness:test', {
+      create: true,
+    });
+    assert(replacement.incarnation !== token);
+    await replacement.release();
+    assertEquals(await pool.retire('rooms', '!witness:test', 'fresh'), 'fresh');
+    // A generic fence with no witness can never be retroactively authenticated.
+    await pool.retire('rooms', '!generic:test');
+    assertEquals(await pool.retire('rooms', '!generic:test', 'late'), null);
+  } finally {
+    Deno.remove = remove;
+    await pool.close();
+    ffi.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test('store pool: failed admissions publish no incarnation and preserve existing fences', async () => {
   const root = await Deno.makeTempDir();
   const ffi = new Turso('./.native/libturso_ffi.so');

@@ -55,14 +55,17 @@ export async function finishRoomRemoval(
   if (completed !== null) {
     completionService(store).settleRemovedGeneration(completed);
   }
-  await store.retireRoom(roomId);
+  const generation = await store.retireRoom(
+    roomId,
+    completed === null ? null : completed.generation,
+  );
   const db = await store.server();
   const localServers = await store.tenants();
   const settled = await db.tx(async (tx) => {
     await retireCommonsRoom(
       tx,
       roomId,
-      completed === null ? null : completed.generation,
+      generation,
     );
     await settleDroppedRoomStages(tx, roomId);
     await reconcileDeviceRoom(

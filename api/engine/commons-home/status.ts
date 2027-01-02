@@ -54,6 +54,7 @@ export async function commonsDeliveryStatus(
       for (const job of jobs) {
         const state = commonsState(job.state, COMMONS_JOB_STATES);
         let result = null;
+        let valid = false;
         try {
           result = commonsJobResult(peer, job.state, job.result);
           if (
@@ -61,6 +62,7 @@ export async function commonsDeliveryStatus(
           ) {
             await validateCommonsCompletion(db, peer, String(job.txn_id));
           }
+          valid = true;
         } catch (error) {
           if (!(error instanceof CommonsDeliveryDivergence)) throw error;
           await recordCommonsDivergence(db, error);
@@ -78,7 +80,7 @@ export async function commonsDeliveryStatus(
           ].includes(String(job.state)),
           result: result !== null,
           pendingAck: job.state === 'settled-awaiting-ack' &&
-            divergence === null,
+            valid,
           refusal: job.state === 'refused',
           eventErrors: result === null
             ? 0

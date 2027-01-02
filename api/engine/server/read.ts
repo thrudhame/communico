@@ -314,6 +314,8 @@ export type OutboxDueRow = {
   attempts: number;
   addedMs: number;
   incarnation?: string;
+  // Only expiry pages carry this read-time protection; never a frozen cut.
+  capacityHeld?: true;
 };
 
 export type OutboxKey = [number, string, number];
@@ -434,6 +436,9 @@ async function commonsOutboxPage(
         attempts: Number(row.attempts),
         addedMs: Number(row.added_ms),
         incarnation: String(actual.commons_incarnation),
+        ...(cut.order === 'expiry' && row.capacity_bytes !== null
+          ? { capacityHeld: true as const }
+          : {}),
       });
     }
     return tagged;
