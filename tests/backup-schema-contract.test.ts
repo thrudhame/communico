@@ -100,7 +100,7 @@ for (const migrated of [false, true]) {
         if (kind === 'server') {
           assertEquals(
             await db.query("SELECT v FROM meta WHERE k='schema_version'"),
-            [{ v: '91' }],
+            [{ v: String(serverSchema.version) }],
           );
           assertEquals(
             (await db.query(

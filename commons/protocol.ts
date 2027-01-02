@@ -13,13 +13,8 @@ import { validatedKeyDocument } from '#engine/federation/key-document.ts';
 import { getRulebook } from '#engine/rulebook/index.ts';
 import type { Bindings, Config } from './runtime.ts';
 
-export type Publication = {
-  revision: number;
-  home: PeerKeySnapshot;
-  peers: readonly PeerKeySnapshot[];
-  rooms: readonly RoomAdmissionScope[];
-  routes: { server: string; host: string }[];
-};
+import type { Publication } from '#engine/commons/publication.ts';
+export type { Publication } from '#engine/commons/publication.ts';
 export const PRIVATE_PREFIX = '/_communico/commons/v1/';
 
 export function record(raw: unknown): Record<string, unknown> {

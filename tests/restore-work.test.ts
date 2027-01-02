@@ -110,16 +110,19 @@ Deno.test('restore work inventory: delayed, federation, push and roaming evidenc
     );
     const db = await store.server();
     await db.tx(async (tx) => {
-      await tx.execute('INSERT INTO outbox VALUES(?,?,?,?,?,?,?,?)', [
-        '!room:test',
-        1,
-        'peer.test',
-        '$event',
-        'pending',
-        2,
-        now + 100,
-        now - 100,
-      ]);
+      await tx.execute(
+        'INSERT INTO outbox(room,pos,destination,event,state,attempts,next_attempt_ms,added_ms) VALUES(?,?,?,?,?,?,?,?)',
+        [
+          '!room:test',
+          1,
+          'peer.test',
+          '$event',
+          'pending',
+          2,
+          now + 100,
+          now - 100,
+        ],
+      );
       await enqueueEdu(
         tx,
         'reliable-source',

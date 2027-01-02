@@ -15,6 +15,7 @@ import { get } from '#engine/store/watermark.ts';
 import { reconcileRoomCompletions } from '#engine/tenant/completion.ts';
 import { settleDroppedRoomStages } from '#engine/facade/scopes.ts';
 import { completionService } from '#engine/server/completion.ts';
+import { retireCommonsRoom } from '#engine/server/delivery.ts';
 import {
   roomProjectionSources,
   roomSource,
@@ -58,6 +59,11 @@ export async function finishRoomRemoval(
   const db = await store.server();
   const localServers = await store.tenants();
   const settled = await db.tx(async (tx) => {
+    await retireCommonsRoom(
+      tx,
+      roomId,
+      completed === null ? null : completed.generation,
+    );
     await settleDroppedRoomStages(tx, roomId);
     await reconcileDeviceRoom(
       tx,

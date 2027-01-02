@@ -441,6 +441,8 @@ export function startFederationServices(
   dispatch?: Dispatch,
   selectEdus?: SenderDeps['selectEdus'],
   recovery?: SenderDeps['recovery'],
+  settlement?: SenderDeps['settlement'],
+  transactionBytes?: SenderDeps['transactionBytes'],
 ): void {
   if (app.replica) {
     throw new MatrixError(
@@ -470,6 +472,8 @@ export function startFederationServices(
     dispatch,
     selectEdus,
     recovery,
+    settlement,
+    transactionBytes,
   });
   senderRef = sender;
   const inviteDeps: InviteDeps = {

@@ -2,6 +2,7 @@
 // in-flight transaction or exposes already-settled PDU rows as queued work.
 import type { App } from '#engine/app.ts';
 import { config } from '#engine/config.ts';
+import { commonsDeliveryStatus } from '#engine/commons-home/status.ts';
 import {
   listRejectIntents,
   pruneRejectIntents,
@@ -41,6 +42,7 @@ export async function reviewOutbox(app: App, destination: string | null) {
     ? await listRejectIntents(app.server, app.tenant.serverName)
     : live;
   return {
+    commons: await commonsDeliveryStatus(app.server, destination),
     rows: [
       ...rows,
       ...intents.filter((r) =>

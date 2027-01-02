@@ -13,6 +13,7 @@ import type { Conn } from '#engine/store/db.ts';
 import { repairCounterCeilings } from '#engine/store/counter-repair.ts';
 import type { DeviceDelta } from '#engine/e2ee-remote.ts';
 import { classifyDeviceDelta } from './remote-device-effect.ts';
+import { COMMONS_HOME_SQL } from '#engine/commons-home/schema.ts';
 import {
   DIRECTORY_RANK_SQL,
   initDirectoryRankState,
@@ -662,7 +663,7 @@ async function repairServerCounterCeilings(conn: Conn): Promise<void> {
 }
 
 export const serverSchema: SchemaProvider = {
-  version: 91,
+  version: 92,
   apply: schemaBatch(async (db) => {
     await db.exec(SERVER_SCHEMA_SQL);
     await db.exec(DEVICE_CHANGES_SQL);
@@ -761,9 +762,11 @@ export const serverSchema: SchemaProvider = {
     await db.exec(ADMIN_SESSIONS_SQL);
     await db.exec(ADMIN_WARNING_DISMISSALS_SQL);
     await db.exec(AUTHORITY_GENERATION_SQL);
+    await db.exec(COMMONS_HOME_SQL);
     await initDirectoryRankState(db, true);
   }),
   migrations: {
+    91: (conn) => conn.exec(COMMONS_HOME_SQL),
     89: (conn) => conn.exec(AUTHORITY_GENERATION_SQL),
     90: (conn) => conn.exec(PEER_OPERATIONS_SQL),
     3: (conn) => conn.exec(DEVICE_CHANGES_SQL),

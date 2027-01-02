@@ -233,6 +233,16 @@ export const tableContracts = {
     // no replica may replace these with another node's allocator positions.
     retained: [
       // Original per-device/node activity timestamps, never renewed by restore.
+      'commons_binding',
+      'commons_destinations',
+      'commons_selections',
+      'commons_publications',
+      'commons_jobs',
+      'commons_incoming',
+      'commons_children',
+      'commons_retired_rows',
+      'commons_retired_rooms',
+      'commons_delivery_status',
       'presence_observations',
       'aliases',
       'directory',

@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
+import { freezeHistoricalEduBatch } from '#tests/fixtures/historical-frozen-batch.ts';
 import {
   completeBatch,
   enqueueEdu,
@@ -2540,7 +2541,7 @@ Deno.test('cold home egress: v1 refusal is unchanged until opt-in, and a lost AC
       )
     );
     const batch = { ...envelope, rows: [], sources: ['held', 'message'] };
-    assert(await freezeBatch(db, envelope.destination, batch));
+    await freezeHistoricalEduBatch(db, envelope.destination, batch);
     // Seed the historical v1 proposal on v63. The current sender assumes
     // its custody tables have already been migrated before it can run.
     const proposal = await journal.append(f.node.node, {

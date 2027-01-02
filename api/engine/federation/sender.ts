@@ -9,10 +9,18 @@ import type { Pdu } from '#engine/pdu.ts';
 import { openRoom } from '#engine/room/index.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import { onProjected } from '#engine/server/project.ts';
-import { outboxDue, type OutboxDueRow } from '#engine/server/read.ts';
+import {
+  commonsOutboxCut,
+  outboxDue,
+  type OutboxDueRow,
+} from '#engine/server/read.ts';
 import type { Conn, Database as Db } from '#engine/store/db.ts';
 import type { Store } from '#engine/store/index.ts';
 import {
+  classifyDeliveryRow,
+  CommonsDeliveryDivergence,
+  commonsDeliveryOwner,
+  commonsDestination,
   completeBatch,
   deliveryTurn,
   type Dispatch,
@@ -21,7 +29,11 @@ import {
   freezeBatch,
   frozenBatch,
   pendingEdus,
+  protectedDeliveryRows,
+  recordCommonsDivergence,
   recordSuccess,
+  sameDeliveryRow,
+  type Settlement,
   UnattemptedBatch,
 } from '#engine/server/delivery.ts';
 import { FederationHttpError, federationRequest } from './client.ts';
@@ -43,6 +55,7 @@ export type OutboxRow = {
   attempts: number;
   nextAttemptMs: number;
   addedMs: number;
+  incarnation?: string;
 };
 
 // deno-lint-ignore no-explicit-any
@@ -56,6 +69,9 @@ function outboxRowOf(row: any): OutboxRow {
     attempts: Number(row.attempts),
     nextAttemptMs: Number(row.next_attempt_ms),
     addedMs: Number(row.added_ms),
+    ...(row.commons_incarnation == null
+      ? {}
+      : { incarnation: String(row.commons_incarnation) }),
   };
 }
 
@@ -230,10 +246,24 @@ export async function retryDestination(
 ): Promise<void> {
   const now = Date.now();
   await server.tx(async (tx) => {
-    await tx.execute(
-      "UPDATE outbox SET added_ms = ?, next_attempt_ms = 0, attempts = 0 WHERE destination = ? AND state = 'pending'",
-      [now, destination],
-    );
+    const protectedRows = await protectedDeliveryRows(tx, destination);
+    if (protectedRows.length === 0) {
+      await tx.execute(
+        "UPDATE outbox SET added_ms=?,next_attempt_ms=0,attempts=0 WHERE destination=? AND state='pending'",
+        [now, destination],
+      );
+    }
+    for (
+      const row of protectedRows.length
+        ? await listOutboxRows(tx, destination)
+        : []
+    ) {
+      if (protectedRows.some((held) => sameDeliveryRow(row, held))) continue;
+      await tx.execute(
+        "UPDATE outbox SET added_ms=?,next_attempt_ms=0,attempts=0 WHERE destination=? AND room=? AND pos=? AND state='pending'",
+        [now, destination, row.room, row.pos],
+      );
+    }
     await tx.execute(
       `INSERT INTO peer_status(destination, failures, next_attempt_ms)
        VALUES(?, 0, 0)
@@ -247,9 +277,52 @@ export async function pruneDestination(
   server: Db,
   destination: string,
 ): Promise<number> {
-  return await server.execute('DELETE FROM outbox WHERE destination = ?', [
+  return await server.tx(async (tx) => {
+    const protectedRows = await protectedDeliveryRows(tx, destination);
+    if (protectedRows.length === 0) {
+      return await tx.execute('DELETE FROM outbox WHERE destination=?', [
+        destination,
+      ]);
+    }
+    let count = 0;
+    for (const row of await listOutboxRows(tx, destination)) {
+      if (protectedRows.some((held) => sameDeliveryRow(row, held))) continue;
+      count += await tx.execute(
+        'DELETE FROM outbox WHERE destination=? AND room=? AND pos=?',
+        [destination, row.room, row.pos],
+      );
+    }
+    return count;
+  });
+}
+
+async function listOutboxRows(
+  tx: Conn,
+  destination: string,
+): Promise<OutboxRow[]> {
+  return (await tx.query('SELECT * FROM outbox WHERE destination=?', [
     destination,
-  ]);
+  ]))
+    .map(outboxRowOf);
+}
+
+/** Transport budget failures park locally, never changing the peer ladder. */
+export async function recordDeliveryCapacity(
+  tx: Pick<Conn, 'execute'>,
+  destination: string,
+  mismatch: boolean,
+): Promise<void> {
+  if (mismatch) {
+    await tx.execute(
+      "INSERT INTO commons_delivery_status VALUES(?,'transaction-capacity-mismatch') ON CONFLICT(destination) DO UPDATE SET status=excluded.status",
+      [destination],
+    );
+  } else {
+    await tx.execute(
+      'DELETE FROM commons_delivery_status WHERE destination=?',
+      [destination],
+    );
+  }
 }
 
 // --- intents (the reject-invite dance's provider; invites.ts registers) ------
@@ -301,6 +374,8 @@ export type SenderDeps =
     // module and the frozen-batch cache lives here regardless)
     drainEdus?: (destination: string, limit: number) => Edu[];
     onDelivered?: () => Promise<void>;
+    settlement?: Settlement;
+    transactionBytes?: number;
     // Enrolled homes must coordinate the same frozen owner, not run a second
     // sender. The callback returns only after durable destination completion.
     selectEdus?: (destination: string) => Promise<{
@@ -366,6 +441,7 @@ export function startSender(
   let intentProvider: IntentProvider | null = null;
   let stopped = false;
   const loops = new Set<Promise<void>>();
+  const shutdown = new AbortController();
 
   function sleep(ms: number, destination: string): Promise<void> {
     // The stopped latch and registration are synchronous: stop either drains
@@ -390,6 +466,12 @@ export function startSender(
       running.add(destination);
       const loop = loopDestination(destination)
         .catch(async (e) => {
+          if (stopped && upstreamCategory(e) === 'cancellation') return;
+          if (e instanceof CommonsDeliveryDivergence) {
+            await recordCommonsDivergence(await serverP, e);
+            rerun.delete(destination);
+            return;
+          }
           console.error(`sender[${destination}] error:`, e);
           if (upstreamCategory(e) === 'local' && !stopped) {
             // Durable work remains owned after local signer/store faults. Retry
@@ -411,14 +493,84 @@ export function startSender(
 
   async function sweepExpired(destination: string): Promise<void> {
     const server = await serverP;
-    const cutoff = Date.now() - config().federation.refusedmillihours * 3_600;
+    const now = Date.now();
+    const cutoff = now - config().federation.refusedmillihours * 3_600;
+    if (await commonsDestination(server, destination)) {
+      const cut = await commonsOutboxCut(
+        server,
+        destination,
+        now,
+        'expiry',
+        cutoff,
+      );
+      if (!cut) return;
+      let expired = 0;
+      while (!stopped) {
+        const page = await outboxDue(server, destination, now, 50, 'feed', cut);
+        const protectedRows = await server.tx((tx) =>
+          protectedDeliveryRows(tx, destination)
+        );
+        for (const row of page) {
+          if (stopped) return;
+          if (protectedRows.some((held) => sameDeliveryRow(held, row))) {
+            continue;
+          }
+          const pdu = await pduOf(row.room, row.event);
+          const bytes = pdu === null ? null : standalonePduBytes(pdu, now);
+          const outcome = await server.tx(
+            async function classifyBeforeExpiry(tx) {
+              const outcome = await classifyDeliveryRow(
+                tx,
+                row,
+                bytes,
+                effectiveBytes(),
+                cutoff,
+              );
+              if (outcome === 'expired') {
+                await recordRefusal(tx, destination, {
+                  code: null,
+                  errcode: null,
+                  error: `expired ${
+                    expired + 1
+                  } undelivered row(s) after the refusedmillihours lifespan`,
+                  txnId: null,
+                }, expired + 1);
+              }
+              return outcome;
+            },
+          );
+          if (outcome === 'expired') expired++;
+        }
+        if (page.length < 50) return;
+        const last = page[page.length - 1];
+        cut.after = [last.seq, last.room, last.pos];
+      }
+      return;
+    }
     await server.tx(async (tx) => {
       // Selection and publication share the transaction, including a concurrent
       // operator retry's refreshed lifespan. A changed body retires its txn id.
-      const expired = await tx.execute(
-        "UPDATE outbox SET state = 'failed' WHERE destination = ? AND state = 'pending' AND added_ms <= ?",
-        [destination, cutoff],
-      );
+      const protectedRows = await protectedDeliveryRows(tx, destination);
+      let expired = protectedRows.length === 0
+        ? await tx.execute(
+          "UPDATE outbox SET state='failed' WHERE destination=? AND state='pending' AND added_ms<=?",
+          [destination, cutoff],
+        )
+        : 0;
+      for (
+        const row of protectedRows.length
+          ? await listOutboxRows(tx, destination)
+          : []
+      ) {
+        if (
+          row.state !== 'pending' || row.addedMs > cutoff ||
+          protectedRows.some((held) => sameDeliveryRow(row, held))
+        ) continue;
+        expired += await tx.execute(
+          "UPDATE outbox SET state='failed' WHERE destination=? AND room=? AND pos=?",
+          [destination, row.room, row.pos],
+        );
+      }
       if (expired === 0) return;
       await recordRefusal(
         tx,
@@ -476,52 +628,124 @@ export function startSender(
     }
   }
 
+  function effectiveBytes(): number {
+    return Math.min(
+      config().federation.bulkmaxbytes,
+      deps.transactionBytes == null ? Infinity : deps.transactionBytes,
+    );
+  }
+
+  function standalonePduBytes(
+    pdu: Record<string, unknown>,
+    timestamp: number,
+  ): number {
+    return new TextEncoder().encode(
+      encodeEnvelope(deps.signer.serverName, timestamp, [pdu], []),
+    ).length;
+  }
+
+  async function commonsCandidates(
+    destination: string,
+    timestamp: number,
+  ): Promise<{ rows: OutboxDueRow[]; pdus: Record<string, unknown>[] }> {
+    const server = await serverP;
+    const rows: OutboxDueRow[] = [], pdus: Record<string, unknown>[] = [];
+    const order = deps.publication == null ? 'feed' : deps.publication.order;
+    const cut = await commonsOutboxCut(server, destination, timestamp, order);
+    if (!cut) return { rows, pdus };
+    while (rows.length < 50 && !stopped) {
+      const page = await outboxDue(
+        server,
+        destination,
+        timestamp,
+        50,
+        order,
+        cut,
+      );
+      for (const row of page) {
+        if (stopped) break;
+        const pdu = await pduOf(row.room, row.event);
+        const bytes = pdu === null ? null : standalonePduBytes(pdu, timestamp);
+        const result = await server.tx((tx) =>
+          classifyDeliveryRow(tx, row, bytes, effectiveBytes())
+        );
+        if (result === 'usable' && pdu !== null) {
+          rows.push(row);
+          pdus.push(pdu);
+          if (rows.length === 50) break;
+        }
+      }
+      if (page.length < 50) break;
+      const last = page[page.length - 1];
+      cut.after = [last.seq, last.room, last.pos];
+    }
+    return { rows, pdus };
+  }
+
   async function loopDestination(destination: string): Promise<void> {
     let retryTxn: string | undefined;
     let quickAttempts = 0;
     for (;;) {
       if (stopped) return;
-      // 0. expiry FIRST (r4, muse): lapsed rows surface even deep in
-      //    backoff
-      await sweepExpired(destination);
-      if (stopped) return;
-      // 1. backoff skip (the peer ladder is the timing source)
       const server = await serverP;
-      const status = await peerStatus(server, destination);
-      const wait = status.nextAttemptMs - Date.now();
-      if (wait > 0) {
-        await sleep(wait, destination);
-        continue;
+      // A block denies a new send, not local completion of existing custody.
+      // Read the exact prepared selection under its owner before any ordinary
+      // sweep, backoff, intent, room lookup, signer or fresh selection.
+      const blocked = await isBlocked(server, destination);
+      let retained = null;
+      if (blocked && deps.dispatch && deps.settlement) {
+        retained = await server.tx(async function blockedCommonsSelection(tx) {
+          const owner = await commonsDeliveryOwner(tx, destination);
+          return owner?.preparedDigest ? owner.batch : null;
+        });
       }
-      const recovery = deps.recovery && !await isBlocked(server, destination)
-        ? await deps.recovery.select(destination)
-        : null;
-      if (recovery === 'held') return;
-      if (recovery) {
-        if (await attemptIntent(destination, recovery) === false) return;
-        continue;
-      }
-      // Every delivery path uses the peer ladder, including retained intents.
-      if (intentProvider !== null) {
-        const job = await intentProvider(server, destination);
-        if (job !== null) {
-          await attemptIntent(destination, job);
+      if (retained === null) {
+        // 0. expiry FIRST (r4, muse): lapsed rows surface even deep in
+        //    backoff
+        await sweepExpired(destination);
+        if (stopped) return;
+        // 1. backoff skip (the peer ladder is the timing source)
+        const status = await peerStatus(server, destination);
+        const wait = status.nextAttemptMs - Date.now();
+        if (wait > 0) {
+          await sleep(wait, destination);
           continue;
         }
+        const recovery = deps.recovery && !await isBlocked(server, destination)
+          ? await deps.recovery.select(destination)
+          : null;
+        if (recovery === 'held') return;
+        if (recovery) {
+          if (await attemptIntent(destination, recovery) === false) return;
+          continue;
+        }
+        // Every delivery path uses the peer ladder, including retained intents.
+        if (intentProvider !== null) {
+          const job = await intentProvider(server, destination);
+          if (job !== null) {
+            await attemptIntent(destination, job);
+            continue;
+          }
+        }
+        // a block added later stops the loop; rows left in place for the
+        // operator's prune
+        if (await isBlocked(server, destination)) return;
       }
-      // a block added later stops the loop; rows left in place for the
-      // operator's prune
-      if (await isBlocked(server, destination)) return;
       // Resume exact persisted bytes first. New work cannot change an in-flight
       // transaction, even when it arrives between a failure and a restart.
-      let frozen = await frozenBatch(
+      let frozen = retained !== null ? retained : await frozenBatch(
         server,
         destination,
         deps.dispatch !== undefined,
       );
       if (frozen === null) {
         const selection = await deps.selectEdus?.(destination);
-        const candidates = await outboxDue(
+        const ts = Date.now();
+        const commons = await commonsDestination(server, destination);
+        const classified = commons
+          ? await commonsCandidates(destination, ts)
+          : null;
+        const candidates = classified ? classified.rows : await outboxDue(
           server,
           destination,
           Date.now(),
@@ -541,8 +765,7 @@ export function startSender(
         if (stopped) return;
         // Reliable and room work get independent slots in every envelope. The
         // byte budget leaves room for both before draining ephemeral extras.
-        const maxBytes = config().federation.bulkmaxbytes;
-        const ts = Date.now();
+        const maxBytes = effectiveBytes();
         const encode = () =>
           encodeEnvelope(deps.signer.serverName, ts, pdus, edus);
         // Alternate the first family durably, then interleave candidates. A
@@ -553,7 +776,10 @@ export function startSender(
           for (const family of eduFirst ? ['edu', 'pdu'] : ['pdu', 'edu']) {
             if (family === 'pdu' && i < candidates.length) {
               const row = candidates[i];
-              const pdu = await pduOf(row.room, row.event);
+              const pdu = classified
+                ? classified.pdus[i]
+                : await pduOf(row.room, row.event);
+              if (commons && pdu === null) continue;
               if (pdu !== null) pdus.push(pdu);
               if (new TextEncoder().encode(encode()).length <= maxBytes) {
                 rows.push(row);
@@ -576,6 +802,10 @@ export function startSender(
           rows.length === 0 && reliable.length === 0 &&
           (candidates.length || pending.length)
         ) {
+          if (deps.transactionBytes !== undefined) {
+            await recordDeliveryCapacity(server, destination, true);
+            return;
+          }
           throw new Error('individual federation work exceeds envelope budget');
         }
         const extras = deps.drainEdus === undefined
@@ -614,6 +844,12 @@ export function startSender(
         if (!await freezeBatch(server, destination, frozen)) continue;
       }
       if (stopped) return;
+      if (retained === null && deps.transactionBytes !== undefined) {
+        const mismatch = new TextEncoder().encode(frozen.body).length >
+          Math.min(config().federation.bulkmaxbytes, deps.transactionBytes);
+        await recordDeliveryCapacity(server, destination, mismatch);
+        if (mismatch) return;
+      }
       const delivered = frozen;
       const { txnId, rows: batch } = delivered;
       if (retryTxn !== txnId) {
@@ -621,14 +857,15 @@ export function startSender(
         quickAttempts = 0;
       }
       let verdicts: ReturnType<typeof sendVerdicts>;
+      let response: unknown;
       try {
         inFlight.set(destination, {
           txnId,
           rows: batch.map((row) => `${row.room}:${row.pos}`),
         });
         const envelope = { destination, txnId, body: delivered.body };
-        const response = deps.dispatch
-          ? await deps.dispatch(envelope)
+        response = deps.dispatch
+          ? await deps.dispatch(envelope, shutdown.signal)
           : await dispatchBatch(server, deps.signer, envelope);
         verdicts = sendVerdicts(response);
       } catch (e) {
@@ -717,6 +954,11 @@ export function startSender(
       // Persistence errors are not transport failures. Roll back the delivery
       // outcome as a unit, leaving the derived batch available after restart.
       await server.tx(async (tx) => {
+        await deps.settlement?.(tx, {
+          destination,
+          txnId,
+          body: delivered.body,
+        }, response);
         await completeBatch(tx, destination, delivered);
         await recordSuccess(tx, destination);
       });
@@ -724,7 +966,9 @@ export function startSender(
       for (const [id, verdict] of Object.entries(verdicts)) {
         if (verdict?.error !== undefined) {
           console.warn(
-            `sender[${destination}]: receiver rejected ${id}: ${verdict.error}`,
+            deps.settlement
+              ? `sender[${destination}]: receiver rejected ${id}`
+              : `sender[${destination}]: receiver rejected ${id}: ${verdict.error}`,
           );
         }
       }
@@ -781,6 +1025,7 @@ export function startSender(
     },
     stop: async () => {
       stopped = true;
+      shutdown.abort(new DOMException('sender stopped', 'AbortError'));
       unproject();
       untenant();
       for (const resolve of wakers.values()) resolve();

@@ -313,19 +313,146 @@ export type OutboxDueRow = {
   seq: number;
   attempts: number;
   addedMs: number;
+  incarnation?: string;
 };
+
+export type OutboxKey = [number, string, number];
+export type CommonsOutboxCut = {
+  nowMs: number;
+  order: 'feed' | 'restore' | 'expiry';
+  cutoff?: number;
+  through: OutboxKey;
+  after?: OutboxKey;
+};
+
+function commonsOutboxQuery(
+  destination: string,
+  cut: Omit<CommonsOutboxCut, 'through'> & { through?: OutboxKey },
+  limit: number,
+  reverse = false,
+) {
+  const seq = cut.order === 'feed'
+    ? 'f.seq'
+    : cut.order === 'restore'
+    ? '-o.pos'
+    : '0';
+  const key = `(${seq},o.room,o.pos)`;
+  return {
+    sql: `SELECT o.*,${seq} AS seq FROM outbox o ${
+      cut.order === 'feed'
+        ? 'JOIN feed f ON f.room=o.room AND f.event=o.event'
+        : ''
+    } WHERE o.destination=? AND o.state='pending' ${
+      cut.order === 'expiry'
+        ? 'AND o.added_ms<=?'
+        : `AND o.next_attempt_ms<=? AND o.pos ${
+          cut.order === 'feed' ? '>=0' : '<0'
+        }`
+    } ${cut.after ? `AND ${key}>(?,?,?)` : ''} ${
+      cut.through ? `AND ${key}<=(?,?,?)` : ''
+    } ORDER BY seq ${reverse ? 'DESC' : 'ASC'},o.room ${
+      reverse ? 'DESC' : 'ASC'
+    },o.pos ${reverse ? 'DESC' : 'ASC'} LIMIT ?`,
+    args: [
+      destination,
+      cut.order === 'expiry' ? cut.cutoff! : cut.nowMs,
+      ...(cut.after ?? []),
+      ...(cut.through ?? []),
+      limit,
+    ],
+  };
+}
+
+export async function commonsOutboxCut(
+  db: Pick<Db, 'query'>,
+  destination: string,
+  nowMs: number,
+  order: CommonsOutboxCut['order'],
+  cutoff?: number,
+): Promise<CommonsOutboxCut | null> {
+  const query = commonsOutboxQuery(
+    destination,
+    { nowMs, order, cutoff },
+    1,
+    true,
+  );
+  const [row] = await db.query(query.sql, query.args);
+  return row
+    ? {
+      nowMs,
+      order,
+      cutoff,
+      through: [Number(row.seq), String(row.room), Number(row.pos)],
+    }
+    : null;
+}
+
+async function commonsOutboxPage(
+  db: Pick<Db, 'query'> & Partial<Pick<Db, 'tx'>>,
+  destination: string,
+  limit: number,
+  cut: CommonsOutboxCut,
+): Promise<OutboxDueRow[]> {
+  if (!db.tx) throw new Error('Commons queue read requires a writer');
+  return await db.tx(async function tagQueuePage(tx) {
+    if (
+      !(await tx.query(
+        'SELECT 1 FROM commons_destinations WHERE destination=? AND EXISTS(SELECT 1 FROM commons_binding)',
+        [destination],
+      )).length
+    ) return [];
+    const query = commonsOutboxQuery(destination, cut, limit);
+    const rows = await tx.query(query.sql, query.args);
+    const tagged: OutboxDueRow[] = [];
+    for (const row of rows) {
+      if (row.commons_incarnation === null) {
+        await tx.execute(
+          "UPDATE outbox SET commons_incarnation=? WHERE destination=? AND room=? AND pos=? AND event=? AND added_ms=? AND state='pending' AND commons_incarnation IS NULL",
+          [
+            crypto.randomUUID(),
+            destination,
+            row.room,
+            row.pos,
+            row.event,
+            row.added_ms,
+          ],
+        );
+      }
+      const [actual] = await tx.query(
+        "SELECT commons_incarnation FROM outbox WHERE destination=? AND room=? AND pos=? AND event=? AND added_ms=? AND state='pending'",
+        [destination, row.room, row.pos, row.event, row.added_ms],
+      );
+      if (!actual?.commons_incarnation) {
+        throw new Error('Commons queue incarnation unavailable');
+      }
+      tagged.push({
+        room: String(row.room),
+        pos: Number(row.pos),
+        destination,
+        event: String(row.event),
+        seq: Number(row.seq),
+        attempts: Number(row.attempts),
+        addedMs: Number(row.added_ms),
+        incarnation: String(actual.commons_incarnation),
+      });
+    }
+    return tagged;
+  });
+}
 
 // The due rows for one destination (state pending, next attempt not in
 // the future), oldest first. Send order is the event's feed position —
 // the old "insertion order = send order" (the rows were written beside
 // the index row in seq order).
 export async function outboxDue(
-  db: Pick<Db, 'query'>,
+  db: Pick<Db, 'query'> & Partial<Pick<Db, 'tx'>>,
   destination: string,
   nowMs: number,
   limit: number,
   order: 'feed' | 'restore' = 'feed',
+  cut?: CommonsOutboxCut,
 ): Promise<OutboxDueRow[]> {
+  if (cut) return await commonsOutboxPage(db, destination, limit, cut);
   const seq = order === 'feed' ? 'f.seq' : '-o.pos';
   const rows = await db.query(
     `SELECT o.room, o.pos, o.destination, o.event, o.attempts, o.added_ms, ${seq} AS seq

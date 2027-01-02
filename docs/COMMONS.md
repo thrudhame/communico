@@ -3,7 +3,8 @@
 The portable signed-handoff/admission core is used by a browser ESM Worker
 and one SQLite Durable Object per configured logical Matrix server.
 This delivery increment is not a replacement for Home/F1/F2 processing.
-It has no Home dispatcher integration or client-visible publication.
+The Home sender has an injected coordinator; live Home composition and
+client-visible incoming application are not enabled by this increment.
 
 ## Outgoing frozen transactions
 
@@ -197,3 +198,42 @@ Reuse these and `tests/fixtures/commons.ts` for later Home integration, but
 continue applying staged children through the normal Home owners. A successful
 lab run proves edge delivery and recoverable staging, not Home application,
 decryption, stock-client interoperability, live deployment or Cloudflare parity.
+
+## Home sender persistence
+
+Home integration is split from the portable Worker. `commons-home/mod.ts`
+exposes the durable binding, archived publications and injected sender
+coordinator. Live TLS/configuration composition and incoming application are
+separate increments; this sender module alone does not enable Commons.
+
+Bind Home, its private HTTPS origin, pairing generation, certificate identity
+and destinations before starting the ordinary federation sender. Pass the
+coordinator's dispatch and settlement hook through `startFederationServices`,
+plus the bound transaction capacity. Await `ready` at startup; call `reconcile`
+on reconnect and publication/progress hints. Stop the sender, then the
+coordinator. No private request runs inside a database transaction.
+
+The signed job is stored before submission and reused byte-for-byte after
+ambiguous custody, restart or signer rotation. A custody receipt is not a
+remote verdict. Only an identity-checked remote HTTP 200 enters the normal
+verdict parser. Settlement, frozen-batch completion and peer success share
+one server transaction. A separate durable ACK drain runs even when the
+outbox is empty.
+
+Operator review includes pending local PDUs and reliable EDUs, retained
+PDUs, per-job receipt/result/ACK/refusal state and event-error counts.
+It never prints signed bodies, Authorization or private evidence.
+`transaction-capacity-mismatch` parks local work without submitting a
+truncated envelope or advancing peer backoff. Ordinary wakes recheck after
+repair. Refused heads remain parked without repeated submissions.
+`pdu-data-unavailable` identifies pending rows whose actual room data is
+missing, independently of capacity. It survives restart, does not create an
+empty successful association or a peer refusal, and clears after a fresh
+read of that exact queue incarnation or removal.
+
+Commons-bound frozen associations survive retry, prune and expiry, including
+the interval before signing. Explicit room unlink still deletes its outbox
+rows: an ungranted selection is retired, while a possibly submitted job
+retains exact retirement identities so settlement cannot consume a recreated
+room's rows. Binding, publications, jobs, incoming/child placeholders and
+retirement receipts are retained by backup.
