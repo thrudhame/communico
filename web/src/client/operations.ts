@@ -806,7 +806,9 @@ export function createOperations(
     stop,
     refresh,
     fleetConnection: fleet.connection,
-    heartbeat: fleet.refresh,
+    heartbeat() {
+      return fleet.refresh('heartbeat');
+    },
     mutation,
     users: {
       filterUsers,

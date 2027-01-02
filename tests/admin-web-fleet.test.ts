@@ -333,6 +333,48 @@ Deno.test('fleet coalesces invalidations, keeps status independent of TLS and dr
   }
 });
 
+Deno.test('fleet heartbeats join pending status and TLS reads without losing real invalidations', async () => {
+  const status = Promise.withResolvers<Response>();
+  const security = Promise.withResolvers<Response>();
+  const requests = { status: 0, tls: 0 };
+  const api = createAdminApi((path) => {
+    if (path.endsWith('tls/status')) {
+      if (++requests.tls === 1) return security.promise;
+      return Promise.resolve(Response.json({ tls: { ...tls, mode: 'off' } }));
+    }
+    if (++requests.status === 1) return status.promise;
+    return Promise.resolve(Response.json({ facade: [second] }));
+  });
+  let state = initialOperations;
+  const operations = createOperations(
+    api,
+    (next) => state = next,
+    String,
+    () => undefined,
+  );
+  try {
+    operations.start('overview');
+    const beats = [operations.heartbeat(), operations.heartbeat()];
+    status.resolve(Response.json({ facade: [first] }));
+    security.resolve(Response.json({ tls }));
+    await Promise.all(beats);
+    assertEquals(requests, { status: 1, tls: 1 });
+    assertEquals(state.fleet.summary, '1 of 1 connected to Home');
+    assert(state.fleet.tlsCurrent);
+    assertEquals(state.fleet.tlsLabel, 'Active');
+
+    const poll = operations.heartbeat();
+    assertEquals(requests, { status: 2, tls: 2 });
+    operations.refresh(['facade']);
+    await Promise.all([poll, operations.heartbeat()]);
+    assertEquals(requests, { status: 3, tls: 3 });
+    assertEquals(state.fleet.summary, '0 of 1 connected to Home');
+    assertEquals(state.fleet.tlsLabel, 'Off');
+  } finally {
+    operations.stop(true);
+  }
+});
+
 Deno.test('a confirmation stays on the original grant through refresh and cannot follow a replacement', async () => {
   let rows = [first, pending, retired];
   const posts: unknown[] = [];
@@ -383,7 +425,13 @@ Deno.test('a confirmation stays on the original grant through refresh and cannot
     await operations.mutation.submit({});
     assertEquals(posts, [{ pairing: pending.id }]);
     rows = [first];
+    // The revoke already started a refresh with the previous grant.
     await operations.heartbeat();
+    assertEquals(state.fleet.nodes[0].row.id, 'another');
+    assertEquals(state.fleet.rotationTarget, undefined);
+    await operations.heartbeat();
+    assertEquals(state.fleet.nodes[0].row.id, first.id);
+    assert(state.fleet.rotationTarget);
     operations.facade.rotateTls();
     await operations.mutation.submit({});
     assertEquals(posts, [{ pairing: pending.id }, '/api/v1/facade/tls/rotate']);

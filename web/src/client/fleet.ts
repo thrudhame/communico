@@ -13,6 +13,7 @@ type Reading<T> = {
   current?: boolean;
 };
 type ConnectionLoss = 'Offline' | 'Reconnecting';
+type RefreshReason = 'heartbeat' | 'invalidate';
 type Link = NonNullable<FacadePairing['link']>['state'];
 const labels = {
   connected: 'Connected',
@@ -302,9 +303,10 @@ function reading<T>(
   let pending: Promise<void> | undefined;
   let invalidated = false;
 
-  function refresh(): Promise<void> {
+  function refresh(reason: RefreshReason): Promise<void> {
     if (pending) {
-      invalidated = true;
+      // A heartbeat joins the read, including any queued replacement.
+      if (reason === 'invalidate') invalidated = true;
       return pending;
     }
     request = new AbortController();
@@ -326,7 +328,7 @@ function reading<T>(
         pending = undefined;
         if (invalidated) {
           invalidated = false;
-          await refresh();
+          await refresh('invalidate');
         } else publish();
       }
     }
@@ -401,9 +403,9 @@ export function createFleet(
     publish(view);
   }
 
-  async function refresh() {
+  async function refresh(reason: RefreshReason = 'invalidate') {
     if (!active || offline) return;
-    await Promise.all([status.refresh(), tls.refresh()]);
+    await Promise.all([status.refresh(reason), tls.refresh(reason)]);
   }
 
   function start() {
