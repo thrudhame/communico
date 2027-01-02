@@ -214,8 +214,12 @@ response as Admin discovery but requires only read and list access.
 | 1 | `POST /api/v1/setup/restore/inspect` | `{ target, kit, pointId? }`; `kit` is the recovery kit JSON object                                                                                                                                                                             | `200 { preview, availablePoints, storeDir }`                                         |
 | 2 | `POST /api/v1/setup/restore/apply`   | Inspection fields plus `replace: true`, `oldServerFenced: true`, `serverName`, `publicUrl`, `adminBind`, `adminPort`, `mediaCacheBytes`, `federationEnabled`, `allowUnencryptedCreation`, and optional `restoreManagedHttpsKeys`, `adminUsers` | `200 { role, serverName, adminPort, pointId, restoredManagedHttpsKeys, reportPath }` |
 
-Inspection verifies the selected point without changing the destination or
-installation. Apply accepts only a Home backup, requires explicit replacement
+Inspection returns only retained IDs in `availablePoints` and verifies the
+selected point without changing the destination or installation. Omitting
+`pointId` selects the newest retained point. A retired or unknown `pointId`
+returns `400 invalid_restore_request`.
+
+Apply accepts only a Home backup, requires explicit replacement
 and old-server fencing confirmations, and starts the restored Home. Optional
 `adminUsers` contains existing active local Matrix user IDs and defaults to
 `[]`. `restoreManagedHttpsKeys` defaults to false. If the point includes managed

@@ -12,12 +12,13 @@ import {
   decryptBackupBytes,
   decryptBackupStream,
   type RecoveryKit,
-  verifyCommitRecord,
 } from '#engine/backup/automated/kit.ts';
 import {
   type BackupDestinationAdapter,
   canonicalPath,
   LocalBackupAdapter,
+  readRetainedCommits,
+  type VerifiedCommit,
 } from '#engine/backup/automated/repository.ts';
 import { AutomatedBackupRuntime } from '#engine/backup/automated/runtime.ts';
 import {
@@ -97,16 +98,15 @@ export type ReplacementRestoreOptions = RecoveryReadOptions & {
   restoreManagedHttpsKeys?: boolean;
 };
 
-type VerifiedRecoveryPoint = {
+export type BackupRecoveryInspection = {
+  preview: BackupRecoveryPreview;
+  availablePoints: string[];
+};
+
+type VerifiedRecoveryPoint = BackupRecoveryInspection & {
   commitWriterPublicKeyB64: string;
   manifest: EncryptedBackupManifest;
   items: LogicalRecoveryItem[];
-  preview: BackupRecoveryPreview;
-};
-
-type WriterCandidate = {
-  writerKeyId?: string;
-  writerPublicKeyB64: string;
 };
 
 type DirectoryIdentity = {
@@ -483,48 +483,23 @@ async function readLml2Summary(
   };
 }
 
-function writerCandidates(options: RecoveryReadOptions): WriterCandidate[] {
-  const candidates: WriterCandidate[] = [{
-    writerKeyId: options.kit.writerKeyId,
-    writerPublicKeyB64: options.kit.writerPublicKeyB64,
-  }];
-  for (const retired of options.retiredEpochs ?? []) {
-    candidates.push({
-      writerKeyId: retired.writerKeyId,
-      writerPublicKeyB64: retired.writerPublicKeyB64,
-    });
-  }
-  for (const writerPublicKeyB64 of options.retiredWriterPublicKeys ?? []) {
-    candidates.push({ writerPublicKeyB64 });
-  }
-  return candidates;
+function writerCandidates(options: RecoveryReadOptions) {
+  const epochs = [options.kit, ...(options.retiredEpochs ?? [])];
+  return [
+    ...epochs.map((epoch) => ({
+      keyId: epoch.writerKeyId,
+      publicKeyB64: epoch.writerPublicKeyB64,
+    })),
+    ...(options.retiredWriterPublicKeys ?? []),
+  ];
 }
 
-async function verifiedCommitWriter(
-  record: Parameters<typeof verifyCommitRecord>[0],
-  candidates: readonly WriterCandidate[],
-): Promise<string> {
-  for (const candidate of candidates) {
-    if (
-      candidate.writerKeyId !== undefined &&
-      candidate.writerKeyId !== record.payload?.writerKeyId
-    ) {
-      continue;
-    }
-    if (await verifyCommitRecord(record, candidate.writerPublicKeyB64)) {
-      return candidate.writerPublicKeyB64;
-    }
-  }
-  throw new Error('commit signature verification failed for this recovery kit');
-}
-
-function newestPoint(
-  left: { pointId: string; cutAt: string; sequence: number },
-  right: { pointId: string; cutAt: string; sequence: number },
-): number {
-  const cutDifference = Date.parse(left.cutAt) - Date.parse(right.cutAt);
+function newestPoint(left: VerifiedCommit, right: VerifiedCommit): number {
+  const a = left.record.payload;
+  const b = right.record.payload;
+  const cutDifference = Date.parse(a.cutAt) - Date.parse(b.cutAt);
   if (cutDifference !== 0) return cutDifference;
-  if (left.sequence !== right.sequence) return left.sequence - right.sequence;
+  if (a.sequence !== b.sequence) return a.sequence - b.sequence;
   return left.pointId.localeCompare(right.pointId);
 }
 
@@ -538,36 +513,21 @@ async function readVerifiedRecoveryPoint(
         (capability.detail === undefined ? '' : ': ' + capability.detail),
     );
   }
-  const pointIds = await options.adapter.listCommits();
-  if (pointIds.length === 0 || new Set(pointIds).size !== pointIds.length) {
-    throw new Error('backup destination has no unambiguous recovery points');
-  }
-  const candidates = writerCandidates(options);
-  const commits = [];
-  for (const pointId of pointIds) {
-    const record = await options.adapter.readCommit(pointId);
-    const writerPublicKeyB64 = await verifiedCommitWriter(record, candidates);
-    const cutAt = record.payload?.cutAt;
-    const sequence = record.payload?.sequence;
-    if (
-      typeof cutAt !== 'string' || !Number.isFinite(Date.parse(cutAt)) ||
-      !Number.isSafeInteger(sequence)
-    ) {
-      throw new Error('backup commit has an invalid recovery cut');
-    }
-    commits.push({
-      pointId,
-      record,
-      writerPublicKeyB64,
-      cutAt,
-      sequence: sequence as number,
-    });
-  }
+  const commits = await readRetainedCommits(
+    options.adapter,
+    writerCandidates(options),
+  );
   commits.sort(newestPoint);
   const selected = options.pointId === undefined
-    ? commits.at(-1)!
+    ? commits.at(-1)
     : commits.find((commit) => commit.pointId === options.pointId);
-  if (selected === undefined) throw new Error('unknown backup recovery point');
+  if (selected === undefined) {
+    throw new Error(
+      options.pointId === undefined
+        ? 'backup destination has no retained recovery points'
+        : 'unknown backup recovery point',
+    );
+  }
   const payload = selected.record.payload;
   if (payload.recipient !== options.kit.recipient) {
     throw new Error('recovery kit recipient does not match the selected point');
@@ -608,6 +568,7 @@ async function readVerifiedRecoveryPoint(
     commitWriterPublicKeyB64: selected.writerPublicKeyB64,
     manifest: drill.manifest,
     items,
+    availablePoints: commits.map((commit) => commit.pointId),
     preview: {
       pointId: selected.pointId,
       role: drill.manifest.role,
@@ -616,6 +577,13 @@ async function readVerifiedRecoveryPoint(
       ...summary,
     },
   };
+}
+
+export async function inspectBackupDestinationWithPoints(
+  options: RecoveryReadOptions,
+): Promise<BackupRecoveryInspection> {
+  const { preview, availablePoints } = await readVerifiedRecoveryPoint(options);
+  return { preview, availablePoints };
 }
 
 export async function inspectBackupDestination(

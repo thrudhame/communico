@@ -8,8 +8,8 @@ import { AdminHttpError, adminHttpError } from '#root/api/admin-http/errors.ts';
 import { readAdminBody } from '#root/api/admin-http/input.ts';
 import type { App } from '#engine/app.ts';
 import {
-  type BackupRecoveryPreview,
-  inspectBackupDestination,
+  type BackupRecoveryInspection,
+  inspectBackupDestinationWithPoints,
   type RecoveryReadOptions,
   runReplacementRestore,
 } from '#engine/backup/automated/recovery.ts';
@@ -40,9 +40,7 @@ type RestoreApp = App;
 
 export type SetupRestoreDependencies = {
   b2Fetch?: typeof fetch;
-  inspect: (
-    options: RecoveryReadOptions,
-  ) => Promise<BackupRecoveryPreview>;
+  inspect: typeof inspectBackupDestinationWithPoints;
   replacement: typeof runReplacementRestore;
   openApp: () => Promise<RestoreApp>;
   closeApp: () => Promise<void>;
@@ -60,9 +58,7 @@ export type SetupRestoreContext = {
   onRestored?: (app: App) => void;
 };
 
-export type SetupRestoreInspection = {
-  preview: BackupRecoveryPreview;
-  availablePoints: string[];
+export type SetupRestoreInspection = BackupRecoveryInspection & {
   storeDir: string;
 };
 
@@ -81,7 +77,8 @@ const secretField =
 
 function dependencies(context: SetupRestoreContext): SetupRestoreDependencies {
   return {
-    inspect: context.dependencies?.inspect ?? inspectBackupDestination,
+    inspect: context.dependencies?.inspect ??
+      inspectBackupDestinationWithPoints,
     replacement: context.dependencies?.replacement ?? runReplacementRestore,
     openApp: context.dependencies?.openApp ?? (async () => {
       const { openApp } = await import('#engine/app.ts');
@@ -191,10 +188,11 @@ export async function inspectSetupRestore(
   const target = destinationTarget(body.target);
   const kit = await recoveryKit(body);
   const options = readOptions(context, target, kit, optionalPointId(body));
-  const preview = await dependencies(context).inspect(options);
+  const deps = dependencies(context);
+  const { preview, availablePoints } = await deps.inspect(options);
   return {
     preview,
-    availablePoints: await options.adapter.listCommits(),
+    availablePoints,
     storeDir: context.config.store.dir,
   };
 }
@@ -432,7 +430,7 @@ export async function applySetupRestore(
 
   const deps = dependencies(context);
   const options = readOptions(context, target, kit, pointId);
-  const preview = await deps.inspect(options);
+  const { preview } = await deps.inspect(options);
   if (preview.role !== 'home') {
     throw new AdminHttpError(
       400,
