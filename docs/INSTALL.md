@@ -54,7 +54,7 @@ To use a different version, choose a tag with Linux binaries on the
 [Releases page](https://github.com/thrudhame/communico/releases).
 
 ```sh
-tag=v0.2.1
+tag=v0.2.2
 case "$(uname -m)" in
   x86_64) arch=x86_64 ;;
   aarch64) arch=arm64 ;;
