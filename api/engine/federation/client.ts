@@ -8,13 +8,11 @@
 // endpoints use federation.bulkmaxbytes).
 import { config } from '#engine/config.ts';
 import { MatrixError } from '#engine/matrix-error.ts';
-import { canonicalJson } from '#engine/canonical.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import type { Database as Db } from '#engine/store/db.ts';
 import { dialNodeTls } from './dial-node-tls.ts';
 import { caCertsPem, resolve } from './resolve.ts';
-import { buildXMatrixHeader } from './xmatrix.ts';
-import { abortable } from '#engine/net/abort.ts';
+import { signFederationRequest } from './request-signature.ts';
 import { outboundCheck } from '#engine/net/outbound-policy.ts';
 import { assertRoomAcl } from './acl.ts';
 import type { Store } from '#engine/store/index.ts';
@@ -142,29 +140,13 @@ export async function federationRequestRaw(
     checkAddress,
   );
   checkAddress(endpoint.connectIp);
-  const origin = signer.serverName;
-  const obj: Record<string, unknown> = {
+  const body = req.body;
+  const auth = await signFederationRequest(signer, {
     method: req.method,
     uri: req.path,
-    origin,
     destination: req.destination,
-  };
-  const body = req.body;
-  if (body !== null) {
-    obj.content = JSON.parse(new TextDecoder().decode(body));
-  }
-  // the X-Matrix signature covers the canonical request object (spec §
-  // Request Authentication) — the Signer signs canonical bytes verbatim
-  const signature = await abortable(
-    req.signal,
-    () => signer.sign(canonicalJson(obj)),
-  );
-  const auth = buildXMatrixHeader({
-    origin,
-    destination: req.destination,
-    key: signer.keyId,
-    signature,
-  });
+    body,
+  }, req.signal);
   const headers: Record<string, string> = { Authorization: auth };
   if (body !== null) headers['Content-Type'] = 'application/json';
   const maxBytes = req.maxBytes !== undefined

@@ -2,6 +2,7 @@ import { assertEquals, assertRejects } from '@std/assert';
 import { openStore } from '#engine/store/index.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { SERVER_V13 } from '#tests/fixtures/server-v13.ts';
+import { freezeHistoricalEduBatch } from '#tests/fixtures/historical-frozen-batch.ts';
 import { retryDestination } from '#engine/federation/sender.ts';
 import {
   completeBatch,
@@ -274,7 +275,7 @@ Deno.test('E3 v6 FIFO upgrade retains insertion order and exact frozen ownership
         [source, JSON.stringify({ source })],
       );
     }
-    await freezeBatch(server, 'remote.test', frozen);
+    await freezeHistoricalEduBatch(server, 'remote.test', frozen);
     await store.close();
     store = await openStore(config, { schemas: { server: serverSchema } });
     server = await store.server();

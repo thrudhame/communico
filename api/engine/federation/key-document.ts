@@ -1,9 +1,14 @@
 // The key/notary wire schema never edits signed JSON. Cryptographic identity
 // and signatures are admitted by KeyStore, not this representation boundary.
 import { objectOf, optionalField, stringOf } from '#engine/net/json.ts';
-import { protocol } from '#engine/net/upstream-error.ts';
-import { matrixBase64 } from '#engine/signing-primitives.js';
-import { canonicalJson } from '#engine/canonical.ts';
+import { protocol, UpstreamError } from '#engine/net/upstream-error.ts';
+import {
+  b64decode,
+  importPublicKeyFromRaw,
+  matrixBase64,
+  verifyJson,
+} from '#engine/signing-primitives.js';
+import { canonicalJson } from '#engine/canonical-json.ts';
 
 export type KeyDocShape = {
   server_name: string;
@@ -74,4 +79,34 @@ export function keyDocument(raw: unknown): KeyDocShape {
     protocol('key-doc', 'invalid signed JSON', cause);
   }
   return doc as KeyDocShape;
+}
+
+// Shared by acquisition, Home-approved snapshots and retained evidence. This
+// checks signed identity, not whether an untrusted caller may select that key.
+export async function validatedKeyDocument(
+  name: string,
+  raw: unknown,
+): Promise<KeyDocShape> {
+  const doc = keyDocument(raw);
+  if (doc.server_name !== name) {
+    throw new UpstreamError('validation', {
+      phase: 'key-doc',
+      reason: 'server identity mismatch',
+    });
+  }
+  for (const [id, entry] of Object.entries(doc.verify_keys)) {
+    if (!id.startsWith('ed25519:')) continue;
+    if (
+      await verifyJson(
+        doc,
+        name,
+        id,
+        await importPublicKeyFromRaw(b64decode(entry.key)),
+      )
+    ) return doc;
+  }
+  throw new UpstreamError('validation', {
+    phase: 'key-doc',
+    reason: 'invalid self signature',
+  });
 }

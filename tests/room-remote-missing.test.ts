@@ -1448,7 +1448,7 @@ for (const supplied of [false, true]) {
             // ancestor. Fallback is for unavailable ancestry, not failed auth.
             [near.event_id!, { pduIds: stateIds, authChainIds: [] }],
           ]),
-          event: new Map([[far.event_id!, far]]),
+          event: new Map([[far.event_id!, far], ['$unfetchable-auth', null]]),
         });
         s.deps.fetcher = recording.fetcher;
         const out = await ingestRemote(
@@ -1495,6 +1495,7 @@ Deno.test('missing: corrupt supplied parent is never reported as withheld', asyn
     const pushed = await msg(s, 'pushed child', [parent.event_id!], 51);
     const recording = fakeFetcher({
       missingEvents: [parent],
+      event: new Map([['$unfetchable-auth', null]]),
       stateIds: new Map([[parent.event_id!, {
         pduIds: [s.g.createId, s.joinId],
         authChainIds: ['$unfetchable-auth'],
@@ -1558,7 +1559,7 @@ Deno.test('missing: cached fallbacks cannot hide later discovered corrupt ancest
         });
         let farRequests = 0;
         const recording = fakeFetcher({
-          event: new Map([[far.event_id!, far]]),
+          event: new Map([[far.event_id!, far], ['$unfetchable-auth', null]]),
         });
         recording.fetcher.missingEvents = (_room, _earliest, latest) =>
           Promise.resolve(latest.includes(first.event_id!) ? [left] : [right]);

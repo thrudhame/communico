@@ -170,15 +170,15 @@ default empty value resolves to `admin.sock` beside the store root, for example
 belong to the server user; the socket is created mode 0600 and removed on clean
 shutdown. Run tools as that same user.
 
-| # | Task                                 | Operations                                                                                                   |
-| - | ------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
-| 1 | `deno task federation-block -- ...`  | `add <glob> [--note <text>]`, `remove <glob>`, `list`                                                        |
-| 2 | `deno task federation-peer -- ...`   | `add`, `remove`, `list`, `pending`, `approve`, `reject [--block]`; invoke without arguments for full grammar |
-| 3 | `deno task federation-key -- ...`    | `list [<name>]`, `forget <name>`, `accept <name>`                                                            |
-| 4 | `deno task federation-outbox -- ...` | `list [<destination>]`, `retry <destination>`, `prune <destination>`                                         |
-| 5 | `deno task federation-cert`          | Write the configured certificate/key from the tenant identity; refuse existing outputs                       |
-| 6 | `deno task rooms -- ...`             | `list [--purgeable]`, `purge [--older-than <ms>]`, `drop <roomId>`                                           |
-| 7 | `deno task backup -- <destination>`  | Publish a whole-server bundle through the running owner; see [Backup and restore](BACKUP.md)                 |
+| # | Task                                 | Operations                                                                                                              |
+| - | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| 1 | `deno task federation-block -- ...`  | `add <glob> [--note <text>]`, `remove <glob>`, `list`                                                                   |
+| 2 | `deno task federation-peer -- ...`   | `add`, `remove`, `list`, `pending`, `approve`, `reject [--block]`; invoke without arguments for full grammar            |
+| 3 | `deno task federation-key -- ...`    | `list [<name>]`, `forget <name>`, `accept <name>`                                                                       |
+| 4 | `deno task federation-outbox -- ...` | `list [<destination>]`, `retry <destination>`, `prune <destination>`, `resume <destination> <txnId> <digest> <attempt>` |
+| 5 | `deno task federation-cert`          | Write the configured certificate/key from the tenant identity; refuse existing outputs                                  |
+| 6 | `deno task rooms -- ...`             | `list [--purgeable]`, `purge [--older-than <ms>]`, `drop <roomId>`                                                      |
+| 7 | `deno task backup -- <destination>`  | Publish a whole-server bundle through the running owner; see [Backup and restore](BACKUP.md)                            |
 
 The shared launcher grants read/env access, write access to the socket, and
 `--allow-net=unix:<config-resolved-absolute-socket-path>`, which Deno requires
@@ -195,6 +195,17 @@ Room listings show `stay <id>` or `archived`. Outbox listings use composite
 ids shown only while the running sender owns the request. PDU expiry is derived
 from its queued timestamp and configured lifespan; reject-invite jobs have no
 expiry in the current core. CLI punctuation uses ASCII.
+
+For a Commons refusal, `federation-outbox list` also shows the transaction ID,
+digest, attempt and resume availability, including EDU-only destinations.
+After repairing the cause, copy those exact coordinates into
+`deno task federation-outbox -- resume <destination> <txnId> <digest> <attempt>`.
+It queues durable permission, not a delivery; generic retry/prune do not grant
+it. Upgrade the Worker before Home so the refusal exposes a numbered attempt.
+Legacy unnumbered refusals remain unavailable until reconciliation learns the
+number by read only. A new refusal needs a new approval. See
+[Commons refusal recovery](COMMONS.md#explicit-refusal-recovery); live Home
+composition/reconciliation scheduling remains increment E.
 
 ## Content reports
 

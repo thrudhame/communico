@@ -176,7 +176,7 @@ Deno.test('key fault ownership: verification and boundary retrieval preserve loc
     concurrency: 1,
     read: (op) => op(),
   });
-  assertEquals(pack?.size, 0);
+  assertEquals(pack?.events.size, 0);
 });
 
 Deno.test('verify: required edge arrays and object content share the format boundary for every supported version', async () => {

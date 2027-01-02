@@ -56,6 +56,7 @@ import {
   buildInTx,
   type BuildPartial,
   checkDeclaredAuth,
+  clearDependencyWaits,
   loadRulebookStore,
   resolvePrevs,
   roomCreateId,
@@ -63,8 +64,13 @@ import {
   stateBefore,
   stayForEvent,
   ungroundedPrevs,
+  unresolvedAuthDeps,
   withRulebookEvent,
 } from '#engine/room/build.ts';
+import {
+  decideHeldEvidencePlacementInTx,
+  resolveEvidenceInTx,
+} from '#engine/room/evidence.ts';
 import type { Grounding } from '#engine/room/events.ts';
 import { projectAfterWrite } from '#engine/room/hooks.ts';
 import type { EventRow, Room, RoomTx } from '#engine/room/index.ts';
@@ -84,6 +90,7 @@ import type {
 } from '#engine/room/completion.ts';
 
 export type Standing = 'accepted' | 'rejected' | 'soft_failed';
+export type UnresolvedCause = 'prev' | 'auth' | 'both';
 
 export type IngestLocalResult = {
   eventId: string;
@@ -99,6 +106,7 @@ export type IngestLocalResult = {
   receipt: boolean;
   event: EventRow;
   completion?: CompletionTarget;
+  unresolved?: UnresolvedCause;
 };
 
 // The remote shape of an ingest (3c-1): the delivering server, our own
@@ -739,12 +747,10 @@ async function evaluateIngest(
   const rulebook = getRulebook(version); // unknown: never a default
 
   // Format guards (the old prechecks): thrown before any write.
-  const prevIds = pdu.prev_events ?? [];
-  const declaredAuth = pdu.auth_events ?? [];
-  if (prevIds.length > 20) {
+  if ((pdu.prev_events ?? []).length > 20) {
     throw new Error('M_TOO_MANY_PREV_EVENTS: v11 allows at most 20');
   }
-  if (declaredAuth.length > 10) {
+  if ((pdu.auth_events ?? []).length > 10) {
     throw new Error('M_TOO_MANY_AUTH_EVENTS: v11 allows at most 10');
   }
   // unsigned is stripped on receipt — never stored (it is covered by
@@ -780,6 +786,7 @@ async function evaluateIngest(
   let redelivery: {
     standing: Standing;
     grounding: Grounding;
+    origin: string | null;
     receivedTs: number;
   } | null = null;
   if (existing !== null) {
@@ -788,17 +795,76 @@ async function evaluateIngest(
     if (status === null) {
       throw new Error('E_STATUS_MISSING: ' + eventId);
     }
-    if (
-      remote !== null &&
-      (status.grounding === 'pending' ||
-        (status.grounding === 'evidence' && remote.promoteEvidence === true))
-    ) {
+    if (remote !== null && status.grounding === 'pending') {
       redelivery = {
         standing: status.standing,
         grounding: status.grounding,
+        origin: status.origin,
         receivedTs: status.received_ts,
       };
       pdu = JSON.parse(existing.pdu) as Pdu;
+    } else if (
+      remote !== null && status.grounding === 'evidence' &&
+      remote.promoteEvidence === true
+    ) {
+      // Enforce the single locked room placement decision for held evidence:
+      // resolve outstanding evidence work in dependency order; only a positive
+      // decision proceeds to placement checks. Decided negatives stay evidence;
+      // undecided items stay recoverable.
+      const decision = await decideHeldEvidencePlacementInTx(
+        tx,
+        eventId,
+        rulebook,
+        createId,
+      );
+      if (decision.kind === 'allow_promotion') {
+        redelivery = {
+          standing: decision.status.standing,
+          grounding: decision.status.grounding,
+          origin: decision.status.origin,
+          receivedTs: decision.status.received_ts,
+        };
+        pdu = decision.pdu;
+      } else if (decision.kind === 'undecided') {
+        const missingPrevs = await ungroundedPrevs(
+          tx,
+          decision.pdu.prev_events ?? [],
+        );
+        const unresolved: UnresolvedCause = missingPrevs.length > 0
+          ? 'both'
+          : 'auth';
+        return {
+          kind: 'finished' as const,
+          result: {
+            eventId,
+            standing: decision.status.standing,
+            reason: null,
+            rule: null,
+            grounding: 'evidence',
+            stored: true,
+            receipt: true,
+            event: existing,
+            unresolved,
+          } satisfies IngestLocalResult,
+        };
+      } else {
+        const finalStanding = decision.kind === 'not_evidence'
+          ? status.standing
+          : decision.status.standing;
+        return {
+          kind: 'finished' as const,
+          result: {
+            eventId,
+            standing: finalStanding,
+            reason: null,
+            rule: null,
+            grounding: 'evidence',
+            stored: true,
+            receipt: true,
+            event: existing,
+          } satisfies IngestLocalResult,
+        };
+      }
     } else {
       const completion = remote === null
         ? await tx.completion.receipt(eventId) ??
@@ -820,6 +886,11 @@ async function evaluateIngest(
       };
     }
   }
+
+  // Select dependencies from the actual retained PDU (after first-writer
+  // replacement on redelivery/promotion).
+  const prevIds = pdu.prev_events ?? [];
+  const declaredAuth = pdu.auth_events ?? [];
 
   // The content-hash and signature-presence guards are the LOCAL path's
   // (3b: events are signed in-process by the injected signer; a hash
@@ -862,18 +933,34 @@ async function evaluateIngest(
     }
   }
 
-  // Prev grounding and the local depth check (a mismatch is a stored
-  // auth-reject, as in the old shared pipeline). A REMOTE event whose
-  // prevs stay missing is not an error: it waits as pending (R10) or is
-  // dropped (ungroundedMs = 0, old ruling B); its depth is bounded but
-  // never recomputed (old step 7). A gap tip's fetched boundary is used
-  // only when its prevs are genuinely absent (R5 imported, G1) — with
-  // grounded parents held, their after-states resolve instead (P15).
+  // Prev grounding, declared auth readiness, and the local depth check. A
+  // REMOTE event whose prevs or declared auth stay unresolved is not a verdict:
+  // it waits as pending (R10) or is dropped on new input (ungroundedMs = 0).
+  // Check both dependency sets before resolving state or applying an imported
+  // boundary — a boundary is not durable until applied, so auth-blocked inputs
+  // retain their actual missing prev edges too.
   let prevs: { ids: string[]; afterGroups: number[]; depths: number[] };
   let boundary: StateMap | undefined;
   if (remote !== null) {
-    const missing = await ungroundedPrevs(tx, prevIds);
-    if (missing.length === 0) {
+    const missingPrevs = await ungroundedPrevs(tx, prevIds);
+    const missingAuth = remote.oversized
+      ? []
+      : await unresolvedAuthDeps(tx, pdu, eventId, rulebook, createId);
+    if (missingAuth.length > 0) {
+      return {
+        kind: 'finished' as const,
+        result: await storePending(
+          tx,
+          pdu,
+          eventId,
+          missingPrevs,
+          missingAuth,
+          remote,
+          redelivery,
+        ),
+      };
+    }
+    if (missingPrevs.length === 0) {
       prevs = await resolvePrevs(tx, prevIds);
     } else if (remote.boundary !== undefined) {
       boundary = remote.boundary;
@@ -885,7 +972,8 @@ async function evaluateIngest(
           tx,
           pdu,
           eventId,
-          missing,
+          missingPrevs,
+          [],
           remote,
           redelivery,
         ),
@@ -1119,8 +1207,8 @@ async function storeGroundedIngest(
   }
 
   // Storage (R1/R2): the canonical PDU as truth, its standing, its refs.
-  // A pending redelivery keeps the first-writer bytes (the row exists);
-  // its refs move from none to genuine groups (placeholder recovery, R2).
+  // A pending redelivery or evidence promotion keeps first-writer bytes,
+  // origin and receipt time; its refs move from none to genuine groups.
   if (existing === null) {
     await tx.events.insert(
       eventId,
@@ -1128,19 +1216,12 @@ async function storeGroundedIngest(
     );
   }
   const now = Date.now();
+  const firstOrigin = redelivery !== null
+    ? redelivery.origin
+    : (remote?.origin ?? null);
   const firstReceivedTs = redelivery?.receivedTs ?? now;
-  await tx.events.setStatus(eventId, {
-    standing,
-    grounding: 'grounded',
-    origin: remote?.origin ?? null,
-    received_ts: firstReceivedTs,
-  });
-  if (
-    standing === 'accepted' &&
-    await tx.changes.redactionOf(eventId) === null
-  ) {
-    await tx.sticky.record(pdu, eventId, firstReceivedTs, now);
-  }
+  // Write genuine event state and retire dependency waits (never redaction
+  // waits) BEFORE signaling grounded status so readyFor wakes dependents once.
   await tx.materialize.setEventState(
     eventId,
     beforeGroup,
@@ -1148,13 +1229,19 @@ async function storeGroundedIngest(
     boundary !== undefined ? 'imported' : 'dag',
   );
   if (redelivery !== null) {
-    // grounded now — the prev waits are spent (the redaction waits this
-    // event may own are the resume driver's, not ours)
-    for (const wait of await tx.waits.of(eventId)) {
-      if (wait.kind === 'prev') {
-        await tx.waits.remove(wait.missing, wait.waiting, wait.kind);
-      }
-    }
+    await clearDependencyWaits(tx, eventId);
+  }
+  await tx.events.setStatus(eventId, {
+    standing,
+    grounding: 'grounded',
+    origin: firstOrigin,
+    received_ts: firstReceivedTs,
+  });
+  if (
+    standing === 'accepted' &&
+    await tx.changes.redactionOf(eventId) === null
+  ) {
+    await tx.sticky.record(pdu, eventId, firstReceivedTs, now);
   }
 
   // Extremities (R9): only accepted events consume prevs and join the
@@ -1187,7 +1274,7 @@ async function storeGroundedIngest(
     stay: stay.id,
     offset,
     grounding: 'grounded',
-    origin: remote?.origin ?? null,
+    origin: firstOrigin,
   };
   const changePos = redelivery !== null
     ? await tx.changes.append('transition', eventId, {
@@ -1357,24 +1444,35 @@ async function storeGroundedIngest(
   };
 }
 
-// The pending terminal (R10): a remote event whose prevs stay missing is
-// stored rejected with grounding pending and a waits row per missing prev
-// (old ruling B — "couldn't check yet" is not a verdict; a later arrival
-// of the missing event re-runs it). ungroundedMs = 0 is the terminal
-// drop: nothing is stored (Synapse's behaviour, chosen by the admin).
+// The pending terminal (R10): a remote event whose prevs or declared auth stay
+// unresolved is stored rejected with grounding pending and waits rows per unmet
+// dependency (old ruling B — "couldn't check yet" is not a verdict; a later
+// arrival re-runs it). On new input, ungroundedMs = 0 is the terminal drop:
+// nothing is stored (Synapse's behaviour, chosen by the admin), while still
+// reporting the typed unresolved cause. Upgrading an existing pending wait
+// preserves first-writer bytes, origin, receipt time, finite expiry and any
+// unrelated redaction waits.
 async function storePending(
   tx: RoomTx,
   pdu: Pdu,
   eventId: string,
-  missing: string[],
+  missingPrevs: string[],
+  missingAuth: string[],
   remote: RemoteIngest,
   redelivery: {
     standing: Standing;
     grounding: Grounding;
+    origin: string | null;
     receivedTs: number;
   } | null,
 ): Promise<IngestLocalResult> {
-  // Recovery without a usable before-state leaves retained evidence intact.
+  const unresolved: UnresolvedCause =
+    missingPrevs.length > 0 && missingAuth.length > 0
+      ? 'both'
+      : missingAuth.length > 0
+      ? 'auth'
+      : 'prev';
+  // Recovery without usable dependencies leaves retained evidence intact.
   // It cannot discard those bytes or manufacture a live pending transition.
   if (redelivery?.grounding === 'evidence') {
     return {
@@ -1386,6 +1484,7 @@ async function storePending(
       stored: true,
       receipt: true,
       event: (await tx.events.get(eventId))!,
+      unresolved,
     };
   }
   const canonical = canonicalJson(pdu as unknown as Record<string, unknown>);
@@ -1398,7 +1497,7 @@ async function storePending(
     depth: pdu.depth,
     origin_ts: pdu.origin_server_ts,
   };
-  if (remote.ungroundedMs === 0) {
+  if (redelivery === null && remote.ungroundedMs === 0) {
     return {
       eventId,
       standing: 'rejected',
@@ -1408,11 +1507,35 @@ async function storePending(
       stored: false,
       receipt: false,
       event: row,
+      unresolved,
     };
   }
+  const now = Date.now();
+  let since = now;
+  let expires: number | null = remote.ungroundedMs > 0
+    ? now + remote.ungroundedMs
+    : null;
+  let origin: string | null = remote.origin;
+  let receivedTs = now;
   if (redelivery !== null) {
-    // still ungrounded on a redelivery — refresh the waiting set
-    await tx.waits.removeOf(eventId);
+    // Still unresolved on a redelivery or wait-driver recheck: preserve
+    // first-writer origin, receipt time and finite pending lifetime, and never
+    // remove unrelated redaction waits.
+    const priorDeps = (await tx.waits.of(eventId)).filter((wait) =>
+      wait.kind === 'prev' || wait.kind === 'auth'
+    );
+    const finite = priorDeps
+      .map((wait) => wait.expires)
+      .filter((value): value is number => value !== null);
+    since = priorDeps.length > 0
+      ? Math.min(...priorDeps.map((wait) => wait.since))
+      : redelivery.receivedTs;
+    expires = finite.length > 0
+      ? Math.min(...finite)
+      : (remote.ungroundedMs > 0 ? now + remote.ungroundedMs : null);
+    origin = redelivery.origin;
+    receivedTs = redelivery.receivedTs;
+    await clearDependencyWaits(tx, eventId, ['prev', 'auth']);
   } else {
     await tx.events.insert(eventId, pdu);
     await tx.changes.append('event', eventId, {
@@ -1430,20 +1553,29 @@ async function storePending(
       origin: remote.origin,
     });
   }
-  const now = Date.now();
   await tx.events.setStatus(eventId, {
     standing: 'rejected',
     grounding: 'pending',
-    origin: remote.origin,
-    received_ts: redelivery?.receivedTs ?? now,
+    origin,
+    received_ts: receivedTs,
   });
-  for (const m of missing) {
+  for (const m of new Set(missingPrevs)) {
     await tx.waits.add({
       missing: m,
       waiting: eventId,
       kind: 'prev',
-      since: now,
-      expires: now + remote.ungroundedMs,
+      since,
+      expires,
+      state: 'pending',
+    });
+  }
+  for (const m of new Set(missingAuth)) {
+    await tx.waits.add({
+      missing: m,
+      waiting: eventId,
+      kind: 'auth',
+      since,
+      expires,
       state: 'pending',
     });
   }
@@ -1457,13 +1589,15 @@ async function storePending(
     stored: true,
     receipt: false,
     event: stored === null ? row : stored,
+    unresolved,
   };
 }
 
 // Drain durable ready/retry work plus dependency edges from committed arrivals,
-// never unrelated unresolved history. Newly grounded children feed this owner.
-// Each candidate is revalidated in its own transaction, oldest first; ingest
-// and redaction effects retain the room lock. No network work happens here.
+// never unrelated unresolved history. Newly grounded children and resolved
+// evidence outliers feed this owner. Each candidate is revalidated in its own
+// transaction, oldest first; live ingest, evidence resolution and redaction
+// effects retain the room lock. No network work happens here.
 export async function resumeWaits(
   room: Room,
   deps: { self: string; signal?: AbortSignal },
@@ -1502,18 +1636,32 @@ export async function resumeWaits(
         return 0;
       });
     };
+    const jobKeyFor = (wait: (typeof pending)[number]): string =>
+      wait.kind === 'prev' || wait.kind === 'auth'
+        ? 'live|' + wait.waiting
+        : wait.kind === 'redaction'
+        ? 'redaction|' + wait.waiting + '|' + wait.missing
+        : wait.kind + '|' + wait.waiting;
     // The initial ready query already includes every committed arrival. A
-    // subsequent grounding transition must reread its newly ready dependents,
-    // even when that identity was also an input. Only attempted jobs, not
-    // prerequisite identities, are deduplicated for this drain.
+    // subsequent grounding or evidence transition must reread its newly ready
+    // dependents, even when that identity was also an input. Only completed
+    // jobs are deduplicated for this drain; a failed readiness check must not
+    // suppress a later wake in the same drain.
     while (pending.length > 0) {
       // Cancellation leaves committed readiness for the next arrival/startup.
       if (deps.signal?.aborted) return resumed;
       const wait = pending.shift()!;
-      if (processed.has(wait.waiting + '|' + wait.kind)) continue;
+      const jobKey = jobKeyFor(wait);
+      if (processed.has(jobKey)) continue;
       const job = await room.tx(async (tx) => {
         deps.signal?.throwIfAborted();
-        if (wait.kind === 'prev') {
+        const currentWaits = await tx.waits.of(wait.waiting);
+        const active = currentWaits.some((entry) =>
+          entry.missing === wait.missing && entry.kind === wait.kind &&
+          entry.state === 'ready'
+        );
+        if (!active) return null;
+        if (wait.kind === 'prev' || wait.kind === 'auth') {
           const status = await tx.events.getStatus(wait.waiting);
           if (status === null || status.grounding !== 'pending') {
             await tx.waits.remove(wait.missing, wait.waiting, wait.kind);
@@ -1524,12 +1672,30 @@ export async function resumeWaits(
             await tx.waits.remove(wait.missing, wait.waiting, wait.kind);
             return null;
           }
-          const prevIds = (JSON.parse(row.pdu) as Pdu).prev_events ?? [];
-          if ((await ungroundedPrevs(tx, prevIds)).length > 0) {
+          const stay = await tx.segments.openStay();
+          if (stay === null) {
             await tx.waits.defer(wait);
             return null;
           }
           return { kind: 'prev' as const, eventId: wait.waiting };
+        }
+        if (wait.kind === 'evidence-auth') {
+          const status = await tx.events.getStatus(wait.waiting);
+          if (status === null || status.grounding !== 'evidence') {
+            await tx.waits.remove(wait.missing, wait.waiting, wait.kind);
+            return null;
+          }
+          const row = await tx.events.get(wait.waiting);
+          if (row === null) {
+            await tx.waits.remove(wait.missing, wait.waiting, wait.kind);
+            return null;
+          }
+          const stay = await tx.segments.latestStay();
+          if (stay === null) {
+            await tx.waits.defer(wait);
+            return null;
+          }
+          return { kind: 'evidence-auth' as const, eventId: wait.waiting };
         }
         if (wait.kind === 'redaction') {
           if ((await tx.events.get(wait.missing)) === null) return null;
@@ -1542,18 +1708,28 @@ export async function resumeWaits(
         return null;
       });
       if (job === null) continue;
-      processed.add(job.eventId + '|' + job.kind);
       // Failure leaves the committed ready row for another arrival or startup.
+      // Full dependency readiness recheck happens once under the room lock.
       if (job.kind === 'prev') {
-        const grounded = await withRoomLock(
+        const outcome = await withRoomLock(
           room.id,
           () =>
             room.tx(async (tx) => {
               deps.signal?.throwIfAborted();
               const row = await tx.events.get(job.eventId);
               const status = await tx.events.getStatus(job.eventId);
+              if (
+                row === null || status === null ||
+                status.grounding !== 'pending'
+              ) {
+                await clearDependencyWaits(tx, job.eventId, ['prev', 'auth']);
+                return 'stale' as const;
+              }
               const stay = await tx.segments.openStay();
-              if (row === null || status === null || stay === null) return;
+              if (stay === null) {
+                await tx.waits.defer(wait);
+                return 'deferred' as const;
+              }
               const version = await roomVersionOf(tx, stay.id);
               const pdu = JSON.parse(row.pdu) as Pdu;
               const result = await ingestInTx(tx, room.id, pdu, {
@@ -1566,10 +1742,48 @@ export async function resumeWaits(
                   ungroundedMs: 0,
                 },
               });
-              return result.grounding === 'grounded';
+              return result.grounding === 'grounded'
+                ? 'grounded' as const
+                : 'deferred' as const;
             }),
         );
-        if (grounded) await enqueue([job.eventId]);
+        if (outcome === 'grounded') {
+          processed.add(jobKey);
+          await enqueue([job.eventId]);
+          resumed++;
+        } else if (outcome === 'stale') {
+          processed.add(jobKey);
+        }
+      } else if (job.kind === 'evidence-auth') {
+        const outcome = await withRoomLock(
+          room.id,
+          () =>
+            room.tx(async (tx) => {
+              deps.signal?.throwIfAborted();
+              const stay = await tx.segments.latestStay();
+              if (stay === null) {
+                await tx.waits.defer(wait);
+                return 'deferred' as const;
+              }
+              const version = await roomVersionOf(tx, stay.id);
+              const createId = await roomCreateId(tx, stay.id);
+              const rulebook = getRulebook(version);
+              const resolved = await resolveEvidenceInTx(
+                tx,
+                job.eventId,
+                rulebook,
+                createId,
+              );
+              return resolved.kind;
+            }),
+        );
+        if (outcome === 'resolved') {
+          processed.add(jobKey);
+          await enqueue([job.eventId]);
+          resumed++;
+        } else if (outcome === 'noop') {
+          processed.add(jobKey);
+        }
       } else {
         await withRoomLock(room.id, () =>
           room.tx(async (tx) => {
@@ -1605,8 +1819,9 @@ export async function resumeWaits(
             }
             await tx.waits.remove(job.target, job.eventId, 'redaction');
           }));
+        processed.add(jobKey);
+        resumed++;
       }
-      resumed++;
     }
     return resumed;
   } catch (error) {

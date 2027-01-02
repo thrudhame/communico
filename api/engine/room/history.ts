@@ -22,15 +22,26 @@ import {
   type StateMap,
 } from '#engine/rulebook/index.ts';
 import {
-  authorizedBoundary,
+  authInputState,
   checkDeclaredAuth,
+  classifyBoundary,
+  clearDependencyWaits,
+  collectUnresolvedEvidenceIntermediaries,
+  declaredAuthIds,
+  isGroundedParent,
   loadRulebookStore,
   resolvePrevs,
   roomCreateId,
   roomVersionOf,
   stateBefore,
   ungroundedPrevs,
+  unresolvedAuthDeps,
 } from '#engine/room/build.ts';
+import {
+  decideHeldEvidencePlacementInTx,
+  resolveEvidenceInTx,
+  writeEvidenceInTx,
+} from '#engine/room/evidence.ts';
 import {
   type Fetcher,
   fetchOrNull,
@@ -38,19 +49,23 @@ import {
 } from '#engine/room/deps.ts';
 import { afterRoomCommit } from '#engine/room/ingest.ts';
 import type { Room, RoomTx } from '#engine/room/index.ts';
+import { withRoomLock } from '#engine/room/lock.ts';
 import {
   recordReplicaPhase,
   type ReplicaPhase,
   withRoomReplicaCommit,
 } from './replica-applications.ts';
-import { orderEvents } from '#engine/room/order.ts';
+import { orderEvents, orderEventsDetailed } from '#engine/room/order.ts';
 import { mapEntries } from '#engine/room/state.ts';
 import { verify } from '#engine/room/verify.ts';
 import {
   prepareEventSignatures,
   type SignatureEvidence,
 } from './signatures.ts';
-import { fetchBoundaryEvents } from '#engine/room/boundary-fetch.ts';
+import {
+  assembleImportedBoundary,
+  fetchBoundaryEvents,
+} from '#engine/room/boundary-fetch.ts';
 import { recoverableUpstream } from '#engine/net/upstream-error.ts';
 
 export type BackfillDeps = {
@@ -70,6 +85,7 @@ type HistoryBudget = {
 };
 
 class HistoryExhausted extends Error {}
+class HistoryAuthUnresolved extends Error {}
 
 function historyDeps(
   deps: BackfillDeps,
@@ -175,7 +191,7 @@ async function fetchBoundary(
   if (unknown.length > budget.work) {
     return null;
   }
-  const pack = await fetchBoundaryEvents(unknown, wanted.length, {
+  const fetched = await fetchBoundaryEvents(unknown, wanted.length, {
     roomId: room.id,
     at,
     via,
@@ -192,17 +208,19 @@ async function fetchBoundary(
       spend(budget, 0, 1) ? historyFetch(deps, op) : Promise.resolve(null),
     exemptPrevAuthLimits: true,
   });
-  if (pack === null || pack.size !== unknown.length) return null;
-  const boundary: StateMap = new Map();
-  for (const id of ids.pduIds) {
-    const pdu = pack.get(id) ??
-      await room.tx(async (tx) => {
+  if (fetched === null || fetched.events.size !== unknown.length) return null;
+  const pack = fetched.events;
+  const boundary = await assembleImportedBoundary(
+    ids.pduIds,
+    pack,
+    (id) =>
+      room.tx(async (tx) => {
         const row = await tx.events.get(id);
         return row === null ? null : (JSON.parse(row.pdu) as Pdu);
-      });
-    if (pdu === null || pdu.state_key === undefined) return null;
-    boundary.set(String(pdu.type) + '\0' + String(pdu.state_key), id);
-  }
+      }),
+    deps.signal,
+  );
+  if (boundary === null) return null;
   return { boundary, pack };
 }
 
@@ -312,11 +330,15 @@ type SuppliedHistory = {
   authorize(): Promise<void>;
   page: PageItem[];
   auth: Map<string, Pdu>;
+  authRoots: readonly string[];
   signatures: Map<string, SignatureEvidence>;
+  onAuthBlocked?: () => void;
 };
 
 /** Select only the missing dependencies of this event. Auth-only inputs are
- * admitted as outliers, and only the prev path can gain historical positions. */
+ * admitted as outliers, and only the prev path can gain historical positions.
+ * Walks retained unresolved intermediaries to missing ancestors even when
+ * those intermediaries are omitted from the supplied set. */
 export async function recoverSuppliedHistory(
   room: Room,
   args:
@@ -330,41 +352,127 @@ export async function recoverSuppliedHistory(
     },
 ): Promise<boolean> {
   const { event, version } = args;
+  const rulebook = getRulebook(version);
   const supplied = new Map<string, Pdu>();
   for (const pdu of args.evidence) {
     if (typeof pdu?.event_id === 'string') supplied.set(pdu.event_id, pdu);
   }
-  const held = await room.tx(async function readHistoryDependencies(tx) {
-    const ids = [
-      ...new Set([
-        ...supplied.keys(),
-        ...event.prev_events,
-        ...event.auth_events,
-      ]),
-    ];
-    const rows = await tx.events.list(ids);
-    const grounded = new Set(ids.filter((id) => rows.has(id)));
-    for (const id of await ungroundedPrevs(tx, [...grounded])) {
-      grounded.delete(id);
-    }
-    return { rows, grounded };
-  });
+  const authRoots = declaredAuthIds(event, rulebook);
   const needed = new Map<string, boolean>();
+  const heldPage = new Map<string, Pdu>();
+  const visitedHeldAuth = new Set<string>();
   const prepared = new Map<
     string,
     Awaited<ReturnType<typeof prepareEventSignatures>>
   >();
-  const work = [
-    ...event.prev_events.map((id) => ({ id, prev: true })),
-    ...event.auth_events.map((id) => ({ id, prev: false })),
+  const work: { id: string; prev: boolean }[] = [
+    ...(event.prev_events ?? []).map((id) => ({ id, prev: true })),
+    ...authRoots.map((id) => ({ id, prev: false })),
   ];
+  let steps = 0;
   for (const { id, prev } of work) {
+    if (++steps > 100_000) return false;
     if (id === event.event_id) return false;
     if (needed.get(id) === true || needed.get(id) === prev) continue;
-    if (held.grounded.has(id) || (!prev && held.rows.has(id))) continue;
+    if (prev && heldPage.has(id)) continue;
+    if (!prev && visitedHeldAuth.has(id)) continue;
+
+    const roomState = await room.tx(async (tx) => {
+      const row = await tx.events.get(id);
+      if (row === null) {
+        return {
+          grounded: false,
+          pdu: null as Pdu | null,
+          auth: { ready: false as const, reason: 'missing' as const },
+        };
+      }
+      return {
+        grounded: await isGroundedParent(tx, id),
+        pdu: JSON.parse(row.pdu) as Pdu,
+        auth: await authInputState(tx, id),
+      };
+    });
+
+    if (prev) {
+      if (roomState.grounded) continue;
+      const raw = supplied.get(id);
+      if (raw !== undefined) {
+        needed.set(id, true);
+        let verified = prepared.get(id);
+        if (!verified) {
+          try {
+            verified = await prepareEventSignatures(raw, version, args.keys, {
+              roomId: room.id,
+              exemptPrevAuthLimits: true,
+            });
+          } catch (error) {
+            if (!recoverableUpstream(error)) throw error;
+            return false;
+          }
+          if (verified.eventId !== id) return false;
+          prepared.set(id, verified);
+          const effective = roomState.pdu ?? verified.pdu;
+          for (const auth of declaredAuthIds(effective, rulebook)) {
+            work.push({ id: auth, prev: false });
+          }
+        }
+        const effective = roomState.pdu ?? verified.pdu;
+        for (const parent of effective.prev_events ?? []) {
+          work.push({ id: parent, prev: true });
+        }
+        continue;
+      }
+      if (roomState.pdu !== null) {
+        heldPage.set(id, roomState.pdu);
+        for (const auth of declaredAuthIds(roomState.pdu, rulebook)) {
+          work.push({ id: auth, prev: false });
+        }
+        for (const parent of roomState.pdu.prev_events ?? []) {
+          work.push({ id: parent, prev: true });
+        }
+        continue;
+      }
+      return false;
+    }
+
+    // Auth-only dependency: never upgrade to a historical placement.
+    if (roomState.auth.ready) continue;
+    if (roomState.auth.reason === 'pending') {
+      // A pending live event cannot be turned into an auth-only outlier.
+      return false;
+    }
+    if (roomState.auth.reason === 'unresolved_evidence') {
+      visitedHeldAuth.add(id);
+      const raw = supplied.get(id);
+      if (raw !== undefined && !prepared.has(id)) {
+        try {
+          const verified = await prepareEventSignatures(
+            raw,
+            version,
+            args.keys,
+            {
+              roomId: room.id,
+              exemptPrevAuthLimits: true,
+            },
+          );
+          if (verified.eventId !== id) return false;
+          prepared.set(id, verified);
+        } catch (error) {
+          if (!recoverableUpstream(error)) throw error;
+          return false;
+        }
+      }
+      const heldPdu = roomState.pdu;
+      if (heldPdu === null) return false;
+      for (const auth of declaredAuthIds(heldPdu, rulebook)) {
+        work.push({ id: auth, prev: false });
+      }
+      continue;
+    }
+    // Missing from room: must be supplied and verified.
     const raw = supplied.get(id);
-    if (!raw) return false;
-    needed.set(id, prev);
+    if (raw === undefined) return false;
+    needed.set(id, false);
     let verified = prepared.get(id);
     if (!verified) {
       try {
@@ -378,22 +486,24 @@ export async function recoverSuppliedHistory(
       }
       if (verified.eventId !== id) return false;
       prepared.set(id, verified);
-      for (const auth of verified.pdu.auth_events) {
+      for (const auth of declaredAuthIds(verified.pdu, rulebook)) {
         work.push({ id: auth, prev: false });
       }
     }
-    if (prev) {
-      for (const parent of verified.pdu.prev_events) {
-        work.push({ id: parent, prev: true });
-      }
-    }
   }
-  if (needed.size === 0) return true;
+  if (needed.size === 0 && heldPage.size === 0 && visitedHeldAuth.size === 0) {
+    return true;
+  }
+  let authBlocked = false;
   const suppliedHistory: SuppliedHistory = {
     ...args,
     page: [],
     auth: new Map(),
+    authRoots,
     signatures: new Map(),
+    onAuthBlocked: () => {
+      authBlocked = true;
+    },
   };
   for (const [id, prev] of needed) {
     const { pdu, evidence } = prepared.get(id)!;
@@ -401,10 +511,17 @@ export async function recoverSuppliedHistory(
     else suppliedHistory.auth.set(id, pdu);
     suppliedHistory.signatures.set(id, evidence);
   }
+  for (const [id, pdu] of heldPage) {
+    if (!needed.has(id)) suppliedHistory.page.push({ eventId: id, pdu });
+  }
+  for (const id of visitedHeldAuth) {
+    const verified = prepared.get(id);
+    if (verified) suppliedHistory.signatures.set(id, verified.evidence);
+  }
   await applyHistoryPage(
     room,
     {
-      from: event.prev_events,
+      from: event.prev_events ?? [],
       limit: suppliedHistory.page.length,
       via: args.self,
       stay: args.stay,
@@ -413,7 +530,7 @@ export async function recoverSuppliedHistory(
     { self: args.self, keys: args.keys },
     suppliedHistory,
   );
-  return true;
+  return !authBlocked;
 }
 
 export function backfill(
@@ -493,8 +610,18 @@ async function applyHistoryPage(
       continue;
     }
   }
-  if (page.length === 0 && !supplied?.auth.size) return empty;
-  const orderedAll = orderEvents(page, ['prev_events', 'auth_events']);
+  const hasSuppliedWork = (supplied?.auth.size ?? 0) > 0 ||
+    (supplied?.authRoots.length ?? 0) > 0;
+  if (page.length === 0 && !hasSuppliedWork) return empty;
+  const pageRulebook = getRulebook(version);
+  const orderedAll = orderEvents(
+    page,
+    [],
+    (item) => [
+      ...(item.pdu.prev_events ?? []),
+      ...declaredAuthIds(item.pdu, pageRulebook),
+    ],
+  );
   const pageIds = new Set(page.map((item) => item.eventId));
 
   // Held-grounding snapshot (grounding only grows, so the locked pass
@@ -537,7 +664,7 @@ async function applyHistoryPage(
     if (heldGrounded.has(item.eventId)) cut(item.eventId);
   }
   const ordered = orderedAll.filter((item) => !dropped.has(item.eventId));
-  if (ordered.length === 0 && !supplied?.auth.size) {
+  if (ordered.length === 0 && !hasSuppliedWork) {
     // the page is entirely behind held events: the overlap itself
     if (args.replicaPhase) {
       await room.tx((tx) =>
@@ -592,6 +719,97 @@ async function applyHistoryPage(
       boundary: fetched.boundary,
     });
     groundedPage.add(item.eventId);
+  }
+
+  // Before a network history page commits positions, resolve its missing
+  // declared auth within the same history budget, signals and peer policy —
+  // including pages with fully grounded prevs and ancestors behind held
+  // unresolved intermediaries. No network for local supplied history.
+  if (network) {
+    const activePage = new Map(ordered.map((item) => [item.eventId, item.pdu]));
+    const authFetched = new Set<string>();
+    for (const item of ordered) {
+      if (!spend(budget, 0)) return empty;
+      if (heldGrounded.has(item.eventId) || authFetched.has(item.eventId)) {
+        continue;
+      }
+      const initial = declaredAuthIds(item.pdu, pageRulebook);
+      if (initial.length === 0) continue;
+      const needsAuth = await room.tx(async (tx) => {
+        const queue = [...initial];
+        const visited = new Set(queue);
+        for (let i = 0; i < queue.length; i++) {
+          if (visited.size > 100_000) return false;
+          const id = queue[i];
+          const inBatch = activePage.get(id) ?? evidencePack.get(id);
+          if (inBatch !== undefined) {
+            for (const auth of declaredAuthIds(inBatch, pageRulebook)) {
+              if (!visited.has(auth)) {
+                visited.add(auth);
+                queue.push(auth);
+              }
+            }
+            continue;
+          }
+          const state = await authInputState(tx, id);
+          if (state.ready) continue;
+          if (state.reason === 'missing') return true;
+          const row = await tx.events.get(id);
+          if (row === null) return true;
+          const heldPdu = JSON.parse(row.pdu) as Pdu;
+          for (const auth of declaredAuthIds(heldPdu, pageRulebook)) {
+            if (!visited.has(auth)) {
+              visited.add(auth);
+              queue.push(auth);
+            }
+          }
+        }
+        return false;
+      });
+      if (!needsAuth) continue;
+      if (!spend(budget, 1, 1)) break;
+      authFetched.add(item.eventId);
+      const chain = await historyFetch(
+        network,
+        () =>
+          network.fetcher.eventAuth(
+            room.id,
+            item.eventId,
+            args.via,
+            network.signal,
+          ),
+      );
+      if (chain === null) continue;
+      const sorted = [...chain].sort((a, b) => a.depth - b.depth);
+      const verified = new Map<string, Pdu>();
+      let completed = true;
+      for (const raw of sorted) {
+        if (!spend(budget, 1)) {
+          completed = false;
+          break;
+        }
+        try {
+          const v = await verify(raw, version, deps.keys, {
+            roomId: room.id,
+            signal: network.signal,
+            exemptPrevAuthLimits: true,
+          });
+          if (!activePage.has(v.eventId)) verified.set(v.eventId, v.pdu);
+        } catch (error) {
+          if (!recoverableUpstream(error, network.signal)) throw error;
+        }
+      }
+      if (completed) {
+        const orderedAuth = orderEvents(
+          [...verified].map(([eventId, pdu]) => ({ eventId, pdu })),
+          [],
+          (entry) => declaredAuthIds(entry.pdu, pageRulebook),
+        );
+        for (const { eventId, pdu } of orderedAuth) {
+          evidencePack.set(eventId, pdu);
+        }
+      }
+    }
   }
 
   if (!spend(budget, 0)) return empty;
@@ -651,54 +869,96 @@ async function applyHistoryPage(
         ) {
           throw new Error('E_HISTORY_OWNER: invalid history target');
         }
-        if (history === null && args.anchor === undefined && !args.isolated) {
-          const id = await tx.segments.create({
-            kind: args.isolated ? 'anchor' : 'history',
-            prev: stay.id,
-            opened_by: args.anchor === undefined ? null : ordered[0].eventId,
+
+        // Combined dependency graph over page candidates, fetched/supplied
+        // evidence and held unresolved intermediaries. Evidence-only nodes use
+        // declared auth links only; placement candidates include prevs and
+        // imported boundaries. First-writer bytes win for already-held rows.
+        type HistoryNode =
+          | { role: 'page'; eventId: string; pdu: Pdu }
+          | { role: 'evidence'; eventId: string; pdu: Pdu }
+          | { role: 'held-evidence'; eventId: string; pdu: Pdu };
+        const positionedCandidates = new Set(
+          ordered.map((item) => item.eventId),
+        );
+        const combined = new Map<string, HistoryNode>();
+        const depSeeds = new Set<string>(supplied?.authRoots ?? []);
+        for (const [eventId, rawPdu] of evidencePack) {
+          if (positionedCandidates.has(eventId)) continue;
+          const held = await tx.events.get(eventId);
+          const pdu = held === null ? rawPdu : JSON.parse(held.pdu) as Pdu;
+          combined.set(eventId, { role: 'evidence', eventId, pdu });
+          for (const auth of declaredAuthIds(pdu, rulebook)) depSeeds.add(auth);
+        }
+        for (const item of ordered) {
+          const held = await tx.events.get(item.eventId);
+          const pdu = held === null ? item.pdu : JSON.parse(held.pdu) as Pdu;
+          combined.set(item.eventId, {
+            role: 'page',
+            eventId: item.eventId,
+            pdu,
           });
-          history = (await tx.segments.get(id))!;
+          for (const prev of pdu.prev_events ?? []) depSeeds.add(prev);
+          for (const auth of declaredAuthIds(pdu, rulebook)) depSeeds.add(auth);
+          const c = classified.get(item.eventId);
+          if (c?.kind === 'imported') {
+            for (const id of c.boundary.values()) depSeeds.add(id);
+          }
+        }
+        const heldIntermediaries =
+          await collectUnresolvedEvidenceIntermediaries(
+            tx,
+            depSeeds,
+            rulebook,
+            new Set(combined.keys()),
+          );
+        for (const [eventId, pdu] of heldIntermediaries) {
+          combined.set(eventId, { role: 'held-evidence', eventId, pdu });
         }
 
-        // The rulebook store: held events plus the page and the fetched
-        // evidence; rejections decided in this pass ride along.
+        const { ordered: allOrdered, cyclic } = orderEventsDetailed(
+          [...combined.values()],
+          [],
+          (node) => {
+            if (node.role !== 'page') {
+              return declaredAuthIds(node.pdu, rulebook);
+            }
+            const c = classified.get(node.eventId);
+            return [
+              ...(node.pdu.prev_events ?? []),
+              ...declaredAuthIds(node.pdu, rulebook),
+              ...(c?.kind === 'imported' ? [...c.boundary.values()] : []),
+            ];
+          },
+        );
         const seeds = new Set<string>();
-        for (const item of ordered) {
-          for (const id of item.pdu.auth_events ?? []) seeds.add(id);
-        }
-        for (const [id, pdu] of evidencePack) {
-          seeds.add(id);
-          for (const auth of pdu.auth_events ?? []) seeds.add(auth);
+        for (const node of allOrdered) {
+          seeds.add(node.eventId);
+          for (const auth of declaredAuthIds(node.pdu, rulebook)) {
+            seeds.add(auth);
+          }
         }
         for (const classification of classified.values()) {
           if (classification.kind === 'imported') {
             for (const id of classification.boundary.values()) seeds.add(id);
           }
         }
-        const candidates = new Map<string, PageItem>();
-        for (const [eventId, pdu] of evidencePack) {
-          candidates.set(eventId, { eventId, pdu });
-        }
-        for (const item of ordered) {
-          candidates.set(item.eventId, item);
-        }
-        const allOrdered = orderEvents([...candidates.values()], [
-          'prev_events',
-          'auth_events',
-        ], (item) => {
-          const c = classified.get(item.eventId);
-          return c?.kind === 'imported' ? [...c.boundary.values()] : [];
-        });
-        const localRejected = new Set<string>(candidates.keys());
-        const store: EventStore = await loadRulebookStore(tx, [...seeds], [
-          ...candidates.values().map((item) => item.pdu),
-        ], localRejected);
+        const localRejected = new Set<string>(combined.keys());
+        const localAccepted = new Set<string>();
+        const store: EventStore = await loadRulebookStore(
+          tx,
+          [...seeds],
+          allOrdered.map((node) => node.pdu),
+          localRejected,
+          localAccepted,
+        );
 
-        // The page, in topology order: each event's own auth-chain and
-        // state-before checks, explicit before/after refs, first-owner
-        // positions. Rejected events get pass-through refs and no
-        // position; already-grounded events are the overlap (first writer
-        // wins — never relocated).
+        // The page, in combined dependency order: each event's own auth-chain
+        // and state-before checks, explicit before/after refs, first-owner
+        // positions. Rejected events get pass-through refs and no position;
+        // already-grounded events are the overlap (first writer wins — never
+        // relocated). Any still auth-blocked placement rolls back the entire
+        // transaction atomically so prepended positions never invert order.
         type Stored = {
           id: string;
           pdu: Pdu;
@@ -706,93 +966,257 @@ async function applyHistoryPage(
           reason: 'auth' | 'state' | null;
           rule: string | null;
           grounding: 'grounded' | 'evidence';
+          origin: string | null;
         };
         const stored: Stored[] = [];
         const overlapped: string[] = [];
-        const positionedCandidates = new Set(
-          ordered.map((item) => item.eventId),
-        );
-        for (const item of allOrdered) {
+        for (const node of allOrdered) {
           if (!spend(budget, 0)) throw new HistoryExhausted();
-          localRejected.delete(item.eventId);
-          if (!positionedCandidates.has(item.eventId)) {
-            const { eventId: id, pdu } = item;
-            if ((await tx.events.get(id)) !== null) continue;
-            const chain = checkDeclaredAuth(pdu, rulebook, store, createId);
-            if (!chain.ok) localRejected.add(id);
-            await tx.events.insert(
-              id,
-              pdu,
-            );
-            await tx.events.setStatus(id, {
-              standing: chain.ok ? 'accepted' : 'rejected',
-              grounding: 'evidence',
-              origin: args.via,
-              received_ts: Date.now(),
+          const { eventId: id, pdu } = node;
+          if (node.role === 'held-evidence') {
+            if (cyclic.has(id)) {
+              localRejected.add(id);
+              localAccepted.delete(id);
+              continue;
+            }
+            const res = await resolveEvidenceInTx(tx, id, rulebook, createId, {
+              store,
             });
-            await tx.changes.append('event', id, {
-              standing: chain.ok ? 'accepted' : 'rejected',
-              reason: chain.ok ? null : 'auth',
-              rule: chain.ok ? null : chain.rule,
-              type: pdu.type,
-              state_key: pdu.state_key ?? null,
-              sender: pdu.sender,
-              depth: pdu.depth,
-              origin_server_ts: pdu.origin_server_ts,
-              stay: null,
-              offset: null,
-              grounding: 'evidence',
-              origin: args.via,
-            });
+            if (res.kind === 'resolved') {
+              if (res.standing === 'accepted') {
+                localRejected.delete(id);
+                localAccepted.add(id);
+              } else {
+                localRejected.add(id);
+                localAccepted.delete(id);
+              }
+            } else {
+              const state = await authInputState(tx, id);
+              if (state.ready && state.standing !== 'rejected') {
+                localRejected.delete(id);
+                localAccepted.add(id);
+              } else {
+                localRejected.add(id);
+                localAccepted.delete(id);
+              }
+            }
             continue;
           }
-          const existing = await tx.events.get(item.eventId);
+          if (node.role === 'evidence') {
+            const existingStatus = await tx.events.getStatus(id);
+            if (cyclic.has(id)) {
+              localRejected.add(id);
+              localAccepted.delete(id);
+              if (existingStatus === null) {
+                await writeEvidenceInTx(tx, {
+                  eventId: id,
+                  pdu,
+                  origin: args.via,
+                  rulebook,
+                  createId,
+                  store,
+                });
+              }
+              continue;
+            }
+            if (existingStatus !== null) {
+              await resolveEvidenceInTx(tx, id, rulebook, createId, { store });
+              const state = await authInputState(tx, id);
+              if (state.ready && state.standing !== 'rejected') {
+                localRejected.delete(id);
+                localAccepted.add(id);
+              } else {
+                localRejected.add(id);
+                localAccepted.delete(id);
+              }
+              continue;
+            }
+            localRejected.delete(id);
+            const res = await writeEvidenceInTx(tx, {
+              eventId: id,
+              pdu,
+              origin: args.via,
+              rulebook,
+              createId,
+              store,
+            });
+            if (!res.unresolved && res.standing === 'accepted') {
+              localRejected.delete(id);
+              localAccepted.add(id);
+            } else {
+              localRejected.add(id);
+              localAccepted.delete(id);
+            }
+            continue;
+          }
+
+          const existing = await tx.events.get(id);
           const refs = existing === null
             ? null
-            : await tx.state.eventStateAfter(item.eventId);
+            : await tx.state.eventStateAfter(id);
           if (existing !== null && refs !== null) {
             // the overlap: first writer wins, never relocated — and it
             // CLOSES this segment's gap: what lies behind the held event
             // belongs to the segment it lives in (the walk's frontier
             // there), not to this history segment
-            overlapped.push(item.eventId);
+            const st = await tx.events.getStatus(id);
+            if (st !== null && st.standing !== 'rejected') {
+              localRejected.delete(id);
+              localAccepted.add(id);
+            } else {
+              localRejected.add(id);
+              localAccepted.delete(id);
+            }
+            overlapped.push(id);
             continue;
           }
-          const absent = await ungroundedPrevs(tx, item.pdu.prev_events ?? []);
-          const classification = classified.get(item.eventId)!;
-          const invalidBoundary = classification.kind === 'imported' &&
-            !authorizedBoundary(classification.boundary, store, createId);
-          if (
-            absent.length > 0 &&
-            (classification.kind !== 'imported' || invalidBoundary)
-          ) {
-            // the boundary fetch failed for it (or for a page parent):
-            // evidence — held, auth-checked, never positioned
-            const chain = invalidBoundary
-              ? { ok: false as const, rule: 'unverifiable' }
-              : checkDeclaredAuth(item.pdu, rulebook, store, createId);
-            if (!chain.ok) localRejected.add(item.eventId);
-            if (existing === null) {
-              await tx.events.insert(
-                item.eventId,
-                item.pdu,
-              );
+          const existingStatus = existing === null
+            ? null
+            : await tx.events.getStatus(id);
+          const absent = await ungroundedPrevs(tx, pdu.prev_events ?? []);
+          const classification = classified.get(id)!;
+          const boundaryStatus =
+            absent.length > 0 && classification.kind === 'imported'
+              ? await classifyBoundary(
+                tx,
+                classification.boundary,
+                store,
+                createId,
+              )
+              : null;
+          if (boundaryStatus === 'unresolved') {
+            throw new HistoryAuthUnresolved();
+          }
+          const invalidBoundary = boundaryStatus === 'unauthorized';
+          const hasPlacementProvenance = absent.length === 0 ||
+            (classification.kind === 'imported' && !invalidBoundary);
+
+          // Single locked room decision for previously held evidence: resolve
+          // outstanding evidence work in dependency order using retained bytes;
+          // only a positive decision plus eligible independent provenance may
+          // proceed to placement checks. Keep history projection format.
+          if (existingStatus?.grounding === 'evidence') {
+            const decision = await decideHeldEvidencePlacementInTx(
+              tx,
+              id,
+              rulebook,
+              createId,
+              {
+                store,
+                cyclic: cyclic.has(id),
+                eligible: hasPlacementProvenance,
+                recordTargetChange: false,
+                onResolved: (resolvedId, resolvedStanding) => {
+                  if (resolvedStanding === 'accepted') {
+                    localRejected.delete(resolvedId);
+                    localAccepted.add(resolvedId);
+                  } else {
+                    localRejected.add(resolvedId);
+                    localAccepted.delete(resolvedId);
+                  }
+                },
+              },
+            );
+            if (decision.kind === 'undecided') {
+              localRejected.add(id);
+              localAccepted.delete(id);
+              if (hasPlacementProvenance) {
+                throw new HistoryAuthUnresolved();
+              }
+              continue;
             }
-            await tx.events.setStatus(item.eventId, {
-              standing: chain.ok ? 'accepted' : 'rejected',
-              grounding: 'evidence',
+            if (decision.kind === 'decided_negative') {
+              // Decided negative stays evidence: no state, no position, no
+              // live delivery or fabricated success. Record history projection
+              // only if this pass itself transitioned it from undecided.
+              localRejected.add(id);
+              localAccepted.delete(id);
+              if (decision.resolvedTarget !== null) {
+                stored.push({
+                  id,
+                  pdu,
+                  standing: 'rejected',
+                  reason: decision.resolvedTarget.reason,
+                  rule: decision.resolvedTarget.rule,
+                  grounding: 'evidence',
+                  origin: decision.status.origin,
+                });
+              }
+              continue;
+            }
+            if (decision.kind === 'ineligible') {
+              localRejected.delete(id);
+              localAccepted.add(id);
+              if (decision.resolvedTarget !== null) {
+                stored.push({
+                  id,
+                  pdu,
+                  standing: 'accepted',
+                  reason: decision.resolvedTarget.reason,
+                  rule: decision.resolvedTarget.rule,
+                  grounding: 'evidence',
+                  origin: decision.status.origin,
+                });
+              }
+              continue;
+            }
+          }
+
+          if (!hasPlacementProvenance) {
+            // Do not turn an already-pending live event into historical
+            // rejected evidence.
+            if (existingStatus?.grounding === 'pending') {
+              localRejected.add(id);
+              localAccepted.delete(id);
+              continue;
+            }
+            // The boundary fetch failed for it (or for a page parent):
+            // share the evidence write owner while keeping history's projection
+            // format ('history' change log entry).
+            localRejected.delete(id);
+            const res = await writeEvidenceInTx(tx, {
+              eventId: id,
+              pdu,
               origin: args.via,
-              received_ts: Date.now(),
+              rulebook,
+              createId,
+              corrupted: invalidBoundary,
+              store,
+              recordChange: false,
             });
-            stored.push({
-              id: item.eventId,
-              pdu: item.pdu,
-              standing: chain.ok ? 'accepted' : 'rejected',
-              reason: chain.ok ? null : 'auth',
-              rule: chain.ok ? null : chain.rule,
-              grounding: 'evidence',
-            });
+            if (!res.unresolved && res.standing === 'accepted') {
+              localRejected.delete(id);
+              localAccepted.add(id);
+            } else {
+              localRejected.add(id);
+              localAccepted.delete(id);
+            }
+            if (res.written) {
+              stored.push({
+                id,
+                pdu,
+                standing: res.standing === 'accepted' ? 'accepted' : 'rejected',
+                reason: res.reason,
+                rule: res.rule,
+                grounding: 'evidence',
+                origin: args.via,
+              });
+            }
             continue;
+          }
+
+          // Atomic placement gate: if any declared auth dependency is still
+          // unresolved (or cyclic), roll back the entire placement transaction
+          // so no partial prefix is prepended out of order.
+          const missingAuth = await unresolvedAuthDeps(
+            tx,
+            pdu,
+            id,
+            rulebook,
+            createId,
+          );
+          if (missingAuth.length > 0 || cyclic.has(id)) {
+            throw new HistoryAuthUnresolved();
           }
 
           // before(E): resolved from the prevs — or the imported boundary
@@ -801,7 +1225,7 @@ async function applyHistoryPage(
           let beforeGroup: number;
           let provenance: 'dag' | 'imported';
           if (absent.length === 0) {
-            const prevs = await resolvePrevs(tx, item.pdu.prev_events ?? []);
+            const prevs = await resolvePrevs(tx, pdu.prev_events ?? []);
             before = await stateBefore(tx, prevs.afterGroups, rulebook, store);
             beforeGroup = prevs.afterGroups.length === 1
               ? prevs.afterGroups[0]
@@ -816,17 +1240,18 @@ async function applyHistoryPage(
             provenance = 'imported';
           }
 
+          localRejected.delete(id);
           let standing: 'accepted' | 'rejected' = 'accepted';
           let reason: 'auth' | 'state' | null = null;
           let rule: string | null = null;
-          const chain = checkDeclaredAuth(item.pdu, rulebook, store, createId);
+          const chain = checkDeclaredAuth(pdu, rulebook, store, createId);
           if (!chain.ok) {
             standing = 'rejected';
             reason = 'auth';
             rule = chain.rule;
           } else {
             const state = rulebook.checkAuthAgainstState(
-              item.pdu,
+              pdu,
               before,
               store,
             );
@@ -836,52 +1261,59 @@ async function applyHistoryPage(
               rule = state.rule;
             }
           }
-          if (standing === 'rejected') localRejected.add(item.eventId);
+          if (standing === 'accepted') {
+            localRejected.delete(id);
+            localAccepted.add(id);
+          } else {
+            localRejected.add(id);
+            localAccepted.delete(id);
+          }
 
           let afterGroup = beforeGroup;
-          if (standing === 'accepted' && item.pdu.state_key !== undefined) {
+          if (standing === 'accepted' && pdu.state_key !== undefined) {
             afterGroup = await tx.materialize.newGroup(beforeGroup, [{
-              type: String(item.pdu.type),
-              state_key: String(item.pdu.state_key),
-              event: item.eventId,
+              type: String(pdu.type),
+              state_key: String(pdu.state_key),
+              event: id,
             }]);
           }
 
           if (existing === null) {
-            await tx.events.insert(
-              item.eventId,
-              item.pdu,
-            );
+            await tx.events.insert(id, pdu);
           }
-          const status = await tx.events.getStatus(item.eventId);
-          await tx.events.setStatus(item.eventId, {
-            standing,
-            grounding: 'grounded',
-            origin: args.via,
-            received_ts: Date.now(),
-          });
+          const status = await tx.events.getStatus(id);
+          if (
+            status !== null &&
+            (status.grounding === 'pending' || status.grounding === 'evidence')
+          ) {
+            // a pending or evidence event promoted by the page: its dependency
+            // waits are spent (never remove redaction waits)
+            await clearDependencyWaits(tx, id);
+          }
+          const firstOrigin = status !== null ? status.origin : args.via;
+          const firstReceivedTs = status !== null
+            ? status.received_ts
+            : Date.now();
           await tx.materialize.setEventState(
-            item.eventId,
+            id,
             beforeGroup,
             afterGroup,
             provenance,
           );
-          if (status !== null && status.grounding === 'pending') {
-            // a pending event promoted by the page: its prev waits are
-            // spent (the resume driver sees the grounded status)
-            for (const wait of await tx.waits.of(item.eventId)) {
-              if (wait.kind === 'prev') {
-                await tx.waits.remove(wait.missing, wait.waiting, wait.kind);
-              }
-            }
-          }
+          await tx.events.setStatus(id, {
+            standing,
+            grounding: 'grounded',
+            origin: firstOrigin,
+            received_ts: firstReceivedTs,
+          });
           stored.push({
-            id: item.eventId,
-            pdu: item.pdu,
+            id,
+            pdu,
             standing,
             reason,
             rule,
             grounding: 'grounded',
+            origin: firstOrigin,
           });
         }
 
@@ -894,13 +1326,25 @@ async function applyHistoryPage(
             entry.grounding === 'grounded' && entry.standing === 'accepted'
           )
           .map((entry) => entry.id);
-        if (history === null && positioned.length > 0) {
-          const id = await tx.segments.create({
-            kind: 'anchor',
-            prev: stay.id,
-            opened_by: positioned[0],
-          });
-          history = (await tx.segments.get(id))!;
+        if (history === null) {
+          if (
+            args.anchor === undefined && !args.isolated &&
+            (stored.length > 0 || positioned.length > 0)
+          ) {
+            const id = await tx.segments.create({
+              kind: 'history',
+              prev: stay.id,
+              opened_by: null,
+            });
+            history = (await tx.segments.get(id))!;
+          } else if (positioned.length > 0) {
+            const id = await tx.segments.create({
+              kind: 'anchor',
+              prev: stay.id,
+              opened_by: positioned[0],
+            });
+            history = (await tx.segments.get(id))!;
+          }
         }
         const offsets = history === null
           ? []
@@ -922,21 +1366,23 @@ async function applyHistoryPage(
             segment: history?.id ?? null,
             offset: offsetOf.get(entry.id) ?? null,
             grounding: entry.grounding,
-            origin: args.via,
+            origin: entry.origin,
           });
         }
 
-        // The gap closes when every boundary event of the processed page
-        // (no parents inside the processed set) has all of its prevs
-        // grounded — the create is such an event; an imported boundary is
-        // not (the gap continues behind it). A held overlap event closes
-        // regardless of its own prevs: what lies behind it belongs to the
-        // segment it lives in, not to this one.
+        // The gap closes when every non-overlapped event of the processed page
+        // actually grounded and every boundary event (no parents inside the
+        // processed set) has all of its prevs grounded — the create is such an
+        // event; an imported boundary or ungrounded held negative is not.
         const processedIds = new Set(ordered.map((item) => item.eventId));
         const overlappedIds = new Set(overlapped);
         let complete = true;
         for (const item of ordered) {
           if (overlappedIds.has(item.eventId)) continue;
+          if (!await isGroundedParent(tx, item.eventId)) {
+            complete = false;
+            break;
+          }
           const inPage = (item.pdu.prev_events ?? []).some((prev) =>
             processedIds.has(prev)
           );
@@ -971,6 +1417,100 @@ async function applyHistoryPage(
     );
   } catch (error) {
     if (error instanceof HistoryExhausted) return empty;
+    if (error instanceof HistoryAuthUnresolved) {
+      supplied?.onAuthBlocked?.();
+      // Independently verified, non-page evidence can still be staged through
+      // the shared owner even when page placement rolled back.
+      if (!supplied && evidencePack.size > 0 && spend(budget, 0)) {
+        const pageSet = new Set(ordered.map((item) => item.eventId));
+        const nonPage = new Map<string, Pdu>();
+        for (const [id, pdu] of evidencePack) {
+          if (!pageSet.has(id)) nonPage.set(id, pdu);
+        }
+        if (nonPage.size > 0) {
+          await withRoomLock(room.id, () =>
+            room.tx(async (tx) => {
+              if (!await aclAllows(tx, args.via)) return;
+              const stay = args.stay === undefined
+                ? (await tx.segments.openStay()) ??
+                  await tx.segments.latestStay()
+                : await tx.segments.get(args.stay);
+              if (stay === null || stay.kind !== 'stay') return;
+              const lockedVersion = await roomVersionOf(tx, stay.id);
+              const rulebook = getRulebook(lockedVersion);
+              const createId = await roomCreateId(tx, stay.id);
+              const { ordered: stagedOrder, cyclic } = orderEventsDetailed(
+                [...nonPage].map(([eventId, pdu]) => ({ eventId, pdu })),
+                [],
+                (entry) => declaredAuthIds(entry.pdu, rulebook),
+              );
+              const blocked = new Set<string>(pageSet);
+              const readyItems: { eventId: string; pdu: Pdu }[] = [];
+              for (const entry of stagedOrder) {
+                if (
+                  cyclic.has(entry.eventId) ||
+                  declaredAuthIds(entry.pdu, rulebook).some((dep) =>
+                    blocked.has(dep)
+                  )
+                ) {
+                  blocked.add(entry.eventId);
+                  continue;
+                }
+                readyItems.push(entry);
+              }
+              if (readyItems.length === 0) return;
+              const localRejected = new Set(
+                readyItems.map((entry) => entry.eventId),
+              );
+              const localAccepted = new Set<string>();
+              const store = await loadRulebookStore(
+                tx,
+                readyItems.flatMap((entry) => [
+                  entry.eventId,
+                  ...declaredAuthIds(entry.pdu, rulebook),
+                ]),
+                readyItems.map((entry) => entry.pdu),
+                localRejected,
+                localAccepted,
+              );
+              for (const { eventId, pdu } of readyItems) {
+                if (await tx.events.getStatus(eventId) !== null) {
+                  await resolveEvidenceInTx(tx, eventId, rulebook, createId, {
+                    store,
+                  });
+                  const st = await authInputState(tx, eventId);
+                  if (st.ready && st.standing !== 'rejected') {
+                    localRejected.delete(eventId);
+                    localAccepted.add(eventId);
+                  } else {
+                    localRejected.add(eventId);
+                    localAccepted.delete(eventId);
+                  }
+                  continue;
+                }
+                localRejected.delete(eventId);
+                const res = await writeEvidenceInTx(tx, {
+                  eventId,
+                  pdu,
+                  origin: args.via,
+                  rulebook,
+                  createId,
+                  store,
+                });
+                if (!res.unresolved && res.standing === 'accepted') {
+                  localRejected.delete(eventId);
+                  localAccepted.add(eventId);
+                } else {
+                  localRejected.add(eventId);
+                  localAccepted.delete(eventId);
+                }
+              }
+            }));
+          await afterRoomCommit(room, deps.self);
+        }
+      }
+      return empty;
+    }
     throw error;
   }
   // The retained live event's exact-cut projection owns publication of its

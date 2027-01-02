@@ -25,16 +25,13 @@
 // The idempotency check (same-id redelivery returns the original receipt
 // WITHOUT re-verification; a pending redelivery falls through) is the
 // caller's composition: identify() supplies the recomputed id for it.
-import { canonicalJson } from '#engine/canonical.ts';
+import { canonicalJson } from '#engine/canonical-json.ts';
 import { domainOf, validEventUserId } from '#engine/ids.ts';
 import { eventIdFor, redact } from '#engine/eventid.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import { getRulebook, type RoomVersionSpec } from '#engine/rulebook/index.ts';
-import {
-  type EventSignatureStatus,
-  eventSignatureStatus,
-  type KeyResolver,
-} from '#engine/room/deps.ts';
+import type { EventSignatureStatus, KeyResolver } from '#engine/room/deps.ts';
+import { eventSignatureStatus } from './event-signature.ts';
 import { contentHashOf, matrixBase64 } from '#engine/signing-primitives.js';
 import {
   recoverableUpstream,

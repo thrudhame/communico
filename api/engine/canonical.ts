@@ -4,15 +4,12 @@
 // and -0 MUST NOT appear. Out-of-range integers throw (a ts=2^53 seize
 // is refused at ingest, not normalized).
 import { MatrixError } from './matrix-error.ts';
+export { canonicalJson } from './canonical-json.ts';
 
 const INT_MIN = -(2 ** 53) + 1;
 const INT_MAX = 2 ** 53 - 1;
 
-export function canonicalJson(value: unknown): string {
-  return JSON.stringify(sortValue(value));
-}
-
-// D9 pre-flight over event content: the same number rules as sortValue,
+// D9 pre-flight over event content: the same rules as the shared encoder,
 // thrown as M_BAD_JSON so a non-canonical client body is a 400, never a
 // signing-time 500 (spec appendices § Canonical JSON, v1.16 lines 90-94).
 export function assertCanonicalNumbers(value: unknown): void {
@@ -42,24 +39,4 @@ export function assertCanonicalNumbers(value: unknown): void {
       );
     }
   }
-}
-
-function sortValue(v: unknown): unknown {
-  if (Array.isArray(v)) return v.map(sortValue);
-  if (v !== null && typeof v === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const k of Object.keys(v as object).sort()) {
-      out[k] = sortValue((v as Record<string, unknown>)[k]);
-    }
-    return out;
-  }
-  if (typeof v === 'number') {
-    if (!Number.isInteger(v)) {
-      throw new Error('canonical JSON forbids non-integer numbers');
-    }
-    if (Object.is(v, -0) || v < INT_MIN || v > INT_MAX) {
-      throw new Error('canonical JSON forbids out-of-range integers');
-    }
-  }
-  return v;
 }

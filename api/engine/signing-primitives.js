@@ -5,7 +5,7 @@
 // Order per spec: content hash -> redact -> sign. Shared by both engines
 // (server imports this from api/engine/signing.ts); WebCrypto Ed25519
 // only — no dependencies.
-import { canonicalJson } from '#engine/canonical.ts';
+import { canonicalJson } from '#engine/canonical-json.ts';
 
 // Shared byte-to-identifier encoder: unpadded base64url (RFC 4648 section 5).
 // Generated transaction/media ids and v4+ event ids use this alphabet so

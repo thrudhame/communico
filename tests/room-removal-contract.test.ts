@@ -48,6 +48,8 @@ const cleared = [
 // Notification retirement markers keep late facts from rebuilding a dropped
 // projection or blocking unrelated history after the room file is gone.
 const retained = [
+  'commons_retired_rows',
+  'commons_retired_rooms',
   'federation_join_attempts',
   'membership_operations',
   'notification_retired_rooms',
@@ -160,7 +162,7 @@ Deno.test('operator unlink clears every registered per-room server table', async
       );
       assertEquals(
         rows.length,
-        cleared.includes(table) ? 0 : 1,
+        cleared.includes(table) ? 0 : table === 'commons_retired_rooms' ? 2 : 1,
         table + ' unlink disposition',
       );
       assertEquals(

@@ -1,11 +1,42 @@
 // Join and replica bootstrap share the same evidence and state materialization
 // boundary. Call with a verified, authorized original event and the room lock.
+import { MatrixError } from '#engine/matrix-error.ts';
 import type { Pdu } from '#engine/pdu.ts';
+import { getRulebook } from '#engine/rulebook/index.ts';
+import {
+  authInputState,
+  classifyBoundary,
+  collectUnresolvedEvidenceIntermediaries,
+  declaredAuthIds,
+  loadRulebookStore,
+} from './build.ts';
+import { resolveEvidenceInTx, writeEvidenceInTx } from './evidence.ts';
 import { ingestInTx } from './ingest.ts';
 import type { RoomTx } from './index.ts';
+import { orderEventsDetailed } from './order.ts';
 import type { VerifiedSnapshot } from './snapshot.ts';
 import { mapEntries } from './state.ts';
 import { oversizedOf } from './verify.ts';
+
+export async function assertAuthorizedSnapshotBoundary(
+  tx: RoomTx,
+  verified: VerifiedSnapshot,
+): Promise<void> {
+  const store = await loadRulebookStore(tx, [...verified.snapshot.values()]);
+  const status = await classifyBoundary(
+    tx,
+    verified.snapshot,
+    store,
+    verified.createId,
+  );
+  if (status !== 'authorized') {
+    throw new MatrixError(
+      502,
+      'M_UNKNOWN',
+      'snapshot boundary contains unresolved or rejected state',
+    );
+  }
+}
 
 export async function installSnapshotBoundary(
   tx: RoomTx,
@@ -23,6 +54,7 @@ export async function installSnapshotBoundary(
 ): Promise<void> {
   const eventId = String(input.event.event_id);
   await stageSnapshotEvidence(tx, input.verified, eventId);
+  await assertAuthorizedSnapshotBoundary(tx, input.verified);
   const group = input.preserveFrontier && input.previousStay !== null
     ? await tx.state.current(input.previousStay)
     : await tx.materialize.newGroup(null, mapEntries(input.verified.snapshot));
@@ -74,33 +106,100 @@ export async function stageSnapshotEvidence(
   verified: VerifiedSnapshot,
   eventId: string,
 ): Promise<void> {
+  const rulebook = getRulebook(verified.roomVersion);
+  const createId = verified.createId;
+  const candidates = new Map<string, Pdu>();
+  const depSeeds = new Set<string>();
   for (const [id, pdu] of verified.ordered) {
-    if (id === eventId || await tx.events.get(id) !== null) continue;
-    const resident = verified.residents.get(id)!;
-    const rule = verified.rejected.get(id) ?? null;
-    await tx.events.insert(
-      id,
+    if (id === eventId) continue;
+    const existing = await tx.events.get(id);
+    const effective = existing === null ? pdu : JSON.parse(existing.pdu) as Pdu;
+    candidates.set(id, effective);
+    for (const auth of declaredAuthIds(effective, rulebook)) {
+      depSeeds.add(auth);
+    }
+  }
+  const exclude = new Set<string>(candidates.keys());
+  exclude.add(eventId);
+  const heldIntermediaries = await collectUnresolvedEvidenceIntermediaries(
+    tx,
+    depSeeds,
+    rulebook,
+    exclude,
+  );
+  const nodes: { eventId: string; pdu: Pdu }[] = [];
+  for (const [id, pdu] of candidates) nodes.push({ eventId: id, pdu });
+  for (const [id, pdu] of heldIntermediaries) nodes.push({ eventId: id, pdu });
+  if (nodes.length === 0) return;
+
+  const { ordered, cyclic } = orderEventsDetailed(
+    nodes,
+    [],
+    (node) => declaredAuthIds(node.pdu, rulebook),
+  );
+  const seeds = new Set<string>([createId]);
+  for (const node of ordered) {
+    seeds.add(node.eventId);
+    for (const auth of declaredAuthIds(node.pdu, rulebook)) seeds.add(auth);
+  }
+  const localRejected = new Set<string>(ordered.map((node) => node.eventId));
+  const localAccepted = new Set<string>();
+  const store = await loadRulebookStore(
+    tx,
+    [...seeds],
+    ordered.map((node) => node.pdu),
+    localRejected,
+    localAccepted,
+  );
+
+  for (const { eventId: id, pdu } of ordered) {
+    if (id === eventId) continue;
+    const existing = await tx.events.get(id);
+    const existingStatus = existing === null
+      ? null
+      : await tx.events.getStatus(id);
+    if (cyclic.has(id)) {
+      localRejected.add(id);
+      localAccepted.delete(id);
+      if (existingStatus === null) {
+        await writeEvidenceInTx(tx, {
+          eventId: id,
+          pdu,
+          origin: verified.residents.get(id) ?? null,
+          rulebook,
+          createId,
+          store,
+        });
+      }
+      continue;
+    }
+    if (existingStatus !== null) {
+      await resolveEvidenceInTx(tx, id, rulebook, createId, { store });
+      const state = await authInputState(tx, id);
+      if (state.ready && state.standing !== 'rejected') {
+        localRejected.delete(id);
+        localAccepted.add(id);
+      } else {
+        localRejected.add(id);
+        localAccepted.delete(id);
+      }
+      continue;
+    }
+    localRejected.delete(id);
+    const res = await writeEvidenceInTx(tx, {
+      eventId: id,
       pdu,
-    );
-    await tx.events.setStatus(id, {
-      standing: rule === null ? 'accepted' : 'rejected',
-      grounding: 'evidence',
-      origin: resident,
-      received_ts: Date.now(),
+      origin: verified.residents.get(id) ?? null,
+      rulebook,
+      createId,
+      store,
     });
-    await tx.changes.append('event', id, {
-      standing: rule === null ? 'accepted' : 'rejected',
-      reason: rule === null ? null : 'auth',
-      rule,
-      type: String(pdu.type),
-      state_key: pdu.state_key ?? null,
-      sender: String(pdu.sender),
-      depth: pdu.depth,
-      origin_server_ts: pdu.origin_server_ts,
-      stay: null,
-      offset: null,
-      grounding: 'evidence',
-      origin: resident,
-    });
+    if (!res.unresolved && res.standing === 'accepted') {
+      localRejected.delete(id);
+      localAccepted.add(id);
+    } else {
+      localRejected.add(id);
+      localAccepted.delete(id);
+    }
   }
 }

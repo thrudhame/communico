@@ -3706,9 +3706,9 @@ async function proveRoomDropOrder(order: 'drop-first' | 'import-first') {
       events.push('room committed');
       return value;
     };
-    store.retireRoom = async function observeDrop(id) {
+    store.retireRoom = async function observeDrop(id, generation) {
       events.push('drop reached retirement');
-      await retire(id);
+      return await retire(id, generation);
     };
     const operator = {
       store,

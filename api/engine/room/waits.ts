@@ -25,10 +25,28 @@ function waitOf(row: Row): Wait {
   };
 }
 
-// The inserted row and already-retained siblings use the same eligibility.
+// The inserted row and already-retained siblings use the same eligibility:
+// - redaction: target bytes exist in `events`.
+// - prev: parent is grounded with genuine after-state.
+// - auth / evidence-auth: input is grounded with genuine after-state, or
+//   decided evidence (zero outstanding evidence-auth edges, including ready).
+export const PREV_READY_SQL = (missing: string) =>
+  `EXISTS(SELECT 1 FROM event_status s JOIN event_state st ON st.event=s.event
+   WHERE s.event=${missing} AND s.grounding='grounded' AND st.after_group IS NOT NULL)`;
+
+export const AUTH_READY_SQL = (missing: string) =>
+  `EXISTS(SELECT 1 FROM event_status s LEFT JOIN event_state st ON st.event=s.event
+   WHERE s.event=${missing} AND (
+     (s.grounding='grounded' AND st.after_group IS NOT NULL) OR
+     (s.grounding='evidence' AND NOT EXISTS(
+       SELECT 1 FROM waits w WHERE w.waiting=s.event AND w.kind='evidence-auth'
+     ))
+   ))`;
+
 const eligible = (kind: string, missing: string) =>
   `((${kind}='redaction' AND EXISTS(SELECT 1 FROM events WHERE id=${missing})) OR
-    (${kind}='prev' AND EXISTS(SELECT 1 FROM event_status WHERE event=${missing} AND grounding='grounded')))`;
+    (${kind}='prev' AND ${PREV_READY_SQL(missing)}) OR
+    (${kind} IN ('auth','evidence-auth') AND ${AUTH_READY_SQL(missing)}))`;
 
 export async function addWait(conn: Conn, wait: Wait): Promise<void> {
   await conn.execute(
@@ -47,6 +65,8 @@ export async function addWait(conn: Conn, wait: Wait): Promise<void> {
       wait.missing,
       wait.kind,
       wait.missing,
+      wait.kind,
+      wait.missing,
       wait.state,
     ],
   );
@@ -55,13 +75,14 @@ export async function addWait(conn: Conn, wait: Wait): Promise<void> {
 
 // Eligibility belongs to the durable dependency owner. The arrival and its
 // ready edges commit together, including arrivals stored only as evidence.
-// Prev recovery needs grounding; a redaction needs only the target's bytes.
+// Prev recovery needs genuine state; auth needs grounded or decided evidence;
+// a redaction needs only the target's bytes.
 export async function readyFor(conn: Conn, missing: string): Promise<void> {
   await conn.execute(
     `UPDATE waits SET state='ready' WHERE missing=? AND state!='ready' AND ${
       eligible('kind', '?')
     }`,
-    [missing, missing, missing],
+    [missing, missing, missing, missing],
   );
 }
 

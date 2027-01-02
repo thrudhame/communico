@@ -19,8 +19,9 @@ import {
   type Rulebook,
   type StateMap,
 } from '#engine/rulebook/index.ts';
+import { selectionPairs } from '#engine/rulebook/auth-rules.ts';
 import type { RoomTx } from '#engine/room/index.ts';
-import { edgeIds } from '#engine/room/events.ts';
+import { edgeIds, type Standing } from '#engine/room/events.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import { contentHashOf } from '#engine/signing-primitives.js';
 import { domainOf } from '#engine/ids.ts';
@@ -111,6 +112,19 @@ export async function resolvePrevs(
   return { ids, afterGroups, depths };
 }
 
+// A grounded parent carries genuine after-state (provenance dag/imported).
+// Unknown, pending and evidence rows never ground a child (G2).
+export async function isGroundedParent(
+  tx: RoomTx,
+  id: string,
+): Promise<boolean> {
+  const row = await tx.events.get(id);
+  if (row === null) return false;
+  const status = await tx.events.getStatus(id);
+  if (status === null || status.grounding !== 'grounded') return false;
+  return (await tx.state.eventStateAfter(id)) !== null;
+}
+
 // The cited prevs that do not ground an event: unknown, or held without
 // a genuine after-state — pending and evidence events carry bytes, not
 // state-at-event (G2).
@@ -120,26 +134,280 @@ export async function ungroundedPrevs(
 ): Promise<string[]> {
   const missing: string[] = [];
   for (const id of prevIds) {
-    const row = await tx.events.get(id);
-    const after = row === null ? null : await tx.state.eventStateAfter(id);
-    if (row === null || after === null) missing.push(id);
+    if (!await isGroundedParent(tx, id)) missing.push(id);
   }
   return missing;
+}
+
+// Shared auth input readiness (identical to waits.ts AUTH_READY_SQL):
+// - grounded with genuine after-state -> decided (accepted, rejected, soft_failed)
+// - evidence with zero outstanding evidence-auth waits (even ready work) -> decided
+// - missing, pending, or evidence with >= 1 evidence-auth wait -> unresolved.
+// Neither role implies authorization permission.
+export type AuthInputState =
+  | { ready: true; role: 'grounded' | 'evidence'; standing: Standing }
+  | { ready: false; reason: 'missing' | 'pending' | 'unresolved_evidence' };
+
+export async function authInputState(
+  tx: RoomTx,
+  id: string,
+): Promise<AuthInputState> {
+  const row = await tx.events.get(id);
+  if (row === null) return { ready: false, reason: 'missing' };
+  const status = await tx.events.getStatus(id);
+  if (status === null || status.grounding === 'pending') {
+    return { ready: false, reason: 'pending' };
+  }
+  if (status.grounding === 'grounded') {
+    if (await tx.state.eventStateAfter(id) === null) {
+      return { ready: false, reason: 'pending' };
+    }
+    return { ready: true, role: 'grounded', standing: status.standing };
+  }
+  const waits = await tx.waits.of(id);
+  if (waits.some((wait) => wait.kind === 'evidence-auth')) {
+    return { ready: false, reason: 'unresolved_evidence' };
+  }
+  return { ready: true, role: 'evidence', standing: status.standing };
+}
+
+function validEventIdRef(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 2 &&
+    value.startsWith('$') && !value.includes('\0') && !/\s/.test(value) &&
+    new TextEncoder().encode(value).length <= 255;
+}
+
+export type DeclaredAuthClassification =
+  | { kind: 'ready' }
+  | { kind: 'malformed'; reason: string }
+  | { kind: 'terminal_negative'; eventId: string }
+  | { kind: 'unresolved'; missing: string[] };
+
+// Direct declared auth dependencies for ordering and graph walks, including
+// v12's room_id-derived create event for non-create PDUs.
+export function declaredAuthIds(pdu: Pdu, rulebook: Rulebook): string[] {
+  const ids = [...(pdu.auth_events ?? [])];
+  if (
+    rulebook.spec.roomIdFromCreateEvent && pdu.type !== 'm.room.create' &&
+    typeof pdu.room_id === 'string' && pdu.room_id.startsWith('!') &&
+    pdu.room_id.length >= 2
+  ) {
+    ids.push('$' + pdu.room_id.slice(1));
+  }
+  return [...new Set(ids)];
+}
+
+// Pure synchronous declared-auth classifier shared by tx-backed room reads and
+// in-memory snapshot verification so both enforce the exact same rules.
+export function classifyDeclaredAuthSync(
+  pdu: Pdu,
+  eventId: string,
+  rulebook: Rulebook,
+  createId: string | null,
+  lookup: (id: string) => { pdu: Pdu | null; state: AuthInputState },
+): DeclaredAuthClassification {
+  if (pdu.type === 'm.room.create') {
+    return { kind: 'ready' };
+  }
+  const spec = rulebook.spec;
+  const unresolved: string[] = [];
+  if (spec.roomIdFromCreateEvent) {
+    if (
+      typeof pdu.room_id !== 'string' || !pdu.room_id.startsWith('!') ||
+      pdu.room_id.length < 2 || /\s/.test(pdu.room_id) ||
+      pdu.room_id.includes('\0') ||
+      new TextEncoder().encode(pdu.room_id).length > 255
+    ) {
+      return { kind: 'malformed', reason: 'invalid v12 room_id' };
+    }
+    const derivedCreate = '$' + pdu.room_id.slice(1);
+    if (derivedCreate === eventId) {
+      return { kind: 'malformed', reason: 'v12 room_id self-reference' };
+    }
+    if (createId !== null && derivedCreate !== createId) {
+      return {
+        kind: 'malformed',
+        reason: 'v12 room_id does not match room create',
+      };
+    }
+    const found = lookup(derivedCreate);
+    if (found.pdu !== null) {
+      if (found.pdu.type !== 'm.room.create') {
+        return { kind: 'malformed', reason: 'v12 room_id is not create' };
+      }
+      if (found.state.ready && found.state.standing === 'rejected') {
+        return { kind: 'terminal_negative', eventId: derivedCreate };
+      }
+    }
+    if (!found.state.ready) unresolved.push(derivedCreate);
+  }
+  const declared = pdu.auth_events ?? [];
+  const seenIds = new Set<string>();
+  for (const id of declared) {
+    if (!validEventIdRef(id)) {
+      return { kind: 'malformed', reason: 'malformed auth_events reference' };
+    }
+    if (id === eventId) {
+      return { kind: 'malformed', reason: 'auth_events self-reference' };
+    }
+    if (seenIds.has(id)) {
+      return { kind: 'malformed', reason: 'duplicate auth_events reference' };
+    }
+    seenIds.add(id);
+  }
+  if (spec.createInAuthEvents && createId !== null && !seenIds.has(createId)) {
+    return { kind: 'malformed', reason: 'missing room create in auth_events' };
+  }
+  const pairs = selectionPairs(pdu, spec);
+  if (declared.length > pairs.size) {
+    return {
+      kind: 'malformed',
+      reason: 'auth_events exceeds permitted selection set',
+    };
+  }
+  const seenPairs = new Set<string>();
+  let terminalNegative: string | null = null;
+  for (const id of declared) {
+    const found = lookup(id);
+    if (found.pdu === null) {
+      unresolved.push(id);
+      continue;
+    }
+    const ev = found.pdu;
+    if (ev.type === 'm.room.create' && createId !== null && id !== createId) {
+      return {
+        kind: 'malformed',
+        reason: 'auth names a different room create',
+      };
+    }
+    const key = ev.type + '\0' + (ev.state_key ?? '');
+    if (seenPairs.has(key)) {
+      return { kind: 'malformed', reason: 'duplicate auth entry for key' };
+    }
+    seenPairs.add(key);
+    if (!pairs.has(key)) {
+      return {
+        kind: 'malformed',
+        reason: 'auth entry outside permitted selection set',
+      };
+    }
+    if (spec.authEventsSameRoom && ev.room_id !== pdu.room_id) {
+      return {
+        kind: 'malformed',
+        reason: 'auth entry belongs to another room',
+      };
+    }
+    if (found.state.ready) {
+      if (found.state.standing === 'rejected' && terminalNegative === null) {
+        terminalNegative = id;
+      }
+    } else {
+      unresolved.push(id);
+    }
+  }
+  if (terminalNegative !== null) {
+    return { kind: 'terminal_negative', eventId: terminalNegative };
+  }
+  if (unresolved.length > 0) {
+    return { kind: 'unresolved', missing: [...new Set(unresolved)] };
+  }
+  return { kind: 'ready' };
+}
+
+// Classify remote declared auth dependencies from the retained PDU and current
+// statuses. Keeps malformed references, self-references, independently provable
+// structure violations, and genuine terminal negatives separate from missing or
+// unresolved evidence so invalid events never wait forever.
+export async function classifyDeclaredAuth(
+  tx: RoomTx,
+  pdu: Pdu,
+  eventId: string,
+  rulebook: Rulebook,
+  createId: string | null,
+): Promise<DeclaredAuthClassification> {
+  const ids = declaredAuthIds(pdu, rulebook);
+  const lookedUp = new Map<
+    string,
+    { pdu: Pdu | null; state: AuthInputState }
+  >();
+  for (const id of ids) {
+    if (!validEventIdRef(id)) continue;
+    const row = await tx.events.get(id);
+    const state = row === null
+      ? { ready: false as const, reason: 'missing' as const }
+      : await authInputState(tx, id);
+    lookedUp.set(id, {
+      pdu: row === null ? null : JSON.parse(row.pdu) as Pdu,
+      state,
+    });
+  }
+  return classifyDeclaredAuthSync(
+    pdu,
+    eventId,
+    rulebook,
+    createId,
+    (id) =>
+      lookedUp.get(id) ?? {
+        pdu: null,
+        state: { ready: false, reason: 'missing' },
+      },
+  );
+}
+
+export async function unresolvedAuthDeps(
+  tx: RoomTx,
+  pdu: Pdu,
+  eventId: string,
+  rulebook: Rulebook,
+  createId: string | null,
+): Promise<string[]> {
+  const result = await classifyDeclaredAuth(
+    tx,
+    pdu,
+    eventId,
+    rulebook,
+    createId,
+  );
+  return result.kind === 'unresolved' ? result.missing : [];
+}
+
+export type DependencyWaitKind = 'prev' | 'auth' | 'evidence-auth';
+
+// Retire only dependency waits of an event, never its redaction waits.
+export async function clearDependencyWaits(
+  tx: RoomTx,
+  waiting: string,
+  kinds: readonly DependencyWaitKind[] = ['prev', 'auth', 'evidence-auth'],
+): Promise<void> {
+  const target = new Set<string>(kinds);
+  for (const wait of await tx.waits.of(waiting)) {
+    if (target.has(wait.kind)) {
+      await tx.waits.remove(wait.missing, wait.waiting, wait.kind);
+    }
+  }
 }
 
 // The rulebook's synchronous EventStore over the bounded recursive auth
 // closure of the seeds, with rejected flags (S4 155-194). The room create
 // is an invariant dependency: v12 refers to it through room_id instead of
 // auth_events, including when an evidence/history check has no state seeds.
+// Retained first-writer DB bytes always win over incoming copies, and
+// localAccepted clears obsolete held-rejected flags for events decided in
+// the same transaction pass.
 export async function loadRulebookStore(
   tx: RoomTx,
   seeds: readonly string[],
   incoming: readonly Pdu[] = [],
   localRejected: ReadonlySet<string> = new Set(),
+  localAccepted: ReadonlySet<string> = new Set(),
 ): Promise<EventStore> {
   const roots = new Set([
     ...seeds,
-    ...incoming.flatMap((pdu) => pdu.auth_events ?? []),
+    ...incoming.flatMap((pdu) =>
+      typeof pdu.event_id === 'string'
+        ? [pdu.event_id, ...(pdu.auth_events ?? [])]
+        : (pdu.auth_events ?? [])
+    ),
   ]);
   const stay = await tx.segments.latestStay();
   const current = stay === null ? null : await tx.state.current(stay.id);
@@ -164,10 +432,15 @@ export async function loadRulebookStore(
   for (const [id, status] of standings) {
     if (status.standing === 'rejected') rejected.add(id);
   }
-  for (const pdu of incoming) pdus.set(String(pdu.event_id), pdu);
+  // Preserve first-writer bytes when an event is already held in the room.
+  for (const pdu of incoming) {
+    const id = String(pdu.event_id);
+    if (!pdus.has(id)) pdus.set(id, pdu);
+  }
   return await withAuthProofs({
     get: (id) => pdus.get(id),
-    isRejected: (id) => localRejected.has(id) || rejected.has(id),
+    isRejected: (id) =>
+      localRejected.has(id) || (rejected.has(id) && !localAccepted.has(id)),
   }, pdus.values());
 }
 
@@ -238,6 +511,94 @@ export function authorizedBoundary(
     ) return false;
   }
   return true;
+}
+
+export type BoundaryClassification =
+  | 'authorized'
+  | 'unresolved'
+  | 'unauthorized';
+
+// Classify a nonempty imported state boundary at the write cut. Distinguishes
+// an unresolved prerequisite (missing, pending, or undecided evidence) from a
+// genuinely unauthorized state (empty, wrong/missing create, non-state/key
+// mismatch, or a decided rejection).
+export async function classifyBoundary(
+  tx: RoomTx,
+  state: StateMap,
+  store: EventStore,
+  createId: string | null,
+): Promise<BoundaryClassification> {
+  if (state.size === 0) return 'unauthorized';
+  if (createId !== null && state.get('m.room.create\0') !== createId) {
+    return 'unauthorized';
+  }
+  let unresolved = false;
+  for (const [key, id] of state) {
+    const pdu = store.get(id);
+    if (
+      pdu !== undefined &&
+      (pdu.state_key === undefined || key !== pdu.type + '\0' + pdu.state_key)
+    ) {
+      return 'unauthorized';
+    }
+    const input = await authInputState(tx, id);
+    if (!input.ready) {
+      unresolved = true;
+      continue;
+    }
+    if (
+      pdu === undefined || input.standing === 'rejected' ||
+      store.isRejected(id)
+    ) {
+      return 'unauthorized';
+    }
+  }
+  if (unresolved) return 'unresolved';
+  return authorizedBoundary(state, store, createId)
+    ? 'authorized'
+    : 'unauthorized';
+}
+
+// Collect held unresolved-evidence intermediaries reachable from the given
+// direct dependency seeds under a single room transaction, following ONLY
+// direct declared-auth links of evidence nodes (never prev_events and never
+// scanning the waits table). Uses retained first-writer bytes.
+export async function collectUnresolvedEvidenceIntermediaries(
+  tx: RoomTx,
+  seeds: Iterable<string>,
+  rulebook: Rulebook,
+  exclude: ReadonlySet<string> = new Set(),
+  limit = AUTH_CLOSURE_LIMIT,
+): Promise<Map<string, Pdu>> {
+  const intermediaries = new Map<string, Pdu>();
+  const seen = new Set<string>();
+  const queue: string[] = [];
+  for (const id of seeds) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      queue.push(id);
+    }
+  }
+  for (let i = 0; i < queue.length; i++) {
+    if (seen.size > limit) {
+      throw new Error(`E_AUTH_CLOSURE: auth closure exceeds ${limit} events`);
+    }
+    const id = queue[i];
+    if (exclude.has(id)) continue;
+    const state = await authInputState(tx, id);
+    if (state.ready || state.reason !== 'unresolved_evidence') continue;
+    const row = await tx.events.get(id);
+    if (row === null) continue;
+    const pdu = JSON.parse(row.pdu) as Pdu;
+    intermediaries.set(id, pdu);
+    for (const auth of declaredAuthIds(pdu, rulebook)) {
+      if (!seen.has(auth)) {
+        seen.add(auth);
+        queue.push(auth);
+      }
+    }
+  }
+  return intermediaries;
 }
 
 // Publication reuses authorization's already-loaded graph, extended by the

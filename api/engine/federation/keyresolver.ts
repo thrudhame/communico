@@ -7,26 +7,17 @@
 // answer false — the interface's contract; a failure acquiring the key
 // answers false too (the key store remembers the failure for
 // keyfailminutes, bounding re-dials).
-import { redact } from '#engine/eventid.ts';
-import type {
-  EventSignatureArgs,
-  EventSignatureStatus,
-  KeyResolver,
-} from '#engine/room/deps.ts';
-import { verifyJson } from '#engine/signing-primitives.js';
+import type { KeyResolver } from '#engine/room/deps.ts';
+import { eventKeyResolver } from './event-key-resolver.ts';
 import { KeyChangeRefused, type KeyStore } from './keys.ts';
 import { recoverableUpstream } from '#engine/net/upstream-error.ts';
 
 export function productionKeyResolver(
   keys: Pick<KeyStore, 'getVerifyKey'>,
 ): KeyResolver {
-  async function checkEventSignature(
-    args: EventSignatureArgs,
-  ): Promise<EventSignatureStatus> {
-    args.signal?.throwIfAborted();
-    let pub: CryptoKey;
+  return eventKeyResolver(async function lookupEventKey(args) {
     try {
-      pub = await keys.getVerifyKey(
+      return await keys.getVerifyKey(
         args.server,
         args.keyId,
         args.minValidUntilMs,
@@ -38,31 +29,7 @@ export function productionKeyResolver(
       if (
         !(error instanceof KeyChangeRefused) && !recoverableUpstream(error)
       ) throw error;
-      return 'key-unavailable'; // key unknown, expired before the floor, unobtainable
+      return null; // key unknown, expired before the floor, unobtainable
     }
-    args.signal?.throwIfAborted();
-    let redacted: Record<string, unknown>;
-    try {
-      redacted = redact(
-        args.pdu as unknown as Record<string, unknown>,
-        args.roomVersion,
-      );
-    } catch {
-      return 'invalid';
-    }
-    delete redacted.event_id;
-    redacted.signatures = args.pdu.signatures as unknown as Record<
-      string,
-      Record<string, string>
-    >;
-    return await verifyJson(redacted, args.server, args.keyId, pub)
-      ? 'verified'
-      : 'invalid';
-  }
-  return {
-    eventSignatureStatus: checkEventSignature,
-    async verifyEventSignature(args) {
-      return await checkEventSignature(args) === 'verified';
-    },
-  };
+  });
 }

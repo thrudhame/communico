@@ -435,6 +435,29 @@ Deno.test('v28 upgrade retains enrolled authority while adding prospective key r
     const transcript = await f.fp.challenge(bundle.id, bundle.secret, homePin);
     const grant = await f.hp.grant(bundle.id, transcript);
     const receipt = await f.fp.complete(bundle.id, grant, homePin);
+    await assertRejects(() =>
+      confirmFixturePairing(
+        f.home(),
+        seedServer.version,
+        f.hp,
+        'another-pairing',
+        grant,
+        receipt,
+      )
+    );
+    await assertRejects(() =>
+      confirmFixturePairing(
+        f.home(),
+        seedServer.version,
+        f.hp,
+        bundle.id,
+        grant,
+        {
+          ...receipt,
+          body: { ...receipt.body, grantHash: 'another-grant' },
+        },
+      )
+    );
     await confirmFixturePairing(
       f.home(),
       seedServer.version,

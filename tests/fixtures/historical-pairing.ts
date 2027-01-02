@@ -1,4 +1,5 @@
 import { assertEquals } from '@std/assert';
+import { createHash } from 'node:crypto';
 import { canonicalJson } from '#engine/canonical.ts';
 import type { NodeIdentity } from '#engine/facade/identity.ts';
 import { type Grant, Pairings, type Receipt } from '#engine/facade/pairing.ts';
@@ -16,13 +17,23 @@ export async function confirmFixturePairing(
   receipt: Receipt,
 ) {
   if (version >= PEER_ROSTER_VERSION) return hp.confirm(id, receipt);
-  const db = await home.server();
+  assertEquals(grant.body.transcript.body.context.id, id);
+  assertEquals(receipt.body.pairing, id);
   assertEquals(
-    await db.execute(
+    receipt.body.grantHash,
+    createHash('sha256').update(canonicalJson(grant)).digest('hex'),
+  );
+  assertEquals(
+    await (await home.server()).execute(
       `UPDATE facade_pairings SET state='paired',receipt_json=?
        WHERE id=? AND side='home' AND state='granting'
          AND receipt_json IS NULL AND revision=? AND grant_json=?`,
-      [canonicalJson(receipt), id, grant.body.revision, canonicalJson(grant)],
+      [
+        canonicalJson(receipt),
+        id,
+        grant.body.revision,
+        canonicalJson(grant),
+      ],
     ),
     1,
   );

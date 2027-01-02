@@ -389,7 +389,7 @@ Deno.test('managed TLS thumbprint is absent at v88 and additive at v89', async (
       await (await old.server()).query(
         "SELECT v FROM meta WHERE k='schema_version'",
       ),
-      [{ v: '91' }],
+      [{ v: String(serverSchema.version) }],
     );
   } finally {
     await old.close();
@@ -442,7 +442,7 @@ Deno.test('peer roster, ingress observations, managed TLS, authority generation 
       await (await old.server()).query(
         "SELECT v FROM meta WHERE k='schema_version'",
       ),
-      [{ v: '91' }],
+      [{ v: String(serverSchema.version) }],
     );
     assertEquals(
       (await (await old.server()).query('PRAGMA table_info(facade_tls_state)'))

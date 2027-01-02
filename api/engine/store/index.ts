@@ -264,8 +264,11 @@ export class Store implements StartupStore {
   }
 
   /** The engine owns deletion intent/projection; storage owns file retirement. */
-  retireRoom(id: string): Promise<void> {
-    return this.run(() => this.pool.retire('rooms', id));
+  retireRoom(
+    id: string,
+    generation: string | null = null,
+  ): Promise<string | null> {
+    return this.run(() => this.pool.retire('rooms', id, generation));
   }
 
   roomRetired(id: string): Promise<boolean> {

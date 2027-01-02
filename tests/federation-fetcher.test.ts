@@ -6,8 +6,8 @@
 // resolver verifies a fake peer's signed PDU and refuses a wrong key /
 // unknown key id / expired document. No external network, no counterpart
 // servers.
-import { assert, assertEquals } from '@std/assert';
-import { setConfigForTests } from '#engine/config.ts';
+import { assert, assertEquals, assertRejects } from '@std/assert';
+import { config, setConfigForTests } from '#engine/config.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import type { RemoteDeps } from '#engine/room/deps.ts';
 import { backfill } from '#engine/room/history.ts';
@@ -76,6 +76,7 @@ type Scripted = {
   stateIds: Map<string, { pdu_ids: string[]; auth_chain_ids: string[] }>;
   states: Map<string, { pdus: Pdu[]; auth_chain: Pdu[] }>;
   events: Map<string, Pdu | null>;
+  eventResponses: Map<string, () => Response>;
   authChains: Map<string, Pdu[]>;
   missingBodies: Record<string, unknown>[];
   backfillQueries: { from: string[]; limit: number }[];
@@ -88,6 +89,7 @@ function newScripted(): Scripted {
     stateIds: new Map(),
     states: new Map(),
     events: new Map(),
+    eventResponses: new Map(),
     authChains: new Map(),
     missingBodies: [],
     backfillQueries: [],
@@ -133,6 +135,8 @@ function handlersOf(s: Scripted) {
       const id = decodeURIComponent(
         path.slice('/_matrix/federation/v1/event/'.length),
       );
+      const response = s.eventResponses.get(id);
+      if (response) return response();
       const scripted = s.events.get(id);
       const pdu = scripted !== undefined
         ? scripted
@@ -289,6 +293,88 @@ async function msg(
   });
 }
 
+Deno.test('fetcher: typed single-event TLS reads preserve provenance with one request', async () => {
+  await withCa(async () => {
+    await withStore(async (store) => {
+      const b = await boot(store, { roomId: '!typed-event:test' });
+      try {
+        const pdu = await msg(b, 'one read', [b.joinId], 50);
+        const id = pdu.event_id!;
+        b.scripted.events.set(id, pdu);
+        const cases = [
+          { kind: 'found', response: undefined },
+          {
+            kind: 'absent',
+            response: () =>
+              Response.json({ errcode: 'M_NOT_FOUND' }, { status: 404 }),
+          },
+          {
+            kind: 'unavailable',
+            response: () => new Response('proxy', { status: 404 }),
+          },
+          {
+            kind: 'unavailable',
+            response: () =>
+              Response.json({ errcode: 'M_UNKNOWN' }, { status: 503 }),
+          },
+          {
+            kind: 'unavailable',
+            response: () =>
+              Response.json({ errcode: 'M_LIMIT_EXCEEDED' }, { status: 429 }),
+          },
+          { kind: 'invalid', response: () => Response.json({ pdus: [] }) },
+        ];
+        for (const { kind, response } of cases) {
+          if (response) b.scripted.eventResponses.set(id, response);
+          else b.scripted.eventResponses.delete(id);
+          let before = b.fake.requests.length;
+          assertEquals(
+            (await b.deps.fetcher.eventResult(id, b.remote.name, b.g.roomId))
+              .kind,
+            kind,
+          );
+          assertEquals(b.fake.requests.length - before, 1);
+          before = b.fake.requests.length;
+          const nullable = await b.deps.fetcher.event(
+            id,
+            b.remote.name,
+            b.g.roomId,
+          );
+          assertEquals(nullable !== null, kind === 'found');
+          assertEquals(b.fake.requests.length - before, 1);
+          assert(b.fake.requests.at(-1)!.verified);
+        }
+        const reason = new Error('event read canceled');
+        const before = b.fake.requests.length;
+        for (const read of [b.deps.fetcher.eventResult, b.deps.fetcher.event]) {
+          await assertRejects(
+            () =>
+              read(id, b.remote.name, b.g.roomId, AbortSignal.abort(reason)),
+            Error,
+            reason.message,
+          );
+        }
+        assertEquals(b.fake.requests.length, before);
+        const fault = new Error('local signing failed');
+        const fetcher = productionFetcher(b.server, {
+          ...b.g.signer,
+          sign() {
+            return Promise.reject(fault);
+          },
+        }, store);
+        await assertRejects(
+          () => fetcher.eventResult(id, b.remote.name, b.g.roomId),
+          Error,
+          fault.message,
+        );
+        assertEquals(b.fake.requests.length, before);
+      } finally {
+        await b.fake.close();
+      }
+    });
+  });
+});
+
 Deno.test('fetcher: bulk state uses signed room-scoped TLS and unwraps state/auth PDUs', async () => {
   await withCa(async () => {
     await withStore(async (store) => {
@@ -320,6 +406,23 @@ Deno.test('fetcher: bulk state uses signed room-scoped TLS and unwraps state/aut
       } finally {
         await b.fake.close();
       }
+    });
+  });
+});
+
+Deno.test('fetcher: typed event transport failure is unavailable, never absence', async () => {
+  await withCa(async () => {
+    await withStore(async (store) => {
+      const b = await boot(store, { roomId: '!event-transport:test' });
+      await b.fake.close();
+      assertEquals(
+        await b.deps.fetcher.eventResult('$missing', b.remote.name, b.g.roomId),
+        { kind: 'unavailable' },
+      );
+      assertEquals(
+        await b.deps.fetcher.event('$missing', b.remote.name, b.g.roomId),
+        null,
+      );
     });
   });
 });
@@ -504,6 +607,281 @@ Deno.test('fetcher: /state_ids + /event packs the gap tip over TLS (imported bou
     });
   });
 });
+
+for (
+  const temporary of [
+    '503',
+    'proxy-404',
+    'matrix-404',
+    'bulk-key-unavailable',
+    'individual-key-unavailable',
+  ]
+) {
+  Deno.test(`fetcher: ${temporary} boundary auth preserves provenance over signed TLS`, async () => {
+    await withCa(async () => {
+      await withStore(async (store) => {
+        const b = await boot(store, { roomId: `!auth-${temporary}:test` });
+        try {
+          const topic = await remoteEvent(b.g.roomId, b.remote, '11', {
+            type: 'm.room.member',
+            sender: b.rudy,
+            state_key: b.rudy,
+            content: { membership: 'join', displayname: 'boundary' },
+            prev_events: [b.joinId],
+            auth_events: await authAt(b.g.room, {
+              type: 'm.room.member',
+              sender: b.rudy,
+              state_key: b.rudy,
+              content: { membership: 'join', displayname: 'boundary' },
+            }, b.joinId),
+            depth: 49,
+            origin_server_ts: 149,
+          });
+          const tip = await msg(b, 'gap tip', ['$missing-parent'], 50);
+          const child = await msg(b, 'child', [tip.event_id!], 51);
+          const state = await b.g.room.tx(async (tx) => {
+            const stay = await tx.segments.openStay();
+            return [
+              ...(await tx.state.groupMap((await tx.state.current(stay!.id))!))
+                .values(),
+            ];
+          });
+          b.scripted.missingAnswers = [tip];
+          b.scripted.stateIds.set(tip.event_id!, {
+            pdu_ids: [...state, topic.event_id!],
+            auth_chain_ids: [topic.event_id!],
+          });
+          b.scripted.events.set(topic.event_id!, topic);
+          const keys = b.deps.keys;
+          if (temporary.endsWith('key-unavailable')) {
+            b.deps.keys = {
+              ...keys,
+              eventSignatureStatus: (args) =>
+                args.pdu.content.displayname === 'boundary'
+                  ? Promise.resolve('key-unavailable')
+                  : keys.eventSignatureStatus!(args),
+            };
+            if (temporary === 'bulk-key-unavailable') {
+              b.scripted.states.set(tip.event_id!, {
+                pdus: [wireOf(topic)],
+                auth_chain: [wireOf(topic)],
+              });
+            }
+          } else {
+            b.scripted.eventResponses.set(
+              topic.event_id!,
+              () =>
+                temporary === 'matrix-404'
+                  ? Response.json({ errcode: 'M_NOT_FOUND' }, { status: 404 })
+                  : new Response('temporary proxy response', {
+                    status: temporary === '503' ? 503 : 404,
+                  }),
+            );
+          }
+          await ingestRemote(b.g.room, [child], b.remote.name, b.deps);
+          await b.g.room.tx(async (tx) => {
+            const status = await tx.events.getStatus(tip.event_id!);
+            if (temporary === 'matrix-404') {
+              assertEquals(status?.standing, 'rejected');
+              assertEquals(status?.grounding, 'evidence');
+            } else {
+              // The verified pulled input can be retained as ordinary pending
+              // work, but no unfinished boundary may make it decided evidence.
+              assertEquals(status?.grounding, 'pending');
+            }
+            assertEquals(await tx.state.eventStateBefore(tip.event_id!), null);
+            assertEquals(await tx.segments.positionOf(child.event_id!), null);
+          });
+          if (temporary === 'matrix-404') return;
+          b.deps.keys = keys;
+          b.scripted.eventResponses.delete(topic.event_id!);
+          await ingestRemote(b.g.room, [child], b.remote.name, b.deps);
+          await b.g.room.tx(async (tx) => {
+            assertEquals(
+              (await tx.events.getStatus(tip.event_id!))?.grounding,
+              'grounded',
+            );
+            assertEquals(
+              (await tx.state.eventStateBefore(tip.event_id!))?.provenance,
+              'imported',
+            );
+            assertEquals(
+              (await tx.events.getStatus(child.event_id!))?.standing,
+              'accepted',
+            );
+            assert(await tx.segments.positionOf(child.event_id!));
+          });
+          assert(
+            b.fake.requests.filter((r) =>
+              r.path.includes(encodeURIComponent(topic.event_id!))
+            ).every((r) => r.verified),
+          );
+        } finally {
+          await b.fake.close();
+        }
+      });
+    });
+  });
+}
+
+function temporaryEventResponse(kind: string): Response {
+  if (kind === 'proxy-success') {
+    return new Response('<html>upstream unavailable</html>', {
+      headers: { 'content-type': 'text/html' },
+    });
+  }
+  return new Response(
+    kind === 'oversized-503'
+      ? 'x'.repeat(config().federation.maxbytes + 1)
+      : 'upstream unavailable',
+    { status: 503 },
+  );
+}
+
+for (const kind of ['short-503', 'oversized-503', 'proxy-success']) {
+  Deno.test(`fetcher: ${kind} is unavailable before a completed event envelope`, async () => {
+    await withCa(async () => {
+      await withStore(async (store) => {
+        const b = await boot(store, { roomId: `!response-${kind}:test` });
+        try {
+          b.scripted.eventResponses.set(
+            '$event',
+            () => temporaryEventResponse(kind),
+          );
+          const before = b.fake.requests.length;
+          assertEquals(
+            await b.deps.fetcher.eventResult(
+              '$event',
+              b.remote.name,
+              b.g.roomId,
+            ),
+            { kind: 'unavailable' },
+          );
+          assertEquals(b.fake.requests.length - before, 1);
+          assertEquals(
+            await b.deps.fetcher.event('$event', b.remote.name, b.g.roomId),
+            null,
+          );
+          assertEquals(b.fake.requests.length - before, 2);
+        } finally {
+          await b.fake.close();
+        }
+      });
+    });
+  });
+
+  Deno.test(`fetcher: ${kind} retries a separately fetched gap tip behind a pulled parent`, async () => {
+    await withCa(async () => {
+      await withStore(async (store) => {
+        const b = await boot(store, { roomId: `!deep-response-${kind}:test` });
+        try {
+          const membership = await remoteEvent(b.g.roomId, b.remote, '11', {
+            type: 'm.room.member',
+            sender: b.rudy,
+            state_key: b.rudy,
+            content: { membership: 'join', displayname: 'boundary update' },
+            prev_events: [b.joinId],
+            auth_events: await authAt(b.g.room, {
+              type: 'm.room.member',
+              sender: b.rudy,
+              state_key: b.rudy,
+              content: { membership: 'join', displayname: 'boundary update' },
+            }, b.joinId),
+            depth: 49,
+            origin_server_ts: 149,
+          });
+          const tip = await msg(b, 'separately fetched tip', [
+            '$missing-parent',
+          ], 50);
+          const pulled = await msg(b, 'pulled middle', [tip.event_id!], 51);
+          const pushed = await msg(
+            b,
+            'pushed descendant',
+            [pulled.event_id!],
+            52,
+          );
+          const state = await b.g.room.tx(async (tx) => {
+            const stay = await tx.segments.openStay();
+            return [
+              ...(await tx.state.groupMap((await tx.state.current(stay!.id))!))
+                .values(),
+            ];
+          });
+          b.scripted.missingAnswers = [pulled];
+          b.scripted.events.set(tip.event_id!, tip);
+          b.scripted.events.set(membership.event_id!, membership);
+          b.scripted.stateIds.set(tip.event_id!, {
+            pdu_ids: [
+              ...state.filter((id) => id !== b.joinId),
+              membership.event_id!,
+            ],
+            auth_chain_ids: [b.g.createId, b.joinId, membership.event_id!],
+          });
+          b.scripted.eventResponses.set(
+            membership.event_id!,
+            () => temporaryEventResponse(kind),
+          );
+          await ingestRemote(b.g.room, [pushed], b.remote.name, b.deps);
+          await b.g.room.tx(async (tx) => {
+            assertEquals(
+              (await tx.events.getStatus(tip.event_id!))?.grounding,
+              'pending',
+            );
+            for (const event of [tip, pulled, pushed]) {
+              assertEquals(
+                await tx.state.eventStateBefore(event.event_id!),
+                null,
+              );
+              assertEquals(await tx.segments.positionOf(event.event_id!), null);
+            }
+          });
+          b.scripted.eventResponses.delete(membership.event_id!);
+          await ingestRemote(b.g.room, [pushed], b.remote.name, b.deps);
+          const recovered = await b.g.room.tx(async (tx) => {
+            const result: Record<string, unknown> = {};
+            for (
+              const [name, event] of [['tip', tip], ['pulled', pulled], [
+                'pushed',
+                pushed,
+              ]] as const
+            ) {
+              const status = await tx.events.getStatus(event.event_id!);
+              result[name] = {
+                grounding: status?.grounding,
+                standing: status?.standing,
+                positioned:
+                  await tx.segments.positionOf(event.event_id!) !== null,
+              };
+            }
+            result.imported = (await tx.state.eventStateBefore(tip.event_id!))
+              ?.provenance;
+            return result;
+          });
+          assertEquals(recovered, {
+            tip: {
+              grounding: 'grounded',
+              standing: 'accepted',
+              positioned: true,
+            },
+            pulled: {
+              grounding: 'grounded',
+              standing: 'accepted',
+              positioned: true,
+            },
+            pushed: {
+              grounding: 'grounded',
+              standing: 'accepted',
+              positioned: true,
+            },
+            imported: 'imported',
+          });
+        } finally {
+          await b.fake.close();
+        }
+      });
+    });
+  });
+}
 
 Deno.test('fetcher: make_join/send_join over TLS, then backfill into the joined room', async () => {
   await withCa(async () => {

@@ -28,6 +28,7 @@
     "debug-proxy": "deno run --allow-env --allow-net --allow-write jsr:@thrudhame/http-debug-proxy"
   },
   "imports": {
+    "esbuild": "npm:esbuild@0.28.2",
     "@age/age-encryption": "jsr:@age/age-encryption@0.4.0",
     "@matrix-org/olm": "npm:@matrix-org/olm@3.2.15",
     "ssh2": "npm:ssh2@1.17.0",

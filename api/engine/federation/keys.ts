@@ -33,7 +33,7 @@ import {
 import { listWitnesses } from './peers.ts';
 import { federationRequest } from './client.ts';
 import { upstreamCategory, UpstreamError } from '#engine/net/upstream-error.ts';
-import { keyDocument, oldKeysOf } from './key-document.ts';
+import { oldKeysOf, validatedKeyDocument } from './key-document.ts';
 import { federationPolicy } from './policy.ts';
 import { keyFetchers } from './key-fetchers.ts';
 import {
@@ -49,6 +49,7 @@ import {
 } from './key-decisions.ts';
 
 export type KeyDoc = KeyDocShape;
+export { validatedKeyDocument } from './key-document.ts';
 
 // The existing admin key-change policy is a refusal, not an acquisition fault.
 export class KeyChangeRefused extends MatrixError {
@@ -291,36 +292,6 @@ async function forgetKeys(conn: Conn, name: string): Promise<void> {
     "UPDATE server_key_changes SET status='forgotten' WHERE server_name=? AND status IN ('noted','blocking')",
     [name],
   );
-}
-
-// Shared by origin acquisition and home-approved replica decisions. The original
-// signed document is always checked outside any storage transaction.
-export async function validatedKeyDocument(
-  name: string,
-  raw: unknown,
-): Promise<KeyDoc> {
-  const doc = keyDocument(raw);
-  if (doc.server_name !== name) {
-    throw new UpstreamError('validation', {
-      phase: 'key-doc',
-      reason: 'server identity mismatch',
-    });
-  }
-  for (const [id, entry] of Object.entries(doc.verify_keys)) {
-    if (!id.startsWith('ed25519:')) continue;
-    if (
-      await verifyJson(
-        doc,
-        name,
-        id,
-        await importPublicKeyFromRaw(b64decode(entry.key)),
-      )
-    ) return doc;
-  }
-  throw new UpstreamError('validation', {
-    phase: 'key-doc',
-    reason: 'invalid self signature',
-  });
 }
 
 export function keyStore(

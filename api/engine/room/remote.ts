@@ -21,13 +21,21 @@ import { eventIdFor } from '#engine/eventid.ts';
 import type { Pdu } from '#engine/pdu.ts';
 import type { StateMap } from '#engine/rulebook/index.ts';
 import {
-  authorizedBoundary,
-  checkDeclaredAuth,
+  authInputState,
+  classifyBoundary,
+  collectUnresolvedEvidenceIntermediaries,
+  declaredAuthIds,
+  isGroundedParent,
   loadRulebookStore,
   roomCreateId,
   roomVersionOf,
   ungroundedPrevs,
 } from '#engine/room/build.ts';
+import {
+  decideHeldEvidencePlacementInTx,
+  resolveEvidenceInTx,
+  writeEvidenceInTx,
+} from '#engine/room/evidence.ts';
 import { fetchOrNull, type RemoteDeps } from '#engine/room/deps.ts';
 import {
   admitLocalJoin,
@@ -39,15 +47,19 @@ import {
   afterRoomCommit,
   type CommitWait,
   ingestInTx,
+  type UnresolvedCause,
 } from '#engine/room/ingest.ts';
 import type { Room, RoomTx } from '#engine/room/index.ts';
 import { withRoomLock } from '#engine/room/lock.ts';
 import { aclAllows, assertAcl } from '#engine/room/acl.ts';
-import { orderEvents } from '#engine/room/order.ts';
+import { orderEvents, orderEventsDetailed } from '#engine/room/order.ts';
 import { stageRecoveryEvidence } from '#engine/room/recovery.ts';
-import { fetchBoundaryEvents } from '#engine/room/boundary-fetch.ts';
+import {
+  assembleImportedBoundary,
+  fetchBoundaryEvents,
+} from '#engine/room/boundary-fetch.ts';
 import { getRulebook } from '#engine/rulebook/index.ts';
-import { identify, verify } from '#engine/room/verify.ts';
+import { identify, oversizedOf, verify } from '#engine/room/verify.ts';
 import { recoverableUpstream } from '#engine/net/upstream-error.ts';
 import {
   RecoveryAncestry,
@@ -72,14 +84,23 @@ export type RemoteOutcome = {
   reason: 'auth' | 'state' | null;
   rule: string | null;
   error: string | null;
+  unresolved?: UnresolvedCause;
 };
 
 function outcomeOf(
   eventId: string | null,
   outcome: RemoteOutcomeKind,
   error: string | null = null,
+  unresolved?: UnresolvedCause,
 ): RemoteOutcome {
-  return { eventId, outcome, reason: null, rule: null, error };
+  return {
+    eventId,
+    outcome,
+    reason: null,
+    rule: null,
+    error,
+    ...(unresolved === undefined ? {} : { unresolved }),
+  };
 }
 
 type VerifiedItem = {
@@ -114,20 +135,6 @@ type FetchAcc = {
   terminal: Set<string>;
 };
 
-// Held bytes with no genuine after-state (pending or evidence) are not
-// grounding (G2); only grounded events have DAG state refs.
-async function groundingOf(
-  room: Room,
-  id: string,
-): Promise<'grounded' | 'held' | 'unknown'> {
-  return await room.tx(async (tx) => {
-    const row = await tx.events.get(id);
-    if (row === null) return 'unknown';
-    const after = await tx.state.eventStateAfter(id);
-    return after === null ? 'held' : 'grounded';
-  });
-}
-
 // Supply is a batch-wide fact, separate from whether supplied bytes can ground.
 // Use the same complete-parent admission at every pushed traversal entry and
 // when rendering final receipts after all missing-events replies have arrived.
@@ -159,6 +166,7 @@ async function invalidRecoveryAncestry(
   ids: readonly string[],
   acc: FetchAcc,
   signal?: AbortSignal,
+  vetoed?: ReadonlySet<string>,
 ): Promise<boolean> {
   const pending = [...ids];
   const seen = new Set<string>();
@@ -169,7 +177,11 @@ async function invalidRecoveryAncestry(
     seen.add(id);
     if ((await tx.state.eventStateAfter(id)) !== null) continue;
     signal?.throwIfAborted();
-    if (acc.corrupted.has(id) || acc.terminal.has(id)) return true;
+    if (
+      acc.corrupted.has(id) || acc.terminal.has(id) || vetoed?.has(id) === true
+    ) {
+      return true;
+    }
     const pdu = acc.live.get(id)?.pdu ?? acc.evidence.get(id);
     pending.push(...(pdu?.prev_events ?? await tx.events.prevsOf(id)));
   }
@@ -293,6 +305,7 @@ function recoveryOwner(
   // authorizes every boundary and event before publishing any state.
   type Recovery = 'ready' | 'unavailable' | 'invalid';
   const attempted = new Set<string>();
+  const authFetched = new Set<string>();
   const recovered = new Map<string, Recovery>();
   const visiting = new Set<string>();
   const ancestry = new RecoveryAncestry(room, () => {
@@ -456,22 +469,57 @@ function recoveryOwner(
     await chase(item.eventId, item.source);
 
     // 4. missing DECLARED AUTH events of everything we are about to ingest
-    //    (this PDU plus what the answer landed) — one /event_auth per
-    //    event, inside the budget
+    //    (this PDU plus what the answer landed), consulting the shared
+    //    readiness owner and walking held unresolved intermediaries so
+    //    missing ancestors behind held outliers are fetched too — one
+    //    /event_auth per event, inside the budget.
     if (budgetLeft() > 0) {
+      const rulebook = getRulebook(version);
       const want = [item, ...(acc.live.values().filter((v) => v.index === -1))];
       for (const target of want) {
         deps.signal?.throwIfAborted();
-        const declared = target.pdu.auth_events ?? [];
-        if (declared.length === 0) continue;
-        const missingAuth: string[] = [];
-        for (const id of declared) {
-          deps.signal?.throwIfAborted();
-          if (acc.evidence.has(id) || acc.live.has(id)) continue;
-          if ((await groundingOf(room, id)) === 'unknown') missingAuth.push(id);
-        }
-        if (missingAuth.length === 0) continue;
+        if (authFetched.has(target.eventId)) continue;
+        const initial = declaredAuthIds(target.pdu, rulebook);
+        if (initial.length === 0) continue;
+        const needsAuthFetch = await room.tx(async (tx) => {
+          const queue = [...initial];
+          const seen = new Set(queue);
+          for (let i = 0; i < queue.length; i++) {
+            deps.signal?.throwIfAborted();
+            if (seen.size > 100_000) {
+              throw new Error(
+                'E_AUTH_CLOSURE: auth closure exceeds 100000 events',
+              );
+            }
+            const id = queue[i];
+            const inBatch = acc.live.get(id)?.pdu ?? acc.evidence.get(id);
+            if (inBatch !== undefined) {
+              for (const auth of declaredAuthIds(inBatch, rulebook)) {
+                if (!seen.has(auth)) {
+                  seen.add(auth);
+                  queue.push(auth);
+                }
+              }
+              continue;
+            }
+            const state = await authInputState(tx, id);
+            if (state.ready) continue;
+            if (state.reason === 'missing') return true;
+            const row = await tx.events.get(id);
+            if (row === null) return true;
+            const heldPdu = JSON.parse(row.pdu) as Pdu;
+            for (const auth of declaredAuthIds(heldPdu, rulebook)) {
+              if (!seen.has(auth)) {
+                seen.add(auth);
+                queue.push(auth);
+              }
+            }
+          }
+          return false;
+        });
+        if (!needsAuthFetch) continue;
         if (budgetLeft() <= 0) return;
+        authFetched.add(target.eventId);
         const chain = await fetchOrNull(() =>
           deps.fetcher.eventAuth(
             room.id,
@@ -501,7 +549,14 @@ function recoveryOwner(
           }
         }
         if (budgetLeft() <= 0) return;
-        for (const [id, pdu] of verified) acc.evidence.set(id, pdu);
+        const orderedVerified = orderEvents(
+          [...verified].map(([eventId, pdu]) => ({ eventId, pdu })),
+          [],
+          (entry) => declaredAuthIds(entry.pdu, rulebook),
+        );
+        for (const { eventId, pdu } of orderedVerified) {
+          acc.evidence.set(eventId, pdu);
+        }
       }
     }
   };
@@ -537,7 +592,7 @@ async function fetchGapTip(
   // A state/auth boundary must not lose dependencies to the unrelated
   // get_missing_events batch size. The whole-batch time budget still
   // bounds fetching; an unfinished pack supplies no imported state.
-  const pack = await fetchBoundaryEvents(unknown, wanted.length, {
+  const fetched = await fetchBoundaryEvents(unknown, wanted.length, {
     roomId: room.id,
     at: tip,
     via: origin,
@@ -553,8 +608,11 @@ async function fetchGapTip(
     read: (op) => fetchOrNull(op, deps.signal),
   });
   deps.signal?.throwIfAborted();
-  if (pack === null) return;
-  const corruptedAuth = unknown.some((id) => authSet.has(id) && !pack.has(id));
+  if (fetched === null) return;
+  const pack = fetched.events;
+  const corruptedAuth = unknown.some((id) =>
+    authSet.has(id) && (fetched.absent.has(id) || fetched.invalid.has(id))
+  );
   // A verified pulled tip already supplied by missing-events (or the pulled
   // input) needs no second network copy. Keep its provenance and input index.
   let tipPdu: Pdu | null = null;
@@ -596,19 +654,20 @@ async function fetchGapTip(
     acc.corrupted.set(tip, tipPdu);
     return;
   }
-  // the imported boundary: the remote's state at the event, from the
-  // state ids we can read (held events and the just-fetched pack)
-  const boundary: StateMap = new Map();
-  for (const id of ids.pduIds) {
-    deps.signal?.throwIfAborted();
-    const pdu = pack.get(id) ??
-      await room.tx(async (tx) => {
+  // Individually verified tip bytes remain supplied even when the state/auth
+  // pack is unfinished or empty. They cannot seed state or prove corruption.
+  if (fetched.unresolved.size > 0) return;
+  const boundary = await assembleImportedBoundary(
+    ids.pduIds,
+    pack,
+    (id) =>
+      room.tx(async (tx) => {
         const row = await tx.events.get(id);
         return row === null ? null : (JSON.parse(row.pdu) as Pdu);
-      });
-    if (pdu === null || pdu.state_key === undefined) return;
-    boundary.set(String(pdu.type) + '\0' + String(pdu.state_key), id);
-  }
+      }),
+    deps.signal,
+  );
+  if (boundary === null) return;
   for (const [id, pdu] of pack) {
     if (!acc.live.has(id)) acc.evidence.set(id, pdu);
   }
@@ -758,17 +817,28 @@ export async function ingestRemote(
     }
   }
 
-  // Idempotent redelivery (I2): a known GROUNDED event returns its
-  // receipt without re-verification; a pending one falls through (ruling
-  // B)
-  const knownStatuses = await room.tx(async (tx) =>
-    await tx.events.statuses(identified.map((item) => item.eventId))
-  );
+  // Idempotent redelivery (I2): only a genuinely GROUNDED event returns its
+  // receipt without re-verification; held pending and evidence inputs reverify
+  // and recover using retained first-writer bytes.
+  const knownState = await room.tx(async (tx) => {
+    const map = new Map<string, { grounded: boolean; pdu: Pdu }>();
+    const ids = [...new Set(identified.map((item) => item.eventId))];
+    const rows = await tx.events.list(ids);
+    for (const id of ids) {
+      const row = rows.get(id);
+      if (row === undefined) continue;
+      map.set(id, {
+        grounded: await isGroundedParent(tx, id),
+        pdu: JSON.parse(row.pdu) as Pdu,
+      });
+    }
+    return map;
+  });
   const items: VerifiedItem[] = [];
   for (const item of identified) {
     deps.signal?.throwIfAborted();
-    const status = knownStatuses.get(item.eventId);
-    if (status !== undefined && status.grounding !== 'pending') {
+    const held = knownState.get(item.eventId);
+    if (held?.grounded === true) {
       outcomes[item.index] = outcomeOf(item.eventId, 'known');
       continue;
     }
@@ -777,12 +847,15 @@ export async function ingestRemote(
         roomId: room.id,
         signal: deps.signal,
       });
+      const effectivePdu = held?.pdu ?? v.pdu;
       items.push({
         index: item.index,
         source,
-        pdu: v.pdu,
+        pdu: effectivePdu,
         eventId: v.eventId,
-        oversized: v.oversized,
+        oversized: held === undefined
+          ? v.oversized
+          : oversizedOf(effectivePdu, version),
       });
     } catch (e) {
       if (!recoverableUpstream(e)) throw e;
@@ -879,7 +952,9 @@ export async function ingestRemote(
           deps.signal?.throwIfAborted();
           if (operationId !== undefined) {
             const prior = await tx.remoteBatches.get(operationId, inputHash);
-            if (prior) return { grounded: [], outcomes: prior };
+            if (prior) {
+              return { grounded: [], resolvedEvidence: [], outcomes: prior };
+            }
           }
           // Retained before ingest, so a join that stays pending completes
           // this context when any later path grounds it.
@@ -891,6 +966,7 @@ export async function ingestRemote(
             );
           }
           const grounded: string[] = [];
+          const resolvedEvidence: string[] = [];
           const results = new Map<number, RemoteOutcome>();
           // Revalidation (G8): the fetch phase ran unlocked — the stay, the
           // version and the extremities are re-read inside the lock
@@ -903,51 +979,94 @@ export async function ingestRemote(
           const rulebook = getRulebook(lockedVersion);
 
           // The ingest set: pushed PDUs and fetched live events, deduplicated
-          // (a pushed PDU wins over its fetched copy), in depth/topology
-          // order — deterministic, so tests pin results
+          // (a pushed PDU wins over its fetched copy), in combined dependency
+          // order — deterministic, so tests pin results.
           const merged = new Map<string, VerifiedItem>();
           for (const [id, item] of acc.live) merged.set(id, item);
           for (const item of items) merged.set(item.eventId, item);
 
           // Evidence: verified fetched events, stored with grounding evidence
-          // after their own auth check against their auth events (held +
-          // pack); corrupted gap tips are standing rejected records. Neither
-          // is ever state-at-event (G2), positioned or published.
+          // via the shared evidence owner; corrupted gap tips are standing
+          // rejected records. Neither is ever state-at-event (G2), positioned
+          // or published.
           const pack = new Map<string, Pdu>([
             ...acc.evidence,
             ...acc.corrupted,
           ]);
-          const candidates = new Map<string, VerifiedItem>();
-          for (const [eventId, pdu] of pack) {
-            candidates.set(eventId, {
-              eventId,
-              pdu,
-              index: -1,
-              source: 'pulled',
-              oversized: false,
-            });
+          type CombinedNode =
+            | { role: 'live'; eventId: string; pdu: Pdu; item: VerifiedItem }
+            | { role: 'evidence'; eventId: string; pdu: Pdu }
+            | { role: 'held-evidence'; eventId: string; pdu: Pdu };
+          const combined = new Map<string, CombinedNode>();
+          const depSeeds = new Set<string>();
+          for (const [eventId, rawPdu] of pack) {
+            if (merged.has(eventId)) continue;
+            const held = await tx.events.get(eventId);
+            const pdu = held === null ? rawPdu : JSON.parse(held.pdu) as Pdu;
+            combined.set(eventId, { role: 'evidence', eventId, pdu });
+            for (const auth of declaredAuthIds(pdu, rulebook)) {
+              depSeeds.add(auth);
+            }
           }
-          for (const [id, item] of merged) candidates.set(id, item);
-          const ordered = orderEvents([...candidates.values()], [
-            'prev_events',
-            'auth_events',
-          ], (item) => [...(acc.boundaries.get(item.eventId)?.values() ?? [])]);
-          const localRejected = new Set<string>(candidates.keys());
+          for (const [eventId, item] of merged) {
+            const held = await tx.events.get(eventId);
+            const pdu = held === null ? item.pdu : JSON.parse(held.pdu) as Pdu;
+            combined.set(eventId, { role: 'live', eventId, pdu, item });
+            for (const prev of pdu.prev_events ?? []) depSeeds.add(prev);
+            for (const auth of declaredAuthIds(pdu, rulebook)) {
+              depSeeds.add(auth);
+            }
+            for (const id of acc.boundaries.get(eventId)?.values() ?? []) {
+              depSeeds.add(id);
+            }
+          }
+          const heldIntermediaries =
+            await collectUnresolvedEvidenceIntermediaries(
+              tx,
+              depSeeds,
+              rulebook,
+              new Set(combined.keys()),
+            );
+          for (const [eventId, pdu] of heldIntermediaries) {
+            combined.set(eventId, { role: 'held-evidence', eventId, pdu });
+          }
+
+          const { ordered, cyclic } = orderEventsDetailed(
+            [...combined.values()],
+            [],
+            (node) =>
+              node.role === 'live'
+                ? [
+                  ...(node.pdu.prev_events ?? []),
+                  ...declaredAuthIds(node.pdu, rulebook),
+                  ...(acc.boundaries.get(node.eventId)?.values() ?? []),
+                ]
+                : declaredAuthIds(node.pdu, rulebook),
+          );
+          const seeds = new Set<string>();
+          for (const node of ordered) {
+            seeds.add(node.eventId);
+            for (const auth of declaredAuthIds(node.pdu, rulebook)) {
+              seeds.add(auth);
+            }
+          }
+          for (const map of acc.boundaries.values()) {
+            for (const id of map.values()) seeds.add(id);
+          }
+          const localRejected = new Set<string>(combined.keys());
+          const localAccepted = new Set<string>();
+          const vetoedAncestry = new Set<string>();
           const store = await loadRulebookStore(
             tx,
-            [
-              ...pack.keys(),
-              ...[...pack.values()].flatMap((pdu) => pdu.auth_events ?? []),
-              ...[...acc.boundaries.values()].flatMap((
-                map,
-              ) => [...map.values()]),
-            ],
-            [...candidates.values()].map((item) => item.pdu),
+            [...seeds],
+            ordered.map((node) => node.pdu),
             localRejected,
+            localAccepted,
           );
-          for (const item of ordered) {
+
+          for (const node of ordered) {
             deps.signal?.throwIfAborted();
-            const { eventId: id, pdu } = item;
+            const { eventId: id, pdu } = node;
             // A preceding accepted ACL event in this batch changes admission now,
             // not on the next transaction. Refuse only this room's remaining PDUs.
             if (!await aclAllows(tx, origin)) {
@@ -959,62 +1078,234 @@ export async function ingestRemote(
               }
               continue;
             }
-            localRejected.delete(id);
+            if (node.role === 'held-evidence') {
+              if (cyclic.has(id)) {
+                localRejected.add(id);
+                localAccepted.delete(id);
+                continue;
+              }
+              const res = await resolveEvidenceInTx(
+                tx,
+                id,
+                rulebook,
+                createId,
+                { store },
+              );
+              if (res.kind === 'resolved') {
+                resolvedEvidence.push(id);
+                if (res.standing === 'accepted') {
+                  localRejected.delete(id);
+                  localAccepted.add(id);
+                } else {
+                  localRejected.add(id);
+                  localAccepted.delete(id);
+                }
+              } else {
+                const state = await authInputState(tx, id);
+                if (state.ready && state.standing !== 'rejected') {
+                  localRejected.delete(id);
+                  localAccepted.add(id);
+                } else {
+                  localRejected.add(id);
+                  localAccepted.delete(id);
+                }
+              }
+              continue;
+            }
+            if (node.role === 'evidence') {
+              if (acc.corrupted.has(id)) {
+                await writeEvidenceInTx(tx, {
+                  eventId: id,
+                  pdu,
+                  origin,
+                  rulebook,
+                  createId,
+                  corrupted: true,
+                  store,
+                });
+                localRejected.add(id);
+                localAccepted.delete(id);
+                continue;
+              }
+              if (cyclic.has(id)) {
+                localRejected.add(id);
+                localAccepted.delete(id);
+                if (await tx.events.get(id) === null) {
+                  await writeEvidenceInTx(tx, {
+                    eventId: id,
+                    pdu,
+                    origin,
+                    rulebook,
+                    createId,
+                    store,
+                  });
+                }
+                continue;
+              }
+              if (await tx.events.get(id) !== null) {
+                const res = await resolveEvidenceInTx(
+                  tx,
+                  id,
+                  rulebook,
+                  createId,
+                  { store },
+                );
+                if (res.kind === 'resolved') resolvedEvidence.push(id);
+                const state = await authInputState(tx, id);
+                if (state.ready && state.standing !== 'rejected') {
+                  localRejected.delete(id);
+                  localAccepted.add(id);
+                } else {
+                  localRejected.add(id);
+                  localAccepted.delete(id);
+                }
+                continue;
+              }
+              localRejected.delete(id);
+              const res = await writeEvidenceInTx(tx, {
+                eventId: id,
+                pdu,
+                origin,
+                rulebook,
+                createId,
+                store,
+              });
+              if (!res.unresolved && res.standing === 'accepted') {
+                localRejected.delete(id);
+                localAccepted.add(id);
+              } else {
+                localRejected.add(id);
+                localAccepted.delete(id);
+              }
+              continue;
+            }
+
+            // Live candidate (in merged): use the single locked room placement
+            // decision for any previously held evidence after validating batch
+            // boundary provenance.
+            let existingRow = await tx.events.get(id);
+            let existingStatus = existingRow === null
+              ? null
+              : await tx.events.getStatus(id);
+            const effectivePdu = existingRow === null
+              ? pdu
+              : JSON.parse(existingRow.pdu) as Pdu;
             const candidateBoundary = acc.boundaries.get(id);
             const boundary = candidateBoundary !== undefined &&
-                !await invalidRecoveryAncestry(tx, [id], acc, deps.signal)
+                !await invalidRecoveryAncestry(
+                  tx,
+                  [id],
+                  acc,
+                  deps.signal,
+                  vetoedAncestry,
+                )
               ? candidateBoundary
               : undefined;
+            const missingPrevs = await ungroundedPrevs(
+              tx,
+              effectivePdu.prev_events ?? [],
+            );
             const needsBoundary = boundary !== undefined &&
-              (await ungroundedPrevs(tx, pdu.prev_events ?? [])).length > 0;
-            const invalidBoundary = needsBoundary &&
-              !authorizedBoundary(boundary, store, createId);
-            if (!merged.has(id) || invalidBoundary) {
-              if ((await tx.events.get(id)) !== null) continue; // first-writer
-              const corrupted = acc.corrupted.has(id) || invalidBoundary;
-              const chain = corrupted
-                ? null
-                : checkDeclaredAuth(pdu, rulebook, store, createId);
-              const rejected = corrupted || chain === null || !chain.ok;
-              if (rejected) localRejected.add(id);
-              await tx.events.insert(
-                id,
-                pdu,
-              );
-              await tx.events.setStatus(id, {
-                standing: rejected ? 'rejected' : 'accepted',
-                grounding: 'evidence',
-                origin,
-                received_ts: Date.now(),
-              });
-              await tx.changes.append('event', id, {
-                standing: rejected ? 'rejected' : 'accepted',
-                reason: rejected && !corrupted ? 'auth' : null,
-                rule: corrupted
-                  ? 'unverifiable'
-                  : chain !== null && !chain.ok
-                  ? chain.rule
-                  : null,
-                type: String(pdu.type),
-                state_key: pdu.state_key ?? null,
-                sender: String(pdu.sender),
-                depth: pdu.depth,
-                origin_server_ts: pdu.origin_server_ts,
-                stay: null,
-                offset: null,
-                grounding: 'evidence',
-                origin,
-              });
-              if (!merged.has(id)) continue;
+              missingPrevs.length > 0;
+            const boundaryStatus = needsBoundary
+              ? await classifyBoundary(tx, boundary, store, createId)
+              : null;
+            const invalidBoundary = boundaryStatus === 'unauthorized';
+            if (invalidBoundary) vetoedAncestry.add(id);
+            const usableBoundary = boundaryStatus === 'authorized'
+              ? boundary
+              : undefined;
+
+            if (acc.corrupted.has(id) || invalidBoundary) {
+              // Invalid imported state or corrupt advertised auth writes
+              // non-grounding evidence only on first insertion. An already-held
+              // row skips first insertion but still produces its indexed outcome.
+              if (existingRow === null) {
+                await writeEvidenceInTx(tx, {
+                  eventId: id,
+                  pdu: effectivePdu,
+                  origin,
+                  rulebook,
+                  createId,
+                  corrupted: true,
+                  store,
+                });
+                existingRow = await tx.events.get(id);
+                existingStatus = await tx.events.getStatus(id);
+              }
+              localRejected.add(id);
+              localAccepted.delete(id);
             }
-            // Invalid imported state leaves the event as non-grounding evidence.
-            // The normal receipt path reports its stored rejection; children
-            // remain pending instead of inheriting that invalid state.
+
+            let promoteEvidence = false;
+            if (existingStatus?.grounding === 'evidence') {
+              const decision = await decideHeldEvidencePlacementInTx(
+                tx,
+                id,
+                rulebook,
+                createId,
+                {
+                  store,
+                  cyclic: cyclic.has(id),
+                  eligible: !acc.corrupted.has(id) && !invalidBoundary,
+                  onResolved: (resolvedId, resolvedStanding) => {
+                    resolvedEvidence.push(resolvedId);
+                    if (resolvedStanding === 'accepted') {
+                      localRejected.delete(resolvedId);
+                      localAccepted.add(resolvedId);
+                    } else {
+                      localRejected.add(resolvedId);
+                      localAccepted.delete(resolvedId);
+                    }
+                  },
+                },
+              );
+              if (decision.kind === 'undecided') {
+                // Still unresolved outlier: keep recoverable, never map to
+                // 'known' or decided rejection.
+                localRejected.add(id);
+                localAccepted.delete(id);
+                const unresolved: UnresolvedCause = missingPrevs.length > 0
+                  ? 'both'
+                  : 'auth';
+                const result = outcomeOf(
+                  id,
+                  'pending',
+                  acc.unavailablePrevs.has(id)
+                    ? 'Your server is not divulging the referenced prev_events'
+                    : null,
+                  unresolved,
+                );
+                for (const index of outcomeIndex.get(id) ?? []) {
+                  results.set(index, result);
+                }
+                continue;
+              }
+              if (decision.kind === 'allow_promotion') {
+                promoteEvidence = true;
+              } else {
+                // Decided negative evidence (corrupt gap tip, invalid boundary
+                // or genuinely rejected auth): never promote or map to 'known'.
+                localRejected.add(id);
+                localAccepted.delete(id);
+                for (const index of outcomeIndex.get(id) ?? []) {
+                  results.set(index, {
+                    eventId: id,
+                    outcome: 'rejected',
+                    reason: null,
+                    rule: null,
+                    error: null,
+                  });
+                }
+                continue;
+              }
+            }
+
             if (id === deps.localJoin?.eventId) {
               if (
-                pdu.sender !== deps.localJoin.userId ||
-                pdu.state_key !== pdu.sender ||
-                pdu.content?.membership !== 'join'
+                effectivePdu.sender !== deps.localJoin.userId ||
+                effectivePdu.state_key !== effectivePdu.sender ||
+                effectivePdu.content?.membership !== 'join'
               ) {
                 throw new Error('E_LOCAL_JOIN_IDENTITY');
               }
@@ -1022,41 +1313,56 @@ export async function ingestRemote(
               await assertLocalEncryption(
                 tx,
                 await tx.state.current(stay.id),
-                pdu,
+                effectivePdu,
                 deps.self,
               );
             }
-            const res = await ingestInTx(tx, room.id, item.pdu, {
+            const res = await ingestInTx(tx, room.id, effectivePdu, {
               remote: {
                 origin,
                 self: deps.self,
-                oversized: item.oversized,
+                oversized: oversizedOf(effectivePdu, lockedVersion),
                 ungroundedMs: deps.ungroundedMs,
-                boundary: invalidBoundary ? undefined : boundary,
+                boundary: usableBoundary,
+                promoteEvidence,
               },
             });
-            if (res.standing === 'rejected') localRejected.add(id);
-            if (res.grounding === 'grounded') grounded.push(item.eventId);
-            const result = res.receipt
-              ? outcomeOf(item.eventId, 'known')
+            if (res.grounding === 'grounded' && res.standing !== 'rejected') {
+              localRejected.delete(id);
+              localAccepted.add(id);
+            } else {
+              localRejected.add(id);
+              localAccepted.delete(id);
+            }
+            if (res.grounding === 'grounded') grounded.push(id);
+            // Classify by grounding BEFORE receipt: storePending returns
+            // receipt:true for retained evidence that still lacks prevs/auth.
+            const result: RemoteOutcome = res.grounding === 'grounded'
+              ? res.receipt ? outcomeOf(id, 'known') : {
+                eventId: id,
+                outcome: res.standing,
+                reason: res.reason,
+                rule: res.rule,
+                error: null,
+              }
               : !res.stored
-              ? outcomeOf(item.eventId, 'dropped')
-              : res.grounding === 'pending'
-              ? outcomeOf(item.eventId, 'pending')
+              ? outcomeOf(id, 'dropped', null, res.unresolved)
+              : res.grounding === 'pending' || res.unresolved !== undefined
+              ? outcomeOf(id, 'pending', null, res.unresolved)
               : {
-                eventId: item.eventId,
+                eventId: id,
                 outcome: res.standing,
                 reason: res.reason,
                 rule: res.rule,
                 error: null,
               };
             if (
-              res.grounding === 'pending' && acc.unavailablePrevs.has(id)
+              result.outcome === 'pending' && acc.unavailablePrevs.has(id)
             ) {
               result.error =
                 'Your server is not divulging the referenced prev_events';
             }
-            for (const index of outcomeIndex.get(item.eventId) ?? []) {
+            for (const index of outcomeIndex.get(id) ?? []) {
               results.set(index, result);
             }
           }
@@ -1080,6 +1386,7 @@ export async function ingestRemote(
           deps.signal?.throwIfAborted();
           return {
             grounded,
+            resolvedEvidence,
             outcomes: operationId === undefined
               ? completed
               : await tx.remoteBatches.save(operationId, inputHash, completed),
@@ -1092,6 +1399,7 @@ export async function ingestRemote(
       ...identified.map((item) => item.eventId),
       ...acc.evidence.keys(),
       ...acc.corrupted.keys(),
+      ...committed.resolvedEvidence,
       ...committed.grounded,
     ];
     return committed.outcomes;

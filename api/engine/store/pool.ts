@@ -66,7 +66,7 @@ export class Pool {
   private readonly removing = new Set<string>();
   // Unlink failure does not undo logical retirement. Only successful removal
   // clears this fence; a restart replays the durable room drop before serving.
-  private readonly retiring = new Set<string>();
+  private readonly retiring = new Map<string, string | null>();
   private readonly incarnations = new Map<string, symbol>();
   private readonly retained = new Map<string, number>();
   private readonly fileWork = new Map<string, Promise<unknown>>();
@@ -74,10 +74,11 @@ export class Pool {
   private readonly unlinking = new Set<string>();
   private listings = 0;
 
-  private retireKey(key: string): void {
-    if (this.retiring.has(key)) return;
-    this.retiring.add(key);
+  private retireKey(key: string, witness: string | null = null): string | null {
+    if (this.retiring.has(key)) return this.retiring.get(key)!;
+    this.retiring.set(key, witness === '' ? null : witness);
     this.incarnations.set(key, Symbol());
+    return this.retiring.get(key)!;
   }
 
   /** Resolve keys once; the returned probe neither opens nor retains files. */
@@ -102,11 +103,15 @@ export class Pool {
 
   /** Fence new leases as soon as the engine has committed deletion intent,
    * before fallible server cleanup or physical removal begins. */
-  async retire(kind: FileKind, id: string): Promise<void> {
+  async retire(
+    kind: FileKind,
+    id: string,
+    witness: string | null = null,
+  ): Promise<string | null> {
     const key = kind + ':' + await keyFor(id);
-    await this.locked(() => {
+    return await this.locked(() => {
       if (this.closed) throw new Error('open-file pool is closed');
-      this.retireKey(key);
+      return this.retireKey(key, witness);
     });
   }
 

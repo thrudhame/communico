@@ -303,12 +303,15 @@ function bind(
     materialize: {
       newGroup: (parent: number | null, batch: state.StateChange[]) =>
         materialize.newGroup(conn, parent, batch),
-      setEventState: (
+      setEventState: async (
         event: string,
         before: number | null,
         after: number | null,
         provenance: materialize.Provenance,
-      ) => materialize.setEventState(conn, event, before, after, provenance),
+      ) => {
+        await materialize.setEventState(conn, event, before, after, provenance);
+        if (after !== null) await waits.readyFor(conn, event);
+      },
       publish: (changePos: number, stay: number, group: number) =>
         materialize.publish(conn, changePos, stay, group),
       setCurrent: (stay: number, group: number) =>

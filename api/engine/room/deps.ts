@@ -48,21 +48,28 @@ export type EventSignatureArgs = Parameters<
 >[0];
 export type EventSignatureStatus = 'verified' | 'invalid' | 'key-unavailable';
 
-export async function eventSignatureStatus(
-  keys: KeyResolver,
-  args: EventSignatureArgs,
-): Promise<EventSignatureStatus> {
-  if (keys.eventSignatureStatus) return await keys.eventSignatureStatus(args);
-  return await keys.verifyEventSignature(args) ? 'verified' : 'invalid';
-}
+export { eventSignatureStatus } from './event-signature.ts';
 
 // Fetcher: the federation reads the missing-event recovery needs (plan
 // §2 row 1). `via` is the server to ask. Every answer is untrusted input:
 // the room core passes everything a Fetcher returns through the one
 // verification path (verify.ts, G9) before any of it is stored.
+export type EventRead =
+  | { kind: 'found'; pdu: Pdu }
+  | { kind: 'absent' }
+  | { kind: 'unavailable' }
+  | { kind: 'invalid' };
+
 export interface Fetcher {
-  // GET /_matrix/federation/v1/event/{eventId} — the PDU, or null on
-  // 404/unreachable.
+  // Only a completed Matrix 404 M_NOT_FOUND proves absence. Found bytes still
+  // require normal room verification. Cancellation and local faults throw.
+  eventResult(
+    id: string,
+    via: string,
+    roomId: string,
+    signal?: AbortSignal,
+  ): Promise<EventRead>;
+  // Compatibility projection of that same single read, never a second request.
   event(
     id: string,
     via: string,
