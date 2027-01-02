@@ -1,6 +1,32 @@
+import { assertEquals } from '@std/assert';
+import { canonicalJson } from '#engine/canonical.ts';
 import type { NodeIdentity } from '#engine/facade/identity.ts';
-import { type Grant, Pairings } from '#engine/facade/pairing.ts';
+import { type Grant, Pairings, type Receipt } from '#engine/facade/pairing.ts';
 import type { Store } from '#engine/store/index.ts';
+
+const PEER_ROSTER_VERSION = 88;
+
+/** Only pre-roster Homes need the Facade's signed receipt seeded directly. */
+export async function confirmFixturePairing(
+  home: Store,
+  version: number,
+  hp: Pairings,
+  id: string,
+  grant: Grant,
+  receipt: Receipt,
+) {
+  if (version >= PEER_ROSTER_VERSION) return hp.confirm(id, receipt);
+  const db = await home.server();
+  assertEquals(
+    await db.execute(
+      `UPDATE facade_pairings SET state='paired',receipt_json=?
+       WHERE id=? AND side='home' AND state='granting'
+         AND receipt_json IS NULL AND revision=? AND grant_json=?`,
+      [canonicalJson(receipt), id, grant.body.revision, canonicalJson(grant)],
+    ),
+    1,
+  );
+}
 
 /** The current grant consumer needs a migrated facade. Run it in a current
  * fixture store, then seed only its signed completion in the historical one. */

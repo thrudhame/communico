@@ -10,7 +10,10 @@ import {
 } from '#engine/server/delivery.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
-import { completeHistoricalPairing } from './fixtures/historical-pairing.ts';
+import {
+  completeHistoricalPairing,
+  confirmFixturePairing,
+} from './fixtures/historical-pairing.ts';
 import {
   openHistoricalJournalForSeed,
   sealHistoricalJournalSeed,
@@ -743,8 +746,12 @@ async function fixture(seedServer = serverSchema) {
     bundle.id,
     await (await fp()).challenge(bundle.id, bundle.secret, 'a'.repeat(64)),
   );
-  await hp.confirm(
+  await confirmFixturePairing(
+    home,
+    seedServer.version,
+    hp,
     bundle.id,
+    grant,
     seedServer === serverSchema
       ? await (await fp()).complete(bundle.id, grant, 'a'.repeat(64))
       : await completeHistoricalPairing(

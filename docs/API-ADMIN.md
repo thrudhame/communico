@@ -265,7 +265,55 @@ The response `homeCode` is a `communico-home-v1:` code containing the enrollment
 bundle and Home's public link certificate. Paste it into the facade wizard.
 The code contains a short-lived enrollment secret. Home keeps a protected copy
 per pairing for its restart. `restartRequired` reports pending facade settings;
-generating a code does not restart Home. Managed ACME TLS requires one facade.
+generating a code does not restart Home. Home supports up to five active
+Facade slots. Managed Facades must agree on the ACME environment.
+
+### Home fleet readings
+
+`GET /facade/status` returns the same array under `facade` as the Home Unix
+socket returns under `result` for `/v1/facade/status`. An empty registry is
+`[]`. Times are Unix milliseconds on Home. Each row has `id` (pairing ID),
+`node`, `state`, `revision`, `asOf` (snapshot time) and, when available,
+`roamingDuplicateTransactions`. Use the pairing ID for actions and selection:
+a replacement can reuse the node name. `pending` and `granting` rows include
+`restartRequired` for pending Home Facade settings. A `revoked` row may have
+`retiredAt`. These rows have no current link, journal or peer readings.
+
+Only `paired` rows count toward the fleet. A current binding adds:
+
+| # | Field               | Meaning                                                                                                                                                                                                                                                                                                                     |
+| - | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1 | `incarnation`       | Facade store identity from the enrollment transcript.                                                                                                                                                                                                                                                                       |
+| 2 | `link`              | `{ state, lastContact, stale }`. `lastContact` is the last successful validated worker hello, or `null` since worker start. `connected` requires a ready worker and fresh contact. `lost` means readiness failed after contact. `unknown` means no contact yet or an expired observation without a failure signal.          |
+| 3 | `freshForMs`        | One live poll interval plus the finite link request deadline (`federation.timeoutms`). Date observations against `asOf`. A stale reading is historical even when its value was positive.                                                                                                                                    |
+| 4 | `pending`           | `{ outbound, inbound }` records at Home's registry and journal cut. Outbound sums published minus acknowledged applied per stream. Missing acknowledgements start at zero. Inbound sums received minus locally applied. Each direction is `null` if no streams are known or cuts disagree. Zero covers known journals only. |
+| 5 | `version`           | Running Facade version at `link.lastContact`, or `null`.                                                                                                                                                                                                                                                                    |
+| 6 | `disk`              | `{ availableBytes, totalBytes, observed }` or `null`. Space available to the service on the store filesystem, not a storage budget. Home subtracts the sample age from contact time so a cached reading keeps its age.                                                                                                      |
+| 7 | `peers`, `observed` | Optional directional reports from this row's Facade and their Home observation time. Each entry is `{ node, connected, rosterRevision }`. Only targets matching the current signed roster revision and membership are included. An absent entry says nothing about connectivity in either direction.                        |
+
+The link is independent of managed TLS and journal backlog. A lost Home
+link does not establish a public outage. Disk and version are independent
+optional fields on the authenticated Home hello response. Older Facades can
+omit them; older Home readers can ignore them. Status reads never probe a
+Facade. Refresh on `facade` and `config` events and use the Admin heartbeat
+for dated readings and progress. A failed Admin read is not a link failure.
+
+### Managed TLS
+
+`GET /facade/tls/status` retains the single-node fields. In multi-node
+mode, `nodes` contains each configured node's observation, with optional
+`pairing: { id, state }`, `linkReady`, `lastExchange`, `error` and
+`inventory: { active, pending, rotation, leaf, delivery }`. Match both
+`node` and `pairing.id` to a current paired row. A delivery acknowledgement
+does not confirm a public HTTPS listener. `lan` and `listener` describe
+Home's separate LAN listener.
+
+The top-level binding is the selected ACME grant, or an active pairing for
+key staging before an issuer is ready. Multi-node `schedule` is `null` when
+unavailable, otherwise `{ state, nextRenewal, nextAttempt, caRetryAt,
+lastSuccess, lastError, uncertainOrderRetries }` for Home's shared issuance.
+Rotation acts on the shared key, not an individual node. The TLS `link`
+fields are not the fleet connectivity source.
 
 ## Settings and warnings
 

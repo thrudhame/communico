@@ -290,7 +290,7 @@ await expect(
 );
 await expect("document.querySelectorAll('.storage-meter').length === 2");
 await expect(contains('.overview__connections', '6 peers'));
-await expect(contains('.overview__connections', '0 pairings'));
+await expect(contains('.overview__connections', 'No paired Facades'));
 await expect(contains('.overview__connections', 'Off'));
 await expect(contains('.overview__notices', 'Media cache has no size limit'));
 await browser.capture(`${output}/overview.png`);
@@ -593,9 +593,18 @@ console.log(
 );
 
 await nav('facade', 'Facade & TLS');
-await expect(contains('.facade__status', 'No facade pairings'));
-await expect(contains('.facade__status', 'Certificate expires'));
-await expect(contains('.facade__status', 'Not scheduled'));
+await expect(contains('.facade__status', 'No paired Facades'));
+await expect(contains('.fleet', 'connect your first Facade'));
+await expect(contains('.fleet-tls', 'Shared TLS'));
+await expect(contains('.fleet-schedule dt', 'Managed TLS'));
+await expect(contains('.fleet-schedule dd', 'Off'));
+await expect(`!${query('.fleet-delivery')} && !${query('.fleet tbody')}`);
+await expect(`!${contains('.fleet-schedule', 'Next renewal')}`);
+const unconfigured = await admin<{ tls: { leaf: null; nextRenewal: null } }>(
+  'facade/tls/status',
+);
+assertEquals(unconfigured.tls.leaf, null);
+assertEquals(unconfigured.tls.nextRenewal, null);
 assertEquals(await evaluate(`!!${button('Rotate key', '.facade')}`), false);
 await click(button('Replication', '.facade'));
 await expect(query('table[aria-label="Replication sources"]'));

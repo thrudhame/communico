@@ -22,7 +22,10 @@ import type { Pdu } from '#engine/pdu.ts';
 import { openRoom, roomSchema } from '#engine/room/index.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
-import { completeHistoricalPairing } from './fixtures/historical-pairing.ts';
+import {
+  completeHistoricalPairing,
+  confirmFixturePairing,
+} from './fixtures/historical-pairing.ts';
 import { installServerHooks } from '#engine/server/startup.ts';
 import { setRoomHooks } from '#engine/room/hooks.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
@@ -115,8 +118,12 @@ async function fixture(seedServer = serverSchema) {
     bundle.id,
     await fp.challenge(bundle.id, bundle.secret, 'a'.repeat(64)),
   );
-  await hp.confirm(
+  await confirmFixturePairing(
+    home,
+    seedServer.version,
+    hp,
     bundle.id,
+    grant,
     seedServer === serverSchema
       ? await fp.complete(bundle.id, grant, 'a'.repeat(64))
       : await completeHistoricalPairing(

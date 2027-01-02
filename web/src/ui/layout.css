@@ -154,10 +154,11 @@
 }
 
 .screen {
+  --screen-inset: clamp(1.1rem, 1.45vw, 1.75rem);
   display: grid;
   align-content: start;
   gap: clamp(1rem, 2.1vw, 2.5rem);
-  padding: clamp(1.1rem, 1.45vw, 1.75rem) var(--page-edge) var(--page-edge);
+  padding: var(--screen-inset) var(--page-edge) var(--page-edge);
 }
 
 .screen-title {
@@ -380,7 +381,7 @@
 
 .connection-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
   align-items: center;
   gap: clamp(0.45rem, 1.3vw, 1.55rem);
   min-block-size: clamp(3.3rem, 5.64vw, 6.75rem);
@@ -408,6 +409,7 @@
 .connection-row__value {
   text-align: end;
   color: var(--fg-secondary);
+  overflow-wrap: anywhere;
 }
 
 .logs {

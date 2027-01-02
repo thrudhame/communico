@@ -89,7 +89,7 @@ export function tlsOperations(
           ready: info?.linkReady ?? false,
           lastExchange: info?.lastExchange ?? null,
         },
-        ...(info?.nodes && { nodes: info.nodes }),
+        ...(info?.nodes && { nodes: info.nodes, schedule: schedule ?? null }),
         listener: info?.listener ?? { ready: false, issue: null },
         active: inventory?.active ?? null,
         pending: inventory?.pending ?? null,
@@ -100,7 +100,9 @@ export function tlsOperations(
         nextAttempt: schedule?.nextAttempt ?? null,
         caRetryAt: schedule?.caRetryAt ?? null,
         uncertainOrderRetries: schedule?.uncertainOrderRetries ?? 0,
-        lastSuccess: schedule?.lastSuccess ?? info?.lastExchange ?? null,
+        lastSuccess: info?.nodes
+          ? schedule?.lastSuccess ?? null
+          : schedule?.lastSuccess ?? info?.lastExchange ?? null,
         lastError: error,
         help: error === 'userActionRequired'
           ? 'https://letsencrypt.org/repository/'

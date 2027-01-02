@@ -2,16 +2,25 @@ import { assert, assertEquals, assertMatch, assertThrows } from '@std/assert';
 import WebSocket from 'ws';
 import type { AdminEventTopic } from '#engine/admin/events.ts';
 import { setConfigForTests } from '#engine/config.ts';
-import { certificatePin } from '#engine/facade/identity.ts';
+import { registerFacadeWorker } from '#engine/facade/fleet.ts';
+import { startHomeLinks } from '#engine/facade/home.ts';
+import { certificatePin, initializeNode } from '#engine/facade/identity.ts';
 import { Pairings } from '#engine/facade/pairing.ts';
+import { LINK_CAPABILITIES } from '#engine/facade/protocol.ts';
 import { recordPending } from '#engine/federation/peers.ts';
 import { createRoom } from '#engine/room/create.ts';
 import { enqueueRoomDelivery } from '#engine/server/delivery.ts';
 import { storeReport } from '#engine/server/reports.ts';
+import { serverSchema } from '#engine/server/schema.ts';
+import { openStore } from '#engine/store/index.ts';
+import { tenantSchema } from '#engine/tenant/index.ts';
+import { startAdmin } from '#root/api/admin/index.ts';
 import { startAdminHttp } from '#root/api/admin-http/listener.ts';
 import { ServerLifetime } from '#root/api/server-lifetime.ts';
 import { bounded } from '#tests/helpers/server-process.ts';
 import { startHttp } from '#tests/http-app.ts';
+import { adminCall } from '#tests/admin-client.ts';
+import { facadeTls } from '#tests/support/facade-tls.ts';
 
 const SERVER = 'admin.example';
 const OPERATOR = `@operator:${SERVER}`;
@@ -437,6 +446,180 @@ Deno.test('admin HTTP operator routes reuse durable rooms, reports, federation a
     await listener?.close();
     setConfigForTests({});
     await http.close();
+  }
+});
+
+Deno.test('Home fleet HTTP and socket use current bindings, including TLS rotation after first slot retirement', async () => {
+  const tls = await facadeTls();
+  const node = 'edge_b';
+  const socket = `${tls.dir}/home.sock`;
+  setConfigForTests({
+    server: { name: SERVER },
+    admin: { users: [OPERATOR], http: { bind: '127.0.0.1', port: 0 } },
+    store: { dir: tls.dir },
+    federation: { enabled: false, timeoutms: 12345 },
+    facade: {
+      nodes: ['edge_a', node],
+      linkcert: `${tls.dir}/home.crt`,
+      linkkey: `${tls.dir}/home.key`,
+      linkcacerts: [`${tls.dir}/ca.crt`],
+      acme: 'staging',
+      pollseconds: 3600,
+    },
+  });
+  const http = await startHttp();
+  const { app } = http;
+  let links: Awaited<ReturnType<typeof startHomeLinks>> | undefined;
+  let listener: ReturnType<typeof startAdminHttp> = null;
+  let unix: Awaited<ReturnType<typeof startAdmin>> | undefined;
+  try {
+    await http.registerTestUser('operator', PASSWORD);
+    // Start before enrolling so neither slot has a live worker. The CA is
+    // restricted to loopback even if the test unexpectedly tries to issue.
+    links = await startHomeLinks(app, undefined, undefined, undefined, {
+      directory: 'https://127.0.0.1:1/directory',
+      apiRoots: tls.home.ca,
+    });
+    listener = startAdminHttp(app, new ServerLifetime(), {
+      version: 'test',
+      tls: links,
+    });
+    assert(listener);
+    unix = await startAdmin(app, socket, undefined, links);
+    const base = `http://127.0.0.1:${listener.server.addr.port}`;
+    const { token } = await login(base, 'bearer');
+    const read = async function read(path: string, method = 'GET') {
+      const response = await fetch(`${base}/api/v1/facade/${path}`, {
+        method,
+        headers: { Authorization: `Bearer ${token}` },
+        body: method === 'POST' ? '{}' : undefined,
+      });
+      const result = await response.json();
+      assertEquals(response.status, 200, JSON.stringify(result));
+      return result;
+    };
+    assertEquals((await read('status')).facade, []);
+    const pairs = new Pairings(
+      app.server,
+      app.tenant.signer(),
+      app.tenant.publicB64,
+      tls.homePin,
+    );
+    const create = (name: string) =>
+      pairs.create({
+        node: name,
+        url: 'https://127.0.0.1:1',
+        facadePin: tls.facadePin,
+        expires: Date.now() + 60_000,
+        required: [...LINK_CAPABILITIES],
+      });
+    const enroll = async function enroll() {
+      const bundle = await create(node);
+      const store = await openStore({
+        dir: `${tls.dir}/${bundle.id}`,
+        library: './.native/libturso_ffi.so',
+        checkpointlogbytes: 65536,
+        maxopenfiles: 8,
+        idleseconds: 300,
+      }, { schemas: { server: serverSchema, tenant: tenantSchema } });
+      try {
+        const db = await store.server();
+        const identity = await initializeNode(db, SERVER, node);
+        const edge = new Pairings(
+          db,
+          identity.signer(),
+          identity.publicKey,
+          tls.facadePin,
+          identity,
+        );
+        await edge.accept(bundle);
+        const grant = await pairs.grant(
+          bundle.id,
+          await edge.challenge(bundle.id, bundle.secret, tls.homePin),
+        );
+        const granting = (await read('status')).facade.find(
+          (row: { id: string }) => row.id === bundle.id,
+        );
+        assertEquals(granting.state, 'granting');
+        assertEquals(typeof granting.restartRequired, 'boolean');
+        assert(!('link' in granting));
+        await pairs.confirm(
+          bundle.id,
+          await edge.complete(bundle.id, grant, tls.homePin),
+        );
+        return { node, pairing: bundle.id, incarnation: identity.incarnation };
+      } finally {
+        await store.close();
+      }
+    };
+    const first = await create('edge_a');
+    const pending = (await read('status')).facade[0];
+    assertEquals(pending.state, 'pending');
+    assertEquals(typeof pending.restartRequired, 'boolean');
+    await pairs.revoke(first.id, 100);
+    const second = await enroll();
+    const current = (rows: { state: string }[]) =>
+      rows.findIndex((row) => row.state === 'paired');
+    const rows = (await read('status')).facade;
+    const active = rows[current(rows)];
+    assertEquals(active.id, second.pairing);
+    assertEquals(active.incarnation, second.incarnation);
+    assertEquals(active.pending, { outbound: null, inbound: null });
+    assertEquals(active.link.state, 'unknown');
+    assertEquals(active.freshForMs, 3600000 + 12345);
+    assertEquals(active.roamingDuplicateTransactions, 0);
+    const worker = registerFacadeWorker(app.server, second);
+    worker.observe(true, {
+      revision: active.revision,
+      incoming: [],
+      outgoing: [],
+      scopes: [],
+      exportAcks: [],
+      observation: { version: '1.0' },
+    });
+    const fleet = (await read('status')).facade;
+    const socketFleet = (await adminCall(socket, 'facade/status')).body.result;
+    const row = fleet[current(fleet)];
+    assertEquals(row.link.state, 'connected');
+    assertEquals(row.version, '1.0');
+    assertEquals(socketFleet[current(socketFleet)].link, row.link);
+    assertEquals(socketFleet[current(socketFleet)].pending, row.pending);
+    assert(!JSON.stringify(fleet).includes(tls.facadePin));
+    const status = (await read('tls/status')).tls;
+    assertEquals(status.node, node);
+    assertEquals(status.pairing.id, second.pairing);
+    assertEquals(status.nodes[0].pairing.state, 'revoked');
+    assertEquals(status.nodes[1].pairing.id, second.pairing);
+    assertEquals(status.schedule, null);
+    const intent = (await read('tls/rotate', 'POST')).result;
+    assertEquals(intent.generation, 1);
+    const rotated = (await adminCall(socket, 'facade/tls/status')).body.result;
+    assertEquals(rotated.pending, intent);
+    assertEquals(rotated.nodes[1].inventory.pending, intent);
+    assertEquals(rotated.nodes[0].inventory, undefined);
+    await pairs.revoke(second.pairing, 200);
+    const replacement = await enroll();
+    const after = (await read('status')).facade;
+    const fresh = after[current(after)];
+    assertEquals(fresh.id, replacement.pairing);
+    assert(fresh.incarnation !== second.incarnation);
+    assertEquals(fresh.link.lastContact, null);
+    assertEquals(fresh.version, null);
+    const old = after.find((entry: { id: string }) =>
+      entry.id === second.pairing
+    );
+    assertEquals(old.retiredAt, 200);
+    for (const field of ['link', 'pending', 'version', 'disk', 'peers']) {
+      assert(!(field in old));
+    }
+    worker.close();
+  } finally {
+    await unix?.shutdown();
+    await listener?.close();
+    await links?.close();
+    await http.close();
+    await tls.close();
+    setConfigForTests({});
   }
 });
 

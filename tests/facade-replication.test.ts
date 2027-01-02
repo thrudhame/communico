@@ -151,7 +151,10 @@ import { b64encodeStd } from '#engine/signing-primitives.js';
 import { ingestRemote } from '#engine/room/remote.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
-import { completeHistoricalPairing } from './fixtures/historical-pairing.ts';
+import {
+  completeHistoricalPairing,
+  confirmFixturePairing,
+} from './fixtures/historical-pairing.ts';
 import {
   openHistoricalJournalForSeed,
   sealHistoricalJournalSeed,
@@ -258,8 +261,12 @@ async function fixture(
     bundle.id,
     await fp.challenge(bundle.id, bundle.secret, homePin),
   );
-  await hp.confirm(
+  await confirmFixturePairing(
+    home,
+    seedServer.version,
+    hp,
     bundle.id,
+    grant,
     seedServer === serverSchema
       ? await fp.complete(bundle.id, grant, homePin)
       : await completeHistoricalPairing(

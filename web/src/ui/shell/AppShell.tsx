@@ -157,6 +157,7 @@ export function AppShell(props: {
           <Match when={props.state.route.page === 'overview'}>
             <OverviewScreen
               state={props.state.overview}
+              fleet={props.state.operations.fleet}
               backups={hasBackups(props.identity)
                 ? props.state.backups
                 : undefined}

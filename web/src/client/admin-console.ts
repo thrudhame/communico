@@ -171,6 +171,7 @@ export function createAdminConsole(
   let refreshOnLive = false;
   const events = createEventStream({
     open,
+    onHeartbeat: operations.heartbeat,
     onChanged(topics) {
       overview.refresh(topics);
       if (topics.includes('config')) settings.refresh();
@@ -200,9 +201,11 @@ export function createAdminConsole(
       update({ connection });
       if (event.status === 'reconnecting') {
         refreshOnLive = true;
+        operations.fleetConnection('Reconnecting');
         overview.invalidateStatus();
       }
       if (event.status === 'live') {
+        operations.fleetConnection();
         if (refreshOnLive) {
           refreshOnLive = false;
           overview.refresh();
@@ -247,6 +250,7 @@ export function createAdminConsole(
   function setOnline(next: boolean) {
     if (online === next) return;
     online = next;
+    operations.fleetConnection(next ? undefined : 'Offline');
     if (state.auth.status !== 'signed-in') return;
     if (next) {
       events.start();
@@ -266,6 +270,7 @@ export function createAdminConsole(
     const wasSignedIn = state.auth.status === 'signed-in';
     update({ auth: next });
     if (next.status === 'signed-in' && !wasSignedIn) {
+      operations.fleetConnection(online ? undefined : 'Offline');
       if (online) events.start();
       startPage();
     } else if (wasSignedIn && next.status !== 'signed-in') {
@@ -274,7 +279,7 @@ export function createAdminConsole(
       logs.clear();
       settings.clear();
       backups.clear();
-      operations.stop();
+      operations.stop(true);
       closeSessions();
     }
   });
@@ -413,7 +418,7 @@ export function createAdminConsole(
     logs.clear();
     settings.clear();
     backups.clear();
-    operations.stop();
+    operations.stop(true);
     closeSessions();
   }
 
