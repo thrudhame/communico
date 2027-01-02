@@ -1,6 +1,39 @@
+import { assertEquals } from '@std/assert';
+import { createHash } from 'node:crypto';
+import { canonicalJson } from '#engine/canonical.ts';
 import type { NodeIdentity } from '#engine/facade/identity.ts';
-import { type Grant, Pairings } from '#engine/facade/pairing.ts';
+import { type Grant, Pairings, type Receipt } from '#engine/facade/pairing.ts';
 import type { Store } from '#engine/store/index.ts';
+
+/** Seed only a pre-roster Home, using the genuine receipt returned by complete
+ * or completeHistoricalPairing. Current Home confirmation owns roster checks. */
+export async function confirmHistoricalPairing(
+  historical: Store,
+  id: string,
+  grant: Grant,
+  receipt: Receipt,
+) {
+  assertEquals(grant.body.transcript.body.context.id, id);
+  assertEquals(receipt.body.pairing, id);
+  assertEquals(
+    receipt.body.grantHash,
+    createHash('sha256').update(canonicalJson(grant)).digest('hex'),
+  );
+  assertEquals(
+    await (await historical.server()).execute(
+      `UPDATE facade_pairings SET state='paired',receipt_json=?
+       WHERE id=? AND side='home' AND state='granting'
+         AND receipt_json IS NULL AND revision=? AND grant_json=?`,
+      [
+        canonicalJson(receipt),
+        id,
+        grant.body.revision,
+        canonicalJson(grant),
+      ],
+    ),
+    1,
+  );
+}
 
 /** The current grant consumer needs a migrated facade. Run it in a current
  * fixture store, then seed only its signed completion in the historical one. */

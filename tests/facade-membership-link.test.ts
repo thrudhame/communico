@@ -76,6 +76,7 @@ import {
   sealHistoricalJournalSeed,
 } from './fixtures/historical-journal.ts';
 import { observeFacadeExport } from './support/facade-export-observation.ts';
+import { confirmHistoricalPairing } from './fixtures/historical-pairing.ts';
 
 async function fixture(historicalHome = false, applyAccount = true) {
   const dir = await Deno.makeTempDir({ prefix: 'facade-membership-link-' });
@@ -141,17 +142,20 @@ async function fixture(historicalHome = false, applyAccount = true) {
     required: [...LINK_CAPABILITIES],
   });
   await fp.accept(bundle);
-  await hp.confirm(
+  const grant = await hp.grant(
     bundle.id,
-    await fp.complete(
-      bundle.id,
-      await hp.grant(
-        bundle.id,
-        await fp.challenge(bundle.id, bundle.secret, 'a'.repeat(64)),
-      ),
-      'a'.repeat(64),
-    ),
+    await fp.challenge(bundle.id, bundle.secret, 'a'.repeat(64)),
   );
+  const receipt = await fp.complete(
+    bundle.id,
+    grant,
+    'a'.repeat(64),
+  );
+  if (historicalHome) {
+    await confirmHistoricalPairing(home, bundle.id, grant, receipt);
+  } else {
+    await hp.confirm(bundle.id, receipt);
+  }
   const et = await enrolledTenant(edge, fp, 'logical.test', 'edge_a');
   const ej = new Journal(await edge.server(), LINK_SUPPORTED);
   const owners = new OwnerControls(

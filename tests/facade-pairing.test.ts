@@ -17,6 +17,7 @@ import { homePublicKeys, Pairings } from '#engine/facade/pairing.ts';
 import { LinkError, RESTORE_SEAL_CAPABILITY } from '#engine/facade/protocol.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
+import { confirmHistoricalPairing } from './fixtures/historical-pairing.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import type { Database } from '#engine/store/db.ts';
@@ -433,21 +434,16 @@ Deno.test('v28 upgrade retains enrolled authority while adding prospective key r
     const transcript = await f.fp.challenge(bundle.id, bundle.secret, homePin);
     const grant = await f.hp.grant(bundle.id, transcript);
     const receipt = await f.fp.complete(bundle.id, grant, homePin);
-    // Seed pre-roster Home confirmation with the edge's signed receipt.
-    assertEquals(
-      await (await f.home().server()).execute(
-        `UPDATE facade_pairings SET state='paired',receipt_json=?
-         WHERE id=? AND side='home' AND state='granting'
-           AND receipt_json IS NULL AND revision=? AND grant_json=?`,
-        [
-          canonicalJson(receipt),
-          bundle.id,
-          grant.body.revision,
-          canonicalJson(grant),
-        ],
-      ),
-      1,
+    await assertRejects(() =>
+      confirmHistoricalPairing(f.home(), 'another-pairing', grant, receipt)
     );
+    await assertRejects(() =>
+      confirmHistoricalPairing(f.home(), bundle.id, grant, {
+        ...receipt,
+        body: { ...receipt.body, grantHash: 'another-grant' },
+      })
+    );
+    await confirmHistoricalPairing(f.home(), bundle.id, grant, receipt);
     const server = await f.home().server();
     await server.tx(async (conn) => {
       await conn.exec(

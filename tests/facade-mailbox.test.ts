@@ -22,7 +22,10 @@ import type { Pdu } from '#engine/pdu.ts';
 import { openRoom, roomSchema } from '#engine/room/index.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
-import { completeHistoricalPairing } from './fixtures/historical-pairing.ts';
+import {
+  completeHistoricalPairing,
+  confirmHistoricalPairing,
+} from './fixtures/historical-pairing.ts';
 import { installServerHooks } from '#engine/server/startup.ts';
 import { setRoomHooks } from '#engine/room/hooks.ts';
 import type { Conn, Database } from '#engine/store/db.ts';
@@ -115,20 +118,22 @@ async function fixture(seedServer = serverSchema) {
     bundle.id,
     await fp.challenge(bundle.id, bundle.secret, 'a'.repeat(64)),
   );
-  await hp.confirm(
-    bundle.id,
-    seedServer === serverSchema
-      ? await fp.complete(bundle.id, grant, 'a'.repeat(64))
-      : await completeHistoricalPairing(
-        edge,
-        () => open('enrollment'),
-        node,
-        'b'.repeat(64),
-        'a'.repeat(64),
-        bundle.id,
-        grant,
-      ),
-  );
+  const receipt = seedServer === serverSchema
+    ? await fp.complete(bundle.id, grant, 'a'.repeat(64))
+    : await completeHistoricalPairing(
+      edge,
+      () => open('enrollment'),
+      node,
+      'b'.repeat(64),
+      'a'.repeat(64),
+      bundle.id,
+      grant,
+    );
+  if (seedServer.version < 88) {
+    await confirmHistoricalPairing(home, bundle.id, grant, receipt);
+  } else {
+    await hp.confirm(bundle.id, receipt);
+  }
   const remote = await makeRemoteServer('remote.test');
   const doc = await makeDoc(remote);
   let accepted = 0;
