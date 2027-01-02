@@ -1,0 +1,22 @@
+{
+  "name": "communico-commons",
+  "main": "../dist/commons/worker.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-11-14",
+  "durable_objects": {
+    "bindings": [{ "name": "COMMONS", "class_name": "CommonsObject" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["CommonsObject"] }],
+  "vars": {
+    "SERVER": "example.org",
+    "FEDERATION_HOST": "federation.example.org",
+    "PRIVATE_HOST": "home-link.example.org",
+    "HOME_PIN": "",
+    "GENERATION": "",
+    "MAX_TRANSACTION_BYTES": "1048576",
+    "MAX_PRIVATE_BYTES": "8388608",
+    "MAX_OBLIGATION_BYTES": "6291456",
+    "MAX_RESPONSE_BYTES": "65536",
+    "MAX_STORED_BYTES": "67108864"
+  }
+}

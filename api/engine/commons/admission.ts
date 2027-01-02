@@ -97,13 +97,16 @@ type AuthenticationFacts = {
 class AuthenticatedTransaction {
   readonly #facts: AuthenticationFacts;
   readonly #context: AdmissionContext;
+  #freshUntil: number;
 
   constructor(
     facts: AuthenticationFacts,
     context: AdmissionContext,
+    freshUntil: number,
   ) {
     this.#facts = facts;
     this.#context = context;
+    this.#freshUntil = freshUntil;
   }
 
   get identity(): ReplayIdentity {
@@ -118,10 +121,19 @@ class AuthenticatedTransaction {
     return structuredClone(this.#facts.evidence);
   }
 
+  /** Minimum validity of evidence actually consumed by this receipt, not of
+   * unrelated entries in the Home publication. Recheck at the durable commit. */
+  get freshUntil(): number {
+    return this.#freshUntil;
+  }
+
   async stage(): Promise<StagedObligation> {
     return await stageFreshTransaction(
       structuredClone(this.#facts),
       this.#context,
+      (until) => {
+        this.#freshUntil = Math.min(this.#freshUntil, until);
+      },
     );
   }
 }
@@ -252,18 +264,22 @@ export async function authenticateTransaction(
       request,
       evidence.origin,
     );
-    return new AuthenticatedTransaction({
-      identity: {
-        version: 1,
-        origin: evidence.origin,
-        destination: context.destination,
-        txnId,
-        replayHash: await sha256(transactionReplayCanonical(canonical)),
+    return new AuthenticatedTransaction(
+      {
+        identity: {
+          version: 1,
+          origin: evidence.origin,
+          destination: context.destination,
+          txnId,
+          replayHash: await sha256(transactionReplayCanonical(canonical)),
+        },
+        inputHash: await sha256(canonical),
+        evidence,
+        transaction,
       },
-      inputHash: await sha256(canonical),
-      evidence,
-      transaction,
-    }, context);
+      context,
+      peer.until,
+    );
   }
   if (missing) {
     unavailable('required trusted request key evidence is unavailable');
@@ -321,8 +337,10 @@ async function stageEvent(
   index: number,
   authenticated: AuthenticationFacts,
   context: AdmissionContext,
+  useEvidence: (until: number) => void,
 ): Promise<StagedEvent> {
   const scope = await roomScope(pdu, context);
+  useEvidence(scope.until);
   const entry: StagedEvent = {
     index,
     roomId: scope.roomId,
@@ -357,6 +375,7 @@ async function stageEvent(
       'event',
       context.now,
     );
+    if (selected !== null) useEvidence(peer.until);
     return selected === null ? null : selected.key;
   });
   try {
@@ -386,11 +405,18 @@ async function stageEvent(
 async function stageFreshTransaction(
   authenticated: AuthenticationFacts,
   context: AdmissionContext,
+  useEvidence: (until: number) => void,
 ): Promise<StagedObligation> {
   const events: StagedEvent[] = [];
   const pdus: Record<string, { error?: string }> = Object.create(null);
   for (const [index, pdu] of authenticated.transaction.pdus.entries()) {
-    const event = await stageEvent(pdu, index, authenticated, context);
+    const event = await stageEvent(
+      pdu,
+      index,
+      authenticated,
+      context,
+      useEvidence,
+    );
     events.push(event);
     // A failed duplicate cannot hide another invalid copy under the same ID.
     if (event.eventId && (!pdus[event.eventId] || event.verdict.error)) {

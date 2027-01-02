@@ -1,8 +1,9 @@
-# Commons portable delivery core
+# Commons durable delivery
 
-This is the signed-handoff and preliminary admission core, not a deployed
-Worker or a replacement for Home/F1/F2 processing. It has no transport or
-persistent store. It cannot promise durable custody on its own.
+The portable signed-handoff/admission core is used by a browser ESM Worker
+and one SQLite Durable Object per configured logical Matrix server.
+This delivery increment is not a replacement for Home/F1/F2 processing.
+It has no Home dispatcher integration or client-visible publication.
 
 ## Outgoing frozen transactions
 
@@ -36,7 +37,7 @@ post-ACL allowed transport origins, revision and validity.
 | 1 | `authenticateTransaction(context, txnId, request)` | Validate a PUT with exactly one nonempty encoded segment under the send prefix, decoded once to txnId. Reject malformed escapes, raw extra segments, fragments and unstable dot segments. Authenticate the exact original target and query, not the outbound builder's spelling. Enforce byte cap, trusted peer key, destination, signature and transaction envelope. No room children run. |
 | 2 | `replayResult(authenticated, saved)`               | Compare authenticated `(origin, destination, txnId)` and SHA-256 replay identity. A verified matching retry returns the saved actual result even if fresh room evidence is no longer available. A conflict fails.                                                                                                                                                                           |
 | 3 | `stageAdmission(authenticated)`                    | For new work only, require fresh room scopes and run the existing room receipt verifier with the extracted event-key resolver. Produce a versioned staged obligation, not applied room state.                                                                                                                                                                                               |
-| 4 | Runtime persistence, not provided here             | Atomically recheck publication revision and validity, compare replay identity, and save original evidence, obligation and exact result before returning public success.                                                                                                                                                                                                                     |
+| 4 | `CommonsStore.saveAdmission`                       | In one synchronous storage transaction, recheck publication revision and validity, compare replay identity, and save original evidence, obligation and exact result before returning public success. Replay identity and actual verdict survive payload reclamation.                                                                                                                        |
 
 Replay identity uses the existing `transactionReplayCanonical`: only the outer
 transaction composition timestamp is omitted, and only after full signature and
@@ -68,6 +69,131 @@ here publishes staged PDUs to clients or records a Home applied position.
 `federation/request-evidence-verify.ts`, `federation/event-key-resolver.ts` and
 `room/event-signature.ts` hold the actual shared implementations. Resident
 compatibility wrappers retain Matrix HTTP errors and native acquisition/capture
-outside the portable graph. No Worker implementation, persistence proof,
-client-visible encrypted round trip or Cloudflare capacity claim is supplied
-by this slice.
+outside the portable graph. `commons/build.ts` bundles the production entry with
+esbuild 0.28.2 for browser ESM and checks its graph for host-runtime and lab
+dependencies. `tests/integration/commons/lab.ts` is a separate bundle; no
+test hop, loopback peer configuration or injected faults enter production.
+
+## Private Home wire contract
+
+Configure distinct `SERVER`, `FEDERATION_HOST`, `PRIVATE_HOST`, full-certificate
+SHA256 `HOME_PIN` (64 hex digits, not an SPKI pin), and `GENERATION`. The object
+name is `SERVER`; its durable server, generation and certificate pin must match
+on every activation. Changing these requires an explicit migration, not a new
+empty queue. Do not rename the Worker script with live retained work.
+
+Only `https://PRIVATE_HOST/_communico/commons/v1/<operation>` accepts private
+operations. Requests are POST JSON with `generation: GENERATION`; `status` also
+supports GET with `X-Commons-Generation: GENERATION` and no body. Cloudflare
+must supply trusted `cf.tlsClientAuth` metadata with `certPresented === "1"`,
+`certVerified === "SUCCESS"`, `certRevoked === "0"` and the enrolled fingerprint.
+No HTTP header proves identity. The public Worker never exports the object stub.
+Private traffic on either public hostname is forbidden.
+
+| # | Operation | Request fields beyond `generation`                                                                                                                                                                        | HTTP 200 response                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| - | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1 | `publish` | `publication: {revision,home,peers,rooms,routes}`. `home` and each peer are `{server,doc,fetched,until}`; rooms are `RoomAdmissionScope`; routes are `{server,host}`.                                     | `{revision}`. Full replacement only; rollback and changed equal revisions fail, identical replay succeeds.                                                                                                                                                                                                                                                                                                                                                                                           |
+| 2 | `submit`  | `job: SignedJob`, `digest`. Identity is `(destination,txnId)`; digest is `signedJobDigest(job)`, SHA256 of the canonical JSON containing all exact job fields, including original body and Authorization. | `{kind:"commons-handoff",version:1,destination,txnId,digest}` only after persisted custody and awaited durable wake coverage. This is not a Matrix answer.                                                                                                                                                                                                                                                                                                                                           |
+| 3 | `result`  | `destination,txnId,digest`                                                                                                                                                                                | `{destination,txnId,digest,state,result}`. States: `pending`, `attempt`, `answered`, `refused`, `settled`. Only answered has validated `{status:200,body:{pdus}}`; pending/refused may carry a numeric or null `status` diagnostic.                                                                                                                                                                                                                                                                  |
+| 4 | `settle`  | Same exact identity and digest as `result`                                                                                                                                                                | Same shape as `result`, now `state:"settled",result:null`. Requires an answered result; repeated settlement is idempotent. A retained tombstone prevents any retransmission.                                                                                                                                                                                                                                                                                                                         |
+| 5 | `pull`    | No cursor                                                                                                                                                                                                 | `{generation,completed,items:[{position,obligation}]}`. At most one complete staged obligation, starting at the durable completed prefix. The issued position is persisted before returning.                                                                                                                                                                                                                                                                                                         |
+| 6 | `ack`     | `through`: previously issued next contiguous position                                                                                                                                                     | `{completed}`. Duplicate old ACKs succeed. Unissued positions and gaps fail. Only the completed payload is reclaimed; a concurrent arrival and the replay identity/result survive.                                                                                                                                                                                                                                                                                                                   |
+| 7 | `status`  | No extra fields                                                                                                                                                                                           | `{generation,heads:[{destination,txnId,state,due,attempt}],received,completed,issued,payloadBytes,alarm,budgets,publication}`. `budgets` contains actual numeric `transaction,private,obligation,response,stored` byte limits; `publication` is null before first publication, otherwise `{revision,digest}` with SHA256 of canonical validated publication JSON. Use for startup rollback detection and sender byte selection. No signatures or payloads. Reconnect repairs uncertain alarm arming. |
+
+Errors are bounded JSON `{errcode,error}` without signed material. Bad JSON,
+digest/identity conflicts, revision rollback and stale generations use 400;
+unauthorized Home identity uses 403; unknown routes use 404; oversized reads
+use 413; missing/stale evidence or storage/alarm failure uses 503. Public Matrix
+authentication errors retain the portable core's 401/403 dispositions. A Home
+must retain its frozen job after a missing/failed handoff response and resubmit
+the same bytes. Fetch results by exact identity, not a global result cursor.
+
+Publication routes are exact DNS hostnames for HTTPS port 443, not URLs or IPs.
+Jobs are authenticated with Home's published signing key before first custody.
+Existing exact jobs remain discoverable and idempotent after key rollover.
+Each attempt reads the current authorized route; no redirect is followed.
+Only a parsed Matrix 200 advances that destination's head. A permanent refusal
+remains visible and holds subsequent IDs; transient/ambiguous failures retry the
+identical signed request with capped exponential backoff. Independent heads
+dispatch in indexed pages of at most six outgoing connections per alarm.
+The awaited wake covers both leased and unleased work before dispatch; one
+publication read resolves each page's current routes. Every started attempt
+is joined before an infrastructure failure propagates. Parsed peer results
+are reserialized and checked again, since compact JSON numbers can expand.
+Persisted leases and attempt generations fence stale
+responses; scheduling and awaited alarm updates share one serialization gate,
+but that gate never covers remote fetches. No queue means no delivery alarm.
+
+## Budgets and operation
+
+`commons/wrangler.jsonc` declares the static SQLite migration and all required
+bindings. Its empty identity fields intentionally fail closed until enrolled.
+Use the logical domain for `/.well-known/matrix/server`, the delegated
+federation hostname for standard signed PUTs and `/_matrix/key/v2/server`.
+Never serve an expired Home-signed key document.
+
+Defaults explicitly budget 1 MiB per public transaction, 8 MiB for private
+wrappers, 6 MiB per retrievable obligation, 64 KiB per peer result and 64 MiB
+of live serialized payloads. Stream reads enforce limits even without a valid
+Content-Length. Obligation and job payloads are ordered 1 MiB binary pieces,
+reassembled before UTF-8 decoding; metadata and retained replay/tombstone rows
+are separate. The private wrapper budget must exceed the obligation budget
+by at least 4096 bytes. A payload that cannot be pulled back is never admitted.
+Before custody, the exact public Matrix reply and complete private obligation
+wrapper (including generation and stream positions) must fit their budgets.
+Outgoing custody reserves its receipt and the full bounded peer reply inside
+the exact private result wrapper. A small deployable response budget can refuse
+work before commitment, never commit an answer that cannot be serialized.
+The admission core exposes `freshUntil`, the minimum horizon of request keys,
+event keys and room scopes actually consumed. The commit rechecks this horizon
+and publication revision, not unrelated expired peers, rooms or the Home key.
+The original runtime-exposed signed target is retained, including a bare `?`.
+Routing uses URL authority, not a required Host header; HTTP/2 `:authority` needs
+no synthetic Host. Due heads use the due index and leases use an exact indexed
+destination/sequence/generation guard.
+Both due ordering and its index use `(due,seq)`; head updates also select by
+destination and sequence. `status` adds `activeHeads` (total active count) and
+`headsTruncated`. Fixed progress, budget and publication fields always fit;
+head details form a byte-bounded, increasing-sequence prefix selected through
+the head index without loading results or all heads. A truncated summary is
+not evidence that another job is absent: Home uses exact result lookup for
+every retained job.
+There is no automatic eviction of accepted work. Metadata/replay retention,
+Cloudflare billing/CPU limits and production domain reachability have not
+been measured by this lab; operators must provision and monitor them.
+
+All following commands run only inside `communico-commons` on `ark`, from
+`/home/tester/otk/src`, with `TMPDIR=/home/tester/otk/tmp` and
+`/home/tester/otk/commons-bin` prepended to PATH:
+
+```sh
+deno test -A tests/commons*.test.ts
+deno check api/engine/commons/ commons/
+deno run -A commons/build.ts
+COMMONS_EVIDENCE=/home/tester/otk/b-evidence deno run -A tests/integration/commons/run.ts
+sh hooks/pre-commit
+```
+
+The runner uses pinned celld 0.6.3, two `dev --no-watch` processes and separate
+durable roots outside the source tree. It withholds the first committed
+success, restarts both processes without `--clean`, observes an identical
+signed retry, the actual event verdict, one staged event/device obligation,
+ordered next-ID delivery and independent destination progress. It also tests
+issued-prefix races, replay after ACK, real storage refusal/recovery, wrong or
+absent certificates, stale pairing, public isolation and empty-queue alarms.
+Its loopback TLS proxy verifies a real client certificate and rebuilds headers
+for an isolated random per-instance hop. That hop and HTTP transport are
+lab-only. `facadeTls` supplies certificates; Commons uses their full-certificate
+fingerprint, not that helper's existing Facade SPKI pin.
+The households have independent TLS fixtures, certificate pins and pairing
+generations. Each authenticates with its own credential; cross-household,
+wrong and absent credentials are rejected with the target server CA in use.
+The interposed transport checks the approved target hostname, and collected
+second/concurrent obligations assert their actual transaction IDs.
+
+`tests/commons-worker.test.ts` and `tests/integration/commons/storage.ts` provide
+deterministic SQLite state-transition and injected platform-failure checks.
+Reuse these and `tests/fixtures/commons.ts` for later Home integration, but
+continue applying staged children through the normal Home owners. A successful
+lab run proves edge delivery and recoverable staging, not Home application,
+decryption, stock-client interoperability, live deployment or Cloudflare parity.
