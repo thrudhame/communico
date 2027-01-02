@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.2] - 2027-01-02
+
+### Fix
+
+- **Backup recovery:** Setup and the recovery CLI now default to the newest
+  retained backup. Setup lists only retained points, and both reject retired
+  points even if a hold still protects their files (`bffd7e31`).
+- **Facade status refresh:** Slow Facade and TLS status requests now finish
+  and update Admin even when another heartbeat arrives (`b7f1650a`).
+
+### Feature
+
+- **Facade fleet monitoring:** **Overview** shows how many paired Facades
+  are connected to Home. Open a node in **Facade & TLS > Status** to check
+  its last contact, replication backlog in both directions, peer links,
+  free disk space, running version and certificate delivery (`7d92a8de`).
+
 ## [0.2.1] - 2027-01-01
 
 ### Fix
