@@ -70,6 +70,11 @@ avoid rules that hide or expire files still needed for recovery.
 
 ## Guided recovery
 
+Setup and the recovery CLI verify signed commits and retention records before
+selecting a point. By default they use the newest retained point. A retired
+point is unavailable even if a hold still protects its files. If the selected
+point fails verification, recovery stops rather than choosing an older backup.
+
 ### Initial Setup
 
 On the Setup Welcome screen, choose **Restore from backup** to recover an

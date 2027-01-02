@@ -1,5 +1,4 @@
 import type { AdminApi } from './api.ts';
-import { createFacadeClient, tlsStateLabels } from './facade.ts';
 import { createFederationClient } from './federation.ts';
 import { createWarningsClient } from './warnings.ts';
 import type {
@@ -24,8 +23,6 @@ export type OverviewState = {
   warnings?: AdminWarning[];
   config?: Pick<SettingsView, 'restartRequired' | 'pendingRestart'>;
   peers?: number;
-  pairings?: number;
-  tls?: string;
   statusUnavailable?: boolean;
   warningsBusy?: boolean;
   error?: string;
@@ -38,7 +35,6 @@ export function createOverview(
 ) {
   const warnings = createWarningsClient(api);
   const federation = createFederationClient(api);
-  const facade = createFacadeClient(api);
   const reads = new Map<string, AbortController>();
   const failures = new Map<string, string>();
   let state: OverviewState = {};
@@ -104,17 +100,6 @@ export function createOverview(
     if (!topics || topics.includes('federation')) {
       void read('peers', async (signal) => ({
         peers: (await federation.peers(signal)).peers.length,
-      }));
-    }
-    if (!topics || topics.includes('facade')) {
-      void read('pairings', async (signal) => ({
-        pairings: (await facade.status(signal)).facade.length,
-      }));
-    }
-    if (!topics || topics.includes('facade') || topics.includes('config')) {
-      void read('tls', async (signal) => ({
-        tls: tlsStateLabels[(await facade.tlsStatus(signal)).tls.state] ??
-          'Unknown',
       }));
     }
   }

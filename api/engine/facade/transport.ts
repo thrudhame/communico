@@ -29,6 +29,10 @@ function failureStatus(error: unknown): number {
 export type LinkTls = { cert: string; key: string; ca: string[] };
 export const LINK_PREFIX = '/_communico/link/v1/';
 
+export function linkDeadlineMs() {
+  return config().federation.timeoutms;
+}
+
 export async function loadLinkTls(files: {
   linkcert: string;
   linkkey: string;
@@ -525,7 +529,7 @@ export class LinkClient {
             'link exchange deadline exceeded',
             503,
           ),
-        ), config().federation.timeoutms);
+        ), linkDeadlineMs());
       let response: IncomingMessage | undefined;
       const stop = () => {
         const error = signal.reason instanceof Error

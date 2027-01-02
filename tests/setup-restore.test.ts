@@ -12,6 +12,7 @@ import {
   generateRecoveryKit,
   generateWriterKeyPair,
   type RecoveryKit,
+  signRetentionRecord,
 } from '#engine/backup/automated/kit.ts';
 import {
   applySetupRestore,
@@ -20,7 +21,10 @@ import {
   type SetupRestoreContext,
   type SetupRestoreDependencies,
 } from '#root/api/setup/restore.ts';
-import { LocalBackupAdapter } from '#engine/backup/automated/repository.ts';
+import {
+  LocalBackupAdapter,
+  sweepUnreachableObjects,
+} from '#engine/backup/automated/repository.ts';
 import { publishEncryptedPoint } from '#engine/backup/automated/verify.ts';
 import { loadConfig } from '#engine/config.ts';
 import {
@@ -342,6 +346,44 @@ Deno.test('setup restore inspection is read-only and returns point choices', asy
     assertEquals(inspected.availablePoints.sort(), ['point-one', 'point-two']);
     assertEquals(inspected.storeDir, join(root, 'live-store'));
     assertEquals(await repositorySnapshot(adapter.root), before);
+
+    const expired = await adapter.readCommit('point-one');
+    await adapter.publishRetirement(
+      'retire-point-one',
+      await signRetentionRecord({
+        format: 1,
+        repositoryId: expired.payload.repositoryId,
+        writerKeyId: writer.keyId,
+        action: 'retire',
+        pointId: 'point-one',
+        issuedAt: cutAt,
+      }, writer.privateKeyPkcs8B64),
+    );
+    const sweep = await sweepUnreachableObjects(adapter, writer.publicKeyB64);
+    assertEquals(sweep.skippedReason, undefined);
+    assert(sweep.deletedObjectIds.includes(expired.payload.manifestObjectId));
+    assertEquals(await adapter.listCommits(), ['point-one', 'point-two']);
+    const afterSweep = await repositorySnapshot(adapter.root);
+    const ctx = context(root);
+    const body = { target: localTarget(adapter.root), kit };
+    const response = await handleSetupRestoreRequest(
+      request(body, bootstrapCode),
+      peer(),
+      ctx,
+    );
+    assertEquals(response.status, 200);
+    const retained: SetupRestoreInspection = await response.json();
+    assertEquals(retained.availablePoints, ['point-two']);
+    assertEquals(retained.preview.pointId, 'point-two');
+    assertFalse('availablePoints' in retained.preview);
+    const stale = await handleSetupRestoreRequest(
+      request({ ...body, pointId: 'point-one' }, bootstrapCode),
+      peer(),
+      ctx,
+    );
+    assertEquals(stale.status, 400);
+    assertStringIncludes(await stale.text(), 'unknown backup recovery point');
+    assertEquals(await repositorySnapshot(adapter.root), afterSweep);
   });
 });
 
@@ -366,7 +408,11 @@ Deno.test('setup restore refuses Facade points and managed keys without opt-in b
       ]
     ) {
       const ctx = await context(root, {
-        inspect: () => Promise.resolve(testCase.preview),
+        inspect: () =>
+          Promise.resolve({
+            preview: testCase.preview,
+            availablePoints: [testCase.preview.pointId],
+          }),
         replacement: replacement as SetupRestoreDependencies['replacement'],
       });
       const error = await assertRejects(

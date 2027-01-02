@@ -153,7 +153,7 @@ import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
 import {
   completeHistoricalPairing,
-  confirmHistoricalPairing,
+  confirmFixturePairing,
 } from './fixtures/historical-pairing.ts';
 import {
   openHistoricalJournalForSeed,
@@ -261,22 +261,24 @@ async function fixture(
     bundle.id,
     await fp.challenge(bundle.id, bundle.secret, homePin),
   );
-  const receipt = seedServer === serverSchema
-    ? await fp.complete(bundle.id, grant, homePin)
-    : await completeHistoricalPairing(
-      edge,
-      () => open('enrollment'),
-      node,
-      facadePin,
-      homePin,
-      bundle.id,
-      grant,
-    );
-  if (seedServer.version < 88) {
-    await confirmHistoricalPairing(home, bundle.id, grant, receipt);
-  } else {
-    await hp.confirm(bundle.id, receipt);
-  }
+  await confirmFixturePairing(
+    home,
+    seedServer.version,
+    hp,
+    bundle.id,
+    grant,
+    seedServer === serverSchema
+      ? await fp.complete(bundle.id, grant, homePin)
+      : await completeHistoricalPairing(
+        edge,
+        () => open('enrollment'),
+        node,
+        facadePin,
+        homePin,
+        bundle.id,
+        grant,
+      ),
+  );
   const signing = await makeRemoteServer(tenant.serverName);
   const source = await makeFakeRoom({
     roomId: '!replicated:logical.test',

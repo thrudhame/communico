@@ -17,13 +17,13 @@ import type {
   ReportKind,
   ReportsPage,
   Room,
-  TlsStatus,
   UserDetails,
   UsersPage,
 } from '../protocol/types.ts';
 import type { AdminApi } from './api.ts';
 import { createFacadeClient } from './facade.ts';
 import { createFederationClient } from './federation.ts';
+import { createFleet, type FleetView, initialFleet } from './fleet.ts';
 import type { AdminPage } from './navigation.ts';
 import {
   createOperationMutation,
@@ -69,7 +69,6 @@ type FederationData =
   | { tab: 'keys'; keys: FederationKeys }
   | { tab: 'outbox'; outbox: FederationOutbox };
 type FacadeData =
-  | { tab: 'status'; facade: FacadePairing[]; tls: TlsStatus }
   | { tab: 'replication'; replication: ReplicationProgress }
   | { tab: 'conflicts'; conflicts: Conflicts };
 
@@ -136,11 +135,6 @@ export function outboxDestinations(outbox: FederationOutbox) {
   );
 }
 
-export function canRotateTls(tls: TlsStatus) {
-  return (tls.mode === 'production' || tls.mode === 'staging') &&
-    tls.pairing?.state === 'paired';
-}
-
 export function reportTarget(report: Report) {
   return (report.kind === 'event'
     ? report.eventId
@@ -165,6 +159,7 @@ export type OperationsState = {
   federationTab: FederationTab;
   keySearch: string;
   facade: OperationRead<FacadeData>;
+  fleet: FleetView;
   facadeTab: FacadeTab;
   pairingSheet?: { busy?: boolean; reply?: FacadePairReply; error?: string };
   mutation: OperationMutation;
@@ -186,7 +181,9 @@ export const initialOperations: OperationsState = {
   federationTab: 'peers',
   keySearch: '',
   facade: {},
+  fleet: initialFleet,
   facadeTab: 'status',
+  pairingSheet: undefined,
   mutation: {},
 };
 
@@ -235,6 +232,7 @@ export function createOperations(
     (facade) => update({ facade }),
     explain,
   );
+  const fleet = createFleet(facadeApi, (fleet) => update({ fleet }), explain);
   const mutation = createOperationMutation(
     (mutation) => update({ mutation }),
     explain,
@@ -258,9 +256,12 @@ export function createOperations(
       case 'federation':
         if (!topics || topics.includes('federation')) void federation.refresh();
         break;
+      case 'overview':
       case 'facade':
         if (!topics || topics.includes('facade') || topics.includes('config')) {
-          void facade.refresh();
+          if (active === 'overview' || state.facadeTab === 'status') {
+            void fleet.refresh();
+          } else void facade.refresh();
         }
         break;
     }
@@ -633,17 +634,10 @@ export function createOperations(
   }
 
   async function readFacade(
-    tab: FacadeTab,
+    tab: FacadeData['tab'],
     query: ConflictSelector | undefined,
     signal: AbortSignal,
   ): Promise<FacadeData> {
-    if (tab === 'status') {
-      const [pairings, tls] = await Promise.all([
-        facadeApi.status(signal),
-        facadeApi.tlsStatus(signal),
-      ]);
-      return { tab, ...pairings, ...tls };
-    }
     if (tab === 'replication') {
       return { tab, ...await facadeApi.replication(undefined, signal) };
     }
@@ -652,6 +646,12 @@ export function createOperations(
 
   function selectFacade(facadeTab: FacadeTab) {
     update({ facadeTab });
+    if (facadeTab === 'status') {
+      facade.clear();
+      void fleet.start();
+      return;
+    }
+    fleet.stop();
     if (facadeTab === 'conflicts' && !conflictQuery) facade.clear();
     else {
       const query = conflictQuery;
@@ -664,13 +664,31 @@ export function createOperations(
     selectFacade('conflicts');
   }
 
+  function canRevoke(pairing: FacadePairing) {
+    if (active !== 'facade' || state.facadeTab !== 'status') return false;
+    const { current, nodes, pending } = state.fleet;
+    return current &&
+      [...nodes, ...pending].some(({ row }) =>
+        row.id === pairing.id && row.node === pairing.node &&
+        row.state === pairing.state && row.incarnation === pairing.incarnation
+      );
+  }
+
   function revokePairing(pairing: FacadePairing) {
+    if (!canRevoke(pairing)) return;
     mutation.open({
       title: 'Revoke pairing',
       message:
-        `Revoke ${pairing.node} (pairing ${pairing.id})? This facade will lose its connection to the home server.`,
+        `Revoke ${pairing.node} (pairing ${pairing.id})? This removes the Facade's access to Home.`,
       destructive: true,
-      execute: (_, signal) => facadeApi.revoke(pairing.id, signal),
+      execute: (_, signal) => {
+        if (!canRevoke(pairing)) {
+          throw new RangeError(
+            'Pairing changed or unavailable. Check Status again.',
+          );
+        }
+        return facadeApi.revoke(pairing.id, signal);
+      },
     });
   }
 
@@ -716,20 +734,35 @@ export function createOperations(
     }
   }
 
-  function rotateTls(tls: TlsStatus) {
-    if (!canRotateTls(tls)) return;
+  function rotateTls() {
+    const { rotationTarget, tlsName } = state.fleet;
+    if (
+      !rotationTarget || active !== 'facade' || state.facadeTab !== 'status'
+    ) return;
     mutation.open({
       title: 'Rotate key',
-      message: `Stage a new managed TLS key for ${
-        tls.name ?? tls.node ?? 'this server'
-      }?`,
+      message: `Stage a new shared managed TLS key for ${tlsName}?`,
       destructive: true,
-      execute: (_, signal) => facadeApi.rotateTls(signal),
+      execute: async (_, signal) => {
+        // Unlike revoke, rotation has no pairing ID in the request. Check
+        // the shared grant and key again after the operator confirms.
+        if (rotationTarget === state.fleet.rotationTarget) {
+          await fleet.refresh();
+          signal.throwIfAborted();
+        }
+        if (rotationTarget !== state.fleet.rotationTarget) {
+          throw new RangeError(
+            'Shared TLS changed or unavailable. Check Status again.',
+          );
+        }
+        return facadeApi.rotateTls(signal);
+      },
     });
   }
 
-  function stop() {
+  function stop(clearFleet = false) {
     active = undefined;
+    fleet.stop(clearFleet);
     users.clear();
     user.clear();
     rooms.clear();
@@ -747,6 +780,9 @@ export function createOperations(
   function start(page: AdminPage) {
     active = page;
     switch (page) {
+      case 'overview':
+        void fleet.start();
+        break;
       case 'users':
         openUsers();
         break;
@@ -769,6 +805,10 @@ export function createOperations(
     start,
     stop,
     refresh,
+    fleetConnection: fleet.connection,
+    heartbeat() {
+      return fleet.refresh('heartbeat');
+    },
     mutation,
     users: {
       filterUsers,

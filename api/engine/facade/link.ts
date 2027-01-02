@@ -255,6 +255,7 @@ export function linkHandler(options: {
   managedTls?(): ManagedTls | Promise<ManagedTls> | undefined;
   managedTlsProfile?: TlsProfile;
   authorityGeneration?(): Promise<number>;
+  telemetry?(): Promise<import('./telemetry.ts').FacadeTelemetry>;
   peerStatus?(raw: unknown): Promise<import('./peer-protocol.ts').PeerStatus[]>;
   checkAuthorityGeneration?(observedGeneration: number): Promise<number>;
   wireRanges?(): Promise<
@@ -655,6 +656,7 @@ export function linkHandler(options: {
               : ack;
           },
         ),
+        ...(options.telemetry && { telemetry: await options.telemetry() }),
       });
     }
     if (request.method === 'GET') {

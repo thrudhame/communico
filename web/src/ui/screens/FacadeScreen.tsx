@@ -1,21 +1,17 @@
 import { createSignal, For, Show } from 'solid-js';
-import { tlsStateLabels } from '../../client/facade.ts';
 import {
-  canRotateTls,
   conflictKinds,
   type createOperations,
   facadeTabs,
   operationOptions,
   type OperationsState,
 } from '../../client/operations.ts';
-import { formatTimestamp } from '../../protocol/format.ts';
 import type {
   Conflicts,
   ConflictSelector,
-  FacadePairing,
   ReplicationProgress,
-  TlsStatus,
 } from '../../protocol/types.ts';
+import { FacadeStatus } from '../components/FacadeStatus.tsx';
 import {
   OperationTabs,
   ReadNotice,
@@ -120,144 +116,6 @@ function PairFacadeSheet(props: {
         </p>
       </Show>
     </Sheet>
-  );
-}
-
-function nodeTls(tls: TlsStatus, node: string) {
-  const item = tls.nodes?.find((entry) => entry.node === node);
-  if (!item) return 'Not reported';
-  if (item.error) return `Error: ${item.error}`;
-  const leaf = item.inventory?.leaf;
-  if (!leaf) return 'Waiting for certificate';
-  if (leaf.expires <= Date.now()) return 'Expired';
-  return `${
-    item.inventory?.delivery === 'pending' ? 'Delivery pending' : 'Valid'
-  } until ${formatTimestamp(leaf.expires)}`;
-}
-
-function FacadeStatus(props: {
-  pairings: FacadePairing[];
-  tls: TlsStatus;
-  actions: FacadeActions;
-}) {
-  return (
-    <div class='operation-stack facade__status'>
-      <section>
-        <h2>
-          <Icon name='shield' />Pairing
-        </h2>
-        <For
-          each={props.pairings}
-          keyed={(pairing) => pairing.id}
-          fallback={<p class='operation-note'>No facade pairings.</p>}
-        >
-          {(pairing) => (
-            <dl class='facade__facts'>
-              <div>
-                <dt title={pairing().id}>{pairing().node}</dt>
-                <dd>
-                  <span
-                    class={[
-                      'status-dot',
-                      pairing().state === 'paired' && 'status-dot--live',
-                    ]}
-                  />
-                  {pairing().state === 'paired' ? 'Active' : pairing().state}
-                </dd>
-              </div>
-              <Show
-                when={props.pairings.length > 1 && pairing().state === 'paired'}
-              >
-                <Show when={props.tls.nodes}>
-                  <div>
-                    <dt>Managed TLS</dt>
-                    <dd>{nodeTls(props.tls, pairing().node)}</dd>
-                  </div>
-                </Show>
-                <div>
-                  <dt>Peer mesh</dt>
-                  <dd>
-                    {pairing().peers?.map((peer) =>
-                      `${peer.node}: ${
-                        peer.connected ? 'connected' : 'disconnected'
-                      } (r${peer.rosterRevision})`
-                    ).join(', ') || 'Not reported'}
-                  </dd>
-                </div>
-                <Show when={pairing().observed}>
-                  <div>
-                    <dt>Last report</dt>
-                    <dd>{formatTimestamp(pairing().observed!)}</dd>
-                  </div>
-                </Show>
-              </Show>
-              <div>
-                <dt>Duplicate transactions</dt>
-                <dd>
-                  {pairing().roamingDuplicateTransactions ?? 'Not reported'}
-                  <Show when={pairing().state !== 'revoked'}>
-                    <Button
-                      variant='danger-link'
-                      onClick={() => props.actions.revokePairing(pairing())}
-                    >
-                      Revoke pairing
-                    </Button>
-                  </Show>
-                </dd>
-              </div>
-            </dl>
-          )}
-        </For>
-      </section>
-      <section>
-        <h2>
-          <Icon name='lock' />Managed TLS
-        </h2>
-        <dl class='facade__facts'>
-          <div>
-            <dt>Mode</dt>
-            <dd>{tlsStateLabels[props.tls.mode]}</dd>
-          </div>
-          <div>
-            <dt>Status</dt>
-            <dd>
-              <Show when={props.tls.state === 'ready'}>
-                <span class='status-dot status-dot--live' />
-              </Show>
-              {tlsStateLabels[props.tls.state]}
-            </dd>
-          </div>
-          <div>
-            <dt>Certificate expires</dt>
-            <dd>
-              {props.tls.leaf
-                ? formatTimestamp(props.tls.leaf.expires)
-                : 'Not issued'}
-            </dd>
-          </div>
-          <div>
-            <dt>Next renewal</dt>
-            <dd>
-              {props.tls.nextRenewal === null
-                ? 'Not scheduled'
-                : formatTimestamp(props.tls.nextRenewal)}
-            </dd>
-          </div>
-          <div>
-            <dt>Last error</dt>
-            <dd>{props.tls.lastError ?? 'None'}</dd>
-          </div>
-        </dl>
-        <Show when={canRotateTls(props.tls)}>
-          <Button
-            variant='outline'
-            onClick={() => props.actions.rotateTls(props.tls)}
-          >
-            Rotate key
-          </Button>
-        </Show>
-      </section>
-    </div>
   );
 }
 
@@ -426,10 +284,6 @@ export function FacadeScreen(props: {
   actions: FacadeActions;
   onRetry(): void;
 }) {
-  function status() {
-    const data = props.state.facade.data;
-    return data?.tab === 'status' ? data : undefined;
-  }
   function replication() {
     const data = props.state.facade.data;
     return data?.tab === 'replication' ? data.replication : undefined;
@@ -447,25 +301,17 @@ export function FacadeScreen(props: {
         onChange={props.actions.selectFacade}
       />
       <Show when={props.state.facadeTab === 'status'}>
-        <div class='facade__pair-actions'>
-          <Button variant='primary' onClick={props.actions.openPairing}>
-            Pair a facade
-          </Button>
-        </div>
+        <FacadeStatus
+          fleet={props.state.fleet}
+          confirming={!!props.state.mutation.dialog}
+          actions={props.actions}
+          onRetry={props.onRetry}
+        />
       </Show>
       <Show when={props.state.pairingSheet}>
         {(state) => <PairFacadeSheet state={state()} actions={props.actions} />}
       </Show>
       <ReadNotice state={props.state.facade} onRetry={props.onRetry} />
-      <Show when={status()}>
-        {(data) => (
-          <FacadeStatus
-            pairings={data().facade}
-            tls={data().tls}
-            actions={props.actions}
-          />
-        )}
-      </Show>
       <Show when={replication()}>
         {(data) => <Replication data={data()} />}
       </Show>

@@ -446,11 +446,6 @@
   max-inline-size: 5.6em;
 }
 
-.facade__pair-actions {
-  display: flex;
-  justify-content: flex-end;
-}
-
 .sheet.setup-pair-sheet {
   inline-size: min(36rem, 94vw);
   max-block-size: calc(100dvh - var(--header-height) - 1rem);

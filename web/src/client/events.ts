@@ -17,6 +17,7 @@ type EventState =
 type EventOptions = {
   open: OpenEventSocket;
   onChanged(topics: readonly EventTopic[]): void;
+  onHeartbeat?(): void;
   onBoot(bootId: string): void;
   onReconnect(): void;
   onSessionEnded(): void;
@@ -156,6 +157,7 @@ export function createEventStream(options: EventOptions) {
         }
         if (state.status !== 'live') return;
         watch(state.heartbeatMs * 2);
+        if (frame.type === 'ping') options.onHeartbeat?.();
         if (frame.type !== 'changed') return;
         for (const topic of frame.topics) pending.add(topic);
         if (pending.size) {

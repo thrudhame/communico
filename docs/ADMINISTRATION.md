@@ -41,6 +41,42 @@ Headless and swarm nodes can leave `[admin.http].bind` empty (the default) and
 omit the web build. The private `admin.sock` remains available. A configured
 listener without `web/dist/` serves the Admin HTTP API without the browser UI.
 
+## Facade connections
+
+**Overview** and **Facade & TLS > Status** count the paired Facades that
+Home can reach, for example "2 of 3 connected to Home". The third Facade
+can still serve public traffic. **Live** in the top bar refers to your
+browser's event connection to Admin.
+
+| Reading      | What to check                                                                                                                                                                                                   |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Connected    | Home has recent authenticated contact. **Catching up** means known journal records still await acknowledgement or application.                                                                                  |
+| Lost contact | Home had contact and the link failed. Check the last successful exchange, network path and Facade service. Check public HTTPS separately.                                                                       |
+| Unknown      | Home may be waiting for first contact, or the last reading expired. If Admin is offline or the refresh failed, the dated count is historical. Retry or wait for the connection and automatic refresh to return. |
+| Not reported | Home lacks evidence for that reading. An older Facade may omit disk or version while the link works. A missing backlog is not zero.                                                                             |
+
+Open a row for **Replication**. Outbound counts records Home published
+whose application the Facade has yet to acknowledge. Inbound counts records
+Home received but has yet to apply. **None pending** covers known streams
+only. Use the Replication tab for individual streams and Conflicts to look
+up conflicting operations. The duplicate transaction count belongs to that
+pairing. A peer link reported by A about B says nothing about B's view of A.
+Check each observation time: free disk is space available to the service on
+the Facade's store volume, not its configured storage budget.
+
+**Pair a facade** starts enrollment. For a pending enrollment, paste the Home
+code into the Facade wizard. During **Granting access**, Home is waiting for
+the Facade to confirm. Restart Home if prompted. These entries and revoked
+pairings are outside the count. When revoking, check the pairing ID in the
+confirmation, especially if a [replacement](FACADE.md#active-active-fleets)
+uses the same name. A replacement starts with its own readings.
+
+**Shared TLS** shows managed renewal and key rotation. Confirming **Rotate
+key** stages a shared key. Check certificate delivery and expiry in each
+Facade's row. A delivery acknowledgement does not test the public listener.
+With managed TLS off, external TLS is unknown. A TLS read failure leaves the
+Home link readings available.
+
 ## Backups
 
 Open **Admin > Backups** to manage automated encrypted server backups. The

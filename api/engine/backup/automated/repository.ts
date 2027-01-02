@@ -56,7 +56,9 @@ export interface BackupDestinationAdapter {
     recordId: string,
     record: SignedRetentionRecord,
   ): Promise<void>;
-  listRetirements(): Promise<{ id: string; record: SignedRetentionRecord }[]>;
+  listRetirements(
+    options?: { allowMissingDirectory?: boolean },
+  ): Promise<{ id: string; record: SignedRetentionRecord }[]>;
   acquireHold(hold: HoldRecord): Promise<void>;
   releaseHold(holdId: string): Promise<void>;
   listHolds(): Promise<HoldRecord[]>;
@@ -251,24 +253,34 @@ async function listIds(path: string, suffix = ''): Promise<string[]> {
   return ids.sort();
 }
 
-function markCommit(
-  pointId: string,
-  record: SignedCommitRecord,
-  markedObjectIds: Set<string>,
-): void {
+function* commitObjectIds({ payload }: SignedCommitRecord) {
+  yield payload.manifestObjectId;
+  yield payload.inventoryRootId;
+  yield* payload.referencedObjectIds;
+}
+
+function validateCommit(record: SignedCommitRecord): void {
   const payload = record.payload;
-  const objectIds = [
-    payload.manifestObjectId,
-    payload.inventoryRootId,
-    ...payload.referencedObjectIds,
-  ];
-  for (const objectId of objectIds) {
-    assertValidId(objectId);
-    markedObjectIds.add(objectId);
+  assertValidId(payload.repositoryId);
+  if (
+    typeof payload.cutAt !== 'string' ||
+    !Number.isFinite(Date.parse(payload.cutAt)) ||
+    !Number.isSafeInteger(payload.sequence)
+  ) {
+    throw new Error('backup commit has an invalid recovery cut');
   }
-  if (objectIds.length < 2) {
-    throw new Error('commit ' + pointId + ' has an incomplete inventory');
+  if (
+    payload.format !== 1 ||
+    (payload.role !== 'home' && payload.role !== 'facade') ||
+    typeof payload.recipient !== 'string' || !payload.recipient ||
+    !Array.isArray(payload.referencedObjectIds) ||
+    ![payload.manifestSha256, payload.inventoryRootSha256].every((digest) =>
+      typeof digest === 'string' && /^[0-9a-f]{64}$/.test(digest)
+    )
+  ) {
+    throw new Error('invalid backup commit metadata');
   }
+  for (const id of commitObjectIds(record)) assertValidId(id);
 }
 
 type TrustedWriter = string | {
@@ -303,63 +315,117 @@ async function verifyWithTrustedWriters<
   record: T,
   trustedWriters: readonly TrustedWriter[],
   verify: (record: T, writerPublicKeyB64: string) => Promise<boolean>,
-): Promise<boolean> {
+): Promise<string | undefined> {
+  const keyId = record?.payload?.writerKeyId;
+  if (typeof keyId !== 'string' || !keyId) return undefined;
   for (const writer of trustedWriters) {
-    if (typeof writer === 'string') {
-      if (await verify(record, writer)) return true;
-    } else if (
-      record.payload.writerKeyId === writer.keyId &&
-      await verify(record, writer.publicKeyB64)
-    ) {
-      return true;
-    }
+    if (typeof writer !== 'string' && writer.keyId !== keyId) continue;
+    const key = typeof writer === 'string' ? writer : writer.publicKeyB64;
+    if (await verify(record, key)) return key;
   }
-  return false;
+  return undefined;
+}
+
+export type VerifiedCommit = {
+  pointId: string;
+  record: SignedCommitRecord;
+  writerPublicKeyB64: string;
+  retired: boolean;
+};
+
+async function readVerifiedInventory(
+  adapter: BackupDestinationAdapter,
+  trustedWriters: TrustedWriters,
+  purpose: 'recovery' | 'sweep',
+): Promise<Map<string, VerifiedCommit>> {
+  const writers = normalizeTrustedWriters(trustedWriters);
+  const commits = new Map<string, VerifiedCommit>();
+  for (const pointId of await adapter.listCommits()) {
+    assertValidId(pointId);
+    if (commits.has(pointId)) {
+      throw new Error('backup destination has no unambiguous recovery points');
+    }
+    const record = await adapter.readCommit(pointId);
+    const writerPublicKeyB64 = await verifyWithTrustedWriters(
+      record,
+      writers,
+      verifyCommitRecord,
+    );
+    if (!writerPublicKeyB64) {
+      throw new Error('commit signature verification failed');
+    }
+    validateCommit(record);
+    commits.set(pointId, {
+      pointId,
+      record,
+      writerPublicKeyB64,
+      retired: false,
+    });
+  }
+
+  const decisions = await adapter.listRetirements({
+    allowMissingDirectory: purpose === 'recovery',
+  });
+  const decisionIds = new Set<string>();
+  for (const { id, record } of decisions) {
+    assertValidId(id);
+    if (decisionIds.has(id)) throw new Error('ambiguous retention record');
+    decisionIds.add(id);
+    if (
+      !await verifyWithTrustedWriters(record, writers, verifyRetentionRecord)
+    ) {
+      throw new Error('retention signature verification failed');
+    }
+    const { action, pointId, repositoryId, issuedAt, format } = record.payload;
+    if (action !== 'pin' && action !== 'unpin' && action !== 'retire') {
+      throw new Error('unknown retention action');
+    }
+    if (
+      format !== 1 || typeof issuedAt !== 'string' ||
+      !Number.isFinite(Date.parse(issuedAt))
+    ) {
+      throw new Error('invalid backup retention metadata');
+    }
+    assertValidId(pointId);
+    const commit = commits.get(pointId);
+    if (!commit || commit.record.payload.repositoryId !== repositoryId) {
+      throw new Error('retention record does not match a repository commit');
+    }
+    if (action === 'retire') commit.retired = true;
+  }
+  return commits;
+}
+
+export async function readRetainedCommits(
+  adapter: BackupDestinationAdapter,
+  trustedWriters: TrustedWriters,
+): Promise<VerifiedCommit[]> {
+  const commits = await readVerifiedInventory(
+    adapter,
+    trustedWriters,
+    'recovery',
+  );
+  return [...commits.values()].filter((commit) => !commit.retired);
 }
 
 async function readReachability(
   adapter: BackupDestinationAdapter,
   trustedWriters: TrustedWriters,
 ): Promise<Reachability> {
-  const writers = normalizeTrustedWriters(trustedWriters);
-  const pointIds = await adapter.listCommits();
+  const commits = await readVerifiedInventory(adapter, trustedWriters, 'sweep');
   const holds = await adapter.listHolds();
   const heldPointIds = new Set(holds.flatMap((hold) => hold.pointIds));
   for (const pointId of heldPointIds) {
-    if (!pointIds.includes(pointId)) {
+    if (!commits.has(pointId)) {
       throw new Error('an active hold names an unlisted commit');
     }
   }
 
-  const commits: { pointId: string; record: SignedCommitRecord }[] = [];
-  for (const pointId of pointIds) {
-    const record = await adapter.readCommit(pointId);
-    if (!await verifyWithTrustedWriters(record, writers, verifyCommitRecord)) {
-      throw new Error('commit signature verification failed');
-    }
-    commits.push({ pointId, record });
-  }
-
-  const retiredPointIds = new Set<string>();
-  for (const { record } of await adapter.listRetirements()) {
-    if (
-      !await verifyWithTrustedWriters(record, writers, verifyRetentionRecord)
-    ) {
-      throw new Error('retention signature verification failed');
-    }
-    const action: unknown = record.payload.action;
-    if (action !== 'pin' && action !== 'unpin' && action !== 'retire') {
-      throw new Error('unknown retention action');
-    }
-    assertValidId(record.payload.pointId);
-    if (action === 'retire') retiredPointIds.add(record.payload.pointId);
-  }
-
   const markedObjectIds = new Set<string>();
   const protectedPointIds: string[] = [];
-  for (const { pointId, record } of commits) {
-    if (retiredPointIds.has(pointId) && !heldPointIds.has(pointId)) continue;
-    markCommit(pointId, record, markedObjectIds);
+  for (const { pointId, record, retired } of commits.values()) {
+    if (retired && !heldPointIds.has(pointId)) continue;
+    for (const id of commitObjectIds(record)) markedObjectIds.add(id);
     protectedPointIds.push(pointId);
   }
   protectedPointIds.sort();
@@ -667,12 +733,25 @@ export class LocalBackupAdapter implements BackupDestinationAdapter {
     await this.writeJsonOnce('retirements', recordId, record);
   }
 
-  async listRetirements(): Promise<
-    { id: string; record: SignedRetentionRecord }[]
-  > {
+  async listRetirements(
+    options?: { allowMissingDirectory?: boolean },
+  ): Promise<{ id: string; record: SignedRetentionRecord }[]> {
     await this.checkMount();
+    let directory: string;
+    try {
+      directory = await this.layoutDirectory('retirements');
+    } catch (error) {
+      // Older read-only copies may omit the entire directory. Confirm its
+      // absence at the root; a missing listed record is always an error.
+      if (
+        options?.allowMissingDirectory && error instanceof Deno.errors.NotFound
+      ) {
+        const entries = await directoryEntries(this.root);
+        if (!entries.some((entry) => entry.name === 'retirements')) return [];
+      }
+      throw error;
+    }
     const records: { id: string; record: SignedRetentionRecord }[] = [];
-    const directory = await this.layoutDirectory('retirements');
     for (const id of await listIds(directory, '.json')) {
       const record = await readJson(
         await this.targetPath('retirements', id, '.json'),

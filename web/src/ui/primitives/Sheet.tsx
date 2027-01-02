@@ -9,7 +9,8 @@ export function Sheet(props: {
   class?: string;
   busy?: boolean;
   leading?: JSX.Element;
-  closeText?: string;
+  closeText?: JSX.Element;
+  focusClose?: boolean;
   onDismiss(): void;
   children: JSX.Element;
 }) {
@@ -55,7 +56,9 @@ export function Sheet(props: {
     >
       <header class='sheet__title'>
         {props.leading}
-        <h2 id={heading} tabindex={-1} autofocus>{props.title}</h2>
+        <h2 id={heading} tabindex={-1} autofocus={!props.focusClose}>
+          {props.title}
+        </h2>
         <Show
           when={props.closeText}
           fallback={
@@ -70,6 +73,7 @@ export function Sheet(props: {
           <Button
             class='sheet__close'
             variant='outline'
+            autofocus={props.focusClose}
             onClick={dismiss}
             disabled={props.busy}
           >

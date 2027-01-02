@@ -17,7 +17,7 @@ import { homePublicKeys, Pairings } from '#engine/facade/pairing.ts';
 import { LinkError, RESTORE_SEAL_CAPABILITY } from '#engine/facade/protocol.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from './fixtures/server-schema-history.ts';
-import { confirmHistoricalPairing } from './fixtures/historical-pairing.ts';
+import { confirmFixturePairing } from './fixtures/historical-pairing.ts';
 import { openStore, type Store } from '#engine/store/index.ts';
 import { openTenant, tenantSchema } from '#engine/tenant/index.ts';
 import type { Database } from '#engine/store/db.ts';
@@ -424,7 +424,8 @@ Deno.test('home key document publishes approved node keys and durable prospectiv
 });
 
 Deno.test('v28 upgrade retains enrolled authority while adding prospective key retirement', async () => {
-  const f = await fixture(historicalServerSchema(35));
+  const seedServer = historicalServerSchema(35);
+  const f = await fixture(seedServer);
   try {
     // Current enrollment runs only after ordinary facade startup migrates
     // its store. Keep the historic home as the seed for the v28 upgrade below.
@@ -435,15 +436,36 @@ Deno.test('v28 upgrade retains enrolled authority while adding prospective key r
     const grant = await f.hp.grant(bundle.id, transcript);
     const receipt = await f.fp.complete(bundle.id, grant, homePin);
     await assertRejects(() =>
-      confirmHistoricalPairing(f.home(), 'another-pairing', grant, receipt)
+      confirmFixturePairing(
+        f.home(),
+        seedServer.version,
+        f.hp,
+        'another-pairing',
+        grant,
+        receipt,
+      )
     );
     await assertRejects(() =>
-      confirmHistoricalPairing(f.home(), bundle.id, grant, {
-        ...receipt,
-        body: { ...receipt.body, grantHash: 'another-grant' },
-      })
+      confirmFixturePairing(
+        f.home(),
+        seedServer.version,
+        f.hp,
+        bundle.id,
+        grant,
+        {
+          ...receipt,
+          body: { ...receipt.body, grantHash: 'another-grant' },
+        },
+      )
     );
-    await confirmHistoricalPairing(f.home(), bundle.id, grant, receipt);
+    await confirmFixturePairing(
+      f.home(),
+      seedServer.version,
+      f.hp,
+      bundle.id,
+      grant,
+      receipt,
+    );
     const server = await f.home().server();
     await server.tx(async (conn) => {
       await conn.exec(

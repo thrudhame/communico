@@ -5,14 +5,18 @@ import type { NodeIdentity } from '#engine/facade/identity.ts';
 import { type Grant, Pairings, type Receipt } from '#engine/facade/pairing.ts';
 import type { Store } from '#engine/store/index.ts';
 
-/** Seed only a pre-roster Home, using the genuine receipt returned by complete
- * or completeHistoricalPairing. Current Home confirmation owns roster checks. */
-export async function confirmHistoricalPairing(
-  historical: Store,
+const PEER_ROSTER_VERSION = 88;
+
+/** Only pre-roster Homes need the Facade's signed receipt seeded directly. */
+export async function confirmFixturePairing(
+  home: Store,
+  version: number,
+  hp: Pairings,
   id: string,
   grant: Grant,
   receipt: Receipt,
 ) {
+  if (version >= PEER_ROSTER_VERSION) return hp.confirm(id, receipt);
   assertEquals(grant.body.transcript.body.context.id, id);
   assertEquals(receipt.body.pairing, id);
   assertEquals(
@@ -20,7 +24,7 @@ export async function confirmHistoricalPairing(
     createHash('sha256').update(canonicalJson(grant)).digest('hex'),
   );
   assertEquals(
-    await (await historical.server()).execute(
+    await (await home.server()).execute(
       `UPDATE facade_pairings SET state='paired',receipt_json=?
        WHERE id=? AND side='home' AND state='granting'
          AND receipt_json IS NULL AND revision=? AND grant_json=?`,

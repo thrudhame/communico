@@ -10,8 +10,8 @@ import {
   readProtectedFile,
   writeProtectedFile,
 } from '#engine/facade/identity.ts';
-import { Pairings, pairingStatus } from '#engine/facade/pairing.ts';
-import { reportedPeers } from '#engine/facade/peer-protocol.ts';
+import { Pairings } from '#engine/facade/pairing.ts';
+import { homeFleetStatus } from '#engine/facade/fleet.ts';
 import {
   integer,
   LINK_CAPABILITIES,
@@ -224,11 +224,7 @@ export function homeFacadeOperations(app: App): Record<string, Operation> {
   const operations = facadeOperations({
     role: 'home',
     tenant: () => Promise.resolve(app.tenant),
-    status: async () =>
-      (await pairingStatus(app.server)).map((pair) => ({
-        ...pair,
-        ...reportedPeers(app.server, pair.id),
-      })),
+    status: () => homeFleetStatus(app.server, app.tenant.serverName),
     progress: (scopes) =>
       replicationProgress(app.store, app.tenant.serverName, 'home', scopes),
     pairings,

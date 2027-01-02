@@ -7,6 +7,7 @@ import {
   scheduleDynamicInterval,
 } from '#engine/dynamic-interval.ts';
 import { acceptsStream, type Hello, type JournalClient } from './client.ts';
+import type { registerFacadeWorker } from './fleet.ts';
 import type { Heads, Journal, PageLimits } from './journal.ts';
 import type { TlsProfile } from '#engine/tls/wire.ts';
 import type { Database } from '#engine/store/db.ts';
@@ -105,13 +106,22 @@ export class JournalReconciler {
   private readonly running = new Map<string, Promise<void>>();
   private readonly rerun = new Set<string>();
   private readonly dependencies = new ApplicationDependencies();
-  private readonly hello = coalesceHello((signal) =>
-    this.options.client.hello(signal)
-  );
+  // Observe once per actual exchange, including fresh per-stream reads.
+  // Coalesced callers must not re-date one response when they resume.
+  private readonly hello = coalesceHello(async (signal) => {
+    try {
+      const hello = await this.options.client.hello(signal);
+      if (hello.observation !== null) this.helloHealth?.(true, hello);
+      return hello;
+    } catch (error) {
+      this.helloHealth?.(false);
+      throw error;
+    }
+  });
   constructor(
     private readonly options: Options,
     private readonly activityProgressed: () => void = () => {},
-    private readonly helloHealth?: (ready: boolean) => void,
+    private readonly helloHealth?: (ready: boolean, hello?: Hello) => void,
   ) {}
 
   async reconcile(
@@ -122,13 +132,7 @@ export class JournalReconciler {
     function includes(stream: Stream) {
       return !selected || selected.has(key(stream));
     }
-    const hello = await this.hello(signal).then((hello) => {
-      this.helloHealth?.(true);
-      return hello;
-    }, (error) => {
-      this.helloHealth?.(false);
-      throw error;
-    });
+    const hello = await this.hello(signal);
     if (hello.retainedReplay) await this.options.prepareRetainedExports?.();
     const { client, journal } = this.options;
     const outgoing = (await journal.streams(client.peer.node, 'out')).filter((
@@ -438,6 +442,7 @@ export function startHomeLinkWorker(
     ): Promise<boolean>;
     observeHello?(hello: Hello): void | Promise<void>;
     observeHealth?(healthy: boolean): void;
+    fleet?: ReturnType<typeof registerFacadeWorker>;
     exchangeTls?(profile: TlsProfile, signal: AbortSignal): Promise<void>;
   },
 ): {
@@ -452,8 +457,10 @@ export function startHomeLinkWorker(
   let activityPending = false;
   let waiting: (() => void) | undefined;
   let ready = false;
-  function setReady(healthy: boolean) {
-    if (ready === healthy || (healthy && signal.aborted)) return;
+  function setReady(healthy: boolean, hello?: Hello) {
+    if (healthy && signal.aborted) return;
+    options.fleet?.observe(healthy, hello);
+    if (ready === healthy) return;
     ready = healthy;
     options.observeHealth?.(healthy);
   }
@@ -647,6 +654,7 @@ export function startHomeLinkWorker(
     close() {
       return closed ??= (async () => {
         periodic.close();
+        options.fleet?.close();
         controller.abort();
         setReady(false);
         wake();

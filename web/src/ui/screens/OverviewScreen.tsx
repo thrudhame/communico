@@ -2,6 +2,7 @@ import type { JSX } from '@solidjs/web';
 import { Show } from 'solid-js';
 import coast from '../../assets/coast-banner.webp';
 import type { BackupsState } from '../../client/backups.ts';
+import type { FleetView } from '../../client/fleet.ts';
 import type { OverviewState } from '../../client/overview.ts';
 import { routeHref } from '../../platform/router.ts';
 import { formatBytes, formatUptimeLabel } from '../../protocol/format.ts';
@@ -61,6 +62,7 @@ function countLabel(
 
 export function OverviewScreen(props: {
   state: OverviewState;
+  fleet: FleetView;
   backups?: Pick<BackupsState, 'health'>;
   serverName: string;
   onDismissWarning(id: AdminWarning['id']): void;
@@ -122,6 +124,12 @@ export function OverviewScreen(props: {
         <Show when={props.state.error}>
           <StatusBanner>{props.state.error}</StatusBanner>
         </Show>
+        <Show when={props.fleet.notice}>
+          <StatusBanner>Facades: {props.fleet.notice}</StatusBanner>
+        </Show>
+        <Show when={props.fleet.tlsError}>
+          <StatusBanner>{props.fleet.tlsError}</StatusBanner>
+        </Show>
       </div>
       <div class='overview__columns'>
         <section class='overview__storage' aria-labelledby='storage-title'>
@@ -166,10 +174,10 @@ export function OverviewScreen(props: {
               {countLabel(props.state.peers, 'peer', 'peers')}
             </ConnectionRow>
             <ConnectionRow href={facade} icon='shield' title='Facade'>
-              {countLabel(props.state.pairings, 'pairing', 'pairings')}
+              {props.fleet.summary}
             </ConnectionRow>
             <ConnectionRow href={facade} icon='lock' title='Managed TLS'>
-              {props.state.tls ?? 'Unavailable'}
+              {props.fleet.tlsLabel}
             </ConnectionRow>
           </ul>
         </section>

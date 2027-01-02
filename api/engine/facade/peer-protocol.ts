@@ -40,18 +40,6 @@ export function peerStatusOf(raw: unknown): PeerStatus {
     rosterRevision: integer(r.rosterRevision),
   };
 }
-const reports = new WeakMap<
-  object,
-  Map<string, { peers: PeerStatus[]; observed: number }>
->();
-export function reportPeers(db: object, id: string, peers: PeerStatus[]) {
-  const map = reports.get(db) ?? new Map();
-  map.set(id, { peers, observed: Date.now() });
-  reports.set(db, map);
-}
-export function reportedPeers(db: object, id: string) {
-  return reports.get(db)?.get(id);
-}
 
 export function peerHelloOf(raw: unknown, peer: PeerRosterEntry) {
   const row = exact(raw, ['node', 'incarnation', 'roster']);
