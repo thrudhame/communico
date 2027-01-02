@@ -138,6 +138,28 @@ export function commonsState<T extends string>(
     : null;
 }
 
+export function positiveCommonsAttempt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+/** Refusal history survives handoff and completion; permission never does. */
+export function commonsJobAttempts(
+  destination: string,
+  state: unknown,
+  refused: unknown,
+  resume: unknown,
+): { refusedAttempt: number | null; resumeAttempt: number | null } {
+  if (
+    commonsState(state, COMMONS_JOB_STATES) === null ||
+    !(refused === null || positiveCommonsAttempt(refused)) ||
+    !(resume === null || positiveCommonsAttempt(resume)) ||
+    (state === 'prepared' && refused !== null) ||
+    (state !== 'refused' && resume !== null) ||
+    (resume !== null && (refused === null || resume !== refused))
+  ) throw new CommonsDeliveryDivergence(destination, 'stored refusal');
+  return { refusedAttempt: refused, resumeAttempt: resume };
+}
+
 /** Stored verdicts are local evidence only after the same Matrix validation as
  * the wire response. Never let damaged JSON become a peer failure or an ACK. */
 export function commonsJobResult(
@@ -208,7 +230,15 @@ export async function commonsDeliveryOwner(
     "SELECT * FROM commons_jobs WHERE destination=? AND state NOT IN ('settled-awaiting-ack','acknowledged')",
     [destination],
   );
-  for (const job of jobs) commonsJobResult(destination, job.state, job.result);
+  for (const job of jobs) {
+    commonsJobResult(destination, job.state, job.result);
+    commonsJobAttempts(
+      destination,
+      job.state,
+      job.refused_attempt,
+      job.resume_attempt,
+    );
+  }
   if (!receipt) {
     if (projection || jobs.length) fail('selection ownership');
     return null;
@@ -251,7 +281,15 @@ export async function commonsDeliveryOwner(
     'SELECT * FROM commons_jobs WHERE destination=? AND txn_id=?',
     [destination, receipt.txn_id],
   );
-  if (job) commonsJobResult(destination, job.state, job.result);
+  if (job) {
+    commonsJobResult(destination, job.state, job.result);
+    commonsJobAttempts(
+      destination,
+      job.state,
+      job.refused_attempt,
+      job.resume_attempt,
+    );
+  }
   if (jobs.some((other) => other.txn_id !== receipt.txn_id)) {
     fail('selection ownership');
   }

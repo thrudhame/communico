@@ -2,6 +2,7 @@ import type { Database } from '#engine/store/db.ts';
 import {
   COMMONS_JOB_STATES,
   CommonsDeliveryDivergence,
+  commonsJobAttempts,
   commonsJobResult,
   commonsState,
   protectedDeliveryRows,
@@ -39,7 +40,7 @@ export async function commonsDeliveryStatus(
         [peer, peer, peer],
       );
       const jobs = await db.query(
-        'SELECT txn_id,state,diagnostic,result FROM commons_jobs WHERE destination=? ORDER BY txn_id',
+        'SELECT txn_id,state,diagnostic,result,digest,refused_attempt,resume_attempt FROM commons_jobs WHERE destination=? ORDER BY txn_id',
         [peer],
       );
       const [capacity] = await db.query(
@@ -55,8 +56,18 @@ export async function commonsDeliveryStatus(
         const state = commonsState(job.state, COMMONS_JOB_STATES);
         let result = null;
         let valid = false;
+        let attempts = {
+          refusedAttempt: null as number | null,
+          resumeAttempt: null as number | null,
+        };
         try {
           result = commonsJobResult(peer, job.state, job.result);
+          attempts = commonsJobAttempts(
+            peer,
+            job.state,
+            job.refused_attempt,
+            job.resume_attempt,
+          );
           if (
             job.state === 'settled-awaiting-ack' || job.state === 'acknowledged'
           ) {
@@ -82,6 +93,19 @@ export async function commonsDeliveryStatus(
           pendingAck: job.state === 'settled-awaiting-ack' &&
             valid,
           refusal: job.state === 'refused',
+          digest: valid && divergence === null && job.state === 'refused'
+            ? String(job.digest)
+            : null,
+          attempt: valid && divergence === null && job.state === 'refused'
+            ? attempts.refusedAttempt
+            : null,
+          resume: valid && divergence === null && job.state === 'refused'
+            ? attempts.refusedAttempt === null
+              ? 'unavailable'
+              : attempts.resumeAttempt === null
+              ? 'available'
+              : 'queued'
+            : null,
           eventErrors: result === null
             ? 0
             : Object.values(result.body.pdus).filter((value) =>

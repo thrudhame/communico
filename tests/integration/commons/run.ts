@@ -25,6 +25,8 @@ import {
   wireOf,
 } from '#tests/fixtures/remote.ts';
 import { facadeTls } from '#tests/support/facade-tls.ts';
+import { startTimedProcess } from '#tests/integration/commons/process.ts';
+import { runRefusalRecovery } from '#tests/integration/commons/refusal.ts';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -56,72 +58,20 @@ export function freePort(): number {
   listener.close();
   return port;
 }
-async function pump(stream: ReadableStream<Uint8Array>, path: string) {
-  let remaining = 64 * 1024;
-  const file = await Deno.open(path, {
-    write: true,
-    create: true,
-    truncate: true,
-  });
-  try {
-    for await (const bytes of stream) {
-      const part = bytes.slice(0, remaining);
-      remaining -= part.length;
-      let offset = 0;
-      while (offset < part.length) {
-        offset += await file.write(part.subarray(offset));
-      }
-    }
-  } finally {
-    file.close();
-  }
-}
 export async function startCell(root: string, port: number, run: number) {
-  const child = new Deno.Command('timeout', {
-    args: [
-      '180',
-      'celld',
-      'dev',
-      root,
-      '--no-watch',
-      '--host',
-      '127.0.0.1',
-      '--port',
-      String(port),
-    ],
-    stdout: 'piped',
-    stderr: 'piped',
-    stdin: 'null',
-  }).spawn();
-  const pumps = Promise.all([
-    pump(child.stdout, `${root}/stdout-${run}.log`),
-    pump(child.stderr, `${root}/stderr-${run}.log`),
-  ]);
+  const child = startTimedProcess('celld', [
+    'dev',
+    root,
+    '--no-watch',
+    '--host',
+    '127.0.0.1',
+    '--port',
+    String(port),
+  ], `${root}/process-${run}`);
   const startup = new AbortController();
   child.status.then((status) =>
     startup.abort(new Error('celld exited: ' + status.code))
   );
-  let stopped = false;
-  async function stop() {
-    if (stopped) return;
-    stopped = true;
-    try {
-      child.kill('SIGTERM');
-    } catch (error) {
-      if (!(error instanceof TypeError)) throw error;
-    }
-    const deadline = setTimeout(() => {
-      try {
-        child.kill('SIGKILL');
-      } catch { /* already exited */ }
-    }, 5000);
-    try {
-      await child.status;
-      await pumps;
-    } finally {
-      clearTimeout(deadline);
-    }
-  }
   try {
     await until('celld ready', () =>
       fetch(`http://127.0.0.1:${port}/`, {
@@ -131,10 +81,10 @@ export async function startCell(root: string, port: number, run: number) {
       return response.status === 404;
     }, startup.signal);
   } catch (error) {
-    await stop();
+    await child.stop();
     throw error;
   }
-  return { stop, pid: child.pid, root };
+  return { stop: child.stop, pid: child.pid, root };
 }
 type Tls = Awaited<ReturnType<typeof facadeTls>>;
 type Identity = Tls['home'];
@@ -302,6 +252,7 @@ export async function runLab() {
   const requests: { destination: string; txn: string; exact: string }[] = [];
   let open = false;
   let firstVerdict: unknown;
+  let refuseOperator = true;
   const transport = Deno.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -325,6 +276,9 @@ export async function runLab() {
         JSON.stringify({ method: request.method, uri, body, authorization }),
       ),
     });
+    if (txn === 'operator-refusal' && refuseOperator) {
+      return new Response('refused'.repeat(11000), { status: 403 });
+    }
     if (destination === 'c.test') return Response.json({ pdus: {} });
     if (destination !== 'b.test') return new Response(null, { status: 403 });
     if (firstVerdict !== undefined && !open) {
@@ -815,8 +769,78 @@ export async function runLab() {
     }[])[0];
     assertEquals(bareItem.obligation.evidence.request.uri, bareUri);
     await ok(1, 'ack', { through: bareItem.position });
+    await ok(0, 'publish', {
+      publication: {
+        revision: 3,
+        home: aKeys,
+        peers: [bKeys],
+        rooms: [],
+        routes: ['b.test', 'c.test'].map((server) => ({
+          server,
+          host: delegatedHosts.get(server)!,
+        })),
+      },
+    });
+    const following = await make('b.test', 'refusal-following');
+    const refusalRecovery = await runRefusalRecovery({
+      root,
+      signer,
+      binding: {
+        home: 'a.test',
+        origin: `https://127.0.0.1:${proxies[0].port}`,
+        generation: pairings[0],
+        certificate: certificateFingerprint(tls[0].home.cert),
+      },
+      operations: async (op, fields, signal) => {
+        signal.throwIfAborted();
+        return await ok(0, op, fields);
+      },
+      async restartWorker(bytes) {
+        await cells[0].stop();
+        (configs[0].vars as Record<string, string>).MAX_TRANSACTION_BYTES =
+          String(bytes);
+        await Deno.writeTextFile(
+          roots[0] + '/wrangler.json',
+          JSON.stringify(configs[0]),
+        );
+        cells[0] = await startCell(roots[0], aPort, bytes === 1024 ? 3 : 4);
+      },
+      allowDelivery() {
+        refuseOperator = false;
+      },
+      requests: () => requests,
+      following,
+    });
+    for (const txnId of ['operator-refusal', 'refusal-following']) {
+      const page = await until(
+        'refusal obligation ' + txnId,
+        () => ok(1, 'pull'),
+        (page) => (page.items as unknown[]).length > 0,
+      );
+      const [item] = page.items as {
+        position: number;
+        obligation: { identity: { txnId: string } };
+      }[];
+      assertEquals(item.obligation.identity.txnId, txnId);
+      await ok(1, 'ack', { through: item.position });
+    }
+    const nextAnswer = await until(
+      'following refusal result',
+      () =>
+        ok(0, 'result', {
+          ...identityOf(following.job),
+          digest: following.digest,
+        }),
+      (value) => value.state === 'answered',
+    );
+    assertEquals(nextAnswer.result, { status: 200, body: { pdus: {} } });
+    await ok(0, 'settle', {
+      ...identityOf(following.job),
+      digest: following.digest,
+    });
     const proof = {
       runtime: 'celld 0.6.3',
+      refusalRecovery,
       roots,
       eventId: pdu.event_id,
       twoColdRestarts: true,
@@ -853,7 +877,7 @@ export async function runLab() {
       JSON.stringify(proof, null, 2) + '\n',
     );
     console.log(
-      'PASS: two independent celld stores; lost committed answer; cold restart; exact retry; one staged event/device obligation; real verdict; ordering; independent progress; ACK races; storage failure; mTLS/isolation; idle alarm null',
+      'PASS: two independent celld stores; Home/operator refused-attempt recovery; lost release below budget; exact retry; following ID; real verdict; ACK races; storage failure; mTLS/isolation; idle alarm null',
     );
     console.log('proof: ' + evidence + '/lab-proof.json');
   } finally {

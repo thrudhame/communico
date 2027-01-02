@@ -14,6 +14,215 @@ import { startHttp } from '#tests/http-app.ts';
 import { adminCall } from '#tests/admin-client.ts';
 import { genesis } from '#tests/fixtures/genesis.ts';
 import { startFakeServer } from '#tests/federation/fake-server.ts';
+import { bindHome, commonsHomeSender } from '#engine/commons-home/mod.ts';
+import {
+  completeBatch,
+  enqueueEdu,
+  freezeBatch,
+  recordSuccess,
+  validateFrozenEnvelope,
+} from '#engine/server/delivery.ts';
+
+Deno.test('Commons operator: real local API and CLI queue an exact EDU-only refusal, never generic retry or prune', async () => {
+  setConfigForTests({ server: { name: 'test' } });
+  const dir = await Deno.makeTempDir();
+  const http = await startHttp(), { app } = http;
+  const admin = await startAdmin(app, `${dir}/a.sock`);
+  const binding = {
+    home: 'test',
+    origin: 'https://private.example',
+    generation: 'pair-1',
+    certificate: 'a'.repeat(64),
+  };
+  const db = app.server;
+  let remoteState = 'refused', grants = 0, acknowledgments = 0;
+  const calls: string[] = [];
+  const envelope = {
+    destination: 'edu-only.test',
+    txnId: 'same-id',
+    body: JSON.stringify({
+      origin: 'test',
+      origin_server_ts: 1,
+      pdus: [],
+      edus: [{ edu_type: 'm.test', content: {} }],
+    }),
+  };
+  await bindHome(db, binding, [envelope.destination]);
+  await db.tx((tx) =>
+    enqueueEdu(tx, 'operator-edu', envelope.destination, 'm.test', {})
+  );
+  assert(
+    await freezeBatch(db, envelope.destination, {
+      ...envelope,
+      rows: [],
+      sources: ['operator-edu'],
+    }),
+  );
+  const home = commonsHomeSender({
+    db,
+    binding,
+    signer: app.tenant.signer(),
+    transactionBytes: 1048576,
+    privateBytes: 8388608,
+    operations(op, fields) {
+      calls.push(op);
+      const identity = {
+        destination: envelope.destination,
+        txnId: envelope.txnId,
+        digest: fields.digest,
+      };
+      if (op === 'submit') {
+        return Promise.resolve({
+          ...identity,
+          kind: 'commons-handoff',
+          version: 1,
+        });
+      }
+      if (op === 'resume') {
+        grants++;
+        remoteState = 'pending';
+      }
+      if (op === 'settle') {
+        acknowledgments++;
+        return Promise.resolve({ ...identity, state: 'settled', result: null });
+      }
+      return Promise.resolve({
+        ...identity,
+        state: remoteState,
+        ...(remoteState === 'refused' ? { attempt: 4 } : {}),
+        result: remoteState === 'answered'
+          ? { status: 200, body: { pdus: {} } }
+          : null,
+      });
+    },
+  });
+  const abort = new AbortController();
+  const pending = home.dispatch(envelope, abort.signal).catch((e) => e);
+  const cli = async (args: string[], expected = 0) => {
+    const out = await new DiagnosticCommand(Deno.execPath(), {
+      args: [
+        'run',
+        '--allow-env',
+        '--allow-read',
+        '--allow-write',
+        '--allow-net',
+        'tools/federation-outbox.ts',
+        ...args,
+      ],
+      env: {
+        COMMUNICO_ADMIN_SOCKET: admin.path,
+        COMMUNICO_STORE_LIBRARY: `${dir}/must-not-open.so`,
+      },
+      stdout: 'piped',
+      stderr: 'piped',
+    }).output();
+    assertEquals(out.code, expected, new TextDecoder().decode(out.stderr));
+    return new TextDecoder().decode(out.stdout);
+  };
+  try {
+    const deadline = Date.now() + 10000;
+    while (
+      (await db.query('SELECT state FROM commons_jobs'))[0]?.state !== 'refused'
+    ) {
+      assert(Date.now() < deadline, 'job did not park');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const [{ digest, job }] = await db.query(
+      'SELECT digest,job FROM commons_jobs',
+    );
+    const listed = await cli(['list']);
+    assert(listed.includes(envelope.destination));
+    assert(
+      listed.includes(
+        `Commons refused same-id digest=${digest} attempt=4 resume=available`,
+      ),
+    );
+    assert(!listed.includes('X-Matrix'));
+    for (const op of ['retry', 'prune']) {
+      const reply = await adminCall(admin.path, `federation-outbox/${op}`, {
+        destination: envelope.destination,
+      });
+      assertEquals(reply.status, 200);
+    }
+    await home.reconcile();
+    assertEquals(grants, 0);
+    assertEquals(
+      (await db.query('SELECT resume_attempt FROM commons_jobs'))[0]
+        .resume_attempt,
+      null,
+    );
+    for (const attempt of [null, '4', 0, 1.2]) {
+      assertEquals(
+        (await adminCall(admin.path, 'federation-outbox/resume', {
+          destination: envelope.destination,
+          txnId: envelope.txnId,
+          digest,
+          attempt,
+        })).status,
+        400,
+      );
+    }
+    await cli([
+      'resume',
+      envelope.destination,
+      envelope.txnId,
+      String(digest),
+      '3',
+    ], 1);
+    assertEquals(grants, 0);
+    const args = [
+      'resume',
+      envelope.destination,
+      envelope.txnId,
+      String(digest),
+      '4',
+    ];
+    assertEquals(
+      await cli(args),
+      `resume queued for ${envelope.destination} same-id attempt 4\n`,
+    );
+    assertEquals(
+      await cli(args),
+      `resume queued for ${envelope.destination} same-id attempt 4\n`,
+    );
+    assertEquals(
+      (await db.query('SELECT resume_attempt FROM commons_jobs'))[0]
+        .resume_attempt,
+      4,
+    );
+    assertEquals(grants, 0, 'operator endpoint must not send');
+    await home.reconcile();
+    assertEquals(grants, 1);
+    remoteState = 'answered';
+    await home.reconcile();
+    const response = await pending;
+    await db.tx(async (tx) => {
+      await home.settlement(tx, envelope, response);
+      await completeBatch(
+        tx,
+        envelope.destination,
+        await validateFrozenEnvelope(tx, envelope),
+      );
+      await recordSuccess(tx, envelope.destination);
+    });
+    await home.reconcile();
+    assertEquals(acknowledgments, 1);
+    assertEquals(calls.filter((op) => op === 'submit').length, 1);
+    assertEquals((await db.query('SELECT job FROM commons_jobs'))[0].job, job);
+    assertEquals(
+      (await db.query('SELECT state FROM edu_outbox'))[0].state,
+      'sent',
+    );
+  } finally {
+    abort.abort();
+    await pending;
+    await home.stop();
+    await admin.shutdown();
+    await http.close();
+    await Deno.remove(dir, { recursive: true });
+    setConfigForTests({});
+  }
+});
 
 Deno.test('admin federation operations cross the socket and affect their consumers', async (t) => {
   setConfigForTests({ server: { name: 'test' } });

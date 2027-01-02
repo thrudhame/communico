@@ -52,7 +52,16 @@ export async function route(
       const getStatus = operation === 'status' && request.method === 'GET';
       if (
         (!getStatus && request.method !== 'POST') || url.search ||
-        !['publish', 'submit', 'result', 'settle', 'pull', 'ack', 'status']
+        ![
+          'publish',
+          'submit',
+          'resume',
+          'result',
+          'settle',
+          'pull',
+          'ack',
+          'status',
+        ]
           .includes(operation)
       ) throw new CommonsError(404, 'M_NOT_FOUND', 'unknown private route');
       body = getStatus

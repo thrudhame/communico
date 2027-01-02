@@ -95,11 +95,12 @@ Private traffic on either public hostname is forbidden.
 | - | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1 | `publish` | `publication: {revision,home,peers,rooms,routes}`. `home` and each peer are `{server,doc,fetched,until}`; rooms are `RoomAdmissionScope`; routes are `{server,host}`.                                     | `{revision}`. Full replacement only; rollback and changed equal revisions fail, identical replay succeeds.                                                                                                                                                                                                                                                                                                                                                                                           |
 | 2 | `submit`  | `job: SignedJob`, `digest`. Identity is `(destination,txnId)`; digest is `signedJobDigest(job)`, SHA256 of the canonical JSON containing all exact job fields, including original body and Authorization. | `{kind:"commons-handoff",version:1,destination,txnId,digest}` only after persisted custody and awaited durable wake coverage. This is not a Matrix answer.                                                                                                                                                                                                                                                                                                                                           |
-| 3 | `result`  | `destination,txnId,digest`                                                                                                                                                                                | `{destination,txnId,digest,state,result}`. States: `pending`, `attempt`, `answered`, `refused`, `settled`. Only answered has validated `{status:200,body:{pdus}}`; pending/refused may carry a numeric or null `status` diagnostic.                                                                                                                                                                                                                                                                  |
+| 3 | `result`  | `destination,txnId,digest`                                                                                                                                                                                | `{destination,txnId,digest,state,result}`. States: `pending`, `attempt`, `answered`, `refused`, `settled`. Only answered has validated `{status:200,body:{pdus}}`. Refused adds a positive safe integer `attempt`, distinct from the pairing generation.                                                                                                                                                                                                                                             |
 | 4 | `settle`  | Same exact identity and digest as `result`                                                                                                                                                                | Same shape as `result`, now `state:"settled",result:null`. Requires an answered result; repeated settlement is idempotent. A retained tombstone prevents any retransmission.                                                                                                                                                                                                                                                                                                                         |
 | 5 | `pull`    | No cursor                                                                                                                                                                                                 | `{generation,completed,items:[{position,obligation}]}`. At most one complete staged obligation, starting at the durable completed prefix. The issued position is persisted before returning.                                                                                                                                                                                                                                                                                                         |
 | 6 | `ack`     | `through`: previously issued next contiguous position                                                                                                                                                     | `{completed}`. Duplicate old ACKs succeed. Unissued positions and gaps fail. Only the completed payload is reclaimed; a concurrent arrival and the replay identity/result survive.                                                                                                                                                                                                                                                                                                                   |
 | 7 | `status`  | No extra fields                                                                                                                                                                                           | `{generation,heads:[{destination,txnId,state,due,attempt}],received,completed,issued,payloadBytes,alarm,budgets,publication}`. `budgets` contains actual numeric `transaction,private,obligation,response,stored` byte limits; `publication` is null before first publication, otherwise `{revision,digest}` with SHA256 of canonical validated publication JSON. Use for startup rollback detection and sender byte selection. No signatures or payloads. Reconnect repairs uncertain alarm arming. |
+| 8 | `resume`  | `destination,txnId,digest,attempt`                                                                                                                                                                        | Same shape as `result`. Only the exact currently refused attempt can release its parked head. Duplicate/older released tokens only read current state and repair the alarm. Future or malformed attempts fail. The grant revalidates retained bytes, digest and current Worker budgets.                                                                                                                                                                                                              |
 
 Errors are bounded JSON `{errcode,error}` without signed material. Bad JSON,
 digest/identity conflicts, revision rollback and stale generations use 400;
@@ -124,6 +125,8 @@ are reserialized and checked again, since compact JSON numbers can expand.
 Persisted leases and attempt generations fence stale
 responses; scheduling and awaited alarm updates share one serialization gate,
 but that gate never covers remote fetches. No queue means no delivery alarm.
+Non-200 disposition is decided before reading any body. Even an oversized,
+broken or uncancellable 403 body parks the head; body cancellation is best effort.
 
 ## Budgets and operation
 
@@ -182,6 +185,22 @@ signed retry, the actual event verdict, one staged event/device obligation,
 ordered next-ID delivery and independent destination progress. It also tests
 issued-prefix races, replay after ACK, real storage refusal/recovery, wrong or
 absent certificates, stale pairing, public isolation and empty-queue alarms.
+The same lab drives a real Home store and local operator socket through an
+oversized 403, a Worker restart with a reduced body limit, explicit release,
+a lost release reply and a blocked Home restart below capacity. It observes
+the original signed request's successful 200, local settlement/ACK and the
+following ID at the second celld. GNU `timeout --kill-after=5s 180` owns each
+process group; stop joins its status and drains both pipes. Permanent process
+tests also exercise ordinary TERM and stubborn descendants.
+This lab requires Linux and Python 3. A checked `PR_SET_CHILD_SUBREAPER` guard
+is timeout's direct child and reaps adopted descendants through `ECHILD`,
+remaining alive after the target exits so timeout can still escalate.
+Spontaneous exit with live children sends TERM once to the guard's own
+verified timeout group. This covers same-group descendants, not programs
+that deliberately escape into another session/group. Commands and arguments
+remain separate; no shell command is constructed. Finite fixtures cover a
+responsive parent with a stubborn child, spontaneous parent exit, normal
+nonzero/signal status, and completed stdout/stderr drains.
 Its loopback TLS proxy verifies a real client certificate and rebuilds headers
 for an isolated random per-instance hop. That hop and HTTP transport are
 lab-only. `facadeTls` supplies certificates; Commons uses their full-certificate
@@ -226,6 +245,36 @@ It never prints signed bodies, Authorization or private evidence.
 `transaction-capacity-mismatch` parks local work without submitting a
 truncated envelope or advancing peer backoff. Ordinary wakes recheck after
 repair. Refused heads remain parked without repeated submissions.
+
+### Explicit refusal recovery
+
+Upgrade the Worker first, then Home (server schema 93). An older Worker can
+leave a visible refusal without an attempt number: Home permits only an exact
+read-only refresh to learn the number after upgrade. It never guesses one.
+The Home coordinator is still injected; live scheduling/composition belongs
+to increment E and is not enabled by this recovery support alone.
+
+Inspect the local operator status and copy the exact refused coordinates:
+
+```sh
+deno task federation-outbox -- list <destination>
+deno task federation-outbox -- resume <destination> <txnId> <digest> <attempt>
+```
+
+The command reports `resume queued`, not sent. The durable approval is consumed
+by the next coordinator reconciliation, including startup; the normal sender
+wake also remains in place. Generic retry, prune, route changes, reconnect and
+restart never authorize release. A local block prevents approval or a new
+grant, but cannot revoke custody already granted to the Worker.
+
+Approval applies only to that ID, digest and refusal number. Lowered body or
+private-request budgets preserve permission without sending; an exact bounded
+result read can still discover a release whose response was lost. Confirmed
+pending/attempt/200 clears permission atomically. A new refusal requires a new
+approval. Last-observed refusal history survives handoff, settlement and ACK,
+so stale or regressed replies cannot park or authorize the same attempt again.
+Timeouts and malformed/lost private replies preserve the outstanding intent.
+
 `pdu-data-unavailable` identifies pending rows whose actual room data is
 missing, independently of capacity. It survives restart, does not create an
 empty successful association or a peer refusal, and clears after a fresh

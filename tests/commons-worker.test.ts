@@ -438,11 +438,17 @@ Deno.test('Commons key endpoint serves only the current unexpired Home-signed do
   const fixture = await commonsFixture();
   const platform = testStorage();
   const env = { ...testBindings(), SERVER: 'a.test' };
+  let now = COMMONS_NOW;
   try {
-    const object = new CommonsObject({
-      storage: platform.storage,
-      blockConcurrencyWhile: (run) => run(),
-    }, env);
+    const object = new CommonsObject(
+      {
+        storage: platform.storage,
+        blockConcurrencyWhile: (run) => run(),
+      },
+      env,
+      undefined,
+      () => now,
+    );
     const publication = {
       revision: 1,
       home: fixture.context.peers[0],
@@ -466,9 +472,18 @@ Deno.test('Commons key endpoint serves only the current unexpired Home-signed do
       object.store.publish({
         ...publication,
         revision: 2,
-        home: { ...publication.home, until: Date.now() - 1 },
+        home: { ...publication.home, until: now - 1 },
       })
     );
+    assertEquals((await object.fetch(request())).status, 503);
+    object.store.tx(() =>
+      object.store.publish({
+        ...publication,
+        revision: 3,
+        home: { ...publication.home, until: fixture.doc.valid_until_ts + 1000 },
+      })
+    );
+    now = fixture.doc.valid_until_ts + 1;
     assertEquals((await object.fetch(request())).status, 503);
   } finally {
     platform.close();
@@ -875,6 +890,430 @@ Deno.test('Commons transient and ambiguous answers retry exact bytes, and infras
     platform.failSql('');
     await delivery.reconcile();
     assert(platform.alarm() !== null);
+  } finally {
+    platform.close();
+  }
+});
+
+Deno.test('Commons refusal disposition precedes oversized or failing body reads and cancellation', async () => {
+  const { make, fixture } = await jobs();
+  for (
+    const kind of [
+      'short',
+      'oversized',
+      'failing',
+      'cancel-fails',
+      'cancel-held',
+      'retry',
+      'malformed',
+    ]
+  ) {
+    const { store, platform } = setup();
+    const one = await make('b.test', kind);
+    const delivery = new Delivery(store, () => {
+      if (kind === 'short') {
+        return Promise.resolve(new Response('no', { status: 403 }));
+      }
+      if (kind === 'oversized' || kind === 'retry') {
+        return Promise.resolve(
+          new Response('x'.repeat(65537), {
+            status: kind === 'retry' ? 429 : 403,
+          }),
+        );
+      }
+      if (kind === 'malformed') {
+        return Promise.resolve(new Response('bad JSON'));
+      }
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              if (kind === 'failing') {
+                controller.error(new Error('body failed'));
+              }
+            },
+            cancel() {
+              if (kind === 'cancel-fails') {
+                return Promise.reject(new Error('cancel failed'));
+              }
+              if (kind === 'cancel-held') return new Promise<void>(() => {});
+            },
+          }),
+          { status: 403 },
+        ),
+      );
+    }, () => COMMONS_NOW);
+    try {
+      store.tx(() =>
+        store.publish({
+          revision: 1,
+          home: fixture.context.peers[0],
+          peers: [],
+          rooms: [],
+          routes: [{ server: 'b.test', host: 'fed.b.test' }],
+        })
+      );
+      await delivery.submit(one.job, one.digest);
+      platform.fire();
+      await delivery.wake();
+      const row = store.job('b.test', kind)!;
+      const retryable = kind === 'retry' || kind === 'malformed';
+      assertEquals(row.state, retryable ? 'pending' : 'refused', kind);
+      assertEquals(
+        JSON.parse(row.result!).status,
+        kind === 'malformed' ? null : retryable ? 429 : 403,
+      );
+      assertEquals(platform.alarm() === null, !retryable);
+    } finally {
+      platform.close();
+    }
+  }
+});
+
+Deno.test('Commons private resume releases only the exact refused head and repairs duplicate alarms', async () => {
+  const { make, fixture } = await jobs();
+  const env = { ...testBindings(), SERVER: fixture.remote.name };
+  const platform = testStorage();
+  const seen: string[] = [];
+  let now = COMMONS_NOW;
+  let peer = 403;
+  const held = deferred<Response>();
+  const started = deferred<void>();
+  let hold = false;
+  let work: Promise<void> | undefined;
+  function object() {
+    return new CommonsObject(
+      {
+        storage: platform.storage,
+        blockConcurrencyWhile: (run) => run(),
+      },
+      env,
+      (job) => {
+        seen.push(job.txnId);
+        if (hold && job.txnId === 'one') {
+          started.resolve();
+          return held.promise;
+        }
+        return Promise.resolve(
+          job.txnId === 'one'
+            ? new Response(peer === 200 ? '{"pdus":{}}' : 'no', {
+              status: peer,
+            })
+            : Response.json({ pdus: {} }),
+        );
+      },
+      () => now,
+    );
+  }
+  let worker = object();
+  env.COMMONS = {
+    idFromName: (name) => name,
+    get: () => ({ fetch: (request) => worker.fetch(request) }),
+  };
+  const one = await make('b.test', 'one');
+  const two = await make('b.test', 'two');
+  const other = await make('c.test', 'other');
+  const identity = {
+    destination: 'b.test',
+    txnId: 'one',
+    digest: one.digest,
+  };
+  async function call(
+    operation: string,
+    fields: Record<string, unknown>,
+    allowed = true,
+  ) {
+    return await route(
+      new Request(
+        'https://link.b.test/_communico/commons/v1/' + operation,
+        {
+          method: 'POST',
+          body: JSON.stringify({ generation: env.GENERATION, ...fields }),
+        },
+      ),
+      env,
+      () => allowed,
+    );
+  }
+  try {
+    worker.store.tx(() =>
+      worker.store.publish({
+        revision: 1,
+        home: fixture.context.peers[0],
+        peers: [],
+        rooms: [],
+        routes: ['b.test', 'c.test'].map((server) => ({
+          server,
+          host: 'fed.' + server,
+        })),
+      })
+    );
+    await worker.delivery.submit(one.job, one.digest);
+    await worker.delivery.submit(two.job, two.digest);
+    await worker.delivery.submit(other.job, other.digest);
+    platform.fire();
+    await worker.alarm();
+    const lease = worker.store.job('b.test', 'one')!;
+    const refused = await (await call('result', identity)).json();
+    assertEquals(refused.state, 'refused');
+    assertEquals(refused.attempt, 1);
+    assertEquals(worker.store.job('c.test', 'other')!.state, 'answered');
+    assertEquals(worker.store.job('b.test', 'two')!.generation, 0);
+    assertEquals(platform.alarm(), null);
+
+    for (
+      const attempt of [
+        undefined,
+        null,
+        0,
+        -1,
+        1.5,
+        '1',
+        Number.MAX_SAFE_INTEGER + 1,
+        2,
+      ]
+    ) {
+      assertEquals(
+        (await call('resume', { ...identity, attempt })).status,
+        400,
+      );
+    }
+    assertEquals(
+      (await call('resume', { ...identity, txnId: 'unknown', attempt: 1 }))
+        .status,
+      400,
+    );
+    assertEquals(
+      (await call('resume', { ...identity, digest: 'wrong', attempt: 1 }))
+        .status,
+      400,
+    );
+    assertEquals(
+      (await call('resume', { ...identity, generation: 'old', attempt: 1 }))
+        .status,
+      400,
+    );
+    assertEquals(
+      (await call('resume', { ...identity, attempt: 1 }, false)).status,
+      403,
+    );
+    await worker.delivery.submit(one.job, one.digest);
+    await worker.delivery.reconcile();
+    worker = object();
+    await worker.alarm();
+    assertEquals(seen, ['one', 'other']);
+    assertEquals(platform.alarm(), null);
+
+    platform.failAlarm(true);
+    assertEquals(
+      (await call('resume', { ...identity, attempt: 1 })).status,
+      503,
+    );
+    assertEquals(worker.store.job('b.test', 'one')!.state, 'pending');
+    assertEquals(worker.store.job('b.test', 'one')!.generation, 1);
+    worker.store.tx(() =>
+      worker.store.finish(
+        { ...lease, state: 'attempt' },
+        { kind: 'answered', result: { status: 200, body: { pdus: {} } } },
+        now,
+      )
+    );
+    assertEquals(worker.store.job('b.test', 'one')!.state, 'pending');
+    platform.failAlarm(false);
+    assertEquals(
+      (await call('resume', { ...identity, attempt: 1 })).status,
+      200,
+    );
+    assert(platform.alarm() !== null);
+    assertEquals(
+      worker.store.run('SELECT due FROM heads WHERE destination=?', 'b.test'),
+      [{ due: now }],
+    );
+    assertEquals(worker.store.job('b.test', 'one')!.result, null);
+
+    hold = true;
+    platform.fire();
+    work = worker.alarm();
+    await started.promise;
+    worker.store.tx(() =>
+      worker.store.finish(
+        { ...lease, state: 'attempt' },
+        { kind: 'answered', result: { status: 200, body: { pdus: {} } } },
+        now,
+      )
+    );
+    assertEquals(worker.store.job('b.test', 'one')!.state, 'attempt');
+    assertEquals(
+      (await call('resume', { ...identity, attempt: 1 })).status,
+      200,
+    );
+    held.resolve(new Response('no again', { status: 403 }));
+    await work;
+    hold = false;
+    assertEquals((await (await call('result', identity)).json()).attempt, 2);
+    const secondRefusal = worker.store.job('b.test', 'one');
+    await call('resume', { ...identity, attempt: 1 });
+    assertEquals(worker.store.job('b.test', 'one'), secondRefusal);
+    assertEquals(platform.alarm(), null);
+    assertEquals(worker.store.job('b.test', 'two')!.generation, 0);
+    peer = 200;
+    const release = await call('resume', { ...identity, attempt: 2 });
+    assertEquals((await release.json()).state, 'pending');
+    platform.fire();
+    await worker.alarm();
+    assertEquals(worker.store.job('b.test', 'one')!.state, 'answered');
+    assertEquals(worker.store.job('b.test', 'two')!.generation, 0);
+    assertEquals(seen, ['one', 'other', 'one', 'one']);
+    now++;
+    platform.fire();
+    await worker.alarm();
+    assertEquals(seen, ['one', 'other', 'one', 'one', 'two']);
+    assertEquals((await call('settle', identity)).status, 200);
+    assertEquals(
+      worker.store.run(
+        'SELECT * FROM pieces WHERE owner=?',
+        'out:' + lease.seq,
+      ),
+      [],
+    );
+    for (const attempt of [1, 2, 3]) {
+      const delayed = await call('resume', { ...identity, attempt });
+      assertEquals(delayed.status, 200);
+      assertEquals((await delayed.json()).state, 'settled');
+    }
+    assertEquals(platform.alarm(), null);
+  } finally {
+    held.resolve(Response.json({ pdus: {} }));
+    await work;
+    await worker.delivery.serialized(() => Promise.resolve());
+    platform.close();
+  }
+});
+
+Deno.test('Commons explicit release revalidates retained bytes and Worker budgets before a new grant', async () => {
+  const fixture = await commonsFixture();
+  const job = await createSignedJob(fixture.signer, {
+    destination: 'b.test',
+    txnId: 'utf8-budget',
+    body: JSON.stringify({
+      origin: fixture.remote.name,
+      origin_server_ts: COMMONS_NOW,
+      pdus: [],
+      edus: [{ edu_type: 'custom', content: { text: 'é'.repeat(4000) } }],
+    }),
+  });
+  const digest = await signedJobDigest(job);
+  const bodyBytes = new TextEncoder().encode(job.body).length;
+  const config = configuration({
+    ...testBindings(),
+    SERVER: fixture.remote.name,
+  });
+  const { store, platform } = setup(config);
+  const seen: string[] = [];
+  let peer = 403;
+  function transport(signed: typeof job) {
+    seen.push(canonicalJson(signed));
+    return Promise.resolve(
+      new Response(peer === 200 ? '{"pdus":{}}' : 'no', { status: peer }),
+    );
+  }
+  function restart(limits: Partial<Config['limits']>) {
+    return new Delivery(
+      new CommonsStore(platform.storage, {
+        ...config,
+        limits: { ...config.limits, ...limits },
+      }),
+      transport,
+      () => COMMONS_NOW,
+    );
+  }
+  function snapshot() {
+    return {
+      outgoing: store.run('SELECT * FROM outgoing'),
+      heads: store.run('SELECT * FROM heads'),
+      pieces: store.run('SELECT * FROM pieces ORDER BY owner,part'),
+      meta: store.run('SELECT * FROM meta ORDER BY name'),
+    };
+  }
+  const delivery = new Delivery(store, transport, () => COMMONS_NOW);
+  try {
+    store.tx(() =>
+      store.publish({
+        revision: 1,
+        home: fixture.context.peers[0],
+        peers: [],
+        rooms: [],
+        routes: [{ server: 'b.test', host: 'fed.b.test' }],
+      })
+    );
+    await delivery.submit(job, digest);
+    platform.fire();
+    await delivery.wake();
+    const refused = snapshot();
+    const smaller = restart({ transaction: bodyBytes - 1 });
+    await assertRejects(
+      () => smaller.resume('b.test', job.txnId, digest, 1),
+      CommonsError,
+    );
+    assertEquals(snapshot(), refused);
+    assertEquals(platform.alarm(), null);
+    const wrapper = restart({ response: config.limits.private });
+    await assertRejects(
+      () => wrapper.resume('b.test', job.txnId, digest, 1),
+      CommonsError,
+    );
+    assertEquals(snapshot(), refused);
+    assertEquals(platform.alarm(), null);
+    // Pairing is unchanged even when a deployment's private envelope shrinks.
+    const privateBudget = restart({ private: 1024, response: 1024 });
+    await assertRejects(
+      () => privateBudget.resume('b.test', job.txnId, digest, 1),
+      CommonsError,
+    );
+    assertEquals(snapshot(), refused);
+
+    const row = store.job('b.test', job.txnId)!;
+    const tampered = { ...job, body: job.body.replace('é', 'e') };
+    store.tx(() =>
+      store.writePayload('out:' + row.seq, tampered, config.limits.private)
+    );
+    const damaged = snapshot();
+    await assertRejects(
+      () => delivery.resume('b.test', job.txnId, digest, 1),
+      CommonsError,
+    );
+    assertEquals(snapshot(), damaged);
+    // Independently exercise the final synchronous byte comparison.
+    assertThrows(
+      () => store.tx(() => store.resume(row, 1, job, COMMONS_NOW)),
+      CommonsError,
+    );
+    assertEquals(snapshot(), damaged);
+    store.tx(() =>
+      store.writePayload('out:' + row.seq, job, config.limits.private)
+    );
+    assertEquals(snapshot(), refused);
+
+    peer = 200;
+    const exact = restart({ transaction: bodyBytes });
+    await exact.resume('b.test', job.txnId, digest, 1);
+    assertEquals(store.job('b.test', job.txnId)!.generation, 1);
+    await exact.resume('b.test', job.txnId, digest, 1);
+    platform.fire();
+    await exact.wake();
+    assertEquals(store.job('b.test', job.txnId)!.state, 'answered');
+    assertEquals(seen, [canonicalJson(job), canonicalJson(job)]);
+    store.tx(() => store.settle('b.test', job.txnId, digest));
+    const settled = snapshot();
+    // Read-only delayed tokens must work with no payload and smaller budgets.
+    const delayed = restart({
+      transaction: 1024,
+      private: 1024,
+      response: 1024,
+    });
+    await delayed.resume('b.test', job.txnId, digest, 1);
+    assertEquals(snapshot(), settled);
+    assertEquals(platform.alarm(), null);
   } finally {
     platform.close();
   }

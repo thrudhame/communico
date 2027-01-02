@@ -1,9 +1,10 @@
-import { assert, assertEquals, assertRejects } from '@std/assert';
+import { assert, assertEquals, assertRejects, assertThrows } from '@std/assert';
 import { openStore, type Store } from '#engine/store/index.ts';
 import { serverSchema } from '#engine/server/schema.ts';
 import { historicalServerSchema } from '#tests/fixtures/server-schema-history.ts';
 import {
   archivePublication,
+  authorizeCommonsResume,
   bindHome,
   commonsHomeSender,
   type PrivateOperations,
@@ -13,6 +14,7 @@ import {
   classifyDeliveryRow,
   COMMONS_JOB_STATES,
   CommonsDeliveryDivergence,
+  commonsJobAttempts,
   commonsJobResult,
   commonsState,
   completeBatch,
@@ -21,6 +23,7 @@ import {
   enqueueEdu,
   freezeBatch,
   frozenBatch,
+  positiveCommonsAttempt,
   protectedDeliveryRows,
   recordSuccess,
   retireCommonsRoom,
@@ -42,11 +45,15 @@ import { commonsFixture } from '#tests/fixtures/commons.ts';
 import type { Signer } from '#engine/room/signer.ts';
 import { encodeEnvelope, transactionPdu } from '#engine/federation-envelope.ts';
 import { commonsOutboxCut, outboxDue } from '#engine/server/read.ts';
-import { signedJobDigest } from '#engine/commons/job.ts';
+import { createSignedJob, signedJobDigest } from '#engine/commons/job.ts';
 import { openRoom, roomSchema } from '#engine/room/index.ts';
 import { genesis } from '#tests/fixtures/genesis.ts';
 import { finishRoomRemoval } from '#engine/server/removal.ts';
 import { Conn, type Database } from '#engine/store/db.ts';
+import { addBlock, removeBlock } from '#engine/federation/peers.ts';
+import { resumeCoordinates } from '#root/api/admin/federation.ts';
+import { resumeArguments } from '#root/tools/federation-outbox.ts';
+import { canonicalJson } from '#engine/canonical-json.ts';
 
 /** Capture the final view inside each successful transaction, not an eventual
  * read which a following settlement could already have repaired. */
@@ -293,6 +300,596 @@ async function settlingTransport(store: Store, sent: DispatchEnvelope[]) {
     stop: home.stop,
   };
 }
+
+function refusalRemote() {
+  const remote = edge();
+  const original = remote.operations;
+  let state = 'refused';
+  let attempt: unknown = 4;
+  let omit = false, lost = false;
+  const grants: Record<string, unknown>[] = [];
+  let acknowledgments = 0;
+  remote.operations = async (op, fields, signal) => {
+    if (op === 'submit') return await original(op, fields, signal);
+    if (op === 'settle') {
+      acknowledgments++;
+      return await original(op, fields, signal);
+    }
+    if (op === 'resume') {
+      grants.push(structuredClone(fields));
+      state = 'pending';
+      if (lost) {
+        lost = false;
+        throw new Error('lost release reply');
+      }
+    }
+    return {
+      ...fields,
+      state,
+      ...(state === 'refused' && !omit ? { attempt } : {}),
+      result: state === 'answered' ? { status: 200, body: { pdus: {} } } : null,
+    };
+  };
+  return {
+    remote,
+    grants,
+    get acknowledgments() {
+      return acknowledgments;
+    },
+    reply(next: string, token: unknown = attempt, missing = false) {
+      state = next;
+      attempt = token;
+      omit = missing;
+    },
+    loseRelease() {
+      lost = true;
+    },
+  };
+}
+
+async function parkRefusal(store: Store, remote: ReturnType<typeof edge>) {
+  const envelope = await queue(store);
+  const home = await coordinator(store, remote);
+  const abort = new AbortController();
+  const pending = home.dispatch(envelope, abort.signal).catch((e) => e);
+  try {
+    await until(async () =>
+      (await (await store.server()).query('SELECT state FROM commons_jobs'))[0]
+        ?.state === 'refused'
+    );
+  } finally {
+    abort.abort();
+    await pending;
+    await home.stop();
+  }
+  return envelope;
+}
+
+async function refusalRow(db: Database) {
+  return (await db.query(
+    'SELECT state,refused_attempt,resume_attempt FROM commons_jobs WHERE destination=?',
+    ['remote.test'],
+  ))[0];
+}
+
+Deno.test('Commons refusal validators distinguish stored history, permission and exact CLI/admin input', () => {
+  assert(positiveCommonsAttempt(1));
+  for (
+    const bad of [null, undefined, 0, -1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1]
+  ) {
+    assert(!positiveCommonsAttempt(bad));
+    if (bad !== null) {
+      assertThrows(() =>
+        commonsJobAttempts('remote.test', 'refused', bad, null)
+      );
+    }
+  }
+  for (const state of COMMONS_JOB_STATES) {
+    assertEquals(commonsJobAttempts('remote.test', state, null, null), {
+      refusedAttempt: null,
+      resumeAttempt: null,
+    });
+    if (state !== 'prepared') commonsJobAttempts('remote.test', state, 4, null);
+    if (state !== 'refused') {
+      assertThrows(() => commonsJobAttempts('remote.test', state, 4, 4));
+    }
+  }
+  assertThrows(() => commonsJobAttempts('remote.test', 'prepared', 4, null));
+  assertThrows(() => commonsJobAttempts('remote.test', 'refused', null, 4));
+  assertThrows(() => commonsJobAttempts('remote.test', 'refused', 4, 3));
+  const fields = {
+    destination: 'remote.test',
+    txnId: 'one',
+    digest: 'a'.repeat(64),
+    attempt: 4,
+  };
+  assertEquals(resumeCoordinates(fields), fields);
+  assertEquals(
+    resumeArguments([
+      'resume',
+      fields.destination,
+      fields.txnId,
+      fields.digest,
+      '4',
+    ]),
+    fields,
+  );
+  for (const bad of ['0', '-1', '1.2', '4e0', '04', '9007199254740992']) {
+    assertThrows(() =>
+      resumeArguments([
+        'resume',
+        fields.destination,
+        fields.txnId,
+        fields.digest,
+        bad,
+      ])
+    );
+  }
+  for (const bad of [null, '4', 0, 1.5]) {
+    assertThrows(() => resumeCoordinates({ ...fields, attempt: bad }));
+  }
+});
+
+Deno.test('Commons refusal history survives release, reopen, newer refusal, completion and ACK', async () => {
+  await withStore(async (store, reopen) => {
+    let db = await store.server();
+    const edge = refusalRemote();
+    const envelope = await parkRefusal(store, edge.remote);
+    const [{ digest, job: bytes }] = await db.query(
+      'SELECT digest,job FROM commons_jobs',
+    );
+    const approve = (attempt = 4) =>
+      authorizeCommonsResume(
+        db,
+        binding.home,
+        envelope.destination,
+        envelope.txnId,
+        String(digest),
+        attempt,
+      );
+    await assertRejects(() =>
+      authorizeCommonsResume(
+        db,
+        'foreign.test',
+        envelope.destination,
+        envelope.txnId,
+        String(digest),
+        4,
+      )
+    );
+    await addBlock(db, 'remote.test', null);
+    await assertRejects(() => approve());
+    await removeBlock(db, 'remote.test');
+    await Promise.all([approve(), approve()]);
+    assertEquals(await refusalRow(db), {
+      state: 'refused',
+      refused_attempt: 4,
+      resume_attempt: 4,
+    });
+    let home = await coordinator(store, edge.remote);
+    await home.ready;
+    assertEquals(await refusalRow(db), {
+      state: 'handed-off',
+      refused_attempt: 4,
+      resume_attempt: null,
+    });
+    assertEquals(edge.grants.length, 1);
+    await home.stop();
+    store = await reopen();
+    db = await store.server();
+    home = await coordinator(store, edge.remote, {
+      ...await testSigner(binding.home),
+      keyId: 'ed25519:rotated',
+      sign: () => {
+        throw new Error('retained refusal must not be signed again');
+      },
+    });
+    try {
+      await home.ready;
+      for (const token of [3, 4, null, '5', 1.5]) {
+        edge.reply('refused', token);
+        await home.reconcile();
+        assertEquals(await refusalRow(db), {
+          state: 'handed-off',
+          refused_attempt: 4,
+          resume_attempt: null,
+        });
+      }
+      edge.reply('refused', undefined, true);
+      await home.reconcile();
+      assertEquals((await refusalRow(db)).state, 'handed-off');
+      edge.reply('refused', 5);
+      await home.reconcile();
+      assertEquals(await refusalRow(db), {
+        state: 'refused',
+        refused_attempt: 5,
+        resume_attempt: null,
+      });
+      await assertRejects(() => approve());
+      await approve(5);
+      await home.reconcile();
+      edge.reply('answered');
+      const pending = home.dispatch(envelope);
+      await home.reconcile();
+      const response = await pending;
+      await db.tx(async (tx) => {
+        await home.settlement(tx, envelope, response);
+        await completeBatch(
+          tx,
+          envelope.destination,
+          await validateFrozenEnvelope(tx, envelope),
+        );
+        await recordSuccess(tx, envelope.destination);
+      });
+      await home.reconcile();
+      assertEquals(await refusalRow(db), {
+        state: 'acknowledged',
+        refused_attempt: 5,
+        resume_attempt: null,
+      });
+      assertEquals(
+        (await db.query('SELECT job FROM commons_jobs'))[0].job,
+        bytes,
+      );
+      assertEquals(edge.remote.submissions.length, 1);
+      assertEquals(edge.grants.map((grant) => grant.attempt), [4, 5]);
+      assertEquals(edge.acknowledgments, 1);
+      assertEquals((await peerStatus(db, 'remote.test')).attemptsTotal, 1);
+    } finally {
+      await home.stop();
+    }
+  });
+});
+
+Deno.test('Commons approved refusal keeps intent under body/request capacity and blocks, bounded lookup confirms prior release', async () => {
+  for (const limit of ['body', 'request', 'blocked']) {
+    await withStore(async (store) => {
+      const db = await store.server(), edge = refusalRemote();
+      const envelope = await parkRefusal(store, edge.remote);
+      const [{ digest, job }] = await db.query(
+        'SELECT digest,job FROM commons_jobs',
+      );
+      await authorizeCommonsResume(
+        db,
+        binding.home,
+        envelope.destination,
+        envelope.txnId,
+        String(digest),
+        4,
+      );
+      const identity = {
+        generation: binding.generation,
+        destination: envelope.destination,
+        txnId: envelope.txnId,
+        digest,
+      };
+      if (limit === 'blocked') await addBlock(db, 'remote.test', null);
+      const home = commonsHomeSender({
+        db,
+        binding,
+        signer: await testSigner(binding.home),
+        operations: edge.remote.operations,
+        transactionBytes: limit === 'body' ? 1 : 1024 * 1024,
+        privateBytes: limit === 'request'
+          ? new TextEncoder().encode(JSON.stringify(identity)).length
+          : 8 * 1024 * 1024,
+      });
+      try {
+        await home.ready;
+        assertEquals(edge.grants.length, 0);
+        assertEquals(await refusalRow(db), {
+          state: 'refused',
+          refused_attempt: 4,
+          resume_attempt: 4,
+        });
+        const status = (await commonsDeliveryStatus(db, 'remote.test'))![0];
+        assertEquals(status.jobs[0].resume, 'queued');
+        assertEquals(status.jobs[0].attempt, 4);
+        if (limit !== 'blocked') {
+          assertEquals(status.capacity, 'transaction-capacity-mismatch');
+        }
+        assertEquals(
+          (await db.query('SELECT job FROM commons_jobs'))[0].job,
+          job,
+        );
+      } finally {
+        await home.stop();
+        if (limit === 'blocked') await removeBlock(db, 'remote.test');
+      }
+      const restored = await coordinator(store, edge.remote);
+      try {
+        await restored.ready;
+        assertEquals(edge.grants.length, 1);
+        assertEquals(await refusalRow(db), {
+          state: 'handed-off',
+          refused_attempt: 4,
+          resume_attempt: null,
+        });
+        assertEquals(
+          (await commonsDeliveryStatus(db, 'remote.test'))![0].capacity,
+          null,
+        );
+      } finally {
+        await restored.stop();
+      }
+    });
+  }
+});
+
+Deno.test('Commons lost release across restart recovers below budget from pending or answered without another grant', async () => {
+  for (const state of ['pending', 'answered', 'refused']) {
+    await withStore(async (store, reopen) => {
+      let db = await store.server();
+      const edge = refusalRemote(),
+        envelope = await parkRefusal(store, edge.remote);
+      const [{ digest }] = await db.query('SELECT digest FROM commons_jobs');
+      await authorizeCommonsResume(
+        db,
+        binding.home,
+        envelope.destination,
+        envelope.txnId,
+        String(digest),
+        4,
+      );
+      edge.loseRelease();
+      let home = await coordinator(store, edge.remote);
+      await home.ready;
+      assertEquals(await refusalRow(db), {
+        state: 'refused',
+        refused_attempt: 4,
+        resume_attempt: 4,
+      });
+      await home.stop();
+      store = await reopen();
+      db = await store.server();
+      edge.reply(state, 5);
+      const history = committedCapacityHistory(db);
+      home = commonsHomeSender({
+        db,
+        binding,
+        signer: await testSigner(binding.home),
+        operations: edge.remote.operations,
+        transactionBytes: 1,
+        privateBytes: 8 * 1024 * 1024,
+      });
+      try {
+        await home.ready;
+        assertEquals(edge.grants.length, 1);
+        assertEquals(await refusalRow(db), {
+          state: state === 'pending' ? 'handed-off' : state,
+          refused_attempt: state === 'refused' ? 5 : 4,
+          resume_attempt: null,
+        });
+        if (state === 'refused') {
+          await assertRejects(() =>
+            authorizeCommonsResume(
+              db,
+              binding.home,
+              envelope.destination,
+              envelope.txnId,
+              String(digest),
+              4,
+            )
+          );
+          return;
+        }
+        edge.reply('answered');
+        await home.reconcile();
+        const response = await home.dispatch(envelope);
+        await db.tx(async (tx) => {
+          await home.settlement(tx, envelope, response);
+          await completeBatch(
+            tx,
+            envelope.destination,
+            await validateFrozenEnvelope(tx, envelope),
+          );
+          await recordSuccess(tx, envelope.destination);
+        });
+        await home.reconcile();
+        assertEquals(edge.acknowledgments, 1);
+        assertEquals((await peerStatus(db, 'remote.test')).attemptsTotal, 1);
+        assert(
+          history.history.filter((row) =>
+            row.state === 'handed-off' || row.state === 'answered'
+          ).every((row) => row.capacity === null),
+        );
+      } finally {
+        history.restore();
+        await home.stop();
+      }
+    });
+  }
+});
+
+Deno.test('Commons legacy refusal learns only by read, concurrent operator approval survives in-flight result', async () => {
+  await withStore(async (store) => {
+    const db = await store.server(), edge = refusalRemote();
+    edge.reply('refused', undefined, true);
+    const envelope = await parkRefusal(store, edge.remote);
+    assertEquals(
+      (await commonsDeliveryStatus(db, 'remote.test'))![0].jobs[0].resume,
+      'unavailable',
+    );
+    const [{ digest }] = await db.query('SELECT digest FROM commons_jobs');
+    await assertRejects(() =>
+      authorizeCommonsResume(
+        db,
+        binding.home,
+        envelope.destination,
+        envelope.txnId,
+        String(digest),
+        4,
+      )
+    );
+    edge.reply('refused', 4);
+    let home = await coordinator(store, edge.remote);
+    await home.ready;
+    await home.stop();
+    assertEquals(await refusalRow(db), {
+      state: 'refused',
+      refused_attempt: 4,
+      resume_attempt: null,
+    });
+    await authorizeCommonsResume(
+      db,
+      binding.home,
+      envelope.destination,
+      envelope.txnId,
+      String(digest),
+      4,
+    );
+    const entered = deferred(), release = deferred();
+    const original = edge.remote.operations;
+    edge.remote.operations = async (op, fields, signal) => {
+      if (op === 'result') {
+        entered.resolve();
+        await release.promise;
+      }
+      return await original(op, fields, signal);
+    };
+    home = commonsHomeSender({
+      db,
+      binding,
+      signer: await testSigner(binding.home),
+      operations: edge.remote.operations,
+      transactionBytes: 1,
+      privateBytes: 8 * 1024 * 1024,
+    });
+    try {
+      await entered.promise;
+      // Idempotent approval can race the private read without being divergence.
+      await authorizeCommonsResume(
+        db,
+        binding.home,
+        envelope.destination,
+        envelope.txnId,
+        String(digest),
+        4,
+      );
+      release.resolve();
+      await home.ready;
+      assertEquals(await refusalRow(db), {
+        state: 'refused',
+        refused_attempt: 4,
+        resume_attempt: 4,
+      });
+      assertEquals(
+        (await commonsDeliveryStatus(db, 'remote.test'))![0].divergence,
+        null,
+      );
+    } finally {
+      release.resolve();
+      await home.stop();
+    }
+  });
+});
+
+Deno.test('Commons refusal digest cut treats racing approval as retry, and block before grant as read-only', async () => {
+  for (const change of ['approval', 'block']) {
+    await withStore(async (store) => {
+      const db = await store.server(), edge = refusalRemote();
+      const envelope = await parkRefusal(store, edge.remote);
+      const [{ digest }] = await db.query('SELECT digest FROM commons_jobs');
+      const approve = () =>
+        authorizeCommonsResume(
+          db,
+          binding.home,
+          envelope.destination,
+          envelope.txnId,
+          String(digest),
+          4,
+        );
+      if (change === 'block') await approve();
+      const original = crypto.subtle.digest,
+        entered = deferred(),
+        release = deferred();
+      let first = true;
+      Reflect.set(
+        crypto.subtle,
+        'digest',
+        async function holdResumeDigest(
+          ...args: Parameters<SubtleCrypto['digest']>
+        ) {
+          if (first) {
+            first = false;
+            entered.resolve();
+            await release.promise;
+          }
+          return Reflect.apply(original, crypto.subtle, args);
+        },
+      );
+      const home = await coordinator(store, edge.remote);
+      try {
+        await entered.promise;
+        if (change === 'approval') await approve();
+        else await addBlock(db, 'remote.test', null);
+        release.resolve();
+        await home.ready;
+        assertEquals(edge.grants.length, 0);
+        assertEquals(await refusalRow(db), {
+          state: 'refused',
+          refused_attempt: 4,
+          resume_attempt: 4,
+        });
+        assertEquals(
+          (await commonsDeliveryStatus(db, 'remote.test'))![0].divergence,
+          null,
+        );
+        if (change === 'block') await removeBlock(db, 'remote.test');
+        await home.reconcile();
+        assertEquals(edge.grants.length, 1);
+      } finally {
+        release.resolve();
+        Reflect.set(crypto.subtle, 'digest', original);
+        await home.stop();
+      }
+    });
+  }
+});
+
+Deno.test('Commons refusal schema upgrades a retained v92 parked job with unknown attempt', async () => {
+  const dir = await Deno.makeTempDir();
+  let store = await openStore(settings(dir), {
+    schemas: { server: historicalServerSchema(92) },
+  });
+  try {
+    let db = await store.server();
+    await bindHome(db, binding, ['remote.test']);
+    const envelope = await queue(store);
+    const job = await createSignedJob(await testSigner(binding.home), envelope);
+    const digest = await signedJobDigest(job);
+    await db.execute('UPDATE commons_selections SET prepared_digest=?', [
+      digest,
+    ]);
+    await db.execute(
+      "INSERT INTO commons_jobs(destination,txn_id,generation,job,digest,state,result,diagnostic) VALUES(?,?,?,?,?,'refused',NULL,'remote-refused')",
+      [
+        envelope.destination,
+        envelope.txnId,
+        binding.generation,
+        canonicalJson(job),
+        digest,
+      ],
+    );
+    await store.close();
+    store = await openStore(settings(dir), {
+      schemas: { server: serverSchema },
+    });
+    db = await store.server();
+    assertEquals(await refusalRow(db), {
+      state: 'refused',
+      refused_attempt: null,
+      resume_attempt: null,
+    });
+    assertEquals(
+      (await commonsDeliveryStatus(db, 'remote.test'))![0].jobs[0].resume,
+      'unavailable',
+    );
+  } finally {
+    await store.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
 
 Deno.test('Commons Home schema: v91 migration equals fresh, binding and publication survive reopen', async () => {
   const dir = await Deno.makeTempDir();
@@ -3038,7 +3635,14 @@ Deno.test('Commons replay correction: divergent destination does not block healt
 
 Deno.test('Commons lifecycle: digest interleaving accepts only exact concurrent local completion', async () => {
   for (
-    const change of ['completion', 'newer', 'verdict', 'bytes', 'residual']
+    const change of [
+      'completion',
+      'newer',
+      'verdict',
+      'bytes',
+      'residual',
+      'history',
+    ]
   ) {
     await withStore(async (store) => {
       const db = await store.server(), remote = edge();
@@ -3053,6 +3657,7 @@ Deno.test('Commons lifecycle: digest interleaving accepts only exact concurrent 
       const home = await coordinator(store, remote);
       await home.ready;
       const response = await home.dispatch(envelope);
+      await db.execute('UPDATE commons_jobs SET refused_attempt=4');
       const digest = crypto.subtle.digest;
       const entered = deferred(), release = deferred();
       let first = true;
@@ -3087,6 +3692,8 @@ Deno.test('Commons lifecycle: digest interleaving accepts only exact concurrent 
         } else if (change === 'newer') {
           await queue(store, 'remote.test', 'newer', '!newer');
           await db.execute("UPDATE commons_selections SET digest='corrupt'");
+        } else if (change === 'history') {
+          await db.execute('UPDATE commons_jobs SET refused_attempt=5');
         } else if (change === 'residual') {
           await db.execute(
             'INSERT INTO federation_batches(destination,txn_id,body,pdu_rows,edu_sources) VALUES(?,?,?,?,?)',
@@ -3153,7 +3760,7 @@ Deno.test('Commons lifecycle: pending ACK uses its own proof despite corrupt sib
           );
         });
         await db.execute(
-          'INSERT INTO commons_jobs SELECT destination,?,generation,job,digest,state,?,diagnostic FROM commons_jobs WHERE txn_id=?',
+          'INSERT INTO commons_jobs(destination,txn_id,generation,job,digest,state,result,diagnostic,refused_attempt,resume_attempt) SELECT destination,?,generation,job,digest,state,?,diagnostic,refused_attempt,resume_attempt FROM commons_jobs WHERE txn_id=?',
           [sibling, '{}', 'middle'],
         );
         await queue(store, 'remote.test', 'later', '!later');

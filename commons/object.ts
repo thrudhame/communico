@@ -56,6 +56,16 @@ export async function sendToPeer(
   });
 }
 
+/** A non-success status is already definitive. Neither draining nor cancelling
+ * its irrelevant body may hold the delivery decision hostage. */
+function discardBody(response: Response): void {
+  try {
+    void response.body?.cancel().catch(() => {});
+  } catch {
+    // Best-effort cleanup must not turn a permanent refusal into a retry.
+  }
+}
+
 /** The scheduling gate covers SQL decisions AND awaited alarm changes, never
  * remote I/O. Durable attempt generations fence an older handler after recovery. */
 export class Delivery {
@@ -102,6 +112,37 @@ export class Delivery {
       });
       // A duplicate receipt also repairs an earlier uncertain alarm update.
       await this.arm();
+    });
+  }
+  resume(
+    destination: string,
+    txn: string,
+    digest: string,
+    attempt: number,
+  ): Promise<unknown> {
+    return this.serialized(async () => {
+      const row = this.store.resumable(destination, txn, digest, attempt);
+      if (row) {
+        const raw = this.store.readPayload('out:' + row.seq);
+        const job = validateSignedJob(raw, this.store.config.server);
+        if (
+          job.destination !== destination || job.txnId !== txn ||
+          canonicalJson(job) !== canonicalJson(raw) ||
+          await signedJobDigest(job) !== digest
+        ) badRequest('retained signed job differs');
+        this.store.tx(() => this.store.resume(row, attempt, job, this.now()));
+      }
+      // A successful or duplicate release must repair uncertain alarm writes.
+      await this.arm();
+      const current = this.store.exactJob(destination, txn, digest);
+      return jobAnswer(
+        destination,
+        txn,
+        digest,
+        current.state,
+        current.result === null ? null : JSON.parse(current.result),
+        current.generation,
+      );
     });
   }
   async wake(): Promise<void> {
@@ -152,11 +193,11 @@ export class Delivery {
           host,
           AbortSignal.timeout(Math.min(20_000, this.leaseMs - 1)),
         );
-        const bytes = await boundedBytes(
-          response,
-          this.store.config.limits.response,
-        );
         if (response.status === 200) {
+          const bytes = await boundedBytes(
+            response,
+            this.store.config.limits.response,
+          );
           const result = matrixResult(200, parseJson(bytes));
           // JSON numbers and retained extension fields can grow after parsing.
           budgetJson(result.body, this.store.config.limits.response);
@@ -175,6 +216,7 @@ export class Delivery {
             result,
           };
         } else {
+          discardBody(response);
           outcome = {
             kind: response.status === 408 || response.status === 429 ||
                 response.status >= 500 || response.status < 400
@@ -204,10 +246,11 @@ export class CommonsObject {
     state: ObjectState,
     env: Bindings,
     transport: Transport = sendToPeer,
+    readonly now: () => number = Date.now,
   ) {
     this.config = configuration(env);
     this.store = new CommonsStore(state.storage, this.config);
-    this.delivery = new Delivery(this.store, transport);
+    this.delivery = new Delivery(this.store, transport, now);
     this.ready = state.blockConcurrencyWhile(() => this.delivery.reconcile());
   }
   async alarm(): Promise<void> {
@@ -227,8 +270,8 @@ export class CommonsObject {
       if (operation === 'key') {
         const publication = this.store.publication();
         if (
-          !publication.home.doc || publication.home.until < Date.now() ||
-          publication.home.doc.valid_until_ts < Date.now()
+          !publication.home.doc || publication.home.until < this.now() ||
+          publication.home.doc.valid_until_ts < this.now()
         ) {
           unavailable('Home key document expired');
         }
@@ -248,7 +291,7 @@ export class CommonsObject {
           const publication = await validatePublication(
             raw.publication,
             this.config,
-            Date.now(),
+            this.now(),
           );
           this.store.tx(() => this.store.publish(publication));
           result = { revision: publication.revision };
@@ -270,7 +313,7 @@ export class CommonsObject {
               {
                 destination: job.destination,
                 revision: publication.revision,
-                now: Date.now(),
+                now: this.now(),
                 maxBytes: this.config.limits.transaction,
                 peers: [publication.home],
                 rooms: [],
@@ -290,6 +333,15 @@ export class CommonsObject {
           result = handoffReceipt(job, digest);
           break;
         }
+        case 'resume': {
+          result = await this.delivery.resume(
+            text(raw.destination),
+            text(raw.txnId),
+            text(raw.digest),
+            integer(raw.attempt),
+          );
+          break;
+        }
         case 'result':
         case 'settle': {
           const destination = text(raw.destination);
@@ -305,6 +357,7 @@ export class CommonsObject {
             digest,
             row.state,
             row.result === null ? null : JSON.parse(row.result),
+            row.generation,
           );
           break;
         }
@@ -346,7 +399,7 @@ export class CommonsObject {
       {
         destination: this.config.server,
         revision: publication.revision,
-        now: Date.now(),
+        now: this.now(),
         maxBytes: this.config.limits.transaction,
         peers: publication.peers,
         rooms: publication.rooms,
@@ -369,7 +422,7 @@ export class CommonsObject {
       this.store.saveAdmission(
         obligation,
         publication,
-        Date.now(),
+        this.now(),
         authenticated.freshUntil,
       )
     );

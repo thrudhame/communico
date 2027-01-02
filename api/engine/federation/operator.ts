@@ -3,6 +3,7 @@
 import type { App } from '#engine/app.ts';
 import { config } from '#engine/config.ts';
 import { commonsDeliveryStatus } from '#engine/commons-home/status.ts';
+import { authorizeCommonsResume } from '#engine/commons-home/mod.ts';
 import {
   listRejectIntents,
   pruneRejectIntents,
@@ -64,6 +65,25 @@ export async function retryOutbox(app: App, destination: string) {
   );
   await retryDestination(app.server, destination);
   app.sender?.wake(destination);
+}
+
+export async function resumeOutbox(
+  app: App,
+  destination: string,
+  txnId: string,
+  digest: string,
+  attempt: number,
+) {
+  await authorizeCommonsResume(
+    app.server,
+    app.tenant.serverName,
+    destination,
+    txnId,
+    digest,
+    attempt,
+  );
+  app.sender?.wake(destination);
+  return { queued: true };
 }
 
 export async function pruneOutbox(

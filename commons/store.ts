@@ -260,6 +260,60 @@ export class CommonsStore {
     if (!row || row.digest !== digest) badRequest('unknown exact job');
     return row;
   }
+  /** Old tokens and a replay of a released token are reads, never new grants. */
+  resumable(
+    destination: string,
+    txn: string,
+    digest: string,
+    attempt: number,
+  ): JobRow | null {
+    if (!Number.isSafeInteger(attempt) || attempt <= 0) {
+      badRequest('expected a positive safe attempt');
+    }
+    const row = this.exactJob(destination, txn, digest);
+    if (attempt > row.generation) badRequest('future refusal attempt');
+    if (attempt < row.generation || row.state !== 'refused') return null;
+    const [head] = this.run(
+      'SELECT seq,due FROM heads WHERE destination=?',
+      destination,
+    );
+    if (!head || head.seq !== row.seq || head.due !== null) {
+      unavailable('refused destination head differs');
+    }
+    return row;
+  }
+  /** Called only after asynchronous validation, under Delivery serialization.
+   * Recheck the original bytes and every grant fact in the final transaction. */
+  resume(row: JobRow, attempt: number, job: SignedJob, now: number): void {
+    const current = this.resumable(
+      row.destination,
+      row.txn,
+      row.digest,
+      attempt,
+    );
+    if (
+      !current || current.seq !== row.seq ||
+      current.generation !== row.generation ||
+      canonicalJson(this.readPayload('out:' + row.seq)) !== canonicalJson(job)
+    ) unavailable('refused job changed during release');
+    if (
+      new TextEncoder().encode(job.body).length > this.config.limits.transaction
+    ) {
+      unavailable('retained transaction exceeds deployment budget');
+    }
+    budgetCustody(job, row.digest, this.config);
+    this.run(
+      "UPDATE outgoing SET state='pending',result=NULL,due=? WHERE seq=?",
+      now,
+      row.seq,
+    );
+    this.run(
+      'UPDATE heads SET due=? WHERE destination=? AND seq=?',
+      now,
+      row.destination,
+      row.seq,
+    );
+  }
   submit(job: SignedJob, digest: string, now: number): void {
     const held = this.job(job.destination, job.txnId);
     if (held) {
@@ -323,6 +377,9 @@ export class CommonsStore {
     )[0] as unknown as JobRow | undefined;
     if (!fresh) return null;
     const generation = fresh.generation + 1;
+    if (!Number.isSafeInteger(generation)) {
+      unavailable('attempt generation exhausted');
+    }
     const due = now + leaseMs;
     this.run(
       "UPDATE outgoing SET state='attempt',generation=?,due=? WHERE seq=?",
@@ -462,8 +519,25 @@ export function jobAnswer(
   digest: string,
   state: JobRow['state'],
   result: unknown,
+  attempt?: number,
 ) {
-  return { destination, txnId, digest, state, result };
+  return {
+    destination,
+    txnId,
+    digest,
+    state,
+    result,
+    ...(state === 'refused' ? { attempt } : {}),
+  };
+}
+export function resumeRequest(
+  generation: string,
+  destination: string,
+  txnId: string,
+  digest: string,
+  attempt: number,
+) {
+  return { generation, destination, txnId, digest, attempt };
 }
 export function budgetCustody(
   job: SignedJob,
@@ -471,6 +545,27 @@ export function budgetCustody(
   config: Config,
 ): void {
   budgetJson(handoffReceipt(job, digest), config.limits.private);
+  budgetJson(
+    jobAnswer(
+      job.destination,
+      job.txnId,
+      digest,
+      'refused',
+      { status: 499 },
+      Number.MAX_SAFE_INTEGER,
+    ),
+    config.limits.private,
+  );
+  budgetJson(
+    resumeRequest(
+      config.generation,
+      job.destination,
+      job.txnId,
+      digest,
+      Number.MAX_SAFE_INTEGER,
+    ),
+    config.limits.private,
+  );
   // Reserve the whole bounded peer body, plus its typed Matrix result and the
   // exact private identity wrapper, before accepting a job we must answer.
   const wrapper = budgetJson(

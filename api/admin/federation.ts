@@ -12,6 +12,7 @@ import {
 import { approvePending, rejectPending } from '#engine/federation/gate.ts';
 import {
   pruneOutbox,
+  resumeOutbox,
   retryOutbox,
   reviewOutbox,
 } from '#engine/federation/operator.ts';
@@ -55,6 +56,21 @@ export function saveOperatorPeer(app: App, b: Body) {
   });
 }
 
+export function resumeCoordinates(b: Body) {
+  const destination = text(b, 'destination'),
+    txnId = text(b, 'txnId'),
+    digest = text(b, 'digest');
+  const attempt = b.attempt;
+  if (
+    !destination || !txnId || !/^[a-f0-9]{64}$/.test(digest) ||
+    typeof attempt !== 'number' || !Number.isSafeInteger(attempt) ||
+    attempt <= 0
+  ) {
+    throw new AdminError('BAD_REQUEST', 'invalid Commons resume coordinates');
+  }
+  return { destination, txnId, digest, attempt };
+}
+
 export function federationOperations(app: App): Record<string, Operation> {
   const db = app.server;
   return {
@@ -92,6 +108,10 @@ export function federationOperations(app: App): Record<string, Operation> {
       reviewOutbox(app, optionalText(b, 'destination')),
     '/v1/federation-outbox/retry': (b) =>
       retryOutbox(app, text(b, 'destination')),
+    '/v1/federation-outbox/resume': (b) => {
+      const { destination, txnId, digest, attempt } = resumeCoordinates(b);
+      return resumeOutbox(app, destination, txnId, digest, attempt);
+    },
     '/v1/federation-outbox/prune': (b) =>
       pruneOutbox(app, text(b, 'destination')),
   };

@@ -1,5 +1,6 @@
 export {
   archivePublication,
+  authorizeCommonsResume,
   bindHome,
   checkHomeBinding,
   commonsHomeSender,

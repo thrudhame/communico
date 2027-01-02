@@ -10,10 +10,12 @@ import type { Conn, Database } from '#engine/store/db.ts';
 import {
   CommonsDeliveryDivergence,
   commonsDeliveryOwner,
+  commonsJobAttempts,
   commonsJobResult,
   commonsState,
   type Dispatch,
   type DispatchEnvelope,
+  positiveCommonsAttempt,
   recordCommonsDivergence,
   recordDeliveryCapacity,
   type Settlement,
@@ -33,7 +35,7 @@ export type HomeBinding = {
   certificate: string;
 };
 export type PrivateOperations = (
-  operation: 'submit' | 'result' | 'settle',
+  operation: 'submit' | 'result' | 'settle' | 'resume',
   fields: Record<string, unknown>,
   signal: AbortSignal,
 ) => Promise<unknown>;
@@ -46,6 +48,8 @@ type Job = {
   digest: string;
   state: string;
   result: MatrixResult | null;
+  refusedAttempt: number | null;
+  resumeAttempt: number | null;
 };
 
 export async function bindHome(
@@ -106,6 +110,60 @@ export async function checkHomeBinding(
     [binding.home, binding.origin, binding.generation, binding.certificate],
   );
   if (!row) throw new Error('Commons binding diverged');
+}
+
+/** Persist local permission only. Reconciliation owns every network grant. */
+export async function authorizeCommonsResume(
+  db: Database,
+  home: string,
+  destination: string,
+  txnId: string,
+  digest: string,
+  attempt: number,
+): Promise<void> {
+  if (
+    !destination || !txnId || !/^[a-f0-9]{64}$/.test(digest) ||
+    !positiveCommonsAttempt(attempt)
+  ) {
+    throw new Error('invalid Commons resume coordinates');
+  }
+  await db.tx(async function approveExactRefusal(tx) {
+    const [row] = await tx.query(
+      'SELECT * FROM commons_binding WHERE singleton=1 AND home=?',
+      [home],
+    );
+    if (!row) throw new Error('Commons tenant binding diverged');
+    const binding = {
+      home,
+      origin: String(row.origin),
+      generation: String(row.generation),
+      certificate: String(row.certificate),
+    };
+    const job = await readOwnedJob(tx, binding, destination, txnId);
+    await validateFrozenEnvelope(tx, {
+      destination,
+      txnId,
+      body: job.job.body,
+    });
+    if (
+      job.state !== 'refused' || job.digest !== digest ||
+      job.refusedAttempt !== attempt || await isBlocked(tx, destination)
+    ) throw new Error('Commons refusal is not available for resume');
+    if (
+      await tx.execute(
+        "UPDATE commons_jobs SET resume_attempt=? WHERE destination=? AND txn_id=? AND generation=? AND digest=? AND state='refused' AND refused_attempt=? AND resume_attempt IS ?",
+        [
+          attempt,
+          destination,
+          txnId,
+          binding.generation,
+          digest,
+          attempt,
+          job.resumeAttempt,
+        ],
+      ) !== 1
+    ) throw new Error('Commons refusal changed');
+  });
 }
 
 /** The publisher supplies the room generations from its coherent room cut. */
@@ -189,6 +247,12 @@ async function readJob(
       digest: String(row.digest),
       state: String(row.state),
       result: commonsJobResult(destination, row.state, row.result),
+      ...commonsJobAttempts(
+        destination,
+        row.state,
+        row.refused_attempt,
+        row.resume_attempt,
+      ),
     };
   } catch {
     throw new CommonsDeliveryDivergence(destination, 'stored job');
@@ -234,10 +298,16 @@ export async function validateJobSnapshot(
     expected.txnId,
   );
   if (
-    canonicalJson({ ...current, state: expected.state }) !==
+    canonicalJson({
+      ...current,
+      state: expected.state,
+      resumeAttempt: expected.resumeAttempt,
+    }) !==
       canonicalJson(expected)
   ) throw new CommonsDeliveryDivergence(expected.destination, 'stored job');
-  if (current.state === expected.state) return true;
+  if (current.state === expected.state) {
+    return current.resumeAttempt === expected.resumeAttempt;
+  }
   if (
     expected.state === 'answered' && current.state === 'settled-awaiting-ack'
   ) {
@@ -280,6 +350,8 @@ export function validatedResult(raw: unknown, job: Job): {
   state: string;
   result: MatrixResult | null;
   diagnostic: string | null;
+  refusedAttempt: number | null;
+  resumeAttempt: number | null;
 } {
   const value = validateIdentity(raw, job);
   const state = commonsState(
@@ -307,12 +379,35 @@ export function validatedResult(raw: unknown, job: Job): {
       state: 'answered',
       result: matrixResult(result.status, result.body),
       diagnostic: null,
+      refusedAttempt: job.refusedAttempt,
+      resumeAttempt: null,
     };
+  }
+  let refusedAttempt = job.refusedAttempt;
+  let resumeAttempt: number | null = null;
+  if (state === 'refused') {
+    if (!Object.hasOwn(value, 'attempt')) {
+      if (refusedAttempt !== null) {
+        throw new Error('Commons refusal attempt missing');
+      }
+    } else {
+      if (
+        !positiveCommonsAttempt(value.attempt) ||
+        (refusedAttempt !== null && (
+          value.attempt < refusedAttempt ||
+          (value.attempt === refusedAttempt && job.state !== 'refused')
+        ))
+      ) throw new Error('Commons refusal attempt regressed');
+      if (value.attempt === refusedAttempt) resumeAttempt = job.resumeAttempt;
+      refusedAttempt = value.attempt;
+    }
   }
   return {
     state,
     result: null,
     diagnostic: state === 'refused' ? 'remote-refused' : null,
+    refusedAttempt,
+    resumeAttempt,
   };
 }
 
@@ -428,31 +523,43 @@ export function commonsHomeSender(deps: {
     state: string,
     result: MatrixResult | null,
     diagnostic: string | null,
-  ): Promise<void> {
-    await db.tx(async function saveJobProgress(tx) {
+    refusedAttempt = job.refusedAttempt,
+    resumeAttempt = job.resumeAttempt,
+  ): Promise<boolean> {
+    const saved = await db.tx(async function saveJobProgress(tx) {
       if (!await validateJobSnapshot(tx, binding, job)) {
-        throw new CommonsDeliveryDivergence(job.destination, 'stored job');
+        return false;
       }
-      await tx.execute(
-        'UPDATE commons_jobs SET state=?,result=?,diagnostic=? WHERE destination=? AND txn_id=? AND generation=? AND digest=? AND state=?',
+      commonsJobAttempts(job.destination, state, refusedAttempt, resumeAttempt);
+      const changed = await tx.execute(
+        'UPDATE commons_jobs SET state=?,result=?,diagnostic=?,refused_attempt=?,resume_attempt=? WHERE destination=? AND txn_id=? AND generation=? AND digest=? AND state=? AND refused_attempt IS ? AND resume_attempt IS ?',
         [
           state,
           result === null ? null : canonicalJson(result),
           diagnostic,
+          refusedAttempt,
+          resumeAttempt,
           job.destination,
           job.txnId,
           job.generation,
           job.digest,
           job.state,
+          job.refusedAttempt,
+          job.resumeAttempt,
         ],
       );
       // Confirmed custody belongs to this validated current owner. An ACK for
       // an older completed job must not clear a later selection's capacity.
-      if (state === 'handed-off' || state === 'answered') {
+      if (changed === 1 && (state === 'handed-off' || state === 'answered')) {
         await recordDeliveryCapacity(tx, job.destination, false);
       }
+      return changed === 1;
     });
+    if (saved) {
+      Object.assign(job, { state, result, refusedAttempt, resumeAttempt });
+    }
     notify();
+    return saved;
   }
   async function advance(initial: Job, signal: AbortSignal): Promise<void> {
     await serialized(initial, signal, async function advanceJob() {
@@ -484,8 +591,12 @@ export function commonsHomeSender(deps: {
         !await db.tx((tx) => validateJobSnapshot(tx, binding, job))
       ) return;
       if (
-        job.state === 'acknowledged' || job.state === 'refused' ||
+        job.state === 'acknowledged' ||
         job.state === 'answered'
+      ) return;
+      if (
+        job.state === 'refused' && job.refusedAttempt !== null &&
+        job.resumeAttempt === null
       ) return;
       let capacity = false;
       try {
@@ -506,12 +617,18 @@ export function commonsHomeSender(deps: {
           await update(job, 'acknowledged', job.result, null);
           return;
         }
-        if (job.state === 'prepared') {
-          const fields = {
-            generation: binding.generation,
-            job: job.job,
-            digest: job.digest,
-          };
+        if (
+          job.state === 'prepared' ||
+          (job.state === 'refused' && job.resumeAttempt !== null)
+        ) {
+          const operation = job.state === 'prepared' ? 'submit' : 'resume';
+          const fields = operation === 'submit'
+            ? {
+              generation: binding.generation,
+              job: job.job,
+              digest: job.digest,
+            }
+            : { ...jobIdentity(job), attempt: job.resumeAttempt };
           // Digest work is finished. This transaction is the final grant cut:
           // ownership, exact signed bytes, capacity and blocks are current.
           const disposition = await db.tx(async function authorizeSubmit(tx) {
@@ -523,6 +640,9 @@ export function commonsHomeSender(deps: {
             });
             const current = await readJob(tx, job.destination, job.txnId);
             if (canonicalJson(current) !== canonicalJson(job)) {
+              if (!await validateJobSnapshot(tx, binding, job)) {
+                return 'changed';
+              }
               throw new CommonsDeliveryDivergence(
                 job.destination,
                 'prepared ownership',
@@ -541,25 +661,47 @@ export function commonsHomeSender(deps: {
                 "UPDATE commons_jobs SET diagnostic='transaction-capacity-mismatch' WHERE destination=? AND txn_id=? AND digest=?",
                 [job.destination, job.txnId, job.digest],
               );
+              if (job.state === 'refused') {
+                await recordDeliveryCapacity(tx, job.destination, true);
+              }
               return 'capacity';
             }
-            return await isBlocked(tx, job.destination) ? 'blocked' : 'submit';
+            signal.throwIfAborted();
+            return await isBlocked(tx, job.destination) ? 'blocked' : 'grant';
           });
           capacity = disposition === 'capacity';
-          if (disposition === 'submit') {
+          if (disposition === 'changed') return;
+          if (disposition === 'grant') {
             // No intervening async work after the final grant transaction.
-            validatedHandoff(
-              await privateCall(
-                deps.operations,
-                'submit',
-                fields,
-                signal,
-                deps.timeoutMs ?? 30_000,
-              ),
-              job,
+            const reply = await privateCall(
+              deps.operations,
+              operation,
+              fields,
+              signal,
+              deps.timeoutMs ?? 30_000,
             );
-            await update(job, 'handed-off', null, null);
-            job.state = 'handed-off';
+            if (operation === 'submit') {
+              validatedHandoff(reply, job);
+              if (!await update(job, 'handed-off', null, null)) return;
+            } else {
+              const value = validatedResult(reply, job);
+              if (value.state === 'settled') {
+                throw new Error(
+                  'Commons remote settlement without Home receipt',
+                );
+              }
+              await update(
+                job,
+                value.state === 'refused' || value.state === 'answered'
+                  ? value.state
+                  : 'handed-off',
+                value.result,
+                value.diagnostic,
+                value.refusedAttempt,
+                value.resumeAttempt,
+              );
+              return;
+            }
           }
         }
         // Capacity denies a new grant, not a bounded lookup of an ambiguous ID.
@@ -584,13 +726,16 @@ export function commonsHomeSender(deps: {
           job,
           value.state === 'answered' || value.state === 'refused'
             ? value.state
-            : capacity
+            : capacity && job.state === 'prepared'
             ? job.state
             : 'handed-off',
           value.result,
-          capacity && value.state !== 'answered' && value.state !== 'refused'
+          capacity && job.state === 'prepared' && value.state !== 'answered' &&
+            value.state !== 'refused'
             ? 'transaction-capacity-mismatch'
             : value.diagnostic,
+          value.refusedAttempt,
+          value.resumeAttempt,
         );
       } catch (error) {
         if (signal.aborted) throw error;
@@ -642,16 +787,19 @@ export function commonsHomeSender(deps: {
           [digest, envelope.destination, envelope.txnId, owner.digest],
         ) !== 1
       ) throw new Error('Commons preparation ownership diverged');
-      await tx.execute('INSERT INTO commons_jobs VALUES(?,?,?,?,?,?,?,?)', [
-        envelope.destination,
-        envelope.txnId,
-        binding.generation,
-        canonicalJson(job),
-        digest,
-        'prepared',
-        null,
-        null,
-      ]);
+      await tx.execute(
+        'INSERT INTO commons_jobs(destination,txn_id,generation,job,digest,state,result,diagnostic) VALUES(?,?,?,?,?,?,?,?)',
+        [
+          envelope.destination,
+          envelope.txnId,
+          binding.generation,
+          canonicalJson(job),
+          digest,
+          'prepared',
+          null,
+          null,
+        ],
+      );
       return {
         destination: envelope.destination,
         txnId: envelope.txnId,
@@ -661,6 +809,8 @@ export function commonsHomeSender(deps: {
         digest,
         state: 'prepared',
         result: null,
+        refusedAttempt: null,
+        resumeAttempt: null,
       };
     });
   }
@@ -719,8 +869,15 @@ export function commonsHomeSender(deps: {
     }
     if (
       await tx.execute(
-        "UPDATE commons_jobs SET state='settled-awaiting-ack' WHERE destination=? AND txn_id=? AND digest=? AND generation=? AND state='answered'",
-        [job.destination, job.txnId, job.digest, binding.generation],
+        "UPDATE commons_jobs SET state='settled-awaiting-ack' WHERE destination=? AND txn_id=? AND digest=? AND generation=? AND state='answered' AND refused_attempt IS ? AND resume_attempt IS ?",
+        [
+          job.destination,
+          job.txnId,
+          job.digest,
+          binding.generation,
+          job.refusedAttempt,
+          job.resumeAttempt,
+        ],
       ) !== 1
     ) {
       throw new CommonsDeliveryDivergence(

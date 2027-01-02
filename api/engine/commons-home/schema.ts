@@ -1,4 +1,9 @@
 // Home-owned truth. Keep this outside the portable Worker import graph.
+export const COMMONS_REFUSAL_SQL = `
+ALTER TABLE commons_jobs ADD COLUMN refused_attempt INTEGER;
+ALTER TABLE commons_jobs ADD COLUMN resume_attempt INTEGER;
+`;
+
 export const COMMONS_HOME_SQL = `
 ALTER TABLE outbox ADD COLUMN capacity_bytes INTEGER;
 ALTER TABLE outbox ADD COLUMN commons_incarnation TEXT;
